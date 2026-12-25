@@ -237,9 +237,7 @@ impl Projects {
             if pending_keys.is_empty() {
                 return;
             }
-            if !tokio::task::block_in_place(|| super::owes_work(&entry.path)) {
-                continue;
-            }
+            let Some(entry) = tokio::task::block_in_place(|| super::owing(api, &entry)) else { continue };
             let Ok(store) = self.store(api, &entry.id).await else {
                 continue;
             };

@@ -757,11 +757,29 @@ fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
     // An earlier Calcifer may have opened one of its own folders: its row stays, unlisted and unopened.
     here.retain(|entry| !own_folder(&entry.path));
     // Every project has a code, its only address (cl-1171): a plain one with none in the index gets one now; an encrypted one's is its
-    // keybag's (`as_named`).
-    for entry in here.iter_mut().filter(|entry| entry.code.is_empty() && !vault::encrypted(&entry.path)) {
-        entry.code = backfill_code(store, entry)?;
+    // keybag's (`as_named`). One whose decryption finished only now has its own.
+    for entry in &mut here {
+        if entry.id.starts_with(LOCKED) {
+            if let Some(plain) = plain_again(store, entry) { *entry = plain; }
+        } else if entry.code.is_empty() && !vault::encrypted(&entry.path) {
+            entry.code = backfill_code(store, entry)?;
+        }
     }
     Ok(here)
+}
+
+/// The project of a row that says only its folder (`Store::project_locked`), if it's encrypted no more: known by the id and code in its
+/// `project.db`, which the index keeps. None while that can't be read, and for a copy of a project in another folder, whose id is that
+/// one's: the row stays as it is, and opening the project says why, or gives it an id.
+pub(crate) fn plain_again(store: &crate::store::Store, entry: &crate::state::KnownProject) -> Option<crate::state::KnownProject> {
+    if !entry.id.starts_with(LOCKED) || vault::encrypted(&entry.path) || vault::changing(&entry.path) { return None; }
+    let id = vault::plain_project_id(&entry.path)?;
+    if original(store, &id, &entry.path).is_some() { return None; }
+    let plain = crate::state::KnownProject { id, ..entry.clone() };
+    match backfill_code(store, &plain) {
+        Ok(code) => Some(crate::state::KnownProject { code, ..plain }),
+        Err(error) => { warn!("{}: the index couldn't keep its id: {}", entry.path.display(), error.message); None }
+    }
 }
 
 /// A plain project's code, for an index from before codes: its `project.db`'s when that's free here, else a new one, kept in the index and,
@@ -794,7 +812,7 @@ fn as_named(entry: crate::state::KnownProject) -> crate::state::KnownProject {
 }
 
 /// What the index's row of a locked encrypted project is keyed by (`Store::project_locked`).
-pub(crate) const LOCKED: &str = "locked-";
+const LOCKED: &str = "locked-";
 
 /// The project the index knows by `text`, its id, public code or its name (in any case). A locked one by its keybag's (`as_named`).
 fn known(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
@@ -1354,12 +1372,17 @@ pub(crate) fn resume(api: &Arc<Api>) {
 }
 
 async fn resume_one(api: &Arc<Api>, entry: &crate::state::KnownProject) {
-    if !tokio::task::block_in_place(|| owes_work(&entry.path)) { return; }
+    let Some(entry) = tokio::task::block_in_place(|| owing(api, entry)) else { return };
     if let Err(error) = api.projects.store(api, &entry.id).await {
         warn!("resuming {}: {}", entry.path.display(), error.message);
     } else if vault::encrypted(&entry.path) {
         vault::stir();
     }
+}
+
+/// `entry` if its project holds work an earlier Calcifer left (`owes_work`), as it's known now that its storage change is finished.
+fn owing(api: &Api, entry: &crate::state::KnownProject) -> Option<crate::state::KnownProject> {
+    owes_work(&entry.path).then(|| api.calcifer.store().settled(entry.clone()))
 }
 
 /// Whether the project at `root` holds work an earlier Calcifer left: a run not settled, an output not exported, or a walk. A storage

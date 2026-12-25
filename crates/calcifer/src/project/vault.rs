@@ -2428,7 +2428,6 @@ fn adopt(api: &Arc<Api>, only: Option<&FsPath>) {
                 })
                 .flatten();
             let serving = mounted.serving();
-            let kept = keybag.info();
             let session = Session {
                 identity: MountIdentity::from_nonce(&record.mount_nonce),
                 mount: Box::new(LiveMount(mounted)),
@@ -2466,10 +2465,7 @@ fn adopt(api: &Arc<Api>, only: Option<&FsPath>) {
             if let Err(e) = recover_conversion(&record.root) {
                 tracing::warn!("{}: its last storage change isn't finished: {}", record.root.display(), e.message);
             }
-            // Known again as after an unlock: the index has only its folder.
-            if let Err(e) = api.calcifer.store().project_opened(&kept.project_id, "", &record.root, None, Some(&*kept.code).filter(|code| !code.is_empty())) {
-                tracing::warn!("{}: {e}", record.root.display());
-            }
+            index_encrypted(api, &record.root);
             // Rehydrate private_io::SCOPES after SESSIONS is populated so work_view resolves.
             if let Err(e) = crate::private_io::of_output(&super::landing(&record.root)) {
                 tracing::warn!("{}: adopted vault execution scope not rehydrated: {}", record.root.display(), e.code);
@@ -2495,6 +2491,18 @@ fn adopt(api: &Arc<Api>, only: Option<&FsPath>) {
     if !adopted_roots.is_empty() {
         stir();
     }
+}
+
+/// The index has only the folder of the encrypted project at `root`, however far a change of it went: open, Calcifer knows it as after an
+/// unlock, else by its folder alone, as after a lock.
+fn index_encrypted(api: &Api, root: &FsPath) {
+    let store = api.calcifer.store();
+    let open = held(root).map(|session| session.lock().expect("vault session").keybag.info());
+    let kept = match open {
+        Some(info) => store.project_opened(&info.project_id, "", root, None, Some(&*info.code).filter(|code| !code.is_empty())).map(drop),
+        None => store.known_in(root).and_then(|known| known.map_or(Ok(()), |id| store.project_locked(&id, root))),
+    };
+    if let Err(e) = kept { tracing::warn!("{}: {e}", root.display()); }
 }
 
 /// A project of the index that's encrypted and wasn't adopted at the start (its detached supervisor timed out while Calcifer was down, or
@@ -3457,10 +3465,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     let decrypting = ask.action == "decrypt";
     let failed = |error: Error| if decrypting { decrypt_failed(root, error) } else { error };
     let made = change(api, root, ask, progress, &transition);
-    // A change of its storage that failed after closing it leaves it closed: it's known by its folder alone, as after a lock.
-    if locked_now(root) && let Some(id) = api.calcifer.store().known_open(root) && let Err(e) = api.calcifer.store().project_locked(&id, root) {
-        tracing::warn!("{}: {e}", root.display());
-    }
+    if encrypted(root) { index_encrypted(api, root); }
     let mut changed = match made {
         // What it ended is still settling: the session is closing, and the sweeper locks it once it has.
         Err(busy) if settling && busy.code == "project_busy" => { holds(root, RUNS); VaultChanged { vault: status(&root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, stale_copies: vec![] } },
@@ -3976,6 +3981,8 @@ fn converting(root: &FsPath) -> bool {
     let root = guarded(root);
     CONVERTING.lock().expect("vault conversions").contains(&root)
 }
+/// Whether a change of `root`'s storage is going, or isn't finished.
+pub(super) fn changing(root: &FsPath) -> bool { converting(root) || exists(&receipt_path(root)).unwrap_or(true) }
 impl Drop for Converting { fn drop(&mut self) { CONVERTING.lock().expect("vault conversions").remove(&self.0); } }
 
 /// Only paths created by this conversion are ever recovered or retired. This receipt is durable

@@ -1,7 +1,6 @@
 //! Calcifer's own state beside its runs, as tables of `state.db` (cl-818): the project folders it opened, your tool
 //! list, Render here and independent asks. Project activity belongs to project.db. Each change is one
 //! transaction; nothing is rewritten whole.
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use api::calcifer::tool::ToolList;
@@ -86,7 +85,7 @@ pub(crate) const TABLES: &str = "
     ) STRICT, WITHOUT ROWID;";
 
 /// A project Calcifer opened, by its id: its name, and where it last was.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct KnownProject {
     pub id: String,
     pub code: String,
@@ -266,29 +265,28 @@ impl Store {
 
     /// Every project opened here, last used first.
     pub(crate) fn known_projects(&self) -> Result<Vec<KnownProject>> {
-        self.read(|conn| {
+        let read = || self.read(|conn| {
             let mut statement = conn.prepare(&format!("{KNOWN} ORDER BY used_at_ms DESC, id"))?;
             Ok(statement.query_map([], known)?.collect::<rusqlite::Result<Vec<_>>>()?)
-        }).map(|entries| {
-            let mut entries: Vec<_> = entries.into_iter().map(|entry| self.settled(self.named(entry))).collect();
-            // A stand-in whose folder has another row was read before `settled` took it out.
-            let stands_in = |entry: &KnownProject| entry.id.starts_with(crate::project::LOCKED);
-            let mut here: HashSet<PathBuf> = entries.iter().filter(|entry| !stands_in(entry)).map(|entry| entry.path.clone()).collect();
-            entries.retain(|entry| !stands_in(entry) || here.insert(entry.path.clone()));
-            entries
-        })
+        }).map(|entries| entries.into_iter().map(|entry| self.named(entry)).collect::<Vec<_>>());
+        let entries = read()?;
+        let settled: Vec<_> = entries.iter().map(|entry| self.settled(entry.clone())).collect();
+        // One that changed may have taken another's place: read again.
+        if settled == entries { Ok(entries) } else { read() }
     }
 
     /// `entry` by its folder's real path, kept so: a folder above it that moved, a link left in its place, has the index name the
     /// folder as every request for it does. While it's unlocked, and when the index can't be written, it's as it was, which the link
-    /// still finds.
-    fn settled(&self, entry: KnownProject) -> KnownProject {
+    /// still finds. One encrypted no more is known by its own id again (`plain_again`).
+    pub(crate) fn settled(&self, mut entry: KnownProject) -> KnownProject {
         let path = crate::project::vault::real(&entry.path);
-        if path == entry.path || crate::project::vault::unlocked(&entry.path) { return entry; }
-        match self.project_moved(&entry.path, &path) {
-            Ok(()) => KnownProject { path, ..entry },
-            Err(why) => { tracing::warn!("{} is {} now, which the index couldn't keep: {why}", entry.path.display(), path.display()); entry }
+        if path != entry.path && !crate::project::vault::unlocked(&entry.path) {
+            match self.project_moved(&entry.path, &path) {
+                Ok(()) => entry.path = path,
+                Err(why) => tracing::warn!("{} is {} now, which the index couldn't keep: {why}", entry.path.display(), path.display()),
+            }
         }
+        crate::project::plain_again(self, &entry).unwrap_or(entry)
     }
 
     /// These left the index: their folders are gone (cl-1031). Only where each was stays, as a locked project's folder does: not its
@@ -373,7 +371,7 @@ impl Store {
     fn stands_in(&self, id: &str, path: &str, used_at_ms: Option<i64>) -> Result<()> {
         let (there, named): (bool, bool) = self.read(|conn| {
             Ok(conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM projects WHERE path = ?2 AND id GLOB 'locked-*'),
+                "SELECT (SELECT COUNT(*) FROM projects WHERE path = ?2 AND id GLOB 'locked-*') = 1,
                     EXISTS (SELECT 1 FROM projects WHERE (id = ?1 OR path = ?2) AND id NOT GLOB 'locked-*')
                     OR EXISTS (SELECT 1 FROM project_keys WHERE id = ?1) OR EXISTS (SELECT 1 FROM purge_due WHERE project = ?1)",
                 [id, path],
@@ -536,10 +534,11 @@ impl Store {
         Ok(keys.all.into_iter().filter(|key| keys.now.as_ref() != Some(key)).collect())
     }
 
-    /// The encrypted project in `path` that Calcifer knows as open.
-    pub(crate) fn known_open(&self, path: &Path) -> Option<String> {
+    /// The project in `path` by its id, if Calcifer knows more of it than its folder: open, or by its row from before it was encrypted.
+    pub(crate) fn known_in(&self, path: &Path) -> Result<Option<String>> {
         let path = folder(path);
-        self.unlocked_by(|one| one.path == path).map(|one| one.id)
+        if let Some(open) = self.unlocked_by(|one| one.path == path) { return Ok(Some(open.id)); }
+        self.read(|conn| Ok(conn.query_row("SELECT id FROM projects WHERE path = ?1 AND id NOT GLOB 'locked-*'", [&path], |row| row.get(0)).optional()?))
     }
 
     /// Calcifer has encrypted project `id` in `path` open no more, locked or not yet (cl-1595): it knows only its folder (`stands_in`),

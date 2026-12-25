@@ -799,6 +799,8 @@ async fn a_decryption_left_at_any_step_is_finished_and_its_project_taken_up_afte
         let api = locking_tests::make_api(&base);
         let mut record = staged(&base, "film", &created.keybag);
         let code = api.calcifer.store().project_opened(&id, "film", &record.root, None, None).unwrap();
+        // The next Calcifer has only its folder.
+        api.calcifer.store().project_locked(&id, &record.root).unwrap();
         let conn = rusqlite::Connection::open(record.staged.join(db::DB)).unwrap();
         conn.execute("UPDATE meta SET value = ?1 WHERE key = 'code'", [&code]).unwrap();
         conn.execute("INSERT INTO walk (id, record) VALUES (1, '{}')", []).unwrap();
@@ -818,6 +820,75 @@ async fn a_decryption_left_at_any_step_is_finished_and_its_project_taken_up_afte
         for name in [&id, &code] { assert_eq!(super::super::known(&api, name).unwrap().path, record.root, "step {after}"); }
         start_tests::closed(&api);
         if !cut { assert!(after >= 6, "{after} steps"); break; }
+    }
+}
+
+/// Encrypted no more, a project is known by the id and code in its `project.db`, with one row. While that can't be read, its row stays as
+/// it is, and so does the row of a copy of a project in another folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_project_is_known_by_its_own_id() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let base = platform::durable::canonical(home.path()).unwrap();
+    let api = locking_tests::make_api(&base);
+    let store = api.calcifer.store();
+    let keybag = &KEYS[0].keybag;
+    let id = keybag.info().project_id;
+    let [root, copy] = ["film", "copy"].map(|name| base.join(name));
+    let code = super::super::code::derived(&id);
+    for folder in [&copy, &root] {
+        fs::create_dir(folder).unwrap();
+        keybag.save(&folder.join(KEYBAG_FILE)).unwrap();
+        assert_eq!(store.project_opened(&id, "film", folder, None, None).unwrap(), code);
+        store.project_locked(&id, folder).unwrap();
+    }
+    let plain = |folder: &FsPath| {
+        native_project(folder, &id);
+        rusqlite::Connection::open(folder.join(db::DB)).unwrap().execute("UPDATE meta SET value = ?1 WHERE key = 'code'", [&code]).unwrap();
+        let _ = fs::remove_file(folder.join(KEYBAG_FILE));
+    };
+    let known = |folder: &FsPath| super::super::indexed(&api).unwrap().into_iter().filter(|entry| entry.path == folder).map(|entry| (entry.id, entry.code)).collect::<Vec<_>>();
+    let stands_in = |known: Vec<(String, String)>| known.len() == 1 && known[0].0.starts_with(super::super::LOCKED) && known[0].1.is_empty();
+
+    fs::remove_file(root.join(KEYBAG_FILE)).unwrap();
+    fs::write(root.join(db::DB), b"no database").unwrap();
+    assert!(stands_in(known(&root)));
+    fs::remove_file(root.join(db::DB)).unwrap();
+
+    // It had a row of its own, for a folder that's gone.
+    store.project_opened(&id, "film", &base.join("gone"), None, Some(&code)).unwrap();
+    plain(&root);
+    for _ in 0..2 { assert_eq!(known(&root), [(id.clone(), code.clone())]); }
+    assert_eq!(store.project_roots().unwrap().iter().filter(|(known, _)| *known == id).count(), 1);
+
+    plain(&copy);
+    assert!(stands_in(known(&copy)));
+    for name in [&id, &code] { assert_eq!(super::super::known(&api, name).unwrap().path, root); }
+    assert_eq!(known(&root), [(id, code)]);
+}
+
+/// An encrypted project has only its folder in the index, however far a change of it went: closed, or open but not read yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_index_has_only_the_folder_of_an_encrypted_project() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for open in [false, true] {
+        let project = Replacing::new(false);
+        let store = project.api.calcifer.store();
+        let code = store.project_opened(&project.id, "film", &project.root, None, None).unwrap();
+        store.project_keyed(&project.id, &project.root, &["FILM".into()], &[], false, std::iter::empty()).unwrap();
+        switch_storage(&project.record).unwrap();
+        if open {
+            locking_tests::clocks_off(&project.root);
+            locking_tests::hold(&project.root, &project.view, project.created.keybag.clone(), project.created.secret.duplicate());
+        }
+        let mut ask = VaultAsk { action: "encrypt".into(), passphrase: Some("switch passphrase".into()), recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+        let refused = tokio::task::block_in_place(|| operate(&project.api, &project.root, &mut ask, &mut Progress::quiet())).map(|changed| changed.vault).unwrap_err();
+        assert!(encrypted(&project.root), "{refused:?}");
+        let rows = store.project_roots().unwrap();
+        assert!(rows.len() == 1 && rows[0].0.starts_with(super::super::LOCKED), "open: {open}, {rows:?}");
+        assert_eq!(store.read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM project_keys", [], |row| row.get::<_, i64>(0))?)).unwrap(), 0, "open: {open}");
+        let known = store.known_projects().unwrap().remove(0);
+        assert_eq!((known.id == project.id, known.code == code, known.key == "FILM"), (open, open, open), "{known:?}");
     }
 }
 

@@ -185,3 +185,23 @@ async fn a_moved_project_has_one_row() {
         assert_eq!(rows().iter().filter(|path| **path == plain[1]).count(), 2);
     }
 }
+
+/// However many handles its folder had, an encrypted project has one row once it's opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_encrypted_project_has_one_row() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let base = platform::durable::canonical(temp.path()).unwrap();
+    let api = make_api(&base);
+    let store = api.calcifer.store();
+    let root = base.join("q w z r t");
+    store.write(|tx| {
+        for id in ["locked-a", "locked-b"] { tx.execute("INSERT INTO projects (id, path) VALUES (?1, ?2)", [id, &root.to_string_lossy()])?; }
+        Ok(())
+    }).unwrap();
+    let vault = open_test_vault(&api, &base, "q w z r t", "a passphrase of some length");
+    let ids = || store.known_projects().unwrap().into_iter().map(|known| known.id).collect::<Vec<_>>();
+    assert_eq!(ids(), [vault.id.clone()]);
+    store.project_locked(&vault.id, &root).unwrap();
+    assert_eq!(ids().len(), 1);
+}
