@@ -37,7 +37,8 @@ outgrown)
 plain) # A chat that isn't summed up, on both builds: the same program asks.
     asks 1,2,3,5;;
 summaries) # One long chat that is summed up when asked, and what the model still knows.
-    opens; hello "$(of 2)"; date -u +"%T it's installed"; timeout -k 10 "${minutes}m" python3 -I summaries.py /home/fit /home/fit/w "$(of 2)" "$O/$name"; rc=$?;;
+    opens; hello "$(of 2)"; date -u +"%T it's installed"; install -d -o fit -g fit "$O/$name"
+    fit "timeout -k 10 ${minutes}m python3 -I /opt/fit/summaries.py ~ ~/w $(of 2) ~/out/$name"; rc=$?;;
 esac
 kill $G; date -u +"%T ended"
 echo "Most memory in use: $(cut -d, -f2 "$O/$name.gpu.csv" | sort -n | tail -1) MiB"
