@@ -1,0 +1,27 @@
+"""cl-1543's card run, tried from beginning to end: `run.sh` as it is, with this runner as the rental and small stand-ins as the models."""
+from lib import *
+here = T / "card"; shutil.copytree(HERE / "card", here); BIN = T / "shims"; BIN.mkdir(); run = os.environ.get("BUILD_RUN") or os.environ["GITHUB_RUN_ID"]
+def script(path, text): path.write_text("#!/bin/bash\n" + text); path.chmod(0o755)
+script(BIN / "cozy", 'case "$1 $2" in "machine ssh") shift 3; [ "$1" = -- ] && shift; exec sudo bash -c "$*";; *) echo "$@" >> ' + str(T / "shim.log") + ";; esac\n")
+script(T / "nvidia-smi", 'case "$*" in *"-l 1"*) while :; do echo "now, 1234, 50"; sleep 1; done;; *) echo "Stand-in, 0, 32000 MiB, 400 W";; esac\n')
+subprocess.run(["sudo", "install", "-m755", T / "nvidia-smi", "/usr/local/bin/nvidia-smi"], check=True)
+subprocess.run(["sudo", "bash", "-c", "mkdir -p /usr/local/lib/cozy/strassen && touch /usr/local/lib/cozy/strassen/libstrassen_kernels_sm120.so && echo x > /usr/local/lib/cozy/strassen/other.so"], check=True)
+builds = (here / "builds.txt").read_text().replace(" run 0 ", f" run {run} "); (here / "builds.txt").write_text(builds); say(builds)
+(here / "models.txt").write_text("9b journeys/small/ask\nqwen4 journeys/small/ask\n")
+# The stand-in's package, put where the script asks for one before it installs models.
+from fit_lib import d; pkg = Path("/opt/small"); subprocess.run(["sudo", "cp", "-r", d, pkg], check=True)
+script(T / "prepare", """cozy open --json > /dev/null
+python3 -I - <<'P'
+import json, os, urllib.request as u
+at = json.load(open(os.path.expanduser("~/.cozy/run/calcifer.lock.holder")))
+ask = {"package": "journeys/small", "version": "0.1.0", "path": "/opt/small/module.wasm", "interface_path": "/opt/small/interface.json"}
+print(u.urlopen(u.Request(f"http://{at['address']}/v1/packages/install", json.dumps(ask).encode(), {"Content-Type": "application/json", "Authorization": f"Bearer {at['token']}"})).read()[:300])
+P
+""")
+subprocess.run(["sudo", "bash", "-c", f"mkdir -p /opt/fit && cp {T}/prepare /opt/fit/prepare && chmod -R a+rX /opt/small /opt/fit"], check=True)
+t = time.time(); o = subprocess.run(["bash", here / "run.sh", "trial", T / "damaged", "35"], env={**os.environ, "PATH": f"{BIN}:{os.environ['PATH']}"}, text=True, capture_output=True)
+say(o.stdout[-60000:]); say(o.stderr[-6000:]); check("run.sh gets to its end", o.returncode == 0 and "all done" in o.stdout, o.returncode); say("minutes", round((time.time() - t) / 60, 1))
+out = T / "damaged/out"
+for name in ("outgrown-9b", "outgrown-qwen4"): check(f"{name}: its summaries are home, whole", (out / f"summaries-{name}.txt").exists() and "cashew" in (out / f"summaries-{name}.txt").read_text())
+for name in ("plain-9b-head", "plain-9b-base"): check(f"{name}: it ran", (out / name / "chat.json").exists())
+finish()

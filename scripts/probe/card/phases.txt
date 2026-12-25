@@ -1,0 +1,8 @@
+setup 5 1
+models 16 5
+outgrown:9b 12 6
+outgrown:qwen4 16 6
+plain:9b:head 5 3
+plain:9b:base 5 3
+plain:qwen4:head 5 3
+plain:qwen4:base 5 3

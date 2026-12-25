@@ -1,0 +1,4 @@
+# name, where from, and which file: the PR's head, its base on the RC, and the kernels both were built for
+head run 0 cozy-mine
+base run 0 cozy-rc
+kernels asset kernel-blobs-eb9b3e605218 libstrassen_kernels_sm120-linux-x86_64-eb9b3e605218.so

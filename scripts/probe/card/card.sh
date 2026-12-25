@@ -1,0 +1,33 @@
+#!/bin/bash
+# card.sh <phase> <minutes>, as root in /opt/fit on the rental (run.sh starts it): models, outgrown:<model>, plain:<model>:<arm>.
+set -uo pipefail
+minutes=$2; IFS=: read -r what model arm <<< "$1"; arm=${arm:-head}; O=/home/fit/out; name=${1//:/-}
+fit() { su - fit -c "export PATH=/opt/fit/$arm/bin:\$PATH; cd ~/w; $1" < /dev/null; }
+of() { awk -v model="$model" -v at="$1" '$1 == model {print $at}' models.txt; }
+# Out of time, its project comes home instead of its report.
+asks() {
+    fit "timeout -k 10 ${minutes}m /opt/fit/head/bin/cozy-journeys chat --on local --function $(of 2) --check $1 --artifacts ~/out/$name"; rc=$?
+    [ "$rc" != 124 ] || { mkdir -p "$O/$name-left" && cp -r /tmp/cozy-journeys/* "$O/$name-left/"; }
+}
+# Nothing of the arm before stays: one Calcifer, one machine, one build.
+[ "$(cat arm 2>/dev/null)" = "$arm" ] || { pkill -u fit; sleep 2; pkill -9 -u fit; echo "$arm" > arm; }
+pkill -u fit -x cozy-journeys; rm -rf /tmp/cozy-journeys
+nvidia-smi --query-gpu=timestamp,memory.used,utilization.gpu --format=csv,noheader,nounits -l 1 > "$O/$name.gpu.csv" & G=$!
+date -u +"%T $1"
+case $what in
+models)
+    fit "cozy machine ls" > /dev/null
+    [ ! -x prepare ] || su - fit -c "export PATH=/opt/fit/$arm/bin:\$PATH; /opt/fit/prepare"
+    # Its first answer installs a model.
+    echo '{"messages": [{"role": "user", "text": "Say hello in one word."}], "thinking": false, "max_tokens": 16}' > "$O/hello.json"
+    while read -r _ function; do fit "time timeout ${minutes}m cozy run $function --on local --input ~/out/hello.json" & done < models.txt; wait
+    df -h / | tail -1; rc=0;;
+outgrown)
+    asks 13;;
+plain) # A chat that isn't summed up, on both builds: the same program asks.
+    asks 1,2,3,5;;
+esac
+kill $G; date -u +"%T ended"
+echo "Most memory in use: $(cut -d, -f2 "$O/$name.gpu.csv" | sort -n | tail -1) MiB"
+find /home/fit/.cozy -name '*.log*' -newer arm -size +0 -print0 | xargs -0 -r grep -hE 'a conversation can get this long|how long a conversation fits|out of memory|OutOfMemory|panicked' | sort -u | tail -20 | tee "$O/$name.log.txt"
+exit $rc

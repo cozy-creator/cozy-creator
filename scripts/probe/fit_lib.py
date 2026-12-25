@@ -5,24 +5,29 @@ CHROME = dict(channel="chrome", args=["--use-angle=swiftshader", "--enable-unsaf
 TOOL = "journeys/small/chat"
 h = Home("home", os.environ["COZY_MINE"]); say(h.cozy("--version").out.strip()); h.start(); package(h)
 d = T / "small"; d.mkdir(exist_ok=True); shutil.copy(T / "pkg/module.wasm", d / "module.wasm")
-(d/"cozy.toml").write_text('''[package]
+MESSAGES = '{ name = "messages", type = { list = { name = "Message", fields = [{ name = "role", type = "str" }, { name = "text", type = "str" }, { name = "images", type = { list = { asset = "image" } }, default = [], wire = "optional" }, { name = "thinking", type = "str", default = "", wire = "optional" }] } }, default = [], wire = "optional" }'
+TURNS = MESSAGES.replace('{ name = "text", type = "str" }, { name = "images", type = { list = { asset = "image" } }, default = [], wire = "optional" }', '{ name = "text", type = { prompt = ["image"] } }')
+HOW = """  { name = "system", type = "str", default = "", wire = "optional" },
+  { name = "thinking", type = "bool", default = false, wire = "optional" },
+  { name = "max_tokens", type = "int", default = 1024, wire = "optional" },
+"""
+RESULT = """[functions.result]
+fields = [{ name = "text", type = "str" }, { name = "finish_reason", type = "str" }, { name = "context", type = { name = "Context", fields = [{ name = "tokens", type = "int" }, { name = "limit", type = "int" }] } }]
+"""
+function = lambda name, fields: f"""
+[[functions]]
+name = "{name}"
+accelerator = false
+tool = {{ label = "Small model" }}
+[functions.request]
+fields = [
+{fields}{HOW}]
+{RESULT}"""
+(d/"cozy.toml").write_text("""[package]
 name = "journeys/small"
 version = "0.1.0"
 summary = "A small model"
-
-[[functions]]
-name = "chat"
-accelerator = false
-tool = { label = "Small model" }
-[functions.request]
-fields = [
-  { name = "prompt", type = { prompt = ["image"] }, wire = "required" },
-  { name = "messages", type = { list = { name = "Message", fields = [{ name = "role", type = "str" }, { name = "text", type = "str" }, { name = "thinking", type = "str", default = "", wire = "optional" }] } }, default = [], wire = "optional" },
-  { name = "system", type = "str", default = "", wire = "optional" },
-]
-[functions.result]
-fields = [{ name = "text", type = "str" }, { name = "finish_reason", type = "str" }, { name = "context", type = { name = "Context", fields = [{ name = "tokens", type = "int" }, { name = "limit", type = "int" }] } }]
-''')
+""" + "".join(function(name, f'  {{ name = "prompt", type = {{ prompt = ["image"] }}, wire = "required" }},\n  {TURNS},\n') for name in ("chat", "write")) + function("ask", f"  {MESSAGES},\n"))
 o = h.cozy("package", "build", d, "--json"); check("the small model's package builds", o.code == 0, o)
 shutil.copy(d/"manifest.json", d/"interface.json"); say((d/"interface.json").read_text()[:3000])
 

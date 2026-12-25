@@ -1,4 +1,4 @@
-"""cl-1543 in the page, as a person uses it: a chat that passes what its model reads twice and still knows how it began. Real mouse and keys, a screenshot of each step, and no error in the console."""
+"""cl-1543 in the page, as a person uses it: a chat that passes what its model reads twice and still knows how it began, summed up after an answer while they go on. Real mouse and keys, a screenshot of each step, and no error in the console."""
 from fit_lib import *
 
 class Page:
@@ -30,6 +30,19 @@ class Page:
         """Typed when short, pasted when long."""
         s.box.click(); s.page.keyboard.type(words, delay=5) if len(words) < 300 else s.page.keyboard.insert_text(words); s.page.wait_for_timeout(150); s.page.keyboard.press("Enter")
         s.page.wait_for_function("(words) => [...document.querySelectorAll('.chat-turn')].at(-1)?.querySelector('.chat-asked')?.innerText.includes(words)", arg=words[:40], timeout=20000)
+    @property
+    def now(s): return s.chat.locator(".chat-note[data-summing]")
+    def says(s):
+        """What the line of a summary under way says. '': there's none."""
+        try: return s.now.last.inner_text(timeout=300) if s.now.count() else ""
+        except Exception: return ""
+    def sends(s): return s.chat.locator(".chat-send").get_attribute("aria-label") == "Send"
+    def till(s, what, ok, wait=60):
+        t = time.time()
+        while time.time() - t < wait:
+            if ok(): return True
+            s.page.wait_for_timeout(50)
+        s.shot("missing"); return check(f"{s.p.dir.name}: {what}", False, (s.says(), s.last()))
     def last(s):
         return s.page.evaluate("() => { const turn = [...document.querySelectorAll('section.focus-viewport .chat-turn')].at(-1); return turn ? [turn.querySelector('.chat-answer > .md, .chat-answer .chat-text')?.innerText.trim() ?? [...turn.querySelectorAll('.chat-answer .md')].at(-1)?.innerText.trim() ?? '', turn.hasAttribute('data-writing'), [...turn.querySelectorAll('.chat-note, .chat-failed')].map((e) => e.innerText).join(' | ')] : ['', false, ''] }")
     def until(s, ok, wait=60):
@@ -39,67 +52,97 @@ class Page:
             if ok(*now): return now
             s.page.wait_for_timeout(20)
         return s.last()
-    def answer(s):
-        """Waits for the newest answer: it, what is said beside it at its end, and whether older messages were summed up meanwhile."""
-        summed = False
-        def over(text, writing, note):
-            nonlocal summed
-            if "Summing up older messages" in note and not summed: summed = True; s.page.wait_for_timeout(300); s.shot("summing-up")
-            return not writing and (text or note)
-        text, _, note = s.until(over, 90); return text, note, summed
+    def answer(s, wait=90):
+        """Waits for the newest answer: it, and what's said beside it at its end."""
+        text, _, note = s.until(lambda text, writing, note: not writing and (text or note), wait); return text, note
 
 def runs(p): return [r for r in p.runs() if "chat" in str(r.get("target", ""))]
 
-def grows(g, first, times, most=40):
-    """Pages of the log until it was summed up `times` times: how many questions, and those that began with a summary."""
-    g.ask(first); text, note, _ = g.answer(); check(f"{g.p.dir.name}: its first question is answered", text and not note, (text[:80], note)); at, n = [], 1
-    while len(at) < times and n < most:
-        n += 1; g.ask(page_of_log(n - 1)); text, note, summed = g.answer()
-        if not text or note: check(f"{g.p.dir.name}: question {n} is answered", False, (text[:80], note)); break
-        if summed: at.append(n)
-    return n, at
+def squash(text): return " ".join(text.split())
+def plainly(note): return "" if "Summing up the older messages" in note else note # A summary under way is no complaint.
+
+def tight(g, first=None, most=25):
+    """Pages of the log until an answer leaves so little room that the chat is summed up: how many questions."""
+    n = 0
+    if first: g.ask(first); n = 1; text, note = g.answer(); check(f"{g.p.dir.name}: its first question is answered", text and not note, (text[:80], note))
+    while n < most:
+        n += 1; g.ask(page_of_log(n)); text, note = g.answer()
+        if not text or plainly(note): check(f"{g.p.dir.name}: question {n} is answered", False, (text[:80], note)); break
+        t = time.time()
+        while time.time() - t < 1.5:
+            if g.says(): return n
+            g.page.wait_for_timeout(30)
+    check(f"{g.p.dir.name}: it's summed up", False, n); return n
 
 def talk(pw, p):
-    tag = p.dir.name; g = Page(pw, p); squash = lambda text: " ".join(text.split())
+    tag = p.dir.name; g = Page(pw, p); lasting = lambda: [r for r in runs(p) if r.get("status") not in ("completed", "failed", "canceled")]
     try:
-        n, at = grows(g, FIRST, 2); check(f"{tag}: it was summed up twice, and said so while it was", len(at) == 2, (n, at)); g.page.wait_for_timeout(400); g.shot("summed-up-twice")
-        g.ask(ASK); text, note, _ = g.answer(); g.page.wait_for_timeout(400); g.shot("still-knows"); n += 1
-        check(f"{tag}: it still knows what it was told first", all(fact in text for fact in FACTS) and not note, (text, note))
+        # Summed up twice, while they go on.
+        n = tight(g, FIRST); g.till("how far it is", lambda: "so far" in g.says(), 20); told = g.says(); g.shot("summing-up")
+        check(f"{tag}: after an answer it says that older messages are being summed up, and how far that is", "Summing up the older messages" in told and "so far" in told, told)
+        check(f"{tag}: meanwhile the next question can be sent", g.sends(), told)
+        t = time.time(); g.ask(ASK); n += 1; text, note = g.answer(); took = time.time() - t; check(f"{tag}: it's answered from all of the conversation", all(fact in text for fact in FACTS) and not plainly(note), (text, note, took)); say("a question while it's summed up", round(took, 2), "s", g.says()); g.shot("asked-meanwhile")
+        g.till("the summary is done", lambda: not g.says(), 60); check(f"{tag}: nothing in the chat goes on from it yet", g.lines.count() == 0, g.lines.count())
+        g.ask(page_of_log(n)); n += 1; g.answer(); check(f"{tag}: the next question does", g.lines.count() == 1, g.lines.count())
+        n += tight(g); g.till("the second summary is done", lambda: not g.says(), 60); g.page.wait_for_timeout(300); g.ask(ASK); text, note = g.answer(); n += 1; g.page.wait_for_timeout(400); g.shot("still-knows")
+        check(f"{tag}: summed up twice, it still knows what it was told first", all(fact in text for fact in FACTS) and not note, (text, note))
         check(f"{tag}: every message is there", g.turns.count() == n and "Hello!" in g.turns.first.inner_text(), (g.turns.count(), n))
         check(f"{tag}: a line where each summary begins", g.lines.count() == 2 and all("summary of the older messages" in g.lines.nth(i).inner_text() for i in range(2)), [g.lines.nth(i).inner_text() for i in range(g.lines.count())])
-        where = g.page.evaluate("() => [...document.querySelectorAll('.chat-turn')].flatMap((turn, i) => turn.querySelector('.chat-thoughts[data-summary]') ? [i + 1] : [])"); check(f"{tag}: on the questions that waited for it", where == at, (where, at))
         line = g.lines.last; g.press(line.get_by_role("button")); g.page.wait_for_timeout(300); g.shot("summary-opened"); read = squash(line.inner_text())
         check(f"{tag}: the summary can be read", all(fact in read for fact in FACTS) and "planning a week at sea" in read, read)
         g.press(line.get_by_role("button")); g.page.wait_for_timeout(200); check(f"{tag}: and closed", "planning a week" not in line.inner_text(), line.inner_text())
         had = len(runs(p)); check(f"{tag}: one run for each question and each summary", had == n + 2, (had, n))
-        g.click("Answer again"); g.page.wait_for_timeout(300); text, note, summed = g.answer(); check(f"{tag}: answered again without another summary", FACTS[0] in text and not note and not summed and len(runs(p)) == had + 1, (text, note, summed, len(runs(p)), had)); g.shot("answered-again")
+        g.click("Answer again"); g.page.wait_for_timeout(300); text, note = g.answer(); check(f"{tag}: answered again without another summary", FACTS[0] in text and not note and len(runs(p)) == had + 1, (text, note, len(runs(p)), had)); g.shot("answered-again")
         g.open(); g.page.wait_for_timeout(1000); check(f"{tag}: all of it is there when the page is loaded again", g.turns.count() == n and g.lines.count() == 2, (g.turns.count(), g.lines.count())); g.shot("loaded-again")
 
-        # Stopped while it's summed up.
-        g.click("New conversation"); g.ask("SLOWLY. " + FIRST); g.answer(); had = len(runs(p)); k = 1
-        while True:
-            k += 1; g.ask(page_of_log(k)); _, writing, note = g.until(lambda text, writing, note: "Summing up older messages" in note or not writing and (text or note), 90)
-            if "Summing up" in note or k > 20: break
-        check(f"{tag}: another chat is summed up", "Summing up" in note, note); g.page.wait_for_timeout(1000); g.click("Stop"); text, note, _ = g.answer(); g.page.wait_for_timeout(500); g.shot("stopped-while-summing-up")
+        # A question that doesn't fit waits for the summary under way.
+        g.click("New conversation"); k = tight(g, "SLOWLY. " + FIRST); t = time.time(); g.ask(MUCH); g.till("it waits", lambda: g.last()[1] and "so far" in g.last()[2], 30); g.shot("a-question-waits"); note = g.last()[2]
+        check(f"{tag}: a question that doesn't fit says that it waits, and how far that is", "Summing up the older messages" in note and g.now.count() == 1 and not g.sends(), (note, g.now.count()))
+        text, note = g.answer(); say("a question that waited", round(time.time() - t, 2), "s"); g.page.wait_for_timeout(300); g.shot("a-question-waited"); check(f"{tag}: and is answered from the summary", all(fact in text for fact in FACTS) and not note and g.lines.count() == 1, (text, note, g.lines.count()))
+
+        # Stopped by itself, and with the question that waits for one.
+        g.click("New conversation"); k = tight(g, "SLOWLY, please. " + FIRST); g.till("how far it is", lambda: "so far" in g.says(), 20); g.press(g.now.get_by_role("button", name="Stop")); g.till("Stop ends it", lambda: not g.says(), 20); g.page.wait_for_timeout(500); g.shot("summary-stopped")
         t = time.time()
-        while time.time() - t < 20 and any(r.get("status") not in ("completed", "failed", "canceled") for r in runs(p)): time.sleep(0.3)
-        ends = [r.get("status") for r in runs(p)]; check(f"{tag}: Stop ends the summary too, and nothing goes on", ends.count("canceled") == 1 and set(ends) == {"completed", "canceled"}, ends)
-        check(f"{tag}: the question is there", g.turns.count() == k, (g.turns.count(), k))
-        g.ask(ASK); text, note, summed = g.answer(); g.page.wait_for_timeout(300); g.shot("asked-after-stop"); check(f"{tag}: asked in its place, it's summed up and answered", summed and all(fact in text for fact in FACTS) and not note, (text, note, summed))
+        while time.time() - t < 20 and lasting(): time.sleep(0.3)
+        ends = [r.get("status") for r in runs(p)]; check(f"{tag}: its run ends, nothing else does", ends.count("canceled") == 1 and set(ends) == {"completed", "canceled"} and g.sends() and not g.last()[2], (ends, g.last()))
+        g.ask(MUCH); g.till("the question's own summary", lambda: g.last()[1] and "Summing up" in g.last()[2], 30); g.page.wait_for_timeout(700); g.click("Stop"); g.till("its end", lambda: not g.last()[1], 30); g.page.wait_for_timeout(500); g.shot("question-stopped")
+        t = time.time()
+        while time.time() - t < 20 and lasting(): time.sleep(0.3)
+        ends = [r.get("status") for r in runs(p)]; check(f"{tag}: Stop ends that summary with its question", ends.count("canceled") == 2 and set(ends) == {"completed", "canceled"}, ends)
+        check(f"{tag}: the question is there", g.turns.count() == k + 1, (g.turns.count(), k))
+        g.ask(ASK); text, note = g.answer(); check(f"{tag}: a short one is answered without a summary", all(fact in text for fact in FACTS) and g.lines.count() == 0, (text, note, g.lines.count()))
 
         # No summary comes.
-        g.click("New conversation"); g.ask("NOSUMMARY. " + FIRST); g.answer(); k = 1
+        g.click("New conversation"); g.ask("NOSUMMARY. " + FIRST); g.answer(); k, seen = 1, ""
         while k < 25:
-            k += 1; g.ask(page_of_log(k)); text, note, _ = g.answer()
+            k += 1; g.ask(page_of_log(k)); text, note = g.answer(); g.page.wait_for_timeout(400); note = g.last()[2]
+            if "couldn't sum up the older messages" in note and not seen: seen = note; g.shot("no-summary-comes")
             if not text: break
-        g.page.wait_for_timeout(300); g.shot("no-summary-comes"); check(f"{tag}: without a summary it goes on while it can, then says why it can't", k > 9 and "couldn't sum up the older messages" in note, (k, text[:80], note))
+        g.page.wait_for_timeout(300); g.shot("no-summary-at-the-end"); check(f"{tag}: without a summary it says why, and goes on while it can", "its model wrote no summary" in seen and k > 7, (k, seen))
+        check(f"{tag}: then it says why it can't", "couldn't sum up the older messages" in note and "longer than its model can read" in note, (k, text[:80], note))
         told = g.page.locator(".note", has_text="didn't render").count(); check(f"{tag}: and is told once", told == 1, told)
+
+        # A picture its model no longer sees.
+        g.page.keyboard.press("Escape"); g.page.wait_for_timeout(800)
+        g.page.evaluate("""async (bytes) => { const root = document.querySelector('.canvas-root'), at = root.getBoundingClientRect(), data = new DataTransfer()
+            data.items.add(new File([Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0))], 'boat.png', { type: 'image/png' }))
+            for (const type of ['dragenter', 'dragover', 'drop']) root.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: data, clientX: at.x + 900, clientY: at.y + 700 })) }""", PICTURE)
+        g.page.wait_for_timeout(2500); g.shot("picture-dropped"); g.open(); g.click("New conversation"); g.ask("Look at <boat>. " + FIRST); g.answer(); g.page.wait_for_timeout(500); g.shot("picture-asked")
+        check(f"{tag}: the picture is in the question", g.turns.first.locator(".chat-files img").count() == 1, g.turns.first.inner_text()[:200])
+        tight(g); g.till("its summary", lambda: not g.says(), 60); g.ask(ASK); g.answer(); line = g.lines.last; said = line.inner_text(); g.press(line.get_by_role("button")); g.page.wait_for_timeout(900); g.shot("picture-unseen")
+        check(f"{tag}: it says that its model no longer sees the picture, and shows which", "no longer sees one image" in said and line.locator(".chat-unseen img").count() == 1 and "boat" in line.locator(".chat-unseen").inner_text(), (said, line.inner_text()))
         check(f"{tag}: no console error, no broken page and no 5xx answer", not g.bad, g.bad)
         if tag == "encrypted":
             view = p.view(); hit, seen = leaks(T, "Marigold", "a week at sea and pastes"); out = [f for f in hit if not f.startswith(str(view)) and "/projects/plain/" not in f] # The plain project was told the same.
             inside, _ = leaks(view, "a week at sea and pastes"); check(f"{tag}: its summary is in the project", inside, view); check(f"{tag}: and nowhere else on the disk", not out, (out[:5], seen))
     except Exception as e: g.shot("broke"); check(f"{tag}: got to the end", False, f"{type(e).__name__}: {e} {g.page.inner_text('body')[:1200]} {g.bad}")
     finally: g.b.close()
+
+def picture():
+    import struct, zlib
+    row = lambda y: b"\0" + b"".join(bytes((30, 90, 200) if (x - 80) ** 2 + (y - 60) ** 2 < 1600 else (235, 240, 245)) for x in range(160)); chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return base64.b64encode(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 160, 120, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"".join(map(row, range(120))))) + chunk(b"IEND", b"")).decode()
+PICTURE = picture(); MUCH = f"{ASK} Here is much more of the log. " + (LOG * 20).strip()
 
 for plain in (True, False):
     p = Project(h, "plain" if plain else "encrypted", plain)

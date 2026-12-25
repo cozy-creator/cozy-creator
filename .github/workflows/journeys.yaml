@@ -25,8 +25,11 @@ on:
         description: "Build with marks_patch.py"
         type: string
         default: ""
+      profile:
+        type: string
+        default: dev
       words:
-        description: "Build with words_patch.py"
+        description: "Build with fit_patch.py"
         type: string
         default: ""
       check:
@@ -72,7 +75,7 @@ jobs:
       matrix:
         side: [mine, rc]
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         if: inputs[matrix.side] != ''
@@ -93,6 +96,8 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
           MARKS: ${{ inputs.marks }}
           WORDS: ${{ inputs.words }}
+          PROFILE: ${{ inputs.profile }}
+          SIDE: ${{ matrix.side }}
         run: |
           set -euo pipefail
           if [ "$MARKS" = true ]; then
@@ -105,15 +110,17 @@ jobs:
           set -a; . "$GITHUB_ENV"; set +a
           pnpm --dir web/app install --frozen-lockfile
           pnpm --dir web/app build
-          cargo build --locked -p cozy --bin cozy --features dev-unpinned-kernels
-          mkdir -p "$RUNNER_TEMP/out"; cp target/debug/cozy "$RUNNER_TEMP/out/cozy"; ls -la "$RUNNER_TEMP/out"
+          at=target/$([ "$PROFILE" = dev ] && echo debug || echo "$PROFILE"); mkdir -p "$RUNNER_TEMP/out"
+          cargo build --locked --profile "$PROFILE" -p cozy --bin cozy --features dev-unpinned-kernels && cp "$at/cozy" "$RUNNER_TEMP/out/"
+          [ "$SIDE" = rc ] || { cargo build --locked --profile "$PROFILE" -p cozy-journeys --bin cozy-journeys && cp "$at/cozy-journeys" "$RUNNER_TEMP/out/"; }
+          (cd "$RUNNER_TEMP/out" && sha256sum * | tee SHA256SUM); ls -la "$RUNNER_TEMP/out"
           rustup target add wasm32-wasip2 && cargo build --locked -p hero-shot-workflow --lib --release --target wasm32-wasip2 && cp target/wasm32-wasip2/release/hero_shot_workflow.wasm "$RUNNER_TEMP/out/" || echo "::warning::the example wasn't built"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: inputs[matrix.side] != ''
         with:
           name: cozy-${{ matrix.side }}
           path: ${{ runner.temp }}/out
-          retention-days: 2
+          retention-days: 5
   probe:
     needs: build
     if: always() && inputs.check == '' && (inputs.build_run != '' || needs.build.result == 'success')
@@ -138,6 +145,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"; "$RUNNER_TEMP/venv/bin/pip" -q install wasmtime playwright openai
         shell: bash
       - name: Probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run }}
         run: |
           set -euo pipefail
           export PROBE_DIR="$RUNNER_TEMP/probe" COZY_MINE="$RUNNER_TEMP/bin/cozy-mine/cozy" COZY_RC="$RUNNER_TEMP/bin/cozy-rc/cozy"
