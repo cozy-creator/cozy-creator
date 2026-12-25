@@ -8,7 +8,7 @@ use std::{
     fs::{self, File},
     io,
     ops::Range,
-    os::unix::fs::MetadataExt as _,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError, mpsc},
     thread,
@@ -461,6 +461,49 @@ fn a_log_is_written_anew_without_what_was_taken_back() {
     assert_eq!(all(&there), 6);
 }
 
+/// Whoever opens it first, also only to read, writes the log anew that an earlier process left. All others of this process go by what became
+/// of that until the last has closed it.
+#[test]
+fn a_left_log_is_seen_to_by_the_first_to_open_it() {
+    let project = Project::new();
+    let left = tempfile::tempdir().unwrap();
+    let there = left.path().join("left.db");
+    fs::copy(&project.path, &there).unwrap();
+    fs::copy(project.log(), beside(&there, "-wal")).unwrap();
+    File::create(beside(&there, "-shm")).unwrap();
+    let log = || fs::metadata(beside(&there, "-wal")).unwrap().ino();
+    let reads = || {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
+        sealed::open(&there, flags, Duration::from_secs(5)).unwrap()
+    };
+    // None can be made in this folder, as on a full disk.
+    let mode = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(left.path(), mode).unwrap();
+    };
+    let was = log();
+    mode(0o555);
+    let first = reads();
+    let writer = open(&there);
+    mode(0o755);
+    drop(first);
+    let durable = Durable::for_path(there.clone(), true);
+    sealed::watched_by(&writer, &durable).unwrap();
+    assert!(durable.refused().is_some() && put(&writer, 6).is_err());
+    drop(writer);
+
+    let first = reads();
+    let anew = log();
+    assert_ne!(anew, was);
+    let writer = open(&there);
+    assert_eq!(log(), anew);
+    drop(first);
+    sealed::watched_by(&writer, &durable).unwrap();
+    assert!(durable.refused().is_none());
+    put(&writer, 6).unwrap();
+    assert_eq!(all(&there), 6);
+}
+
 /// A step that wrote nothing waits with the number of the save before it. If the flush of that one failed, it isn't on the disk for it
 /// either, until it was written again.
 #[test]
@@ -491,7 +534,7 @@ fn a_step_that_wrote_nothing_waits_for_the_repair() {
 #[test]
 fn a_flush_does_only_for_what_was_written_before_it() {
     let project = Project::new();
-    let log = Log::opened(&project.log());
+    let log = Log::opened(&project.log(), false);
     let other = open(&project.path);
     sealed::flushed_by(&other, &project.durable).unwrap();
     put(&project.writer, 6).unwrap();
@@ -513,7 +556,7 @@ fn a_flush_does_only_for_what_was_written_before_it() {
 #[test]
 fn a_refused_flush_is_refused_to_all_who_wait_for_it() {
     let project = Project::new();
-    let log = Log::opened(&project.log());
+    let log = Log::opened(&project.log(), false);
     put(&project.writer, 6).unwrap();
     let commit = project.durable.committed();
     let (tell, waits) = mpsc::channel();

@@ -37,8 +37,8 @@ const STEP: i64 = 16 * BLOCK;
 /// one made over that copy later must have something to put in its place: SQLite would play the old log over the newer database
 /// (cl-1619).
 ///
-/// If it is opened for writing, and nothing else has it open, a log that an earlier process left is first written anew (`torn::anew`):
-/// some of it may be in memory alone. If that fails, it can be read, and no save is taken.
+/// The first of this process to open it, also only to read, first writes a log that an earlier process left anew (`torn::anew`): some of it
+/// may be in memory alone. If that fails, it can be read, and no save is taken. It isn't done while another program has the database open.
 pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<Connection> {
     let open = |flags| {
         LazyLock::force(&FILES);
@@ -49,12 +49,20 @@ pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<C
         database.query_row(&format!("PRAGMA journal_size_limit = {}", i64::MAX), [], |_| Ok(()))?;
         Ok(database)
     };
+    let log = torn::log_of(path).map(|log| Opening(Log::opened(&log, true)));
+    // Kept until what became of it is known to all who have it open.
+    let mut left = log
+        .as_ref()
+        .map(|log| log.0.left.lock().unwrap_or_else(PoisonError::into_inner));
     let mut anew = Ok(None);
-    if flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE)
-        && torn::is_left(path)
-        && let Ok(alone) = open(OpenFlags::SQLITE_OPEN_READ_WRITE).and_then(Alone::with)
-    {
-        anew = torn::anew(&alone, path);
+    if left.as_deref_mut().is_some_and(std::mem::take) {
+        match open(OpenFlags::SQLITE_OPEN_READ_WRITE).and_then(Alone::with) {
+            Ok(alone) => anew = torn::anew(&alone, path),
+            Err(why) => tracing::warn!(
+                "{}: its log stays as an earlier process left it: {why}",
+                path.display()
+            ),
+        }
     }
     let database: Connection = open(flags)?;
     let read = database.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(()));
@@ -80,6 +88,15 @@ pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<C
             }
             Ok(database)
         }
+    }
+}
+
+/// Counts as a connection that has the log open.
+struct Opening(Arc<Log>);
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.0.closed();
     }
 }
 
@@ -254,7 +271,7 @@ unsafe extern "C" fn open_file(
                 methods.xClose = Some(close);
                 database = ffi::sqlite3_database_file_object(name);
                 (*ours(database)).log = file;
-                shared = Some(Log::opened(&named(name)));
+                shared = Some(Log::opened(&named(name), false));
             } else {
                 if methods.xShmMap.is_some() {
                     methods.xShmLock = Some(lock);
@@ -500,6 +517,12 @@ pub(super) fn settle(log: &Log, path: &Path) -> io::Result<bool> {
 // How many flushes of a log this thread made, and how many it left out.
 #[cfg(all(test, unix))]
 thread_local!(pub(super) static FLUSHES: std::cell::RefCell<[u32; 2]> = const { std::cell::RefCell::new([0; 2]) });
+
+/// From now on `durable` says what the disk refuses of `database`, which only reads so far (`Durable::refused`).
+pub fn watched_by(database: &Connection, durable: &Durable) -> rusqlite::Result<()> {
+    durable.of(log_of(database)?);
+    Ok(())
+}
 
 /// From now on `durable` flushes the commits of `database`, many at once, or none does if none need be flushed. SQLite only gives a
 /// commit a block of its own to end in if it is to flush it (`synchronous=FULL`), so it's told to, and that flush is left out.

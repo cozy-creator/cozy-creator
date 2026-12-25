@@ -1405,15 +1405,9 @@ fn owing(api: &Api, entry: &crate::state::KnownProject) -> Option<crate::state::
 /// open recovers it, or says why not.
 fn owes_work(root: &FsPath) -> bool {
     let Ok(view) = vault::view(root) else { return false };
-    let read = || -> rusqlite::Result<bool> {
-        let conn = rusqlite::Connection::open_with_flags(view.join(db::DB), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.query_row(
-            &format!("SELECT EXISTS (SELECT 1 FROM runs WHERE state <> 'settled') OR EXISTS (SELECT 1 FROM outputs WHERE {}) OR EXISTS (SELECT 1 FROM walk)", crate::store::OWED),
-            [],
-            |row| row.get(0),
-        )
-    };
-    read().unwrap_or_else(|_| view.join(db::DB).exists())
+    let asked = format!("SELECT EXISTS (SELECT 1 FROM runs WHERE state <> 'settled') OR EXISTS (SELECT 1 FROM outputs WHERE {}) OR EXISTS (SELECT 1 FROM walk)", crate::store::OWED);
+    let read = db::connect(&view.join(db::DB), true).ok().and_then(|conn| conn.query_row(&asked, [], |row| row.get(0)).ok());
+    read.unwrap_or_else(|| view.join(db::DB).exists())
 }
 
 /// Takes up what `store`'s project owed when the Calcifer before this one stopped.

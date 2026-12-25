@@ -10,7 +10,7 @@
 //!   later of two lost saves. So can two in a row, in a log that an earlier build wrote, if fewer than two whole saves are left in it.
 //! - A build from before cl-1631 took the flush after a failed one for all, and a checkpoint copied the save from memory: a middle that was
 //!   never written then looks as a power loss leaves it, if the pages around it are torn as well.
-use super::{FileAt as _, Mode as _, log::Log as Open, replace, sealed::Alone, space, sync_file};
+use super::{FileAt as _, Mode as _, replace, sealed::Alone, space, sync_file};
 use rusqlite::ffi;
 use std::{
     fs::{self, File},
@@ -131,13 +131,12 @@ pub(super) fn mend(database: &Alone, path: &Path) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Whether an earlier process left a log beside the database at `path`: this one has none open there.
-pub(super) fn is_left(path: &Path) -> bool {
+/// The log beside the database at `path`, by the name that SQLite has for it, if anything is in it.
+pub(super) fn log_of(path: &Path) -> Option<PathBuf> {
     let log = beside(path, "-wal");
-    fs::metadata(&log).is_ok_and(|log| log.len() > 0)
-        && super::canonical(folder(path))
-            .map(|folder| folder.join(log.file_name().unwrap_or_default()))
-            .is_ok_and(|log| !Open::is_open(&log))
+    let about = fs::metadata(&log).ok().filter(|log| log.len() > 0);
+    let folder = about.and_then(|_| super::canonical(folder(path)).ok())?;
+    Some(folder.join(log.file_name()?))
 }
 
 /// Writes the log that an earlier process left to a new file, which takes its place once it is on the disk: after a flush that failed, a

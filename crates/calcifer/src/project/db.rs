@@ -176,7 +176,7 @@ fn err(at: &Path, e: impl std::fmt::Display) -> Error {
 
 /// A SQLite error at `at`. Its write lock held past the busy timeout is another program's open transaction: `file_held`, which the page says
 /// and waits out, and a landing is owed.
-fn sql(at: &Path, e: rusqlite::Error) -> Error {
+pub(super) fn sql(at: &Path, e: rusqlite::Error) -> Error {
     match e.sqlite_error_code() {
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => held(at),
         Some(rusqlite::ErrorCode::DatabaseCorrupt) => err(at, format_args!("it's damaged, or its disk can't read it, which Cozy can't put right ({e}). Nothing was changed")),
@@ -294,8 +294,9 @@ pub(crate) fn locked_elsewhere(conn: &Connection) -> bool {
 pub(crate) fn open(path: &Path) -> Result<Connection, Error> {
     let checked = connect(path, true)?;
     require_current(&checked, path)?;
-    drop(checked);
+    // Beside it: what an earlier process left in the log is looked after once.
     let mut conn = connect(path, false)?;
+    drop(checked);
     require_current(&conn, path)?;
     configure(&mut conn, path, "FULL")?;
     Ok(conn)

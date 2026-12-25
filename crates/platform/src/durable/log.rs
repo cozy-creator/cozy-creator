@@ -47,6 +47,8 @@ pub(super) struct Log {
     flushing: Mutex<()>,
     /// Held as this process takes SQLite's lock on writing: a save then waits for a repair that has it, and doesn't take it for another program.
     pub(super) turn: Mutex<()>,
+    /// Whether it still is as an earlier process left it. The first to open it sees to that (`sealed::open`), and the others wait.
+    pub(super) left: Mutex<bool>,
 }
 
 #[derive(Default)]
@@ -149,8 +151,8 @@ impl State {
 }
 
 impl Log {
-    /// The one at `path`, which one more connection has open.
-    pub(super) fn opened(path: &Path) -> Arc<Self> {
+    /// The one at `path`, which one more connection has open. If none had, an earlier process may have `left` it.
+    pub(super) fn opened(path: &Path, left: bool) -> Arc<Self> {
         let mut logs = held(&LOGS);
         let log = logs.entry(path.to_owned()).or_insert_with(|| {
             Arc::new(Self {
@@ -158,15 +160,11 @@ impl Log {
                 state: Mutex::default(),
                 flushing: Mutex::default(),
                 turn: Mutex::default(),
+                left: Mutex::new(left),
             })
         });
         held(&log.state).open += 1;
         log.clone()
-    }
-
-    /// Whether a connection of this process has the one at `path` open.
-    pub(super) fn is_open(path: &Path) -> bool {
-        held(&LOGS).contains_key(path)
     }
 
     /// One connection less has it open. The last one's may delete it next.
