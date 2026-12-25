@@ -3184,17 +3184,18 @@ export class CanvasStore {
     if (!rec || !asset) return
     const key = rec.localName
     const id = rec.id
-    if (!also.take) this.sayLeftOut(key, asset)
-    if (!also.pickup && rec.ui.continuing && also.question === undefined) also = { ...also, pickup: rec.ui.continuing }
-    const wasEditingDraft = Boolean(rec.ui.hereWords) && !watched(rec)
+    // A timeline render owns the selected interval, independently of a draft prompt or pickup.
+    if (!also.videoSpan && !also.take) this.sayLeftOut(key, asset)
+    if (!also.videoSpan && !also.pickup && rec.ui.continuing && also.question === undefined) also = { ...also, pickup: rec.ui.continuing }
+    const wasEditingDraft = !also.videoSpan && Boolean(rec.ui.hereWords) && !watched(rec)
     const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
     const submittingSlotNumber = submittingDraftId ? this.draftTakeById(key, submittingDraftId)?.number : undefined
 
     const take = also.take ?? newTakeId()
-    if (!also.take) this.aims.set(id, take)
+    if (!also.videoSpan && !also.take) this.aims.set(id, take)
     also = { ...also, take }
 
-    const local = madeHere(asset.tool)
+    const local = !also.videoSpan && madeHere(asset.tool)
     const on = also.on ? [also.on] : local ? ["local"] : this.ports.machines()
     const saved = this.save(key)
     if (!on.length) {

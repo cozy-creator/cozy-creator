@@ -150,7 +150,7 @@ function Timeline({ view, plan, direct, take }: { view: NodeRecord; plan: VideoP
   const end = Math.max(1, plan.generate.at(-1)?.end ?? 0, s ? s.at + s.out - s.in : 0)
   const blocked = !!(view.ui.waiting || view.ui.queued || view.asset?.making?.length || takingOf(view).length)
   const canRender = selectedSpan && src && s && !blocked && selectedSpan.cut && plan.generate.length === 1
-    && selectedSpan.prompt.trim() && fps === 24 && selectedSpan.start >= s.at && selectedSpan.end <= s.at + s.out - s.in
+    && selectedSpan.prompt.trim() && fps === 24 && s.at === 0 && s.out - s.in === plan.frames
     && selectedSpan.end - selectedSpan.start >= fps * 5 && selectedSpan.end - selectedSpan.start <= fps * 15
   return (
     <>
@@ -197,7 +197,7 @@ function Timeline({ view, plan, direct, take }: { view: NodeRecord; plan: VideoP
                     onDraft={(prompt) => adjust(selectedSpan, { prompt }, true)} onSave={() => void store.save(name)} />
                 </div>
                 <button type="button" className="tb primary" disabled={!canRender}
-                  title={canRender ? "Render a new take with this edit" : "Select a single 5–15 second cut on a 24 fps source and describe the edit."}
+                  title={canRender ? "Render a new take with this edit" : "Describe a single 5–15 second cut on a 24 fps source without gaps."}
                   onClick={() => store.run(name, { videoSpan: selectedSpan.id })}>Render interval</button>
               </>
             ) : (
@@ -286,7 +286,9 @@ function Tracks({ plan, playback, selected, select, expanded, source, commit, ad
     resize(el.clientWidth)
     return () => watcher.disconnect()
   }, [])
-  const now = draft ?? plan
+  // An edit from a second tab can shift the index of the span being dragged.
+  const dragging = gesture.current
+  const now = draft && dragging && JSON.stringify(dragging.base) === JSON.stringify(plan) ? draft : plan
   const fps = rateOf(plan)
   const scale = width / plan.frames
   const s = now.source
@@ -334,7 +336,7 @@ function Tracks({ plan, playback, selected, select, expanded, source, commit, ad
       }}
       onPointerMove={(e) => {
         const g = gesture.current
-        if (!g || g.pointer !== e.pointerId || !scale) return
+        if (!g || g.pointer !== e.pointerId || !scale || JSON.stringify(g.base) !== JSON.stringify(plan)) return
         g.candidate = change(range[side] + Math.round((e.clientX - g.x) / scale))
         show(g.candidate)
       }}
@@ -355,7 +357,7 @@ function Tracks({ plan, playback, selected, select, expanded, source, commit, ad
         select(item?.id)
         if (next !== value) commit(change(next))
       }}>
-      {draft && <b>{timecode(value, fps)}</b>}
+      {draft && draft === now && <b>{timecode(value, fps)}</b>}
     </span>
   }
 
