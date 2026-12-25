@@ -1109,7 +1109,8 @@ impl<'g> Ops<'g> {
         mask: AttentionMask,
         scale: Option<CanonicalF32>,
         sliding_window: Option<u32>,
-        mask_bias: Option<Value<'g>>,
+        select_blocks: Option<Value<'g>>,
+        select_block_size: usize,
         mask_dense_up_to: usize,
         precision_override: Option<PrecisionReq>,
     ) -> AuthorResult<Value<'g>> {
@@ -1131,7 +1132,8 @@ impl<'g> Ops<'g> {
             mask,
             scale,
             sliding_window,
-            mask_bias,
+            select_blocks,
+            select_block_size,
             mask_dense_up_to,
             precision_override,
         )
@@ -1209,9 +1211,10 @@ impl<'g> Ops<'g> {
         self.net.gated_stream_add(x, y, gate, scale)
     }
 
-    /// QSA sparse lightning-indexer cache update + additive top-k attention mask builder.
+    /// QSA sparse lightning-indexer cache update + compact `[seq_q, top_k_blocks + 2]` `I32`
+    /// block-index builder (sorted ascending pool IDs + `[n_valid, query_pos]`).
     #[allow(clippy::too_many_arguments)]
-    pub fn qsa_index_mask(
+    pub fn qsa_index_blocks(
         &self,
         name: &str,
         idx_q: Value<'g>,
@@ -1234,9 +1237,8 @@ impl<'g> Ops<'g> {
         eps: f32,
         zero_centered_k_norm: bool,
         in_place_cache: bool,
-        mask_dtype: DType,
     ) -> AuthorResult<(Value<'g>, Option<(Value<'g>, Value<'g>)>)> {
-        self.net.qsa_index_mask(
+        self.net.qsa_index_blocks(
             name,
             idx_q,
             idx_k_raw,
@@ -1258,7 +1260,6 @@ impl<'g> Ops<'g> {
             eps,
             zero_centered_k_norm,
             in_place_cache,
-            mask_dtype,
         )
     }
 

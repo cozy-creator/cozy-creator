@@ -1101,12 +1101,13 @@ impl<'g> Kv<'g> {
         kv: Option<(Value<'g>, Value<'g>)>,
         p: &Attn<'g>,
     ) -> AuthorResult<Value<'g>> {
-        self.attend_with_dense_threshold(ops, layer, cache, q, kv, p, 0)
+        self.attend_with_dense_threshold(ops, layer, cache, q, kv, p, 0, 0)
     }
 
-    /// Attend `q` over cached prefix + optional new `(k, v)` with an optional additive mask bias
-    /// (`p.bias = Some(Bias::Key(mask))`) and dense-causal shortcut threshold `mask_dense_up_to`
-    /// (for Qwen4 QSA, `(top_k_blocks + 1) * kpool - 1`).
+    /// Attend `q` over cached prefix + optional new `(k, v)` with optional compact sparse block
+    /// selection (`p.select = Some(block_indices)` of shape `[seq_q, top_k_blocks + 2]` `I32`,
+    /// block granularity `select_block_size`) and dense-causal shortcut threshold
+    /// `mask_dense_up_to` (for Qwen4 QSA, `(top_k_blocks + 1) * kpool - 1`).
     #[allow(clippy::too_many_arguments)]
     pub fn attend_with_dense_threshold(
         &mut self,
@@ -1116,28 +1117,32 @@ impl<'g> Kv<'g> {
         q: Value<'g>,
         kv: Option<(Value<'g>, Value<'g>)>,
         p: &Attn<'g>,
+        select_block_size: usize,
         mask_dense_up_to: usize,
     ) -> AuthorResult<Value<'g>> {
-        let mask_bias = match p.bias {
-            None => None,
-            Some(crate::author::ops::Bias::Key(v)) => Some(v),
-            Some(crate::author::ops::Bias::Segment(_)) => {
-                return Err(AuthorError::Unsupported {
-                    op: "Kv::attend".into(),
-                    detail: "Bias::Segment is not supported in Kv::attend".into(),
-                });
-            }
-        };
+        if p.bias.is_some() {
+            return Err(AuthorError::Unsupported {
+                op: "Kv::attend".into(),
+                detail: "additive Bias is not supported in Kv::attend; use Attn::select for sparse block attention".into(),
+            });
+        }
         if p.query_rows.is_some() {
             return Err(AuthorError::Unsupported {
                 op: "Kv::attend".into(),
                 detail: "query_rows subsetting not yet supported in Kv::attend".into(),
             });
         }
-        if p.select.is_some() {
-            return Err(AuthorError::Unsupported {
+        let select_blocks = p.select;
+        if select_blocks.is_some() && select_block_size == 0 {
+            return Err(AuthorError::InvalidOp {
                 op: "Kv::attend".into(),
-                detail: "sparse select indices not yet supported in Kv::attend".into(),
+                detail: "Attn::select requires select_block_size > 0".into(),
+            });
+        }
+        if select_blocks.is_none() && select_block_size != 0 {
+            return Err(AuthorError::InvalidOp {
+                op: "Kv::attend".into(),
+                detail: "select_block_size > 0 requires Attn::select = Some(blocks)".into(),
             });
         }
         let mask = match p.causal {
@@ -1193,7 +1198,8 @@ impl<'g> Kv<'g> {
                     mask,
                     p.scale.map(CanonicalF32::new),
                     None,
-                    mask_bias,
+                    select_blocks,
+                    select_block_size,
                     mask_dense_up_to,
                     prec_override,
                 )
@@ -1230,7 +1236,8 @@ impl<'g> Kv<'g> {
                         mask,
                         p.scale.map(CanonicalF32::new),
                         sliding_window,
-                        mask_bias,
+                        select_blocks,
+                        select_block_size,
                         mask_dense_up_to,
                         prec_override,
                     )
@@ -1286,7 +1293,8 @@ impl<'g> Kv<'g> {
                         mask,
                         p.scale.map(CanonicalF32::new),
                         sliding_window,
-                        mask_bias,
+                        select_blocks,
+                        select_block_size,
                         mask_dense_up_to,
                         prec_override,
                     )
@@ -4640,7 +4648,7 @@ pub(crate) fn kv_bucket_capacity(needed: usize) -> usize {
 /// The room a short step is planned for while a state has `cap`: one plan and one captured graph
 /// serve a chat that grows.
 fn planned_room(cap: usize) -> usize {
-    // More makes the arena larger for every chat. `QsaIndexMask` can't sort more groups of 4 yet.
+    // More makes the arena larger for every chat (`QsaIndexBlocks` scores all live pools).
     const SHORT_CHAT: usize = 32_768;
     cap.next_power_of_two().max(SHORT_CHAT)
 }
@@ -10377,6 +10385,96 @@ mod template_dialect_tests {
                     assert_eq!([opens, closes], expected, "{form:?} {choice:?} {thought:?} {written:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn repeat_penalty_covers_conversation_past_64_while_presence_and_frequency_cover_reply_only() {
+        // Token 0 appears at pos 0, followed by 100 filler tokens (distance 100 > 64).
+        let mut history = Vec::with_capacity(103);
+        history.push(0u32);
+        history.extend(std::iter::repeat_n(2u32, 100));
+        let prompt_len = history.len();
+
+        // Neutral penalties leave logits untouched.
+        let mut neutral = [10.0_f32, 8.5, -2.0];
+        apply_penalties(&mut neutral, &history, prompt_len, &Penalties::default());
+        assert_eq!(neutral, [10.0, 8.5, -2.0]);
+
+        // Presence & frequency ignore prompt-only occurrences (before any reply token is written).
+        let mut reply_only = [10.0_f32, 8.5, -2.0];
+        let pf = Penalties { presence: 3.0, frequency: 2.0, ..Penalties::default() };
+        apply_penalties(&mut reply_only, &history, prompt_len, &pf);
+        assert_eq!(reply_only, [10.0, 8.5, -2.0]);
+
+        // Repeat penalty covers the entire conversation past 64 tokens (positive divided, negative multiplied).
+        let mut rep = [10.0_f32, 8.5, -2.0];
+        let rp = Penalties { repeat: 1.5, ..Penalties::default() };
+        apply_penalties(&mut rep, &history, prompt_len, &rp);
+        assert!((rep[0] - 10.0 / 1.5).abs() < 1e-5 && rep[0] < rep[1]);
+        assert_eq!(rep[1], 8.5);
+        assert!((rep[2] - (-3.0)).abs() < 1e-5);
+
+        // Once the reply itself repeats token 0 twice, presence + frequency penalize only token 0.
+        history.extend([0u32, 0u32]);
+        let mut after_reply = [10.0_f32, 8.5, -2.0];
+        apply_penalties(&mut after_reply, &history, prompt_len, &pf);
+        assert!((after_reply[0] - 3.0).abs() < 1e-5 && after_reply[0] < after_reply[1]);
+        assert_eq!(after_reply[1], 8.5);
+        assert_eq!(after_reply[2], -2.0, "prompt-only filler token must stay unpenalized");
+    }
+
+    #[test]
+    fn multi_token_stop_holdback_and_mid_answer_literal_think_preserve_clean_stream() {
+        // Multi-token stop string "END" split across "E", "N", "D" must hold back partial prefixes
+        // with zero TextDelta or visible_text leakage.
+        let tok = Tokenizer::from_whitespace_vocab(&[
+            "<unk>", "alpha", "E", "N", "D", "Here", "tag:", "<think>", "hello", "</think>",
+        ]);
+        let mut acc = StreamAccumulator::new(0, "", vec!["END".to_owned()], true);
+        let mut out_events = VecDeque::new();
+        assert_eq!(acc.push_token(1, &tok, None), None);
+        acc.drain_new_events(&mut out_events);
+        assert_eq!(out_events.len(), 1);
+        assert_eq!(acc.push_token(2, &tok, None), None);
+        acc.drain_new_events(&mut out_events);
+        assert_eq!(out_events.len(), 1, "partial prefix 'E' must be held back");
+        assert_eq!(acc.push_token(3, &tok, None), None);
+        acc.drain_new_events(&mut out_events);
+        assert_eq!(out_events.len(), 1, "partial prefix 'EN' must be held back");
+        assert_eq!(acc.push_token(4, &tok, None), Some("END".to_owned()));
+        acc.drain_new_events(&mut out_events);
+        assert!(acc.holdback.is_empty());
+        assert_eq!(acc.visible_text, "alpha");
+        let joined: String = out_events
+            .iter()
+            .filter_map(|d| match &d.part {
+                Part::Text(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(joined, "alpha");
+
+        // Mid-answer literal `<think>` (both after visible text and under closed Reasoning::Off
+        // prefix) stays verbatim Part::Text and never opens Part::Thinking.
+        for gen_prefix in ["", "<think>\n\n</think>\n\n"] {
+            let mut acc = StreamAccumulator::new(0, gen_prefix, Vec::new(), true);
+            for id in [5u32, 6, 7, 8, 9] {
+                assert_eq!(acc.push_token(id, &tok, None), None);
+            }
+            assert!(acc.holdback.is_empty());
+            assert!(
+                acc.visible_text.contains("<think>")
+                    && acc.visible_text.contains("hello")
+                    && acc.visible_text.contains("</think>"),
+                "gen_prefix={gen_prefix:?}: got {:?}",
+                acc.visible_text
+            );
+            assert!(
+                acc.parts.iter().all(|p| !matches!(p, Part::Thinking(_))),
+                "gen_prefix={gen_prefix:?}: literal mid-answer <think> must stay Part::Text, got {:?}",
+                acc.parts
+            );
         }
     }
 }

@@ -44,6 +44,7 @@ pub(crate) use journal::{OpenProject, ProjectStore, RunOwner};
 mod keyed;
 mod media_refs;
 mod character;
+mod video_timeline;
 #[cfg(test)]
 mod character_tests;
 mod view;
@@ -300,6 +301,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/machines", put(machines))
         .route("/v1/projects/{id}/appearance", put(appearance))
         .route("/v1/projects/{id}/reclaim", post(reclaim))
+        .route("/v1/projects/{id}/warnings/{warning}", delete(dismiss))
         .route("/v1/projects/{id}/assets", post(assets::create))
         .route("/v1/projects/{id}/copies", post(assets::copy))
         .route("/v1/projects/{id}/assets/{name}", get(assets::read).patch(assets::patch).delete(assets::delete))
@@ -2149,7 +2151,7 @@ async fn state(State(api): State<Arc<Api>>, Path(id): Path<String>, Query(asked)
             let queue = queue(&project, &folder.walk_now().map_err(Refusal)?);
             let busy = *project.walking.lock().expect("walking lock");
             let warning = format!("{}. The render that's going keeps the text it started with, and Cozy can't start a new one until the project reads again.", inner(&error.message));
-            return Ok(Json(ProjectState { covered: None, id, code: project.code.clone(), key: project.key(), path: folder.dir.clone(), assets: vec![], heads: vec![], queue, missing: vec![], orphans: vec![], busy, absent: 0, run_files: 0, cuts: vec![], warnings: vec![ProjectWarning { name: None, message: warning }], notes: vec![], next: vec![], board: board_of(&project), unsent: vec![], machines: chosen(&api, &project.folder), appearance: project.folder.appearance() }));
+            return Ok(Json(ProjectState { covered: None, id, code: project.code.clone(), key: project.key(), path: folder.dir.clone(), assets: vec![], heads: vec![], queue, missing: vec![], orphans: vec![], busy, absent: 0, run_files: 0, cuts: vec![], warnings: vec![ProjectWarning::of_project(warning)], notes: vec![], next: vec![], board: board_of(&project), unsent: vec![], machines: chosen(&api, &project.folder), appearance: project.folder.appearance() }));
         }
     };
     // What a reader now holds is what any change from here is told against.
@@ -2449,10 +2451,9 @@ fn whereabouts(file: &folder::File) -> (bool, Option<String>) {
 /// The most of a box of words' version a read of it says: the rest is in its file.
 const WORDS_MAX: usize = 64 * 1024;
 
-/// The file people mean by `files`, as a version lists it.
-fn main_file(folder: &Folder, lock: &Lock, version: &Version) -> Option<MainFile> {
+/// One file of a version, with what is measured of it so far.
+fn file_of(folder: &Folder, lock: &Lock, sha256: &str, output: String, metadata: Map<String, Value>) -> Option<MainFile> {
     use std::io::Read as _;
-    let sha256 = version.main()?;
     let file = lock.files.get(sha256)?;
     let text = (file.field() == format::TEXT && file.here)
         .then(|| {
@@ -2463,14 +2464,12 @@ fn main_file(folder: &Folder, lock: &Lock, version: &Version) -> Option<MainFile
             Some(String::from_utf8_lossy(&words).into_owned())
         })
         .flatten();
-    let output = version.main_output()?.clone();
-    let metadata = version.metadata.get(&output).cloned().unwrap_or_default();
     let (absent, machine) = whereabouts(file);
     let measured = |number: u64| (number > 0).then_some(number);
     Some(MainFile {
         output,
         path: file.path.clone(),
-        sha256: sha256.clone(),
+        sha256: sha256.to_owned(),
         field: file.field().to_owned(),
         text,
         width: measured(file.width),
@@ -2484,6 +2483,58 @@ fn main_file(folder: &Folder, lock: &Lock, version: &Version) -> Option<MainFile
         frames: measured(file.frames),
         metadata,
     })
+}
+
+/// The file people mean by `files`, as a version lists it.
+fn main_file(folder: &Folder, lock: &Lock, version: &Version) -> Option<MainFile> {
+    let sha256 = version.main()?;
+    let output = version.main_output()?.clone();
+    let metadata = version.metadata.get(&output).cloned().unwrap_or_default();
+    file_of(folder, lock, sha256, output, metadata)
+}
+
+/// Which Look a Character version belongs to (recorded on `version.fields` for both succeeded and failed takes,
+/// with fallback to the owning Look's `takes` list for older versions).
+fn character_look_of(asset: &format::Asset, version: &Version) -> Option<String> {
+    let character = asset.character()?;
+    if let Some(look) = version.fields.as_ref().and_then(|fields| fields.get("character_look")?.as_str()) {
+        return Some(look.to_owned());
+    }
+    if version.id.is_empty() {
+        return None;
+    }
+    character["looks"]
+        .as_array()?
+        .iter()
+        .find(|look| look["takes"].as_array().is_some_and(|takes| takes.iter().any(|t| t["id"] == version.id)))
+        .and_then(|look| look["id"].as_str())
+        .map(str::to_owned)
+}
+
+/// The face sheet of a succeeded Character version, resolving inherited faces from `version.fields` or Look records.
+fn character_face(folder: &Folder, lock: &Lock, asset: &format::Asset, version: &Version) -> Option<MainFile> {
+    let character = asset.character()?;
+    if version.is_failed() {
+        return None;
+    }
+    let sha256 = version
+        .files
+        .get("face")
+        .map(String::as_str)
+        .or_else(|| version.fields.as_ref().and_then(|fields| fields.get("face")?.as_str()))
+        .or_else(|| {
+            if version.id.is_empty() {
+                return None;
+            }
+            character["looks"]
+                .as_array()?
+                .iter()
+                .flat_map(|look| look["takes"].as_array().into_iter().flatten())
+                .find(|take| take["id"] == version.id)
+                .and_then(|take| take["face"].as_str())
+        })?;
+    let metadata = version.metadata.get("face").cloned().unwrap_or_default();
+    file_of(folder, lock, sha256, "face".to_owned(), metadata)
 }
 
 /// The most metadata a file keeps, as its Runtime bounds it.
@@ -2540,6 +2591,13 @@ fn making_now(walk: &folder::WalkFile) -> HashMap<String, Vec<u64>> {
 /// that the walk hasn't taken in yet, and what was sent. Sent, with its run once that has a number.
 fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<TakeNow>> {
     let sent: HashMap<&str, &Pending> = walk.pending.iter().map(|(key, pending)| (pending.job_of(key), pending)).collect();
+    let look_by_key: HashMap<&str, &str> = walk
+        .walk
+        .asks
+        .iter()
+        .flat_map(|ask| &ask.takes)
+        .filter_map(|take| Some((take.key.as_str(), take.character_look.as_deref()?)))
+        .collect();
     let queued = questions(project, walk);
     let mut takes: HashMap<String, Vec<TakeNow>> = HashMap::new();
     let mut listed = HashSet::new();
@@ -2551,12 +2609,16 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
                 None => queued.get(id).cloned(),
             };
             let (asked, after) = turn.map_or((None, None), |(asked, after)| (Some(asked), after));
+            let character_look = pending
+                .and_then(|pending| pending.take.as_ref()?.character_look.clone())
+                .or_else(|| look_by_key.get(id).map(|look| (*look).to_owned()));
             takes.entry(name_key(asset)).or_default().push(TakeNow {
                 id: id.to_owned(),
                 queued: pending.is_none(),
                 run: pending.map(|pending| pending.run).filter(|run| *run > 0),
                 asked: asked.map(chat::shown),
                 after,
+                character_look,
             });
         }
     };
@@ -2645,6 +2707,8 @@ fn row(reading: &Reading, i: usize) -> Row {
                     execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
                     run: version.run,
                     main: main_file(folder, lock, version),
+                    character_look: character_look_of(asset, version),
+                    face: character_face(folder, lock, asset, version),
                     aspect_ratio: version.fields.as_ref().and_then(|fields| fields.get("aspect_ratio")?.as_str()).map(str::to_owned),
                     from: cut_from(lock, version),
                     without: version.without.iter().map(folder::Without::said).collect(),
@@ -2771,6 +2835,19 @@ fn kept_landed(api: &Api, project: &Project) -> Result<(), Refusal> {
         return Err(Refusal(Error::new(Kind::Conflict, "project_busy", said).next(format!("cozy run watch {run}"))));
     }
     Ok(())
+}
+
+/// `DELETE /v1/projects/{id}/warnings/{warning}`: its person has seen it. No file goes with it.
+async fn dismiss(State(api): State<Arc<Api>>, Path((id, warning)): Path<(String, String)>) -> Result<Json<Value>, Refusal> {
+    let project = api.projects.get(&api, &id)?;
+    if warning != folder::UNREAD {
+        return Err(Refusal(Error::new(Kind::NotFound, "warning_unknown", "This project has no such warning to dismiss.")));
+    }
+    blocking(|| {
+        kept_landed(&api, &project)?;
+        project.folder.dismiss_unread().map_err(Refusal)
+    })?;
+    Ok(Json(json!({})))
 }
 
 /// `POST /v1/projects/{id}/reclaim`: what it would free, and with `yes` frees it: orphans' versions, and any file nothing else
@@ -3486,6 +3563,13 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
     let (stood, snapshot) = written.snapshot();
     let question = asked.question.as_deref().or((!asked.returned.is_empty() || how.goes_on.is_some()).then_some(""));
     let (digest, snapshot, asks) = match (question, asked.character_look.as_deref()) {
+        (None, None) if asked.video_span.is_some() => {
+            let span = asked.video_span.as_deref().unwrap_or_default();
+            video_timeline::snapshot(&mut written, &project.folder.lock().map_err(Refusal)?, &asked, span).map_err(Refusal)?;
+            let (digest, snapshot) = written.snapshot();
+            (digest, snapshot, None)
+        }
+        _ if asked.video_span.is_some() => return Err(Refusal(Error::new(Kind::Usage, "video_span", "An interval edit cannot also be a Character or chat request."))),
         (Some(_), Some(_)) => return Err(Refusal(Error::new(Kind::Usage, "character_look", "A Character render cannot continue a chat."))),
         (Some(question), None) => {
             if question.trim().is_empty() && asked.returned.is_empty() && how.goes_on.is_none() {
@@ -3567,7 +3651,8 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         let rewriter = doc.assets[i].rewriter.as_deref().unwrap_or_else(|| default_rewriter.as_str());
         // By themselves too: while one it reads has nothing, `stand` says nothing of the others.
         let files: Vec<_> = doc.upstream[i].iter().map(|&read| (&doc.assets[read].description, &stand[read].files)).collect();
-        hex::encode(Sha256::digest(json!([doc.key_with_enhanced(i, &stand[i].reads, None), rewriter, files]).to_string()))
+        let interval = asked.video_span.as_deref().map(|span| (span, &doc.assets[i].video_timeline));
+        hex::encode(Sha256::digest(json!([doc.key_with_enhanced(i, &stand[i].reads, None), rewriter, files, interval]).to_string()))
     };
     for i in named {
         let asset = &doc.assets[i];
@@ -3621,9 +3706,10 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             pickup: pickup.clone(),
             chat: chat.clone(),
             character_look: asked.character_look.clone(),
+            video_span: asked.video_span.clone(),
             seed: asked.seeds.get(idx as usize).copied(),
             rewriter: asked.rewriter.clone(),
-            no_enhance: asked.no_enhance || asked.character_look.is_some(),
+            no_enhance: asked.no_enhance || asked.character_look.is_some() || asked.video_span.is_some(),
             verify_plan: asked.verify_plan,
             ..Take::default()
         };
@@ -3648,7 +3734,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
     };
     let mut ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes, order: None };
     actions::answers(&mut ask, &doc, vec![]);
-    Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, stood, ask, resent, join: asked.join, lines: lines.into_inner() })
+    Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, stood, ask, resent, join: asked.join && asked.video_span.is_none(), lines: lines.into_inner() })
 }
 
 /// `question` as the words of the one chat box in `names`, in `written`, a render's own copy of the project (`Runs::question`): what it
@@ -3695,7 +3781,7 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
         let (mut walk, mut board) = (project.folder.walk_now().map_err(Refusal)?, project.jobs.board());
         // A take told to stop answers nobody, whoever told it.
         for (key, pending) in std::mem::take(&mut walk.pending) {
-            if pending.run > 0 && store.run_by_number(pending.run)?.is_none_or(|run| run.cancel_requested) {
+            if pending.stopped || (pending.run > 0 && store.run_by_number(pending.run)?.is_none_or(|run| run.cancel_requested)) {
                 board.jobs.retain(|job| job.id != pending.job_of(&key));
             } else {
                 walk.pending.insert(key, pending);
@@ -3809,7 +3895,11 @@ async fn retry(
         // One that went on by itself is asked as it was.
         let goes_on = turn.filter(|turn| turn.after.is_some() && turn.returned.is_empty() && !turn.asks()).map(|turn| turn.again);
         let character_look = version.and_then(|v| v.fields.as_ref()?.get("character_look")?.as_str()).map(str::to_owned);
-        let asked = Runs { character_look, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
+        let video_span = version.and_then(|v| v.fields.as_ref()?.get("video_span")?.as_str()).map(str::to_owned);
+        if video_span.is_some() {
+            return Err(Refusal(Error::new(Kind::Validation, "video_span", "Review the current timeline and render the interval again. The saved span may have moved.")));
+        }
+        let asked = Runs { character_look, video_span: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -3952,7 +4042,15 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
                 orders.push(order_key(&project.id, &ask.id));
             }
         }
-        running = walk.pending.iter().filter(|(key, pending)| pending.run > 0 && wanted(&pending.asset, pending.job_of(key))).map(|(_, pending)| pending.run).collect();
+        for (key, pending) in &mut walk.pending {
+            if pending.run > 0 && wanted(&pending.asset, pending.job_of(key)) {
+                // The worker may have settled while Calcifer still owes local assembly.
+                if pending.take.as_ref().is_some_and(|take| take.video_span.is_some()) {
+                    pending.stopped = true;
+                }
+                running.push(pending.run);
+            }
+        }
     })?;
     for key in &orders {
         api.machines.stop_render_order(key)?;
@@ -6905,13 +7003,32 @@ impl Walk {
                     }
                 }
             }
-            let inputs = doc.key_with_enhanced(i, &standing.reads, active_enhanced.as_ref());
+            let interval = next.take.as_ref().and_then(|take| take.video_span.as_deref());
+            let mut inputs = doc.key_with_enhanced(i, &standing.reads, active_enhanced.as_ref());
+            if let Some(span) = interval {
+                inputs = format::digest(&json!([inputs, span, asset.video_timeline]));
+            }
             let chat = chat::prompt_of(&callable.request);
             let picks_up = pickup.is_some();
             // A chat goes on from an answer by its words, no frame of it.
             let (pickup, answered) = if chat.is_some() { (None, pickup) } else { (pickup, None) };
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
+            // Keep the selected plate alive through upload. The project source itself never
+            // enters the list of staged media for this request.
+            let plate = if let Some(span) = interval {
+                let timeline = asset.video_timeline.as_ref().ok_or_else(|| cannot(&name, "Missing saved interval.".into()))?;
+                let expected = bound.payload.get("plate").and_then(Value::as_str)
+                    .ok_or_else(|| cannot(&name, "Missing source plate.".into()))?;
+                let access = vault::admit_work(&self.project).await?;
+                let plate = tokio::task::block_in_place(|| {
+                    let _read = access.here();
+                    video_timeline::clip(self.folder(), timeline, span, expected)
+                })?;
+                bound.payload.insert("plate".into(), json!(plate.digest));
+                bound.warnings.extend(plate.warnings.iter().cloned());
+                Some(plate)
+            } else { None };
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
             let turn = match chat {
@@ -7036,6 +7153,10 @@ impl Walk {
                 None => (None, None),
             };
             let mut version_fields = doc.authoring_fields(i);
+            if let Some(span) = interval {
+                version_fields.insert("video_span".into(), json!(span));
+                version_fields.insert(format::VIDEO_TIMELINE.into(), json!(asset.video_timeline));
+            }
             if let Some(look) = next.take.as_ref().and_then(|take| take.character_look.as_deref()) {
                 // For Retry. This belongs to the project's version, never the model request.
                 version_fields.insert("character_look".into(), json!(look));
@@ -7088,7 +7209,7 @@ impl Walk {
                 })?;
             }
             let made_for_submit = effective_made.as_ref().unwrap_or(&asset.made);
-            self.submit(&key, input, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused).await
+            self.submit(&key, input, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused, plate.as_ref()).await
         };
         let sent = tokio::select! {
             sent = sent => sent,
@@ -7198,7 +7319,7 @@ impl Walk {
     /// (with `settle`: what it settles of the walk) in one write before it is sent. The seed and the asset's `models` and `lora`, as
     /// `cozy run --input` takes them, go on top.
     #[allow(clippy::too_many_arguments)]
-    async fn submit(&self, key: &str, mut payload: Map<String, Value>, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused]) -> Result<(), Error> {
+    async fn submit(&self, key: &str, mut payload: Map<String, Value>, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused], plate: Option<&video_timeline::Plate>) -> Result<(), Error> {
         let renderer = package.maker()?.ok_or_else(|| cannot(&asset.name, "its tool has no function to run".into()))?;
         let (on, hub) = (pending.target.on.clone(), pending.target.hub.clone());
         let name = asset.name.clone();
@@ -7238,7 +7359,11 @@ impl Walk {
         let payload = Value::Object(payload);
         let lock = self.folder().lock()?;
         let (mut inputs, mut staged, mut held, mut holder) = (vec![], vec![], vec![], None);
-        let clips = self.clips.lock().expect("clips lock").clone();
+        let mut clips = self.clips.lock().expect("clips lock").clone();
+        // Each interval owns its temporary file, even when a concurrent edit has identical bytes.
+        if let Some(plate) = plate {
+            clips.insert(plate.digest.clone(), plate.file.clone());
+        }
         for (field, path, digest) in tools::files_in(&payload, self.folder(), &lock, &clips) {
             // What stays on a machine: read there by its hash, else fetched now that a run needs it.
             let mut on_machine = false;
@@ -7493,7 +7618,11 @@ impl Walk {
         };
         let landed = async {
             let Some(run) = self.host.sent(&key)? else { return Ok(None) };
-            let ended = self.host.ended(&run.id).await?;
+            let interval = self.folder().walk_now()?.pending.get(&key)
+                .and_then(|pending| pending.take.as_ref()).is_some_and(|take| take.video_span.is_some());
+            // A generated interval is intermediate footage. Only the locally assembled
+            // movie may become a take or be used by a downstream request.
+            let ended = if interval { self.host.wait(&run.id).await? } else { self.host.ended(&run.id).await? };
             // Listed now, on any machine: until its bytes are here (`arrived_owed`) its take is pending, its file absent and unsized, never
             // done (Paul, 11-12). What reads it goes now, on its machine, and the walk isn't over until the bytes are here.
             Ok(Some((run.id, self.land_owed(&key, &ended).await?)))
@@ -7671,7 +7800,22 @@ impl Walk {
         // Every file the run saved, by its output's name (a list's items as `<name>-<n>`).
         let (mut saved, mut stayed, mut coming, mut away) = (Files::new(), Files::new(), false, vec![]);
         let mut metadata = folder::Metadata::new();
-        for output in &run.output {
+        let interval = pending.take.as_ref().and_then(|t| t.video_span.as_deref());
+        if let Some(span) = interval {
+            if pending.stopped || run.cancel_requested {
+                return Err(Error::new(Kind::Validation, CANCELED, "The interval render was canceled before assembly."));
+            }
+            let draft = version.fields.as_ref().and_then(|fields| fields.get(format::VIDEO_TIMELINE))
+                .ok_or_else(|| Error::new(Kind::Validation, "video_span", "Missing frozen source timeline."))?;
+            let video = run.output.iter().find(|file| file.name == "video" && file.index <= 1)
+                .and_then(|file| file.path.as_ref()).filter(|file| file.is_file())
+                .ok_or_else(|| Error::new(Kind::Unavailable, "video_span", "The generated interval was not delivered locally."))?;
+            let _access = vault::admit_work_blocking(&self.project)?.here();
+            let digest = video_timeline::finish(folder, draft, span, video.clone())?;
+            version.seams = None;
+            saved.insert("video".to_owned(), digest);
+        }
+        for output in run.output.iter().filter(|_| interval.is_none()) {
             // The first of a list goes by its name, so a reader that takes one takes it.
             let file = match output.index {
                 0 | 1 => output.name.clone(),
@@ -8153,6 +8297,12 @@ impl Walk {
             // Under the transaction a delete commits in, as `land` checks a failed run's.
             if key.map_or_else(|| Ok(self.gone(name)), |key| self.gone_since(key, name))? {
                 return Ok(false);
+            }
+            if version.fields.as_ref().is_some_and(|fields| fields.contains_key("video_span"))
+                && let Some(key) = key
+                && self.folder().walk_now()?.pending.get(key).is_none_or(|pending| pending.stopped)
+            {
+                return Err(Error::new(Kind::Validation, CANCELED, "The interval render was canceled during assembly."));
             }
             let mut character_look = None;
             self.folder().update_lock(|lock| {

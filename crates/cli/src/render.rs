@@ -82,6 +82,9 @@ pub(crate) struct Args {
     /// Pick up from here: keep a take up to a frame and render the rest again. One node.
     #[arg(long, value_name = "<NAME.N>@FRAME")]
     pickup: Option<String>,
+    /// Render one saved video edit and keep the rest of the source footage.
+    #[arg(long, value_name = "SPAN_ID", conflicts_with = "pickup")]
+    video_span: Option<String>,
     /// Prompt enhancer override for this render (`auto`, `native`, `qwen4` or `off`).
     #[arg(long = "rewriter", value_name = "ENHANCER")]
     rewriter: Option<String>,
@@ -113,6 +116,7 @@ pub(crate) async fn render_node(
             n: 1,
             seeds: vec![],
             pickup: None,
+            video_span: None,
             rewriter,
             no_enhance,
             verify_plan,
@@ -170,7 +174,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             join: false,
             pickup,
             question: None,
-            character_look: None,
+            character_look: None, video_span: args.video_span.clone(),
             returned: vec![],
             seeds: args.seeds.clone(),
             takes: vec![],
@@ -193,7 +197,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         join: true,
         pickup,
         question: None,
-        character_look: None,
+        character_look: None, video_span: args.video_span.clone(),
         returned: vec![],
         seeds: args.seeds.clone(),
         takes: vec![],
@@ -1023,7 +1027,7 @@ mod tests {
     #[test]
     fn durable_recovery_requires_the_same_take() {
         let mut job = shot("requested", None);
-        let pending = TakeNow { id: job.id.clone(), run: Some(9), queued: true, asked: None, after: None };
+        let pending = TakeNow { id: job.id.clone(), run: Some(9), queued: true, asked: None, after: None, character_look: None };
         assert!(!recovered(&mut job, &[pending], &[]).unwrap());
         assert_eq!(job.run, Some(9));
         let mut version: VersionPrefix = serde_json::from_value(json!({

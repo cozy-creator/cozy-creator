@@ -25,7 +25,7 @@ use super::{
 /// The name that cancels every asset's work.
 pub(crate) const ALL: &str = "all";
 /// What the platform reads of an asset. Any other key is an input.
-const PLATFORM: [&str; 12] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
+const PLATFORM: [&str; 13] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
 /// What goes on a function's first call, beside its input.
 const MADE: [&str; 2] = ["models", "lora"];
 pub(super) const KINDS: [&str; 3] = ["image", "video", "audio"];
@@ -35,6 +35,8 @@ pub(super) const TEXT: &str = "text";
 pub(super) const NODE_KIND: &str = "node_kind";
 /// Semantic asset category (`character`, `prop`, `environment`); project metadata, never a tool input.
 pub(super) const ASSET_TYPE: &str = "asset_type";
+/// An editable plan on a video, independent of the model used to make a take.
+pub(super) const VIDEO_TIMELINE: &str = "video_timeline";
 /// A cutout an earlier Cozy cached on a version (automatic BiRefNet, removed by xs-261): no input, sent only when a mention names it.
 pub(super) const CLEANED: &str = "cleaned";
 /// The exact current media version, independently of whether two versions contain identical bytes.
@@ -456,6 +458,7 @@ pub(crate) struct Asset {
     pub node_kind: Option<String>,
     /// Semantic asset category (`character`, `prop`, `environment`), when tagged.
     pub asset_type: Option<String>,
+    pub video_timeline: Option<Value>,
     /// The exact version selected by navigation; `pin` retains compatibility with existing file pins.
     pub selected_version: Option<u32>,
     /// Stable take identity paired with `selected_version` so pins survive offline renumbering cleanly.
@@ -770,7 +773,7 @@ impl Doc {
         let starred = body.get(STARRED).and_then(Value::as_bool).unwrap_or(false);
         let enhanced = enhanced_map(body.get(ENHANCED)).expect("enhanced was validated");
         let rewriter = rewriter_choice(body.get(REWRITER)).ok().flatten();
-        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, rewriter, shown_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
+        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, video_timeline: body.get(VIDEO_TIMELINE).cloned(), selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, rewriter, shown_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
     }
 
     /// Each mention of a text asset in what a tool is given replaced by its words, and theirs in turn. Only here: what's read, what's sent and
@@ -1106,6 +1109,7 @@ impl Doc {
         flat.extend(asset.made.iter().map(|(field, value)| (field.clone(), value.clone())));
         flat.extend(asset.text.iter().map(|text| (TEXT.to_owned(), json!(text))));
         if let Some(kind) = &asset.node_kind { flat.insert(NODE_KIND.to_owned(), json!(kind)); }
+        if let Some(timeline) = &asset.video_timeline { flat.insert(VIDEO_TIMELINE.to_owned(), timeline.clone()); }
         if let Some(asset_type) = &asset.asset_type { flat.insert(ASSET_TYPE.to_owned(), json!(asset_type)); }
         if !asset.description.is_empty() {
             flat.insert("description".to_owned(), json!(asset.description));
@@ -1445,7 +1449,7 @@ impl Doc {
             if self.assets[j].character().is_some() {
                 // Report invalid selections in the binder rather than waiting
                 // for a tool-less node to render its missing take.
-                let files = self.assets[j].select_look(graph::mention(&read.said).and_then(|m| m.part))
+                let files = self.assets[j].select_look(graph::mention(&read.said))
                     .map(|view| view.files()).unwrap_or_default();
                 reads.push(ReadNow { name: read.said.clone(), asset: j, files, number: read.number });
                 continue;
@@ -1615,8 +1619,7 @@ impl Doc {
     fn read_signature(&self, i: usize, read: &ReadNow, tool: bool) -> Value {
         let of = &self.assets[read.asset];
         if of.character().is_some() {
-            let part = graph::mention(&read.name).and_then(|m| m.part);
-            return of.select_look(part).map_or(Value::Null, |view| view.signature(of));
+            return of.select_look(graph::mention(&read.name)).map_or(Value::Null, |view| view.signature(of));
         }
         let files: Vec<_> = read.files.iter().filter(|(role, _)| role.as_str() != CLEANED).map(|(_, sha)| sha).collect();
         if tool || read.asset == i { json!({"files": files}) } else { json!({"description": of.description, "files": files}) }
@@ -1880,7 +1883,7 @@ pub(super) fn canonical(value: &Value) -> Value {
     }
 }
 
-fn digest(value: &Value) -> String {
+pub(super) fn digest(value: &Value) -> String {
     hex::encode(Sha256::digest(canonical(value).to_string().as_bytes()))
 }
 

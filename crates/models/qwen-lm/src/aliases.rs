@@ -154,6 +154,14 @@ fn maps_qwen_vision_hybrid_and_mtp_tensors() {
         Some("v.patch_embd.weight")
     );
     assert_eq!(
+        hf_llm_to_gguf_key("v.patch_embd.weight.0").as_deref(),
+        Some("v.patch_embd.0.weight")
+    );
+    assert_eq!(
+        hf_llm_to_gguf_key("v.patch_embd.weight.1").as_deref(),
+        Some("v.patch_embd.1.weight")
+    );
+    assert_eq!(
         hf_llm_to_gguf_key("model.visual.pos_embed.weight").as_deref(),
         Some("v.position_embd.weight")
     );

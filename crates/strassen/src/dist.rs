@@ -1519,6 +1519,19 @@ pub mod gpu {
                 .or_else(|| self.comm_stream.as_ref().map(|s| s.handle()))
         }
 
+        /// Total device memory bytes currently held by this Ulysses workspace's staging & head
+        /// buffers (used by `ProcessGroup`'s `varena` WarmCache reclaim hook).
+        #[inline]
+        pub(crate) fn device_bytes(&self) -> usize {
+            self.send_qkv_buf
+                .bytes()
+                .saturating_add(self.recv_o_buf.bytes())
+                .saturating_add(self.q_heads.bytes())
+                .saturating_add(self.k_heads.bytes())
+                .saturating_add(self.v_heads.bytes())
+                .saturating_add(self.o_heads.bytes())
+        }
+
         /// Allocate all Ulysses scratch and head-sharded buffers for equal-length self-attention
         /// (`seq_q == seq_kv`) on `runtime`'s GPU.
         pub fn new(

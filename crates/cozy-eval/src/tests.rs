@@ -2,13 +2,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use face_detailer::{DetectedFace, FaceDetector, YuNet, YuNetConfig};
-use face_swap::{ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use strassen::SmArch;
 use strassen::engine::Engine;
 use strassen_media::{RgbImage, decode_image_file_rgb, write_image_rgb};
+
+use crate::metrics::face_models::{
+    ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet, DetectedFace, FaceDetector, FaceEmbedder, YuNet,
+    YuNetConfig,
+};
 
 use crate::manifest::{
     BenchmarkSuite, ChangeKind, DpgQuestion, EvalItem, EvalLane, EvalTrack, ModelModality,
@@ -127,7 +130,7 @@ impl ScriptedDetector {
 }
 
 impl FaceDetector for ScriptedDetector {
-    fn detect(&self, _image: &RgbImage) -> face_detailer::Result<Vec<DetectedFace>> {
+    fn detect(&self, _image: &RgbImage) -> crate::Result<Vec<DetectedFace>> {
         let idx = self.cursor.fetch_add(1, Ordering::Relaxed);
         let slot = idx.min(self.responses.len().saturating_sub(1));
         Ok(self.responses[slot].clone())
@@ -984,12 +987,12 @@ fn native_face_id_pipeline_detect_align_embed_cosine_end_to_end() {
     struct BadEmbedder {
         call: AtomicUsize,
     }
-    impl face_detailer::FaceEmbedder for BadEmbedder {
+    impl FaceEmbedder for BadEmbedder {
         fn embed(
             &self,
             _crop: &RgbImage,
             _face: &DetectedFace,
-        ) -> face_detailer::Result<Vec<f32>> {
+        ) -> crate::Result<Vec<f32>> {
             let n = self.call.fetch_add(1, Ordering::Relaxed);
             if n < 2 {
                 Ok(vec![1.0, 0.0, 0.0])
@@ -6731,8 +6734,8 @@ fn correctness_p0_p1_fixes_gedit_vbench_ocr_retry_ssim_video_and_audio() {
 // A deterministic embedding isolates coverage from feature extraction. Two
 // reference people and one detected output can have at most one matched pair.
 struct ConstantFaceEmbedding;
-impl face_detailer::FaceEmbedder for ConstantFaceEmbedding {
-    fn embed(&self, _: &RgbImage, _: &DetectedFace) -> face_detailer::Result<Vec<f32>> {
+impl FaceEmbedder for ConstantFaceEmbedding {
+    fn embed(&self, _: &RgbImage, _: &DetectedFace) -> crate::Result<Vec<f32>> {
         Ok(vec![1.0, 0.0])
     }
 }
@@ -6780,9 +6783,9 @@ fn required_identity_multi_ref_penalizes_incomplete_group_per_view() {
 fn video_identity_detector_failure_is_not_a_confirmed_miss() {
     struct FailSecondFrame;
     impl FaceDetector for FailSecondFrame {
-        fn detect(&self, image: &RgbImage) -> face_detailer::Result<Vec<DetectedFace>> {
+        fn detect(&self, image: &RgbImage) -> crate::Result<Vec<DetectedFace>> {
             if image.data[0] == 42 {
-                return Err(face_detailer::FaceDetailerError::Config("detector offline".into()));
+                return Err(EvalError::Config("detector offline".into()));
             }
             Ok(vec![make_face(60.0, 64.0, 44.0, 52.0, 0.98)])
         }
@@ -6802,8 +6805,8 @@ fn video_identity_detector_failure_is_not_a_confirmed_miss() {
 fn video_identity_target_denominator_includes_late_misses_and_embeddings() {
     // Solid colors survive canonical face alignment. Blue represents an orthogonal identity.
     struct ColorEmbedding;
-    impl face_detailer::FaceEmbedder for ColorEmbedding {
-        fn embed(&self, crop: &RgbImage, _: &DetectedFace) -> face_detailer::Result<Vec<f32>> {
+    impl FaceEmbedder for ColorEmbedding {
+        fn embed(&self, crop: &RgbImage, _: &DetectedFace) -> crate::Result<Vec<f32>> {
             let middle = (crop.width * (crop.height / 2) + crop.width / 2) * 3;
             Ok(vec![crop.data[middle] as f32, crop.data[middle + 2] as f32])
         }

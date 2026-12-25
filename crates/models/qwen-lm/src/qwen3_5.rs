@@ -536,19 +536,20 @@ fn gated_full_attn<'g>(
     kv: &mut Kv<'g>,
     c: &Qwen35Config,
 ) -> AuthorResult<Value<'g>> {
-    gated_full_attn_with_bias(b, kv_layer, n, p, kv, c, None, 0)
+    gated_full_attn_with_select(b, kv_layer, n, p, kv, c, None, 0, 0)
 }
 
-/// Shared output-gated full attention with optional additive sparse mask bias (Qwen4Exp QSA).
+/// Shared output-gated full attention with optional compact QSA sparse block selection.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gated_full_attn_with_bias<'g>(
+pub(crate) fn gated_full_attn_with_select<'g>(
     b: &Ops<'g>,
     kv_layer: usize,
     n: Value<'g>,
     p: &Pos<'g>,
     kv: &mut Kv<'g>,
     c: &Qwen35Config,
-    mask_bias: Option<Value<'g>>,
+    select_blocks: Option<Value<'g>>,
+    select_block_size: usize,
     mask_dense_up_to: usize,
 ) -> AuthorResult<Value<'g>> {
     let n_shape = b.shape(n)?;
@@ -608,8 +609,8 @@ pub(crate) fn gated_full_attn_with_bias<'g>(
     attn.scale = Some(1.0_f32 / (c.head_dim as f32).sqrt());
     attn.causal = Causal::BottomRight;
     attn.segments = Some((causal_seq, causal_seq));
-    if let Some(mb) = mask_bias {
-        attn.bias = Some(Bias::Key(mb));
+    if let Some(blocks) = select_blocks {
+        attn.select = Some(blocks);
     }
 
     let y = kv.attend_with_dense_threshold(
@@ -619,6 +620,7 @@ pub(crate) fn gated_full_attn_with_bias<'g>(
         q,
         Some((k, v)),
         &attn,
+        select_block_size,
         mask_dense_up_to,
     )?;
     let gated_y = b.mul(y, b.sigmoid(gate)?)?;
@@ -1002,5 +1004,53 @@ mod tests {
 
         // Out-of-range d2t target id is refused loudly.
         assert!(scatter_d2t_logits_f32(&draft_logits, &[1, 2, 10], 1, 8, true).is_err());
+    }
+
+    #[test]
+    fn qwen3_5_hf_config_json_parses_real_0_8b_and_9b_schemas() {
+        let raw = br#"{
+            "tie_word_embeddings": true,
+            "text_config": {
+                "vocab_size": 248320,
+                "hidden_size": 1024,
+                "num_hidden_layers": 24,
+                "full_attention_interval": 4,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "intermediate_size": 3584,
+                "rms_norm_eps": 1e-6,
+                "linear_conv_kernel_dim": 4,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 16,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "mtp_num_hidden_layers": 1,
+                "rope_parameters": {
+                    "rope_theta": 10000000.0,
+                    "partial_rotary_factor": 0.25,
+                    "mrope_section": [11, 11, 10]
+                }
+            }
+        }"#;
+        let cfg = Qwen35Config::from_hf_config_json(raw).unwrap();
+        assert_eq!(cfg.trunk_layers, 24);
+        assert_eq!(cfg.partial_rotary_dim, 64);
+        assert_eq!(cfg.mrope_sections, [11, 11, 10, 0]);
+        assert!(cfg.zero_centered_rmsnorm);
+        assert!(cfg.has_mtp_draft);
+        assert!(cfg.is_recurrent(0));
+        assert!(!cfg.is_recurrent(3));
+    }
+
+    #[test]
+    fn lm_equality_distinguishes_media_and_draft_towers() {
+        static LM_NO_MEDIA: Lm = Lm {
+            forward: MODEL.forward,
+            media: None,
+            draft: None,
+            chat_dialect: None,
+        };
+        assert_ne!(LM_NO_MEDIA, MODEL);
     }
 }

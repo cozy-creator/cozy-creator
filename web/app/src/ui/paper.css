@@ -21,7 +21,7 @@
     border-image: var(--frame-panel) 18 fill / 18px / 7px stretch;
     box-shadow: none;
   }
-  .here-under:not(.is-caption-only),
+  .here-under,
   .drawer {
     background: linear-gradient(#fbf6ea, #fbf6ea) center / calc(100% - 10px) calc(100% - 10px) no-repeat;
     border-color: transparent;

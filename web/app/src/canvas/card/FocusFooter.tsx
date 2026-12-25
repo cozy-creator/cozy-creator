@@ -11,10 +11,10 @@ import { ratioWords } from "../ratios"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "../RenderOnNew"
 import { SlowNotice } from "../RenderTime"
 import { ContinueFrom, Segments } from "../Segments"
-import { ratioOf, shownOf, valuesOf } from "../shown"
+import { activeTakeOf, ratioOf, shownOf, valuesOf } from "../shown"
 import { isRenderAsked, type NodeRecord } from "../state"
 import { TakeDetails } from "../TakeDetails"
-import { chipWords, noHash, piecesOf, rowsIn, took } from "../text"
+import { chipWords, piecesOf, rowsIn, took } from "../text"
 import { ToolLine } from "../ToolLine"
 
 /** The take shown, as words mention it: `<Kyogre_3.2>`, its one name. A click copies it; dragged onto a box or into a prompt it's a mention,
@@ -115,6 +115,19 @@ function usdPerHour(micros: number): string {
   return `$${(micros / 1_000_000).toFixed(2)}/h`
 }
 
+/** Whether `<Status>` has a live recovery or stall notice to display even outside an expanded draft footer. */
+export function hasStatusNotice(view: NodeRecord, will: string | null | undefined): boolean {
+  if (will) return true
+  const asset = view.asset
+  if (!asset) return false
+  return Boolean(
+    view.ui.waiting ||
+      (asset.standing === "making" && view.run?.stalled) ||
+      view.ui.noRoom ||
+      view.ui.noGpu,
+  )
+}
+
 /** What it says under its media: how far an import or a run is, and what's wrong and what to do about it. Never a hash. */
 export function Status({ view, name }: { view: NodeRecord; name: string }) {
   const store = useCanvasStore()
@@ -147,7 +160,14 @@ export function Status({ view, name }: { view: NodeRecord; name: string }) {
       <div className="status bad">
         Stalled {since} on {stalled.machine}
         {stalled.usd_micros_per_hour != null && ` · ${usdPerHour(stalled.usd_micros_per_hour)}`}{" "}
-        <Act label="Cancel" onClick={() => store.cancelRender(asset.name)} />
+        <Act
+          label="Cancel"
+          onClick={() => {
+            const target = activeTakeOf(view, view.run?.number)
+            if (target) store.cancelTake(asset.name, target)
+            else store.cancelRender(asset.name)
+          }}
+        />
       </div>
     )
   }
@@ -230,16 +250,20 @@ export function FocusControlsRow({
   )
 }
 
-/** Focus bottom footer (`.here-under`): slow-run notice, parameter controls, take chip, warnings, and render status.
+/** Focus bottom footer (`.here-under`): slow-run notice, parameter controls, take chip, and render status.
  *  Renders a fragment so `.here-under` stays a direct grid child of `.card.focus-card`. */
 export function FocusFooter({ name, view, vm }: { name: string; view: NodeRecord; vm: CardViewModel }) {
+  const store = useCanvasStore()
+  const standaloneStatus = !vm.showUnder && !vm.isCropping && Boolean(view.asset) && hasStatusNotice(view, store.nameWillBe(name))
+  const showStandalone = vm.showStandaloneSlowNotice || standaloneStatus
   return (
     <>
-      {/* Slow here, opened from Render's row where nothing else is under the box (cl-1004). */}
-      {vm.showStandaloneSlowNotice && (
+      {/* Slow here or run-status recovery when nothing else sits under the box (cl-1004, cl-1340). */}
+      {showStandalone && (
         <div className="here-under canvas-control">
           <div className="here-all">
-            <SlowNotice name={name} view={view} />
+            {vm.showStandaloneSlowNotice && <SlowNotice name={name} view={view} />}
+            {standaloneStatus && <Status view={view} name={name} />}
           </div>
         </div>
       )}
@@ -256,13 +280,6 @@ export function FocusFooter({ name, view, vm }: { name: string; view: NodeRecord
                 {/* With no tool, a picture or a video asks nothing and has nothing to render (Paul, 11-12). */}
                 {vm.showAssetEdit && <AssetEdit name={name} view={view} editing={vm.editing} />}
                 {vm.showTakeName && <TakeName view={view} />}
-                {vm.showWarnings ? (
-                  <div className="warned-lines">
-                    {view.ui.warnings!.map((warning) => (
-                      <p key={warning}>{noHash(warning)}</p>
-                    ))}
-                  </div>
-                ) : null}
                 {vm.showStatus && <Status view={view} name={name} />}
               </>
             )}

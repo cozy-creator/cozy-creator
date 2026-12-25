@@ -14,9 +14,10 @@ path = "src/lib.rs"
 [features]
 default = ["ffmpeg"]
 # Subprocess-backed ffmpeg/ffprobe MP4 muxing, reading, splicing, and image decoding.
-ffmpeg = ["dep:platform"]
+ffmpeg = ["dep:platform", "dep:tempfile"]
 
 [dependencies]
+tempfile = { workspace = true, optional = true }
 flate2 = { workspace = true, default-features = false, features = ["zlib-rs"] }
 platform = { workspace = true, features = ["seams-core"], optional = true }
 rayon = "1.12.0"

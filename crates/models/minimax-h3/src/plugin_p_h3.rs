@@ -47,13 +47,13 @@ use crate::p_h3_image::{
     ph3_image_timesteps, ph3_upscale_first_step, size_at_area, size_in_range,
 };
 use crate::plugin_image_shared::{
-    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageResumeExpect, H3ImageSampleInput,
-    H3ImageSampleMode, H3ImageSampleOutcome, H3ImageSampleParams, VAE_DECODER_SLOT,
-    VAE_ENCODER_SLOT, apply_h3_edit_frame, build_edit_preserve_source, decode_and_finish_h3_image,
-    encode_qwen3_vl_prompt, invalid_op, open_staged_references, pack_h3_image_step_checkpoint,
-    push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
-    unpack_h3_image_step_checkpoint, unpatchify_h3_target_rows, validate_even_latent_grid,
-    validate_h3_image_resume_checkpoint,
+    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageResumeExpect, H3ImageResumeMeta,
+    H3ImageSampleInput, H3ImageSampleMode, H3ImageSampleOutcome, H3ImageSampleParams,
+    VAE_DECODER_SLOT, VAE_ENCODER_SLOT, apply_h3_edit_frame, build_edit_preserve_source,
+    decode_and_finish_h3_image, decode_h3_image_resume_checkpoint, encode_qwen3_vl_prompt,
+    finish_h3_image_paused, invalid_op, open_staged_references, push_text_tag_segments,
+    resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
+    unpatchify_h3_target_rows, validate_even_latent_grid,
 };
 use crate::ref2va::DeterministicNormalRng;
 use crate::runner::{
@@ -386,14 +386,14 @@ async fn run_ph3_entrypoint<'r>(
         raw_edit_source,
         sample_input,
     ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
-        let ckpt = unpack_h3_image_step_checkpoint(&resume_bytes, H3ImageCheckpointKind::PH3Image)?;
         let canonical_ph3 = PH3ImageConfig::canonical();
         let can_inherit_canvas = vae_grid == PH3_IMAGE_GRID
             && !layout.references.is_empty()
             && !(norm.explicit_dimensions || norm.aspect_ratio.is_some())
             && (norm.upscale || norm.has_edit_target || norm.edit_frame.is_some());
-        let (lat_h, lat_w) = validate_h3_image_resume_checkpoint(
-            &ckpt,
+        let (ckpt, lat_h, lat_w) = decode_h3_image_resume_checkpoint(
+            &resume_bytes,
+            H3ImageCheckpointKind::PH3Image,
             &H3ImageResumeExpect {
                 op: "p_h3_image::resume_checkpoint",
                 expected_first_step: first_step,
@@ -433,7 +433,7 @@ async fn run_ph3_entrypoint<'r>(
             ckpt.outpaint_mask,
             ckpt.edit_source,
             H3ImageSampleInput::Resumed {
-                start_step: ckpt.meta.next_step,
+                start_step: ckpt.next_step,
                 state: ckpt.state,
                 cond_rows: ckpt.cond_rows,
                 latent_blend: None,
@@ -629,40 +629,24 @@ async fn run_ph3_entrypoint<'r>(
     .await?;
     let denoised_rows = match sample_outcome {
         H3ImageSampleOutcome::Completed(rows) => rows,
-        H3ImageSampleOutcome::Paused {
-            next_step,
-            total_steps,
-            state,
-            refined_text,
-            cond_rows: paused_cond_rows,
-            latent_blend,
-        } => {
-            let bytes = pack_h3_image_step_checkpoint(
-                H3ImageCheckpointKind::PH3Image,
-                next_step,
-                total_steps,
+        H3ImageSampleOutcome::Paused(paused) => match finish_h3_image_paused(
+            req,
+            H3ImageCheckpointKind::PH3Image,
+            paused,
+            H3ImageResumeMeta {
                 first_step,
                 target_width,
                 target_height,
                 target_lat_h,
                 target_lat_w,
-                seq_len,
-                cond_rows,
-                &text_tags,
-                &ref_grids,
-                &state,
-                &refined_text,
-                paused_cond_rows.as_ref(),
-                latent_blend.as_ref(),
-                outpaint_mask.as_deref(),
-                raw_edit_source.as_ref(),
-            )?;
-            req.finish_paused(&bytes, next_step, total_steps)?;
-            return Err(invalid_op(
-                "p_h3_image::pause",
-                "finish_paused unexpectedly returned Ok",
-            ));
-        }
+                text_len: seq_len,
+                cond_len: cond_rows,
+                token_tags: text_tags,
+                ref_grids,
+            },
+            outpaint_mask.as_deref(),
+            raw_edit_source.as_ref(),
+        )? {},
     };
 
     let latent_5d = unpatchify_h3_target_rows(&denoised_rows, target_lat_h, target_lat_w)?;

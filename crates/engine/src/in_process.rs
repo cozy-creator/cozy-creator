@@ -1952,7 +1952,7 @@ impl InProcessMachine {
                 crate::sealed_vault::within_optional_scope(vault_scope, || {
                     crate::private_io::within(private, || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
                         let mut at = 0_u64;
-                        let mut writer = landing.writer()?;
+                        let mut writer = landing.writer();
                         let mut wrote = Ok(());
                         while let Some(chunk) = receiver.blocking_recv() {
                             if at + chunk.len() as u64 > length {

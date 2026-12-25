@@ -25,6 +25,7 @@
 pub mod aspect;
 pub mod async_mux;
 pub mod audio;
+pub mod color;
 pub mod edit_frame;
 pub mod edit_preserve;
 pub mod fit;
@@ -37,6 +38,7 @@ pub mod resize;
 #[cfg(feature = "ffmpeg")]
 pub mod splice;
 pub mod tiling;
+pub mod timeline;
 pub mod video;
 
 use thiserror::Error;
@@ -70,9 +72,11 @@ impl MediaError {
 }
 
 pub use aspect::{
-    AspectGridSpec, BINARY_MEGAPIXEL, ResolutionTier, bound_short_edge, parse_aspect_pair,
-    picture_size, resolve_standard_aspect_ratio, size_at_area, size_in_range, snap_to_multiple,
+    AspectGridSpec, BINARY_MEGAPIXEL, CanvasOrientation, ResolutionTier, bound_short_edge,
+    fit_video_canvas, parse_aspect_pair, parse_reduced_aspect_ratio, picture_size,
+    resolve_standard_aspect_ratio, size_at_area, size_in_range, snap_to_multiple,
 };
+pub use color::{ColorCorrection, correct_frame_chw_f32};
 pub use edit_frame::{
     DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy,
     PreparedEditFrame, PreparedUnpaddedOutpaint, aspect_ratio_mismatches,
@@ -101,10 +105,10 @@ pub use image::{
     composite_rgba8_over_white_in_place, decode_webp_lossless_header, decode_webp_lossless_rgba,
     encode_image_rgb, encode_image_rgba, encode_png_rgb, encode_png_rgba, encode_png_rgba_auto,
     encode_ppm_rgb, encode_webp_rgb, encode_webp_rgba, f32_chw_to_rgb_u8, f32_chw_to_rgba_u8,
-    nchw_f32_to_rgb8, plane_extrema_u8, probe_bytes, probe_file, probe_jpeg_orientation_file,
-    rgb8_to_nchw_f32, rgb8_to_nchw_imagenet, rgb8_to_nchw_neg1_1, rgb8_to_rgba8,
-    rgba8_has_transparency, rgba8_to_nchw_neg1_1, rgba8_to_rgb8, try_decode_ppm_p6,
-    write_image_rgb,
+    merge_rgb8_and_alpha_to_rgba8, nchw_f32_to_rgb8, plane_extrema_u8, probe_bytes, probe_file,
+    probe_jpeg_orientation_file, rgb8_to_nchw_f32, rgb8_to_nchw_imagenet, rgb8_to_nchw_neg1_1,
+    rgb8_to_rgba8, rgba8_has_transparency, rgba8_to_nchw_neg1_1, rgba8_to_rgb8,
+    split_rgba8_to_rgb_and_alpha, try_decode_ppm_p6, write_image_rgb,
 };
 #[cfg(feature = "ffmpeg")]
 pub use image::{
@@ -121,7 +125,7 @@ pub use mask::{
 };
 pub use async_mux::{MuxedMp4Info, verify_mux_counts};
 #[cfg(feature = "ffmpeg")]
-pub use async_mux::AsyncVideoMuxer;
+pub use async_mux::{AsyncVideoMuxer, ThreadedMp4Muxer};
 pub use audio::{AudioInput, DEFAULT_RESAMPLE_LOWPASS_FILTER_WIDTH, DEFAULT_RESAMPLE_ROLLOFF, KAISER_DEFAULT_BETA, LogMelConfig, ResampleWindow, StftPadMode, bessel_i0, decode_audio_stereo_f32, fft_radix2_in_place, fft_radix2_in_place_f64, hann_window_periodic, kaiser_sinc_filter1d, parse_wav_sample_rate, resample_waveform, resample_waveform_with_params, slaney_mel_filterbank, stft_magnitude, waveform_to_log_mel_f32};
 pub use image_ops::{CroppedFaceTile, PadCropBox, PaddedTileCropConfig, RimBackdrop, apply_inpaint_mask_rgba8, bf16_ncthw_bytes_imagenet_to_rgb8, bf16_ncthw_to_rgb8, classify_rim_backdrop, composite_feathered_tile_rgba8, crop_face_tile_with_padding, crop_rgba8, feather_mask_f32, resize_bicubic_rgb8, resize_lanczos_reflect_pad_center_crop_rgb8, thumb_psnr_db};
 pub use mux::{
@@ -146,8 +150,9 @@ pub use resize::{
     CropRegion, PadMode, PaddedReferenceRgba, RoundingMode, bilinear_interpolate_planes_f32,
     center_crop_rgb_u8, center_crop_rgba_u8, cover_crop_region, crop_rgb_u8,
     downsample_rgb8_max_pixels, fit_crop_rgba8_to_grid, fit_cropped_grid_dims,
-    fit_pad_rgba8_to_grid, fit_padded_grid_dims, fit_resize_rgba8_lanczos, pad_rgb8, pad_rgba8,
-    replicate_pad_nchw_f32, resize_area_chw_f32, resize_bicubic_interleaved_f32,
+    fit_pad_rgba8_to_grid, fit_padded_grid_dims, fit_resize_rgba8_lanczos, letterbox_rgb8,
+    pad_rgb8, pad_rgba8, replicate_pad_nchw_f32, resize_area_chw_f32,
+    resize_bicubic_interleaved_f32,
     resize_bilinear_rgb8, resize_cover_crop_bicubic_interleaved_f32,
     resize_cover_crop_lanczos3_chw_f32, resize_cover_crop_plane_u8, resize_cover_crop_rgb8,
     resize_cover_crop_rgba8, resize_lanczos3_chw_f32, resize_lanczos3_plane_u8,
@@ -156,17 +161,22 @@ pub use resize::{
 };
 pub use tiling::{
     AxisTilePlan, CausalTemporalDecodePlan, CausalTemporalEncodePlan, CausalTemporalWindow,
-    LatentStats, Rgb8FrameChunk, TileGridPlan, blend_f32, blend_temporal_windows,
-    compute_tile_ranges, concat_axis_f32, denormalize_bf16_ncthw_bytes_to_rgb8_frames,
+    LatentStats, MAX_MEDIA_RAYON_THREADS, Rgb8FrameChunk, TemporalFadeMode, TileGridPlan,
+    blend_f32, blend_temporal_windows, compute_tile_ranges, concat_axis_f32,
+    crossfade_rgb8_overlap, denormalize_bf16_ncthw_bytes_to_rgb8_frames,
     denormalize_ncthw_to_rgb8_frames, f16_bits_to_f32, f32_to_f16_bits, linear_blend_weights,
+    media_cpu_thread_budget, media_cpu_thread_budget_for, mirror_extend_slice,
     normalize_rgb8_frames_to_ncthw, pad_temporal_latents_f32, round_trip_f16_f32,
     round_trip_f16_slice, sample_posterior_f32, slice_axis_f32, split_tiles_aligned,
     stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32, temporal_blend_weights,
-    tile_spans_1d,
+    tile_feather_1d, tile_spans_1d, with_bounded_media_pool,
 };
 pub use video::{
-    DecodedResampledVideo, center_crop_rgb8_frames, extract_stereo_audio_window,
-    frames_shown, trim_stereo_audio_to_frames,
+    DecodedPackedRgb8Video, DecodedResampledVideo, DecodedRgb8Video, center_crop_rgb8_frames,
+    extract_stereo_audio_window, frames_shown, select_aac_sample_rate, trim_stereo_audio_to_frames,
 };
 #[cfg(feature = "ffmpeg")]
-pub use video::{decode_audio_file_stereo_f32, decode_video_file_resampled_rgb8};
+pub use video::{
+    decode_audio_file_stereo_f32, decode_video_file_packed_rgb8_with_audio,
+    decode_video_file_resampled_rgb8, decode_video_file_rgb8_with_audio,
+};

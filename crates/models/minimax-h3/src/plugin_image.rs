@@ -42,13 +42,13 @@ use crate::image_h3::{
     h3_image_sigmas_f32, h3_image_timesteps, pack_h3_image_latents, reference_latent_grid,
 };
 use crate::plugin_image_shared::{
-    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageResumeExpect, H3ImageSampleInput,
-    H3ImageSampleMode, H3ImageSampleOutcome, H3ImageSampleParams, VAE_DECODER_SLOT,
-    VAE_ENCODER_SLOT, apply_h3_edit_frame, build_edit_preserve_source, decode_and_finish_h3_image,
-    encode_qwen3_vl_prompt, invalid_op, open_staged_references, pack_h3_image_step_checkpoint,
-    push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
-    unpack_h3_image_step_checkpoint, unpatchify_h3_target_rows, validate_even_latent_grid,
-    validate_h3_image_resume_checkpoint,
+    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageResumeExpect, H3ImageResumeMeta,
+    H3ImageSampleInput, H3ImageSampleMode, H3ImageSampleOutcome, H3ImageSampleParams,
+    VAE_DECODER_SLOT, VAE_ENCODER_SLOT, apply_h3_edit_frame, build_edit_preserve_source,
+    decode_and_finish_h3_image, decode_h3_image_resume_checkpoint, encode_qwen3_vl_prompt,
+    finish_h3_image_paused, invalid_op, open_staged_references, push_text_tag_segments,
+    resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
+    unpatchify_h3_target_rows, validate_even_latent_grid,
 };
 use crate::ref2va::DeterministicNormalRng;
 use crate::runner::{
@@ -289,16 +289,13 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         raw_edit_source,
         sample_input,
     ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
-        let ckpt = unpack_h3_image_step_checkpoint(
-            &resume_bytes,
-            H3ImageCheckpointKind::MinimaxH3Image,
-        )?;
         let can_inherit_canvas = vae_grid == H3_IMAGE_GRID
             && !layout.references.is_empty()
             && !(norm.explicit_dimensions || norm.aspect_ratio.is_some())
             && (norm.has_edit_target || norm.edit_frame.is_some());
-        let (lat_h, lat_w) = validate_h3_image_resume_checkpoint(
-            &ckpt,
+        let (ckpt, lat_h, lat_w) = decode_h3_image_resume_checkpoint(
+            &resume_bytes,
+            H3ImageCheckpointKind::MinimaxH3Image,
             &H3ImageResumeExpect {
                 op: "minimax_h3_image::resume_checkpoint",
                 expected_first_step: 0,
@@ -335,7 +332,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             ckpt.outpaint_mask,
             ckpt.edit_source,
             H3ImageSampleInput::Resumed {
-                start_step: ckpt.meta.next_step,
+                start_step: ckpt.next_step,
                 state: ckpt.state,
                 cond_rows: ckpt.cond_rows,
                 latent_blend: ckpt.latent_blend,
@@ -560,40 +557,24 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     .await?;
     let denoised_rows = match sample_outcome {
         H3ImageSampleOutcome::Completed(rows) => rows,
-        H3ImageSampleOutcome::Paused {
-            next_step,
-            total_steps,
-            state,
-            refined_text,
-            cond_rows,
-            latent_blend,
-        } => {
-            let bytes = pack_h3_image_step_checkpoint(
-                H3ImageCheckpointKind::MinimaxH3Image,
-                next_step,
-                total_steps,
-                0,
+        H3ImageSampleOutcome::Paused(paused) => match finish_h3_image_paused(
+            req,
+            H3ImageCheckpointKind::MinimaxH3Image,
+            paused,
+            H3ImageResumeMeta {
+                first_step: 0,
                 target_width,
                 target_height,
                 target_lat_h,
                 target_lat_w,
-                text_tokens,
-                ref_row_count,
-                &token_tags,
-                &ref_even_grids,
-                &state,
-                &refined_text,
-                cond_rows.as_ref(),
-                latent_blend.as_ref(),
-                outpaint_mask.as_deref(),
-                raw_edit_source.as_ref(),
-            )?;
-            req.finish_paused(&bytes, next_step, total_steps)?;
-            return Err(invalid_op(
-                "minimax_h3_image::pause",
-                "finish_paused unexpectedly returned Ok",
-            ));
-        }
+                text_len: text_tokens,
+                cond_len: ref_row_count,
+                token_tags,
+                ref_grids: ref_even_grids,
+            },
+            outpaint_mask.as_deref(),
+            raw_edit_source.as_ref(),
+        )? {},
     };
 
     // 6. Unpatchify -> 256×256 tiled 2D `H3ViTDecoder(Image2d)` decode with 1× typed OOM retry.

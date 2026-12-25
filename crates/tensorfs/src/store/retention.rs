@@ -620,7 +620,7 @@ mod tests {
         let partial_obj = ObjectRef::of(b"cut-download-partial-payload");
         {
             let partial = store.partial(&partial_obj).unwrap();
-            partial.writer().unwrap().write_at(0, b"cut-download").unwrap();
+            partial.writer().write_at(0, b"cut-download").unwrap();
         }
         let partial_data = store.root().join("tmp").join(format!("partial-{}", partial_obj.sha256));
         let partial_journal = store.root().join("tmp").join(format!("partial-{}.held", partial_obj.sha256));

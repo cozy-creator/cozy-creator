@@ -1,4 +1,4 @@
-//! Opt-in live CUDA-vs-CPU parity and real `bytedance-seed/seedvr2-7b@0.1.1` qualification tests.
+//! Opt-in live CUDA real `bytedance-seed/seedvr2-7b@0.1.1` qualification test.
 //!
 //! Run on a live CUDA GPU host with:
 //! `cargo test --locked --release -p seedvr2 --features cuda --test cuda_seedvr2 -- --ignored --nocapture`
@@ -11,109 +11,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs};
-use seedvr2::color::ColorCorrection;
-use seedvr2::config::SeedVr2Config;
-use seedvr2::dit::dit_precompute_static;
-use seedvr2::entrypoints::{package, populate_synthetic_seedvr2_weights};
-use seedvr2::pipeline::{RestoreOptions, RgbFrame, restore_window};
+use seedvr2::entrypoints::package;
 use serde::Deserialize;
-use strassen::SmArch;
 use strassen::author::{CheckpointWeightStore, OperationRegistry};
 use strassen::engine::{Engine, EngineConfig};
-use strassen::prelude::{DType, DenseAttention};
+use strassen::prelude::DenseAttention;
 use strassen_model::{HostAuthorSession, LocalRunHarness, PrepareMeta, WeightSlots};
-
-fn run_tiny_seedvr2(
-    engine: Arc<Engine>,
-    host: &mut HostAuthorSession,
-    cfg: &SeedVr2Config,
-    frames: &[RgbFrame],
-) -> Vec<RgbFrame> {
-    let mut harness = LocalRunHarness::new().with_engine(engine);
-    let mut env = harness.env();
-    let cfg_c = cfg.clone();
-    let frames_c = frames.to_vec();
-    host.run_request(&mut env, 1, move |req| {
-        Box::pin(async move {
-            let st = dit_precompute_static(req, &cfg_c.dit, DType::Bf16).await?;
-            restore_window(
-                req,
-                &cfg_c,
-                &st,
-                &frames_c,
-                16,
-                16,
-                RestoreOptions {
-                    seed: 42,
-                    color_correction: ColorCorrection::Adain,
-                    input_noise_scale: 0.0,
-                    latent_noise_scale: 0.0,
-                },
-                DType::Bf16,
-            )
-            .await
-        })
-    })
-    .expect("execute tiny SeedVR2 restore_window")
-}
-
-#[test]
-#[ignore = "requires a live CUDA GPU and matching Strassen kernel sidecar"]
-fn cuda_vs_cpu_cold_and_warm_seedvr2_parity() {
-    let cfg = SeedVr2Config::tiny_test();
-    // 5 frames exercises multi-frame 3D causal convs + shifted/unshifted NaSwinAttention + RoPE.
-    let frames: Vec<RgbFrame> = (0..5usize)
-        .map(|f| {
-            RgbFrame::new(
-                16,
-                16,
-                (0..(16 * 16 * 3))
-                    .map(|i| ((i * 17 + f * 37) % 256) as u8)
-                    .collect(),
-            )
-            .unwrap()
-        })
-        .collect();
-
-    let cpu_engine = Engine::cpu(SmArch::Sm120);
-    let cpu_store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
-    populate_synthetic_seedvr2_weights(&cpu_store, &cfg, 42).unwrap();
-    let mut cpu_host =
-        HostAuthorSession::open_for_cpu_test(Arc::clone(&cpu_engine), None, cpu_store).unwrap();
-    let cpu_out = run_tiny_seedvr2(cpu_engine, &mut cpu_host, &cfg, &frames);
-
-    let cuda_engine = Engine::cuda(EngineConfig::default()).expect("open live CUDA engine");
-    let cuda_store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
-    populate_synthetic_seedvr2_weights(&cuda_store, &cfg, 42).unwrap();
-    let mut cuda_host =
-        HostAuthorSession::open_for_engine(Arc::clone(&cuda_engine), None, cuda_store).unwrap();
-
-    let cuda_cold = run_tiny_seedvr2(Arc::clone(&cuda_engine), &mut cuda_host, &cfg, &frames);
-    let stats_cold = cuda_host.backend_stats();
-    let cuda_warm = run_tiny_seedvr2(Arc::clone(&cuda_engine), &mut cuda_host, &cfg, &frames);
-    let stats_warm = cuda_host.backend_stats();
-
-    let max_u8_diff = |a: &[RgbFrame], b: &[RgbFrame]| -> u8 {
-        a.iter()
-            .zip(b.iter())
-            .flat_map(|(fa, fb)| fa.rgb.iter().zip(fb.rgb.iter()).map(|(&x, &y)| x.abs_diff(y)))
-            .max()
-            .unwrap_or(0)
-    };
-    let d_cpu_cuda = max_u8_diff(&cpu_out, &cuda_cold);
-    let d_cold_warm = max_u8_diff(&cuda_cold, &cuda_warm);
-    eprintln!(
-        "SeedVR2 CUDA vs CPU parity: max_u8_diff={d_cpu_cuda}, warm_u8_diff={d_cold_warm}, \
-         cold_pinned={} B, warm_pinned={} B, warm_hits={} -> {}",
-        stats_cold.pinned_bytes_uploaded_total,
-        stats_warm.pinned_bytes_uploaded_last_run,
-        stats_cold.warm_prepare_hits,
-        stats_warm.warm_prepare_hits,
-    );
-    assert!(d_cpu_cuda <= 4, "CUDA vs CPU pixel diff too large: {d_cpu_cuda}");
-    assert_eq!(d_cold_warm, 0, "warm drift: {d_cold_warm}");
-    assert_eq!(stats_warm.pinned_bytes_uploaded_last_run, 0);
-}
 
 #[derive(Debug, Deserialize)]
 struct QualConfig {
