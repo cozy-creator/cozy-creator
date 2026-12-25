@@ -3129,40 +3129,6 @@ mod tests {
         }
         assert!(ended);
 
-        let (sha2, wasm2, card2_digest, card2) = stage_pkg("acme/running", build_pkg("(loop $s (br $s))"));
-        let w2_path = dir.path().join("running.wasm");
-        let c2_path = dir.path().join("running.card.json");
-        std::fs::write(&w2_path, &wasm2).unwrap();
-        std::fs::write(&c2_path, &card2).unwrap();
-        machine
-            .put_objects(vec![
-                (sha2, wasm2.len() as u64, w2_path),
-                (card2_digest.clone(), card2.len() as u64, c2_path),
-            ])
-            .await
-            .unwrap();
-        machine
-            .submit_batch(v1::RunBatch {
-                runs: vec![v1::RunRequest {
-                    id: "pkg-running".into(),
-                    spec: v1::RunSpec {
-                        kind: v1::RunKind::Call,
-                        source: Some(v1::Source::Release(v1::Release {
-                            package: "acme/running".into(),
-                            release: "0.1.0".into(),
-                            card: card2_digest,
-                            ..Default::default()
-                        })),
-                        entrypoint: "run".into(),
-                        payload: Some(v1::Json::parse("{}").unwrap()),
-                        ..Default::default()
-                    },
-                }],
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
         // An open follower of its log, and another computer's connection that never signs in, don't keep it from stopping either.
         let _log = machine.follow_log("engine", 1, None).await.unwrap();
         host.create_pair_offer(v1::PairOfferRequest { tier: v1::PeerTier::Compute, ttl_secs: Some(300), machine_name: None }).unwrap();
@@ -3170,14 +3136,44 @@ mod tests {
         let leaf = host.live().unwrap().identity.cert_der.to_vec();
         let _connection = crate::machine::probe::connect(port, &leaf).await.expect("the listener answers");
 
+        // One that runs, and one the stop meets while it compiles.
+        let slow_to_compile = "(drop (i32.const 1))".repeat(200_000);
+        for (id, ahead) in [("running", ""), ("compiling", &*slow_to_compile)] {
+            let (sha, wasm, card_digest, card) = stage_pkg(&format!("acme/{id}"), build_pkg(&format!("{ahead} (loop $s (br $s))")));
+            let (wasm_path, card_path) = (dir.path().join(format!("{id}.wasm")), dir.path().join(format!("{id}.card.json")));
+            std::fs::write(&wasm_path, &wasm).unwrap();
+            std::fs::write(&card_path, &card).unwrap();
+            machine.put_objects(vec![(sha, wasm.len() as u64, wasm_path), (card_digest.clone(), card.len() as u64, card_path)]).await.unwrap();
+            let spec = v1::RunSpec {
+                kind: v1::RunKind::Call,
+                source: Some(v1::Source::Release(v1::Release { package: format!("acme/{id}"), release: "0.1.0".into(), card: card_digest, ..Default::default() })),
+                entrypoint: "run".into(),
+                payload: Some(v1::Json::parse("{}").unwrap()),
+                ..Default::default()
+            };
+            machine.submit_batch(v1::RunBatch { runs: vec![v1::RunRequest { id: id.into(), spec }], ..Default::default() }).await.unwrap();
+            let mut events = machine.events(id, 0).await.unwrap();
+            while !matches!(events.next().await.unwrap().unwrap().event, v1::Event::State(run) if run.state == "running") {}
+        }
+
         // Its own thread: a stop that never ends fails this test instead of hanging it.
         let (stopped, stop) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             host.shutdown();
             let _ = stopped.send(());
         });
-        assert!(stop.recv_timeout(Duration::from_secs(30)).is_ok(), "the stop still waits for the store");
-        InProcessMachine::boot_local(opts()).await.unwrap().shutdown();
+        assert!(stop.recv_timeout(Duration::from_secs(60)).is_ok(), "the stop still waits for the store");
+        let next = InProcessMachine::boot_local(opts()).await.unwrap();
+        for id in ["running", "compiling"] {
+            let mut events = next.machine().events(id, 0).await.unwrap();
+            let ended = loop {
+                if let v1::Event::Outcome(ended) = events.next().await.unwrap().unwrap().event {
+                    break ended;
+                }
+            };
+            assert_eq!(ended.reason.unwrap().code, "machine_stopped", "{id} went on until its fuel was gone");
+        }
+        next.shutdown();
     }
 
     #[tokio::test]
