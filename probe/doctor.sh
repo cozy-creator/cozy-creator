@@ -10,15 +10,18 @@ COZY_KERNEL_PINS_FILE="$w/pins.toml" cargo build --locked -p cozy --bin cozy --f
 cp target/debug/cozy "$w/new"; chmod +x "$w/old" "$w/new"
 printf '#!/bin/sh\necho "8.9, NVIDIA GeForce RTX 4090"\n' > "$w/nvidia-smi"; chmod +x "$w/nvidia-smi"
 export HOME="$w/home" PATH="$w:$PATH"
-doctor() { "$w/$1" doctor --install-gpu 2>&1 | grep -i -E "gpu|sidecar|install" || true; pkill -f "$w/$1" || true; sleep 2; }
+# The background service runs the installed cozy, so both builds take the same path, as an update leaves them.
+take() { cp "$w/$1" "$w/next"; mv "$w/next" "$w/cozy"; "$w/cozy" --version; }
+doctor() { "$w/cozy" doctor --install-gpu 2>&1 | grep -i -E "gpu|sidecar|install|calcifer  " || true; }
 show() { (cd "$S" && sha256sum libstrassen_kernels_sm89.so libcudart.so.13 | cut -c1-90; echo "stamp $(cat .cuda-runtime.sha256)"); }
-echo "== the earlier build installs"; "$w/old" --version; doctor old
+echo "== the earlier build installs"; take old; doctor
 S=$(dirname "$(find "$HOME/.cozy" -name libstrassen_kernels_sm89.so | head -1)"); echo "${S#"$w"}"; show
 echo "== its runtime becomes one of another digest"; printf x >> "$S/libcudart.so.13"; printf '%064d' 0 > "$S/.cuda-runtime.sha256"; show
-echo "== the earlier build again"; doctor old; show
-echo "== the newer build, with too little room"; "$w/new" --version; df -h --output=size,avail "$HOME" | tail -1; doctor new; show
+echo "== the earlier build again"; doctor; show
+echo "== the newer build, with too little room"; take new; df -h --output=size,avail "$HOME" | tail -1; doctor; show
 echo "left behind: $(find "$HOME/.cozy/tmp" -type f 2>/dev/null | wc -l) files; $(du -sh "$S" | cut -f1) in the folder"
 sudo mount -o remount,size=8G "$HOME"
-echo "== the newer build"; doctor new; show
-echo "== the newer build again"; t=$(date +%s); doctor new; echo "$(($(date +%s) - t)) s"; show
+echo "== the newer build"; doctor; show
+ls -l "$S" | grep LICENSE || true
+echo "== the newer build again"; t=$(date +%s); doctor; echo "$(($(date +%s) - t)) s"; show
 grep -A8 -E 'x86_64-unknown-linux-gnu' "$w/pins.toml" | grep -E "sm89|cuda-runtime|sha256" | head -40
