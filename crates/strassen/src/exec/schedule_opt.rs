@@ -2629,7 +2629,7 @@ mod tests {
                 let (q, k) = (n.rope_pos_sections(q, x[8], DIM, false, 1e4, [0; 4])?, n.rope_pos_sections(k, x[8], DIM, false, 1e4, [0; 4])?);
                 let out = n.kv_attention(
                     "attn", q, Some(k), Some(x[2]), Some(x[3]), Some(x[4]), Some(x[5]), x[6], Some(x[7]), Some(x[8]), true, HEADS, KV_HEADS, DIM,
-                    AttentionMask::Causal, None, None, None, 0, None,
+                    AttentionMask::Causal, None, None, None, 0, 0, None,
                 )?;
                 Ok(vec![out])
             })
