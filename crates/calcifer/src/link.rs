@@ -320,51 +320,6 @@ impl Link {
         Ok(self.machine.lock_vault_scope(scope).await?)
     }
 
-    /// Launches a detached sandboxed `.wasm` workflow (`WORKFLOWS_V1`).
-    pub(crate) async fn create_workflow(
-        &self,
-        req: &v1::WorkflowRequest,
-    ) -> Result<v1::WorkflowState, LinkError> {
-        Ok(self.machine.create_workflow(req).await?)
-    }
-
-    /// Lists active and recent detached `.wasm` workflows on this machine.
-    pub(crate) async fn list_workflows(&self) -> Result<v1::WorkflowList, LinkError> {
-        Ok(self.machine.list_workflows().await?)
-    }
-
-    /// Reads the current snapshot of detached `.wasm` workflow `id`.
-    pub(crate) async fn get_workflow(&self, id: &str) -> Result<v1::WorkflowState, LinkError> {
-        Ok(self.machine.get_workflow(id).await?)
-    }
-
-    /// Follows detached `.wasm` workflow `id`'s RAM-only SSE event stream after `after`.
-    pub(crate) async fn follow_workflow(
-        &self,
-        id: &str,
-        after: u64,
-    ) -> Result<Live<v1::WorkflowEvent>, LinkError> {
-        let events = self.machine.follow_workflow(id, after).await?;
-        Ok(Box::pin(events.map_err(LinkError::from)))
-    }
-
-    /// Cancels detached `.wasm` workflow `id`.
-    pub(crate) async fn cancel_workflow(&self, id: &str) -> Result<v1::WorkflowState, LinkError> {
-        Ok(self.machine.cancel_workflow(id).await?)
-    }
-
-    /// Streams `[range.0, range.1)` (or all when `range.1 <= range.0`) of emitted output `name`
-    /// of detached `.wasm` workflow `id` at revision `rev` (0: newest).
-    pub(crate) async fn read_workflow_output(
-        &self,
-        id: &str,
-        name: &str,
-        range: (u64, u64),
-        rev: u64,
-    ) -> Result<Output, LinkError> {
-        Ok(self.machine.read_workflow_output(id, name, range, rev).await?)
-    }
-
     /// Creates or extends a remote artifact lease (`POST /v1/artifacts/lease`).
     pub(crate) async fn lease_artifact(
         &self,

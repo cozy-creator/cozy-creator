@@ -571,7 +571,8 @@ struct WorkerClient {
     reused: Arc<AtomicBool>,
     /// Native constructions currently loaded in `cozy-runtime` (`constructions`/`weightless_constructions`; preserved across `Start`).
     loaded: Arc<Mutex<BTreeSet<String>>>,
-    /// `.wasm` constructions currently loaded in `cozy-runtime` (`wasm_constructions`; cleared unconditionally on every `Start`).
+    /// `.wasm` constructions currently loaded in `cozy-runtime` (`wasm_constructions`; preserved
+    /// across `Start` switches and pruned on `Release` or worker-reported cache eviction).
     wasm_loaded: Arc<Mutex<BTreeSet<String>>>,
     /// Constructions with an in-flight or unconfirmed `Release`; cleared once a FIFO `Hello`
     /// confirms absence so `EvictIdle` can retry ignored releases without keeping `loaded` stale.
@@ -3593,9 +3594,6 @@ fn run_single_rank(
         if r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()).as_ref() != Some(&start) {
             let reply = r.client.rpc_observed(&WireCommand::Start(start.clone()), None, &liveness, inbox)
                 .map_err(|err| build_worker_call_error(r, WorkerRpcPhase::Start, reused_worker, err, inbox))?;
-            // `cozy-runtime::ExecutorSession::on_start` unconditionally clears `wasm_constructions`
-            // (even on later Start errors and native switches) while keeping native `constructions`.
-            r.client.wasm_loaded.lock().unwrap_or_else(|e| e.into_inner()).clear();
             if !reply.ok {
                 *r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let err = refusal_call_error(r, WorkerRpcPhase::Start, reused_worker, &reply);
@@ -3603,6 +3601,16 @@ fn run_single_rank(
                 return Err(err);
             }
             *r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()) = Some(start);
+            if let Some(evicted) = reply
+                .fields
+                .get("evicted_wasm_constructions")
+                .and_then(serde_json::Value::as_array)
+            {
+                let mut g = r.client.wasm_loaded.lock().unwrap_or_else(|e| e.into_inner());
+                for name in evicted.iter().filter_map(serde_json::Value::as_str) {
+                    g.remove(name);
+                }
+            }
             last_reply = reply;
         }
         if let Some(ref load_tpl) = payload.load_template {
@@ -3635,7 +3643,21 @@ fn run_single_rank(
                     }
                     return Err(err);
                 }
-                loaded_set.lock().unwrap_or_else(|e| e.into_inner()).insert(payload.construction.clone());
+                {
+                    let mut g = loaded_set.lock().unwrap_or_else(|e| e.into_inner());
+                    if is_wasm {
+                        if let Some(evicted) = reply
+                            .fields
+                            .get("evicted_wasm_constructions")
+                            .and_then(serde_json::Value::as_array)
+                        {
+                            for name in evicted.iter().filter_map(serde_json::Value::as_str) {
+                                g.remove(name);
+                            }
+                        }
+                    }
+                    g.insert(payload.construction.clone());
+                }
                 resident_lease_id = attempt.commit();
                 last_reply = reply;
             }
@@ -5793,7 +5815,7 @@ mod tests {
     fn p2_restart_wasm_loaded_clear_queued_backoff_xid_guard_and_unload_liveness() {
         let g0 = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 80 * GIB }];
 
-        // 1. Re-Start keeps native constructions resident while clearing ALL wasm_loaded on every Start.
+        // 1. Re-Start keeps both native constructions and cached wasm_loaded resident across package switches.
         let sp = MockSpawner::new();
         let sched = NodeScheduler::boot(g0.clone(), PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), sp.clone()).expect("boot");
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
@@ -5807,12 +5829,12 @@ mod tests {
         assert!(submit_c2_job(&sched, 2, 1, vec![], mk("n2", "h3:app", None, "c-h3"), false).expect("n2").ok);
         assert!(submit_c2_job(&sched, 3, 1, vec![], mk("n3", "qwen:app", None, "c-qwen"), false).expect("n3").ok);
         assert!(submit_c2_job(&sched, 4, 1, vec![], mk("w1", "w1:app", Some("/pkg/a.wasm"), "c-wasm-1"), false).expect("w1").ok);
-        assert!(submit_c2_job(&sched, 5, 1, vec![], mk("w2", "w2:app", Some("/pkg/a.wasm"), "c-wasm-2"), false).expect("w2").ok);
-        assert!(submit_c2_job(&sched, 6, 1, vec![], mk("w3", "w2:app", Some("/pkg/a.wasm"), "c-wasm-1"), false).expect("w3").ok);
+        assert!(submit_c2_job(&sched, 5, 1, vec![], mk("w2", "w2:app", Some("/pkg/b.wasm"), "c-wasm-2"), false).expect("w2").ok);
+        assert!(submit_c2_job(&sched, 6, 1, vec![], mk("w3", "w1:app", Some("/pkg/a.wasm"), "c-wasm-1"), false).expect("w3").ok);
         assert!(submit_c2_job(&sched, 7, 1, vec![], mk("n4", "h3:app", None, "c-h3"), false).expect("n4").ok);
-        assert!(submit_c2_job(&sched, 8, 1, vec![], mk("w4", "w2:app", Some("/pkg/a.wasm"), "c-wasm-2"), false).expect("w4").ok);
+        assert!(submit_c2_job(&sched, 8, 1, vec![], mk("w4", "w2:app", Some("/pkg/b.wasm"), "c-wasm-2"), false).expect("w4").ok);
         let loaded_names: Vec<String> = sp.loads_seen.lock().unwrap().iter().map(|(_, _, c, _)| c.clone()).collect();
-        assert_eq!(loaded_names, vec!["c-qwen", "c-h3", "c-wasm-1", "c-wasm-2", "c-wasm-1", "c-wasm-2"]);
+        assert_eq!(loaded_names, vec!["c-qwen", "c-h3", "c-wasm-1", "c-wasm-2"]);
         sched.stop();
 
         // 2. Retryable spawn failure while a job is queued recovers via backoff instead of failing immediately,

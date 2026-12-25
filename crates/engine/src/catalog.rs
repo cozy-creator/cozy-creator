@@ -118,12 +118,14 @@ impl Catalog {
                 "This cached package installation uses the retired Python runtime and can no longer run. Retry the run to reinstall the native version.",
             ));
         };
-        let binary = native.binary();
-        if !crate::native_executor::is_executable_file(binary) {
-            return Err(invalid(&format!(
-                "native generation executor {} is not an executable file",
-                binary.display()
-            )));
+        if !native.is_in_process_wasm() {
+            let binary = native.binary();
+            if !crate::native_executor::is_executable_file(binary) {
+                return Err(invalid(&format!(
+                    "native generation executor {} is not an executable file",
+                    binary.display()
+                )));
+            }
         }
         if let Some((wasm_path, _)) = native.wasm_module() {
             let meta = fs::symlink_metadata(wasm_path).map_err(|_| {

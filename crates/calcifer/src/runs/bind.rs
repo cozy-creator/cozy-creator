@@ -2108,7 +2108,11 @@ fn validate_with_dropped(
                     problems.push(msg);
                 }
             }
-            _ => unknown_top.push(name.clone()),
+            _ => {
+                if !callable.request.open {
+                    unknown_top.push(name.clone());
+                }
+            }
         }
     }
     for field in &callable.request.fields {

@@ -12,8 +12,6 @@ from .client import (
     EventCallback,
     InputValue,
     RewriteDeltaCallback,
-    WorkflowEventCallback,
-    WorkflowsClient,
     default_holder_path,
     discover_connection,
     read_holder,
@@ -54,6 +52,7 @@ from .types import (
     LineageGuide,
     LineagePrompting,
     LineageRecommended,
+    LocalCodeRef,
     OutputItem,
     ParsedTarget,
     PrefetchResult,
@@ -69,10 +68,6 @@ from .types import (
     RunResult,
     ScopedArtifact,
     UploadedFile,
-    WorkflowEvent,
-    WorkflowOutput,
-    WorkflowState,
-    WorkflowStatus,
     normalize_target,
     parse_target,
 )
@@ -218,9 +213,36 @@ def ask_json(
     )
 
 
-def workflows(client: CozyClient | None = None) -> WorkflowsClient:
-    """Access `/v1/workflows` detached `.wasm` workflow controls."""
-    return (client if client is not None else default_client()).workflows
+def run_wasm(
+    wasm: str | Path | bytes,
+    inputs: Mapping[str, object] | None = None,
+    *,
+    entrypoint: str = "run",
+    name: str | None = None,
+    project: str | None = None,
+    on: str | Sequence[str] | None = None,
+    hub: str | None = None,
+    idempotency_key: str | None = None,
+    wait: bool = True,
+    on_event: EventCallback | None = None,
+    timeout: float | None = None,
+    **kwargs: InputValue,
+) -> RunResult:
+    """Upload a compiled `cozy:package@0.3.0` `.wasm` module and execute it on `/v1/runs`."""
+    return default_client().run_wasm(
+        wasm,
+        inputs,
+        entrypoint=entrypoint,
+        name=name,
+        project=project,
+        on=on,
+        hub=hub,
+        idempotency_key=idempotency_key,
+        wait=wait,
+        on_event=on_event,
+        timeout=timeout,
+        **kwargs,
+    )
 
 
 def rewrite(
@@ -352,6 +374,7 @@ __all__ = [
     "LineageGuide",
     "LineagePrompting",
     "LineageRecommended",
+    "LocalCodeRef",
     "MODEL_SPECS",
     "MediaInput",
     "ModelOutputKind",
@@ -378,12 +401,6 @@ __all__ = [
     "ScopedArtifact",
     "SseFrame",
     "UploadedFile",
-    "WorkflowEvent",
-    "WorkflowEventCallback",
-    "WorkflowOutput",
-    "WorkflowState",
-    "WorkflowStatus",
-    "WorkflowsClient",
     "__version__",
     "ask_json",
     "call_batch",
@@ -406,5 +423,5 @@ __all__ = [
     "rewrite",
     "route",
     "run",
-    "workflows",
+    "run_wasm",
 ]

@@ -160,7 +160,7 @@ Detailed references:
 ## Sandboxed `.wasm` Packages & Workflow SDKs
 
 Custom multi-step workflows run inside Cozy's `#![forbid(unsafe_code)]` Wasmtime Component Model sandbox
-(`crates/cozy-wasm-host`, WIT worlds `cozy:plugin@0.2.0`, `cozy:workflow@0.2.0`, `cozy:media@0.2.0`) with
+(`crates/cozy-wasm-host`, WIT worlds `cozy:package@0.3.0`, `cozy:media@0.2.0`) with
 no ambient filesystem, network, or process access:
 
 - **Rust SDK (`crates/cozy-sdk`):** Dual-target native HTTP/2 and `wasm32-wasip2` — see [examples/hero-shot-workflow](examples/hero-shot-workflow).

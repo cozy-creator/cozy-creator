@@ -499,6 +499,57 @@ pub(crate) fn shown(log: &[stored::RunProduct], product: &stored::RunProduct) ->
 /// The product bytes held by the execution journal.
 pub(crate) fn encode(product: &stored::RunProduct) -> Vec<u8> { crate::stored::encode(product) }
 
+/// Retain raw bytes and journal one `SET` run product immediately for an in-process `.wasm`
+/// `emit-output` / `write-output` call (works even for ad-hoc `.wasm` packages without declared
+/// `result.fields`).
+pub(crate) fn publish_bytes(
+    engine: &Engine,
+    actor: &str,
+    run_id: &str,
+    request_id: &str,
+    output_name: &str,
+    media_type: &str,
+    bytes: &[u8],
+) -> io::Result<(ObjectRef, u64)> {
+    let object = ObjectRef::of(bytes);
+    let named = format!(
+        "cozy.product/1\0{}\0{}\0{}",
+        engine.workspace_id(),
+        request_id,
+        object.sha256
+    );
+    let owner = format!("sha256:{}", sha256::hex(&sha256::digest(named.as_bytes())));
+    let mut cursor = io::Cursor::new(bytes);
+    let source = retain(engine, actor, run_id, &owner, &mut cursor, &object)?;
+    let content = stored::Ref {
+        digest: unhex(&object.sha256)?,
+        length: object.length,
+    };
+    let product = stored::RunProduct {
+        output: output_name.to_owned(),
+        op: stored::RunProductOp::Set as i32,
+        media_type: media_type.to_owned(),
+        content: Some(content),
+        source: Some(source),
+        ..Default::default()
+    };
+    let sequence = engine.append_product(run_id, |prior| {
+        let prior = prior.iter().map(decode).collect::<io::Result<Vec<_>>>()?;
+        if prior
+            .iter()
+            .rev()
+            .find(|p| p.output == product.output && p.op == product.op)
+            .is_some_and(|current| {
+                current.content == product.content && current.checkpoint == product.checkpoint
+            })
+        {
+            return Ok(None);
+        }
+        Ok(Some(encode(&product)))
+    })?;
+    Ok((object, sequence))
+}
+
 #[cfg(test)]
 mod pin_regression_tests {
     use super::*;

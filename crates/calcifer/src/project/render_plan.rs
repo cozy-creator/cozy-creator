@@ -322,6 +322,8 @@ fn plan_target(
         local(asking, folder, i, &mut target, full);
     } else if api::calcifer::tool::is_auto(&target.tool) {
         auto_target(asking, i, frame, full, &mut target);
+    } else if let Some(refused) = crate::runs::removed_model(&target.tool) {
+        target.blockers.push(refused.into_message());
     } else if !asking.doc.assets[i].hollow {
         match catalog.package(&target.tool) {
             Some((package, card)) => {
