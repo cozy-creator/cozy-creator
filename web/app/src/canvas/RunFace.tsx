@@ -109,6 +109,9 @@ const ENDS = ["canceling", "canceled", "failed", "result"]
 const steady = new Map<string, { face: Face; key: string; run?: number; next?: { key: string; since: number } }>()
 const steadyKey = (slot: string, project?: string | null) => `${project ?? ""}\0${slot}`
 
+/** The slot of a box's face; one that says its wait whole and a take's run have their own, as the board steadies the box's meanwhile. */
+export const faceSlot = (name: string, whole = false, later?: number) => whole ? `${name}\0whole` : later === undefined ? name : `${name}\0${later}`
+
 /** Clears all cached steady-face entries for a project (called on vault lock / project retirement). */
 export function clearSteady(project: string) {
   const prefix = `${project}\0`
@@ -252,7 +255,7 @@ export function RunFace({ view, name, number, whole = false, above = false }: { 
   useSignal(store.ahead)
   // Its clock ticks while it has an estimate or live elapsed time across any active phase.
   const now = useNow(run !== undefined && (leftOf(run) !== undefined || !settled(run) || run.status === "completed"))
-  const slot = later ? `${name}\0${number}` : name
+  const slot = faceSlot(name, whole, later ? number : undefined)
   const face = faceOf({ view, run, machine, on, installing: installing?.operation, installingOn: installing?.machine, waits: waits && !on ? waits : undefined, ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: isRenderCanceling(view), whole, boxOf: (n) => store.boxOfRun(n), slot, project: store.projectId })
   // A phase held back is drawn once it has lasted, though nothing else changes by then.
   const settles = faceSettles(slot, store.projectId)
