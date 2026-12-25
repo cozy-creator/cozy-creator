@@ -586,12 +586,13 @@ where
 /// waits for its successor's 0.8 GB: [`provision_local`] replaces it, and the start of a machine without jobs. One that lacks a part
 /// ([`missing_cudnn_part`]) counts as missing.
 fn is_earlier_cuda_runtime(dirs: &SidecarDirs, target: &str, pins: &KernelPinsReport) -> bool {
-    let pin = pins
-        .pins
-        .iter()
-        .find(|p| p.target == target && p.sm == CUDA_RUNTIME_PIN_SM && is_valid_sha256_hex(&p.sha256));
     let installed = fs::read_to_string(dirs.lib_dir.join(CUDA_RUNTIME_STAMP));
-    matches!((pin, installed), (Some(pin), Ok(installed)) if !installed.trim().eq_ignore_ascii_case(&pin.sha256))
+    matches!((cuda_runtime_pin(pins, target), installed), (Some(pin), Ok(installed)) if !installed.trim().eq_ignore_ascii_case(&pin.sha256))
+}
+
+/// The CUDA runtime this build downloads. A build without pins has none.
+fn cuda_runtime_pin<'a>(pins: &'a KernelPinsReport, target: &str) -> Option<&'a strassen_kernels::pins::OwnedKernelPin> {
+    pins.pins.iter().find(|p| p.target == target && p.sm == CUDA_RUNTIME_PIN_SM && is_valid_sha256_hex(&p.sha256))
 }
 
 fn find_existing_file(dirs: &[&Path], name: &str) -> Option<PathBuf> {
@@ -1072,7 +1073,7 @@ where
         }
         return Err(ProvisionError::new(
             "unpinned_kernel_missing",
-            "unpinned local build: install CUDA 13 runtime, cuBLAS, NVRTC and cuDNN 9 on the loader path, or install a release `cozy` binary",
+            "unpinned local build, which downloads none: install a build of GitHub's (`cozy update --rc`), or CUDA 13 runtime, cuBLAS, NVRTC and cuDNN 9 on the loader path",
         ));
     }
     let stamp = dirs.lib_dir.join(CUDA_RUNTIME_STAMP);
@@ -1354,9 +1355,13 @@ fn why_runtime(missing: &[String]) -> String {
     }
 }
 
-fn incomplete_cudnn(part: &str, failed: Option<&ProvisionError>) -> String {
+/// Why no executor may start on the CUDA runtime that is here, in words a person reads: cuDNN lacks a part and what this build
+/// would download didn't arrive. A build without pins has nothing to download, so it goes on with what is here.
+fn refused_runtime(dirs: &SidecarDirs, target: &str, pins: &KernelPinsReport, failed: Option<&ProvisionError>) -> Option<String> {
+    cuda_runtime_pin(pins, target)?;
+    let part = missing_cudnn_part(&dirs.all_lib_dirs(), target)?;
     let failed = failed.map(|err| format!(", and downloading them failed ({err})")).unwrap_or_default();
-    format!("NVIDIA's libraries on this machine are incomplete: {part} is missing{failed}. Run `cozy doctor --install-gpu`.")
+    Some(format!("NVIDIA's libraries on this machine are incomplete: {part} is missing{failed}. Run `cozy doctor --install-gpu`."))
 }
 
 /// Entrypoint called during Engine boot after GPU discovery (both local machines and remote rentals).
@@ -1373,7 +1378,7 @@ fn incomplete_cudnn(part: &str, failed: Option<&ProvisionError>) -> String {
 ///   Strassen digest cache on swap.
 /// - With `replace_earlier_runtime` an earlier CUDA runtime of ours is replaced too. If that fails it stays, and the next
 ///   start tries again.
-/// - Refuses, in words a person reads, when the runtime lacks a part attention needs and its download failed.
+/// - Refuses when the runtime lacks a part attention needs and its download failed ([`refused_runtime`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_on_boot(
     paths: &Paths,
@@ -1551,7 +1556,8 @@ pub(crate) fn ensure_on_boot(
             Err(err) => {
                 tracing::warn!(
                     target: crate::config::MACHINE,
-                    "CUDA runtime provisioning skipped (offline or unavailable): {err}"
+                    "CUDA runtime provisioning skipped (offline or unavailable), {}: {err}",
+                    why_runtime(&initial.missing_runtime_items)
                 );
                 runtime_err = Some(err);
             }
@@ -1563,8 +1569,8 @@ pub(crate) fn ensure_on_boot(
         updates.invalidate_strassen_sha256();
     }
 
-    if let Some(part) = missing_cudnn_part(&dirs.all_lib_dirs(), release::TARGET) {
-        return Err(incomplete_cudnn(part, runtime_err.as_ref()));
+    if let Some(why) = refused_runtime(&dirs, release::TARGET, &pins, runtime_err.as_ref()) {
+        return Err(why);
     }
 
     // Fail closed: NEVER return a sidecar directory containing a missing, digest-mismatched,
@@ -2491,31 +2497,29 @@ mod tests {
             provision_cuda_runtime(target, &backend, &pins, false, None, false, &dirs, &tmp.path().join("staging"), transport, |_, _| Ok(()))
         };
         let offline = run(&MockTransport::new()).unwrap_err();
-        let refused = incomplete_cudnn(part, Some(&offline));
+        let refused = refused_runtime(&dirs, target, &pins, Some(&offline)).unwrap();
         assert!(refused.contains(part) && refused.contains(&offline.to_string()) && refused.contains("cozy doctor --install-gpu"), "{refused}");
         let online = MockTransport::new();
         online.set_blob(url, bundle);
         run(&online).unwrap();
         assert!(missing().is_empty());
+        assert_eq!(refused_runtime(&dirs, target, &pins, None), None);
         assert_eq!(fs::read(own.join("libcudnn.so.9")).unwrap(), b"new");
         // With none in Cozy's own folders the system's counts, as before.
         assert_eq!(missing_cudnn_part(&[tmp.path()], target), None);
     }
 
-    /// Through the start and the executor's own check. A test's build has no pins, so the download fails as it does offline.
+    /// A test's build has no pins, like one compiled on a developer's computer: the start goes on with the earlier package. What a
+    /// start with pins refuses, the executor's own check refuses too, until the part is there.
     #[test]
     #[cfg(any(target_os = "linux", windows))]
-    fn no_executor_starts_on_a_runtime_without_cudnns_part() {
+    fn a_start_refuses_a_runtime_only_if_it_has_a_better_one() {
         let tmp = tempfile::tempdir().unwrap();
         let (engine_dir, own) = (tmp.path().join("engine"), tmp.path().join("own"));
         for dir in [&engine_dir.join("update"), &own] {
             fs::create_dir_all(dir).unwrap();
         }
-        let (cudnn, part) = match cfg!(windows) {
-            true => ("cudnn64_9.dll", "cudnn_engines_tensor_ir64_9.dll"),
-            false => ("libcudnn.so.9", "libcudnn_engines_tensor_ir.so.9"),
-        };
-        fs::write(own.join(cudnn), b"earlier").unwrap();
+        fs::write(own.join(if cfg!(windows) { "cudnn64_9.dll" } else { "libcudnn.so.9" }), b"earlier").unwrap();
         let engine = crate::execution::Engine::open(&engine_dir, crate::storage::open(&tmp.path().join("store")).unwrap()).unwrap();
         let paths = Paths::new(&engine_dir, tmp.path()).with_strassen_dirs(own.clone(), own.clone());
         let updates = Updates::open(paths.clone(), engine, None, None).unwrap();
@@ -2523,13 +2527,11 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let downloads: Downloads = Arc::new(|_| {});
 
-        let start = ensure_on_boot(&paths, &home, &updates, &gpus, runtime.handle(), false, false, false, &downloads);
-        let refused = start.unwrap_err();
-        assert!(refused.contains(part) && refused.contains("downloading them failed") && refused.contains("cozy doctor --install-gpu"), "{refused}");
+        assert!(ensure_on_boot(&paths, &home, &updates, &gpus, runtime.handle(), false, false, false, &downloads).is_ok());
+        let refused = "NVIDIA's libraries on this machine are incomplete".to_owned();
         let healer = SidecarHealer::new(paths, home, updates, gpus, runtime.handle().clone(), false, false, downloads, Some(refused.clone())).unwrap();
         assert_eq!(healer.ensure_ready().unwrap_err(), refused);
-        // With the part it isn't refused any more. The card's kernels are missing here still.
-        fs::write(own.join(part), b"now").unwrap();
+        // Its next attempt decides anew. The card's kernels are missing here still.
         assert!(!healer.heal_after_error("libstrassen_kernels_sm89: missing"));
         assert_eq!(healer.ensure_ready(), Ok(None));
     }
