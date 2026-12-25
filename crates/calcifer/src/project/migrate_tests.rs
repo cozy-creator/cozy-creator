@@ -252,6 +252,16 @@ async fn a_new_project_is_whole_when_it_is_named() {
     let failed = new_database_with(&dir, format::starter(), |_, _| Err(Error::new(Kind::Conflict, "project_code_conflict", "taken")));
     assert_eq!(failed.unwrap_err().code, "project_code_conflict");
     assert_eq!(files(), [""; 0]);
+    // Nor when it can't be named; one that was there before stays.
+    std::fs::create_dir(dir.join(db::DB)).unwrap();
+    assert_eq!(new_database_with(&dir, format::starter(), |_, _| Ok(())).unwrap_err().code, "project_io");
+    assert_eq!(files(), [db::DB]);
+    std::fs::remove_dir(dir.join(db::DB)).unwrap();
+    let left = dir.join("project.db.new");
+    std::fs::write(&left, "left").unwrap();
+    assert_eq!(new_database_with(&dir, format::starter(), |_, _| Ok(())).unwrap_err().code, "project_db_exists");
+    assert_eq!(std::fs::read(&left).unwrap(), b"left");
+    std::fs::remove_file(left).unwrap();
 
     let made = made_new(&api, &dir, "night_film", true).unwrap();
     assert!(files().iter().all(|name| !name.contains(".new")), "{:?}", files());

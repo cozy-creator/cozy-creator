@@ -2009,10 +2009,16 @@ fn new_database_with(dir: &FsPath, mut written: written::Written, identified: im
     written.stamp_vocab();
     let part = dir.join(format!("{}.new", db::DB));
     let creation=keyed::claimed();
-    let mut conn = db::create_with_key(&part, &db::Stored { written: written.into(), ..Default::default() }, &[], &[],creation.as_ref())?;
-    // One that couldn't be finished goes: the folder can be tried again.
-    identified(&mut conn, &part).and_then(|()| db::whole(conn, &part)).inspect_err(|_| drop(std::fs::remove_file(&part)))?;
-    std::fs::rename(&part, dir.join(db::DB)).map_err(|e| Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't set up a project in {}: {e}.", dir.display())))?;
+    let io = |e: std::io::Error| Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't set up a project in {}: {e}.", dir.display()));
+    let made = db::create_with_key(&part, &db::Stored { written: written.into(), ..Default::default() }, &[], &[], creation.as_ref())
+        .and_then(|mut conn| identified(&mut conn, &part).and_then(|()| db::whole(conn, &part)))
+        .and_then(|()| std::fs::rename(&part, dir.join(db::DB)).map_err(io));
+    // One that couldn't be finished goes, so the folder can be tried again. One that was there before isn't this one's to remove.
+    made.inspect_err(|error| if error.code != "project_db_exists" {
+        for end in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(dir.join(format!("{}.new{end}", db::DB)));
+        }
+    })?;
     platform::durable::sync_dir(dir).map_err(|e| Error::new(Kind::Unavailable, "project_io", e.to_string()))
 }
 
