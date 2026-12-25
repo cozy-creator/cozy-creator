@@ -567,7 +567,7 @@ fn said_openly(engine: &crate::execution::Engine, run: &str) -> bool {
     !engine.is_zero_trace() && current().is_none() && matches!(engine.private_storage(run), Ok(None))
 }
 
-/// `what` of run `run` failed: the log has the error's text, or of a project's run its `kind`, and that run's own history the text.
+/// `what` of run `run` failed: the log has the error's text, or of a project's run its `kind`, and its root's own history the text.
 pub(crate) fn failed(engine: &crate::execution::Engine, run: &str, what: &'static str, error: &io::Error) {
     if said_openly(engine, run) {
         tracing::warn!(run, "{what}: {error}");
@@ -575,7 +575,7 @@ pub(crate) fn failed(engine: &crate::execution::Engine, run: &str, what: &'stati
         tracing::warn!(run, "{what}: {}", kind(error));
         // While its records take no write, a line for them would only wait in memory.
         if crate::journal::waits_for(error).is_none() {
-            let _ = engine.append_log(run, "warn", &format!("{what}: {error}"));
+            let _ = engine.append_warning(run, &format!("{what}: {error}"));
         }
     }
 }
@@ -587,7 +587,7 @@ pub(crate) fn warning(engine: &crate::execution::Engine, run: &str, detail: impl
         tracing::warn!(run, "{detail}");
     } else {
         tracing::warn!(run, "execution warning; open the authorized run history for details");
-        let _ = engine.append_log(run, "warn", &detail.to_string());
+        let _ = engine.append_warning(run, &detail.to_string());
     }
 }
 

@@ -4845,7 +4845,10 @@ mod tests {
     fn the_log_says_a_projects_error_by_its_kind() {
         use tracing_subscriber::layer::SubscriberExt as _;
         let (dir, engine, project, was, beside) = a_project_to_move();
-        let theirs = goes_in(&engine, "theirs", &project_open(&project, &was, 1));
+        let in_theirs = project_open(&project, &was, 1);
+        let theirs = goes_in(&engine, "theirs", &in_theirs);
+        let call = Invocation { parent: theirs.clone(), entrypoint: "upscale".into(), local_private: Some(in_theirs), ..Default::default() };
+        let call = engine.accept_child("actor", "theirs/0", "sha256:call", call, &engine.get(&theirs).unwrap(), None).unwrap().0.id;
         let accepting = crate::journal::Accepting { id: "free", digest: "sha256:a", invocation: Invocation::default(), objects: &[], spec: b"{}" };
         let free = engine.accept_runs("actor", vec![accepting], true).unwrap().remove(0).unwrap().0.id;
 
@@ -4858,6 +4861,7 @@ mod tests {
         let logs = dir.path().join("logs");
         tracing::subscriber::with_default(tracing_subscriber::registry().with(crate::config::log_layer(&logs).unwrap()), || {
             crate::private_io::failed(&engine, &theirs, "its size", &io::Error::other(format!("no room in {}", was.display())));
+            crate::private_io::failed(&engine, &call, "its scratch", &io::Error::other(format!("no room in {}", was.display())));
             crate::private_io::failed(&engine, &free, "its size", &io::Error::other("no room in the machine's own folder"));
             crate::private_io::admit(&engine, &storage, &marker.token, "actor").unwrap();
         });
@@ -4867,6 +4871,7 @@ mod tests {
         assert!(said.contains("a project's records couldn't be opened: ") && said.contains("(SQLite error "), "{said}");
         let kept: String = engine.logs(&theirs).unwrap().iter().map(|line| String::from_utf8_lossy(&line.product).into_owned()).collect();
         assert!(kept.contains(&format!("its size: no room in {}", was.display())), "the run's own history has it all: {kept}");
+        assert!(kept.contains(&format!("upscale: its scratch: no room in {}", was.display())), "and what fails for a call of it: {kept}");
         assert!(!said.contains(was.parent().unwrap().to_str().unwrap()), "{said}");
     }
 
