@@ -26,7 +26,6 @@ pub(crate) mod precision_plan;
 pub(crate) mod bench;
 pub(crate) mod compare;
 pub(crate) mod list_models;
-pub(crate) mod prompt_expander;
 pub(crate) mod run;
 pub(crate) mod score;
 
@@ -87,7 +86,7 @@ impl SuiteArgs {
     }
 }
 
-/// Shared VLM judge arguments used by `score`, `bench` and `prompt-expander`.
+/// Shared VLM judge arguments used by `score` and `bench`.
 #[derive(Debug, Args)]
 pub(crate) struct VlmBackendArgs {
     /// OpenAI-compatible judge endpoint run separately, e.g. stock `llama-server` at `http://127.0.0.1:8080/v1`.
@@ -139,7 +138,7 @@ impl VlmBackendArgs {
     }
 }
 
-/// Shared native Strassen CLIP-I / DINOv2 scorer weights used by `score` and `prompt-expander`.
+/// Shared native Strassen CLIP-I / DINOv2 scorer weights used by `score` and `bench`.
 #[derive(Debug, Args)]
 pub(crate) struct NativeScorerArgs {
     /// Path to native Strassen CLIP vision `.safetensors` weights (enables CLIP-I).

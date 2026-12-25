@@ -35,13 +35,6 @@ enum Commands {
     Score(cmd::score::ScoreArgs),
     /// Compare a baseline and candidate `scores.json` report for regressions & CI release gates.
     Compare(cmd::compare::CompareArgs),
-    /// 3-Arm Prompt-Expander Benchmark (#4457, #4543): compare Arm 1 (Raw draft) vs Arm 2 (Official PE)
-    /// vs Arm 3 (Calcifer's universal Qwen-4) across Track 1 (T2I), Track 2 (Image-Edit),
-    /// and Track 3 (Image-Reference), emitting JSON + side-by-side HTML + Markdown reports with
-    /// GenEval, DPG-Bench (presence + absence), OCR, GEdit-Bench, DINOv2-I, and
-    /// position-swap de-biased Bradley-Terry Elo (95% bootstrap CIs).
-    #[command(name = "prompt-expander", visible_alias = "pe-bench")]
-    PromptExpander(cmd::prompt_expander::PromptExpanderArgs),
     /// General-purpose cached benchmark & checking system (`rc`, `seed-cache`, `status`, `run`, `kernel-sweep`, `report`, `serve`).
     Bench(cmd::bench::BenchArgs),
     /// Minimize worst relative weight error under a measured tensor payload budget.
@@ -55,7 +48,6 @@ impl Commands {
             Self::Run(args) => args.run(),
             Self::Score(args) => args.run(),
             Self::Compare(args) => args.run(),
-            Self::PromptExpander(args) => args.run(),
             Self::Bench(args) => args.run(),
             Self::PrecisionPlan(args) => args.run(),
         }
@@ -81,129 +73,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use cmd::prompt_expander::create_unique_temp_project_dir;
     use cozy_eval::manifest::EvalTrack;
-
-    #[test]
-    fn prompt_expander_retired_bypass_flags_fail_loudly() {
-        let dir = tempfile::tempdir().unwrap();
-        let results = dir.path().join("results");
-        let out = dir.path().join("out");
-        let override_file = dir.path().join("profiles.json");
-        fs::write(&override_file, "{}").unwrap();
-        let override_str = override_file.to_string_lossy().into_owned();
-
-        let retired_cases = [
-            ("--rewriter-url", "http://127.0.0.1:9999"),
-            ("--rewriter-api-key", "secret"),
-            ("--rewriter-machine", "gpu-pod"),
-            ("--rewriter-target", "qwen4/ask"),
-            ("--rewriter-model", "some/model@0.1.0"),
-            ("--rewriter-lane", "q4_k_m"),
-            ("--profile-overrides", override_str.as_str()),
-        ];
-
-        for (flag, val) in retired_cases {
-            let cli = Cli::try_parse_from([
-                "cozy-eval",
-                "prompt-expander",
-                "--dry-run",
-                "--models",
-                "qwen-image-2",
-                "--results-dir",
-                results.to_str().unwrap(),
-                "--out-dir",
-                out.to_str().unwrap(),
-                flag,
-                val,
-            ])
-            .unwrap_or_else(|e| panic!("expected retired flag {flag} to parse: {e}"));
-
-            let Err(err) = run_cli_with(cli) else {
-                panic!("{flag} must fail loudly");
-            };
-            let msg = err.to_string();
-            assert!(
-                msg.contains(flag) && msg.contains("retired"),
-                "unexpected error for {flag}: {msg}"
-            );
-        }
-    }
-
-    #[test]
-    fn prompt_expander_omitted_project_dir_uses_unique_temp_dir_with_raii_cleanup() {
-        let dir = tempfile::tempdir().unwrap();
-        let results = dir.path().join("results");
-        let out = dir.path().join("out");
-
-        let g1 = create_unique_temp_project_dir(Some("1/4")).unwrap();
-        let p1 = g1.path().to_path_buf();
-        assert!(p1.is_dir());
-        assert!(
-            p1.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .contains("_s1of4_")
-        );
-        let g2 = create_unique_temp_project_dir(Some("2/4")).unwrap();
-        assert_ne!(p1, g2.path());
-        drop(g1);
-        drop(g2);
-        assert!(
-            !p1.exists(),
-            "TempDir guard must clean up scratch dir on drop"
-        );
-
-        let corpus_path = dir.path().join("corpus.json");
-        let fixture_corpus = cozy_eval::prompt_expander::PromptExpanderCorpus {
-            schema_version: cozy_eval::prompt_expander::PROMPT_EXPANDER_SCHEMA_VERSION,
-            corpus_name: "main-temp-dir-smoke".to_owned(),
-            description: "Minimal inline CLI unit-test fixture".to_owned(),
-            items: vec![cozy_eval::prompt_expander::PromptExpanderItem {
-                id: "pe_temp_dir_smoke".to_owned(),
-                track: EvalTrack::TextToImage,
-                category: "terse_draft".to_owned(),
-                draft_prompt: "rainy neon ramen alley".to_owned(),
-                intent_plain: "A rainy neon ramen alley.".to_owned(),
-                reference: None,
-                extra_references: Vec::new(),
-                aspect_ratio: Some("1:1".to_owned()),
-                duration_s: None,
-                expect_audio: false,
-                seed: 4201,
-                is_human: false,
-                expect_scene_change: false,
-                expected_text: Vec::new(),
-                expected_checks: Vec::new(),
-                dialect_tags: Vec::new(),
-                dpg_questions: Vec::new(),
-                geneval_constraints: Vec::new(),
-                absence_checks: Vec::new(),
-                forbid_unsolicited_text: false,
-            }],
-        };
-        fixture_corpus.save_to_path(&corpus_path).unwrap();
-
-        let cli = Cli::try_parse_from([
-            "cozy-eval",
-            "prompt-expander",
-            "--corpus-file",
-            corpus_path.to_str().unwrap(),
-            "--dry-run",
-            "--skip-judge",
-            "--models",
-            "qwen-image-2",
-            "--items",
-            "pe_temp_dir_smoke",
-            "--results-dir",
-            results.to_str().unwrap(),
-            "--out-dir",
-            out.to_str().unwrap(),
-        ])
-        .unwrap();
-        run_cli_with(cli).unwrap();
-        assert!(out.join("prompt_expander_report.json").is_file());
-    }
 
     #[test]
     fn score_command_rejects_tampered_output_and_accepts_verified_or_legacy_meta() {
