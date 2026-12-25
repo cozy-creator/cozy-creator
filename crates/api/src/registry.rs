@@ -15,10 +15,6 @@ use crate::{interface::Interface, names::ROOT};
 /// Format identifier emitted by `cozy __cozy_runtime --describe`.
 pub const DESCRIBE_FORMAT: &str = "cozy.describe/1";
 
-fn is_zero_u64(n: &u64) -> bool {
-    *n == 0
-}
-
 /// Normalize a package identifier (`flux.3-klein`, `_/flux.3-klein`, `_/flux.3-klein@0.1.0`)
 /// into canonical lowercase `org/name`.
 pub fn normalize_package(raw: &str) -> String {
@@ -87,12 +83,6 @@ pub struct Entry {
     /// Application entrypoint (`flux_3_klein:app`, `wasm:app`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub application: String,
-    /// Monotonic card revision within the declared release.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub revision: u64,
-    /// RFC 3339 UTC timestamp when this declaration was last updated.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub updated_at: String,
     /// Source of this package (`builtin` runtime binary digest or `.wasm` module digest).
     pub source: Source,
     /// Verified `cozy.package/1` interface JSON (with 16-hex `schema_hash` on registered ops).
@@ -300,32 +290,12 @@ impl Registry {
                     ));
                 }
             };
-            let revision = match pkg_obj.get("revision") {
-                None | Some(Value::Null) => 0,
-                Some(v) => v.as_u64().ok_or_else(|| {
-                    format!(
-                        "{DESCRIBE_FORMAT} package `{package}` `revision` must be an unsigned integer"
-                    )
-                })?,
-            };
-            let updated_at = match pkg_obj.get("updated_at") {
-                None | Some(Value::Null) => String::new(),
-                Some(Value::String(s)) => s.trim().to_owned(),
-                Some(_) => {
-                    return Err(format!(
-                        "{DESCRIBE_FORMAT} package `{package}` `updated_at` must be a string"
-                    ));
-                }
-            };
-
             validate_and_normalize_interface_hashes(&package, &mut interface)?;
 
             entries.push(Entry {
                 package,
                 aliases,
                 application,
-                revision,
-                updated_at,
                 source: Source::Builtin {
                     digest: digest.clone(),
                 },
@@ -434,8 +404,6 @@ mod tests {
                 {
                     "aliases": ["_/qwen-4"],
                     "application": "qwen4:app",
-                    "revision": 2,
-                    "updated_at": "2026-12-22T00:00:00Z",
                     "interface": {
                         "format": "cozy.package/1",
                         "package": "_/qwen4",
@@ -449,8 +417,6 @@ mod tests {
                 {
                     "aliases": ["_/flux-3-klein", "flux.3-klein"],
                     "application": "flux_3_klein:app",
-                    "revision": 3,
-                    "updated_at": "2026-12-22T00:00:00Z",
                     "interface": {
                         "format": "cozy.package/1",
                         "package": "_/flux.3-klein",

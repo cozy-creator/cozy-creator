@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex, Weak},
 };
 
-use crate::{project_objects::Records, storage::Store};
+use crate::{execution::Engine, project_objects::Records, storage::Store};
 use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
 use platform::durable::create_dir_below;
 use sha2::{Digest, Sha256};
@@ -19,6 +19,8 @@ pub(crate) const AREA: &str = ".vault-machine";
 
 struct Verified {
     descriptor: LocalPrivateStorage,
+    /// The engines `admit` has opened it for: one that stops and the next may be in one process. Locked while it does.
+    open: Mutex<Vec<Weak<Engine>>>,
     actor: String,
     token_hash: [u8; 32],
     store: Mutex<Option<Arc<Store>>>,
@@ -211,33 +213,44 @@ pub(crate) fn register(
     if digest(&present.token) != token_hash {
         return Err(denied());
     }
-    let mut all = VERIFIED.lock().unwrap();
-    if let Some(old) = all.get(&descriptor.project_id) {
-        if old.actor != actor {
-            return Err(denied());
+    let project = &descriptor.project_id;
+    let mut earlier: Option<Looked> = None;
+    loop {
+        let mut all = VERIFIED.lock().unwrap();
+        if let Some(old) = all.get(project) {
+            if old.actor != actor {
+                return Err(denied());
+            }
+            if old.descriptor == *descriptor && old.token_hash == token_hash {
+                return Ok(false);
+            }
         }
-        if old.descriptor == *descriptor && old.token_hash == token_hash {
-            return Ok(false);
-        }
-        if holds(&old.descriptor, &old.token_hash) {
+        // Its earlier folder may never answer: looked at with the list free, and again if the project was opened or closed since.
+        let Some(earlier) = earlier.take().filter(|earlier| earlier.current(&all, project)) else {
+            drop(all);
+            earlier = Some(look(project));
+            continue;
+        };
+        if earlier.held {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 "close the previous private execution scope before replacing it",
             ));
         }
+        all.insert(
+            project.clone(),
+            Arc::new(Verified {
+                descriptor: descriptor.clone(),
+                open: Mutex::default(),
+                actor: actor.to_owned(),
+                token_hash,
+                store: Mutex::new(None),
+                records: Mutex::new(None),
+                roots: Mutex::default(),
+            }),
+        );
+        return Ok(true);
     }
-    all.insert(
-        descriptor.project_id.clone(),
-        Arc::new(Verified {
-            descriptor: descriptor.clone(),
-            actor: actor.to_owned(),
-            token_hash,
-            store: Mutex::new(None),
-            records: Mutex::new(None),
-            roots: Mutex::default(),
-        }),
-    );
-    Ok(true)
 }
 
 /// Resolve a verified current mount for a current or retained historical descriptor.
@@ -305,13 +318,50 @@ pub(crate) fn records(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Record
 
 /// `register`, with the project's records open once it returns, here where no lock of the machine's journal is held: an earlier
 /// build's files move into them now (`private_journal::adopt_files`). If they can't be opened, the run that needs them says why.
-pub(crate) fn admit(descriptor: &LocalPrivateStorage, token: &str, actor: &str) -> io::Result<bool> {
-    let fresh = register(descriptor, token, actor)?;
-    let scope = VERIFIED.lock().unwrap().get(&descriptor.project_id).cloned();
-    if let Some(Err(error)) = scope.map(|scope| scope.records()) {
-        tracing::warn!("a project's records couldn't be opened: {error}");
+///
+/// If it has unfinished runs here, no other program writes to its records before they go on (`Records::keep`). While one does the
+/// project isn't open, and the next request opens it. Answers whether that is new to `engine`, which then takes up those runs.
+pub(crate) fn admit(engine: &Arc<Engine>, descriptor: &LocalPrivateStorage, token: &str, actor: &str) -> io::Result<bool> {
+    let unfinished = || engine.read_journal(|journal| journal.private_active(&descriptor.project_id));
+    loop {
+        register(descriptor, token, actor)?;
+        let now = || VERIFIED.lock().unwrap().get(&descriptor.project_id).cloned();
+        let Some(scope) = now() else { continue };
+        // Whoever asks for the project as it opens waits here for what comes of that, and tries again if it didn't open.
+        let mut open = scope.open.lock().unwrap();
+        if !now().is_some_and(|now| Arc::ptr_eq(&now, &scope)) {
+            continue;
+        }
+        let fresh = !open.iter().any(|by| by.as_ptr() == Arc::as_ptr(engine));
+        let keep = |records: Arc<Records>| {
+            if fresh {
+                if unfinished()? { records.keep()?; }
+                // Its last run may have ended, and let go, just before there was anything to let go.
+                if !unfinished()? { records.let_go(); }
+            }
+            Ok(())
+        };
+        if let Err(error) = scope.records().and_then(keep) {
+            if fresh && crate::project_objects::held_open(&error) {
+                VERIFIED.lock().unwrap().retain(|_, now| !Arc::ptr_eq(now, &scope));
+                return Err(error);
+            }
+            tracing::warn!("a project's records couldn't be opened: {error}");
+        }
+        if fresh {
+            open.retain(|by| by.strong_count() > 0);
+            open.push(Arc::downgrade(engine));
+        }
+        return Ok(fresh);
     }
-    Ok(fresh)
+}
+
+/// The project has no unfinished run here any more (`Journal::rested`).
+pub(crate) fn let_go(project_id: &str) {
+    let scope = VERIFIED.lock().unwrap().get(project_id).cloned();
+    if let Some(records) = scope.and_then(|scope| scope.records.lock().unwrap().clone()) {
+        records.let_go();
+    }
 }
 
 pub(crate) fn retain(
@@ -330,6 +380,13 @@ pub(crate) struct Looked {
     pub(crate) held: bool,
 }
 
+impl Looked {
+    /// Whether the project is still open in the scope it was looked at in, or still in none.
+    fn current(&self, all: &HashMap<String, Arc<Verified>>, project_id: &str) -> bool {
+        all.get(project_id).map(Arc::as_ptr) == self.scope.as_ref().map(Weak::as_ptr)
+    }
+}
+
 /// Whether `project_id` is open here, in a folder that still holds it. The folder may never answer: never asked with a lock held.
 pub(crate) fn look(project_id: &str) -> Looked {
     let open = VERIFIED.lock().unwrap().get(project_id).map(|scope| (Arc::downgrade(scope), scope.descriptor.clone(), scope.token_hash));
@@ -343,7 +400,7 @@ pub(crate) fn look(project_id: &str) -> Looked {
 /// it was opened since: answered false.
 pub(crate) fn forget(project_id: &str, looked: &Looked) -> bool {
     let mut all = VERIFIED.lock().unwrap();
-    if looked.held || all.get(project_id).map(Arc::as_ptr) != looked.scope.as_ref().map(Weak::as_ptr) {
+    if looked.held || !looked.current(&all, project_id) {
         return false;
     }
     let gone = all.remove(project_id);
@@ -474,16 +531,6 @@ pub(crate) fn unscoped_key(key: &str) -> String {
     }
 }
 
-/// A cache produced while reading private source is private too. The public object/model
-/// store never uses this selector.
-pub(crate) fn cache_root(ordinary: PathBuf, name: &str) -> io::Result<PathBuf> {
-    let Some(scope) = current() else { return Ok(ordinary) };
-    let area = root(&scope)?;
-    let path = area.join(name);
-    create_dir_below(&area, &path)?;
-    Ok(path)
-}
-
 /// All currently verified live private project scopes (for background lease expiry sweeps).
 pub(crate) fn verified_scopes() -> Vec<LocalPrivateStorage> {
     VERIFIED
@@ -492,27 +539,6 @@ pub(crate) fn verified_scopes() -> Vec<LocalPrivateStorage> {
         .values()
         .map(|value| value.descriptor.clone())
         .collect()
-}
-
-/// Private generations are resolved only from verified live mounts. Background engine
-/// reads have no HTTP task scope, so they may locate an already-authorized generation;
-/// admissions and metadata authorization still require the explicit request namespace.
-pub(crate) fn generation_path(identity: &str) -> io::Result<Option<PathBuf>> {
-    if let Some(scope) = current() {
-        let path = root(&scope)?.join("generations").join(identity);
-        return Ok(path.is_dir().then_some(path));
-    }
-    let scopes: Vec<_> = VERIFIED.lock().unwrap().values().map(|value| value.descriptor.clone()).collect();
-    let mut found = None;
-    for scope in scopes {
-        let Ok(root) = root(&scope) else { continue };
-        let path = root.join("generations").join(identity);
-        if path.is_dir() {
-            if found.is_some() { return Err(io::Error::new(io::ErrorKind::InvalidData, "private generation identity is ambiguous")); }
-            found = Some(path);
-        }
-    }
-    Ok(found)
 }
 
 /// Global machine logs keep only opaque run identity for protected (or unresolved)

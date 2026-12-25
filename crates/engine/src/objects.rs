@@ -86,7 +86,7 @@ impl From<io::Error> for Refused {
                 locked: Some(locked.clone()),
             };
         }
-        refused("object_storage_failed", error.to_string())
+        refused(if crate::project_objects::held_open(&error) { "file_held" } else { "object_storage_failed" }, error.to_string())
     }
 }
 
@@ -1628,7 +1628,7 @@ pub(crate) fn refusal(code: &str, message: impl Into<String>) -> api::error::Err
         "output_save_forbidden" => api::error::Error::forbidden(code, message),
         "run_id_conflict" | "object_in_use" => api::error::Error::conflict(code, message),
         "machine_disk_full" => api::error::Error::capacity(code, message),
-        "object_storage_failed" | "machine_released" | "machine_updating" => {
+        "object_storage_failed" | "file_held" | "machine_released" | "machine_updating" => {
             api::error::Error::unavailable(code, message)
         }
         c if c.starts_with("invalid") || c.starts_with("object_") => {

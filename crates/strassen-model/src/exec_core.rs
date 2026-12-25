@@ -77,7 +77,7 @@ impl ResidencyAtomics {
             Ordering::Release,
         );
         self.host_ram_tier_in_use.store(
-            sess.tensor_store().host_ram_tier_bytes() > 0,
+            sess.tensor_store().host_ram_tier_bytes() > 0 || sess.backend().keeps_experts_in_ram(),
             Ordering::Release,
         );
     }
@@ -486,6 +486,11 @@ pub(crate) fn build_live_backend(
     Ok(backend)
 }
 
+/// What [`reclaim_idle_session`] could give back now: nothing while the session runs.
+pub(crate) fn idle_session_bytes(session: &Mutex<AuthorSession>, residency: &ResidencyAtomics) -> usize {
+    session.try_lock().map_or(0, |_| residency.total_gpu_bytes() as usize)
+}
+
 /// Non-blocking idle-session reclaim callback invoked from `varena::HookPriority::WarmCache`.
 ///
 /// Uses `try_lock` so active execution paths never recursively deadlock; `DeviceBuf` drops
@@ -659,11 +664,12 @@ impl ExecHostCore {
     pub(crate) fn register_reclaim_hook(&self, tag: &str) -> WarmCacheReclaimGuard {
         let dev = self.engine.device_ordinal();
         let weak_sess = Arc::downgrade(&self.session);
+        let est_sess = weak_sess.clone();
         let est_res = Arc::clone(&self.residency);
         let reclaim_res = Arc::clone(&self.residency);
         self.engine.register_warm_cache_reclaim_hook(
             format!("gpu{dev}:{tag}"),
-            move || est_res.total_gpu_bytes() as usize,
+            move || est_sess.upgrade().map_or(0, |sess| idle_session_bytes(&sess, &est_res)),
             move |target_bytes| {
                 let Some(sess_arc) = weak_sess.upgrade() else {
                     return 0;
@@ -714,10 +720,11 @@ impl ExecHostCore {
     }
 
     /// Whether this host keeps anything in host RAM besides GPU residency (`cr-514`):
-    /// offloaded chat prefix state, mounted LoRA adapters, or baked adapter weights.
+    /// offloaded chat prefix state, the experts of a mixture, mounted LoRA adapters, or baked adapter weights.
     pub fn keeps_host_ram(&self) -> bool {
         let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         session.tensor_store().host_ram_tier_bytes() > 0
+            || session.backend().keeps_experts_in_ram()
             || !self.store.adapter_names().is_empty()
             || self.baked_cache.stats().current_bytes > 0
     }

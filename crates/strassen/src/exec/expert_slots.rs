@@ -5,9 +5,12 @@
 //! what it lacks with two kernels, inside the captured graph (`csrc/custom/moe_expert_slots.cu`). A prompt can pick more
 //! experts than there are slots, so the table is read back and the prompt planned here, by the same rule, in waves.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
-use super::graph::{FfnAct, MoeExpertWeights, WeightEncoding, WeightRef};
+use super::graph::{FfnAct, GraphFingerprint, MoeExpertWeights, OpGraph, WeightEncoding, WeightRef};
+use super::planner::VMM_PAGE_GRANULARITY_BYTES;
 
 /// Words before a table's lists: the step, the slots, the copies the last step planned, and all copies and picks so far.
 pub(crate) const HEADER: usize = 16;
@@ -23,6 +26,25 @@ const MAX_EXPERTS: usize = 1024;
 
 /// In the key of a layer's room on the card, between the weights' own key and the number of slots.
 pub(crate) const ROOM: &str = "::experts/";
+
+/// Which of a model's mixtures keep only some experts on the card: the first `layers`, with `slots` each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SlotLayers {
+    pub layers: usize,
+    pub slots: usize,
+}
+
+impl SlotLayers {
+    /// `slots` for every mixture.
+    pub fn every(slots: usize) -> Self {
+        Self { layers: usize::MAX, slots }
+    }
+
+    /// The slots of mixture `layer` with its `experts`; `None` if it stays whole.
+    pub(crate) fn of(self, layer: usize, experts: usize) -> Option<usize> {
+        (layer < self.layers && self.slots < experts).then_some(self.slots)
+    }
+}
 
 /// The slots of one mixture layer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -76,9 +98,16 @@ impl ExpertSlots {
             .fold(16, |a, b| a / gcd(a, b) * b);
         let stride = parts.iter().sum::<u64>().next_multiple_of(unit);
         let (slot, key) = w.up_proj.scoped_cache_key();
-        let bytes = table_bytes(experts) + stride * count as u64;
-        let room = WeightRef::new(slot, format!("{key}{ROOM}{count}"), bytes, w.up_proj.encoding);
-        Ok(Self { count, parts, stride, room })
+        let room = WeightRef::new(slot, format!("{key}{ROOM}0"), table_bytes(experts), w.up_proj.encoding);
+        Ok(Self { count: 0, parts, stride, room }.with_count(count))
+    }
+
+    /// The same layer with another number of slots.
+    pub(crate) fn with_count(&self, count: usize) -> Self {
+        let key = self.room.key.split_once(ROOM).map_or("", |(weights, _)| weights);
+        let bytes = self.first() + self.stride * count as u64;
+        let room = WeightRef::new(self.room.slot.clone(), format!("{key}{ROOM}{count}"), bytes, self.room.encoding);
+        Self { count, room, ..self.clone() }
     }
 
     /// Where the slots begin in the room.
@@ -89,6 +118,220 @@ impl ExpertSlots {
 
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// A mixture layer whose experts can leave the card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExpertLayer {
+    pub experts: usize,
+    pub top_k: usize,
+    pub weights: MoeExpertWeights,
+    /// Its slots, of whatever number.
+    pub slots: ExpertSlots,
+}
+
+impl ExpertLayer {
+    /// The fewest slots it gets by itself: a tenth of the experts, the smallest share measured (97 tokens/s against 182
+    /// with all on the card, `qwen4-35b-a3b` on an RTX 5090), and what two tokens can pick.
+    fn fewest(&self) -> usize {
+        self.experts.div_ceil(10).max(2 * self.top_k).min(self.experts)
+    }
+
+    /// What it takes on the card with `slots`, or with all its experts, in whole pages.
+    fn bytes(&self, slots: Option<usize>) -> u64 {
+        let bytes = match slots {
+            Some(count) => self.slots.first() + self.slots.stride * count as u64,
+            None => self.weights.parts().map(|w| w.bytes).sum(),
+        };
+        bytes.next_multiple_of(VMM_PAGE_GRANULARITY_BYTES)
+    }
+
+    /// What all its experts take in RAM.
+    pub(crate) fn bytes_in_ram(&self) -> u64 {
+        self.slots.stride * self.experts as u64
+    }
+}
+
+/// How much of the card there is for a language model.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExpertLimits {
+    /// All it may hold.
+    pub held: u64,
+    /// What the planner lets a step take with its weights. The state of the chats isn't in that.
+    pub planned: u64,
+}
+
+/// Left free when slots are chosen, so that a growing chat rarely changes them: some 15,000 tokens of `qwen4-35b-a3b`.
+/// While all experts are on the card less is enough, as nothing of them takes RAM then.
+const SPARE_BYTES: u64 = 512 << 20;
+const SPARE_BYTES_WITH_ALL: u64 = 128 << 20;
+
+/// What expert slots were chosen for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExpertFitted {
+    /// A step of this kind.
+    pub step: bool,
+    pub draft_head: bool,
+}
+
+/// What a loaded language model needs on the card, over all kinds of steps it has run, and which experts that leaves room
+/// for. It belongs to the model, not to a chat.
+///
+/// As few layers as will do get slots, for half their experts: a megabyte freed there costs a token the least time, less
+/// than a quarter of what it costs with nearly all experts of every layer on the card, and the other layers need no RAM.
+/// Only when every layer has slots, or RAM is short, are there fewer than half.
+#[derive(Debug, Default)]
+pub(crate) struct ExpertFit {
+    pub layers: Vec<ExpertLayer>,
+    /// The revision of the weights and of their adapters.
+    pub weights: (u64, u64),
+    /// The weights that stay, the draft head's too, by their key.
+    pub stays: BTreeMap<(String, String), u64>,
+    /// The largest arena, scratches and outputs of any step; each is kept for the others.
+    pub step: [u64; 4],
+    /// The most that the plan of a step counts beside the experts.
+    pub plan: u64,
+    /// The kinds of steps that are counted.
+    pub seen: BTreeSet<GraphFingerprint>,
+    pub draft_head: bool,
+    /// Whether any of the model's weights were on the card when it was last looked at.
+    pub loaded: bool,
+    /// `None` for all experts, or for a card that is too small for the fewest.
+    pub slots: Option<SlotLayers>,
+    chosen: bool,
+    /// Whether all experts, or those in the slots, are on the card, rather than streamed with their layers.
+    pub resident: bool,
+    /// What the running chat kept when it was last looked at.
+    state: u64,
+    /// What steps needed beyond all that is counted.
+    uncounted: u64,
+    /// The first layers whose experts RAM could be page-locked for, once it couldn't be for all that should have left.
+    ram_for: Option<usize>,
+}
+
+impl ExpertFit {
+    pub(crate) fn of(layers: Vec<ExpertLayer>, weights: (u64, u64)) -> Self {
+        Self { layers, weights, ..Self::default() }
+    }
+
+    /// Whether it is that of the model in this weight slot, as it is now.
+    pub(crate) fn is_of(&self, slot: &str, weights: (u64, u64)) -> bool {
+        self.weights == weights && self.layers.first().is_some_and(|layer| layer.weights.up_proj.slot == slot)
+    }
+
+    /// Counts a kind of step, of which `step` is the arena, the scratches and the outputs.
+    pub(crate) fn count(&mut self, graph: &OpGraph, step: [u64; 4], draft_head: bool) {
+        self.step = std::array::from_fn(|i| self.step[i].max(step[i]));
+        // A draft head keeps all its experts on the card.
+        let stay = graph.weight_bytes(draft_head);
+        if !draft_head {
+            // A plan counts each block in whole pages, and not what the step returns.
+            let pages = (graph.blocks.len() as u64 + 1) * VMM_PAGE_GRANULARITY_BYTES;
+            self.plan = self.plan.max(stay.values().sum::<u64>() + step[..3].iter().sum::<u64>() + pages);
+        }
+        self.stays.extend(stay);
+        self.draft_head |= draft_head;
+        self.seen.insert(graph.fingerprint);
+    }
+
+    fn taken(&self) -> u64 {
+        self.stays.values().sum::<u64>() + self.step.iter().sum::<u64>() + self.state + self.uncounted
+    }
+
+    fn bytes(&self, slots: Option<SlotLayers>) -> u64 {
+        let layers = self.layers.iter().enumerate();
+        layers.map(|(i, layer)| layer.bytes(slots.and_then(|s| s.of(i, layer.experts)))).sum()
+    }
+
+    /// Whether the experts in `slots`, or all, fit with `spare` bytes left. The plans need less of it: no state grows there.
+    fn fits(&self, limits: ExpertLimits, slots: Option<SlotLayers>, spare: u64) -> bool {
+        let more = self.bytes(slots) + spare.min(SPARE_BYTES_WITH_ALL);
+        self.taken() + self.bytes(slots) + spare <= limits.held && self.plan + self.uncounted + more <= limits.planned
+    }
+
+    fn fewest(&self) -> usize {
+        self.layers.iter().map(ExpertLayer::fewest).max().unwrap_or(0)
+    }
+
+    /// Chooses the slots if that hasn't been done yet, or if what is needed no longer fits, or if experts can come back
+    /// because so much more is free than a choice leaves that the next one won't undo it. `state` is what the running chat
+    /// keeps; `ram` finds page-locked memory for the experts of the layers it is given. True if they changed.
+    pub(crate) fn choose(&mut self, limits: ExpertLimits, state: u64, ram: impl FnMut(&[ExpertLayer]) -> bool) -> bool {
+        self.state = state;
+        let come_back = self.slots.is_some() && self.fits(limits, self.slots, 3 * SPARE_BYTES);
+        if self.chosen && !come_back && self.fits(limits, self.slots, 0) {
+            // Also if they were streamed while there was too little room for them.
+            self.resident = true;
+            return false;
+        }
+        let slots = match self.fits(limits, None, SPARE_BYTES_WITH_ALL) {
+            true => None,
+            false => self.slots_that_fit(limits, ram),
+        };
+        self.resident = slots.is_some() || self.fits(limits, None, 0);
+        self.chosen = true;
+        std::mem::replace(&mut self.slots, slots) != slots
+    }
+
+    fn slots_that_fit(&self, limits: ExpertLimits, mut ram: impl FnMut(&[ExpertLayer]) -> bool) -> Option<SlotLayers> {
+        let (all, fewest) = (self.layers.len(), self.fewest());
+        let half = self.layers.iter().map(|layer| layer.experts / 2).max()?.max(fewest);
+        let fits = |layers, slots| self.fits(limits, Some(SlotLayers { layers, slots }), SPARE_BYTES);
+        let needed = (1..=all).find(|&layers| fits(layers, half)).unwrap_or(all).min(self.ram_for.unwrap_or(all));
+        // Idle weights make way for the experts in RAM, so it is asked for only what the card has room for.
+        let mut layers = (1..=needed).rev().take_while(|&layers| fits(layers, fewest));
+        let layers = layers.find(|&layers| ram(&self.layers[..layers]))?;
+        (fewest..=half).rev().find(|&slots| fits(layers, slots)).map(|slots| SlotLayers { layers, slots })
+    }
+
+    /// Whether experts can make way for a step of this kind before any weight has to.
+    pub(crate) fn can_make_way(&self, step: &GraphFingerprint) -> bool {
+        self.resident && !self.layers.is_empty() && self.seen.contains(step)
+    }
+
+    /// Chooses again after a step found less memory than was counted on: on the card, or in RAM, where the experts of the
+    /// first `in_ram` layers are. If there can't be fewer, the weights have to leave with their layers. False if they had
+    /// to already: then another attempt is no use.
+    pub(crate) fn choose_fewer(
+        &mut self,
+        limits: ExpertLimits,
+        in_ram: Option<usize>,
+        ram: impl FnMut(&[ExpertLayer]) -> bool,
+    ) -> bool {
+        if self.layers.is_empty() || !self.resident {
+            return false;
+        }
+        if in_ram.is_some() {
+            (self.ram_for, self.chosen) = (in_ram, false);
+        } else if self.fits(limits, self.slots, 0) {
+            // Otherwise the limits have fallen since, by what another program took, and may rise again.
+            let held = limits.held.saturating_sub(self.taken() + self.bytes(self.slots));
+            let planned = limits.planned.saturating_sub(self.plan + self.uncounted + self.bytes(self.slots));
+            self.uncounted += held.min(planned) + SPARE_BYTES / 2;
+        }
+        if !self.choose(limits, self.state, ram) {
+            (self.slots, self.resident) = (None, false);
+        }
+        true
+    }
+
+    /// How each layer keeps its experts: in these slots, or all on the card.
+    pub(crate) fn kept(&self) -> Vec<(&ExpertLayer, Option<ExpertSlots>)> {
+        let slots = |i, layer: &ExpertLayer| Some(layer.slots.with_count(self.slots?.of(i, layer.experts)?));
+        self.layers.iter().enumerate().map(|(i, layer)| (layer, slots(i, layer))).collect()
+    }
+
+    /// What more the experts would leave free with the fewest slots, if `ram` bytes can be page-locked for them in all.
+    pub(crate) fn can_leave(&self, ram: u64) -> u64 {
+        if !self.resident {
+            return 0;
+        }
+        let now = self.slots.map_or(0, |s| s.layers);
+        let in_ram = |layers| self.layers.iter().take(layers).map(ExpertLayer::bytes_in_ram).sum::<u64>();
+        let most = self.ram_for.unwrap_or(self.layers.len()).max(now);
+        let layers = (now..=most).rev().find(|&layers| layers == now || in_ram(layers) <= ram).unwrap_or(now);
+        self.bytes(self.slots).saturating_sub(self.bytes(Some(SlotLayers { layers, slots: self.fewest() })))
+    }
 }
 
 fn table_bytes(experts: usize) -> u64 {
@@ -222,11 +465,12 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::author::llm::AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES;
     use crate::author::{CheckpointWeightStore, Net};
     use crate::exec::check::verify_schedule;
     use crate::exec::graph::{DType, Moe, MoeKeys, OpGraph, Router, TensorDesc};
     use crate::exec::kernels::ExecTarget;
-    use crate::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+    use crate::exec::planner::{HardwareBudget, compile_plan_ladder_prepared, resident_step_bytes};
 
     pub(crate) const EXPERTS: usize = 64;
     pub(crate) const TOP_K: usize = 2;
@@ -297,7 +541,7 @@ pub(crate) mod tests {
     #[test]
     fn the_plan_has_room_for_the_slots_and_not_for_all_experts() {
         let whole = graph(&mixture(), 1);
-        let slots = whole.clone().with_expert_slots(8).unwrap();
+        let slots = whole.clone().with_expert_slots(SlotLayers::every(8)).unwrap();
         // 36,864 bytes each of gate and up, 53,760 of down, to the next multiple of lcm(16, 144, 210).
         let (table, stride) = (1536, 131_040);
         let (_, (room, ..)) = slots.expert_rooms().into_iter().next().unwrap();
@@ -314,8 +558,147 @@ pub(crate) mod tests {
         };
         assert!(peak(&slots) + (4 << 20) < peak(&whole));
 
-        assert_eq!(whole.clone().with_expert_slots(EXPERTS).unwrap(), whole);
-        assert!(whole.with_expert_slots(1).is_err(), "a token uses two");
+        // What seems to fit has to fit for the planner too, or it refuses the step.
+        let mut fit = ExpertFit::of(whole.expert_layers(), (0, 0));
+        let ladder = compile_plan_ladder_prepared(&whole, ExecTarget::Sm120, &budget(), |_, _| Ok(1 << 20)).unwrap();
+        fit.count(&whole, resident_step_bytes(&whole, &ladder).unwrap(), false);
+        for (graph, slots) in [(&whole, None), (&slots, Some(SlotLayers::every(8)))] {
+            let counted = fit.plan + fit.bytes(slots);
+            assert!((peak(graph)..peak(graph) + (8 << 20)).contains(&counted), "{counted} for {}", peak(graph));
+        }
+
+        assert_eq!(whole.clone().with_expert_slots(SlotLayers::every(EXPERTS)).unwrap(), whole);
+        assert!(whole.with_expert_slots(SlotLayers::every(1)).is_err(), "a token uses two");
+    }
+
+    /// About `qwen4-35b-a3b` at 4 bits: 40 layers of 256 experts, 22.4 GiB with its other weights.
+    fn qwen4() -> ExpertFit {
+        const STRIDE: u64 = 1_905_120;
+        let part = |key: &str| WeightRef::new("model", key, 256 * STRIDE / 3, WeightEncoding::GgmlQ4K);
+        let weights = MoeExpertWeights { gate_proj: Some(part("gate")), up_proj: part("up"), down_proj: part("down") };
+        let room = WeightRef::new("model", format!("up{ROOM}0"), table_bytes(256), WeightEncoding::GgmlQ4K);
+        let slots = ExpertSlots { count: 0, parts: [STRIDE / 3; 3], stride: STRIDE, room };
+        let layer = ExpertLayer { experts: 256, top_k: 8, weights, slots };
+        let stays = BTreeMap::from([(("model".into(), "all but the experts".into()), 4 * GIB)]);
+        let step = [200 << 20, 0, 60 << 20, 0];
+        ExpertFit { stays, step, plan: 4 * GIB + (260 << 20), ..ExpertFit::of(vec![layer; 40], (0, 0)) }
+    }
+    const GIB: u64 = 1 << 30;
+    /// All experts of a layer.
+    const LAYER: u64 = 256 * 1_905_120;
+
+    /// A card of this size of which plans may use all.
+    fn card_of(held: u64) -> ExpertLimits {
+        ExpertLimits { held, planned: held }
+    }
+
+    /// Page-locked RAM for the experts of so many layers.
+    fn ram_for(layers: usize) -> impl FnMut(&[ExpertLayer]) -> bool {
+        move |of| of.len() <= layers
+    }
+
+    #[test]
+    fn as_many_experts_stay_as_fit() {
+        let chosen = |limits: ExpertLimits, state, ram| {
+            let mut fit = qwen4();
+            fit.choose(limits, state, ram_for(ram));
+            let held = limits.held.saturating_sub(4 * GIB + (260 << 20) + state + fit.bytes(fit.slots));
+            let planned = limits.planned.saturating_sub(4 * GIB + (260 << 20) + fit.bytes(fit.slots));
+            let left = held.min(planned + SPARE_BYTES - SPARE_BYTES_WITH_ALL);
+            assert!(fit.slots.is_none() || (SPARE_BYTES..SPARE_BYTES + (240 << 20)).contains(&left), "{left} left");
+            assert_eq!(fit.kept().iter().filter(|(_, slots)| slots.is_some()).count(), fit.slots.map_or(0, |s| s.layers));
+            fit.slots.map(|s| (s.layers, s.slots))
+        };
+        assert_eq!(chosen(card_of(32 * GIB), GIB, 40), None, "everything fits");
+        assert_eq!(chosen(card_of(23 * GIB), GIB / 4, 40), None, "everything fits, but for a long chat");
+        assert_eq!(chosen(card_of(23 * GIB), GIB / 2, 40), Some((3, 128)), "three layers make room for it");
+        assert_eq!(chosen(card_of(15 * GIB), GIB / 4, 40), Some((37, 128)));
+        assert_eq!(chosen(card_of(15 * GIB), 4 * GIB, 40), Some((40, 86)), "a chat's state goes before experts");
+        assert_eq!(chosen(card_of(6 * GIB), GIB / 4, 40), None, "not even a tenth fits: layers are streamed");
+        assert_eq!(chosen(card_of(15 * GIB), GIB / 4, 30), Some((30, 101)), "RAM for the experts of 30 layers");
+        assert_eq!(chosen(card_of(15 * GIB), GIB / 4, 0), None, "no page-locked RAM");
+    }
+
+    /// The planner keeps back up to 1.5 GiB of the card. Without its limit all experts would seem to fit, and every plan
+    /// would be refused.
+    #[test]
+    fn the_experts_fit_what_the_planner_lets_a_step_take() {
+        let limits = ExpertLimits { held: 24 * GIB, planned: 22 * GIB + GIB / 2 };
+        let mut fit = qwen4();
+        assert!(fit.choose(limits, GIB / 4, ram_for(40)));
+        let slots = fit.slots.unwrap();
+        assert!(slots.layers < 10 && fit.plan + fit.bytes(fit.slots) <= limits.planned, "{slots:?}");
+        assert!(!fit.choose(limits, GIB, ram_for(0)), "the planner doesn't count what a chat keeps");
+        // Another request is given less.
+        let less = ExpertLimits { planned: 20 * GIB, ..limits };
+        assert!(fit.choose(less, GIB, ram_for(40)) && fit.plan + fit.bytes(fit.slots) <= less.planned);
+    }
+
+    #[test]
+    fn slots_change_only_when_they_have_to() {
+        let (mut fit, card) = (qwen4(), card_of(23 * GIB));
+        assert!(!fit.choose(card, GIB / 4, |_| unreachable!()));
+        // The chat grows, and shorter ones have their turns.
+        for state in [GIB / 3, 0, GIB / 4] {
+            assert!(!fit.choose(card, state, |_| unreachable!()), "{state}");
+        }
+        assert!(fit.choose(card, 5 * GIB / 8, |of| of.len() == 3));
+        assert!(!fit.choose(card, GIB, |_| unreachable!()));
+        assert!(fit.choose(card, 5 * GIB / 4, |of| of.len() == 6));
+        assert_eq!(fit.slots, Some(SlotLayers { layers: 6, slots: 128 }));
+        // Then a short one: all experts come back, and stay while both take turns, until the long one needs the room.
+        assert!(!fit.choose(card, 3 * GIB / 4, |_| unreachable!()));
+        assert!(fit.choose(card, GIB / 4, |_| unreachable!()) && fit.slots.is_none());
+        assert!(!fit.choose(card, GIB / 3, |_| unreachable!()));
+        assert!(fit.choose(card, 5 * GIB / 4, |of| of.len() == 6));
+
+        // The draft head comes, then another program.
+        fit.stays.insert(("model".into(), "head".into()), GIB);
+        assert!(fit.choose(card, GIB, ram_for(40)));
+        let left = fit.can_leave(32 * GIB);
+        assert!(fit.can_leave(8 * GIB) < left);
+        assert!(fit.choose_fewer(card, None, ram_for(40)) && fit.can_leave(32 * GIB) < left);
+        while fit.choose_fewer(card, None, ram_for(40)) {}
+        assert_eq!((fit.slots, fit.resident), (None, false), "in the end layers are streamed");
+    }
+
+    /// Fails if a passing shortage costs experts, or the draft head, for as long as the model is loaded.
+    #[test]
+    fn experts_come_back_after_another_program_had_the_room() {
+        // As `DraftPolicy::Auto` chooses: experts can make the room that isn't free.
+        let drafts = |fit: &ExpertFit, card: ExpertLimits| {
+            let free = card.held.saturating_sub(fit.taken() + fit.bytes(fit.slots));
+            assert!(free < AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES);
+            free + fit.can_leave(32 * GIB) >= AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES
+        };
+        for all in [true, false] {
+            let (mut fit, card, state) = (qwen4(), card_of(if all { 23 } else { 21 } * GIB), GIB / 4);
+            fit.choose(card, state, ram_for(40));
+            let before = fit.slots;
+            assert!(before.is_none() == all && drafts(&fit, card));
+            for (less, some) in [(17 * GIB, true), (6 * GIB, false)] {
+                assert!(fit.choose_fewer(card_of(less), None, ram_for(40)));
+                assert!(fit.slots.is_some() == some && fit.resident == some);
+                assert!(some || !drafts(&fit, card_of(less)), "streamed layers have no experts to give");
+                fit.choose(card, state, ram_for(40));
+                assert_eq!((fit.slots, fit.resident), (before, true), "{less}");
+                assert!(drafts(&fit, card), "{less}");
+            }
+        }
+    }
+
+    /// `ram` says there is enough, and then it can't be page-locked. The same choice again would fail for ever.
+    #[test]
+    fn layers_without_ram_for_their_experts_are_streamed() {
+        let (mut fit, card) = (qwen4(), card_of(15 * GIB));
+        assert!(fit.choose(card, GIB / 4, ram_for(40)));
+        assert!(fit.choose_fewer(card, Some(30), ram_for(40)), "30 layers' were locked");
+        assert_eq!(fit.slots, Some(SlotLayers { layers: 30, slots: 101 }));
+        assert!(!fit.choose(card, GIB / 4, |_| unreachable!()));
+        assert!(fit.choose_fewer(card, Some(0), ram_for(40)));
+        assert_eq!((fit.slots, fit.resident), (None, false));
+        assert!(!fit.choose(card, GIB / 3, |_| unreachable!()), "and not asked for with every chat that grows");
+        assert!(!fit.choose_fewer(card, Some(0), ram_for(40)));
     }
 
     /// What the card does with a step: the table changes, the copies run, the products read the slots.

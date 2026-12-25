@@ -36,6 +36,12 @@ pub(crate) struct Generation {
     pub environment: String,
 }
 impl Generation {
+    /// Whether it's one of Cozy's built-ins, not a `.wasm` package under such a name. Its number is this Cozy's, whichever one
+    /// installed it.
+    pub(crate) fn builtin(&self) -> bool {
+        api::builtins::is_builtin(&self.package) && !self.native_executor.as_ref().is_some_and(|native| native.is_wasm())
+    }
+
     pub(crate) fn owns(&self, application: &str, package: &str) -> bool {
         self.app(application).is_some_and(|(expected, ..)| expected == package)
     }
@@ -160,7 +166,7 @@ impl Catalog {
                 "generation must name a published 32-hex installation",
             ));
         }
-        Ok(crate::private_io::generation_path(identity)?.unwrap_or_else(|| self.root.join(identity)))
+        Ok(self.root.join(identity))
     }
     fn read(&self, directory: &Path, identity: &str) -> io::Result<Generation> {
         let manifest = platform::durable::open_nofollow(&directory.join("generation.json"), OpenOptions::new().read(true))?;

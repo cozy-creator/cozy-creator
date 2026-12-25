@@ -93,6 +93,9 @@ pub struct GpuStatusOverlay {
     pub warm_models: Vec<String>,
     #[serde(default)]
     pub telemetry_reported: bool,
+    /// The driver says what other programs hold.
+    #[serde(default)]
+    pub others_told: bool,
     /// A residency report from this worker, distinct from a driver-only refresh.
     #[serde(default)]
     pub worker_reported: bool,
@@ -100,6 +103,17 @@ pub struct GpuStatusOverlay {
     pub busy: bool,
     #[serde(default)]
     pub host_ram_used_bytes: u64,
+}
+
+/// One GPU's memory as the driver told it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FreeMemory {
+    /// Just before the driver was asked.
+    pub(crate) asked: std::time::Instant,
+    pub(crate) free: u64,
+    pub(crate) used: u64,
+    /// What other programs than its worker hold; none: the driver doesn't list the worker.
+    pub(crate) others: Option<u64>,
 }
 
 /// Canonical sorted GPU UUID tuple identifying a lazy per-gang NCCL communicator (`cl-1444`).
@@ -234,7 +248,12 @@ pub struct JobSpec {
     pub estimated_one_gpu_ms: Option<u64>,
     pub workload_tokens: usize,
     pub cold_load_ms: u64,
+    /// What each of its GPUs has for it, as long as one in service may.
     pub per_rank_vram_bytes: u64,
+    /// What each of its GPUs must have for it: its worker said so, once one refused it for less. None: it starts with less than the
+    /// above where waiting would bring no more.
+    #[serde(default)]
+    pub needs_vram_bytes: Option<u64>,
     /// Uncapped per-rank VRAM demand (weights + KV cache / activation & runtime overhead).
     #[serde(default)]
     pub concurrent_vram_bytes: u64,
@@ -260,12 +279,6 @@ pub struct JobSpec {
     /// Optional total denoising step count for yield/expansion gating (`cr-497`).
     #[serde(default)]
     pub total_steps: Option<u64>,
-    /// Optional override for warm (VRAM/shared-host) expand attach latency in ms.
-    #[serde(default)]
-    pub est_attach_warm_ms: Option<u64>,
-    /// Optional override for cold expand attach latency in ms.
-    #[serde(default)]
-    pub est_attach_cold_ms: Option<u64>,
 }
 impl Default for JobSpec {
     fn default() -> Self {
@@ -281,6 +294,7 @@ impl Default for JobSpec {
             workload_tokens: 0,
             cold_load_ms: 0,
             per_rank_vram_bytes: 0,
+            needs_vram_bytes: None,
             concurrent_vram_bytes: 0,
             per_rank_host_ram_bytes: 0,
             per_rank_host_ram_credit_bytes: 0,
@@ -292,8 +306,6 @@ impl Default for JobSpec {
             concurrency: api::ConcurrencyMode::Exclusive,
             yieldable: true,
             total_steps: None,
-            est_attach_warm_ms: None,
-            est_attach_cold_ms: None,
         }
     }
 }
@@ -332,6 +344,9 @@ pub struct PausedJob {
     pub last_step_ms: Option<u64>,
     #[serde(default)]
     pub last_width: u32,
+    /// Set when it paused to get more GPUs: when its last step ended, and the GPUs it had.
+    #[serde(default)]
+    pub grows_from: Option<(Tick, Vec<PhysicalGpuId>)>,
 }
 
 /// Pure input events processed by [`super::Core::apply`].
@@ -378,6 +393,9 @@ pub enum Event {
         gpu: PhysicalGpuId,
         worker_incarnation: u64,
         nvml_free_bytes: Option<u64>,
+        /// What other programs hold; none: the driver doesn't say.
+        #[serde(default)]
+        others_bytes: Option<u64>,
         #[serde(default)]
         clear_reclaimable: bool,
     },

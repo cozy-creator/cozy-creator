@@ -34,7 +34,7 @@ pub(crate) struct Wanted {
 impl Wanted {
     /// What a quote or an estimate says of it.
     pub(crate) fn said(&self) -> String {
-        format!("{} needs cozy {}, so running it updates this cozy ({}) first.", self.needed_by, self.to, crate::update::this_release())
+        format!("{} needs cozy {}, so running it updates this cozy ({}) first.", self.needed_by, self.to, ::api::RELEASE)
     }
 }
 
@@ -43,7 +43,7 @@ impl Wanted {
 /// that does it by hand, when it can't happen: the Latest unread (offline), of a new major, or older than what's needed; one that
 /// failed is refused with what happened.
 pub(crate) async fn update(api: &Arc<Api>, wanted: &Wanted) -> Result<(Run, Note), Error> {
-    let own = crate::update::this_release();
+    let own = ::api::RELEASE;
     let download = api.machines.download_url.as_deref();
     let latest = api::update::release(&api::update::dir(download, None)?, None).await.map_err(|e| {
         let said = format!("{} needs cozy {}, and Cozy couldn't check the latest release: {}", wanted.needed_by, wanted.to, e.message);
@@ -95,7 +95,7 @@ fn failure(run: &Run) -> Error {
 /// Carries out `ask` as Calcifer's own run `here`: release `ask.to` put in place of the installed binary; then, once nothing else is
 /// going, this run settles and Calcifer restarts on it.
 pub(crate) async fn run(api: &Arc<Api>, ask: CozyUpdate, here: &Here) -> Result<serde_json::Value, Error> {
-    let own = crate::update::this_release();
+    let own = ::api::RELEASE;
     let by_hand = |error: Error| match error.next.is_empty() {
         true => error.next("cozy update"),
         false => error,
@@ -153,7 +153,7 @@ pub(crate) async fn run(api: &Arc<Api>, ask: CozyUpdate, here: &Here) -> Result<
 
 /// Only a cozy of a new major runs `needed_by`: cozy doesn't update itself across one (Paul, 11-13).
 pub(crate) fn major_refusal(needed_by: &str, cozy: &str) -> Error {
-    let own = crate::update::this_release();
+    let own = ::api::RELEASE;
     let said = format!("{needed_by} needs cozy {cozy}, a new major version, and cozy {own} doesn't update itself across major versions. Install it yourself.");
     Error::new(Kind::Conflict, "cozy_major_needed", said).next("cozy update")
 }

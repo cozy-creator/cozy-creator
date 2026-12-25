@@ -201,30 +201,34 @@ pub(super) async fn install(api: &Arc<Api>, hub: &Origin, on: On, agreed: Option
     if package.split('/').count() != 2 {
         return Err(Refusal(Error::new(Kind::Usage, "package_ref_invalid", format!("{package:?} isn't a package name. Write it as org/name."))));
     }
-    crate::packages_store::refuse_removed(&package).map_err(Refusal)?;
-    let reader = reader(api, hub)?;
-    let root = home.root().to_owned();
+    crate::packages_store::refuse_taken(&package).map_err(Refusal)?;
     // As a run's release: the one asked, else the newest its machine runs, its Runtime moved first (cl-952) or cozy updated first (cl-978).
     let (chosen, moved, cozy) = crate::runs::target::installed_release(api, hub.as_str(), &package, ask.release.as_deref(), &on).await.map_err(Refusal)?;
     if let Some(wanted) = cozy {
         return Ok(Planned::Cozy(Box::new(wanted)));
     }
     let notes: Vec<String> = moved.into_iter().map(|note| note.message).collect();
-    // The release's card, kept while its machine installs: the first run after an install
-    // binds against it with no Hub read on its path (an RTX 4090's cold SDXL run waited 0.55 s
-    // on it). A failed read is the run's to repeat.
-    tokio::spawn({
-        let (hub, package, release) = (hub.to_string(), package.clone(), chosen.clone());
-        async move {
-            let _ = ::api::hub::cards::card(|| Ok(reader), &root, &hub, &package, &release).await;
+    let held = if ::api::builtins::is_builtin(&package) {
+        None
+    } else {
+        let (reader, root) = (reader(api, hub)?, home.root().to_owned());
+        // The release's card, kept while its machine installs: the first run after an install
+        // binds against it with no Hub read on its path (an RTX 4090's cold SDXL run waited 0.55 s
+        // on it). A failed read is the run's to repeat.
+        tokio::spawn({
+            let (hub, package, release) = (hub.to_string(), package.clone(), chosen.clone());
+            async move {
+                let _ = ::api::hub::cards::card(|| Ok(reader), &root, &hub, &package, &release).await;
+            }
+        });
+        // One this computer holds goes from here by content, whether the Hub answers or not; else its machine reads it at the Hub,
+        // and it is kept here behind the install for the next (cl-1127).
+        let held = super::held::sent(api, hub.as_str(), &package, &chosen);
+        if held.is_none() {
+            super::held::keep_behind(api, hub.as_str(), &package, &chosen);
         }
-    });
-    // One this computer holds goes from here by content, whether the Hub answers or not; else its machine reads it at the Hub, and it
-    // is kept here behind the install for the next (cl-1127).
-    let held = super::held::sent(api, hub.as_str(), &package, &chosen);
-    if held.is_none() {
-        super::held::keep_behind(api, hub.as_str(), &package, &chosen);
-    }
+        held
+    };
     let submit = release_install(hub.as_str(), on, &package, &chosen, agreed, held);
     Ok(Planned::Run { submit: Box::new(submit), after: Some(After::Retire { package }), notes, mirror: None })
 }

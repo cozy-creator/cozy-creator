@@ -44,6 +44,7 @@ pub struct GpuSlot {
     pub gpu: PhysicalGpuId,
     pub ordinal: u32,
     pub total_vram_bytes: u64,
+    /// A busy one's: what it had when the job on it was sent there.
     pub avail_vram_bytes: u64,
     pub step_yield: bool,
     pub warm_models: BTreeSet<String>,
@@ -95,13 +96,15 @@ pub struct RunnableJob {
     pub estimated_one_gpu_ms: Option<u64>,
     pub cold_load_ms: u64,
     pub per_rank_vram_bytes: u64,
+    /// What an idle GPU must have available for it now (`Core::asks`).
+    pub free_vram_bytes: u64,
     pub per_rank_host_ram_bytes: u64,
     pub shared_slab_key: Option<String>,
     pub shared_slab_bytes: u64,
     pub preferred_gpus: Vec<PhysicalGpuId>,
     pub total_steps: Option<u32>,
-    pub est_attach_warm_ms: Option<u64>,
-    pub est_attach_cold_ms: Option<u64>,
+    /// What it last cost to give a job of this model GPUs that had the model loaded, and GPUs of which one had to load it.
+    pub join_ms: [Option<u64>; 2],
     pub yield_count: u32,
     pub skips: usize,
     pub waiting_comm_init: bool,
@@ -161,6 +164,9 @@ pub struct AllocationPlan {
     pub yields: Vec<YieldDecision>,
     pub dispatches: Vec<(JobId, Vec<PhysicalGpuId>)>,
     pub drains: BTreeMap<PhysicalGpuId, JobId>,
+    /// Jobs kept from another GPU by nothing but what the last join cost: whether it would load the model, and what
+    /// that is estimated to cost.
+    pub kept_by_cost: BTreeMap<JobId, (bool, u64)>,
 }
 
 /// Returns `(remaining_steps, remaining_ms)` for a running job when derivable.
@@ -681,6 +687,7 @@ pub fn plan_allocation(
         let ic = ctx.topology.to_interconnect_class();
         let scaling = Scaling::for_interconnect(ic);
         loop {
+            plan.kept_by_cost.clear();
             let mut best_expand: Option<(Reverse<Priority>, u64, Reverse<JobId>, JobId, Vec<PhysicalGpuId>)> = None;
             for &jid in &yieldable_running {
                 let job = job_by_id[&jid];
@@ -725,8 +732,14 @@ pub fn plan_allocation(
                     }
                     let est_rem_new = ((rem_ms as f64) * (scaling.at(w_new) / scaling.at(cur_w))).round() as u64;
                     let savings_ms = rem_ms.saturating_sub(est_rem_new);
-                    let attach_ms = estimate_attach_ms(job, &joining, &gpu_by_id);
-                    if savings_ms <= attach_ms.saturating_add(EXPAND_HYSTERESIS_MS) {
+                    let pays = |cost: u64| savings_ms > cost.saturating_add(EXPAND_HYSTERESIS_MS);
+                    let cold = joining.iter().any(|g| !gpu_by_id[g].warm_models.contains(&job.model_key));
+                    let estimate = estimate_attach_ms(job, &joining, &gpu_by_id);
+                    let attach_ms = job.join_ms[usize::from(cold)].unwrap_or(estimate);
+                    if !pays(attach_ms) {
+                        if pays(estimate) {
+                            plan.kept_by_cost.insert(jid, (cold, estimate));
+                        }
                         continue;
                     }
                     let net_gain = savings_ms.saturating_sub(attach_ms);
@@ -975,7 +988,7 @@ fn feasible_widths(
         .filter(|g| {
             let s = gpu_by_id[*g];
             s.total_vram_bytes >= job.per_rank_vram_bytes
-                && (!s.idle || s.avail_vram_bytes >= job.per_rank_vram_bytes)
+                && s.avail_vram_bytes >= job.free_vram_bytes
         })
         .cloned()
         .collect();
@@ -1149,7 +1162,8 @@ fn choose_placement(
                 }
             }
             let s = gpu_by_id[*g];
-            if s.total_vram_bytes < job.per_rank_vram_bytes {
+            // A job is paused only for one that its GPU then has room for.
+            if s.total_vram_bytes < job.per_rank_vram_bytes || s.avail_vram_bytes < job.free_vram_bytes {
                 return false;
             }
             match running_owner.get(*g) {
@@ -1160,7 +1174,7 @@ fn choose_placement(
                             ReclaimPolicy::AllowUpTo(min_victim_prio) => yprio >= min_victim_prio,
                         }
                     } else {
-                        s.idle && s.avail_vram_bytes >= job.per_rank_vram_bytes
+                        s.idle
                     }
                 }
                 Some(&(_, vprio, _, _)) => match reclaim {
@@ -1456,7 +1470,7 @@ fn find_drain_target(
         .filter(|g| {
             let s = gpu_by_id[*g];
             s.total_vram_bytes >= job.per_rank_vram_bytes
-                && (!s.idle || s.avail_vram_bytes >= job.per_rank_vram_bytes)
+                && s.avail_vram_bytes >= job.free_vram_bytes
         })
         .cloned()
         .collect();
@@ -1559,15 +1573,13 @@ fn estimate_attach_ms(
         .iter()
         .map(|g| {
             if !job.model_key.is_empty() && gpu_by_id.get(g).is_some_and(|s| s.warm_models.contains(&job.model_key)) {
-                job.est_attach_warm_ms.unwrap_or(DEFAULT_ATTACH_VRAM_WARM_MS)
+                DEFAULT_ATTACH_VRAM_WARM_MS
             } else if job.shared_slab_key.is_some() {
-                job.est_attach_warm_ms.unwrap_or(DEFAULT_ATTACH_HOST_WARM_MS)
+                DEFAULT_ATTACH_HOST_WARM_MS
+            } else if job.cold_load_ms > 0 {
+                job.cold_load_ms
             } else {
-                job.est_attach_cold_ms.unwrap_or(if job.cold_load_ms > 0 {
-                    job.cold_load_ms
-                } else {
-                    DEFAULT_ATTACH_COLD_MS
-                })
+                DEFAULT_ATTACH_COLD_MS
             }
         })
         .max()
@@ -1610,13 +1622,13 @@ mod tests {
             estimated_one_gpu_ms: Some(120_000),
             cold_load_ms: 4_000,
             per_rank_vram_bytes: 16 * GIB,
+            free_vram_bytes: 16 * GIB,
             per_rank_host_ram_bytes: 4 * GIB,
             shared_slab_key: None,
             shared_slab_bytes: 0,
             preferred_gpus: Vec::new(),
             total_steps: Some(20),
-            est_attach_warm_ms: None,
-            est_attach_cold_ms: None,
+            join_ms: [None; 2],
             yield_count: 0,
             skips: 0,
             waiting_comm_init: false,

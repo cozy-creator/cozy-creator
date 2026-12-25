@@ -1770,7 +1770,7 @@ components:
             reason: {type: string, description: Why it stops where it is.}
         reason:
           $ref: '#/components/schemas/Reason'
-          description: Why a list's item failed (Status `ahead`), which its caller sends again or not by.
+          description: Why a list's item failed (Status `ahead`), which its caller sends again or not by. Or why a run that ended comes without its outcome.
     Source:
       oneOf:
         - type: object

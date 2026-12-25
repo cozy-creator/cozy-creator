@@ -26,10 +26,14 @@ use crate::author::pipeline::{
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
 use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats, step_bytes};
+use crate::exec::expert_slots::{ExpertFit, ExpertFitted, ExpertLimits, SlotLayers};
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, OomStepDownRunner, StepDownReceipt};
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
-use crate::exec::kernels::ExecTarget;
-use crate::exec::planner::{CompiledPlan, HardwareBudget, PlanLadder, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES};
+use crate::exec::kernels::{ExecTarget, PlanError};
+use crate::exec::planner::{
+    CompiledPlan, HardwareBudget, PlanLadder, PlanSearchPolicy, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES,
+    resident_step_bytes,
+};
 use crate::exec::tensor_store::{
     BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding,
     SliceUndoRegion, StateSlot, StateSlotId,
@@ -601,6 +605,7 @@ pub struct AuthorSession {
     plan_cache_misses: u64,
     pub(super) llm_prefix_cache: LlmPrefixCache,
     recorded_lm_graphs: HashMap<LmBucketKey, Arc<RecordedLmGraph>>,
+    expert_fit: ExpertFit,
     executed_kernels: BTreeSet<String>,
     recorded_telemetry_plans: HashSet<(GraphFingerprint, ResidencyMode)>,
     peak_plan_vram_bytes: u64,
@@ -830,7 +835,9 @@ impl AuthorSession {
                     let _ = engine.flush_pending_persistent_vram();
                     let free_now = self.query_free_vram_bytes().unwrap_or(0);
                     let needed_now = peak.saturating_sub(resident).saturating_sub(free_now);
-                    let evict_target = shortfall.max(needed_now);
+                    // The parent's scratch and arenas have just left.
+                    let still_short = shortfall.saturating_sub(arena.saturating_add(non_arena_scratch));
+                    let evict_target = still_short.max(needed_now);
                     if evict_target < parent.backend.resident_pinned_bytes() {
                         let partial_freed = parent.evict_pinned_to_free_bytes(evict_target);
                         let _ = engine.flush_pending_persistent_vram();
@@ -921,6 +928,7 @@ impl AuthorSession {
             plan_cache_misses: 0,
             llm_prefix_cache: LlmPrefixCache::new(DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES),
             recorded_lm_graphs: HashMap::new(),
+            expert_fit: ExpertFit::default(),
             executed_kernels: BTreeSet::new(),
             recorded_telemetry_plans: HashSet::new(),
             peak_plan_vram_bytes: 0,
@@ -1242,6 +1250,134 @@ impl AuthorSession {
 
     pub(crate) fn weights_revision_pair(&self) -> (u64, u64) {
         (self.bound_store_revision, self.bound_adapter_digest)
+    }
+
+    /// Which mixtures of the language model in `slot` keep only some experts on the card, and how many; `None` for all.
+    pub fn expert_slots(&self, slot: &str) -> Option<SlotLayers> {
+        let chosen = || self.expert_fit.slots.filter(|_| self.expert_fit.is_of(slot, self.weights_revision_pair()));
+        self.spec.expert_slots.or_else(chosen).filter(|_| self.target().is_cuda)
+    }
+
+    /// Whether nothing is to be chosen, as the slots are fixed or there is no card.
+    fn expert_slots_are_fixed(&self) -> bool {
+        self.spec.expert_slots.is_some() || !self.target().is_cuda
+    }
+
+    /// `None` if the slots are fixed.
+    fn expert_limits(&self) -> Option<ExpertLimits> {
+        if self.expert_slots_are_fixed() {
+            return None;
+        }
+        Some(ExpertLimits { held: self.backend.room_for_model()?, planned: self.spec.hw_budget.effective_cap_bytes() })
+    }
+
+    /// What the expert slots were chosen for; everything if they are fixed, or there are none.
+    pub(crate) fn expert_fitted(&self, step: GraphFingerprint) -> ExpertFitted {
+        let (fit, fixed) = (&self.expert_fit, self.expert_slots_are_fixed());
+        let current = fit.weights == self.weights_revision_pair();
+        let counted = |it: bool| fixed || (current && it);
+        ExpertFitted { step: counted(fit.seen.contains(&step)), draft_head: counted(fit.draft_head) }
+    }
+
+    /// Counts what `steps` of a language model, each with whether it is its draft head's, need on the card beside the
+    /// `state` of the running chats, and chooses the expert slots anew if that no longer fits. True if they changed.
+    pub(crate) fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], state: u64) -> AuthorResult<bool> {
+        let Some(limits) = self.expert_limits() else { return Ok(false) };
+        self.sync_store_if_mutated();
+        let (loaded, weights) = (self.backend.resident_pinned_bytes() > 0, self.weights_revision_pair());
+        if self.expert_fit.weights != weights || (self.expert_fit.loaded && !loaded) {
+            self.expert_fit = ExpertFit::of(Vec::new(), weights);
+        }
+        self.expert_fit.loaded = loaded;
+        for &(graph, draft_head) in steps {
+            if self.expert_fit.seen.contains(&graph.fingerprint) {
+                continue;
+            }
+            // Another model in the same session.
+            let mut layers = if draft_head { Vec::new() } else { graph.expert_layers() };
+            // Adapters are merged on the card, so adapted experts can't come from RAM.
+            layers.retain(|layer| !self.bound_slot_adapter_digests.contains_key(&layer.weights.up_proj.slot));
+            if !layers.is_empty() && self.expert_fit.layers != layers {
+                self.expert_fit = ExpertFit::of(layers, weights);
+                self.expert_fit.loaded = loaded;
+            }
+            if self.expert_fit.layers.is_empty() {
+                self.expert_fit.seen.insert(graph.fingerprint);
+                continue;
+            }
+            let step = match self.resolve_compiled(graph) {
+                Ok((compiled, ..)) => resident_step_bytes(graph, &compiled.ladder)?,
+                // Too much for the slots there are now. How much it is decides how many there can be.
+                Err(AuthorError::Plan(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. })) => {
+                    let all = HardwareBudget { usable_vram_bytes: 1 << 50, vram_cap_bytes: None, ..self.spec.hw_budget };
+                    let ladder = compile_plan_for_with_policy(graph, &self.backend, &all, PlanSearchPolicy::default())?;
+                    resident_step_bytes(graph, &ladder)?
+                }
+                Err(err) => return Err(err),
+            };
+            self.expert_fit.count(graph, step, draft_head);
+        }
+        let fit = &mut self.expert_fit;
+        if fit.layers.is_empty() {
+            return Ok(false);
+        }
+        let changed = fit.choose(limits, state, |layers| self.backend.has_ram_for_experts(layers));
+        if changed {
+            self.keep_experts(limits);
+        }
+        Ok(changed)
+    }
+
+    /// Experts leave the card before any of these tensors of the running request.
+    pub(crate) fn experts_make_way_for(&mut self, tensors: impl Iterator<Item = u64>) {
+        if !self.expert_fit.layers.is_empty() {
+            self.backend.running = tensors.filter(|_| self.expert_fit.resident).collect();
+        }
+    }
+
+    /// Makes the room that the choice of slots counts on.
+    fn keep_experts(&mut self, limits: ExpertLimits) {
+        self.lacked_room_bytes = None;
+        let fit = &self.expert_fit;
+        let started = std::time::Instant::now();
+        #[cfg(feature = "cuda")]
+        {
+            let kept = fit.kept();
+            let layers = kept.iter().map(|(layer, slots)| (&layer.weights, layer.experts, slots.as_ref()));
+            self.backend.keep_experts(layers);
+        }
+        let (took_ms, slots) = (started.elapsed().as_millis() as u64, fit.slots);
+        tracing::info!(?slots, ?limits, took_ms, "experts on the card");
+    }
+
+    /// Makes more room for a step that failed with `err`, by fewer expert slots or else by streaming layers. False if it
+    /// didn't lack memory, or there is nothing left to try.
+    pub(crate) fn fewer_expert_slots(&mut self, err: &AuthorError) -> bool {
+        let in_ram = match err {
+            AuthorError::Exec(ExecError::OutOfPinnedRam { .. }) => {
+                let layers = self.expert_fit.layers.iter();
+                Some(layers.take_while(|layer| self.backend.has_experts_in_ram(layer)).count())
+            }
+            // The planner had less to give than when the slots were chosen.
+            AuthorError::Plan(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. }) => None,
+            _ if err.is_oom() => None,
+            _ => return false,
+        };
+        let Some(limits) = self.expert_limits() else { return false };
+        let fewer = self.expert_fit.choose_fewer(limits, in_ram, |layers| self.backend.has_ram_for_experts(layers));
+        if fewer {
+            tracing::info!("fewer experts stay on the card, as a step lacked memory: {err}");
+            self.keep_experts(limits);
+        }
+        fewer
+    }
+
+    /// Bytes that experts would leave free for a draft head.
+    pub(crate) fn expert_bytes_that_can_leave(&self) -> u64 {
+        if self.spec.expert_slots.is_some() {
+            return 0;
+        }
+        self.expert_fit.can_leave(self.backend.ram_for_experts())
     }
 
     pub(crate) fn lookup_llm_prefix(
@@ -1865,9 +2001,11 @@ impl AuthorSession {
             let peak = plan.peak_vram_with_surviving_outputs(graph, outputs);
             self.make_room_for_encoder(parent, peak);
         }
+        let first_plan_only = first_tier == 0 && self.expert_fit.can_make_way(&graph.fingerprint);
         let run = |backend: &mut CudaExecBackend| {
             OomStepDownRunner::new()
                 .with_graph_capture(allow_graph_capture)
+                .with_first_plan_only(first_plan_only)
                 .run_bound_from_tier(
                     &compiled.graph,
                     &compiled.ladder,
@@ -1938,9 +2076,12 @@ impl AuthorSession {
         .into())
     }
 
-    /// Whether what [`Self::keep_loaded_weights`] last refused might fit by now.
+    /// Whether what [`Self::keep_loaded_weights`] last refused might fit by now, if experts leave for it.
     pub(super) fn may_have_room_now(&self) -> bool {
-        self.lacked_room_bytes.is_none_or(|bytes| self.backend.weights_stay_beside(bytes))
+        self.lacked_room_bytes.is_none_or(|bytes| {
+            let stay_beside = |bytes| self.backend.weights_stay_beside(bytes);
+            stay_beside(bytes) || stay_beside(bytes.saturating_sub(self.expert_bytes_that_can_leave()))
+        })
     }
 
     /// Zero-allocation warm CUDA Graph single-token decode fast path: replays the exact last

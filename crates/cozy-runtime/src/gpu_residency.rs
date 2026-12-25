@@ -202,14 +202,11 @@ impl LiveAdmissionDecision {
     }
 }
 
-/// Upfront admission refusal emitted when device capacity is unknown/zero or the true minimum
+/// Upfront admission refusal emitted when device capacity is unknown or the true minimum
 /// viable memory floor (`pinned + largest_block + min_activation`) exceeds available VRAM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveAdmissionRefusal {
     UnknownDeviceCapacity {
-        gpu_id: i32,
-    },
-    ZeroUsableCapacity {
         gpu_id: i32,
     },
     InfeasibleFloor {
@@ -584,7 +581,7 @@ impl GpuDeviceResidency {
     /// Evaluate live non-zero `strassen::exec` lookahead admission against this GPU's live
     /// `varena`-reconciled capacity and active non-evictable holdings (`Zero DryRun`).
     ///
-    /// Refuses upfront ONLY when device capacity is unknown/zero or the true minimum viable floor
+    /// Refuses upfront ONLY when device capacity is unknown or the true minimum viable floor
     /// (`pinned + largest_block + min_activation`, strictly `> 0`) exceeds live available VRAM.
     /// Otherwise returns the optimistic fastest [`strassen::exec::ResidencyMode`] and exact
     /// non-zero `min_floor_bytes` to reserve before execution.
@@ -597,11 +594,6 @@ impl GpuDeviceResidency {
         let snap = st.snapshot(self.gpu_id);
         if snap.effective_capacity_bytes == 0 {
             return Err(LiveAdmissionRefusal::UnknownDeviceCapacity {
-                gpu_id: self.gpu_id,
-            });
-        }
-        if snap.usable_capacity_bytes == 0 {
-            return Err(LiveAdmissionRefusal::ZeroUsableCapacity {
                 gpu_id: self.gpu_id,
             });
         }

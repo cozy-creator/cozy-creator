@@ -238,7 +238,7 @@ pub(crate) async fn create(ctx: &Context, args: New) -> Result<ExitCode, Error> 
         if should_auto_open(ctx, args.no_open)
             && let Some(url) = &url
         {
-            match crate::open::open_browser(url).await {
+            match crate::open::open_browser(ctx, url).await {
                 Ok(launched) => browser = Some(launched),
                 Err(why) => output::warn(&format!("could not open browser ({why}); open {url} directly")),
             }

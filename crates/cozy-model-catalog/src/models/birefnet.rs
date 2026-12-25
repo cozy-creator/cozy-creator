@@ -44,9 +44,6 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/birefnet",
     aliases: &[],
-    release: "0.10.1",
-    revision: 1,
-    updated_at: "2026-12-17T00:00:00Z",
     title: "BiRefNet",
     summary: "BiRefNet background removal for supplied character references",
     runtime: RuntimeKind::Strassen,

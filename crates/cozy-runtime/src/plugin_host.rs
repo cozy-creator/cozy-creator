@@ -2183,6 +2183,7 @@ impl PluginHost {
                         for (k, v) in outcome.output_meta {
                             meta.extra_doc_fields.insert(k, v);
                         }
+                        outcome.warnings.into_iter().for_each(|w| run_ctx.warn(w));
                         let st = &outcome.llm_stats;
                         meta.extra_doc_fields.insert(
                             "timing".into(),
@@ -2983,9 +2984,6 @@ mod tests {
     const TEST_SPEC: ModelSpec = ModelSpec {
         id: "_/synthetic-migrated",
         aliases: &["synthetic-migrated-alias"],
-        release: "0.30.0",
-        revision: 1,
-        updated_at: "2026-12-22",
         title: "Synthetic Migrated Package",
         summary: "Verifies pure #[entrypoint] PluginRegistry resolution and dispatch",
         runtime: RuntimeKind::Strassen,

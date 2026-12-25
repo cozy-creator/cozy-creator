@@ -1,5 +1,6 @@
 import { Container, Graphics, Rectangle, Sprite, Texture, TilingSprite } from "pixi.js"
 import { glimpseOf, isRenderAsked, isRenderCanceling, landedOf, placingOf } from "../CanvasStore"
+import type { CropRect } from "../cropMath"
 import type { Box } from "../graph"
 import { BODY, FAR, HEAD, nameTopOf, SMALL, SUB_ROW, TITLE, TRASH_TOP, UNDER, UNTOOL, hexOf, shownOf } from "../shown"
 import { mentionRoleOf } from "../ranges"
@@ -40,7 +41,7 @@ export function hitOf(target: Container | null): Hit | null {
   return null
 }
 
-interface Picture { sprite: Sprite; key: string; handle?: MediaHandle; next?: MediaHandle; standIn?: MediaHandle; nextKey?: string; shownKey?: string; shownSha?: string; nextSha?: string; crop?: Texture; cover: boolean; box: Box; main: boolean; local: boolean; aspect?: number }
+interface Picture { sprite: Sprite; key: string; handle?: MediaHandle; next?: MediaHandle; standIn?: MediaHandle; nextKey?: string; shownKey?: string; shownSha?: string; nextSha?: string; crop?: Texture; cut?: CropRect; nextCut?: CropRect; cover: boolean; box: Box; main: boolean; local: boolean; aspect?: number }
 
 /** One card's display objects, made once and changed in place: a hover, a store echo or a move never rebuilds them. */
 export class CardView {
@@ -507,7 +508,7 @@ export class CardView {
     }
     picture.box = box; picture.cover = cover
     picture.aspect = source.kind === "video" && !cover ? source.shape : undefined
-    const wanted = JSON.stringify([request.source, request.width])
+    const wanted = JSON.stringify([request.source, request.width, source.cut])
     if (picture.key !== wanted) {
       picture.key = wanted
       picture.local = request.local
@@ -518,10 +519,11 @@ export class CardView {
       // The old picture stays until its replacement has decoded: no flash between versions or sizes.
       held.nextKey = wanted
       held.nextSha = source.sha256 ? hexOf(source.sha256) : undefined
+      held.nextCut = source.cut
       held.next = env.media.acquire({ source: request.source, width: request.width }, () => { this.reveal(held, env); env.invalidate() })
       // When zoomed in on a brand-new image, race the fast 512px thumbnail as a progressive stand-in
       // while the full-resolution lossless file decodes in the background.
-      if (request.standIn && !held.next.texture && (!held.handle?.texture || held.shownSha !== held.nextSha)) {
+      if (request.standIn && !held.next.texture && !held.cut && (!held.handle?.texture || held.shownSha !== held.nextSha)) {
         held.standIn = env.media.acquire(request.standIn, () => { this.reveal(held, env); env.invalidate() })
       }
     }
@@ -537,13 +539,15 @@ export class CardView {
       picture.handle = picture.next
       picture.shownKey = picture.nextKey
       picture.shownSha = picture.nextSha
-      picture.next = picture.nextKey = picture.nextSha = undefined
+      picture.cut = picture.nextCut
+      picture.next = picture.nextKey = picture.nextSha = picture.nextCut = undefined
       revealed = Boolean(picture.handle.texture)
     } else if (picture.standIn?.texture) {
       picture.handle?.release()
       picture.handle = picture.standIn
       picture.standIn = undefined
       picture.shownSha = picture.nextSha
+      picture.cut = picture.nextCut
       revealed = true
     }
     const texture = picture.handle?.texture
@@ -553,10 +557,12 @@ export class CardView {
       return
     }
     let shown = texture
-    if (picture.cover) {
-      const scale = Math.max(picture.box.w / texture.width, picture.box.h / texture.height)
-      const fw = picture.box.w / scale, fh = picture.box.h / scale
-      const fx = (texture.width - fw) / 2, fy = (texture.height - fh) / 2
+    if (picture.cover || picture.cut) {
+      const part = picture.cut ?? { x: 0, y: 0, w: 1, h: 1 }
+      const width = part.w * texture.width, height = part.h * texture.height
+      const scale = Math.max(picture.box.w / width, picture.box.h / height)
+      const fw = picture.cover ? picture.box.w / scale : width, fh = picture.cover ? picture.box.h / scale : height
+      const fx = part.x * texture.width + (width - fw) / 2, fy = part.y * texture.height + (height - fh) / 2
       const crop = picture.crop
       if (!crop || crop.source !== texture.source || crop.frame.x !== fx || crop.frame.y !== fy || crop.frame.width !== fw || crop.frame.height !== fh) {
         crop?.destroy()
