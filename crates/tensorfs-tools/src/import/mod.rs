@@ -1596,6 +1596,8 @@ mod tests {
         for component in ["transformer", "vae"] {
             weights(&dir.path().join(component).join("model.safetensors"), &["proj.weight"], 1);
         }
+        let index = json!({"_class_name": "ToyPipeline", "transformer": ["diffusers", "Toy"], "vae": ["diffusers", "ToyVAE"]});
+        std::fs::write(dir.path().join("model_index.json"), index.to_string()).unwrap();
         let import = |archs: &[(&str, &str)]| {
             let mut sink = Collected::default();
             convert(&Request {
