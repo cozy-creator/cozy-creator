@@ -2240,6 +2240,50 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn probe_real_packages() {
+        let home = PathBuf::from(::api::env::environment().get("PROBE_DIR").unwrap());
+        let (bin_dir, lib_dir, staging) = (home.join("bin"), home.join("lib"), home.join("staging"));
+        for d in [&bin_dir, &lib_dir, &staging] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let dirs = SidecarDirs { bin_dir, lib_dir: lib_dir.clone(), extra_bin_dirs: vec![], extra_lib_dirs: vec![] };
+        let target = "x86_64-unknown-linux-gnu";
+        let backend = GpuBackend::Cuda(vec!["sm89".into()]);
+        for package in ["earlier.tar.gz", "new.tar.gz", "new.tar.gz"] {
+            let bundle = fs::read(home.join(package)).unwrap();
+            let url = "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-1234/cuda-runtime-1234.tar.gz";
+            let pins = KernelPinsReport {
+                abi_version: 3,
+                schema_hash: "0x00000000000000aa".into(),
+                kernel_input_hash: "1234".into(),
+                strict: true,
+                pins: vec![strassen_kernels::pins::OwnedKernelPin {
+                    target: target.into(),
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    sm: CUDA_RUNTIME_PIN_SM.into(),
+                    local_name: "cuda-runtime.tar.gz".into(),
+                    asset_name: "cuda-runtime-1234.tar.gz".into(),
+                    sha256: sha256_bytes(&bundle),
+                    schema_hash: 0xaa,
+                    kernel_input_hash: "1234".into(),
+                    url: url.into(),
+                }],
+            };
+            let transport = MockTransport::new();
+            transport.set_blob(url, bundle);
+            if package == "new.tar.gz" {
+                let _ = fs::remove_file(lib_dir.join(CUDA_RUNTIME_STAMP));
+            }
+            let got = provision_cuda_runtime(target, &backend, &pins, true, None, false, &dirs, &staging, &transport, validate_staged_item).unwrap();
+            println!("== {package}: {} entries", got.len());
+            let out = std::process::Command::new("sh").arg("-c").arg("ls -lA; du -sm .; find ../staging | wc -l").current_dir(&lib_dir).output().unwrap();
+            println!("{}", String::from_utf8_lossy(&out.stdout));
+        }
+    }
+
+    #[test]
     fn cuda_runtime_pin_installs_verifies_and_never_touches_kernel_sidecars() {
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("bin");
