@@ -697,6 +697,7 @@ async fn unlock_preempts_lock_lapsed_while_gate_reader_held() {
 
     let api_lapsed = api.clone();
     let root_lapsed = vault.root.clone();
+    let began = Instant::now();
     let lapsed_task = tokio::task::spawn_blocking(move || {
         lock_lapsed(&api_lapsed, &root_lapsed, false);
         LOCKING.lock().unwrap().remove(&root_lapsed);
@@ -725,6 +726,7 @@ async fn unlock_preempts_lock_lapsed_while_gate_reader_held() {
         change(&api_unlock, &operation.root, &mut unlock_ask, &mut Progress::quiet(), &transition)
     });
     turn_rx.await.unwrap();
+    assert!(began.elapsed() < LOCK_FORCE, "the lock kept the operation until it was to be forced");
     let _ = release_tx.send(());
     reader_task.await.unwrap();
 
