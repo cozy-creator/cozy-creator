@@ -1,0 +1,35 @@
+diff --git a/crates/calcifer/src/project/db.rs b/crates/calcifer/src/project/db.rs
+index 47b89d9427..930b26b6f9 100644
+--- a/crates/calcifer/src/project/db.rs
++++ b/crates/calcifer/src/project/db.rs
+@@ -1328,7 +1328,7 @@ pub(super) fn whole(conn: Connection, path: &Path) -> Result<(), Error> {
+ /// What the WAL holds moved into the database, from a connection of its own, as far as readers let it: writes go on meanwhile. Whether
+ /// that was all of it.
+ pub(crate) fn checkpoint(path: &Path) -> bool {
+-    let done = open(path).and_then(|conn| conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| Ok(row.get::<_, i64>(1)? == row.get::<_, i64>(2)?)).map_err(|error| sql(path, error)));
++    let done = open(path).and_then(|conn| conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| { let all: (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?); eprintln!("  busy, pages, copied {all:?}"); Ok(all.1 == all.2) }).map_err(|error| sql(path, error)));
+     done.unwrap_or_else(|error| {
+         tracing::warn!("{}: checkpoint: {error}", path.display());
+         false
+diff --git a/crates/calcifer/src/project/folder.rs b/crates/calcifer/src/project/folder.rs
+index a22efb0220..d8d757290b 100644
+--- a/crates/calcifer/src/project/folder.rs
++++ b/crates/calcifer/src/project/folder.rs
+@@ -2618,10 +2618,13 @@ impl Folder {
+         if full && !self.shared.checkpointing.swap(true, std::sync::atomic::Ordering::AcqRel) {
+             let (shared, path) = (self.shared.clone(), self.db());
+             std::thread::spawn(move || {
+-                if !db::checkpoint(&path) && shared.logged.load(std::sync::atomic::Ordering::Relaxed) >= crate::store::LONG_WAL_PAGES {
+-                    let _writing = shared.writing.lock();
+-                    db::checkpoint(&path);
+-                }
++                let t = std::time::Instant::now(); let was = shared.logged.load(std::sync::atomic::Ordering::Relaxed);
++                let first = db::checkpoint(&path); let took = t.elapsed(); let now = shared.logged.load(std::sync::atomic::Ordering::Relaxed);
++                if !first && now >= crate::store::LONG_WAL_PAGES {
++                    let _writing = shared.writing.lock(); let locked = t.elapsed(); let held = shared.logged.load(std::sync::atomic::Ordering::Relaxed);
++                    let second = db::checkpoint(&path);
++                    eprintln!("CKPT from {was}, first {took:?} at {now}; locked {locked:?} at {held}; second {second} {:?}", t.elapsed());
++                } else { eprintln!("CKPT from {was}, first {first} {took:?} at {now}"); }
+                 shared.checkpointing.store(false, std::sync::atomic::Ordering::Release);
+                 shared.ended.ring();
+             });
