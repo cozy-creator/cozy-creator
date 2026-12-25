@@ -180,7 +180,7 @@ def judge(p, side, kind, i, asked, saved, restart):
         going = [(x.get("number"), x.get("status")) for x in p.runs() if x.get("status") not in ("completed", "failed", "canceled")] if names is not None else ["?"]
         if not going: break
         time.sleep(1)
-    r["no run is left going"] = not going; kept = p.vault().get("kept") or []; told = [k[:290] for k in kept if "couldn't be read" in k]
+    r["no run is left going"] = not going; kept = p.vault().get("kept") or []; told = [k[:290] for k in kept if "damaged the end" in k]
     if left or told: say(f"  {side} {kind} {i}{' started again' if restart else ''}: told {told} | left unreadable {left}")
     for k, ok in r.items(): SEEN.setdefault((side, kind, "started again" if restart else "the same Calcifer"), {}).setdefault(k, []).append(ok)
     if not all(r.values()): say(f"  {side} {kind} {i}{' started again' if restart else ''}: {r} | {why} | {err if names is None else ''} | {said if c else ''} | missing {[saved.index(m) for m in missing]} of {len(saved)} | unreadable {bad}")
@@ -234,7 +234,7 @@ def raw(f):
 def half(p, tag):
     """Of each log that is kept because a part of it couldn't be read: what of the save that is cut away is in the database, by pages?"""
     for name in ("project.db", ".vault-machine/objects.sqlite3"):
-        for kept in sorted((p.view() / name).parent.glob(Path(name).name + "-wal.damaged-*")):
+        for kept in sorted((p.view() / name).parent.glob(Path(name).name + ".damaged-*-wal")):
             b = raw(kept); db = raw(p.view() / name); page = int.from_bytes(b[8:12], "big"); big = b[3] & 1; at, c, seen, cut, commits, end = 32, None, {}, {}, 0, 32
             if not page: say(f"  {tag}: {name}: the log's own beginning can't be read, {len(b)} bytes"); continue
             fmt = (">" if big else "<"); import struct
