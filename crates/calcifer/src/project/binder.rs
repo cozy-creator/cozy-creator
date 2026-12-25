@@ -5799,6 +5799,10 @@ mod tests {
             files: Files::from([("image".into(), src_hash)]),
             ..Default::default()
         });
+        let clip = format!("sha256:{}", "b".repeat(64));
+        let file = folder::File { sha256: clip.clone(), path: "files/clip.mp4".into(), here: true, width: 832, height: 480, ..Default::default() };
+        lock.files.insert(clip.clone(), file);
+        lock.asset_mut("clip", "video").versions.push(folder::Version { number: 1, files: Files::from([("video".into(), clip)]), ..Default::default() });
         let doc = Doc::of(
             &folder,
             &super::super::written::Written {
@@ -5810,6 +5814,7 @@ mod tests {
                         fields: vec![("node_kind".into(), json!("image"))],
                         at: None,
                     },
+                    super::super::written::Boxed { id: "clip".into(), name: "clip".into(), fields: vec![("node_kind".into(), json!("video"))], at: None },
                     super::super::written::Boxed {
                         id: "box".into(),
                         name: "shot".into(),
@@ -5843,7 +5848,7 @@ mod tests {
                 fields,
                 reserved: &[],
                 doc: &doc,
-                own: Some(1),
+                own: Some(2),
                 lock: &lock,
                 stand: &stand,
                 gone: &gone,
@@ -5876,7 +5881,7 @@ mod tests {
         let every = json!({"duration_s": 15.0, "audio": "mute", "edit": "head_swap", "aspect_ratio": "16:9", "edit_frame.preserve_interior": true});
         for (package, function, fields) in [
             ("minimax-h3", "generate", json!({"prompt": "a silent 15 second sunset"})),
-            ("minimax-h3", "edit", json!({"prompt": "swap the head, no sound"})),
+            ("minimax-h3", "edit", json!({"prompt": "swap the head, no sound", "plate": "<clip>"})),
             ("qwen-image-2", "image", json!({"prompt": "wide sunset"})),
         ] {
             let model = api::builtins::find(package).unwrap().interface();
