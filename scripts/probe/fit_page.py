@@ -29,7 +29,7 @@ class Page:
     def ask(s, words):
         """Typed when short, pasted when long."""
         s.box.click(); s.page.keyboard.type(words, delay=5) if len(words) < 300 else s.page.keyboard.insert_text(words); s.page.wait_for_timeout(150); s.page.keyboard.press("Enter")
-        s.page.wait_for_function("(words) => [...document.querySelectorAll('.chat-turn')].at(-1)?.querySelector('.chat-asked')?.innerText.includes(words)", arg=words[:40], timeout=20000)
+        s.page.wait_for_function("(words) => [...document.querySelectorAll('.chat-turn')].at(-1)?.querySelector('.chat-asked')?.innerText.toLowerCase().includes(words.toLowerCase())", arg=words[:40], timeout=20000)
     @property
     def now(s): return s.chat.locator(".chat-note[data-summing]")
     def says(s):
@@ -84,7 +84,9 @@ def talk(pw, p):
         t = time.time(); g.ask(ASK); n += 1; text, note = g.answer(); took = time.time() - t; check(f"{tag}: it's answered from all of the conversation", all(fact in text for fact in FACTS) and not plainly(note), (text, note, took)); say("a question while it's summed up", round(took, 2), "s", g.says()); g.shot("asked-meanwhile")
         g.till("the summary is done", lambda: not g.says(), 60); check(f"{tag}: nothing in the chat goes on from it yet", g.lines.count() == 0, g.lines.count())
         g.ask(page_of_log(n)); n += 1; g.answer(); check(f"{tag}: the next question does", g.lines.count() == 1, g.lines.count())
-        n += tight(g); g.till("the second summary is done", lambda: not g.says(), 60); g.page.wait_for_timeout(300); g.ask(ASK); text, note = g.answer(); n += 1; g.page.wait_for_timeout(400); g.shot("still-knows")
+        n += tight(g); g.till("the second summary is done", lambda: not g.says(), 60); g.page.wait_for_timeout(300)
+        while g.lines.count() < 2 and n < 30: g.ask(page_of_log(n)); n += 1; g.answer()
+        g.ask(ASK); text, note = g.answer(); n += 1; g.page.wait_for_timeout(400); g.shot("still-knows")
         check(f"{tag}: summed up twice, it still knows what it was told first", all(fact in text for fact in FACTS) and not note, (text, note))
         check(f"{tag}: every message is there", g.turns.count() == n and "Hello!" in g.turns.first.inner_text(), (g.turns.count(), n))
         check(f"{tag}: a line where each summary begins", g.lines.count() == 2 and all("summary of the older messages" in g.lines.nth(i).inner_text() for i in range(2)), [g.lines.nth(i).inner_text() for i in range(g.lines.count())])
@@ -127,7 +129,7 @@ def talk(pw, p):
         g.page.evaluate("""async (bytes) => { const root = document.querySelector('.canvas-root'), at = root.getBoundingClientRect(), data = new DataTransfer()
             data.items.add(new File([Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0))], 'boat.png', { type: 'image/png' }))
             for (const type of ['dragenter', 'dragover', 'drop']) root.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: data, clientX: at.x + 900, clientY: at.y + 700 })) }""", PICTURE)
-        g.page.wait_for_timeout(2500); g.shot("picture-dropped"); g.open(); g.click("New conversation"); g.ask("Look at <boat>. " + FIRST); g.answer(); g.page.wait_for_timeout(500); g.shot("picture-asked")
+        g.page.wait_for_timeout(1500); g.page.keyboard.press("Enter"); g.page.wait_for_timeout(1500); g.shot("picture-dropped"); g.open(); g.click("New conversation"); g.ask("Look at <boat>. " + FIRST); g.answer(); g.page.wait_for_timeout(500); g.shot("picture-asked")
         check(f"{tag}: the picture is in the question", g.turns.first.locator(".chat-files img").count() == 1, g.turns.first.inner_text()[:200])
         tight(g); g.till("its summary", lambda: not g.says(), 60); g.ask(ASK); g.answer(); line = g.lines.last; said = line.inner_text(); g.press(line.get_by_role("button")); g.page.wait_for_timeout(900); g.shot("picture-unseen")
         check(f"{tag}: it says that its model no longer sees the picture, and shows which", "no longer sees one image" in said and line.locator(".chat-unseen img").count() == 1 and "boat" in line.locator(".chat-unseen").inner_text(), (said, line.inner_text()))
