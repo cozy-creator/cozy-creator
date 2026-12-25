@@ -263,6 +263,10 @@ pub(crate) fn shutdown_ack(_ext: &ProviderExt) -> Duration {
 }
 
 pub(crate) fn is_mounted(_provider: &Provider, view: &Path) -> Result<bool> {
+    mounted(view)
+}
+
+pub(crate) fn mounted(view: &Path) -> Result<bool> {
     Ok(linux_identity(view)?.is_some())
 }
 
