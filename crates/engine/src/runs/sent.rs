@@ -546,7 +546,13 @@ mod tests {
         let (runs, _pool) = test_runs_and_pool(dir.path());
         let runs = Arc::new(runs);
         let state = |id: &str| runs.service.engine.get(id).unwrap().state;
-        assert_eq!(open_private(&runs, &one, &token, "actor").unwrap_err().code, "file_held");
+        // Each of those that ask at the same time is told which file it is, none that the project is open.
+        for _ in 0..20 {
+            let asked = std::sync::Barrier::new(4);
+            let ask = || { asked.wait(); open_private(&runs, &one, &token, "actor").map_err(|error| error.code.to_string()) };
+            let answers = std::thread::scope(|threads| [(); 4].map(|()| threads.spawn(&ask)).map(|asking| asking.join().unwrap()));
+            assert!(answers.iter().all(|answer| answer.as_ref().is_err_and(|code| *code == "file_held")), "{answers:?}");
+        }
         open_private(&runs, &other, &token, "actor").unwrap();
         // Taken up, it ends: nothing it was sent with says what to run.
         assert_eq!(state(&ids[1]), State::Failed);
@@ -564,6 +570,7 @@ mod tests {
         let runs = Arc::new(runs);
         open_private(&runs, &one, &"a".repeat(64), "actor").unwrap();
         let other = Arc::new(std::sync::Mutex::new(rusqlite::Connection::open(one.view_root.join(".vault-machine/objects.sqlite3")).unwrap()));
+        other.lock().unwrap().busy_timeout(std::time::Duration::ZERO).unwrap();
         let writes = move || other.lock().unwrap().execute_batch("BEGIN IMMEDIATE; COMMIT").is_ok();
         let engine = &runs.service.engine;
         let failed = || Outcome::Failed(crate::journal::Failure::machine("failed", "it ended"));
@@ -588,10 +595,17 @@ mod tests {
             assert!(engine.with_journal(|journal| journal.claim(&run.id, 1)).unwrap());
             run.id
         };
-        let ends: [(&str, &dyn Fn() -> String); 6] = [
+        let ends: [(&str, &dyn Fn() -> String); 8] = [
             ("finished", &|| engine.finish(&running("finished"), failed()).unwrap().id),
             ("left by its executor", &|| { let run = running("left"); engine.reconcile().unwrap(); engine.cancel(&run, "actor").unwrap().id }),
             ("not prepared", &|| engine.end_preparation(&accept(&runs, "unprepared", "", Some(&one)), failed()).unwrap().id),
+            ("not started", &|| engine.fail_unstarted(&accept(&runs, "unstarted", "", Some(&one)), "gpu_lost", "it's gone").unwrap().id),
+            ("stopped before it's sent again", &|| {
+                let run = running("again");
+                engine.with_journal(|journal| journal.cancel_observed(&run, "actor", None)).unwrap();
+                assert!(!engine.redeliver(&run).unwrap());
+                run
+            }),
             ("answered from a memo", &|| {
                 let run = engine.get(&accept(&runs, "memo", "", Some(&one))).unwrap();
                 let answer = crate::journal::ResultRecord { value: serde_json::json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };

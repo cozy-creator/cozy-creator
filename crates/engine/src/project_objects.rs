@@ -60,7 +60,7 @@ impl Records {
         let durable = Durable::on_disk(path);
         connection
             .execute_batch(
-                "PRAGMA journal_mode=WAL;
+                "PRAGMA journal_mode=WAL; PRAGMA temp_store=MEMORY;
         CREATE TABLE IF NOT EXISTS payloads(sequence INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,context TEXT NOT NULL,body BLOB NOT NULL);
         CREATE INDEX IF NOT EXISTS payloads_context ON payloads(context);
         CREATE TABLE IF NOT EXISTS objects(actor TEXT NOT NULL,sha256 TEXT NOT NULL,length INTEGER NOT NULL,client_sealed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(actor,sha256));

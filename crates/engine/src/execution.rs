@@ -1674,6 +1674,7 @@ impl Engine {
         }
         let record = self.with_journal(|j| j.redeliver(id))?;
         self.notify_activity();
+        self.ended(&record);
         Ok(record.state == State::Starting)
     }
     pub(crate) fn wait_for_vram(&self, id: &str, needs: u64) -> io::Result<()> {
@@ -2319,6 +2320,7 @@ impl Engine {
             self.run_table.evict_flushed_top_level(&key);
         }
         self.notify_activity();
+        self.ended(&record);
         flushed.map(|()| record)
     }
 

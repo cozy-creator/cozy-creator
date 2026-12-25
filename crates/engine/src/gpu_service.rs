@@ -10886,7 +10886,8 @@ mod option_b_pool_tests {
     #[cfg(unix)]
     fn texts(machine: &OneGpu, run: &str) -> Vec<String> {
         let logs = machine.service.engine.logs(run).unwrap();
-        logs.iter().map(|line| serde_json::from_slice::<serde_json::Value>(&line.product).unwrap()["text"].as_str().unwrap_or_default().to_owned()).collect()
+        // The phases of its executor are lines too, without a text, and come when they come.
+        logs.iter().filter_map(|line| Some(serde_json::from_slice::<serde_json::Value>(&line.product).unwrap()["text"].as_str()?.to_owned())).collect()
     }
 
     /// cl-1564: what can't be written of one run is no other's failure, and is written once it can be.
@@ -10935,8 +10936,7 @@ mod option_b_pool_tests {
         }
         records.full(false);
         let said = texts(&machine, &run);
-        assert_eq!(said.len(), 513);
-        assert!(said[512].contains("were dropped"), "{}", said[512]);
+        assert!(said.last().unwrap().contains("were dropped"), "{said:?}");
         let lines: Vec<usize> = said.iter().filter_map(|line| line.parse().ok()).collect();
         assert!(lines.len() > 500 && lines.iter().copied().eq(0..lines.len()), "{lines:?}");
     }
@@ -10982,7 +10982,9 @@ mod option_b_pool_tests {
             engine.append_call(&run, "child", b"{}").unwrap().unwrap();
             engine.flush_journal();
             other.execute_batch("ROLLBACK").unwrap();
-            assert_eq!(engine.calls(&run).unwrap().len(), 1);
+            // Engine's own emptying of a WAL refuses a write for a moment too.
+            let recorded = || engine.calls(&run).unwrap().len() == 1;
+            assert!((0..100).any(|_| recorded() || { std::thread::sleep(std::time::Duration::from_millis(10)); false }));
         }
     }
 

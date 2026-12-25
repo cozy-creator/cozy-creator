@@ -18,6 +18,8 @@ pub(crate) const AREA: &str = ".vault-machine";
 
 struct Verified {
     descriptor: LocalPrivateStorage,
+    /// Whether `admit` has opened it. Locked while it does.
+    open: Mutex<bool>,
     actor: String,
     token_hash: [u8; 32],
     store: Mutex<Option<Arc<Store>>>,
@@ -229,6 +231,7 @@ pub(crate) fn register(
         descriptor.project_id.clone(),
         Arc::new(Verified {
             descriptor: descriptor.clone(),
+            open: Mutex::new(false),
             actor: actor.to_owned(),
             token_hash,
             store: Mutex::new(None),
@@ -306,18 +309,28 @@ pub(crate) fn records(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Record
 ///
 /// If it has runs here that are `unfinished`, no other program writes to its records before they go on (`Records::keep`). While one
 /// does the project isn't open, and the next request opens it.
-pub(crate) fn admit(descriptor: &LocalPrivateStorage, token: &str, actor: &str, unfinished: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
-    let fresh = register(descriptor, token, actor)?;
-    let Some(scope) = VERIFIED.lock().unwrap().get(&descriptor.project_id).cloned() else { return Ok(fresh) };
-    let keep = |records: Arc<Records>| if fresh && unfinished()? { records.keep() } else { Ok(()) };
-    if let Err(error) = scope.records().and_then(keep) {
-        if fresh && crate::project_objects::held_open(&error) {
-            VERIFIED.lock().unwrap().remove(&descriptor.project_id);
-            return Err(error);
+pub(crate) fn admit(descriptor: &LocalPrivateStorage, token: &str, actor: &str, unfinished: impl Fn() -> io::Result<bool>) -> io::Result<bool> {
+    loop {
+        register(descriptor, token, actor)?;
+        let now = || VERIFIED.lock().unwrap().get(&descriptor.project_id).cloned();
+        let Some(scope) = now() else { continue };
+        // Whoever asks for the project as it opens waits here for what comes of that, and tries again if it didn't open.
+        let mut open = scope.open.lock().unwrap();
+        if !now().is_some_and(|now| Arc::ptr_eq(&now, &scope)) {
+            continue;
         }
-        tracing::warn!("a project's records couldn't be opened: {error}");
+        let fresh = !*open;
+        let keep = |records: Arc<Records>| if fresh && unfinished()? { records.keep() } else { Ok(()) };
+        if let Err(error) = scope.records().and_then(keep) {
+            if fresh && crate::project_objects::held_open(&error) {
+                VERIFIED.lock().unwrap().retain(|_, now| !Arc::ptr_eq(now, &scope));
+                return Err(error);
+            }
+            tracing::warn!("a project's records couldn't be opened: {error}");
+        }
+        *open = true;
+        return Ok(fresh);
     }
-    Ok(fresh)
 }
 
 /// The project has no unfinished run here any more (`Journal::rested`).
