@@ -2,7 +2,7 @@
 # card.sh <phase> <minutes>, as root in /opt/fit on the rental (run.sh starts it): models, outgrown:<model>, plain:<model>:<arm>.
 set -uo pipefail
 minutes=$2; IFS=: read -r what model arm <<< "$1"; arm=${arm:-head}; O=/home/fit/out; name=${1//:/-}
-fit() { su - fit -c "export PATH=/opt/fit/$arm/bin:\$PATH; cd ~/w 2>/dev/null; $1" < /dev/null; }
+fit() { su - fit -c "unset XDG_RUNTIME_DIR; export PATH=/opt/fit/$arm/bin:\$PATH; cd ~/w 2>/dev/null; $1" < /dev/null; }
 of() { awk -v model="$model" -v at="$1" '$1 == model {print $at}' models.txt; }
 # Out of time, its project comes home instead of its report.
 asks() {
@@ -19,7 +19,7 @@ case $what in
 models)
     # Without it nothing runs: 3 says so.
     fit "cd; [ -d w ] || timeout 120 cozy new ~/w --unencrypted --no-open; cd ~/w && timeout 120 cozy open --json" || { kill $G; echo "Calcifer doesn't start"; logs; exit 3; }
-    [ ! -x prepare ] || su - fit -c "export PATH=/opt/fit/$arm/bin:\$PATH; cd ~/w; /opt/fit/prepare"
+    [ ! -x prepare ] || fit /opt/fit/prepare
     # Its first answer installs a model.
     echo '{"messages": [{"role": "user", "text": "Say hello in one word."}], "thinking": false, "max_tokens": 16}' > "$O/hello.json"
     asked=""; while read -r _ function; do fit "time timeout ${minutes}m cozy run $function --on local --input ~/out/hello.json" & asked="$asked $!"; done < models.txt
