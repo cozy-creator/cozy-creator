@@ -130,15 +130,20 @@ pub fn estimate_invoke_activation_working_set(
 ) -> (u64, u64) {
     let min_page = strassen::exec::VMM_PAGE_GRANULARITY_BYTES;
     if let Some(g) = geometry {
-        let spatial = (u64::from(g.width).div_ceil(16).max(1))
-            .saturating_mul(u64::from(g.height).div_ceil(16).max(1));
-        let temporal = u64::from(g.frames).max(1).div_ceil(4).max(1);
-        let tokens = u64::from(g.batch)
-            .max(1)
-            .saturating_mul(spatial)
-            .saturating_mul(temporal)
-            .saturating_add(u64::from(g.text_tokens))
-            .saturating_add(u64::from(g.reference_tokens));
+        let tokens = g.sequence_tokens.map_or_else(
+            || {
+                let spatial = (u64::from(g.width).div_ceil(16).max(1))
+                    .saturating_mul(u64::from(g.height).div_ceil(16).max(1));
+                let temporal = u64::from(g.frames).max(1).div_ceil(4).max(1);
+                u64::from(g.batch)
+                    .max(1)
+                    .saturating_mul(spatial)
+                    .saturating_mul(temporal)
+                    .saturating_add(u64::from(g.text_tokens))
+                    .saturating_add(u64::from(g.reference_tokens))
+            },
+            u64::from,
+        );
         let rank_tokens = tokens.div_ceil(ranks.max(1) as u64).max(1);
         let h = (hidden_dim as u64).max(256);
         // 8 concurrent BF16 live working tensors `[rank_tokens, h]` (residual + QKV/MLP ping-pong).
@@ -1523,6 +1528,29 @@ mod tests {
         );
         drop(guard);
         assert_eq!(dev_6g.snapshot().reserved_vram_bytes, 0);
+    }
+
+    #[test]
+    fn a_model_that_says_its_tokens_is_let_in_by_those() {
+        // MiniMax H3 in int8, 15 s at 1344 x 768 with a clip as long: 167,513 tokens (measured, cr-595).
+        let admit = |geometry| {
+            let (peak_activation_bytes, min_activation_bytes) =
+                estimate_invoke_activation_working_set(Some(geometry), 5376, 0, 1);
+            Arc::new(GpuDeviceResidency::new(-1, 6 * GIB)).evaluate_live_admission(
+                &LiveAdmissionSpec {
+                    total_weight_bytes: 18 * GIB,
+                    pinned_weight_bytes: 80 * MIB,
+                    block_vmm_bytes: vec![370 * MIB; 50],
+                    peak_activation_bytes,
+                    min_activation_bytes,
+                    steps: 8,
+                },
+                &BTreeSet::new(),
+            )
+        };
+        let video = strassen::DenoiseGeometry::video(1344, 768, 362);
+        assert!(matches!(admit(video), Err(LiveAdmissionRefusal::InfeasibleFloor { .. })));
+        assert!(admit(video.with_sequence_tokens(167_513)).is_ok());
     }
 
     #[test]

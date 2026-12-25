@@ -39,7 +39,7 @@ use crate::prompt_format::{
     self as h3_prompt, PromptReference, PromptReferenceKind, SegmentCallOptions,
 };
 use crate::ref2va::{RefKind, clip_canvas_size, validate_reference_policy, within_ratio};
-use crate::upscale::{H3_UPSCALE_STARTS, UpscalePreset, UpscaleResolution};
+use crate::upscale::{H3_UPSCALE_STARTS, H3_UPSCALE_WINDOW_ROWS, UpscalePreset, UpscaleResolution};
 use crate::{
     CanvasSize, H3_AUDIO_CHANNELS, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH,
     H3_FPS, H3_FRAMES_PER_CHUNK, H3_LATENTS_PER_CHUNK, H3_MAX_DURATION_S, H3_MAX_FRAMES,
@@ -331,6 +331,16 @@ pub(crate) fn resolve_plate_default_frames(guide_video: Option<&MediaSource>) ->
     (H3_MAX_DURATION_S, H3_MAX_FRAMES)
 }
 
+/// Latent frames the VAE encoder makes of `frames`, the last chunk padded.
+pub(crate) fn encoded_latent_frames(frames: u32) -> u32 {
+    if frames <= 1 {
+        return 1;
+    }
+    (frames.div_ceil(H3_FRAMES_PER_CHUNK).saturating_mul(H3_LATENTS_PER_CHUNK))
+        .saturating_sub(crate::video_vae::TOKEN_DROP as u32)
+        .max(1)
+}
+
 /// Single authoritative frame, video-latent, and audio window shared across H3 admission,
 /// guide video decode/resampling, audio decode/trimming, VAE encoding, and Ref2VA packing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,15 +370,7 @@ impl H3GuideWindow {
         };
         let target_video_latents =
             video_latent_num_frames(target_frames).unwrap_or(H3_LATENTS_PER_CHUNK);
-        let guide_video_latents = if guide_frames <= 1 {
-            1
-        } else {
-            guide_frames
-                .div_ceil(H3_FRAMES_PER_CHUNK)
-                .saturating_mul(H3_LATENTS_PER_CHUNK)
-                .saturating_sub(crate::video_vae::TOKEN_DROP as u32)
-                .clamp(1, target_video_latents)
-        };
+        let guide_video_latents = encoded_latent_frames(guide_frames).min(target_video_latents);
         let guide_audio_latents = if has_audio {
             audio_latent_num_frames(guide_frames).min(audio_latent_num_frames(target_frames))
         } else {
@@ -1998,15 +2000,23 @@ pub enum MinimaxH3PreparedRequest {
 
 impl MinimaxH3PreparedRequest {
     pub fn denoise_geometry(&self) -> DenoiseGeometry {
-        match self {
-            Self::Standard(r) => DenoiseGeometry::video(r.width, r.height, r.num_frames)
-                .with_reference_tokens(r.references.len() as u32),
+        let (geometry, rows) = match self {
+            Self::Standard(r) => {
+                (DenoiseGeometry::video(r.width, r.height, r.num_frames), r.step_rows().ok())
+            }
             Self::Upscale(r) => {
                 let (comp_h, comp_w, _kept_h) = r.resolution.canonical_16_9();
-                DenoiseGeometry::video(comp_w, comp_h, H3_MIN_FRAMES)
+                // A step computes one window, and none is larger.
+                (DenoiseGeometry::video(comp_w, comp_h, H3_MIN_FRAMES), Some(H3_UPSCALE_WINDOW_ROWS))
             }
-            Self::Orbit(r) => DenoiseGeometry::video(r.width, r.height, ORBIT_GENERATED_FRAMES)
-                .with_reference_tokens(1),
+            Self::Orbit(r) => (
+                DenoiseGeometry::video(r.width, r.height, ORBIT_GENERATED_FRAMES),
+                r.step_rows().ok(),
+            ),
+        };
+        match rows.and_then(|rows| u32::try_from(rows).ok()) {
+            Some(rows) => geometry.with_sequence_tokens(rows),
+            None => geometry,
         }
     }
 
@@ -2044,6 +2054,65 @@ mod tests {
 
     use super::*;
     use crate::continuation::AVContextVideo;
+    use crate::ref2va::{Ref2VaPackedPlan, RefLayoutEntry};
+    use crate::{H3_PATCH_SIZE, H3_TEXT_TAG};
+
+    #[test]
+    fn a_steps_tokens_are_counted_as_they_are_laid_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (clip, picture) = (dir.path().join("clip.mp4"), dir.path().join("picture.png"));
+        let mut writer = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&clip, 640, 352).with_silent().with_fps(24),
+        )
+        .unwrap();
+        writer.push_rgb8_chunk(&vec![90; 640 * 352 * 3 * 48], 48).unwrap();
+        writer.finish().unwrap();
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "color=gray:size=1280x640", "-frames:v", "1"])
+            .arg(&picture).status().unwrap();
+        assert!(made.success());
+
+        let input = GenerateInput::from_wire_value(json!({ "prompt": "They dance.", "duration_s": 5 })).unwrap();
+        let MinimaxH3PreparedRequest::Standard(mut req) = prepare_generate_request(&input, (None, None)).unwrap() else {
+            panic!("expected a standard request");
+        };
+        (req.width, req.height, req.num_frames) = (1344, 768, 124);
+        let reference = |kind, path: &PathBuf| H3ReferenceInput {
+            kind,
+            source: MediaSource::Staged(path.clone()),
+            has_audio: Some(false),
+        };
+        req.references = vec![reference(RefKind::Video, &clip), reference(RefKind::Image, &picture)];
+        let tokens = |req: &MinimaxH3Request| {
+            let prepared = MinimaxH3PreparedRequest::Standard(Box::new(req.clone()));
+            prepared.denoise_geometry().sequence_tokens.expect("H3 says its tokens") as usize
+        };
+
+        // Two pairs of the clip's frames and the picture go to the text encoder as well.
+        let (clip_rows, picture_rows) = (20 * 11, 40 * 20);
+        let text = 128 + 2 * clip_rows + picture_rows;
+        let laid_out = Ref2VaPackedPlan::build(
+            &vec![H3_TEXT_TAG; text],
+            &[RefLayoutEntry::video(12, 22, 40, 0), RefLayoutEntry::image(40, 80)],
+            1344,
+            768,
+            124,
+            H3_PATCH_SIZE,
+            96,
+            32,
+        )
+        .unwrap()
+        .total_tokens();
+        req.profile = InferenceProfile::Exact;
+        assert_eq!(tokens(&req), laid_out);
+        // Otherwise at most two fifths of a clip are kept.
+        req.profile = InferenceProfile::Fast;
+        assert_eq!(tokens(&req), laid_out - 12 * clip_rows + 1056);
+
+        // With a clip of 2 s cr-595 measured 39,284, 1,056 of them the clip's: the same but for the prompt's words.
+        req.references.truncate(1);
+        assert_eq!(tokens(&req), 39_334);
+    }
 
     #[test]
     fn generate_edit_image_uses_partially_preserved_while_donors_stay_fully_preserved() {

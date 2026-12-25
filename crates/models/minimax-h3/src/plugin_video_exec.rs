@@ -67,8 +67,8 @@ use crate::continuation::{
     RetakePlan, align_context_rows, carries, export_context, unprotect_carried,
 };
 use crate::orbit::{
-    OrbitLoopMode, compute_seam_psnr_db, orbit_metadata_json, orbit_mp4_config, plan_bridged_loop,
-    plan_pinned_loop,
+    ORBIT_GENERATED_FRAMES, OrbitLoopMode, compute_seam_psnr_db, orbit_metadata_json,
+    orbit_mp4_config, plan_bridged_loop, plan_pinned_loop,
 };
 use crate::pdd::{AdalnPrunedHostTables, Pdd8TurboOverlay, PddOutputHeads};
 use crate::plates::{H3_PLATE_STRIP_PREFIXES, H3AdapterKind, H3AdapterStack, PlateMode};
@@ -78,8 +78,8 @@ use crate::plugin::{
 use crate::plugin_video_req::{
     H3_DEFAULT_REF_IMAGE_SHORT_EDGE, H3GuideWindow, H3ReferenceInput, MediaSource,
     MinimaxH3PreparedRequest, MinimaxH3Request, MinimaxH3UpscaleRequest, OrbitRequest,
-    build_orbit_h3_request, h3_regular_sparse_schedule, h3_turbo_sparse_schedule,
-    h3_upscale_sparse_schedule, prepare_orbit_plan,
+    build_orbit_h3_request, encoded_latent_frames, h3_regular_sparse_schedule,
+    h3_turbo_sparse_schedule, h3_upscale_sparse_schedule, prepare_orbit_plan,
 };
 use crate::prompt_format as h3_prompt;
 use crate::ref2va::{
@@ -115,10 +115,10 @@ use crate::video_vae::tiling::{
 use crate::{
     H3_AUDIO_CHANNELS, H3_AUDIO_SAMPLING_RATE, H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT,
     H3_DEFAULT_WIDTH, H3_FPS, H3_MAX_DURATION_S, H3_MAX_FRAMES, H3_MIN_FRAMES, H3_TEXT_TAG,
-    H3_VAE_SPATIAL_COMPRESSION, H3_VIDEO_TAG, H3DualSchedule, KeyframeAnchor, MinimaxH3Config,
-    MinimaxH3Modulation, MinimaxH3Variant, align_num_frames, audio_latent_num_frames,
-    h3_token_tags_from_token_kinds, patchify_video_latents, unpatchify_video_latents,
-    video_latent_num_frames,
+    H3_VAE_SPATIAL_COMPRESSION, H3_VIDEO_TAG, H3DualSchedule, H3SequenceGeometry, KeyframeAnchor,
+    MinimaxH3Config, MinimaxH3Error, MinimaxH3Modulation, MinimaxH3Variant, align_num_frames,
+    audio_latent_num_frames, h3_token_tags_from_token_kinds, patchify_video_latents,
+    unpatchify_video_latents, video_latent_num_frames,
 };
 
 fn invalid_op(op: &str, err: impl std::fmt::Display) -> AuthorError {
@@ -1367,6 +1367,13 @@ fn reference_video_vision_tokens(w: u32, h: u32, num_frames: usize, source_fps: 
     })
 }
 
+fn default_reference_image_short_edge(profile: InferenceProfile) -> u32 {
+    match profile {
+        InferenceProfile::Quality | InferenceProfile::Exact => H3_REFERENCE_IMAGE_SHORT_EDGE,
+        _ => H3_DEFAULT_REF_IMAGE_SHORT_EDGE,
+    }
+}
+
 fn resolve_reference_image_short_edge(
     raw_image_dims: &[(u32, u32)],
     default_short_edge: u32,
@@ -1393,6 +1400,100 @@ fn resolve_reference_image_short_edge(
         }
     }
     *candidates.last().unwrap_or(&256)
+}
+
+impl MinimaxH3Request {
+    /// Rows of one denoise step as [`Ref2VaPackedPlan`] lays them out, from the files' headers alone. The prompt's own
+    /// words are taken for 128; sound that is carried in or given as a reference (80 rows a second) isn't counted, nor is
+    /// a file that isn't there yet.
+    pub(crate) fn step_rows(&self) -> Result<usize> {
+        let geometry = |e: MinimaxH3Error| Error::Config(e.to_string());
+        let rows_of = |w: u32, h: u32| ((w / H3_CANVAS_MULTIPLE) * (h / H3_CANVAS_MULTIPLE)) as usize;
+        let pruning = H3CondOptConfig::for_profile(self.profile, 0).pcrg;
+        // At most: a clip in which little moves keeps fewer.
+        let kept = |rows: usize| {
+            pruning.as_ref().map_or(rows, |p| (rows as f64 * f64::from(p.max_keep_ratio)).ceil() as usize)
+        };
+        let sound = self.audio_mode.generates_audio();
+
+        let plate = (self.guide_video.as_ref().filter(|_| self.retake.is_none()))
+            .map(|guide| H3GuideWindow::resolve(self.num_frames, guide.video_frames_at_24fps(), sound));
+        let frames = plate.map_or(self.num_frames, |p| p.target_frames);
+        let target =
+            H3SequenceGeometry::build(self.width, self.height, frames, 128, Vec::new()).map_err(geometry)?;
+        let mut rows = target.total_tokens - if sound { 0 } else { target.audio_tokens };
+        if let Some(plate) = plate {
+            rows += kept(plate.guide_video_latents as usize * target.rows_per_frame) + plate.guide_audio_rows;
+        }
+
+        let keyframes = usize::from(self.first_frame.is_some()) + usize::from(self.last_frame.is_some());
+        let seen = if self.qwen3vl_mode_str() == "fl2va" {
+            reference_image_vision_tokens(self.width, self.height)
+        } else {
+            0
+        };
+        rows += keyframes * (target.rows_per_frame + seen);
+
+        let carried = match (&self.retake, &self.continuation, &self.pickup) {
+            (Some(_), context, _) => {
+                let before = context.as_ref().map_or(RETAKE_PREFIX_FRAMES, |c| c.carry_frames);
+                [before, RETAKE_SUFFIX_FRAMES]
+            }
+            (None, Some(context), _) => [context.carry_frames, 0],
+            (None, None, Some(pickup)) if pickup.take_video.is_some() => [pickup.carry_frames, 0],
+            _ => [0, 0],
+        };
+        rows += carried
+            .into_iter()
+            .filter(|&frames| frames > 0)
+            .map(|frames| encoded_latent_frames(frames) as usize * target.rows_per_frame)
+            .sum::<usize>();
+
+        let (mut pictures, mut vision) = (Vec::new(), 0);
+        for reference in &self.references {
+            match reference.kind {
+                RefKind::Image if matches!(reference.source, MediaSource::PlateOpening) => {
+                    pictures.push((self.width, self.height));
+                }
+                RefKind::Image => pictures.extend(reference.source.probe_image_dimensions()),
+                RefKind::Video => {
+                    let source = &reference.source;
+                    let (Some((w, h)), Some(frames)) =
+                        (source.probe_video_dimensions(), source.video_frames_at_24fps())
+                    else {
+                        continue;
+                    };
+                    let clip = clip_canvas_size(w, h).map_err(geometry)?;
+                    let latent_frames = encoded_latent_frames(frames as u32) as usize;
+                    vision += reference_video_vision_tokens(clip.width, clip.height, frames, f64::from(H3_FPS));
+                    rows += kept(latent_frames * rows_of(clip.width, clip.height));
+                    if reference.has_audio.unwrap_or(false) {
+                        rows += audio_latent_num_frames(frames as u32) as usize * H3_AUDIO_CHANNELS as usize;
+                    }
+                }
+                RefKind::Audio => {}
+            }
+        }
+        let default_edge = default_reference_image_short_edge(self.profile);
+        let short_edge = resolve_reference_image_short_edge(&pictures, default_edge, vision);
+        for (w, h) in pictures {
+            let (w, h) = resolve_reference_image_grid(w, h, short_edge)?;
+            rows += rows_of(w, h);
+            vision += reference_image_vision_tokens(w, h);
+        }
+        Ok(rows + vision)
+    }
+}
+
+impl OrbitRequest {
+    pub(crate) fn step_rows(&self) -> Result<usize> {
+        let (w, h) = self.subject.probe_image_dimensions().unwrap_or((self.width, self.height));
+        let pinned = self.loop_mode == OrbitLoopMode::Pinned;
+        MinimaxH3Request::for_orbit(
+            "", Vec::new(), w, h, Vec::new(), self.width, self.height, ORBIT_GENERATED_FRAMES, self.seed, self.turbo, pinned,
+        )?
+        .step_rows()
+    }
 }
 
 /// What a video is decoded for, which decides the size of its frames.
@@ -2219,10 +2320,6 @@ fn prepare_or_resume_h3_inputs<'r>(
         }));
     }
 
-    let default_ref_short_edge = match profile {
-        InferenceProfile::Quality | InferenceProfile::Exact => H3_REFERENCE_IMAGE_SHORT_EDGE,
-        _ => H3_DEFAULT_REF_IMAGE_SHORT_EDGE,
-    };
     let guide = eff_req.guide_video.as_ref().filter(|_| eff_req.retake.is_none());
     let needs_opening = eff_req
         .references
@@ -2244,7 +2341,7 @@ fn prepare_or_resume_h3_inputs<'r>(
     let decoded_refs = decode_all_reference_media(
         &eff_req.references,
         decoded_guide.as_ref(),
-        default_ref_short_edge,
+        default_reference_image_short_edge(profile),
     )?;
     let decoded_first = match eff_req.first_frame.as_ref() {
         Some(src) => Some(decode_and_resize_image(src, eff_req.width, eff_req.height)?),
