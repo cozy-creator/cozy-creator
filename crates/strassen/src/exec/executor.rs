@@ -1455,9 +1455,7 @@ impl OomStepDownRunner {
                     fit.room_bytes = backend.room().unwrap_or(u64::MAX);
                     if fit.rung > first {
                         let seemed = fit.room_bytes.min(room).saturating_sub(kept);
-                        // Less than the plan that failed, also where tiny blocks take less than the slots they'd be copied in.
-                        let fits = ladder.taken(fit.rung).min(ladder.taken(first).saturating_sub(1));
-                        fit.lacked_bytes = seemed.saturating_sub(fits);
+                        fit.lacked_bytes = seemed.saturating_sub(ladder.taken(fit.rung));
                     }
                     attempts.push(StepDownAttempt {
                         tier_index: rung,

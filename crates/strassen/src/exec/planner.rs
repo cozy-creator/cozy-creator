@@ -1759,6 +1759,9 @@ pub fn plan_residency_ladder_with_policy(
             return Ok(false);
         }
 
+        // It falls from plan to plan too, though tiny blocks take less than the slots they'd be copied in: after a plan that
+        // found no room, the one that then ran has to be the largest that seems to fit.
+        let less = tiers.last().map_or(u64::MAX, |prev| prev.taken.saturating_sub(1));
         tiers.push(Rung {
             striped,
             mode,
@@ -1766,7 +1769,7 @@ pub fn plan_residency_ladder_with_policy(
             ring_slots: effective_ring_slots,
             largest_streamed_vmm,
             peak_total,
-            taken: peak_total - rounding,
+            taken: less.min(peak_total - rounding),
             quant_scratch_bytes: tier_quant_scratch_bytes,
             quant_scratch_vmm: tier_quant_scratch_vmm,
             decode_scratch_vmm,
