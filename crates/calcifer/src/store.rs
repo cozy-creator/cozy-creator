@@ -443,7 +443,8 @@ pub(crate) struct NewRun {
     pub stays: Vec<String>,
     /// The runs submitted with it: those on its machine go there in one admission (cl-816). Empty: alone.
     pub batch: String,
-    /// Calcifer's own run (`Kind::Here`): its job's ask, which a next Calcifer carries out again (cl-866).
+    /// Calcifer's own run (`Kind::Here`): its job's ask, which a next Calcifer carries out again (cl-866). A call: what's still to be
+    /// done before it's sent (`runs::Unwritten`).
     pub job: Option<Vec<u8>>,
     /// What one of Calcifer's jobs does: kept on its state.db row (cl-1028).
     pub task: Task,
@@ -1489,12 +1490,18 @@ pub(crate) trait RunJournal {
             if run_in(tx, id)?.is_none_or(|row| row.state == State::Settled) {
                 return Ok(vec![]);
             }
-            let (seq, at_ms) = (next_seq(tx, id)?, now_ms());
-            tx.execute(
-                "INSERT INTO run_logs (run, seq, at_ms, level, text) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, seq as i64, at_ms, level, seal_run_text(tx, id, &log_context(id, seq), &text)?],
-            )?;
-            Ok(vec![log_event(seq, at_ms, level.to_owned(), text.to_owned())])
+            Ok(vec![note_in(tx, id, level, text)?])
+        })
+    }
+
+    /// What run `id` waited for as its job is done, and `text` says so in its log: it can be sent now, with `payload` if that changed (cl-1578).
+    fn prepared(&self, id: &str, payload: Option<v1::Json>, level: &str, text: &str) -> Result<Vec<Event>> {
+        self.journal_write(|tx| {
+            let Some(mut row) = run_in(tx, id)?.filter(|row| row.state == State::Queued) else { return Ok(vec![]) };
+            row.spec.payload = payload.or(row.spec.payload);
+            let spec = seal_run(tx, id, &run_context(id, "spec"), &serde_json::to_vec(&row.spec).expect("serializes"))?;
+            tx.execute("UPDATE runs SET spec = ?2, job = NULL WHERE id = ?1", params![id, spec])?;
+            Ok(vec![note_in(tx, id, level, text)?])
         })
     }
 
@@ -3419,6 +3426,15 @@ fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: Sai
         params![id, seq as i64, at_ms, "warning", seal_run_text(tx, id, &log_context(id, seq), &text)?],
     )?;
     Ok(vec![log_event(seq, at_ms, "warning".to_owned(), text), lifecycle(tx, id)?])
+}
+
+fn note_in(tx: &Transaction, id: &str, level: &str, text: &str) -> Result<Event> {
+    let (seq, at_ms) = (next_seq(tx, id)?, now_ms());
+    tx.execute(
+        "INSERT INTO run_logs (run, seq, at_ms, level, text) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, seq as i64, at_ms, level, seal_run_text(tx, id, &log_context(id, seq), text)?],
+    )?;
+    Ok(log_event(seq, at_ms, level.to_owned(), text.to_owned()))
 }
 
 /// `words` of run `id` into its project's journal, as they are: an encrypted project's lies in its encrypted folder. Calcifer's own,

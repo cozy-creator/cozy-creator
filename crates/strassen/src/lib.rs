@@ -49,7 +49,9 @@ pub use author::{
     DistributedRun, Draft, DraftFn, DraftMode, DraftPolicy, EncodedVideoOutput, ExecReceipt,
     FfnAct, FitMismatch, FitReport, ForwardFn, Function, GateMode, GenerateOptions, Generated,
     Generating, Grammar, Grid, Guidance, Guided, HostMedia, HostTableCtx, HostTableGatherFn,
-    HostTableSpec, HostTensor, InPlaceCursor, Index, Interval, Kv, KvRows, KvView, LeaderPrep,
+    HostTableSpec, HostTensor, InPlaceCursor, Index, Interval, Kv, KvCache, KvCacheConfig,
+    KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvRows, KvScaleGranularity, KvStorageDType,
+    KvTier, KvView, LeaderPrep,
     LlmRuntimeStats, Lm, LmOut, LocalComputeHost, Media,
     MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout, MediaLayoutFn, MediaModel,
     MediaPiece, MediaPositions, MediaPositionsFn, MediaRows, MediaSpan, MediaTransform, MemoryPhase,
@@ -91,8 +93,9 @@ pub mod __private {
 pub use exec::{
     BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, BoundExecOutput, BoundOutputValue,
     CompiledPlan, CudaExecBackend, DenseWeightSpec, ExecInput, ExecOutputBinding, ExecTarget,
-    GraphBuilder, HardwareBudget, LiveBackendConfig, LiveBackendStats, OomStepDownRunner, OpGraph,
-    PinnedDmaConfig, PlanLadder, ResidencyMode, SliceUndoRegion, StateSlot, StateSlotId, TapSink,
+    GraphBuilder, HardwareBudget, KvEncodedTensor, KvExecContext, LiveBackendConfig,
+    LiveBackendStats, OomStepDownRunner, OpGraph, PinnedDmaConfig, PlanLadder, ResidencyMode,
+    SliceUndoRegion, StagingSlotState, StateSlot, StateSlotId, TapSink, TieredKvStore,
     execute_plan_with_bindings,
 };
 pub use toolkit::{

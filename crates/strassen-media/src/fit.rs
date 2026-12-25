@@ -223,6 +223,114 @@ pub enum FrameFit {
     Stretch,
 }
 
+/// Cap a reference video's `(src_w, src_h)` to at most the canvas envelope defined by
+/// `(max_w, max_h)` — short-edge `min(max_w, max_h)` and pixel area `max_w * max_h` —
+/// preserving aspect ratio and snapping both axes to `multiple` (ties-to-even, clamped
+/// `>= multiple`), **never upscaling** inputs already within the capped canvas area.
+///
+/// Matches upstream ComfyUI `nodes_minimax_h3.py::adapt_canvas` downscale-only semantics:
+/// - 4K 16:9 (`3840×2160`) with `(1344, 768, 32)` → `(1344, 768)`
+/// - 1080p 16:9 (`1920×1080`) with `(1344, 768, 32)` → `(1344, 768)`
+/// - 720p 16:9 (`1280×720`) with `(1344, 768, 32)` → `(1280, 704)` (never upscaled)
+/// - 480p (`640×480`) with `(1344, 768, 32)` → `(640, 480)` (unchanged)
+/// - 9:16 portrait (`1080×1920`) with `(1344, 768, 32)` → `(768, 1344)`
+/// - Square (`2048×2048`) with `(1344, 768, 32)` → `(768, 768)`; (`512×512`) → `(512, 512)`
+#[inline]
+pub fn cap_reference_video_size(
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+    multiple: u32,
+) -> (u32, u32) {
+    let m = multiple.max(1);
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return (m, m);
+    }
+    let mf = f64::from(m);
+    let snap = |v: f64| -> u32 {
+        let cells = (v / mf).round_ties_even().max(1.0) as u32;
+        cells.saturating_mul(m)
+    };
+
+    let short_cap = f64::from(max_w.min(max_h));
+    let max_area = f64::from(max_w) * f64::from(max_h);
+    let ratio = f64::from(src_w) / f64::from(src_h);
+    let (mut nom_w, mut nom_h) = if ratio >= 1.0 {
+        (short_cap * ratio, short_cap)
+    } else {
+        (short_cap, short_cap / ratio)
+    };
+    let nom_area = nom_w * nom_h;
+    if nom_area > max_area {
+        let scale = (max_area / nom_area).sqrt();
+        nom_w *= scale;
+        nom_h *= scale;
+    }
+    let mut cap_w = snap(nom_w);
+    let mut cap_h = snap(nom_h);
+    let max_long_at_min_short =
+        (((max_area / mf) / mf).floor().max(1.0) as u32).saturating_mul(m);
+    if nom_h < mf {
+        cap_w = cap_w.min(max_long_at_min_short);
+    }
+    if nom_w < mf {
+        cap_h = cap_h.min(max_long_at_min_short);
+    }
+
+    let src_area = u64::from(src_w) * u64::from(src_h);
+    let cap_area = u64::from(cap_w) * u64::from(cap_h);
+    if src_area < cap_area {
+        let (sw, sh) = (snap(f64::from(src_w)), snap(f64::from(src_h)));
+        if u64::from(sw) * u64::from(sh) <= cap_area {
+            return (sw, sh);
+        }
+    }
+    (cap_w, cap_h)
+}
+
+/// Cap `(src_w, src_h)` via [`cap_reference_video_size`] (applying `fit`'s aspect clamp first when
+/// [`FrameFit::CoverWithin`] is used) and fit the packed RGB8 frames named by `frame_indices` to
+/// that capped size in one call.
+///
+/// Returns `((dst_w, dst_h), fitted_rgb8)` so video model crates (`minimax-h3`, `ltx-2-5`, etc.)
+/// can prepare 4K/1080p → `<= 768p` reference clips without duplicating downscale-only sizing.
+pub fn fit_capped_reference_rgb8_frames(
+    raw_frames: &[u8],
+    num_frames: usize,
+    frame_indices: &[usize],
+    src_size: (u32, u32),
+    max_canvas: (u32, u32),
+    multiple: u32,
+    fit: FrameFit,
+) -> Result<((u32, u32), Vec<u8>)> {
+    let (src_w, src_h) = src_size;
+    if src_w == 0 || src_h == 0 || max_canvas.0 == 0 || max_canvas.1 == 0 {
+        return Err(MediaError::Geometry(format!(
+            "fit_capped_reference_rgb8_frames requires positive dimensions: {src_w}x{src_h} cap {}x{}",
+            max_canvas.0, max_canvas.1
+        )));
+    }
+    let (eff_w, eff_h) = match fit {
+        FrameFit::CoverWithin(max_ratio) => clamp_aspect_dims(src_w, src_h, max_ratio.max(1)),
+        FrameFit::Cover | FrameFit::Stretch => (src_w, src_h),
+    };
+    let mut dst_size = cap_reference_video_size(eff_w, eff_h, max_canvas.0, max_canvas.1, multiple);
+    if let FrameFit::CoverWithin(max_ratio) = fit {
+        // Re-clamp post-snap so grid rounding never pushes aspect ratio outside `[1/k, k]`.
+        dst_size = clamp_aspect_dims(dst_size.0, dst_size.1, max_ratio.max(1));
+    }
+    let fitted = fit_resampled_rgb8_frames(
+        raw_frames,
+        num_frames,
+        frame_indices,
+        src_size,
+        dst_size,
+        fit,
+    )?;
+    Ok((dst_size, fitted))
+}
+
 /// Fit the packed RGB8 frames that `frame_indices` names to `dst_size`, one after another.
 pub fn fit_resampled_rgb8_frames(
     raw_frames: &[u8],
@@ -388,20 +496,6 @@ pub const fn clamp_aspect_dims(width: u32, height: u32, max_ratio: u32) -> (u32,
     )
 }
 
-/// Shrink `(height, width)` by `divisor` and round each edge to the nearest positive multiple of
-/// `grid` (ties-to-even, matching Python `round()`).
-#[inline]
-pub fn scaled_grid_size(height: u32, width: u32, divisor: u32, grid: u32) -> (u32, u32) {
-    let d = f64::from(divisor.max(1));
-    let g = grid.max(1);
-    let gf = f64::from(g);
-    let shrink = |edge: u32| -> u32 {
-        let cells = (f64::from(edge) / d / gf).round_ties_even() as u32;
-        cells.saturating_mul(g).max(g)
-    };
-    (shrink(height), shrink(width))
-}
-
 /// Sample video frame indices uniformly from `num_frames` at `fps` onto `sample_fps`
 /// (banker-rounded, deduplicated) and compute midpoint timestamps for each `temporal_patch` block
 /// (padding a trailing partial block by repeating the last timestamp).
@@ -526,7 +620,6 @@ mod tests {
         assert_eq!(resample_frame_count_at_fps(0, 24.0, 24), None);
 
         assert_eq!(clamp_aspect_dims(4000, 100, 4), (400, 100));
-        assert_eq!(scaled_grid_size(768, 1344, 2, 32), (384, 672));
 
         let (idx, ts) = sample_uniform_video_frames(36, 24.0, 2.0, 2).unwrap();
         assert_eq!(idx, vec![0, 12, 24]);
@@ -623,5 +716,93 @@ mod tests {
         assert_eq!(&resampled[..4 * 4 * 3], &resampled[4 * 4 * 3..2 * 4 * 4 * 3]);
         assert!(resampled[2 * 4 * 4 * 3] > 180);
         assert!(fit_resampled_rgb8_frames(&two_frames, 2, &[2], (8, 8), (4, 4), FrameFit::Cover).is_err());
+    }
+
+    #[test]
+    fn cap_reference_video_size_downscales_only_and_matches_adapt_canvas() {
+        // 4K and 1080p 16:9 cap cleanly to 1344x768.
+        assert_eq!(cap_reference_video_size(3840, 2160, 1344, 768, 32), (1344, 768));
+        assert_eq!(cap_reference_video_size(1920, 1080, 1344, 768, 32), (1344, 768));
+        // Order-independent max canvas bounds.
+        assert_eq!(cap_reference_video_size(1920, 1080, 768, 1344, 32), (1344, 768));
+
+        // 720p 16:9 is NEVER upscaled to 1344x768 (720/32 = 22.5 -> ties-to-even 22 * 32 = 704).
+        assert_eq!(cap_reference_video_size(1280, 720, 1344, 768, 32), (1280, 704));
+        assert_eq!(cap_reference_video_size(720, 1280, 1344, 768, 32), (704, 1280));
+
+        // 480p stays unchanged when already aligned, or snaps to nearest multiple without upscaling.
+        assert_eq!(cap_reference_video_size(640, 480, 1344, 768, 32), (640, 480));
+        assert_eq!(cap_reference_video_size(854, 480, 1344, 768, 32), (864, 480));
+
+        // 9:16 portrait 1080x1920 caps to 768x1344.
+        assert_eq!(cap_reference_video_size(1080, 1920, 1344, 768, 32), (768, 1344));
+
+        // Square: oversized downscales to 768x768; smaller stays un-upscaled.
+        assert_eq!(cap_reference_video_size(2048, 2048, 1344, 768, 32), (768, 768));
+        assert_eq!(cap_reference_video_size(1024, 1024, 1344, 768, 32), (768, 768));
+        assert_eq!(cap_reference_video_size(512, 512, 1344, 768, 32), (512, 512));
+
+        // Minimum multiple clamp and zero-dimension safety.
+        assert_eq!(cap_reference_video_size(16, 12, 1344, 768, 32), (32, 32));
+        assert_eq!(cap_reference_video_size(1, 1, 1344, 768, 32), (32, 32));
+        assert_eq!(cap_reference_video_size(0, 720, 1344, 768, 32), (32, 32));
+
+        // Extreme unclamped aspect ratios stay strictly within max_w * max_h even when the short
+        // edge clamps up to `multiple`.
+        let (ext_w, ext_h) = cap_reference_video_size(100_000, 10, 1344, 768, 32);
+        assert_eq!((ext_w, ext_h), (32_256, 32));
+        assert!(u64::from(ext_w) * u64::from(ext_h) <= 1344 * 768);
+        let (ext_tw, ext_th) = cap_reference_video_size(10, 100_000, 1344, 768, 32);
+        assert_eq!((ext_tw, ext_th), (32, 32_256));
+        assert!(u64::from(ext_tw) * u64::from(ext_th) <= 1344 * 768);
+
+        // Reusable across non-H3 canvases (e.g. LTX-2.5 1280x704 grid 64).
+        assert_eq!(cap_reference_video_size(3840, 2160, 1280, 704, 64), (1280, 704));
+        assert_eq!(cap_reference_video_size(640, 448, 1280, 704, 64), (640, 448));
+
+        // Combined frame-prep helper downscales oversized input, preserves smaller input, and
+        // enforces strict post-snap aspect ratio bounds under `FrameFit::CoverWithin`.
+        let big = vec![96u8; 128 * 64 * 3];
+        let (big_dst, big_out) = fit_capped_reference_rgb8_frames(
+            &big,
+            1,
+            &[0],
+            (128, 64),
+            (64, 32),
+            16,
+            FrameFit::Cover,
+        )
+        .unwrap();
+        assert_eq!(big_dst, (64, 32));
+        assert_eq!(big_out.len(), 64 * 32 * 3);
+
+        let small = vec![42u8; 48 * 32 * 3];
+        let (small_dst, small_out) = fit_capped_reference_rgb8_frames(
+            &small,
+            1,
+            &[0],
+            (48, 32),
+            (1344, 768),
+            16,
+            FrameFit::CoverWithin(4),
+        )
+        .unwrap();
+        assert_eq!(small_dst, (48, 32));
+        assert_eq!(small_out.len(), 48 * 32 * 3);
+
+        let skinny = vec![77u8; 256 * 47 * 3];
+        let (skinny_dst, skinny_out) = fit_capped_reference_rgb8_frames(
+            &skinny,
+            1,
+            &[0],
+            (256, 47),
+            (1344, 768),
+            32,
+            FrameFit::CoverWithin(4),
+        )
+        .unwrap();
+        assert_eq!(skinny_dst, (128, 32));
+        assert!(skinny_dst.0 <= skinny_dst.1 * 4);
+        assert_eq!(skinny_out.len(), 128 * 32 * 3);
     }
 }

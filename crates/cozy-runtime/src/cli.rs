@@ -195,8 +195,10 @@ fn run_entry(
     args: impl IntoIterator<Item = OsString>,
     force_isolated_custom_gpu_worker: bool,
 ) -> ExitCode {
+    // Else a log line that can't be written, as its folder is full, ends the thread that says it.
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        .log_internal_errors(false)
         .try_init();
 
     let argv = std::iter::once(OsString::from(program_name)).chain(args);

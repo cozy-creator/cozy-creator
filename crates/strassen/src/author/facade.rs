@@ -36,6 +36,7 @@ use crate::author::child::{
 use crate::exec::GraphFingerprint;
 use crate::exec::expert_slots::{ExpertFitted, SlotLayers};
 use crate::author::host_tensor::HostTensor;
+use crate::author::kv_cache::KvCache;
 use crate::author::llm::{
     CachedPrefixEntry, Chat, DetokenizeOpts, FastGraphInput, GenerateOptions, Generating,
     LlmPrefixQuery, LlmRuntimeStats, LlmStatEvent, Lm, ModelState, Session, TextDelta, Tokens,
@@ -67,6 +68,9 @@ use crate::author::tile::{
 };
 use crate::exec::TapSink;
 use crate::exec::graph::{DType, Layout, OpGraph, OpKind, TensorDesc, ValId};
+use crate::exec::kv_cache::{
+    KvCacheConfig, KvCacheStats, KvExecContext, KvLayerInfo, KvTier, TieredKvStore,
+};
 use crate::exec::tensor_store::{
     BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding, SliceUndoRegion, StateSlotId,
 };
@@ -217,6 +221,11 @@ impl<'r> Tensor<'r> {
             }),
             _brand: PhantomData,
         }
+    }
+
+    #[inline]
+    pub(crate) fn request_id(&self) -> u64 {
+        self.request_id
     }
 
     #[inline]
@@ -1596,6 +1605,85 @@ pub trait RequestHost {
     fn state_drop_queue(&self) -> Arc<Mutex<Vec<u64>>> {
         Arc::new(Mutex::new(Vec::new()))
     }
+    fn kv_drop_queue(&self) -> Arc<Mutex<Vec<u64>>> {
+        Arc::new(Mutex::new(Vec::new()))
+    }
+    fn create_kv_cache(&mut self, _cfg: KvCacheConfig) -> AuthorResult<u64> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::create_kv_cache".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_write_layer(
+        &mut self,
+        _cache_id: u64,
+        _layer: usize,
+        _k_handle: u64,
+        _v_handle: u64,
+    ) -> AuthorResult<KvTier> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_write_layer".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_append_layer(
+        &mut self,
+        _cache_id: u64,
+        _layer: usize,
+        _k_handle: u64,
+        _v_handle: u64,
+        _seq_axis: usize,
+    ) -> AuthorResult<KvTier> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_append_layer".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_prefetch_layer(&mut self, _cache_id: u64, _layer: usize) -> AuthorResult<()> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_prefetch_layer".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_read_layer(
+        &mut self,
+        _cache_id: u64,
+        _layer: usize,
+    ) -> AuthorResult<(HandleRecord, HandleRecord)> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_read_layer".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_clear_layer(&mut self, _cache_id: u64, _layer: usize) -> AuthorResult<()> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_clear_layer".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_clear(&mut self, _cache_id: u64) -> AuthorResult<()> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_clear".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_layer_info(
+        &self,
+        _cache_id: u64,
+        _layer: usize,
+    ) -> AuthorResult<Option<KvLayerInfo>> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_layer_info".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn kv_cache_stats(&self, _cache_id: u64) -> AuthorResult<KvCacheStats> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::kv_cache_stats".into(),
+            detail: "3-tier KvCache is not supported on this RequestHost".into(),
+        })
+    }
+    fn destroy_kv_cache(&mut self, _cache_id: u64) {}
 
     #[doc(hidden)]
     fn reusable_weight_context(&mut self) -> (u64, u64, [u8; 32]) {
@@ -3072,6 +3160,35 @@ impl<'r> Request<'r> {
             Ok(out)
         })();
         Pending::ready(res)
+    }
+
+    /// Create a request-scoped 3-tier KV cache (`VRAM` → pinned `HostRamTier` → ephemeral
+    /// `DiskTier`) backed by Strassen's `DeviceTensorStore` and `varena::PinnedHostBudget`
+    /// (`cr-577`).
+    ///
+    /// All VRAM, pinned host RAM, and ephemeral disk scratch files are reclaimed automatically
+    /// when the returned [`KvCache<'r>`] is dropped (including on error or panic unwind).
+    pub fn create_kv_cache(&mut self, mut cfg: KvCacheConfig) -> AuthorResult<KvCache<'r>> {
+        self.check_cancelled()?;
+        cfg.staging_slots = cfg.staging_slots.max(2);
+        let (cache_id, kv_drop_queue) = {
+            let mut h = self.host.borrow_mut();
+            h.reclaim_dropped_handles();
+            if cfg.disk_dir.is_none() {
+                cfg.disk_dir = h.work_dir();
+            }
+            let cid = h.create_kv_cache(cfg.clone())?;
+            (cid, h.kv_drop_queue())
+        };
+        Ok(KvCache::new(
+            Rc::clone(&self.host),
+            self.request_id,
+            self.request_nonce,
+            cache_id,
+            cfg,
+            Arc::clone(&self.drop_queue),
+            kv_drop_queue,
+        ))
     }
 
     /// Read typed slot configuration validated at Load (`API-REVISION.md` A8).
@@ -5928,8 +6045,10 @@ pub struct SessionRequestHost<'a> {
     next_id: u64,
     handles: HashMap<u64, DeviceTensorId>,
     states: HashMap<u64, StateBinding>,
+    kv_caches: HashMap<u64, TieredKvStore>,
     drop_queue: Arc<Mutex<Vec<u64>>>,
     state_drop_queue: Arc<Mutex<Vec<u64>>>,
+    kv_drop_queue: Arc<Mutex<Vec<u64>>>,
     reusable_commit_queue: Arc<Mutex<Vec<(ReusableResultKey, Vec<u64>)>>>,
     run_io_history: Vec<(u64, u64)>,
     last_graph_output_backings: Vec<(u64, DeviceTensorId)>,
@@ -6008,8 +6127,10 @@ impl<'a> SessionRequestHost<'a> {
             next_id: 1,
             handles: HashMap::new(),
             states: HashMap::new(),
+            kv_caches: HashMap::new(),
             drop_queue: Arc::new(Mutex::new(Vec::new())),
             state_drop_queue: Arc::new(Mutex::new(Vec::new())),
+            kv_drop_queue: Arc::new(Mutex::new(Vec::new())),
             reusable_commit_queue: Arc::new(Mutex::new(Vec::new())),
             run_io_history: Vec::new(),
             last_graph_output_backings: Vec::new(),
@@ -6754,6 +6875,11 @@ impl Drop for SessionRequestHost<'_> {
             self.session.backend_mut().set_tap_sink(None);
         }
         <Self as RequestHost>::reclaim_dropped_handles(self);
+        let kv_caches: Vec<TieredKvStore> = self.kv_caches.drain().map(|(_, c)| c).collect();
+        for mut cache in kv_caches {
+            let (store, _) = self.session.backend_mut().tensor_store_and_engine_mut();
+            cache.release_all(store);
+        }
         let state_slots: Vec<StateSlotId> = self
             .states
             .drain()
@@ -6867,6 +6993,185 @@ impl RequestHost for SessionRequestHost<'_> {
         Arc::clone(&self.state_drop_queue)
     }
 
+    fn kv_drop_queue(&self) -> Arc<Mutex<Vec<u64>>> {
+        Arc::clone(&self.kv_drop_queue)
+    }
+
+    fn create_kv_cache(&mut self, cfg: KvCacheConfig) -> AuthorResult<u64> {
+        self.ensure_device_ready()?;
+        self.reclaim_dropped_handles();
+        let store = TieredKvStore::new(cfg).map_err(AuthorError::Exec)?;
+        let cache_id = store.cache_id();
+        self.kv_caches.insert(cache_id, store);
+        Ok(cache_id)
+    }
+
+    fn kv_cache_write_layer(
+        &mut self,
+        cache_id: u64,
+        layer: usize,
+        k_handle: u64,
+        v_handle: u64,
+    ) -> AuthorResult<KvTier> {
+        self.ensure_device_ready()?;
+        self.reclaim_dropped_handles();
+        let k_dev = self
+            .lookup_device("kv_cache_write_layer(k)", k_handle)?
+            .clone();
+        let v_dev = self
+            .lookup_device("kv_cache_write_layer(v)", v_handle)?
+            .clone();
+        let headroom = self.speculative_vram_headroom_bytes();
+        let cache = self
+            .kv_caches
+            .get_mut(&cache_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "kv_cache_write_layer".into(),
+                detail: format!("unknown kv cache {cache_id}"),
+            })?;
+        let (store, engine) = self.session.backend_mut().tensor_store_and_engine_mut();
+        let mut ctx = KvExecContext::from_engine(store, engine, headroom);
+        cache
+            .write_layer(&mut ctx, layer, &k_dev, &v_dev)
+            .map_err(AuthorError::Exec)
+    }
+
+    fn kv_cache_append_layer(
+        &mut self,
+        cache_id: u64,
+        layer: usize,
+        k_handle: u64,
+        v_handle: u64,
+        seq_axis: usize,
+    ) -> AuthorResult<KvTier> {
+        self.ensure_device_ready()?;
+        self.reclaim_dropped_handles();
+        let k_dev = self
+            .lookup_device("kv_cache_append_layer(k)", k_handle)?
+            .clone();
+        let v_dev = self
+            .lookup_device("kv_cache_append_layer(v)", v_handle)?
+            .clone();
+        let headroom = self.speculative_vram_headroom_bytes();
+        let cache = self
+            .kv_caches
+            .get_mut(&cache_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "kv_cache_append_layer".into(),
+                detail: format!("unknown kv cache {cache_id}"),
+            })?;
+        let (store, engine) = self.session.backend_mut().tensor_store_and_engine_mut();
+        let mut ctx = KvExecContext::from_engine(store, engine, headroom);
+        cache
+            .append_layer(&mut ctx, layer, &k_dev, &v_dev, seq_axis)
+            .map_err(AuthorError::Exec)
+    }
+
+    fn kv_cache_prefetch_layer(&mut self, cache_id: u64, layer: usize) -> AuthorResult<()> {
+        self.ensure_device_ready()?;
+        self.reclaim_dropped_handles();
+        let headroom = self.speculative_vram_headroom_bytes();
+        let cache = self
+            .kv_caches
+            .get_mut(&cache_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "kv_cache_prefetch_layer".into(),
+                detail: format!("unknown kv cache {cache_id}"),
+            })?;
+        let (store, engine) = self.session.backend_mut().tensor_store_and_engine_mut();
+        let mut ctx = KvExecContext::from_engine(store, engine, headroom);
+        cache
+            .prefetch_layer(&mut ctx, layer)
+            .map_err(AuthorError::Exec)
+    }
+
+    fn kv_cache_read_layer(
+        &mut self,
+        cache_id: u64,
+        layer: usize,
+    ) -> AuthorResult<(HandleRecord, HandleRecord)> {
+        self.ensure_device_ready()?;
+        self.reclaim_dropped_handles();
+        let headroom = self.speculative_vram_headroom_bytes();
+        let (k_dev, v_dev) = {
+            let cache = self
+                .kv_caches
+                .get_mut(&cache_id)
+                .ok_or_else(|| AuthorError::InvalidOp {
+                    op: "kv_cache_read_layer".into(),
+                    detail: format!("unknown kv cache {cache_id}"),
+                })?;
+            let (store, engine) = self.session.backend_mut().tensor_store_and_engine_mut();
+            let mut ctx = KvExecContext::from_engine(store, engine, headroom);
+            cache
+                .read_layer(&mut ctx, layer)
+                .map_err(AuthorError::Exec)?
+        };
+        let k_rec = self.register_device_handle(k_dev);
+        let v_rec = self.register_device_handle(v_dev);
+        Ok((k_rec, v_rec))
+    }
+
+    fn kv_cache_clear_layer(&mut self, cache_id: u64, layer: usize) -> AuthorResult<()> {
+        self.reclaim_dropped_handles();
+        let cache = self
+            .kv_caches
+            .get_mut(&cache_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "kv_cache_clear_layer".into(),
+                detail: format!("unknown kv cache {cache_id}"),
+            })?;
+        let (store, _) = self.session.backend_mut().tensor_store_and_engine_mut();
+        cache.clear_layer(store, layer).map_err(AuthorError::Exec)
+    }
+
+    fn kv_cache_clear(&mut self, cache_id: u64) -> AuthorResult<()> {
+        self.reclaim_dropped_handles();
+        let cache = self
+            .kv_caches
+            .get_mut(&cache_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "kv_cache_clear".into(),
+                detail: format!("unknown kv cache {cache_id}"),
+            })?;
+        let (store, _) = self.session.backend_mut().tensor_store_and_engine_mut();
+        cache.clear(store);
+        Ok(())
+    }
+
+    fn kv_cache_layer_info(
+        &self,
+        cache_id: u64,
+        layer: usize,
+    ) -> AuthorResult<Option<KvLayerInfo>> {
+        let cache = self
+            .kv_caches
+            .get(&cache_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "kv_cache_layer_info".into(),
+                detail: format!("unknown kv cache {cache_id}"),
+            })?;
+        cache.layer_info(layer).map_err(AuthorError::Exec)
+    }
+
+    fn kv_cache_stats(&self, cache_id: u64) -> AuthorResult<KvCacheStats> {
+        let cache = self
+            .kv_caches
+            .get(&cache_id)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "kv_cache_stats".into(),
+                detail: format!("unknown kv cache {cache_id}"),
+            })?;
+        Ok(cache.stats())
+    }
+
+    fn destroy_kv_cache(&mut self, cache_id: u64) {
+        if let Some(mut cache) = self.kv_caches.remove(&cache_id) {
+            let (store, _) = self.session.backend_mut().tensor_store_and_engine_mut();
+            cache.release_all(store);
+        }
+    }
+
     fn reclaim_dropped_handles(&mut self) {
         // A pending cache export can still own the last reference to a result.
         // Keep both queues intact during host-only activity on a parked parent.
@@ -6878,6 +7183,14 @@ impl RequestHost for SessionRequestHost<'_> {
         self.flush_reusable_commits();
         // Retire finished/dropped state writer slots first so their backing refcounts drop before
         // handle reclamation checks final release.
+        let dropped_caches: Vec<u64> = self
+            .kv_drop_queue
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for cid in dropped_caches {
+            self.destroy_kv_cache(cid);
+        }
         let retired_states: Vec<u64> = self
             .state_drop_queue
             .lock()

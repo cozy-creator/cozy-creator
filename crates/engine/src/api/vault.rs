@@ -888,7 +888,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         let mut rotation = v1::VaultRotation {
-            expected_seq: 1,
+            last_entry: Some(env1.envelope_id.clone()),
             keybag: r#"{"format_version":1,"generation":2,"slot":"enc-g2"}"#.into(),
             replaces: String::new(),
             snapshot: v1::VaultLogEnvelope {

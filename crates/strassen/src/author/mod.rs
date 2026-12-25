@@ -22,6 +22,7 @@ pub mod gguf;
 pub mod host_net;
 pub mod host_tensor;
 mod json_schema;
+pub mod kv_cache;
 pub mod llm;
 pub mod media;
 pub mod multi_stream;
@@ -58,6 +59,10 @@ pub use host_net::HostNet;
 pub use host_tensor::{
     HostTensor, checked_max_abs_diff_f32, checked_max_abs_diff_tensors, decode_graph_outputs,
     validate_graph_inputs, validate_graph_inputs_map,
+};
+pub use kv_cache::{
+    KvCache, KvCacheConfig, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
+    KvStorageDType, KvTier,
 };
 pub use llm::{
     Cache, CallFormFn, Chat, ChatDialectSpec, ChatRenderFn, DeltaNet, DetokenizeOpts, Draft,

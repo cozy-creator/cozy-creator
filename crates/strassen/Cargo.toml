@@ -41,6 +41,7 @@ name = "cr434_gpu_conformance"
 required-features = ["test-hooks"]
 
 [dependencies]
+aws-lc-rs.workspace = true
 cozy-inputs-derive.workspace = true
 cozy-plugin-spec.workspace = true
 cozytensors.workspace = true
@@ -56,6 +57,9 @@ tracing.workspace = true
 varena = { workspace = true }
 
 libloading = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 executor-api.workspace = true

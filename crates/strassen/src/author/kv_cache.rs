@@ -1,0 +1,421 @@
+//! Request-branded 3-tier KV cache authoring handle (`strassen::KvCache`, `cr-577`).
+//!
+//! Serves both:
+//! - **Diffusion / video DiT clean-condition KV caching** (`minimax-h3`, future Wan / LTX /
+//!   Flux-Kontext): step 0 writes `(K_cond, V_cond)` per layer; steps 1..N overlap
+//!   `prefetch_layer(l + 1)` with `read_layer(l)` + `ops.sdpa_with_kv_prefix(...)`.
+//! - **Autoregressive LLMs / VLMs** (`qwen-lm`, `strassen-model`): prefill & decode write/append
+//!   layered `(K, V)` with Tier 0 `DeviceDirect` zero-copy residency when VRAM fits and seamless
+//!   Tier 1 (`PinnedHost`) / Tier 2 (`Disk`) spillover under tight VRAM caps.
+//!
+//! Strictly `#![forbid(unsafe_code)]`, invariant in `'r`, NOT `Clone`, and RAII-reclaimed on
+//! [`Drop`] (including on error or panic unwind).
+
+#![forbid(unsafe_code)]
+
+use std::marker::PhantomData;
+use std::sync::{Arc, Mutex};
+
+use crate::author::facade::{SharedHost, Tensor};
+use crate::author::net::{AuthorError, AuthorResult};
+
+pub use crate::exec::kv_cache::{
+    KvCacheConfig, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
+    KvStorageDType, KvTier,
+};
+
+type Brand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
+
+/// Request-scoped 3-tier layered KV cache (`VRAM` → pinned `HostRamTier` → ephemeral `DiskTier`).
+///
+/// Created via [`crate::author::Request::create_kv_cache`]. Intentionally NOT `Clone` and
+/// invariant in `'r` so handles cannot escape the owning request or accept tensors from another
+/// request. Dropping [`KvCache<'r>`] immediately frees all Tier 0 VRAM handles, Tier 1
+/// `varena::PinnedHostBudget` reservations, and Tier 2 ephemeral disk files.
+pub struct KvCache<'r> {
+    host: SharedHost<'r>,
+    request_id: u64,
+    request_nonce: u64,
+    cache_id: u64,
+    config: KvCacheConfig,
+    tensor_drop_queue: Arc<Mutex<Vec<u64>>>,
+    kv_drop_queue: Arc<Mutex<Vec<u64>>>,
+    _brand: Brand<'r>,
+}
+
+impl std::fmt::Debug for KvCache<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KvCache")
+            .field("request_id", &self.request_id)
+            .field("cache_id", &self.cache_id)
+            .field("num_layers", &self.config.num_layers)
+            .field("storage_dtype", &self.config.storage_dtype)
+            .field("policy", &self.config.policy)
+            .finish()
+    }
+}
+
+impl<'r> KvCache<'r> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        host: SharedHost<'r>,
+        request_id: u64,
+        request_nonce: u64,
+        cache_id: u64,
+        config: KvCacheConfig,
+        tensor_drop_queue: Arc<Mutex<Vec<u64>>>,
+        kv_drop_queue: Arc<Mutex<Vec<u64>>>,
+    ) -> Self {
+        Self {
+            host,
+            request_id,
+            request_nonce,
+            cache_id,
+            config,
+            tensor_drop_queue,
+            kv_drop_queue,
+            _brand: PhantomData,
+        }
+    }
+
+    /// Number of configured transformer layers (`0..num_layers`).
+    #[inline]
+    pub fn num_layers(&self) -> usize {
+        self.config.num_layers
+    }
+
+    /// Immutable configuration of this KV cache.
+    #[inline]
+    pub fn config(&self) -> &KvCacheConfig {
+        &self.config
+    }
+
+    fn check_tensor(&self, op: &str, t: &Tensor<'r>) -> AuthorResult<()> {
+        if t.request_nonce() != self.request_nonce || t.request_id() != self.request_id {
+            return Err(AuthorError::InvalidOp {
+                op: op.into(),
+                detail: "tensor handle belongs to a different request".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Write (or overwrite) the cached `(k, v)` tensors for `layer`.
+    ///
+    /// Returns the physical [`KvTier`] (`Vram`, `PinnedHost`, or `Disk`) where `layer` was placed.
+    pub fn write_layer(
+        &mut self,
+        layer: usize,
+        k: &Tensor<'r>,
+        v: &Tensor<'r>,
+    ) -> AuthorResult<KvTier> {
+        self.check_tensor("KvCache::write_layer(k)", k)?;
+        self.check_tensor("KvCache::write_layer(v)", v)?;
+        let mut h = self.host.borrow_mut();
+        if h.is_cancelled() {
+            return Err(AuthorError::Cancelled);
+        }
+        h.kv_cache_write_layer(self.cache_id, layer, k.handle_id(), v.handle_id())
+    }
+
+    /// Append `(k_new, v_new)` along `seq_axis` (typically `1` for `[B, S, H_kv, D]`) onto
+    /// `layer`'s cached `(K, V)`, or initialize `layer` if empty.
+    ///
+    /// Returns the physical [`KvTier`] where the updated layer now resides.
+    pub fn append_layer(
+        &mut self,
+        layer: usize,
+        k_new: &Tensor<'r>,
+        v_new: &Tensor<'r>,
+        seq_axis: usize,
+    ) -> AuthorResult<KvTier> {
+        self.check_tensor("KvCache::append_layer(k)", k_new)?;
+        self.check_tensor("KvCache::append_layer(v)", v_new)?;
+        let mut h = self.host.borrow_mut();
+        if h.is_cancelled() {
+            return Err(AuthorError::Cancelled);
+        }
+        h.kv_cache_append_layer(
+            self.cache_id,
+            layer,
+            k_new.handle_id(),
+            v_new.handle_id(),
+            seq_axis,
+        )
+    }
+
+    /// Asynchronously prefetch `layer` into the next rotating VRAM staging slot (overlapped on
+    /// `copy_stream` on CUDA and background I/O + AES-256-GCM decryption for Tier 2 `Disk`).
+    ///
+    /// Call `kv.prefetch_layer(layer + 1)` while `compute_stream` executes `layer`.
+    pub fn prefetch_layer(&mut self, layer: usize) -> AuthorResult<()> {
+        let mut h = self.host.borrow_mut();
+        if h.is_cancelled() {
+            return Err(AuthorError::Cancelled);
+        }
+        h.kv_cache_prefetch_layer(self.cache_id, layer)
+    }
+
+    /// Read `(k, v)` for `layer` as request-branded device-resident [`Tensor<'r>`] handles ready
+    /// to pass into `req.compute(...)` and [`crate::author::Ops::sdpa_with_kv_prefix`].
+    pub fn read_layer(&mut self, layer: usize) -> AuthorResult<(Tensor<'r>, Tensor<'r>)> {
+        let (k_rec, v_rec) = {
+            let mut h = self.host.borrow_mut();
+            if h.is_cancelled() {
+                return Err(AuthorError::Cancelled);
+            }
+            h.kv_cache_read_layer(self.cache_id, layer)?
+        };
+        let k = Tensor::from_handle_record(
+            k_rec,
+            self.request_id,
+            self.request_nonce,
+            Arc::clone(&self.tensor_drop_queue),
+            None,
+        );
+        let v = Tensor::from_handle_record(
+            v_rec,
+            self.request_id,
+            self.request_nonce,
+            Arc::clone(&self.tensor_drop_queue),
+            None,
+        );
+        Ok((k, v))
+    }
+
+    /// Clear `layer` immediately, releasing its VRAM, pinned host RAM, or ephemeral disk file.
+    pub fn clear_layer(&mut self, layer: usize) -> AuthorResult<()> {
+        self.host
+            .borrow_mut()
+            .kv_cache_clear_layer(self.cache_id, layer)
+    }
+
+    /// Clear all layers immediately, releasing all VRAM, pinned host RAM, and ephemeral disk files.
+    pub fn clear(&mut self) -> AuthorResult<()> {
+        self.host.borrow_mut().kv_cache_clear(self.cache_id)
+    }
+
+    /// Inspect metadata (`KvTier`, stored/logical bytes, `TensorDesc`s, `device_direct_eligible`)
+    /// for `layer`, or `None` if unpopulated.
+    pub fn layer_info(&self, layer: usize) -> AuthorResult<Option<KvLayerInfo>> {
+        self.host.borrow().kv_cache_layer_info(self.cache_id, layer)
+    }
+
+    /// Current residency tier of `layer`, or `None` if unpopulated.
+    pub fn layer_tier(&self, layer: usize) -> AuthorResult<Option<KvTier>> {
+        Ok(self.layer_info(layer)?.map(|i| i.tier))
+    }
+
+    /// Aggregate occupancy, prefetch hit/miss, and transfer telemetry across all 3 tiers.
+    pub fn stats(&self) -> AuthorResult<KvCacheStats> {
+        self.host.borrow().kv_cache_stats(self.cache_id)
+    }
+}
+
+impl Drop for KvCache<'_> {
+    fn drop(&mut self) {
+        // Eagerly destroy the cache on Drop so ephemeral disk scratch files and host/VRAM budgets
+        // are reclaimed immediately (including during panic unwind!). Fall back to the deferred
+        // queue only if the host RefCell is currently borrowed.
+        if let Ok(mut h) = self.host.try_borrow_mut() {
+            h.destroy_kv_cache(self.cache_id);
+        } else if let Ok(mut q) = self.kv_drop_queue.lock() {
+            q.push(self.cache_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::author::facade::{SessionRequestHost, with_request};
+    use crate::author::host_tensor::HostTensor;
+    use crate::author::ops::{Attn, Causal};
+    use crate::author::pending::block_on;
+    use crate::author::pipeline::{OperationId, RequestSpec};
+    use crate::author::session::AuthorSession;
+    use crate::engine::Engine;
+    use crate::exec::HardwareBudget;
+    use crate::exec::graph::{DType, TensorDesc};
+    use crate::kernels::SmArch;
+
+    fn make_session(host_budget_limit: usize) -> (AuthorSession, Arc<varena::PinnedHostBudget>) {
+        let budget = varena::PinnedHostBudget::with_limit(host_budget_limit);
+        let spec = RequestSpec::new(
+            1,
+            OperationId::new("test", "kv_cache"),
+            HardwareBudget {
+                usable_vram_bytes: 64 * 1024 * 1024,
+                vram_cap_bytes: None,
+                pcie_h2d_gbps: 25.0,
+                steps: 1,
+                block_compute_ms_hint: 1.0,
+            },
+        );
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
+        session
+            .backend_mut()
+            .set_host_ram_tier_budget(Arc::clone(&budget));
+        (session, budget)
+    }
+
+    fn det_bf16_host_tensor(shape: &[usize], seed: usize) -> HostTensor {
+        let numel: usize = shape.iter().product();
+        let vals: Vec<f32> = (0..numel)
+            .map(|i| (((i * 41 + seed * 137 + 19) % 101) as f32 - 50.0) * 0.04)
+            .collect();
+        let bytes = crate::author::pipeline::encode_f32_slice(&vals, DType::Bf16).unwrap();
+        HostTensor::from_raw(TensorDesc::contiguous(shape.to_vec(), DType::Bf16), bytes).unwrap()
+    }
+
+    #[test]
+    fn dit_clean_condition_kv_prefix_matches_joint_sdpa_across_all_three_tiers() {
+        let cases = [
+            (KvResidencyPolicy::ForceVram, KvStorageDType::Bf16, false, 1e-4_f32),
+            (KvResidencyPolicy::ForceHost, KvStorageDType::Bf16, false, 1e-4_f32),
+            (KvResidencyPolicy::ForceDisk, KvStorageDType::Bf16, true, 1e-4_f32),
+            (KvResidencyPolicy::ForceDisk, KvStorageDType::Fp8E4m3, true, 0.08_f32),
+        ];
+
+        let heads = 2usize;
+        let hd = 8usize;
+        let s_cond = 6usize;
+        let s_tgt = 4usize;
+
+        for (policy, storage_dtype, encrypt_disk, tol) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut session, budget) = make_session(4 * 1024 * 1024);
+            let mut host = SessionRequestHost::new(&mut session);
+
+            let (cached_out, joint_out, stats) = with_request(&mut host, |req| -> AuthorResult<_> {
+                let q_t = block_on(req.import(det_bf16_host_tensor(&[1, s_tgt, heads, hd], 1)))?;
+                let k_c = block_on(req.import(det_bf16_host_tensor(&[1, s_cond, heads, hd], 2)))?;
+                let v_c = block_on(req.import(det_bf16_host_tensor(&[1, s_cond, heads, hd], 3)))?;
+                let k_t = block_on(req.import(det_bf16_host_tensor(&[1, s_tgt, heads, hd], 4)))?;
+                let v_t = block_on(req.import(det_bf16_host_tensor(&[1, s_tgt, heads, hd], 5)))?;
+
+                let cfg = KvCacheConfig::new(2)
+                    .with_storage_dtype(storage_dtype)
+                    .with_policy(policy)
+                    .with_encrypt_disk(encrypt_disk)
+                    .with_disk_dir(tmp.path());
+                let mut kv = req.create_kv_cache(cfg)?;
+
+                // Step 0: write clean condition K/V for layers 0 and 1.
+                kv.write_layer(0, &k_c, &v_c)?;
+                kv.write_layer(1, &k_c, &v_c)?;
+
+                // Step 1: prefetch layer 0, then overlap prefetch(1) while executing layer 0!
+                kv.prefetch_layer(0)?;
+                kv.prefetch_layer(1)?;
+                let (k_cached, v_cached) = kv.read_layer(0)?;
+
+                let out_cached = block_on(req.compute(
+                    &(&q_t, &k_cached, &v_cached, &k_t, &v_t),
+                    |ops, (q, kc, vc, kt, vt)| {
+                        let attn = Attn::new(heads, heads, hd);
+                        ops.sdpa_with_kv_prefix(q, Some((kc, vc)), (kt, vt), &attn)
+                    },
+                ))?;
+
+                let out_joint = block_on(req.compute(
+                    &(&q_t, &k_c, &v_c, &k_t, &v_t),
+                    |ops, (q, kc, vc, kt, vt)| {
+                        let attn = Attn::new(heads, heads, hd);
+                        let k_all = ops.concat(&[kc, kt], 1)?;
+                        let v_all = ops.concat(&[vc, vt], 1)?;
+                        ops.attention(q, &[(k_all, v_all)], &attn)
+                    },
+                ))?;
+
+                let c_host = block_on(req.readback(&out_cached))?;
+                let j_host = block_on(req.readback(&out_joint))?;
+                let st = kv.stats()?;
+                drop(kv);
+                Ok((c_host.to_f32()?, j_host.to_f32()?, st))
+            })
+            .expect("DiT KV prefix SDPA run must succeed");
+
+            let max_diff = cached_out
+                .iter()
+                .zip(joint_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff <= tol,
+                "policy={policy:?} storage={storage_dtype:?}: max_diff={max_diff} > tol={tol}"
+            );
+            if policy != KvResidencyPolicy::ForceVram {
+                assert_eq!(stats.prefetch_hits, 1, "layer 0 prefetch must hit");
+                assert_eq!(stats.prefetch_misses, 0);
+            }
+            // Drop of KvCache released all host budget and deleted ephemeral disk subdir.
+            assert_eq!(budget.used_bytes(), 0);
+            assert_eq!(
+                std::fs::read_dir(tmp.path()).unwrap().count(),
+                0,
+                "ephemeral disk dir must be removed on KvCache drop"
+            );
+        }
+    }
+
+    #[test]
+    fn llm_incremental_append_and_causal_sdpa_prefix_match_full_causal_sdpa() {
+        let (mut session, _budget) = make_session(4 * 1024 * 1024);
+        let mut host = SessionRequestHost::new(&mut session);
+
+        let heads = 2usize;
+        let hd = 8usize;
+
+        let (inc_out, full_out) = with_request(&mut host, |req| -> AuthorResult<_> {
+            let k0 = block_on(req.import(det_bf16_host_tensor(&[1, 3, heads, hd], 10)))?;
+            let v0 = block_on(req.import(det_bf16_host_tensor(&[1, 3, heads, hd], 11)))?;
+            let k1 = block_on(req.import(det_bf16_host_tensor(&[1, 2, heads, hd], 12)))?;
+            let v1 = block_on(req.import(det_bf16_host_tensor(&[1, 2, heads, hd], 13)))?;
+            let q2 = block_on(req.import(det_bf16_host_tensor(&[1, 1, heads, hd], 14)))?;
+            let k2 = block_on(req.import(det_bf16_host_tensor(&[1, 1, heads, hd], 15)))?;
+            let v2 = block_on(req.import(det_bf16_host_tensor(&[1, 1, heads, hd], 16)))?;
+
+            let mut kv = req.create_kv_cache(
+                KvCacheConfig::new(1).with_policy(KvResidencyPolicy::ForceHost),
+            )?;
+            kv.append_layer(0, &k0, &v0, 1)?;
+            kv.append_layer(0, &k1, &v1, 1)?;
+            let (k_pref, v_pref) = kv.read_layer(0)?;
+            assert_eq!(k_pref.shape(), &[1, 5, heads, hd]);
+
+            let out_inc = block_on(req.compute(
+                &(&q2, &k_pref, &v_pref, &k2, &v2),
+                |ops, (q, kp, vp, kl, vl)| {
+                    let mut causal_attn = Attn::new(heads, heads, hd);
+                    causal_attn.causal = Causal::BottomRight;
+                    ops.sdpa_with_kv_prefix(q, Some((kp, vp)), (kl, vl), &causal_attn)
+                },
+            ))?;
+
+            let out_full = block_on(req.compute(
+                &(&q2, &k0, &v0, &k1, &v1, &k2, &v2),
+                |ops, (q, k0, v0, k1, v1, k2, v2)| {
+                    let mut causal_attn = Attn::new(heads, heads, hd);
+                    causal_attn.causal = Causal::BottomRight;
+                    let k_all = ops.concat(&[k0, k1, k2], 1)?;
+                    let v_all = ops.concat(&[v0, v1, v2], 1)?;
+                    ops.attention(q, &[(k_all, v_all)], &causal_attn)
+                },
+            ))?;
+
+            Ok((
+                block_on(req.readback(&out_inc))?.to_f32()?,
+                block_on(req.readback(&out_full))?.to_f32()?,
+            ))
+        })
+        .expect("LLM incremental append + causal SDPA must succeed");
+
+        let max_diff = inc_out
+            .iter()
+            .zip(full_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff < 1e-4, "causal prefix SDPA mismatch: {max_diff}");
+    }
+}

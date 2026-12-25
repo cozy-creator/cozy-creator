@@ -5,7 +5,7 @@
 //! one all the same is put right before SQLite reads it (`torn`, cl-1535).
 #![allow(unsafe_code)]
 use super::{Durable, torn};
-use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
+use rusqlite::{Connection, ErrorCode, FileControl, OpenFlags, ffi};
 use std::{
     ffi::{CStr, c_int, c_void},
     path::Path,
@@ -21,11 +21,18 @@ const STEP: i64 = 16 * BLOCK;
 /// Opens the database at `path` with SQLite's own file access, but for its log, which takes the room it needs before it is written. If
 /// nothing can be read, and nothing else has the database open, what stands beside it is put right first (`torn::mend`), or isn't
 /// touched and this says why. It waits as long as `wait` for another's lock.
+///
+/// The last to close it leaves its log there, empty, without its index. A folder's copy made while the project was open has a log, and
+/// one made over that copy later must have something to put in its place: SQLite would play the old log over the newer database
+/// (cl-1619).
 pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<Connection> {
     let open = |flags| {
         LazyLock::force(&FILES);
         let database = Connection::open_with_flags_and_vfs(path, flags, NAME)?;
         database.busy_timeout(wait)?;
+        database.file_control(None::<&str>, FileControl::PersistWal(&mut 1))?;
+        // With any limit the last close empties the log. This one never cuts it before that.
+        database.query_row(&format!("PRAGMA journal_size_limit = {}", i64::MAX), [], |_| Ok(()))?;
         Ok(database)
     };
     let database: Connection = open(flags)?;
@@ -326,11 +333,16 @@ unsafe fn release(file: *mut ffi::sqlite3_file) -> c_int {
     }
 }
 
-/// Another connection of this process keeps the index mapped, and with it a lock that isn't given back.
+/// Another connection of this process keeps the index mapped, and with it a lock that isn't given back. SQLite has the whole database
+/// locked here only as it closes the last, where it would delete the log's index with the log: the index goes though the log stays.
 unsafe extern "C" fn unmap(file: *mut ffi::sqlite3_file, delete: c_int) -> c_int {
-    // SAFETY: SQLite's own call, on its own method, which is there (`open_file`).
+    // SAFETY: SQLite's own call, on its own methods, which are there (`open_file`); this question is answered with an `int`.
     unsafe {
         release(file);
+        let mut held: c_int = 0;
+        let ask = (*(*ours(file)).own).xFileControl.expect("a file answers");
+        ask(file, ffi::SQLITE_FCNTL_LOCKSTATE, (&raw mut held).cast());
+        let delete = c_int::from(delete != 0 || held == ffi::SQLITE_LOCK_EXCLUSIVE);
         (*(*ours(file)).own).xShmUnmap.expect("it unmaps")(file, delete)
     }
 }
