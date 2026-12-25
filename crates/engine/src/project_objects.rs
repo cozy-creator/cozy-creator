@@ -83,6 +83,11 @@ impl Records {
         Ok(Self { connection: Mutex::new(Some(connection)), durable })
     }
 
+    #[cfg(test)]
+    pub(crate) fn durable(&self) -> &Durable {
+        &self.durable
+    }
+
     /// Leaves its file no room to grow, or gives it room again.
     #[cfg(test)]
     pub(crate) fn full(&self, full: bool) {

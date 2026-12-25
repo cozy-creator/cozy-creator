@@ -455,6 +455,20 @@ impl Runs {
         }
     }
 
+    /// [`Runs::accept`] of a batch and the small objects it carries, written first, as their PUT writes them: its runs read them
+    /// (cl-1172). Their rows aren't waited for: the acceptance's flush takes them to the disk, and a power loss before it loses both.
+    pub(crate) fn accept_carrying(
+        self: &Arc<Self>,
+        actor: VerifiedActor,
+        carried: Vec<v1::CarriedObject>,
+        requests: Vec<v1::RunRequest>,
+    ) -> Result<Vec<Accepted>, Error> {
+        let signer = super::read::actor_id(actor);
+        let written = |object: v1::CarriedObject| self.objects.carried(&signer, &object.digest, &object.data);
+        crate::project_objects::together(|| carried.into_iter().try_for_each(written)).0?;
+        self.accept(actor, requests)
+    }
+
     /// Accepts the runs `requests` name as one admission (`Runs::admit`): each whether it is new and
     /// its state, or why it was refused. A run reads its Hub's public content anonymously, and private
     /// content under its signer's run capability there, which a re-sent spec's may replace and which is

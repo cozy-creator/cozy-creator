@@ -1527,6 +1527,14 @@ impl Engine {
         self.backend.sync_writes.fetch_add(1, Ordering::AcqRel);
         crate::project_objects::together(|| f(&mut self.local_journal())).0
     }
+    /// [`Engine::with_journal`] without its last wait, for a step a power loss may take back whole: a project's payloads are on disk
+    /// before what names them commits, and that commit follows with the next flush.
+    fn with_journal_unwaited<T>(&self, f: impl FnOnce(&mut Journal) -> io::Result<T>) -> io::Result<T> {
+        if let Some(vault) = &self.backend.sealed_vault {
+            return vault.active_unlocked()?.with_journal_coalesced(f);
+        }
+        self.with_journal_deferred(f).map(|(out, _)| out)
+    }
     /// A durable mutation under the caller's locks (e.g. `progress`): once it drops them, it waits for the flush answered.
     fn with_journal_deferred<T>(
         &self,
@@ -1683,6 +1691,7 @@ impl Engine {
     pub(crate) fn public_terminal(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
         self.read_journal(|j| j.public_terminal(id))
     }
+    /// Not waited for: until the run's end is on disk, and this with it, a power loss fails the run anyway.
     pub(crate) fn bind_native_output_for(
         &self,
         execution_id: &str,
@@ -1690,7 +1699,7 @@ impl Engine {
         owner: &str,
         source: &[u8],
     ) -> io::Result<()> {
-        self.with_journal(|j| j.bind_native_output_for(execution_id, actor, owner, source))
+        self.with_journal_unwaited(|j| j.bind_native_output_for(execution_id, actor, owner, source))
     }
     /// Journal one product. `decide` sees the run's earlier products and returns the product
     /// to append, or `None` when it would change nothing (sequence 0).
@@ -2093,7 +2102,10 @@ impl Engine {
             return Ok(bound);
         }
         // Other runs need these locks, so this waits for no other program with them.
-        let result = self.with_journal_deferred(|j| j.at_once(|j| j.bind_prepared(id, invocation, preparation, memo, answer)));
+        let ends = answer.is_some();
+        let bind = |j: &mut Journal| j.at_once(|j| j.bind_prepared(id, invocation, preparation, memo, answer));
+        // Bound to start later, a power loss has it prepared again: its start is what waits for the disk.
+        let result = if ends { self.with_journal_deferred(bind) } else { self.with_journal_unwaited(bind).map(|bound| (bound, JournalFlush::Done)) };
         let (record, flush) = match result {
             Ok((bound, token)) => (Ok(bound), token),
             // Its preparation goes on, and asks again (`Service::bind_prepared`). Nothing changed, so nobody is woken.
@@ -6374,5 +6386,126 @@ mod tests {
         let ended = engine.get(&run).unwrap();
         assert_eq!(ended.state, State::Failed);
         assert!(ended.failure.unwrap().contains("the attention kernel broke the GPU"));
+    }
+    /// cr-571: a step waits for what isn't on the disk yet, whoever wrote it, and for nothing else.
+    #[test]
+    fn a_step_that_wrote_nothing_waits_only_for_what_isnt_on_disk() {
+        let (_dir, engine, ..) = a_project_to_move();
+        let durable = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+        durable.set_wal(true);
+        let flushes = |step: &dyn Fn()| {
+            let before = durable.sync_count();
+            step();
+            durable.sync_count() - before
+        };
+        let reads = || engine.with_journal(|j| j.catalog()).map(drop).unwrap();
+        reads();
+        assert_eq!(flushes(&reads), 0);
+        assert_eq!(flushes(&|| engine.with_journal(|j| j.move_catalog()).unwrap()), 1);
+        assert_eq!(flushes(&|| engine.with_journal_coalesced(|j| j.move_catalog()).unwrap()), 0);
+        assert_eq!((flushes(&reads), flushes(&reads)), (1, 0), "what nobody waited for");
+        let fails = || assert!(engine.with_journal(|j| j.move_catalog().and_then(|()| Err::<(), _>(io::Error::other("later")))).is_err());
+        assert_eq!((flushes(&fails), flushes(&reads), flushes(&reads)), (0, 1, 0), "what a failed step wrote");
+    }
+
+    /// cr-571: the power goes after any step of a run, and each database keeps at least what it had flushed, whatever the other kept.
+    /// A run that started never starts again, one that ended has its file, and no row names what isn't there.
+    #[test]
+    fn a_power_loss_after_any_step_starts_no_run_twice_and_loses_no_result() {
+        const STEPS: [&str; 9] = ["accepted", "prepared", "claimed", "registered", "started", "stored", "listed", "ended", "told"];
+        let object = |bytes: &[u8]| tensorfs::format::ObjectRef { sha256: tensorfs::sha256::hex(&tensorfs::sha256::digest(bytes)), length: bytes.len() as u64 };
+        let (input, made) = (b"what the run reads".as_slice(), b"what the run makes".as_slice());
+        let cuts = [(true, false), (false, true), (true, true)];
+        for (last, (journal_cut, project_cut)) in (1..=STEPS.len()).flat_map(|last| cuts.map(|cut| (last, cut))) {
+            let (_dir, engine, project, view, _) = a_project_to_move();
+            let base = view.parent().unwrap().to_owned();
+            let scope = project_open(&project, &view, 1);
+            let records = crate::private_io::records(&scope).unwrap();
+            let durable = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+            // As on a disk that outlives its machine, wherever the test's folder is.
+            durable.set_wal(true);
+            records.durable().set_wal(true);
+
+            let mut id = String::new();
+            let digest = format!("sha256:{}", object(input).sha256);
+            for step in 1..=last {
+                match step {
+                    1 => {
+                        let objects = crate::objects::Objects::new(engine.clone());
+                        // As `Runs::accept_carrying` does.
+                        crate::private_io::within(Some(scope.clone()), || crate::project_objects::together(|| objects.carried("actor", &digest, input)).0).unwrap();
+                        let named = [object(input)];
+                        let run = crate::journal::Accepting { objects: &named, ..accepted_in("run", &scope) };
+                        id = engine.accept_runs("actor", vec![run], true).unwrap().remove(0).unwrap().0.id;
+                    }
+                    2 => {
+                        let invocation = Invocation { package: "maker".into(), local_private: Some(scope.clone()), ..Default::default() };
+                        engine.bind_prepared(&id, invocation, "bound", CallMemo::default(), None).map(drop).unwrap();
+                    }
+                    3 => assert!(engine.claim_for_test(&id).unwrap()),
+                    4 => engine.with_journal_coalesced(|j| j.register_process(&id, Birth::of(std::process::id()).unwrap())).map(drop).unwrap(),
+                    5 => assert!(engine.authorize_managed(&id, None).unwrap()),
+                    6 => crate::products::retain(&engine, "actor", &id, "owner", &mut &made[..], &object(made)).map(drop).unwrap(),
+                    7 => engine.append_product(&id, |_| Ok(Some(b"product".to_vec()))).map(drop).unwrap(),
+                    8 => {
+                        let result = ResultRecord { value: json!({ "said": "done" }), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
+                        engine.finish(&id, Outcome::Completed(result)).map(drop).unwrap();
+                    }
+                    _ => engine.commit_public_terminal(&id, b"events".to_vec()).map(drop).unwrap(),
+                }
+            }
+
+            let left = |database: PathBuf, flushed: u64, cut: bool| {
+                let log = PathBuf::from(format!("{}-wal", database.display()));
+                let mut written = fs::read(&log).unwrap();
+                if cut {
+                    // A log shorter than its last flush was emptied into its database since: nothing in it is sure.
+                    let sure = if written.len() as u64 >= flushed { flushed } else { 0 };
+                    written.truncate(sure as usize);
+                }
+                [(fs::read(&database).unwrap(), database), (written, log)]
+            };
+            let area = view.join(crate::private_io::AREA);
+            let files = [
+                left(engine.root.join("executions.sqlite3"), durable.flushed_bytes(), journal_cut),
+                left(area.join("objects.sqlite3"), records.durable().flushed_bytes(), project_cut),
+            ];
+            drop((engine, records));
+            crate::private_io::close(&scope, "actor").unwrap();
+            for (bytes, file) in files.into_iter().flatten() {
+                let _ = fs::remove_file(format!("{}-shm", file.display()));
+                fs::write(file, bytes).unwrap();
+            }
+
+            let at = format!("{} and the power went (journal cut: {journal_cut}, project cut: {project_cut})", STEPS[last - 1]);
+            project_open(&project, &view, 1);
+            let engine = Engine::open(&base.join("engine"), crate::storage::open(&base.join("store")).unwrap()).unwrap();
+            engine.reconcile().unwrap();
+            let objects = crate::objects::Objects::new(engine.clone());
+            let swept = crate::private_io::within(Some(scope.clone()), || objects.sweep());
+            assert!(swept.is_ok(), "{at}: {swept:?}");
+            let run = engine.get(&id).unwrap_or_else(|error| panic!("{at}: {error}"));
+            assert_eq!(run.state.terminal(), last >= 5, "{at}: {:?}, {:?}", run.state, run.failure);
+            let read = crate::private_io::within(Some(scope.clone()), || objects.read("actor", &digest)).unwrap();
+            assert_eq!(read.as_deref(), Some(input), "{at}: its input");
+            if run.state == State::Queued {
+                let again = engine.interrupted_for(Some(&project)).unwrap().iter().any(|(run, _, spec)| *run == id && spec == b"{}");
+                let bound = run.invocation.package == "maker" && run.submission.unwrap().preparation_id == "bound";
+                assert!(again != bound, "{at}: it is prepared again ({again}), or bound as it was ({bound})");
+            }
+            if last >= 8 {
+                assert_eq!(run.state, State::Completed, "{at}: {:?}", run.failure);
+                assert_eq!(run.result.unwrap().value, json!({ "said": "done" }), "{at}");
+                assert_eq!(engine.history(&id, 0).unwrap()[0].len(), 1, "{at}");
+                let mut kept = vec![];
+                engine.open_run_part(Some(&id), &object(made)).unwrap().read_to_end(&mut kept).unwrap();
+                assert_eq!(kept, made, "{at}");
+            }
+            if last == 9 {
+                assert_eq!(engine.public_terminal(&id).unwrap().as_deref(), Some(b"events".as_slice()), "{at}");
+            }
+            drop((engine, objects));
+            crate::private_io::close(&scope, "actor").unwrap();
+        }
     }
 }

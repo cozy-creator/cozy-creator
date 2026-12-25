@@ -1387,10 +1387,7 @@ impl InProcessMachine {
             let admitted = live.identity.lifecycle.admit()?;
             let carried = std::mem::take(&mut batch.objects);
             let accepted = blocking(&live.runs, move |runs| {
-                for object in carried {
-                    runs.objects.carried(&actor_id(actor), &object.digest, &object.data)?;
-                }
-                runs.accept(actor, batch.runs)
+                runs.accept_carrying(actor, carried, batch.runs)
             })
             .await?;
             drop(admitted);
