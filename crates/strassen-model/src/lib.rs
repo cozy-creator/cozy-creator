@@ -2,12 +2,12 @@
 //!
 //! Architecture invariants (`cr-402`, `cr-419`, `cr-420`, `Owner decision 2026-12-22`):
 //! - Strictly `#![forbid(unsafe_code)]` and `#![deny(unreachable_pub)]`.
-//! - Depends ONLY on `cozy-plugin-spec`, `strassen`, `strassen-components`,
-//!   `strassen-media`, `varena`, `serde`, `serde_json`, and `thiserror` — **ZERO `cozy-runtime`
-//!   or model-crate dependency!**
-//! - Exposes declarative [`EntrypointPackage`], [`HostAuthorSession`], [`RunCtx`],
-//!   [`TextEncoderService`], and [`WeightSlots`]. Legacy `ModelPlugin` and `ModelSession` are
-//!   hard-cut deleted.
+//! - Depends ONLY on `cozy-plugin-spec`, `strassen`, `strassen-media`, `varena`, `serde`,
+//!   `serde_json`, and `thiserror` — **ZERO `cozy-runtime`, `strassen-components`, or
+//!   model-crate dependency!**
+//! - Exposes declarative [`EntrypointPackage`], [`HostAuthorSession`], [`InvocationEnv`],
+//!   [`ExecOutcome`], [`TextEncoderService`], and [`WeightSlots`]. Legacy `ModelPlugin`,
+//!   `ModelSession`, and `RunCtx` are hard-cut deleted.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -19,16 +19,15 @@ pub mod ctx;
 pub mod diffusion;
 pub mod entrypoint_pkg;
 pub mod error;
+pub mod exec_core;
 pub mod geometry;
 pub mod llm_arch;
 pub mod llm_entrypoint;
 pub mod llm_worker;
 pub mod media;
 pub mod native_llm;
-pub mod pdd;
 pub mod prepare;
 pub mod text_encoder;
-pub mod video_sample;
 pub mod weights;
 
 pub use crate::adapters::{
@@ -46,16 +45,22 @@ pub use crate::author_host::{
 };
 pub use crate::ctx::{
     BinaryPacketReader, BinaryPacketWriter, BoundReferenceRecord, EmittedImage, EmittedSidecar,
-    EmittedVideo, InvokeMeta, LocalRunHarness, LoraLoader, NoopProgressSink, PreviewFrame,
-    RecordingProgressSink, RunArtifactMeta, RunCtx, RunProgressSink, UlyssesContext, VramReliever,
+    EmittedVideo, ExecOutcome, InvocationEnv, InvokeMeta, LocalRunHarness, NoopProgressSink,
+    PreviewFrame, RecordingProgressSink, RunArtifactMeta, RunProgressSink, UlyssesContext,
+    VramReliever,
 };
+pub use crate::exec_core::{ExecHostCore, IdleReclaimReport, ResidencyAtomics};
 pub use crate::diffusion::{
-    OUTPAINT_LATENT_CLAMP_FRACTION, STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT,
-    STAGE_LOADING_TEXT_ENCODER, SupportedPolicies, attach_flow_outpaint_tables,
+    FlowOutpaintDevice, ImageRefPrepPolicy, OUTPAINT_LATENT_CLAMP_FRACTION,
+    PreparedImageRefRgba, PreparedImageReferences, STAGE_DECODING, STAGE_DENOISING,
+    STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER, SupportedPolicies,
+    apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
     blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, compute_aspect_snapped_size,
     concat_optional_tensors, decoded_host_tensor_to_rgba8, detect_component_quant_lane,
     enter_text_encode_stage, estimate_reference_tokens, finish_rgba8_webp_output, import_rope_pair,
     is_vram_oom_error, outpaint_early_clamp_steps, planar_f32_neg1_pos1_to_rgba8,
+    prepare_flow_outpaint_from_device, prepare_flow_outpaint_from_host,
+    prepare_image_reference_rgba, prepare_staged_image_references,
     reference_conditioned_noise_stream, reference_conditioned_seed,
     reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas, resize_rgba8_and_white_rgb8,
     resolve_image_attention_policy_for_lane, rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1,
@@ -67,10 +72,10 @@ pub use crate::boundary::{
 };
 pub use crate::entrypoint_pkg::{
     CompanionSlotSpec, CustomSlotMountFn, EntrypointMountPlan, EntrypointPackage,
-    EntrypointPrepareHints, EntrypointSlotMount, ImageDitPrepareSummary, ImageDitVaeKind,
-    MountPlanFn, PrepareMeta, RegisteredPackage, ResolveRequestAdaptersFn,
-    ResolvedRequestAdapters, SlotConfigExtractFn, SlotMountKind, StagedMediaRegistration,
-    StagedVideoRegistration, TypedEntrypointPackage, TypedPrepareFn, WarmSessionKeySpec,
+    EntrypointPrepareHints, EntrypointSlotMount, ImageDitPrepareSummary, MountPlanFn,
+    PrepareMeta, RegisteredPackage, ResolveRequestAdaptersFn, ResolvedRequestAdapters,
+    SlotConfigExtractFn, SlotMountKind, StagedMediaRegistration, StagedVideoRegistration,
+    TypedEntrypointPackage, TypedPrepareFn, WarmSessionKeySpec,
 };
 pub use crate::llm_arch::{
     CheckpointPromptAssetLoader, CheckpointTurnFormatter, CozytensorsConfigCtx,
@@ -103,38 +108,27 @@ pub use crate::geometry::{
 };
 pub use crate::media::{
     MultimodalRefLimits, parse_positive_canvas_pair, parse_quality_profile, parse_sha256_bytes,
-    resolve_attention_policy_with_override, staged_media_digest, validate_time_range,
-};
-pub use crate::pdd::{
-    AdalnPrunedHostTables, AdalnTableLayout, PDD_AUDIO_HEAD_PREFIX, PDD_VIDEO_HEAD_PREFIX,
-    PddBlockSchedule, PddOutputHeadBank, PddOutputHeads, format_f32_hex, parse_f32_hex,
-    pdd_head_plan,
+    resolve_attention_policy_with_override, resolve_sparse_attention_policy_with_override,
+    staged_media_digest, validate_time_range,
 };
 pub use crate::prepare::{
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitRequestInput, ImageDitResolvedLayout,
-    PlannedImageDitGeometry, ResolvedImageRef, check_retired_fields, image_dit_package,
-    normalize_reference_maps, normalize_request_for_spec, plan_image_dit_geometry,
-    resolve_prepared_or, resolved_ref_digests,
+    PlannedImageDitGeometry, ResolvedImageRef, StagedImageReferenceBatch, check_retired_fields,
+    image_dit_package, normalize_reference_maps, normalize_request_for_spec,
+    plan_image_dit_geometry, resolve_prepared_or, resolved_ref_digests, stage_image_references,
 };
 pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,
     TextEncodeRgbImage, TextEncodeVideoClip, TextEncoderService, encode_text_bf16,
-};
-pub use crate::video_sample::{
-    UlyssesRowShardPlan, build_local_row_runs, canonical_f32_bits, center_crop_rgb8_frames,
-    decode_audio_file_stereo_f32, extract_stereo_audio_window, gather_row_runs_f32,
-    load_safetensors_5d_latents_f32, readback_tensor_bf16_bytes,
-    recover_streaming_mp4_writer_on_oom, resample_frame_indices, resolve_work_dir_on_request,
-    retry_streaming_mp4_on_typed_oom, scatter_rank_shards_f32, trim_stereo_audio_to_frames,
-    ulysses_broadcast_f32_slices, verify_mp4_mux_summary,
 };
 pub use crate::weights::{
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot,
     BoundWeightSlot, HOST_LATENT_MEMO_MAX_BYTES, HOST_LATENT_MEMO_MAX_ENTRIES, HostLatentMemo,
     INVOKE_UNBOUND_RESOURCE_KEY, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
     VARIANT_NAME_RESOURCE_KEY, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
-    WeightSlots, align_checkpoint_tensors_on_store, load_checkpoint_tokenizer,
-    open_component_loader, prefetch_checkpoint_needs, serialize_component_tensors_to_safetensors,
+    WORK_DIR_RESOURCE_KEY, WeightSlots, align_checkpoint_tensors_on_store,
+    load_checkpoint_tokenizer, mount_typed_checkpoint_component, prefetch_checkpoint_needs,
+    serialize_component_tensors_to_safetensors,
 };
 
 #[cfg(test)]
@@ -220,13 +214,12 @@ mod tests {
         prompting: PromptingSpec {
             dialect: "plain",
             edit_first: false,
-            native_rewriter: None,
-            supports_negative: false,
+            ..PromptingSpec::NONE
         },
-        prompting_profiles: &[],
         prompt_guide: None,
         recipes: &[],
         retired_fields: &[],
+        capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
     };
 
     #[test]
@@ -292,11 +285,11 @@ mod tests {
             )
             .unwrap();
 
-        let (raw_out, _peak) = {
-            let mut ctx = harness.ctx().unwrap();
+        let outcome = {
+            let mut env = harness.env();
             let out = host
                 .run_entrypoint(
-                    &mut ctx,
+                    &mut env,
                     &registry,
                     "_/dummy-standalone",
                     "generate",
@@ -305,12 +298,12 @@ mod tests {
                     Default::default(),
                 )
                 .expect("standalone entrypoint package must execute cleanly");
-            assert_eq!(ctx.emitted_images().len(), 1);
-            assert_eq!(ctx.emitted_images()[0].artifact.width, 4);
-            assert_eq!(ctx.run_meta().extra_doc_fields["seed"], json!(7));
+            assert_eq!(out.emitted_images.len(), 1);
+            assert_eq!(out.emitted_images[0].artifact.width, 4);
+            assert_eq!(out.meta.extra_doc_fields["seed"], json!(7));
             out
         };
-        assert_eq!(raw_out["width"], json!(4));
+        assert_eq!(outcome.value["width"], json!(4));
         // S3: RAII ArtifactCleanupGuard removed all request-scoped artifacts on completion!
         assert!(
             host.artifact_store().lock().unwrap().snapshot_ids().is_empty(),
@@ -379,10 +372,10 @@ mod tests {
         );
 
         let mut harness = LocalRunHarness::new().with_ulysses(ulysses);
-        let ctx = harness.ctx().unwrap();
-        assert!(ctx.is_ulysses_follower());
-        assert_eq!((ctx.ulysses_world_size(), ctx.ulysses_rank()), (2, 1));
-        assert!(ctx.process_group().is_some());
+        let env = harness.env();
+        assert!(env.is_ulysses_follower());
+        assert_eq!((env.ulysses_world_size(), env.ulysses_rank()), (2, 1));
+        assert!(env.process_group().is_some());
 
         let f32s = [0.0f32, -0.0f32, 1.5f32, f32::MIN_POSITIVE];
         let f64s = [f64::INFINITY, -f64::INFINITY, std::f64::consts::PI];
@@ -407,5 +400,172 @@ mod tests {
         );
         r.finish().unwrap();
         assert!(BinaryPacketReader::open::<serde_json::Value>(&pkt[..2]).is_err());
+    }
+
+    #[test]
+    fn sample_streams_dual_schedules_regime_cache_frozen_stream_and_yield_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use strassen::prelude::{MultiStreamSampler, StreamUpdateSchedule};
+
+        let make_shift = |shift: f32, steps: usize| -> (Vec<f32>, Vec<f32>) {
+            let sigs: Vec<f32> = (0..=steps)
+                .map(|i| {
+                    let b = if i == steps {
+                        0.0
+                    } else {
+                        1.0 - (i as f32) / (steps as f32)
+                    };
+                    (shift * b) / (1.0 + (shift - 1.0) * b)
+                })
+                .collect();
+            let ts: Vec<f32> = sigs[..steps].iter().map(|&s| 1.0 - s).collect();
+            (sigs, ts)
+        };
+        let (v_sigs, v_ts) = make_shift(12.0, 4);
+        let (a_sigs, a_ts) = make_shift(3.0, 4);
+        let v_sched = StreamUpdateSchedule::from_dataward_euler(&v_sigs, &v_ts).unwrap();
+        let a_sched = StreamUpdateSchedule::from_dataward_euler(&a_sigs, &a_ts).unwrap();
+        let table_rows: Vec<HostTensor> = (0..4)
+            .map(|s| HostTensor::from_f32(&[(s + 1) as f32; 4], [2, 2]).unwrap())
+            .collect();
+
+        let sampler = MultiStreamSampler::new(vec![v_sched.clone(), a_sched.clone()])
+            .unwrap()
+            .with_tensor_table("row", table_rows)
+            .unwrap()
+            .with_step_regimes(vec![0, 0, 1, 1])
+            .unwrap()
+            .with_step_window(4, 8)
+            .unwrap()
+            .with_progress_stage(Some("denoising"));
+
+        let gate = StepYieldGate::new_arc();
+        let handle = gate.request_yield();
+        let waiter = thread::spawn(move || {
+            let outcome = handle.wait_until_yielded();
+            handle.release_yield();
+            outcome
+        });
+
+        let mut harness = LocalRunHarness::new().with_yield_gate(Arc::clone(&gate));
+        let mut host = HostAuthorSession::open_cpu(
+            Arc::clone(&harness.engine),
+            Arc::new(CheckpointWeightStore::new()),
+        )
+        .unwrap();
+        let record_count = Arc::new(AtomicUsize::new(0));
+        let record_count_cb = Arc::clone(&record_count);
+        let sampler_run = sampler.clone();
+
+        let (out_v, out_a) = {
+            let mut env = harness.env();
+            host.run_request(&mut env, 8, move |req| {
+                Box::pin(async move {
+                    let v0 = req
+                        .import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [2, 2])?)
+                        .await?;
+                    let a0 = req
+                        .import(HostTensor::from_f32(&[-1.0, 0.5], [1, 2])?)
+                        .await?;
+                    let finals = req
+                        .sample_streams(vec![v0, a0], &sampler_run, &(), |ops, xs, st, ()| {
+                            record_count_cb.fetch_add(1, Ordering::Relaxed);
+                            let mult = if st.regime() == 0 { 1.0_f32 } else { 2.0_f32 };
+                            let v_pred = ops.scale(st.tensor("row")?, mult)?;
+                            let a_pred = if st.stream_active(1) {
+                                Some(ops.scale(xs[1], mult)?)
+                            } else {
+                                None
+                            };
+                            Ok(vec![Some(v_pred), a_pred])
+                        })
+                        .await?;
+                    Ok((
+                        req.readback(&finals[0]).await?.to_f32()?,
+                        req.readback(&finals[1]).await?.to_f32()?,
+                    ))
+                })
+            })
+            .unwrap()
+        };
+
+        assert_eq!(record_count.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            harness
+                .sink
+                .progress_events
+                .iter()
+                .map(|(s, t, _)| (*s, *t))
+                .collect::<Vec<_>>(),
+            vec![(5, 8), (6, 8), (7, 8), (8, 8)]
+        );
+        assert_eq!(
+            waiter.join().unwrap(),
+            YieldWaitOutcome::Yielded {
+                step_idx: 4,
+                freed_vram_bytes: 0,
+            }
+        );
+
+        let mut exp_v = [1.0_f32, 2.0, 3.0, 4.0];
+        let mut exp_a = [-1.0_f32, 0.5];
+        for s in 0..4 {
+            let mult = if s < 2 { 1.0_f32 } else { 2.0_f32 };
+            let dt_v = v_sched.dt_at(s).unwrap();
+            let dt_a = a_sched.dt_at(s).unwrap();
+            let pred_v = ((s + 1) as f32) * mult;
+            for x in &mut exp_v {
+                *x += dt_v * pred_v;
+            }
+            for x in &mut exp_a {
+                *x += dt_a * (*x * mult);
+            }
+        }
+        assert_eq!(
+            out_v.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            exp_v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            out_a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            exp_a.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+
+        let frozen_sampler = MultiStreamSampler::new(vec![
+            v_sched.clone(),
+            StreamUpdateSchedule::frozen(4).unwrap(),
+        ])
+        .unwrap()
+        .with_progress_stage(None);
+        let mut harness2 = LocalRunHarness::new();
+        let (fv, fa) = {
+            let mut env = harness2.env();
+            host.run_request(&mut env, 4, move |req| {
+                Box::pin(async move {
+                    let v0 = req.import(HostTensor::from_f32(&[2.0, -3.0], [1, 2])?).await?;
+                    let a0 = req.import(HostTensor::from_f32(&[7.5, -9.25], [1, 2])?).await?;
+                    let finals = req
+                        .sample_streams(vec![v0, a0], &frozen_sampler, &(), |ops, xs, st, ()| {
+                            assert!(!st.stream_active(1));
+                            Ok(vec![Some(ops.scale(xs[0], 0.5)?), None])
+                        })
+                        .await?;
+                    Ok((
+                        req.readback(&finals[0]).await?.to_f32()?,
+                        req.readback(&finals[1]).await?.to_f32()?,
+                    ))
+                })
+            })
+            .unwrap()
+        };
+        assert!(harness2.sink.progress_events.is_empty());
+        assert_eq!(fa, vec![7.5, -9.25]);
+        let mut exp_fv = [2.0_f32, -3.0];
+        for s in 0..4 {
+            let dt = v_sched.dt_at(s).unwrap();
+            for x in &mut exp_fv {
+                *x += dt * (*x * 0.5);
+            }
+        }
+        assert_eq!(fv, exp_fv);
     }
 }

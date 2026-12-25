@@ -17,45 +17,6 @@ interface EnhancedEntry {
   checkpoint?: string | null
   reused?: boolean | null
   timing_ms?: number | null
-  manual?: boolean | null
-}
-
-function plainToolId(tool: string): string {
-  const withoutRelease = tool.trim().split("@")[0]?.trim() ?? ""
-  return withoutRelease.replace(/^(_\/|local\/)/, "").trim()
-}
-
-function primaryModelSlug(models: unknown): string | null {
-  if (typeof models === "string") {
-    const slug = models.trim().split("@")[0]?.trim()
-    return slug || null
-  }
-  if (!models || typeof models !== "object" || Array.isArray(models)) return null
-  const entries = Object.entries(models as Record<string, unknown>)
-    .map(([slot, value]) => {
-      const ref =
-        typeof value === "string"
-          ? value
-          : value && typeof value === "object" && typeof (value as { ref?: unknown }).ref === "string"
-            ? ((value as { ref: string }).ref as string)
-            : ""
-      return [slot, ref.trim()] as const
-    })
-    .filter(([, ref]) => ref.length > 0)
-    .sort(([a], [b]) => a.localeCompare(b))
-  const preferred =
-    entries.find(([slot]) => /(?:^|\.)(?:model|base_model|checkpoint|transformer)$/i.test(slot)) ?? entries[0]
-  if (!preferred) return null
-  const slug = preferred[1].split("@")[0]?.trim()
-  return slug || null
-}
-
-function activeModelKey(tool: string | null | undefined, models: unknown): string {
-  if (!tool) return ""
-  const plain = plainToolId(tool)
-  if (!plain) return ""
-  const slug = primaryModelSlug(models)
-  return slug ? `${plain}@${slug}` : plain
 }
 
 function readEnhancedMap(raw: unknown): Record<string, EnhancedEntry> {
@@ -63,10 +24,14 @@ function readEnhancedMap(raw: unknown): Record<string, EnhancedEntry> {
   return raw as Record<string, EnhancedEntry>
 }
 
+/** What it mentions has a box with nothing in it yet: then a rewrite can't say what it was written from, and no render would send it. */
+const readsUnmade = (asset: NodeRecord["asset"]) => (asset?.reads ?? []).some((read) => read.version == null && !read.key)
+
 /**
  * Collapsed-by-default disclosure drawer beneath the primary prompt box (`cl-1454` Phase 1B).
  * Triggers debounced (~1.8s idle) and on-blur speculative backend enhancement that writes directly
- * into project CRDT state, then displays the CRDT-synced enhanced prompt with inspect/edit/clear controls.
+ * into project CRDT state, then shows the rewrite a render would send. It's to be read: a person's own words go in the prompt above,
+ * and one box can skip the rewrite (cl-1476).
  */
 export function EnhancedPromptDrawer({
   name,
@@ -89,33 +54,29 @@ export function EnhancedPromptDrawer({
     staleTime: 60_000,
   })
 
-  const enhancerMode = settings?.prompt_enhancer || "qwen4"
+  // The box's own choice as a render reads it (`EnhancerMode::parse_lenient`), else Settings'.
+  const own = String(store.valueOf(name, "rewriter") ?? "").trim().toLowerCase()
+  const skips = /^(off|raw|none)$/.test(own)
+  const setting = settings?.prompt_enhancer || "qwen4"
+  const enhancerMode = skips ? "off" : /^(native|official)$/.test(own) ? "official" : /^(qwen-?4|auto|default)$/.test(own) ? "qwen4" : setting
+  const off = enhancerMode === "off"
   const tool = view.asset?.tool ?? null
-  const modelsField = store.valueOf(name, "models")
-  const modelKey = useMemo(() => activeModelKey(tool, modelsField), [tool, modelsField])
+  const models = JSON.stringify(store.valueOf(name, "models") ?? null)
+  const basis = view.asset?.basis
   const enhancedMap = useMemo(() => readEnhancedMap(store.valueOf(name, "enhanced")), [store, name, view.asset?.fields])
-  const entry = useMemo(() => {
-    if (modelKey && enhancedMap[modelKey]) return enhancedMap[modelKey]
-    const plain = tool ? plainToolId(tool) : ""
-    if (plain && enhancedMap[plain]) return enhancedMap[plain]
-    return undefined
-  }, [enhancedMap, modelKey, tool])
-
-  const syncedText = typeof entry?.prompt === "string" ? entry.prompt : ""
+  // Only one written from what the box says now, by the rewriter it asks for, is sent.
+  const entry = off || !basis ? undefined : Object.values(enhancedMap).find((held) => held.basis === basis && held.rewriter === enhancerMode)
+  const rewrite = entry?.prompt ?? ""
+  const waits = !off && readsUnmade(view.asset)
+  const outdated = !rewrite && Object.values(enhancedMap).some((held) => held.prompt)
 
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState<string | null>(null)
-  const [draft, setDraft] = useState(syncedText)
-  const [editing, setEditing] = useState(false)
 
   const abortRef = useRef<AbortController | null>(null)
   const lastRequestedRef = useRef<string>("")
   const prevBlurRef = useRef(blurTick)
-
-  useEffect(() => {
-    if (!editing) setDraft(syncedText)
-  }, [syncedText, editing])
 
   useEffect(() => {
     return () => {
@@ -128,8 +89,8 @@ export function EnhancedPromptDrawer({
     async (opts: { speculative: boolean; force: boolean }) => {
       const projectId = store.projectId
       const trimmed = prompt.trim()
-      if (!projectId || !tool || !trimmed || enhancerMode === "off") return
-      const reqKey = `${projectId}|${name}|${modelKey}|${enhancerMode}|${trimmed}`
+      if (!projectId || !tool || !trimmed || enhancerMode === "off" || waits) return
+      const reqKey = `${projectId}|${name}|${models}|${enhancerMode}|${trimmed}`
       if (!opts.force && reqKey === lastRequestedRef.current) return
       lastRequestedRef.current = reqKey
 
@@ -140,7 +101,7 @@ export function EnhancedPromptDrawer({
       if (opts.force) setNote(null)
       try {
         await store.save(name)
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted || readsUnmade(store.get(name)?.asset)) return
         const res = await client.enhanceAsset(
           projectId,
           name,
@@ -162,22 +123,23 @@ export function EnhancedPromptDrawer({
         }
       }
     },
-    [store, name, tool, modelKey, prompt, enhancerMode, client],
+    [store, name, tool, models, prompt, enhancerMode, waits, client],
   )
 
   // Speculative pre-enhance after ~1.8s idle pause (cancelled cleanly on further typing).
   useEffect(() => {
     const trimmed = prompt.trim()
-    if (enhancerMode === "off" || !trimmed || !store.projectId || !tool) {
+    if (enhancerMode === "off" || waits || !trimmed || !store.projectId || !tool) {
+      // Its own end resets `busy`; asked for again if it's wanted again.
       abortRef.current?.abort()
-      abortRef.current = null
+      lastRequestedRef.current = ""
       return
     }
     const timer = window.setTimeout(() => {
       void triggerEnhance({ speculative: true, force: false })
     }, IDLE_ENHANCE_MS)
     return () => window.clearTimeout(timer)
-  }, [prompt, enhancerMode, modelKey, store.projectId, tool, triggerEnhance])
+  }, [prompt, enhancerMode, waits, models, store.projectId, tool, triggerEnhance])
 
   // Speculative pre-enhance immediately on prompt box exit (blur).
   useEffect(() => {
@@ -187,45 +149,7 @@ export function EnhancedPromptDrawer({
     void triggerEnhance({ speculative: true, force: false })
   }, [blurTick, enhancerMode, prompt, triggerEnhance])
 
-  const commitManualEdit = () => {
-    setEditing(false)
-    const nextText = draft.trim()
-    if (nextText === syncedText.trim() || !modelKey) return
-    if (!nextText) {
-      clearEnhanced()
-      return
-    }
-    const nextMap: Record<string, EnhancedEntry> = {
-      ...enhancedMap,
-      [modelKey]: {
-        ...(entry ?? {}),
-        prompt: nextText,
-        active: true,
-        manual: true,
-      },
-    }
-    void store.setField(name, "enhanced", nextMap)
-  }
-
-  const clearEnhanced = () => {
-    setDraft("")
-    setNote(null)
-    lastRequestedRef.current = ""
-    if (!modelKey) return
-    const nextMap: Record<string, EnhancedEntry> = { ...enhancedMap }
-    delete nextMap[modelKey]
-    const plain = tool ? plainToolId(tool) : ""
-    if (plain) delete nextMap[plain]
-    void store.setField(name, "enhanced", Object.keys(nextMap).length ? nextMap : null)
-  }
-
-  const badge = busy
-    ? "Enhancing…"
-    : enhancerMode === "off"
-      ? "Off"
-      : entry?.manual
-        ? "Edited"
-        : entry?.rewriter_label || (syncedText ? "Ready" : "")
+  const badge = off ? "Off" : busy ? "Enhancing…" : rewrite ? entry?.rewriter_label || "Ready" : ""
 
   return (
     <div className="enhanced-drawer canvas-control" data-enhanced-drawer={name}>
@@ -244,36 +168,32 @@ export function EnhancedPromptDrawer({
       </button>
       {open && (
         <div id={panelId} className="enhanced-drawer-body">
-          <textarea
-            className="enhanced-drawer-input canvas-control"
-            aria-label="Enhanced prompt"
-            rows={4}
-            placeholder={
-              enhancerMode === "off"
-                ? "Prompt enhancement is turned off in Settings."
-                : busy
-                  ? "Enhancing prompt…"
-                  : "Enhanced prompt will appear here once ready, or type to override."
-            }
-            value={draft}
-            onFocus={() => setEditing(true)}
-            onChange={(event) => setDraft(event.target.value)}
-            onBlur={commitManualEdit}
-          />
+          {rewrite ? (
+            <p className="enhanced-drawer-text">{rewrite}</p>
+          ) : (
+            <p className="enhanced-drawer-note muted">
+              {off ? "Renders send your prompt as you wrote it." : waits ? "This mentions a box that isn't made yet. Your prompt is rewritten once it is." : busy ? "Enhancing your prompt…" : outdated ? "Something the last rewrite was written from has changed. A render asks for a new one." : "The rewrite of your prompt appears here once it's ready."}
+            </p>
+          )}
           <div className="enhanced-drawer-actions">
             <button
               type="button"
               className="tb canvas-control"
-              disabled={busy || enhancerMode === "off" || !prompt.trim()}
+              disabled={busy || off || waits || !prompt.trim()}
               onClick={() => void triggerEnhance({ speculative: false, force: true })}
             >
               {busy ? "Enhancing…" : "Refresh"}
             </button>
-            {syncedText && (
-              <button type="button" className="tb canvas-control" onClick={clearEnhanced}>
-                Clear
-              </button>
-            )}
+            <label className="enhanced-drawer-skip" title={off && !skips ? "Rewriting is off in Settings" : undefined}>
+              <input
+                type="checkbox"
+                className="canvas-control"
+                checked={off}
+                disabled={off && !skips}
+                onChange={(event) => void store.setField(name, "rewriter", event.target.checked ? "off" : null)}
+              />
+              Send my prompt as I wrote it
+            </label>
           </div>
           {note && <p className="enhanced-drawer-note muted">{note}</p>}
         </div>

@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
-import { useEffect, useRef, useState } from "react"
-import type { RunQuote } from "../api/calcifer"
+import { useCallback, useEffect, useRef, useState } from "react"
+import type { Agreed, RunQuote } from "../api/calcifer"
 import { rentalSkusQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { Failure } from "../panels/common"
@@ -54,23 +54,31 @@ export function useClosesInPlace(open: boolean, inside: (element: Element) => bo
  */
 export function RenderOnNew({ name, sku, waiting, onDone }: { name: string; sku?: string; waiting?: Also; onDone: () => void }) {
   const store = useCanvasStore()
+  const quote = useCallback((on: string) => store.renderQuote(name, on, waiting), [store, name, waiting])
+  return <NewRental sku={sku} quote={quote} onAgree={(on, agreed) => {
+    store.run(name, { ...waiting, on, agreed })
+    onDone()
+  }} />
+}
+
+/** A new rental chosen for a render, at the price `quote` says, which pressing its button agrees to. */
+export function NewRental({ sku, quote, onAgree }: { sku?: string; quote: (on: string) => Promise<RunQuote | null>; onAgree: (on: string, agreed: Agreed) => void }) {
   const { client } = useConnection()
   const [on, setOn] = useState(sku ? `new:${sku.toLowerCase()}` : "new")
   const { data: skus } = useQuery({ ...rentalSkusQuery(client), enabled: !sku })
   const [quoted, setQuoted] = useState<{ on: string; answer: RunQuote | null } | null>(null)
   const [failed, setFailed] = useState<{ on: string; error: unknown } | null>(null)
-  const question = waiting?.question
   // Asked as it opens and again for another product; an answer for one no longer chosen is dropped.
   useEffect(() => {
     let live = true
-    store.renderQuote(name, on, question).then(
+    quote(on).then(
       (answer) => live && setQuoted({ on, answer }),
       (error) => live && setFailed({ on, error }),
     )
     return () => {
       live = false
     }
-  }, [store, name, on, question])
+  }, [quote, on])
   const current = quoted?.on === on ? quoted : null
   const answer = current?.answer
   const error = failed?.on === on && !current ? failed.error : null
@@ -90,9 +98,7 @@ export function RenderOnNew({ name, sku, waiting, onDone }: { name: string; sku?
             className="tb primary canvas-control"
             disabled={!answer || !agreeable(answer)}
             onClick={() => {
-              if (!answer?.quote.agreed) return
-              store.run(name, { ...waiting, on, agreed: answer.quote.agreed })
-              onDone()
+              if (answer?.quote.agreed) onAgree(on, answer.quote.agreed)
             }}
           >
             {answer ? `Render on a new ${offered(answer)}` : error ? "No price" : "Getting the price…"}

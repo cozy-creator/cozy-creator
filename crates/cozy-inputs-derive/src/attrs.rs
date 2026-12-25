@@ -86,8 +86,8 @@ pub(crate) struct FieldArgs {
     pub(crate) omissible: bool,
     pub(crate) advanced: bool,
     pub(crate) hidden: bool,
-    pub(crate) type_json: Option<String>,
-    pub(crate) extra_json: Option<String>,
+    pub(crate) type_json: Option<Expr>,
+    pub(crate) extra_json: Option<Expr>,
 }
 
 pub(crate) fn extract_doc_comment(attrs: &[Attribute]) -> String {
@@ -543,13 +543,13 @@ pub(crate) fn parse_field_args(attrs: &[Attribute]) -> syn::Result<FieldArgs> {
                     }
                     "type_json" => {
                         input.parse::<Token![=]>()?;
-                        let lit: LitStr = input.parse()?;
-                        out.type_json = Some(lit.value());
+                        let expr: Expr = input.parse()?;
+                        out.type_json = Some(expr);
                     }
                     "extra_json" => {
                         input.parse::<Token![=]>()?;
-                        let lit: LitStr = input.parse()?;
-                        out.extra_json = Some(lit.value());
+                        let expr: Expr = input.parse()?;
+                        out.extra_json = Some(expr);
                     }
                     other => {
                         return Err(syn::Error::new(

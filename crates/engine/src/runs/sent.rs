@@ -118,7 +118,7 @@ pub(crate) fn identity_value(mut spec: v1::RunSpec) -> Option<Value> {
 }
 
 /// What run `spec` is, not how it reaches its sources (`hub`, `tensorfs`, taken out of it): a spec re-sent with other access or a
-/// reformatted payload names the same run. A JSON value's objects are sorted maps and its numbers exact: one spelling per spec.
+/// payload with other spacing names the same run. Its keys' order is part of it, as a language model answers in a schema's order.
 fn identified(spec: &v1::RunSpec, input: &Value, hub: Option<&v1::HubAccess>, tensorfs: Option<&v1::TensorFSOptions>,
     local_private: Option<&v1::LocalPrivateStorage>) -> Value {
     let mut identity = spec.clone();
@@ -256,6 +256,7 @@ fn spec_of(mut spec: v1::RunSpec, by_owner: bool) -> Result<(crate::runs::Spec, 
         weights_destination: spec.weights_destination,
         owner: spec.owner,
         application: String::new(),
+        expected_schema_hash: None,
         digest: identity_digest,
         by_owner,
         journaled,
@@ -325,6 +326,8 @@ pub(crate) fn resume(runs: &Arc<crate::runs::Runs>) -> std::io::Result<()> {
 }
 
 pub(crate) fn resume_private(runs: &Arc<Runs>, project: &str) -> std::io::Result<()> {
+    runs.service.engine.interrupt_preparations(project)?;
+    runs.service.engine.mark_reconcile_needed();
     resume_scope(runs, Some(project))
 }
 
@@ -471,5 +474,73 @@ impl Runs {
             .into_iter()
             .map(|(id, admitted)| Ok((admitted.expect("each run answered")?, self.state(actor, &id)?)))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{journal::{Accepting, Invocation, State}, runs::read::lease_tests::test_runs_and_pool};
+    use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
+
+    /// An engine is killed as child runs prepare, in no project and in two. A project's records can't be read until it opens, which
+    /// is after the next engine starts, and a record may be unreadable for good.
+    #[test]
+    fn child_runs_a_restart_interrupted_end_when_they_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = |name: &str| {
+            let view = dir.path().join(name);
+            std::fs::create_dir(&view).unwrap();
+            let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: platform::durable::canonical(&view).unwrap(), ordinary: true };
+            let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "a".repeat(64) };
+            std::fs::write(view.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+            storage
+        };
+        let open = |project: &LocalPrivateStorage| assert!(crate::private_io::register(project, &"a".repeat(64), "actor").unwrap());
+        let accept = |runs: &Runs, id: &str, parent: &str, project: Option<&LocalPrivateStorage>| {
+            let invocation = Invocation { parent: parent.into(), local_private: project.cloned(), ..Default::default() };
+            // A child keeps no spec.
+            let spec: &[u8] = if parent.is_empty() { b"{}" } else { b"" };
+            let run = Accepting { id, digest: "sha256:a", invocation, objects: &[], spec };
+            runs.service.engine.accept_runs("actor", vec![run], true).unwrap().remove(0).unwrap().0.id
+        };
+        let state = |runs: &Runs, id: &str| runs.service.engine.get(id).unwrap().state;
+
+        let (one, other) = (project("one"), project("other"));
+        open(&one);
+        open(&other);
+        let (runs, pool) = test_runs_and_pool(dir.path());
+        let mut children = vec![];
+        for (name, project) in [("none", None), ("one", Some(&one)), ("other", Some(&other))] {
+            let parent = accept(&runs, name, "", project);
+            children.push([format!("{name}-lost"), format!("{name}-kept")].map(|id| accept(&runs, &id, &parent, project)));
+        }
+        let journal = runs.service.engine.root.join("executions.sqlite3");
+        drop((runs, pool));
+        for project in [&one, &other] {
+            crate::private_io::close(project, "actor").unwrap();
+        }
+        let journal = rusqlite::Connection::open(journal).unwrap();
+        for [lost, _] in &children {
+            let broken = "UPDATE executions SET record=json_set(record,'$.state','?','$._private_payload','?') WHERE id=?1";
+            assert_eq!(journal.execute(broken, [lost]).unwrap(), 1);
+        }
+        drop(journal);
+
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        assert_eq!(state(&runs, &children[0][1]), State::Failed);
+        open(&one);
+        // Sent by a request that found the project open before its interrupted runs were taken up.
+        let parent = runs.service.engine.get(&children[1][1]).unwrap().invocation.parent;
+        let next = accept(&runs, "next", &parent, Some(&one));
+        resume_private(&runs, &one.project_id).unwrap();
+        let ended = runs.service.engine.get(&children[1][1]).unwrap();
+        assert_eq!(ended.state, State::Failed);
+        assert!(ended.failure.unwrap().contains("preparation_interrupted"));
+        assert_eq!(state(&runs, &parent), State::Failed, "its other interrupted runs are taken up too");
+        assert_eq!(state(&runs, &next), State::Queued);
+        open(&other);
+        assert_eq!(state(&runs, &children[2][1]), State::Queued, "a closed project's wait for it");
     }
 }

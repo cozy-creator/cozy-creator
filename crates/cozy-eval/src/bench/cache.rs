@@ -16,22 +16,26 @@ use super::schema::{
 };
 use crate::Result;
 
+/// The rubric, preprocessing and metric code that decides a saved score.
+const METRIC_SOURCES: &[&str] = &[
+    include_str!("report.rs"),
+    include_str!("../protocols.rs"),
+    include_str!("../metrics/clip.rs"),
+    include_str!("../metrics/dinov2.rs"),
+    include_str!("../metrics/edit_probe.rs"),
+    include_str!("../metrics/face_id.rs"),
+    include_str!("../metrics/similarity.rs"),
+    include_str!("../metrics/ssim.rs"),
+    include_str!("../metrics/video.rs"),
+    include_str!("../metrics/vit.rs"),
+    include_str!("../metrics/vlm_judge.rs"),
+];
+
 // The dev RC version can stay fixed across scorer changes. Bind local
 // measurements to the exact rubric, preprocessing and metric implementation.
 static METRIC_REVISION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let mut hash = Sha256::new();
-    for source in [
-        include_str!("report.rs"),
-        include_str!("../protocols.rs"),
-        include_str!("../metrics/clip.rs"),
-        include_str!("../metrics/dinov2.rs"),
-        include_str!("../metrics/edit_probe.rs"),
-        include_str!("../metrics/face_id.rs"),
-        include_str!("../metrics/similarity.rs"),
-        include_str!("../metrics/ssim.rs"),
-        include_str!("../metrics/video.rs"),
-        include_str!("../metrics/vlm_judge.rs"),
-    ] {
+    for source in METRIC_SOURCES {
         hash.update(source.as_bytes());
     }
     hex::encode(hash.finalize())
@@ -1366,6 +1370,18 @@ fn seed_perf_tables_md(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_metric_file_invalidates_saved_scores() {
+        for file in fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/metrics")).unwrap() {
+            let path = file.unwrap().path();
+            // mod.rs only declares the metric trait and registry.
+            if !path.ends_with("mod.rs") {
+                let source = fs::read_to_string(&path).unwrap();
+                assert!(METRIC_SOURCES.contains(&source.as_str()), "{path:?} is not in METRIC_SOURCES");
+            }
+        }
+    }
 
     #[test]
     fn seed_from_v010_skips_text_only_no_blob_rows_by_default() {

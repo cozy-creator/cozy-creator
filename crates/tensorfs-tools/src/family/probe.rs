@@ -160,12 +160,17 @@ mod tests {
     }
 
     #[test]
-    fn sdxl_probe_threshold_accepts_heavy_finetune_and_rejects_wrong_layout() {
-        let sdxl = crate::family::named("sdxl").expect("sdxl family");
-        let probe = sdxl.probe.as_ref().expect("sdxl probe");
-        assert!((probe.min_cosine - 0.7).abs() < 1e-12, "expected sdxl min_cosine 0.7, got {}", probe.min_cosine);
+    fn probe_threshold_accepts_heavy_finetune_and_rejects_wrong_layout() {
+        let probe = Probe {
+            seed: 42,
+            rows: 128,
+            dims: 32,
+            min_cosine: 0.7,
+            distinct: 2.0,
+            tensors: Vec::new(),
+        };
 
-        // Verify threshold separates heavy CLIP-G fine-tunes (e.g. Pony v6 0.826) from wrong-layout
+        // Verify threshold separates heavy fine-tunes (0.82) from wrong-layout
         // blocks (<= 0.54) and transposed matrices (~0.0 / -0.01).
         let ref_vals: Vec<f64> = (0..32).map(|i| if i % 2 == 0 { 1.5 + i as f64 * 0.1 } else { -1.0 - i as f64 * 0.05 }).collect();
         let tensor = Tensor {
@@ -180,21 +185,21 @@ mod tests {
         let reference = tensor.sketches("text_encoder_2", probe.dims).unwrap();
 
         let finetune = vec![vector_at_cosine(&reference[0], 0.95), vector_at_cosine(&reference[1], 0.82)];
-        let res = agreements(probe, &tensor, &finetune);
+        let res = agreements(&probe, &tensor, &finetune);
         assert_eq!(res.len(), 1);
         let a = &res[0];
         assert_eq!(a.worst_block, 6);
         assert!((a.worst - 0.82).abs() < 1e-6);
-        assert!(a.worst >= probe.min_cosine, "heavy fine-tune at 0.82 must pass sdxl min_cosine");
+        assert!(a.worst >= probe.min_cosine, "heavy fine-tune at 0.82 must pass min_cosine");
 
         for (label, bad_cos) in [("other-block", 0.54), ("transposed", -0.01)] {
             let wrong = vec![vector_at_cosine(&reference[0], 0.95), vector_at_cosine(&reference[1], bad_cos)];
-            let res = agreements(probe, &tensor, &wrong);
+            let res = agreements(&probe, &tensor, &wrong);
             assert_eq!(res.len(), 1);
             let a = &res[0];
             assert_eq!(a.worst_block, 6);
             assert!((a.worst - bad_cos).abs() < 1e-6);
-            assert!(a.worst < probe.min_cosine, "{label} at {bad_cos} must fail sdxl min_cosine");
+            assert!(a.worst < probe.min_cosine, "{label} at {bad_cos} must fail min_cosine");
         }
     }
 }

@@ -5,64 +5,68 @@ use std::collections::BTreeMap;
 use cozy_plugin_spec::{
     AspectRatio, AssetEntry, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec,
     NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind,
-    PackageAssetBundle, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec,
-    RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind,
-    SlotSpec, StagedMedia, entrypoint_spec,
+    PackageAssetBundle, PromptInput, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec,
+    RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, entrypoint_spec,
 };
 use serde_json::Value;
 
-use crate::shared::{EditFrame, IMAGE_RESULT_JSON};
+use crate::shared::{
+    EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON, OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON,
+};
+
+const KLEIN_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<ref_image_{i}>\",\"when\":\"size(request.boxes) > 0 || (request.regions != null && size(request.regions) > 0)\"},{\"as\":\"image {n}\"}],\"max\":10,\"promote_edit_to_front\":true}}";
+const KLEIN_REGIONS_TYPE_JSON: &str = "{\"union\":[\"null\",{\"list\":{\"fields\":[{\"constraints\":{\"max_length\":4,\"min_length\":4},\"name\":\"box\",\"type\":{\"list\":\"float\"}},{\"constraints\":{\"min_length\":1},\"name\":\"prompt\",\"type\":\"str\"},{\"constraints\":{\"min_length\":1},\"default\":null,\"name\":\"text\",\"type\":{\"union\":[\"null\",\"str\"]},\"wire\":\"optional\"}]}}]}";
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Klein Base, 50 steps with CFG 4: text to image, or an edit of up to ten ordered pictures.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), max_items = 10, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<ref_image_{i}>\",\"when\":\"size(request.boxes) > 0 || (request.regions != null && size(request.regions) > 0)\"},{\"as\":\"image {n}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default, type_json = KLEIN_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
     #[cozy(default)]
     pub boxes: BTreeMap<String, Vec<f64>>,
-    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
-    #[cozy(type_json = "{\"union\":[\"null\",{\"list\":{\"fields\":[{\"constraints\":{\"max_length\":4,\"min_length\":4},\"name\":\"box\",\"type\":{\"list\":\"float\"}},{\"constraints\":{\"min_length\":1},\"name\":\"prompt\",\"type\":\"str\"},{\"constraints\":{\"min_length\":1},\"default\":null,\"name\":\"text\",\"type\":{\"union\":[\"null\",\"str\"]},\"wire\":\"optional\"}]}}]}")]
+    #[cozy(type_json = KLEIN_REGIONS_TYPE_JSON)]
     pub regions: Option<Vec<Value>>,
     #[cozy(default = true)]
     pub prompt_drafting: bool,
-    #[cozy(omissible, ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(omissible, ge = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub guidance: Option<f64>,
     #[cozy(omissible)]
     pub negative_prompt: Option<String>,
-    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate_turbo", summary = "The distilled Klein, 16 steps, no guidance: text to image, or an edit of up to ten ordered pictures.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateTurboInput {
-    #[cozy(staged_media(image), max_items = 10, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<ref_image_{i}>\",\"when\":\"size(request.boxes) > 0 || (request.regions != null && size(request.regions) > 0)\"},{\"as\":\"image {n}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default, type_json = KLEIN_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
     #[cozy(default)]
     pub boxes: BTreeMap<String, Vec<f64>>,
-    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
-    #[cozy(type_json = "{\"union\":[\"null\",{\"list\":{\"fields\":[{\"constraints\":{\"max_length\":4,\"min_length\":4},\"name\":\"box\",\"type\":{\"list\":\"float\"}},{\"constraints\":{\"min_length\":1},\"name\":\"prompt\",\"type\":\"str\"},{\"constraints\":{\"min_length\":1},\"default\":null,\"name\":\"text\",\"type\":{\"union\":[\"null\",\"str\"]},\"wire\":\"optional\"}]}}]}")]
+    #[cozy(type_json = KLEIN_REGIONS_TYPE_JSON)]
     pub regions: Option<Vec<Value>>,
     #[cozy(default = true)]
     pub prompt_drafting: bool,
-    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "image", summary = "FLUX.3 Klein on a canvas, upsampled: the distilled model, or Base, which loads only when asked for.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ImageInput {
-    #[cozy(staged_media(image), max_items = 10, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<ref_image_{i}>\",\"when\":\"size(request.boxes) > 0 || (request.regions != null && size(request.regions) > 0)\"},{\"as\":\"image {n}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default, type_json = KLEIN_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
@@ -73,11 +77,11 @@ pub struct ImageInput {
     pub seed: Option<u64>,
     #[cozy(default)]
     pub boxes: BTreeMap<String, Vec<f64>>,
-    #[cozy(type_json = "{\"union\":[\"null\",{\"list\":{\"fields\":[{\"constraints\":{\"max_length\":4,\"min_length\":4},\"name\":\"box\",\"type\":{\"list\":\"float\"}},{\"constraints\":{\"min_length\":1},\"name\":\"prompt\",\"type\":\"str\"},{\"constraints\":{\"min_length\":1},\"default\":null,\"name\":\"text\",\"type\":{\"union\":[\"null\",\"str\"]},\"wire\":\"optional\"}]}}]}")]
+    #[cozy(type_json = KLEIN_REGIONS_TYPE_JSON)]
     pub regions: Option<Vec<Value>>,
     #[cozy(default = true, advanced, hidden)]
     pub prompt_drafting: bool,
-    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
 }
 
@@ -93,7 +97,7 @@ pub struct UpscaleInput {
     pub seed: Option<u64>,
 }
 
-const KLEIN_COMPONENT_USE: &[(&str, &[&str])] = &[
+pub(super) const KLEIN_COMPONENT_USE: &[(&str, &[&str])] = &[
     ("decode", &["vae"]),
     ("denoise", &["transformer"]),
     ("encode", &["text_encoder"]),
@@ -105,6 +109,7 @@ const fn klein_slot(
     default_ref: &'static str,
     required: bool,
     needs: Option<&'static str>,
+    label: Option<&'static str>,
 ) -> SlotSpec {
     SlotSpec {
         name,
@@ -118,6 +123,8 @@ const fn klein_slot(
         loras: Some(&["transformer"]),
         needs,
         encoded_leaves: Some("accept"),
+        label,
+        primary: Some(true),
         ..SlotSpec::EMPTY
     }
 }
@@ -132,6 +139,7 @@ const TEXT_ENCODER_SLOT: SlotSpec = SlotSpec {
     component_use: &[("encode", &["text_encoder"])],
     loras: Some(&[]),
     encoded_leaves: Some("accept"),
+    label: Some("Text encoder"),
     ..SlotSpec::EMPTY
 };
 
@@ -148,6 +156,7 @@ const EXPANDER_SLOT: SlotSpec = SlotSpec {
     phase: Some("decode"),
     min_bits: Some(4),
     encoded_leaves: Some("accept"),
+    label: Some("Prompt helper"),
     ..SlotSpec::EMPTY
 };
 
@@ -155,104 +164,65 @@ const BASE_REF: &str = "black-forest-labs/flux-3-klein-base@0.1.0";
 const TURBO_REF: &str = "black-forest-labs/flux-3-klein@0.1.0";
 
 const SLOTS: &[SlotSpec] = &[
-    klein_slot("model", BASE_REF, true, None),
+    klein_slot("model", BASE_REF, true, None, None),
     TEXT_ENCODER_SLOT,
     EXPANDER_SLOT,
 ];
 const GENERATE_TURBO_SLOTS: &[SlotSpec] = &[
-    klein_slot("model", TURBO_REF, true, None),
+    klein_slot("model", TURBO_REF, true, None, None),
     TEXT_ENCODER_SLOT,
     EXPANDER_SLOT,
 ];
 const IMAGE_SLOTS: &[SlotSpec] = &[
-    klein_slot("full", BASE_REF, false, Some("!request.turbo")),
-    klein_slot("model", TURBO_REF, false, Some("request.turbo")),
+    klein_slot("full", BASE_REF, false, Some("!request.turbo"), Some("Full model")),
+    klein_slot("model", TURBO_REF, false, Some("request.turbo"), Some("Fast model")),
     TEXT_ENCODER_SLOT,
     EXPANDER_SLOT,
 ];
-const UPSCALE_SLOTS: &[SlotSpec] = &[klein_slot("model", TURBO_REF, true, None), TEXT_ENCODER_SLOT];
+const UPSCALE_SLOTS: &[SlotSpec] = &[
+    klein_slot("model", TURBO_REF, true, None, None),
+    TEXT_ENCODER_SLOT,
+];
 
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<GenerateInput>(OutputKind::Image)
         .with_slots(SLOTS)
         .with_module("flux_3_klein")
         .with_memoize(true, &["seed"])
-        .with_prompting("image")
+        .with_step_yieldable(true)
         .with_result_json(IMAGE_RESULT_JSON),
     entrypoint_spec::<GenerateTurboInput>(OutputKind::Image)
         .with_slots(GENERATE_TURBO_SLOTS)
         .with_module("flux_3_klein")
         .with_memoize(true, &["seed"])
-        .with_prompting("image")
+        .with_step_yieldable(true)
         .with_result_json(IMAGE_RESULT_JSON),
     entrypoint_spec::<ImageInput>(OutputKind::Image)
         .with_slots(IMAGE_SLOTS)
         .with_module("flux_3_klein")
         .with_memoize(true, &["seed"])
-        .with_prompting("image")
+        .with_step_yieldable(true)
         .with_tool("FLUX.3 Klein", "image")
+        .with_router_priority(80)
         .with_result_json(IMAGE_RESULT_JSON),
     entrypoint_spec::<UpscaleInput>(OutputKind::Image)
         .with_slots(UPSCALE_SLOTS)
         .with_module("flux_3_klein")
         .with_memoize(true, &["seed"])
-        .with_prompting("image")
+        .with_step_yieldable(true)
         .with_tool("Upscale", "image")
+        .with_role(ToolRole::Upscale)
         .with_result_json(IMAGE_RESULT_JSON),
 ];
 
-const FLUX3_PROMPT_RULES: &str = include_str!("../assets/prompt_rules.txt");
-const FLUX3_PROMPT_EDIT_RULES: &str = include_str!("../assets/prompt_edit_rules.txt");
 const FLUX3_PUP_SYSTEM_T2I: &str = include_str!("../assets/pup_system_t2i.txt");
 const FLUX3_PUP_SYSTEM_I2I: &str = include_str!("../assets/pup_system_i2i.txt");
 
-/// Static prompt-enhancer & upsampler template assets (`cr-439`).
+/// Static prompt-upsampler template assets (`cr-439`).
 pub const ASSETS: PackageAssetBundle = PackageAssetBundle::new(&[
-    AssetEntry::text("assets/prompt_rules.txt", FLUX3_PROMPT_RULES),
-    AssetEntry::text("assets/prompt_edit_rules.txt", FLUX3_PROMPT_EDIT_RULES),
     AssetEntry::text("assets/pup_system_t2i.txt", FLUX3_PUP_SYSTEM_T2I),
     AssetEntry::text("assets/pup_system_i2i.txt", FLUX3_PUP_SYSTEM_I2I),
 ]);
-
-const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[PromptProfileSetSpec {
-    set: "image",
-    dialects: &[PromptDialectSpec {
-        key: "default",
-        id: "flux-2",
-        label: "Natural Visual",
-        edit_id: Some("flux-2-edit"),
-        edit_label: Some("Natural Visual (Edit)"),
-        dialect: "natural",
-        summary: Some("Next-generation FLUX.3 Klein text-to-image, reference editing, and regional layout control (distilled and base)."),
-        capabilities: &["t2i", "edit", "ref", "typography"],
-        styles: &["realistic", "cinematic", "illustration", "typography"],
-        rules: FLUX3_PROMPT_RULES,
-        edit_rules: Some(FLUX3_PROMPT_EDIT_RULES),
-        ref_template: None,
-        t2v_template: None,
-        output: "text",
-        json_schema_hint: None,
-        supports_negative_prompt: true,
-        default_negative_prompt: Some("blurry, low quality, deformed anatomy, bad hands, extra fingers, plastic skin, watermark, unsolicited text, jpeg artifacts"),
-        avoid: &["danbooru tag lists or weighted parentheses syntax", "empty quality filler words", "unrequested text or logos in the background"],
-        rewriter: RewriterSamplingSpec {
-            temperature: 0.45,
-            edit_temperature: Some(0.35),
-            max_tokens: 768,
-            edit_max_tokens: Some(384),
-            top_p: Some(0.9),
-            top_k: Some(40),
-            thinking: Some(false),
-        },
-        recommended: Some(RecommendedDefaultsSpec {
-            cfg: Some(4.0),
-            steps: Some(28),
-            megapixels: Some(4.0),
-            aspect_ratios: &["1:1", "3:2", "2:3", "3:4", "4:3", "16:9", "9:16"],
-        }),
-        ..PromptDialectSpec::DEFAULTS
-    }],
-}];
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
     RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
@@ -262,6 +232,15 @@ const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
 const PROMPTING: PromptingSpec = PromptingSpec {
     dialect: "natural",
     edit_first: true,
+    capabilities: &["t2i", "edit", "ref", "typography"],
+    styles: &["realistic", "cinematic", "illustration", "typography"],
+    supports_negative: true,
+    recommended: Some(RecommendedDefaultsSpec {
+        cfg: Some(4.0),
+        steps: Some(28),
+        megapixels: Some(4.0),
+        aspect_ratios: &["1:1", "3:2", "2:3", "3:4", "4:3", "16:9", "9:16"],
+    }),
     native_rewriter: Some(NativeRewriterSpec {
         label: "FLUX.3 Klein Upsampler",
         description: "FLUX.3 Klein native Qwen3.5-9B prompt upsampler",
@@ -281,7 +260,6 @@ const PROMPTING: PromptingSpec = PromptingSpec {
         unwrap: NativeOutputUnwrapSpec::None,
         ..NativeRewriterSpec::DEFAULT
     }),
-    supports_negative: true,
 };
 
 pub(super) const MODEL: ModelSpec = ModelSpec {
@@ -300,8 +278,8 @@ pub(super) const MODEL: ModelSpec = ModelSpec {
     parallel_degrees: &[1],
     canvas: Some(CanvasPolicy { grid: 16, min_side: 64, max_side: 4096, max_mp: 4.0, default_mp: 4.0 }),
     prompting: PROMPTING,
-    prompting_profiles: PROMPTING_PROFILES,
     prompt_guide: Some(include_str!("../PROMPT_GUIDE.md")),
     recipes: &[],
     retired_fields: RETIRED_FIELDS,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };

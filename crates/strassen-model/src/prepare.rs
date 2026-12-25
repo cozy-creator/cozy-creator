@@ -12,7 +12,7 @@ use strassen_media::edit_frame::EditFrame;
 use crate::boundary::BoundaryWirePolicy;
 use crate::ctx::BoundReferenceRecord;
 use crate::entrypoint_pkg::{
-    EntrypointMountPlan, ImageDitPrepareSummary, ImageDitVaeKind, StagedMediaRegistration,
+    CustomSlotMountFn, EntrypointMountPlan, ImageDitPrepareSummary, StagedMediaRegistration,
     TypedEntrypointPackage,
 };
 use crate::geometry::{ImageCanvasSpec, author_edit_frame, validated_edit_frame};
@@ -358,6 +358,65 @@ where
     })
 }
 
+/// Stage ordered reference images (`prefix_0`, `prefix_1`, ...) for a typed image-diffusion
+/// prepare callback, reusing Engine's precomputed SHA-256 digests with zero disk I/O.
+pub struct StagedImageReferenceBatch {
+    pub resolved: Vec<ResolvedImageRef>,
+    pub staged_media: Vec<StagedMediaRegistration>,
+    pub staged_media_digests: BTreeMap<String, String>,
+    pub bound_references: Vec<BoundReferenceRecord>,
+}
+
+/// Stage ordered [`StagedMedia`] references into a [`StagedImageReferenceBatch`].
+pub fn stage_image_references(
+    prefix: &str,
+    references: &[StagedMedia],
+    has_edit_target: bool,
+    is_staged: bool,
+) -> Result<StagedImageReferenceBatch> {
+    let (mut resolved, mut staged_media, mut staged_media_digests, mut bound_references) = (
+        Vec::with_capacity(references.len()),
+        Vec::new(),
+        BTreeMap::new(),
+        Vec::new(),
+    );
+    for (idx, media) in references.iter().enumerate() {
+        let artifact_id = format!("{prefix}_{idx}");
+        let is_edit = has_edit_target && idx == 0;
+        let (src_width, src_height) = probe_staged_image_dims(media).unwrap_or((0, 0));
+        let mut digest = String::new();
+        if is_staged {
+            let (reg, dig) = StagedMediaRegistration::from_staged_image(artifact_id.clone(), media)?;
+            if !dig.is_empty() {
+                staged_media_digests.insert(artifact_id.clone(), dig.clone());
+                digest = dig;
+            } else {
+                digest = media.id().to_owned();
+            }
+            staged_media.push(reg);
+            bound_references.push(BoundReferenceRecord {
+                digest: digest.clone(),
+                role: if is_edit { "edit" } else { "reference" }.to_owned(),
+            });
+        }
+        resolved.push(ResolvedImageRef {
+            artifact_id,
+            digest,
+            is_edit,
+            src_width,
+            src_height,
+            prep_width: src_width,
+            prep_height: src_height,
+        });
+    }
+    Ok(StagedImageReferenceBatch {
+        resolved,
+        staged_media,
+        staged_media_digests,
+        bound_references,
+    })
+}
+
 /// Return a typed prepared layout attached by the runtime prepare hook, or build a fallback.
 pub fn resolve_prepared_or<T: Any + Send + Sync + 'static>(
     req: &strassen::prelude::Request<'_>,
@@ -397,7 +456,7 @@ pub fn resolved_ref_digests(
 pub fn image_dit_package<C, E>(
     spec: &'static ModelSpec,
     wire_policy: BoundaryWirePolicy,
-    vae_kind: ImageDitVaeKind,
+    vae_mount: CustomSlotMountFn,
     extract_dit_config: fn(&tensorfs::format::Component) -> std::result::Result<C, E>,
     te_max_layers: Option<usize>,
     te_fallback_template: Option<fn() -> TextEncodeRequest>,
@@ -412,7 +471,10 @@ where
         .with_wire_policy(wire_policy)
         .with_mount_plan(move |weights, _| {
             let plan = EntrypointMountPlan::image_dit(
-                vae_kind, extract_dit_config, te_max_layers, te_fallback_template,
+                std::sync::Arc::clone(&vae_mount),
+                extract_dit_config,
+                te_max_layers,
+                te_fallback_template,
             );
             Ok(if use_warm_key { plan.with_image_dit_warm_key(weights) } else { plan })
         })

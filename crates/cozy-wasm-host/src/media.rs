@@ -7,9 +7,9 @@
 use std::collections::BTreeMap;
 
 use strassen_media::{
-    RoundingMode, decode_webp_lossless_header, decode_webp_lossless_rgba, encode_png_rgb,
-    encode_ppm_rgb, encode_webp_rgb, resize_bilinear_rgb8, resize_lanczos3_rgb8, try_decode_ppm_p6,
-    try_decode_wav_stereo_f32,
+    CropRegion, RoundingMode, crop_rgb_u8, decode_webp_lossless_header, decode_webp_lossless_rgba,
+    encode_png_rgb, encode_ppm_rgb, encode_webp_rgb, resize_bilinear_rgb8, resize_lanczos3_rgb8,
+    try_decode_ppm_p6, try_decode_wav_stereo_f32,
 };
 
 /// Maximum number of live opaque media handles per Wasm store.
@@ -292,6 +292,86 @@ impl MediaHandleTable {
         Ok(new_handle)
     }
 
+    pub fn crop_image(
+        &mut self,
+        handle: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<u32, String> {
+        if width == 0 || height == 0 || width > MAX_MEDIA_DIMENSION || height > MAX_MEDIA_DIMENSION
+        {
+            return Err(format!(
+                "crop_image: dimensions {width}x{height} out of 1..={MAX_MEDIA_DIMENSION} range"
+            ));
+        }
+        let x_end = x
+            .checked_add(width)
+            .ok_or_else(|| format!("crop_image: x + width overflow ({x} + {width})"))?;
+        let y_end = y
+            .checked_add(height)
+            .ok_or_else(|| format!("crop_image: y + height overflow ({y} + {height})"))?;
+        let dst_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| "crop_image: target buffer size overflow".to_owned())?;
+        if dst_bytes > MAX_MEDIA_BUFFER_BYTES {
+            return Err(format!(
+                "crop_image: target buffer {dst_bytes} bytes exceeds {MAX_MEDIA_BUFFER_BYTES} byte limit"
+            ));
+        }
+        if self.total_bytes.saturating_add(dst_bytes) > MAX_TOTAL_MEDIA_BYTES {
+            return Err(format!(
+                "media_memory_limit_exceeded: crop target would exceed {MAX_TOTAL_MEDIA_BYTES} byte limit"
+            ));
+        }
+        if self.live_handle_count() >= MAX_MEDIA_HANDLES {
+            return Err(format!(
+                "media_handle_limit_exceeded: at most {MAX_MEDIA_HANDLES} live media handles permitted"
+            ));
+        }
+        let src = self
+            .images
+            .get(&handle)
+            .ok_or_else(|| format!("unknown image handle {handle}"))?;
+        if x_end > src.width || y_end > src.height {
+            return Err(format!(
+                "crop_image: region ({x},{y})+{width}x{height} exceeds source dimensions {}x{}",
+                src.width, src.height
+            ));
+        }
+        let cropped = crop_rgb_u8(
+            &src.rgb,
+            src.width as usize,
+            src.height as usize,
+            CropRegion {
+                x: x as usize,
+                y: y as usize,
+                width: width as usize,
+                height: height as usize,
+            },
+        )
+        .map_err(|e| format!("crop_image: {e}"))?;
+        self.reserve_bytes(cropped.len())?;
+        let new_handle = match self.alloc_handle() {
+            Ok(h) => h,
+            Err(e) => {
+                self.total_bytes = self.total_bytes.saturating_sub(cropped.len());
+                return Err(e);
+            }
+        };
+        self.images.insert(
+            new_handle,
+            DecodedImage {
+                width,
+                height,
+                rgb: cropped,
+            },
+        );
+        Ok(new_handle)
+    }
+
     pub fn encode_image(&self, handle: u32, format: &str) -> Result<Vec<u8>, String> {
         let img = self
             .images
@@ -549,4 +629,85 @@ fn encode_wav_stereo_pcm16(
         out.extend_from_slice(&r.to_le_bytes());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ppm(width: u32, height: u32) -> Vec<u8> {
+        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                rgb.push((x * 17) as u8);
+                rgb.push((y * 31) as u8);
+                rgb.push(((x + y) * 13) as u8);
+            }
+        }
+        encode_ppm_rgb(&rgb, width, height).expect("encode test ppm")
+    }
+
+    #[test]
+    fn crop_image_extracts_exact_subregion_and_accounts_bytes() {
+        let mut table = MediaHandleTable::new();
+        let src = table.decode_image(&test_ppm(6, 5)).expect("decode 6x5");
+        assert_eq!(table.total_bytes(), 6 * 5 * 3);
+        assert_eq!(table.live_handle_count(), 1);
+
+        let cropped = table.crop_image(src, 2, 1, 3, 2).expect("crop 3x2 at (2,1)");
+        let meta = table.image_meta(cropped).expect("cropped meta");
+        assert_eq!(
+            meta,
+            MediaImageInfo {
+                width: 3,
+                height: 2,
+                channels: 3,
+            }
+        );
+        assert_eq!(table.total_bytes(), 6 * 5 * 3 + 3 * 2 * 3);
+        assert_eq!(table.live_handle_count(), 2);
+
+        let ppm = table.encode_image(cropped, "ppm").expect("encode cropped ppm");
+        let (w, h, rgb) = try_decode_ppm_p6(&ppm).expect("decode cropped ppm");
+        assert_eq!((w, h), (3, 2));
+        for dy in 0..2u32 {
+            for dx in 0..3u32 {
+                let idx = ((dy * 3 + dx) * 3) as usize;
+                let sx = dx + 2;
+                let sy = dy + 1;
+                assert_eq!(
+                    &rgb[idx..idx + 3],
+                    &[(sx * 17) as u8, (sy * 31) as u8, ((sx + sy) * 13) as u8]
+                );
+            }
+        }
+
+        table.drop_image(cropped);
+        assert_eq!(table.total_bytes(), 6 * 5 * 3);
+        assert_eq!(table.live_handle_count(), 1);
+    }
+
+    #[test]
+    fn crop_image_refuses_zero_oob_overflow_unknown_and_dimension_cap() {
+        let mut table = MediaHandleTable::new();
+        let src = table.decode_image(&test_ppm(4, 4)).expect("decode 4x4");
+
+        // Zero dimensions.
+        assert!(table.crop_image(src, 0, 0, 0, 2).is_err());
+        assert!(table.crop_image(src, 0, 0, 2, 0).is_err());
+        // Out of bounds.
+        assert!(table.crop_image(src, 3, 0, 2, 2).is_err());
+        assert!(table.crop_image(src, 0, 3, 2, 2).is_err());
+        assert!(table.crop_image(src, 4, 0, 1, 1).is_err());
+        // Arithmetic overflow.
+        assert!(table.crop_image(src, u32::MAX, 0, 2, 1).is_err());
+        assert!(table.crop_image(src, 0, u32::MAX, 1, 2).is_err());
+        // Dimension cap.
+        assert!(table.crop_image(src, 0, 0, MAX_MEDIA_DIMENSION + 1, 1).is_err());
+        // Unknown handle.
+        assert!(table.crop_image(9999, 0, 0, 1, 1).is_err());
+        // Total byte accounting stayed untouched on all errors.
+        assert_eq!(table.total_bytes(), 4 * 4 * 3);
+        assert_eq!(table.live_handle_count(), 1);
+    }
 }

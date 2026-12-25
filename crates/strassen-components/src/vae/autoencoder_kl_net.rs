@@ -2,12 +2,11 @@
 //! `AutoencoderKLFlux2` checkpoints (`cr-436` Phase 1).
 //!
 //! Covers FLUX.1, FLUX.2, FLUX.3 Klein, SDXL, FIBO-2, Ideogram 4.6, and asymmetric MOSS-Image
-//! (`[96, 192, 384, 384]` decoder) checkpoints with zero weight structs, zero `WeightLoader`,
-//! zero `StepCtx`, and zero separate VRAM budget. Every recorded op binds cleanly on CUDA
-//! (`Sm120`) and executes through the unified `strassen::exec` arena & 4-regime planner.
+//! (`[96, 192, 384, 384]` decoder) checkpoints.
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -20,12 +19,378 @@ use strassen::exec::{
 use strassen::prelude::{
     Accum, Approx, Attn, DType, Ops, Region, Request, Tensor, Tile, TilePlan, Window,
 };
-use strassen_media::tiling::TileGrid2d;
+use strassen_media::tiling::tile_spans_1d;
 use tensorfs::format::{Body, Component, Dtype as CozyDtype, Location, Tensor as CozyTensor};
 use tensorfs::store::Checkpoint;
 
 use crate::fixture::{convert_bytes_to_bf16, convert_bytes_to_f32};
-use crate::vae::autoencoder_kl::VaeConfig;
+use crate::{Error, Result};
+
+fn default_in_channels() -> u64 {
+    3
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Supported `AutoencoderKL` VAE variants sharing the Conv2d encoder & decoder implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VaeVariant {
+    Sdxl,
+    Flux2,
+}
+
+impl VaeVariant {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sdxl" | "autoencoder-kl" | "autoencoderkl" => Ok(Self::Sdxl),
+            "flux2" | "flux-2" | "autoencoder-kl-flux2" | "autoencoderklflux2" => Ok(Self::Flux2),
+            other => Err(Error::Config(format!(
+                "unknown --vae-variant {other:?}; expected sdxl|flux2"
+            ))),
+        }
+    }
+}
+
+/// Exact structural hyperparameters of an `AutoencoderKL` / `AutoencoderKLFlux2` VAE
+/// (encoder + decoder, including asymmetric decoder channels such as MOSS-Image).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VaeConfig {
+    pub variant: VaeVariant,
+    #[serde(default = "default_in_channels")]
+    pub in_channels: u64,
+    pub latent_channels: u64,
+    pub out_channels: u64,
+    pub block_out_channels: Vec<u64>,
+    /// Optional asymmetric decoder channel widths (e.g. `[96, 192, 384, 384]` for MOSS-Image's
+    /// `AutoencoderKLFlux2`). When `None`, the decoder uses [`Self::block_out_channels`].
+    #[serde(default)]
+    pub decoder_block_out_channels: Option<Vec<u64>>,
+    pub layers_per_block: usize,
+    pub norm_num_groups: usize,
+    pub norm_eps: f32,
+    pub scaling_factor: f64,
+    pub shift_factor: f64,
+    #[serde(default = "default_true")]
+    pub has_quant_conv: bool,
+    pub has_post_quant_conv: bool,
+    pub has_batch_norm: bool,
+    pub batch_norm_eps: f32,
+    pub patch_size: usize,
+}
+
+impl VaeConfig {
+    pub fn sdxl() -> Self {
+        Self {
+            variant: VaeVariant::Sdxl,
+            in_channels: 3,
+            latent_channels: 4,
+            out_channels: 3,
+            block_out_channels: vec![128, 256, 512, 512],
+            decoder_block_out_channels: None,
+            layers_per_block: 2,
+            norm_num_groups: 32,
+            norm_eps: 1e-6,
+            scaling_factor: 0.13025,
+            shift_factor: 0.0,
+            has_quant_conv: true,
+            has_post_quant_conv: true,
+            has_batch_norm: false,
+            batch_norm_eps: 1e-4,
+            patch_size: 1,
+        }
+    }
+
+    pub fn flux2() -> Self {
+        Self {
+            variant: VaeVariant::Flux2,
+            in_channels: 3,
+            latent_channels: 32,
+            out_channels: 3,
+            block_out_channels: vec![128, 256, 512, 512],
+            decoder_block_out_channels: None,
+            layers_per_block: 2,
+            norm_num_groups: 32,
+            norm_eps: 1e-6,
+            scaling_factor: 1.0,
+            shift_factor: 0.0,
+            has_quant_conv: true,
+            has_post_quant_conv: true,
+            has_batch_norm: true,
+            batch_norm_eps: 1e-4,
+            patch_size: 2,
+        }
+    }
+
+    /// MOSS-Image's asymmetric `AutoencoderKLFlux2`: encoder `[128, 256, 512, 512]` paired with
+    /// lightweight decoder `[96, 192, 384, 384]`.
+    pub fn moss_flux2() -> Self {
+        Self {
+            decoder_block_out_channels: Some(vec![96, 192, 384, 384]),
+            ..Self::flux2()
+        }
+    }
+
+    pub fn flux_2() -> Self {
+        Self::flux2()
+    }
+
+    pub fn flux_3_klein() -> Self {
+        Self::flux2()
+    }
+
+    pub fn fibo_2() -> Self {
+        Self::flux2()
+    }
+
+    pub fn ideogram_4_6() -> Self {
+        Self::flux2()
+    }
+
+    pub fn moss_image() -> Self {
+        Self::moss_flux2()
+    }
+
+    #[inline]
+    pub fn effective_decoder_block_out_channels(&self) -> &[u64] {
+        self.decoder_block_out_channels
+            .as_deref()
+            .unwrap_or(&self.block_out_channels)
+    }
+
+    #[inline]
+    pub fn spatial_scale_factor(&self) -> u32 {
+        1u32 << self.block_out_channels.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn decoder_spatial_scale_factor(&self) -> u32 {
+        1u32 << self
+            .effective_decoder_block_out_channels()
+            .len()
+            .saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn packed_latent_channels(&self) -> u64 {
+        self.latent_channels * ((self.patch_size * self.patch_size) as u64)
+    }
+
+    /// Infer exact [`VaeConfig`] from a `tensorfs::format::Component` (`component = "vae"`).
+    pub fn from_component(component: &Component) -> Result<Self> {
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        Self::from_manifest(
+            Some(component.class.name.as_str()),
+            Some(&json),
+            component
+                .tensors
+                .iter()
+                .map(|t| (t.key.as_str(), t.shape.as_slice())),
+        )
+    }
+
+    /// Infer exact [`VaeConfig`] from any `(key, shape)` tensor manifest plus optional class name
+    /// and Diffusers JSON config. Automatically detects asymmetric `decoder_block_out_channels`.
+    pub fn from_manifest<'a>(
+        class_name: Option<&str>,
+        config_json: Option<&serde_json::Value>,
+        tensors: impl IntoIterator<Item = (&'a str, &'a [u64])>,
+    ) -> Result<Self> {
+        let mut has_bn = false;
+        let mut has_quant = false;
+        let mut has_post_quant = false;
+        let mut has_encoder_tensors = false;
+        let mut enc_in_c: Option<u64> = None;
+        let mut dec_out_c: Option<u64> = None;
+        let mut dec_conv_in_z: Option<u64> = None;
+        let mut enc_conv_out_2z: Option<u64> = None;
+        let mut enc_down_ch: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut dec_up_ch: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut enc_max_resnet: Option<usize> = None;
+        let mut dec_max_resnet: Option<usize> = None;
+
+        for (key, shape) in tensors {
+            if key == "bn.running_mean" || key == "bn.running_var" {
+                has_bn = true;
+            }
+            if key == "quant_conv.weight" {
+                has_quant = true;
+            }
+            if key == "post_quant_conv.weight" {
+                has_post_quant = true;
+            }
+            if key.starts_with("encoder.") {
+                has_encoder_tensors = true;
+            }
+            match (key, shape) {
+                ("encoder.conv_in.weight", &[_, ic, _, _]) => enc_in_c = Some(ic),
+                ("encoder.conv_out.weight", &[two_z, _, _, _]) => enc_conv_out_2z = Some(two_z),
+                ("decoder.conv_in.weight", &[_, z, _, _]) => dec_conv_in_z = Some(z),
+                ("decoder.conv_out.weight", &[oc, _, _, _]) => dec_out_c = Some(oc),
+                _ => {}
+            }
+            if let Some(rest) = key.strip_prefix("encoder.down_blocks.")
+                && let Some((stage_s, tail)) = rest.split_once(".resnets.")
+                && let Ok(stage) = stage_s.parse::<usize>()
+                && let Some((res_s, leaf)) = tail.split_once('.')
+                && let Ok(res_idx) = res_s.parse::<usize>()
+                && leaf == "conv1.weight"
+                && shape.len() == 4
+            {
+                if res_idx == 0 {
+                    enc_down_ch.insert(stage, shape[0]);
+                }
+                if stage == 0 {
+                    enc_max_resnet = Some(enc_max_resnet.map_or(res_idx, |m| m.max(res_idx)));
+                }
+            }
+            if let Some(rest) = key.strip_prefix("decoder.up_blocks.")
+                && let Some((stage_s, tail)) = rest.split_once(".resnets.")
+                && let Ok(stage) = stage_s.parse::<usize>()
+                && let Some((res_s, leaf)) = tail.split_once('.')
+                && let Ok(res_idx) = res_s.parse::<usize>()
+                && leaf == "conv1.weight"
+                && shape.len() == 4
+            {
+                if res_idx == 0 {
+                    dec_up_ch.insert(stage, shape[0]);
+                }
+                if stage == 0 {
+                    dec_max_resnet = Some(dec_max_resnet.map_or(res_idx, |m| m.max(res_idx)));
+                }
+            }
+        }
+
+        let inferred_z = dec_conv_in_z.or_else(|| enc_conv_out_2z.map(|v| v / 2));
+        let is_flux2 = class_name == Some("AutoencoderKLFlux2") || has_bn || inferred_z == Some(32);
+        let mut cfg = if is_flux2 { Self::flux2() } else { Self::sdxl() };
+        cfg.has_batch_norm = has_bn;
+        cfg.has_post_quant_conv = has_post_quant;
+        if has_encoder_tensors || has_quant {
+            cfg.has_quant_conv = has_quant;
+        }
+        if let Some(ic) = enc_in_c {
+            cfg.in_channels = ic;
+        }
+        if let Some(oc) = dec_out_c {
+            cfg.out_channels = oc;
+        }
+        if let Some(z) = inferred_z {
+            cfg.latent_channels = z;
+        }
+        if let Some(max_r) = enc_max_resnet {
+            cfg.layers_per_block = max_r + 1;
+        } else if let Some(max_r) = dec_max_resnet
+            && max_r >= 1
+        {
+            cfg.layers_per_block = max_r;
+        }
+
+        let enc_ch: Vec<u64> = enc_down_ch.into_values().collect();
+        let dec_ch: Vec<u64> = dec_up_ch.into_values().rev().collect();
+        if !enc_ch.is_empty() {
+            cfg.block_out_channels = enc_ch;
+        }
+        if !dec_ch.is_empty() {
+            if dec_ch != cfg.block_out_channels {
+                cfg.decoder_block_out_channels = Some(dec_ch);
+            } else {
+                cfg.decoder_block_out_channels = None;
+            }
+        }
+
+        if let Some(json) = config_json {
+            if enc_in_c.is_none()
+                && let Some(v) = json.get("in_channels").and_then(serde_json::Value::as_u64)
+            {
+                cfg.in_channels = v;
+            }
+            if let Some(z) = json
+                .get("latent_channels")
+                .and_then(serde_json::Value::as_u64)
+            {
+                cfg.latent_channels = z;
+            }
+            if dec_out_c.is_none()
+                && let Some(v) = json.get("out_channels").and_then(serde_json::Value::as_u64)
+            {
+                cfg.out_channels = v;
+            }
+            if let Some(arr) = json
+                .get("block_out_channels")
+                .and_then(serde_json::Value::as_array)
+            {
+                let parsed: Vec<u64> = arr.iter().filter_map(serde_json::Value::as_u64).collect();
+                if !parsed.is_empty() {
+                    cfg.block_out_channels = parsed;
+                    if cfg.decoder_block_out_channels.as_deref()
+                        == Some(cfg.block_out_channels.as_slice())
+                    {
+                        cfg.decoder_block_out_channels = None;
+                    }
+                }
+            }
+            if let Some(arr) = json
+                .get("decoder_block_out_channels")
+                .and_then(serde_json::Value::as_array)
+            {
+                let parsed: Vec<u64> = arr.iter().filter_map(serde_json::Value::as_u64).collect();
+                if !parsed.is_empty() {
+                    cfg.decoder_block_out_channels = if parsed == cfg.block_out_channels {
+                        None
+                    } else {
+                        Some(parsed)
+                    };
+                }
+            }
+            if let Some(v) = json
+                .get("layers_per_block")
+                .and_then(serde_json::Value::as_u64)
+            {
+                cfg.layers_per_block = v as usize;
+            }
+            if let Some(v) = json
+                .get("norm_num_groups")
+                .and_then(serde_json::Value::as_u64)
+            {
+                cfg.norm_num_groups = v as usize;
+            }
+            if let Some(v) = json
+                .get("scaling_factor")
+                .and_then(serde_json::Value::as_f64)
+            {
+                cfg.scaling_factor = v;
+            }
+            if let Some(v) = json.get("shift_factor").and_then(serde_json::Value::as_f64) {
+                cfg.shift_factor = v;
+            }
+            if let Some(v) = json
+                .get("batch_norm_eps")
+                .and_then(serde_json::Value::as_f64)
+            {
+                cfg.batch_norm_eps = v as f32;
+            }
+        }
+
+        if cfg.block_out_channels.is_empty()
+            || cfg.block_out_channels.contains(&0)
+            || cfg.effective_decoder_block_out_channels().is_empty()
+            || cfg.effective_decoder_block_out_channels().contains(&0)
+            || cfg.latent_channels == 0
+            || cfg.in_channels == 0
+            || cfg.out_channels == 0
+        {
+            return Err(Error::Config(
+                "invalid AutoencoderKL dimensions in VAE manifest".into(),
+            ));
+        }
+        Ok(cfg)
+    }
+}
 
 fn default_bn_eps() -> f32 {
     1e-4
@@ -680,24 +1045,24 @@ pub async fn encode_flux2_rgb_adaptive<'r>(
             continue;
         }
         let ov_lat = (tile_lat / 4).min(16);
-        let grid = TileGrid2d::new(h_lat, w_lat, tile_lat, tile_lat, ov_lat, ov_lat).map_err(
-            |e| AuthorError::InvalidShape {
+        if h_lat == 0 || w_lat == 0 {
+            return Err(AuthorError::InvalidShape {
                 op: "encode_flux2_rgb_adaptive".into(),
-                detail: e.to_string(),
-            },
-        )?;
-        let tiles: Vec<Tile> = grid
-            .tiles()
-            .iter()
-            .map(|&r| {
-                let s = r.scale(scale);
-                Tile::new(
-                    Region::rect_2d(s.y, s.x, s.height, s.width),
-                    Region::rect_2d(r.y, r.x, r.height, r.width),
+                detail: format!("non-zero latent dims required, got {h_lat}x{w_lat}"),
+            });
+        }
+        let y_spans = tile_spans_1d(h_lat, tile_lat.min(h_lat), ov_lat.min(tile_lat.saturating_sub(1)));
+        let x_spans = tile_spans_1d(w_lat, tile_lat.min(w_lat), ov_lat.min(tile_lat.saturating_sub(1)));
+        let mut tiles = Vec::with_capacity(y_spans.len() * x_spans.len());
+        for &(y, th) in &y_spans {
+            for &(x, tw) in &x_spans {
+                tiles.push(Tile::new(
+                    Region::rect_2d(y * scale, x * scale, th * scale, tw * scale),
+                    Region::rect_2d(y, x, th, tw),
                     Window::Ramp,
-                )
-            })
-            .collect();
+                ));
+            }
+        }
         let plan = TilePlan::approximate("flux2_vae_encode", tiles, Accum::F32);
         match req
             .tile_map(&rgb_dev, &plan, |ops, x_tile| {
@@ -759,24 +1124,24 @@ pub async fn decode_flux2_tokens_adaptive<'r>(
             continue;
         }
         let ov_lat = (tile_lat / 4).min(16);
-        let grid = TileGrid2d::new(h_lat, w_lat, tile_lat, tile_lat, ov_lat, ov_lat).map_err(
-            |e| AuthorError::InvalidShape {
+        if h_lat == 0 || w_lat == 0 {
+            return Err(AuthorError::InvalidShape {
                 op: "decode_flux2_tokens_adaptive".into(),
-                detail: e.to_string(),
-            },
-        )?;
-        let tiles: Vec<Tile> = grid
-            .tiles()
-            .iter()
-            .map(|&r| {
-                let d = r.scale(scale);
-                Tile::new(
-                    Region::rect_2d(r.y, r.x, r.height, r.width),
-                    Region::rect_2d(d.y, d.x, d.height, d.width),
+                detail: format!("non-zero latent dims required, got {h_lat}x{w_lat}"),
+            });
+        }
+        let y_spans = tile_spans_1d(h_lat, tile_lat.min(h_lat), ov_lat.min(tile_lat.saturating_sub(1)));
+        let x_spans = tile_spans_1d(w_lat, tile_lat.min(w_lat), ov_lat.min(tile_lat.saturating_sub(1)));
+        let mut tiles = Vec::with_capacity(y_spans.len() * x_spans.len());
+        for &(y, th) in &y_spans {
+            for &(x, tw) in &x_spans {
+                tiles.push(Tile::new(
+                    Region::rect_2d(y, x, th, tw),
+                    Region::rect_2d(y * scale, x * scale, th * scale, tw * scale),
                     Window::Ramp,
-                )
-            })
-            .collect();
+                ));
+            }
+        }
         let plan = TilePlan::approximate("flux2_vae_decode", tiles, Accum::F32);
         match req
             .tile_map(&unpatched_dev, &plan, |ops, z_tile| {

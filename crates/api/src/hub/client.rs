@@ -811,13 +811,14 @@ impl Client {
         self.json(request.json(&body)).await
     }
 
+    /// Verifies and commits a declared release, and answers its card; one already committed answers the same.
     pub async fn finalize_package_release(
         &self,
         org: &str,
         name: &str,
         release: &str,
         publication_id: &str,
-    ) -> Result<PackageFinalization, Error> {
+    ) -> Result<PackageRelease, Error> {
         let body = json!({"publication_id": publication_id});
         let request = self.at(
             Method::POST,
@@ -825,20 +826,6 @@ impl Client {
             &[org, name, release],
         );
         self.json(request.json(&body)).await
-    }
-
-    pub async fn get_package_finalization(
-        &self,
-        org: &str,
-        name: &str,
-        release: &str,
-    ) -> Result<PackageFinalization, Error> {
-        let request = self.at(
-            Method::GET,
-            "/v1/packages/{org}/{name}/publish/{release}/status",
-            &[org, name, release],
-        );
-        self.json(request).await
     }
 
     pub async fn get_package_release(
@@ -1356,16 +1343,16 @@ mod catalog_tests {
     #[tokio::test]
     async fn lineage_guides_parses_v50_package_guides_and_falls_back_on_404() {
         // 1. Live v0.50.0 Hub serving `cozy.package.guides/1` filtered by `?package=`.
-        let sdxl_builtin = crate::builtins::find("_/sdxl").expect("sdxl builtin");
-        let sdxl_manifest = sdxl_builtin.interface_value();
+        let klein_builtin = crate::builtins::find("_/flux.3-klein").expect("flux.3-klein builtin");
+        let klein_manifest = klein_builtin.interface_value();
         let body = serde_json::json!({
             "schema": crate::guides::PACKAGE_GUIDES_SCHEMA,
             "guides": [{
-                "package": "_/sdxl",
-                "release": sdxl_builtin.release,
-                "family": "sdxl",
-                "summary": sdxl_builtin.summary,
-                "prompting": sdxl_manifest["prompting"],
+                "package": "_/flux.3-klein",
+                "release": klein_builtin.release,
+                "family": "flux3-klein",
+                "summary": klein_builtin.summary,
+                "prompting": klein_manifest["prompting"],
                 "updated_at": "2026-12-16T00:00:00Z"
             }]
         })
@@ -1392,18 +1379,18 @@ mod catalog_tests {
             Credential::Anonymous,
         );
         let (reg, from_hub) = client
-            .lineage_guides_or_embedded(Some("sdxl:pony-v6"), None)
+            .lineage_guides_or_embedded(Some("flux-3-klein"), None)
             .await;
         assert!(from_hub, "v0.50.0 cozy.package.guides/1 response must parse live");
         assert_eq!(reg.schema, crate::guides::PACKAGE_GUIDES_SCHEMA);
         assert_eq!(reg.guides.len(), 1);
-        assert_eq!(reg.guides[0].lineage, "sdxl:pony-v6");
+        assert_eq!(reg.guides[0].lineage, "flux-3-klein");
         let request = received.join().unwrap();
         let path = request.split_whitespace().nth(1).unwrap();
         let url = url::Url::parse(&format!("http://{address}{path}")).unwrap();
         let query: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
-        assert_eq!(query["package"], "_/sdxl");
-        assert_eq!(query["lineage"], "sdxl:pony-v6");
+        assert_eq!(query["package"], "_/flux.3-klein");
+        assert_eq!(query["lineage"], "flux-3-klein");
 
         // 2. Pre-guides v0.49.2 Hub returning 404 degrades gracefully to offline embedded registry.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1425,11 +1412,11 @@ mod catalog_tests {
             Credential::Anonymous,
         );
         let (fallback, from_hub) = client
-            .lineage_guides_or_embedded(Some("flux-2"), None)
+            .lineage_guides_or_embedded(Some("qwen-image-2"), None)
             .await;
         server.join().unwrap();
         assert!(!from_hub, "404 must degrade to offline embedded registry");
         assert_eq!(fallback.guides.len(), 1);
-        assert_eq!(fallback.guides[0].lineage, "flux-2");
+        assert_eq!(fallback.guides[0].lineage, "qwen-image-2");
     }
 }

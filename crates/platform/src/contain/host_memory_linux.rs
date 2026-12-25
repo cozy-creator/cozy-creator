@@ -288,18 +288,20 @@ pub(crate) fn available_outside() -> i64 {
     let Some((path, limits, usage)) = cgroups() else {
         return available;
     };
-    for cgroup in path.iter().filter(|cgroup| !ours(cgroup)) {
-        let Some(bound) = tightest(std::slice::from_ref(cgroup), limits) else {
-            continue;
-        };
-        let used = number(&cgroup.join(usage)).unwrap_or(0);
-        let (cache, _, _) = stat(cgroup).unwrap_or((0, 0, 0));
-        let room = bound.saturating_sub(used.saturating_sub(cache)) as i64;
+    for room in path.iter().filter(|cgroup| !ours(cgroup)).filter_map(|cgroup| room(cgroup, limits, usage)) {
         if available < 0 || room < available {
             available = room;
         }
     }
     available
+}
+
+/// [`HostMemory::room`] of `cgroup`'s own limit; None without one.
+fn room(cgroup: &Path, limits: &[&str], usage: &str) -> Option<i64> {
+    let bound = limits.iter().filter_map(|name| number(&cgroup.join(name))).min()?;
+    let used = number(&cgroup.join(usage)).unwrap_or(0);
+    let (inactive, active, _) = stat(cgroup).unwrap_or((0, 0, 0));
+    Some(bound.saturating_sub(used.saturating_sub(inactive.saturating_add(active))) as i64)
 }
 
 /// `/proc/<pid>/status`'s `RssAnon`.
@@ -346,6 +348,27 @@ mod tests {
         assert_eq!(parse_cgroup_number("max\n"), None);
         assert_eq!(parse_cgroup_number(&format!("{}\n", 1u64 << 60)), None);
         assert_eq!(parse_cgroup_number(""), None);
+    }
+
+    /// Two rented pods as cr-514 found them: a checkpoint's clean pages fill the limit, and nothing is short.
+    #[test]
+    fn page_cache_that_fills_a_container_is_room() {
+        const GB: u64 = 1_000_000_000;
+        let dir = std::env::temp_dir().join(format!("cozy-cgroup-room-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let room = |max: u64, current: u64, active: u64, inactive: u64, shmem: u64| {
+            let write = |name: &str, text: String| fs::write(dir.join(name), text).unwrap();
+            write("memory.max", format!("{max}\n"));
+            write("memory.current", format!("{current}\n"));
+            write("memory.stat", format!("file_mapped {shmem}\nfile_dirty 0\nfile_writeback 0\ninactive_file {inactive}\nactive_file {active}\nshmem {shmem}\n"));
+            super::room(&dir, &["memory.high", "memory.max"], "memory.current").unwrap() as u64
+        };
+        // All but what the kernel can't take back: 174.3 - 167.4 - 4.7 of 183.2 GB, and 30.9 - 13.4 - 11.2 of 31.0.
+        assert_eq!(room(1832 * GB / 10, 1743 * GB / 10, 1674 * GB / 10, 47 * GB / 10, 0), 181 * GB);
+        assert_eq!(room(310 * GB / 10, 309 * GB / 10, 134 * GB / 10, 112 * GB / 10, 0), 247 * GB / 10);
+        // CUDA's pinned copies are `shmem`, which `file_mapped` counts too: in use, and once.
+        assert_eq!(room(64 * GB, 61 * GB, 26 * GB, 2 * GB, 28 * GB), 31 * GB);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

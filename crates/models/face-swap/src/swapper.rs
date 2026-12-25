@@ -9,36 +9,24 @@
 //!    upsampling decoder + `tanh` RGB output, backed by `LocalComputeHost<CudaExecBackend>` +
 //!    `OomStepDownRunner`.
 
-use std::collections::BTreeMap;
-use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use face_detailer::FeatheredMask;
+use face_detailer::{FeatheredMask, Fp32Probe, synthetic_store};
 use serde::{Deserialize, Serialize};
-use strassen::author::pipeline::Request;
 use strassen::author::{
-    AuthorError, AuthorResult, BiasMode, ComputeOutcome, LocalComputeHost, MemoryWeightResolver,
-    Net, OperationId, RequestSpec, Value, WeightSlot, compile_plan_for, decode_f32_slice,
-    encode_f32_slice,
+    AuthorError, AuthorResult, BiasMode, ComputeOutcome, HostNet, Net, OperationId, Value,
+    derive_manifest_from_graph,
 };
 use strassen::engine::Engine;
-use strassen::exec::{
-    CudaExecBackend, ExecBackend, LiveBackendStats, LiveExecBackend, OomStepDownRunner, TensorDesc,
-    WeightByteSource,
-};
-use strassen::{DType, Layout};
-use strassen::manifest::WeightManifest;
-use strassen::weights::WeightLoader;
+use strassen::exec::TensorDesc;
+use strassen::{DType, Layout, WeightManifest};
 use strassen_media::{
     RgbImage, RoundingMode, nchw_f32_to_rgb8, resize_bilinear_rgb8, rgb8_to_nchw_neg1_1,
 };
 use tensorfs::store::Checkpoint;
 
 use crate::align::AlignTemplate;
-use crate::embedder::{
-    CheckpointF32WeightSource, ManifestProbeResolver, MapWeightSource, deterministic_f32_bytes,
-    extract_graph_weight_specs, hardware_budget_for_engine, l2_normalize_vec, map_author_err,
-};
+use crate::embedder::{checkpoint_net, host_f32, l2_normalize_vec, map_author_err};
 use crate::occluder::{OccluderMaskConfig, build_landmark_hull_mask};
 use crate::{FaceSwapError, Result};
 
@@ -329,37 +317,23 @@ impl AdaInSwapperConfig {
         Ok(())
     }
 
-    /// Derive every `(key, shape)` FP32 weight specification from ONE recording of
-    /// [`adain_swapper_forward`].
-    pub fn weight_specs(&self) -> Result<Vec<(String, Vec<usize>)>> {
+    /// The weights [`adain_swapper_forward`] reads for this configuration, all FP32.
+    pub fn canonical_manifest(&self) -> Result<WeightManifest> {
         self.validate()?;
-        let img_desc = TensorDesc::new(
-            vec![1, 3, self.input_size, self.input_size],
-            DType::F32,
-            Layout::Nchw,
-        );
-        let emb_desc = TensorDesc::contiguous(vec![1, self.embedding_dim], DType::F32);
-        let graph = Net::record(
-            &[("target", img_desc), ("id_emb", emb_desc)],
-            &ManifestProbeResolver,
-            |net, ins| adain_swapper_forward(net, ins[0], ins[1], self),
-        )
+        let [target, id_emb] = self.input_descs(1);
+        let graph = Net::record(&[("target", target), ("id_emb", id_emb)], &Fp32Probe, |net, ins| {
+            adain_swapper_forward(net, ins[0], ins[1], self)
+        })
         .map_err(map_author_err)?;
-        Ok(extract_graph_weight_specs(&graph))
+        derive_manifest_from_graph(&graph, |_| false).map_err(map_author_err)
     }
 
-    /// Build the canonical [`WeightManifest`] for this configuration directly from
-    /// [`adain_swapper_forward`].
-    pub fn canonical_manifest(&self) -> Result<WeightManifest> {
-        let specs = self.weight_specs()?;
-        let wl = WeightLoader::manifest();
-        wl.pinned_group("adain_swapper", |g| {
-            for (key, shape) in &specs {
-                let _ = g.tensor_dtype(key, shape.as_slice(), DType::F32)?;
-            }
-            Ok(())
-        })?;
-        Ok(wl.finish_manifest())
+    fn input_descs(&self, batch: usize) -> [TensorDesc; 2] {
+        let side = self.input_size;
+        [
+            TensorDesc::new(vec![batch, 3, side, side], DType::F32, Layout::Nchw),
+            TensorDesc::contiguous(vec![batch, self.embedding_dim], DType::F32),
+        ]
     }
 }
 
@@ -597,23 +571,14 @@ pub fn adain_swapper_forward<'p>(
 // Complete Native Strassen `AdaInSwapperNet` & `AdaInLatentSwapper`
 // ============================================================================
 
-/// Complete native Strassen U-Net + AdaIN latent face-swapper network on
-/// `strassen::author` + `LocalComputeHost<CudaExecBackend>` + `OomStepDownRunner`.
-#[derive(Clone)]
+/// U-Net + AdaIN identity-injection face swapper bound to one engine.
+#[derive(Debug, Clone)]
 pub struct AdaInSwapperNet {
     pub config: AdaInSwapperConfig,
-    resolver: MemoryWeightResolver,
-    source: Arc<dyn WeightByteSource>,
-    host: Arc<Mutex<LocalComputeHost<CudaExecBackend>>>,
+    net: HostNet,
 }
 
-impl fmt::Debug for AdaInSwapperNet {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AdaInSwapperNet")
-            .field("config", &self.config)
-            .finish()
-    }
-}
+const ADAIN_SWAPPER: OperationId = OperationId::new("face_swap", "adain_swapper");
 
 impl AdaInSwapperNet {
     /// Load a live TensorFS `cozytensors/1` AdaIN swapper checkpoint onto `engine` (CPU or CUDA).
@@ -624,133 +589,20 @@ impl AdaInSwapperNet {
         key_prefix: &str,
         config: AdaInSwapperConfig,
     ) -> Result<Self> {
-        let specs = config.weight_specs()?;
-        let mut resolver = MemoryWeightResolver::new();
-        for (key, shape) in specs {
-            resolver
-                .insert_f32(WeightSlot::DEFAULT, &key, shape)
-                .map_err(map_author_err)?;
-        }
-        let source: Arc<dyn WeightByteSource> = Arc::new(CheckpointF32WeightSource::new(
-            checkpoint,
-            component,
-            key_prefix,
-        )?);
-        Self::from_source(engine, config, resolver, source)
+        let manifest = config.canonical_manifest()?;
+        let net = checkpoint_net(engine, checkpoint, component, key_prefix, &manifest, ADAIN_SWAPPER)?;
+        Ok(Self { config, net })
     }
 
-    /// Construct a deterministic synthetic [`AdaInSwapperNet`] on `engine` for fast offline tests.
+    /// Deterministic made-up weights, for tests that need a runnable swapper.
     pub fn synthetic(engine: Arc<Engine>, config: AdaInSwapperConfig, seed: u64) -> Result<Self> {
-        let specs = config.weight_specs()?;
-        let mut resolver = MemoryWeightResolver::new();
-        let mut weights = BTreeMap::new();
-        for (key, shape) in specs {
-            let bytes = deterministic_f32_bytes(&key, &shape, seed);
-            resolver
-                .insert_f32(WeightSlot::DEFAULT, &key, shape)
-                .map_err(map_author_err)?;
-            weights.insert(key, bytes);
-        }
-        let source: Arc<dyn WeightByteSource> = Arc::new(MapWeightSource::new(weights));
-        Self::from_source(engine, config, resolver, source)
+        let store = synthetic_store(&config.canonical_manifest()?, seed).map_err(map_author_err)?;
+        Ok(Self { config, net: HostNet::new(engine, store, ADAIN_SWAPPER) })
     }
 
-    /// Construct from an explicit [`MemoryWeightResolver`] and [`WeightByteSource`].
-    pub fn from_source(
-        engine: Arc<Engine>,
-        config: AdaInSwapperConfig,
-        resolver: MemoryWeightResolver,
-        source: Arc<dyn WeightByteSource>,
-    ) -> Result<Self> {
-        config.validate()?;
-        let mut backend = LiveExecBackend::new(Arc::clone(&engine));
-        backend.bind_weight_source(Arc::clone(&source));
-        let budget = hardware_budget_for_engine(&engine, None);
-        let spec = RequestSpec::new(1, OperationId::new("face_swap", "adain_swapper"), budget);
-        let host = LocalComputeHost::new(spec, backend);
-        Ok(Self {
-            config,
-            resolver,
-            source,
-            host: Arc::new(Mutex::new(host)),
-        })
-    }
-
-    /// Load all weights from a [`WeightLoader`] (manifest, synthetic, host-bytes, or checkpoint).
-    pub fn from_loader(wl: &WeightLoader, config: AdaInSwapperConfig) -> Result<Self> {
-        let specs = config.weight_specs()?;
-        let mut resolver = MemoryWeightResolver::new();
-        let mut loaded_map = BTreeMap::new();
-
-        wl.pinned_group("adain_swapper", |g| {
-            for (key, shape) in &specs {
-                let wt = g.tensor_dtype(key, shape.as_slice(), DType::F32)?;
-                if let Some(vals) = g.read_weight_f32(&wt) {
-                    let mut bytes = Vec::with_capacity(vals.len() * 4);
-                    for v in vals {
-                        bytes.extend_from_slice(&v.to_le_bytes());
-                    }
-                    loaded_map.insert(key.clone(), bytes);
-                }
-            }
-            Ok(())
-        })?;
-
-        let synth_seed = wl.synthetic_seed();
-        for (key, shape) in &specs {
-            resolver
-                .insert_f32(WeightSlot::DEFAULT, key, shape.clone())
-                .map_err(map_author_err)?;
-            if !loaded_map.contains_key(key)
-                && let Some(seed) = synth_seed
-            {
-                loaded_map.insert(key.clone(), deterministic_f32_bytes(key, shape, seed));
-            }
-        }
-
-        let engine = Engine::cpu(wl.target_arch());
-        let source: Arc<dyn WeightByteSource> = Arc::new(MapWeightSource::new(loaded_map));
-        Self::from_source(engine, config, resolver, source)
-    }
-
-    /// Rebind this model onto `engine` (no-op clone if already bound to `engine`).
+    /// The same weights on `engine`.
     pub fn with_engine(&self, engine: Arc<Engine>) -> Self {
-        let same_engine = {
-            let guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
-            Arc::ptr_eq(guard.backend().engine(), &engine)
-        };
-        if same_engine {
-            return self.clone();
-        }
-        let mut backend = LiveExecBackend::new(Arc::clone(&engine));
-        backend.bind_weight_source(Arc::clone(&self.source));
-        let budget = hardware_budget_for_engine(&engine, None);
-        let spec = RequestSpec::new(1, OperationId::new("face_swap", "adain_swapper"), budget);
-        let host = LocalComputeHost::new(spec, backend);
-        Self {
-            config: self.config.clone(),
-            resolver: self.resolver.clone(),
-            source: Arc::clone(&self.source),
-            host: Arc::new(Mutex::new(host)),
-        }
-    }
-
-    /// Borrow the [`MemoryWeightResolver`] for direct graph recording/fingerprinting.
-    #[inline]
-    pub fn resolver(&self) -> &MemoryWeightResolver {
-        &self.resolver
-    }
-
-    /// Snapshot live backend residency / warm-cache telemetry.
-    pub fn backend_stats(&self) -> LiveBackendStats {
-        let guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
-        guard.backend().stats().clone()
-    }
-
-    /// Release ephemeral arena/staging buffers via `ExecBackend::drain_and_release_ephemeral`.
-    pub fn drain_ephemeral(&self) {
-        let mut guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
-        guard.backend_mut().drain_and_release_ephemeral();
+        Self { config: self.config.clone(), net: self.net.on_engine(engine) }
     }
 
     /// Execute the full U-Net + AdaIN forward pass on NCHW `[batch, 3, S, S]` and
@@ -779,54 +631,16 @@ impl AdaInSwapperNet {
             )));
         }
 
-        let x_desc = TensorDesc::new(vec![batch, 3, s, s], DType::F32, Layout::Nchw);
-        let e_desc = TensorDesc::contiguous(vec![batch, self.config.embedding_dim], DType::F32);
-        let x_bytes = encode_f32_slice(target_nchw, DType::F32).map_err(map_author_err)?;
-        let e_bytes = encode_f32_slice(id_emb, DType::F32).map_err(map_author_err)?;
-        let cfg = &self.config;
-
-        let mut guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
-        let outcome = if vram_cap.is_none() {
-            let mut req = Request::new(&mut *guard);
-            req.compute(
-                &[("target", x_desc), ("id_emb", e_desc)],
-                &[x_bytes, e_bytes],
-                &self.resolver,
-                |net, ins| adain_swapper_forward(net, ins[0], ins[1], cfg),
-            )
-            .map_err(map_author_err)?
-        } else {
-            let graph = Net::record(
-                &[("target", x_desc), ("id_emb", e_desc)],
-                &self.resolver,
-                |net, ins| adain_swapper_forward(net, ins[0], ins[1], cfg),
-            )
+        let [x_desc, e_desc] = self.config.input_descs(batch);
+        let target = host_f32(target_nchw, x_desc)?;
+        let id_emb = host_f32(id_emb, e_desc)?;
+        let (out, outcome) = self
+            .net
+            .run(&[("target", &target), ("id_emb", &id_emb)], vram_cap, |net, x| {
+                Ok(vec![adain_swapper_forward(net, x[0], x[1], &self.config)?])
+            })
             .map_err(map_author_err)?;
-            let budget = hardware_budget_for_engine(guard.backend().engine(), vram_cap);
-            let ladder = compile_plan_for(&graph, guard.backend(), &budget)
-                .map_err(|e| FaceSwapError::Backend(e.to_string()))?;
-            let mut map = BTreeMap::new();
-            map.insert(graph.inputs[0], x_bytes);
-            map.insert(graph.inputs[1], e_bytes);
-            let (exec, step_down) =
-                OomStepDownRunner::run(&graph, &ladder, guard.backend_mut(), &map)
-                    .map_err(|e| FaceSwapError::Backend(e.to_string()))?;
-            ComputeOutcome {
-                exec,
-                step_down,
-                graph_fingerprint: graph.fingerprint,
-                cache_hit: false,
-            }
-        };
-
-        let out_bytes = outcome
-            .exec
-            .outputs
-            .values()
-            .next()
-            .ok_or_else(|| FaceSwapError::Backend("AdaInSwapperNet graph returned no output".into()))?;
-        let vals = decode_f32_slice(out_bytes, DType::F32).map_err(map_author_err)?;
-        Ok((vals, outcome))
+        Ok((out[0].to_f32().map_err(map_author_err)?, outcome))
     }
 
     /// Run an aligned RGB face swap directly on this model's `strassen::author` backend.
@@ -964,6 +778,7 @@ impl FaceSwapBackend for AdaInLatentSwapper {
 #[cfg(test)]
 mod unit_tests {
     use strassen::SmArch;
+    use strassen::author::CheckpointWeightStore;
 
     use super::*;
 
@@ -981,28 +796,16 @@ mod unit_tests {
             .map(|i| ((i as f32) * 0.21).sin() * 0.4)
             .collect();
 
-        let x_bytes = encode_f32_slice(&x_vals, DType::F32).unwrap();
-        let s_bytes = encode_f32_slice(&style_vals, DType::F32).unwrap();
-        let x_desc = TensorDesc::new(vec![b, c, h, w], DType::F32, Layout::Nchw);
-        let s_desc = TensorDesc::contiguous(vec![b, 2 * c], DType::F32);
-        let resolver = MemoryWeightResolver::new();
-        let budget = hardware_budget_for_engine(&engine, None);
-
-        let mut host = LocalComputeHost::new(
-            RequestSpec::new(1, OperationId::new("face_swap", "adain_test"), budget),
-            LiveExecBackend::new(Arc::clone(&engine)),
-        );
-        let mut req = Request::new(&mut host);
-        let adain_res = req
-            .compute(
-                &[("x", x_desc.clone()), ("style", s_desc)],
-                &[x_bytes.clone(), s_bytes],
-                &resolver,
-                |net, ins| adain_2d_nchw(net, ins[0], ins[1], eps),
-            )
+        let x = host_f32(&x_vals, TensorDesc::new(vec![b, c, h, w], DType::F32, Layout::Nchw)).unwrap();
+        let style = host_f32(&style_vals, TensorDesc::contiguous(vec![b, 2 * c], DType::F32)).unwrap();
+        let net = HostNet::new(engine, Arc::new(CheckpointWeightStore::new()), OperationId::new("face_swap", "test"));
+        let (out, _) = net
+            .run(&[("x", &x), ("style", &style)], None, |net, ins| {
+                Ok(vec![adain_2d_nchw(net, ins[0], ins[1], eps)?, tanh_nchw(net, ins[0])?])
+            })
             .unwrap();
-        let adain_out =
-            decode_f32_slice(adain_res.exec.outputs.values().next().unwrap(), DType::F32).unwrap();
+        let adain_out = out[0].to_f32().unwrap();
+        let tanh_out = out[1].to_f32().unwrap();
 
         for bi in 0..b {
             let srow = &style_vals[bi * 2 * c..(bi + 1) * 2 * c];
@@ -1032,13 +835,6 @@ mod unit_tests {
             }
         }
 
-        let tanh_res = req
-            .compute(&[("x", x_desc)], &[x_bytes], &resolver, |net, ins| {
-                tanh_nchw(net, ins[0])
-            })
-            .unwrap();
-        let tanh_out =
-            decode_f32_slice(tanh_res.exec.outputs.values().next().unwrap(), DType::F32).unwrap();
         for (i, (&got, &x)) in tanh_out.iter().zip(x_vals.iter()).enumerate() {
             let expected = x.tanh();
             assert!(

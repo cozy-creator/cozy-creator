@@ -383,7 +383,7 @@ async fn push_clone_bidirectional_sync_idempotency_and_zero_knowledge() {
         let mut conn = db::open(&db_path).unwrap();
         let before = db::load(&conn, &db_path).unwrap();
         let mut after = before.clone();
-        let turn = super::super::chat::Turn { after: None, prompt: serde_json::from_str(sent).unwrap() };
+        let turn = super::super::chat::Turn { prompt: serde_json::from_str(sent).unwrap(), ..Default::default() };
         Arc::make_mut(&mut after.lock).asset_mut("scene-2", "text").list(folder::Version { number: 1, turn: Some(turn), ..Default::default() });
         db::commit(&mut conn, &db_path, &before, &mut after, &db::Extra::default(), vec![], || (), || ()).unwrap();
     }

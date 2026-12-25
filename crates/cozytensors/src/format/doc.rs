@@ -287,6 +287,23 @@ impl Component {
         T::deserialize(ConfigDeserializer(&self.config))
             .map_err(|e| Error::Invalid(format!("component {:?}: config: {e}", self.name)))
     }
+
+    /// Whether the tensors hold the values llama.cpp's converter wrote, whatever their names. For Qwen3.5 and later
+    /// those aren't Hugging Face's: norms are `1 + w`, the delta net's value heads go round the key heads, and the decay
+    /// is `-exp(A_log)`. The config says so (`cozytensors/2`, or a GGUF's own metadata), else the record an import keeps.
+    pub fn gguf_values(&self) -> bool {
+        self.config.get(GGUF_VALUES).and_then(serde_json::Value::as_bool).unwrap_or_else(|| {
+            self.config.contains_key("general.architecture") || self.assets.keys().any(|name| is_gguf_record(name))
+        })
+    }
+}
+
+/// The config's key for [`Component::gguf_values`].
+pub const GGUF_VALUES: &str = "cozy_gguf_canonical";
+
+/// Whether an asset is the record of the GGUF its component was imported from: its metadata and tensor table.
+pub fn is_gguf_record(asset: &str) -> bool {
+    asset.to_ascii_lowercase().ends_with(".gguf.json")
 }
 
 /// Borrowing deserializer over a component's [`Config`] map with full JSON-object semantics
@@ -1104,6 +1121,58 @@ impl Header {
         self.tensor_groups = groups;
     }
 
+    /// Takes out what names a place on one computer: it tells who made the checkpoint, and nobody else can open it. A source that was a
+    /// local file (`source`, `composed.components`) keeps its name alone, and a config's absolute paths go ([`forget_places`]). The
+    /// rest of an author's metadata stands. Whether the header held any. A header passes here when it is written and when it is published.
+    pub fn forget_paths(&mut self) -> bool {
+        let mut held = false;
+        let listed = match self.metadata.get("source") {
+            Some(Value::List(sources)) => sources.clone(),
+            one => one.cloned().into_iter().collect(),
+        };
+        let mut kept: Vec<Value> = (listed.iter())
+            .filter_map(|source| match source.as_str() {
+                Some(text) => without_place(text).map(Value::from),
+                None => Some(source.clone()),
+            })
+            .collect();
+        if kept != listed {
+            held = true;
+            match kept.len() {
+                0 => self.metadata.remove("source"),
+                1 => self.metadata.insert("source".into(), kept.remove(0)),
+                _ => self.metadata.insert("source".into(), Value::List(kept)),
+            };
+        }
+        if let Some(Value::Map(composed)) = self.metadata.get_mut("composed")
+            && let Some(Value::Map(components)) = composed.get_mut("components")
+        {
+            for from in components.values_mut() {
+                let Some(text) = from.as_str() else { continue };
+                // The component's sources, a space between two; a path may hold spaces of its own.
+                let mut sources: Vec<String> = Vec::new();
+                for word in text.split(' ') {
+                    match sources.last_mut() {
+                        Some(last) if !absolute(word) && !word.contains("://") => last.extend([" ", word]),
+                        _ => sources.push(word.to_owned()),
+                    }
+                }
+                let named: Vec<&str> = sources.iter().filter_map(|source| without_place(source)).collect();
+                let named = named.join(" ");
+                if named != text {
+                    held = true;
+                    *from = Value::Str(named);
+                }
+            }
+        }
+        let configs = (self.pipeline.iter_mut().map(|p| &mut p.config))
+            .chain(self.components.iter_mut().map(|c| &mut c.config));
+        for config in configs {
+            held |= forget_places(config);
+        }
+        held
+    }
+
     /// All tensors in `component` tagged with `group_id`, in construction order.
     pub fn group_tensors(&self, component: &str, group_id: u32) -> Vec<&Tensor> {
         let Some((ci, _)) = self.index.get(component) else {
@@ -1289,6 +1358,33 @@ pub fn segment(s: &str) -> bool {
 /// One or more segments joined by `/`.
 pub(super) fn path(s: &str) -> bool {
     s.split('/').all(segment)
+}
+
+/// Whether `text` is an absolute path on any system, not only this one: `/home/…`, `~/…`, `C:\…`, `\\server\…`, `file:/…`.
+fn absolute(text: &str) -> bool {
+    text.starts_with(['/', '\\', '~'])
+        || text.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+        || matches!(text.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+/// A source without its place: an absolute path's file name, nothing for a folder's (its name can be a person's); any other as it is.
+fn without_place(source: &str) -> Option<&str> {
+    if !absolute(source) {
+        return Some(source);
+    }
+    let name = source.rsplit(['/', '\\']).next()?;
+    let lower = name.to_ascii_lowercase();
+    [".safetensors", ".gguf", ".json"].iter().any(|end| lower.ends_with(end)).then_some(name)
+}
+
+/// Drops from `config`, and the configs in it (`text_config`), each absolute path under a key that names a place: `_name_or_path`, an
+/// adapter's `base_model_name_or_path`, a tokenizer's `tokenizer_file`. Whether there was one. The key decides, not where the path is:
+/// training machines keep people's folders under `/raid` or `/cpfs01` too, and a token or a pattern may start with `/` or `\`.
+fn forget_places(config: &mut Config) -> bool {
+    let before = config.len();
+    config.retain(|key, value| !(["path", "file", "dir"].iter().any(|end| key.ends_with(end)) && value.as_str().is_some_and(absolute)));
+    let held = config.len() < before;
+    config.values_mut().filter_map(|value| value.as_object_mut()).fold(held, |held, nested| forget_places(nested) || held)
 }
 
 #[cfg(test)]

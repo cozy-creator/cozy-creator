@@ -1,4 +1,4 @@
-//! Multi-Face Auto-Crop & Diffusion `FaceDetailer` crate on `strassen::v1` (`cozy-creator#4347`).
+//! Multi-Face Auto-Crop & Diffusion `FaceDetailer` crate on Strassen (`cozy-creator#4347`).
 //!
 //! Strictly `#![forbid(unsafe_code)]`, `#![deny(unreachable_pub)]`, 100% commercially clean
 //! (MIT/Apache-2.0 architectures only, zero Python / ONNX Runtime dependencies):
@@ -59,12 +59,11 @@ pub use crop::{
     extract_reference_face_crop, generate_feathered_face_mask, plan_detailer_tile,
 };
 pub use detector::{
-    BatchNorm2d, Conv4LayerBlock, ConvDPUnit, ConvHead, DetectedFace, FaceDetector,
-    InputColorOrder, TFPN, YUNET_COMPONENT_NAME, YUNET_DIVISOR, YUNET_MODEL_ID, YUNET_STRIDES,
-    YuNet, YuNetBackbone, YuNetConfig, YuNetDetector, YuNetHead, YuNetLevelOutput,
-    YuNetPreprocess, YuNetRawOutputs, YuNetVariant, bbox_iou, decode_yunet_outputs,
-    infer_yunet_config_from_component, looks_like_yunet_component, nms_faces,
-    preprocess_yunet_input,
+    DetectedFace, FaceDetector, Fp32Probe, InputColorOrder, YUNET_COMPONENT_NAME, YUNET_DIVISOR,
+    YUNET_MODEL_ID, YUNET_STRIDES, YuNet, YuNetConfig, YuNetLevelOutput, YuNetPreprocess,
+    YuNetVariant, bbox_iou, decode_yunet_outputs, infer_yunet_config_from_component,
+    looks_like_yunet_component, nms_faces, preprocess_yunet_input, synthetic_store,
+    synthetic_weight,
 };
 pub use matcher::{
     FaceEmbedder, FaceMatch, HistogramGeometryEmbedder, MatchReport, MatcherConfig,

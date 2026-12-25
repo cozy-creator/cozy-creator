@@ -1,6 +1,6 @@
 [package]
 name = "relayvsr"
-description = "RelayVSR video super-resolution architecture (834-tensor WanVSR + 200-tensor FlashVSR + 2D windowed/local attention + streaming 1080p/1440p/2160p upscale pipeline) on strassen v1"
+description = "RelayVSR streaming 4x video super-resolution package (834-tensor WanVSR + 200-tensor FlashVSR) on pure #[entrypoint] + TypedEntrypointPackage"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,18 +14,17 @@ path = "src/lib.rs"
 [features]
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar GPU execution.
-cuda = ["strassen/cuda", "strassen-components/cuda", "strassen-model/cuda"]
+cuda = ["strassen/cuda", "strassen-model/cuda"]
 
 [dependencies]
-cozy-model-catalog = { path = "../../cozy-model-catalog" }
-cozy-plugin-spec = { path = "../../cozy-plugin-spec" }
+cozy-model-catalog.workspace = true
+cozy-plugin-spec.workspace = true
 rayon = "1.12.0"
 serde.workspace = true
 serde_json.workspace = true
 strassen = { path = "../../strassen" }
-strassen-components.workspace = true
 strassen-media.workspace = true
-strassen-model = { path = "../../strassen-model" }
+strassen-model.workspace = true
 tempfile.workspace = true
 tensorfs = { workspace = true, default-features = false }
 

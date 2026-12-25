@@ -2,16 +2,18 @@
 
 #[cfg(feature = "wasm")]
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "wasm")]
 use std::sync::Arc;
 #[cfg(feature = "wasm")]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "wasm")]
+use base64::Engine as _;
 use executor_api::{Output, StagedInputs};
 use platform::durable;
 
@@ -56,10 +58,73 @@ impl EventSink for NullEventSink {
     fn on_event(&mut self, _event: WasmHostEvent) {}
 }
 
+/// Zero-copy shared or inline byte backing granted to a Wasm plugin from a child call (`cl-1495`).
+#[derive(Clone)]
+pub struct GrantedBytes(Arc<dyn AsRef<[u8]> + Send + Sync>);
+
+impl GrantedBytes {
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(bytes))
+    }
+
+    pub fn from_shared<T: AsRef<[u8]> + Send + Sync + 'static>(shared: T) -> Self {
+        Self(Arc::new(shared))
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        (*self.0).as_ref()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+impl fmt::Debug for GrantedBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "GrantedBytes({} bytes)", self.len())
+    }
+}
+
+/// One child media artifact granted into a Wasm plugin's readable inputs (`cl-1495`).
+#[derive(Clone, Debug)]
+pub struct GrantedInput {
+    pub handle: String,
+    pub bytes: GrantedBytes,
+}
+
+/// Result of a host `call` verb including any child media `ByteGrant`s (`cl-1495`).
+#[derive(Clone, Debug)]
+pub struct CallOutcome {
+    pub response_json: String,
+    pub grants: Vec<GrantedInput>,
+}
+
 /// Host backend implementing `cozy:plugin/host@0.2.0` `call` and `llm-ask` verbs.
 pub trait PluginHostBackend: Send {
     /// Delegate a sub-call to another Cozy package function (`call(function, request-json)`).
     fn call(&mut self, function: &str, request_json: &str) -> Result<String, HostError>;
+
+    /// Delegate a sub-call and also return any zero-copy / inline media [`GrantedInput`]s
+    /// attached to the child's response (`cl-1495`).
+    fn call_with_grants(
+        &mut self,
+        function: &str,
+        request_json: &str,
+    ) -> Result<CallOutcome, HostError> {
+        let response_json = self.call(function, request_json)?;
+        Ok(CallOutcome {
+            response_json,
+            grants: Vec::new(),
+        })
+    }
 
     /// Ask a local Cozy LLM/VLM model a single-turn question (`llm-ask`).
     fn llm_ask(&mut self, req: LlmRequest) -> Result<LlmResponse, HostError> {
@@ -114,17 +179,19 @@ fn mix64(mut x: u64) -> u64 {
 
 #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 fn write_spool_output_checked(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create spool dir {}: {e}", parent.display()))?;
-        if let Ok(meta) = fs::symlink_metadata(parent)
-            && meta.file_type().is_symlink()
-        {
-            return Err(format!(
-                "refusing to write through symlink spool {}",
-                parent.display()
-            ));
-        }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("spool file {} has no non-empty parent directory", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create spool dir {}: {e}", parent.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(parent)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to write through symlink spool {}",
+            parent.display()
+        ));
     }
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -138,9 +205,6 @@ fn write_spool_output_checked(path: &Path, bytes: &[u8]) -> Result<(), String> {
         Err(e) => return Err(format!("cannot stat spool file {}: {e}", path.display())),
     }
 
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("spool file {} has no parent directory", path.display()))?;
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -257,10 +321,15 @@ mod runtime {
         }
     }
 
+    enum PluginArtifactBacking {
+        SpoolFile(PathBuf),
+        InMemory(Vec<u8>),
+    }
+
     struct PluginArtifactEntry {
         id: String,
         media_type: String,
-        spool_path: PathBuf,
+        backing: PluginArtifactBacking,
     }
 
     struct PluginArtifactTable {
@@ -280,7 +349,7 @@ mod runtime {
             &mut self,
             id: String,
             media_type: String,
-            spool_path: PathBuf,
+            backing: PluginArtifactBacking,
         ) -> Result<Resource<wit_host::Artifact>, HostError> {
             if self.entries.len() >= MAX_ARTIFACT_HANDLES {
                 return Err(HostError::new(
@@ -298,7 +367,7 @@ mod runtime {
                 PluginArtifactEntry {
                     id,
                     media_type,
-                    spool_path,
+                    backing,
                 },
             );
             Ok(Resource::new_own(rep))
@@ -326,6 +395,7 @@ mod runtime {
         previews_enabled: bool,
         event_budget: EventBudget,
         allowed_inputs: StagedInputs,
+        granted_inputs: BTreeMap<String, GrantedBytes>,
         outputs: Vec<Output>,
         sink: Box<dyn EventSink>,
         backend: Box<dyn PluginHostBackend>,
@@ -355,8 +425,23 @@ mod runtime {
             let entry = self.artifacts.get(rep.rep()).ok_or_else(|| {
                 wit_host::Error::from(HostError::invalid_input("unknown artifact handle"))
             })?;
-            read_regular_file_bounded(&entry.spool_path, self.max_input_bytes, &entry.id)
-                .map_err(wit_host::Error::from)
+            match &entry.backing {
+                PluginArtifactBacking::SpoolFile(path) => {
+                    read_regular_file_bounded(path, self.max_input_bytes, &entry.id)
+                        .map_err(wit_host::Error::from)
+                }
+                PluginArtifactBacking::InMemory(bytes) => {
+                    if bytes.len() > self.max_input_bytes {
+                        return Err(HostError::new(
+                            "input_limit_exceeded",
+                            format!("{} exceeds {} byte limit", entry.id, self.max_input_bytes),
+                            false,
+                        )
+                        .into());
+                    }
+                    Ok(bytes.clone())
+                }
+            }
         }
 
         fn drop(&mut self, rep: Resource<wit_host::Artifact>) -> wasmtime::Result<()> {
@@ -430,9 +515,16 @@ mod runtime {
                 .into());
             }
             self.tool_calls += 1;
-            self.backend
-                .call(function.trim(), &request_json)
-                .map_err(wit_host::Error::from)
+            let outcome = self
+                .backend
+                .call_with_grants(function.trim(), &request_json)
+                .map_err(wit_host::Error::from)?;
+            for grant in outcome.grants {
+                if !grant.handle.is_empty() {
+                    self.granted_inputs.insert(grant.handle, grant.bytes);
+                }
+            }
+            Ok(outcome.response_json)
         }
 
         fn llm_ask(
@@ -478,6 +570,18 @@ mod runtime {
                 return Err(
                     HostError::invalid_input(format!("invalid input handle: {handle:?}")).into(),
                 );
+            }
+            if let Some(granted) = self.granted_inputs.get(&handle) {
+                let slice = granted.as_slice();
+                if slice.len() > self.max_input_bytes {
+                    return Err(HostError::new(
+                        "input_limit_exceeded",
+                        format!("input {handle:?} exceeds {} byte limit", self.max_input_bytes),
+                        false,
+                    )
+                    .into());
+                }
+                return Ok(slice.to_vec());
             }
             let Some(path) = self.allowed_inputs.get(&handle) else {
                 return Err(HostError::new(
@@ -565,13 +669,30 @@ mod runtime {
             }
             let idx = self.outputs.len();
             let asset_ref = format!("attempt:{}/{kind}/{idx}", self.request_id);
-            let spool_file = self.spool.join(format!("{kind}-{idx}"));
-            write_spool_output_checked(&spool_file, &bytes)
-                .map_err(|msg| wit_host::Error::from(HostError::new("io_error", msg, false)))?;
             let media_type = mime.trim().to_owned();
+            let (backing, inline_bytes_b64) = if self.spool.as_os_str().is_empty() {
+                if bytes.len() >= executor_api::INLINE_RESULT_MAX_BYTES {
+                    return Err(HostError::new(
+                        "spool_required",
+                        format!(
+                            "output {name:?} ({} bytes) exceeds inline limit without a spool directory",
+                            bytes.len()
+                        ),
+                        false,
+                    )
+                    .into());
+                }
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                (PluginArtifactBacking::InMemory(bytes), Some(encoded))
+            } else {
+                let spool_file = self.spool.join(format!("{kind}-{idx}"));
+                write_spool_output_checked(&spool_file, &bytes)
+                    .map_err(|msg| wit_host::Error::from(HostError::new("io_error", msg, false)))?;
+                (PluginArtifactBacking::SpoolFile(spool_file), None)
+            };
             let handle = self
                 .artifacts
-                .insert(asset_ref.clone(), media_type.clone(), spool_file)
+                .insert(asset_ref.clone(), media_type.clone(), backing)
                 .map_err(wit_host::Error::from)?;
             self.total_output_bytes = next_total;
             self.outputs.push(Output {
@@ -580,6 +701,8 @@ mod runtime {
                 kind: kind.to_owned(),
                 media_type,
                 size_bytes: Some(size),
+                inline_bytes_b64,
+                blob_id: String::new(),
             });
             Ok(handle)
         }
@@ -625,6 +748,18 @@ mod runtime {
             filter: String,
         ) -> Result<Resource<wit_media::Image>, String> {
             let id = self.media.resize_image(img.rep(), width, height, &filter)?;
+            Ok(Resource::new_own(id))
+        }
+
+        fn crop_image(
+            &mut self,
+            img: Resource<wit_media::Image>,
+            x: u32,
+            y: u32,
+            width: u32,
+            height: u32,
+        ) -> Result<Resource<wit_media::Image>, String> {
+            let id = self.media.crop_image(img.rep(), x, y, width, height)?;
             Ok(Resource::new_own(id))
         }
 
@@ -743,6 +878,7 @@ mod runtime {
                 previews_enabled: false,
                 event_budget: EventBudget::disabled(),
                 allowed_inputs: StagedInputs::empty(),
+                granted_inputs: BTreeMap::new(),
                 outputs: Vec::new(),
                 sink: Box::new(NullEventSink),
                 backend: Box::new(UnavailablePluginBackend),
@@ -806,6 +942,7 @@ mod runtime {
                 previews_enabled: ctx.previews_enabled,
                 event_budget: EventBudget::from_config(&self.config),
                 allowed_inputs: ctx.allowed_inputs,
+                granted_inputs: BTreeMap::new(),
                 outputs: Vec::new(),
                 sink,
                 backend,
@@ -951,3 +1088,15 @@ mod runtime {
 }
 
 pub use runtime::CompiledPlugin;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_spool_output_checked_refuses_empty_parent_path() {
+        let err = write_spool_output_checked(Path::new("image-0"), b"abc")
+            .expect_err("relative/empty parent spool path must be refused");
+        assert!(err.contains("non-empty parent"), "got: {err}");
+    }
+}

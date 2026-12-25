@@ -8,6 +8,10 @@ import { PAGE_TRANSITION, POPOVER_TRANSITION } from "../ui/motion"
 import { NSFW, isNsfw, useShowNsfw } from "../ui/Tags"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore, useElement } from "./context"
+import { lookupTool } from "./autoRoute"
+import { matchesVisibleWhen } from "./fieldOptions"
+import { mentionRoleOf } from "./ranges"
+import { valuesOf } from "./shown"
 import { added, appended, promptOf } from "./triggers"
 import "./ModelPicker.css"
 
@@ -28,57 +32,19 @@ const title = (value: string) =>
     .map((part) => SPELLED.get(part.toLowerCase()) ?? (!/[aeiou]/i.test(part) ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)))
     .join(" ")
     .replace(/\bIP Adapter\b/g, "IP-Adapter")
-const FACE_MODEL_SLOTS = new Set(["face_detector", "face_embedder", "face_swapper"])
-const PRIMARY_SLOT_PARAMS = new Set(["model", "checkpoint", "base", "base_model", "unet", "dit", "transformer", "full", "turbo_lora"])
-const isFaceModelSlot = (slot: PickerSlot) => FACE_MODEL_SLOTS.has(slot.param)
 export function visibleSlotsOf(tool: Tool | undefined): PickerSlot[] {
-  return slotsOf(tool).filter((slot) => !isFaceModelSlot(slot))
+  return slotsOf(tool).filter((slot) => !slot.hidden)
 }
 const isPrimarySlot = (slot: PickerSlot, models: Entry) => {
-  if (PRIMARY_SLOT_PARAMS.has(slot.param)) return true
+  if (slot.primary) return true
   const held = entryOf(models[slot.slot])
   return typeof held.ref === "string" || adaptersOf(held.lora).length > 0
 }
-const SLOT_ORDER = [
-  "model",
-  "full",
-  "turbo_lora",
-  "text_encoder",
-  "upsampler",
-  "edit_upsampler",
-  "expander_t2i",
-  "expander_i2i",
-  "drafter",
-  "vae",
-  "vae_decoder",
-  "vae_encoder",
-]
-// Owner decision (2026-12-11, Paul): show human-readable slot labels instead of raw internal slot names.
-const slotName = (slot: PickerSlot, _qwen: boolean, slots: PickerSlot[]) => {
-  const param = slot.param
-  const hasFull = slots.some((held) => held.param === "full")
-  const hasEditUpsampler = slots.some((held) => held.param === "edit_upsampler")
-  const friendly = (() => {
-    switch (param) {
-      case "model":
-      case "base_model": return hasFull ? "Fast model" : "Model"
-      case "full": return "Full model"
-      case "turbo_lora": return "Speed-up LoRA"
-      case "text_encoder": return "Text encoder"
-      case "upsampler": return hasEditUpsampler ? "Prompt helper (Text-to-Image)" : "Prompt helper"
-      case "edit_upsampler": return "Prompt helper (Image Edit)"
-      case "expander_t2i": return "Prompt helper (Text-to-Image)"
-      case "expander_i2i": return "Prompt helper (Image Edit)"
-      case "drafter": return "Draft helper"
-      case "vae": return "VAE"
-      case "vae_decoder": return "VAE decoder"
-      case "vae_encoder": return "VAE encoder"
-      default: return title(param)
-    }
-  })()
-  return slots.filter((held) => held.param === param).length > 1
-    ? `${friendly} (${title(slot.slot.split(".models.")[0])})`
-    : friendly
+const slotLabel = (slot: PickerSlot, slots: PickerSlot[]) => {
+  const base = slot.label?.trim() || title(slot.param)
+  return slots.filter((held) => held.param === slot.param).length > 1
+    ? `${base} (${title(slot.slot.split(".models.")[0])})`
+    : base
 }
 const modelName = (ref: string) => title(identityOf(ref).split("/").filter(Boolean).at(-1)?.replace(/\.safetensors$/, "") ?? ref)
 export const modelChoiceLabel = (ref: string) => {
@@ -111,12 +77,16 @@ const partFits = (model: FoundModel | ModelDetail | undefined, slot: PickerSlot)
 }
 // A slot takes LoRAs of its family, and a VAE takes none.
 const takesLoras = (slot: PickerSlot) => Boolean(slot.family) && slot.param !== "vae"
+const isIncompatibleWithSlot = (ref: string, slot?: PickerSlot) => {
+  const id = identityOf(ref).toLowerCase()
+  return Boolean(slot?.incompatible_models?.some((blocked) => identityOf(blocked).toLowerCase() === id))
+}
 const adapterFits = (model: FoundModel | ModelDetail, slot: PickerSlot) => {
-  if (!compatible(model, slot.family, "lora") || identityOf(model.model) === "alibaba-pai/qwen-image-2.1-fun-acc") return false
+  if (!compatible(model, slot.family, "lora") || isIncompatibleWithSlot(model.model, slot)) return false
   return takesLoras(slot) && partFits(model, slot)
 }
-export const fitsSlot = (model: FoundModel | ModelDetail | undefined, ref: string, slot: PickerSlot, kind: Kind | undefined, funAcc: boolean) => {
-  if (funAcc && slot.slot === "model" && identityOf(ref) === "qwen/qwen-image-2.1-turbo") return false
+export const fitsSlot = (model: FoundModel | ModelDetail | undefined, ref: string, slot: PickerSlot, kind: Kind | undefined) => {
+  if (isIncompatibleWithSlot(ref, slot)) return false
   if (ref === slot.default) return true
   return compatible(model, slot.family, kind) && partFits(model, slot)
 }
@@ -131,20 +101,18 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
   const close = useRef(onClose)
   close.current = onClose
   const [showNsfw] = useShowNsfw()
-  const tool = tools.get(view?.asset?.tool ?? "")
-  const qwen = tool?.package.split("/").at(-1) === "qwen-image-2"
-  const funAcc = Boolean(qwen && slotsOf(tool).some((slot) => slot.slot === "turbo_lora" && (slot.class?.split(".").at(-1) === "FunAccLoRA" || identityOf(slot.default ?? "") === "alibaba-pai/qwen-image-2.1-fun-acc")))
-  const imageEdit = store.mentionedPictures(name).length > 0
-  const helper = imageEdit ? "expander_i2i" : "expander_t2i"
-  const slots = visibleSlotsOf(tool).filter(
-    (slot) => !qwen || (slot.slot !== "expander_t2i" && slot.slot !== "expander_i2i") || slot.slot === helper,
+  const tool = lookupTool(tools, view?.asset?.tool, view?.asset?.kind)
+  const values = valuesOf(view)
+  const mentions = view ? store.mentionsOf(view) : []
+  const hasImageRefs = store.mentionedPictures(name).length > 0 || (typeof values.image === "string" && values.image.trim().length > 0)
+  const hasEditRef = mentions.some((mention) => mentionRoleOf(mention).kind === "edit")
+  const hasRefs = mentions.length > 0 || hasImageRefs
+  const slots = visibleSlotsOf(tool).filter((slot) =>
+    matchesVisibleWhen(slot.visible_when, { hasImageRefs, hasEditRef, hasRefs, values }),
   )
-  const order = qwen ? [helper, "model", "text_encoder", "vae", "turbo_lora"] : SLOT_ORDER
-  const at = (slot: PickerSlot) => {
-    const idx = order.indexOf(slot.param)
-    return idx >= 0 ? idx : order.length
-  }
-  slots.sort((a, b) => at(a) - at(b))
+  const incompatibleModels = new Set(
+    slots.flatMap((slot) => (slot.incompatible_models ?? []).map((id) => identityOf(id).toLowerCase())),
+  )
   const currentModels = entryOf(store.valueOf(name, "models"))
   const primarySlots = slots.filter((slot) => isPrimarySlot(slot, currentModels))
   const visiblePrimary = primarySlots.length ? primarySlots : slots
@@ -249,7 +217,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
               <Icon name="back" />
             </button>
           )}
-          <div className="model-picker-title"><h2>{active ? slotName(active, qwen, slots) : page === "__legacy" ? "Existing LoRAs" : "Models & LoRAs"}</h2></div>
+          <div className="model-picker-title"><h2>{active ? slotLabel(active, slots) : page === "__legacy" ? "Existing LoRAs" : "Models & LoRAs"}</h2></div>
           <button type="button" className="iconb" aria-label="Close model picker" title="Close" onClick={onClose}><Icon name="close" /></button>
         </header>
         <div className="model-picker-body">
@@ -266,7 +234,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
                 {visiblePrimary.map((slot) => (
                   <li key={slot.slot}>
                     <button type="button" data-model-slot={slot.slot} onClick={() => openPage(slot.slot)}>
-                      <span>{slotName(slot, qwen, slots)}</span>
+                      <span>{slotLabel(slot, slots)}</span>
                       <Icon name="forward" />
                     </button>
                   </li>
@@ -298,7 +266,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
                       {advancedSlots.map((slot) => (
                         <li key={slot.slot}>
                           <button type="button" data-model-slot={slot.slot} onClick={() => openPage(slot.slot)}>
-                            <span>{slotName(slot, qwen, slots)}</span>
+                            <span>{slotLabel(slot, slots)}</span>
                             <Icon name="forward" />
                           </button>
                         </li>
@@ -310,7 +278,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
             </>}
             {active && (
               <>
-                <Slot key={active.slot} name={name} slot={active} funAcc={funAcc} showNsfw={showNsfw} legacy={slots.length === 1 ? legacy : []} />
+                <Slot key={active.slot} name={name} slot={active} incompatibleModels={incompatibleModels} showNsfw={showNsfw} legacy={slots.length === 1 ? legacy : []} />
                 {singlePrimary && active.slot === singlePrimary.slot && advancedSlots.length > 0 && (
                   <div className="model-picker-advanced">
                     <button
@@ -329,7 +297,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
               </>
             )}
             {page === "__legacy" && <section className="model-picker-slot">
-              <AdapterList name={name} slot={null} families={slots.flatMap((slot) => slot.family ? [slot.family] : [])} adapters={legacy} />
+              <AdapterList name={name} slot={null} families={slots.flatMap((slot) => slot.family ? [slot.family] : [])} incompatibleModels={incompatibleModels} adapters={legacy} />
             </section>}
           </m.div>
         </div>
@@ -360,13 +328,14 @@ function changeSlot(store: ReturnType<typeof useCanvasStore>, name: string, slot
 
 /** Box `name`'s prompt with the `triggers` it doesn't say yet after it, each whole (cl-968, cl-971), as fields to write; none when it says them. */
 export function withTriggers(store: ReturnType<typeof useCanvasStore>, name: string, triggers: string[]): Entry {
-  const field = promptOf(store.tools.get().get(store.get(name)?.asset?.tool ?? ""))
+  const asset = store.get(name)?.asset
+  const field = promptOf(lookupTool(store.tools.get(), asset?.tool, asset?.kind))
   const said = field ? store.valueOf(name, field) : undefined
   const text = field && appended(typeof said === "string" ? said : "", triggers)
   return field && text ? { [field]: text } : {}
 }
 
-function Slot({ name, slot, funAcc, showNsfw, legacy }: { name: string; slot: PickerSlot; funAcc: boolean; showNsfw: boolean; legacy: unknown[] }) {
+function Slot({ name, slot, incompatibleModels, showNsfw, legacy }: { name: string; slot: PickerSlot; incompatibleModels: ReadonlySet<string>; showNsfw: boolean; legacy: unknown[] }) {
   const store = useCanvasStore()
   const { client } = useConnection()
   useElement(name)
@@ -402,9 +371,9 @@ function Slot({ name, slot, funAcc, showNsfw, legacy }: { name: string; slot: Pi
     queryFn: ({ signal }) => client.model(identityOf(selected), signal),
     enabled: Boolean(selected && !listed), staleTime: 60_000, retry: false,
   })
-  const selectedValid = fitsSlot(listed ?? detail, selected, slot, kind, funAcc)
+  const selectedValid = fitsSlot(listed ?? detail, selected, slot, kind)
   const selectionState = selectedValid ? "" : checking && !listed ? " (checking compatibility)" : !(listed ?? detail) ? " (compatibility unavailable)" : " (incompatible)"
-  const alternatives = found.filter((model) => fitsSlot(model, model.model, slot, kind, funAcc) && model.model !== identityOf(selected))
+  const alternatives = found.filter((model) => fitsSlot(model, model.model, slot, kind) && model.model !== identityOf(selected))
   const adapters = adaptersOf(held.lora)
   const defaultVisible = !slot.default || showNsfw || Boolean(defaultModel && !isNsfw(defaultModel.tags))
   const selectedMeta = listed ?? detail ?? (identityOf(selected) === identityOf(slot.default ?? "") ? defaultModel : undefined)
@@ -454,8 +423,8 @@ function Slot({ name, slot, funAcc, showNsfw, legacy }: { name: string; slot: Pi
         {empty && <p className="muted model-picker-empty model-picker-note">{empty}</p>}
         {(selected || malformed) && <button type="button" className="tb model-picker-reset" title={slot.default ? "Use tool default" : "Remove base model"} onClick={clearBase}>{slot.default ? "Reset to default" : "Remove model"}</button>}
       </> : <>
-        {adapters.length > 0 && <><h4>Added LoRAs</h4><AdapterList name={name} slot={slot} families={slot.family ? [slot.family] : []} adapters={adapters} /></>}
-        {legacy.length > 0 && <div className="model-picker-legacy"><h4>Existing LoRAs</h4><AdapterList name={name} slot={null} families={slot.family ? [slot.family] : []} adapters={legacy} /></div>}
+        {adapters.length > 0 && <><h4>Added LoRAs</h4><AdapterList name={name} slot={slot} families={slot.family ? [slot.family] : []} incompatibleModels={incompatibleModels} adapters={adapters} /></>}
+        {legacy.length > 0 && <div className="model-picker-legacy"><h4>Existing LoRAs</h4><AdapterList name={name} slot={null} families={slot.family ? [slot.family] : []} incompatibleModels={incompatibleModels} adapters={legacy} /></div>}
         {availableLoras.length > 0 && <><h4>Available LoRAs</h4>
         <ul className={isPlaceholderData ? "model-picker-choices is-updating" : "model-picker-choices"} aria-label={`Add LoRA for ${slot.slot}`}>
           {availableLoras.map((model) => {
@@ -483,7 +452,7 @@ function Slot({ name, slot, funAcc, showNsfw, legacy }: { name: string; slot: Pi
   </section>
 }
 
-function AdapterList({ name, slot, families, adapters }: { name: string; slot: PickerSlot | null; families: string[]; adapters: unknown[] }) {
+function AdapterList({ name, slot, families, incompatibleModels, adapters }: { name: string; slot: PickerSlot | null; families: string[]; incompatibleModels: ReadonlySet<string>; adapters: unknown[] }) {
   const store = useCanvasStore()
   const change = (index: number, strength?: number) => {
     const edit = (items: unknown[]) => strength === undefined ? items.filter((_, at) => at !== index) : items.map((held, at) => at === index ? { ...entryOf(held), strength } : held)
@@ -493,10 +462,10 @@ function AdapterList({ name, slot, families, adapters }: { name: string; slot: P
     } else changeSlot(store, name, slot, (held) => ({ ...held, lora: edit(adaptersOf(held.lora)) }))
   }
   if (!adapters.length) return <p className="muted model-picker-empty">None added</p>
-  return <ul className="model-picker-adapters">{adapters.map((value, index) => <Adapter key={`${index}:${String(entryOf(value).ref ?? "")}`} value={value} families={families} slot={slot ?? undefined} onRemove={() => change(index)} onStrength={(value) => change(index, value)} />)}</ul>
+  return <ul className="model-picker-adapters">{adapters.map((value, index) => <Adapter key={`${index}:${String(entryOf(value).ref ?? "")}`} value={value} families={families} incompatibleModels={incompatibleModels} slot={slot ?? undefined} onRemove={() => change(index)} onStrength={(value) => change(index, value)} />)}</ul>
 }
 
-function Adapter({ value, families, slot, onRemove, onStrength }: { value: unknown; families: string[]; slot?: PickerSlot; onRemove(): void; onStrength(value: number): void }) {
+function Adapter({ value, families, incompatibleModels, slot, onRemove, onStrength }: { value: unknown; families: string[]; incompatibleModels: ReadonlySet<string>; slot?: PickerSlot; onRemove(): void; onStrength(value: number): void }) {
   const { client } = useConnection()
   const [showNsfw] = useShowNsfw()
   const held = entryOf(value)
@@ -505,7 +474,8 @@ function Adapter({ value, families, slot, onRemove, onStrength }: { value: unkno
     queryKey: ["model", identityOf(ref)], queryFn: ({ signal }) => client.model(identityOf(ref), signal),
     enabled: Boolean(ref), staleTime: 60_000, retry: false,
   })
-  const valid = Boolean(data?.kind === "lora" && data.family && families.includes(data.family) && identityOf(ref) !== "alibaba-pai/qwen-image-2.1-fun-acc" && (!slot || adapterFits(data, slot)))
+  const blocked = slot ? isIncompatibleWithSlot(ref, slot) : incompatibleModels.has(identityOf(ref).toLowerCase())
+  const valid = Boolean(data?.kind === "lora" && data.family && families.includes(data.family) && !blocked && (!slot || adapterFits(data, slot)))
   const strength = held.strength == null ? data?.strength ?? 1 : typeof held.strength === "number" && Number.isFinite(held.strength) ? held.strength : null
   const [draft, setDraft] = useState<string | null>(null)
   const commit = () => {

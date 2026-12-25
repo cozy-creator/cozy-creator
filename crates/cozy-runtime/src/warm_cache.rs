@@ -1,7 +1,7 @@
 //! Unified, memory-safe warm GPU runner cache for `cozy-runtime` (`LoadedConstruction`).
 //!
 //! Keeps loaded Strassen GPU pipelines (DiT/UNet weights, companion VAEs, connectors, and
-//! captured `StepGraph`s) resident across consecutive `Invoke` calls on the same construction
+//! captured CUDA graphs) resident across consecutive `Invoke` calls on the same construction
 //! whenever every caching invariant matches exactly:
 //! - GPU device ordinal & VRAM budget
 //! - Primary checkpoint SHA-256 + companion checkpoint SHA-256s (VAE, text connector, audio VAE,
@@ -100,6 +100,11 @@ pub trait WarmCacheValue {
         None
     }
 
+    /// Whether it keeps anything in the computer's RAM while its model is on the GPU (cr-514).
+    fn keeps_host_ram(&self) -> bool {
+        false
+    }
+
     /// Returns `true` when this shared runner (e.g. a concurrent `WorkerLlmHost`) currently has
     /// one or more active requests in flight and therefore MUST NOT be demoted or evicted.
     fn is_busy(&self) -> bool {
@@ -126,7 +131,7 @@ pub enum WarmResidency {
     Gpu,
     /// Runner has been demoted to host RAM via `Command::Map(Level::Ram)`: all idle GPU physical
     /// pages were reclaimed through `varena::reclaim_idle`, while pre-packed host-RAM weight
-    /// buffers (`CheckpointRegionSource`) and stable-VA `StepGraph`s remain resident in host RAM
+    /// buffers (`CheckpointRegionSource`) and stable-VA CUDA graphs remain resident in host RAM
     /// for fast PCIe H2D reload on the next `Invoke` or `Map(Level::Gpu)`.
     HostRam,
 }
@@ -180,47 +185,66 @@ pub fn canonical_f64_bits(value: f64) -> u64 {
     }
 }
 
-/// Compute a deterministic SHA-256 fingerprint over all structural and numerical scalar fields of
-/// a [`strassen_components::vae::VaeConfig`] (`scaling_factor`, `shift_factor`, `batch_norm_eps`,
-/// `norm_num_groups`, `norm_eps`, `patch_size`, channel widths, variant, and conv/BN flags) so
-/// shared VAE cache entries never alias checkpoints with identical weights but differing configs.
-pub fn vae_config_fingerprint(cfg: &strassen_components::vae::VaeConfig) -> String {
-    let mut h = tensorfs::sha256::Sha256::new();
-    h.update(b"cozy-vae-config-v1\0");
-    let variant_tag: u8 = match cfg.variant {
-        strassen_components::vae::VaeVariant::Sdxl => 1,
-        strassen_components::vae::VaeVariant::Flux2 => 2,
-    };
-    h.update(&[variant_tag]);
-    h.update(&cfg.in_channels.to_le_bytes());
-    h.update(&cfg.latent_channels.to_le_bytes());
-    h.update(&cfg.out_channels.to_le_bytes());
-    h.update(&(cfg.block_out_channels.len() as u64).to_le_bytes());
-    for &c in &cfg.block_out_channels {
-        h.update(&c.to_le_bytes());
-    }
-    match &cfg.decoder_block_out_channels {
-        Some(ch) => {
-            h.update(&[1u8]);
-            h.update(&(ch.len() as u64).to_le_bytes());
-            for &c in ch {
-                h.update(&c.to_le_bytes());
+fn hash_canonical_json(h: &mut tensorfs::sha256::Sha256, val: &serde_json::Value) {
+    match val {
+        serde_json::Value::Null => h.update(b"N"),
+        serde_json::Value::Bool(b) => h.update(if *b { b"T" } else { b"F" }),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                h.update(b"I");
+                h.update(&i.to_le_bytes());
+            } else if let Some(u) = n.as_u64() {
+                h.update(b"U");
+                h.update(&u.to_le_bytes());
+            } else if let Some(f) = n.as_f64() {
+                h.update(b"D");
+                h.update(&canonical_f64_bits(f).to_le_bytes());
+            } else {
+                h.update(b"X");
+                let s = n.to_string();
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
             }
         }
-        None => h.update(&[0u8]),
+        serde_json::Value::String(s) => {
+            h.update(b"S");
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        serde_json::Value::Array(arr) => {
+            h.update(b"A");
+            h.update(&(arr.len() as u64).to_le_bytes());
+            for item in arr {
+                hash_canonical_json(h, item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            h.update(b"O");
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            h.update(&(keys.len() as u64).to_le_bytes());
+            for k in keys {
+                h.update(&(k.len() as u64).to_le_bytes());
+                h.update(k.as_bytes());
+                hash_canonical_json(h, &map[k]);
+            }
+        }
     }
-    h.update(&(cfg.layers_per_block as u64).to_le_bytes());
-    h.update(&(cfg.norm_num_groups as u64).to_le_bytes());
-    h.update(&canonical_f32_bits(cfg.norm_eps).to_le_bytes());
-    h.update(&canonical_f64_bits(cfg.scaling_factor).to_le_bytes());
-    h.update(&canonical_f64_bits(cfg.shift_factor).to_le_bytes());
-    h.update(&[
-        u8::from(cfg.has_quant_conv),
-        u8::from(cfg.has_post_quant_conv),
-        u8::from(cfg.has_batch_norm),
-    ]);
-    h.update(&canonical_f32_bits(cfg.batch_norm_eps).to_le_bytes());
-    h.update(&(cfg.patch_size as u64).to_le_bytes());
+}
+
+/// Compute a deterministic SHA-256 fingerprint over a checkpoint [`tensorfs::format::Component`]'s
+/// class name and canonicalized configuration JSON so shared component cache entries never alias
+/// checkpoints with identical weights but differing configs (regardless of JSON key insertion
+/// order or unrelated metadata/assets).
+pub fn component_config_fingerprint(comp: &tensorfs::format::Component) -> String {
+    let mut h = tensorfs::sha256::Sha256::new();
+    h.update(b"cozy-component-config-v1\0");
+    h.update(&(comp.name.len() as u64).to_le_bytes());
+    h.update(comp.name.as_bytes());
+    h.update(&(comp.class.name.len() as u64).to_le_bytes());
+    h.update(comp.class.name.as_bytes());
+    let cfg_val = serde_json::to_value(&comp.config).unwrap_or(serde_json::Value::Null);
+    hash_canonical_json(&mut h, &cfg_val);
     tensorfs::sha256::hex(&h.finish())
 }
 
@@ -235,43 +259,46 @@ pub fn component_weights_fingerprint_or_sha(
         .unwrap_or_else(|_| checkpoint.id().sha256.clone())
 }
 
-/// Key identifying a resident shared component (such as `Flux2Vae` across `flux-2`, `fibo-2`,
-/// and `flux-3-klein`) by `(device, weights_fingerprint, config_fingerprint)`.
+/// Key identifying a resident shared checkpoint component (such as a `"vae"` component shared
+/// across model families) by `(device, component, weights_fingerprint, config_fingerprint)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SharedVaeKey {
+pub struct SharedComponentKey {
     pub device: i32,
+    pub component: String,
     pub weights_fingerprint: String,
     pub config_fingerprint: String,
 }
 
-impl SharedVaeKey {
+impl SharedComponentKey {
     pub fn new(
         device: i32,
+        component: impl Into<String>,
         weights_fingerprint: impl Into<String>,
         config_fingerprint: impl Into<String>,
     ) -> Self {
         Self {
             device,
+            component: component.into(),
             weights_fingerprint: weights_fingerprint.into(),
             config_fingerprint: config_fingerprint.into(),
         }
     }
 
-    /// Derive the exact `(device, weights_fingerprint, vae_config_fingerprint)` key for a
-    /// checkpoint's `"vae"` component (falling back cleanly to the checkpoint SHA when the
-    /// component or config cannot be parsed).
-    pub fn from_flux2_vae_checkpoint(
+    /// Derive the exact `(device, component, weights_fingerprint, config_fingerprint)` key for a
+    /// checkpoint's named component by hashing component weights + canonical config JSON
+    /// (falling back cleanly to the checkpoint SHA when the component is absent).
+    pub fn from_checkpoint_component(
         device: i32,
         checkpoint: &tensorfs::store::Checkpoint,
+        component: &str,
     ) -> Self {
-        let weights_fp = component_weights_fingerprint_or_sha(checkpoint, "vae");
+        let weights_fp = component_weights_fingerprint_or_sha(checkpoint, component);
         let config_fp = checkpoint
-            .component("vae")
+            .component(component)
             .ok()
-            .and_then(|comp| strassen_components::vae::VaeConfig::from_component(comp).ok())
-            .map(|cfg| vae_config_fingerprint(&cfg))
+            .map(component_config_fingerprint)
             .unwrap_or_else(|| checkpoint.id().sha256.clone());
-        Self::new(device, weights_fp, config_fp)
+        Self::new(device, component, weights_fp, config_fp)
     }
 
     /// Combined `weights_fingerprint:config_fingerprint` tag for [`WarmRunnerKey::vae_sha256`].
@@ -480,6 +507,15 @@ impl<T> WarmRunnerCache<T> {
         }
     }
 
+    /// Whether letting go of it gives the computer RAM back: it is parked there, or keeps some while on the GPU.
+    pub fn holds_ram(&self) -> bool
+    where
+        T: WarmCacheValue,
+    {
+        self.residency() == Some(WarmResidency::HostRam)
+            || self.with_runner(T::keeps_host_ram) == Some(true)
+    }
+
     /// Returns the monotonic last-use sequence number for LRU host-RAM eviction, if occupied.
     pub fn last_used_seq(&self) -> Option<u64> {
         match &*self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -523,7 +559,7 @@ impl<T> WarmRunnerCache<T> {
 
     /// Demote the cached runner from GPU residency to host-RAM residency (`WarmResidency::HostRam`)
     /// WITHOUT dropping the underlying runner (preserving pre-packed `CheckpointRegionSource` host
-    /// buffers and stable-VA `StepGraph`s). Returns the runner's GPU device ordinal so the caller
+    /// buffers and stable-VA CUDA graphs). Returns the runner's GPU device ordinal so the caller
     /// can reclaim 100% of its idle GPU physical pages via `varena::reclaim_idle`.
     pub fn demote_to_ram(&self) -> Option<i32> {
         self.demote_to_ram_with(|_| {})
@@ -638,6 +674,9 @@ impl<T> WarmRunnerCache<T> {
             }
         };
         let evicted_device = stale.as_ref().map(|entry| entry.key.device);
+        if let Some(entry) = &stale {
+            tracing::info!(held = ?entry.key, wanted = ?key, "a loaded model leaves the GPU: another is wanted in its place");
+        }
         drop(stale);
         if let Some(ref runner) = matched {
             runner.on_checkout();
@@ -692,6 +731,9 @@ impl<T> WarmRunnerCache<T> {
             }
         };
         let evicted_device = stale.as_ref().map(|entry| entry.key.device);
+        if let Some(entry) = &stale {
+            tracing::info!(held = ?entry.key, wanted = ?key, "a loaded model leaves the GPU: another is wanted in its place");
+        }
         drop(stale);
         if let Some(ref lease) = matched
             && let Some(ref runner) = lease.value
@@ -984,6 +1026,7 @@ impl<T: WarmCacheValue> Drop for WarmLease<'_, T> {
     fn drop(&mut self) {
         let val = self.value.take();
         if self.discard || std::thread::panicking() {
+            tracing::info!(key = ?self.key, "a loaded model leaves the GPU: its run hit a device fault or panicked");
             self.cache.release_lease(self.lease_id, self.key.clone(), None);
             drop(val);
         } else {
@@ -1051,6 +1094,7 @@ impl<T: WarmCacheValue, U> Drop for TypedWarmLease<'_, T, U> {
     fn drop(&mut self) {
         let val = self.value.take();
         if self.discard || std::thread::panicking() {
+            tracing::info!(key = ?self.key, "a loaded model leaves the GPU: its run hit a device fault or panicked");
             self.cache.release_lease(self.lease_id, self.key.clone(), None);
             drop(val);
         } else if let Some(u) = val {
@@ -1174,6 +1218,26 @@ impl WarmCacheValue for WarmRunner {
             Self::Entrypoint(_) => false,
             Self::LlmWorker(w) => w.is_busy(),
         }
+    }
+
+    fn keeps_host_ram(&self) -> bool {
+        let keeps = match self {
+            Self::Entrypoint(s) => s.keeps_host_ram(),
+            Self::LlmWorker(w) => w.keeps_host_ram(),
+        };
+        #[cfg(feature = "cuda")]
+        let shares = |gpu: i32| {
+            strassen::internal::cuda_ffi::CudaBlockGraphRuntime::shares_host_ram(gpu)
+                .unwrap_or(false)
+        };
+        // Metal: always.
+        #[cfg(not(feature = "cuda"))]
+        let shares = |_: i32| true;
+        keeps
+            || self
+                .engines()
+                .iter()
+                .any(|engine| shares(engine.device_ordinal()))
     }
 
     fn has_mapped_gpu_weights(&self) -> Option<bool> {
@@ -1716,13 +1780,13 @@ mod tests {
         let other_ck = make_vae_ck(diff_vae_chunk, meta_b, 0.3611);
         assert_ne!(flux2_ck.id().sha256, fibo2_ck.id().sha256);
 
-        let key_flux2 = SharedVaeKey::from_flux2_vae_checkpoint(0, &flux2_ck);
-        let key_fibo2 = SharedVaeKey::from_flux2_vae_checkpoint(0, &fibo2_ck);
-        let key_diff_cfg = SharedVaeKey::from_flux2_vae_checkpoint(0, &diff_cfg_ck);
-        let key_other = SharedVaeKey::from_flux2_vae_checkpoint(0, &other_ck);
+        let key_flux2 = SharedComponentKey::from_checkpoint_component(0, &flux2_ck, "vae");
+        let key_fibo2 = SharedComponentKey::from_checkpoint_component(0, &fibo2_ck, "vae");
+        let key_diff_cfg = SharedComponentKey::from_checkpoint_component(0, &diff_cfg_ck, "vae");
+        let key_other = SharedComponentKey::from_checkpoint_component(0, &other_ck, "vae");
         assert_eq!(
             key_flux2, key_fibo2,
-            "identical VAE weights + identical VaeConfig must share SharedVaeKey"
+            "identical component weights + identical canonical config must share SharedComponentKey"
         );
         assert_eq!(
             key_flux2.weights_fingerprint, key_diff_cfg.weights_fingerprint,
@@ -1730,16 +1794,16 @@ mod tests {
         );
         assert_ne!(
             key_flux2, key_diff_cfg,
-            "differing VaeConfig scaling_factor must produce a distinct SharedVaeKey"
+            "differing config scaling_factor must produce a distinct SharedComponentKey"
         );
         assert_ne!(
             key_flux2, key_other,
-            "distinct VAE weights must produce a distinct SharedVaeKey"
+            "distinct component weights must produce a distinct SharedComponentKey"
         );
         assert_ne!(
             key_flux2,
-            SharedVaeKey::from_flux2_vae_checkpoint(1, &flux2_ck),
-            "different GPU ordinal must produce a distinct SharedVaeKey"
+            SharedComponentKey::from_checkpoint_component(1, &flux2_ck, "vae"),
+            "different GPU ordinal must produce a distinct SharedComponentKey"
         );
     }
 

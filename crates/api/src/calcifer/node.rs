@@ -15,7 +15,7 @@ pub const KINDS: [&str; 5] = ["image", "video", "audio", "text", "edit"];
 /// Semantic asset categories for reference handling.
 pub const ASSET_TYPES: [&str; 3] = ["character", "prop", "environment"];
 /// A node's own keys, in the file's order; the tool block goes after `text`.
-pub const KEYS: [&str; 10] = ["kind", "asset_type", "description", "text", "attached_to", "collapsed", "enhanced", "approved", "takes", "rev"];
+pub const KEYS: [&str; 11] = ["kind", "asset_type", "description", "text", "attached_to", "collapsed", "rewriter", "enhanced", "approved", "takes", "rev"];
 /// A tool block's LoRAs, beside its fields and model slots.
 pub const LORAS: &str = "loras";
 /// What a take can be.
@@ -116,7 +116,7 @@ pub struct Applied {
     /// What it fixed and went on: a value clamped into its range, a mention of nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Said>,
-    /// What it left as it is: a take's own fields, which are read-only.
+    /// What it left as it is: a take's own fields and a rewritten prompt, which are read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<Said>,
     /// What the project changed since a node's rev that the file left as it was: the project's stands, and the file is rewritten to say so.
@@ -229,19 +229,11 @@ pub fn schema(tools: &[Tool]) -> Value {
         ("text".to_owned(), json!({"type": "string", "description": "A text node's words: a mention of it reads them in place"})),
         ("attached_to".to_owned(), json!({"type": ["string", "null"], "description": "Text node only: host node name to attach beside on the canvas (layout metadata only; never a generation input)"})),
         ("collapsed".to_owned(), json!({"type": "boolean", "description": "Text node only: collapse the note to a compact strip on the canvas"})),
+        ("rewriter".to_owned(), json!({"type": ["string", "null"], "description": "What rewrites its prompt before a render: `off` sends the prompt as you wrote it, `qwen4` or `native` picks one, null leaves it to Settings"})),
         ("enhanced".to_owned(), json!({
             "type": ["object", "null"],
-            "description": "Per-model enhanced prompts keyed by model identity (`<tool>` or `<tool>@<checkpoint>`). A render sends the active model's draft only while the node shows it (`active`) and it was written from the node's current original prompt and references (`basis`); otherwise the original prompt runs.",
-            "additionalProperties": {
-                "type": ["object", "null"],
-                "properties": {
-                    "prompt": {"type": ["string", "null"], "description": "Enhanced positive prompt for this model"},
-                    "negative_prompt": {"type": ["string", "null"], "description": "Enhanced negative prompt for this model"},
-                    "active": {"type": ["boolean", "null"], "description": "The node shows this draft instead of the original prompt"},
-                    "basis": {"type": ["string", "null"], "description": "What the draft was written from: the node's `basis` then. A different one makes it stale"}
-                },
-                "additionalProperties": false
-            }
+            "readOnly": true,
+            "description": "What the rewriter wrote from the prompt, by model (`<tool>` or `<tool>@<checkpoint>`). A render doesn't send one that says `active: false`: something it was written from has changed, or the box skips the rewrite or uses another model. It isn't for writing your own: put your own words in the prompt and set `rewriter: off`",
         })),
         ("approved".to_owned(), json!({"type": ["integer", "null"], "minimum": 1, "description": "The take it stands on"})),
         ("takes".to_owned(), json!({"type": "array", "items": {"$ref": "#/$defs/take"}})),
@@ -249,13 +241,21 @@ pub fn schema(tools: &[Tool]) -> Value {
     ]);
     let mut patterns = Map::new();
     let mut dependent = Map::new();
-    let ids: Vec<&str> = tools.iter().map(|tool| tool.id.as_str()).collect();
+    let mut unique_ids: Vec<&str> = Vec::with_capacity(tools.len());
     for tool in tools {
+        if !unique_ids.contains(&tool.id.as_str()) {
+            unique_ids.push(tool.id.as_str());
+        }
+    }
+    for tool in tools {
+        if defs.contains_key(&tool.id) {
+            continue;
+        }
         let def = pointer(&tool.id);
         defs.insert(tool.id.clone(), block_schema(tool));
         properties.insert(tool.id.clone(), json!({"$ref": format!("#/$defs/{def}")}));
         patterns.insert(format!("^{}@[^/@]+$", regex_escaped(&tool.id)), json!({"$ref": format!("#/$defs/{def}")}));
-        let others: Vec<Value> = ids.iter().filter(|id| **id != tool.id).map(|id| json!({"required": [id]})).collect();
+        let others: Vec<Value> = unique_ids.iter().filter(|id| **id != tool.id).map(|id| json!({"required": [id]})).collect();
         let mut tie = if tool.id == AUTO {
             json!({"properties": {"kind": {"enum": ["image", "video", "audio"]}}})
         } else {
@@ -379,6 +379,7 @@ pub fn field_schema(field: &ToolField) -> Value {
             }
         }
         FieldType::Seed => json!({"type": ["integer", "null"], "minimum": 0, "description": "Null draws a new one each render"}),
+        FieldType::Mapping => json!({"type": ["object", "null"]}),
         FieldType::Timeline => json!({
             "type": "object",
             "properties": {"tracks": {"type": "array", "maxItems": 1, "items": {"type": "object", "properties": {"clips": {"type": "array", "items": {
@@ -427,7 +428,8 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
         row("attached_to", "text node only: host node name to attach beside on the canvas, or null"),
         row("collapsed", "text node only: true to collapse on the canvas"),
         row("<tool id>", "the tool's id IS the YAML key (not `tool:`), mapping to its fields, model slots and loras: cozy explain <tool id>"),
-        row("enhanced", "per-model enhanced prompts ({<model_key>: {prompt, negative_prompt, active, basis}})"),
+        row("rewriter", "off sends the prompt as you wrote it; null leaves rewriting it to Settings"),
+        row("enhanced", "read-only: what the rewriter wrote from the prompt, by model. active: false is one a render won't send"),
         row("approved", "a take number, or null"),
         row("takes", "read-only; an entry with only file: imports that file as the next take"),
         row("rev", "read-only: what apply merges against"),
@@ -655,6 +657,7 @@ pub fn words(field: &ToolField) -> String {
         }
         FieldType::Group => "group".to_owned(),
         FieldType::Seed => "integer, default new each render".to_owned(),
+        FieldType::Mapping => "mapping".to_owned(),
         FieldType::Timeline => "one track of clips, each clip: <name>, with in and out frames for part of a video, or frames for a still".to_owned(),
     };
     let label = (field.label.to_lowercase() != field.field.replace('_', " ")).then(|| field.label.to_lowercase());
@@ -671,5 +674,28 @@ fn or_list(words: &[String]) -> String {
         [] => String::new(),
         [one] => one.clone(),
         [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calcifer::tool::{auto_tool_unified, edit};
+
+    #[test]
+    fn schema_with_unified_auto_has_no_duplicate_defs_or_dependent_schemas() {
+        let tools = vec![edit(), auto_tool_unified()];
+        let doc = schema(&tools);
+        let auto_props = doc["$defs"]["cozy/auto"]["properties"]
+            .as_object()
+            .expect("cozy/auto schema properties");
+        for field in ["prompt", "aspect_ratio", "megapixels", "duration", "seed"] {
+            assert!(auto_props.contains_key(field), "cozy/auto schema missing {field}");
+        }
+        let edit_not = doc["$defs"]["node"]["dependentSchemas"]["cozy/edit"]["not"]["anyOf"]
+            .as_array()
+            .expect("edit dependentSchema anyOf");
+        assert_eq!(edit_not.len(), 1);
+        assert_eq!(edit_not[0], json!({"required": ["cozy/auto"]}));
     }
 }

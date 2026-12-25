@@ -12,6 +12,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::exec::expert_slots::ExpertSlots;
 use crate::exec::ulysses::UlyssesRankConfig;
 pub use crate::DType;
 pub use crate::shape::Layout;
@@ -1340,8 +1341,10 @@ pub enum OpTag {
     BatchNorm2d,
     AdaptiveAvgPool2d,
     Interpolate2dBilinear,
+    Interpolate2dBicubic,
     WindowPartitionShift,
     WindowAttention,
+    WindowAttention3d,
     WindowUnpartitionUnshift,
     DeformConv2d,
     MulSpatialGate,
@@ -1363,6 +1366,8 @@ pub enum OpTag {
     DeltaNet,
     GdnDecayGate,
     PleGateValue,
+    GatedStreamSum,
+    GatedStreamAdd,
     QsaIndexMask,
     TimestepEmbedding,
     Tap,
@@ -1408,8 +1413,10 @@ impl OpTag {
         Self::BatchNorm2d,
         Self::AdaptiveAvgPool2d,
         Self::Interpolate2dBilinear,
+        Self::Interpolate2dBicubic,
         Self::WindowPartitionShift,
         Self::WindowAttention,
+        Self::WindowAttention3d,
         Self::WindowUnpartitionUnshift,
         Self::DeformConv2d,
         Self::MulSpatialGate,
@@ -1431,6 +1438,8 @@ impl OpTag {
         Self::DeltaNet,
         Self::GdnDecayGate,
         Self::PleGateValue,
+        Self::GatedStreamSum,
+        Self::GatedStreamAdd,
         Self::QsaIndexMask,
         Self::TimestepEmbedding,
         Self::Tap,
@@ -1476,8 +1485,10 @@ impl OpTag {
             Self::BatchNorm2d => "batch_norm_2d",
             Self::AdaptiveAvgPool2d => "adaptive_avg_pool_2d",
             Self::Interpolate2dBilinear => "interpolate_2d_bilinear",
+            Self::Interpolate2dBicubic => "interpolate_2d_bicubic",
             Self::WindowPartitionShift => "window_partition_shift",
             Self::WindowAttention => "window_attention",
+            Self::WindowAttention3d => "window_attention_3d",
             Self::WindowUnpartitionUnshift => "window_unpartition_unshift",
             Self::DeformConv2d => "deform_conv_2d",
             Self::MulSpatialGate => "mul_spatial_gate",
@@ -1499,6 +1510,8 @@ impl OpTag {
             Self::DeltaNet => "delta_net",
             Self::GdnDecayGate => "gdn_decay_gate",
             Self::PleGateValue => "ple_gate_value",
+            Self::GatedStreamSum => "gated_stream_sum",
+            Self::GatedStreamAdd => "gated_stream_add",
             Self::QsaIndexMask => "qsa_index_mask",
             Self::TimestepEmbedding => "timestep_embedding",
             Self::Tap => "tap",
@@ -1710,6 +1723,13 @@ pub enum OpKind {
         out_w: usize,
         align_corners: bool,
     },
+    /// PyTorch-exact Keys (`a = -0.75`) 2D bicubic spatial interpolation on NCHW
+    /// `[B, C, H, W] -> [B, C, out_h, out_w]`.
+    Interpolate2dBicubic {
+        out_h: usize,
+        out_w: usize,
+        align_corners: bool,
+    },
     /// Fused zero-pad, cyclic shift, and 2D window partition `[B, H*W, C] -> [B*nW, h_sp*w_sp, C]`.
     WindowPartitionShift {
         h: usize,
@@ -1731,6 +1751,23 @@ pub enum OpKind {
         wp: usize,
         shift_h: usize,
         shift_w: usize,
+        scale: CanonicalF32,
+    },
+    /// Fused 3D windowed / local grouped-query attention over stacked key planes (`comfy-kitchen`
+    /// `window_attention_3d`):
+    /// - `inputs[0]` (`q`): `[B, tq * height * width, num_heads, head_dim]`
+    /// - `inputs[1]` (`k`): `[B, tk * height * width, kv_heads, head_dim]`
+    /// - `inputs[2]` (`v`): `[B, tk * height * width, kv_heads, head_dim]`
+    /// - `windows`: 1 shared `[kh, kw]` or `tk` per-plane `[kh, kw]` pairs (`1..=8`)
+    /// - `clamp`: `true` = shifted-inward (`WanVSR`), `false` = half-open truncated (`FlashVSR`)
+    WindowAttention3d {
+        tq: usize,
+        tk: usize,
+        height: usize,
+        width: usize,
+        windows: Vec<[usize; 2]>,
+        temporal_window: usize,
+        clamp: bool,
         scale: CanonicalF32,
     },
     /// Fused 2D window unpartition, reverse cyclic shift, and crop `[B*nW, h_sp*w_sp, C] -> [B, H*W, C]`.
@@ -1807,6 +1844,9 @@ pub enum OpKind {
         /// Optional packed 3D `[experts, out, in]` routed expert weights (GGUF MoE layout).
         #[serde(default)]
         packed_experts: Option<MoeExpertWeights>,
+        /// Set when only some of the packed experts are on the card ([`OpGraph::with_expert_slots`]).
+        #[serde(default)]
+        expert_slots: Option<ExpertSlots>,
         shared_weights: Vec<MoeExpertWeights>,
     },
     /// Logical token embedding row gather from a named checkpoint table (`cr-445`).
@@ -1879,6 +1919,16 @@ pub enum OpKind {
     /// `s = dot(key[t,h], query[t,h]) / sqrt(d)`, `gate = sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))`,
     /// `out[t,h,c] = value[t,c] * gate` (`inputs = [key, query, value]`, `outputs = [out]`).
     PleGateValue,
+    /// `out[t] = scale * sum_s(x[t, s] * sigmoid(gate[t, s]))` over `inputs = [x, gate]`, both
+    /// `[T, S, D]`; summed in F32 and rounded once.
+    GatedStreamSum {
+        scale: CanonicalF32,
+    },
+    /// `out[t, s] = x[t, s] + scale * sigmoid(gate[t, s]) * y[t]` over `inputs = [x: [T, S, D],
+    /// y: [T, D], gate: [T, S]]`; added in F32 and rounded once.
+    GatedStreamAdd {
+        scale: CanonicalF32,
+    },
     /// Qwen4Exp QSA sparse lightning-indexer cache update + top-k additive mask builder.
     QsaIndexMask {
         n_idx_heads: usize,
@@ -1989,8 +2039,10 @@ impl OpKind {
             Self::BatchNorm2d { .. } => OpTag::BatchNorm2d,
             Self::AdaptiveAvgPool2d => OpTag::AdaptiveAvgPool2d,
             Self::Interpolate2dBilinear { .. } => OpTag::Interpolate2dBilinear,
+            Self::Interpolate2dBicubic { .. } => OpTag::Interpolate2dBicubic,
             Self::WindowPartitionShift { .. } => OpTag::WindowPartitionShift,
             Self::WindowAttention { .. } => OpTag::WindowAttention,
+            Self::WindowAttention3d { .. } => OpTag::WindowAttention3d,
             Self::WindowUnpartitionUnshift { .. } => OpTag::WindowUnpartitionUnshift,
             Self::DeformConv2d { .. } => OpTag::DeformConv2d,
             Self::MulSpatialGate => OpTag::MulSpatialGate,
@@ -2012,6 +2064,8 @@ impl OpKind {
             Self::DeltaNet { .. } => OpTag::DeltaNet,
             Self::GdnDecayGate { .. } => OpTag::GdnDecayGate,
             Self::PleGateValue => OpTag::PleGateValue,
+            Self::GatedStreamSum { .. } => OpTag::GatedStreamSum,
+            Self::GatedStreamAdd { .. } => OpTag::GatedStreamAdd,
             Self::QsaIndexMask { .. } => OpTag::QsaIndexMask,
             Self::TimestepEmbedding { .. } => OpTag::TimestepEmbedding,
             Self::Tap { .. } => OpTag::Tap,
@@ -2079,8 +2133,10 @@ impl OpKind {
             | Self::Pad2d { .. }
             | Self::AdaptiveAvgPool2d
             | Self::Interpolate2dBilinear { .. }
+            | Self::Interpolate2dBicubic { .. }
             | Self::WindowPartitionShift { .. }
             | Self::WindowAttention { .. }
+            | Self::WindowAttention3d { .. }
             | Self::WindowUnpartitionUnshift { .. }
             | Self::MulSpatialGate
             | Self::L2NormalizeRows { .. }
@@ -2097,6 +2153,8 @@ impl OpKind {
             | Self::KvAttention { .. }
             | Self::DeltaNet { .. }
             | Self::PleGateValue
+            | Self::GatedStreamSum { .. }
+            | Self::GatedStreamAdd { .. }
             | Self::TimestepEmbedding { .. }
             | Self::Tap { .. } => None,
         }
@@ -2194,6 +2252,7 @@ impl OpKind {
                 router_bias,
                 expert_weights,
                 packed_experts,
+                expert_slots,
                 shared_weights,
                 ..
             } => {
@@ -2201,8 +2260,12 @@ impl OpKind {
                 if let Some(b) = router_bias {
                     out.push(b);
                 }
+                if let Some(slots) = expert_slots {
+                    out.push(&slots.room);
+                }
                 for ew in packed_experts
                     .iter()
+                    .filter(|_| expert_slots.is_none())
                     .chain(expert_weights.iter())
                     .chain(shared_weights.iter())
                 {
@@ -2235,8 +2298,10 @@ impl OpKind {
             | Self::Pad2d { .. }
             | Self::AdaptiveAvgPool2d
             | Self::Interpolate2dBilinear { .. }
+            | Self::Interpolate2dBicubic { .. }
             | Self::WindowPartitionShift { .. }
             | Self::WindowAttention { .. }
+            | Self::WindowAttention3d { .. }
             | Self::WindowUnpartitionUnshift { .. }
             | Self::MulSpatialGate
             | Self::L2NormalizeRows { .. }
@@ -2253,6 +2318,8 @@ impl OpKind {
             | Self::KvAttention { .. }
             | Self::DeltaNet { .. }
             | Self::PleGateValue
+            | Self::GatedStreamSum { .. }
+            | Self::GatedStreamAdd { .. }
             | Self::TimestepEmbedding { .. }
             | Self::Tap { .. } => {}
         }
@@ -2311,8 +2378,10 @@ impl OpKind {
             | Self::BatchNorm2d { .. }
             | Self::AdaptiveAvgPool2d
             | Self::Interpolate2dBilinear { .. }
+            | Self::Interpolate2dBicubic { .. }
             | Self::WindowPartitionShift { .. }
             | Self::WindowAttention { .. }
+            | Self::WindowAttention3d { .. }
             | Self::WindowUnpartitionUnshift { .. }
             | Self::DeformConv2d { .. }
             | Self::MulSpatialGate
@@ -2327,6 +2396,8 @@ impl OpKind {
             | Self::DeltaNet { .. }
             | Self::GdnDecayGate { .. }
             | Self::PleGateValue
+            | Self::GatedStreamSum { .. }
+            | Self::GatedStreamAdd { .. }
             | Self::QsaIndexMask { .. }
             | Self::Conv1d { .. }
             | Self::ConvTranspose1d { .. }
@@ -2943,6 +3014,11 @@ impl CanonicalHasher {
                 out_h,
                 out_w,
                 align_corners,
+            }
+            | OpKind::Interpolate2dBicubic {
+                out_h,
+                out_w,
+                align_corners,
             } => {
                 self.write_usize(*out_h);
                 self.write_usize(*out_w);
@@ -2975,6 +3051,26 @@ impl CanonicalHasher {
                 for &v in &[*num_heads, *h_sp, *w_sp, *hp, *wp, *shift_h, *shift_w] {
                     self.write_usize(v);
                 }
+                self.write_u32(scale.to_bits());
+            }
+            OpKind::WindowAttention3d {
+                tq,
+                tk,
+                height,
+                width,
+                windows,
+                temporal_window,
+                clamp,
+                scale,
+            } => {
+                for &v in &[*tq, *tk, *height, *width, *temporal_window, windows.len()] {
+                    self.write_usize(v);
+                }
+                for &[wh, ww] in windows {
+                    self.write_usize(wh);
+                    self.write_usize(ww);
+                }
+                self.write_u8(u8::from(*clamp));
                 self.write_u32(scale.to_bits());
             }
             OpKind::WindowUnpartitionUnshift {
@@ -3046,6 +3142,7 @@ impl CanonicalHasher {
                 router_bias,
                 expert_weights,
                 packed_experts,
+                expert_slots,
                 shared_weights,
             } => {
                 self.write_usize(*experts);
@@ -3081,6 +3178,11 @@ impl CanonicalHasher {
                     self.write_opt_weight(pe.gate_proj.as_ref());
                     self.write_weight_ref(&pe.up_proj);
                     self.write_weight_ref(&pe.down_proj);
+                }
+                if let Some(slots) = expert_slots {
+                    self.write_u8(2);
+                    self.write_usize(slots.count);
+                    self.write_weight_ref(&slots.room);
                 }
                 self.write_usize(shared_weights.len());
                 for ew in shared_weights {
@@ -3211,6 +3313,9 @@ impl CanonicalHasher {
                 self.write_weight_ref(dt_bias);
             }
             OpKind::PleGateValue => {}
+            OpKind::GatedStreamSum { scale } | OpKind::GatedStreamAdd { scale } => {
+                self.write_u32(scale.to_bits());
+            }
             OpKind::QsaIndexMask {
                 n_idx_heads,
                 idx_dim,
@@ -3428,6 +3533,51 @@ impl OpGraph {
     /// Look up an [`OpNode`] by [`NodeId`].
     pub fn node(&self, id: NodeId) -> Option<&OpNode> {
         self.nodes.get(id.index())
+    }
+
+    /// Keeps `count` experts of every mixture on the card and the others in page-locked RAM. A mixture of no more than
+    /// `count` stays whole.
+    pub fn with_expert_slots(mut self, count: usize) -> Result<Self, GraphError> {
+        let mut rooms = BTreeMap::new();
+        for node in &mut self.nodes {
+            let OpKind::Moe { experts, top_k, hidden, act, packed_experts, expert_slots, .. } = &mut node.op else {
+                continue;
+            };
+            if count >= *experts {
+                continue;
+            }
+            let slots = ExpertSlots::new(count, *experts, *top_k, *hidden, *act, packed_experts.as_ref())
+                .map_err(|reason| GraphError::InvalidTensor { context: node.name.clone(), reason })?;
+            for w in packed_experts.iter().flat_map(|w| [w.gate_proj.as_ref(), Some(&w.up_proj), Some(&w.down_proj)]) {
+                rooms.extend(w.map(|w| (w.scoped_cache_key(), slots.room.clone())));
+            }
+            *expert_slots = Some(slots);
+        }
+        let swap = |weights: &mut Vec<WeightRef>| {
+            let swapped = std::mem::take(weights).into_iter().map(|w| {
+                let w = rooms.get(&w.scoped_cache_key()).cloned().unwrap_or(w);
+                (w.scoped_cache_key(), w)
+            });
+            *weights = swapped.collect::<BTreeMap<_, _>>().into_values().collect();
+            weights.iter().fold(0u64, |sum, w| sum.saturating_add(w.bytes))
+        };
+        self.pinned_weight_bytes = swap(&mut self.pinned_weights);
+        for block in &mut self.blocks {
+            block.weight_bytes = swap(&mut block.weights);
+        }
+        self.fingerprint = self.compute_fingerprint();
+        Ok(self)
+    }
+
+    /// The mixtures that keep only some experts on the card, by the key of their room there: slots, weights, experts.
+    pub(crate) fn expert_rooms(&self) -> BTreeMap<(String, String), (&ExpertSlots, &MoeExpertWeights, usize)> {
+        let rooms = self.nodes.iter().filter_map(|node| match &node.op {
+            OpKind::Moe { experts, packed_experts: Some(w), expert_slots: Some(slots), .. } => {
+                Some((slots.room.scoped_cache_key(), (slots, w, *experts)))
+            }
+            _ => None,
+        });
+        rooms.collect()
     }
 
     /// Total deduplicated weight bytes across all blocks.

@@ -431,6 +431,10 @@ pub(super) async fn patch(
         if !fields.is_empty() {
             (patched.fields, patched.heads) = folder.reading_document(|written, heads| (came(written), heads)).map_err(Refusal)?;
         }
+        // With a function taken away, its chat does no more with it.
+        if asked.fields.contains_key(super::functions::FIELD) {
+            super::chat_work::go_on(&api, &project);
+        }
         Ok(Json(patched))
     }).await
 }

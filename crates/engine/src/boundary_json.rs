@@ -8,7 +8,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Value, serde_json::Error> {
     serde_json::from_slice::<Unique>(bytes).map(|value| value.0)
 }
 
-/// A value's exact JSON: keys sorted (serde_json's map is ordered) and every number as parsed.
+/// A value's exact JSON: keys in the order they came, which a language model answers in, and every number as parsed.
 /// JCS routes numbers through f64, which merges distinct seeds above 2^53.
 pub(crate) fn exact(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).expect("a JSON value serializes")

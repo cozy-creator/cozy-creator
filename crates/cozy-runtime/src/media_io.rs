@@ -620,7 +620,7 @@ pub(crate) fn query_engine_free_vram(engine: &Engine) -> Option<u64> {
 
 /// Stage 1 non-evicting GPU ephemera trim prior to VAE decode: releases scratch slabs,
 /// CUDA Graph mempool, and completed/idle `varena` working slabs while preserving ALL resident
-/// DiT VMM weight pages and captured `StepGraph`s (`graph_scratch_generation`).
+/// DiT VMM weight pages and captured CUDA graphs (`graph_scratch_generation`).
 pub(crate) fn release_engine_ephemera_only(engine: &Engine) {
     engine.release_ephemeral_buffers();
     let _ = engine.trim_device_graph_mempool();
@@ -735,6 +735,7 @@ mod tests {
                 digest: digest_ref.clone(),
                 length: ppm.len() as u64,
                 order: 0,
+                ..executor_api::InputFile::default()
             },
         );
         let staged = StagedInputs::from_invoke(&invoke_inputs);

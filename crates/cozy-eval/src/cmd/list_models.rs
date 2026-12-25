@@ -6,10 +6,10 @@ use cozy_eval::{EvalError, Result};
 
 #[derive(Debug, Args)]
 pub(crate) struct ListModelsArgs {
-    /// Include non-primary turbo/base and 80 GB class variant aliases.
+    /// Include non-primary entrypoint variants (`-turbo`, `-base`).
     #[arg(long)]
     all: bool,
-    /// Optional modality filter (`image` or `video`).
+    /// Optional modality filter (`image`, `video`, or `text`).
     #[arg(long)]
     modality: Option<String>,
     /// Emit machine-readable JSON.
@@ -23,9 +23,10 @@ impl ListModelsArgs {
             None | Some("") => None,
             Some(m) if m.eq_ignore_ascii_case("image") => Some(ModelModality::Image),
             Some(m) if m.eq_ignore_ascii_case("video") => Some(ModelModality::Video),
+            Some(m) if m.eq_ignore_ascii_case("text") => Some(ModelModality::Text),
             Some(other) => {
                 return Err(EvalError::Config(format!(
-                    "unknown --modality `{other}` (expected: image, video)"
+                    "unknown --modality `{other}` (expected: image, video, text)"
                 )));
             }
         };

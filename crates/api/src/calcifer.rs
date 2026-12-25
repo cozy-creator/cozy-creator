@@ -237,9 +237,6 @@ pub struct RunRequest {
     /// Keep all outputs of this run on its executing machine without downloading them locally (`--stays`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stays: bool,
-    /// Prompt enhancer choice (`"auto"`, `"native"`, `"qwen4"`, `"off"`, or explicit model ref; Owner decision 2026-12-18).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rewriter: Option<String>,
     /// Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
@@ -482,6 +479,10 @@ pub struct Run {
     pub machine_number: Option<u64>,
     pub kind: Kind,
     pub target: String,
+    /// Single-authority human-readable model/tool display label computed once in Calcifer
+    /// (consulting built-ins and installed `.wasm` packages). Empty for redacted outsider runs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_label: String,
     pub hub: String,
     pub machine: Option<String>,
     /// The name of the project its outputs land in; none for what is no person's run.
@@ -590,6 +591,7 @@ impl Run {
             machine_number: self.machine_number,
             kind: self.kind,
             target: String::new(),
+            display_label: String::new(),
             hub: String::new(),
             machine: self.machine.clone(),
             project: None,
@@ -1196,8 +1198,8 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         byte_offset: Option<u64>,
     },
-    /// What a model thinks before it answers, live and appended as `output_text.delta` is, but never part of the answer: no record
-    /// or result holds it. `byte_offset` counts the thinking alone.
+    /// What a model thinks before it answers, live and appended as `output_text.delta` is, but never part of the answer: once its
+    /// run ended no record or result holds it, but beside the calls it led to. `byte_offset` counts the thinking alone.
     #[serde(rename = "reasoning_text.delta")]
     ReasoningTextDelta {
         attempt: u32,
@@ -1797,6 +1799,10 @@ pub struct Readied {
     /// Human-readable label for what is being preloaded (e.g. `Qwen-4`, or a model/package name).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+    /// Single-authority human-readable display label computed once in Calcifer
+    /// (consulting built-ins, installed `.wasm` packages, and component roles).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_label: String,
     /// Model repository slug being preloaded, when known (e.g. `openuncensored/qwen4-35b-a3b-uncensored`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
@@ -1888,6 +1894,10 @@ pub struct Operation {
     /// Human-readable label for a speculative preload (e.g. `Qwen-4`, or a model/package name).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+    /// Single-authority human-readable display label computed once in Calcifer
+    /// (consulting built-ins, installed `.wasm` packages, and component roles).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_label: String,
 }
 
 /// A run a machine holds for this controller, beside this controller's record of it.
@@ -1928,6 +1938,9 @@ pub struct ClientRun {
     /// `<package>/<function>`; empty: an encrypted project's.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub function: String,
+    /// Single-authority human-readable display label computed once in Calcifer; empty for encrypted runs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_label: String,
     /// The computer that sent it, as it names itself; empty: unnamed.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub client: String,
