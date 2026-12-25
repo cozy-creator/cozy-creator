@@ -2375,8 +2375,8 @@ impl Engine {
             return Ok(record);
         }
         let record = match self.write_cancel(&key) {
-            Some(canceled) => Ok(canceled),
-            None => self.write_preparation_end(id, outcome).inspect(|record| self.ended(record)),
+            Ok(Some(canceled)) => Ok(canceled),
+            _ => self.write_preparation_end(id, outcome).inspect(|record| self.ended(record)),
         };
         self.end_observation(id);
         record
@@ -2902,7 +2902,7 @@ impl Engine {
     {
         let active_scope = self.current_vault_scope();
         let key = RunKey::new(active_scope.clone(), id);
-        if self.write_cancel(&key).is_some() {
+        if self.write_cancel(&key)?.is_some() {
             return Ok(false);
         }
         let mut owned = self.owned.lock();
@@ -3140,11 +3140,11 @@ impl Engine {
     }
 
     /// Writes the cancel that run `key`'s record couldn't take as it was asked for, if it can now. Answers the run as that left it.
-    pub(crate) fn write_cancel(&self, key: &RunKey) -> Option<Execution> {
-        let actor = self.cancels.lock().unwrap().get(key).cloned()?;
-        let canceled = self.cancel(&key.id, &actor).ok()?;
+    pub(crate) fn write_cancel(&self, key: &RunKey) -> io::Result<Option<Execution>> {
+        let Some(actor) = self.cancels.lock().unwrap().get(key).cloned() else { return Ok(None) };
+        let canceled = self.cancel(&key.id, &actor)?;
         self.cancels.lock().unwrap().remove(key);
-        Some(canceled)
+        Ok(Some(canceled))
     }
 
     /// Return a cooperative [`Cancel`] (`Stop`) for run `id` that triggers immediately if the run
@@ -3966,7 +3966,7 @@ impl Engine {
 
     /// How run `key` ended and its processes still to end: as it was kept, whatever failed after, else as given.
     fn ended_as(&self, key: &RunKey, outcome: Outcome, processes: Vec<Birth>) -> (Outcome, Vec<Birth>) {
-        let canceled = self.write_cancel(key).is_some();
+        let canceled = matches!(self.write_cancel(key), Ok(Some(_)));
         let kept = self.unwritten_ends.lock().unwrap().get(key).cloned();
         match kept.unwrap_or_else(|| (self.of_a_folder(key, false, self.faulted(&key.id, outcome)), processes)) {
             (Outcome::Failed(_), processes) if canceled => (Outcome::Canceled, processes),
@@ -4582,7 +4582,7 @@ impl Engine {
         let canceled: Vec<RunKey> = self.cancels.lock().unwrap().keys().filter(|key| key.scope == scope).cloned().collect();
         // One whose end is kept is canceled as that is written (`write_ends`).
         for key in canceled.iter().filter(|key| !self.owns_key(key) && !self.unwritten_ends.lock().unwrap().contains_key(key)) {
-            self.write_cancel(key);
+            let _ = self.write_cancel(key);
         }
         let (mut changed, mut failed) = self.write_ends(true);
         let mut settled = vec![];
@@ -4650,7 +4650,7 @@ impl Engine {
             }
             let written = record.and_then(|record| match record.state {
                 // As `ended_as` does for one that had started.
-                State::Queued if self.write_cancel(&key).is_some() => {
+                State::Queued if matches!(self.write_cancel(&key), Ok(Some(_))) => {
                     self.unwritten_ends.lock().unwrap().remove(&key);
                     Ok(true)
                 }

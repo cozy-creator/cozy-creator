@@ -11325,18 +11325,24 @@ mod option_b_pool_tests {
         machine.comes_to(&first, State::Running);
         let storage = machine.project("project");
         let run = machine.asks_in(&storage, "private").unwrap();
-        let is_in_line = |is: bool| {
+        let in_line = || machine.service.job(&engine.run_key(&run)).is_some();
+        let comes = |what: &str, done: &dyn Fn() -> bool| {
             let until = Instant::now() + std::time::Duration::from_secs(10);
-            while machine.service.job(&engine.run_key(&run)).is_some() != is {
-                assert!(Instant::now() < until, "in line should be {is}");
+            while !done() {
+                assert!(Instant::now() < until, "{what}");
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         };
-        is_in_line(true);
+        // Then nothing is being written, and its record stays readable without the folder.
+        comes("it isn't said to wait", &|| in_line() && engine.get(&run).unwrap().waiting.is_some());
         let elsewhere = machine.dir.path().join("elsewhere");
         fs::rename(&storage.view_root, &elsewhere).unwrap();
         engine.cancel_unread("u", &storage.project_id, "private").unwrap();
-        is_in_line(false);
+        comes("it stays in line", &|| !in_line());
+        let passes = engine.activity_epoch();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let passes = engine.activity_epoch() - passes;
+        assert!(passes < 5 && !in_line(), "it was handed on again, or tried over and over: {passes}");
         fs::rename(&elsewhere, &storage.view_root).unwrap();
         drop(answer);
         machine.comes_to(&first, State::Completed);
