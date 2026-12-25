@@ -25,8 +25,11 @@ pub struct Durable {
     /// `(flushed_commit, wal_dir_synced)`: held while flushing, so one flush runs at a time.
     flushed: Mutex<(u64, bool)>,
     syncs: AtomicU64,
-    /// How long the log was as it was last flushed, for the test that cuts the power: true until the log starts over from its beginning.
+    /// How long a log without `log` was as it was last flushed, true until it starts over from its beginning.
     flushed_bytes: AtomicU64,
+    /// The log that its database's connections have open (`sealed::flushed_by`).
+    #[cfg(feature = "sqlite")]
+    log: Mutex<Option<std::sync::Arc<super::log::Log>>>,
 }
 
 impl Durable {
@@ -42,6 +45,8 @@ impl Durable {
             flushed: Mutex::new((0, false)),
             syncs: AtomicU64::new(0),
             flushed_bytes: AtomicU64::new(0),
+            #[cfg(feature = "sqlite")]
+            log: Mutex::default(),
         }
     }
 
@@ -81,12 +86,51 @@ impl Durable {
     }
 
     /// The newest commit, under the writer lock, its connection having made `changes` in all: numbered now if any came since the last
-    /// number, whoever made them. So a step that wrote nothing waits only for what isn't on disk yet.
+    /// number, whoever made them. So a step that wrote nothing waits only for what isn't on disk yet, also after a flush that failed.
     pub fn committed_at(&self, changes: u64) -> u64 {
         if self.changes.swap(changes, Ordering::AcqRel) == changes {
             return self.committed.load(Ordering::Acquire);
         }
         self.committed()
+    }
+
+    /// The last commit, if it isn't known to be on disk.
+    pub fn owes(&self) -> Option<u64> {
+        let last = self.committed.load(Ordering::Acquire);
+        (self.flushes() && self.lock_flushed().0 < last).then_some(last)
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub(super) fn of(&self, log: Option<std::sync::Arc<super::log::Log>>) {
+        *self.log.lock().unwrap_or_else(|e| e.into_inner()) = log;
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn log(&self) -> Option<std::sync::Arc<super::log::Log>> {
+        self.log.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Why its database takes no save, if the disk refused a part of its log (`log`).
+    #[cfg(feature = "sqlite")]
+    pub fn refused(&self) -> Option<io::Error> {
+        self.log()?.refused()
+    }
+
+    /// Flushes the log through the one file that is asked for every error of it. False if no connection has it open.
+    fn settled(&self) -> io::Result<bool> {
+        #[cfg(feature = "sqlite")]
+        if let Some(log) = self.log() {
+            return super::sealed::settle(&log, &self.db);
+        }
+        Ok(false)
+    }
+
+    fn sync_folder(&self) -> io::Result<()> {
+        let folder = self.wal.parent().filter(|p| !p.as_os_str().is_empty());
+        folder.map_or(Ok(()), sync_dir).map_err(|e| match e {
+            crate::Error::Io { source, .. } => source,
+            other => io::Error::other(other.to_string()),
+        })
     }
 
     /// Returns once `commit` is on disk: covered by a flush already made, or by one made now of
@@ -100,18 +144,19 @@ impl Durable {
             return Ok(());
         }
         let covers = self.committed.load(Ordering::Acquire);
-        match OpenOptions::new().write(true).open(&self.wal) {
-            Ok(file) => {
+        let logged = match self.settled()? {
+            true => Ok(()),
+            false => OpenOptions::new().write(true).open(&self.wal).and_then(|file| {
                 let length = file.metadata()?.len();
                 file.sync_data()?;
                 self.flushed_bytes.store(length, Ordering::Release);
+                Ok(())
+            }),
+        };
+        match logged {
+            Ok(()) => {
                 if !state.1 {
-                    if let Some(parent) = self.wal.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        sync_dir(parent).map_err(|e| match e {
-                            crate::Error::Io { source, .. } => source,
-                            other => io::Error::other(other.to_string()),
-                        })?;
-                    }
+                    self.sync_folder()?;
                     state.1 = true;
                 }
             }
@@ -133,8 +178,12 @@ impl Durable {
         self.syncs.load(Ordering::Acquire)
     }
 
-    /// How much of the log a power loss now is sure to leave.
+    /// How much of the log a power loss now is sure to leave, for the test that cuts the power.
     pub fn flushed_bytes(&self) -> u64 {
+        #[cfg(feature = "sqlite")]
+        if let Some(log) = self.log() {
+            return log.sure();
+        }
         self.flushed_bytes.load(Ordering::Acquire)
     }
 
