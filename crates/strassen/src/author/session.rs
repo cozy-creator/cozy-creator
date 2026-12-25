@@ -1347,7 +1347,12 @@ impl AuthorSession {
 
     /// Experts leave the card before any of these tensors of the running request.
     pub(crate) fn experts_make_way_for(&mut self, tensors: impl Iterator<Item = u64>) {
-        self.backend.running = tensors.filter(|_| self.expert_fit.resident).collect();
+        let fit = &self.expert_fit;
+        self.backend.running = tensors.filter(|_| fit.resident).collect();
+        #[cfg(feature = "cuda")]
+        {
+            self.backend.experts_streamed = !fit.resident && !fit.layers.is_empty();
+        }
     }
 
     /// Makes the room that the choice of slots counts on.
@@ -1359,6 +1364,7 @@ impl AuthorSession {
         {
             let kept = fit.kept();
             let layers = kept.iter().map(|(layer, slots)| (&layer.weights, layer.experts, slots.as_ref()));
+            self.backend.experts_streamed = !fit.resident;
             self.backend.keep_experts(layers);
         }
         let (took_ms, slots, state) = (started.elapsed().as_millis() as u64, fit.slots, fit.state());
