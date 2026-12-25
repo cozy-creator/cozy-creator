@@ -137,9 +137,9 @@ fn going<'a>(board: &'a Board, walk: &'a folder::WalkFile) -> impl Iterator<Item
     })
 }
 
-/// Whether two takes are of the same box, as it was then, asked the same way, and read the same takes. `b`, with no seed asked, goes on with
-/// the one its box failed with (`tried`), as `a` may be doing already: a retry names it (cl-1573).
-fn same(a: &Take, b: &Take, tried: Option<u64>) -> bool {
+/// Whether two takes are of the same box, as it was then, asked the same way, and read the same takes. `b`, with no seed asked, renders with
+/// `own`, as `a` may be doing already: a retry names its seed (cl-1573).
+fn same(a: &Take, b: &Take, own: Option<u64>) -> bool {
     let rewriter = |take: &Take| take.rewriter.as_deref().map(EnhancerMode::parse_lenient);
     a.asset == b.asset
         && a.asked_as == b.asked_as
@@ -147,7 +147,7 @@ fn same(a: &Take, b: &Take, tried: Option<u64>) -> bool {
         && a.approve == b.approve
         && a.pickup == b.pickup
         && a.chat == b.chat
-        && (a.seed == b.seed || b.seed.is_none() && a.seed == tried)
+        && (a.seed == b.seed || b.seed.is_none() && a.seed == own)
         && rewriter(a) == rewriter(b)
         && a.no_enhance == b.no_enhance
         && a.verify_plan == b.verify_plan
@@ -163,12 +163,14 @@ pub(super) fn answers<'a>(ask: &mut Ask, doc: &Doc, lock: &Lock, mut going: Vec<
     let mut through: Vec<BTreeSet<String>> = vec![BTreeSet::new(); doc.assets.len()];
     for &i in &doc.order {
         let reads: BTreeSet<String> = doc.upstream[i].iter().flat_map(|&read| &through[read]).cloned().collect();
-        let tried = lock.asset(&doc.assets[i].name).and_then(|held| held.tried.as_ref()).map(|tried| tried.seed);
+        // The seed its box names, else the one it failed with.
+        let tried = || lock.asset(&doc.assets[i].name)?.tried.as_ref().map(|tried| tried.seed);
+        let seed = doc.inputs_of(i).get("seed").and_then(Value::as_u64).or_else(tried);
         let (mut own, mut approving) = (BTreeSet::new(), false);
         for take in ask.takes.iter_mut().filter(|take| take.asset == doc.assets[i].name) {
             take.reads.clone_from(&reads);
             approving |= take.approve;
-            let held = going.iter().position(|held| same(held, take, tried)).map(|at| going.remove(at));
+            let held = going.iter().position(|held| same(held, take, seed)).map(|at| going.remove(at));
             own.insert(held.unwrap_or(&*take).key.clone());
             found.extend(held.map(|held| (take.key.clone(), held)));
         }

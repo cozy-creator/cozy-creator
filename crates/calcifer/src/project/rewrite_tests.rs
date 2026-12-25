@@ -796,6 +796,25 @@ fn a_take_asked_again_has_its_own_seed() {
     });
 }
 
+/// `cozy render` of a box with a seed of its own joins a retry of that seed, and of no other.
+#[test]
+fn a_box_with_its_own_seed_joins_only_a_retry_of_that_one() {
+    deep(async {
+        for (seed, added) in [(101, 1), (5, 0)] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            project.folder.set_machines(&["rental".into()]).unwrap();
+            applied(&api, &project, json!({TOOL: {"prompt": WORDS, "seed": 5}, "rewriter": "off"})).await;
+            let take = asked(&api, &project, json!({"seeds": [seed]})).await.unwrap().takes.remove(0);
+            let run = fails(&api, &project, &take).await;
+            let (id, key) = (Path((project.id.clone(), run.to_string())), crate::api::IdempotencyKey("again".into()));
+            let _ = super::retry(State(api.clone()), id, key).await.map_err(|refusal| refusal.0).unwrap();
+            assert_eq!(asked(&api, &project, json!({"on": []})).await.unwrap().added, added, "a retry with seed {seed}");
+            api.down().await.unwrap();
+        }
+    });
+}
+
 /// An older build numbered a take as it was sent, in its walk alone. What it left on its way or queued has a number no other take gets.
 #[test]
 fn takes_an_older_build_left_have_numbers_of_their_own() {

@@ -2921,7 +2921,7 @@ export class CanvasStore {
     const versions = asset.prefixes?.length ? asset.prefixes : [{ number: 1, prefix: "", main: from }]
     const key = rec.localName
     const { viewed } = rec.ui
-    const next = Math.max(asset.last_number, 1) + 1
+    const next = Math.max(projectNodeTakes(rec).highestNumber, 1) + 1
     const cut: Cut = { of: number ?? shownOf(rec)?.number ?? 1, path: from.path, rect }
     const main = { ...from, ...size, display_aspect: undefined, run: undefined, absent: true, cut }
     const edit = this.step(`Cropped ${key}`, [key])
