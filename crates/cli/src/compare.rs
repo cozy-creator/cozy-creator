@@ -218,7 +218,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             output::warn(warning);
         }
         let url = result["url"].as_str().expect("comparison URL");
-        if let Err(why) = open::open_browser(url).await {
+        if let Err(why) = open::open_browser(ctx, url).await {
             output::warn(&format!(
                 "Could not open a private browser window ({why}). Open the link in one."
             ));

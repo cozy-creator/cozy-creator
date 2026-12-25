@@ -152,7 +152,10 @@ Write objects: each verified object gets a TensorFS object root (`roots/objects/
 before its Write is acknowledged, and a run's references (`run_objects`: its inputs, tree members
 and local source; a parent's adopted child results) commit with its acceptance. A project's run
 keeps this bookkeeping (uploads, uses, run objects, held memos) and its journal payloads in `<view>/.vault-machine/objects.sqlite3`,
-opened once, under its verified scope, and closed with it; the machine journal holds only unscoped runs'. Earlier builds kept
+opened once, under its verified scope, and closed with it; the machine journal holds only unscoped runs'. Any program may read that file at any time. While
+the project has an unfinished run here, the machine keeps SQLite's lock on writing to it (`sealed::keep`), so that no program comes between
+a run and its records; others may write again once the last run has ended and its outcome is written. If one writes as a run is sent, or as a project with
+unfinished runs is opened, that is refused as `file_held`, for this project only, and asked again. Earlier builds kept
 each payload in a file, `.vault-machine/journal/<id>.blob`: those move in when the engine is first asked for
 something of the project (a run, not an unlock), before that request takes the machine journal's lock, and an earlier build can't read
 them after that. One that can't be read or decoded stays where it is, named in the engine's log, and costs only the record that names it. `Objects::sweep`

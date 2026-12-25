@@ -1822,6 +1822,12 @@ impl GpuMemoryManager {
         live_driver_free.map_or(cap_remaining, |df| cap_remaining.min(df))
     }
 
+    /// What has to be given back before `bytes` more fit, within the cap and beside what other programs hold.
+    pub fn shortfall_bytes(&self, bytes: usize) -> usize {
+        let free = self.free_bytes();
+        self.cap_shortfall_bytes(bytes).max(bytes.saturating_sub(free))
+    }
+
     /// Ensure at least `min_free_bytes` are available under `min(driver_free, cap_remaining)`:
     /// always obeys `vram_cap_bytes` (`var-048`) and reclaims only the exact aligned shortfall
     /// needed (never bypassing the cap via raw NVML free memory alone).
@@ -1884,9 +1890,14 @@ impl GpuMemoryManager {
         self.hooks.register_weak(hook, priority)
     }
 
-    /// Advisory reclaimable bytes across registered hooks.
-    pub fn hook_reclaimable_bytes(&self) -> usize {
-        self.hooks.total_reclaimable_bytes()
+    /// What stays on the card when `owner_id` needs it: all that is mapped, less what is freed already and what the
+    /// hooks of other owners would give back.
+    pub fn bytes_in_use_for(&self, owner_id: Option<u64>) -> usize {
+        let pool = self.persistent_stats();
+        let freed = pool.idle_mapped_bytes.saturating_add(pool.pending_fence_bytes);
+        self.tracked_resident_bytes()
+            .saturating_sub(freed)
+            .saturating_sub(self.hooks.reclaimable_bytes_beside(owner_id))
     }
 
     /// Create a scoped [`OwnerHandle`] for creating and demoting one model's `WeightRegion`s.
