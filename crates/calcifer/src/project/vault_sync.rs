@@ -749,6 +749,18 @@ pub(crate) async fn sync_project_dir(
     sync_project_dir_with_gate(Project::Plain(keybag_bytes, None), view_dir, keys, machine_name, client).await
 }
 
+/// Changes what the project remembers of its copy on `machine_name`.
+async fn remember(gate_root: Option<&FsPath>, view_dir: &FsPath, machine_name: &str, change: impl FnOnce(&mut PeerSyncCursor)) -> Result<(), Error> {
+    let _read = admit_opt(gate_root).await?;
+    db::update_sync_meta(&view_dir.join(db::DB), |existing| {
+        let mut store = parse_sync_meta(existing);
+        if let Some(cursor) = store.peers.get_mut(machine_name) {
+            change(cursor);
+        }
+        serde_json::to_string(&store).map_err(|e| Error::internal("vault_sync_meta", e.to_string()))
+    })
+}
+
 /// The tag of the copy's keybag, for a rotation to name. It replaces only a passphrase and recovery secret this project's own came
 /// after, as [`publish_keybag`] does: any other stays, and is remembered, so that one set here from then on replaces it.
 async fn replaced_keybag(
@@ -771,19 +783,12 @@ async fn replaced_keybag(
     let (named, set) = match (keys.passphrase == VaultCopyKey::Different, keys.recovery == VaultCopyKey::Different) {
         (false, false) => return Ok(tag),
         _ if !meta.peers.contains_key(machine_name) => return Err(other_key(machine_name)),
-        (true, false) => ("a passphrase", "a new passphrase here (cozy vault passphrase)"),
-        (false, true) => ("a recovery secret", "a new recovery secret here (cozy vault recovery)"),
-        (true, true) => ("a passphrase and a recovery secret", "a new passphrase and a new recovery secret here (cozy vault passphrase, cozy vault recovery)"),
+        (true, false) => ("passphrase", "a new passphrase here (cozy vault passphrase)"),
+        (false, true) => ("recovery secret", "a new recovery secret here (cozy vault recovery)"),
+        (true, true) => ("passphrase and recovery secret", "a new passphrase and a new recovery secret here (cozy vault passphrase, cozy vault recovery)"),
     };
-    let _read = admit_opt(gate_root).await?;
-    db::update_sync_meta(&view_dir.join(db::DB), |existing| {
-        let mut store = parse_sync_meta(existing);
-        if let Some(cursor) = store.peers.get_mut(machine_name) {
-            cursor.keybag = Some(held);
-        }
-        serde_json::to_string(&store).map_err(|e| Error::internal("vault_sync_meta", e.to_string()))
-    })?;
-    Err(Error::conflict("vault_copy_keys", format!("The copy on {machine_name} has {named} set on another computer. Nothing was sent, and the copy still opens as it did."))
+    remember(gate_root, view_dir, machine_name, |cursor| cursor.keybag = Some(held)).await?;
+    Err(Error::conflict("vault_copy_keys", format!("The copy on {machine_name} has a different {named}, and Cozy can't tell whether it's newer. Nothing was sent, and the copy still opens as it did."))
         .remedy(format!("To replace it, set {set}, then sync again.")))
 }
 
@@ -893,6 +898,10 @@ async fn sync_project_dir_with_gate(
         .cloned()
         .unwrap_or_default();
 
+    // An earlier `project.db` was put back while a sync ran, which then kept its place in it: that names edits this one lacks.
+    if !snapshot.doc.has(&cursor.synced_heads) {
+        cursor = PeerSyncCursor::default();
+    }
     // The peer's store may have been replaced, or an older copy of it put back, and another computer may have synced to it since:
     // the entry this one stopped at isn't there then.
     let stopped_at = if (1..=remote_latest_seq).contains(&cursor.last_synced_seq) {
@@ -918,6 +927,10 @@ async fn sync_project_dir_with_gate(
             "vault_rotation_pending",
             "This backup has unread edits under the previous keys. Restore and reconcile that generation before rotating.",
         ));
+    }
+    if unknown {
+        // Known from here on: if this rotation is refused, the next try has to find the same log.
+        remember(gate_root, view_dir, machine_name, |cursor| cursor.last_envelope.clone_from(&stopped_at)).await?;
     }
     // A changed passphrase or recovery secret goes first: nothing that stops the rest of this sync holds it back. During a
     // rotation the old keybag and log stay active until every upload has been verified, and the new ones replace both at once.
@@ -949,6 +962,7 @@ async fn sync_project_dir_with_gate(
         }
     }
 
+    let began = cursor.synced_heads.clone();
     let mut had_local_crdt_changes = cursor.heads_changed(&snapshot.doc);
     let mut renamed = vec![];
     let pre_pull_media_digest = media_inventory_digest(&pre_pull_media);
@@ -1047,6 +1061,7 @@ async fn sync_project_dir_with_gate(
                             &pulled_lock_files,
                             pulled_project_code.as_deref(),
                             pulled_project_key.as_deref(),
+                            &began,
                             &merge_cursor,
                             follow,
                         )?;
@@ -1215,7 +1230,7 @@ async fn sync_project_dir_with_gate(
         let expected_id = wire_env.envelope_id.clone();
         let ans = if rotating {
             let rotation = v1::VaultRotation {
-                expected_seq: remote_latest_seq,
+                last_entry: stopped_at,
                 keybag: String::from_utf8(keybag.clone()).map_err(|_| {
                     Error::validation("vault_keybag_invalid", "Invalid portable keybag.")
                 })?,
@@ -1236,10 +1251,12 @@ async fn sync_project_dir_with_gate(
         }
         // Another replica may have appended between our read and our write. Remember
         // our own envelope, but leave the cursor before the unseen entries for retry.
-        if cursor.last_synced_seq.checked_add(1) == Some(ans.seq) {
+        // The copy may have been replaced since it was read: with as many entries, another one is behind this.
+        let same_log = rotating || still_there(client, machine_name, &vault_id, cursor.last_synced_seq, cursor.last_envelope.as_ref()).await?;
+        if same_log && cursor.last_synced_seq.checked_add(1) == Some(ans.seq) {
             cursor.last_synced_seq = ans.seq;
             cursor.last_envelope = Some(ans.envelope_id);
-        } else if ans.seq > cursor.last_synced_seq {
+        } else {
             cursor.applied_envelopes.insert(ans.envelope_id);
         }
         if ans.created {
@@ -1251,6 +1268,8 @@ async fn sync_project_dir_with_gate(
         }
     }
 
+    #[cfg(test)]
+    tests::checkpoint(view_dir, tests::Step::Place).await;
     // 8. Refresh remote usage and atomically merge this peer's sync cursor into `project.db`.
     let final_list = client
         .list_vaults()
@@ -1370,6 +1389,16 @@ struct PulledLog {
     project_key: Option<String>,
 }
 
+/// Whether entry `seq` of the copy's log is still `last`: if the copy was replaced, another is there, or none.
+async fn still_there(client: &Machine, machine_name: &str, vault_id: &str, seq: u64, last: Option<&String>) -> Result<bool, Error> {
+    // Nothing read yet, or a place from before an entry's id was kept with it.
+    if seq == 0 || last.is_none() {
+        return Ok(true);
+    }
+    let log = client.get_vault_log(vault_id, seq - 1, 1).await.map_err(|err| translate_peer_error(machine_name, err))?;
+    Ok(log.entries.last().map(|entry| &entry.envelope.envelope_id) == last)
+}
+
 /// Replay in peer sequence order for both sync and clone. The caller persists
 /// this provisional cursor only after the document and media have been applied.
 async fn pull_log(
@@ -1394,6 +1423,7 @@ async fn pull_log(
     let mut project_code = None;
     let mut project_key = None;
     loop {
+        let (follows, last) = (after, cursor.last_envelope.clone());
         let batch = match client.get_vault_log(&vault_id, after, limit).await {
             // Each entry lists all of the project's files, so an answer may be too large with fewer than were asked for.
             Err(machine_client::Error::Answer(_)) if limit > 1 => {
@@ -1402,6 +1432,9 @@ async fn pull_log(
             }
             batch => batch.map_err(|err| translate_peer_error(machine_name, err))?,
         };
+        if !still_there(client, machine_name, &vault_id, follows, last.as_ref()).await? {
+            return Err(Error::conflict("vault_copy_replaced", format!("The copy on {machine_name} was replaced while it was being read. Nothing was taken from it.")).remedy("Sync again."));
+        }
         if batch.entries.len() > LOG_PAGE_LIMIT as usize {
             return Err(Error::conflict(
                 "vault_log_page_too_large",
@@ -1505,6 +1538,8 @@ async fn pull_log(
             }
             break;
         }
+        #[cfg(test)]
+        tests::checkpoint(FsPath::new(&vault_id), tests::Step::Part).await;
     }
 
     cursor.last_synced_seq = after;

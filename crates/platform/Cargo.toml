@@ -86,6 +86,11 @@ windows-sys = { workspace = true, features = [
 tempfile.workspace = true
 
 [[test]]
+name = "closing"
+path = "tests/closing.rs"
+required-features = ["sqlite"]
+
+[[test]]
 name = "ends_with_this_process"
 path = "tests/ends_with_this_process.rs"
 required-features = ["seams-core"]

@@ -187,7 +187,7 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, digest: &str, mut ask: Ru
             if let Some(after) = &after {
                 calcifer.plan(project.as_deref(), key, after)?;
             }
-            let submitted = calcifer.submit_under(key, digest, *submit, crate::store::Task::of_job(&ask.target)).await;
+            let submitted = calcifer.submit_under(key, digest, *submit, crate::store::Task::of_job(&ask.target), None).await;
             if submitted.is_err() && after.is_some() {
                 calcifer.unplan(project.as_deref(), key);
             }

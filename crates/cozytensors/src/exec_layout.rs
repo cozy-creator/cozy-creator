@@ -6,6 +6,8 @@
 //! `scale_layout="cublas_128x4"`) or compressed-tensors reciprocal NVFP4
 //! (`global_scale="divide"`) — are loudly refused instead of silently corrupting inference.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::format::{Body, Dtype, Encoding, Error, Header, Metadata, Part, Result, Tensor, Value};
 
 /// Valid ConvRot power-of-four block sizes (`H_B`, `cozytensors/1` spec §6).
@@ -259,6 +261,57 @@ impl ExecLayout {
         Ok(layout)
     }
 
+    /// The zeroed bytes a `cozytensors/2` header reserves after `tensor`'s blocks (0 for all but `ggml.*`), once it is
+    /// checked as [`Self::validate_canonical_v2`] does. A tensor in an encoding of none of these layouts is held as its
+    /// source has it (spec §12.4) and reserves nothing.
+    pub fn reserved_tail_v2(tensor: &Tensor) -> Result<u64> {
+        if matches!(&tensor.body, Body::Encoded { encoding, .. } if !Self::computes(&encoding.scheme)) {
+            return Ok(0);
+        }
+        Ok(match Self::validate_canonical_v2(tensor)? {
+            Self::Ggml(_) => Self::ggml_placement(tensor)?.zeroed_tail_bytes,
+            _ => 0,
+        })
+    }
+
+    /// The encodings kernels compute with. The Hub chooses only among these by itself: TensorFS writes them into
+    /// `selection.json`, which it reads.
+    pub fn schemes() -> impl Iterator<Item = &'static str> {
+        ["int8.convrot", "fp8.rowwise", "fp8.tensorwise", "nvfp4", "svdq.nvfp4", "w4a8.convrot"].into_iter()
+            .chain(GgmlQuant::ALL.iter().map(|quant| quant.scheme_name()))
+    }
+
+    /// Whether kernels compute with `scheme`.
+    pub fn computes(scheme: &str) -> bool {
+        Self::schemes().any(|known| known == scheme)
+    }
+
+    /// By part, the encodings of `header` that no kernel computes with, as a person knows them: `ggml.q3_k` is a GGUF's Q3_K.
+    pub fn foreign(header: &Header) -> BTreeMap<String, BTreeSet<String>> {
+        let mut foreign = BTreeMap::<String, BTreeSet<String>>::new();
+        for (part, tensor) in header.tensors() {
+            if let Body::Encoded { encoding, .. } = &tensor.body && !Self::computes(&encoding.scheme) {
+                foreign.entry(part.to_owned()).or_default().insert(Self::shown(&encoding.scheme));
+            }
+        }
+        foreign
+    }
+
+    /// Why a model of `parts` parts can't run, `foreign` (as [`Self::foreign`]) being in it.
+    pub fn cant_run(foreign: &BTreeMap<String, BTreeSet<String>>, parts: usize) -> String {
+        let stored = |(part, encodings): (&String, &BTreeSet<String>)| {
+            format!("its {part} is stored as {}", encodings.iter().map(String::as_str).collect::<Vec<_>>().join(" and "))
+        };
+        let stored: Vec<String> = foreign.iter().map(stored).collect();
+        let whole = if parts > 1 { " A model opens only when all its parts can run, also those this run doesn't use." } else { "" };
+        format!("{}, which this version of Cozy can't compute with.{whole}", stored.join(", "))
+    }
+
+    /// `scheme` as a person knows it.
+    pub fn shown(scheme: &str) -> String {
+        scheme.strip_prefix("ggml.").map_or_else(|| scheme.to_owned(), str::to_uppercase)
+    }
+
     /// Validate that `tensor` conforms strictly to one of the closed canonical execution layouts.
     ///
     /// Loudly refuses:
@@ -328,7 +381,8 @@ impl ExecLayout {
                     return Ok(Self::Ggml(quant));
                 }
                 Err(Error::Decode(format!(
-                    "tensor {tensor_key:?}: unsupported or non-canonical execution scheme {other:?}"
+                    "tensor {tensor_key:?} is stored as {other}, which this version of Cozy can't run. Take the model in \
+                     another precision; of GGUF files, Q8_0, Q6_K, Q5_K and Q4_K run"
                 )))
             }
         }

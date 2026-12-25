@@ -202,21 +202,31 @@ impl Drop for Updating {
 
 /// Holds new runs (accepted, queued) while an update waits for the runs in flight, then closes
 /// admission while it replaces the service. Dropping it (a failed activation) lets them start.
-pub(crate) struct Activation(Arc<Lifecycle>);
+pub(crate) struct Activation {
+    lifecycle: Arc<Lifecycle>,
+    restarts: bool,
+}
 impl Activation {
     /// Closes admission under the lock `admit` takes: a call is either admitted (and counted)
     /// before this or refused after it, never accepted while the service exits.
     pub(crate) fn close(&self) {
-        self.0.state.lock().unwrap().activating = true;
-        self.0.changed();
+        self.lifecycle.state.lock().unwrap().activating = true;
+        self.lifecycle.changed();
+    }
+    /// The service restarts: what it holds starts after that, however long the service still goes on.
+    pub(crate) fn until_restart(mut self) {
+        self.restarts = true;
     }
 }
 impl Drop for Activation {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap();
+        if self.restarts {
+            return;
+        }
+        let mut state = self.lifecycle.state.lock().unwrap();
         (state.holding, state.activating) = (false, false);
         drop(state);
-        self.0.changed();
+        self.lifecycle.changed();
     }
 }
 impl Drop for Admission {
@@ -477,7 +487,7 @@ impl Lifecycle {
         state.holding = true;
         drop(state);
         self.changed();
-        Ok(Activation(self.clone()))
+        Ok(Activation { lifecycle: self.clone(), restarts: false })
     }
 
     /// An update holds new runs: none starts until it restarts the service or fails.

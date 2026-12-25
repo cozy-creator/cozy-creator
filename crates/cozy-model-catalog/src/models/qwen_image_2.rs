@@ -3,7 +3,7 @@
 use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
-    EDIT_FRAME_TYPE_JSON, EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON,
+    EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON,
     QUANTIZE_SOURCE_SLOTS, QuantizeInput, weights_output,
 };
 
@@ -270,8 +270,8 @@ const QWEN2_RECIPE_INCLUDE: &[&str] = &[
     "transformer.transformer_blocks.*.attn.to_[qkv].weight",
     "transformer.transformer_blocks.*.attn.to_out.0.weight",
     "transformer.transformer_blocks.*.img_mlp.*.weight",
-    "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight",
-    "text_encoder.model.language_model.layers.*.mlp.*_proj.weight",
+    "text_encoder.blk.*.attn_[qkvo]*.weight",
+    "text_encoder.blk.*.ffn_[gud]*.weight",
 ];
 
 const fn qwen2_recipe(
@@ -295,7 +295,7 @@ const fn qwen2_recipe(
             encoding: "int8.convrot",
             components: &["transformer", "text_encoder"],
             include: QWEN2_RECIPE_INCLUDE,
-            exclude: GGML_DEFAULT_EXCLUDES,
+            exclude: &[],
             encodings,
             output_precision: Some("preserve"),
             hook: None,

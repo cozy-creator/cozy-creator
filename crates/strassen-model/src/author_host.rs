@@ -1800,7 +1800,6 @@ impl HostAuthorSession {
         let raw_request_id = env.invoke_meta().request_id.clone();
         let authority_scope = env.invoke_meta().authority_scope.clone();
         let resume_checkpoint = env.invoke_meta().resume_checkpoint.clone();
-        let pause_checkpoint_path = env.invoke_meta().pause_checkpoint_path.clone();
         let text_output_field = text_output_field.unwrap_or("text").to_owned();
         let op_label = operation_label_from_env(env);
         let profile = env.profile();
@@ -1864,6 +1863,28 @@ impl HostAuthorSession {
                 Mutex::new((sink, 0usize, 0usize, String::new()));
             let sink_ref = &sink_mutex;
 
+            let progress = |pausable: bool| {
+                move |step: usize, total: usize, msg: &str| {
+                    vram_monitor.sample_now();
+                    if let Ok(mut guard) = sink_ref.lock() {
+                        if !msg.is_empty() && guard.3 != msg {
+                            guard.0.on_stage(msg);
+                            guard.3.clear();
+                            guard.3.push_str(msg);
+                        }
+                        if total > 0 || step > 0 {
+                            guard.1 = step;
+                            guard.2 = total;
+                            if pausable {
+                                guard.0.on_step(step, total);
+                            } else {
+                                guard.0.on_progress(step, total, None);
+                            }
+                        }
+                    }
+                }
+            };
+
             let mut host = self
                 .core
                 .build_base_request_host(&mut sess_guard)
@@ -1910,21 +1931,8 @@ impl HostAuthorSession {
                         guard.3.push_str(stage);
                     }
                 })
-                .with_progress_cb(move |step, total, msg| {
-                    vram_monitor.sample_now();
-                    if let Ok(mut guard) = sink_ref.lock() {
-                        if !msg.is_empty() && guard.3 != msg {
-                            guard.0.on_stage(msg);
-                            guard.3.clear();
-                            guard.3.push_str(msg);
-                        }
-                        if total > 0 || step > 0 {
-                            guard.1 = step;
-                            guard.2 = total;
-                            guard.0.on_progress(step, total, None);
-                        }
-                    }
-                });
+                .with_progress_cb(progress(false))
+                .with_step_cb(progress(true));
             if let Some(dir) = work_dir {
                 host = host
                     .with_host_resource_any(
@@ -1958,9 +1966,6 @@ impl HostAuthorSession {
             }
             if let Some(ckpt) = resume_checkpoint {
                 host = host.with_resume_checkpoint(ckpt);
-            }
-            if let Some(path) = pause_checkpoint_path {
-                host = host.with_pause_checkpoint_path(path);
             }
 
             if wants_previews {
@@ -2447,7 +2452,6 @@ mod tests {
             operation_name: Some("generate".into()),
             authority_scope: None,
             resume_checkpoint: None,
-            pause_checkpoint_path: None,
         });
         let mut host = HostAuthorSession::open_inner(&env, Arc::clone(&store), false).unwrap();
 
@@ -2898,6 +2902,9 @@ mod tests {
         impl LlmArchSpec for TinyTeArchSpec {
             fn id(&self) -> &'static str {
                 "tiny_test_te"
+            }
+            fn arch(&self) -> &'static str {
+                "test.tiny_te/1"
             }
             fn matches_tag(&self, raw_tag: &str) -> bool {
                 compact_arch_tag(raw_tag) == "tinytestte"

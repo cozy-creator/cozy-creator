@@ -786,8 +786,9 @@ impl Calcifer {
         self.waiting_named(ids,|id| match project {Some(project)=>self.project_store(project).and_then(|store|store.run(id)),None=>self.maintenance_store().run(id)})
     }
     fn waiting_named(&self,ids:&[String],run:impl Fn(&str)->store::Result<Option<RunRow>>)->Option<String> {
-        let name=|id:&String| run(store::calcifer_id(id)).ok().flatten().map(|row|self.named(&row)).unwrap_or_else(||"other work".into());
-        match ids {[]=>None,[one]=>Some(format!("waiting for {} to end",name(one))),many=>Some(format!("waiting for {} to end",many.iter().map(name).collect::<Vec<_>>().join(", ")))}
+        let known:Vec<String>=ids.iter().filter_map(|id|run(store::calcifer_id(id)).ok().flatten().map(|row|self.named(&row))).collect();
+        let others=(known.len()<ids.len()).then(||"other work".into());
+        (!ids.is_empty()).then(||format!("waiting for {} to end",known.into_iter().chain(others).collect::<Vec<_>>().join(", ")))
     }
 
     pub(crate) fn maintenance_store(&self) -> &Store { &self.store }
@@ -1310,7 +1311,7 @@ impl Calcifer {
     /// Records a prebuilt run under `key` and starts it; the same key again answers the recorded
     /// run.
     pub(crate) async fn submit(self: &Arc<Self>, key: &str, submit: SubmitRun, task: store::Task) -> Result<Submitted, Error> {
-        self.submit_under(key, &digest_of(&submit), submit, task).await
+        self.submit_under(key, &digest_of(&submit), submit, task, None).await
     }
 
     /// Records `runs` under their keys as one batch, then starts each: those that go to one machine
@@ -1320,7 +1321,7 @@ impl Calcifer {
         let mut answers = vec![];
         let mut fresh = vec![];
         for (key, submit) in runs {
-            let recorded = self.record_run(&key, &digest_of(&submit), submit, &batch, store::Task::None).await;
+            let recorded = self.record_run(&key, &digest_of(&submit), submit, &batch, store::Task::None, None).await;
             answers.push(recorded.map(|(submitted, row)| {
                 fresh.extend(row);
                 submitted
@@ -1344,16 +1345,17 @@ impl Calcifer {
         Ok(store::RunStore::Maintenance(self.maintenance_store()))
     }
 
-    /// Records `submit` under `key` as the ask `digest` names and starts it; the same key again
-    /// answers the recorded run, and another ask under it is a conflict.
+    /// Records `submit` under `key` as the ask `digest` names and starts it, with what's to be done before it's sent (`unwritten`); the
+    /// same key again answers the recorded run, and another ask under it is a conflict.
     pub(crate) async fn submit_under(
         self: &Arc<Self>,
         key: &str,
         digest: &str,
         submit: SubmitRun,
         task: store::Task,
+        unwritten: Option<runs::Unwritten>,
     ) -> Result<Submitted, Error> {
-        let (submitted, fresh) = self.record_run(key, digest, submit, "", task).await?;
+        let (submitted, fresh) = self.record_run(key, digest, submit, "", task, unwritten).await?;
         fresh.into_iter().for_each(|id| self.drive(id));
         Ok(submitted)
     }
@@ -1366,6 +1368,7 @@ impl Calcifer {
         mut submit: SubmitRun,
         batch: &str,
         task: store::Task,
+        unwritten: Option<runs::Unwritten>,
     ) -> Result<(Submitted, Option<RunId>), Error> {
         if let Some(project) = submit.project.as_deref() {
             let (id, root) = {
@@ -1443,7 +1446,7 @@ impl Calcifer {
             agreed: submit.agreed,
             stays: submit.stays,
             batch: batch.to_owned(),
-            job: None,
+            job: unwritten.map(|unwritten| serde_json::to_vec(&unwritten).expect("serializes")),
             task,
         };
         let (me, key, given, held, digest) = (self.clone(), key.to_owned(), submit.inputs, submit.held, digest.to_owned());
@@ -2558,6 +2561,71 @@ impl Calcifer {
         }
     }
 
+    /// The prompt of call `id` still to be rewritten, if it is.
+    pub(crate) fn unwritten(&self, id: &RunId) -> store::Result<Option<runs::Unwritten>> {
+        let job = self.with_run_store(id.as_str(), |store| store.job(id.as_str()))?;
+        job.map(|job| serde_json::from_slice(&job).map_err(|_| StoreError::Corrupt("what a run waits for".into()))).transpose()
+    }
+
+    /// Has the prompt of `run` rewritten if that's still to be done (`runs::Unwritten`), on `machine`, where the run goes, and puts the words
+    /// into it; canceled with the run. A Calcifer that stops leaves it to be done by the next one. False: there's nothing to be done.
+    async fn write_prompt(self: &Arc<Self>, run: &RunRow, machine: &str, wake: &Notify) -> store::Result<bool> {
+        use crate::enhance::{EnhanceOutcome, Place};
+        let id = &run.id;
+        let Some(unwritten) = self.unwritten(id)? else { return Ok(false) };
+        let Some(api) = self.api() else {
+            wake.notified().await;
+            return Ok(true);
+        };
+        self.waiting(id, "waiting for its prompt to be rewritten".into());
+        let project = Some(run.owner.clone()).filter(|owner| !owner.is_empty());
+        unwritten.hold_pictures(&api, project.as_deref(), self.run_input_root(run)?).await;
+        let place = Place {
+            project,
+            on: vec![On::Machine(machine.to_owned())],
+            placed: !run.pinned,
+            hub: run.hub.as_ref().map(ToString::to_string).unwrap_or_default(),
+            ..Place::default()
+        };
+        let mut rewrite = Box::pin(api.enhancer.rewritten(&api, unwritten.rewriting.clone(), place, false, false));
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut rewrite => break outcome,
+                () = wake.notified() => {
+                    let now = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?;
+                    if now.is_none_or(|now| now.state != State::Queued) { return Ok(true) }
+                }
+            }
+        };
+        let (payload, level, said) = match outcome {
+            Ok(EnhanceOutcome::Enhanced(made)) => {
+                let said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
+                (unwritten.payload(run, &made.prompt), "info", said)
+            }
+            // Refused because its machine takes no new runs: the run leaves it too, with its prompt still to be rewritten.
+            Ok(EnhanceOutcome::Skipped { note }) => {
+                let leaves = match api.machines.gone(machine) {
+                    None => Box::pin(api.machines.reach(machine)).await.err().map(|e| format!("{machine} didn't answer ({})", e.message.trim_end_matches('.'))),
+                    gone => gone,
+                };
+                if let Some(why) = leaves {
+                    self.requeue(id, &why, true);
+                    return Ok(true);
+                }
+                (None, "warning", note)
+            }
+            Ok(EnhanceOutcome::Off) => (None, "info", "Prompt used as written.".into()),
+            // Only Calcifer's stop.
+            Err(_) => {
+                wake.notified().await;
+                return Ok(true);
+            }
+        };
+        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, level, &said))?;
+        self.publish(id, noted);
+        Ok(true)
+    }
+
     async fn follow_to_end(self: &Arc<Self>, id: &RunId, wake: &Notify) {
         let mut pause = Pause::default();
         // When its machine began failing it, and how often it has been asked since; an attach that answers doesn't reset it.
@@ -2838,6 +2906,18 @@ impl Calcifer {
                     Err(e) => {
                         self.waiting(id, e.into_message());
                         pause.wait(wake, Some(&mut settled)).await;
+                        continue;
+                    }
+                }
+            }
+            if run.state == State::Queued && run.kind == ::api::calcifer::Kind::Call {
+                match self.write_prompt(&run, &name, wake).await {
+                    Ok(false) => {}
+                    Ok(true) => continue,
+                    Err(e) => {
+                        warn!(run = %id, "{e}");
+                        self.waiting(id, e.to_string());
+                        pause.wait(wake, Some(&mut changed)).await;
                         continue;
                     }
                 }
@@ -4669,6 +4749,18 @@ fn digest_of(submit: &SubmitRun) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a machine names no run of is one "other work", however many they are.
+    #[tokio::test]
+    async fn runs_a_machine_does_not_name_are_other_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        let waits = |ids: &[&str]| calcifer.machine_waiting_for(&ids.iter().map(|id| id.to_string()).collect::<Vec<_>>());
+        assert_eq!(waits(&[]), None);
+        for ids in [&["sealed:1"][..], &["sealed:1", "sealed:2"]] {
+            assert_eq!(waits(ids).as_deref(), Some("waiting for other work to end"));
+        }
+    }
 
     /// A machine that says one output both whole and as a list is wrong, and a canceled run of it still keeps its words.
     #[test]

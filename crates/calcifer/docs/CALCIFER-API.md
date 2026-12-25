@@ -234,6 +234,7 @@ a spec.
     `adjustments`, and a list of files is cut here, before they go, with a warning.
   - `notes` are what binding said, in order (`info`: a clip cut; `warning`: fields dropped, a list of files cut,
     a machine with no GPU). `preparing`: the run is local package preparation; follow it, then send the same request under the same key.
+  - A prompt that is rewritten (`rewriter`, else Settings) is rewritten after the answer, which says so in `notes`: the run is recorded with the words as asked and stays queued, `waiting` says so once its machine takes runs, and it's sent when they are rewritten (cl-1578). Its log says by whom, or warns why it goes as asked.
   - A package of one public function runs it when the request gives it something to run with. Refusals name
     the field: `function_unnamed` (with the commands that name one), `callable_unknown`,
     `callable_recipe`, `request_payload_invalid`, `asset_media_type`, `input_segment_invalid`, …. `local_unavailable`
@@ -278,7 +279,8 @@ a spec.
   `progress.unit` `tokens` is a decode's count: its `total` is only its cap, so it is no share of the run and times no step. A stage in
   a part its scope counts up front (`Segment 2 of 3 / denoise`) is that part's share of the whole in `done_fraction`. Once it ended, its
   results coming here are its `arriving` (bytes, rate, `eta_s`), said each second as `run.arriving`, until they land. While it goes, a warning in its
-  log is one of its `warnings` too (`code: log`), and `run.updated` says it. Each output, once it landed, has `url`, the API path that serves it, and `sha256`, and `width`, `height`, `duration_ms` as measured when it landed, where they apply and ffprobe is here. `?detail=full` adds `measurements`, `calls`, `report` (each
+  log is one of its `warnings` too (`code: log`), and `run.updated` says it. `output_unstored`: this computer's disk refused a
+  result, which is fetched again until it's saved. Each output, once it landed, has `url`, the API path that serves it, and `sha256`, and `width`, `height`, `duration_ms` as measured when it landed, where they apply and ffprobe is here. `?detail=full` adds `measurements`, `calls`, `report` (each
   executor's stages and unaccounted time, models, kernels, and each GPU's memory, with rates against its
   ceiling) and `request {target, input, seed?}`: what it was asked, read-only, each file by its `sha256:` and the models and LoRAs it chose as `models`. To ask it again, send `target` and `input` with a new key.
   A run settled over 30 days ago has dropped `measurements` and each call's, so its `report` is gone. Nothing else

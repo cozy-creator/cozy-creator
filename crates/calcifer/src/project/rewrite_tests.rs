@@ -296,6 +296,51 @@ fn what_a_stopped_walk_owes_goes_on_as_its_box_is_asked_again() {
     });
 }
 
+/// A stop of Calcifer while a take waits for its rewrite never sends the take as it was written: the next Calcifer sends it rewritten.
+#[test]
+fn a_take_outlives_a_stop_while_its_prompt_is_rewritten() {
+    let root = tempfile::tempdir().unwrap();
+    let (first, next) = (root.path().to_owned(), root.path().to_owned());
+    deep(async move {
+        let (api, project, _) = stage(&first).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
+        asked(&api, &project, json!({})).await.unwrap();
+        assert!(first_run(&api, &project).await.0.contains("prompt-enhancer"));
+        api.down().await.unwrap();
+        let sent = async {
+            while !project.folder.walk_now().unwrap().pending.values().any(|pending| pending.run > 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        assert!(tokio::time::timeout(Duration::from_secs(5), sent).await.is_err(), "sent as it was written");
+    });
+    deep(async move {
+        let api = build_test_api(&next);
+        super::resume(&api);
+        let project = api.projects.open(&api, &next.join("project")).unwrap();
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let sent = async {
+            loop {
+                let (runs, ..) = store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap();
+                for run in runs {
+                    if run.target.contains(TOOL) {
+                        return serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap();
+                    }
+                    if run.status.is_none() && store.mark_sent(run.id.as_str(), "rental").unwrap() {
+                        let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
+                        store.accept(run.id.as_str(), "rental", &running).unwrap();
+                        api.calcifer.ended_here(&run.id, Ok(json!({"prompt": REWRITTEN})));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let payload = tokio::time::timeout(Duration::from_secs(60), sent).await.expect("the take is lost");
+        assert_eq!(payload["prompt"]["text"], json!(REWRITTEN));
+        api.down().await.unwrap();
+    });
+}
+
 /// The rewrite a render saves in its box doesn't make the same render another one.
 #[test]
 fn a_render_asked_again_joins_after_its_rewrite_is_saved() {

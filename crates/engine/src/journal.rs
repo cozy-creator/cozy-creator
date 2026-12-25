@@ -2927,14 +2927,14 @@ impl Journal {
     }
 
     /// Active executions (`state IN ('starting','running')`, ordered by `id`) as `(id, caller_id)`
-    /// pairs: what a restart would end on an unscoped machine.
-    pub(crate) fn started_ids(&self) -> io::Result<Vec<(String, String)>> {
+    /// pairs, no caller's id for a project's: what a restart would end on an unscoped machine.
+    pub(crate) fn started_ids(&self) -> io::Result<Vec<(String, Option<String>)>> {
         let mut statement = self
             .connection
-            .prepare("SELECT CAST(id AS TEXT), COALESCE(request_id, CAST(id AS TEXT)) FROM executions WHERE state IN ('starting','running') ORDER BY id")
+            .prepare("SELECT CAST(id AS TEXT), CASE WHEN json_extract(invocation,'$.local_private') IS NULL THEN COALESCE(request_id, CAST(id AS TEXT)) END FROM executions WHERE state IN ('starting','running') ORDER BY id")
             .map_err(db_error)?;
         let rows = statement
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))
             .map_err(db_error)?;
         rows.collect::<Result<_, _>>().map_err(db_error)
     }
@@ -4789,7 +4789,6 @@ mod tests {
                 precision: "bf16".into(),
                 selected_encoded_bytes: 2048,
                 on_demand: false,
-                placeable: vec![],
                 adapted: None,
                 view: None,
             }],
@@ -4952,7 +4951,6 @@ mod tests {
                 precision: "bf16".into(),
                 selected_encoded_bytes: 1024,
                 on_demand: false,
-                placeable: vec![],
                 adapted: None,
                 view: None,
             }],

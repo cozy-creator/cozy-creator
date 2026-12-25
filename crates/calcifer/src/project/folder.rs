@@ -3790,12 +3790,10 @@ fn sync_part(part: &Path) -> std::io::Result<()> {
             }
             Err(e) => return Err(e),
         };
-        let res = match durable::ordered(&file) {
-            Ok(()) => Ok(()),
-            Err(_) => file.sync_data().or_else(|_| file.sync_all()),
-        };
+        // Closed before its attribute is restored.
+        let flushed = durable::ordered(&file);
         drop(file);
-        res
+        flushed
     }
     #[cfg(not(windows))]
     {
@@ -3804,10 +3802,7 @@ fn sync_part(part: &Path) -> std::io::Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::fs::File::open(part)?,
             Err(e) => return Err(e),
         };
-        match durable::ordered(&file) {
-            Ok(()) => Ok(()),
-            Err(_) => file.sync_data().or_else(|_| file.sync_all()),
-        }
+        durable::ordered(&file)
     }
 }
 
