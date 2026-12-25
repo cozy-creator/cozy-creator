@@ -9,12 +9,13 @@ use crate::attrs::{
     CanvasArgs, ChoicesSpec, DefaultSpec, FieldArgs, MediaKindArg, RangeSpec, attr_span,
     extract_doc_comment, parse_field_args, parse_struct_args, to_snake_case,
 };
-use crate::types::{ClassifiedType, LeafType, classify_type};
+use crate::types::{ClassifiedType, LeafType, classify_type, extract_leaf_type};
 
 struct ParsedField {
     ident: syn::Ident,
     name: String,
     ty: Type,
+    leaf_ty: Type,
     classified: ClassifiedType,
     doc: String,
     args: FieldArgs,
@@ -61,10 +62,12 @@ pub(crate) fn expand_model_inputs(
             .clone()
             .unwrap_or_else(|| extract_doc_comment(&field.attrs));
         let classified = classify_type(&field.ty);
+        let leaf_ty = extract_leaf_type(&field.ty).clone();
         fields.push(ParsedField {
             ident,
             name,
             ty: field.ty.clone(),
+            leaf_ty,
             classified,
             doc,
             args,
@@ -271,7 +274,44 @@ pub(crate) fn expand_model_inputs(
         .map(|f| emit_runtime_field_spec(f, &crate_path))
         .collect();
 
+    // Compile-time validation of string literal defaults on `#[cozy(choice)]` fields.
+    let mut choice_default_asserts = Vec::new();
+    for f in &direct_fields {
+        if f.args.choice.is_some()
+            && !f.classified.is_vec
+            && let Some((DefaultSpec::Expr(expr), _)) = &f.args.default
+            && let Some(lit) = extract_str_lit_expr(expr, f.classified.is_option)
+        {
+            let leaf_ty = &f.leaf_ty;
+            let lit_val = lit.value();
+            let err_msg = format!(
+                "default value {lit_val:?} on #[cozy(choice)] field `{}` is not a valid ModelChoice variant",
+                f.name
+            );
+            choice_default_asserts.push(quote! {
+                ::core::assert!(
+                    #crate_path::__private::const_choices_contain(
+                        <#leaf_ty as #crate_path::ModelChoice>::CHOICES,
+                        #lit_val,
+                    ),
+                    #err_msg,
+                );
+            });
+        }
+    }
+    let choice_assert_block = if choice_default_asserts.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            const _: () = {
+                #( #choice_default_asserts )*
+            };
+        }
+    };
+
     Ok(quote! {
+        #choice_assert_block
+
         #[must_use = "every declared model input field must be consumed"]
         #[derive(Debug)]
         #vis struct #fields_struct_ident {
@@ -431,12 +471,13 @@ fn validate_schema(
                 || f.args.default.is_some()
                 || f.args.range.is_some()
                 || f.args.choices.is_some()
+                || f.args.choice.is_some()
                 || f.args.staged_media.is_some()
                 || f.args.max_items.is_some()
             {
                 return Err(syn::Error::new(
                     flat_span,
-                    "`flatten` cannot be combined with `alias`, `default`, `range`, `choices`, `staged_media`, or `max_items`",
+                    "`flatten` cannot be combined with `alias`, `default`, `range`, `choices`, `choice`, `staged_media`, or `max_items`",
                 ));
             }
             continue;
@@ -523,6 +564,43 @@ fn validate_schema(
                         ));
                     }
                 }
+            }
+        }
+
+        // Validate typed `#[cozy(choice)]` enum usage.
+        if let Some(choice_span) = f.args.choice {
+            if f.args.choices.is_some() {
+                return Err(syn::Error::new(
+                    choice_span,
+                    "`choice` cannot be combined with `choices(...)`; allowed choices come from `ModelChoice::CHOICES`",
+                ));
+            }
+            if f.classified.leaf != LeafType::Other {
+                return Err(syn::Error::new(
+                    choice_span,
+                    "`choice` is only valid on a `#[derive(ModelChoice)]` enum (or `Option<T>` / `Vec<T>` / `Option<Vec<T>>` thereof)",
+                ));
+            }
+            if f.args.range.is_some()
+                || f.args.gt.is_some()
+                || f.args.ge.is_some()
+                || f.args.le.is_some()
+                || f.args.staged_media.is_some()
+            {
+                return Err(syn::Error::new(
+                    choice_span,
+                    "`choice` cannot be combined with numeric bounds or `staged_media(...)`",
+                ));
+            }
+            if !f.classified.is_vec
+                && (f.args.max_items.is_some()
+                    || f.args.min_length.is_some()
+                    || f.args.max_length.is_some())
+            {
+                return Err(syn::Error::new(
+                    choice_span,
+                    "`max_items`/`min_length`/`max_length` on a `choice` field require `Vec<T>` or `Option<Vec<T>>`",
+                ));
             }
         }
 
@@ -666,6 +744,14 @@ fn emit_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
             }
         }
     }
+    if f.args.choice.is_some() {
+        let leaf_ty = &f.leaf_ty;
+        constraints.push(quote! {
+            #crate_path::FieldConstraint::ChoicesStr(
+                <#leaf_ty as #crate_path::ModelChoice>::CHOICES
+            )
+        });
+    }
     if let Some((kinds, _)) = &f.args.staged_media {
         let max_items = match f.args.max_items {
             Some((n, _)) => quote! { ::core::option::Option::Some(#n) },
@@ -697,6 +783,12 @@ fn emit_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
         Some(s) => quote! { ::core::option::Option::Some(#s) },
         None => quote! { ::core::option::Option::None },
     };
+    let choice_options = if f.args.choice.is_some() {
+        let leaf_ty = &f.leaf_ty;
+        quote! { <#leaf_ty as #crate_path::ModelChoice>::OPTION_META }
+    } else {
+        quote! { &[] }
+    };
 
     quote! {
         #crate_path::InputFieldSpec {
@@ -713,32 +805,37 @@ fn emit_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
             hidden: #hidden,
             type_json: #type_json,
             extra_json: #extra_json,
+            choice_options: #choice_options,
         }
     }
 }
 
 fn emit_field_type(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
-    let leaf = match f.classified.leaf {
-        LeafType::String => quote! { #crate_path::FieldType::String },
-        LeafType::Bool => quote! { #crate_path::FieldType::Bool },
-        LeafType::SignedInt => quote! { #crate_path::FieldType::I64 },
-        LeafType::UnsignedInt => quote! { #crate_path::FieldType::U64 },
-        LeafType::Float => quote! { #crate_path::FieldType::F64 },
-        LeafType::Prompt => quote! { #crate_path::FieldType::Prompt },
-        LeafType::AspectRatio => quote! { #crate_path::FieldType::AspectRatio },
-        LeafType::ImageFormat => quote! { #crate_path::FieldType::ImageFormat },
-        LeafType::StagedMedia => {
-            let kind = f
-                .args
-                .staged_media
-                .as_ref()
-                .and_then(|(k, _)| k.first().copied())
-                .unwrap_or(MediaKindArg::Image);
-            let kind_tok = emit_media_kind(kind, crate_path);
-            quote! { #crate_path::FieldType::StagedMedia(#kind_tok) }
+    let leaf = if f.args.choice.is_some() {
+        quote! { #crate_path::FieldType::String }
+    } else {
+        match f.classified.leaf {
+            LeafType::String => quote! { #crate_path::FieldType::String },
+            LeafType::Bool => quote! { #crate_path::FieldType::Bool },
+            LeafType::SignedInt => quote! { #crate_path::FieldType::I64 },
+            LeafType::UnsignedInt => quote! { #crate_path::FieldType::U64 },
+            LeafType::Float => quote! { #crate_path::FieldType::F64 },
+            LeafType::Prompt => quote! { #crate_path::FieldType::Prompt },
+            LeafType::AspectRatio => quote! { #crate_path::FieldType::AspectRatio },
+            LeafType::ImageFormat => quote! { #crate_path::FieldType::ImageFormat },
+            LeafType::StagedMedia => {
+                let kind = f
+                    .args
+                    .staged_media
+                    .as_ref()
+                    .and_then(|(k, _)| k.first().copied())
+                    .unwrap_or(MediaKindArg::Image);
+                let kind_tok = emit_media_kind(kind, crate_path);
+                quote! { #crate_path::FieldType::StagedMedia(#kind_tok) }
+            }
+            LeafType::MapStringToF64List => quote! { #crate_path::FieldType::MapStringToF64List },
+            LeafType::Other => quote! { #crate_path::FieldType::Json },
         }
-        LeafType::MapStringToF64List => quote! { #crate_path::FieldType::MapStringToF64List },
-        LeafType::Other => quote! { #crate_path::FieldType::Json },
     };
 
     if f.classified.is_vec {
@@ -749,6 +846,70 @@ fn emit_field_type(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
 }
 
 fn emit_default_value(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
+    if f.args.choice.is_some() {
+        let leaf_ty = &f.leaf_ty;
+        return match &f.args.default {
+            None => {
+                if f.classified.is_option {
+                    quote! { ::core::option::Option::Some(#crate_path::DefaultValue::Null) }
+                } else {
+                    quote! { ::core::option::Option::None }
+                }
+            }
+            Some((DefaultSpec::Implicit, _)) => {
+                if f.classified.is_option {
+                    quote! { ::core::option::Option::Some(#crate_path::DefaultValue::Null) }
+                } else if f.classified.is_vec {
+                    quote! { ::core::option::Option::Some(#crate_path::DefaultValue::EmptyList) }
+                } else {
+                    quote! {
+                        match <#leaf_ty as #crate_path::ModelChoice>::DEFAULT_WIRE {
+                            ::core::option::Option::Some(__s) => {
+                                ::core::option::Option::Some(#crate_path::DefaultValue::Str(__s))
+                            }
+                            ::core::option::Option::None => ::core::option::Option::None,
+                        }
+                    }
+                }
+            }
+            Some((DefaultSpec::Expr(expr), _)) => {
+                if !f.classified.is_vec {
+                    if let Some(lit) = extract_str_lit_expr(expr, f.classified.is_option) {
+                        let v = lit.value();
+                        quote! { ::core::option::Option::Some(#crate_path::DefaultValue::Str(#v)) }
+                    } else if f.classified.is_option {
+                        quote! {
+                            match #expr {
+                                ::core::option::Option::Some(__v) => {
+                                    let __v: #leaf_ty = __v;
+                                    ::core::option::Option::Some(
+                                        #crate_path::DefaultValue::Str(__v.as_wire_str()),
+                                    )
+                                }
+                                ::core::option::Option::None => {
+                                    ::core::option::Option::Some(#crate_path::DefaultValue::Null)
+                                }
+                            }
+                        }
+                    } else {
+                        quote! {
+                            {
+                                let __v: #leaf_ty = #expr;
+                                ::core::option::Option::Some(
+                                    #crate_path::DefaultValue::Str(__v.as_wire_str()),
+                                )
+                            }
+                        }
+                    }
+                } else if let Some(dv) = expr_to_default_value(expr, crate_path) {
+                    quote! { ::core::option::Option::Some(#dv) }
+                } else {
+                    quote! { ::core::option::Option::None }
+                }
+            }
+        };
+    }
+
     match &f.args.default {
         None => {
             if f.classified.is_option {
@@ -880,6 +1041,26 @@ fn expr_to_default_value(expr: &Expr, crate_path: &TokenStream) -> Option<TokenS
     }
 }
 
+fn extract_str_lit_expr(expr: &Expr, allow_some: bool) -> Option<&syn::LitStr> {
+    match expr {
+        Expr::Lit(el) => match &el.lit {
+            Lit::Str(s) => Some(s),
+            _ => None,
+        },
+        Expr::Call(call) if allow_some => {
+            if let Expr::Path(p) = call.func.as_ref()
+                && p.path.segments.last().is_some_and(|s| s.ident == "Some")
+                && call.args.len() == 1
+            {
+                extract_str_lit_expr(&call.args[0], false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn emit_write_field(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
     let ident = &f.ident;
     let ty = &f.ty;
@@ -889,6 +1070,38 @@ fn emit_write_field(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
         };
     }
     let name = &f.name;
+    if f.args.choice.is_some() {
+        return match (f.classified.is_option, f.classified.is_vec) {
+            (false, false) => quote! {
+                map.insert(
+                    ::std::string::String::from(#name),
+                    #crate_path::__private::encode_model_choice(self.#ident),
+                );
+            },
+            (true, false) => quote! {
+                if let ::core::option::Option::Some(__val) = self.#ident {
+                    map.insert(
+                        ::std::string::String::from(#name),
+                        #crate_path::__private::encode_model_choice(__val),
+                    );
+                }
+            },
+            (false, true) => quote! {
+                map.insert(
+                    ::std::string::String::from(#name),
+                    #crate_path::__private::encode_vec_model_choice(&self.#ident),
+                );
+            },
+            (true, true) => quote! {
+                if let ::core::option::Option::Some(ref __val) = self.#ident {
+                    map.insert(
+                        ::std::string::String::from(#name),
+                        #crate_path::__private::encode_vec_model_choice(__val),
+                    );
+                }
+            },
+        };
+    }
     if f.classified.is_option {
         quote! {
             if let ::core::option::Option::Some(ref __val) = self.#ident {
@@ -943,6 +1156,23 @@ fn emit_extract_field(f: &ParsedField, crate_path: &TokenStream) -> TokenStream 
 fn emit_parse_wire_value(f: &ParsedField, crate_path: &TokenStream) -> TokenStream {
     let name = &f.name;
     let ty = &f.ty;
+    if f.args.choice.is_some() {
+        let leaf_ty = &f.leaf_ty;
+        return match (f.classified.is_option, f.classified.is_vec) {
+            (false, false) => quote! {
+                #crate_path::__private::parse_model_choice::<#leaf_ty>(#name, __cozy_raw)?
+            },
+            (true, false) => quote! {
+                #crate_path::__private::parse_opt_model_choice::<#leaf_ty>(#name, __cozy_raw)?
+            },
+            (false, true) => quote! {
+                #crate_path::__private::parse_vec_model_choice::<#leaf_ty>(#name, __cozy_raw)?
+            },
+            (true, true) => quote! {
+                #crate_path::__private::parse_opt_vec_model_choice::<#leaf_ty>(#name, __cozy_raw)?
+            },
+        };
+    }
     match (
         f.classified.is_option,
         f.classified.is_vec,
@@ -1027,6 +1257,58 @@ fn emit_runtime_field_spec(f: &ParsedField, crate_path: &TokenStream) -> TokenSt
         None => quote! { ::core::option::Option::None },
     };
 
+    if f.args.choice.is_some() {
+        let leaf_ty = &f.leaf_ty;
+        let is_list = f.classified.is_vec;
+        let choice_type_json = match (f.classified.is_option, f.classified.is_vec) {
+            (false, false) => quote! {
+                #crate_path::__private::serde_json::json!({
+                    "literal": <#leaf_ty as #crate_path::ModelChoice>::CHOICES,
+                })
+            },
+            (true, false) => quote! {
+                #crate_path::__private::serde_json::json!({
+                    "union": [
+                        "null",
+                        { "literal": <#leaf_ty as #crate_path::ModelChoice>::CHOICES },
+                    ],
+                })
+            },
+            (false, true) => quote! {
+                #crate_path::__private::serde_json::json!({
+                    "list": { "literal": <#leaf_ty as #crate_path::ModelChoice>::CHOICES },
+                })
+            },
+            (true, true) => quote! {
+                #crate_path::__private::serde_json::json!({
+                    "union": [
+                        "null",
+                        { "list": { "literal": <#leaf_ty as #crate_path::ModelChoice>::CHOICES } },
+                    ],
+                })
+            },
+        };
+        return quote! {
+            {
+                let __default_opt: ::core::option::Option<#crate_path::DefaultValue> = #default_val;
+                __fields.push(#crate_path::RuntimeFieldSpec {
+                    name: #name,
+                    aliases: &[ #( #aliases ),* ],
+                    doc: #doc,
+                    type_json: #type_json_override.unwrap_or_else(|| #choice_type_json),
+                    required: #required,
+                    default: __default_opt.map(|d| d.to_json()),
+                    media_kind: ::core::option::Option::None,
+                    is_prompt: false,
+                    is_list: #is_list,
+                    advanced: #advanced,
+                    prose: #prose,
+                    hidden: #hidden,
+                });
+            }
+        };
+    }
+
     quote! {
         {
             #[allow(unused_imports)]
@@ -1073,6 +1355,24 @@ fn emit_missing_value(f: &ParsedField, crate_path: &TokenStream) -> TokenStream 
         }
         Some((DefaultSpec::Implicit, _)) => quote! { ::core::default::Default::default() },
         Some((DefaultSpec::Expr(expr), _)) => {
+            if f.args.choice.is_some() && !f.classified.is_vec {
+                if let Some(lit) = extract_str_lit_expr(expr, f.classified.is_option) {
+                    let leaf_ty = &f.leaf_ty;
+                    let s = lit.value();
+                    return if f.classified.is_option {
+                        quote! {
+                            ::core::option::Option::Some(
+                                <#leaf_ty as #crate_path::ModelChoice>::from_wire_str(#name, #s)?,
+                            )
+                        }
+                    } else {
+                        quote! {
+                            <#leaf_ty as #crate_path::ModelChoice>::from_wire_str(#name, #s)?
+                        }
+                    };
+                }
+                return quote! { #expr };
+            }
             let is_str_lit = matches!(expr, Expr::Lit(el) if matches!(el.lit, Lit::Str(_)));
             let is_int_lit = matches!(expr, Expr::Lit(el) if matches!(el.lit, Lit::Int(_)))
                 || matches!(
@@ -1289,7 +1589,7 @@ fn emit_validate_field(f: &ParsedField, crate_path: &TokenStream) -> TokenStream
                 self.#ident.validate_refs(#name)?;
             });
         }
-    } else if f.classified.leaf == LeafType::Other {
+    } else if f.classified.leaf == LeafType::Other && f.args.choice.is_none() {
         let ty = &f.ty;
         stmts.push(quote! {
             {
@@ -1423,6 +1723,10 @@ fn emit_resolve_staged_field(f: &ParsedField, crate_path: &TokenStream) -> Token
         return quote! {
             #crate_path::FlattenInputs::resolve_staged_flattened(&mut self.#ident, staged)?;
         };
+    }
+
+    if f.args.choice.is_some() {
+        return quote! {};
     }
 
     if f.classified.is_staged_media() {

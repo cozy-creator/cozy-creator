@@ -3,11 +3,12 @@
 #![deny(clippy::rest_pat_in_fully_bound_structs)]
 
 use cozy_plugin_spec::{
-    AspectRatio, AudioArtifact, CanvasInput, CanvasPolicy, FieldConstraint, FieldType,
-    ImageArtifact, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, NativeRewriterSpec,
-    OutputArtifact, OutputKind, PACKAGE_FORMAT, PromptInput, PromptingSpec, ResolvedStagedMedia,
-    RetiredFieldSpec, RuntimeKind, SchemaError, SlotKind, SlotSpec, StagedInputs, StagedMedia,
-    TextArtifact, VideoArtifact, entrypoint_spec,
+    AspectRatio, AudioArtifact, CanvasInput, CanvasPolicy, ChoiceOptionSpec, DefaultValue,
+    FieldConstraint, FieldType, ImageArtifact, ImageFormat, InputFieldSchema, MediaKind,
+    ModelChoice, ModelInputs, ModelOutput, ModelSpec, NativeRewriterSpec, OutputArtifact,
+    OutputKind, PACKAGE_FORMAT, PromptInput, PromptingSpec, ResolvedStagedMedia, RetiredFieldSpec,
+    RuntimeKind, SchemaError, SlotKind, SlotSpec, StagedInputs, StagedMedia, TextArtifact,
+    VideoArtifact, entrypoint_spec,
 };
 use serde_json::{Value, json};
 
@@ -861,4 +862,351 @@ fn aspect_ratio_canvas_and_model_output_roundtrip() {
     }))
     .unwrap_err();
     assert!(matches!(partial_canvas, SchemaError::InvalidCanvas { .. }));
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ModelChoice)]
+enum AudioModeChoice {
+    #[default]
+    #[cozy(label = "Keep Original", description = "Preserve source audio track")]
+    Original,
+    #[cozy(label = "Generate Audio")]
+    GenerateNew,
+    #[cozy(rename = "2160p", label = "4K Audio Preset")]
+    Uhd4k,
+    Mute,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ModelChoice)]
+enum PlainQualityChoice {
+    Draft,
+    #[default]
+    Standard,
+    Full,
+}
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(entrypoint = "choice_demo", summary = "Typed ModelChoice round-trip test.")]
+struct ChoiceDemoInputs {
+    #[cozy(choice)]
+    required_mode: AudioModeChoice,
+    #[cozy(choice, default)]
+    default_mode: AudioModeChoice,
+    #[cozy(choice, default = "2160p")]
+    str_default_mode: AudioModeChoice,
+    #[cozy(choice, default = AudioModeChoice::GenerateNew)]
+    variant_default_mode: AudioModeChoice,
+    #[cozy(choice)]
+    opt_mode: Option<AudioModeChoice>,
+    #[cozy(choice, default = "mute")]
+    opt_default_mode: Option<AudioModeChoice>,
+    #[cozy(choice, default, max_items = 3)]
+    modes: Vec<AudioModeChoice>,
+    #[cozy(choice)]
+    opt_modes: Option<Vec<AudioModeChoice>>,
+    #[cozy(choice, default)]
+    quality: PlainQualityChoice,
+}
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(entrypoint = "legacy_parity", summary = "Legacy String choices parity reference.")]
+struct LegacyStringChoiceInputs {
+    #[cozy(default = "standard", choices("draft", "standard", "full"))]
+    quality: String,
+    #[cozy(choices("draft", "standard", "full"))]
+    opt_quality: Option<String>,
+    #[cozy(default, choices("draft", "standard", "full"))]
+    qualities: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(entrypoint = "typed_parity", summary = "Typed ModelChoice parity check.")]
+struct TypedChoiceParityInputs {
+    #[cozy(choice, default)]
+    quality: PlainQualityChoice,
+    #[cozy(choice)]
+    opt_quality: Option<PlainQualityChoice>,
+    #[cozy(choice, default)]
+    qualities: Vec<PlainQualityChoice>,
+}
+
+#[test]
+fn model_choice_enum_roundtrip_rename_defaults_collections_and_wire_parity() {
+    // 1. Direct ModelChoice trait, inherent const as_wire_str, InputFieldSchema, and serde round-trip.
+    assert_eq!(
+        AudioModeChoice::CHOICES,
+        &["original", "generate_new", "2160p", "mute"]
+    );
+    assert_eq!(AudioModeChoice::DEFAULT_WIRE, Some("original"));
+    assert_eq!(
+        AudioModeChoice::OPTION_META,
+        &[
+            ChoiceOptionSpec {
+                value: "original",
+                label: Some("Keep Original"),
+                description: Some("Preserve source audio track"),
+            },
+            ChoiceOptionSpec {
+                value: "generate_new",
+                label: Some("Generate Audio"),
+                description: None,
+            },
+            ChoiceOptionSpec {
+                value: "2160p",
+                label: Some("4K Audio Preset"),
+                description: None,
+            },
+        ]
+    );
+    assert_eq!(AudioModeChoice::Original.as_wire_str(), "original");
+    assert_eq!(AudioModeChoice::GenerateNew.as_wire_str(), "generate_new");
+    assert_eq!(AudioModeChoice::Uhd4k.as_wire_str(), "2160p");
+    assert_eq!(AudioModeChoice::Mute.as_wire_str(), "mute");
+
+    assert_eq!(
+        AudioModeChoice::from_wire_str("audio", "2160p").unwrap(),
+        AudioModeChoice::Uhd4k
+    );
+    assert_eq!(
+        AudioModeChoice::from_wire_str("audio", "bogus").unwrap_err(),
+        SchemaError::InvalidChoiceStr {
+            field: "audio".into(),
+            value: "bogus".into(),
+            choices: AudioModeChoice::CHOICES,
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(AudioModeChoice::GenerateNew).unwrap(),
+        json!("generate_new")
+    );
+    assert_eq!(
+        serde_json::from_value::<AudioModeChoice>(json!("2160p")).unwrap(),
+        AudioModeChoice::Uhd4k
+    );
+    assert!(serde_json::from_value::<AudioModeChoice>(json!("invalid")).is_err());
+    assert_eq!(
+        AudioModeChoice::field_type_json(),
+        json!({ "literal": ["original", "generate_new", "2160p", "mute"] })
+    );
+    assert_eq!(
+        AudioModeChoice::parse_wire_field("audio", json!("mute")).unwrap(),
+        AudioModeChoice::Mute
+    );
+
+    // 2. Defaults & wire round-trip on ModelInputs with T, Option<T>, Vec<T>, Option<Vec<T>>.
+    let parsed_defaults = ChoiceDemoInputs::from_wire_value(json!({
+        "required_mode": "generate_new"
+    }))
+    .expect("required field + all defaults parse");
+    let wire_back = parsed_defaults
+        .to_wire_value()
+        .expect("to_wire_value succeeds");
+    assert_eq!(wire_back["required_mode"], json!("generate_new"));
+    assert_eq!(wire_back["default_mode"], json!("original"));
+    assert_eq!(wire_back["str_default_mode"], json!("2160p"));
+    assert_eq!(wire_back["variant_default_mode"], json!("generate_new"));
+    assert!(wire_back.get("opt_mode").is_none());
+    assert_eq!(wire_back["opt_default_mode"], json!("mute"));
+    assert_eq!(wire_back["modes"], json!([]));
+    assert!(wire_back.get("opt_modes").is_none());
+    assert_eq!(wire_back["quality"], json!("standard"));
+
+    let ChoiceDemoInputsFields {
+        required_mode,
+        default_mode,
+        str_default_mode,
+        variant_default_mode,
+        opt_mode,
+        opt_default_mode,
+        modes,
+        opt_modes,
+        quality,
+    } = parsed_defaults.into_fields();
+    assert_eq!(required_mode, AudioModeChoice::GenerateNew);
+    assert_eq!(default_mode, AudioModeChoice::Original);
+    assert_eq!(str_default_mode, AudioModeChoice::Uhd4k);
+    assert_eq!(variant_default_mode, AudioModeChoice::GenerateNew);
+    assert_eq!(opt_mode, None);
+    assert_eq!(opt_default_mode, Some(AudioModeChoice::Mute));
+    assert!(modes.is_empty());
+    assert_eq!(opt_modes, None);
+    assert_eq!(quality, PlainQualityChoice::Standard);
+
+    // Explicit Option<T>, Vec<T>, and Option<Vec<T>> values round-trip cleanly.
+    let parsed_full = ChoiceDemoInputs::from_wire_value(json!({
+        "required_mode": "2160p",
+        "opt_mode": "mute",
+        "opt_default_mode": null,
+        "modes": ["original", "2160p"],
+        "opt_modes": ["generate_new", "mute"],
+        "quality": "full"
+    }))
+    .expect("full choice payload parses");
+    assert_eq!(parsed_full.required_mode, AudioModeChoice::Uhd4k);
+    assert_eq!(parsed_full.opt_mode, Some(AudioModeChoice::Mute));
+    assert_eq!(parsed_full.opt_default_mode, None);
+    assert_eq!(
+        parsed_full.modes,
+        vec![AudioModeChoice::Original, AudioModeChoice::Uhd4k]
+    );
+    assert_eq!(
+        parsed_full.opt_modes,
+        Some(vec![AudioModeChoice::GenerateNew, AudioModeChoice::Mute])
+    );
+    assert_eq!(parsed_full.quality, PlainQualityChoice::Full);
+    let roundtrip = ChoiceDemoInputs::from_wire_value(parsed_full.to_wire_value().unwrap())
+        .expect("wire round-trip succeeds");
+    assert_eq!(roundtrip.required_mode, parsed_full.required_mode);
+    assert_eq!(roundtrip.modes, parsed_full.modes);
+    assert_eq!(roundtrip.opt_modes, parsed_full.opt_modes);
+
+    // 3. Invalid choice rejection (scalar, Option<T>, Vec<T>), wrong JSON type, and max_items.
+    assert_eq!(
+        ChoiceDemoInputs::from_wire_value(json!({ "required_mode": "unknown" })).unwrap_err(),
+        SchemaError::InvalidChoiceStr {
+            field: "required_mode".into(),
+            value: "unknown".into(),
+            choices: AudioModeChoice::CHOICES,
+        }
+    );
+    assert_eq!(
+        ChoiceDemoInputs::from_wire_value(json!({
+            "required_mode": "original",
+            "opt_mode": "nope"
+        }))
+        .unwrap_err(),
+        SchemaError::InvalidChoiceStr {
+            field: "opt_mode".into(),
+            value: "nope".into(),
+            choices: AudioModeChoice::CHOICES,
+        }
+    );
+    assert_eq!(
+        ChoiceDemoInputs::from_wire_value(json!({
+            "required_mode": "original",
+            "modes": ["original", "bad_item"]
+        }))
+        .unwrap_err(),
+        SchemaError::InvalidChoiceStr {
+            field: "modes[1]".into(),
+            value: "bad_item".into(),
+            choices: AudioModeChoice::CHOICES,
+        }
+    );
+    assert!(matches!(
+        ChoiceDemoInputs::from_wire_value(json!({ "required_mode": 42 })).unwrap_err(),
+        SchemaError::InvalidType { ref field, .. } if field == "required_mode"
+    ));
+    assert_eq!(
+        ChoiceDemoInputs::from_wire_value(json!({
+            "required_mode": "original",
+            "modes": ["original", "mute", "2160p", "generate_new"]
+        }))
+        .unwrap_err(),
+        SchemaError::TooManyItems {
+            field: "modes".into(),
+            count: 4,
+            max_items: 3,
+        }
+    );
+
+    // 4. Static InputFieldSpec metadata & cozy.package/1 wire parity against legacy String choices.
+    let default_field = ChoiceDemoInputs::FIELDS
+        .iter()
+        .find(|f| f.name == "default_mode")
+        .unwrap();
+    assert_eq!(default_field.ty, FieldType::String);
+    assert_eq!(default_field.default, Some(DefaultValue::Str("original")));
+    assert_eq!(
+        default_field.constraints,
+        &[FieldConstraint::ChoicesStr(AudioModeChoice::CHOICES)]
+    );
+
+    let variant_field = ChoiceDemoInputs::FIELDS
+        .iter()
+        .find(|f| f.name == "variant_default_mode")
+        .unwrap();
+    assert_eq!(
+        variant_field.default,
+        Some(DefaultValue::Str("generate_new"))
+    );
+
+    const PARITY_EPS: &[cozy_plugin_spec::EntrypointSpec] = &[
+        entrypoint_spec::<LegacyStringChoiceInputs>(OutputKind::Text),
+        entrypoint_spec::<TypedChoiceParityInputs>(OutputKind::Text),
+        entrypoint_spec::<ChoiceDemoInputs>(OutputKind::Text),
+    ];
+    const PARITY_SPEC: ModelSpec = ModelSpec {
+        id: "_/choice-parity",
+        aliases: &[],
+        title: "Choice Parity",
+        summary: "Verify cozy.package/1 parity between String choices and ModelChoice enums",
+        runtime: RuntimeKind::Strassen,
+        family: "choice-parity",
+        application: "choice_parity:app",
+        entrypoints: PARITY_EPS,
+        slots: &[],
+        parallel_degrees: &[1],
+        canvas: None,
+        prompting: PromptingSpec::NONE,
+        prompt_guide: None,
+        recipes: &[],
+        retired_fields: &[],
+        capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
+    };
+
+    let manifest = PARITY_SPEC.to_package_manifest_json();
+    let funcs = manifest["functions"].as_array().unwrap();
+    let legacy_fields = &funcs[0]["request"]["fields"];
+    let typed_fields = &funcs[1]["request"]["fields"];
+    assert_eq!(
+        legacy_fields, typed_fields,
+        "ModelChoice fields must emit byte-identical cozy.package/1 request.fields JSON to String + choices(...)"
+    );
+
+    // Verify `extra.options` metadata emitted from `#[cozy(label = "...", description = "...")]`.
+    let demo_fields = funcs[2]["request"]["fields"].as_array().unwrap();
+    let default_mode_json = demo_fields
+        .iter()
+        .find(|f| f["name"] == "default_mode")
+        .unwrap();
+    assert_eq!(
+        default_mode_json["type"],
+        json!({ "literal": ["original", "generate_new", "2160p", "mute"] })
+    );
+    assert_eq!(default_mode_json["default"], json!("original"));
+    assert_eq!(
+        default_mode_json["extra"]["options"],
+        json!({
+            "original": {
+                "words": "Keep Original",
+                "description": "Preserve source audio track"
+            },
+            "generate_new": {
+                "words": "Generate Audio"
+            },
+            "2160p": {
+                "words": "4K Audio Preset"
+            }
+        })
+    );
+
+    // Verify `Vec<T>` and `Option<Vec<T>>` emit list-of-literal wire types.
+    let modes_json = demo_fields.iter().find(|f| f["name"] == "modes").unwrap();
+    assert_eq!(
+        modes_json["type"],
+        json!({ "list": { "literal": ["original", "generate_new", "2160p", "mute"] } })
+    );
+    let opt_modes_json = demo_fields
+        .iter()
+        .find(|f| f["name"] == "opt_modes")
+        .unwrap();
+    assert_eq!(
+        opt_modes_json["type"],
+        json!({
+            "union": [
+                "null",
+                { "list": { "literal": ["original", "generate_new", "2160p", "mute"] } }
+            ]
+        })
+    );
 }

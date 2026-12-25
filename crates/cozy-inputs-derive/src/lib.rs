@@ -10,6 +10,7 @@
 
 mod attrs;
 mod bindings;
+mod choice;
 mod codegen;
 mod entrypoint;
 mod types;
@@ -37,6 +38,28 @@ pub fn derive_model_inputs(input: TokenStream) -> TokenStream {
 pub fn derive_strassen_model_inputs(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match codegen::expand_model_inputs(input, true) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Derive `cozy_plugin_spec::ModelChoice`, `InputFieldSchema`, and canonical wire
+/// `Serialize`/`Deserialize` for a unit Rust enum used on `#[cozy(choice)]` `ModelInputs` fields
+/// (`xs-292`).
+#[proc_macro_derive(ModelChoice, attributes(cozy))]
+pub fn derive_model_choice(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match choice::expand_model_choice(input, false) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Facade alias of `#[derive(ModelChoice)]` re-exported from `strassen::prelude::ModelChoice`.
+#[proc_macro_derive(StrassenModelChoice, attributes(cozy))]
+pub fn derive_strassen_model_choice(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match choice::expand_model_choice(input, true) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }
