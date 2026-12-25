@@ -9,15 +9,15 @@ use strassen::SmArch;
 use strassen::author::CheckpointWeightStore;
 use strassen::engine::Engine;
 use strassen::prelude::*;
+use strassen_media::aspect::{CanvasOrientation, ResolutionTier, fit_video_canvas};
+use strassen_media::image::RgbImage;
 use strassen_model::{HostAuthorSession, LocalRunHarness};
 
 use crate::config::{
     FLASH_VSR_EXPECTED_TENSOR_COUNT, RelayVsrConfig, WAN_VSR_EXPECTED_TENSOR_COUNT,
 };
 use crate::entrypoints::package;
-use crate::pipeline::{
-    AspectRatio, Resolution, RgbFrame, UpscaleOptions, output_sizes, upscale_rgb_frames,
-};
+use crate::pipeline::{UpscaleOptions, upscale_rgb_frames};
 use crate::wan_vsr::{
     WanKvRingStorageMode, select_wan_kv_ring_storage_mode, wan_keyframe_gpu_ring_bytes,
 };
@@ -42,11 +42,25 @@ fn canonical_weight_specs_match_exact_834_and_200_counts() {
 #[test]
 fn output_sizes_and_ring_storage_policy_invariants() {
     assert_eq!(
-        output_sizes(480, 270, Resolution::Hd1080p, None).unwrap(),
+        fit_video_canvas(
+            480,
+            270,
+            ResolutionTier::R1080p,
+            None,
+            CanvasOrientation::AutoRotate
+        )
+        .unwrap(),
         ((1920, 1080), (1920, 1080))
     );
     assert_eq!(
-        output_sizes(480, 480, Resolution::Hd1080p, Some(AspectRatio::Ratio16x9)).unwrap(),
+        fit_video_canvas(
+            480,
+            480,
+            ResolutionTier::R1080p,
+            Some((16, 9)),
+            CanvasOrientation::AutoRotate
+        )
+        .unwrap(),
         ((1080, 1080), (1920, 1080))
     );
     let cfg = RelayVsrConfig::canonical();
@@ -81,7 +95,7 @@ fn bypass_returns_input_frames_unchanged_with_warning() {
     let mut host = HostAuthorSession::open_for_cpu_test(Arc::clone(&eng), None, store).unwrap();
     let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&eng));
     let mut env = harness.env();
-    let frame = RgbFrame::new(1920, 1080, vec![128u8; 1920 * 1080 * 3]).unwrap();
+    let frame = RgbImage::new(1920, 1080, vec![128u8; 1920 * 1080 * 3]).unwrap();
     let opts = UpscaleOptions::default();
     let res = host
         .run_request(&mut env, 1, move |req| {

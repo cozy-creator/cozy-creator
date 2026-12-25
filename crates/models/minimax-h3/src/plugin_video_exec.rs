@@ -98,7 +98,7 @@ use crate::runner::{
 use crate::story as h3_story;
 use crate::video_io::{
     load_safetensors_5d_latents_f32, readback_tensor_bf16_bytes,
-    recover_streaming_mp4_writer_on_oom, resolve_work_dir_on_request, verify_mp4_mux_summary,
+    recover_streaming_mp4_writer_on_oom, verify_mp4_mux_summary,
 };
 use crate::video_vae::decoder::{
     H3DecoderMode, H3ViTDecoderConfig, Rgb8FrameChunk, decode_h3_video_temporal_plan,
@@ -3593,7 +3593,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
         .leader_prepare_then_run(
             async |req| {
                 let h3_req = prepare_req()?;
-                let (work_dir, _tmp_dir) = resolve_work_dir_on_request(req)?;
+                let (work_dir, _tmp_dir) = strassen_model::resolve_work_dir(req)?;
                 let prepared = match prepare_or_resume_h3_inputs(
                     req,
                     &h3_req,
@@ -3991,33 +3991,30 @@ fn decode_upscale_source_video(src: &MediaSource) -> Result<UpscaleSourceVideo> 
             "input_not_staged: field `{field}` reference `{value}` was not staged"
         ))),
         MediaSource::Staged(path) => {
-            let probe = Mp4Reader::probe(path).map_err(|e| {
+            let mut decoded = strassen_media::video::decode_video_file_rgb8_with_audio(
+                path,
+                Some(H3_AUDIO_SAMPLING_RATE),
+            )
+            .map_err(|e| {
                 Error::Config(format!(
-                    "minimax-h3/upscale Mp4Reader::probe {} failed: {e}",
+                    "minimax-h3/upscale video decode {} failed: {e}",
                     path.display()
                 ))
             })?;
-            let decoded = Mp4Reader::read_video_frames_rgb8(path, 0, None).map_err(|e| {
-                Error::Config(format!(
-                    "minimax-h3/upscale Mp4Reader video decode {} failed: {e}",
-                    path.display()
-                ))
-            })?;
-            let audio_stereo = if probe.has_audio {
-                let aud = Mp4Reader::read_audio_stereo_f32(path, H3_AUDIO_SAMPLING_RATE, None, None)
-                    .map_err(|e| {
-                        Error::Config(format!("minimax-h3/upscale audio decode {} failed: {e}", path.display()))
-                    })?;
-                Some((aud.left, aud.right))
-            } else {
-                None
-            };
+            let orig_width = decoded.width;
+            let orig_height = decoded.height;
+            let orig_frames = decoded.frames.len();
+            let fps = decoded
+                .fps_rational
+                .unwrap_or((decoded.fps.round().clamp(1.0, 240.0) as u32, 1));
+            let audio_stereo = decoded.audio.take().map(|a| (a.left, a.right));
+            let rgb_frames = decoded.into_packed_rgb8();
             Ok(UpscaleSourceVideo {
-                orig_width: decoded.width,
-                orig_height: decoded.height,
-                orig_frames: decoded.frame_count,
-                fps: (probe.fps_num, probe.fps_den),
-                rgb_frames: decoded.data,
+                orig_width,
+                orig_height,
+                orig_frames,
+                fps,
+                rgb_frames,
                 audio_stereo,
                 raw_mp4_bytes: fs::read(path).ok(),
             })
@@ -4164,7 +4161,7 @@ async fn prepare_h3_upscale_on_request<'r>(
     let seed = up_req.effective_seed();
     let mut warnings = up_req.warnings.clone();
     let src = decode_upscale_source_video(&up_req.video)?;
-    let (work_dir, _tmp_dir) = resolve_work_dir_on_request(req)?;
+    let (work_dir, _tmp_dir) = strassen_model::resolve_work_dir(req)?;
 
     let target_short = target_short_edge_for_resolution(up_req.resolution);
     if target_short > 0 && src.orig_width.min(src.orig_height) >= target_short {
@@ -4531,7 +4528,7 @@ pub async fn execute_orbit_on_request(
     }
     let plan =
         orbit_plan.ok_or_else(|| invalid_op("execute_orbit", "missing rank-0 orbit plan"))?;
-    let (work_dir, _tmp_dir) = resolve_work_dir_on_request(req)?;
+    let (work_dir, _tmp_dir) = strassen_model::resolve_work_dir(req)?;
 
     let raw_mp4_path = work_dir.join("orbit_raw_h3.mp4");
     fs::write(&raw_mp4_path, &h3_out.mp4_bytes).map_err(|e| invalid_op("orbit_write_raw", e))?;

@@ -1633,6 +1633,43 @@ pub fn pad_rgba8(
     pad_interleaved_u8(rgba, 4, src_size, dst_size, offset, mode, "pad_rgba8")
 }
 
+/// Center-letterbox an RGB8 image onto a `(canvas_w, canvas_h)` solid-black canvas.
+pub fn letterbox_rgb8(
+    frame: &crate::image::RgbImage,
+    canvas_w: usize,
+    canvas_h: usize,
+) -> Result<crate::image::RgbImage> {
+    frame.validate()?;
+    if canvas_w == 0 || canvas_h == 0 {
+        return Err(MediaError::Geometry(format!(
+            "letterbox_rgb8 requires positive canvas dimensions, got {canvas_w}x{canvas_h}"
+        )));
+    }
+    let dst_len = canvas_w
+        .checked_mul(canvas_h)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("letterbox_rgb8 canvas size overflow".into()))?;
+    if frame.width == canvas_w && frame.height == canvas_h {
+        return Ok(frame.clone());
+    }
+    let mut out = vec![0u8; dst_len];
+    let left = canvas_w.saturating_sub(frame.width) / 2;
+    let top = canvas_h.saturating_sub(frame.height) / 2;
+    let copy_w = frame.width.min(canvas_w);
+    let copy_h = frame.height.min(canvas_h);
+    for y in 0..copy_h {
+        let src_off = y * frame.width * 3;
+        let dst_off = ((top + y) * canvas_w + left) * 3;
+        out[dst_off..dst_off + copy_w * 3]
+            .copy_from_slice(&frame.data[src_off..src_off + copy_w * 3]);
+    }
+    Ok(crate::image::RgbImage {
+        width: canvas_w,
+        height: canvas_h,
+        data: out,
+    })
+}
+
 /// Result of fitting and padding an RGBA8 reference image onto a patch-aligned canvas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaddedReferenceRgba {
@@ -2032,5 +2069,114 @@ mod tests {
         assert_eq!(same[0], -1.0); // (0 / 255 - 0.5) / 0.5
         assert_eq!(same[2], 1.0);  // (255 / 255 - 0.5) / 0.5
         assert!(resize_rgb8_bicubic_pillow_nchw_f32(&rgb[..3], 4, 4, 4, 4, mean, std).is_err());
+    }
+
+    #[test]
+    fn letterbox_rgb8_centers_and_validates() {
+        let frame = crate::image::RgbImage::new(2, 2, vec![255u8; 2 * 2 * 3]).unwrap();
+        assert_eq!(letterbox_rgb8(&frame, 2, 2).unwrap(), frame);
+        let boxed = letterbox_rgb8(&frame, 6, 4).unwrap();
+        assert_eq!((boxed.width, boxed.height), (6, 4));
+        // Centered at left=(6-2)/2=2, top=(4-2)/2=1.
+        for y in 0..4 {
+            for x in 0..6 {
+                let p = (y * 6 + x) * 3;
+                let inside = (2..4).contains(&x) && (1..3).contains(&y);
+                let expect = if inside { [255, 255, 255] } else { [0, 0, 0] };
+                assert_eq!(&boxed.data[p..p + 3], &expect);
+            }
+        }
+        assert!(letterbox_rgb8(&frame, 0, 4).is_err());
+    }
+
+    #[test]
+    fn lanczos3_rgb8_and_plane_match_direct_separable_formula() {
+        // Verify exact numerical parity against the direct Lanczos-3 tap formulation
+        // formerly duplicated in `seedvr2::pipeline::resize_lanczos3_interleaved`.
+        let direct_lanczos3 = |src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, ch: usize| {
+            let l3 = |x: f64| {
+                let ax = x.abs();
+                if ax < 1e-12 {
+                    1.0
+                } else if ax >= 3.0 {
+                    0.0
+                } else {
+                    let px = std::f64::consts::PI * ax;
+                    (px.sin() / px) * ((px / 3.0).sin() / (px / 3.0))
+                }
+            };
+            let taps = |sl: usize, dl: usize| -> Vec<(usize, Vec<f64>)> {
+                let scale = sl as f64 / dl as f64;
+                let fscale = scale.max(1.0);
+                let sup = 3.0 * fscale;
+                (0..dl)
+                    .map(|d| {
+                        let center = (d as f64 + 0.5) * scale - 0.5;
+                        let lo = (center - sup).floor().max(0.0) as isize;
+                        let hi = (center + sup).ceil().min((sl - 1) as f64) as isize;
+                        let mut ws = Vec::new();
+                        let mut sum = 0.0;
+                        for i in lo..=hi {
+                            let w = l3((i as f64 - center) / fscale);
+                            ws.push(w);
+                            sum += w;
+                        }
+                        for w in &mut ws {
+                            *w /= sum;
+                        }
+                        (lo as usize, ws)
+                    })
+                    .collect()
+            };
+            let xt = taps(sw, dw);
+            let yt = taps(sh, dh);
+            let mut tmp = vec![0.0_f64; sh * dw * ch];
+            for y in 0..sh {
+                for (x, (lo, ws)) in xt.iter().enumerate() {
+                    for c in 0..ch {
+                        let mut acc = 0.0;
+                        for (k, &w) in ws.iter().enumerate() {
+                            acc += f64::from(src[(y * sw + lo + k) * ch + c]) * w;
+                        }
+                        tmp[(y * dw + x) * ch + c] = acc;
+                    }
+                }
+            }
+            let mut out = vec![0u8; dh * dw * ch];
+            for (y, (lo, ws)) in yt.iter().enumerate() {
+                for x in 0..dw {
+                    for c in 0..ch {
+                        let mut acc = 0.0;
+                        for (k, &w) in ws.iter().enumerate() {
+                            acc += tmp[((lo + k) * dw + x) * ch + c] * w;
+                        }
+                        out[(y * dw + x) * ch + c] = acc.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            out
+        };
+
+        for (sw, sh, dw, dh) in [(17, 13, 32, 24), (32, 24, 11, 9), (16, 16, 16, 16)] {
+            let rgb: Vec<u8> = (0..(sw * sh * 3))
+                .map(|i| ((i * 37 + 19) % 256) as u8)
+                .collect();
+            let got_rgb =
+                resize_lanczos3_rgb8(&rgb, sw, sh, dw, dh, RoundingMode::HalfAwayFromZero).unwrap();
+            let ref_rgb = direct_lanczos3(&rgb, sw, sh, dw, dh, 3);
+            assert_eq!(got_rgb, ref_rgb, "RGB Lanczos3 mismatch for {sw}x{sh}->{dw}x{dh}");
+
+            let plane: Vec<u8> = (0..(sw * sh))
+                .map(|i| ((i * 53 + 7) % 256) as u8)
+                .collect();
+            let got_plane =
+                resize_lanczos3_plane_u8(&plane, sw, sh, dw, dh, RoundingMode::HalfAwayFromZero)
+                    .unwrap();
+            let ref_plane = direct_lanczos3(&plane, sw, sh, dw, dh, 1);
+            assert_eq!(
+                got_plane, ref_plane,
+                "Plane Lanczos3 mismatch for {sw}x{sh}->{dw}x{dh}"
+            );
+        }
     }
 }

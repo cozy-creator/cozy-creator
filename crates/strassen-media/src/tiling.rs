@@ -135,6 +135,135 @@ pub fn compute_tile_ranges(total: usize, tile: usize, overlap: usize) -> Vec<(us
         .collect()
 }
 
+/// 1D centered linear feather weights (`(i + 0.5) / overlap`) for a tile of length `len` with
+/// optional left and right overlap zones.
+pub fn tile_feather_1d(len: usize, has_left: bool, has_right: bool, overlap: usize) -> Vec<f32> {
+    let mut w = vec![1.0_f32; len];
+    let ov = overlap.min(len / 2);
+    if ov == 0 {
+        return w;
+    }
+    if has_left {
+        for (i, slot) in w.iter_mut().take(ov).enumerate() {
+            *slot = (i as f32 + 0.5) / (ov as f32);
+        }
+    }
+    if has_right {
+        for i in 0..ov {
+            let f = (i as f32 + 0.5) / (ov as f32);
+            w[len - 1 - i] = w[len - 1 - i].min(f);
+        }
+    }
+    w
+}
+
+/// Crossfade curve for blending overlapping RGB8 frames between consecutive temporal windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TemporalFadeMode {
+    /// Linear ramp from previous window (`1.0`) to current window (`0.0`).
+    Linear,
+    /// Hann crossfade over `[1/3, 2/3]` for `overlap >= 3`, step for `< 3` (SeedVR2 upstream).
+    HannThird,
+}
+
+/// Mirror `count` boundary items onto start (`prepend = true`) or end without repeating the edge
+/// item; if `count >= items.len()`, also repeats the opposite boundary item as needed.
+pub fn mirror_extend_slice<T: Clone>(items: &[T], count: usize, prepend: bool) -> Vec<T> {
+    if count == 0 || items.is_empty() {
+        return items.to_vec();
+    }
+    let n = items.len();
+    if count >= n {
+        let repeat_n = count - n + 1;
+        let last = items[n - 1].clone();
+        let mirror: Vec<T> = items[1..].iter().rev().cloned().collect();
+        let mut out = Vec::with_capacity(n + count);
+        if prepend {
+            out.resize(repeat_n, last);
+            out.extend(mirror);
+            out.extend_from_slice(items);
+        } else {
+            out.extend_from_slice(items);
+            out.extend(mirror);
+            out.resize(n + count, last);
+        }
+        out
+    } else if prepend {
+        let mut out = Vec::with_capacity(n + count);
+        for item in items[1..=count].iter().rev() {
+            out.push(item.clone());
+        }
+        out.extend_from_slice(items);
+        out
+    } else {
+        let mut out = Vec::with_capacity(n + count);
+        out.extend_from_slice(items);
+        let start = n - count - 1;
+        for item in items[start..n - 1].iter().rev() {
+            out.push(item.clone());
+        }
+        out
+    }
+}
+
+/// Crossfade overlapping RGB8 tail/head frames of consecutive temporal windows.
+pub fn crossfade_rgb8_overlap(
+    prev_tail: &[crate::image::RgbImage],
+    cur_head: &[crate::image::RgbImage],
+    mode: TemporalFadeMode,
+) -> Result<Vec<crate::image::RgbImage>> {
+    let overlap = prev_tail.len().min(cur_head.len());
+    let mut out = Vec::with_capacity(overlap);
+    for i in 0..overlap {
+        let a = &prev_tail[i];
+        let b = &cur_head[i];
+        a.validate()?;
+        b.validate()?;
+        if a.width != b.width || a.height != b.height {
+            return Err(MediaError::Geometry(format!(
+                "crossfade_rgb8_overlap frame {i} dimension mismatch: {}x{} vs {}x{}",
+                a.width, a.height, b.width, b.height
+            )));
+        }
+        let w_prev = match mode {
+            TemporalFadeMode::HannThird => {
+                if overlap >= 3 {
+                    let t = i as f64 / (overlap - 1) as f64;
+                    let u = ((t - 1.0 / 3.0) / (1.0 / 3.0)).clamp(0.0, 1.0);
+                    0.5 + 0.5 * (std::f64::consts::PI * u).cos()
+                } else if overlap == 2 {
+                    if i == 0 { 1.0 } else { 0.0 }
+                } else {
+                    1.0
+                }
+            }
+            TemporalFadeMode::Linear => {
+                if overlap <= 1 {
+                    0.5
+                } else {
+                    1.0 - (i as f64) / ((overlap - 1) as f64)
+                }
+            }
+        };
+        let w_cur = 1.0 - w_prev;
+        let data: Vec<u8> = a
+            .data
+            .iter()
+            .zip(b.data.iter())
+            .map(|(&pa, &pb)| {
+                let v = f64::from(pa) * w_prev + f64::from(pb) * w_cur;
+                v.round().clamp(0.0, 255.0) as u8
+            })
+            .collect();
+        out.push(crate::image::RgbImage {
+            width: a.width,
+            height: a.height,
+            data,
+        });
+    }
+    Ok(out)
+}
+
 // ============================================================================
 // 2. Endpoint Ramp & Round-Robin Aligned Tiling (MiniMax-H3 & LTX-2.5 VAEs)
 // ============================================================================
@@ -2018,5 +2147,33 @@ mod tests {
                 .unwrap()
         });
         assert_eq!(observed, 1);
+    }
+
+    #[test]
+    fn mirror_extend_tile_feather_and_crossfade_rgb8_invariants() {
+        assert_eq!(mirror_extend_slice(&[0, 1, 2], 2, false), vec![0, 1, 2, 1, 0]);
+        assert_eq!(mirror_extend_slice(&[0, 1, 2], 2, true), vec![2, 1, 0, 1, 2]);
+        assert_eq!(mirror_extend_slice(&[7], 3, false), vec![7, 7, 7, 7]);
+        assert_eq!(mirror_extend_slice(&[1, 2], 4, true), vec![2, 2, 2, 2, 1, 2]);
+        assert_eq!(mirror_extend_slice::<u8>(&[], 3, false), Vec::<u8>::new());
+
+        let w = tile_feather_1d(8, true, true, 2);
+        assert_eq!(w, vec![0.25, 0.75, 1.0, 1.0, 1.0, 1.0, 0.75, 0.25]);
+        assert_eq!(tile_feather_1d(4, false, false, 2), vec![1.0; 4]);
+
+        let a = vec![crate::image::RgbImage::new(2, 2, vec![0; 12]).unwrap(); 3];
+        let b = vec![crate::image::RgbImage::new(2, 2, vec![200; 12]).unwrap(); 3];
+        let hann = crossfade_rgb8_overlap(&a, &b, TemporalFadeMode::HannThird).unwrap();
+        assert_eq!(hann[0].data[0], 0);
+        assert_eq!(hann[1].data[0], 100);
+        assert_eq!(hann[2].data[0], 200);
+
+        let lin = crossfade_rgb8_overlap(&a, &b, TemporalFadeMode::Linear).unwrap();
+        assert_eq!(lin[0].data[0], 0);
+        assert_eq!(lin[1].data[0], 100);
+        assert_eq!(lin[2].data[0], 200);
+
+        let mismatched = vec![crate::image::RgbImage::new(3, 2, vec![0; 18]).unwrap()];
+        assert!(crossfade_rgb8_overlap(&a, &mismatched, TemporalFadeMode::HannThird).is_err());
     }
 }

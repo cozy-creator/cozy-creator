@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use crate::image::RgbImage;
+use crate::mux::DecodedAudioStereoF32;
 #[cfg(feature = "ffmpeg")]
 use crate::fit::{FrameFit, fit_resampled_rgb8_frames, resample_frame_count_at_fps};
 #[cfg(feature = "ffmpeg")]
@@ -109,6 +111,91 @@ pub struct DecodedResampledVideo {
     pub audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
 }
 
+/// Full-resolution decoded RGB8 video frames with rational FPS metadata and optional stereo audio.
+#[derive(Debug, Clone)]
+pub struct DecodedRgb8Video {
+    pub frames: Vec<RgbImage>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub fps_rational: Option<(u32, u32)>,
+    pub audio: Option<DecodedAudioStereoF32>,
+}
+
+impl DecodedRgb8Video {
+    /// Flatten all per-frame [`RgbImage`] buffers into one contiguous packed RGB8 byte buffer.
+    pub fn into_packed_rgb8(self) -> Vec<u8> {
+        let frame_bytes = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(3);
+        let mut out = Vec::with_capacity(self.frames.len().saturating_mul(frame_bytes));
+        for frame in self.frames {
+            out.extend_from_slice(&frame.data);
+        }
+        out
+    }
+}
+
+/// Select an AAC-compatible sample rate matching `src_sr` when valid, or fall back to `48_000` Hz.
+pub fn select_aac_sample_rate(src_sr: Option<u32>) -> u32 {
+    const AAC_RATES: [u32; 9] = [
+        8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000,
+    ];
+    match src_sr {
+        Some(sr) if AAC_RATES.contains(&sr) => sr,
+        _ => 48_000,
+    }
+}
+
+/// Decode all RGB8 frames + optional stereo F32 audio (`audio_sample_rate = None` auto-selects
+/// an AAC-compatible rate via [`select_aac_sample_rate`]).
+#[cfg(feature = "ffmpeg")]
+pub fn decode_video_file_rgb8_with_audio(
+    path: &Path,
+    audio_sample_rate: Option<u32>,
+) -> Result<DecodedRgb8Video> {
+    let (probe, decoded) = Mp4Reader::probe_and_read_video_frames_rgb8(path, 0, None).map_err(
+        |e| MediaError::Codec(format!("failed to decode video {}: {e}", path.display())),
+    )?;
+    let w = decoded.width as usize;
+    let h = decoded.height as usize;
+    let frame_bytes = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("decoded video frame byte overflow".into()))?;
+    let mut frames = Vec::with_capacity(decoded.frame_count);
+    if frame_bytes > 0 {
+        for slice in decoded.data.chunks_exact(frame_bytes) {
+            frames.push(RgbImage::new(w, h, slice.to_vec())?);
+        }
+    }
+    let fps_rational =
+        (probe.fps_num > 0 && probe.fps_den > 0).then_some((probe.fps_num, probe.fps_den));
+    let fps = if probe.fps().is_finite() && probe.fps() > 0.0 {
+        probe.fps()
+    } else {
+        24.0
+    };
+    let audio = if probe.has_audio {
+        let sr =
+            audio_sample_rate.unwrap_or_else(|| select_aac_sample_rate(probe.audio_sample_rate));
+        let decoded_audio = Mp4Reader::read_audio_stereo_f32(path, sr, None, None).map_err(|e| {
+            MediaError::Codec(format!("failed to decode audio {}: {e}", path.display()))
+        })?;
+        (!decoded_audio.left.is_empty()).then_some(decoded_audio)
+    } else {
+        None
+    };
+    Ok(DecodedRgb8Video {
+        frames,
+        width: decoded.width,
+        height: decoded.height,
+        fps,
+        fps_rational,
+        audio,
+    })
+}
+
 /// Decode a staged audio or media file into stereo `f32` PCM at `sample_rate`, taking the zero-spawn
 /// WAV fast-path before falling back to [`Mp4Reader::read_audio_stereo_f32`].
 #[cfg(feature = "ffmpeg")]
@@ -198,6 +285,11 @@ mod tests {
         let frame: Vec<u8> = (0u8..48).collect(); // 4x4 RGB
         let cropped = center_crop_rgb8_frames(&frame, 1, 4, 4, 2, 2);
         assert_eq!(cropped.len(), 2 * 2 * 3);
+
+        assert_eq!(select_aac_sample_rate(Some(44_100)), 44_100);
+        assert_eq!(select_aac_sample_rate(Some(32_000)), 32_000);
+        assert_eq!(select_aac_sample_rate(Some(96_000)), 48_000);
+        assert_eq!(select_aac_sample_rate(None), 48_000);
     }
 
     #[test]

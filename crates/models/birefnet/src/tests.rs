@@ -14,6 +14,10 @@ use strassen::exec::{
 };
 use strassen::prelude::{DType, Layout, Value};
 use strassen::{Error, SmArch};
+use strassen_media::image::{RgbImage, RgbaImage};
+use strassen_media::mask::{
+    AlphaMatte, composite_on_rgb, composite_on_white, composite_rgba_cutout,
+};
 use strassen_model::{HostAuthorSession, PrepareMeta, WeightSlots};
 
 use crate::config::{
@@ -24,9 +28,7 @@ use crate::entrypoints::{
     BiRefNetResolvedRequest, REMOVE_BACKGROUND, REMOVE_BACKGROUND_REGISTRATION, package,
 };
 use crate::model::{
-    AlphaMatte, RgbImage, RgbaImage, birefnet_alpha_forward, composite_on_rgb, composite_on_white,
-    composite_rgba_cutout, image2patches_split, mount_birefnet_checkpoint, preprocess_rgb_imagenet,
-    remove_background_with_fn,
+    birefnet_alpha_forward, image2patches_split, mount_birefnet_checkpoint, preprocess_rgb_imagenet,
 };
 
 fn default_budget() -> HardwareBudget {
@@ -901,57 +903,28 @@ fn negative_config_and_shape_validation_returns_config_errors() {
     c.mlp_ratio = f64::MAX;
     assert_cfg_err(c.validate(), "mlp_ratio overflow to inf");
 
-    let mut c = BiRefNetConfig::tiny_test();
-    c.in_channels = 4;
-    let valid_img_2x2 = RgbImage::new(2, 2, vec![128; 12]).unwrap();
-    assert!(matches!(
-        remove_background_with_fn(&valid_img_2x2, &c, |_, s| Ok(vec![0.5; s * s])),
-        Err(Error::Config(_))
-    ));
-
-    let bad_rgb = RgbImage(strassen_media::RgbImage {
+    let bad_rgb = RgbImage {
         width: 4,
         height: 4,
         data: vec![0; 3],
-    });
+    };
     let good_alpha = AlphaMatte::from_f32(4, 4, vec![0.5; 16]).unwrap();
-    assert!(matches!(
-        composite_rgba_cutout(&bad_rgb, &good_alpha),
-        Err(Error::Config(_))
-    ));
-    assert!(matches!(
-        composite_on_rgb(&bad_rgb, &good_alpha, [0, 0, 0]),
-        Err(Error::Config(_))
-    ));
+    assert!(composite_rgba_cutout(&bad_rgb, &good_alpha).is_err());
+    assert!(composite_on_rgb(&bad_rgb, &good_alpha, [0, 0, 0]).is_err());
     let good_rgb = RgbImage::new(4, 4, vec![10; 48]).unwrap();
-    let bad_alpha = AlphaMatte(strassen_media::AlphaMatte {
+    let bad_alpha = AlphaMatte {
         width: 4,
         height: 4,
         alpha_f32: vec![0.5; 2],
         alpha_u8: vec![128; 2],
-    });
-    assert!(matches!(
-        composite_rgba_cutout(&good_rgb, &bad_alpha),
-        Err(Error::Config(_))
-    ));
-    assert!(matches!(
-        composite_on_rgb(&good_rgb, &bad_alpha, [255, 255, 255]),
-        Err(Error::Config(_))
-    ));
+    };
+    assert!(composite_rgba_cutout(&good_rgb, &bad_alpha).is_err());
+    assert!(composite_on_rgb(&good_rgb, &bad_alpha, [255, 255, 255]).is_err());
 
-    assert!(matches!(RgbImage::new(0, 4, vec![]), Err(Error::Config(_))));
-    assert!(matches!(
-        RgbImage::new(2, 2, vec![0; 5]),
-        Err(Error::Config(_))
-    ));
-    assert!(matches!(
-        RgbaImage::new(2, 2, vec![0; 15]),
-        Err(Error::Config(_))
-    ));
-    assert!(matches!(
-        AlphaMatte::from_f32(2, 2, vec![0.5; 3]),
-        Err(Error::Config(_))
-    ));
+    assert!(RgbImage::new(0, 4, vec![]).is_err());
+    assert!(RgbImage::new(2, 2, vec![0; 5]).is_err());
+    assert!(RgbaImage::new(2, 2, vec![0; 15]).is_err());
+    assert!(AlphaMatte::from_f32(2, 2, vec![0.5; 3]).is_err());
     let valid_img = RgbImage::new(2, 2, vec![128; 12]).unwrap();
     assert!(matches!(
         preprocess_rgb_imagenet(&valid_img, 0, [0.0; 3], [1.0; 3]),
