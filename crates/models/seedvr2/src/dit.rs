@@ -611,6 +611,7 @@ fn dit_block_ops<'g>(
 /// `SEEDVR2_DIT_MAX_PIECE_TOKENS` (`131072`) 2×2 patch tokens and executing block-by-block.
 ///
 /// Returns restored scaled latent `[T, H_lat, W_lat, C]` (`x_0 = noise - v`) on host `f32`.
+#[allow(clippy::too_many_arguments)]
 pub async fn dit_denoise_latent<'r>(
     req: &mut Request<'r>,
     cfg: &SeedVr2DitConfig,
@@ -625,10 +626,36 @@ pub async fn dit_denoise_latent<'r>(
     req.check_cancelled()?;
     cfg.validate().map_err(AuthorError::Strassen)?;
     let c = cfg.vid_out_channels;
-    if !h_lat.is_multiple_of(cfg.patch_size[1]) || !w_lat.is_multiple_of(cfg.patch_size[2]) {
+    if t_lat == 0
+        || h_lat == 0
+        || w_lat == 0
+        || !h_lat.is_multiple_of(cfg.patch_size[1])
+        || !w_lat.is_multiple_of(cfg.patch_size[2])
+    {
         return Err(AuthorError::InvalidShape {
             op: "dit_denoise_latent".into(),
-            detail: format!("latent ({h_lat}, {w_lat}) not divisible by patch {:?}", cfg.patch_size),
+            detail: format!(
+                "invalid latent shape [{t_lat}, {h_lat}, {w_lat}] for patch {:?}",
+                cfg.patch_size
+            ),
+        });
+    }
+    let expected = t_lat
+        .checked_mul(h_lat)
+        .and_then(|n| n.checked_mul(w_lat))
+        .and_then(|n| n.checked_mul(c))
+        .ok_or_else(|| AuthorError::InvalidShape {
+            op: "dit_denoise_latent".into(),
+            detail: "latent tensor size overflow".into(),
+        })?;
+    if latent_thwc_f32.len() != expected || noise_thwc_f32.len() != expected {
+        return Err(AuthorError::InvalidShape {
+            op: "dit_denoise_latent".into(),
+            detail: format!(
+                "latent ({}) / noise ({}) len != expected {expected}",
+                latent_thwc_f32.len(),
+                noise_thwc_f32.len()
+            ),
         });
     }
     let ph = h_lat / cfg.patch_size[1];

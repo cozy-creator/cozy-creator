@@ -114,14 +114,14 @@ fn apply_mux_fps(
     }
 }
 
-fn decode_staged_video(
-    media: &StagedMedia,
-) -> AuthorResult<(
-    Vec<RgbFrame>,
-    f64,
-    Option<(u32, u32)>,
-    Option<DecodedAudioStereoF32>,
-)> {
+struct DecodedVideo {
+    frames: Vec<RgbFrame>,
+    fps: f64,
+    fps_rational: Option<(u32, u32)>,
+    audio: Option<DecodedAudioStereoF32>,
+}
+
+fn decode_staged_video(media: &StagedMedia) -> AuthorResult<DecodedVideo> {
     let path = media
         .resolved()
         .and_then(|r| r.path())
@@ -169,7 +169,12 @@ fn decode_staged_video(
     } else {
         None
     };
-    Ok((frames, fps, fps_rational, audio))
+    Ok(DecodedVideo {
+        frames,
+        fps,
+        fps_rational,
+        audio,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -209,7 +214,12 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
     cfg.validate().map_err(AuthorError::Strassen)?;
 
     req.stage("decoding video");
-    let (frames, fps, fps_rational, audio) = decode_staged_video(&input.video)?;
+    let DecodedVideo {
+        frames,
+        fps,
+        fps_rational,
+        audio,
+    } = decode_staged_video(&input.video)?;
     let n_frames = frames.len();
     if n_frames == 0 {
         return Err(AuthorError::InvalidOp {
@@ -341,13 +351,13 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
 
     let rat_fps = match fps_rational {
         Some((num, den)) if num > 0 && den > 0 => RationalFps::new(num, den),
-        _ => RationalFps::new(fps.round().max(1.0) as u32, 1),
+        _ => RationalFps::new(exact_fps.round().clamp(1.0, 240.0) as u32, 1),
     };
     let total_frames = frame_idx as u32;
     let video_meta = BTreeMap::from([
         ("has_audio".into(), json!(has_audio)),
         ("num_frames".into(), json!(total_frames)),
-        ("fps".into(), json!(fps)),
+        ("fps".into(), json!(exact_fps)),
         ("seed".into(), json!(plan.seed)),
     ]);
     let output_meta = BTreeMap::from([
@@ -357,7 +367,7 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
         ("height".into(), json!(out_h)),
         ("num_frames".into(), json!(total_frames)),
         ("frame_count".into(), json!(total_frames)),
-        ("fps".into(), json!(fps)),
+        ("fps".into(), json!(exact_fps)),
         ("seed".into(), json!(plan.seed)),
     ]);
 
@@ -399,7 +409,7 @@ async fn upscale_image(req: &mut Request<'_>, _input: UpscaleImageInput) -> Auth
     let mut rgb_data = Vec::with_capacity(in_px * 3);
     let mut alpha_plane = Vec::with_capacity(in_px);
     let mut has_alpha = false;
-    for chunk in rgba_bytes.chunks_exact(4) {
+    for chunk in rgba_bytes.as_chunks::<4>().0 {
         rgb_data.extend_from_slice(&chunk[..3]);
         alpha_plane.push(chunk[3]);
         if chunk[3] < 255 {
@@ -676,7 +686,12 @@ fn prepare_upscale_video(
         .and_then(|r| r.path())
         .and_then(|p: &Path| Mp4Reader::probe(p).ok());
 
-    let (cw, ch) = resolution.canvas_size();
+    let (cw, ch) = probed
+        .as_ref()
+        .filter(|p| p.width > 0 && p.height > 0)
+        .and_then(|p| output_sizes(p.width as usize, p.height as usize, resolution, aspect_ratio).ok())
+        .map(|(_, canvas)| canvas)
+        .unwrap_or_else(|| resolution.canvas_size());
     let mut hints = EntrypointPrepareHints::typed(ctx.entrypoint);
     let frames_hint = probed
         .as_ref()
@@ -685,6 +700,8 @@ fn prepare_upscale_video(
         .max(1) as u32;
     hints.geometry = Some(DenoiseGeometry::video(cw as u32, ch as u32, frames_hint));
     hints.steps_hint = 1;
+    hints.output_meta.width = cw as u32;
+    hints.output_meta.height = ch as u32;
     hints.output_meta.seed = input.seed;
     hints.output_meta.extra_doc_fields.insert(
         "resolution".into(),
@@ -735,6 +752,9 @@ fn prepare_upscale_image(
     hints.output_meta.width = gw as u32;
     hints.output_meta.height = gh as u32;
     hints.output_meta.seed = input.seed;
+    hints.output_meta.format = cozy_plugin_spec::ImageFormat::Png;
+    hints.output_meta.has_alpha = true;
+    hints.output_meta.single_image_result = true;
     hints.output_meta.extra_doc_fields.insert(
         "resolution".into(),
         Value::String(resolution.as_str().to_owned()),
@@ -759,7 +779,16 @@ fn seedvr2_mount_plan(weights: &WeightSlots) -> ModelResult<EntrypointMountPlan>
         .or_else(|| weights.checkpoint("primary"))
         .ok_or_else(|| ModelError::Weights("seedvr2 requires a bound `model` checkpoint".into()))?;
     let all = weights.all_checkpoints();
-    let mut warm_key = WarmSessionKeySpec::new().with_primary_sha(primary.id().sha256.clone());
+    let dit_sha = find_component(
+        primary,
+        weights.checkpoint(DIT_COMPONENT_NAME),
+        &all,
+        DIT_COMPONENT_NAME,
+        looks_like_seedvr2_dit_component,
+    )
+    .map(|(ck, _)| ck.id().sha256.clone())
+    .unwrap_or_else(|| primary.id().sha256.clone());
+    let mut warm_key = WarmSessionKeySpec::new().with_primary_sha(dit_sha);
     if let Some((vae_ck, vae_name)) = find_component(
         primary,
         weights.checkpoint(VAE_COMPONENT_NAME),

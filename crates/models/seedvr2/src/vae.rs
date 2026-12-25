@@ -136,6 +136,7 @@ fn feather_1d(len: usize, has_left: bool, has_right: bool, overlap: usize) -> Ve
 }
 
 /// Per-frame `GroupNorm` (`causal_norm_wrapper`: `[1, C, T, H, W] -> [T, C, H, W] -> GN -> [1, C, T, H, W]`).
+#[allow(clippy::too_many_arguments)]
 fn causal_group_norm<'g>(
     ops: &Ops<'g>,
     name: &str,
@@ -281,7 +282,7 @@ fn mid_block_3d_ops<'g>(
     let x = resnet_block_3d_ops(vae, state, &format!("{prefix}.resnets.0"), x, c, c, groups, eps)?;
     let [_, _, t, h, w] = shape_5d(vae, x, prefix)?;
     let hw = h * w;
-    let a = vae.sub(&format!("{prefix}.attentions.0"));
+    let a = vae.sub(format!("{prefix}.attentions.0"));
     let bt = a.reshape(a.permute(x, &[0, 2, 1, 3, 4])?, [t, c, h, w])?;
     let gn = a.group_norm("group_norm", bt, groups, eps)?;
     let flat = a.permute(a.reshape(gn, [t, c, hw])?, &[0, 2, 1])?; // [T, HW, C]
@@ -556,10 +557,36 @@ pub async fn vae_encode_video<'r>(
     cfg.validate().map_err(AuthorError::Strassen)?;
     let vs = cfg.spatial_downsample_factor;
     let vt = cfg.temporal_downsample_factor;
-    if !h.is_multiple_of(vs) || !w.is_multiple_of(vs) || t == 0 {
+    if h == 0
+        || w == 0
+        || t == 0
+        || !h.is_multiple_of(vs)
+        || !w.is_multiple_of(vs)
+        || (t > 1 && !(t - 1).is_multiple_of(vt))
+    {
         return Err(AuthorError::InvalidShape {
             op: "vae_encode_video".into(),
-            detail: format!("invalid video shape [3, {t}, {h}, {w}] for spatial_factor={vs}"),
+            detail: format!(
+                "invalid video shape [3, {t}, {h}, {w}] for spatial_factor={vs}, temporal_factor={vt}"
+            ),
+        });
+    }
+    let expected_pixels = 3usize
+        .checked_mul(t)
+        .and_then(|n| n.checked_mul(h))
+        .and_then(|n| n.checked_mul(w))
+        .ok_or_else(|| AuthorError::InvalidShape {
+            op: "vae_encode_video".into(),
+            detail: "video pixel buffer size overflow".into(),
+        })?;
+    if pixels_cthw_f32.len() != expected_pixels {
+        return Err(AuthorError::InvalidShape {
+            op: "vae_encode_video".into(),
+            detail: format!(
+                "pixels_cthw_f32 len {} != expected {}",
+                pixels_cthw_f32.len(),
+                expected_pixels
+            ),
         });
     }
     let h_lat = h / vs;
@@ -650,12 +677,11 @@ pub async fn vae_encode_video<'r>(
                 for ch in 0..c2 {
                     for ti in 0..z_t {
                         let dst_t = lat_t_off + ti;
-                        for dy in 0..th_lat {
-                            let wy_v = wy[dy];
+                        for (dy, &wy_v) in wy.iter().enumerate().take(th_lat) {
                             let src_row = ((ch * z_t + ti) * th_lat + dy) * tw_lat;
                             let dst_row = ((ch * t_lat + dst_t) * h_lat + (ly0 + dy)) * w_lat + lx0;
-                            for dx in 0..tw_lat {
-                                posterior[dst_row + dx] += z_f32[src_row + dx] * (wy_v * wx[dx]);
+                            for (dx, &wx_v) in wx.iter().enumerate().take(tw_lat) {
+                                posterior[dst_row + dx] += z_f32[src_row + dx] * (wy_v * wx_v);
                             }
                         }
                     }
@@ -664,11 +690,10 @@ pub async fn vae_encode_video<'r>(
             }
             debug_assert_eq!(lat_t_off, t_lat);
 
-            for dy in 0..th_lat {
-                let wy_v = wy[dy];
+            for (dy, &wy_v) in wy.iter().enumerate().take(th_lat) {
                 let row = (ly0 + dy) * w_lat + lx0;
-                for dx in 0..tw_lat {
-                    weight_acc[row + dx] += wy_v * wx[dx];
+                for (dx, &wx_v) in wx.iter().enumerate().take(tw_lat) {
+                    weight_acc[row + dx] += wy_v * wx_v;
                 }
             }
         }
@@ -678,7 +703,6 @@ pub async fn vae_encode_video<'r>(
     // matching `DiagonalGaussianDistribution.sample(generator)` in `[C, T, H, W]` order, scale by
     // `scaling_factor`, and transpose to `[T_lat, H_lat, W_lat, C_lat]`.
     let spatial_plane = t_lat * h_lat * w_lat;
-    let hw = h_lat * w_lat;
     let post_noise = rng.randn_f32(c_lat * spatial_plane);
     let mut latent_thwc = vec![0.0_f32; c_lat * spatial_plane];
     let scale = cfg.scaling_factor;
@@ -699,7 +723,6 @@ pub async fn vae_encode_video<'r>(
             }
         }
     }
-    let _ = hw;
     Ok((latent_thwc, t_lat, h_lat, w_lat))
 }
 
@@ -719,6 +742,30 @@ pub async fn vae_decode_video<'r>(
     let vs = cfg.spatial_downsample_factor;
     let vt = cfg.temporal_downsample_factor;
     let c_lat = cfg.latent_channels;
+    if t_lat == 0 || h_lat == 0 || w_lat == 0 {
+        return Err(AuthorError::InvalidShape {
+            op: "vae_decode_video".into(),
+            detail: format!("vae_decode_video requires positive dims, got [{t_lat}, {h_lat}, {w_lat}]"),
+        });
+    }
+    let expected_lat = t_lat
+        .checked_mul(h_lat)
+        .and_then(|n| n.checked_mul(w_lat))
+        .and_then(|n| n.checked_mul(c_lat))
+        .ok_or_else(|| AuthorError::InvalidShape {
+            op: "vae_decode_video".into(),
+            detail: "latent buffer size overflow".into(),
+        })?;
+    if latent_thwc_f32.len() != expected_lat {
+        return Err(AuthorError::InvalidShape {
+            op: "vae_decode_video".into(),
+            detail: format!(
+                "latent_thwc_f32 len {} != expected {}",
+                latent_thwc_f32.len(),
+                expected_lat
+            ),
+        });
+    }
     let t_out = (t_lat - 1) * vt + 1;
     let h_out = h_lat * vs;
     let w_out = w_lat * vs;
@@ -806,12 +853,11 @@ pub async fn vae_decode_video<'r>(
                 for ch in 0..3 {
                     for ti in 0..y_t {
                         let dst_t = rgb_t_off + ti;
-                        for dy in 0..ph {
-                            let wy_v = wy[dy];
+                        for (dy, &wy_v) in wy.iter().enumerate().take(ph) {
                             let src_row = ((ch * y_t + ti) * ph + dy) * pw;
                             let dst_row = ((ch * t_out + dst_t) * h_out + (py0 + dy)) * w_out + px0;
-                            for dx in 0..pw {
-                                rgb_acc[dst_row + dx] += y_f32[src_row + dx] * (wy_v * wx[dx]);
+                            for (dx, &wx_v) in wx.iter().enumerate().take(pw) {
+                                rgb_acc[dst_row + dx] += y_f32[src_row + dx] * (wy_v * wx_v);
                             }
                         }
                     }
@@ -820,11 +866,10 @@ pub async fn vae_decode_video<'r>(
             }
             debug_assert_eq!(rgb_t_off, t_out);
 
-            for dy in 0..ph {
-                let wy_v = wy[dy];
+            for (dy, &wy_v) in wy.iter().enumerate().take(ph) {
                 let row = (py0 + dy) * w_out + px0;
-                for dx in 0..pw {
-                    weight_acc[row + dx] += wy_v * wx[dx];
+                for (dx, &wx_v) in wx.iter().enumerate().take(pw) {
+                    weight_acc[row + dx] += wy_v * wx_v;
                 }
             }
         }

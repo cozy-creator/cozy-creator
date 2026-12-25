@@ -155,3 +155,64 @@ fn tiny_end_to_end_restore_window_cpu_and_causal_slicing() {
     assert_eq!(out[0].width, 16);
     assert_eq!(out[0].height, 16);
 }
+
+#[test]
+fn prepare_upscale_image_sets_single_image_rgba_contract_and_migrated_config_deserializes() {
+    use cozy_plugin_spec::ImageFormat;
+    use strassen_model::PrepareMeta;
+
+    let pkg = package();
+    let hints = pkg
+        .prepare_invocation(
+            "upscale_image",
+            serde_json::json!({
+                "image": "img0",
+                "resolution": "1080p",
+                "seed": 42,
+            }),
+            &PrepareMeta::default(),
+            None,
+        )
+        .expect("prepare upscale_image");
+    assert!(
+        hints.output_meta.single_image_result,
+        "upscale_image must set single_image_result=true for AppOutputs::SingleImage spooling"
+    );
+    assert!(
+        hints.output_meta.has_alpha,
+        "upscale_image must advertise has_alpha=true for RGBA preservation (xs-288)"
+    );
+    assert_eq!(hints.output_meta.format, ImageFormat::Png);
+
+    // Partial cozytensors/2 synthesized configs must deserialize cleanly via #[serde(default)].
+    let partial_dit: crate::config::SeedVr2DitConfig = serde_json::from_value(serde_json::json!({
+        "vid_in_channels": 9,
+        "vid_out_channels": 4,
+        "vid_dim": 128,
+        "txt_in_dim": 64,
+        "txt_dim": 128,
+        "sinusoidal_dim": 32,
+        "emb_dim": 768,
+        "heads": 2,
+        "head_dim": 64,
+        "expand_ratio": 2,
+        "num_layers": 2,
+        "rope_freq_count": 5
+    }))
+    .expect("deserialize partial SeedVr2DitConfig");
+    partial_dit.validate().unwrap();
+    assert_eq!(partial_dit.patch_size, [1, 2, 2]);
+    assert_eq!(partial_dit.window, [4, 3, 3]);
+
+    let partial_vae: crate::config::SeedVr2VaeConfig = serde_json::from_value(serde_json::json!({
+        "latent_channels": 4,
+        "block_out_channels": [8, 16, 16, 16],
+        "layers_per_block": 1,
+        "norm_num_groups": 4,
+        "scaling_factor": 0.9152
+    }))
+    .expect("deserialize partial SeedVr2VaeConfig");
+    partial_vae.validate().unwrap();
+    assert_eq!(partial_vae.in_channels, 3);
+    assert_eq!(partial_vae.out_channels, 3);
+}

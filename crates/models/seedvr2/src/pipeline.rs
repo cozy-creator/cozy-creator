@@ -57,6 +57,16 @@ pub fn resize_lanczos3_interleaved(
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || channels == 0 {
         return Err(Error::Config("resize_lanczos3 requires positive dimensions".into()));
     }
+    let expected = src_w
+        .checked_mul(src_h)
+        .and_then(|n| n.checked_mul(channels))
+        .ok_or_else(|| Error::Config("resize_lanczos3 input size overflow".into()))?;
+    if src.len() != expected {
+        return Err(Error::Config(format!(
+            "resize_lanczos3 input len {} != expected {expected} ({src_w}x{src_h}x{channels})",
+            src.len()
+        )));
+    }
     if src_w == dst_w && src_h == dst_h {
         return Ok(src.to_vec());
     }
@@ -214,8 +224,8 @@ pub fn picture_size(width: usize, height: usize, resolution: Resolution) -> Resu
     let short_scale = ch as f64 / width.min(height) as f64;
     let area_scale = ((cw as f64 * ch as f64) / (width as f64 * height as f64)).sqrt();
     let scale = short_scale.min(area_scale);
-    let out_w = (width as f64 * scale).round().max(2.0) as usize;
-    let out_h = (height as f64 * scale).round().max(2.0) as usize;
+    let out_w = (width as f64 * scale).round_ties_even().max(2.0) as usize;
+    let out_h = (height as f64 * scale).round_ties_even().max(2.0) as usize;
     Ok((out_w, out_h))
 }
 
@@ -342,6 +352,7 @@ impl Default for RestoreOptions {
 /// temporal mirror extend to `4n+1`, Lanczos3 resize + black-border pad to multiple of 16,
 /// causal FP16 VAE encode, 1-step BF16 NaDiT denoise, causal FP16 VAE decode, crop, and
 /// colour correction against the resized source frames.
+#[allow(clippy::too_many_arguments)]
 pub async fn restore_window<'r>(
     req: &mut Request<'r>,
     cfg: &SeedVr2Config,
@@ -388,8 +399,8 @@ pub async fn restore_window<'r>(
                 let r = f32::from(resized[s]) / 127.5 - 1.0;
                 let g = f32::from(resized[s + 1]) / 127.5 - 1.0;
                 let b = f32::from(resized[s + 2]) / 127.5 - 1.0;
-                pixels_cthw[((0 * t + ti) * canvas_h + cy) * canvas_w + cx] = r;
-                pixels_cthw[((1 * t + ti) * canvas_h + cy) * canvas_w + cx] = g;
+                pixels_cthw[(ti * canvas_h + cy) * canvas_w + cx] = r;
+                pixels_cthw[((t + ti) * canvas_h + cy) * canvas_w + cx] = g;
                 pixels_cthw[((2 * t + ti) * canvas_h + cy) * canvas_w + cx] = b;
             }
         }

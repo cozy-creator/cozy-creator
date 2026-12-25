@@ -43,6 +43,9 @@ impl ColorCorrection {
 
 /// Five dilated 3×3 replicate-padded binomial blurs (`[1,2,1;2,4,2;1,2,1]/16`) on one channel.
 fn low_pass_channel(src: &[f32], h: usize, w: usize) -> Vec<f32> {
+    if h == 0 || w == 0 {
+        return Vec::new();
+    }
     let mut cur = src.to_vec();
     let mut next = vec![0.0_f32; h * w];
     let min_dim = h.min(w);
@@ -357,6 +360,9 @@ pub fn correct_frame_chw(
     w: usize,
     method: ColorCorrection,
 ) -> Vec<f32> {
+    if h == 0 || w == 0 {
+        return Vec::new();
+    }
     let hw = h * w;
     debug_assert_eq!(restored.len(), 3 * hw);
     debug_assert_eq!(source.len(), 3 * hw);

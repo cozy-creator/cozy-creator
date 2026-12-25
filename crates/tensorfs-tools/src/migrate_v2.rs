@@ -3136,17 +3136,30 @@ fn synth_seedvr2_dit_config(comp: &Component, effective_cfg: &Config) -> Result<
     cfg.insert("heads".into(), json!(heads));
     cfg.insert("head_dim".into(), json!(head_dim));
     cfg.insert("expand_ratio".into(), json!(mlp_h / vid_dim.max(1)));
+    cfg.insert("norm_eps".into(), json!(1e-5_f32));
+    cfg.insert("patch_size".into(), json!([1, 2, 2]));
     cfg.insert("num_layers".into(), json!(num_layers));
+    cfg.insert("window".into(), json!([4, 3, 3]));
+    cfg.insert("text_tokens".into(), json!(58));
     cfg.insert("rope_freq_count".into(), json!(rope_freq_count));
+    cfg.insert("rope_max_freq".into(), json!(256.0_f32));
     Ok(cfg)
 }
 
 fn synth_seedvr2_vae_config(comp: &Component, effective_cfg: &Config) -> Result<Config> {
     let shapes = shape_map(comp);
+    let enc_in = shapes
+        .get("encoder.conv_in.weight")
+        .filter(|s| s.len() == 5)
+        .ok_or_else(|| bad("SeedVR2 VAE missing 5D encoder.conv_in.weight"))?;
     let dec_in = shapes
         .get("decoder.conv_in.weight")
         .filter(|s| s.len() == 5)
         .ok_or_else(|| bad("SeedVR2 VAE missing 5D decoder.conv_in.weight"))?;
+    let dec_out = shapes
+        .get("decoder.conv_out.weight")
+        .filter(|s| s.len() == 5)
+        .ok_or_else(|| bad("SeedVR2 VAE missing 5D decoder.conv_out.weight"))?;
     let latent_channels = dec_in[1];
     let mut block_out_channels = Vec::with_capacity(4);
     for i in 0..4usize {
@@ -3158,9 +3171,18 @@ fn synth_seedvr2_vae_config(comp: &Component, effective_cfg: &Config) -> Result<
     }
     let layers_per_block = count_indexed(&shapes, "encoder.down_blocks.0.resnets.").unwrap_or(2);
     let mut cfg = effective_cfg.clone();
+    cfg.insert("in_channels".into(), json!(enc_in[1]));
+    cfg.insert("out_channels".into(), json!(dec_out[0]));
     cfg.insert("latent_channels".into(), json!(latent_channels));
     cfg.insert("block_out_channels".into(), json!(block_out_channels));
     cfg.insert("layers_per_block".into(), json!(layers_per_block));
+    cfg.insert("norm_num_groups".into(), json!(32));
+    cfg.insert("norm_eps".into(), json!(1e-6_f32));
+    cfg.insert("temporal_scale_num".into(), json!(2));
+    cfg.insert("spatial_downsample_factor".into(), json!(8));
+    cfg.insert("temporal_downsample_factor".into(), json!(4));
+    cfg.insert("slicing_sample_min_size".into(), json!(4));
+    cfg.insert("slicing_latent_min_size".into(), json!(1));
     cfg.insert("scaling_factor".into(), json!(0.9152));
     Ok(cfg)
 }
@@ -3959,6 +3981,7 @@ const BUILTIN_CATALOG_REFS: &[(&str, &str)] = &[
     ("briaai/fibo-edit-vlm@0.1.0", "fibo-2"),
     ("briaai/fibo-vlm@0.1.0", "fibo-2"),
     ("briaai/rmbg-3.0@0.1.0", "rmbg-3"),
+    ("bytedance-seed/seedvr2-7b@0.1.1", "seedvr2"),
     ("chinoll/moss-image-edit@0.1.0", "moss-image"),
     ("cierpliwy/inpaint-edit@0.1.0", "krea-2"),
     ("cierpliwy/lineart-edit@0.1.0", "krea-2"),
@@ -5424,6 +5447,9 @@ mod tests {
         assert_eq!(dit_cfg.get("expand_ratio"), Some(&json!(2)));
         assert_eq!(dit_cfg.get("num_layers"), Some(&json!(2)));
         assert_eq!(dit_cfg.get("rope_freq_count"), Some(&json!(5)));
+        assert_eq!(dit_cfg.get("patch_size"), Some(&json!([1, 2, 2])));
+        assert_eq!(dit_cfg.get("window"), Some(&json!([4, 3, 3])));
+        assert_eq!(dit_cfg.get("text_tokens"), Some(&json!(58)));
 
         let seedvr2_vae = Component {
             name: "vae".into(),
@@ -5449,9 +5475,14 @@ mod tests {
             COZY_ARCH_SEEDVR2_VAE
         );
         let vae_cfg = synth_seedvr2_vae_config(&seedvr2_vae, &Config::new()).unwrap();
+        assert_eq!(vae_cfg.get("in_channels"), Some(&json!(3)));
+        assert_eq!(vae_cfg.get("out_channels"), Some(&json!(3)));
         assert_eq!(vae_cfg.get("latent_channels"), Some(&json!(4)));
         assert_eq!(vae_cfg.get("block_out_channels"), Some(&json!([32, 64, 128, 128])));
         assert_eq!(vae_cfg.get("layers_per_block"), Some(&json!(2)));
+        assert_eq!(vae_cfg.get("norm_num_groups"), Some(&json!(32)));
+        assert_eq!(vae_cfg.get("spatial_downsample_factor"), Some(&json!(8)));
+        assert_eq!(vae_cfg.get("temporal_downsample_factor"), Some(&json!(4)));
 
         let seedvr2_cond = Component {
             name: "conditioning".into(),

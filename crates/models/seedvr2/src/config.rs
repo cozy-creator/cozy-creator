@@ -55,6 +55,7 @@ fn count_indexed_prefix(component: &Component, prefix: &str) -> Option<usize> {
 
 /// Configuration for `NaDiT` (SeedVR2 7B Native-Resolution Diffusion Transformer, 1128 tensors).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SeedVr2DitConfig {
     /// Concatenated input channels (`16` noise + `16` latent_blur + `1` ones mask = `33`).
     pub vid_in_channels: usize,
@@ -172,9 +173,9 @@ impl SeedVr2DitConfig {
                 self.vid_out_channels * 2 + 1
             )));
         }
-        if self.patch_size[0] != 1 || self.patch_size[1] == 0 || self.patch_size[2] == 0 {
+        if self.patch_size != [1, 2, 2] {
             return Err(Error::Config(format!(
-                "SeedVr2DitConfig invalid patch_size {:?}",
+                "SeedVr2DitConfig requires patch_size [1, 2, 2], got {:?}",
                 self.patch_size
             )));
         }
@@ -269,24 +270,42 @@ impl SeedVr2DitConfig {
     /// Infer [`SeedVr2DitConfig`] from a `tensorfs` `dit` component (and optional `conditioning`
     /// component for `text_tokens`).
     pub fn from_component(dit: &Component, cond: Option<&Component>) -> Result<Self> {
-        let shape_of = |key: &str| -> Result<&[u64]> {
-            component_tensor_shape(dit, key)
-                .ok_or_else(|| Error::Weights(format!("SeedVR2 dit missing tensor {key:?}")))
+        let shape_of = |key: &str, rank: usize| -> Result<&[u64]> {
+            let s = component_tensor_shape(dit, key)
+                .ok_or_else(|| Error::Weights(format!("SeedVR2 dit missing tensor {key:?}")))?;
+            if s.len() != rank {
+                return Err(Error::Weights(format!(
+                    "SeedVR2 dit tensor {key:?} expected rank {rank}, got shape {s:?}"
+                )));
+            }
+            Ok(s)
         };
-        let vid_in = shape_of("vid_in.proj.weight")?;
-        let txt_in = shape_of("txt_in.weight")?;
-        let emb_in = shape_of("emb_in.proj_in.weight")?;
-        let emb_out = shape_of("emb_in.proj_out.weight")?;
-        let norm_q = shape_of("blocks.0.attn.norm_q.vid.weight")?;
-        let mlp_in = shape_of("blocks.0.mlp.vid.proj_in.weight")?;
-        let vid_out = shape_of("vid_out.proj.weight")?;
+        let vid_in = shape_of("vid_in.proj.weight", 2)?;
+        let txt_in = shape_of("txt_in.weight", 2)?;
+        let emb_in = shape_of("emb_in.proj_in.weight", 2)?;
+        let emb_out = shape_of("emb_in.proj_out.weight", 2)?;
+        let norm_q = shape_of("blocks.0.attn.norm_q.vid.weight", 1)?;
+        let mlp_in = shape_of("blocks.0.mlp.vid.proj_in.weight", 2)?;
+        let vid_out = shape_of("vid_out.proj.weight", 2)?;
         let num_layers = count_indexed_prefix(dit, "blocks.")
             .ok_or_else(|| Error::Weights("SeedVR2 dit missing blocks.<i/> tensors".into()))?;
 
         let vid_dim = vid_in[0] as usize;
         let head_dim = norm_q[0] as usize;
-        let heads = vid_dim / head_dim.max(1);
         let patch_area = 4usize; // patch_size = [1, 2, 2]
+        if !(vid_in[1] as usize).is_multiple_of(patch_area)
+            || !(vid_out[0] as usize).is_multiple_of(patch_area)
+        {
+            return Err(Error::Weights(format!(
+                "SeedVR2 dit patch dims not divisible by {patch_area}: vid_in={vid_in:?}, vid_out={vid_out:?}"
+            )));
+        }
+        if vid_dim == 0 || !(mlp_in[0] as usize).is_multiple_of(vid_dim) {
+            return Err(Error::Weights(format!(
+                "SeedVR2 dit mlp_in {mlp_in:?} not divisible by vid_dim {vid_dim}"
+            )));
+        }
+        let heads = vid_dim / head_dim.max(1);
         let vid_in_channels = (vid_in[1] as usize) / patch_area;
         let vid_out_channels = (vid_out[0] as usize) / patch_area;
         let rope_freq_count = component_tensor_shape(dit, "blocks.0.attn.rope.rope.freqs")
@@ -318,6 +337,7 @@ impl SeedVr2DitConfig {
 
 /// Configuration for `VideoAutoencoderKLWrapper` (`s8_c16_t4_inflation_sd3.yaml`, 250 tensors).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SeedVr2VaeConfig {
     pub in_channels: usize,
     pub out_channels: usize,
@@ -548,23 +568,30 @@ impl SeedVr2VaeConfig {
     }
 
     pub fn from_component(vae: &Component) -> Result<Self> {
-        let shape_of = |key: &str| -> Result<&[u64]> {
-            component_tensor_shape(vae, key)
-                .ok_or_else(|| Error::Weights(format!("SeedVR2 vae missing tensor {key:?}")))
+        let shape_of = |key: &str, rank: usize| -> Result<&[u64]> {
+            let s = component_tensor_shape(vae, key)
+                .ok_or_else(|| Error::Weights(format!("SeedVR2 vae missing tensor {key:?}")))?;
+            if s.len() != rank {
+                return Err(Error::Weights(format!(
+                    "SeedVR2 vae tensor {key:?} expected rank {rank}, got shape {s:?}"
+                )));
+            }
+            Ok(s)
         };
-        let enc_in = shape_of("encoder.conv_in.weight")?;
-        let enc_out = shape_of("encoder.conv_out.weight")?;
-        let dec_in = shape_of("decoder.conv_in.weight")?;
+        let enc_in = shape_of("encoder.conv_in.weight", 5)?;
+        let enc_out = shape_of("encoder.conv_out.weight", 5)?;
+        let dec_in = shape_of("decoder.conv_in.weight", 5)?;
+        let dec_out = shape_of("decoder.conv_out.weight", 5)?;
         let mut block_out_channels = [128usize; 4];
         for (i, slot) in block_out_channels.iter_mut().enumerate() {
-            let w = shape_of(&format!("encoder.down_blocks.{i}.resnets.0.conv1.weight"))?;
+            let w = shape_of(&format!("encoder.down_blocks.{i}.resnets.0.conv1.weight"), 5)?;
             *slot = w[0] as usize;
         }
         let layers_per_block =
             count_indexed_prefix(vae, "encoder.down_blocks.0.resnets.").unwrap_or(2);
         let mut cfg = Self::canonical();
         cfg.in_channels = enc_in[1] as usize;
-        cfg.out_channels = shape_of("decoder.conv_out.weight")?[0] as usize;
+        cfg.out_channels = dec_out[0] as usize;
         cfg.latent_channels = dec_in[1] as usize;
         if enc_out[0] as usize != 2 * cfg.latent_channels {
             return Err(Error::Config(format!(
