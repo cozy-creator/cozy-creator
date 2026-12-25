@@ -1781,14 +1781,14 @@ impl Calcifer {
         }
     }
 
-    /// Ends the connection to `name` and all that runs over it: the next one is signed with the key as it is then.
-    pub(crate) fn cut_link(&self, name: &str) {
-        if let Some(entry) = lock(&self.machines).get_mut(name) {
-            if let Some((_, link)) = entry.link.take() {
-                link.cut();
-            }
-            entry.changed.send_replace(());
-        }
+    /// Ends the connection to `name` and all that runs over it: the next one is signed with the key as it is then. Answers a last one
+    /// under the key it had.
+    pub(crate) fn cut_link(&self, name: &str) -> Option<Link> {
+        let mut machines = lock(&self.machines);
+        let entry = machines.get_mut(name)?;
+        let last = entry.link.take().and_then(|(_, link)| link.cut());
+        entry.changed.send_replace(());
+        last
     }
 
     /// Wakes the runs and exports waiting on the machine: what is known of it changed.
@@ -2908,11 +2908,28 @@ impl Calcifer {
                 }
                 // The machine refuses this controller's key: a run it never accepted fails now;
                 // one it accepted ends only with its outcome, and waits saying so.
+                // A rental asks its Hub for its account's keys every few seconds, so it may take this one at its next look (cl-1630):
+                // a run waits for that, unless the Hub says the rental isn't this account's.
                 Err(Stop::Unauthorized(message)) => {
-                    let said = format!(
-                        "{name} doesn't accept this computer's key ({message}). Pair again: on {name} run `cozy machine share`, here `cozy machine join`."
-                    );
-                    if run.state == State::Accepted {
+                    let rental = machine.kind == ::api::calcifer::MachineKind::Rental;
+                    let ours = match self.machines() {
+                        Some(machines) if rental => !machines.not_this_accounts(&name).await,
+                        _ => rental,
+                    };
+                    let (said, next) = match (rental, ours) {
+                        (true, true) => (
+                            format!("{name} doesn't know this computer's key yet ({message}). It asks its Hub for new keys every few seconds."),
+                            vec![],
+                        ),
+                        (true, false) => (format!("{name} isn't a rental of the account this computer is signed in to."), vec!["cozy machine ls".into()]),
+                        (false, _) => (
+                            format!(
+                                "{name} doesn't accept this computer's key ({message}). Pair again: on {name} run `cozy machine share`, here `cozy machine join`."
+                            ),
+                            vec!["cozy machine join".into()],
+                        ),
+                    };
+                    if run.state == State::Accepted || ours {
                         self.waiting(id, said);
                         pause.wait(wake, Some(&mut changed)).await;
                     } else {
@@ -2920,7 +2937,7 @@ impl Calcifer {
                             code: "machine_unauthorized".into(),
                             message: said,
                             origin: "machine".into(),
-                            next: vec!["cozy machine join".into()],
+                            next,
                             ..Default::default()
                         };
                         match self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason)) {

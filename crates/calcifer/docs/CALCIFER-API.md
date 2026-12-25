@@ -525,8 +525,8 @@ sends it back. A code lives 10 minutes, and a wrong answer leaves it waiting.
 - `PUT /v1/account/name` `{hub, name}`: names a new account; ask again on `account.name_unavailable`
   or `account.name_invalid`.
 - `PUT /v1/account/key` `{hub, key}`: an exported key's text becomes this computer's key, kept as installed.
-- `DELETE /v1/account?hub=`: `SignedOut`. The key is erased here, whatever the Hub answered. A key this
-  computer enrolled is revoked at the Hub first (`notes` say when it did not confirm); an installed one may
+- `DELETE /v1/account?hub=`: `SignedOut`. The key is erased here, whatever the Hub answered. Open projects are locked on the rentals reached with it before those connections end. A key this
+  computer enrolled is then revoked at the Hub (`notes` say when it did not confirm); an installed one may
   sign in on other computers too, so it is not revoked (`notes` say so). `sign_out_everywhere` revokes it.
 
 **Orgs.**

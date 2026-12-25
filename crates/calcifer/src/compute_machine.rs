@@ -49,8 +49,10 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
     /// Stable identifier for this machine instance (used e.g. to cache private-storage probes).
     fn identity(&self) -> String;
 
-    /// Ends the connection to a remote machine, every view of it included ([`Machine::cut`]).
-    fn cut(&self) {}
+    /// Ends the connection to a remote machine, every view of it included, and answers a last one ([`Machine::cut`]).
+    fn cut(&self) -> Option<Arc<dyn ComputeMachine>> {
+        None
+    }
 
     /// Returns a view of this machine scoped to a local private project workspace.
     fn with_private(&self, scope: crate::private_io::Scope) -> Arc<dyn ComputeMachine>;
@@ -243,8 +245,8 @@ impl ComputeMachine for RemoteMachine {
         self.machine.identity()
     }
 
-    fn cut(&self) {
-        self.machine.cut();
+    fn cut(&self) -> Option<Arc<dyn ComputeMachine>> {
+        Some(Arc::new(Self { machine: self.machine.cut(), lanes: Arc::new(Mutex::new(vec![None; LANES])) }))
     }
 
     fn with_private(&self, scope: crate::private_io::Scope) -> Arc<dyn ComputeMachine> {

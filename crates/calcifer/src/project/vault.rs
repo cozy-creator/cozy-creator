@@ -15,7 +15,7 @@ mod decrypt_tests;
 
 #[cfg(test)]
 #[path = "vault_locking_tests.rs"]
-pub(super) mod locking_tests;
+pub(crate) mod locking_tests;
 
 #[cfg(test)]
 #[path = "vault_start_tests.rs"]
@@ -724,11 +724,11 @@ pub(crate) fn note_remote_scope_used(scope: &ProjectWorkerScope, pin: [u8; 32], 
 /// Computes `(machine_name, scope_id_W)` pairs ONLY for live own remote machines (`Trust::Own`)
 /// that actually unlocked/used this project's scope, right before session keys are dropped on lock.
 /// Never sends scope IDs to unrelated peers or machines that never touched the project.
-fn worker_scope_targets_for_session(api: &Api, session: &Session) -> Vec<(String, String)> {
+fn worker_scope_targets_for_session(machines: &crate::machines::Machines, session: &Session) -> Vec<(String, String)> {
     if session.unlocked_remote_scopes.is_empty() {
         return Vec::new();
     }
-    api.machines
+    machines
         .live_own_remote_machines()
         .into_iter()
         .filter_map(|(name, pin)| {
@@ -738,8 +738,14 @@ fn worker_scope_targets_for_session(api: &Api, session: &Session) -> Vec<(String
         .collect()
 }
 
-/// Bounded best-effort timeout when locking a project's remote worker vault scopes on local lock.
-const REMOTE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Every open project's scope on each machine that holds it, as (machine, scope).
+pub(crate) fn remote_scopes(machines: &crate::machines::Machines) -> Vec<(String, String)> {
+    let sessions: Vec<Held> = SESSIONS.lock().expect("vault sessions").values().cloned().collect();
+    sessions.iter().flat_map(|session| worker_scope_targets_for_session(machines, &session.lock().expect("vault session"))).collect()
+}
+
+/// Bounded best-effort timeout when locking a project's remote worker vault scopes.
+pub(crate) const REMOTE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn lock_remote_project_scopes(api: &Api, targets: Vec<(String, String)>) {
     if targets.is_empty() {
@@ -2726,7 +2732,7 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
         if let Some(socket_path) = &session.socket_path {
             let _ = fs::remove_file(socket_path);
         }
-        let remote_lock_targets = worker_scope_targets_for_session(api, &session);
+        let remote_lock_targets = worker_scope_targets_for_session(&api.machines, &session);
         drop(session);
         ENDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(root);
         SESSIONS.lock().expect("vault sessions").remove(root);
@@ -2831,7 +2837,7 @@ fn end_if_gone(api: &Api, root: &FsPath) -> bool {
         let mut session = session.lock().expect("vault session");
         if let Some(record_path) = &session.record_path { let _ = fs::remove_file(record_path); }
         if let Some(socket_path) = &session.socket_path { let _ = fs::remove_file(socket_path); }
-        let targets = worker_scope_targets_for_session(api, &session);
+        let targets = worker_scope_targets_for_session(&api.machines, &session);
         session.secret.take();
         session.worker_scope.take();
         session.sync_keys.take();
@@ -2918,7 +2924,7 @@ fn force_close(api: &Arc<Api>, root: &FsPath, held_by: &str) {
             let session = session.lock().expect("vault session");
             if let Some(record_path) = &session.record_path { let _ = fs::remove_file(record_path); }
             if let Some(socket_path) = &session.socket_path { let _ = fs::remove_file(socket_path); }
-            (Some(session.runtime.clone()), worker_scope_targets_for_session(api, &session))
+            (Some(session.runtime.clone()), worker_scope_targets_for_session(&api.machines, &session))
         }
         None => (None, Vec::new()),
     };

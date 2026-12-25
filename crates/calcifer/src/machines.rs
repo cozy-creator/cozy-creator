@@ -1538,7 +1538,7 @@ impl Machines {
         targets: Vec<(String, String)>,
         timeout: Duration,
     ) {
-        let mut resolved: Vec<(String, Link, String)> = Vec::new();
+        let mut resolved = Vec::new();
         for (name, scope_id) in targets {
             let Ok(Some(row)) = self.store().machine(&name) else {
                 continue;
@@ -1546,20 +1546,17 @@ impl Machines {
             if row.state == MachineState::Ended || row.trust.is_peer() {
                 continue;
             }
-            match self.calcifer.link(&name) {
-                Ok(Some(link)) => resolved.push((name, link, scope_id)),
-                _ => {
-                    lock(&self.owed_scope_locks)
-                        .entry(name)
-                        .or_default()
-                        .insert(scope_id);
-                }
-            }
+            let link = self.calcifer.link(&name).ok().flatten();
+            resolved.push((name, link, scope_id));
         }
-        if resolved.is_empty() {
-            return;
-        }
-        let futs = resolved.into_iter().map(|(name, link, scope)| async move {
+        self.lock_scopes(resolved, timeout).await;
+    }
+
+    /// Locks each scope on its machine over the connection given. One that isn't locked, or has no connection, is owed
+    /// (`owed_scope_locks`); answers those machines.
+    async fn lock_scopes(&self, targets: Vec<(String, Option<Link>, String)>, timeout: Duration) -> Vec<String> {
+        let futs = targets.into_iter().map(|(name, link, scope)| async move {
+            let Some(link) = link else { return (name, scope, Err(())) };
             let outcome = match tokio::time::timeout(timeout, link.lock_vault_scope(&scope)).await {
                 Ok(Ok(())) | Ok(Err(LinkError::NotFound)) => Ok(()),
                 Ok(Err(LinkError::Refused { ref code, .. }))
@@ -1582,6 +1579,7 @@ impl Machines {
             (name, scope, outcome)
         });
         let results = futures_util::future::join_all(futs).await;
+        let mut unlocked = BTreeSet::new();
         let mut owed = lock(&self.owed_scope_locks);
         for (name, scope, outcome) in results {
             match outcome {
@@ -1594,10 +1592,12 @@ impl Machines {
                     }
                 }
                 Err(()) => {
+                    unlocked.insert(name.clone());
                     owed.entry(name).or_default().insert(scope);
                 }
             }
         }
+        unlocked.into_iter().collect()
     }
 
     fn has_owed_scope_locks(&self, name: &str) -> bool {
@@ -2192,19 +2192,37 @@ impl Machines {
     }
 
     /// This computer's device key at `hub` changed or is gone: the connections to the rentals other computers ordered there end, and
-    /// what follows is signed with the key there is now, if any.
-    pub(crate) fn device_key_changed(self: &Arc<Self>, hub: &config::Origin) {
-        let rows = match self.store().live_machines() {
+    /// what follows is signed with the key there is now, if any. Open projects are locked before the connection ends; answers the
+    /// rentals where one couldn't be.
+    pub(crate) async fn device_key_changed(self: &Arc<Self>, hub: &config::Origin) -> Vec<String> {
+        let mut rows = match self.store().live_machines() {
             Ok(rows) => rows,
-            Err(e) => return warn!("ending the connections of {hub}'s rentals: {e}"),
+            Err(e) => {
+                warn!("ending the connections of {hub}'s rentals: {e}");
+                return vec![];
+            }
         };
-        for row in rows.iter().filter(|row| row.hub == hub.as_str() && !self.ordered_here(row)) {
-            self.calcifer.cut_link(&row.name);
+        rows.retain(|row| row.hub == hub.as_str() && !self.ordered_here(row));
+        let mut open: BTreeSet<(String, String)> = crate::project::vault::remote_scopes(self).into_iter().collect();
+        for (name, scopes) in lock(&self.owed_scope_locks).iter() {
+            open.extend(scopes.iter().map(|scope| (name.clone(), scope.clone())));
+        }
+        let mut last = HashMap::new();
+        for row in &rows {
+            last.insert(row.name.as_str(), self.calcifer.cut_link(&row.name));
             if let Some((_, _, task)) = lock(&self.watching).remove(&row.name) {
                 task.abort();
             }
+        }
+        let targets = open.into_iter().filter_map(|(name, scope)| {
+            let link = last.get(name.as_str())?.clone();
+            Some((name, link, scope))
+        });
+        let unlocked = self.lock_scopes(targets.collect(), crate::project::vault::REMOTE_LOCK_TIMEOUT).await;
+        for row in &rows {
             self.watch(row);
         }
+        unlocked
     }
 
     /// Records the machine as gone for good: its runs settle as the core rules, and it is no

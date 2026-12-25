@@ -349,15 +349,17 @@ impl Machine {
     }
 
     /// Ends this connection and every copy of it, as its key isn't this computer's any more: no call goes out, and its streams end.
-    pub(crate) fn cut(&self) {
+    /// Answers a last one, for what the machine is still to be told under that key.
+    pub(crate) fn cut(&self) -> Self {
         self.cut.cancel();
+        Self { cut: CancellationToken::new(), ..self.clone() }
     }
 
-    /// The answer to `request`, unless this connection is cut.
+    /// The answer to `request`, unless this connection is cut: broken, as the machine may have got the request.
     async fn answer(&self, request: RequestBuilder) -> Result<Response, Error> {
         tokio::select! {
             biased;
-            () = self.cut.cancelled() => Err(Error::Unreachable("this computer's sign-in changed".into())),
+            () = self.cut.cancelled() => Err(Error::Transport("this computer's sign-in changed".into())),
             answer = send_with_pin(self.pin, request) => answer,
         }
     }
