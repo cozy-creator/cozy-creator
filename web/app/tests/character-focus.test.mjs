@@ -4,6 +4,10 @@ import { fileURLToPath } from "node:url"
 
 import { createServer } from "vite"
 
+if (typeof globalThis.document === "undefined") {
+  globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} }
+}
+
 const root = fileURLToPath(new URL("..", import.meta.url))
 const sha = (hex) => `sha256:${hex.repeat(64).slice(0, 64)}`
 
@@ -210,6 +214,224 @@ describe("Character sheet resolution, failed take scoping, and cancel targeting"
       const fields = controls.fieldsOf(bodyDefault.asset, new Map())
       assert.ok(!fields.some((f) => f.field === "character"))
       assert.equal(text.lineAt(bodyDefault.asset.fields, fields), null)
+    } finally {
+      await vite.close()
+    }
+  })
+})
+
+function makeImageNode(name, takes, selectedVersion, extra = {}) {
+  const prefixes = takes.map((t) => ({
+    number: t.number,
+    id: t.id,
+    prefix: t.sha256.replace(/^sha256:/, "").slice(0, 8),
+    main: {
+      output: "image",
+      path: `files/${name}_${t.number}.png`,
+      sha256: t.sha256,
+      field: "image",
+      width: 1024,
+      height: 1024,
+      alpha: false,
+      absent: false,
+      metadata: {},
+    },
+    calls: [],
+    ended: "",
+    from: [],
+    without: [],
+  }))
+  const asset = {
+    name,
+    standing: "current",
+    making: [],
+    takes: [],
+    kind: "image",
+    noun: "version",
+    versions: prefixes.length,
+    version: selectedVersion,
+    pinned: selectedVersion !== undefined,
+    approved: selectedVersion,
+    starred: false,
+    work: [],
+    files: {},
+    status: selectedVersion ? `version ${selectedVersion}` : "no version yet",
+    reads: [],
+    missing: [],
+    unused: [],
+    unseen: [],
+    prefixes,
+    fields: { node_kind: "image", ...(extra.fields ?? {}) },
+    ...extra.asset,
+  }
+  return {
+    id: `node-${name.toLowerCase()}`,
+    localName: name,
+    serverName: name,
+    serverAsset: asset,
+    asset,
+    overlay: { kind: "idle" },
+    pose: { kind: "synced", card: { x: 0, y: 0, collapsed: false } },
+    render: { kind: "quiet", suppressedTakes: new Set() },
+    ui: { here: false, ...(extra.ui ?? {}) },
+  }
+}
+
+function makeMockStore(initialNodes) {
+  const byName = new Map(initialNodes.map((n) => [n.localName, n]))
+  const byId = new Map(initialNodes.map((n) => [n.id, n]))
+  const store = {
+    active: true,
+    ports: {
+      placeFiles(files, onPlaced) {
+        for (const f of files) {
+          const placedName = f.name.replace(/\.[^.]+$/, "")
+          onPlaced(placedName)
+        }
+      },
+    },
+    get(name) {
+      return byName.get(name)
+    },
+    getById(id) {
+      return byId.get(id)
+    },
+    deleteNode(name) {
+      const node = byName.get(name)
+      if (!node) return
+      byName.delete(name)
+      byId.delete(node.id)
+    },
+    mentionOf(said) {
+      const exact = byName.get(said)
+      if (exact) return { name: exact.localName }
+      const match = /^(.+)\.(\d+)$/.exec(said)
+      if (match && byName.has(match[1])) {
+        return { name: match[1], number: Number(match[2]) }
+      }
+      return null
+    },
+    async setField(localName, field, value) {
+      const node = byName.get(localName)
+      if (!node?.asset) return false
+      node.asset = { ...node.asset, fields: { ...node.asset.fields, [field]: value } }
+      return true
+    },
+    setDraft(localName, field, value) {
+      void this.setField(localName, field, value)
+    },
+  }
+  return store
+}
+
+describe("Character live unpinned vs pinned raw references (cl-1479)", () => {
+  it("stores <Portrait> unpinned on node drop, live-resolves selected take switches, and pins <Portrait.N> on take drop or import", async () => {
+    const vite = await createServer({ root, configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
+    try {
+      const model = await vite.ssrLoadModule("/src/canvas/character/model.ts")
+      const edit = await vite.ssrLoadModule("/src/canvas/character/edit.ts")
+      const references = await vite.ssrLoadModule("/src/canvas/character/references.ts")
+
+      const sha1 = sha("1")
+      const sha2 = sha("2")
+      const shaImport = sha("3")
+
+      const actor = makeCharacterNode({}, {
+        asset: {
+          fields: {
+            node_kind: "image",
+            character: model.initialCharacter(),
+          },
+        },
+      })
+      const portrait = makeImageNode("Portrait", [
+        { number: 1, id: "p-take-1", sha256: sha1 },
+        { number: 2, id: "p-take-2", sha256: sha2 },
+      ], 1)
+      const imported = makeImageNode("Uploaded", [
+        { number: 1, id: "imp-take-1", sha256: shaImport },
+      ], 1)
+      const store = makeMockStore([actor, portrait, imported])
+
+      // 1. Dragging node `Portrait` stores unpinned `<Portrait>` with null rawPin and deduplicates repeats.
+      edit.addPhotos(store, actor.id, ["Portrait"])
+      edit.addPhotos(store, actor.id, ["Portrait"])
+      let character = model.characterOf(actor.asset.fields.character)
+      assert.deepEqual(character.raws, ["<Portrait>"])
+      assert.deepEqual(character.rawPins, [null])
+
+      // Live resolution picks Portrait's active take 1.
+      let refs = references.characterReferences(store, "Actor", character)
+      assert.equal(refs.length, 1)
+      assert.equal(refs[0].mention, "Portrait")
+      assert.equal(refs[0].displayName, "Portrait")
+      assert.equal(refs[0].sha256, sha1)
+      assert.equal(refs[0].missing, false)
+      assert.equal(refs[0].clickable, true)
+
+      // 2. Switching Portrait's active take from 1 -> 2 immediately updates `<Portrait>` thumbnail digest!
+      portrait.asset = { ...portrait.asset, version: 2, approved: 2 }
+      refs = references.characterReferences(store, "Actor", character)
+      assert.equal(refs[0].sha256, sha2)
+      assert.equal(refs[0].missing, false)
+
+      // 3. Dragging specific takes `Portrait.1` and `Portrait.2` stores pinned mentions,
+      //    deduplicates `<Portrait.1>` repeats, and allows distinct take `<Portrait.2>`.
+      edit.addPhotos(store, actor.id, ["Portrait.1"])
+      edit.addPhotos(store, actor.id, ["Portrait.1"])
+      edit.addPhotos(store, actor.id, ["Portrait.2"])
+      character = model.characterOf(actor.asset.fields.character)
+      assert.deepEqual(character.raws, ["<Portrait>", "<Portrait.1>", "<Portrait.2>"])
+      assert.deepEqual(character.rawPins, [
+        null,
+        { sha256: sha1, takeId: "p-take-1" },
+        { sha256: sha2, takeId: "p-take-2" },
+      ])
+
+      // `<Portrait>` follows take 2 while `<Portrait.1>` stays locked to take 1!
+      refs = references.characterReferences(store, "Actor", character)
+      assert.equal(refs[0].sha256, sha2)
+      assert.equal(refs[1].sha256, sha1)
+      assert.equal(refs[1].displayName, "Portrait.1")
+      assert.equal(refs[2].sha256, sha2)
+
+      // 4. importRaws pins `<Uploaded.1>` with its RawPin.
+      edit.importRaws(store, actor, [{ name: "Uploaded.png", type: "image/png" }])
+      character = model.characterOf(actor.asset.fields.character)
+      assert.deepEqual(character.raws, ["<Portrait>", "<Portrait.1>", "<Portrait.2>", "<Uploaded.1>"])
+      assert.deepEqual(character.rawPins[3], { sha256: shaImport, takeId: "imp-take-1" })
+
+      // 5. Deleting Portrait makes unpinned `<Portrait>` missing (never falling back to any stale rawPin),
+      //    while pinned `<Portrait.1>` still displays via its saved rawPin (non-clickable).
+      store.deleteNode("Portrait")
+      const withStalePin = {
+        ...character,
+        rawPins: [{ sha256: sha1, takeId: "p-take-1" }, ...character.rawPins.slice(1)],
+      }
+      refs = references.characterReferences(store, "Actor", withStalePin)
+      assert.equal(refs[0].missing, true)
+      assert.equal(refs[0].sha256, undefined)
+      assert.equal(refs[0].clickable, false)
+      assert.equal(refs[1].missing, false)
+      assert.equal(refs[1].sha256, sha1)
+      assert.equal(refs[1].clickable, false)
+
+      // 6. characterOf accepts pin-less legacy/apply JSON and normalizes rawPins to nulls.
+      const pinless = model.characterOf({
+        raws: ["<Uploaded>"],
+        looks: [{ id: "default", name: "Default", prompt: "", takes: [] }],
+      })
+      assert.deepEqual(pinless.raws, ["<Uploaded>"])
+      assert.deepEqual(pinless.rawPins, [null])
+
+      // 7. removeRaw removes both raws[i] and rawPins[i] cleanly.
+      edit.removeRaw(store, actor.id, "<Portrait.1>")
+      character = model.characterOf(actor.asset.fields.character)
+      assert.deepEqual(character.raws, ["<Portrait>", "<Portrait.2>", "<Uploaded.1>"])
+      assert.equal(character.rawPins.length, 3)
+      assert.equal(character.rawPins[0], null)
+      assert.equal(character.rawPins[1].sha256, sha2)
+      assert.equal(character.rawPins[2].sha256, shaImport)
     } finally {
       await vite.close()
     }
