@@ -25,6 +25,7 @@ use rustls::{
 };
 use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use api::{
@@ -263,6 +264,8 @@ pub(crate) struct Machine {
     private: Option<crate::private_io::Scope>,
     scratch_secret: Option<Arc<project_vault::wrap::ScratchVaultSecret>>,
     project_scope: Option<RemoteProjectScope>,
+    /// Shared by every copy of this connection ([`Machine::cut`]).
+    cut: CancellationToken,
 }
 
 /// What a ranged `GET` of an output answered: the revision, the output's whole length, the
@@ -322,6 +325,7 @@ impl Machine {
             private: None,
             scratch_secret: None,
             project_scope: None,
+            cut: CancellationToken::new(),
         })
     }
 
@@ -342,6 +346,20 @@ impl Machine {
             .map_err(|e| Error::Unreachable(format!("the machine's address {winner}: {e}")))?;
         *self.origin.write().unwrap_or_else(|e| e.into_inner()) = url;
         Ok(winner)
+    }
+
+    /// Ends this connection and every copy of it, as its key isn't this computer's any more: no call goes out, and its streams end.
+    pub(crate) fn cut(&self) {
+        self.cut.cancel();
+    }
+
+    /// The answer to `request`, unless this connection is cut.
+    async fn answer(&self, request: RequestBuilder) -> Result<Response, Error> {
+        tokio::select! {
+            biased;
+            () = self.cut.cancelled() => Err(Error::Unreachable("this computer's sign-in changed".into())),
+            answer = send_with_pin(self.pin, request) => answer,
+        }
     }
 
     pub(crate) fn with_private(&self, scope: crate::private_io::Scope) -> Self {
@@ -476,7 +494,7 @@ impl Machine {
             .get(self.url(path::STATUS, &[]))
             .header(header::ACCEPT, "application/json")
             .timeout(STATUS_WAIT);
-        if let Ok(resp) = send_with_pin(*pin, req).await
+        if let Ok(resp) = self.answer(req).await
             && let Ok(frame) = json::<StatusFrame>(resp).await
         {
             record_fingerprint_auth(
@@ -518,9 +536,9 @@ impl Machine {
         if need_spki && self.active_scope_needs_spki() && self.cached_spki_id().is_none() {
             self.ensure_spki_id().await?;
         }
-        let first = match send_with_pin(self.pin, build()).await {
+        let first = match self.answer(build()).await {
             Err(Error::Refused { status: 401, error }) if error.code == "capability_expired" => {
-                send_with_pin(self.pin, build()).await
+                self.answer(build()).await
             }
             other => other,
         };
@@ -532,7 +550,7 @@ impl Machine {
                 ) =>
             {
                 if self.try_auto_unlock_scope(&error).await? {
-                    send_with_pin(self.pin, build()).await
+                    self.answer(build()).await
                 } else {
                     Err(Error::Refused { status: 423, error })
                 }
@@ -589,16 +607,14 @@ impl Machine {
         let body = VaultUnlockRequest {
             key_b64: STANDARD.encode(key.as_bytes()),
         };
-        let first = send_with_pin(
-            self.pin,
+        let first = self.answer(
             self.request(Method::POST, path::VAULT_SCOPE_UNLOCK, &[&scope_id])
                 .json(&body),
         )
         .await;
         match first {
             Err(Error::Refused { status: 401, error }) if error.code == "capability_expired" => {
-                send_with_pin(
-                    self.pin,
+                self.answer(
                     self.request(Method::POST, path::VAULT_SCOPE_UNLOCK, &[&scope_id])
                         .json(&body),
                 )
@@ -711,7 +727,7 @@ impl Machine {
                     .header(header::ACCEPT, "text/event-stream")
             })
             .await?;
-        let events = sse(resp)?;
+        let events = sse(resp, self.cut.clone())?;
         Ok(events.filter_map(|event| async move {
             match event {
                 Ok(event) if event.event == "status" => Some(parse(&event.data)),
@@ -779,7 +795,7 @@ impl Machine {
         let url = Url::parse(&format!("https://{winner}/"))
             .map_err(|e| Error::Unreachable(format!("the machine's address {winner}: {e}")))?;
         *self.origin.write().unwrap_or_else(|e| e.into_inner()) = url;
-        let answer = json(send_with_pin(self.pin, self.request(Method::POST, path::PAIR_CLAIM, &[]).json(req)).await?).await?;
+        let answer = json(self.answer(self.request(Method::POST, path::PAIR_CLAIM, &[]).json(req)).await?).await?;
         Ok((winner, answer))
     }
 
@@ -883,7 +899,7 @@ impl Machine {
             .header(header::CONTENT_LENGTH, length)
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .body(body);
-        json(send_with_pin(self.pin, request).await?).await
+        json(self.answer(request).await?).await
     }
 
     /// Streams one framed AEAD ciphertext blob from the peer (`GET /v1/vaults/{vault_id}/blobs/{blob_id}`).
@@ -935,7 +951,7 @@ impl Machine {
         if !streams {
             return Ok((Self::admitted(runs, json(response).await?)?, None));
         }
-        let mut events = Box::pin(sse(response)?);
+        let mut events = Box::pin(sse(response, self.cut.clone())?);
         let answer = match events.next().await {
             Some(Ok(event)) if event.event == ::api::machine::ADMITTED => parse::<RunBatchAnswer>(&event.data)?,
             Some(Err(e)) => return Err(e),
@@ -996,7 +1012,7 @@ impl Machine {
                 request
             })
             .await?;
-        Ok(run_events(sse(resp)?))
+        Ok(run_events(sse(resp, self.cut.clone())?))
     }
 
     /// The run's newest preview (`path::PREVIEW`); none while it has none. Asking keeps the machine
@@ -1118,7 +1134,7 @@ impl Machine {
                 request.header(header::ACCEPT, "text/event-stream")
             })
             .await?;
-        let events = sse(resp)?;
+        let events = sse(resp, self.cut.clone())?;
         Ok(events.filter_map(|event| async move {
             match event {
                 Ok(event) if event.event == "lines" => Some(parse(&event.data)),
@@ -1136,7 +1152,7 @@ impl Machine {
                     .header(header::ACCEPT, "text/event-stream")
             })
             .await?;
-        let events = sse(resp)?;
+        let events = sse(resp, self.cut.clone())?;
         Ok(events.filter_map(|event| async move {
             match event {
                 Ok(event) if event.event == "gpus" => Some(parse(&event.data)),
@@ -1168,7 +1184,7 @@ impl Machine {
                     .header(header::ACCEPT, "text/event-stream")
             })
             .await?;
-        let events = sse(resp)?;
+        let events = sse(resp, self.cut.clone())?;
         Ok(events.filter_map(|event| async move {
             match event {
                 Ok(event) if event.event == "held" => {
@@ -1342,10 +1358,10 @@ impl Bulk {
             }
             request.body(b)
         };
-        let resp = match send_with_pin(self.machine.pin, build(body)).await {
+        let resp = match self.machine.answer(build(body)).await {
             Err(Error::Refused { status: 423, error }) if self.handle_bulk_locked(&error).await? => {
                 if let Some(b) = retry_body {
-                    send_with_pin(self.machine.pin, build(b)).await?
+                    self.machine.answer(build(b)).await?
                 } else {
                     return Err(Error::Transport(
                         "remote vault scope unlocked; retrying upload".into(),
@@ -1391,10 +1407,10 @@ impl Bulk {
                 .header(header::CONTENT_TYPE, "application/octet-stream")
                 .body(b)
         };
-        let resp = match send_with_pin(self.machine.pin, build(body)).await {
+        let resp = match self.machine.answer(build(body)).await {
             Err(Error::Refused { status: 423, error }) if self.handle_bulk_locked(&error).await? => {
                 if let Some(b) = retry_body {
-                    send_with_pin(self.machine.pin, build(b)).await?
+                    self.machine.answer(build(b)).await?
                 } else {
                     return Err(Error::Transport(
                         "remote vault scope unlocked; retrying upload".into(),
@@ -1684,7 +1700,8 @@ fn run_events(events: impl Stream<Item = Result<sse::Event, Error>> + Send + 'st
     })
 }
 
-fn sse(response: Response) -> Result<impl Stream<Item = Result<sse::Event, Error>> + Send + 'static, Error> {
+/// `response`'s events until it ends or its connection is `cut`.
+fn sse(response: Response, cut: CancellationToken) -> Result<impl Stream<Item = Result<sse::Event, Error>> + Send + 'static, Error> {
     let streams = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1696,7 +1713,7 @@ fn sse(response: Response) -> Result<impl Stream<Item = Result<sse::Event, Error
         ));
     }
     let decoded = (response.bytes_stream(), sse::Decoder::default(), false);
-    Ok(futures_util::stream::unfold(decoded, |(mut bytes, mut decoder, mut ended)| async move {
+    let events = futures_util::stream::unfold(decoded, |(mut bytes, mut decoder, mut ended)| async move {
         loop {
             match decoder.next() {
                 Some(Ok(event)) => return Some((Ok(event), (bytes, decoder, ended))),
@@ -1710,7 +1727,8 @@ fn sse(response: Response) -> Result<impl Stream<Item = Result<sse::Event, Error
                 None => ended = true,
             }
         }
-    }))
+    });
+    Ok(events.take_until(cut.cancelled_owned()))
 }
 
 /// A transport failure with its causes: `Unreachable` when no connection was made.

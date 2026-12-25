@@ -1377,6 +1377,7 @@ impl Machines {
     /// listings in the background after a new ML-DSA-65 device key is saved.
     pub(crate) fn account_signed_in(self: &Arc<Self>, hub: &config::Origin) {
         self.hubs.mark_signed_in(hub.as_str());
+        self.device_key_changed(hub);
         self.calcifer.machine_changed();
         self.refresh_hubs();
     }
@@ -1384,6 +1385,7 @@ impl Machines {
     /// Marks `hub` signed out in memory and notifies subscribers after erasing its local key.
     pub(crate) fn account_signed_out(self: &Arc<Self>, hub: &config::Origin) {
         self.hubs.mark_signed_out(hub.as_str());
+        self.device_key_changed(hub);
         self.calcifer.machine_changed();
     }
 
@@ -2924,26 +2926,38 @@ mod tests {
     }
 
     /// A rental another client of the account ordered answers this computer's device key, which the Hub's lease names on it, and no
-    /// device the lease doesn't name (another account's).
+    /// device the lease doesn't name (another account's). Signed out, nothing goes to it any more, over a connection held since either;
+    /// signed in again, all is signed with the new key.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_rental_ordered_on_another_computer_answers_this_ones_device_key_cl1630() {
         use ::api::hub::DeviceKey;
         use ::api::machine::{NodePhase, StatusFrame, capability::{MlDsa65VerifyingKey, verify}};
-        use axum::{Json, Router, http::{HeaderMap, StatusCode}, response::IntoResponse as _, routing::get};
+        use axum::{Json, Router, http::{HeaderMap, StatusCode}, response::{IntoResponse as _, Sse, sse::Event}, routing::get};
+        use futures_util::StreamExt as _;
 
         let lease: Arc<Mutex<Vec<String>>> = Arc::default();
+        // Who signed each call the machine got: none for one the lease doesn't name.
+        let calls: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
         let pin = Arc::new(std::sync::OnceLock::new());
         let machine = Router::new().fallback(get({
-            let (lease, pin) = (lease.clone(), pin.clone());
+            let (lease, calls, pin) = (lease.clone(), calls.clone(), pin.clone());
             move |headers: HeaderMap| async move {
                 let token = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Cozy-Cap ")).unwrap_or("");
                 let keys: Vec<_> = lock(&lease).iter().map(|key| MlDsa65VerifyingKey::from_bytes(&URL_SAFE_NO_PAD.decode(key).unwrap()).unwrap()).collect();
                 let name = ::api::ids::Digest::from_bytes(*pin.get().unwrap()).to_string();
-                match verify(token, &name, &keys, crate::store::now_ms() / 1000, "") {
+                let signed = verify(token, &name, &keys, crate::store::now_ms() / 1000, "");
+                // A call that carries no signature asks which machine this is.
+                if !token.is_empty() { lock(&calls).push(signed.as_ref().ok().map(|(_, key)| URL_SAFE_NO_PAD.encode(key.as_bytes()))); }
+                match signed {
                     Ok(_) => {
                         let mut frame = StatusFrame::default();
                         frame.node.phase = NodePhase::Ready;
                         frame.node.capabilities = vec![::api::node_status::node_cap::FINGERPRINT_AUTH_V1.into()];
+                        if headers.get("accept").is_some_and(|accept| accept == "text/event-stream") {
+                            let first = Event::default().event("status").json_data(frame).unwrap();
+                            let open = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(first)]).chain(futures_util::stream::pending());
+                            return Sse::new(open).into_response();
+                        }
                         Json(frame).into_response()
                     }
                     Err(why) => {
@@ -2967,8 +2981,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::under(dir.path());
         home.open().unwrap();
-        crate::runs::tests::signed_in(&home, &hub);
-        lock(&lease).push(DeviceKey::load(&hub.device_key(&home)).unwrap().public_key());
+        // Signs this computer in with a new key, which the lease names from then on.
+        let sign_in = || {
+            crate::runs::tests::signed_in(&home, &hub);
+            let key = DeviceKey::load(&hub.device_key(&home)).unwrap().public_key();
+            *lock(&lease) = vec![key.clone()];
+            key
+        };
+        sign_in();
         let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
         let cfg = config::Config { hub_url: hub.clone(), ..Default::default() };
         let machines = Machines::start_with_resume(calcifer.clone(), home.clone(), dir.path(), &cfg, false);
@@ -2978,6 +2998,29 @@ mod tests {
         assert!(!machines.ordered_here(&row));
         let link = calcifer.link("ryuk").unwrap().unwrap();
         assert_eq!(link.status().await.unwrap().node.phase, NodePhase::Ready);
+
+        // Signed out of a key the Hub still names, as one from a file is (`cozy login --key`): the machine would still take it.
+        let mut open = link.watch().await.unwrap();
+        assert!(open.next().await.unwrap().is_ok());
+        std::fs::remove_file(hub.device_key(&home)).unwrap();
+        machines.account_signed_out(&hub);
+        let ends = async { while open.next().await.is_some() {} };
+        tokio::time::timeout(Duration::from_secs(30), ends).await.expect("its status stream stays open");
+        assert!(link.status().await.is_err(), "a connection held since before still commands it");
+        assert!(calcifer.link("ryuk").err().unwrap().contains("isn't signed in"));
+        lock(&calls).clear();
+        tokio::time::sleep(Duration::from_secs(2)).await; // Calcifer asks an unreachable machine again after 0.5 and 1 s
+        assert!(lock(&calls).is_empty(), "calls went to it, signed out");
+
+        // Signed in again, Calcifer opens its status stream by itself.
+        let key = sign_in();
+        machines.account_signed_in(&hub);
+        let followed = async { while lock(&calls).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(30), followed).await.expect("it isn't followed again");
+        let link = calcifer.link("ryuk").unwrap().unwrap();
+        assert!(link.status().await.is_ok());
+        assert!(lock(&calls).iter().flatten().all(|signer| *signer == key), "a call was signed with the old key");
+        assert!(!lock(&calls).contains(&None));
 
         // The machine's lease names another account's devices only.
         let other = MlDsa65Keypair::generate().unwrap();

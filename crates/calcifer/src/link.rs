@@ -138,6 +138,11 @@ impl Link {
         Self { machine: self.machine.with_project_scope(scope) }
     }
 
+    /// Ends this connection and every copy of it: no call goes out, and its streams end.
+    pub(crate) fn cut(&self) {
+        self.machine.cut();
+    }
+
     pub(crate) fn worker(&self) -> String {
         self.machine.identity()
     }

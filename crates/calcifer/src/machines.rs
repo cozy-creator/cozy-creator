@@ -2191,6 +2191,22 @@ impl Machines {
         }
     }
 
+    /// This computer's device key at `hub` changed or is gone: the connections to the rentals other computers ordered there end, and
+    /// what follows is signed with the key there is now, if any.
+    pub(crate) fn device_key_changed(self: &Arc<Self>, hub: &config::Origin) {
+        let rows = match self.store().live_machines() {
+            Ok(rows) => rows,
+            Err(e) => return warn!("ending the connections of {hub}'s rentals: {e}"),
+        };
+        for row in rows.iter().filter(|row| row.hub == hub.as_str() && !self.ordered_here(row)) {
+            self.calcifer.cut_link(&row.name);
+            if let Some((_, _, task)) = lock(&self.watching).remove(&row.name) {
+                task.abort();
+            }
+            self.watch(row);
+        }
+    }
+
     /// Records the machine as gone for good: its runs settle as the core rules, and it is no
     /// longer watched.
     pub(crate) fn ended(&self, name: &str, reason: &str) {
@@ -3852,7 +3868,13 @@ pub(crate) fn row_signer(row: &MachineRow) -> Result<MlDsa65Keypair, Error> {
     if row.kind != MachineKind::Rental || row.key.extension().is_none_or(|kind| kind != "json") {
         return signer(&row.key);
     }
-    let key = ::api::hub::DeviceKey::load(&row.key).map_err(|_| unreadable(&row.key).next(crate::rentals::login(&row.hub)))?;
+    let key = ::api::hub::DeviceKey::load(&row.key).map_err(|_| {
+        let error = match row.key.exists() {
+            true => unreadable(&row.key),
+            false => Error::new(Kind::Credential, "not_logged_in", format!("This computer isn't signed in to {}.", row.hub)),
+        };
+        error.next(crate::rentals::login(&row.hub))
+    })?;
     Ok(key.signer())
 }
 

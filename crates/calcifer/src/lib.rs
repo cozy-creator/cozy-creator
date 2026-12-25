@@ -1781,6 +1781,16 @@ impl Calcifer {
         }
     }
 
+    /// Ends the connection to `name` and all that runs over it: the next one is signed with the key as it is then.
+    pub(crate) fn cut_link(&self, name: &str) {
+        if let Some(entry) = lock(&self.machines).get_mut(name) {
+            if let Some((_, link)) = entry.link.take() {
+                link.cut();
+            }
+            entry.changed.send_replace(());
+        }
+    }
+
     /// Wakes the runs and exports waiting on the machine: what is known of it changed.
     pub(crate) fn touch(&self, name: &str) {
         if let Some(entry) = lock(&self.machines).get(name) {
