@@ -790,7 +790,7 @@ mod tests {
         let explicit_crop = collect_explicit_fields(&raw_crop);
         assert!(collect_inferable_params(qwen_image, &raw_crop, &explicit_crop).is_empty());
 
-        // 6. MiniMax H3 generate: duration alias locks duration_s.
+        // 6. MiniMax H3 generate & edit: `audio` + `duration_s` / `edit` inferable, duration alias locks duration_s.
         let h3 = crate::builtins::find("minimax-h3").expect("minimax-h3");
         let h3_iface = h3.interface();
         let h3_gen = h3_iface
@@ -806,11 +806,12 @@ mod tests {
         );
         assert_eq!(
             specs_h3.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["duration_s"]
+            vec!["duration_s", "audio"]
         );
         let raw_h3_alias = Map::from_iter([
             ("prompt".into(), json!("a 10 second sunset")),
             ("duration".into(), json!(5.0)),
+            ("audio".into(), json!("mute")),
         ]);
         assert!(
             collect_inferable_params(
@@ -819,6 +820,38 @@ mod tests {
                 &collect_explicit_fields(&raw_h3_alias),
             )
             .is_empty()
+        );
+
+        let h3_edit = h3_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "edit")
+            .unwrap();
+        let raw_h3_edit = Map::from_iter([("prompt".into(), json!("keep original audio"))]);
+        let specs_h3_edit = collect_inferable_params(
+            h3_edit,
+            &raw_h3_edit,
+            &collect_explicit_fields(&raw_h3_edit),
+        );
+        assert_eq!(
+            specs_h3_edit.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["edit", "audio"]
+        );
+        let raw_h3_edit_locked = Map::from_iter([
+            ("prompt".into(), json!("keep original audio")),
+            ("audio".into(), json!("mute")),
+        ]);
+        let specs_h3_edit_locked = collect_inferable_params(
+            h3_edit,
+            &raw_h3_edit_locked,
+            &collect_explicit_fields(&raw_h3_edit_locked),
+        );
+        assert_eq!(
+            specs_h3_edit_locked
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["edit"]
         );
     }
 }

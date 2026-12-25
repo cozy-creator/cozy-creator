@@ -523,10 +523,9 @@ const H3_CLIP_REF_TYPE_JSON: &str = "{\"union\":[\"null\",{\"fields\":[{\"asset_
 pub struct EditInput {
     #[cozy(staged_media(video))]
     pub plate: StagedMedia,
-    // Note: `audio` inferable opt-in will be added once PR #5933 lands `EditInput.audio`.
     #[cozy(choices("character_swap", "head_swap", "motion_transfer", "style_transfer", "vfx_edit"), default = "vfx_edit", inferable, extra_json = "{\"label\":\"Edit\",\"options\":{\"character_swap\":{\"description\":\"Replace the main guide subject with the character in a reference image while following the guide performance\",\"words\":\"Character swap\"},\"head_swap\":{\"description\":\"Experimental reference-image head replacement over an aligned source video\",\"words\":\"Head swap\"},\"motion_transfer\":{\"description\":\"The character in the reference performs the guide video's motion\",\"words\":\"Motion transfer\"},\"style_transfer\":{\"description\":\"Transfer a visual style from an image or text description onto a video\",\"words\":\"Style transfer\"},\"vfx_edit\":{\"description\":\"General prompt-directed VFX editing with an aligned source video\",\"words\":\"VFX edit\"}}}")]
     pub edit: String,
-    #[cozy(choices("original", "generate", "mute"), default = "original", extra_json = "{\"label\":\"Audio\",\"options\":{\"original\":{\"description\":\"Keep the source video's original soundtrack without generating new audio\",\"words\":\"Keep original\"},\"generate\":{\"description\":\"Synthesize new synchronized audio from the prompt\",\"words\":\"Generate new\"},\"mute\":{\"description\":\"Video only with no audio track\",\"words\":\"Mute\"}}}")]
+    #[cozy(choices("original", "generate", "mute"), default = "original", inferable, extra_json = "{\"label\":\"Audio\",\"options\":{\"original\":{\"description\":\"Keep the source video's original soundtrack without generating new audio\",\"words\":\"Keep original\"},\"generate\":{\"description\":\"Synthesize new synchronized audio from the prompt\",\"words\":\"Generate new\"},\"mute\":{\"description\":\"Video only with no audio track\",\"words\":\"Mute\"}}}")]
     pub audio: String,
     #[cozy(staged_media(audio, image, video), default, type_json = H3_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
@@ -590,7 +589,7 @@ pub struct GenerateInput {
     pub last_frame: Option<StagedMedia>,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(choices("generate", "original", "mute"), default = "generate", extra_json = "{\"label\":\"Audio\",\"options\":{\"generate\":{\"description\":\"Synthesize synchronized audio from the prompt\",\"words\":\"Generate\"},\"original\":{\"description\":\"Keep the reference video's original soundtrack without generating new audio\",\"words\":\"Keep original\"},\"mute\":{\"description\":\"Video only with no audio track\",\"words\":\"Mute\"}}}")]
+    #[cozy(choices("generate", "original", "mute"), default = "generate", inferable, extra_json = "{\"label\":\"Audio\",\"options\":{\"generate\":{\"description\":\"Synthesize synchronized audio from the prompt\",\"words\":\"Generate\"},\"original\":{\"description\":\"Keep the reference video's original soundtrack without generating new audio\",\"words\":\"Keep original\"},\"mute\":{\"description\":\"Video only with no audio track\",\"words\":\"Mute\"}}}")]
     pub audio: String,
     #[cozy(choices("draft", "standard", "full"), default = "standard")]
     pub quality: String,
