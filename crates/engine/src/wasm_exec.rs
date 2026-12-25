@@ -831,6 +831,21 @@ impl SharedBackendState {
             })?;
         let scope = crate::memo::MemoScope::current();
         let mut leases = Vec::new();
+        struct PendingMemoLeaseGuard {
+            store: Arc<Mutex<crate::memo::MemoStore>>,
+            lease_ids: Vec<String>,
+        }
+        impl Drop for PendingMemoLeaseGuard {
+            fn drop(&mut self) {
+                if !self.lease_ids.is_empty() {
+                    self.store
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .release_pending_leases(&self.lease_ids);
+                }
+            }
+        }
+        let mut _pending_guard: Option<PendingMemoLeaseGuard> = None;
         if self.engine.is_zero_trace() {
             let actor_key = self.actor_lease_key();
             let scope_seed = format!(
@@ -853,18 +868,35 @@ impl SharedBackendState {
                     objects_to_pin.push(extra.clone());
                 }
             }
+            let planned: Vec<(String, ObjectRef)> = objects_to_pin
+                .into_iter()
+                .enumerate()
+                .map(|(idx, obj)| {
+                    (
+                        format!("wasm-memo:{}:{scope_hash}:{key_hash}:{gen}:{idx}", self.boot_id),
+                        obj,
+                    )
+                })
+                .collect();
+            // Reserve pending lease IDs in MemoStore BEFORE creating SQLite lease rows so a
+            // concurrent `sweep_stale_leases` can never mistake an in-flight lease for an orphan.
+            let reserved_ids: Vec<String> = planned.iter().map(|(id, _)| id.clone()).collect();
+            runs.wasm_memo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reserve_pending_leases(&reserved_ids);
+            _pending_guard = Some(PendingMemoLeaseGuard {
+                store: Arc::clone(&runs.wasm_memo),
+                lease_ids: reserved_ids,
+            });
             let pin_res: io::Result<()> = (|| {
                 let _custody = runs.objects.guard();
-                for (idx, obj) in objects_to_pin.iter().enumerate() {
-                    let lease_id = format!(
-                        "wasm-memo:{}:{scope_hash}:{key_hash}:{gen}:{idx}",
-                        self.boot_id
-                    );
+                for (lease_id, obj) in &planned {
                     self.engine.with_journal(|j| {
-                        j.create_artifact_lease(&lease_id, &actor_key, obj, i64::MAX, now)
+                        j.create_artifact_lease(lease_id, &actor_key, obj, i64::MAX, now)
                     })?;
                     leases.push(crate::memo::MemoLease {
-                        lease_id,
+                        lease_id: lease_id.clone(),
                         actor_key: actor_key.clone(),
                         scope: scope.clone(),
                     });
@@ -885,6 +917,7 @@ impl SharedBackendState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .put(scope, &self.actor, key, digest, leases);
+        drop(_pending_guard);
         crate::memo::release_memo_leases(&self.engine, displaced);
         Ok(())
     }

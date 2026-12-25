@@ -353,6 +353,9 @@ pub(crate) struct MemoStore {
     order: std::collections::VecDeque<MemoKey>,
     entries: HashMap<MemoKey, MemoEntry>,
     live_leases: HashSet<String>,
+    /// Leases currently being created in SQLite before `put` commits them; prevents a concurrent
+    /// `sweep_stale_leases` from deleting a brand-new `wasm-memo:*` lease mid-creation.
+    pending_leases: HashSet<String>,
 }
 
 impl MemoStore {
@@ -362,9 +365,25 @@ impl MemoStore {
             .map(|entry| entry.digest.clone())
     }
 
-    /// Returns whether `lease_id` is currently owned by a live entry in this [`MemoStore`].
+    /// Returns whether `lease_id` is currently owned by a live or in-flight entry in this [`MemoStore`].
     pub(crate) fn is_live_lease(&self, lease_id: &str) -> bool {
-        self.live_leases.contains(lease_id)
+        self.live_leases.contains(lease_id) || self.pending_leases.contains(lease_id)
+    }
+
+    /// Reserve in-flight `wasm-memo:*` lease IDs BEFORE inserting their SQLite rows so concurrent
+    /// sweeps never observe them as orphaned.
+    pub(crate) fn reserve_pending_leases(&mut self, lease_ids: &[String]) {
+        for id in lease_ids {
+            self.pending_leases.insert(id.clone());
+        }
+    }
+
+    /// Release in-flight `wasm-memo:*` lease reservations (called by RAII drop guard on error or
+    /// after commit).
+    pub(crate) fn release_pending_leases(&mut self, lease_ids: &[String]) {
+        for id in lease_ids {
+            self.pending_leases.remove(id);
+        }
     }
 
     /// Insert or overwrite `(scope, actor, key) -> digest` along with its memo-owned leases,
@@ -379,6 +398,7 @@ impl MemoStore {
     ) -> Vec<MemoLease> {
         let mut released = Vec::new();
         for lease in &leases {
+            self.pending_leases.remove(&lease.lease_id);
             self.live_leases.insert(lease.lease_id.clone());
         }
         let map_key = (scope, actor.to_owned(), key.to_owned());

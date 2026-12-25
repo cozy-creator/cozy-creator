@@ -4714,19 +4714,24 @@ impl ExecutorSession {
                     return Ok(grant.digest);
                 }
                 if let Some((kind, filename)) = parse_attempt_spool(artifact_id) {
-                    let path = self.spool.join(&filename);
-                    let meta = fs::symlink_metadata(&path).map_err(|e| {
-                        HostError::new(
-                            "artifact_unavailable",
-                            format!("spool artifact {artifact_id:?} is missing: {e}"),
-                            false,
-                        )
-                    })?;
-                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                        return Err(HostError::invalid_input(
-                            "spool artifact must be a regular non-symlink file",
-                        ));
-                    }
+                    let size_bytes = if self.spool.as_os_str().is_empty() {
+                        None
+                    } else {
+                        let path = self.spool.join(&filename);
+                        let meta = fs::symlink_metadata(&path).map_err(|e| {
+                            HostError::new(
+                                "artifact_unavailable",
+                                format!("spool artifact {artifact_id:?} is missing: {e}"),
+                                false,
+                            )
+                        })?;
+                        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                            return Err(HostError::invalid_input(
+                                "spool artifact must be a regular non-symlink file",
+                            ));
+                        }
+                        Some(meta.len())
+                    };
                     let effective_mime = if mime_clean.is_empty() {
                         "application/octet-stream".to_owned()
                     } else {
@@ -4740,7 +4745,7 @@ impl ExecutorSession {
                             asset_ref: artifact_id.to_owned(),
                             kind,
                             media_type: effective_mime,
-                            size_bytes: Some(meta.len()),
+                            size_bytes,
                             inline_bytes_b64: None,
                             blob_id: String::new(),
                         });
@@ -4757,9 +4762,25 @@ impl ExecutorSession {
                     let seq = self.emit_seq.fetch_add(1, Ordering::Relaxed);
                     let filename = format!("{kind}-emit-{seq}");
                     let asset_ref = format!("attempt:{}/{kind}/emit-{seq}", self.request_id);
-                    write_spool_file_checked(&self.spool.join(&filename), &bytes).map_err(|e| {
-                        HostError::new("io_error", format!("failed writing emitted output: {e}"), false)
-                    })?;
+                    let inline_bytes_b64 = if self.spool.as_os_str().is_empty() {
+                        if bytes.len() >= executor_api::INLINE_RESULT_MAX_BYTES {
+                            return Err(HostError::new(
+                                "spool_required",
+                                format!(
+                                    "emitted output {name:?} ({} bytes) exceeds inline limit without a spool directory",
+                                    bytes.len()
+                                ),
+                                false,
+                            ));
+                        }
+                        use base64::Engine as _;
+                        Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
+                    } else {
+                        write_spool_file_checked(&self.spool.join(&filename), &bytes).map_err(|e| {
+                            HostError::new("io_error", format!("failed writing emitted output: {e}"), false)
+                        })?;
+                        None
+                    };
                     self.emitted_records
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -4769,7 +4790,7 @@ impl ExecutorSession {
                             kind,
                             media_type: effective_mime,
                             size_bytes: Some(bytes.len() as u64),
-                            inline_bytes_b64: None,
+                            inline_bytes_b64,
                             blob_id: String::new(),
                         });
                     return Ok(asset_ref);
@@ -5093,16 +5114,16 @@ impl ExecutorSession {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 for emitted in emitted_list {
-                    if let Some(existing) = merged_outputs
-                        .iter_mut()
-                        .find(|o| o.asset_ref == emitted.asset_ref)
+                    if let Some(existing_idx) = merged_outputs
+                        .iter()
+                        .position(|o| o.asset_ref == emitted.asset_ref)
                     {
-                        if existing.output_id == emitted.output_id {
+                        if merged_outputs[existing_idx].output_id == emitted.output_id {
                             claimed_refs.insert(emitted.asset_ref);
                         } else if claimed_refs.insert(emitted.asset_ref.clone()) {
-                            existing.output_id = emitted.output_id;
+                            merged_outputs[existing_idx].output_id = emitted.output_id;
                             if !emitted.media_type.is_empty() {
-                                existing.media_type = emitted.media_type;
+                                merged_outputs[existing_idx].media_type = emitted.media_type;
                             }
                         } else if let Some((kind, src_name)) =
                             parse_attempt_spool(&emitted.asset_ref)
@@ -5111,19 +5132,47 @@ impl ExecutorSession {
                             let alias_ref =
                                 format!("attempt:{}/{kind}/alias-{alias_seq}", invoke.request_id);
                             alias_seq += 1;
-                            let bytes = read_bounded_regular(
-                                &invoke.spool.join(&src_name),
-                                max_output_read_bytes,
-                            )
-                            .map_err(|e| io::Error::other(e.message))?;
-                            write_spool_file_checked(&invoke.spool.join(&alias_name), &bytes)?;
-                            merged_outputs.push(Output {
-                                output_id: emitted.output_id,
-                                asset_ref: alias_ref,
-                                kind,
-                                media_type: emitted.media_type,
-                                size_bytes: Some(bytes.len() as u64),
-                            });
+                            if invoke.spool.as_os_str().is_empty()
+                                || merged_outputs[existing_idx].inline_bytes_b64.is_some()
+                            {
+                                let size_bytes = merged_outputs[existing_idx]
+                                    .size_bytes
+                                    .or(emitted.size_bytes);
+                                let inline_bytes_b64 = merged_outputs[existing_idx]
+                                    .inline_bytes_b64
+                                    .clone()
+                                    .or(emitted.inline_bytes_b64);
+                                let blob_id = if !merged_outputs[existing_idx].blob_id.is_empty() {
+                                    merged_outputs[existing_idx].blob_id.clone()
+                                } else {
+                                    emitted.blob_id
+                                };
+                                merged_outputs.push(Output {
+                                    output_id: emitted.output_id,
+                                    asset_ref: alias_ref,
+                                    kind,
+                                    media_type: emitted.media_type,
+                                    size_bytes,
+                                    inline_bytes_b64,
+                                    blob_id,
+                                });
+                            } else {
+                                let bytes = read_bounded_regular(
+                                    &invoke.spool.join(&src_name),
+                                    max_output_read_bytes,
+                                )
+                                .map_err(|e| io::Error::other(e.message))?;
+                                write_spool_file_checked(&invoke.spool.join(&alias_name), &bytes)?;
+                                merged_outputs.push(Output {
+                                    output_id: emitted.output_id,
+                                    asset_ref: alias_ref,
+                                    kind,
+                                    media_type: emitted.media_type,
+                                    size_bytes: Some(bytes.len() as u64),
+                                    inline_bytes_b64: None,
+                                    blob_id: String::new(),
+                                });
+                            }
                         } else {
                             merged_outputs.push(emitted);
                         }
