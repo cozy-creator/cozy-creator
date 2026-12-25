@@ -212,34 +212,44 @@ pub(crate) fn register(
     if digest(&present.token) != token_hash {
         return Err(denied());
     }
-    let mut all = VERIFIED.lock().unwrap();
-    if let Some(old) = all.get(&descriptor.project_id) {
-        if old.actor != actor {
-            return Err(denied());
+    let project = &descriptor.project_id;
+    let mut earlier: Option<Looked> = None;
+    loop {
+        let mut all = VERIFIED.lock().unwrap();
+        if let Some(old) = all.get(project) {
+            if old.actor != actor {
+                return Err(denied());
+            }
+            if old.descriptor == *descriptor && old.token_hash == token_hash {
+                return Ok(false);
+            }
         }
-        if old.descriptor == *descriptor && old.token_hash == token_hash {
-            return Ok(false);
-        }
-        if holds(&old.descriptor, &old.token_hash) {
+        // Its earlier folder may never answer: looked at with the list free, and again if the project was opened or closed since.
+        let Some(earlier) = earlier.take().filter(|earlier| earlier.current(&all, project)) else {
+            drop(all);
+            earlier = Some(look(project));
+            continue;
+        };
+        if earlier.held {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 "close the previous private execution scope before replacing it",
             ));
         }
+        all.insert(
+            project.clone(),
+            Arc::new(Verified {
+                descriptor: descriptor.clone(),
+                open: Mutex::default(),
+                actor: actor.to_owned(),
+                token_hash,
+                store: Mutex::new(None),
+                records: Mutex::new(None),
+                roots: Mutex::default(),
+            }),
+        );
+        return Ok(true);
     }
-    all.insert(
-        descriptor.project_id.clone(),
-        Arc::new(Verified {
-            descriptor: descriptor.clone(),
-            open: Mutex::default(),
-            actor: actor.to_owned(),
-            token_hash,
-            store: Mutex::new(None),
-            records: Mutex::new(None),
-            roots: Mutex::default(),
-        }),
-    );
-    Ok(true)
 }
 
 /// Resolve a verified current mount for a current or retained historical descriptor.
@@ -368,6 +378,13 @@ pub(crate) struct Looked {
     pub(crate) held: bool,
 }
 
+impl Looked {
+    /// Whether the project is still open in the scope it was looked at in, or still in none.
+    fn current(&self, all: &HashMap<String, Arc<Verified>>, project_id: &str) -> bool {
+        all.get(project_id).map(Arc::as_ptr) == self.scope.as_ref().map(Weak::as_ptr)
+    }
+}
+
 /// Whether `project_id` is open here, in a folder that still holds it. The folder may never answer: never asked with a lock held.
 pub(crate) fn look(project_id: &str) -> Looked {
     let open = VERIFIED.lock().unwrap().get(project_id).map(|scope| (Arc::downgrade(scope), scope.descriptor.clone(), scope.token_hash));
@@ -381,7 +398,7 @@ pub(crate) fn look(project_id: &str) -> Looked {
 /// it was opened since: answered false.
 pub(crate) fn forget(project_id: &str, looked: &Looked) -> bool {
     let mut all = VERIFIED.lock().unwrap();
-    if looked.held || all.get(project_id).map(Arc::as_ptr) != looked.scope.as_ref().map(Weak::as_ptr) {
+    if looked.held || !looked.current(&all, project_id) {
         return false;
     }
     let gone = all.remove(project_id);
@@ -512,15 +529,6 @@ pub(crate) fn unscoped_key(key: &str) -> String {
     }
 }
 
-/// A cache produced while reading private source is private too. The public object/model
-/// store never uses this selector.
-pub(crate) fn cache_root(ordinary: PathBuf, name: &str) -> io::Result<PathBuf> {
-    let Some(scope) = current() else { return Ok(ordinary) };
-    let path = root(&scope)?.join(name);
-    fs::create_dir_all(&path)?;
-    Ok(path)
-}
-
 /// All currently verified live private project scopes (for background lease expiry sweeps).
 pub(crate) fn verified_scopes() -> Vec<LocalPrivateStorage> {
     VERIFIED
@@ -529,27 +537,6 @@ pub(crate) fn verified_scopes() -> Vec<LocalPrivateStorage> {
         .values()
         .map(|value| value.descriptor.clone())
         .collect()
-}
-
-/// Private generations are resolved only from verified live mounts. Background engine
-/// reads have no HTTP task scope, so they may locate an already-authorized generation;
-/// admissions and metadata authorization still require the explicit request namespace.
-pub(crate) fn generation_path(identity: &str) -> io::Result<Option<PathBuf>> {
-    if let Some(scope) = current() {
-        let path = root(&scope)?.join("generations").join(identity);
-        return Ok(path.is_dir().then_some(path));
-    }
-    let scopes: Vec<_> = VERIFIED.lock().unwrap().values().map(|value| value.descriptor.clone()).collect();
-    let mut found = None;
-    for scope in scopes {
-        let Ok(root) = root(&scope) else { continue };
-        let path = root.join("generations").join(identity);
-        if path.is_dir() {
-            if found.is_some() { return Err(io::Error::new(io::ErrorKind::InvalidData, "private generation identity is ambiguous")); }
-            found = Some(path);
-        }
-    }
-    Ok(found)
 }
 
 /// What the machine's log says of `error` where a project may be concerned: its kind and its number, without its text.

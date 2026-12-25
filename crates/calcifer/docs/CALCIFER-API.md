@@ -213,7 +213,7 @@ a spec.
 - `POST /v1/runs` (`Idempotency-Key`): a `RunRequest`. A run needs a `project`, its id or name, or the folder on this computer holding one: without it `400 not_in_a_project` ("Run this from inside a project folder, or create a project first.", next `cozy new <directory>`), before anything else is done, an unknown one `404 project_unknown`, and its outputs land in that project's `files/`, listed as its runs'; a file it's given joins `files/` at submit, so it can be asked again once what held it is gone. Answers `202` (`200` when the key had made it) with
   `Submitted {run, replay, notes, preparing}`:
   - `target`: one of Calcifer's jobs, `cozy/…` ("Jobs"), which is no project's run; else `[org/]pkg/fn[@release]` (no `@`: the newest release its machine holds that isn't yanked, else the
-    Hub's newest, which it installs; a yanked one moves to the newest with a warning; `x/y` is root package x's function y, else account x's package y).
+    Hub's newest, which it installs; a yanked one moves to the newest with a warning; `x/y` is root package x's function y, else account x's package y, but the name of a built-in, or of an earlier package of Cozy's own, is only that package's).
     With `code`, local code by content (Local code), `target` is the function of it, empty for none named. A target written as a path is `400 target_by_path`.
   - `on` (a list: `local`, a machine, several machines, `any`, `new:<sku>`; `new` naming no card is `400 rental_card_unnamed` everywhere (cl-1548); of several, whichever quotes the soonest finish ("Placement"), and when none of them can take it, the first of this computer and this account's rentals up now that can, said once in a warning naming each and why (never an added machine, never a rental it would buy), and `503 machines_unavailable` only when none of those can either (cl-1066); empty, Calcifer's to say, and no client picks a default: the project's machines (`PUT /v1/projects/{id}/machines`), else where a render's job would go, the set the browser sends for automatic placement, on whichever quotes the soonest finish ("Placement")), `hub`, `gpus` (a count the machine honours; absent, the machine chooses), `lane`, `attention_kernel`, `attention_capture` (dev-only: the Runtime's attention capture spec, JSON), `project`, `warm`
     (a level, instead of running), `agreed` (a `new` run's quote).
@@ -249,7 +249,7 @@ a spec.
 - `GET /v1/tools?q=&hub=&project=`: `{tools: [{id, package, function, release, name, label, package_title, makes, description?, local?, fields, pickup?, model?: {slot, default?, family?}}]}`: installed tools only — `cozy/edit` (Video Timeline, rendered locally with no machine), project local code (when `project` is specified), dev-home checkout overrides (when configured), embedded built-in Strassen and native LLM packages (`api::builtins`), and locally installed `.wasm` packages from `~/.cozy/packages/<sha256>/`. Uninstalled TensorHub catalog packages are never merged here (browse them separately via `GET /v1/tools/browse`). Each tool is a public entrypoint declared in a package's `cozy.package/1` interface (never `quantize`). With `q`, filters installed tools by package name, title, or label.
 - `POST /v1/tools/list`: retired (`410 tool_list_retired`); use `POST /v1/packages/install` and `DELETE /v1/packages/installed/{org}/{name}` instead.
 - `GET /v1/tools/browse?q=&limit=&hub=` (1–200, 50): `{packages: [{package, release?, summary?, tools, installed?, builtin?, wasm?}], older}`: TensorHub packages that make media, for the separate Browse & Install menu.
-- `GET /v1/packages/installed`: `{packages: [{package, name, title, summary?, source: "builtin"|"wasm", runtime?, version, sha256?, size_bytes?, wit_version?, installed_at_ms?, tools, removable}]}`: lists all embedded built-in Strassen/LLM packages and locally installed `.wasm` packages.
+- `GET /v1/packages/installed`: `{packages: [{package, name, title, summary?, source: "builtin"|"wasm", runtime?, version, sha256?, size_bytes?, wit_version?, installed_at_ms?, tools, removable}]}`: lists all embedded built-in Strassen/LLM packages and locally installed `.wasm` packages. One whose name has become a package of Cozy's own since is listed without tools and with that as its `summary`: it's only there to be uninstalled.
 - `POST /v1/packages/install`: installs a `.wasm` package from a local `path`, inline `wasm_base64`, or a TensorHub release carrying a `.wasm` artifact into `~/.cozy/packages/<sha256>/` (verifying 64-hex SHA-256, `\0asm` magic, 32 MiB cap, `open_nofollow`, atomic writes), emits `tools.changed`, and returns `InstalledPackage`. Refuses legacy Python-only Hub releases loudly (`422 wasm_artifact_required`) and built-in overwrites (`409 builtin_package_cannot_overwrite`).
 - `DELETE /v1/packages/installed/{org}/{name}`: uninstalls a `.wasm` package, garbage-collects `<sha256>/` when unreferenced, and emits `tools.changed`. Loudly refuses built-in packages (`409 builtin_package_cannot_uninstall`).
 - `GET /v1/targets?target=&hub=&on=&tree=&at=`: what a run of `target` on that machine calls, resolved as `POST /v1/runs` resolves it; with `tree` and `at`, local code's `code`, `target` its function:
@@ -369,7 +369,7 @@ The machine owns its GPU width (cl-816): a lone job runs wide, several queued jo
   and is never chosen. Of the rest the soonest finish wins; within 2% (or 1 s), a machine that serves before one on its way, one whose
   quote stands on its own measured runs before one that doesn't, then a rental before `local`. `local` takes nothing that needs a GPU it lacks while another can, unless its
   quote stands on its own measured runs.
-- Only a machine on this cozy's minor quotes ("Machines on this minor"); one on another is updated first and quotes on the next turn.
+- A machine on an older minor that is being updated quotes once that's done ("Machines on another version").
 - With several machines, a job a machine would start more than a second after its preparation waits here, quoted again as the render
   moves or every 10 s, so it commits to no queue early. A quote reserves nothing: two clients picking one machine are settled by its queue.
   A run sent that waits there (in its queue, or started on its CPU alone while its GPU work waits) is quoted again at each report of a
@@ -392,16 +392,13 @@ on another card scaled as their benchmarks compare, never in a run that warned o
 1.4× its bar and 20 s more, its record gets one `slow_run` warning naming the likely cause (heat, missing kernels, Sol dense while its
 kernel built, kernels compiled, another degree): as soon as its time so far is and a cause is known, else at its end, before it settles. A machine's Status says `heat` and `runtime_kernels` while either holds; the page marks it red.
 
-### Machines on this minor
+### Machines on another version
 
-Work goes only to a machine whose Engine is on this cozy's major and minor (Paul, 11-07: pre-launch, no support for older
-machines). Before a run is sent, and before a machine is quoted for work going now, one on another minor is updated to this cozy,
-the update `POST /v1/machines/{name}/update` makes with `engine` (once per boot of it, for all that send there): `local` to the cozy
-installed here, another to this release, or a dev build's own binary on a machine of this computer's platform. What is
-sent there waits, saying `updating <name> to cozy <release> first`, and `cozy run` follows the update (`preparing`), then asks again.
-A rental boots its image's Engine, so one on an older minor is updated before its first run. One added from another computer, or
-with runs going, is left as it is: the run fails `409 machine_other_minor`, its `next` `cozy machine update <name> --engine
-<release or this binary>`; so does a failed update. Every run goes in one admission, `POST /v1/runs/batch` (one run is a batch of one); an update
+Work goes to a machine of any version (Paul, 11-16: "It should be a standing rule that we allow version skew"; cl-1069). Before a run is sent, and before a machine is quoted for work going now, one on an older minor is updated to this cozy first, once per boot of it for all that send there: `local` to the cozy installed here, another to this release, or a dev build's own binary on a machine of this computer's platform. What is sent there waits, saying `updating <name> first`, and `cozy run` follows the update (`preparing`), then asks again. A rental boots its image's Engine, so this is what happens before its first run.
+
+If that update fails, is refused or has to wait for the machine's other work, the run goes there anyway, with a `warning` in its log that names both versions, the reason and `cozy machine update <name>` (th-479). Nothing is updated or said on a machine added from another computer or held at its version by hand. Nor is it on one newer than this cozy, except that a dev home moves its rentals to the open RC's build, also from a newer one (cl-1616).
+
+Every run goes in one admission, `POST /v1/runs/batch` (one run is a batch of one); an update
 alone goes by `POST /v1/runs`, which every Engine takes.
 
 ### Machines and rentals

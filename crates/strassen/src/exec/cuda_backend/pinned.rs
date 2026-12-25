@@ -1,4 +1,4 @@
-//! Stage only missing weights. The caller publishes a complete batch after success.
+//! Stage only missing weights. The caller publishes them.
 #[cfg(test)]
 use std::collections::BTreeMap;
 
@@ -13,26 +13,26 @@ pub(super) fn stage_missing<Host: AsRef<[u8]>, Device>(
     mut load: impl FnMut(&Key) -> Result<Host, ExecError>,
     mut upload_sync: impl FnMut(&Key, &[u8]) -> Result<Device, ExecError>,
 ) -> Result<Vec<(Key, Device)>, ExecError> {
-    stage_missing_payloads(
+    let (staged, done) = stage_missing_payloads(
         missing,
         |key| load(key),
         |h| h.as_ref().len(),
         |key, h| upload_sync(key, h.as_ref()),
-    )
+    );
+    done.map(|()| staged)
 }
 
 /// Generic single-weight-at-a-time staging that supports zero-alloc payloads (e.g.
-/// `LoadedWeightBytes::Spans` read straight into the pinned pieces of a `PinnedDmaRing`).
+/// `LoadedWeightBytes::Spans` read straight into the pinned pieces of a `PinnedDmaRing`). After an error the
+/// weights before it are returned too: whether they stay is the caller's.
 pub(super) fn stage_missing_payloads<Host, Device>(
     missing: &[(Key, u64)],
     mut load: impl FnMut(&Key) -> Result<Host, ExecError>,
     mut payload_len: impl FnMut(&Host) -> usize,
     mut upload_sync: impl FnMut(&Key, &Host) -> Result<Device, ExecError>,
-) -> Result<Vec<(Key, Device)>, ExecError> {
-    // Pending devices stay private until every miss succeeds. On any error,
-    // dropping this vec releases all new allocations through their stream.
-    let mut pending = Vec::with_capacity(missing.len());
-    for (key, declared) in missing {
+) -> (Vec<(Key, Device)>, Result<(), ExecError>) {
+    let mut staged = Vec::with_capacity(missing.len());
+    let done = missing.iter().try_for_each(|(key, declared)| {
         let data = load(key)?;
         let len = payload_len(&data);
         if len as u64 != *declared {
@@ -43,10 +43,11 @@ pub(super) fn stage_missing_payloads<Host, Device>(
             });
         }
         let buf = upload_sync(key, &data)?;
-        pending.push((key.clone(), buf));
+        staged.push((key.clone(), buf));
         // Drop this payload before loading the next. The upload keeps what it still reads.
-    }
-    Ok(pending)
+        Ok(())
+    });
+    (staged, done)
 }
 
 #[cfg(test)]
@@ -226,5 +227,20 @@ mod tests {
             assert_eq!(reads, 2);
             assert_eq!(Rc::strong_count(&handle), 1);
         }
+    }
+
+    #[test]
+    fn what_was_whole_before_an_error_is_returned_too() {
+        let missing: Vec<(Key, u64)> = weights().into_iter().map(|(key, w)| (key, w.bytes)).collect();
+        let full = || ExecError::OutOfMemory { location: "upload".into(), requested_bytes: 32, available_bytes: 0 };
+        let (staged, done) = stage_missing_payloads(
+            &missing,
+            |key| Ok(vec![0u8; missing.iter().find(|(k, _)| k == key).unwrap().1 as usize]),
+            Vec::len,
+            |key, data: &Vec<u8>| if key.1 == "c" { Err(full()) } else { Ok(data.len()) },
+        );
+        let staged: Vec<_> = staged.iter().map(|((_, key), len)| (key.as_str(), *len)).collect();
+        assert_eq!(staged, [("a", 8), ("b", 16)]);
+        assert!(matches!(done, Err(ExecError::OutOfMemory { .. })));
     }
 }

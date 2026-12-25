@@ -209,6 +209,8 @@ pub(crate) struct DmaRing<B: DmaRingBackend> {
     open: Option<Piece<B>>,
     reading: VecDeque<Reading<B>>,
     copying: VecDeque<B::Transfer>,
+    /// A piece's copy failed, and with it every weight in that piece.
+    lost: bool,
     queued: DmaUploadOutcome,
 }
 
@@ -233,6 +235,7 @@ impl<B: DmaRingBackend> DmaRing<B> {
             open: None,
             reading: VecDeque::new(),
             copying: VecDeque::new(),
+            lost: false,
             queued: DmaUploadOutcome::default(),
         }
     }
@@ -248,6 +251,19 @@ impl<B: DmaRingBackend> DmaRing<B> {
             self.abandon();
         }
         res
+    }
+
+    /// Like [`Self::load`], but if `queue_all` runs out of memory by itself, what it queued before is still
+    /// copied, and its error comes back within `Ok`. After an `Err` nothing that was queued is whole for sure.
+    pub(crate) fn load_until_full(
+        &mut self,
+        queue_all: impl FnOnce(&mut Self) -> Result<(), ExecError>,
+    ) -> Result<Result<(), ExecError>, ExecError> {
+        self.lost = false;
+        self.load(|ring| match queue_all(ring) {
+            Err(full @ ExecError::OutOfMemory { .. }) if !ring.lost => Ok(Err(full)),
+            done => done.map(Ok),
+        })
     }
 
     /// Returns once every copy queued so far has started. What is then launched on the copy stream
@@ -361,6 +377,7 @@ impl<B: DmaRingBackend> DmaRing<B> {
             .map(|r| r.parts)
             .unwrap_or_default();
         let Some((slot, read)) = filled else {
+            self.lost = true;
             self.slots -= 1;
             return Err(ExecError::Backend {
                 context: "dma_ring_read".to_owned(),
@@ -368,6 +385,7 @@ impl<B: DmaRingBackend> DmaRing<B> {
             });
         };
         if let Err(err) = read {
+            self.lost = true;
             self.idle.push(slot);
             return Err(err);
         }
@@ -377,6 +395,7 @@ impl<B: DmaRingBackend> DmaRing<B> {
                 Ok(true)
             }
             Err(err) => {
+                self.lost = true;
                 self.slots -= 1;
                 Err(err)
             }
@@ -414,6 +433,7 @@ impl<B: DmaRingBackend> DmaRing<B> {
         match self.backend.wait_reclaim(oldest) {
             Ok(slot) => Ok(Some(slot)),
             Err(err) => {
+                self.lost = true;
                 self.slots -= 1;
                 Err(err)
             }
@@ -614,6 +634,10 @@ mod tests {
         }
     }
 
+    fn full() -> ExecError {
+        ExecError::OutOfMemory { location: "mock".into(), requested_bytes: 0, available_bytes: 0 }
+    }
+
     type Card = Rc<RefCell<Vec<u8>>>;
 
     /// A card whose copies land as late as they may: when their piece is taken back.
@@ -651,10 +675,7 @@ mod tests {
         ) -> Result<Self::Transfer, ExecError> {
             let nth = self.starts.replace(self.starts.get() + 1);
             if self.fail_start.get() == Some(nth) {
-                return Err(ExecError::Backend {
-                    context: "mock".into(),
-                    detail: "injected failure".into(),
-                });
+                return Err(full());
             }
             self.log.borrow_mut().push(Op::Start(slot.id));
             if let Some(flag) = &self.cancel_on_start {
@@ -837,6 +858,26 @@ mod tests {
             assert!(*dst.borrow() == all, "failure at {fail}");
             drop(ring);
             assert_eq!(budget.used_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn weights_queued_before_the_card_is_full_arrive_unless_a_copy_is_lost() {
+        let all: Vec<_> = (0..12).map(|seed| weight(SLOT / 2, seed)).collect();
+        for fail in (0..6).map(Some).chain([None]) {
+            let mock = Mock::default();
+            mock.fail_start.set(fail);
+            let mut ring = ring(mock, 64 * 1024);
+            let cards: Vec<_> = all.iter().map(|w| card(w.len())).collect();
+            let res = ring.load_until_full(|ring| {
+                for (dst, w) in cards.iter().zip(&all) {
+                    ring.queue(dst, 0, &UploadSource::bytes(w.clone()), w.len())?;
+                }
+                Err(full())
+            });
+            ring.drain().unwrap();
+            let whole = cards.iter().zip(&all).all(|(dst, w)| *dst.borrow() == *w);
+            assert_eq!((matches!(res, Ok(Err(_))), whole), (fail.is_none(), fail.is_none()), "failure at {fail:?}");
         }
     }
 

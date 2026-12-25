@@ -950,7 +950,7 @@ async fn picture(api: &Arc<Api>, on: &On, update: bool) -> Result<Picture, Strin
     if update
         && !same_minor(&frame.node.version, own)
         && !rc_version()
-        && let Some(run) = machines.current(&row.name).await.map_err(|e| e.into_message())?
+        && let Some(run) = machines.current(&row.name).await.map_err(|e| e.into_message())?.update()
     {
         return Err(format!("it's updating to cozy {own} first (run {})", run.name));
     }

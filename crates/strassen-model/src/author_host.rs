@@ -856,7 +856,7 @@ impl HostAuthorSession {
     }
 
     /// Whether it keeps anything in the computer's RAM besides the GPU (cr-514): the state of earlier
-    /// chats moved off a full card, a LoRA, or the weights one was worked into.
+    /// chats moved off a full card, the experts of a mixture, a LoRA, or the weights one was worked into.
     pub fn keeps_host_ram(&self) -> bool {
         self.core.keeps_host_ram()
     }
@@ -2135,7 +2135,7 @@ mod tests {
     use super::*;
     use crate::ctx::{InvokeMeta, LocalRunHarness, NoopProgressSink};
     use crate::entrypoint_pkg::StagedMediaRegistration;
-    use crate::exec_core::{compute_monotonic_usable_vram, reclaim_idle_session};
+    use crate::exec_core::{compute_monotonic_usable_vram, idle_session_bytes, reclaim_idle_session};
     use crate::text_encoder::TextEncoderService;
     use strassen::WeightResolver;
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
@@ -2237,8 +2237,10 @@ mod tests {
         let reclaim = || {
             reclaim_idle_session(usize::MAX, &host.core.session, &host.core.residency)
         };
+        let idle = || idle_session_bytes(&host.core.session, &host.core.residency) as u64;
+        assert!(idle() > 0 && idle() == host.resident_gpu_bytes());
         let busy = host.core.session.lock().unwrap();
-        assert_eq!(reclaim(), 0);
+        assert_eq!((reclaim(), idle()), (0, 0));
         assert!(host.has_resident_gpu_weights());
         drop(busy);
         assert_eq!(
