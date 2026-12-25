@@ -352,7 +352,7 @@ fn extract_v2_header_group_layout(
                 pinned = pinned.saturating_add(meta.aligned_bytes);
             }
             // A vision tower, a draft head, H3's refiner: read in passes of their own. AdaLN: tables read on the host, or
-            // a projection smaller than the least working memory.
+            // a projection of some 30 MiB.
             tensorfs::format::GroupKind::StageOnly => {}
         }
     }
