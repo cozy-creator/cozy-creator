@@ -29,7 +29,8 @@ use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats, step_bytes};
 use crate::exec::expert_slots::{ExpertFit, ExpertFitted, ExpertLayer, ExpertLimits, SlotLayers};
 use crate::exec::executor::{
-    ExecBackend, ExecError, ExecOutput, Fit, OomStepDownRunner, StepDownReceipt, surviving_bytes, tensors_of,
+    ExecBackend, ExecError, ExecOutput, Fit, OomStepDownRunner, StepDownReceipt, planned_tensors, surviving_bytes,
+    tensors_of,
 };
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
 use crate::exec::kernels::{ExecTarget, PlanError};
@@ -2174,9 +2175,10 @@ impl AuthorSession {
         let room = self.backend.room().unwrap_or(u64::MAX);
         let least = ladder.peak(ladder.last()).saturating_add(surviving);
         self.least_bytes = least;
-        let all = self.backend.kept_bytes(&in_use);
+        let in_plans = planned_tensors(graph, inputs);
+        let all = self.backend.kept_bytes(&in_use, &in_plans);
         let mut running = std::mem::take(&mut self.backend.running);
-        let alone = self.backend.kept_bytes(&in_use);
+        let alone = self.backend.kept_bytes(&in_use, &in_plans);
         let fit = least.saturating_add(all) <= room;
         let kept = if fit { all } else { alone };
         let head_fits = |kept: u64| least.saturating_add(kept).saturating_add(head) <= room;

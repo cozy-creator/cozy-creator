@@ -72,7 +72,7 @@ pub use graph::{
     OpNode, OpTag, OperandQuant, OperandQuantMask, PrecisionEffects, PrecisionMismatch,
     PrecisionReq, QUANT_PART_ALIGN, QuantLayout, QuantPart, SlotId, Sparsity, SparsityMask,
     StateDecl, StateId, StateKind, StateUse, TensorDesc, ValId, ValueInfo, WeightEncoding,
-    WeightFidelity, WeightFidelityMask, WeightRef, staged_weights_bytes,
+    WeightFidelity, WeightFidelityMask, WeightRef, staged_bytes, staged_weights_bytes,
 };
 pub use graphlets::{
     DEFAULT_GRAPHLET_CACHE_CAP, GraphletKey, ScheduleSegment, digest_pinned_vas,

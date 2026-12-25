@@ -381,6 +381,12 @@ fn validate_write_slice_run_bounds(
     Ok(())
 }
 
+/// See [`DeviceTensorStore::ram_for`].
+pub(crate) struct RamForTensor {
+    pub(crate) bytes: Vec<u8>,
+    reserved: varena::PinnedHostReservation,
+}
+
 struct TensorEntry {
     generation: u64,
     desc: TensorDesc,
@@ -853,17 +859,20 @@ impl DeviceTensorStore {
         desc: TensorDesc,
         bytes: Vec<u8>,
     ) -> Result<DeviceTensorId, ExecError> {
-        let len = bytes.len();
-        let res = self.try_reserve_host_ram_tier(len, ShortAt::GpuFull, "host_ram_tier_insert")?;
-        self.insert_resident(
-            desc,
-            len as u64,
-            TensorBacking::HostRamTier {
-                bytes: Arc::new(bytes),
-                _budget_reservation: res,
-            },
-            "insert_host_ram_tier",
-        )
+        let reserved = self.try_reserve_host_ram_tier(bytes.len(), ShortAt::GpuFull, "host_ram_tier_insert")?;
+        self.insert_in_ram(desc, RamForTensor { bytes, reserved })
+    }
+
+    /// RAM for a tensor of `len` bytes that is still to be made.
+    pub(crate) fn ram_for(&self, len: usize) -> Result<RamForTensor, ExecError> {
+        let reserved = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, "ram_for_output")?;
+        Ok(RamForTensor { bytes: vec![0; len], reserved })
+    }
+
+    pub(crate) fn insert_in_ram(&mut self, desc: TensorDesc, ram: RamForTensor) -> Result<DeviceTensorId, ExecError> {
+        let len = ram.bytes.len() as u64;
+        let backing = TensorBacking::HostRamTier { bytes: Arc::new(ram.bytes), _budget_reservation: ram.reserved };
+        self.insert_resident(desc, len, backing, "insert_host_ram_tier")
     }
 
     /// Borrow bytes directly from the planner-owned host-RAM tier if `handle` currently resides

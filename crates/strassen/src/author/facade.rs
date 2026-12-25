@@ -4586,7 +4586,7 @@ impl<'r> Request<'r> {
         let mut in_handles = Vec::with_capacity(old_handles.len() + input_handles.len());
         in_handles.extend_from_slice(&old_handles);
         in_handles.extend_from_slice(&input_handles);
-        let stay = self.large_inputs_on_card(&graph, state_count, &input_handles[..bound_inputs.len()]);
+        let stay = self.inputs_in_place(&graph, state_count, &input_handles[..bound_inputs.len()]);
         let graph = if stay.is_empty() { graph } else { graph.with_in_place(stay).with_room_beside() };
 
         // Fast path: direct unaliased in-place `write_slice` state update with minimal undo region.
@@ -5056,16 +5056,19 @@ impl<'r> Request<'r> {
         )
     }
 
-    /// Which inputs a step can read where they lie, instead of from a copy in its working memory. `handles` are those of
-    /// the inputs from `first` on, which it doesn't change. Asked before each step: between two, they can go to host
-    /// memory.
-    fn large_inputs_on_card(&self, graph: &OpGraph, first: usize, handles: &[u64]) -> BTreeSet<ValId> {
+    /// Which inputs a step can read where they lie, instead of from a copy in its working memory: those on the card, and
+    /// those that only one block reads, which its plan brings there. `handles` are those of the inputs from `first` on,
+    /// which it doesn't change. Asked before each step: between two, they can go to host memory.
+    fn inputs_in_place(&self, graph: &OpGraph, first: usize, handles: &[u64]) -> BTreeSet<ValId> {
         let h = self.host.borrow();
         // Small ones may be what a kernel looks up in the arena before it launches.
         let large = |val| graph.value_desc(val).is_some_and(|desc| desc.byte_len().is_ok_and(|n| n >= 1 << 20));
-        let steady = graph.inputs[first..].iter().zip(handles);
-        let stay = steady.filter(|&(&val, &handle)| large(val) && !graph.outputs.contains(&val) && h.is_on_card(handle));
-        held_once(graph, stay.map(|(&val, _)| val).collect()).unwrap_or_default()
+        let steady = graph.inputs[first..].iter().copied().zip(handles.iter().copied());
+        let mut steady: BTreeMap<ValId, u64> =
+            steady.filter(|&(val, _)| large(val) && !graph.outputs.contains(&val)).collect();
+        let travel = if h.is_cuda_host() { graph.of_one_block(steady.keys().copied().collect()) } else { BTreeMap::new() };
+        steady.retain(|val, &mut handle| travel.contains_key(val) || h.is_on_card(handle));
+        held_once(graph, steady.into_keys().collect()).unwrap_or_default()
     }
 
     /// Unified device-resident sampling loop backing both [`Request::sample`] and
@@ -5297,7 +5300,7 @@ impl<'r> Request<'r> {
 
                     let first_cond = state_count + 4 + extra_scalars_len;
                     let case = &mut recorded_cases[case_idx];
-                    let stay = self.large_inputs_on_card(&case.graph, first_cond, &cond_handles);
+                    let stay = self.inputs_in_place(&case.graph, first_cond, &cond_handles);
                     if stay != case.graph.in_place {
                         case.graph = case.graph.clone().with_in_place(stay).with_room_beside();
                     }

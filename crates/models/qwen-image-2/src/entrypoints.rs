@@ -518,12 +518,8 @@ async fn denoise_whole<'r>(
             },
         )
         .await?;
-    let mut kv_cache = req.create_kv_cache(KvCacheConfig::new(cfg.num_layers).with_disk_spill(false))?;
-    for (idx, [k, v]) in made.as_chunks::<2>().0.iter().enumerate() {
-        kv_cache.write_layer(idx, k, v)?;
-    }
+    let prefix_kv: Vec<_> = made.as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
     drop(made);
-    let prefix_kv = (0..cfg.num_layers).map(|idx| kv_cache.read_layer(idx)).collect::<Result<Vec<_>>>()?;
     let prefix_ms = t_prefix0.elapsed().as_secs_f64() * 1000.0;
 
     let t_denoise0 = std::time::Instant::now();
@@ -542,7 +538,7 @@ async fn denoise_whole<'r>(
             whole: true,
             prefix_ms,
             denoise_ms: t_denoise0.elapsed().as_secs_f64() * 1000.0,
-            kv_stats: kv_cache.stats().ok(),
+            kv_stats: None,
         },
         SampleOutcome::Paused { state_tensors, next_step, total_steps } => Qwen2DenoiseOutcome::Paused {
             latent: state_tensors.into_iter().next().ok_or_else(|| AuthorError::InvalidOp {
@@ -2668,7 +2664,7 @@ mod tests {
                         .await?
                         {
                             Qwen2DenoiseOutcome::Completed { latent, kv_stats, .. } => {
-                                Ok((req.readback(&latent).await?.to_f32()?, kv_stats.unwrap()))
+                                Ok((req.readback(&latent).await?.to_f32()?, kv_stats.unwrap_or_default()))
                             }
                             Qwen2DenoiseOutcome::Paused { .. } => unreachable!(),
                         }
@@ -2694,8 +2690,7 @@ mod tests {
         assert_eq!(bf16_vram, bf16_host, "BF16 Tier 1 Host must be bit-exact to Tier 0 VRAM");
         assert_eq!(bf16_vram, bf16_disk, "BF16 Tier 2 Disk must be bit-exact to Tier 0 VRAM");
         // The policy is for what the card can't hold.
-        let (whole, st_whole) = run_case(&mut host, false, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceDisk, true);
-        assert_eq!(st_whole.vram_layers, 2);
+        let (whole, _) = run_case(&mut host, false, KvStorageDType::Fp8E4m3, KvResidencyPolicy::ForceDisk, true);
         assert_eq!(bf16_vram, whole, "block by block is the same computation");
 
         let (fp8_vram, st_fp8_vram) =
