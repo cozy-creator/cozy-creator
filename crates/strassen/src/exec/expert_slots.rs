@@ -205,6 +205,8 @@ pub(crate) struct ExpertFit {
     pub resident: bool,
     /// What the running chat kept when it was last looked at.
     state: u64,
+    /// The most it kept during this request, and during the last one that had a chat.
+    most: [u64; 2],
     /// What steps needed beyond all that is counted.
     uncounted: u64,
     /// The first layers whose experts RAM could be page-locked for, once it couldn't be for all that should have left.
@@ -270,11 +272,23 @@ impl ExpertFit {
         self.layers.iter().map(ExpertLayer::fewest).max().unwrap_or(0)
     }
 
+    /// A request begins.
+    pub(crate) fn next_request(&mut self) {
+        if self.most[0] > 0 {
+            self.most = [0, self.most[0]];
+        }
+    }
+
     /// Chooses the slots if that hasn't been done yet, or if what is needed no longer fits, or if experts can come back
     /// because so much more is free than a choice leaves that the next one won't undo it. `state` is what the running chat
     /// keeps; `ram` finds page-locked memory for the experts of the layers it is given. True if they changed.
+    ///
+    /// Experts come back only if the most that this request and the last one kept would fit as well, so not for one short
+    /// question between two long ones.
     pub(crate) fn choose(&mut self, limits: ExpertLimits, state: u64, ram: impl FnMut(&[ExpertLayer]) -> bool) -> bool {
         self.state = state;
+        self.most[0] = self.most[0].max(state);
+        let again = self.most[0].max(self.most[1]) - state;
         // Never within the step that lacked memory: what is free goes up and down, and it might never end.
         let ran = self.steps > 0;
         let streamed = self.chosen && !self.resident;
@@ -284,15 +298,16 @@ impl ExpertFit {
         if streamed && self.steps >= self.wait {
             (self.uncounted, self.ram_for) = (self.uncounted / 2, None);
         }
-        let come_back = ran && self.slots.is_some() && self.fits(limits, self.slots, 3 * SPARE_BYTES);
+        let come_back = ran && self.slots.is_some() && self.fits(limits, self.slots, 3 * SPARE_BYTES + again);
+        let again = if come_back { again } else { 0 };
         let before = self.slots;
         if self.chosen && !come_back && self.fits(limits, self.slots, 0) {
             // Also if they were streamed while there was too little room for them.
             self.resident = true;
         } else {
-            self.slots = match self.fits(limits, None, SPARE_BYTES_WITH_ALL) {
+            self.slots = match self.fits(limits, None, SPARE_BYTES_WITH_ALL + again) {
                 true => None,
-                false => self.slots_that_fit(limits, ram),
+                false => self.slots_that_fit(limits, SPARE_BYTES + again, ram),
             };
             self.resident = self.slots.is_some() || self.fits(limits, None, 0);
             self.chosen = true;
@@ -303,17 +318,22 @@ impl ExpertFit {
         self.slots != before
     }
 
-    fn slots_that_fit(&self, limits: ExpertLimits, mut ram: impl FnMut(&[ExpertLayer]) -> bool) -> Option<SlotLayers> {
+    fn slots_that_fit(
+        &self,
+        limits: ExpertLimits,
+        spare: u64,
+        mut ram: impl FnMut(&[ExpertLayer]) -> bool,
+    ) -> Option<SlotLayers> {
         let (all, fewest) = (self.layers.len(), self.fewest());
         let half = self.layers.iter().map(|layer| layer.experts / 2).max()?.max(fewest);
-        let fits = |layers, slots, spare| self.fits(limits, Some(SlotLayers { layers, slots }), spare);
-        let needed = (1..=all).find(|&layers| fits(layers, half, SPARE_BYTES)).unwrap_or(all);
+        let fits = |layers, slots, left| self.fits(limits, Some(SlotLayers { layers, slots }), left);
+        let needed = (1..=all).find(|&layers| fits(layers, half, spare)).unwrap_or(all);
         let needed = needed.min(self.ram_for.unwrap_or(all));
         // Idle weights make way for the experts in RAM, so it is asked for only what the card has room for.
         let mut layers = (1..=needed).rev().take_while(|&layers| fits(layers, fewest, 0));
         let layers = layers.find(|&layers| ram(&self.layers[..layers]))?;
         // The fewest stay even with nothing to spare: streaming is many times slower.
-        let slots = (fewest..=half).rev().find(|&slots| fits(layers, slots, SPARE_BYTES)).unwrap_or(fewest);
+        let slots = (fewest..=half).rev().find(|&slots| fits(layers, slots, spare)).unwrap_or(fewest);
         Some(SlotLayers { layers, slots })
     }
 
@@ -620,7 +640,7 @@ pub(crate) mod tests {
     }
 
     /// About `qwen4-35b-a3b` at 4 bits: 40 layers of 256 experts, 22.4 GiB with its other weights.
-    fn qwen4() -> ExpertFit {
+    pub(crate) fn qwen4() -> ExpertFit {
         const STRIDE: u64 = 1_905_120;
         let part = |key: &str| WeightRef::new("model", key, 256 * STRIDE / 3, WeightEncoding::GgmlQ4K);
         let weights = MoeExpertWeights { gate_proj: Some(part("gate")), up_proj: part("up"), down_proj: part("down") };
@@ -631,17 +651,17 @@ pub(crate) mod tests {
         let step = [200 << 20, 0, 60 << 20, 0];
         ExpertFit { stays, step, plan: 4 * GIB + (260 << 20), steps: 1, ..ExpertFit::of(vec![layer; 40], (0, 0)) }
     }
-    const GIB: u64 = 1 << 30;
+    pub(crate) const GIB: u64 = 1 << 30;
     /// All experts of a layer.
     const LAYER: u64 = 256 * 1_905_120;
 
     /// A card of this size of which plans may use all.
-    fn card_of(held: u64) -> ExpertLimits {
+    pub(crate) fn card_of(held: u64) -> ExpertLimits {
         ExpertLimits { held, planned: held }
     }
 
     /// Page-locked RAM for the experts of so many layers.
-    fn ram_for(layers: usize) -> impl FnMut(&[ExpertLayer]) -> bool {
+    pub(crate) fn ram_for(layers: usize) -> impl FnMut(&[ExpertLayer]) -> bool {
         move |of| of.len() <= layers
     }
 
@@ -697,8 +717,15 @@ pub(crate) mod tests {
         assert!(!fit.choose(card, GIB, |_| unreachable!()));
         assert!(fit.choose(card, 5 * GIB / 4, |of| of.len() == 6));
         assert_eq!(fit.slots, Some(SlotLayers { layers: 6, slots: 128 }));
-        // Then a short one: all experts come back, and stay while both take turns, until the long one needs the room.
-        assert!(!fit.choose(card, 3 * GIB / 4, |_| unreachable!()));
+        // Then short ones: at the second all experts come back, and stay while both take turns, until the long one needs
+        // the room.
+        for state in [3 * GIB / 4, GIB / 4] {
+            assert!(!fit.choose(card, state, |_| unreachable!()));
+        }
+        fit.next_request();
+        assert!(!fit.choose(card, GIB / 4, |_| unreachable!()));
+        fit.next_request();
+        fit.next_request();
         assert!(fit.choose(card, GIB / 4, |_| unreachable!()) && fit.slots.is_none());
         assert!(!fit.choose(card, GIB / 3, |_| unreachable!()));
         assert!(fit.choose(card, 5 * GIB / 4, |of| of.len() == 6));
@@ -711,6 +738,32 @@ pub(crate) mod tests {
         assert!(fit.choose_fewer(card, None, ram_for(40)) && fit.can_leave(32 * GIB) < left);
         while fit.choose_fewer(card, None, ram_for(40)) {}
         assert_eq!((fit.slots, fit.resident), (None, false), "in the end layers are streamed");
+    }
+
+    /// About what a chat of 110,000 tokens kept from step to step within 26 GiB, on an RTX 5090. Experts came back and left
+    /// again twice in one short answer.
+    #[test]
+    fn experts_settle_in_a_long_chat() {
+        let (mut fit, card) = (qwen4(), card_of(24 * GIB + 7 * GIB / 10));
+        let request = |fit: &mut ExpertFit, tenths: &[u64]| {
+            fit.next_request();
+            let mut in_slots = vec![fit.slots.map_or(0, |s| s.layers)];
+            for state in tenths {
+                if fit.choose(card, state * GIB / 10, ram_for(40)) {
+                    in_slots.push(fit.slots.map_or(0, |s| s.layers));
+                }
+            }
+            in_slots
+        };
+        let (read, on) = ([24, 54, 24], [74, 56, 81, 54]);
+        for steps in [&read[..], &on] {
+            let in_slots = request(&mut fit, steps);
+            assert!(in_slots.len() <= 3 && in_slots.is_sorted(), "{in_slots:?}");
+        }
+        for steps in [&on[..], &[1], &on, &[1]] {
+            assert_eq!(request(&mut fit, steps).len(), 1, "{steps:?}");
+        }
+        assert_eq!(request(&mut fit, &[1])[1..], [0], "a second short one: all come back at once");
     }
 
     /// Fails if a passing shortage costs experts, or the draft head, for as long as the model is loaded.

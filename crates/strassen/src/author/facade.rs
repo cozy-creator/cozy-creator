@@ -1307,6 +1307,8 @@ pub struct MemorySnapshot {
 }
 
 pub trait RequestHost {
+    /// A request begins, perhaps beside others.
+    fn next_request(&mut self) {}
     fn request_id(&self) -> u64;
     fn is_cancelled(&self) -> bool;
     fn cancel_token(&self) -> CancelToken;
@@ -1894,7 +1896,8 @@ impl<'r> RequestPool<'r> {
     pub fn mint_request(&self, request_id: u64) -> Request<'r> {
         let request_nonce = NEXT_REQUEST_NONCE.fetch_add(1, Ordering::Relaxed);
         let (drop_queue, state_drop_queue, resume_checkpoint) = {
-            let h = self.host.borrow();
+            let mut h = self.host.borrow_mut();
+            h.next_request();
             (h.drop_queue(), h.state_drop_queue(), h.resume_checkpoint())
         };
         Request {
@@ -1934,6 +1937,7 @@ pub fn with_request<'h, R, F>(host: &'h mut (dyn RequestHost + 'h), f: F) -> R
 where
     F: for<'r> FnOnce(&mut Request<'r>) -> R,
 {
+    host.next_request();
     let request_id = host.request_id();
     let request_nonce = NEXT_REQUEST_NONCE.fetch_add(1, Ordering::Relaxed);
     let drop_queue = host.drop_queue();
@@ -6810,6 +6814,10 @@ impl Drop for SessionRequestHost<'_> {
 }
 
 impl RequestHost for SessionRequestHost<'_> {
+    fn next_request(&mut self) {
+        self.session.expert_fit.next_request();
+    }
+
     fn request_id(&self) -> u64 {
         self.lane
             .request_id
@@ -8316,6 +8324,23 @@ mod step_sync_tests {
             },
         );
         AuthorSession::new(engine, spec)
+    }
+
+    /// The language model's worker keeps one host for as long as requests overlap.
+    #[test]
+    fn experts_come_back_after_a_long_chat_while_requests_overlap() {
+        use crate::exec::expert_slots::tests::{GIB, card_of, qwen4, ram_for};
+        let mut session = test_session();
+        let mut host = SessionRequestHost::new(&mut session);
+        host.session.expert_fit = qwen4();
+        // What the running chats keep as each request joins: the long one ends after the second.
+        let in_slots = [5, 6, 1, 1].map(|quarters| {
+            with_request_pool(&mut host, |pool| drop(pool.mint_request(quarters)));
+            let fit = &mut host.session.expert_fit;
+            fit.choose(card_of(23 * GIB), quarters * GIB / 4, ram_for(40));
+            fit.slots.map_or(0, |slots| slots.layers)
+        });
+        assert_eq!(in_slots, [6, 6, 6, 0]);
     }
 
     #[test]
