@@ -1377,11 +1377,11 @@ impl OomStepDownRunner {
     ) -> usize {
         let kept = backend.kept_bytes(&tensors_of(inputs)).saturating_add(surviving_bytes(graph, output_bindings));
         let room = backend.room().unwrap_or(u64::MAX);
-        self.start(ladder, room, kept.saturating_add(self.keep_free)).0.max(self.ram_rung())
+        self.start(ladder, room, kept.saturating_add(self.keep_free)).0.max(self.ram_rung(ladder))
     }
 
-    fn ram_rung(&self) -> usize {
-        self.last.filter(|_| !self.first_plan_only).map_or(0, |last| last.ram_rung)
+    fn ram_rung(&self, ladder: &PlanLadder) -> usize {
+        self.last.filter(|_| !self.first_plan_only).map_or(0, |last| last.ram_rung.min(ladder.last()))
     }
 
     /// The plan the GPU has memory for with `room` of which `kept` is taken, and what is known to lack.
@@ -1411,7 +1411,7 @@ impl OomStepDownRunner {
         let kept = backend.kept_bytes(&in_use).saturating_add(surviving).saturating_add(self.keep_free);
         let room = backend.room().unwrap_or(u64::MAX);
         let (first, lacked_bytes) = self.start(ladder, room, kept);
-        let mut fit = Fit { rung: first, ram_rung: self.ram_rung(), lacked_bytes, room_bytes: room };
+        let mut fit = Fit { rung: first, ram_rung: self.ram_rung(ladder), lacked_bytes, room_bytes: room };
         let mut rung = first.max(fit.ram_rung);
         let mut attempts = Vec::new();
 
