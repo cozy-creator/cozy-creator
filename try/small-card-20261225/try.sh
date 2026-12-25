@@ -1,6 +1,6 @@
 #!/bin/bash
 # try.sh <cozy>: on-card.sh, pair.py and ram.py without a card, as root on a throwaway machine. First with a real Cozy, whose runs have to end without a card: does each script say so, and does nothing of Cozy's stay? Then with a stand-in that answers as Cozy does.
-set -uo pipefail
+set -uo pipefail; : > /etc/environment # the runner sets its own folders for every user there
 H=$(cd "$(dirname "$0")" && pwd); S=/srv/small; mkdir -p $S/refs $S/qwen4; cp "$H"/{on-card.sh,pair.py,ram.py} "$H"/../next-card-20261225/{running.py,tight.webp} $S/; cp "$H"/../cr-593*/*.py $S/qwen4/; cp "$H"/../cr-587*/refs.py $S/refs/; cp $S/tight.webp $S/refs/
 for b in before after rc colors base head refs-base refs-head refs-fix; do mkdir -p $S/$b/bin; install -m755 "$1" $S/$b/bin/cozy; done
 cat > /usr/bin/nvidia-smi <<'X'

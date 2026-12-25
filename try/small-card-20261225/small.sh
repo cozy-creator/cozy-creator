@@ -1,6 +1,6 @@
 #!/bin/bash
 # small.sh <rental, rented with --ssh> <results folder> <part…>: the small card session of 25 December (second.md's lines 16 and 17, #5867, cr-607, #5875). From a computer that is signed in to GitHub and the Hub. It rents and ends nothing.
-# Parts, in this order: setup, line17, look (are the pictures there), pr5867, cr607, line16, refs:own,one,tight,usual,fix,two,h3 (#5875 with its base; fix is #5852), five, home.
+# Parts, in this order: old (the build that reads the old files too, its path in OLD), setup, line17, look (are the pictures there), pr5867, cr607, line16, refs:own,one,tight,usual,fix,two,h3 (#5875 with its base; fix is #5852), five, home.
 # Limits: a run over 3% slower or 100 MiB more runs once more by itself; no part starts 105 minutes after the rental did, the machine ends at 140.
 set -euo pipefail
 M=$1; mkdir -p "$2"; TO=$(cd "$2" && pwd); shift 2; H=$(cd "$(dirname "$0")" && pwd); E=$H/..; R=cozy-creator/cozy-creator; S=/srv/small
@@ -26,7 +26,9 @@ setup() {
     far users users
     LEAVE=1 far fetch-refs fetch refs refs-base qwen/qwen-image-2.1@0.1.0:int8 atomicchat/qwen-image-2.1-text-encoder-abliterated@0.2.1:q8_0 alibaba-pai/qwen-image-2.1-fun-acc@0.1.1 madebyollin/texture-fix-vae@0.3.0 black-forest-labs/flux-3-klein@0.1.0:int8 dreamfast/qwen3-vl-4b-heretic-klein@0.2.0 kopper/relayvsr minimaxai/minimax-h3@1.0.0-rc.8:int8 alibaba-pai/minimax-h3-turbo-lora@1.0.1
     LEAVE=1 far fetch-pairs fetch pairs before zhengpeng7/birefnet bytedance-seed/seedvr2-7b@0.1.1 kopper/relayvsr openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1 qwen/qwen3.5-9b@0.2.2 llmfan46/qwen3.8-27b-uncensored-heretic-native-mtp-preserved@0.1.0; }
-line17() { bash "$E/tfs-325-wave-2-runs-20261225/four.sh" "$M" "$TO/four" 2>&1 | tee "$TO/four.txt"; }
+old() { cozy machine update "$M" --engine "$OLD" -y 2>&1 | tail -3; cozy machine show "$M" | tee "$TO/show.txt"; grep -q held "$TO/show.txt" || { say "the machine doesn't hold the build"; return 1; }
+    sleep 20; cozy machine logs "$M" engine -n 0 > "$TO/engine-0.log" 2>&1 || true; grep "provisioning missing" "$TO/engine-0.log" || say "no line 'provisioning missing' in $(wc -l < "$TO/engine-0.log") lines of the engine's log"; } # cr-538
+line17() { bash "$E/tfs-325-wave-2-runs-20261225/four.sh" "$M" "$TO/four" 2>&1 | tee "$TO/four.txt"; cozy machine logs "$M" engine -n 0 > "$TO/engine-17.log" 2>&1 || true; grep "provisioning missing" "$TO/engine-17.log" || true; cozy machine evict "$M" -y; }
 look() { find "$TO/four" -path '*/files/*' -type f | sort; cat "$TO/four/compare.txt"; }
 clip() { # line 17's video of the bicycle is what gets enlarged; without it, a slow pan over the lighthouse
     local v; v=$(find "$TO/four/h3-v2/files" -name '*.mp4' 2>/dev/null | head -1); [ -n "$v" ] || { v=$TO/pan.mp4; ffmpeg -v error -y -loop 1 -i "$E/next-card-20261225/tight.webp" -t 3 -r 24 -vf "scale=1066:-2,crop=832:480:x='(iw-ow)*t/3':y='(ih-oh)/2'" -c:v libx264 -crf 12 -pix_fmt yuv420p "$v"; }
@@ -37,5 +39,5 @@ home() { on "cd / && tar -czf - --exclude='project*' --exclude=cozy srv/small/*.
     [ $((n++ % 40)) != 0 ] || timeout 60 cozy machine keepalive "$M" < /dev/null || true; done ) >> "$TO/alive.log" 2>&1 & ALIVE=$!; trap 'kill $ALIVE 2>/dev/null || true' EXIT
 [ -e "$TO/began" ] || date +%s > "$TO/began"
 for p in "$@"; do past=$((($(date +%s) - $(cat "$TO/began")) / 60)); [ $past -lt 105 ] || [ "$p" = home ] || { say "$past minutes: $p isn't started"; continue; }
-    say "=== $p, minute $past"; began=$SECONDS; set +e; (set -e; case $p in refs:*) for c in $(tr , ' ' <<< "${p#refs:}"); do case $c in own) far refs-own own;; fix) far refs-fix-tight refs tight fix; far refs-fix-usual refs usual fix;; *) far "refs-$c" refs "$c";; esac; done;; pr5867) clip; there pairs; there refs; far pr5867 pr5867;; line16) there pairs; far line16 line16;; cr607) on "[ -x $S/colors/bin/cozy ]" < /dev/null || builds colors; far cr607 cr607;; five) far "$p" "$p";; setup|line17|look|home|clip|there) "$p";; *) echo "what is $p?"; exit 2;; esac); rc=$?; set -e
-    if [ $rc = 0 ]; then say "$p is through, $((SECONDS - began)) s"; else say "$p FAILED with $rc, $((SECONDS - began)) s"; [ "$p" != setup ] || exit 1; fi; done
+    say "=== $p, minute $past"; began=$SECONDS; set +e; (set -e; case $p in refs:*) for c in $(tr , ' ' <<< "${p#refs:}"); do case $c in own) far refs-own own;; fix) far refs-fix-tight refs tight fix; far refs-fix-usual refs usual fix;; *) far "refs-$c" refs "$c";; esac; done;; pr5867) clip; there pairs; there refs; far pr5867 pr5867;; line16) there pairs; far line16 line16;; cr607) on "[ -x $S/colors/bin/cozy ]" < /dev/null || builds colors; far cr607 cr607;; five) far "$p" "$p";; old|setup|line17|look|home|clip|there) "$p";; *) echo "what is $p?"; exit 2;; esac); rc=$?; set -e
+    if [ $rc = 0 ]; then say "$p is through, $((SECONDS - began)) s"; else say "$p FAILED with $rc, $((SECONDS - began)) s"; [ "$p" != setup ] && [ "$p" != old ] || exit 1; fi; done
