@@ -194,8 +194,8 @@ impl LiveAdmissionDecision {
         }
     }
 
-    /// Weight bytes the admitted plan reserves (pinned regions, resident prefix and stream slots):
-    /// the budget of the prefix requested from varena.
+    /// Weight bytes the admitted plan reserves (pinned regions, resident blocks and stream slots):
+    /// what varena is asked for.
     pub fn weight_reservation_bytes(&self) -> u64 {
         self.peak_total_vram_bytes
             .saturating_sub(self.activation_reservation_bytes())
