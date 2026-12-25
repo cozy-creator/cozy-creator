@@ -354,6 +354,7 @@ fn answer(
         }
         request
     });
+    let rewrites = callable.is_some_and(|callable| crate::enhance::rewrites(&package, interface, callable));
     let next = match function {
         Some(_) => vec![],
         None => public
@@ -367,7 +368,7 @@ fn answer(
             })
             .collect(),
     };
-    Target { package, function, release, release_from, summary, interface: document, functions, contract, request, next }
+    Target { package, function, release, release_from, summary, interface: document, functions, contract, request, rewrites, next }
 }
 
 /// The function local code's run calls: the one named, else its only public one.

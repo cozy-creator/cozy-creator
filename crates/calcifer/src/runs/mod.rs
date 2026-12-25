@@ -1368,7 +1368,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         && !ask.recipes
         && (!ask.plain || ask.rewriter.is_some())
         && !interface.runs_recipes(callable)
-        && (::api::builtins::find(package).is_some() || interface.prompt_guide.is_some() || ask.rewriter.is_some())
+        && (ask.rewriter.is_some() || crate::enhance::rewrites(package, interface, callable))
         && let Some(field) = crate::project::binder::primary_prompt_field(callable)
         && let Some(canonical) = bound.as_ref().and_then(|payload| crate::enhance::compile_bound_prompt(callable, payload))
     {
@@ -2465,6 +2465,42 @@ pub(crate) mod tests {
                 assert!(log.contains(if fails { "It wrote nothing." } else { "Prompt enhanced by" }), "{log}");
                 api.down().await.unwrap();
             }
+        });
+    }
+
+    /// `Target::rewrites` is what a run does that says nothing of a rewriter, for each function of Cozy's own that a prompt alone runs.
+    #[test]
+    fn a_target_says_whether_a_run_of_it_is_rewritten() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            api.calcifer.maintenance_store().put_machine(&rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting)).unwrap();
+            let on = super::On::Machine("rental".into());
+            let (mut rewritten, mut typed) = (vec![], vec![]);
+            for package in ::api::builtins::all() {
+                for function in package.interface().public() {
+                    let target = format!("{}/{function}", package.package);
+                    let ask = RunRequest {
+                        target: target.clone(), on: vec![on.clone()], project: Some(id.clone()),
+                        input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
+                    };
+                    let Ok(super::Prepared::Run { unwritten, .. }) = super::prepare(&api, &target, &ask, super::For::Run).await else { continue };
+                    let said = super::target::describe(&api, "", &target, None, None, &on).await.expect(&target);
+                    assert_eq!(said.rewrites, unwritten.is_some(), "{target}");
+                    if said.rewrites { rewritten.push(target) } else { typed.push(target) }
+                }
+            }
+            for (of, target) in [(&rewritten, "_/flux.3-klein/image"), (&rewritten, "_/minimax-h3-image/generate"), (&typed, "_/qwen4/ask"), (&typed, "_/prompt-enhancer/enhance")] {
+                assert!(of.iter().any(|name| name == target), "{target}: {rewritten:?}, {typed:?}");
+            }
+            // Another's package is rewritten if it brings a prompt guide.
+            let mut other = ::api::builtins::find("flux.3-klein").unwrap().interface();
+            let image = other.callables.iter().find(|c| c.name == "image").unwrap().clone();
+            for guide in [None, Some("Name the subject first.".to_owned())] {
+                other.prompt_guide = guide;
+                assert_eq!(crate::enhance::rewrites("acme/klein", &other, &image), other.prompt_guide.is_some());
+            }
+            api.down().await.unwrap();
         });
     }
 
