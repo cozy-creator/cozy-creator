@@ -166,6 +166,9 @@ pub(crate) struct ExpertLimits {
 const SPARE_BYTES: u64 = 512 << 20;
 const SPARE_BYTES_WITH_ALL: u64 = 128 << 20;
 
+/// What a model has on the card that isn't known before it runs, as kernels and tables: 575 MiB at most (`qwen4-35b-a3b` on an RTX 5090).
+const BESIDE_BYTES: u64 = 640 << 20;
+
 /// What expert slots were chosen for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ExpertFitted {
@@ -329,10 +332,10 @@ impl ExpertFit {
         self.bytes(self.slots).saturating_sub(self.fewest_bytes(ram))
     }
 
-    /// What `whole`, which has all the experts, takes once a chat has grown until only the fewest are left on the card, and what a choice of
-    /// slots leaves free. `ram` is what can be page-locked for the others.
+    /// What `whole`, which has all the experts, takes once a chat has grown until only the fewest are left on the card, with what a choice of
+    /// slots leaves free and what isn't known yet. `ram` is what can be page-locked for the others.
     pub(crate) fn with_fewest(&self, whole: u64, ram: u64) -> u64 {
-        whole.saturating_sub(self.bytes(None)) + self.fewest_bytes(ram) + SPARE_BYTES
+        whole.saturating_sub(self.bytes(None)) + self.fewest_bytes(ram) + SPARE_BYTES + BESIDE_BYTES
     }
 
     /// The experts with the fewest slots, in as many layers as `ram` bytes are enough for.
@@ -699,7 +702,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A chat's limit counts on the fewest experts and on what a choice of slots leaves free.
+    /// At the limit that a chat gets, a choice still finds room for the fewest experts.
     #[test]
     fn a_chat_can_grow_until_the_fewest_experts_are_left() {
         let card = card_of(26 * GIB);
@@ -708,11 +711,12 @@ pub(crate) mod tests {
             fit.stays.insert(("model".into(), "head".into()), GIB);
             fit
         };
-        let most = card.held - with_head().taken() - with_head().fewest_bytes(32 * GIB) - SPARE_BYTES;
-        assert!((18 * GIB..19 * GIB).contains(&most), "{most}");
+        let most = card.held - with_head().with_fewest(with_head().taken() + with_head().bytes(None), 32 * GIB);
+        assert!((17 * GIB..19 * GIB).contains(&most), "{most}");
+        let limits = ExpertLimits { held: card.held - BESIDE_BYTES, ..card };
         for (state, stay) in [(most, true), (most + 1, false)] {
             let mut fit = with_head();
-            fit.choose(card, state, ram_for(40));
+            fit.choose(limits, state, ram_for(40));
             assert_eq!(fit.resident, stay, "with {state} for the chat; otherwise its layers are streamed");
         }
     }
