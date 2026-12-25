@@ -14,9 +14,9 @@ class Disk:
         return "\n".join(rows + [f"{at} {s.size - at} linear {s.loop} {at}"] * (at < s.size))
     def set(s, bad): # nothing is written out for it, and the filesystem isn't told
         must(sudo("dmsetup", "load", s.name, "--table", s.table(bad))); must(sudo("dmsetup", "suspend", "--noflush", "--nolockfs", s.name)); must(sudo("dmsetup", "resume", s.name))
-    def free(s): # where a new large file goes: free places of 4 MB and more, in sectors
+    def free(s, spare=0): # `spare` blocks at the beginning of each stay sound, since a file that grows a little goes there; where a new large file goes: free places of 4 MB and more, in sectors
         o = must(sudo("dumpe2fs", f"/dev/mapper/{s.name}")); runs = [tuple(map(int, r.split("-"))) for l in o.splitlines() if l.strip().startswith("Free blocks:") for r in re.findall(r"\d+-\d+", l)]
-        return [(a * 8, (b + 1) * 8) for a, b in runs if b - a >= 1024]
+        return [((a + spare) * 8, (b + 1) * 8) for a, b in runs if b - a >= 1024 + spare]
     def end(s): sudo("fuser", "-km", s.at); time.sleep(0.3); sudo("umount", "-l", s.at); sudo("dmsetup", "remove", "--force", s.name); sudo("losetup", "-d", s.loop); (T / f"{s.name}.ext4").unlink(missing_ok=True)
 def places(f, begin, end):
     found = []
@@ -103,20 +103,20 @@ def middle(root, known, least):
     at = new[0].stat().st_size * 3 // 8 >> 16 << 16; return [] if "view" in Path(root).parts else places(new[0], at, at + (64 << 10))
 
 def output(side, kind):
-    """Plain: the project's `files/` is a disk of its own, which refuses from the first `.part` on, so that nothing the machine writes is hit. Encrypted: the disk refuses from the moment all seven have their final names."""
+    """Plain: the disk refuses from the project's first `.part` on; the machine's own store is on another disk, so that nothing the machine writes is hit. Encrypted: the disk refuses what isn't on it yet when the run says it's done."""
     h, disk, p, root = project(side, "output", kind); pkg = big(h); n = 100; tag = f"{side}, seven outputs of 32 MB, {kind}"; own = None
-    if kind == "plain": (root / "files").mkdir(exist_ok=True); own = Disk(f"df{side}", root / "files", 2); sudo("rmdir", root / "files/lost+found")
+    if kind == "plain": h.kill(); (root / ".vault-machine").mkdir(exist_ok=True); shutil.copytree(root / ".vault-machine", T / f"vm-{side}"); own = Disk(f"dm{side}", root / ".vault-machine"); sudo("rmdir", root / ".vault-machine/lost+found"); shutil.copytree(T / f"vm-{side}", root / ".vault-machine", dirs_exist_ok=True); h.start()
     p.cozy("run", f"{pkg}/module.wasm/big", "input=9", "--on", "local", "--json"); time.sleep(3); subprocess.run(["sync"])
-    def files(known, end): return [f for f in walk(root / "files", lambda f: str(f) not in known and f.name.endswith(end))]
-    for _ in range(4):
+    for _ in range(8):
         n += 1; want = expected(n); known = {str(f) for f in walk(root, lambda f: True)}; q = p.h.popen("run", f"{pkg}/module.wasm/big", f"input={n}", "--on", "local", "--json", cwd=p.dir)
-        refused, on, off = refuse(own or disk, q, lambda: [] if (files(known, ".part") if own else len(files(known, ".mp4")) == 7) else None, h.pid())
+        if own: refused, on, off = refuse(disk, q, lambda: disk.free(1024) if any(str(f) not in known and ".vault-machine" not in f.parts for f in walk(root, lambda f: f.name.endswith(".part"))) else None, h.pid())
         try: out, err = q.communicate(timeout=90)
         except subprocess.TimeoutExpired: q.kill(); out, err = q.communicate()
-        say(f"{tag}: exit {q.returncode}; the disk refused from {on} to {off} s, {refused} lines of the kernel")
-        if refused: break
-    check(f"{tag}: a write was refused", refused); t = time.time()
-    def there(): return list(walk(root, lambda f: str(f) not in known and f.stat().st_size == 32 << 20 and "files" in f.relative_to(root).parts and not f.name.endswith((".part", ".linked"))))
+        if not own: seen = len(lost()); disk.set(disk.free()); subprocess.run(["sync"]); disk.set([]); refused, on, off = len(lost()) - seen, "the run's end", "a sync's end"
+        say(f"{tag}: exit {q.returncode}; the disk refused from {on} to {off}, {refused} lines of the kernel; {(err or '')[-300:].strip() if q.returncode else ''}")
+        if refused and q.returncode == 0 or not own: break
+    check(f"{tag}: a write was refused and the run completed", (refused or side == "mine" and not own) and q.returncode == 0); t = time.time()
+    def there(): return list(walk(root, lambda f: str(f) not in known and f.stat().st_size == 32 << 20 and {"files", ".runs"} & set(f.relative_to(root).parts) and not f.name.endswith((".part", ".linked"))))
     while len(there()) < 7 and time.time() - t < 60: time.sleep(0.5)
     time.sleep(3); r = (p.runs() or [{}])[0]; show = p.cozy("run", "show", r.get("number") or r.get("id") or "1", "--json").json() or {}; v = show.get("run", show); say("  the run says:", v.get("status"), v.get("reason"), v.get("warnings"), [o.get("export_error") for o in v.get("output") or []]); say("  the box or the project says:", str((p.cozy("status", "--json").json() or {}).get("warnings"))[:500]); say("  logs:", logs(h, ERR))
     drop(); found = there(); right, wrong = set(), []
