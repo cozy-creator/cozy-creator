@@ -9,7 +9,7 @@ use sha2::{Digest as _, Sha256};
 use super::{Project, assets, folder::{self, File, Files, Version}, made_new, migrate_tests::build_test_api};
 use crate::{
     api::Api,
-    enhance::EnhanceRequest,
+    enhance::{Place, PromptFor},
     store::{MachineRow, RunFilter, RunJournal as _, Trust},
 };
 
@@ -105,12 +105,12 @@ fn a_compiled_prompt_keeps_its_labels_beside_boxes_of_the_same_name() {
             let builtin = api::builtins::find("minimax-h3").unwrap();
             let interface = builtin.interface();
             let callable = interface.callables.iter().find(|callable| callable.name == "edit").unwrap();
-            let request = EnhanceRequest {
+            let prompt = PromptFor {
                 package: builtin.package, entrypoint: "edit", model_target: "minimax-h3/edit", callable, interface: Some(&interface),
-                made: &Map::new(), canonical: &canonical, mode: EnhancerMode::Qwen4, project_id: Some(&id),
-                on: vec![On::Machine("rental".into())], hub: String::new(), agreed: None, gpus: None, speculative: false, force: false, hard_fail: true, cancel: None,
+                made: &Map::new(), canonical: &canonical, mode: EnhancerMode::Qwen4,
             };
-            format!("{:?}", asking.enhancer.enhance_canonical(&asking, request).await)
+            let place = Place { project: Some(id), on: vec![On::Machine("rental".into())], ..Place::default() };
+            format!("{:?}", asking.enhancer.enhance(&asking, prompt, place, false, true).await)
         }).await;
         assert_eq!(payload["prompt"], json!("A turn by <Performer>, under <Slogan>."));
         assert_eq!(payload["media"][0]["label"], json!("<Performer>"));
