@@ -13,6 +13,8 @@ use std::{
 
 mod commits;
 mod disk;
+#[cfg(feature = "sqlite")]
+mod log;
 mod private;
 mod soon;
 mod sys;
