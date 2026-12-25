@@ -23,8 +23,12 @@ subprocess.run(["sudo", "bash", "-c", f"mkdir -p /opt/fit && cp {T}/prepare /opt
 t = time.time(); o = subprocess.run(["bash", here / "run.sh", "trial", T / "damaged", "32"], env={**os.environ, "PATH": f"{BIN}:{os.environ['PATH']}"}, timeout=2160)
 check("run.sh gets to its end", o.returncode == 0 and "all done" in (T / "damaged/run.log").read_text(), o.returncode); say("minutes", round((time.time() - t) / 60, 1))
 out = T / "damaged/out"
-for name in ("outgrown-9b-head-12GiB", "outgrown-qwen4"): check(f"{name}: its summaries are home, whole", (out / f"summaries-{name}.txt").exists() and "cashew" in (out / f"summaries-{name}.txt").read_text())
+for name in ("outgrown-9b-head-12GiB", "outgrown-qwen4-head-26GiB"): check(f"{name}: its summaries are home, whole", (out / f"summaries-{name}.txt").exists() and "cashew" in (out / f"summaries-{name}.txt").read_text())
 limited = next(check for check in json.loads((out / "outgrown-9b-head-12GiB/chat.json").read_text())["checks"] if check["number"] == 13)
 numbers = list(limited["numbers"].values()); check("the card's limit is lower than the model's, and a longer question is read", numbers and min(numbers) < max(numbers) and any(a["id"].endswith("more than the card has room for") and a["reply"]["text"] and not a["reply"].get("failure") for a in limited["answers"]), limited["numbers"])
+for name in ("outgrown-9b-head-12GiB", "outgrown-qwen4-head-26GiB"):
+    chats = json.loads((out / name / "chats.json").read_text()) if (out / name / "chats.json").exists() else {}; boxes = [chat for project in chats.values() for chat in project.values()]
+    check(f"{name}: its chats are home, whole", any(len(chat) > 10 and all(made["asked"] and (made["answer"] or made["failure"]) for made in chat.values()) and any(made["summed"] for made in chat.values()) for chat in boxes), {box: len(chat) for project in chats.values() for box, chat in project.items()})
+    check(f"{name}: and can be read", "Goes on from this summary" in ((out / name / "chats.md").read_text() if chats else ""))
 for name in ("plain-9b-head", "plain-9b-base"): check(f"{name}: it ran", (out / name / "chat.json").exists())
 finish()

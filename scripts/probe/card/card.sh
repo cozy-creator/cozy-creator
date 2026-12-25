@@ -5,10 +5,11 @@ set -uo pipefail
 minutes=$2; IFS=: read -r what model arm limit <<< "$1"; arm=${arm:-head}; O=/home/fit/out; name=${1//:/-}
 fit() { su - fit -c "unset XDG_RUNTIME_DIR; export PATH=/opt/fit/$arm/bin:\$PATH; cd ~/w 2>/dev/null; $1" < /dev/null; }
 of() { awk -v model="$model" -v at="$1" '$1 == model {print $at}' models.txt; }
-# Out of time, its project comes home instead of its report.
+# Its chats come home whole beside its report, and also when it's out of time and has none.
 asks() {
+    install -d -o fit -g fit "$O/$name"; python3 -I chats.py /tmp/cozy-journeys "$O/$name" 2> "$O/$name.chats.txt" & C=$!
     fit "timeout -k 10 ${minutes}m /opt/fit/head/bin/cozy-journeys chat --on local --function $(of 2) --check $1 --artifacts ~/out/$name"; rc=$?
-    [ "$rc" != 124 ] || { mkdir -p "$O/$name-left" && cp -r /tmp/cozy-journeys/* "$O/$name-left/"; }
+    kill $C
 }
 logs() { find /home/fit/.cozy /tmp/cozy-journeys -name '*.log*' -size +0 2>/dev/null | while read -r at; do echo "--- $at"; tail -c 30000 "$at"; done > "$O/$name.logs.txt"; }
 # Nothing of the arm before stays: one Calcifer, one machine, one build, and as much of the GPU's memory as it says.

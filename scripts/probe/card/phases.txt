@@ -1,6 +1,6 @@
-setup 5 1
-models 16 5
+setup 3 1
+models 4 2
 outgrown:9b:head:12GiB 6 3
-outgrown:qwen4 16 6
-plain:9b:head 5 3
-plain:9b:base 5 3
+outgrown:qwen4:head:26GiB 10 4
+plain:9b:head 2 2
+plain:9b:base 2 2

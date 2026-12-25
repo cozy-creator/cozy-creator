@@ -1,12 +1,12 @@
 #!/bin/bash
-# run.sh <rental> <results folder> [minutes, 45]: all of cl-1543 on a card, from a computer that is signed in to GitHub and has rented the
-# machine (RTX 5090, 90 GB of free disk, rented with --ssh). Results come home after every phase. It begins nothing it hasn't the time
+# run.sh <rental> <results folder> [minutes, 20]: all of cl-1543 on a card, from a computer that is signed in to GitHub and has rented the
+# machine (RTX 5090, 90 GB of free disk, rented with --ssh, nothing else on the card). Results come home after every phase. It begins nothing it hasn't the time
 # for, and never ends the rental: do that yourself. PHASES="setup models …" does only those.
 set -euo pipefail
-M=$1; mkdir -p "$2"; HOMEWARD=$(cd "$2" && pwd); END=$(($(date +%s) + ${3:-45} * 60)); cd "$(dirname "$0")"; R=cozy-creator/cozy-creator
+M=$1; mkdir -p "$2"; HOMEWARD=$(cd "$2" && pwd); END=$(($(date +%s) + ${3:-20} * 60)); cd "$(dirname "$0")"; R=cozy-creator/cozy-creator
 on() { cozy machine ssh "$M" -- "$@"; }
 say() { echo "$(date -u +%T) $*" | tee -a "$HOMEWARD/run.log"; }
-# A rental ends after 15 minutes without a job, and forgets the pause of its own preloading when Calcifer restarts here.
+# From the first phase on, as setup doesn't touch the card. A rental ends after 15 minutes without a job, and forgets the pause of its own preloading when Calcifer restarts here.
 alive() {
     local was="" now n=0; while :; do
         now=$(pgrep -o -f 'cozy calcifer$' || true); if [ -n "$now" ] && [ "$now" != "$was" ]; then timeout 60 cozy machine evict "$M" -y >> "$HOMEWARD/alive.log" 2>&1 && was=$now || true; fi
@@ -29,10 +29,16 @@ for arm in head base; do
     cp -al $S $F/$arm/lib/cozy/; rm -f $F/$arm/lib/cozy/strassen/libstrassen_kernels_sm120.so; install -m755 $D/kernels.zip $F/$arm/lib/cozy/strassen/libstrassen_kernels_sm120.so
 done
 rm -rf $D; chmod -R a+rX $F
+# The rental's own models, linked, so that what it has isn't downloaded again.
+S=/var/lib/tensorfs; T=/home/fit/.cache/tensorfs
+if [ -d $S/refs ] && [ ! -e $T ]; then
+    install -d -o fit -g fit /home/fit/.cache $T; cp -al $S/blobs $T/; cp -a $S/refs $S/uses $S/format $T/
+    find $T -type d -exec chown fit:fit {} +; find $T -type f -not -path "$T/blobs/*" -exec chown fit:fit {} +
+fi
 su - fit -c 'mkdir -p ~/.cozy ~/out; printf "dev = true\n[machine]\nroot = \"/home/fit/.cozy/machine\"\n" > ~/.cozy/config.toml'
 { sha256sum $F/*/bin/* $F/*/lib/cozy/strassen/libstrassen_kernels_sm120.so; for arm in head base; do echo "$arm $($F/$arm/bin/cozy --version)"; done; nvidia-smi --query-gpu=name,driver_version,memory.total,power.limit --format=csv,noheader; nproc; free -g | sed -n 2p; df -h / | tail -1; } | tee /home/fit/out/machine.txt
 S
-    } > "$t"; on bash -s < "$t"; rm -f "$t"; for f in card.sh models.txt; do on "cat > /opt/fit/$f" < $f; done
+    } > "$t"; on bash -s < "$t"; rm -f "$t"; for f in card.sh chats.py models.txt; do on "cat > /opt/fit/$f" < $f; done
 }
 # It runs on the machine by itself, so that a broken line here doesn't stop it.
 phase() {
@@ -43,10 +49,10 @@ phase() {
     [ "${rc%%:*}" != nothing ] || on "pkill -f '[c]ard.sh $1'; pkill nvidia-smi; pkill -u fit" || true
     home || say "its results didn't come home"; tail -n 25 "$HOMEWARD/out/${1//:/-}.txt" | cut -c1-600; say "$1 ended with $rc"
 }
-alive & A=$!; trap 'kill $A 2>/dev/null || true' EXIT
+A=""; trap '[ -z "$A" ] || kill $A 2>/dev/null || true' EXIT
 # A phase, the most minutes it takes, and the fewest it's worth beginning with. What matters most comes first.
 while read -r name most least; do
     case " ${PHASES:-$name} " in *" $name "*) ;; *) continue;; esac
-    say "$name"; case $name in setup) setup 2>&1 | tee -a "$HOMEWARD/run.log";; *) phase "$name" "$most" "$least" < /dev/null; [ "$rc" != 3 ] || break;; esac
+    say "$name"; case $name in setup) setup 2>&1 | tee -a "$HOMEWARD/run.log";; *) [ -n "$A" ] || { alive & A=$!; }; phase "$name" "$most" "$least" < /dev/null; [ "$rc" != 3 ] || break;; esac
 done < phases.txt
 python3 -I read.py "$HOMEWARD/out" | tee "$HOMEWARD/found.txt"; say "all done; the rental is still running"
