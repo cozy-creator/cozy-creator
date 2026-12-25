@@ -973,7 +973,7 @@ impl CheckpointWeightStore {
         let mut out = Vec::with_capacity(spans.len());
         for span in spans {
             let len_usize = usize::try_from(span.length).ok()?;
-            let file = self.chunk_file(checkpoint, span.chunk).ok()?;
+            let file = self.chunk_file(checkpoint, span.chunk, false).ok()?;
             out.push(WeightSpan::FileSlice {
                 file,
                 offset: span.start,
@@ -983,7 +983,8 @@ impl CheckpointWeightStore {
         Some(out)
     }
 
-    fn chunk_file(&self, checkpoint: &Checkpoint, chunk: usize) -> std::io::Result<Arc<File>> {
+    /// `fetch` downloads a file that isn't here yet.
+    fn chunk_file(&self, checkpoint: &Checkpoint, chunk: usize, fetch: bool) -> std::io::Result<Arc<File>> {
         let cache = || self.chunk_file_cache.lock().unwrap_or_else(|e| e.into_inner());
         let cache_key = (checkpoint.id().sha256.clone(), chunk);
         if let Some(file) = cache().get(&cache_key) {
@@ -991,7 +992,10 @@ impl CheckpointWeightStore {
         }
         let path = checkpoint.chunk_path(chunk);
         let named = |e: std::io::Error| std::io::Error::new(e.kind(), format!("'{}': {e}", path.display()));
-        let file = File::open(&path).map_err(named)?;
+        let file = match File::open(&path) {
+            Err(e) if fetch && e.kind() == std::io::ErrorKind::NotFound => checkpoint.chunk(chunk).map_err(std::io::Error::other)?,
+            file => file.map_err(named)?,
+        };
         let length = file.metadata().map_err(named)?.len();
         if checkpoint.header().chunks.get(chunk).is_some_and(|c| c.length != length) {
             return Err(named(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("has {length} bytes"))));
@@ -1987,6 +1991,17 @@ impl WeightResolver for CheckpointWeightStore {
                 .contains(slot)
     }
 
+    fn serves_rows(&self, slot: &str, key: &str) -> bool {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let module = key.strip_suffix(".weight").unwrap_or(key);
+        let changed = st.adapters.iter().any(|(_, ov)| ov.applies_to_slot(slot) && !ov.loras.deltas_for(module).is_empty());
+        let Some(entry) = st.get(slot, key).filter(|_| !changed) else { return false };
+        let encoding = entry.meta.encoding;
+        let cols = entry.meta.shape.as_deref().and_then(|shape| shape.last().copied()).unwrap_or(0);
+        (encoding.is_ggml() || matches!(encoding, WeightEncoding::F32 | WeightEncoding::F16 | WeightEncoding::Bf16))
+            && RowTable::new(self, entry, String::new(), cols).is_ok()
+    }
+
     fn load_weight_rows(
         &self,
         slot: &str,
@@ -2119,7 +2134,7 @@ impl<'a> RowTable<'a> {
                     files[i] = match part.place {
                         Place::Ram(_) => None,
                         Place::File(file) => Some(Arc::clone(file)),
-                        Place::Chunk(checkpoint, chunk) => Some(self.store.chunk_file(checkpoint, chunk).map_err(|e| self.refused(e.to_string()))?),
+                        Place::Chunk(checkpoint, chunk) => Some(self.store.chunk_file(checkpoint, chunk, true).map_err(|e| self.refused(e.to_string()))?),
                     };
                 }
                 if let Some(file) = &files[i] {
@@ -2177,6 +2192,9 @@ impl WeightResolver for Arc<CheckpointWeightStore> {
     }
     fn has_slot(&self, slot: &str) -> bool {
         (**self).has_slot(slot)
+    }
+    fn serves_rows(&self, slot: &str, key: &str) -> bool {
+        (**self).serves_rows(slot, key)
     }
     fn load_weight_rows(
         &self,
@@ -3369,9 +3387,12 @@ mod tests {
             )
         };
         let four = insert([4, 4]);
+        assert!(src.serves_rows("model", "proj.weight"));
         src.set_adapters(rank_one("style", "proj", &[1.0; 4], &[1.0; 4], None))
             .unwrap();
         assert!(src.adapters_for_ref(&four).unwrap().is_some());
+        // Rows are read without the LoRA, so such a table isn't looked up by rows.
+        assert!(!src.serves_rows("model", "proj.weight"));
         // Replaced after the LoRA was checked, by a smaller weight and by one of the same length.
         for shape in [[2, 2], [2, 8]] {
             let err = refused(&src, &insert(shape));
@@ -4129,10 +4150,33 @@ mod tests {
         assert!(!store.contains("te", "text_encoder.lm_head.weight"));
     }
 
+    /// A token table stays off the card in each of ggml's encodings.
+    #[test]
+    fn a_table_in_any_of_ggmls_encodings_is_read_by_rows() {
+        for &encoding in WeightEncoding::ALL.iter().filter(|e| e.is_ggml()) {
+            let store = CheckpointWeightStore::new();
+            let bytes = vec![0; encoding.device_bytes(&[2, 256]).unwrap() as usize];
+            store.insert_bytes("lm", "table.weight", [2, 256], encoding, bytes).unwrap();
+            assert!(store.serves_rows("lm", "table.weight"), "{encoding}");
+            assert_eq!(store.load_weight_rows("lm", "table.weight", &[1], 256, 1.0, DType::Bf16).unwrap().len(), 512, "{encoding}");
+        }
+    }
+
     #[test]
     fn rows_of_a_table_spread_over_chunk_files_come_in_the_order_they_were_asked_for() {
-        use tensorfs::format::{ClassRef, Component, Header};
-        use tensorfs::store::Store;
+        use tensorfs::format::{ClassRef, Component, Header, ObjectRef};
+        use tensorfs::store::{ObjectFetcher, Result, Store};
+
+        struct Download(Store, Vec<u8>, AtomicU64);
+        impl ObjectFetcher for Download {
+            fn ensure_component(&self, _: &str, _: Option<&str>, _: &str) -> Result<()> {
+                self.2.fetch_add(1, Ordering::Relaxed);
+                self.1.chunks(8192).try_for_each(|chunk| self.0.put_bytes(chunk).map(drop))
+            }
+            fn ensure_objects(&self, _: &str, _: &[String]) -> Result<()> {
+                unreachable!()
+            }
+        }
 
         // 40 rows of 400 bytes from the middle of the first chunk on: row 10 lies in both.
         let table: Vec<f32> = (0..4000).map(|v| v as f32).collect();
@@ -4143,7 +4187,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let files = Store::shared(dir.path()).unwrap();
-        let chunks: Vec<_> = bytes.chunks(8192).map(|chunk| files.put_bytes(chunk).unwrap()).collect();
+        let chunks: Vec<_> = bytes.chunks(8192).map(ObjectRef::of).collect();
         let total_chunk_bytes: u64 = chunks.iter().map(|c| c.length).sum();
         let model = Component {
             name: "model".into(),
@@ -4177,7 +4221,10 @@ mod tests {
         .unwrap();
         let header = files.put_bytes(&header.to_cbor().unwrap()).unwrap();
         let store = CheckpointWeightStore::new();
-        store.mount(CheckpointMount::new("llm", Arc::new(files.checkpoint(&header).unwrap()), "model")).unwrap();
+        // Nothing but the header is here before the first row is asked for.
+        let download = Arc::new(Download(files.clone(), bytes, AtomicU64::new(0)));
+        let checkpoint = files.checkpoint(&header).unwrap().with_fetcher(download.clone());
+        store.mount(CheckpointMount::new("llm", Arc::new(checkpoint), "model")).unwrap();
 
         // The second is enough for several threads.
         for asked in [vec![39, 10, 0, 10], (0..5000).map(|i| i * 7 % 40).collect::<Vec<usize>>()] {
@@ -4188,6 +4235,7 @@ mod tests {
             }
         }
         assert!(store.load_weight_rows("llm", "table", &[0, 40], 100, 1.0, DType::F32).is_err());
+        assert_eq!(download.2.load(Ordering::Relaxed), 1);
     }
 
     /// The threads share one handle, and on Windows its position with it.
