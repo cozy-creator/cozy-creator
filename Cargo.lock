@@ -461,6 +461,7 @@ dependencies = [
  "axum",
  "base64",
  "bytes",
+ "cozy-wasm-host",
  "engine",
  "futures-util",
  "getrandom 0.4.3",
@@ -495,6 +496,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "wat",
  "zip",
 ]
 
@@ -552,6 +554,21 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "character-workflow"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "qwen-image-2",
+ "qwen-lm",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
 ]
 
 [[package]]
@@ -893,6 +910,7 @@ dependencies = [
  "api",
  "base64",
  "birefnet",
+ "character-workflow",
  "clap",
  "cozy-model-catalog",
  "cozy-plugin-spec",
@@ -901,6 +919,7 @@ dependencies = [
  "flux-3-klein",
  "minimax-h3",
  "platform",
+ "prompt-enhancer",
  "qwen-image-2",
  "qwen-lm",
  "relayvsr",
@@ -2984,6 +3003,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "prompt-enhancer"
+version = "0.30.0-dev"
+dependencies = [
+ "api",
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tempfile",
+]
+
+[[package]]
 name = "pulley-interpreter"
 version = "51.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4111,6 +4147,7 @@ dependencies = [
  "cozy-inputs-derive",
  "cozy-plugin-spec",
  "cozytensors",
+ "hashbrown 0.17.1",
  "libloading 0.9.0",
  "platform",
  "serde",
@@ -4180,6 +4217,7 @@ dependencies = [
  "tempfile",
  "tensorfs",
  "thiserror 2.0.21",
+ "tracing",
  "varena",
 ]
 

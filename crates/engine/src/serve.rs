@@ -687,7 +687,7 @@ pub(crate) fn wire_runs(
             .map_err(|e| io::Error::other(e.0))?,
         contexts: Default::default(),
         projection: Default::default(),
-        workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+        wasm_memo: Default::default(),
         need_fetches: Default::default(),
     });
     service.engine.on_settled(Box::new({
@@ -699,8 +699,10 @@ pub(crate) fn wire_runs(
         }
     }));
     crate::calls::Calls::configure(service, machine.clone(), Some(&runs))?;
-    if let Err(error) = runs.workflows.sweep_stale_leases(&service.engine) {
-        tracing::warn!("startup workflow lease sweep failed: {error}");
+    if let Some(pool) = service.pool() {
+        if let Err(error) = pool.wasm_packages().sweep_stale_leases(&service.engine) {
+            tracing::warn!("startup wasm pin lease sweep failed: {error}");
+        }
     }
     if service.engine.sealed_vault().is_none() {
         runs.restore_warm_sets()?;
@@ -747,26 +749,35 @@ fn start_api(
     })?;
     crate::machine::identity::write_atomic(&root.join("api-ready.json"), &ready, 0o600)?;
     let runtime = machine_runtime()?;
-    if service.engine.sealed_vault().is_some() {
-        // Sealed-vault scopes unlock asynchronously after boot (`POST /v1/vault-scopes/{scope}/unlock`,
-        // which signals `activity::status_changed()`). Sweep orphaned `wf-*` leases from earlier
-        // crashed Engine sessions once per newly unlocked scope.
+    // Sweep orphaned `wasm-pin:*` leases on sealed-vault unlock, private-project open, and
+    // periodically so crashes/SIGKILLs never leak `i64::MAX` pin leases permanently.
+    {
         let mut status_rx = crate::activity::status_changes();
-        let engine_weak = Arc::downgrade(&service.engine);
-        let workflows_weak = Arc::downgrade(&runs.workflows);
+        let service_weak = Arc::downgrade(service);
         runtime.spawn(async move {
-            while status_rx.changed().await.is_ok() {
-                let (Some(engine), Some(workflows)) =
-                    (engine_weak.upgrade(), workflows_weak.upgrade())
-                else {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    changed = status_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {}
+                }
+                let Some(svc) = service_weak.upgrade() else {
                     break;
                 };
-                if !workflows.has_unswept_scopes(&engine) {
+                let Some(pool) = svc.pool() else {
                     continue;
-                }
+                };
+                let engine = svc.engine.clone();
+                let cache = Arc::clone(pool.wasm_packages());
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(error) = workflows.sweep_stale_leases(&engine) {
-                        tracing::warn!("sealed-scope workflow lease sweep failed: {error}");
+                    if let Err(error) = cache.sweep_stale_leases(&engine) {
+                        tracing::warn!("periodic wasm pin lease sweep failed: {error}");
                     }
                 })
                 .await;

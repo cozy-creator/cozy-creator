@@ -34,7 +34,7 @@ use crate::exec::cost_profile::{CostProfileStore, GpuSkuKey, H2dTransferKind, Ru
 use crate::exec::cuda_bind::bind_cuda_plan_with_ulysses;
 use crate::exec::dma_stage::PinnedDmaConfig;
 #[cfg(feature = "cuda")]
-use crate::exec::dma_stage::{DmaUploadOutcome, PinnedDmaRing};
+use crate::exec::dma_stage::{DmaUploadOutcome, PinnedDmaRing, UploadSource};
 #[cfg(test)]
 use crate::exec::executor::execute_plan;
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan_inner, gelu_erf};
@@ -42,7 +42,9 @@ use crate::exec::expert_slots::ROOM;
 #[cfg(feature = "cuda")]
 use crate::exec::expert_slots::{ExpertSlots, RunMark, SlotTable};
 #[cfg(feature = "cuda")]
-use crate::exec::executor::{export_bound_outputs, release_exported_device_outputs};
+use crate::exec::executor::{
+    export_bound_outputs, refuse_away_from_its_place, release_exported_device_outputs,
+};
 use crate::exec::graph::{
     AttentionMask, AttnBiasKind, AttnSegKind, DType, ElementwiseOp, FfnAct, GGML_WEIGHT_TAIL_BYTES,
     GateMode, GraphFingerprint, Layout, MoeExpertWeights, NodeId, NormKind, OpGraph, OpKind,
@@ -210,7 +212,6 @@ pub trait WeightByteSource: Send + Sync {
 #[cfg(feature = "cuda")]
 enum LoadedWeightBytes {
     ReadonlyArc(Arc<dyn AsRef<[u8]> + Send + Sync>),
-    Owned(Vec<u8>),
     Spans {
         spans: Vec<WeightSpan>,
         total_len: usize,
@@ -224,7 +225,6 @@ impl LoadedWeightBytes {
     fn len(&self) -> usize {
         match self {
             Self::ReadonlyArc(a) => (**a).as_ref().len(),
-            Self::Owned(v) => v.len(),
             Self::Spans { total_len, .. } => *total_len,
         }
     }
@@ -242,7 +242,6 @@ impl LoadedWeightBytes {
         }
         match self {
             Self::ReadonlyArc(a) => Some(std::borrow::Cow::Borrowed((**a).as_ref())),
-            Self::Owned(v) => Some(std::borrow::Cow::Borrowed(v.as_slice())),
             // The merged bytes exist only on the GPU.
             Self::Spans {
                 adapters: Some(_), ..
@@ -259,19 +258,9 @@ impl LoadedWeightBytes {
                             offset,
                             length,
                         } => {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::FileExt;
-                                file.read_exact_at(&mut buf[dst_off..dst_off + *length], *offset)
-                                    .ok()?;
-                            }
-                            #[cfg(not(unix))]
-                            {
-                                use std::io::{Read, Seek, SeekFrom};
-                                let mut f = file.as_ref();
-                                f.seek(SeekFrom::Start(*offset)).ok()?;
-                                f.read_exact(&mut buf[dst_off..dst_off + *length]).ok()?;
-                            }
+                            // Not by the file's position: the ring's readers use the same handle.
+                            let part = &mut buf[dst_off..dst_off + *length];
+                            crate::raw_weights::read_exact_at_file_ref(file, *offset, part).ok()?;
                             dst_off += *length;
                         }
                         WeightSpan::Inline(v) => {
@@ -324,73 +313,42 @@ impl LoadedWeightBytes {
         Some((bf16_bytes, zc_exact))
     }
 
-    /// Uploads the weight and merges its adapters into it. `merge_work` as in
+    /// Queues the weight for `dst[off..]`, within the ring's `load`. One with adapters is also
+    /// started, and merged on the same stream behind its copies. `merge_work` as in
     /// [`WeightAdapters::merge_on_gpu`].
-    fn upload_via_dma(
+    fn queue(
         &self,
         cuda: &CudaEngineInner,
         dma_ring: &mut PinnedDmaRing,
         merge_work: Option<&MergeWork>,
-        dst: &DeviceBuf,
+        dst: &Arc<DeviceBuf>,
         dst_offset: usize,
-    ) -> Result<DmaUploadOutcome, ExecError> {
+    ) -> Result<(), ExecError> {
         match self {
-            Self::ReadonlyArc(a) => dma_ring.upload_bytes(dst, dst_offset, (**a).as_ref(), None),
-            Self::Owned(v) => dma_ring.upload_bytes(dst, dst_offset, v.as_slice(), None),
+            Self::ReadonlyArc(a) => {
+                let src = UploadSource::Bytes(Arc::clone(a), 0);
+                dma_ring.queue(dst, dst_offset, &src, self.len())
+            }
             Self::Spans {
                 spans, adapters, ..
             } => {
-                let mut agg = DmaUploadOutcome::default();
                 let mut off = dst_offset;
-                let mut merge = |o: DmaUploadOutcome| {
-                    if agg.kind.is_none() {
-                        agg.kind = o.kind;
-                    }
-                    agg.bytes = agg.bytes.saturating_add(o.bytes);
-                    agg.zero_copy_bytes = agg.zero_copy_bytes.saturating_add(o.zero_copy_bytes);
-                    agg.pinned_ring_bytes =
-                        agg.pinned_ring_bytes.saturating_add(o.pinned_ring_bytes);
-                    agg.fallback_bytes = agg.fallback_bytes.saturating_add(o.fallback_bytes);
-                    agg.stage_peak_bytes = agg.stage_peak_bytes.max(o.stage_peak_bytes);
-                };
-                for sp in spans {
-                    match sp {
-                        WeightSpan::FileSlice {
-                            file,
-                            offset,
-                            length,
-                        } => {
-                            if *length > 0 {
-                                merge(dma_ring.upload_file_slice(
-                                    dst,
-                                    off,
-                                    file.as_ref(),
-                                    *offset,
-                                    *length,
-                                    None,
-                                )?);
-                                off += *length;
-                            }
+                for span in spans {
+                    let src = match span {
+                        WeightSpan::FileSlice { file, offset, .. } => {
+                            UploadSource::File(Arc::clone(file), *offset)
                         }
-                        WeightSpan::Inline(v) => {
-                            if !v.is_empty() {
-                                merge(dma_ring.upload_bytes(dst, off, v.as_slice(), None)?);
-                                off += v.len();
-                            }
-                        }
-                        WeightSpan::ZeroPad(n) => {
-                            if *n > 0 {
-                                let zeros = vec![0u8; *n];
-                                merge(dma_ring.upload_bytes(dst, off, &zeros, None)?);
-                                off += *n;
-                            }
-                        }
-                    }
+                        WeightSpan::Inline(v) => UploadSource::bytes(v.clone()),
+                        WeightSpan::ZeroPad(n) => UploadSource::bytes(vec![0u8; *n]),
+                    };
+                    dma_ring.queue(dst, off, &src, span.len())?;
+                    off += span.len();
                 }
                 if let Some(adapters) = adapters {
+                    dma_ring.start_queued()?;
                     adapters.merge_on_gpu(cuda, dma_ring, merge_work, dst, dst_offset)?;
                 }
-                Ok(agg)
+                Ok(())
             }
         }
     }
@@ -406,7 +364,7 @@ fn load_weight_for_dma_ref(
     let loaded = if weight.adapter_subset.is_none()
         && let Some(bytes) = host_weights.get(&(weight.slot.clone(), weight.key.clone()))
     {
-        LoadedWeightBytes::Owned(bytes.clone())
+        LoadedWeightBytes::ReadonlyArc(Arc::new(bytes.clone()))
     } else if let Some(src) = weight_source {
         let adapters = src.adapters_for_ref(weight)?;
         let merged = match &adapters {
@@ -439,10 +397,10 @@ fn load_weight_for_dma_ref(
                         .to_owned(),
             });
         } else {
-            LoadedWeightBytes::Owned(src.load_weight_bytes_for_ref(weight)?)
+            LoadedWeightBytes::ReadonlyArc(Arc::new(src.load_weight_bytes_for_ref(weight)?))
         }
     } else if let Some(bytes) = host_weights.get(&(weight.slot.clone(), weight.key.clone())) {
-        LoadedWeightBytes::Owned(bytes.clone())
+        LoadedWeightBytes::ReadonlyArc(Arc::new(bytes.clone()))
     } else {
         return Err(ExecError::MissingWeight {
             slot: weight.slot.clone(),
@@ -492,7 +450,7 @@ fn keep_merged_copies(
     let mut room = cache.room_for_plan(missing.iter().map(|(_, a)| a.bytes()).sum());
     let largest = missing.iter().map(|(_, a)| a.bytes()).max().unwrap_or(0);
     let mut readbacks: Vec<ReadBack> = Vec::new();
-    let mut staging: Option<DeviceBuf> = None;
+    let mut staging: Option<Arc<DeviceBuf>> = None;
     let mut copies = Vec::with_capacity(missing.len());
     std::thread::scope(|scope| {
         let mut copying = VecDeque::new();
@@ -512,7 +470,7 @@ fn keep_merged_copies(
                 }
             };
             let loaded = load_weight_for_dma_ref(host_weights, Some(source), w)?;
-            loaded.upload_via_dma(cuda, dma_ring, None, staging, 0)?;
+            dma_ring.load(|ring| loaded.queue(cuda, ring, None, staging, 0))?;
             if readbacks.is_empty()
                 && let Some((earlier, copy)) = copying.pop_front()
             {
@@ -557,13 +515,14 @@ fn keep_merged_copies(
 }
 
 #[cfg(feature = "cuda")]
-fn merge_staging(cuda: &CudaEngineInner, bytes: usize) -> Result<DeviceBuf, ExecError> {
+fn merge_staging(cuda: &CudaEngineInner, bytes: usize) -> Result<Arc<DeviceBuf>, ExecError> {
     DeviceBuf::alloc_on_stream(
         cuda.driver_arc(),
         cuda.device(),
         bytes.max(256),
         cuda.copy_stream(),
     )
+    .map(Arc::new)
     .map_err(|e| map_strassen_err("merged_copy_staging", bytes as u64, e))
 }
 
@@ -724,10 +683,8 @@ pub struct LiveBackendStats {
     /// Number of recoverable streaming CUDA graphlet capture declines that fell back cleanly to
     /// eager launch on the exact same [`CompiledPlan`].
     pub cuda_graphlet_fallbacks: u64,
-    /// Cumulative bytes uploaded through pinned DMA (2-slot staging ring + zero-copy register).
+    /// Cumulative bytes uploaded through pinned host memory.
     pub pinned_dma_bytes_total: u64,
-    /// Cumulative bytes uploaded via zero-copy `cuMemHostRegister_v2(READ_ONLY | PORTABLE)`.
-    pub pinned_dma_zero_copy_bytes_total: u64,
     /// Cumulative bytes that fell back to pageable `DeviceBuf::upload_sync` / `upload_at_sync`.
     pub pinned_dma_fallback_bytes_total: u64,
     /// Peak page-locked host staging bytes allocated in [`PinnedDmaRing`] (`<= 128 MiB`).
@@ -751,17 +708,20 @@ pub struct LiveBackendStats {
 
 #[cfg(feature = "cuda")]
 impl LiveBackendStats {
-    fn record_dma_outcome(&mut self, out: DmaUploadOutcome) {
-        self.pinned_dma_bytes_total = self
-            .pinned_dma_bytes_total
-            .saturating_add(out.zero_copy_bytes.saturating_add(out.pinned_ring_bytes));
-        self.pinned_dma_zero_copy_bytes_total = self
-            .pinned_dma_zero_copy_bytes_total
-            .saturating_add(out.zero_copy_bytes);
+    /// Counts what a load queued, and says which way it went.
+    fn record_dma_outcome(&mut self, out: DmaUploadOutcome) -> H2dTransferKind {
+        self.pinned_dma_bytes_total = self.pinned_dma_bytes_total.saturating_add(out.pinned_bytes);
         self.pinned_dma_fallback_bytes_total = self
             .pinned_dma_fallback_bytes_total
-            .saturating_add(out.fallback_bytes);
-        self.pinned_stage_peak_bytes = self.pinned_stage_peak_bytes.max(out.stage_peak_bytes);
+            .saturating_add(out.pageable_bytes);
+        self.pinned_stage_peak_bytes = self.pinned_stage_peak_bytes.max(out.stage_bytes);
+        if out.pinned_bytes > 0 {
+            H2dTransferKind::Pinned
+        } else if out.pageable_bytes > 0 {
+            H2dTransferKind::Pageable
+        } else {
+            H2dTransferKind::Unknown
+        }
     }
 }
 
@@ -776,7 +736,7 @@ struct CpuStagedSlot {
 struct CudaStagedSlot {
     generation: u64,
     capacity_bytes: usize,
-    buf: DeviceBuf,
+    buf: Arc<DeviceBuf>,
     offsets: BTreeMap<(String, String), (usize, usize)>,
 }
 
@@ -912,16 +872,16 @@ struct PinnedWeightBuf {
     offset: u64,
     // A lossless BF16 mirror belongs to this exact F32 version. Binding changes,
     // eviction and failed staging must retire both buffers in the same operation.
-    bf16_norm: Option<DeviceBuf>,
+    bf16_norm: Option<Arc<DeviceBuf>>,
     // True when `bf16_norm` stores lossless `(v - 1.0)` for a Qwen3.5 GGUF F32 norm
     // weight (`v == 1.0_f32 + bf16_to_f32(w)`), requiring `zero_centered = true`.
     bf16_norm_zero_centered: bool,
     // Lossless F32 promotion of a tiny BF16/F16 norm or depthwise conv1d weight,
     // or precomputed `a_log = ln(-ssm_a)` for GatedDeltaNet. Owned and retired
     // atomically with `buf` and charged against `mirror_room`.
-    f32_norm: Option<DeviceBuf>,
-    f32_conv: Option<DeviceBuf>,
-    gdn_a_log: Option<DeviceBuf>,
+    f32_norm: Option<Arc<DeviceBuf>>,
+    f32_conv: Option<Arc<DeviceBuf>>,
+    gdn_a_log: Option<Arc<DeviceBuf>>,
     // Loaded by a plan that had room for its copy, so a missing one can't be had.
     copy_settled: bool,
     // All of a layer's experts, if this is the room for its slots.
@@ -943,16 +903,16 @@ impl residency::PinnedAllocation for PinnedWeightBuf {
 impl PinnedWeightBuf {
     #[inline]
     fn owned(
-        buf: DeviceBuf,
-        bf16_norm: Option<DeviceBuf>,
+        buf: Arc<DeviceBuf>,
+        bf16_norm: Option<Arc<DeviceBuf>>,
         bf16_norm_zero_centered: bool,
-        f32_norm: Option<DeviceBuf>,
-        f32_conv: Option<DeviceBuf>,
-        gdn_a_log: Option<DeviceBuf>,
+        f32_norm: Option<Arc<DeviceBuf>>,
+        f32_conv: Option<Arc<DeviceBuf>>,
+        gdn_a_log: Option<Arc<DeviceBuf>>,
         copy_settled: bool,
     ) -> Self {
         Self {
-            buf: Arc::new(buf),
+            buf,
             offset: 0,
             bf16_norm,
             bf16_norm_zero_centered,
@@ -986,10 +946,10 @@ impl PinnedWeightBuf {
 
     #[inline]
     fn mirror_bytes(&self) -> u64 {
-        (self.bf16_norm.as_ref().map_or(0, DeviceBuf::bytes)
-            + self.f32_norm.as_ref().map_or(0, DeviceBuf::bytes)
-            + self.f32_conv.as_ref().map_or(0, DeviceBuf::bytes)
-            + self.gdn_a_log.as_ref().map_or(0, DeviceBuf::bytes)) as u64
+        (self.bf16_norm.as_deref().map_or(0, DeviceBuf::bytes)
+            + self.f32_norm.as_deref().map_or(0, DeviceBuf::bytes)
+            + self.f32_conv.as_deref().map_or(0, DeviceBuf::bytes)
+            + self.gdn_a_log.as_deref().map_or(0, DeviceBuf::bytes)) as u64
     }
 }
 
@@ -1175,6 +1135,8 @@ struct CudaExecState {
     scratch_val_ptrs: BTreeMap<ValId, CuDevicePtr>,
     /// Per-schedule immutable device pointer map for internal F32 GGML decode values.
     f32_val_ptrs: BTreeMap<ValId, CuDevicePtr>,
+    /// Elements from one token to the next in `f32_val_ptrs`, where they don't follow each other.
+    f32_val_strides: BTreeMap<ValId, usize>,
     /// Intra-schedule reusable GGML `block_q8_1` activation cache (populated by fused
     /// `RmsNorm -> q8_1` or sibling `mmvq` linears).
     cached_ggml_q8_1: std::sync::Mutex<Option<CachedGgmlQ81>>,
@@ -1281,6 +1243,7 @@ impl CudaExecState {
             parallel_join_event: None,
             scratch_val_ptrs: BTreeMap::new(),
             f32_val_ptrs: BTreeMap::new(),
+            f32_val_strides: BTreeMap::new(),
             cached_ggml_q8_1: std::sync::Mutex::new(None),
             cached_ggml_f32_act: std::sync::Mutex::new(None),
         }
@@ -2205,7 +2168,7 @@ impl LiveExecBackend {
         let loaded =
             load_weight_for_dma_ref(&self.host_weights, self.weight_source.as_deref(), weight)?;
         let staging = merge_staging(cuda, loaded.len())?;
-        loaded.upload_via_dma(cuda, &mut ring, None, &staging, 0)?;
+        ring.load(|ring| loaded.queue(cuda, ring, None, &staging, 0))?;
         read_back(&staging, loaded.len(), cuda.copy_stream())
     }
 
@@ -2725,6 +2688,7 @@ impl LiveExecBackend {
                         context: format!("input {inp_val}"),
                         detail: "missing planned arena slice".to_owned(),
                     })?;
+            refuse_away_from_its_place(graph, inp_val, input)?;
             match input {
                 ExecInput::Host(bytes) => {
                     let expected = usize::try_from(slice.len).map_err(|_| ExecError::Backend {
@@ -3963,6 +3927,7 @@ impl LiveExecBackend {
             state.cached_quant_act = None;
             state.scratch_val_ptrs.clear();
             state.f32_val_ptrs.clear();
+            state.f32_val_strides.clear();
             if let Ok(mut guard) = state.last_act_quant.lock() {
                 *guard = None;
             }
@@ -4069,6 +4034,7 @@ impl LiveExecBackend {
         };
         if let Some(state) = self.cuda_state.as_mut() {
             state.f32_val_ptrs.clear();
+            state.f32_val_strides.clear();
             if let Some(f32_s) = state.f32_decode_scratch.as_ref() {
                 let res_p = f32_s.res_ptr();
                 let lin_p = f32_s.lin_ptr();
@@ -4081,6 +4047,9 @@ impl LiveExecBackend {
                     };
                     state.f32_val_ptrs.insert(val_id, ptr);
                 }
+                state
+                    .f32_val_strides
+                    .clone_from(&decode_opt.f32_val_strides);
             }
         }
         let mut fused_prologues = 0usize;
@@ -4713,6 +4682,7 @@ impl LiveExecBackend {
             state.cached_quant_act = None;
             state.scratch_val_ptrs.clear();
             state.f32_val_ptrs.clear();
+            state.f32_val_strides.clear();
             if let Ok(mut guard) = state.last_act_quant.lock() {
                 *guard = None;
             }
@@ -5147,7 +5117,7 @@ impl LiveExecBackend {
                     Some(w) if w.encoding != WeightEncoding::F32 => state
                         .pinned
                         .get(&w.scoped_cache_key())
-                        .and_then(|b| b.f32_norm.as_ref())
+                        .and_then(|b| b.f32_norm.as_deref())
                         .map(DeviceBuf::ptr),
                     _ => w_ptr,
                 };
@@ -5170,7 +5140,7 @@ impl LiveExecBackend {
                 if in_desc.dtype == DType::Bf16
                     && w.encoding == WeightEncoding::F32
                     && let Some(pinned_w) = state.pinned.get(&w.scoped_cache_key())
-                    && let Some(bf16_w) = pinned_w.bf16_norm.as_ref()
+                    && let Some(bf16_w) = pinned_w.bf16_norm.as_deref()
                     && !(*zero_centered && pinned_w.bf16_norm_zero_centered)
                 {
                     let eff_zc = *zero_centered || pinned_w.bf16_norm_zero_centered;
@@ -6460,7 +6430,7 @@ impl LiveExecBackend {
             state
                 .pinned
                 .get(&plan.conv_weight.scoped_cache_key())
-                .and_then(|b| b.f32_conv.as_ref())
+                .and_then(|b| b.f32_conv.as_deref())
                 .map(DeviceBuf::ptr)
                 .ok_or_else(|| ExecError::Backend {
                     context: node.name.clone(),
@@ -6477,9 +6447,22 @@ impl LiveExecBackend {
         let raw_f32_opt = state.f32_val_ptrs.get(&plan.raw_val).copied();
         let out_f32_opt = state.f32_val_ptrs.get(&output_slices[0].0).copied();
 
-        if seq == 1 && raw_f32_opt.is_some() && out_f32_opt.is_some() {
-            let x_f32 = raw_f32_opt.unwrap();
-            let silu_f32 = out_f32_opt.unwrap();
+        if let (Some(x_f32), Some(silu_f32)) = (raw_f32_opt, out_f32_opt) {
+            if let Some((snap_val, snap_sl)) = plan.snap_out {
+                let snap_ptr = resolve(snap_val, snap_sl)?;
+                let hist_bytes = hist_elems * plan.dtype.byte_size();
+                let snap_raw = snap_ptr + hist_bytes as u64;
+                cuda.dtod_async(snap_ptr, hist_in_ptr, hist_bytes)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                if plan.dtype == DType::F32 {
+                    cuda.dtod_async(snap_raw, x_f32, seq * c * 4)
+                } else {
+                    let code = dtype_to_cast_code(plan.dtype)?;
+                    cuda.ops()
+                        .cast_dtype(x_f32, snap_raw, (seq * c) as i64, 0, code, stream)
+                }
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            }
             let state_tmp = f32_s.attn_ptr().saturating_add(hist_tmp_attn_off);
             let (st_in, st_out, need_hist_cast) = if plan.dtype == DType::F32 {
                 (hist_in_ptr, hist_out_ptr, false)
@@ -6509,9 +6492,9 @@ impl LiveExecBackend {
                 n_dst: 3,
                 conv_w_nb1: 16,
                 silu_dst_nb1: (c * 4) as i32,
-                silu_dst_nb2: (c * 4) as i32,
+                silu_dst_nb2: (seq * c * 4) as i32,
                 nr: c as i32,
-                n_t: 1,
+                n_t: seq as i32,
                 n_s: 1,
                 d_conv: 4,
             };
@@ -6724,7 +6707,7 @@ impl LiveExecBackend {
             let p = state
                 .pinned
                 .get(&plan.a_log.scoped_cache_key())
-                .and_then(|b| b.gdn_a_log.as_ref())
+                .and_then(|b| b.gdn_a_log.as_deref())
                 .map(DeviceBuf::ptr)
                 .ok_or_else(|| ExecError::Backend {
                     context: node.name.clone(),
@@ -6910,17 +6893,20 @@ impl LiveExecBackend {
             context: node.name.clone(),
             detail: "fused GDN QK L2 norm requires conv_vae ops".to_owned(),
         })?;
-        let qk_ptr = *state
-            .f32_val_ptrs
-            .get(&plan.conv_act_val)
-            .ok_or_else(|| ExecError::Backend {
-                context: node.name.clone(),
-                detail: "fused GDN QK L2 norm missing F32 conv_act ptr".to_owned(),
-            })?;
+        let ptr = |val: ValId| {
+            state
+                .f32_val_ptrs
+                .get(&val)
+                .copied()
+                .ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: format!("fused GDN QK L2 norm missing F32 ptr of {val}"),
+                })
+        };
         cv.l2_normalize_rows_f32(
-            qk_ptr,
-            qk_ptr,
-            plan.qk_rows,
+            ptr(plan.conv_act_val)?,
+            ptr(plan.unit_val)?,
+            plan.rows,
             plan.head_dim,
             plan.eps_l2.to_f32(),
             cuda.compute_stream(),
@@ -6971,7 +6957,7 @@ impl LiveExecBackend {
         } else if let Some(buf) = state
             .pinned
             .get(&plan.norm_weight.scoped_cache_key())
-            .and_then(|b| b.f32_norm.as_ref())
+            .and_then(|b| b.f32_norm.as_deref())
         {
             buf.ptr()
         } else {
@@ -7000,13 +6986,13 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
             tmp_w
         };
-        let total = plan.num_v_heads * plan.head_dim;
+        let total = plan.rows * plan.head_dim;
         cuda.ops()
             .rmsnorm_fp32(
                 y_f32,
                 Some(w_f32_ptr),
                 y_f32,
-                plan.num_v_heads as i64,
+                plan.rows as i64,
                 plan.head_dim as i32,
                 plan.eps.to_f32(),
                 stream,
@@ -7856,6 +7842,7 @@ struct ActiveDecodeFusions<'a> {
     fused_sibling_linear: BTreeMap<usize, (&'a FusedSiblingLinearPlan, CuDevicePtr, bool)>,
     fused_rmsnorm_q8_1: BTreeMap<usize, ValId>,
     f32_val_slot: BTreeMap<ValId, F32DecodeSlot>,
+    f32_val_strides: BTreeMap<ValId, usize>,
     parallel_qk_attn: BTreeMap<usize, (&'a ParallelQkAttnPlan, bool)>,
     fused_ssm_conv: BTreeMap<usize, (&'a FusedSsmConvPlan, u64)>,
     fused_gdn_decay_beta: BTreeMap<usize, &'a FusedGdnDecayBetaPlan>,
@@ -8071,15 +8058,19 @@ impl<'a> ActiveDecodeFusions<'a> {
                 || !has_conv_vae_ops
                 || f32_lin_cap < gdn.required_f32_lin_bytes
                 || f32_attn_cap < gdn.required_f32_attn_bytes
-                || (planned.fused_sibling_linear.contains_key(&gdn.op_sib)
-                    && !active.fused_sibling_linear.contains_key(&gdn.op_sib))
+                || gdn.projections.iter().any(|op| {
+                    planned.fused_sibling_linear.contains_key(op)
+                        && !active.fused_sibling_linear.contains_key(op)
+                })
                 || !active.fused_ssm_conv.contains_key(&gdn.op_conv_silu)
                 || !active.fused_gdn_decay_beta.contains_key(&gdn.op_decay)
             {
                 continue;
             }
-            if let Some(entry) = active.fused_sibling_linear.get_mut(&gdn.op_sib) {
-                entry.2 = true;
+            for op in &gdn.projections {
+                if let Some(entry) = active.fused_sibling_linear.get_mut(op) {
+                    entry.2 = true;
+                }
             }
             if let Some(entry) = active.fused_ssm_conv.get_mut(&gdn.op_conv_silu) {
                 entry.1 = gdn.hist_tmp_attn_off;
@@ -8087,13 +8078,14 @@ impl<'a> ActiveDecodeFusions<'a> {
             for &(v, sl) in &gdn.f32_val_slots {
                 active.f32_val_slot.insert(v, sl);
             }
+            active
+                .f32_val_strides
+                .extend(gdn.f32_strides.iter().copied());
             for &sk in &gdn.skipped_ops {
                 active.skip_ops.insert(sk);
             }
             active.fused_gdn_qk_l2.insert(gdn.op_l2_anchor, &gdn.qk_l2);
-            active
-                .fused_gdn_out_gate
-                .insert(gdn.op_ymul, &gdn.out_gate);
+            active.fused_gdn_out_gate.insert(gdn.op_ymul, &gdn.out_gate);
         }
 
         // Pass F_SIGMOID_GATE: Standalone BF16 `Mul(y, Sigmoid(gate))`.
@@ -9298,61 +9290,57 @@ impl ExecBackend for LiveExecBackend {
                 })?;
             staged.offsets.clear();
             let (mut cursor, mut total_bytes) = (0usize, 0u64);
-            let mut h2d_kind = H2dTransferKind::Unknown;
             let h2d_t0 = Instant::now();
-            for w in weights {
-                let payload =
-                    load_weight_for_dma_ref(&self.host_weights, self.weight_source.as_deref(), w)?;
-                let len = payload.len();
-                if len as u64 != w.bytes {
-                    return Err(ExecError::ByteLengthMismatch {
-                        context: format!("streamed weight '{}'", w.key),
-                        expected: usize::try_from(w.bytes).unwrap_or(usize::MAX),
-                        actual: len,
-                    });
-                }
-                // Kernels load weights (quantized parts included) with 16-byte vector reads;
-                // GGML weights reserve an extra 512-byte zeroed tail for `MATRIX_ROW_PADDING`.
-                let extra_tail = if w.encoding.is_ggml() {
-                    GGML_WEIGHT_TAIL_BYTES as usize
-                } else {
-                    0
-                };
-                cursor = cursor.next_multiple_of(QUANT_PART_ALIGN as usize);
-                let end = cursor + len + extra_tail;
-                if end > staged.capacity_bytes {
-                    return Err(ExecError::UnplannedAllocation { count: 1 });
-                }
-                if len > 0 {
-                    let out = payload.upload_via_dma(
-                        cuda,
-                        &mut *dma_ring,
-                        state.merge_work.as_ref(),
-                        &staged.buf,
-                        cursor,
+            let merge_work = state.merge_work.as_ref();
+            let loaded = dma_ring.load(|dma_ring| {
+                for w in weights {
+                    let payload = load_weight_for_dma_ref(
+                        &self.host_weights,
+                        self.weight_source.as_deref(),
+                        w,
                     )?;
-                    if out.pinned_ring_bytes > 0 || out.zero_copy_bytes > 0 {
-                        h2d_kind = H2dTransferKind::Pinned;
-                    } else if out.fallback_bytes > 0 && h2d_kind == H2dTransferKind::Unknown {
-                        h2d_kind = H2dTransferKind::Pageable;
+                    let len = payload.len();
+                    if len as u64 != w.bytes {
+                        return Err(ExecError::ByteLengthMismatch {
+                            context: format!("streamed weight '{}'", w.key),
+                            expected: usize::try_from(w.bytes).unwrap_or(usize::MAX),
+                            actual: len,
+                        });
                     }
-                    self.stats.record_dma_outcome(out);
+                    // Kernels load weights (quantized parts included) with 16-byte vector reads;
+                    // GGML weights reserve an extra 512-byte zeroed tail for `MATRIX_ROW_PADDING`.
+                    let extra_tail = if w.encoding.is_ggml() {
+                        GGML_WEIGHT_TAIL_BYTES as usize
+                    } else {
+                        0
+                    };
+                    cursor = cursor.next_multiple_of(QUANT_PART_ALIGN as usize);
+                    let end = cursor + len + extra_tail;
+                    if end > staged.capacity_bytes {
+                        return Err(ExecError::UnplannedAllocation { count: 1 });
+                    }
+                    if len > 0 {
+                        payload.queue(cuda, dma_ring, merge_work, &staged.buf, cursor)?;
+                    }
+                    if extra_tail > 0 {
+                        let tail_ptr = staged
+                            .buf
+                            .ptr_at(cursor + len)
+                            .map_err(|e| map_strassen_err("weight_h2d_ggml_tail", 0, e))?;
+                        cuda.driver_arc()
+                            .memset_d8_on_stream(tail_ptr, 0, extra_tail, cuda.copy_stream())
+                            .map_err(|e| {
+                                map_strassen_err("weight_h2d_ggml_tail_zero", extra_tail as u64, e)
+                            })?;
+                    }
+                    staged.offsets.insert(w.scoped_cache_key(), (cursor, len));
+                    cursor = end;
+                    total_bytes = total_bytes.saturating_add(len as u64);
                 }
-                if extra_tail > 0 {
-                    let tail_ptr = staged
-                        .buf
-                        .ptr_at(cursor + len)
-                        .map_err(|e| map_strassen_err("weight_h2d_ggml_tail", 0, e))?;
-                    cuda.driver_arc()
-                        .memset_d8_on_stream(tail_ptr, 0, extra_tail, cuda.copy_stream())
-                        .map_err(|e| {
-                            map_strassen_err("weight_h2d_ggml_tail_zero", extra_tail as u64, e)
-                        })?;
-                }
-                staged.offsets.insert(w.scoped_cache_key(), (cursor, len));
-                cursor = end;
-                total_bytes = total_bytes.saturating_add(len as u64);
-            }
+                Ok(())
+            });
+            let h2d_kind = self.stats.record_dma_outcome(dma_ring.take_outcome());
+            loaded?;
             let h2d_elapsed = h2d_t0.elapsed();
             staged.generation = slot.generation;
             self.stats.streamed_bytes_h2d_last_run = self
@@ -9829,6 +9817,12 @@ impl ExecBackend for LiveExecBackend {
             state.direct_device_input_ptrs.insert(val_id, ptr);
             self.sync_tensor_store_stats();
             return Ok(());
+        }
+        if slice.is_outside() {
+            return Err(ExecError::Backend {
+                context: "bind_direct_device_input".to_owned(),
+                detail: "an input the plan has no room for isn't on the card".to_owned(),
+            });
         }
         self.copy_device_input(slice, expected_desc, handle)
     }
@@ -10351,6 +10345,7 @@ impl LiveExecBackend {
                 state.parallel_join_event = None;
                 state.scratch_val_ptrs.clear();
                 state.f32_val_ptrs.clear();
+                state.f32_val_strides.clear();
                 if let Ok(mut guard) = state.cached_kv_max.lock() {
                     *guard = None;
                 }
@@ -12406,8 +12401,6 @@ impl LiveExecBackend {
             .map(|(k, w)| (k.clone(), w.bytes))
             .collect();
         let mut uploaded_bytes: u64 = 0;
-        let mut uploaded_elapsed = std::time::Duration::ZERO;
-        let mut uploaded_kind = H2dTransferKind::Unknown;
         let host_weights = &self.host_weights;
         let weight_source = self.weight_source.as_deref();
         let stats = &mut self.stats;
@@ -12429,7 +12422,8 @@ impl LiveExecBackend {
                 }
             }
         }
-        let slab_pending: Result<Vec<(WeightKey, (PinnedWeightBuf, u64))>, ExecError> = (|| {
+        let upload_t0 = Instant::now();
+        let slab_pending = dma_ring.load(|dma_ring| {
             let mut out_entries = Vec::new();
             for (members, is_ggml) in &slab_groups {
                 super::cancel::check()?;
@@ -12444,11 +12438,12 @@ impl LiveExecBackend {
                     detail: format!("slab size {total_data_u64} exceeds usize"),
                 })?;
                 let alloc_len = total_data.saturating_add(extra_tail).max(256);
-                let slab =
+                let slab = Arc::new(
                     DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc_len, copy_stream)
                         .map_err(|e| {
                             map_strassen_err("prepare_cuda_pinned_slab", alloc_len as u64, e)
-                        })?;
+                        })?,
+                );
                 stats.total_device_allocations = stats.total_device_allocations.saturating_add(1);
                 slab.record_stream(compute_stream)
                     .map_err(|e| map_strassen_err("prepare_cuda_pinned_slab_stream", 0, e))?;
@@ -12466,15 +12461,7 @@ impl LiveExecBackend {
                             actual: len,
                         });
                     }
-                    let t0 = Instant::now();
-                    let out = loaded.upload_via_dma(cuda, &mut dma_ring, None, &slab, off)?;
-                    uploaded_elapsed = uploaded_elapsed.saturating_add(t0.elapsed());
-                    if out.pinned_ring_bytes > 0 || out.zero_copy_bytes > 0 {
-                        uploaded_kind = H2dTransferKind::Pinned;
-                    } else if out.fallback_bytes > 0 && uploaded_kind == H2dTransferKind::Unknown {
-                        uploaded_kind = H2dTransferKind::Pageable;
-                    }
-                    stats.record_dma_outcome(out);
+                    loaded.queue(cuda, dma_ring, None, &slab, off)?;
                     uploaded_bytes = uploaded_bytes.saturating_add(len as u64);
                     offsets.push((key.clone(), off as u64, *expected_bytes));
                     off = off.saturating_add(len);
@@ -12493,7 +12480,6 @@ impl LiveExecBackend {
                             )
                         })?;
                 }
-                let slab_arc = Arc::new(slab);
                 let last_idx = offsets.len().saturating_sub(1);
                 for (idx, (key, slice_off, bytes)) in offsets.into_iter().enumerate() {
                     let share = if idx == last_idx {
@@ -12503,263 +12489,276 @@ impl LiveExecBackend {
                     };
                     out_entries.push((
                         key,
-                        (PinnedWeightBuf::slice(Arc::clone(&slab_arc), slice_off), share),
+                        (PinnedWeightBuf::slice(Arc::clone(&slab), slice_off), share),
                     ));
                 }
             }
             Ok(out_entries)
-        })();
+        });
         let pending = if slab_pending.is_ok() {
-            pinned::stage_missing_payloads(
-                &missing_keys,
-                |key| {
-                    let w = &required_pinned[key];
-                    load_weight_for_dma_ref(host_weights, weight_source, w)
-                },
-                LoadedWeightBytes::len,
-                |key, data| {
-                    super::cancel::check()?;
-                    let extra_tail = if required_pinned[key].encoding.is_ggml() {
-                        GGML_WEIGHT_TAIL_BYTES as usize
-                    } else {
-                        0
-                    };
-                    let alloc_len = data.len().saturating_add(extra_tail).max(256);
-                    let buf = DeviceBuf::alloc_on_stream(
-                        Arc::clone(&driver),
-                        device,
-                        alloc_len,
-                        copy_stream,
-                    )
-                    .map_err(|e| map_strassen_err("prepare_cuda_pinned", alloc_len as u64, e))?;
-                    stats.total_device_allocations =
-                        stats.total_device_allocations.saturating_add(1);
-                    buf.record_stream(compute_stream)
-                        .map_err(|e| map_strassen_err("prepare_cuda_pinned_stream", 0, e))?;
-                    let mut bf16_norm = None;
-                    let mut bf16_norm_zero_centered = false;
-                    let mut f32_norm = None;
-                    let mut f32_conv = None;
-                    let mut gdn_a_log = None;
-                    if !data.is_empty() {
-                        let t0 = Instant::now();
-                        let out = data.upload_via_dma(cuda, &mut dma_ring, None, &buf, 0)?;
-                        uploaded_elapsed = uploaded_elapsed.saturating_add(t0.elapsed());
-                        if out.pinned_ring_bytes > 0 || out.zero_copy_bytes > 0 {
-                            uploaded_kind = H2dTransferKind::Pinned;
-                        } else if out.fallback_bytes > 0 && uploaded_kind == H2dTransferKind::Unknown
-                        {
-                            uploaded_kind = H2dTransferKind::Pageable;
-                        }
-                        stats.record_dma_outcome(out);
-                        // Pin a lossless BF16 mirror of small F32 RMSNorm weights when EVERY
-                        // element is bit-exact BF16 either directly (`raw_exact`, e.g. Qwen3
-                        // GGUF) or as zero-centered `1.0_f32 + bf16(v - 1.0_f32)` (`zc_exact`,
-                        // e.g. 100% of Qwen3.5 GGUF norm weights). Non-BF16-exact F32 weights
-                        // (e.g. `2.1_f32`) create NO mirror so F32 precision is 100% preserved.
-                        if matches!(copies.get(key), Some((WeightMirror::Bf16Norm, _)))
-                            && let Some((bf16_bytes, zc_exact)) = data.try_exact_bf16_norm_bytes()
-                        {
-                            let bf16_alloc = bf16_bytes.len().max(256);
-                            if bf16_alloc as u64 <= mirror_room
-                                && let Ok(bf16_buf) = DeviceBuf::alloc_on_stream(
-                                    Arc::clone(&driver),
-                                    device,
-                                    bf16_alloc,
-                                    copy_stream,
-                                )
+            dma_ring.load(|dma_ring| {
+                pinned::stage_missing_payloads(
+                    &missing_keys,
+                    |key| {
+                        let w = &required_pinned[key];
+                        load_weight_for_dma_ref(host_weights, weight_source, w)
+                    },
+                    LoadedWeightBytes::len,
+                    |key, data| {
+                        super::cancel::check()?;
+                        let extra_tail = if required_pinned[key].encoding.is_ggml() {
+                            GGML_WEIGHT_TAIL_BYTES as usize
+                        } else {
+                            0
+                        };
+                        let alloc_len = data.len().saturating_add(extra_tail).max(256);
+                        let buf = Arc::new(
+                            DeviceBuf::alloc_on_stream(
+                                Arc::clone(&driver),
+                                device,
+                                alloc_len,
+                                copy_stream,
+                            )
+                            .map_err(|e| {
+                                map_strassen_err("prepare_cuda_pinned", alloc_len as u64, e)
+                            })?,
+                        );
+                        stats.total_device_allocations =
+                            stats.total_device_allocations.saturating_add(1);
+                        buf.record_stream(compute_stream)
+                            .map_err(|e| map_strassen_err("prepare_cuda_pinned_stream", 0, e))?;
+                        let mut bf16_norm = None;
+                        let mut bf16_norm_zero_centered = false;
+                        let mut f32_norm = None;
+                        let mut f32_conv = None;
+                        let mut gdn_a_log = None;
+                        if !data.is_empty() {
+                            data.queue(cuda, dma_ring, None, &buf, 0)?;
+                            // Pin a lossless BF16 mirror of small F32 RMSNorm weights when EVERY
+                            // element is bit-exact BF16 either directly (`raw_exact`, e.g. Qwen3
+                            // GGUF) or as zero-centered `1.0_f32 + bf16(v - 1.0_f32)` (`zc_exact`,
+                            // e.g. 100% of Qwen3.5 GGUF norm weights). Non-BF16-exact F32 weights
+                            // (e.g. `2.1_f32`) create NO mirror so F32 precision is 100% preserved.
+                            if matches!(copies.get(key), Some((WeightMirror::Bf16Norm, _)))
+                                && let Some((bf16_bytes, zc_exact)) =
+                                    data.try_exact_bf16_norm_bytes()
                             {
-                                bf16_buf.record_stream(compute_stream).map_err(|e| {
-                                    map_strassen_err("prepare_cuda_norm_stream", 0, e)
-                                })?;
-                                let t0 = Instant::now();
-                                let out =
-                                    dma_ring.upload_bytes(&bf16_buf, 0, &bf16_bytes, None)?;
-                                uploaded_elapsed = uploaded_elapsed.saturating_add(t0.elapsed());
-                                uploaded_bytes =
-                                    uploaded_bytes.saturating_add(bf16_bytes.len() as u64);
-                                stats.record_dma_outcome(out);
-                                stats.total_device_allocations =
-                                    stats.total_device_allocations.saturating_add(1);
-                                mirror_room -= bf16_alloc as u64;
-                                bf16_norm = Some(bf16_buf);
-                                bf16_norm_zero_centered = zc_exact;
-                            }
-                        }
-                        if let Some(&(WeightMirror::F32Norm, enc)) = copies.get(key)
-                            && let Some(raw) = data.read_small_bytes(65_536)
-                            && raw.len().is_multiple_of(2)
-                        {
-                            let mut f32_bytes = Vec::with_capacity(raw.len() * 2);
-                            for c in raw.chunks_exact(2) {
-                                let bits = u16::from_le_bytes([c[0], c[1]]);
-                                let v = if enc == WeightEncoding::Bf16 {
-                                    bf16_bits_to_f32(bits)
-                                } else {
-                                    f16_bits_to_f32(bits)
-                                };
-                                f32_bytes.extend_from_slice(&v.to_le_bytes());
-                            }
-                            let f32_alloc = f32_bytes.len().max(256);
-                            if f32_alloc as u64 <= mirror_room
-                                && let Ok(f32_buf) = DeviceBuf::alloc_on_stream(
-                                    Arc::clone(&driver),
-                                    device,
-                                    f32_alloc,
-                                    copy_stream,
-                                )
-                            {
-                                f32_buf.record_stream(compute_stream).map_err(|e| {
-                                    map_strassen_err("prepare_cuda_f32_norm_stream", 0, e)
-                                })?;
-                                let t0 = Instant::now();
-                                let out = dma_ring.upload_bytes(&f32_buf, 0, &f32_bytes, None)?;
-                                uploaded_elapsed = uploaded_elapsed.saturating_add(t0.elapsed());
-                                uploaded_bytes =
-                                    uploaded_bytes.saturating_add(f32_bytes.len() as u64);
-                                stats.record_dma_outcome(out);
-                                stats.total_device_allocations =
-                                    stats.total_device_allocations.saturating_add(1);
-                                mirror_room -= f32_alloc as u64;
-                                f32_norm = Some(f32_buf);
-                            }
-                        }
-                        if let Some(&(WeightMirror::F32Conv, enc)) = copies.get(key)
-                            && let Some(raw) = data.read_small_bytes(262_144)
-                            && raw.len().is_multiple_of(2)
-                        {
-                            let mut f32_bytes = Vec::with_capacity(raw.len() * 2);
-                            for c in raw.chunks_exact(2) {
-                                let bits = u16::from_le_bytes([c[0], c[1]]);
-                                let v = if enc == WeightEncoding::Bf16 {
-                                    bf16_bits_to_f32(bits)
-                                } else {
-                                    f16_bits_to_f32(bits)
-                                };
-                                f32_bytes.extend_from_slice(&v.to_le_bytes());
-                            }
-                            let f32_alloc = f32_bytes.len().max(256);
-                            if f32_alloc as u64 <= mirror_room
-                                && let Ok(f32_buf) = DeviceBuf::alloc_on_stream(
-                                    Arc::clone(&driver),
-                                    device,
-                                    f32_alloc,
-                                    copy_stream,
-                                )
-                            {
-                                f32_buf.record_stream(compute_stream).map_err(|e| {
-                                    map_strassen_err("prepare_cuda_f32_conv_stream", 0, e)
-                                })?;
-                                let t0 = Instant::now();
-                                let out = dma_ring.upload_bytes(&f32_buf, 0, &f32_bytes, None)?;
-                                uploaded_elapsed = uploaded_elapsed.saturating_add(t0.elapsed());
-                                uploaded_bytes =
-                                    uploaded_bytes.saturating_add(f32_bytes.len() as u64);
-                                stats.record_dma_outcome(out);
-                                stats.total_device_allocations =
-                                    stats.total_device_allocations.saturating_add(1);
-                                mirror_room -= f32_alloc as u64;
-                                f32_conv = Some(f32_buf);
-                            }
-                        }
-                        if let Some(&(WeightMirror::GdnALog, enc)) = copies.get(key)
-                            && let Some(raw) = data.read_small_bytes(65_536)
-                        {
-                            let vals_f32: Option<Vec<f32>> = match enc {
-                                WeightEncoding::F32 if raw.len().is_multiple_of(4) => Some(
-                                    raw.chunks_exact(4)
-                                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                                        .collect(),
-                                ),
-                                WeightEncoding::Bf16 if raw.len().is_multiple_of(2) => Some(
-                                    raw.chunks_exact(2)
-                                        .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                                        .collect(),
-                                ),
-                                WeightEncoding::F16 if raw.len().is_multiple_of(2) => Some(
-                                    raw.chunks_exact(2)
-                                        .map(|c| f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                                        .collect(),
-                                ),
-                                _ => None,
-                            };
-                            if let Some(vs) = vals_f32
-                                && !vs.is_empty()
-                                && vs.iter().all(|&v| {
-                                    v < 0.0
-                                        && (-v).ln().is_finite()
-                                        && (-v).ln().abs() <= 19.9_f32
-                                })
-                            {
-                                let mut a_log_bytes = Vec::with_capacity(vs.len() * 4);
-                                for v in vs {
-                                    a_log_bytes.extend_from_slice(&(-v).ln().to_le_bytes());
-                                }
-                                let a_alloc = a_log_bytes.len().max(256);
-                                if a_alloc as u64 <= mirror_room
-                                    && let Ok(a_buf) = DeviceBuf::alloc_on_stream(
+                                let bf16_alloc = bf16_bytes.len().max(256);
+                                if bf16_alloc as u64 <= mirror_room
+                                    && let Ok(bf16_buf) = DeviceBuf::alloc_on_stream(
                                         Arc::clone(&driver),
                                         device,
-                                        a_alloc,
+                                        bf16_alloc,
                                         copy_stream,
                                     )
+                                    .map(Arc::new)
                                 {
-                                    a_buf.record_stream(compute_stream).map_err(|e| {
-                                        map_strassen_err("prepare_cuda_gdn_a_log_stream", 0, e)
+                                    bf16_buf.record_stream(compute_stream).map_err(|e| {
+                                        map_strassen_err("prepare_cuda_norm_stream", 0, e)
                                     })?;
-                                    let t0 = Instant::now();
-                                    let out =
-                                        dma_ring.upload_bytes(&a_buf, 0, &a_log_bytes, None)?;
-                                    uploaded_elapsed =
-                                        uploaded_elapsed.saturating_add(t0.elapsed());
-                                    uploaded_bytes =
-                                        uploaded_bytes.saturating_add(a_log_bytes.len() as u64);
-                                    stats.record_dma_outcome(out);
+                                    let len = bf16_bytes.len();
+                                    dma_ring.queue(
+                                        &bf16_buf,
+                                        0,
+                                        &UploadSource::bytes(bf16_bytes),
+                                        len,
+                                    )?;
+                                    uploaded_bytes = uploaded_bytes.saturating_add(len as u64);
                                     stats.total_device_allocations =
                                         stats.total_device_allocations.saturating_add(1);
-                                    mirror_room -= a_alloc as u64;
-                                    gdn_a_log = Some(a_buf);
+                                    mirror_room -= bf16_alloc as u64;
+                                    bf16_norm = Some(bf16_buf);
+                                    bf16_norm_zero_centered = zc_exact;
+                                }
+                            }
+                            if let Some(&(WeightMirror::F32Norm, enc)) = copies.get(key)
+                                && let Some(raw) = data.read_small_bytes(65_536)
+                                && raw.len().is_multiple_of(2)
+                            {
+                                let mut f32_bytes = Vec::with_capacity(raw.len() * 2);
+                                for c in raw.chunks_exact(2) {
+                                    let bits = u16::from_le_bytes([c[0], c[1]]);
+                                    let v = if enc == WeightEncoding::Bf16 {
+                                        bf16_bits_to_f32(bits)
+                                    } else {
+                                        f16_bits_to_f32(bits)
+                                    };
+                                    f32_bytes.extend_from_slice(&v.to_le_bytes());
+                                }
+                                let f32_alloc = f32_bytes.len().max(256);
+                                if f32_alloc as u64 <= mirror_room
+                                    && let Ok(f32_buf) = DeviceBuf::alloc_on_stream(
+                                        Arc::clone(&driver),
+                                        device,
+                                        f32_alloc,
+                                        copy_stream,
+                                    )
+                                    .map(Arc::new)
+                                {
+                                    f32_buf.record_stream(compute_stream).map_err(|e| {
+                                        map_strassen_err("prepare_cuda_f32_norm_stream", 0, e)
+                                    })?;
+                                    let len = f32_bytes.len();
+                                    dma_ring.queue(
+                                        &f32_buf,
+                                        0,
+                                        &UploadSource::bytes(f32_bytes),
+                                        len,
+                                    )?;
+                                    uploaded_bytes = uploaded_bytes.saturating_add(len as u64);
+                                    stats.total_device_allocations =
+                                        stats.total_device_allocations.saturating_add(1);
+                                    mirror_room -= f32_alloc as u64;
+                                    f32_norm = Some(f32_buf);
+                                }
+                            }
+                            if let Some(&(WeightMirror::F32Conv, enc)) = copies.get(key)
+                                && let Some(raw) = data.read_small_bytes(262_144)
+                                && raw.len().is_multiple_of(2)
+                            {
+                                let mut f32_bytes = Vec::with_capacity(raw.len() * 2);
+                                for c in raw.chunks_exact(2) {
+                                    let bits = u16::from_le_bytes([c[0], c[1]]);
+                                    let v = if enc == WeightEncoding::Bf16 {
+                                        bf16_bits_to_f32(bits)
+                                    } else {
+                                        f16_bits_to_f32(bits)
+                                    };
+                                    f32_bytes.extend_from_slice(&v.to_le_bytes());
+                                }
+                                let f32_alloc = f32_bytes.len().max(256);
+                                if f32_alloc as u64 <= mirror_room
+                                    && let Ok(f32_buf) = DeviceBuf::alloc_on_stream(
+                                        Arc::clone(&driver),
+                                        device,
+                                        f32_alloc,
+                                        copy_stream,
+                                    )
+                                    .map(Arc::new)
+                                {
+                                    f32_buf.record_stream(compute_stream).map_err(|e| {
+                                        map_strassen_err("prepare_cuda_f32_conv_stream", 0, e)
+                                    })?;
+                                    let len = f32_bytes.len();
+                                    dma_ring.queue(
+                                        &f32_buf,
+                                        0,
+                                        &UploadSource::bytes(f32_bytes),
+                                        len,
+                                    )?;
+                                    uploaded_bytes = uploaded_bytes.saturating_add(len as u64);
+                                    stats.total_device_allocations =
+                                        stats.total_device_allocations.saturating_add(1);
+                                    mirror_room -= f32_alloc as u64;
+                                    f32_conv = Some(f32_buf);
+                                }
+                            }
+                            if let Some(&(WeightMirror::GdnALog, enc)) = copies.get(key)
+                                && let Some(raw) = data.read_small_bytes(65_536)
+                            {
+                                let vals_f32: Option<Vec<f32>> = match enc {
+                                    WeightEncoding::F32 if raw.len().is_multiple_of(4) => Some(
+                                        raw.chunks_exact(4)
+                                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                            .collect(),
+                                    ),
+                                    WeightEncoding::Bf16 if raw.len().is_multiple_of(2) => Some(
+                                        raw.chunks_exact(2)
+                                            .map(|c| {
+                                                bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]]))
+                                            })
+                                            .collect(),
+                                    ),
+                                    WeightEncoding::F16 if raw.len().is_multiple_of(2) => Some(
+                                        raw.chunks_exact(2)
+                                            .map(|c| {
+                                                f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]]))
+                                            })
+                                            .collect(),
+                                    ),
+                                    _ => None,
+                                };
+                                if let Some(vs) = vals_f32
+                                    && !vs.is_empty()
+                                    && vs.iter().all(|&v| {
+                                        v < 0.0
+                                            && (-v).ln().is_finite()
+                                            && (-v).ln().abs() <= 19.9_f32
+                                    })
+                                {
+                                    let mut a_log_bytes = Vec::with_capacity(vs.len() * 4);
+                                    for v in vs {
+                                        a_log_bytes.extend_from_slice(&(-v).ln().to_le_bytes());
+                                    }
+                                    let a_alloc = a_log_bytes.len().max(256);
+                                    if a_alloc as u64 <= mirror_room
+                                        && let Ok(a_buf) = DeviceBuf::alloc_on_stream(
+                                            Arc::clone(&driver),
+                                            device,
+                                            a_alloc,
+                                            copy_stream,
+                                        )
+                                        .map(Arc::new)
+                                    {
+                                        a_buf.record_stream(compute_stream).map_err(|e| {
+                                            map_strassen_err("prepare_cuda_gdn_a_log_stream", 0, e)
+                                        })?;
+                                        let len = a_log_bytes.len();
+                                        dma_ring.queue(
+                                            &a_buf,
+                                            0,
+                                            &UploadSource::bytes(a_log_bytes),
+                                            len,
+                                        )?;
+                                        uploaded_bytes = uploaded_bytes.saturating_add(len as u64);
+                                        stats.total_device_allocations =
+                                            stats.total_device_allocations.saturating_add(1);
+                                        mirror_room -= a_alloc as u64;
+                                        gdn_a_log = Some(a_buf);
+                                    }
                                 }
                             }
                         }
-                    }
-                    if extra_tail > 0 {
-                        let tail_ptr = buf
-                            .ptr_at(data.len())
-                            .map_err(|e| map_strassen_err("prepare_cuda_pinned_tail", 0, e))?;
-                        driver
-                            .memset_d8_on_stream(tail_ptr, 0, extra_tail, copy_stream)
-                            .map_err(|e| {
-                                map_strassen_err(
-                                    "prepare_cuda_pinned_tail_zero",
-                                    extra_tail as u64,
-                                    e,
-                                )
-                            })?;
-                    }
-                    uploaded_bytes = uploaded_bytes.saturating_add(data.len() as u64);
-                    let charged = alloc_len
-                        .saturating_add(bf16_norm.as_ref().map_or(0, DeviceBuf::bytes))
-                        .saturating_add(f32_norm.as_ref().map_or(0, DeviceBuf::bytes))
-                        .saturating_add(f32_conv.as_ref().map_or(0, DeviceBuf::bytes))
-                        .saturating_add(gdn_a_log.as_ref().map_or(0, DeviceBuf::bytes));
-                    Ok((
-                        PinnedWeightBuf::owned(
-                            buf,
-                            bf16_norm,
-                            bf16_norm_zero_centered,
-                            f32_norm,
-                            f32_conv,
-                            gdn_a_log,
-                            copies.contains_key(key),
-                        ),
-                        charged as u64,
-                    ))
-                },
-            )
+                        if extra_tail > 0 {
+                            let tail_ptr = buf
+                                .ptr_at(data.len())
+                                .map_err(|e| map_strassen_err("prepare_cuda_pinned_tail", 0, e))?;
+                            driver
+                                .memset_d8_on_stream(tail_ptr, 0, extra_tail, copy_stream)
+                                .map_err(|e| {
+                                    map_strassen_err(
+                                        "prepare_cuda_pinned_tail_zero",
+                                        extra_tail as u64,
+                                        e,
+                                    )
+                                })?;
+                        }
+                        uploaded_bytes = uploaded_bytes.saturating_add(data.len() as u64);
+                        let charged = alloc_len
+                            .saturating_add(bf16_norm.as_deref().map_or(0, DeviceBuf::bytes))
+                            .saturating_add(f32_norm.as_deref().map_or(0, DeviceBuf::bytes))
+                            .saturating_add(f32_conv.as_deref().map_or(0, DeviceBuf::bytes))
+                            .saturating_add(gdn_a_log.as_deref().map_or(0, DeviceBuf::bytes));
+                        Ok((
+                            PinnedWeightBuf::owned(
+                                buf,
+                                bf16_norm,
+                                bf16_norm_zero_centered,
+                                f32_norm,
+                                f32_conv,
+                                gdn_a_log,
+                                copies.contains_key(key),
+                            ),
+                            charged as u64,
+                        ))
+                    },
+                )
+            })
         } else {
             Ok(Vec::new())
         };
+        let uploaded_elapsed = upload_t0.elapsed();
+        let uploaded_kind = stats.record_dma_outcome(dma_ring.take_outcome());
         let loaded_rooms: Result<Vec<_>, ExecError> = if slab_pending.is_ok() && pending.is_ok() {
             let load = |w: &WeightRef| load_weight_for_dma_ref(host_weights, weight_source, w);
             let rooms = rooms.into_iter().map(|(key, (slots, weights, experts))| {
@@ -12782,7 +12781,7 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err("prepare_cuda_fence", 0, e))
         });
         state.dma_ring = Some(dma_ring);
-        // Count completed transfers even on a failed attempt.
+        // Counts what was queued, also on a failed attempt.
         self.stats.pinned_bytes_uploaded_last_run = uploaded_bytes;
         self.stats.pinned_bytes_uploaded_total = self
             .stats
@@ -12830,7 +12829,7 @@ impl LiveExecBackend {
                     CudaStagedSlot {
                         generation: 0,
                         capacity_bytes: alloc_len,
-                        buf,
+                        buf: Arc::new(buf),
                         offsets: BTreeMap::new(),
                     },
                 );
@@ -13068,7 +13067,7 @@ impl LiveExecBackend {
                         Some(w) if weight_dtype(w).ok() != Some(DType::F32) => state
                             .pinned
                             .get(&w.scoped_cache_key())
-                            .and_then(|b| b.f32_norm.as_ref())
+                            .and_then(|b| b.f32_norm.as_deref())
                             .map(DeviceBuf::ptr),
                         _ => w_ptr,
                     };
@@ -13108,7 +13107,7 @@ impl LiveExecBackend {
                     if in_desc.dtype == DType::Bf16
                         && w.encoding == WeightEncoding::F32
                         && let Some(pinned_w) = state.pinned.get(&w.scoped_cache_key())
-                        && let Some(bf16_w) = pinned_w.bf16_norm.as_ref()
+                        && let Some(bf16_w) = pinned_w.bf16_norm.as_deref()
                         && !(*zero_centered && pinned_w.bf16_norm_zero_centered)
                     {
                         let eff_zc = *zero_centered || pinned_w.bf16_norm_zero_centered;
@@ -19032,8 +19031,8 @@ impl LiveExecBackend {
                         let p_cap = input_descs[1].shape[1];
                         let prefix_len = read_i64_scalar(3)?.min(p_cap);
                         let valid_sq = read_i64_scalar(4)?.min(seq_q);
-                        let k_ptr = ptr_of(&input_slices[1].1)?;
-                        let v_ptr = ptr_of(&input_slices[2].1)?;
+                        let k_ptr = in_ptr(1)?;
+                        let v_ptr = in_ptr(2)?;
                         let ws_v = match workspace_slice {
                             Some(ws) if ws.len > 0 => ArenaSliceMemView {
                                 ptr: ptr_of(ws)?,
@@ -19566,6 +19565,11 @@ impl LiveExecBackend {
                     };
                     (qp, kp, vp, gp, bp, dp)
                 };
+                let row = |i: usize, heads: usize| {
+                    let stride = state.f32_val_strides.get(&input_slices[i].0).copied();
+                    stride.unwrap_or(heads * (*head_dim))
+                };
+                let (qk_row, v_row) = (row(0, *num_k_heads), row(2, *num_v_heads));
                 let state_in_ptr = if *has_state_in {
                     in_ptr(5)?
                 } else {
@@ -19596,34 +19600,29 @@ impl LiveExecBackend {
                         context: node.name.clone(),
                         detail: e.to_string(),
                     })?;
-                    let qk_row_b = ((*num_k_heads) * (*head_dim) * 4) as u64;
-                    let v_row_b = ((*num_v_heads) * (*head_dim) * 4) as u64;
-                    let gb_row_b = ((*num_v_heads) * 4) as u64;
+                    let at = |base: CuDevicePtr, t: usize, row: usize| base + (t * row * 4) as u64;
                     if let Some(p) = step_plan {
                         for t in 0..valid_rows {
-                            let st_in = snap_ptr + (t * state_bytes) as u64;
-                            let st_out = snap_ptr + ((t + 1) * state_bytes) as u64;
+                            let left = if t + 1 == valid_rows {
+                                state_out_ptr
+                            } else {
+                                snap_ptr + ((t + 1) * state_bytes) as u64
+                            };
                             let launch = p.to_ggml_launch(
-                                q_f32 + (t as u64) * qk_row_b,
-                                k_f32 + (t as u64) * qk_row_b,
-                                v_f32 + (t as u64) * v_row_b,
-                                g_f32 + (t as u64) * gb_row_b,
-                                b_f32 + (t as u64) * gb_row_b,
-                                st_in,
-                                dst_f32 + (t as u64) * v_row_b,
-                                st_out,
+                                at(q_f32, t, qk_row),
+                                at(k_f32, t, qk_row),
+                                at(v_f32, t, v_row),
+                                at(g_f32, t, *num_v_heads),
+                                at(b_f32, t, *num_v_heads),
+                                snap_ptr + (t * state_bytes) as u64,
+                                at(dst_f32, t, (*num_v_heads) * (*head_dim)),
+                                left,
                             );
                             cuda.ops()
                                 .ggml_gdn(&launch, stream)
                                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                         }
                     }
-                    cuda.dtod_async(
-                        state_out_ptr,
-                        snap_ptr + (valid_rows * state_bytes) as u64,
-                        state_bytes,
-                    )
-                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                 } else {
                     let plan = DeltaNetCudaPlan::single_sequence(
                         &spec,
@@ -19636,7 +19635,7 @@ impl LiveExecBackend {
                         detail: e.to_string(),
                     })?;
                     if let Some(p) = plan {
-                        let launch = p.to_ggml_launch(
+                        let launch = p.with_token_strides(qk_row, v_row).to_ggml_launch(
                             q_f32,
                             k_f32,
                             v_f32,
@@ -21181,8 +21180,7 @@ fn launch_cuda_moe_packed_ggml(
                 .map_err(|e| map_strassen_err(node_name, 0, e))
         };
 
-        let fused_mmvq = tokens == 1
-            && act == FfnAct::SwiGlu
+        let fused_mmvq = act == FfnAct::SwiGlu
             && gate_info.is_some_and(|(_, gwt)| gwt == up_wt);
         // As many tokens at once as there are sure to be slots for.
         let at_once = slots.as_ref().map_or(tokens, |s| s.count() / top_k).min(tokens);
@@ -29097,7 +29095,7 @@ mod compound_ops_tests {
 #[cfg(test)]
 mod cr444_runtime_safety_tests {
     use super::*;
-    use crate::exec::check::verify_schedule;
+    use crate::exec::check::{CheckError, verify_schedule};
     use crate::SmArch;
     use crate::author::{CheckpointWeightStore, MemoryWeightResolver, Net, compile_plan_for};
     use crate::exec::graph::{GraphBuilder, PrecisionReq};
@@ -29491,6 +29489,69 @@ mod cr444_runtime_safety_tests {
         be.execute_bound_plan(&g, &plan, &ins, &BTreeMap::new(), true, false).unwrap();
         assert!(!be.tensor_store.is_in_host_ram_tier(&state).unwrap());
         assert!(be.tensor_store.is_in_host_ram_tier(&idle).unwrap());
+    }
+
+    #[test]
+    fn an_input_planned_in_place_has_no_room_and_no_other_place() {
+        let desc = TensorDesc::contiguous([1, 4096], DType::F32);
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", desc.clone());
+        let y = gb.push_op(
+            "add",
+            OpKind::Elementwise(ElementwiseOp::Add),
+            vec![x, x],
+            vec![("y".to_owned(), desc.clone())],
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        )[0];
+        gb.mark_output(y);
+        let copied = gb.finish().unwrap();
+        let in_place = copied.clone().with_in_place(BTreeSet::from([x]));
+        assert_ne!(copied.fingerprint, in_place.fingerprint);
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let plan = |g: &OpGraph| {
+            let ladder = compile_plan_ladder(g, ExecTarget::CpuRef, &budget).unwrap();
+            ladder.primary().unwrap().clone()
+        };
+        assert_eq!(plan(&copied).arena.total_arena_bytes, 2 * 4 * 4096);
+        let plan = plan(&in_place);
+        assert_eq!(plan.arena.total_arena_bytes, 4 * 4096);
+        // What a step writes can't lie outside.
+        let mut astray = plan.clone();
+        for op in &mut astray.schedule {
+            if let ScheduleOp::ComputeNode { output_slices, .. } = op {
+                output_slices[0].1.offset = 2 * plan.arena.value_slices[&x].offset;
+            }
+        }
+        let refused = verify_schedule(&in_place, &astray).unwrap_err();
+        assert!(matches!(refused, CheckError::BackingOutOfBounds { .. }), "{refused:?}");
+
+        let mut be = LiveExecBackend::with_config(
+            Engine::cpu(SmArch::Sm120),
+            LiveBackendConfig {
+                enable_cuda_graphs: false,
+                ..LiveBackendConfig::default()
+            },
+        );
+        let bytes = vec![0; 4 * 4096];
+        let held = be.import_tensor(desc, &bytes).unwrap();
+        // Read where it is by a GPU's kernels only, and never copied to where there is no room.
+        for input in [
+            ExecInput::Host(&bytes),
+            ExecInput::Device(held.clone()),
+            ExecInput::DeviceDirect(held),
+        ] {
+            let ins = BTreeMap::from([(x, input)]);
+            let ran = be.execute_bound_plan(&in_place, &plan, &ins, &BTreeMap::new(), true, false);
+            assert!(matches!(ran, Err(ExecError::Backend { .. })));
+        }
     }
 
     /// Q1 Option-B: persistent request tensors exceeding `oom_limit_bytes` move automatically

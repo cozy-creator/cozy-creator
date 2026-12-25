@@ -63,8 +63,13 @@ pub(super) async fn first_run(api: &Arc<Api>, project: &Project) -> (String, Val
     }
 }
 
-/// The payload of the run `asked` records.
-async fn sent(api: &Arc<Api>, project: &Project, asked: impl Future<Output = String> + Send + 'static) -> Value {
+/// The payload of the run `asked` records, asserting its resolved target contains `expected_target`.
+async fn sent(
+    api: &Arc<Api>,
+    project: &Project,
+    expected_target: &str,
+    asked: impl Future<Output = String> + Send + 'static,
+) -> Value {
     let mut asking = tokio::spawn(asked);
     let (target, payload) = tokio::select! {
         ran = first_run(api, project) => ran,
@@ -72,7 +77,10 @@ async fn sent(api: &Arc<Api>, project: &Project, asked: impl Future<Output = Str
         () = tokio::time::sleep(Duration::from_secs(60)) => panic!("no run was recorded"),
     };
     asking.abort();
-    assert!(target.contains("qwen4/ask"), "{target}");
+    assert!(
+        target.contains(expected_target),
+        "expected target containing {expected_target:?}, got {target:?}"
+    );
     payload
 }
 
@@ -92,21 +100,23 @@ fn a_compiled_prompt_keeps_its_labels_beside_boxes_of_the_same_name() {
             "prompt": "A turn by <Performer>, under <Slogan>.",
             "media": [{"slot": 1, "role": "reference", "kind": "image", "label": "<Performer>", "asset": sha}],
         })).unwrap();
-        let compiled = serde_json::to_string_pretty(&canonical).unwrap();
         let (asking, id) = (api.clone(), project.id.clone());
-        let payload = sent(&api, &project, async move {
+        let payload = sent(&api, &project, "prompt-enhancer/enhance", async move {
             let builtin = api::builtins::find("minimax-h3").unwrap();
             let interface = builtin.interface();
             let callable = interface.callables.iter().find(|callable| callable.name == "edit").unwrap();
             let request = EnhanceRequest {
                 package: builtin.package, entrypoint: "edit", model_target: "minimax-h3/edit", callable, interface: Some(&interface),
                 made: &Map::new(), canonical: &canonical, mode: EnhancerMode::Qwen4, project_id: Some(&id),
-                on: vec![On::Machine("rental".into())], hub: String::new(), agreed: None, speculative: false, force: false, hard_fail: true, cancel: None,
+                on: vec![On::Machine("rental".into())], hub: String::new(), agreed: None, rent_for_jobs: Vec::new(), speculative: false, force: false, hard_fail: true, cancel: None,
             };
             format!("{:?}", asking.enhancer.enhance_canonical(&asking, request).await)
         }).await;
-        assert_eq!(payload["prompt"], json!(compiled));
+        assert_eq!(payload["prompt"], json!("A turn by <Performer>, under <Slogan>."));
+        assert_eq!(payload["media"][0]["label"], json!("<Performer>"));
         assert_eq!(payload["images"], json!([sha]));
+        assert_eq!(payload["mode"], json!("qwen4"));
+        assert_eq!(payload["target_model"], json!("minimax-h3/edit"));
     });
 }
 
@@ -121,7 +131,7 @@ fn a_rewrite_runs_on_the_machine_it_is_asked_for() {
         let asked = super::vlm_routes::enhance_asset(
             State(api.clone()), Path((project.id.clone(), "Shot".into())), Ok(Bytes::from(json!({"mode": "qwen4", "on": ["rental"]}).to_string())),
         );
-        sent(&api, &project, async move { asked.await.map_or_else(|refusal| format!("{:?}", refusal.0), |said| said.0.to_string()) }).await;
+        sent(&api, &project, "prompt-enhancer/enhance", async move { asked.await.map_or_else(|refusal| format!("{:?}", refusal.0), |said| said.0.to_string()) }).await;
         let store = api.projects.store(&api, &project.id).await.unwrap();
         let (rows, ..) = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap();
         assert_eq!((rows[0].machine.as_deref(), rows[0].pinned), (Some("rental"), true));
@@ -136,7 +146,7 @@ fn cozy_route_still_reads_the_text_boxes_its_prompt_mentions() {
         let (api, project, _) = stage(root.path()).await;
         let body = json!({"prompt": "a poster that says <Slogan>", "project": project.id}).to_string();
         let asked = crate::prompts_route::route(State(api.clone()), Ok(Bytes::from(body)));
-        let payload = sent(&api, &project, async move { asked.await.map_or_else(|refusal| format!("{:?}", refusal.0), |_| "it answered".into()) }).await;
+        let payload = sent(&api, &project, "qwen4/ask", async move { asked.await.map_or_else(|refusal| format!("{:?}", refusal.0), |_| "it answered".into()) }).await;
         let prompt = payload["prompt"].as_str().unwrap();
         assert!(prompt.contains("a poster that says Open late"), "{prompt}");
         assert!(!prompt.contains("<Slogan>"), "{prompt}");

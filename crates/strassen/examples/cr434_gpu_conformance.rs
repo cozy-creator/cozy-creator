@@ -5472,7 +5472,7 @@ fn case_10_pinned_dma_and_fence(
     engine: &Arc<Engine>,
     is_cuda: bool,
 ) -> Result<CaseReceipt, String> {
-    // 4 streamed blocks × 64 MiB ([4096, 8192] BF16) = 256 MiB total through 2×64 MiB PinnedDmaRing!
+    // 4 streamed blocks × 64 MiB ([4096, 8192] BF16) = 256 MiB total through the PinnedDmaRing!
     // Each block carries a DISTINCT non-zero BF16 pattern that is executed & read back to prove
     // real uploaded contents landed intact on GPU without slot corruption (`GEMINI-NEXT-8` §7).
     let (in_f, out_f) = (8192usize, 4096usize);
@@ -5584,7 +5584,7 @@ fn case_10_pinned_dma_and_fence(
         ));
     }
 
-    // 1. Cold prepare + warmup pass (allocates RingSlots + cuMemHostAlloc 2×64 MiB pinned host slots!).
+    // 1. Cold prepare + warmup pass (allocates RingSlots + cuMemHostAlloc of the pinned pieces!).
     let t_cold = Instant::now();
     backend.prepare(&graph, &plan).map_err(|e| e.to_string())?;
     for (slot, weights, bytes) in &h2d_ops {
@@ -5675,7 +5675,7 @@ fn case_10_pinned_dma_and_fence(
         name: "pinned_dma_and_fence",
         status,
         actual_dispatched_lane: if is_cuda {
-            "pinned_dma_ring_2x64mib".to_owned()
+            "pinned_dma_ring".to_owned()
         } else {
             "cpu_ref".to_owned()
         },

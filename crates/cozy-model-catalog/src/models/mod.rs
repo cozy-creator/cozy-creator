@@ -16,12 +16,15 @@ macro_rules! packages {
 
 packages! {
     birefnet,
+    #[path = "../packages/character.rs"]
+    character,
     #[path = "../packages/flux_3_klein.rs"]
     flux_3_klein,
     minimax_h3,
     minimax_h3_image,
     orbit,
     p_h3_image,
+    prompt_enhancer,
     qwen_image_2,
     relayvsr,
     seedvr2,

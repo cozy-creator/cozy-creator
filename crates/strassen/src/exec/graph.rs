@@ -3461,6 +3461,10 @@ impl CanonicalHasher {
 pub struct OpGraph {
     pub values: Vec<ValueInfo>,
     pub inputs: Vec<ValId>,
+    /// The inputs that kernels read and write where their owner holds them (`ExecInput::DeviceDirect`).
+    /// A plan gives them no room.
+    #[serde(default)]
+    pub in_place: BTreeSet<ValId>,
     pub outputs: Vec<ValId>,
     pub states: Vec<StateDecl>,
     pub nodes: Vec<OpNode>,
@@ -3491,6 +3495,13 @@ impl OpGraph {
         cloned.ulysses_rank = rank_cfg;
         cloned.fingerprint = cloned.compute_fingerprint();
         Ok(cloned)
+    }
+
+    /// This graph with `inputs` read and written in place.
+    pub fn with_in_place(mut self, inputs: BTreeSet<ValId>) -> Self {
+        self.in_place = inputs;
+        self.fingerprint = self.compute_fingerprint();
+        self
     }
 
     /// Returns `true` when any attention node opts into Ulysses sequence parallelism.
@@ -3602,6 +3613,11 @@ impl OpGraph {
 
         h.write_usize(self.inputs.len());
         for &inp in &self.inputs {
+            h.write_u32(inp.0);
+        }
+
+        h.write_usize(self.in_place.len());
+        for &inp in &self.in_place {
             h.write_u32(inp.0);
         }
 
@@ -4327,6 +4343,7 @@ impl GraphBuilder {
         let mut graph = OpGraph {
             values: self.values,
             inputs: self.inputs,
+            in_place: BTreeSet::new(),
             outputs: self.outputs,
             states: self.states,
             nodes: self.nodes,

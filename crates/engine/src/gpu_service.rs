@@ -1349,6 +1349,8 @@ pub(crate) struct Pool {
     strassen_probe_lock: Mutex<()>,
     /// Shared spawner context used by both `NodeScheduler`'s permanent workers and standalone workers.
     spawner_ctx: Arc<SpawnerCtx>,
+    /// In-process cache of compiled weightless `cozy:package@0.3.0` `.wasm` packages keyed by SHA-256.
+    wasm_packages: Arc<crate::wasm_exec::CompiledPackageCache>,
     // Drop worker custody before ending the actual spawning thread.
     launcher: Arc<crate::child_launcher::ChildLauncher>,
 }
@@ -1886,6 +1888,7 @@ impl Pool {
                 strassen_capabilities,
                 strassen_probe_lock: Mutex::new(()),
                 spawner_ctx,
+                wasm_packages: Arc::new(crate::wasm_exec::CompiledPackageCache::default()),
             }
         });
         match Exits::watch(Arc::downgrade(&pool)) {
@@ -3769,6 +3772,19 @@ impl Pool {
         wanted: u32,
         allow_probe: bool,
     ) -> u32 {
+        // Weightless `.wasm` packages (no constructed model slots, not custom GPU kernels,
+        // accelerator != Some(true)) execute in-process inside Engine with zero GPU lease (`cl-1497`).
+        if let Some(generation_rec) = generation {
+            if generation_rec
+                .native_executor
+                .as_ref()
+                .is_some_and(|n| n.is_wasm() && !n.uses_custom_gpu_kernels())
+                && entry.get("accelerator").and_then(serde_json::Value::as_bool) != Some(true)
+                && !api::interface::models(entry).iter().any(constructed)
+            {
+                return 0;
+            }
+        }
         if entry.get("accelerator").and_then(serde_json::Value::as_bool) != Some(false) {
             if let Some(generation_rec) = generation {
                 if let Some(ep_name) = entry.get("name").and_then(serde_json::Value::as_str) {
@@ -4800,7 +4816,15 @@ impl Pool {
         Ok(Some(submitted))
     }
 
+    /// Access Engine's in-process compiled `.wasm` package cache.
+    pub(crate) fn wasm_packages(&self) -> &Arc<crate::wasm_exec::CompiledPackageCache> {
+        &self.wasm_packages
+    }
+
     /// Dispatch a deviceless CPU run (`plan.degree == 0`).
+    ///
+    /// Weightless `.wasm` packages (`is_wasm() && !uses_custom_gpu_kernels() && plan.slots.is_empty()`)
+    /// execute directly in-process inside Engine with zero GPU lease and zero worker spawn (`cl-1497`).
     pub(crate) fn dispatch_cpu(
         self: &Arc<Self>,
         engine: &Arc<Engine>,
@@ -4809,6 +4833,37 @@ impl Pool {
         mut plan: Plan,
         calls: Option<Arc<crate::calls::Calls>>,
     ) -> io::Result<bool> {
+        if plan.slots.is_empty() {
+            if let Some((wasm_path, wasm_sha256)) = held
+                .record
+                .native_executor
+                .as_ref()
+                .filter(|n| n.is_wasm() && !n.uses_custom_gpu_kernels())
+                .and_then(|n| n.wasm_module())
+            {
+                let wasm_path = wasm_path.to_path_buf();
+                let wasm_sha256 = wasm_sha256.to_owned();
+                let pool = Arc::clone(self);
+                return engine.dispatch_managed(&record.id, 0, move |engine, id| {
+                    let result = crate::wasm_exec::execute_in_process(
+                        &pool,
+                        &engine,
+                        &id,
+                        held,
+                        &wasm_path,
+                        &wasm_sha256,
+                        calls.as_ref(),
+                    );
+                    if let Err(error) = &result {
+                        settle(&pool, &engine, &id, error)?;
+                    }
+                    if let Some(calls) = &calls {
+                        calls.ended(&id);
+                    }
+                    result
+                });
+            }
+        }
         plan.bind_native_executor(held.record.native_executor.as_ref())?;
         let pool = Arc::clone(self);
         engine.dispatch_managed(&record.id, 0, move |engine, id| {
@@ -7014,6 +7069,7 @@ impl Pool {
 
     pub(crate) fn stop(&self) -> io::Result<()> {
         self.stopped.store(true, Ordering::Release);
+        self.wasm_packages.cancel_all();
         self.halt_all_ahead();
         self.scheduler.stop();
         let mut first_error = None;

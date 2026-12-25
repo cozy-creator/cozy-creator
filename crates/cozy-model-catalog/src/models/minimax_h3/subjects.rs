@@ -1,0 +1,148 @@
+//! The H3 six-section dialect maps two ordered sheets to a single subject.
+//! Both the project planner and H3 execution use the same media limits.
+pub const H3_MAX_IMAGE_REFERENCES: usize = 9;
+pub const H3_MAX_VIDEO_REFERENCES: usize = 3;
+pub const H3_MAX_AUDIO_REFERENCES: usize = 3;
+pub const H3_MAX_REFERENCES: usize = 12;
+
+pub fn check_budget(kinds: impl IntoIterator<Item = impl AsRef<str>>) -> Result<(), &'static str> {
+    let (mut images, mut videos, mut audio) = (0, 0, 0);
+    for kind in kinds {
+        match kind.as_ref() {
+            "image" => images += 1,
+            "video" => videos += 1,
+            "audio" => audio += 1,
+            _ => return Err("unknown media kind in a Character prompt"),
+        }
+    }
+    if images > H3_MAX_IMAGE_REFERENCES
+        || videos > H3_MAX_VIDEO_REFERENCES
+        || audio > H3_MAX_AUDIO_REFERENCES
+        || images + videos + audio > H3_MAX_REFERENCES
+    {
+        return Err("selected Looks exceed the H3 picture, video, sound or total reference limit");
+    }
+    Ok(())
+}
+
+pub fn subject(n: usize) -> String {
+    format!("<Subject {n}>")
+}
+
+/// A rewriter may change the action. It may not renumber, exchange or split a
+/// subject's sheets. A label mentioned in another definition is ambiguous.
+pub fn keeps_groups(text: &str, groups: &[(&str, &str)]) -> bool {
+    let Some((defs, _)) = text
+        .trim_start()
+        .strip_prefix("subject_definitions:")
+        .and_then(|section| section.split_once("summary:"))
+    else {
+        return false;
+    };
+    groups.iter().enumerate().all(|(i, &(face, body))| {
+        let tag = subject(i + 1);
+        let mut lines = defs
+            .lines()
+            .filter(|s| s.contains(face) || s.contains(body) || s.contains(&tag));
+        let Some(line) = lines.next() else {
+            return false;
+        };
+        lines.next().is_none()
+            && line
+                .trim_start_matches([' ', '\t', '-', '*'])
+                .starts_with(&tag)
+            && line.matches(face).count() == 1
+            && line.matches(body).count() == 1
+            && line.find(face) < line.find(body)
+    })
+}
+
+pub fn render(text: &str, definitions: &[String]) -> String {
+    let text = text.trim();
+    let defs = definitions.join("\n");
+    let rest = if let Some(body) = text.strip_prefix("subject_definitions:") {
+        // Use the approved definitions even when the rewriter supplied its own
+        // wording. Leave other people and subsequent sections intact.
+        let (prior, rest) = body.split_once("summary:").unwrap_or((body, ""));
+        let extra = prior
+            .lines()
+            .filter(|line| {
+                let line = line.trim_start_matches([' ', '\t', '-', '*']);
+                !(1..=definitions.len()).any(|n| line.starts_with(&subject(n)))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut suffix = String::new();
+        if !extra.trim().is_empty() {
+            suffix.push('\n');
+            suffix.push_str(extra.trim());
+        }
+        if body.contains("summary:") {
+            suffix.push_str("\n\nsummary:");
+            suffix.push_str(rest);
+        }
+        suffix
+    } else if [
+        "summary:",
+        "retention_analysis:",
+        "detailed_description:",
+        "integrated_multimodal_description:",
+    ]
+    .iter()
+    .any(|h| text.starts_with(h))
+    {
+        format!("\n\n{text}")
+    } else {
+        let keep = (1..=definitions.len())
+            .map(|i| {
+                format!(
+                    "{}: fully_preserved - keep this person's appearance.",
+                    subject(i)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let shot = if text.starts_with("[Shot ") {
+            ""
+        } else {
+            "[Shot 1] "
+        };
+        format!(
+            "\n\nsummary:\n{text}\n\nretention_analysis:\n{keep}\n\ndetailed_description:\n{shot}{text}"
+        )
+    };
+    format!("subject_definitions:\n{defs}{rest}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewritten_subjects_cannot_exchange_sheets_or_overwrite_the_binding() {
+        let groups = [
+            ("<Picture 1>", "<Picture 2>"),
+            ("<Picture 3>", "<Picture 4>"),
+        ];
+        let text = "subject_definitions:\n<Subject 1> from <Picture 1> and <Picture 2>\n<Subject 2> from <Picture 3> and <Picture 4>\nsummary:\nWave.";
+        assert!(keeps_groups(text, &groups));
+        assert!(!keeps_groups(
+            &text.replace("<Picture 1> and <Picture 2>", "<Picture 2> and <Picture 1>"),
+            &groups
+        ));
+        assert!(!keeps_groups(
+            &text.replace("<Picture 2>", "<Picture 4>"),
+            &groups
+        ));
+        let result = render(
+            text,
+            &["<Subject 1> approved".into(), "<Subject 2> approved".into()],
+        );
+        assert_eq!(
+            result,
+            "subject_definitions:\n<Subject 1> approved\n<Subject 2> approved\n\nsummary:\nWave."
+        );
+        assert!(check_budget(["image"; 9]).is_ok());
+        assert!(check_budget(["image"; 10]).is_err());
+    }
+}

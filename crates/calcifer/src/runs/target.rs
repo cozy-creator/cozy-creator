@@ -349,7 +349,14 @@ pub(crate) fn only_function(interface: &Interface) -> Option<&str> {
 /// account x's package y (one read when it is the root's; an older Hub answers the root's absent). A
 /// machine holding account x's package y and not root package x asks the Hub nothing.
 pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<&On>, wake: bool) -> Result<Resolved, Error> {
-    let Published { package, function, release, owned } = Published::parse(text.trim())?;
+    let Published { package, function, release, mut owned } = Published::parse(text.trim())?;
+    // A removed model's name stays its own: `sdxl/image` is refused, also when account sdxl's package `image` is meant.
+    if let Some(refused) = super::removed_model(display_package(text.trim())) {
+        if function.as_deref() != Some(api::interface::RECIPES) {
+            return Err(refused);
+        }
+        owned = None;
+    }
     // Prefer locally installed `.wasm` packages under `~/.cozy/packages/<sha256>/` (works 100% offline).
     let local_wasm = api
         .packages
@@ -993,7 +1000,7 @@ mod wasm_target_tests {
     fn manifest_of_another() -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "format": "cozy.package/1", "package": "alice/blur", "release": "0.1.0",
-            "module": { "sha256": "a".repeat(64), "length": 8, "world": "cozy:plugin@0.2.0" },
+            "module": { "sha256": "a".repeat(64), "length": 8, "world": "cozy:package@0.3.0" },
             "functions": [{ "name": "blur", "request": { "fields": [] }, "result": { "fields": [] } }],
         })).unwrap()
     }

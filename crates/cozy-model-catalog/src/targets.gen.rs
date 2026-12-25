@@ -14,6 +14,9 @@ pub struct TargetSpec {
 /// Every canonical `package/function` target string across all built-in models (sorted).
 pub const ALL_TARGETS: &[&str] = &[
     "birefnet/remove_background",
+    "character/crop",
+    "character/look",
+    "character/prepare",
     "flux.3-klein/generate",
     "flux.3-klein/generate_turbo",
     "flux.3-klein/image",
@@ -33,6 +36,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "p-h3-image/generate",
     "p-h3-image/quantize",
     "p-h3-image/upscale",
+    "prompt-enhancer/enhance",
     "qwen-image-2/generate",
     "qwen-image-2/generate_turbo",
     "qwen-image-2/image",
@@ -62,6 +66,24 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         target: "birefnet/remove_background",
         package: "birefnet",
         function: "remove_background",
+        internal: false,
+    },
+    TargetSpec {
+        target: "character/crop",
+        package: "character",
+        function: "crop",
+        internal: true,
+    },
+    TargetSpec {
+        target: "character/look",
+        package: "character",
+        function: "look",
+        internal: false,
+    },
+    TargetSpec {
+        target: "character/prepare",
+        package: "character",
+        function: "prepare",
         internal: false,
     },
     TargetSpec {
@@ -176,6 +198,12 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         target: "p-h3-image/upscale",
         package: "p-h3-image",
         function: "upscale",
+        internal: false,
+    },
+    TargetSpec {
+        target: "prompt-enhancer/enhance",
+        package: "prompt-enhancer",
+        function: "enhance",
         internal: false,
     },
     TargetSpec {
@@ -325,6 +353,14 @@ pub mod birefnet {
     pub const REMOVE_BACKGROUND: &str = "birefnet/remove_background";
 }
 
+/// Canonical endpoint targets for `_/character`.
+pub mod character {
+    pub const PACKAGE: &str = "character";
+    pub const CROP: &str = "character/crop";
+    pub const LOOK: &str = "character/look";
+    pub const PREPARE: &str = "character/prepare";
+}
+
 /// Canonical endpoint targets for `_/flux.3-klein`.
 pub mod flux_3_klein {
     pub const PACKAGE: &str = "flux.3-klein";
@@ -367,6 +403,12 @@ pub mod p_h3_image {
     pub const GENERATE: &str = "p-h3-image/generate";
     pub const QUANTIZE: &str = "p-h3-image/quantize";
     pub const UPSCALE: &str = "p-h3-image/upscale";
+}
+
+/// Canonical endpoint targets for `_/prompt-enhancer`.
+pub mod prompt_enhancer {
+    pub const PACKAGE: &str = "prompt-enhancer";
+    pub const ENHANCE: &str = "prompt-enhancer/enhance";
 }
 
 /// Canonical endpoint targets for `_/qwen-image-2`.

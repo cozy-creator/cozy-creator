@@ -1,0 +1,30 @@
+[package]
+name = "prompt-enhancer"
+description = "Weightless composable prompt-enhancer package (_/prompt-enhancer/enhance) invoking _/qwen4/ask or target official upsamplers with 1024 px image capping and strict output validation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "prompt_enhancer"
+path = "src/lib.rs"
+
+[dependencies]
+api = { workspace = true, default-features = false }
+cozy-model-catalog.workspace = true
+cozy-plugin-spec.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+strassen = { path = "../../strassen" }
+strassen-media.workspace = true
+strassen-model.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

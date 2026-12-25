@@ -1,7 +1,9 @@
 //! `cozy schema [COMMAND...]`: machine-readable JSON manifest of all public CLI commands,
 //! flags, mutability/cost annotations, and process exit codes. Pure in-memory introspection of
 //! clap's command tree; never starts Calcifer or touches a project database.
-use std::{collections::BTreeSet, process::ExitCode};
+#[cfg(test)]
+use std::collections::BTreeSet;
+use std::process::ExitCode;
 
 use api::error::{Error, exit_code};
 use clap::{ArgAction, CommandFactory as _};
@@ -74,12 +76,6 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("run cancel", meta(Mutability::MutatesProject, Cost::None, false, false)),
     ("run retry", meta(Mutability::MutatesProject, Cost::MayIncurCloudSpend, false, false)),
     ("run release", meta(Mutability::MutatesCloud, Cost::None, false, false)),
-    ("workflow", meta(Mutability::ReadOnly, Cost::None, false, false)),
-    ("workflow run", meta(Mutability::MutatesCloud, Cost::MayIncurCloudSpend, false, false)),
-    ("workflow watch", meta(Mutability::ReadOnly, Cost::None, false, false)),
-    ("workflow output", meta(Mutability::MutatesLocal, Cost::None, false, false)),
-    ("workflow ls", meta(Mutability::ReadOnly, Cost::None, false, false)),
-    ("workflow cancel", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("get", meta(Mutability::ReadOnly, Cost::None, true, false)),
     ("apply", meta(Mutability::MutatesProject, Cost::None, true, false)),
     ("diff", meta(Mutability::ReadOnly, Cost::None, true, false)),
@@ -174,6 +170,7 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("logout", meta(Mutability::MutatesLocal, Cost::None, false, false)),
     ("whoami", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("completion", meta(Mutability::ReadOnly, Cost::None, false, false)),
+    ("licenses", meta(Mutability::ReadOnly, Cost::None, false, false)),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

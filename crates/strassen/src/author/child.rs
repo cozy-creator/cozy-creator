@@ -684,6 +684,7 @@ pub struct PendingChild {
     call_index: u64,
     child_cancel: CancelToken,
     state: Arc<Mutex<PendingState>>,
+    artifacts: Option<std::sync::Weak<Mutex<super::media::ArtifactStore>>>,
 }
 impl PendingChild {
     pub fn channel(
@@ -708,6 +709,7 @@ impl PendingChild {
                 call_index,
                 child_cancel: child_cancel.clone(),
                 state: Arc::clone(&state),
+                artifacts: None,
             },
             ChildCompleter {
                 call_index,
@@ -742,6 +744,7 @@ impl PendingChild {
             call_index,
             child_cancel,
             state,
+            artifacts: None,
         }
     }
     #[inline]
@@ -803,6 +806,17 @@ impl PendingChild {
         let (hook, event_waker, err) = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(outcome) = g.outcome.take() {
+                // Only a joined, successful call conveys file capability. Nothing
+                // touches the parent store on the IPC reader or after request cleanup.
+                if let Ok(json) = &outcome
+                    && !g.byte_grants.is_empty()
+                    && let Some(store) = self.artifacts.as_ref().and_then(std::sync::Weak::upgrade)
+                {
+                    let grants = std::mem::take(&mut g.byte_grants);
+                    drop(g);
+                    store.lock().unwrap_or_else(|e| e.into_inner())
+                        .adopt_child_images(json, grants)?;
+                }
                 return Poll::Ready(outcome);
             }
             if self.child_cancel.is_cancelled() {
@@ -980,6 +994,13 @@ pub struct Child<'r, O> {
     _output: PhantomData<fn() -> O>,
 }
 impl<'r, O> Child<'r, O> {
+    pub(crate) fn attach_artifacts(mut self, store: &Arc<Mutex<super::media::ArtifactStore>>) -> Self {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.artifacts = Some(Arc::downgrade(store));
+        }
+        self
+    }
+
     #[inline]
     pub const fn id(&self) -> u64 {
         self.child_id

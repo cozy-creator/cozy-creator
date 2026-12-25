@@ -532,15 +532,13 @@ impl Fetch {
     /// asked for Y's bytes before any is wanted: it frees them on the disk or refuses, and a refusal fails the call before it
     /// downloads or starts. Its `extras` (Z) come behind every run's needs, at `extras`' orders, while they fit in its free disk
     /// bytes beside Y; with none given they are on their way already. For a `cold` call (no executor holds its construction) the
-    /// chunks already on disk are read into the page cache in the same order meanwhile (`read_ahead`). Answers what the machine had
-    /// and fetches (`Account`), and each extra held back, in words.
+    /// chunks already on disk are read into the page cache in the same order meanwhile, for any other only its tables (`read_ahead`).
+    /// Answers what the machine had and fetches (`Account`), and each extra held back, in words.
     pub(crate) fn ahead(
         self: &Arc<Self>, needs: &Needs, cold: bool, engine: &Arc<Engine>, room: &dyn Fn(u64) -> Result<(), String>,
         extras: Option<(&dyn Fn(u32) -> u64, u64)>,
     ) -> io::Result<(Account, Vec<String>)> {
-        if cold {
-            self.read_ahead(&needs.needed);
-        }
+        self.read_ahead(&needs.needed, cold);
         let refuse = |why: String| {
             self.required.lock().unwrap().failure = Some(why.clone());
             engine.notify_activity();
@@ -610,9 +608,11 @@ impl Fetch {
     /// The page cache takes `selected`'s chunks on disk (`stage`) while the call's executor forks, imports and opens its GPU: its
     /// Start pass and first phase then read memory, not the disk (a cold Qwen-Image text encoder is 8.4 GB). Only into memory nothing
     /// holds (`Budget::cache`): its own load reads right behind it, and a read-ahead that displaced cache would have the kernel reclaim
-    /// under those reads. It ends with the call.
-    fn read_ahead(self: &Arc<Self>, selected: &[(String, Vec<String>)]) {
-        let chunks = crate::stage::ordered(self.store(), selected);
+    /// under those reads. It ends with the call. The tables a load leaves in the file come last, and a call that isn't `cold` goes on
+    /// with them: a short first answer ends long before they are read.
+    fn read_ahead(self: &Arc<Self>, selected: &[(String, Vec<String>)], cold: bool) {
+        let mut chunks = crate::stage::ordered(self.store(), selected);
+        chunks.retain(|chunk| cold || chunk.table);
         if chunks.is_empty() {
             return;
         }

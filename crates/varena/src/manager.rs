@@ -2210,23 +2210,11 @@ impl GpuMemoryManager {
                 }
             }
         } else {
-            let count = phys_bytes / gran;
-            let mut handles = Vec::with_capacity(count);
-            for _ in 0..count {
-                match reservation.allocate_physical_slab(gran, ReclaimProtect::NONE) {
-                    Ok(h) => handles.push(h),
-                    Err(err) => {
-                        for h in handles {
-                            let _ = self.backend.release_physical(h);
-                        }
-                        return Err(err);
-                    }
-                }
-            }
+            let handle = reservation.allocate_physical_slab(phys_bytes, ReclaimProtect::NONE)?;
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match st
                 .persistent
-                .install_large_alloc(&self.backend, bytes, handles.clone())
+                .install_large_alloc(&self.backend, bytes, phys_bytes, handle)
             {
                 Ok(ptr) => {
                     reservation.commit_to_persistent(phys_bytes);
@@ -2234,9 +2222,7 @@ impl GpuMemoryManager {
                 }
                 Err(err) => {
                     drop(st);
-                    for h in handles {
-                        let _ = self.backend.release_physical(h);
-                    }
+                    let _ = self.backend.release_physical(handle);
                     Err(err)
                 }
             }

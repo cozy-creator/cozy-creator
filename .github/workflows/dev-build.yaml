@@ -207,6 +207,7 @@ jobs:
             echo "::error::web/build.sh completed without producing web/app/dist/index.html"
             exit 1
           fi
+          [ ! -f scripts/notices.sh ] || scripts/notices.sh
 
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           case $version in
@@ -265,6 +266,7 @@ jobs:
             echo "::error::the dev cozy says $said"
             exit 1
           fi
+          [ ! -f scripts/notices.sh ] || "dist/cozy/cozy-linux-$arch" licenses | cmp - web/app/dist/assets/NOTICES.txt
           # It carries the pinned provider: the archive's exact bytes are in it.
           if [ -n "$archive" ]; then
             arch_size=$(wc -c < "$archive")

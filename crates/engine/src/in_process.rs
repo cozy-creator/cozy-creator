@@ -1028,7 +1028,6 @@ impl InProcessHost {
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
         if let Some(live) = self.live() {
-            live.runs.workflows.close();
             live.runs.service.engine.notify_activity();
         }
         crate::activity::status_changed();
@@ -1237,9 +1236,15 @@ impl InProcessMachine {
             let scope = descriptor.clone();
             let vault_scope = crate::sealed_vault::current_scope();
             tokio::task::spawn_blocking(move || {
-                crate::sealed_vault::within_optional_scope(vault_scope, || {
+                crate::sealed_vault::within_optional_scope(vault_scope.clone(), || {
                     crate::private_io::within(Some(scope.clone()), || {
                         runs.service.engine.reconcile()?;
+                        if let Some(pool) = runs.service.pool() {
+                            let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(
+                                &runs.service.engine,
+                                vault_scope.as_deref(),
+                            );
+                        }
                         crate::runs::resume_private(&runs, &scope.project_id)
                     })
                 })
@@ -1299,6 +1304,7 @@ impl InProcessMachine {
                     tracing::warn!("a project whose folder is gone: its executors: {error}");
                 }
             }
+            runs.purge_private_wasm_memo(&project);
             Ok(())
         })
         .await?;
@@ -1337,6 +1343,7 @@ impl InProcessMachine {
                     std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
                     _ => Error::conflict("private_storage_busy", error.to_string()),
                 })?;
+                runs.purge_private_wasm_memo(&project);
             }
             crate::private_io::forget_births(&view);
             Ok(())
@@ -1365,6 +1372,7 @@ impl InProcessMachine {
                         Error::conflict("private_storage_busy", "a private executor is still exiting")
                     })?;
                 }
+                runs.purge_private_wasm_memo(&descriptor.project_id);
                 runs.service.engine.close_private_storage(&descriptor.project_id).map_err(|_| {
                     Error::conflict("private_storage_busy", "private output custody is still active")
                 })?;
@@ -1789,88 +1797,6 @@ impl InProcessMachine {
             Ok(())
         })
         .await
-    }
-
-    /// Launches a detached sandboxed `.wasm` workflow (`WORKFLOWS_V1`).
-    pub async fn create_workflow(
-        &self,
-        request: v1::WorkflowRequest,
-    ) -> Result<v1::WorkflowState, InProcessError> {
-        let live = self.live()?;
-        let actor = self.actor;
-        let admitted = live.identity.lifecycle.admit()?;
-        let state = blocking(&live.runs, move |runs| {
-            runs.workflows
-                .launch(runs.clone(), actor, request, Some(admitted))
-        })
-        .await?;
-        Ok(state)
-    }
-
-    /// Lists active and recent detached `.wasm` workflows.
-    pub async fn list_workflows(&self) -> Result<v1::WorkflowList, InProcessError> {
-        let live = self.live()?;
-        let actor = self.actor;
-        let list = blocking(&live.runs, move |runs| Ok(runs.workflows.list(actor))).await?;
-        Ok(list)
-    }
-
-    /// Reads the current snapshot of detached `.wasm` workflow `id`.
-    pub async fn get_workflow(&self, id: &str) -> Result<v1::WorkflowState, InProcessError> {
-        let live = self.live()?;
-        let actor = self.actor;
-        let id = id.to_owned();
-        let state = blocking(&live.runs, move |runs| runs.workflows.get(actor, &id)).await?;
-        Ok(state)
-    }
-
-    /// Follows detached `.wasm` workflow `id`'s RAM-only event stream after `after` sequence.
-    pub async fn follow_workflow(
-        &self,
-        id: &str,
-        after: u64,
-    ) -> Result<InProcessStream<v1::WorkflowEvent>, InProcessError> {
-        let live = self.live()?;
-        let stream = live.runs.workflows.follow(self.actor, id, after)?;
-        Ok(Box::pin(stream.map(|item| item.map_err(InProcessError::from))))
-    }
-
-    /// Cancels detached `.wasm` workflow `id` and propagates cancellation to active child runs.
-    pub async fn cancel_workflow(&self, id: &str) -> Result<v1::WorkflowState, InProcessError> {
-        let live = self.live()?;
-        let actor = self.actor;
-        let id = id.to_owned();
-        let state = blocking(&live.runs, move |runs| runs.workflows.cancel(actor, &id)).await?;
-        Ok(state)
-    }
-
-    /// Streams `[range.0, range.1)` (or whole when `range.1 <= range.0`) of emitted output
-    /// `name` of detached `.wasm` workflow `id` at revision `rev` (0: current).
-    pub async fn read_workflow_output(
-        &self,
-        id: &str,
-        name: &str,
-        range: (u64, u64),
-        rev: u64,
-    ) -> Result<InProcessOutput, InProcessError> {
-        let live = self.live()?;
-        let actor = self.actor;
-        let id = id.to_owned();
-        let name = name.to_owned();
-        let snapshot = blocking(&live.runs, move |runs| {
-            runs.workflows.open_output(runs, actor, &id, &name)
-        })
-        .await?;
-        if rev > 0 && snapshot.rev != rev {
-            return Err(InProcessError::with_status(
-                412,
-                Error::conflict(
-                    "output_revision_moved",
-                    format!("the output is at revision {}", snapshot.rev),
-                ),
-            ));
-        }
-        stream_snapshot(snapshot, range, live.identity.lifecycle.clone())
     }
 
     /// Creates or extends a remote artifact lease (`POST /v1/artifacts/lease`).
@@ -2438,7 +2364,7 @@ impl SealedVaultWorkerServer {
             own_hub: None,
             contexts: Default::default(),
             projection: Default::default(),
-            workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+            wasm_memo: Default::default(),
             need_fetches: Default::default(),
         });
         let router = crate::api::http::router(identity, runs);
@@ -2583,7 +2509,7 @@ mod tests {
             own_hub: None,
             contexts: Default::default(),
             projection: Default::default(),
-            workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+            wasm_memo: Default::default(),
             need_fetches: Default::default(),
         });
         InProcessMachine::new(identity, runs, verifying.actor_bytes())
@@ -2600,8 +2526,6 @@ mod tests {
         assert_eq!(frame.node.worker_id, "local-test-worker");
         assert_eq!(frame.boot_id, "boot-test-1");
         assert!(!frame.node.has_capability(api::machine::node_cap::VAULT_SYNC));
-        #[cfg(feature = "wasm")]
-        assert!(frame.node.has_capability(api::machine::node_cap::WORKFLOWS_V1));
 
         // Keepalive renews idle clock and returns a frame.
         let kept = machine.keepalive().await.unwrap();
@@ -3094,9 +3018,9 @@ mod tests {
         stop(next);
     }
 
-    /// One workflow ended and one still runs; neither may keep the store from the next boot.
+    /// One weightless `.wasm` run ended and one still runs; neither may keep the store from the next boot.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_machine_that_ran_workflows_stops_and_boots_again() {
+    async fn a_machine_that_ran_wasm_packages_stops_and_boots_again() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::under(dir.path());
         home.open().unwrap();
@@ -3114,37 +3038,131 @@ mod tests {
             on_restart: None,
             on_idle_stop: None,
         };
-        let workflow = |id: &str, body: &str| {
-            let wasm = wat::parse_str(format!(
+        let build_pkg = |body: &str| {
+            wat::parse_str(format!(
                 r#"(component
-                  (import "cozy:workflow/host@0.2.0" (instance $wf
+                  (import "cozy:package/host@0.3.0" (instance $host
                     (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
                     (export "error" (type $err (eq $err_t)))))
-                  (alias export $wf "error" (type $werr))
+                  (alias export $host "error" (type $herr))
                   (core module $m
                     (memory (export "memory") 1)
                     (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
-                    (func (export "run") (param i32 i32) (result i32) {body} (i32.const 0)))
+                    (func (export "invoke") (param i32 i32 i32 i32) (result i32) {body} (i32.const 0)))
                   (core instance $i (instantiate $m))
                   (alias core export $i "memory" (core memory $mem))
                   (alias core export $i "cabi_realloc" (core func $realloc))
-                  (alias core export $i "run" (core func $run))
-                  (func (export "run") (param "params-json" string) (result (result string (error $werr)))
-                    (canon lift (core func $run) (memory $mem) (realloc $realloc))))"#
+                  (alias core export $i "invoke" (core func $invoke))
+                  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
+                    (canon lift (core func $invoke) (memory $mem) (realloc $realloc))))"#
             ))
-            .unwrap();
-            v1::WorkflowRequest { id: id.into(), wasm_base64: base64::engine::general_purpose::STANDARD.encode(wasm), ..Default::default() }
+            .unwrap()
         };
 
         let host = InProcessMachine::boot_local(opts()).await.unwrap();
         let machine = host.machine();
-        machine.create_workflow(workflow("wf-ended", "(unreachable)")).await.unwrap();
-        let mut events = machine.follow_workflow("wf-ended", 0).await.unwrap();
+        let stage_pkg = |pkg_name: &str, wasm: Vec<u8>| {
+            let sha = tensorfs::sha256::hex_digest(&wasm);
+            let iface = serde_json::json!({
+                "format": "cozy.package/1",
+                "package": pkg_name,
+                "release": "0.1.0",
+                "module": { "sha256": sha, "length": wasm.len(), "world": "cozy:package@0.3.0" },
+                "functions": [{
+                    "name": "run",
+                    "accelerator": false,
+                    "request": { "fields": [] },
+                    "result": { "fields": [] },
+                    "models": []
+                }]
+            });
+            let card = serde_json::to_vec(&serde_json::json!({
+                "interface": iface,
+                "digest": format!("sha256:{sha}"),
+                "wasm": { "sha256": sha, "length": wasm.len(), "wit_version": "cozy:package@0.3.0", "url": "" }
+            }))
+            .unwrap();
+            let card_digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&card));
+            (format!("sha256:{sha}"), wasm, card_digest, card)
+        };
+
+        let (sha1, wasm1, card1_digest, card1) = stage_pkg("acme/ended", build_pkg("(unreachable)"));
+        let w1_path = dir.path().join("ended.wasm");
+        let c1_path = dir.path().join("ended.card.json");
+        std::fs::write(&w1_path, &wasm1).unwrap();
+        std::fs::write(&c1_path, &card1).unwrap();
+        machine
+            .put_objects(vec![
+                (sha1, wasm1.len() as u64, w1_path),
+                (card1_digest.clone(), card1.len() as u64, c1_path),
+            ])
+            .await
+            .unwrap();
+        machine
+            .submit_batch(v1::RunBatch {
+                runs: vec![v1::RunRequest {
+                    id: "pkg-ended".into(),
+                    spec: v1::RunSpec {
+                        kind: v1::RunKind::Call,
+                        source: Some(v1::Source::Release(v1::Release {
+                            package: "acme/ended".into(),
+                            release: "0.1.0".into(),
+                            card: card1_digest,
+                            ..Default::default()
+                        })),
+                        entrypoint: "run".into(),
+                        payload: Some(v1::Json::parse("{}").unwrap()),
+                        ..Default::default()
+                    },
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut events = machine.events("pkg-ended", 0).await.unwrap();
+        let mut ended = false;
         while let Some(event) = events.next().await {
-            event.unwrap();
+            if matches!(event.unwrap().event, v1::Event::Outcome(_)) {
+                ended = true;
+                break;
+            }
         }
-        assert!(machine.get_workflow("wf-ended").await.unwrap().status.is_terminal());
-        machine.create_workflow(workflow("wf-running", "(loop $s (br $s))")).await.unwrap();
+        assert!(ended);
+
+        let (sha2, wasm2, card2_digest, card2) = stage_pkg("acme/running", build_pkg("(loop $s (br $s))"));
+        let w2_path = dir.path().join("running.wasm");
+        let c2_path = dir.path().join("running.card.json");
+        std::fs::write(&w2_path, &wasm2).unwrap();
+        std::fs::write(&c2_path, &card2).unwrap();
+        machine
+            .put_objects(vec![
+                (sha2, wasm2.len() as u64, w2_path),
+                (card2_digest.clone(), card2.len() as u64, c2_path),
+            ])
+            .await
+            .unwrap();
+        machine
+            .submit_batch(v1::RunBatch {
+                runs: vec![v1::RunRequest {
+                    id: "pkg-running".into(),
+                    spec: v1::RunSpec {
+                        kind: v1::RunKind::Call,
+                        source: Some(v1::Source::Release(v1::Release {
+                            package: "acme/running".into(),
+                            release: "0.1.0".into(),
+                            card: card2_digest,
+                            ..Default::default()
+                        })),
+                        entrypoint: "run".into(),
+                        payload: Some(v1::Json::parse("{}").unwrap()),
+                        ..Default::default()
+                    },
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
         // An open follower of its log, and another computer's connection that never signs in, don't keep it from stopping either.
         let _log = machine.follow_log("engine", 1, None).await.unwrap();
         host.create_pair_offer(v1::PairOfferRequest { tier: v1::PeerTier::Compute, ttl_secs: Some(300), machine_name: None }).unwrap();

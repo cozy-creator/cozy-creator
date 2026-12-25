@@ -19,6 +19,7 @@ import {
 } from "./cardViewModel"
 import { ChatCard } from "./ChatCard"
 import { useCanvasStore, useDraftTakes, useElement } from "./context"
+import { CharacterFocus } from "./character/CharacterFocus"
 import { type CropRect, isOutpaintRect } from "./cropMath"
 import { CropOverlay } from "./CropOverlay"
 import { FailedTakePanel } from "./FailedTakePanel"
@@ -416,6 +417,7 @@ export function FocusedCard({ name, actionsSlot }: { name: string; actionsSlot?:
   const store = useCanvasStore()
   const view = useElement(name)
   if (!view) return null
+  if (view.asset?.fields?.character != null) return <CharacterFocus key={view.id} name={name} view={view} />
   return (
     <CardBody
       key={store.idOf(name) ?? name}

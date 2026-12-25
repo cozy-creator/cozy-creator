@@ -24,6 +24,20 @@ function readEnhancedMap(raw: unknown): Record<string, EnhancedEntry> {
   return raw as Record<string, EnhancedEntry>
 }
 
+/** Matches `api::canonical_prompt::is_valid_custom_target` (`<org>/<pkg>/<fn>[@rel]`). */
+function isCustomEnhancerTarget(raw: string): boolean {
+  if (!raw || raw.length > 256 || raw.includes("..")) return false
+  const at = raw.indexOf("@")
+  const base = at >= 0 ? raw.slice(0, at) : raw
+  const rel = at >= 0 ? raw.slice(at + 1) : null
+  if (rel !== null && !/^[A-Za-z0-9._+-]+$/.test(rel)) return false
+  const parts = base.split("/")
+  return (
+    parts.length === 3 &&
+    parts.every((seg) => seg.length > 0 && !/^\.+$/.test(seg) && /^[A-Za-z0-9._-]+$/.test(seg))
+  )
+}
+
 /** What it mentions has a box with nothing in it yet: then a rewrite can't say what it was written from, and no render would send it. */
 const readsUnmade = (asset: NodeRecord["asset"]) => (asset?.reads ?? []).some((read) => read.version == null && !read.key)
 
@@ -55,10 +69,19 @@ export function EnhancedPromptDrawer({
   })
 
   // The box's own choice as a render reads it (`EnhancerMode::parse_lenient`), else Settings'.
-  const own = String(store.valueOf(name, "rewriter") ?? "").trim().toLowerCase()
-  const skips = /^(off|raw|none)$/.test(own)
+  const own = String(store.valueOf(name, "rewriter") ?? "").trim()
+  const ownLower = own.toLowerCase()
+  const skips = /^(off|raw|none)$/.test(ownLower)
   const setting = settings?.prompt_enhancer || "qwen4"
-  const enhancerMode = skips ? "off" : /^(native|official)$/.test(own) ? "official" : /^(qwen-?4|auto|default)$/.test(own) ? "qwen4" : setting
+  const enhancerMode = skips
+    ? "off"
+    : /^(native|official)$/.test(ownLower)
+      ? "official"
+      : /^(qwen-?4|auto|default|(_\/)?prompt-enhancer\/enhance)$/.test(ownLower)
+        ? "qwen4"
+        : isCustomEnhancerTarget(own)
+          ? own
+          : setting
   const off = enhancerMode === "off"
   const tool = view.asset?.tool ?? null
   const models = JSON.stringify(store.valueOf(name, "models") ?? null)

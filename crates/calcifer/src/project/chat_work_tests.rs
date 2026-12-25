@@ -1,13 +1,13 @@
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc, time::Duration};
 
-use api::{calcifer::project::{By, History, WorkNow}, error::Error};
+use api::{calcifer::{On, project::{By, History, WorkAsks, WorkNow}}, error::Error, machine as v1};
 use serde_json::{Map, Value, json};
 
 use super::{
     Project, RunStatus, Walk, chat::{self, Did, Turn}, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_work,
-    folder::Version, functions, made_new, migrate_tests::build_test_api, plain_tests::rental,
+    folder::{Lock, Version}, functions, made_new, migrate_tests::build_test_api, plain_tests::{first_run, rental},
 };
-use crate::{api::Api, store::RunJournal as _};
+use crate::{api::Api, store::RunJournal as _, vlm::{ChatRequest, VlmBackend, complete_chat}};
 
 const IMAGE: &str = "qwen-image-2/image";
 
@@ -78,8 +78,9 @@ impl Chat {
         self.n += 1;
         let mut version = turn(self.n, u32::from(self.n), after, question);
         version.turn.as_mut().unwrap().functions = all().into_iter().map(str::to_owned).collect();
-        let key = sent(&self.project, version, false);
-        Walk::new(&self.api, &self.project).land(&key, &calling(calls)).unwrap();
+        // In one write: a walk going meanwhile takes away what's sent with no run of its own.
+        self.project.folder.act(|| Walk::new(&self.api, &self.project).land(&sent(&self.project, version, false), &calling(calls)).map(drop)).unwrap();
+        chat_work::go_on(&self.api, &self.project);
         id_of(self.n)
     }
 
@@ -103,8 +104,19 @@ impl Chat {
         });
     }
 
+    /// Run `number` is canceled.
+    async fn canceled(&self, number: u64) {
+        let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
+        self.till(|_| store.run_by_number(number).unwrap().is_some_and(|run| run.status == Some(RunStatus::Canceled))).await;
+    }
+
     fn turn(&self, answer: &str) -> Turn {
         self.project.folder.lock().unwrap().asset("chat").unwrap().by_id(answer).unwrap().turn.clone().unwrap()
+    }
+
+    /// What it waits for a person's yes to, if anything.
+    fn asked(&self) -> Option<WorkAsks> {
+        self.work().into_iter().find_map(|work| work.asks)
     }
 
     fn work(&self) -> Vec<WorkNow> {
@@ -135,6 +147,14 @@ async fn serve(api: &Arc<Api>, project: &Project) -> String {
     let routes = super::routes(api).with_state(api.clone());
     tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
     at
+}
+
+/// The project of a `Chat` that was closed, opened as Cozy starts again.
+async fn opened(root: tempfile::TempDir, http: reqwest::Client) -> Chat {
+    let api = build_test_api(root.path());
+    let project = api.projects.open(&api, &root.path().join("project")).unwrap();
+    let at = serve(&api, &project).await;
+    Chat { root, api, project, at, http, n: 1 }
 }
 
 fn calling(calls: &[(&str, Value)]) -> super::Run {
@@ -529,7 +549,7 @@ fn a_render_is_a_persons_to_agree_to() {
         let render = |names: &[&str]| [("render", json!({"names": names}))];
         chat.answers("Render them", &render(&["shot_1", "shot_2"]));
         chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
-        let asks = |chat: &Chat| json!(chat.work()[0].asks);
+        let asks = |chat: &Chat| json!(chat.asked());
         assert_eq!(asks(&chat), json!({"call": "call_0", "what": "render shot_1 and shot_2", "takes": {"shot_1": 1, "shot_2": 1}}));
         // It has no tool any more: a yes to both is asked again, of the one.
         chat.edits("shot_1", json!({"tool": ""})).await;
@@ -1042,6 +1062,261 @@ fn a_client_calls_them_too() {
         // Its render is its own to start.
         let (status, answer) = chat.calls("render", json!({"names": ["shot_2"], "takes": 2}), None).await;
         assert_eq!((status, &answer["said"], answer["renders"]["board"]["jobs"].as_array().map(Vec::len)), (200, &json!("Rendering shot_2"), Some(2)), "{answer}");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// Each way a project's saved walk can't be read, with a take of it on its way: the record is kept as it was saved, and the file its run then lands
+/// is kept too. The person is told, across a restart and a later render. Nothing is freed under that run, and a copy has none of it.
+#[test]
+fn a_saved_walk_that_cant_be_read_loses_no_picture() {
+    const MARK: &str = "UNREADABLE-HERE";
+    let kept = |dir: &std::path::Path| -> Option<Value> {
+        let db = super::db::open(&dir.join(super::db::DB)).unwrap();
+        let mut rows = db.prepare("SELECT value FROM meta WHERE key = 'walk_unread'").unwrap();
+        let text: Option<String> = rows.query_map([], |row| row.get(0)).unwrap().next().map(Result::unwrap);
+        text.map(|text| serde_json::from_str::<Value>(&text).unwrap()[1].clone())
+    };
+    let asked_on = |dir: &std::path::Path| -> BTreeSet<String> {
+        let db = super::db::open(&dir.join(super::db::DB)).unwrap();
+        let mut rows = db.prepare("SELECT digest FROM asked").unwrap();
+        rows.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    let told = async |at: &str| {
+        let state: Value = reqwest::get(at).await.unwrap().json().await.unwrap();
+        state["warnings"].as_array().into_iter().flatten().filter(|warning| warning["message"].as_str().unwrap().contains("couldn't read its record")).count()
+    };
+    let calcifer = tempfile::tempdir().unwrap();
+    super::bind_calcifer(calcifer.path()).unwrap();
+    deep(async move {
+        for broken in ["a chat's question", "the queued render", "the take on its way", "the whole text"] {
+            let mut chat = Chat::new().await;
+            make(&chat.api, &chat.project, json!({"name": "shot_3", "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": "<shot_1> at night"}})).await;
+            chat.answers("Render it", &[("render", json!({"names": ["shot_2"]}))]);
+            chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
+            let both = serde_json::from_value(json!({"names": ["shot_1", "shot_3"], "on": ["rental"], "no_enhance": true})).unwrap();
+            super::render(&chat.api, &chat.project.id, both).await.map_err(|refused| refused.0).unwrap();
+            chat.till(|chat| chat.project.folder.walk_now().unwrap().pending.values().any(|pending| pending.run > 0)).await;
+            let run = chat.project.folder.walk_now().unwrap().pending.values().next().unwrap().run;
+            assert_eq!(told(&chat.at).await, 0);
+            chat.api.down().await.unwrap();
+            let Chat { root, api, project, http, .. } = chat;
+            drop((api, project));
+
+            let dir = root.path().join("project");
+            let snapshots = asked_on(&dir);
+            assert!(!snapshots.is_empty() && kept(&dir).is_none());
+            let saved = {
+                let db = super::db::open(&dir.join(super::db::DB)).unwrap();
+                let text: String = db.query_row("SELECT record FROM walk WHERE id = 1", [], |row| row.get(0)).unwrap();
+                let mut record: Value = serde_json::from_str(&text).unwrap();
+                match broken {
+                    "a chat's question" => record["walk"]["works"][id_of(1)]["waits"]["for"]["yes"]["wants"]["of"] = json!([MARK]),
+                    "the queued render" => record["walk"]["asks"].as_array_mut().unwrap().iter_mut().for_each(|ask| ask["sent"] = json!(MARK)),
+                    "the take on its way" => record["pending"].as_object_mut().unwrap().values_mut().for_each(|pending| pending["version"]["number"] = json!(MARK)),
+                    _ => {}
+                }
+                let text = if broken == "the whole text" { format!("{text}{MARK}") } else { record.to_string() };
+                assert_eq!(db.execute("UPDATE walk SET record = ?1 WHERE id = 1", [&text]).unwrap(), 1);
+                text
+            };
+
+            // It opens, and its person renders another box, which writes the walk again; then Cozy restarts.
+            let chat = opened(root, http).await;
+            assert_eq!(told(&chat.at).await, 1, "{broken}");
+            let other = serde_json::from_value(json!({"names": ["shot_2"], "on": ["rental"], "no_enhance": true})).unwrap();
+            super::render(&chat.api, &chat.project.id, other).await.map_err(|refused| refused.0).unwrap();
+            let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
+            chat.till(|_| store.run_by_number(run + 1).unwrap().is_some()).await;
+            chat.api.down().await.unwrap();
+            let Chat { root, api, project, http, .. } = chat;
+            drop((api, project, store));
+            assert_eq!(kept(&dir), Some(json!([saved])), "{broken}");
+
+            let chat = opened(root, http).await;
+            let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
+            let row = store.run_by_number(run).unwrap().unwrap();
+            assert!(store.unsettled().unwrap().contains(&row.id) && !row.cancel_requested, "{broken}");
+
+            // The later render ends, and drops its own snapshot only.
+            assert_eq!(chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["shot_2"]})).await.0, 200);
+            chat.till(|chat| chat.project.folder.walk_now().unwrap().is_empty() && !*chat.project.walking.lock().unwrap()).await;
+            assert!(snapshots.is_subset(&asked_on(&dir)), "{broken}");
+
+            // A copy has its own id, and what the project was rendering isn't its own.
+            let copy = chat.root.path().join("copy");
+            assert!(std::process::Command::new("cp").arg("-a").args([&dir, &copy]).status().unwrap().success());
+            let copied = chat.api.projects.open(&chat.api, &copy).unwrap();
+            assert!(copied.id != chat.project.id && kept(&copy).is_none(), "{broken}");
+            assert_eq!(told(&serve(&chat.api, &copied).await).await, 0, "{broken}");
+
+            // Its run ends, and its file is owed until Calcifer lands it as `Calcifer::land` does.
+            let bytes = format!("the picture {broken}");
+            let digest = format!("sha256:{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)));
+            assert_eq!(chat.asks(reqwest::Method::POST, "reclaim", json!({"yes": true})).await.0, 409, "{broken}");
+            let (id, product) = (row.id.as_str(), json!({"output": "image", "index": 0, "rev": 1, "length": bytes.len(), "digest": digest, "media_type": "image/png"}));
+            assert!(store.mark_sent(id, "rental").unwrap());
+            store.accept(id, "rental", &serde_json::from_value(json!({"id": id, "number": 1, "state": "running"})).unwrap()).unwrap();
+            store.settle(id, &serde_json::from_value(json!({"status": "succeeded", "outputs": [product]})).unwrap(), 1).unwrap();
+            let (status, refused) = chat.asks(reqwest::Method::POST, "reclaim", json!({"yes": true})).await;
+            let label = api::calcifer::project::run_label(&chat.project.key(), run);
+            assert!(status == 409 && refused["error"]["message"].as_str().unwrap().contains(&label), "{broken}: {status} {refused}");
+            let lands = |dir: &std::path::Path| {
+                let dest = super::landing(dir).join(format!("{run}-image.png"));
+                std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                std::fs::write(&dest, &bytes).unwrap();
+                super::landed(dir, &super::Landed { run_id: &row.id, run, target: &row.target, output: "image", index: 0, digest: &digest, measured: None }, &dest).unwrap()
+            };
+            // Where the whole walk could be read, nothing keeps a file that no take of it is of.
+            assert!(!lands(&copy).0.exists(), "{broken}");
+            let (picture, unlisted) = lands(&dir);
+            store.exported(id, "image", 0, 1, &picture, Default::default()).unwrap();
+            // A walk that went on in memory as its record broke hears of its run's end.
+            let ended = super::Run { id: row.id.clone(), number: run, ..super::audit_tests::sample_run(RunStatus::Completed, None) };
+            Walk::new(&chat.api, &chat.project).arrived(&ended, None).unwrap();
+            assert!(picture.exists() && unlisted.is_none() && chat.project.folder.lock().unwrap().files.contains_key(&digest), "{broken}: {unlisted:?}");
+            assert_eq!((kept(&dir), told(&chat.at).await), (Some(json!([saved])), 1), "{broken}");
+
+            // Freeing up space is the person's to ask for: it counts the picture, then deletes it, and the record stays.
+            let (_, would) = chat.asks(reqwest::Method::POST, "reclaim", json!({})).await;
+            assert!(would["files"] == 1 && picture.exists(), "{broken}: {would}");
+            let (status, freed) = chat.asks(reqwest::Method::POST, "reclaim", json!({"yes": true})).await;
+            assert!(status == 200 && freed["files"] == 1 && !picture.exists(), "{broken}: {status} {freed}");
+            assert_eq!((kept(&dir), told(&chat.at).await), (Some(json!([saved])), 1), "{broken}");
+            chat.api.down().await.unwrap();
+        }
+    });
+}
+
+/// A person cancels the render its chat waits for: it ends at once, however far it had come, and the chat goes on.
+#[test]
+fn a_canceled_render_lets_its_chat_go_on() {
+    deep(async {
+        for rewriting in [false, true] {
+            let mut chat = Chat::new().await;
+            let answer = chat.answers("Render it", &[("render", json!({"names": ["shot_2"]}))]);
+            chat.till(|chat| chat.asked().is_some()).await;
+            let (status, now) = chat.says(json!({"say": "agree", "answer": answer, "asked": chat.asked()})).await;
+            assert_eq!(status, 200, "{now}");
+            // Its prompt is being rewritten, on a rental that has yet to start.
+            if rewriting {
+                let (target, _) = first_run(&chat.api, &chat.project).await;
+                assert!(target.contains("qwen4/ask"), "{target}");
+            }
+            let (status, canceled) = chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["shot_2"]})).await;
+            assert_eq!((status, &canceled["dropped"]), (200, &json!(["shot_2"])), "{canceled}");
+            chat.till(|chat| chat.went_on(&answer)).await;
+            let did = chat.turn(&answer).did["call_0"].clone();
+            assert!(did.failed && did.output == "shot_2 was canceled.", "{did:?}");
+            if rewriting {
+                chat.canceled(1).await;
+            }
+            chat.api.down().await.unwrap();
+        }
+    });
+}
+
+/// A cancel or a delete that couldn't be saved, another program writing the project's file, ends nothing: the render goes on until one is.
+#[test]
+fn a_cancel_that_isn_t_saved_leaves_its_render_going() {
+    deep(async {
+        let refused = async |method: reqwest::Method, path: &str, body: Value| {
+            let chat = Chat::new().await;
+            assert_eq!(chat.asks(reqwest::Method::POST, "runs", json!({"names": ["shot_2"], "on": ["rental"]})).await.0, 202);
+            first_run(&chat.api, &chat.project).await;
+            let other = rusqlite::Connection::open(chat.project.folder.db()).unwrap();
+            other.busy_timeout(Duration::from_secs(5)).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let (status, said) = chat.asks(method, path, body).await;
+            assert_eq!((status, &said["error"]["code"]), (503, &json!("file_held")), "{path}: {said}");
+            other.execute_batch("ROLLBACK").unwrap();
+            // Its machine ends the rewrite, and the render's own run is made.
+            let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
+            let rewrite = store.run_by_number(1).unwrap().unwrap().id;
+            store.place(rewrite.as_str(), "rental").unwrap();
+            store.mark_sent(rewrite.as_str(), "rental").unwrap();
+            let running = v1::RunState { id: rewrite.to_string(), number: 1, state: "running".into(), ..Default::default() };
+            store.accept(rewrite.as_str(), "rental", &running).unwrap();
+            chat.api.calcifer.ended_here(&rewrite, Ok(json!({"text": "The fox sleeps in the snow"})));
+            let made = || store.run_by_number(2).unwrap();
+            chat.till(|chat| made().is_some() || chat.project.folder.walk_now().unwrap().walk.asks.is_empty()).await;
+            let why = chat.project.jobs.board().ended.and_then(|ended| ended.error);
+            assert!(made().is_some_and(|run| run.target.contains("/image@") && run.status.is_none()), "{path}: the render ended: {why:?}");
+            assert_eq!(chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["shot_2"]})).await.0, 200);
+            chat.canceled(2).await;
+            chat.api.down().await.unwrap();
+        };
+        tokio::join!(refused(reqwest::Method::POST, "cancel", json!({"names": ["shot_2"]})), refused(reqwest::Method::DELETE, "assets/shot_2", json!({})));
+    });
+}
+
+/// What an answer calls for is read with the answer, never without it: that would be the work of one deleted since.
+#[test]
+fn an_answers_work_is_read_with_the_answer() {
+    deep(async {
+        let chat = Chat::new().await;
+        let (folder, id) = (&chat.project.folder, id_of(1));
+        let lands = |lock: &mut Lock| {
+            lock.asset_mut("chat", "text").versions.push(turn(1, 1, None, "Render it"));
+            lock.walk.works.insert(id.clone(), chat_work::Work { name: "chat".into(), target: Default::default(), waits: None });
+        };
+        let goes = |lock: &mut Lock| {
+            lock.asset_mut("chat", "text").versions.clear();
+            lock.walk.works.clear();
+        };
+        std::thread::scope(|threads| {
+            let writes = threads.spawn(|| for _ in 0..200 {
+                folder.update_lock(lands).unwrap();
+                folder.update_lock(goes).unwrap();
+            });
+            while !writes.is_finished() {
+                let lock = folder.lock().unwrap();
+                assert_eq!(lock.walk.works.contains_key(&id), lock.asset("chat").is_some_and(|held| held.by_id(&id).is_some()));
+            }
+        });
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// Two boxes rendered at once go to their machine together. One canceled as it waits for the other's rewrite is canceled as it goes.
+#[test]
+fn a_canceled_render_never_runs_with_its_group() {
+    deep(async {
+        let chat = Chat::new().await;
+        chat.edits("shot_1", json!({"fields": {"rewriter": "off"}})).await;
+        let post = |path: &'static str, body: Value| chat.asks(reqwest::Method::POST, path, body);
+        assert_eq!(post("runs", json!({"names": ["shot_1", "shot_2"], "on": ["rental"]})).await.0, 202);
+        let (first, _) = first_run(&chat.api, &chat.project).await;
+        chat.till(|chat| chat.project.folder.walk_now().unwrap().pending.values().any(|pending| pending.asset == "shot_1")).await;
+        assert_eq!(post("cancel", json!({"names": ["shot_1"]})).await.0, 200);
+        assert_eq!(post("cancel", json!({"names": ["shot_2"]})).await.0, 200);
+        // Where shot_2's quote came later, shot_1 went alone first, and shot_2 may have left before it sent anything.
+        for run in 1..=if first.contains("/image@") { 1 } else { 2 } {
+            chat.canceled(run).await;
+        }
+        chat.till(|chat| chat.project.folder.walk_now().unwrap().pending.is_empty()).await;
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// One that stops waiting for a rewrite just as its run is recorded leaves that run canceled, not queued with no one to follow it.
+#[test]
+fn a_run_no_one_waits_for_is_canceled_as_it_is_recorded() {
+    deep(async {
+        let chat = Chat::new().await;
+        let vlm = VlmBackend::resolve_with(&chat.api, Some(&chat.project.id), vec![On::Machine("rental".into())], String::new(), None).unwrap();
+        let ask = ChatRequest {
+            system: String::new(), user: "A fox".into(), plain: true, images: vec![], max_edge: None, max_tokens: 16, temperature: 0.0, top_p: None, top_k: None,
+            presence_penalty: None, thinking: false, stop: vec![], priority: Default::default(), allow_rent: false, cancel: None,
+        };
+        let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
+        let recorded = async { while store.run_by_number(1).unwrap().is_none() { tokio::task::yield_now().await } };
+        tokio::select! {
+            biased;
+            () = recorded => {}
+            said = complete_chat(&vlm, ask) => panic!("{said:?}"),
+        }
+        chat.canceled(1).await;
         chat.api.down().await.unwrap();
     });
 }

@@ -546,6 +546,27 @@ pub(crate) fn get_lease(conn: &Connection, id: &str) -> io::Result<Option<Artifa
     .map_err(failed)
 }
 
+/// Lists `(lease_id, actor)` rows whose lease id starts with `prefix` in this project's DB.
+pub(crate) fn list_leases_by_prefix(
+    conn: &Connection,
+    prefix: &str,
+) -> io::Result<Vec<(String, String)>> {
+    let mut stmt = conn
+        .prepare("SELECT id, actor FROM artifact_leases")
+        .map_err(failed)?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(failed)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, actor) = row.map_err(failed)?;
+        if id.starts_with(prefix) {
+            out.push((id, actor));
+        }
+    }
+    Ok(out)
+}
+
 /// Extends an unexpired per-project artifact lease `id` owned by `actor`.
 pub(crate) fn extend_lease(
     conn: &mut Connection,

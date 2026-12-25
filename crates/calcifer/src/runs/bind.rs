@@ -201,10 +201,15 @@ impl Bound {
     /// The payload's JSON: its fields sorted, whatever order they came in, and each value as it was given. A language model reads
     /// a schema's and a function's properties in their own order, and answers in it.
     pub(crate) fn json(&self) -> api::machine::Json {
-        let mut fields = self.payload.clone();
-        fields.sort_keys();
-        api::machine::Json::parse(Value::Object(fields).to_string()).expect("a payload is JSON")
+        json_object(&self.payload)
     }
+}
+
+/// Top-level-sorted JSON for an object map, preserving inner property order.
+pub(crate) fn json_object(map: &Map<String, Value>) -> api::machine::Json {
+    let mut fields = map.clone();
+    fields.sort_keys();
+    api::machine::Json::parse(Value::Object(fields).to_string()).expect("a payload is JSON")
 }
 
 /// A warm run's model choices: `model.<slot>=`, `--lora` and a conversion's input model. It
@@ -2108,7 +2113,11 @@ fn validate_with_dropped(
                     problems.push(msg);
                 }
             }
-            _ => unknown_top.push(name.clone()),
+            _ => {
+                if !callable.request.open {
+                    unknown_top.push(name.clone());
+                }
+            }
         }
     }
     for field in &callable.request.fields {

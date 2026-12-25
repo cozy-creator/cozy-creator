@@ -106,7 +106,6 @@ crates/cli/src/calcifer_client.rs | Client::wait_while_live | elapsed_cmp | dyn 
 crates/cli/src/calcifer_client.rs | Client::wait_while_live#2 | elapsed_cmp | dyn | n | progress report cadence while waiting for live Calcifer process
 crates/cli/src/calcifer_client.rs | Events::next | tokio::timeout | dyn | b | caller-specified wait bound on CLI event stream
 crates/cli/src/calcifer_client.rs | LogFollow::next | tokio::timeout | dyn | b | caller-specified wait bound on CLI log follow stream
-crates/cli/src/calcifer_client.rs | WorkflowEvents::next | tokio::timeout | dyn | b | SSE keepalive silence bound on CLI workflow event stream reconnect
 crates/cli/src/doctor.rs | silence | elapsed_cmp | dyn | n | doctor diagnostic silence measurement
 crates/cli/src/machine/end.rs | ended | tokio::sleep_until | dyn | n | poll cadence waiting for machine shutdown confirmation
 crates/cli/src/node/mod.rs | fetch_tool_expert | tokio::timeout | 2s | a | single-call best-effort tool expert fetch with fallback
@@ -201,7 +200,6 @@ crates/engine/src/service.rs | Service::reclaim_loop | elapsed_cmp | SWEEP_EVERY
 crates/engine/src/stage.rs | Stage::resident | elapsed_cmp | dyn | n | staging status progress reporting cadence
 crates/engine/src/stop.rs | Stop::sleep | wait_timeout_while | pause | n | interruptible sleep helper waking immediately on Stop
 crates/engine/src/vault_store.rs | VaultStore::open | busy_timeout | 30s | a | per-statement SQLite busy_timeout for vault store
-crates/engine/src/workflows.rs | WorkflowManager::launch_with_dispatcher | instant_deadline | dyn | b | optional caller-specified workflow timeout_s deadline
 crates/platform/src/contain/scope.rs | end_members | elapsed_cmp | dyn | e | TERM-to-KILL / D-state stillness window after deciding to end scope
 crates/platform/src/contain/scope.rs | wait_empty | elapsed_cmp | SAMPLE | n | sampling cadence while monitoring exiting scope members
 crates/platform/src/contain/scope.rs | wait_empty#2 | elapsed_cmp | dyn | e | D-state stillness confirmation window (platform::contain::STALL)
