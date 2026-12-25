@@ -1,0 +1,229 @@
+# Throwaway: #5705's head for one run on a card. Never merged.
+on:
+  push:
+    branches: [claude/cr-538-probe]
+name: cr-538-card
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    name: kernel sm120
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:13.2.0-devel-rockylinux8@sha256:3fd901e4420f5a65ed2540677501b96b1d66488220378898416a3b4b635cb8fe
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        persist-credentials: false
+        ref: e74a3e3895ff6028c51316bc8a762c37899798bf
+    - name: Install gcc 13, CMake, Ninja, and Rust toolchain for codegen
+      run: |
+        set -euo pipefail
+        dnf install -y --enablerepo=powertools gcc-toolset-13-gcc-c++ cmake ninja-build xz
+        echo /opt/rh/gcc-toolset-13/root/usr/bin >> "$GITHUB_PATH"
+        toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+        if ! command -v rustup >/dev/null 2>&1; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        else
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+        fi
+      shell: bash
+    - id: kernel-repos-cache
+      name: Cache pinned kernel repositories (CUTLASS, comfy-kitchen, cudnn-frontend, llama.cpp, cuDNN 9 headers)
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+      with:
+        key: kernel-repos-linux-x86_64-probe
+        path: |
+          third_party/cutlass
+          third_party/comfy-kitchen
+          third_party/cudnn-frontend
+          third_party/llama.cpp
+          third_party/cudnn-include
+    - if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+      name: Checkout pinned NVIDIA CUTLASS
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        fetch-depth: 1
+        path: third_party/cutlass
+        persist-credentials: false
+        ref: 0383f97e16189dd5872503395e2f9be7dcf26c3f
+        repository: NVIDIA/cutlass
+    - if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+      name: Checkout pinned Comfy-Org comfy-kitchen
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        fetch-depth: 1
+        path: third_party/comfy-kitchen
+        persist-credentials: false
+        ref: ab8e3cb3656344814806ef58622389ffbe0dbedf
+        repository: Comfy-Org/comfy-kitchen
+    - if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+      name: Checkout pinned NVIDIA cudnn-frontend
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        fetch-depth: 1
+        path: third_party/cudnn-frontend
+        persist-credentials: false
+        ref: 9fcfa0e86cff618778fcfb9eb0e96b541dcf2cef
+        repository: NVIDIA/cudnn-frontend
+    - if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+      name: Checkout pinned ggml-org llama.cpp
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        fetch-depth: 1
+        path: third_party/llama.cpp
+        persist-credentials: false
+        ref: 6790357d4f99d81e3ead72b4e7f64e33467d6066
+        repository: ggml-org/llama.cpp
+    - env:
+        ARCH_SLUG: linux-x86_64
+      if: ${{ steps.kernel-repos-cache.outputs.cache-hit != 'true' }}
+      name: Fetch SHA-256 verified cuDNN 9 headers (from TOOLCHAIN-PINS.toml)
+      run: |
+        set -euo pipefail
+        toml_get() {
+          awk -v sec="[$2]" -v k="$3" '
+            /^[[:space:]]*\[/ {
+              line = $0
+              sub(/^[[:space:]]+/, "", line)
+              sub(/[[:space:]]*(#.*)?$/, "", line)
+              in_sec = (line == sec)
+              next
+            }
+            in_sec && $0 ~ "^[[:space:]]*" k "[[:space:]]*=" {
+              val = $0
+              sub(/^[^=]*=[[:space:]]*"/, "", val)
+              sub(/".*$/, "", val)
+              print val
+              exit
+            }
+          ' "$1"
+        }
+        url="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml "cuda_runtime.$ARCH_SLUG" cudnn_url)"
+        expected_sha="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml "cuda_runtime.$ARCH_SLUG" cudnn_sha256)"
+        [ -n "$url" ] && [ -n "$expected_sha" ] || { echo "::error::missing [cuda_runtime.$ARCH_SLUG] cuDNN pin in TOOLCHAIN-PINS.toml"; exit 1; }
+        tmp="$(mktemp -d)"
+        trap 'rm -rf "$tmp"' EXIT
+        curl -fsSL --retry 5 --retry-connrefused -o "$tmp/cudnn.tar.xz" "$url"
+        echo "$expected_sha  $tmp/cudnn.tar.xz" | sha256sum --check --strict -
+        tar -xJf "$tmp/cudnn.tar.xz" -C "$tmp" --wildcards '*/include/*'
+        rm -rf third_party/cudnn-include
+        mkdir -p third_party/cudnn-include
+        cp "$tmp"/cudnn-*/include/*.h third_party/cudnn-include/
+        test -f third_party/cudnn-include/cudnn.h
+      shell: bash
+    - env:
+        ARCH_SLUG: linux-x86_64
+        HASH12: 85406b45d49b
+        SM: '120'
+        STRASSEN_BUILD_JOBS: '2'
+        TARGET: x86_64-unknown-linux-gnu
+      name: Build per-SM Linux CUDA sidecar (CMake + Ninja + POST_BUILD verify_sidecar)
+      run: |
+        set -euo pipefail
+        nvcc --version
+        cmake --version
+        ninja --version
+        repo_root="$PWD"
+        rm -rf dist
+        mkdir -p dist
+
+        local_name="libstrassen_kernels_sm${SM}.so"
+        asset_name="libstrassen_kernels_sm${SM}-${ARCH_SLUG}-${HASH12}.so"
+        arch="${ARCH_SLUG#linux-}"
+
+        (
+          cd crates/strassen-kernels
+          cmake --preset "sm${SM}" \
+            -DCUTLASS_DIR="$repo_root/third_party/cutlass" \
+            -DCOMFY_KITCHEN_DIR="$repo_root/third_party/comfy-kitchen" \
+            -DCUDNN_FRONTEND_DIR="$repo_root/third_party/cudnn-frontend" \
+            -DCUDNN_INCLUDE_DIR="$repo_root/third_party/cudnn-include" \
+            -DSTRASSEN_LLAMA_CPP_DIR="$repo_root/third_party/llama.cpp"
+          cmake --build --preset "sm${SM}" --parallel "${STRASSEN_BUILD_JOBS}" -- -k 0
+        )
+        cp "crates/strassen-kernels/build/sm${SM}/${local_name}" "dist/${asset_name}"
+        chmod 0755 "dist/${asset_name}"
+        ldd "dist/${asset_name}" || true
+        crates/strassen-kernels/scripts/check_linux_floor.sh "dist/${asset_name}"
+
+        # Keep kernel sidecars free of bundled NVRTC artifacts or link-time libnvrtc deps
+        # (zero DT_NEEDED libcudnn/libnvrtc is also enforced by verify_sidecar.cmake).
+        if find dist -maxdepth 2 -iname '*nvrtc*' | grep -q .; then
+          echo "::error::unexpected NVRTC artifact found in dist/"
+          exit 1
+        fi
+        if readelf -d "dist/${asset_name}" | grep -iE 'libnvrtc'; then
+          echo "::error::dist/${asset_name} has forbidden DT_NEEDED dependency on libnvrtc"
+          exit 1
+        fi
+
+        digest="$(sha256sum "dist/${asset_name}" | awk '{print tolower($1)}')"
+        printf '%s  %s\n' "$digest" "$asset_name" > "dist/${asset_name}.sha256"
+        printf '%s|%s|%s|%s|%s|%s|%s\n' \
+          "$TARGET" "linux" "$arch" "sm${SM}" "$local_name" "$asset_name" "$digest" > dist/pin.meta
+      shell: bash
+    - name: Upload Linux per-SM kernel unit artifact
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        if-no-files-found: error
+        name: kernel-sm120
+        path: dist/
+        retention-days: 3
+  pins:
+    needs:
+    - build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      with:
+        ref: e74a3e3895ff6028c51316bc8a762c37899798bf
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: kernel-sm120
+        path: libs
+    - run: |-
+        set -euo pipefail
+        mkdir -p card && cp libs/*.so card/
+        bash crates/strassen-kernels/scripts/bundle_cuda_runtime.sh linux-x86_64 card/cuda-runtime-linux-x86_64-85406b45d49b.tar.gz
+        h=$(bash scripts/kernel-input-hash.sh | grep -oE "[0-9a-f]{64}" | tail -1); test "${h:0:12}" = 85406b45d49b
+        curl -fsSL -o old.toml https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-f4d535c87a87/KERNEL-PINS-f4d535c87a87.toml
+        K=$(sha256sum card/*.so | cut -c1-64) R=$(sha256sum card/*.tar.gz | cut -c1-64)
+        mkdir -p out && awk -v h="$h" -v k="$K" -v r="$R" -v n=85406b45d49b '
+          /^kernel_input_hash/ { print "kernel_input_hash = \"" h "\""; next }
+          /^sm = /   { mine = ($0 ~ /sm120|cuda-runtime/); sha = ($0 ~ /sm120/) ? k : r }
+          mine && /^sha256 = / { print "sha256 = \"" sha "\""; next }
+          mine && /^(asset_name|url) = / { gsub(/f4d535c87a87/, n) }
+          { print }' old.toml > out/kernel-pins.toml
+        diff old.toml out/kernel-pins.toml || true
+        cp out/kernel-pins.toml card/; ls -l card; sha256sum card/*
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: kernel-pins-cr538
+        path: out/kernel-pins.toml
+        if-no-files-found: error
+        retention-days: 5
+        compression-level: 0
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: card-cr538-libs
+        path: card/
+        if-no-files-found: error
+        retention-days: 5
+        compression-level: 0
+  cozy:
+    needs:
+    - pins
+    uses: ./.github/workflows/dev-build.yaml
+    with:
+      ref: e74a3e3895ff6028c51316bc8a762c37899798bf
+      build: cozy
+      profile: rc-dev
+      kernel_pins_artifact: kernel-pins-cr538
+      kernel_pins_platform_set: linux-x86_64
