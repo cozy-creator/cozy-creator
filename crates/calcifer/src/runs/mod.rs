@@ -2395,20 +2395,25 @@ pub(crate) mod tests {
                     assert!(status.is_success(), "{said}");
                     said
                 };
-                let show = async |run: &str| client.get(format!("{runs}/{run}")).send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+                let waits = async |run: &str, what: &str| loop {
+                    let shown: serde_json::Value = client.get(format!("{runs}/{run}")).send().await.unwrap().json().await.unwrap();
+                    if shown["waiting"] == what {
+                        break shown;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                };
                 let said = tokio::time::timeout(std::time::Duration::from_secs(60), ask()).await.expect("no answer before its rewrite");
                 assert!(said["notes"].to_string().contains("Its prompt is rewritten first"), "{said}");
                 let run = said["run"]["id"].as_str().unwrap().to_owned();
                 let listed: serde_json::Value = client.get(&runs).send().await.unwrap().json().await.unwrap();
                 assert_eq!(listed["runs"].as_array().unwrap().iter().map(|run| run["id"].as_str().unwrap()).collect::<Vec<_>>(), [&run], "{listed}");
-                assert_eq!(show(&run).await["waiting"], "waiting for rental to start up");
+                waits(&run, "waiting for rental to start up").await;
 
                 up(&api, dir.path(), "rental");
                 let store = crate::store::RunStore::Project(api.projects.store(&api, &id).await.unwrap());
                 let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
                 assert_eq!((rewrite.machine.as_deref(), rewrite.pinned), (Some("rental"), true));
-                let shown = show(&run).await;
-                assert_eq!((&shown["status"], &shown["waiting"]), (&"queued".into(), &"waiting for its prompt to be rewritten".into()));
+                assert_eq!(waits(&run, "waiting for its prompt to be rewritten").await["status"], "queued");
                 let again = ask().await;
                 assert_eq!((again["run"]["id"].as_str(), &again["replay"]), (Some(run.as_str()), &true.into()));
 
