@@ -3,6 +3,7 @@
 //! local file goes to the machine as the run's input. A Hub checkpoint uploads no weight: the Hub
 //! records it as a checkpoint of another model (`checkpoints`).
 use std::{
+    collections::BTreeMap,
     io::Read as _,
     path::{Path, PathBuf},
     sync::Arc,

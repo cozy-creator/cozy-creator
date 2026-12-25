@@ -37,11 +37,12 @@ use strassen::exec::{HardwareBudget, LiveBackendConfig, LiveExecBackend, PinnedD
 use strassen::prelude::{DType, TensorDesc};
 use strassen_model::native_llm::{
     LlmArchProbe, MountedNativeLlm, cozytensors_uses_ggml_encoding, find_sibling_mmproj_gguf,
-    global_llm_arch_by_id, inspect_cozytensors_te_arch, inspect_gguf_te_arch,
+    global_llm_arch_by_id, inspect_cozytensors_te_arch, inspect_gguf_te_arch, no_llm_loader,
     mount_cozytensors_llm_into_store, mount_gguf_llm_into_store,
 };
 use strassen_model::{
     ModelError, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncoderService,
+    with_global_llm_arch_registry,
 };
 use tensorfs::store::Checkpoint;
 
@@ -204,6 +205,14 @@ impl ResolvedNativeTeSource {
         match self {
             Self::Cozytensors { component, .. } => component.as_deref().unwrap_or("default"),
             Self::GgufFile { .. } => "gguf",
+        }
+    }
+
+    /// The component as its model names it.
+    fn component_name(&self) -> &str {
+        match self {
+            Self::Cozytensors { component: Some(name), .. } => name,
+            _ => "text_encoder",
         }
     }
 
@@ -456,22 +465,22 @@ pub fn evaluate_native_te_eligibility_with_predicate(
             R::UnsupportedArchitecture,
             format!("architecture `{arch_id}` is not enabled as a native text encoder"),
         ),
-        Ok(LlmArchProbe::Unregistered(tag)) => unavailable(
-            R::UnsupportedArchitecture,
-            format!("unregistered text encoder architecture {tag:?}"),
-        ),
+        Ok(LlmArchProbe::Unregistered(tag)) => {
+            let why = with_global_llm_arch_registry(|registry| no_llm_loader(registry, source.component_name(), &tag));
+            unavailable(R::UnsupportedArchitecture, why)
+        }
         Err(Error::Unsupported(detail)) => unavailable(R::UnsupportedCheckpointFormat, detail),
         Err(err) => unavailable(R::NativeLoadUnsupported, err.to_string()),
     }
 }
 
 /// Refuse, from metadata alone (zero weight reads, zero GPU work), a binding no native text
-/// encoder can serve on this build. `Engine::has_ggml_kernels()` needs a live engine and is re-checked at
-/// encode time.
+/// encoder can serve on this build, in words for whoever asked. `Engine::has_ggml_kernels()` needs a live engine and is
+/// re-checked at encode time.
 pub fn check_te_binding_servable(
     binding: &TeBinding,
     bound_checkpoints: &[(&str, &Arc<Checkpoint>)],
-) -> std::result::Result<(), LlmUnavailable> {
+) -> std::result::Result<(), String> {
     let gpu_build = cfg!(feature = "cuda");
     let source = resolve_native_te_source(binding, bound_checkpoints);
     match evaluate_native_te_eligibility_with_env(
@@ -490,7 +499,11 @@ pub fn check_te_binding_servable(
                 "{}",
                 LlmUnavailable
             );
-            Err(LlmUnavailable)
+            let model = binding.model_name.as_ref().map(|name| format!("{name}: ")).unwrap_or_default();
+            Err(match reason {
+                NativeTeUnavailableReason::UnsupportedArchitecture => format!("{model}{detail}"),
+                _ => LlmUnavailable.to_string(),
+            })
         }
     }
 }
@@ -2913,7 +2926,8 @@ mod tests {
             snapshot: gguf_gemma4,
             ..TeBinding::default()
         };
-        assert_eq!(check_te_binding_servable(&binding, &[]), Err(LlmUnavailable));
+        let refused = check_te_binding_servable(&binding, &[]).unwrap_err();
+        assert!(cfg!(not(feature = "cuda")) || refused.contains("gemma4"), "{refused}");
     }
 
     #[test]

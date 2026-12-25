@@ -691,6 +691,18 @@ fn first_location(tensor: &Tensor) -> (u64, u64) {
         .map_or((u64::MAX, u64::MAX), |(_, at)| (at.chunk, at.offset))
 }
 
+/// A `cozytensors/2` adapter on a `cozytensors/1` base: no view holds both. `published::outdated` says what to do about the base.
+#[derive(Debug)]
+pub(crate) struct OldBase;
+
+impl std::fmt::Display for OldBase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the base is cozytensors/1, and its adapter is cozytensors/2")
+    }
+}
+
+impl std::error::Error for OldBase {}
+
 /// The view's header: each take's tensor as its source header has it, renamed, its parts in the
 /// source's own chunks. Every source's chunks that a take touches keep their order (a range runs
 /// on into the next chunk); no byte is read. The base's components, its pipeline and metadata
@@ -723,6 +735,9 @@ fn by_reference(
     if base.is_v2() {
         metadata.remove("native_quantization");
         return by_reference_v2(sources, takes, tensors, adapted, graph, extra_assets, metadata);
+    }
+    if sources.iter().any(|source| source.is_v2()) {
+        return Err(io::Error::other(OldBase));
     }
 
     let mut touched = vec![BTreeSet::new(); sources.len()];

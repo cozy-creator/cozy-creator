@@ -460,7 +460,7 @@ mod enabled {
         use std::path::PathBuf;
 
         use tempfile::tempdir;
-        use tensorfs::format::{Body, ClassRef, Dtype, Encoding, Value};
+        use tensorfs::format::{Body, ClassRef, Dtype, Encoding, Provenance, Value};
         use tensorfs::{Client, Config, Open, Selection};
         use tensorfs_tools::{open_writer, quantization_implementation, WriterOptions};
 

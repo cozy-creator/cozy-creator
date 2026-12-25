@@ -2534,6 +2534,24 @@ fn make_source(
     Ok(made(header, warnings))
 }
 
+/// Why nothing new is made from `model`, whose `header` is `cozytensors/1`, and what to do about it: its owner imports it again; a
+/// Hub model is converted there.
+pub(crate) fn outdated(store: &Store, header: &ObjectRef, model: &str) -> String {
+    let Some(name) = model.strip_prefix("local/").or(Some(model).filter(|m| m.is_empty())) else {
+        return format!("{model} is still being converted on the Hub, and this works once that's done.");
+    };
+    let read = store.read(header).ok().and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).ok());
+    let noun = if read.as_ref().and_then(tensorfs_tools::family::Facts::of).is_some_and(|facts| facts.lora) { "lora" } else { "model" };
+    let source = (read.as_ref()).and_then(|h| h.metadata.get("source")?.as_str().map(str::to_owned));
+    match name {
+        "" => format!("The checkpoint {} was made by an earlier version of Cozy. Make it again, then run this again.", header.id()),
+        // Made for the run that named its source, which imports it again by itself.
+        made if made.starts_with("source-") => format!("{} was imported by an earlier version of Cozy. Run this again with its source.", source.as_deref().unwrap_or(model)),
+        _ => format!("{model} was imported by an earlier version of Cozy. Import it again, then run this again: cozy {noun} install {} {model}",
+            source.as_deref().unwrap_or("<its source>")),
+    }
+}
+
 /// The reader a request with no sign-in reads as: public content only.
 const PUBLIC: &str = "*";
 
@@ -3408,8 +3426,10 @@ fn apply_adapters(
     // waited behind its LoRA'd base's pull (cl-1077). One the base lacks is `prepare_root`'s to refuse, by name.
     let base = object(&grant.manifest)?;
     // The view is composed by reference and kept in memory, never written; Load sends its bytes.
-    let composed = crate::adapter::compose(store, &base, &selections)
-        .map_err(|e| ("model_adapter_refused", e.to_string()))?;
+    let composed = crate::adapter::compose(store, &base, &selections).map_err(|e| match e.get_ref() {
+        Some(old) if old.is::<crate::adapter::OldBase>() => ("model_outdated", outdated(store, &base, &grant.model)),
+        _ => ("model_adapter_refused", e.to_string()),
+    })?;
     // The run's record names the base model and what each LoRA adapts (`Plan::models`).
     let adapters = (names.iter().zip(&selections).zip(&composed.adapted).zip(&composed.layers))
         .map(|(((name, selection), components), layers)| crate::gpu_service::Applied {
