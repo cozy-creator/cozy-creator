@@ -382,7 +382,7 @@ impl Host {
 
     /// As `submit`, of a run its key says all of: another sent under it meanwhile, to whichever machine, is the same one.
     pub(crate) async fn submit_same(&self, key: &str, run: SubmitRun) -> Result<Run, Error> {
-        Ok(self.api.calcifer.submit_under(key, key, run, crate::store::Task::None).await.map_err(refused)?.run)
+        Ok(self.api.calcifer.submit_under(key, key, run, crate::store::Task::None, None).await.map_err(refused)?.run)
     }
 
     /// Runs a turn of its walk sends `on` one machine: they go together (`Together`).
