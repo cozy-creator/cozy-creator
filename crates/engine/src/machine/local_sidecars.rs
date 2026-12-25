@@ -1096,10 +1096,14 @@ fn put_cuda_runtime(staged: &Path, package: &Path) -> io::Result<()> {
     Ok(platform::durable::sync_dir(package.parent().unwrap_or(package))?)
 }
 
+fn has_cuda_runtime(dirs: &SidecarDirs, target: &str, digest: &str) -> bool {
+    dirs.cuda_runtimes.iter().any(|place| missing_cuda_libs(&place.join(digest), target).is_empty())
+}
+
 /// Removes what no start needs, under the sidecars lock: a package that was never finished, and once `pin`'s is here each other one that
 /// no engine uses. So the first start after an update keeps the earlier one, in case the update is taken back.
 fn tidy_cuda_runtimes(dirs: &SidecarDirs, target: &str, pin: Option<&str>) {
-    let ours = pin.filter(|pin| dirs.cuda_runtimes.iter().any(|place| missing_cuda_libs(&place.join(pin), target).is_empty()));
+    let ours = pin.filter(|pin| has_cuda_runtime(dirs, target, pin));
     for entry in fs::read_dir(&dirs.cuda_runtimes[0]).into_iter().flatten().flatten() {
         let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
         let unfinished = name.starts_with('.');
@@ -1115,13 +1119,23 @@ fn tidy_cuda_runtimes(dirs: &SidecarDirs, target: &str, pin: Option<&str>) {
     }
 }
 
+/// What becomes of the package beside this version's kernels, which look there first.
+#[derive(Clone, Copy, PartialEq)]
+enum Flat {
+    Stays,
+    /// One that moves now stays until the next start, so an update that is taken back finds it. One in part goes at once.
+    GoesNext,
+    Goes,
+}
+
 /// Up to 25 December 2026 a package's files lay beside each version's kernels, and one with its digest came last. A whole one gets its
-/// folder here, as links, so nothing is copied or fetched. With `remove` this version's files go then: its kernels look beside themselves first.
-fn move_flat_cuda_runtime(dirs: &SidecarDirs, target: &str, pin: Option<&str>, remove: bool) {
+/// folder here, as links where that's possible, and is never fetched again.
+fn move_flat_cuda_runtime(dirs: &SidecarDirs, target: &str, pin: Option<&str>, flat: Flat) {
     let nvidias = |name: &str| release::classify_strassen_file(name, true).is_ok() && release::classify_strassen_file(name, false).is_err();
     // Backups only stay from a replacement that was killed: then the files are of two packages.
     let backup = |name: &str| name.strip_prefix('.').and_then(|name| name.split_once(".prev-")).is_some_and(|(name, _)| nvidias(name));
     let place = &dirs.cuda_runtimes[0];
+    let settled = pin.is_some_and(|pin| has_cuda_runtime(dirs, target, pin));
     let versions = place.parent().and_then(|versions| fs::read_dir(versions).ok()).into_iter().flatten().flatten().map(|entry| entry.path());
     for from in std::iter::once(dirs.lib_dir.clone()).chain(versions.filter(|version| *version != dirs.lib_dir)) {
         let ours = from == dirs.lib_dir;
@@ -1130,26 +1144,39 @@ fn move_flat_cuda_runtime(dirs: &SidecarDirs, target: &str, pin: Option<&str>, r
         let stamp = from.join(".cuda-runtime.sha256");
         let digest = fs::read_to_string(&stamp).unwrap_or_default().trim().to_owned();
         let whole = is_valid_sha256_hex(&digest) && backups.is_empty() && missing_cuda_libs(&from, target).is_empty();
-        let wanted = ours || pin == Some(&digest) || cuda_runtime(dirs, target, None).is_none();
+        let wanted = !settled && (ours || pin == Some(&digest) || cuda_runtime(dirs, target, None).is_none());
         let package = place.join(&digest);
+        let mut goes = ours && flat != Flat::Stays;
         if whole && wanted && !package.exists() {
             let moved = create_staging_dir(place, ".new").map_err(io::Error::other).and_then(|staged| {
                 let _cleanup = StagingCleanup(staged.clone());
-                files.iter().try_for_each(|name| fs::hard_link(from.join(name), staged.join(name)))?;
+                files.iter().try_for_each(|name| link_or_copy(&from.join(name), &staged.join(name)))?;
                 put_cuda_runtime(&staged, &package)
             });
             if let Err(err) = moved {
                 tracing::warn!(target: crate::config::MACHINE, "NVIDIA's libraries can't move to {}: {err}", package.display());
                 continue;
             }
+            goes &= flat == Flat::Goes;
         }
-        if remove && ours {
+        if goes {
             for name in files.iter().chain(&backups) {
                 let _ = fs::remove_file(from.join(name));
             }
             let _ = fs::remove_file(stamp);
         }
     }
+}
+
+fn link_or_copy(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to).or_else(|_| match fs::read_link(from) {
+        Ok(target) => Ok(platform::durable::symlink(&target, to)?),
+        Err(_) => {
+            let mut file = fs::File::create_new(to)?;
+            io::copy(&mut fs::File::open(from)?, &mut file)?;
+            file.sync_all()
+        }
+    })
 }
 
 /// Resolves writable install directories plus read-only search directories for this host.
@@ -1368,8 +1395,9 @@ pub(crate) fn ensure_on_boot(
     let staging_parent = staging_parent(home, &pins);
     let pin = cuda_runtime_pin(&pins, release::TARGET).map(|pin| pin.sha256.as_str());
     tidy_cuda_runtimes(&dirs, release::TARGET, pin);
-    // A build without pins can't fetch them again.
-    move_flat_cuda_runtime(&dirs, release::TARGET, pin, pin.is_some());
+    // A build without pins can't fetch them again. A rental's folder is in the loader's path for every program there.
+    let flat = if pin.is_none() { Flat::Stays } else if rental { Flat::Goes } else { Flat::GoesNext };
+    move_flat_cuda_runtime(&dirs, release::TARGET, pin, flat);
     let download_url_override = ::api::env::environment()
         .get("COZY_DOWNLOAD_URL")
         .map(String::as_str);
@@ -1604,7 +1632,7 @@ fn provision_local_blocking(
     let pins = current_pins_report();
     tidy_cuda_runtimes(&dirs, release::TARGET, None);
     // An engine from before the move may still use them there.
-    move_flat_cuda_runtime(&dirs, release::TARGET, cuda_runtime_pin(&pins, release::TARGET).map(|pin| pin.sha256.as_str()), false);
+    move_flat_cuda_runtime(&dirs, release::TARGET, cuda_runtime_pin(&pins, release::TARGET).map(|pin| pin.sha256.as_str()), Flat::Stays);
     let completeness = check_completeness(&dirs, release::TARGET, &backend);
     let replace_runtime = opts.force || is_earlier_cuda_runtime(&dirs, release::TARGET, &pins);
     if completeness.is_complete() && !replace_runtime {
@@ -2503,14 +2531,18 @@ mod tests {
 
     /// What a start does for NVIDIA's libraries, with a package whose files all hold `says`.
     fn start_with(dirs: &SidecarDirs, says: &str, force: bool, transport: &MockTransport) -> KernelPinsReport {
+        start_as(Flat::GoesNext, dirs, says, force, transport)
+    }
+
+    fn start_as(flat: Flat, dirs: &SidecarDirs, says: &str, force: bool, transport: &MockTransport) -> KernelPinsReport {
         let target = "x86_64-unknown-linux-gnu";
         let files = CUDA_FILES.map(|name| (name, says.as_bytes()));
         let bundle = make_zip(&files);
         let pins = runtime_pins(target, RUNTIME_URL, sha256_bytes(&bundle));
         transport.set_blob(RUNTIME_URL, bundle);
         tidy_cuda_runtimes(dirs, target, Some(&pins.pins[0].sha256));
-        move_flat_cuda_runtime(dirs, target, Some(&pins.pins[0].sha256), true);
-        let staging = dirs.lib_dir.with_file_name("staging");
+        move_flat_cuda_runtime(dirs, target, Some(&pins.pins[0].sha256), flat);
+        let staging = dirs.cuda_runtimes[0].with_file_name("staging");
         provision_cuda_runtime(target, &pins, force, None, false, dirs, &staging, transport, |_, _| Ok(())).unwrap();
         pins
     }
@@ -2529,20 +2561,21 @@ mod tests {
         names
     }
 
-    /// Killed before each change it makes to the disk, on a computer with none, with an earlier one and with one beside the kernels:
-    /// the next start has a whole package, and nothing else is left.
+    /// Killed before each change it makes to the disk, on a computer with none, with an earlier one and with one beside the kernels,
+    /// on a rental also on another disk: the next start has a whole package, and nothing else is left.
     #[cfg(target_os = "linux")]
     #[ignore = "needs strace"]
     #[test]
     fn a_package_is_whole_wherever_its_install_is_killed() {
         let changes = ["openat", "write", "copy_file_range", "rename", "renameat2", "linkat", "symlinkat", "mkdir", "unlink", "unlinkat", "rmdir", "fsync"];
-        for (before, change) in ["none", "earlier", "flat"].into_iter().flat_map(|before| changes.map(|change| (before, change))) {
+        for (before, change) in ["none", "earlier", "flat", "rental"].into_iter().flat_map(|before| changes.map(|change| (before, change))) {
             for nth in 1.. {
-                let tmp = tempfile::tempdir().unwrap();
-                let dirs = version(tmp.path(), "own");
+                let (tmp, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir_in("/dev/shm").unwrap());
+                let own = if before == "rental" { disk.path().join("own") } else { tmp.path().join("own") };
+                let dirs = version(tmp.path(), own.to_str().unwrap());
                 match before {
                     "earlier" => drop(start_with(&dirs, "a", false, &MockTransport::new())),
-                    "flat" => put_flat(&dirs, "a", &CUDA_FILES),
+                    "flat" | "rental" => put_flat(&dirs, "a", &CUDA_FILES),
                     _ => {}
                 }
                 let mut start = std::process::Command::new("strace")
@@ -2554,7 +2587,7 @@ mod tests {
                     .spawn()
                     .unwrap();
                 // One killed before it reads this has closed the pipe.
-                let _ = serde_json::to_writer(start.stdin.take().unwrap(), tmp.path());
+                let _ = serde_json::to_writer(start.stdin.take().unwrap(), &(tmp.path(), &own, before == "rental"));
                 let done = String::from_utf8_lossy(&start.wait_with_output().unwrap().stdout).contains("1 passed");
 
                 let at = format!("{before}, killed before {change} {nth}");
@@ -2574,8 +2607,8 @@ mod tests {
     #[ignore = "run by a_package_is_whole_wherever_its_install_is_killed"]
     #[test]
     fn a_start_that_replaces() {
-        let dir: PathBuf = serde_json::from_reader(io::stdin()).unwrap();
-        start_with(&version(&dir, "own"), "b", true, &MockTransport::new());
+        let (dir, own, rental): (PathBuf, String, bool) = serde_json::from_reader(io::stdin()).unwrap();
+        start_as(if rental { Flat::Goes } else { Flat::GoesNext }, &version(&dir, &own), "b", true, &MockTransport::new());
     }
 
     /// Every version here uses the package with its digest. One that nobody names any more goes once no engine uses it.
@@ -2623,11 +2656,47 @@ mod tests {
             let digest = if whole { "a".repeat(64) } else { pins.pins[0].sha256.clone() };
             assert_eq!(cuda_runtime(&dirs, target, Some(&pins.pins[0].sha256)), Some(dirs.cuda_runtimes[0].join(&digest)), "{state}");
             assert_eq!(names(&dirs.cuda_runtimes[0]), [digest], "{state}");
+            // An update that is taken back finds a whole one where it was. The next start takes it away.
+            assert_eq!(names(&dirs.lib_dir).len(), if state == "whole" { 8 } else if whole { 0 } else { 1 }, "{state}");
+            let quiet = MockTransport::new();
+            start_with(&dirs, "b", false, &quiet);
+            assert!(quiet.downloads().is_empty(), "{state}");
             // Another version's files are its own.
             let left: &[&str] = if state == "another version's" { &[] } else { &["libstrassen_kernels_sm89.so"] };
             assert_eq!(names(&dirs.lib_dir), left, "{state}");
             assert_eq!(names(&earlier.lib_dir).len(), if state == "another version's" { 8 } else { 0 }, "{state}");
         }
+    }
+
+    /// The start that fetches another package keeps the earlier one in both places, and the next takes both away.
+    #[test]
+    fn an_earlier_package_beside_the_kernels_goes_with_its_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = version(tmp.path(), "own");
+        put_flat(&dirs, "a", &CUDA_FILES);
+        let pins = start_with(&dirs, "b", true, &MockTransport::new());
+        assert_eq!((names(&dirs.cuda_runtimes[0]).len(), names(&dirs.lib_dir).len()), (2, 8));
+        start_with(&dirs, "b", true, &MockTransport::new());
+        assert_eq!(names(&dirs.cuda_runtimes[0]), [pins.pins[0].sha256.clone()]);
+        assert_eq!(names(&dirs.lib_dir), ["libstrassen_kernels_sm89.so"]);
+    }
+
+    /// On a rental the kernels' folder can be on another disk than Cozy's home, and nothing of NVIDIA's stays there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rentals_package_moves_to_another_disk_at_once() {
+        let (tmp, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir_in("/dev/shm").unwrap());
+        let dirs = version(tmp.path(), disk.path().join("own").to_str().unwrap());
+        put_flat(&dirs, "a", &CUDA_FILES);
+        std::os::unix::fs::symlink("libcudnn.so.9", dirs.lib_dir.join("libcudnn.so")).unwrap();
+        assert!(fs::hard_link(dirs.lib_dir.join("libcudnn.so.9"), tmp.path().join("link")).is_err(), "the test needs two file systems");
+        let quiet = MockTransport::new();
+        start_as(Flat::Goes, &dirs, "b", false, &quiet);
+        assert!(quiet.downloads().is_empty());
+        let package = dirs.cuda_runtimes[0].join("a".repeat(64));
+        assert!(CUDA_FILES.iter().all(|name| fs::read_to_string(package.join(name)).unwrap() == "a"));
+        assert_eq!(fs::read_link(package.join("libcudnn.so")).unwrap(), Path::new("libcudnn.so.9"));
+        assert_eq!(names(&dirs.lib_dir), ["libstrassen_kernels_sm89.so"]);
     }
 
     /// A machine's status asks this while a download holds the state.
