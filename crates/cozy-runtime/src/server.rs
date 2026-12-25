@@ -12690,6 +12690,7 @@ mod tests {
             staged_videos: Vec::new(),
             resolved_slot_configs: BTreeMap::new(),
             prepared_resources: BTreeMap::new(),
+            folder: None,
         };
         let mut rows = prepared.adjustments;
         rows.extend(worker.submit_and_stream(job, |_| {}).unwrap().warnings);
