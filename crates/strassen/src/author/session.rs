@@ -1878,11 +1878,15 @@ impl AuthorSession {
         OomStepDownRunner::new().after(self.fits.get(key).copied())
     }
 
-    /// What a request held can leave the card now, and the fits of graphs whose plans are gone go.
+    /// What a request held can leave the card now, a plan that lacked RAM may be tried again, and the fits of graphs
+    /// whose plans are gone go.
     fn forget_request(&mut self) {
         self.backend.running.clear();
         let plans = &self.plan_cache.entries;
-        self.fits.retain(|key, _| plans.contains_key(key));
+        self.fits.retain(|key, fit| {
+            fit.ram_rung = 0;
+            plans.contains_key(key)
+        });
     }
 
     /// Compile (or reuse cached) executable by recorded [`GraphFingerprint`] + discrete grant
@@ -2298,6 +2302,28 @@ mod tests {
         // Not beside the smallest plan either, so the worker lets one answer go on to its end.
         assert_eq!(word(least + BLOCK, 0), (8, 1, false));
         assert_eq!(word(least + BLOCK, 0), (8, 1, false));
+    }
+
+    /// Every word failed first, which also drops its captured graph.
+    #[test]
+    fn a_plan_that_lacked_ram_is_tried_again_by_the_next_request() {
+        let (mut session, [graph, _], [all, _]) = eight_blocks();
+        let state = graph.value_desc(graph.inputs[0]).unwrap().clone();
+        let chat = session.import_tensor(state, &vec![0; BLOCK as usize]).unwrap();
+        let inputs = BTreeMap::from([(graph.inputs[0], ExecInput::Device(chat))]);
+        let mut words = |lacks_ram: bool| {
+            session.backend_mut().inject_oom_above = lacks_ram.then_some((all - 1, u32::MAX, crate::Memory::Ram));
+            let words = [(); 3].map(|()| {
+                let ran = session.execute_graph_with_bindings_capture(&graph, &inputs, &BTreeMap::new(), false);
+                let receipt = ran.unwrap().1;
+                (receipt.step_downs, receipt.streamed_bytes_h2d_last_run / BLOCK)
+            });
+            session.settle_request_keep_warm();
+            words
+        };
+        assert_eq!(words(true), [(1, 3), (0, 3), (0, 3)]);
+        assert_eq!(words(true), [(1, 3), (0, 3), (0, 3)]);
+        assert_eq!(words(false), [(0, 0); 3]);
     }
 
     /// A second chat that began pushed the first one's state to host memory, or its own, and nothing brought it back.

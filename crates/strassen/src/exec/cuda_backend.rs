@@ -29855,11 +29855,14 @@ mod cr444_runtime_safety_tests {
         assert_eq!((receipt.step_downs, receipt.fit.rung), (3, 6));
         assert_eq!(be.stats().pinned_bytes_uploaded_total, loaded);
 
-        // A smaller plan may also get by with less RAM, but the next step doesn't begin there.
+        // A smaller plan may also get by with less RAM. The next step begins there.
         be.inject_oom_above = Some((ladder.peak(3), u32::MAX, Memory::Ram));
         let (_, receipt) = OomStepDownRunner::new().run_bound(&g, &ladder, &mut be, &ins, &BTreeMap::new()).unwrap();
         assert_eq!((receipt.step_downs, receipt.winning_tier_index), (2, 3));
-        assert_eq!((receipt.fit.rung, receipt.fit.lacked_bytes), (0, 0));
+        assert_eq!((receipt.fit.rung, receipt.fit.ram_rung, receipt.fit.lacked_bytes), (0, 3, 0));
+        let runner = OomStepDownRunner::new().after(Some(receipt.fit));
+        let (_, next) = runner.run_bound(&g, &ladder, &mut be, &ins, &BTreeMap::new()).unwrap();
+        assert_eq!((next.step_downs, next.winning_tier_index, next.fit), (0, 3, receipt.fit));
     }
 
     /// `cr-491`: a step's in-place state left the GPU to make room for that same step, on the path

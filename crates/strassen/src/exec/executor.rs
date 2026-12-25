@@ -1214,8 +1214,10 @@ pub struct StepDownReceipt {
 /// How a graph's last run fitted, so that its next one doesn't fail the same way first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fit {
-    /// The largest of the ladder's plans that the GPU had memory for. If RAM ran short, a smaller one ran.
+    /// The largest of the ladder's plans that the GPU had memory for.
     pub rung: usize,
+    /// The largest one that RAM was enough for. It counts until the request ends.
+    pub ram_rung: usize,
     /// How much less there was than it seemed. It counts until that much more is free.
     pub lacked_bytes: u64,
     /// [`ExecBackend::room`] after the run.
@@ -1374,10 +1376,15 @@ impl OomStepDownRunner {
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
     ) -> usize {
         let kept = backend.kept_bytes(&tensors_of(inputs)).saturating_add(surviving_bytes(graph, output_bindings));
-        self.start(ladder, backend.room().unwrap_or(u64::MAX), kept.saturating_add(self.keep_free)).0
+        let room = backend.room().unwrap_or(u64::MAX);
+        self.start(ladder, room, kept.saturating_add(self.keep_free)).0.max(self.ram_rung())
     }
 
-    /// The plan to begin with in `room` of which `kept` is taken, and what is known to lack.
+    fn ram_rung(&self) -> usize {
+        self.last.filter(|_| !self.first_plan_only).map_or(0, |last| last.ram_rung)
+    }
+
+    /// The plan the GPU has memory for with `room` of which `kept` is taken, and what is known to lack.
     pub(crate) fn start(&self, ladder: &PlanLadder, room: u64, kept: u64) -> (usize, u64) {
         let left = room.saturating_sub(kept);
         let lacked = self.last.filter(|last| room < last.room_bytes.saturating_add(last.lacked_bytes));
@@ -1404,8 +1411,8 @@ impl OomStepDownRunner {
         let kept = backend.kept_bytes(&in_use).saturating_add(surviving).saturating_add(self.keep_free);
         let room = backend.room().unwrap_or(u64::MAX);
         let (first, lacked_bytes) = self.start(ladder, room, kept);
-        let mut rung = first;
-        let mut fit = Fit { rung, lacked_bytes, room_bytes: room };
+        let mut fit = Fit { rung: first, ram_rung: self.ram_rung(), lacked_bytes, room_bytes: room };
+        let mut rung = first.max(fit.ram_rung);
         let mut attempts = Vec::new();
 
         loop {
@@ -1508,8 +1515,9 @@ impl OomStepDownRunner {
                 "a step takes a smaller plan: {reason}"
             );
             rung = next;
-            if of_gpu {
-                fit.rung = next;
+            match of_gpu {
+                true => fit.rung = next,
+                false => fit.ram_rung = next,
             }
         }
     }
