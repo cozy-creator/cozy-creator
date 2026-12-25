@@ -220,6 +220,24 @@ impl CacheState {
     }
 }
 
+/// Resolves the effective prompt enhancer mode for `(package, entrypoint)` (Owner decision
+/// 2026-12-25 / `cl-1629`): `Official` uses the pipeline's declared native rewriter when present
+/// and falls back cleanly to `Qwen4` otherwise.
+pub(crate) fn effective_enhancer_mode(
+    mode: &EnhancerMode,
+    package: &str,
+    interface: Option<&Interface>,
+    entrypoint: &str,
+) -> EnhancerMode {
+    if *mode == EnhancerMode::Official
+        && ::api::calcifer::tool::resolve_native_rewriter_config(package, interface, entrypoint)
+            .is_none()
+    {
+        return EnhancerMode::Qwen4;
+    }
+    mode.clone()
+}
+
 /// Built-in LLM and enhancer packages that must never recursively enhance their own prompts.
 pub(crate) fn is_non_enhanced_package(package: &str) -> bool {
     let short = package.trim().strip_prefix("_/").unwrap_or(package.trim());
@@ -412,17 +430,23 @@ impl EnhancerService {
         {
             return std::future::ready(Ok(EnhanceOutcome::Off)).boxed();
         }
-        let Some(enhancer_target) = req.mode.target().map(str::to_owned) else {
+        let effective_mode = effective_enhancer_mode(
+            &req.mode,
+            req.package,
+            req.interface,
+            req.entrypoint,
+        );
+        let Some(enhancer_target) = effective_mode.target().map(str::to_owned) else {
             return std::future::ready(Ok(EnhanceOutcome::Off)).boxed();
         };
-        let pkg_mode = req.mode.package_mode().unwrap_or("qwen4");
+        let pkg_mode = effective_mode.package_mode().unwrap_or("qwen4");
 
         // Resolve guide for the target model:
         // - Third-party `.wasm` enhancers (`EnhancerMode::Custom`) do not embed `cozy-model-catalog`,
         //   so always forward the full resolved `PROMPT_GUIDE.md` (TensorHub override or built-in).
         // - Built-in `_/prompt-enhancer/enhance` embeds the catalog, so only forward an override
         //   when TensorHub overrides the built-in guide or the target is a non-built-in model.
-        let guide_override = resolve_guide_for_mode(&req.mode, req.package, req.interface);
+        let guide_override = resolve_guide_for_mode(&effective_mode, req.package, req.interface);
         let guide_sig = guide_override
             .as_deref()
             .map(guide_sha256)
@@ -437,31 +461,13 @@ impl EnhancerService {
             .iter()
             .any(|m| m.kind.eq_ignore_ascii_case("image") && m.asset.starts_with("sha256:"));
         let (checkpoint_override, loras_override, official_label) =
-            if req.mode == EnhancerMode::Official {
-                let Some(cfg) = ::api::calcifer::tool::resolve_native_rewriter_config(
+            if effective_mode == EnhancerMode::Official
+                && let Some(cfg) = ::api::calcifer::tool::resolve_native_rewriter_config(
                     req.package,
                     req.interface,
                     req.entrypoint,
-                ) else {
-                    let msg = format!(
-                        "No official prompt enhancer is declared for {}/{}; using raw prompt.",
-                        req.package, req.entrypoint
-                    );
-                    if req.hard_fail {
-                        return std::future::ready(Err(Error::new(
-                            Kind::Unavailable,
-                            "official_enhancer_missing",
-                            msg,
-                        )))
-                        .boxed();
-                    }
-                    return std::future::ready(Ok(EnhanceOutcome::Skipped {
-                        note: msg,
-                        executed_machine: None,
-                        rented_new: false,
-                    }))
-                    .boxed();
-                };
+                )
+            {
                 let ckpt_ov = cfg
                     .slots_for(has_images)
                     .iter()
@@ -483,9 +489,9 @@ impl EnhancerService {
         ));
         let cache_key = req
             .canonical
-            .cache_key(req.model_target, &req.mode, &cache_sig);
+            .cache_key(req.model_target, &effective_mode, &cache_sig);
 
-        let fallback_label = official_label.unwrap_or_else(|| req.mode.label().to_owned());
+        let fallback_label = official_label.unwrap_or_else(|| effective_mode.label().to_owned());
         let priority = if req.speculative {
             RequestPriority::Speculative
         } else {
@@ -508,7 +514,7 @@ impl EnhancerService {
         );
 
         let this = self.clone();
-        let mode = req.mode;
+        let mode = effective_mode;
         let force = req.force;
         let hard_fail = req.hard_fail;
         let api_call = api.clone();
@@ -1525,6 +1531,71 @@ mod tests {
             }
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2, "one for each two");
+    }
+
+    #[test]
+    fn official_mode_keeps_declared_native_rewriter_and_falls_back_to_qwen4_otherwise() {
+        let qwen2 = ::api::builtins::find("qwen-image-2").expect("qwen-image-2");
+        let qwen2_iface = qwen2.interface();
+        assert_eq!(
+            effective_enhancer_mode(
+                &EnhancerMode::Official,
+                qwen2.package,
+                Some(&qwen2_iface),
+                "image",
+            ),
+            EnhancerMode::Official
+        );
+
+        let h3_image = ::api::builtins::find("minimax-h3-image").expect("minimax-h3-image");
+        let h3_image_iface = h3_image.interface();
+        assert_eq!(
+            effective_enhancer_mode(
+                &EnhancerMode::Official,
+                h3_image.package,
+                Some(&h3_image_iface),
+                "generate",
+            ),
+            EnhancerMode::Official
+        );
+
+        let klein = ::api::builtins::find("flux.3-klein").expect("flux.3-klein");
+        let klein_iface = klein.interface();
+        assert_eq!(
+            effective_enhancer_mode(
+                &EnhancerMode::Official,
+                klein.package,
+                Some(&klein_iface),
+                "image",
+            ),
+            EnhancerMode::Official
+        );
+
+        assert_eq!(
+            effective_enhancer_mode(&EnhancerMode::Official, "sdxl", None, "generate"),
+            EnhancerMode::Qwen4
+        );
+
+        let h3_video = ::api::builtins::find("minimax-h3").expect("minimax-h3");
+        let h3_video_iface = h3_video.interface();
+        assert_eq!(
+            effective_enhancer_mode(
+                &EnhancerMode::Official,
+                h3_video.package,
+                Some(&h3_video_iface),
+                "generate",
+            ),
+            EnhancerMode::Qwen4
+        );
+        assert_eq!(
+            effective_enhancer_mode(
+                &EnhancerMode::Off,
+                h3_video.package,
+                Some(&h3_video_iface),
+                "generate",
+            ),
+            EnhancerMode::Off
+        );
     }
 
     #[test]

@@ -46,8 +46,8 @@ use strassen_components::vae::{
 };
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 use strassen_media::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, resolve_effective_edit_frame,
-    resolve_inherited_canvas_aspect,
+    EditFrame, aspect_ratio_mismatches, crop_edit_frame_overlap_rgb8, is_pure_outpaint,
+    outpaint_paste_allowed, resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
 };
 use strassen_media::edit_preserve::{
     KeepUnchangedConfig, SourceImage, preserve_unchanged_rgba8_masked,
@@ -332,7 +332,7 @@ fn convert_and_validate_edit_frame(raw: Option<CatalogEditFrame>) -> Result<Opti
     let Some(f) = raw else {
         return Ok(None);
     };
-    let frame = EditFrame { x: f.x, y: f.y, w: f.w, h: f.h };
+    let frame = EditFrame::rect(f.x, f.y, f.w, f.h).with_preserve_interior(f.preserve_interior);
     frame.validate().map_err(ModelError::InvalidInput)?;
     Ok(Some(frame))
 }
@@ -1177,20 +1177,31 @@ impl Flux2Plugin {
         .map_err(ModelError::InvalidInput)?;
 
         let mut outpaint_mask: Option<Vec<u8>> = None;
+        let interior_preserve =
+            is_pure_outpaint(req.edit_frame, &req.prompt, decoded_refs.len());
         if !req.upscale
             && (req.has_edit_target || req.edit_frame.is_some())
             && let Some((w0, h0, rgb0)) = decoded_refs.first_mut()
         {
             let effective_frame =
                 resolve_effective_edit_frame(req.edit_frame, *w0, *h0, eff_w, eff_h);
-            if !effective_frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, eff_w, eff_h) {
+            if effective_frame.has_outpaint() && !interior_preserve {
+                if let Some(explicit) = req.edit_frame {
+                    let (ov_rgb, ov_w, ov_h) = crop_edit_frame_overlap_rgb8(rgb0, *w0, *h0, &explicit)
+                        .map_err(ModelError::InvalidInput)?;
+                    *w0 = ov_w;
+                    *h0 = ov_h;
+                    *rgb0 = ov_rgb;
+                }
+            } else if !effective_frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, eff_w, eff_h) {
                 let prepared = strassen_model::apply_primary_edit_frame_rgb(
                     rgb0,
                     (*w0, *h0),
                     (eff_w, eff_h),
                     Some(effective_frame),
                 )?;
-                if req.edit_frame.is_some()
+                if interior_preserve
+                    && req.edit_frame.is_some()
                     && outpaint_paste_allowed(
                         prepared.mask_gray.as_deref(),
                         &effective_frame,

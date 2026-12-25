@@ -43,6 +43,11 @@ pub struct EditFrame {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    /// Workflow (1) Pure Outpainting flag (Owner decision 2026-12-25 / `cr-584`):
+    /// when `true` on a single-image outpaint, strictly preserve the overlap interior and only
+    /// extend the outpaint margins. Defaults to `false` (Workflow (2): edit freely across canvas).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_interior: bool,
 }
 
 impl EditFrame {
@@ -52,11 +57,29 @@ impl EditFrame {
         y: 0.0,
         w: 1.0,
         h: 1.0,
+        preserve_interior: false,
     };
 
     /// Returns the identity frame `(0, 0, 1, 1)`.
     pub const fn identity() -> Self {
         Self::IDENTITY
+    }
+
+    /// Construct a framing rectangle with `preserve_interior = false` (Workflow (2) default).
+    pub const fn rect(x: f64, y: f64, w: f64, h: f64) -> Self {
+        Self {
+            x,
+            y,
+            w,
+            h,
+            preserve_interior: false,
+        }
+    }
+
+    /// Return this frame with `preserve_interior` set explicitly.
+    pub const fn with_preserve_interior(mut self, preserve_interior: bool) -> Self {
+        self.preserve_interior = preserve_interior;
+        self
     }
 
     /// Parse an optional top-level `"edit_frame"` field from a JSON request object.
@@ -81,11 +104,19 @@ impl EditFrame {
                 .and_then(Value::as_f64)
                 .ok_or_else(|| format!("`edit_frame.{field}` must be a finite number"))
         };
+        let preserve_interior = match obj.get("preserve_interior") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err("`edit_frame.preserve_interior` must be a boolean".to_owned());
+            }
+        };
         let frame = Self {
             x: read_num("x")?,
             y: read_num("y")?,
             w: read_num("w")?,
             h: read_num("h")?,
+            preserve_interior,
         };
         frame.validate()?;
         Ok(Some(frame))
@@ -164,6 +195,32 @@ impl EditFrame {
             .clamp(1.0, f64::from(u32::MAX)) as u32;
         (w, h)
     }
+
+    /// Exact pixel `(crop_x, crop_y, crop_w, crop_h)` sub-rectangle of `(src_w, src_h)` that
+    /// overlaps this frame (`[0, 1]^2 ∩ [x, x+w] × [y, y+h]`).
+    pub fn overlap_crop_rect(&self, src_w: u32, src_h: u32) -> Result<(u32, u32, u32, u32), String> {
+        if src_w == 0 || src_h == 0 {
+            return Err("source image dimensions must be positive".to_owned());
+        }
+        self.validate()?;
+        let src_wf = f64::from(src_w);
+        let src_hf = f64::from(src_h);
+        let ov_x0 = (self.x * src_wf).max(0.0);
+        let ov_y0 = (self.y * src_hf).max(0.0);
+        let ov_x1 = ((self.x + self.w) * src_wf).min(src_wf);
+        let ov_y1 = ((self.y + self.h) * src_hf).min(src_hf);
+        let crop_x = ov_x0.round().clamp(0.0, f64::from(src_w - 1)) as u32;
+        let crop_y = ov_y0.round().clamp(0.0, f64::from(src_h - 1)) as u32;
+        let crop_x1 = ov_x1.round().clamp(f64::from(crop_x + 1), src_wf) as u32;
+        let crop_y1 = ov_y1.round().clamp(f64::from(crop_y + 1), src_hf) as u32;
+        Ok((crop_x, crop_y, crop_x1 - crop_x, crop_y1 - crop_y))
+    }
+
+    /// Unpadded source-overlap pixel dimensions `(crop_w, crop_h)` for `(src_w, src_h)`.
+    pub fn overlap_dimensions(&self, src_w: u32, src_h: u32) -> (u32, u32) {
+        self.overlap_crop_rect(src_w, src_h)
+            .map_or((src_w, src_h), |(_, _, w, h)| (w, h))
+    }
 }
 
 /// Central edit-vs-reference canvas aspect-ratio inheritance policy (`xs-261`, Owner decision
@@ -214,6 +271,128 @@ pub fn outpaint_paste_allowed(
     sx.max(sy) <= crate::KEEP_MAX_UPSCALE
 }
 
+/// Returns `true` when `prompt` carries no edit instruction (empty, whitespace-only, or
+/// only bare media/subject reference tags such as `<Picture 1>`, `<image1>`, `image 1`)
+/// (`cr-584`).
+pub fn is_blank_edit_prompt(prompt: &str) -> bool {
+    let mut stripped = String::with_capacity(prompt.len());
+    let mut depth = 0usize;
+    for ch in prompt.chars() {
+        match ch {
+            '<' => {
+                depth += 1;
+                stripped.push(' ');
+            }
+            '>' if depth > 0 => {
+                depth -= 1;
+                stripped.push(' ');
+            }
+            _ if depth == 0 => stripped.push(ch),
+            _ => {}
+        }
+    }
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in stripped.chars() {
+        if ch.is_ascii_alphanumeric() {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if matches!(tokens[i].as_str(), "image" | "picture")
+            && i + 1 < tokens.len()
+            && tokens[i + 1].bytes().all(|b| b.is_ascii_digit())
+        {
+            i += 2;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Two-workflow outpaint gate (Owner decision 2026-12-25 / `cr-584`):
+/// - **Workflow (1) Pure Outpainting (`true`):** `edit_frame` has an outpaint margin,
+///   `reference_count == 1`, AND (`frame.preserve_interior` OR `is_blank_edit_prompt(prompt)`).
+///   Strictly preserves the original overlap interior (`LatentEarly`, `PixelPaste`, or Ideogram
+///   hard `outpaint_mask`) and only extends the margins.
+/// - **Workflow (2) Image editing that happens to involve outpainting (`false`):**
+///   Multi-reference edits (`reference_count > 1`, e.g. Character/subject swaps) OR any edit
+///   prompt with `preserve_interior == false`. Leaves the denoiser free across 100% of the canvas
+///   with clean unpadded reference conditioning (zero latent locking, zero white/smear padding
+///   slabs, zero hard interior mask lock).
+pub fn is_pure_outpaint(
+    edit_frame: Option<EditFrame>,
+    prompt: &str,
+    reference_count: usize,
+) -> bool {
+    let Some(frame) = edit_frame else {
+        return false;
+    };
+    frame.has_outpaint()
+        && reference_count == 1
+        && (frame.preserve_interior || is_blank_edit_prompt(prompt))
+}
+
+/// Crop `src_rgb` (`src_w x src_h`, interleaved RGB8) to the clean unpadded overlap of `frame`
+/// inside `[0, 1]^2` without adding any synthetic outpaint margin fill (`cr-584`).
+pub fn crop_edit_frame_overlap_rgb8(
+    src_rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    frame: &EditFrame,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| "source buffer dimensions overflow".to_owned())?;
+    if src_rgb.len() != expected {
+        return Err(format!(
+            "source buffer length {} does not match {src_w}x{src_h}x3 ({expected})",
+            src_rgb.len()
+        ));
+    }
+    let (cx, cy, cw, ch) = frame.overlap_crop_rect(src_w, src_h)?;
+    Ok((
+        crop_interleaved_slice(src_rgb, src_w, src_h, 3, cx, cy, cw, ch),
+        cw,
+        ch,
+    ))
+}
+
+/// Crop `src_rgba` (`src_w x src_h`, interleaved RGBA8) to the clean unpadded overlap of `frame`
+/// inside `[0, 1]^2` without adding any synthetic outpaint margin fill (`cr-584`).
+pub fn crop_edit_frame_overlap_rgba8(
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    frame: &EditFrame,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let expected = (src_rgba.len())
+        .eq(&((src_w as usize)
+            .checked_mul(src_h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "source buffer dimensions overflow".to_owned())?));
+    if !expected {
+        return Err(format!(
+            "source buffer length {} does not match {src_w}x{src_h}x4",
+            src_rgba.len()
+        ));
+    }
+    let (cx, cy, cw, ch) = frame.overlap_crop_rect(src_w, src_h)?;
+    Ok((
+        crop_interleaved_slice(src_rgba, src_w, src_h, 4, cx, cy, cw, ch),
+        cw,
+        ch,
+    ))
+}
+
 /// Returns `true` when `(src_w, src_h)` and `(dst_w, dst_h)` differ in aspect ratio by more than
 /// the grid-snapping tolerance (`5%`).
 pub fn aspect_ratio_mismatches(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bool {
@@ -251,20 +430,10 @@ pub fn resolve_effective_edit_frame(
     let dst_ar = f64::from(target_w) / f64::from(target_h);
     if dst_ar > src_ar {
         let w = (dst_ar / src_ar).clamp(1.0, MAX_FRAME_SPAN);
-        EditFrame {
-            x: (1.0 - w) * 0.5,
-            y: 0.0,
-            w,
-            h: 1.0,
-        }
+        EditFrame::rect((1.0 - w) * 0.5, 0.0, w, 1.0)
     } else {
         let h = (src_ar / dst_ar).clamp(1.0, MAX_FRAME_SPAN);
-        EditFrame {
-            x: 0.0,
-            y: (1.0 - h) * 0.5,
-            w: 1.0,
-            h,
-        }
+        EditFrame::rect(0.0, (1.0 - h) * 0.5, 1.0, h)
     }
 }
 
@@ -1206,14 +1375,9 @@ mod tests {
             );
         }
         assert!(
-            EditFrame {
-                x: f64::NAN,
-                y: 0.0,
-                w: 1.0,
-                h: 1.0,
-            }
-            .validate()
-            .is_err()
+            EditFrame::rect(f64::NAN, 0.0, 1.0, 1.0)
+                .validate()
+                .is_err()
         );
     }
 
@@ -1231,12 +1395,7 @@ mod tests {
     #[test]
     fn pure_crop_extracts_exact_subregion_without_mask() {
         let src = make_rgb_gradient(64, 64);
-        let frame = EditFrame {
-            x: 0.25,
-            y: 0.25,
-            w: 0.5,
-            h: 0.5,
-        };
+        let frame = EditFrame::rect(0.25, 0.25, 0.5, 0.5);
         assert!(frame.is_pure_crop());
         let prepared = prepare_edit_frame(&src, 64, 64, &frame, 32, 32).unwrap();
         assert_eq!(prepared.width, 32);
@@ -1251,12 +1410,7 @@ mod tests {
     #[test]
     fn outpaint_right_preserves_left_half_and_feathers_only_internal_seam() {
         let src = make_rgb_gradient(64, 64);
-        let frame = EditFrame {
-            x: 0.0,
-            y: 0.0,
-            w: 2.0,
-            h: 1.0,
-        };
+        let frame = EditFrame::rect(0.0, 0.0, 2.0, 1.0);
         assert!(frame.has_outpaint());
         assert!((frame.output_aspect_ratio(64, 64) - 2.0).abs() < 1e-9);
 
@@ -1307,12 +1461,7 @@ mod tests {
     #[test]
     fn outpaint_all_sides_centers_overlap_and_sets_mask_polarity() {
         let src = make_rgb_gradient(64, 64);
-        let frame = EditFrame {
-            x: -0.5,
-            y: -0.5,
-            w: 2.0,
-            h: 2.0,
-        };
+        let frame = EditFrame::rect(-0.5, -0.5, 2.0, 2.0);
         let prepared = prepare_edit_frame_with_feather(&src, 64, 64, &frame, 128, 128, 0).unwrap();
         assert_eq!(prepared.overlap_rect, (32, 32, 64, 64));
         let mask = prepared.mask_gray.as_ref().expect("outpaint mask expected");
@@ -1337,12 +1486,7 @@ mod tests {
         let src_w = 96u32;
         let src_h = 128u32;
         let src = make_rgb_gradient(src_w, src_h);
-        let frame = EditFrame {
-            x: -0.5,
-            y: 0.078_125, // top crop = 10px, bottom crop = 10px (10 + 108 = 118 <= 128)
-            w: 2.0,
-            h: 0.843_75,
-        };
+        let frame = EditFrame::rect(-0.5, 0.078_125, 2.0, 0.843_75);
         assert!(frame.has_outpaint());
         assert!((frame.output_aspect_ratio(src_w, src_h) - (16.0 / 9.0)).abs() < 1e-9);
 
@@ -1373,12 +1517,7 @@ mod tests {
     #[test]
     fn mismatched_target_aspect_never_stretches_source_pixels() {
         let src = make_rgb_gradient(80, 120); // 2:3 portrait
-        let frame = EditFrame {
-            x: -0.25,
-            y: 0.0,
-            w: 1.5,
-            h: 1.0,
-        };
+        let frame = EditFrame::rect(-0.25, 0.0, 1.5, 1.0);
         // Even with a wildly different square 120x120 target, overlap stays 2:3 (80x120 scaled uniformly).
         let prepared = prepare_edit_frame(&src, 80, 120, &frame, 120, 120).unwrap();
         let (_, _, ow, oh) = prepared.overlap_rect;
@@ -1393,12 +1532,7 @@ mod tests {
     #[test]
     fn resolve_effective_edit_frame_handles_explicit_snapped_and_mismatched_ratios() {
         // Explicit frame is always honored verbatim.
-        let crop = EditFrame {
-            x: 0.1,
-            y: 0.2,
-            w: 0.5,
-            h: 0.5,
-        };
+        let crop = EditFrame::rect(0.1, 0.2, 0.5, 0.5);
         assert_eq!(
             resolve_effective_edit_frame(Some(crop), 1000, 1000, 1024, 1024),
             crop
@@ -1454,13 +1588,7 @@ mod tests {
 
         // `framed_dimensions` and `parse_field` helpers.
         assert_eq!(
-            EditFrame {
-                x: -0.5,
-                y: 0.0,
-                w: 2.0,
-                h: 0.5,
-            }
-            .framed_dimensions(100, 200),
+            EditFrame::rect(-0.5, 0.0, 2.0, 0.5).framed_dimensions(100, 200),
             (200, 100)
         );
         let map = json!({"edit_frame": {"x": -0.25, "y": 0.0, "w": 1.5, "h": 1.0}})
@@ -1469,12 +1597,15 @@ mod tests {
             .clone();
         assert_eq!(
             EditFrame::parse_field(&map).unwrap(),
-            Some(EditFrame {
-                x: -0.25,
-                y: 0.0,
-                w: 1.5,
-                h: 1.0,
-            })
+            Some(EditFrame::rect(-0.25, 0.0, 1.5, 1.0))
+        );
+        let map_pure = json!({"edit_frame": {"x": -0.25, "y": 0.0, "w": 1.5, "h": 1.0, "preserve_interior": true}})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            EditFrame::parse_field(&map_pure).unwrap(),
+            Some(EditFrame::rect(-0.25, 0.0, 1.5, 1.0).with_preserve_interior(true))
         );
         let empty = serde_json::Map::new();
         assert_eq!(EditFrame::parse_field(&empty).unwrap(), None);
@@ -1482,12 +1613,7 @@ mod tests {
 
     #[test]
     fn resolve_inherited_canvas_aspect_gates_edit_vs_plain_reference() {
-        let outpaint = EditFrame {
-            x: -0.5,
-            y: 0.0,
-            w: 2.0,
-            h: 1.0,
-        };
+        let outpaint = EditFrame::rect(-0.5, 0.0, 2.0, 1.0);
         // Plain reference-only (no edit target, no edit_frame) NEVER inherits ref aspect ratio.
         assert_eq!(
             resolve_inherited_canvas_aspect(false, false, None, Some((1920, 1080))),
@@ -1545,12 +1671,12 @@ mod tests {
         }
 
         // Pure crop on the transparent half stays transparent.
-        let crop_r = EditFrame { x: 0.5, y: 0.0, w: 0.5, h: 1.0 };
+        let crop_r = EditFrame::rect(0.5, 0.0, 0.5, 1.0);
         let cropped = prepare_edit_frame_rgba8(&src, 32, 32, &crop_r, 16, 16).unwrap();
         assert!(cropped.chunks_exact(4).all(|px| px == [0, 0, 0, 0]));
 
         // Outpaint to 64x32 preserves left opaque red edge & extends transparent right edge cleanly.
-        let out_f = EditFrame { x: -0.5, y: 0.0, w: 2.0, h: 1.0 };
+        let out_f = EditFrame::rect(-0.5, 0.0, 2.0, 1.0);
         let out = prepare_edit_frame_rgba8(&src, 32, 32, &out_f, 64, 32).unwrap();
         assert_eq!(&out[(16 * 64 + 16) * 4..(16 * 64 + 16) * 4 + 4], &[255, 0, 0, 255]);
         assert_eq!(&out[(16 * 64 + 47) * 4..(16 * 64 + 47) * 4 + 4], &[0, 0, 0, 0]);
@@ -1561,7 +1687,7 @@ mod tests {
     fn outpaint_fills_unpadded_rope_and_latent_keep_weights() {
         let src_rgb = vec![40u8; 32 * 32 * 3];
         let src_rgba = vec![40u8, 80, 120, 255].repeat(32 * 32);
-        let ef = EditFrame { x: -0.5, y: 0.0, w: 2.0, h: 1.0 };
+        let ef = EditFrame::rect(-0.5, 0.0, 2.0, 1.0);
 
         let white_rgb = prepare_edit_frame_with_options(&src_rgb, 32, 32, &ef, 64, 32, 0, OutpaintFill::White).unwrap();
         assert_eq!(&white_rgb.rgb[0..3], &[255, 255, 255]);
@@ -1587,5 +1713,48 @@ mod tests {
         assert!(w[2] > 0.0 && w[2] < 1.0, "feathered left boundary token");
         assert_eq!(w[3], 1.0, "interior overlap token");
         assert_eq!(w[3 * 8 + 3], 1.0, "bottom edge without margin stays 1.0");
+    }
+
+    #[test]
+    fn two_workflow_outpaint_gate_separates_pure_outpaint_from_edit_with_outpainting() {
+        let headlock_frame = EditFrame::rect(-0.0954, 0.0, 1.5155, 0.9354);
+        let pure_frame = headlock_frame.with_preserve_interior(true);
+        let crop_only = EditFrame::rect(0.1, 0.1, 0.5, 0.5).with_preserve_interior(true);
+
+        // Workflow (1) Pure Outpainting: explicit `preserve_interior: true` OR blank/tag-only
+        // prompt on a single-image outpaint.
+        assert!(is_pure_outpaint(Some(pure_frame), "extend the stone wall and lanterns", 1));
+        assert!(is_pure_outpaint(Some(pure_frame), "", 1));
+        assert!(is_pure_outpaint(Some(headlock_frame), "", 1));
+        assert!(is_pure_outpaint(Some(headlock_frame), "   ", 1));
+        assert!(is_pure_outpaint(Some(headlock_frame), "<Picture 1>", 1));
+        assert!(is_pure_outpaint(Some(headlock_frame), "<image1>", 1));
+        assert!(is_pure_outpaint(Some(headlock_frame), "image 1", 1));
+
+        // Workflow (2) Edit-with-outpainting: multi-ref edits ALWAYS disable interior locking
+        // (even if `preserve_interior: true`), and non-empty prompts with `preserve_interior: false`
+        // disable interior locking.
+        assert!(!is_pure_outpaint(Some(pure_frame), "", 2));
+        assert!(!is_pure_outpaint(Some(pure_frame), "extend the scene", 4));
+        assert!(!is_pure_outpaint(
+            Some(headlock_frame),
+            "Replace both women with <Picture 2>/<Picture 3> and <Picture 4> in a dungeon",
+            4,
+        ));
+        assert!(!is_pure_outpaint(
+            Some(headlock_frame),
+            "Replace the grey studio with a dark stone dungeon and remove watermarks",
+            1,
+        ));
+        assert!(!is_pure_outpaint(Some(headlock_frame), "extend horizon", 1));
+        assert!(!is_pure_outpaint(Some(crop_only), "", 1));
+        assert!(!is_pure_outpaint(None, "", 1));
+
+        // Clean unpadded overlap crop extracts the exact framed source region with zero padding.
+        let src = make_rgb_gradient(100, 160);
+        let (ov_rgb, ov_w, ov_h) =
+            crop_edit_frame_overlap_rgb8(&src, 100, 160, &headlock_frame).unwrap();
+        assert_eq!((ov_w, ov_h), (100, 150));
+        assert_eq!(ov_rgb, &src[..100 * 150 * 3]);
     }
 }
