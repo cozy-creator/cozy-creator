@@ -645,7 +645,7 @@ pub(crate) struct KeptMember {
 }
 
 /// Why a member stays at `installed`: nothing of it loads on a GPU.
-const UNBOUND: &str = "its function binds no model on a GPU, or the store let its weights go";
+const UNBOUND: &str = "its function binds no model on a GPU, or its weights are gone or from before their conversion";
 /// What a member holds on a machine with no GPU: its code (a function that binds a model is
 /// refused there).
 pub(crate) fn without_gpus(asked: Level) -> (Level, &'static str) {
@@ -3426,9 +3426,10 @@ impl Pool {
         }
     }
 
-    /// Whether the store holds the structure of every model `plan` binds.
+    /// Whether the store holds the structure of every model `plan` binds, and none is from before its conversion.
     pub(crate) fn holds(&self, plan: &Plan) -> bool {
-        plan.selections().iter().all(|selected| crate::storage::held(&self.store, &selected.manifest).is_ok())
+        let read = |id: &str| crate::storage::structure(&self.store, id);
+        plan.selections().iter().all(|selected| read(&selected.manifest).is_ok_and(|(_, read)| !crate::published::old(&read)))
     }
     /// Every model `plan` binds, open: the store keeps each until these close (tfs-302). An error when one's structure is gone.
     pub(crate) fn hold(&self, plan: &Plan) -> io::Result<Vec<tensorfs::store::Checkpoint>> {

@@ -3082,10 +3082,12 @@ mod tests {
         // Prepared, but for its model's weights: it's in line, waiting for the Hub to grant them.
         let runs = host.live().unwrap().runs.clone();
         let waiting = {
-            use tensorfs::format::{Body, ClassRef, Component, Dtype, Header, Location, Tensor};
+            use tensorfs::format::{Body, ClassRef, Component, ComponentV2, Dtype, GroupKind, GroupMeta, Header, Location, Tensor};
             let tensor = Tensor { key: "w".into(), dtype: Dtype::F32, shape: vec![32, 32], body: Body::Data(Location { chunk: 0, offset: 0, length: 4096 }) };
             let part = Component { name: "transformer".into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() };
-            let header = Header::new(vec![tensorfs::format::ObjectRef::of(&[1; 4096])], None, vec![part], Default::default()).unwrap();
+            let groups = [(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 4096 })].into();
+            let part = ComponentV2 { component: part, arch: "test.weights/1".into(), groups, tensor_groups: vec![0] };
+            let header = Header::new_v2(vec![tensorfs::format::ObjectRef::of(&[1; 4096])], None, vec![part], Default::default()).unwrap();
             let store = runs.publisher.store();
             let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
             let tree = store.put_tree(&tensorfs::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
