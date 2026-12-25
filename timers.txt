@@ -61,6 +61,7 @@ crates/calcifer/src/project/host.rs | Host::online | tokio::timeout | CONNECT | 
 crates/calcifer/src/project/mod.rs | Projects::linger | instant_deadline | LINGER | d | project handle linger window after last subscriber leaves
 crates/calcifer/src/project/mod.rs | Projects::linger | tokio::sleep_until | dyn | d | sleep until project linger deadline or wake
 crates/calcifer/src/project/mod.rs | heard_of | elapsed_cmp | HEARD_FOR | n | cache TTL for recently seen project metadata
+crates/calcifer/src/project/mod.rs | stop | instant_deadline | LOCK_DRAIN | e | a moved project's opening waits for its database's uses where it was, or is refused; ends none
 crates/calcifer/src/project/purge.rs | start | tokio::timeout | wait | d | wake purge loop when next undo/retention deadline arrives
 crates/calcifer/src/project/vault.rs | create_new | instant_deadline | LOCK_DRAIN | e | vault transition drain bound before locking new vault
 crates/calcifer/src/project/vault.rs | end_if_gone | elapsed_cmp | 30s | e | post-unmount retry window to clean up runtime folder

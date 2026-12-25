@@ -744,6 +744,30 @@ async fn a_lock_whose_view_had_gone_says_nothing_of_the_machine() {
     assert_eq!((changed.vault.state.as_str(), changed.owed), ("locked", None));
 }
 
+/// A machine free for a run while the run's project was locked doesn't get it. The run is placed once the project is unlocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_without_a_machine_is_placed_once_its_project_is_unlocked() {
+    use super::super::copied_tests::{asked_of, computer, machines_quiet, off, placing};
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = computer(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "unplaced", "one");
+    clocks_off(&vault.root);
+    asked_of(&api, &vault.root, None);
+    let mut ask = VaultAsk { action: "lock".into(), passphrase: None, recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+    tokio::task::block_in_place(|| operate(&api, &vault.root, &mut ask, &mut Progress::quiet())).unwrap();
+    assert_eq!(status(&vault.root).state, "locked");
+    machines_quiet(&api).await;
+
+    let keybag = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap();
+    let secret = keybag.unlock(Credential::Passphrase(SecretString::from(vault.passphrase.clone()))).unwrap();
+    hold(&vault.root, &vault.mount.view, keybag, secret);
+    api.projects.open(&api, &vault.root).unwrap();
+    drop(api.projects.store(&api, &vault.id).await.unwrap());
+    assert!(placing(&api).await);
+    off(&api).await;
+}
+
 /// What a storage change leaves in the open project at `root` if its original can't be removed: that, and its receipt. The original was
 /// unencrypted, or had other keys. No later look removes it either, as with a change that was to keep it.
 pub(in crate::project) fn change_left(root: &FsPath, source_key: Option<String>) -> PathBuf {

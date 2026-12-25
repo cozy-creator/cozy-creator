@@ -124,7 +124,7 @@ export function hasStatusNotice(view: NodeRecord, will: string | null | undefine
     view.ui.waiting ||
       (asset.standing === "making" && view.run?.stalled) ||
       view.ui.noRoom ||
-      view.ui.noGpu,
+      view.ui.noMachine,
   )
 }
 
@@ -179,11 +179,11 @@ export function Status({ view, name }: { view: NodeRecord; name: string }) {
       </div>
     )
   }
-  // Its machines have no GPU, and nothing measured says it runs without one (cl-1279): why, and where to rent one.
-  if (view.ui.noGpu) {
+  // Its machines lack a GPU or memory for it (cl-1279, cl-1585): why, and where to get one that can run it.
+  if (view.ui.noMachine) {
     return (
       <div className="status mak">
-        {view.ui.noGpu.line} <Act label="Machines" onClick={store.ports.askMachine} />
+        {view.ui.noMachine.line} <Act label="Machines" onClick={store.ports.askMachine} />
       </div>
     )
   }
