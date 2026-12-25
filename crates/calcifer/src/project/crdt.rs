@@ -674,6 +674,11 @@ impl Document {
         Ok(())
     }
 
+    /// Whether it has all that was written up to `heads`.
+    pub(super) fn has(&mut self, heads: &[String]) -> bool {
+        heads.iter().all(|head| head.parse().is_ok_and(|head| self.doc.get_change_meta_by_hash(&head).is_some()))
+    }
+
     /// Its heads, as a read names them.
     pub(super) fn heads(&self) -> Vec<String> {
         self.heads.iter().map(ToString::to_string).collect()
