@@ -20,7 +20,7 @@ def stored(p, name): # the file that has it on the disk
     same = [f for f in (p.dir / "project.vault.data").rglob("*") if f.is_file() and f.stat().st_size == want]; return same[0] if len(same) == 1 else None
 def opened(h, p, tag, shot=None):
     h.start(); u = None if p.plain else p.unlock(); there, err = boxes(p); w = str((p.cozy("status", "--json").json() or {}).get("warnings"))[:700]
-    say(f"{tag}: opens {there is not None}", "" if there is not None else (err, u and (u.err or u.out)[-500:]), "warnings", w)
+    say(f"{tag}: opens {there is not None}", "" if there is not None else (err, u and (u.err or u.out)[-9000:]), "warnings", w)
     if shot:
         page = CHROME.new_page(viewport={"width": 1440, "height": 900}); o = p.cozy("open", "--json", timeout=60); o.json() and page.goto(o.json().get("url") or f"http://127.0.0.1:{h.port}"); page.wait_for_timeout(6000)
         try: page.locator(".project-warnings-btn").first.click(timeout=3000); page.wait_for_timeout(500)
