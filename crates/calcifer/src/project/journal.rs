@@ -442,6 +442,9 @@ pub(crate) const WORDS: &str = "CREATE TABLE IF NOT EXISTS run_words (
 /// Auto-routing provenance (`AutoRouteProvenance`) when a run was routed via `model: "auto"` or `cozy/auto`.
 pub(crate) const ROUTES: &str = "CREATE TABLE IF NOT EXISTS run_routes (run TEXT PRIMARY KEY, routed TEXT NOT NULL) STRICT, WITHOUT ROWID;";
 
+/// What's left of a response's conversation once it's summed up (cl-1543), by the response's id, and the run it goes with.
+pub(crate) const RESPONSES: &str = "CREATE TABLE IF NOT EXISTS responses (id TEXT PRIMARY KEY, run TEXT NOT NULL, held TEXT NOT NULL) STRICT, WITHOUT ROWID;";
+
 pub(super) const UNSEEN_SCHEMA:&str="CREATE TABLE IF NOT EXISTS project_unseen (
     project TEXT NOT NULL, box TEXT NOT NULL, number INTEGER NOT NULL,
     PRIMARY KEY(project,box,number)
