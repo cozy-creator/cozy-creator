@@ -1403,7 +1403,7 @@ pub trait RequestHost {
         None
     }
     /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there,
-    /// and with as few at a time as it can run with.
+    /// but only the fewest experts, and with as few weights at a time as it can run with.
     fn step_bytes(&self, _graph: &OpGraph) -> AuthorResult<(u64, u64)> {
         Ok((0, 0))
     }
