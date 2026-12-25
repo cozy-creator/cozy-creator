@@ -1215,6 +1215,15 @@ STRASSEN_EXPORT CuResult window_reverse_bf16(const void* src, void* dst, int bat
 STRASSEN_KERNEL(fn_type = "FnStrassenWindowPartitionShift", unit = "custom/window_attention.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "f32")
 STRASSEN_EXPORT CuResult window_reverse_f32(const void* src, void* dst, int batch, int h, int w, int hp, int wp, int c, int h_sp, int w_sp, int shift_h, int shift_w, cudaStream_t stream);
 
+/* What stands last on the stream the calling thread is about to launch on (`csrc/include/launch.cuh`). */
+#define STRASSEN_TAIL_UNKNOWN 0  /* outside a launch that was announced: nothing may start early */
+#define STRASSEN_TAIL_OTHER 1    /* a copy, an event, a library call, or nothing */
+#define STRASSEN_TAIL_KERNEL 2   /* a kernel of this library */
+
+/* Sets it and returns the value before. A launch in between leaves STRASSEN_TAIL_KERNEL behind. */
+STRASSEN_KERNEL(fn_type = "FnStrassenStreamTail", unit = "custom/elementwise.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all")
+STRASSEN_EXPORT int strassen_stream_tail(int tail);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif
@@ -1294,6 +1303,7 @@ STRASSEN_BUNDLE_FIELD(mul_f16, mul_f16, false)
 STRASSEN_BUNDLE_END()
 
 STRASSEN_BUNDLE(name = "StrassenElementwiseBundle", all_optional = false)
+STRASSEN_BUNDLE_FIELD(stream_tail, strassen_stream_tail, true)
 STRASSEN_BUNDLE_FIELD(rms_norm_bf16, rms_norm_bf16, true)
 STRASSEN_BUNDLE_FIELD(qk_rms_norm_bf16, qk_rms_norm_bf16, true)
 STRASSEN_BUNDLE_FIELD(silu_bf16, silu_bf16, true)

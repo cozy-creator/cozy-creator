@@ -130,7 +130,7 @@ sk_require_dep(STRASSEN_LLAMA_CPP_DIR llama_cpp "ggml/src/ggml-cuda/mmvq.cu" "th
 
 set(GGML_DIR "${STRASSEN_LLAMA_CPP_DIR}/ggml")
 set(GGML_CUDA_DIR "${GGML_DIR}/src/ggml-cuda")
-foreach(_req
+set(_ggml_required
     "${GGML_DIR}/include/ggml.h"
     "${GGML_DIR}/include/ggml-backend.h"
     "${GGML_DIR}/include/ggml-cuda.h"
@@ -155,6 +155,7 @@ foreach(_req
     "${GGML_CUDA_DIR}/dsv4-hc.cuh"
     "${GGML_CUDA_DIR}/lightning-indexer.cu"
     "${GGML_CUDA_DIR}/lightning-indexer.cuh")
+foreach(_req ${_ggml_required})
     if(NOT EXISTS "${_req}")
         message(FATAL_ERROR "STRASSEN_LLAMA_CPP_DIR='${STRASSEN_LLAMA_CPP_DIR}' missing required upstream file: ${_req}")
     endif()
@@ -207,6 +208,7 @@ function(sk_apply_common target std enforce_spills)
     target_include_directories(${target} PRIVATE
         "${GEN_DIR}" "${CSRC_DIR}" "${CSRC_DIR}/include" "${CSRC_DIR}/ptx"
         "${CSRC_DIR}/custom" "${CSRC_DIR}/adapted" "${CUDAToolkit_INCLUDE_DIRS}")
+    target_compile_definitions(${target} PRIVATE STRASSEN_SM=${STRASSEN_SM})
     if(MSVC)
         target_compile_options(${target} PRIVATE
             "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc>"
@@ -458,3 +460,23 @@ add_custom_command(TARGET "${SIDECAR_TARGET}" POST_BUILD
     COMMENT "[strassen-kernels] verifying ${SIDECAR_TARGET} ABI, DT_NEEDED, PTX isolation, and required symbols"
     VERBATIM
 )
+
+# Kernels that may start before the previous one has ended must wait first, in the machine code (`cr-522`).
+if(STRASSEN_SM GREATER_EQUAL 90)
+    find_program(CUOBJDUMP_EXECUTABLE cuobjdump HINTS "${CUDAToolkit_BIN_DIR}" REQUIRED)
+    set(_early_start_sources --source "${CSRC_DIR}")
+    foreach(_src ${_ggml_required})
+        if(_src MATCHES "\\.cuh?$")
+            list(APPEND _early_start_sources --source "${_src}")
+        endif()
+    endforeach()
+    add_custom_command(TARGET "${SIDECAR_TARGET}" POST_BUILD
+        COMMAND "${CARGO_EXECUTABLE}" run --quiet
+            --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/codegen/Cargo.toml"
+            --target-dir "${CMAKE_CURRENT_BINARY_DIR}/codegen-target" --
+            --check-early-start --cuobjdump "${CUOBJDUMP_EXECUTABLE}"
+            --library "$<TARGET_FILE:${SIDECAR_TARGET}>" ${_early_start_sources}
+        COMMENT "[strassen-kernels] checking that early kernels wait first (sm${STRASSEN_SM})"
+        VERBATIM
+    )
+endif()

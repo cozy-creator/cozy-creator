@@ -9,6 +9,7 @@
 //! strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --missing-pins <pins.toml|none> --expected-input-hash <sha256> [--platform-set <all|linux-x86_64>]
 //! strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --merge-pins --input-hash <sha256> --out <pins.toml> [--base <pins.toml>] --add <target|os|arch|sm|local_name|asset_name|sha256|url>...
 //! strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --generate-pins-rust <pins.toml> --rust-out <file> [--strict] [--platform-set <all|linux-x86_64>]
+//! strassen-kernels-codegen --check-early-start --cuobjdump <path> --library <file>... --source <file|dir>...
 //! ```
 //!
 //! Emits into `--out-dir`:
@@ -16,9 +17,14 @@
 //! - `kernel_table.cu` (C++20 designated initializers, zero `reinterpret_cast`, `STRASSEN_ENABLE_*` guards)
 //! - `required_symbols.cmake` (`STRASSEN_REQUIRED_SYMBOLS`, `STRASSEN_SUPPORTED_ENABLE_GUARDS`, `STRASSEN_SPILL_ALLOWANCES`)
 
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
 
+use strassen_kernels_codegen::early_start::{
+    EARLY_START_KERNELS, check_launches, check_sass, read_sass,
+};
 use strassen_kernels_codegen::{
     KernelPinEntry, PlatformSet, compute_schema_hash, format_kernel_pins_toml,
     generate_cmake_required_symbols, generate_cpp_header, generate_cpp_source,
@@ -44,7 +50,8 @@ fn usage() {
          strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --check-pins <pins.toml> [--platform-set <all|linux-x86_64>] [--expected-input-hash <sha256>]\n  \
          strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --missing-pins <pins.toml|none> --expected-input-hash <sha256> [--platform-set <all|linux-x86_64>]\n  \
          strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --merge-pins --input-hash <sha256> --out <pins.toml> [--base <pins.toml>] --add <target|os|arch|sm|local|asset|sha256|url>...\n  \
-         strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --generate-pins-rust <pins.toml> --rust-out <file> [--strict] [--platform-set <all|linux-x86_64>]"
+         strassen-kernels-codegen [--spec <strassen_kernels_abi.h>] --generate-pins-rust <pins.toml> --rust-out <file> [--strict] [--platform-set <all|linux-x86_64>]\n  \
+         strassen-kernels-codegen --check-early-start --cuobjdump <path> --library <file>... --source <file|dir>..."
     );
 }
 
@@ -73,6 +80,59 @@ fn parse_add_pin_spec(
     })
 }
 
+/// A file, or every `.cu` and `.cuh` below a directory.
+fn read_sources(path: &Path, texts: &mut Vec<(String, String)>) -> std::io::Result<()> {
+    if path.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            let path = entry?.path();
+            if path.is_dir() || path.extension().is_some_and(|e| e == "cu" || e == "cuh") {
+                read_sources(&path, texts)?;
+            }
+        }
+    } else {
+        texts.push((path.display().to_string(), std::fs::read_to_string(path)?));
+    }
+    Ok(())
+}
+
+fn check_early_start(
+    cuobjdump: &str,
+    libraries: &[String],
+    sources: &[String],
+) -> Result<(), String> {
+    let (mut names, mut code) = (BTreeSet::new(), BTreeMap::new());
+    for library in libraries {
+        let mut dump = Command::new(cuobjdump)
+            .args(["-sass", library])
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to start {cuobjdump}: {e}"))?;
+        let sass = BufReader::new(dump.stdout.take().ok_or("cuobjdump has no output")?);
+        let read = read_sass(sass, EARLY_START_KERNELS);
+        let status = dump.wait().map_err(|e| format!("{cuobjdump}: {e}"))?;
+        let (more_names, more_code) = read.map_err(|e| format!("{cuobjdump}: {e}"))?;
+        if !status.success() {
+            return Err(format!("{cuobjdump} -sass {library}: {status}"));
+        }
+        names.extend(more_names);
+        for (kernel, variants) in more_code {
+            code.entry(kernel).or_insert_with(Vec::new).extend(variants);
+        }
+    }
+    let mut texts = Vec::new();
+    for path in sources {
+        read_sources(Path::new(path), &mut texts)
+            .map_err(|e| format!("failed to read {path}: {e}"))?;
+    }
+    check_launches(EARLY_START_KERNELS, &names, &texts)?;
+    let variants = check_sass(EARLY_START_KERNELS, &code)?;
+    println!(
+        "early start: {} kernels, {variants} variants wait before their first global access",
+        EARLY_START_KERNELS.len()
+    );
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let mut spec_path: Option<PathBuf> = None;
@@ -94,6 +154,10 @@ fn run() -> Result<(), String> {
     let mut strict = false;
     let mut generate_pins_rust_path: Option<PathBuf> = None;
     let mut add_specs: Vec<String> = Vec::new();
+    let mut early_start = false;
+    let mut cuobjdump: Option<String> = None;
+    let mut libraries: Vec<String> = Vec::new();
+    let mut sources: Vec<String> = Vec::new();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -125,10 +189,10 @@ fn run() -> Result<(), String> {
                 print_abi_version = true;
             }
             "--print-sms" => {
-                print_sms = Some(
-                    args.next()
-                        .ok_or("--print-sms requires <linux-x86_64|linux-aarch64|windows-x86_64>")?,
-                );
+                print_sms =
+                    Some(args.next().ok_or(
+                        "--print-sms requires <linux-x86_64|linux-aarch64|windows-x86_64>",
+                    )?);
             }
             "--check-pins" => {
                 check_pins = Some(PathBuf::from(
@@ -184,6 +248,18 @@ fn run() -> Result<(), String> {
             "--add" => {
                 add_specs.push(args.next().ok_or("--add requires a pin specification")?);
             }
+            "--check-early-start" => {
+                early_start = true;
+            }
+            "--cuobjdump" => {
+                cuobjdump = Some(args.next().ok_or("--cuobjdump requires a path")?);
+            }
+            "--library" => {
+                libraries.push(args.next().ok_or("--library requires a path")?);
+            }
+            "--source" => {
+                sources.push(args.next().ok_or("--source requires a path")?);
+            }
             "-h" | "--help" => {
                 usage();
                 return Ok(());
@@ -198,6 +274,12 @@ fn run() -> Result<(), String> {
         let sms = shipped_sm_codes_for_platform(&platform)?;
         println!("{}", sms.join(","));
         return Ok(());
+    }
+
+    if early_start {
+        let cuobjdump =
+            cuobjdump.ok_or("missing `--cuobjdump <path>` with `--check-early-start`")?;
+        return check_early_start(&cuobjdump, &libraries, &sources);
     }
 
     let spec_path = spec_path.unwrap_or_else(default_spec_path);
