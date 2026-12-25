@@ -666,14 +666,14 @@ async fn request(api: &Arc<Api>, project: &str, asked: &Asked, mut system: Strin
     Ok(RunRequest { target: target.to_owned(), input: Some(input), terms, project: Some(project.to_owned()), hub, plain: true, priority: urgency(&described.interface, described.function.as_deref()), ..Default::default() })
 }
 
-/// How urgent a call of `function` is: someone waits for words; a picture or a video is a render like any other (cl-1607).
+/// How urgent a call of `function` is: someone waits for words (`answers`); a picture or a video is a render like any other (cl-1607).
 fn urgency(interface: &Value, function: Option<&str>) -> Priority {
     let interface = ::api::interface::Interface::parse(interface).ok();
     let callable = function.zip(interface.as_ref()).and_then(|(name, interface)| interface.callables.iter().find(|callable| callable.name == name));
-    match callable.and_then(::api::calcifer::tool::makes) {
-        Some("text") => Priority::Interactive,
-        _ => Priority::Normal,
-    }
+    let answers = callable.is_some_and(|callable| {
+        ::api::calcifer::tool::output_kind(callable).is_none() && callable.result.fields.iter().any(|field| matches!(field.name.as_str(), "text" | "texts"))
+    });
+    if answers { Priority::Interactive } else { Priority::Normal }
 }
 
 /// One output item as it is answered: its key (`text`, `texts/2`), its id and the words said of it. `thinking`: it's the `reasoning` item
