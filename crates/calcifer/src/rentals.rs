@@ -2922,4 +2922,81 @@ mod tests {
         assert!(hubs.reconcile_disk_keys(), "new ML-DSA-65 key id must clear signed_out");
         assert!(hubs.listing().2.is_empty());
     }
+
+    /// A rental another client of the account ordered answers this computer's device key, which the Hub's lease names on it, and no
+    /// device the lease doesn't name (another account's).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rental_ordered_on_another_computer_answers_this_ones_device_key_cl1630() {
+        use ::api::hub::DeviceKey;
+        use ::api::machine::{NodePhase, StatusFrame, capability::{MlDsa65VerifyingKey, verify}};
+        use axum::{Json, Router, http::{HeaderMap, StatusCode}, response::IntoResponse as _, routing::get};
+
+        let lease: Arc<Mutex<Vec<String>>> = Arc::default();
+        let pin = Arc::new(std::sync::OnceLock::new());
+        let machine = Router::new().fallback(get({
+            let (lease, pin) = (lease.clone(), pin.clone());
+            move |headers: HeaderMap| async move {
+                let token = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Cozy-Cap ")).unwrap_or("");
+                let keys: Vec<_> = lock(&lease).iter().map(|key| MlDsa65VerifyingKey::from_bytes(&URL_SAFE_NO_PAD.decode(key).unwrap()).unwrap()).collect();
+                let name = ::api::ids::Digest::from_bytes(*pin.get().unwrap()).to_string();
+                match verify(token, &name, &keys, crate::store::now_ms() / 1000, "") {
+                    Ok(_) => {
+                        let mut frame = StatusFrame::default();
+                        frame.node.phase = NodePhase::Ready;
+                        frame.node.capabilities = vec![::api::node_status::node_cap::FINGERPRINT_AUTH_V1.into()];
+                        Json(frame).into_response()
+                    }
+                    Err(why) => {
+                        let error = serde_json::json!({"kind": "credential", "code": "capability_invalid", "message": why.to_string()});
+                        (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": error}))).into_response()
+                    }
+                }
+            }
+        }));
+        let (address, cert, serving) = crate::machine_client::tests::spawn_tls_router(machine).await;
+        pin.set(pin_of(&cert).unwrap()).unwrap();
+        let listed = serde_json::json!({"rentals": [{
+            "rental_id": "rental-1", "name": "rental-0a0b0c0d", "machine_name": "ryuk", "state": "ready",
+            "worker_id": "worker-1", "worker_address": address, "cert_pem": cert,
+        }]});
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+        let app = Router::new().route("/v1/rentals", get(move || async move { Json(listed) }));
+        let hub_serving = tokio::spawn(async move { axum::serve(listen, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        crate::runs::tests::signed_in(&home, &hub);
+        lock(&lease).push(DeviceKey::load(&hub.device_key(&home)).unwrap().public_key());
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = config::Config { hub_url: hub.clone(), ..Default::default() };
+        let machines = Machines::start_with_resume(calcifer.clone(), home.clone(), dir.path(), &cfg, false);
+        machines.list_hub(hub.as_str()).await;
+
+        let row = calcifer.maintenance_store().machine("ryuk").unwrap().expect("the Hub's rental isn't listed here");
+        assert!(!machines.ordered_here(&row));
+        let link = calcifer.link("ryuk").unwrap().unwrap();
+        assert_eq!(link.status().await.unwrap().node.phase, NodePhase::Ready);
+
+        // The machine's lease names another account's devices only.
+        let other = MlDsa65Keypair::generate().unwrap();
+        *lock(&lease) = vec![URL_SAFE_NO_PAD.encode(other.public_key())];
+        assert!(link.status().await.is_err(), "a device the lease doesn't name was let in");
+
+        // The key that belongs to the machine or none: an unreadable one is refused, though another key of this computer reads.
+        let own = home.rental_key("rental-0a0b0c0d");
+        write_key(&own, &other).unwrap();
+        std::fs::write(hub.device_key(&home), b"{").unwrap();
+        assert_eq!(crate::machines::row_signer(&row).err().unwrap().code, "key_unreadable");
+        crate::runs::tests::signed_in(&home, &hub);
+        std::fs::write(&own, b"{").unwrap();
+        let ordered = MachineRow { key: own, ..row };
+        assert_eq!(crate::machines::row_signer(&ordered).err().unwrap().code, "key_unreadable");
+
+        machines.close();
+        calcifer.close();
+        serving.abort();
+        hub_serving.abort();
+    }
 }

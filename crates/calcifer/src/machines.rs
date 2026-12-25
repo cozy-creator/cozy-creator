@@ -3846,19 +3846,26 @@ fn write_public_key(path: &Path, key: &MlDsa65Keypair) -> Result<(), Error> {
         .map_err(|e| internal(e.to_string()))
 }
 
-/// The `ML-DSA-65` key a machine's calls are signed with: a PKCS#8 PEM (this controller's owner key,
-/// a per-peer link key, or a rental it ordered).
+/// The `ML-DSA-65` key calls to `row` are signed with: its own PEM ([`signer`]), or this computer's device key at its Hub for a rental
+/// another client of the account ordered (`Machines::adopt`). `row` names the one file; an unreadable one is refused, never swapped.
+pub(crate) fn row_signer(row: &MachineRow) -> Result<MlDsa65Keypair, Error> {
+    if row.kind != MachineKind::Rental || row.key.extension().is_none_or(|kind| kind != "json") {
+        return signer(&row.key);
+    }
+    let key = ::api::hub::DeviceKey::load(&row.key).map_err(|_| unreadable(&row.key).next(crate::rentals::login(&row.hub)))?;
+    Ok(key.signer())
+}
+
+fn unreadable(path: &Path) -> Error {
+    Error::new(Kind::Credential, "key_unreadable", format!("Cozy can't read the signing key {}.", path.display()))
+}
+
+/// The `ML-DSA-65` key in a PKCS#8 PEM: this controller's owner key, a per-peer link key, or a rental's it ordered.
 pub(crate) fn signer(path: &Path) -> Result<MlDsa65Keypair, Error> {
     let raw = std::fs::read(path).ok();
     raw.as_deref()
         .and_then(|raw| MlDsa65Keypair::from_pkcs8_pem(std::str::from_utf8(raw).ok()?).ok())
-        .ok_or_else(|| {
-            Error::new(
-                Kind::Credential,
-                "key_unreadable",
-                format!("Cozy can't read the signing key {}.", path.display()),
-            )
-        })
+        .ok_or_else(|| unreadable(path))
 }
 
 pub(crate) fn log_name(log: MachineLog) -> &'static str {

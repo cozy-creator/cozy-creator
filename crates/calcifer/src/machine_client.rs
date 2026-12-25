@@ -2080,7 +2080,7 @@ mod sse {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::sse::{Decoder, MAX_BUFFER};
 
     #[test]
@@ -2159,19 +2159,23 @@ mod tests {
     async fn spawn_pinned_tls_router(
         router: axum::Router,
     ) -> (String, [u8; 32], tokio::task::AbortHandle) {
+        let (addr, cert, task) = spawn_tls_router(router).await;
+        (addr, crate::machines::pin_of(&cert).unwrap(), task)
+    }
+
+    /// `router` behind a machine's TLS: its address and its certificate's PEM.
+    pub(crate) async fn spawn_tls_router(router: axum::Router) -> (String, String, tokio::task::AbortHandle) {
         use hyper_util::{
             rt::{TokioExecutor, TokioIo},
             server::conn::auto,
             service::TowerToHyperService,
         };
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
-        use sha2::{Digest as _, Sha256};
         use std::sync::Arc;
 
         let (cert_pem, key_pem) = api::tls::mint_mldsa65_leaf(api::machine::SERVER_NAME)
             .expect("mint ML-DSA-65 leaf");
         let cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).unwrap();
-        let pin: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
         let key_der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
         let provider = api::tls::pq_crypto_provider();
         let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
@@ -2205,7 +2209,7 @@ mod tests {
             }
         })
         .abort_handle();
-        (addr, pin, task)
+        (addr, cert_pem, task)
     }
 
     #[tokio::test]

@@ -3015,7 +3015,7 @@ impl Calcifer {
                             row.name
                         ));
                     }
-                    let key = machines::signer(&row.key).map_err(|e| e.into_message())?;
+                    let key = machines::row_signer(&row).map_err(|e| e.into_message())?;
                     let scratch_secret = self
                         .machines()
                         .and_then(|m| crate::machine_client::load_scratch_secret(m.hubs.home()));
