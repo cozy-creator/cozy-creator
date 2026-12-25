@@ -17,7 +17,7 @@
 //! - The KV and the tensor table become `<file>.json` beside where the GGUF was; `export::gguf`
 //!   rebuilds the file from it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Read;
 
@@ -492,6 +492,23 @@ pub(crate) struct Meta {
     pub tensors: Vec<Row>,
 }
 
+impl Meta {
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("the record serializes")
+    }
+
+    /// With each tensor under the key it is stored by (`kept`: by its planned one), and no place for one whose bytes changed.
+    pub(crate) fn stored(mut self, kept: &BTreeMap<&str, &str>) -> Meta {
+        for row in &mut self.tensors {
+            let all = row.from.iter_mut().all(|(_, key, _)| kept.get(key.as_str()).map(|to| *key = (*to).to_owned()).is_some());
+            if !all {
+                row.from.clear();
+            }
+        }
+        self
+    }
+}
+
 /// One GGUF tensor: its bytes are its sources' concatenated, then rows re-permuted when
 /// `permute` names llama's head count.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -501,7 +518,7 @@ pub(crate) struct Row {
     #[serde(rename = "type")]
     pub ty: String,
     pub ne: Vec<u64>,
-    /// `[component, key, role]`; role `""` for a plain tensor.
+    /// `[component, key, role]`; role `""` for a plain tensor. None when its import changed its bytes.
     pub from: Vec<(String, String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permute: Option<u64>,

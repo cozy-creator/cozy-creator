@@ -104,14 +104,10 @@ pub fn default_group_for_key(key: &str) -> (u32, GroupKind) {
 
     // Generic outermost numbered block index (`blk.0.*`, `transformer_blocks.3.*`,
     // `single_transformer_blocks.5.*`, `mode_blocks.image.2.*`, `layers.12.*`, `blocks.0.*`).
-    let prefix = block_of(key);
-    if !prefix.is_empty() {
-        if let Some(last_seg) = prefix.rsplit('.').next() {
-            if let Ok(index) = last_seg.parse::<u32>() {
-                if index < GROUP_STAGE_ONLY_BASE - 1 {
-                    return (index + 1, GroupKind::StreamedBlock { index });
-                }
-            }
+    let number = key.split('.').find(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()));
+    if let Some(Ok(index)) = number.map(str::parse::<u32>) {
+        if index < GROUP_STAGE_ONLY_BASE - 1 {
+            return (index + 1, GroupKind::StreamedBlock { index });
         }
     }
 

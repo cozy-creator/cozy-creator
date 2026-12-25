@@ -1582,11 +1582,16 @@ impl Runs {
                 None => crate::published::ModelSource::Named(&choice.source),
             };
             let import = crate::activity::Import::new(&choice.source, &self.service.engine.caller_id(id));
-            let made = publisher.make_source(source, &choice.profiles, &choice.trained_on, &spec.providers, &stoppable.stop, &|stage, done, total| {
+            let made = publisher.make_source(source, choice, &spec.providers, &stoppable.stop, &|stage, done, total| {
                 import.moved(stage, done, total);
                 observe(stage, done, total)
             })?;
             drop(import);
+            for warning in &made.warnings {
+                if let Err(error) = self.service.engine.append_warning(id, warning) {
+                    crate::private_io::warning(&self.service.engine, id, format_args!("{warning} ({error})"));
+                }
+            }
             let row = json!({"parameter": choice.parameter, "source": choice.source,
                 "resolved": made.resolved, "profiles": made.profiles, "format": made.format,
                 "triggers": made.trigger, "repository": made.model, "checkpoint": made.header.id()});

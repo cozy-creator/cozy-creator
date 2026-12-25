@@ -54,6 +54,12 @@ pub(crate) fn bad(detail: impl Into<String>) -> Error {
     crate::format::Error::Invalid(detail.into()).into()
 }
 
+/// Whether this crate names `arch`'s tensors and makes its config. An unrecognized model, and one of anybody else's
+/// architecture, keeps its source's.
+pub(crate) fn ours(arch: &str) -> bool {
+    arch.starts_with("cozy.") && arch != COZY_ARCH_UNRECOGNIZED
+}
+
 /// The architecture `names` (component to tag) gives `comp`; `*` names every component with weights.
 pub(crate) fn named<'a>(names: &'a BTreeMap<String, String>, comp: &Component) -> Result<Option<&'a str>> {
     let every = || names.get("*").filter(|_| !comp.tensors.is_empty());

@@ -54,7 +54,8 @@ pub(crate) fn normalize_key_for_arch(arch: &str, raw: &str) -> String {
             key
         }
         // Their loaders read upstream's own names, `model.` included.
-        COZY_ARCH_HIDREAM_O1 | COZY_ARCH_HUNYUAN_IMAGE_3 | COZY_ARCH_UNRECOGNIZED => raw.to_owned(),
+        COZY_ARCH_HIDREAM_O1 | COZY_ARCH_HUNYUAN_IMAGE_3 => raw.to_owned(),
+        _ if !ours(arch) => raw.to_owned(),
         _ => strip_wrapper_prefixes(raw),
     }
 }

@@ -8,6 +8,7 @@ mod quantize;
 mod repack;
 mod table;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -26,7 +27,7 @@ use tensorfs_tools::{
 };
 
 const VERBS: &[&str] = &[
-    "import <source>... [--converter <c>] [--source-variant <v>] [--name local/<name>]",
+    "import <source>... [--converter <c>] [--source-variant <v>] [--arch <[comp=]ns/major>]... [--name local/<name>]",
     "download <ref> [--lane <lane>] [--dir <dir>]",
     "upload <folder> <org/name> --lane <lane>  a new commit of the folder; the token is $TENSORFS_TOKEN",
     "export <ref> <dir> [--safetensors [--decode] | --gguf]",
@@ -128,6 +129,15 @@ impl Args {
             .filter(|(n, _)| n == name)
             .map(|(_, v)| v.as_str())
             .collect()
+    }
+
+    /// Each `--arch <[component=]namespace/major>`, by component; `*` is every one with weights.
+    fn archs(&self) -> BTreeMap<String, String> {
+        let one = |raw: &str| {
+            let (component, arch) = raw.split_once('=').unwrap_or(("*", raw));
+            (component.to_owned(), arch.to_owned())
+        };
+        self.all("arch").into_iter().map(one).collect()
     }
 
     fn on(&self, name: &str) -> bool {
@@ -318,6 +328,7 @@ async fn run(args: &Args) -> Done {
             let options = Convert {
                 converter: args.get("converter"),
                 source_variant: args.get("source-variant"),
+                archs: args.archs(),
                 progress: Some(&progress),
             };
             let ck = convert_to_cozytensors(&client, &sources, &options).await?;
@@ -541,18 +552,10 @@ fn run_migrate_v2(args: &Args) -> Done {
             "migrate-v2 requires --out <v2-store> (or pass --dry-run)",
         );
     }
-    let mut arch_overrides = std::collections::BTreeMap::new();
-    for raw in args.all("arch") {
-        if let Some((comp, arch)) = raw.split_once('=') {
-            arch_overrides.insert(comp.to_owned(), arch.to_owned());
-        } else {
-            arch_overrides.insert("*".to_owned(), raw.to_owned());
-        }
-    }
     let opts = migrate_v2::MigrateOptions {
         verify_parity: args.on("verify-parity"),
         dry_run,
-        arch_overrides,
+        arch_overrides: args.archs(),
         dequantize_legacy: args.on("dequantize-legacy"),
         lane: args.get("lane").map(str::to_owned),
     };

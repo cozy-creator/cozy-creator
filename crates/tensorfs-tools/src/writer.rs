@@ -198,7 +198,7 @@ pub trait Upload: Send + Sync + fmt::Debug {
 }
 
 /// Run on the header's metadata and components just before a commit makes the header.
-pub(crate) type BeforeCommit = Box<dyn Fn(&mut Metadata, &[Component]) + Send + Sync>;
+pub(crate) type BeforeCommit = Box<dyn Fn(&mut Metadata, &[format::ComponentV2]) + Send + Sync>;
 
 /// Where the objects and the header go.
 #[derive(Clone, Debug)]

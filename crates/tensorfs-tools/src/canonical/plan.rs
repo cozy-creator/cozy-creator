@@ -9,8 +9,8 @@ use super::keys::{
     normalize_key_for_arch, strip_wrapper_prefixes,
 };
 use super::{
-    bad, COZY_ARCH_FLUX3_KLEIN_DIT, COZY_ARCH_LORA, COZY_ARCH_MINIMAX_H3_AUDIO_VAE, COZY_ARCH_MINIMAX_H3_DIT,
-    COZY_ARCH_MINIMAX_H3_IMAGE_DIT, COZY_ARCH_P_H3_IMAGE_DIT, COZY_ARCH_UNRECOGNIZED,
+    bad, ours, COZY_ARCH_FLUX3_KLEIN_DIT, COZY_ARCH_LORA, COZY_ARCH_MINIMAX_H3_AUDIO_VAE, COZY_ARCH_MINIMAX_H3_DIT,
+    COZY_ARCH_MINIMAX_H3_IMAGE_DIT, COZY_ARCH_P_H3_IMAGE_DIT,
 };
 use crate::format::decode::elem;
 use crate::format::{
@@ -80,10 +80,10 @@ pub(crate) trait Bytes {
     fn open(&self, tensor: usize, part: usize) -> Result<Box<dyn Read + '_>>;
 }
 
-/// `comp` as `arch`. `as_is` keeps its names and tensors as its source has them, as an unrecognized model's are.
+/// `comp` as `arch`. `as_is` keeps its names and tensors as its source has them, as an architecture not [`ours`] always does.
 /// An encoding with no kernel is decoded with `decode`, and else refused.
 pub(crate) fn plan(comp: &Component, arch: &str, as_is: bool, decode: bool) -> Result<Plan> {
-    if as_is || arch == COZY_ARCH_UNRECOGNIZED {
+    if as_is || !ours(arch) {
         let tensors = (comp.tensors.iter().enumerate())
             .map(|(i, t)| stored(comp, arch, i, t.key.clone(), t.shape.clone(), layout::default_group_for_key(&t.key), decode))
             .collect::<Result<_>>()?;

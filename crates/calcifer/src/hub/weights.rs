@@ -135,6 +135,18 @@ fn formatted(choice: &mut ModelChoice, format: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// `archs`: what the components `choice`, a provider source or a local file, converts to are.
+fn named(choice: &mut ModelChoice, archs: BTreeMap<String, String>) -> Result<(), Refusal> {
+    if let Some(bad) = archs.values().find(|arch| !tensorfs::format::is_valid_arch(arch)) {
+        return Err(usage("model_arch_invalid", format!("--arch {bad}: write <namespace>/<major>, such as alice/my_dit/1")));
+    }
+    if choice.source.is_empty() && !archs.is_empty() {
+        return Err(usage("model_arch_unused", "--arch names what a provider source or a local file is; this model already says"));
+    }
+    choice.archs = archs;
+    Ok(())
+}
+
 /// `base`, `MODEL[:COMPONENT,…]`: choice `base[:COMPONENT,…]` of a Hub model (a release in the
 /// checkpoint's `lane`, or a checkpoint) or a `local/` one.
 fn base(raw: &str, lane: &str) -> Result<ModelChoice, Refusal> {
@@ -194,6 +206,7 @@ pub(super) fn download(hub: &Origin, on: On, agreed: Option<Agreed>, ask: ModelD
             Err(_) => said.push("--source-format converts a provider source or a local file: ignored".to_owned()),
         }
     }
+    named(&mut made.0, ask.archs)?;
     // A file of its client's is kept under a name: its own, unless it is given one.
     if made.1.is_some() && destination.is_empty() {
         let Some(name) = ask.name.as_deref() else {
@@ -291,6 +304,9 @@ pub(super) async fn upload(api: &Arc<Api>, hub: &Origin, on: On, agreed: Option<
             if ask.source_format.is_some() {
                 return Err(usage("model_profile_unused", "a CozyTensors folder is already converted; omit --source-format"));
             }
+            if !ask.archs.is_empty() {
+                return Err(usage("model_arch_unused", "a CozyTensors folder is already converted; omit --arch"));
+            }
             made
         }
         None => source(&ask.source, ask.name.as_deref())?.into(),
@@ -298,6 +314,7 @@ pub(super) async fn upload(api: &Arc<Api>, hub: &Origin, on: On, agreed: Option<
     if let Some(format) = &ask.source_format {
         formatted(&mut made.choice, format)?;
     }
+    named(&mut made.choice, std::mem::take(&mut ask.archs))?;
     made.base = ask.base.as_deref().map(|raw| base(raw, &lane)).transpose()?;
     // The components it keeps: choice `model:<component>,…`, as a base's are named.
     if !ask.components.is_empty() {
