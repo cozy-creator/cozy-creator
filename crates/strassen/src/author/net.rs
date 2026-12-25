@@ -122,6 +122,11 @@ pub enum AuthorError {
 }
 
 impl AuthorError {
+    /// Whether the card can't hold a computation, by its plan or because its memory ran out in the run.
+    pub fn lacks_room_on_card(&self) -> bool {
+        self.is_oom() || matches!(self, Self::Plan(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. }))
+    }
+
     /// Returns `true` when this error represents a recoverable GPU VRAM exhaustion condition
     /// (preserving typed OOM recovery for tiled VAE decode retries inside pure `#[entrypoint]`s).
     pub fn is_oom(&self) -> bool {

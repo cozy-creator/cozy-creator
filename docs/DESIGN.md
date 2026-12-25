@@ -453,6 +453,8 @@ A warm session retires only enough unused storage to cover the remaining request
 
 Every reclaim pass returns a structured `ReclaimReport` (`requested_bytes`, `reclaimed_bytes`, `rung1_bytes..rung4_bytes`, `evicted_regions`, `rung_reached`) surfaced into worker telemetry and `J6a` cap audits.
 
+**Qwen-Image 2.1's references (`cr-612`):** their keys and values take 0.5 MiB a token and go through `strassen::KvCache`. Where the planner has a plan for it, the pass over prompt and references is one computation, and so is each step, with keys and values in BF16. Otherwise both run block by block: keys and values are in FP8 and lie on the card, in RAM or in files, and the weights of blocks that the card can't keep are loaded again in every step. A layer that a step without room moved to RAM is read from there. A paused picture goes on the way it began.
+
 ### 4.3 Hard 6 GiB VRAM Cap & Algorithmic Activation Striping
 
 Every built-in Cozy model is engineered to finish end-to-end under `--gpu-memory-limit 6GiB` with zero OOMs (`J6a`):
