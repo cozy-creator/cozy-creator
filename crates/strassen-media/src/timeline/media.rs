@@ -14,6 +14,7 @@ struct Clip {
     meta: Mp4Probe,
     frames: u32,
     matches_clock: bool,
+    audio_in_picture: bool,
 }
 
 impl Clip {
@@ -21,7 +22,7 @@ impl Clip {
         if !path.is_file() {
             return Err(MediaError::Config(format!("No local video at {}", path.display())));
         }
-        let meta = Mp4Reader::probe(path)?;
+        let (meta, _, audio_in_picture) = Mp4Reader::probe_internal(path)?;
         let pts = Mp4Reader::video_frame_times(path)?;
         if pts.is_empty() || pts.len() > i32::MAX as usize {
             return Err(MediaError::Geometry("Invalid video frame count.".into()));
@@ -40,7 +41,7 @@ impl Clip {
                 .enumerate()
                 .all(|(n, time)| (time - n as f64 * seconds).abs() <= tolerance)
         });
-        Ok(Self { path: path.to_owned(), meta, frames, matches_clock })
+        Ok(Self { path: path.to_owned(), meta, frames, matches_clock, audio_in_picture })
     }
 
     fn check(&self, fps: Rate, end: u32) -> Result<()> {
@@ -301,7 +302,7 @@ fn encode(
 
     let mut map = vec!["-map".to_owned(), "[video]".to_owned()];
     if let [p] = audio
-        && p.clip.meta.has_audio
+        && p.clip.audio_in_picture
         && p.start == 0
         && p.end == p.clip.frames
         && p.clip.meta.picture_from_s == 0.0
