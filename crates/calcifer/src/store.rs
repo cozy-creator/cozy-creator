@@ -599,7 +599,7 @@ pub(crate) struct Store {
 }
 
 /// How many reads go on at once: a slow one (a scan on a cold, busy disk) holds up only itself (cl-1010).
-const READERS: usize = 8;
+pub(crate) const READERS: usize = 8;
 
 /// state.db's WAL, emptied once a deletion takes what must leave no trace (cl-984, cl-1031).
 static WAL: platform::durable::wal::Wal = platform::durable::wal::Wal::new("state.db");
