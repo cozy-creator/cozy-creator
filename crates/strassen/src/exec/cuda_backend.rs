@@ -9193,6 +9193,8 @@ impl ExecBackend for LiveExecBackend {
                 detail: "CUDA state not initialized".to_owned(),
             })?;
             state.prepared_outputs.clear();
+            // If one finds no room, room is made for all that are left.
+            let mut left = surviving_bytes;
             for out_val in device_out_ids {
                 let slice =
                     plan.arena
@@ -9207,8 +9209,9 @@ impl ExecBackend for LiveExecBackend {
                 let buf =
                     DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc_len, stream)
                         .map_err(|e| {
-                            map_strassen_err("prepare_device_outputs_alloc", alloc_len as u64, e)
+                            map_strassen_err("prepare_device_outputs_alloc", left.max(alloc_len as u64), e)
                         })?;
+                left = left.saturating_sub(alloc_len as u64);
                 state.prepared_outputs.insert(out_val, (buf, len as u64));
                 self.stats.total_device_allocations =
                     self.stats.total_device_allocations.saturating_add(1);
