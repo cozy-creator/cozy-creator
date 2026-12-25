@@ -13,9 +13,9 @@ import argparse, http.client, json, os, re, shutil, signal, sqlite3, statistics,
 from pathlib import Path
 from urllib.parse import urlparse
 
-a = argparse.ArgumentParser(); a.add_argument("bins"); a.add_argument("out"); a.add_argument("--rounds", default="rc records records rc rc records records rc"); a.add_argument("--kinds", default="plain")
+a = argparse.ArgumentParser(); a.add_argument("bins"); a.add_argument("out"); a.add_argument("--rounds", default="rc records records rc apart rc records records rc apart"); a.add_argument("--kinds", default="plain")
 a.add_argument("--tool", default="_/qwen3.5/write"); a.add_argument("--model", default="qwen/qwen3.5-9b@0.2.2"); a.add_argument("--stand-in", action="store_true", help="no card: a tool that says words, to try this script")
-A = a.parse_args(); BINS, OUT = Path(A.bins).resolve(), Path(A.out).resolve(); OUT.mkdir(parents=True, exist_ok=True); H = Path.home(); W = OUT / "projects"; W.mkdir(exist_ok=True); COZY = str(OUT / "cozy"); T0 = time.time(); RAW = open(OUT / "card.jsonl", "a"); BAD = []; FUSE = os.access("/dev/fuse", os.R_OK | os.W_OK) and (shutil.which("fusermount3") or shutil.which("fusermount"));
+A = a.parse_args(); BINS, OUT = Path(A.bins).resolve(), Path(A.out).resolve(); A.rounds = " ".join(b for b in A.rounds.split() if b != "apart" or (BINS / b).is_file()); OUT.mkdir(parents=True, exist_ok=True); H = Path.home(); W = OUT / "projects"; W.mkdir(exist_ok=True); COZY = str(OUT / "cozy"); T0 = time.time(); RAW = open(OUT / "card.jsonl", "a"); BAD = []; FUSE = os.access("/dev/fuse", os.R_OK | os.W_OK) and (shutil.which("fusermount3") or shutil.which("fusermount"));
 def say(*x): print(f"{time.time() - T0:7.1f}", *x, flush=True)
 def keep(what, **v): print(json.dumps({"what": what, **v}), file=RAW, flush=True); return v
 def check(what, ok, detail=""): keep("check", name=what, ok=bool(ok), detail=str(detail)[:2000]); say("PASS" if ok else "FAIL", what, "" if ok else str(detail)[:900]); ok or BAD.append(what); return ok
@@ -170,7 +170,7 @@ def beside(b):
         if b == "records": check(f"{b}, {kind}: a new run after a kill waits for the file, and answers", r["status"] == "completed", v)
 def table(rows, head): return "\n".join(["| " + " | ".join(head) + " |", "|" + "---|" * len(head), *("| " + " | ".join(map(str, r)) + " |" for r in rows)])
 def told():
-    md = ["The RC and #5660 (`records`), medians; each turn on its own line.\n"]; rows = []
+    md = ["The RC, #5660 (`records`) and cl-1541 on it (`apart`), medians; each turn on its own line.\n"]; rows = []
     for turn, b in enumerate(A.rounds.split(), 1):
         for kind in A.kinds.split():
             of = lambda path, k: [x[k] for x in SPEED if (x["build"], x["turn"], x["kind"], x["path"]) == (b, turn, kind, path) and x.get(k)]; mid = lambda v: round(statistics.median(v), 1) if v else "none"; m = [x for x in SPEED if (x["build"], x["turn"], x["kind"], x["path"]) == (b, turn, kind, "memory")]
@@ -192,7 +192,7 @@ def main():
         for b in need if not A.stand_in else ():
             build(b); r = project(b, "plain").run(short(), 60, bound=1500); check(f"{b}: the model is there and answers", r["status"] == "completed", r); project(b, "plain").run(long(), 400); say(f"{b}: its first answer took {r['took']:.0f} s, with whatever had to be downloaded")
         if BAD: raise SystemExit("so nothing was measured")
-        t = time.time(); [speed(b, i) for i, b in enumerate(A.rounds.split(), 1)]; [cut(b) for b in ("rc", "records")]; [held(b) for b in ("rc", "records")]; [beside(b) for b in ("rc", "records")]
+        t = time.time(); [speed(b, i) for i, b in enumerate(A.rounds.split(), 1)]; [f(b) for f in (beside, held, cut) for b in ("rc", "records")]
     finally:
         for (kind, n), l in WORDS.items(): say(f"question {n}, {kind}: {len({x for _, x in l})} different answers in {len(l)} turns", [(b, len(x), hex(hash(x) & 0xffff)) for b, x in l])
         say(f"the measuring took {(time.time() - t) / 60:.1f} min"); told(); [p.gone() for p in P.values()]; stop(); left = mine(); say("left running:", left or "nothing", "| on the card:", smi("--query-compute-apps=pid") or "nothing")
