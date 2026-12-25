@@ -6,6 +6,7 @@ export type FailureCategory =
   | "machine_lost"
   | "missing_weights"
   | "out_of_memory"
+  | "out_of_ram"
   | "download_failed"
   | "disk_full"
   | "access_denied"
@@ -28,6 +29,7 @@ export interface FormattedFailure {
 
 const MISSING_WEIGHTS_CODES = new Set(["missing_weights"])
 const OOM_CODES = new Set(["device_out_of_memory", "cuda_out_of_memory", "out_of_memory"])
+const RAM_CODES = new Set(["host_out_of_memory"])
 const DISK_FULL_CODES = new Set(["machine_disk_full", "capacity_exhausted", "disk_full"])
 const DOWNLOAD_CODES = new Set([
   "model_download_failed",
@@ -71,6 +73,7 @@ const MODEL_CONTEXT_CODES = new Set([
   "model_fetch_failed",
   "package_file_download_failed",
   "device_out_of_memory",
+  "host_out_of_memory",
   "cuda_out_of_memory",
   "version_failed",
   "execution_failed",
@@ -136,6 +139,7 @@ function classify(body: ErrorBody | undefined, rawMessage: string, mode: "render
 
   if (codes.has("machine_lost")) return "machine_lost"
   if (hasAny(codes, MISSING_WEIGHTS_CODES) || MISSING_WEIGHTS_RE.test(haystack)) return "missing_weights"
+  if (hasAny(codes, RAM_CODES)) return "out_of_ram"
   if (hasAny(codes, OOM_CODES) || OOM_RE.test(haystack)) return "out_of_memory"
   if (hasAny(codes, DISK_FULL_CODES) || DISK_FULL_RE.test(haystack)) return "disk_full"
   if (
@@ -159,6 +163,12 @@ function classify(body: ErrorBody | undefined, rawMessage: string, mode: "render
     return "execution_failed"
   }
   return "human"
+}
+
+/** What ran out: in the run's own words, which have the numbers and what helps, unless they are technical. */
+function shortage(category: "out_of_memory" | "out_of_ram", codes: Set<string>, message: string): string {
+  if ((codes.has("device_out_of_memory") || codes.has("host_out_of_memory")) && message && !looksTechnical(message)) return message
+  return category === "out_of_ram" ? "the machine ran out of RAM." : "the GPU ran out of memory."
 }
 
 /** Translates a render failure (`asset.failure`) into a clean user-facing headline while preserving the complete raw diagnostic text for the collapsible Details drawer and Copy button. */
@@ -187,9 +197,10 @@ export function formatRenderFailure(name: string, failure: ErrorBody): Formatted
         retryable: true,
       }
     case "out_of_memory":
+    case "out_of_ram":
       return {
         category,
-        headline: `${name} didn't render — the GPU ran out of memory.`,
+        headline: `${name} didn't render — ${shortage(category, codeSet(failure), stripped)}`,
         remedy,
         technical: copy,
         copy,
@@ -286,9 +297,10 @@ export function formatErrorNotice(lead: string, error: unknown): FormattedFailur
         retryable: true,
       }
     case "out_of_memory":
+    case "out_of_ram":
       return {
         category,
-        headline: `${cleanLead} — the GPU ran out of memory.`,
+        headline: `${cleanLead} — ${shortage(category, codes, inspect)}`,
         remedy,
         technical: copy,
         copy,

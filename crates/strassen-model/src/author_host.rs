@@ -2762,6 +2762,25 @@ mod tests {
         ));
     }
 
+    /// A GPU that wasn't given back after a call is no want of memory, and which memory was short survives a ladder's end.
+    #[test]
+    fn only_a_want_of_memory_is_told_as_one() {
+        use strassen::{Memory, ShortAt, Shortage, exec::ExecError};
+        let lost = map_author_error(AuthorError::ResourceExhausted("gpu_release_refused".into()));
+        assert!(matches!(&lost, ModelError::Strassen(strassen::Error::Runtime(why)) if why == "gpu_release_refused"), "{lost}");
+        for memory in [Memory::Gpu, Memory::Ram] {
+            let short = Shortage { asked: Some(5), limit: Some(4), ..Shortage::of(memory, ShortAt::HostRamTier) };
+            let (location, last_error) = (String::from("tensor 7"), String::from("OOM"));
+            for err in [
+                ExecError::OutOfMemory { location, requested_bytes: 5, available_bytes: 0, short },
+                ExecError::LadderExhausted { attempted: 3, last_error, short },
+            ] {
+                let ended = map_author_error(AuthorError::Exec(err));
+                assert!(matches!(&ended, ModelError::Strassen(strassen::Error::OutOfMemory(full)) if full.short == short), "{ended}");
+            }
+        }
+    }
+
     #[test]
     fn failed_lora_switch_rolls_back_and_subsequent_request_renders_requested_lora_cleanly() {
         let mut harness = LocalRunHarness::new().with_text_encoder(MultimodalEchoEncoder);
