@@ -12,7 +12,6 @@ use std::{
     collections::HashMap,
     fs::File,
     io,
-    ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
 };
@@ -63,7 +62,7 @@ struct State {
     end: u64,
     high: u64,
     /// What was written since the flush under way began.
-    during: Range<u64>,
+    during: Span,
     /// The checksum of this process's last save, and of the one that it was written behind.
     own: [u32; 2],
     before: [u32; 2],
@@ -96,7 +95,16 @@ fn copy(why: &io::Error) -> io::Error {
     }
 }
 
-const NOTHING: Range<u64> = u64::MAX..0;
+#[derive(Clone, Copy, Default)]
+struct Span {
+    from: u64,
+    to: u64,
+}
+
+const NOTHING: Span = Span {
+    from: u64::MAX,
+    to: 0,
+};
 
 impl State {
     /// The log began anew. What a flush lost behind its end stays lost.
@@ -107,7 +115,10 @@ impl State {
             page,
             salts,
             high: self.high,
-            during: 0..self.during.end,
+            during: Span {
+                from: 0,
+                ..self.during
+            },
             behind: self.behind,
             ..Self::default()
         };
@@ -128,7 +139,7 @@ impl State {
 
     fn reach(&mut self, end: u64) {
         self.high = self.high.max(end);
-        self.during.end = self.during.end.max(end);
+        self.during.to = self.during.to.max(end);
     }
 }
 
@@ -253,7 +264,7 @@ impl Log {
         }
         state.sure = state.sure.min(state.page_at(at));
         state.end = end;
-        state.during.start = state.during.start.min(at);
+        state.during.from = state.during.from.min(at);
         state.reach(end.max(room));
         // A save's last page says that it is, and its checksum. SQLite may write its header in two parts.
         let begin = (at - state.page_at(at)) as usize;
@@ -288,10 +299,10 @@ impl Log {
         let mut state = held(&self.state);
         match &flushed {
             Ok(()) => {
-                let sure = state.page_at(end.min(state.during.start));
+                let sure = state.page_at(end.min(state.during.from));
                 state.sure = state.sure.max(sure);
                 if !state.behind {
-                    state.high = state.during.end;
+                    state.high = state.during.to;
                 }
             }
             Err(why) => {
@@ -351,12 +362,12 @@ impl Log {
         let mut state = held(&self.state);
         match done {
             Ok(()) => {
-                let sure = to.min(state.page_at(state.during.start));
+                let sure = to.min(state.page_at(state.during.from));
                 state.sure = state.sure.max(sure);
                 state.refused = None;
                 if alone {
                     (state.doubt, state.behind) = (false, false);
-                    state.high = state.during.end;
+                    state.high = state.during.to;
                 }
                 tracing::warn!(
                     "{} is on the disk, written once more from byte {from} to {till}",
