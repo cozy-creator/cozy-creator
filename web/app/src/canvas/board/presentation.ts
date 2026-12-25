@@ -235,7 +235,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   if (shown?.absent && !shown.cut && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
   else if (placing && !output) note = ({ waiting: "Waiting", reading: "Reading the file", sending: "Uploading the file", adding: "Adding the file" })[placing.stage]
   else if (!output && asset?.fields?.character) {
-    const count = characterOf(valueIn(view, "character"))?.rawPins.length
+    const count = characterOf(valueIn(view, "character"))?.raws.length
     note = count ? `${count} photo${count === 1 ? "" : "s"}` : "Drop photos here"
   } else if (!output && !words) note = asset?.timeline ? "Drag videos and images here" : kind === "audio" ? "Audio" : kind === "file" ? "A file" : makes(view) ? kind === "video" ? "Video" : kind === "image" ? "Image" : store.chatOf(name) ? "Double-click to chat" : "" : ""
   const unused = (asset?.unused ?? []).filter((one) => one.at === at).map((one) => one.mention)

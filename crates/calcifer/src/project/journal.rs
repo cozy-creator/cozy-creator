@@ -451,6 +451,12 @@ pub(super) const UNSEEN_SCHEMA:&str="CREATE TABLE IF NOT EXISTS project_unseen (
     PRIMARY KEY(project,box,number)
 ) STRICT, WITHOUT ROWID;";
 
+/// A box's drafts, one row each (`draft_takes`): `gone_ms`, since when its box is gone.
+pub(super) const DRAFTS: &str = "CREATE TABLE IF NOT EXISTS project_drafts (
+    box TEXT NOT NULL, id TEXT NOT NULL, number INTEGER NOT NULL, at_ms INTEGER NOT NULL, active INTEGER NOT NULL, record TEXT NOT NULL, gone_ms INTEGER,
+    PRIMARY KEY (box, id)
+) STRICT, WITHOUT ROWID;";
+
 pub(super) const SCHEMA: &str = "    CREATE TABLE runs (
         id TEXT PRIMARY KEY,
         number INTEGER NOT NULL UNIQUE,

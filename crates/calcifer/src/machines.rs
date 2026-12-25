@@ -101,6 +101,8 @@ pub(crate) struct Machines {
     /// Told when a rental is ordered or a machine is ready on a new boot: a dev home's RC follower fetches the RC's `cozy` for one on its
     /// way and moves one that is idle (cl-1201).
     pub(crate) rc_ready: Notify,
+    /// When the last update by hand of each machine's software was asked, and its key: one asked before it that is ready later isn't done.
+    pub(crate) by_hand: tokio::sync::Mutex<HashMap<String, (std::time::Instant, String)>>,
     /// What each machine is told to have ready (cl-967).
     pub(crate) lists: crate::prefetch::Lists,
     /// Moves when a machine becomes ready or ends: what plans re-plan on (cl-967).
@@ -294,6 +296,7 @@ impl Machines {
             download_url: config.download_url.as_ref().map(|url| url.as_str().to_owned()),
             rc: crate::rc::Rc::default(),
             rc_ready: Notify::new(),
+            by_hand: tokio::sync::Mutex::default(),
             lists: crate::prefetch::Lists::default(),
             arrivals: tokio::sync::watch::channel(0).0,
             reports,

@@ -27,8 +27,6 @@ const FRESH: Duration = Duration::from_secs(60);
 /// How often, while one is up, the rentals are looked over besides when one becomes ready: GitHub says nothing when the RC
 /// moves.
 const EVERY: Duration = Duration::from_secs(30);
-/// What a rental's `cozy` is fetched for before its first frame names its platform: every worker image's.
-const RENTAL_PLATFORM: &str = "linux/x86_64";
 /// The key every idle move to the RC is made under: `rc-<rental>-<boot>-<versions>`, `~<n>` after one that yielded (`Machines::move_key`).
 pub(crate) const MOVE: &str = "rc-";
 /// The key a freshly booted non-RC rental's initial bootstrap move to the RC is made under: `boot-rc-<rental>-<boot>`.
@@ -240,9 +238,14 @@ pub(crate) async fn held_cozy(rc: &str, build: &Build, url: &str) -> Result<DevB
     Ok(held)
 }
 
-/// The RC's `cozy` for a machine on `platform` held here (`held_cozy`); none to hold when the RC builds none for it.
-async fn rc_cozy(sums: &Sums, platform: &str) -> Result<(), Error> {
-    match sums.build("engine", platform) {
+/// Whether the machine fetches the RC's builds itself; an older one gets them from here.
+pub(crate) fn fetches(node: &v1::NodeStatus) -> bool {
+    node.has_capability(v1::node_cap::RC_BUILDS_V1)
+}
+
+/// The RC's `cozy` for the machine of `frame` held here (`held_cozy`), unless it fetches it itself or the RC builds none for it.
+async fn rc_cozy(sums: &Sums, frame: &v1::StatusFrame) -> Result<(), Error> {
+    match sums.build("engine", &frame.node.platform).filter(|_| !fetches(&frame.node)) {
         Some((build, url)) => held_cozy(&sums.rc, &build, &url).await.map(drop),
         None => Ok(()),
     }
@@ -469,7 +472,7 @@ impl Machines {
         if behind.is_empty() {
             return Before::Nothing;
         }
-        if let Err(e) = rc_cozy(&sums, &frame.node.platform).await {
+        if let Err(e) = rc_cozy(&sums, frame).await {
             return as_is(format!("the open RC {} couldn't be fetched: {}", sums.rc, e.message));
         }
         if self.held_by_hand(name).is_some() {
@@ -518,7 +521,7 @@ impl Machines {
         if behind.is_empty() {
             return None;
         }
-        if let Err(e) = rc_cozy(&sums, &frame.node.platform).await {
+        if let Err(e) = rc_cozy(&sums, &frame).await {
             warn!(machine = name, "to the open RC {}: {}", sums.rc, e.message);
             return None;
         }
@@ -573,17 +576,13 @@ impl Machines {
         self.calcifer.record(&row).ok()
     }
 
-    fn rc_ahead(&self, frame: Option<&v1::StatusFrame>) {
-        let platform = frame
-            .map(|frame| frame.node.platform.as_str())
-            .filter(|platform| !platform.is_empty())
-            .unwrap_or(RENTAL_PLATFORM)
-            .to_owned();
+    /// Fetches here what a rental on its way will be moved to, once it says that it can't fetch it itself.
+    fn rc_ahead(&self, frame: v1::StatusFrame) {
         let rc = self.rc.clone();
         self.spawn(async move {
-            let ahead = async { rc_cozy(&*rc.now().await?, &platform).await };
+            let ahead = async { rc_cozy(&*rc.now().await?, &frame).await };
             if let Err(e) = ahead.await {
-                warn!(platform, "the open RC's cozy, ahead of a rental's boot: {}", e.message);
+                warn!(platform = frame.node.platform, "the open RC's cozy, ahead of a rental's boot: {}", e.message);
             }
         });
     }
@@ -603,7 +602,11 @@ impl Machines {
                             MachineKind::Rental if row.state == MachineState::Ready && ready => {
                                 self.follow_rc(&row.name).await;
                             }
-                            MachineKind::Rental => self.rc_ahead(frame.as_ref()),
+                            MachineKind::Rental => {
+                                if let Some(frame) = frame.filter(|frame| !frame.node.platform.is_empty()) {
+                                    self.rc_ahead(frame);
+                                }
+                            }
                             _ => continue,
                         }
                         up = true;
@@ -899,6 +902,37 @@ mod tests {
         let waited = machines.current(sent_name).await.unwrap().update().expect("must wait on already-sent rc move");
         assert_eq!(waited.id, sent_run.id);
 
+        calcifer.close();
+    }
+
+    #[test]
+    fn an_update_asked_before_the_last_one_is_not_done_after_it() {
+        run_isolated_fixture("rc::tests::an_update_asked_before_the_last_one_is_not_done_after_it_fixture");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_asked_before_the_last_one_is_not_done_after_it_fixture() {
+        let Some(root) = std::env::var_os(RC_TEST_ROOT_ENV).map(std::path::PathBuf::from) else {
+            return;
+        };
+        let (calcifer, machines, _) = test_machines(&root, "dev", true).await;
+        let name = "pod-by-hand";
+        insert_rental(&machines, name, "rent-hand-1", &root);
+        machines.record_test_frame(name, ready_frame("0.29.0", "boot-1", "linux/x86_64"));
+        let to = |version: &str| MachineUpdate { engine: Some(api::calcifer::Component::Version(version.into())), ..Default::default() };
+
+        let earlier = Instant::now();
+        // One that's refused doesn't stand in the way of an earlier one.
+        assert!(machines.update("refused", name, to("no version")).await.is_err());
+        machines.update_independent(earlier, "first", name, to("0.29.1")).await.unwrap();
+        machines.update("last", name, to("0.29.2")).await.unwrap();
+        for ask in [to("0.29.3"), MachineUpdate::default()] {
+            assert_eq!(machines.update_independent(earlier, "given-up", name, ask).await.unwrap_err().code, "update_superseded");
+        }
+        assert_eq!(machines.held_by_hand(name).as_deref(), Some("engine 0.29.2"));
+        // A setting has nothing to do with the software.
+        let limit = MachineUpdate { gpu_memory_limit: Some(0), ..Default::default() };
+        machines.update_independent(earlier, "limit", name, limit).await.unwrap();
         calcifer.close();
     }
 

@@ -388,9 +388,11 @@ impl Client {
         }
     }
 
-    /// The answer of `operation` was read, so Calcifer keeps it no longer. Not told, it lets go of it in time.
+    /// The answer of `operation` was read, so the Calcifer that gave it keeps it no longer. It's told once, and none is started for it: one
+    /// that's gone keeps nothing, and one that wasn't told lets go of it in time.
     pub(crate) async fn vault_read(&self, operation: &str) {
-        let _ = self.send(Ask::Write, |c, base| c.delete(format!("{base}{operation}"))).await;
+        let Some(holder) = self.holder() else { return };
+        let _ = self.0.http.delete(format!("http://{}{operation}", holder.address)).bearer_auth(&holder.token).send().await;
     }
 
     async fn vault_reconnect(&self, reconnects: &mut Backoff, moved: bool, reason: &str, progress: &mut impl FnMut(VaultProgress<'_>)) -> Result<(), Error> {

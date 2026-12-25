@@ -624,22 +624,21 @@ fn preview(
     }
     let held = asking.lock.asset(&asset.name);
     let key = asking.stand[i].inputs.as_ref();
-    let retry = held
-        .and_then(|held| held.tried.as_ref())
-        .filter(|tried| Some(&tried.inputs) == key);
+    let retry = key.and_then(|key| asking.lock.seed_again(&asset.name, key));
     let draw = !bound.payload.contains_key("seed") && renderer.accepts.contains("seed");
     out.seed_policy = Some(
         if !draw {
+            let own = bound.payload.get("seed").and_then(Value::as_u64);
             out.reuse_take = held
-                .and_then(|held| held.made_of(key?, None))
+                .and_then(|held| held.made_of(key?, own, own))
                 .map(|v| v.number);
             if bound.payload.contains_key("seed") {
                 "fixed"
             } else {
                 "none"
             }
-        } else if let Some(tried) = retry {
-            out.settings.insert("seed".into(), Value::from(tried.seed));
+        } else if let Some(seed) = retry {
+            out.settings.insert("seed".into(), Value::from(seed));
             "retry"
         } else {
             "automatic"
