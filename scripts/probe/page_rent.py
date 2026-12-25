@@ -4,7 +4,7 @@ import base64, os, re, threading, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from lib import *
 
-REAL, ASKED = "https://tensorhub.com", []
+REAL, ASKED, UNKNOWN = "https://tensorhub.com", [], []
 SKUS = json.load(urllib.request.urlopen(urllib.request.Request(REAL + "/v1/rental-skus", headers={"User-Agent": "cozy"}), timeout=60))
 say("cards for rent today:", len(SKUS), [(s["name"], [w["accelerator_count"] for w in s["widths"]]) for s in SKUS])
 b32 = lambda n: base64.urlsafe_b64encode(bytes([n]) * 32).decode().rstrip("=")
@@ -35,7 +35,10 @@ class Hub(BaseHTTPRequestHandler):
         if s.command != "GET": return s.answer(403, {"error": {"code": "stand_in", "message": "the stand-in Hub does nothing", "remedy": ""}})
         try:
             with urllib.request.urlopen(urllib.request.Request(REAL + s.path, headers={"User-Agent": "cozy", "Accept": s.headers.get("Accept") or "*/*"}), timeout=60) as r: s.answer(r.status, r.read(), r.headers.get("Content-Type") or "application/json")
-        except urllib.error.HTTPError as e: s.answer(e.code, e.read(), e.headers.get("Content-Type") or "application/json")
+        # What the real Hub keeps from a stranger, it says isn't there to an account that has nothing.
+        except urllib.error.HTTPError as e:
+            if e.code == 401: UNKNOWN.append(s.path); return s.answer(404, {"error": {"code": "not_found", "message": "there is no such package", "remedy": ""}})
+            s.answer(e.code, e.read(), e.headers.get("Content-Type") or "application/json")
         except OSError as e: s.answer(504, {"error": {"code": "stand_in", "message": str(e), "remedy": ""}})
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = go
 
@@ -202,7 +205,7 @@ with sync_playwright() as pw:
 
 for args in (("render", "shot_1", "--on", "new"), ("run", "qwen-image-2/image", "prompt=a cat", "--on", "new"), ("render", "shot_1", "--on", "new", "--json")):
     o = p.cozy(*args); words = o.out + o.err; say(o); check(f"cozy {' '.join(args)}: refused, naming the form and where the cards are", o.code != 0 and "--on new:<card>" in words and "cozy machine rent" in words, o)
-say("the Hub was asked:", sorted({(m, path.rsplit("/", 1)[0] if path.count("/") > 3 else path) for m, path, _ in ASKED})); say("quotes:", quotes()); check("nothing was ordered, and nobody asked the Hub for a card", not ordered(), ordered())
+say("the Hub was asked:", sorted({(m, path.rsplit("/", 1)[0] if path.count("/") > 3 else path) for m, path, _ in ASKED})); say("quotes:", quotes()); say("not there for this account:", sorted(set(UNKNOWN))); check("nothing was ordered, and nobody asked the Hub for a card", not ordered(), ordered())
 had = len(ASKED)
 for args in (("render", "shot_1", "--gpus", "2"), ("render", "shot_1", "--on", f"new:{CARD}", "--gpus", "2", "--json"), ("render", "shot_1", "--on", f"new:{CARD}", "--gpus", "2", "--json", "--yes"), ("run", "qwen-image-2/image", "prompt=a cat", "--on", f"new:{CARD}", "--gpus", "2", "--json", "--yes", "--detach")):
     say(p.cozy(*args))
