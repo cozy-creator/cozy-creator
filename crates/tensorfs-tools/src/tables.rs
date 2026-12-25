@@ -777,7 +777,7 @@ fn verify_against_reader(
             return fail(
                 Kind::Invalid,
                 format!(
-                    "table {table_id:?} excluded tensors share {} chunk(s) ({overlap:?}) with non-excluded tensors in component {:?}; repack with `tfs repack` to isolate excluded chunks",
+                    "table {table_id:?} excluded tensors share {} chunk(s) ({overlap:?}) with tensors of component {:?} that are kept, so leaving them out saves no download: only tensors in groups of their own can be left out",
                     overlap.len(),
                     entry.component
                 ),
@@ -1557,7 +1557,7 @@ mod tests {
         let err = verify_repo_dir(&overlap_dir).unwrap_err();
         assert_eq!(err.kind, Kind::Invalid, "expected overlap error, got {err}");
         assert!(
-            err.detail.contains("share") && err.detail.contains("repack"),
+            err.detail.contains("share") && err.detail.contains("groups of their own"),
             "expected chunk overlap diagnostic, got: {}",
             err.detail
         );

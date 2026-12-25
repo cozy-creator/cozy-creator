@@ -18,7 +18,7 @@ use crate::format::{
     Value,
 };
 use crate::store::{Error, Result};
-use crate::writer::{Data, PartData, Source};
+use crate::writer::{Data, PartData};
 use crate::ExecLayout;
 
 /// A component's stored tensors, in order, and the source tensors nothing reads.
@@ -271,7 +271,7 @@ pub(crate) fn make(
     let tensor = |i: usize| &comp.tensors[i];
     let floats = |i: usize| Ok::<_, Error>(elem::floats(&tensor(i).dtype, &decoded(tensor(i), i, bytes)?));
     let made = match &out.make {
-        Make::Copy(i) => return put(out, Data::Plain(Source::Read(&mut bytes.open(*i, 0)?))),
+        Make::Copy(i) => return put(out, Data::Plain(&mut bytes.open(*i, 0)?)),
         Make::Parts(i, encoding, parts) => {
             let mut readers = (parts.iter().enumerate())
                 .map(|(n, part)| read_as(tensor(*i), part.read, n, bytes.open(*i, n)?))
@@ -281,7 +281,7 @@ pub(crate) fn make(
                     role: p.role.clone(),
                     dtype: p.dtype.clone(),
                     shape: p.shape.clone(),
-                    data: Source::Read(reader),
+                    data: reader,
                 })
                 .collect();
             return put(out, Data::Encoded { encoding: encoding.clone(), parts });
@@ -308,7 +308,7 @@ pub(crate) fn make(
             f32_slice_to_le_bytes(&logs)
         }
     };
-    put(out, Data::Plain(Source::Read(&mut made.as_slice())))
+    put(out, Data::Plain(&mut made.as_slice()))
 }
 
 /// Part `n` of `t` as `read` says.

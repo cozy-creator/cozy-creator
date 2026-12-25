@@ -962,6 +962,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                tr.set_arch("cozy.test/1").unwrap();
                 let q = synthetic_bf16_bytes(16, 256, 1);
                 tr.put(
                     "transformer_blocks.0.attn.to_q.weight",
@@ -996,6 +997,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                te.set_arch("cozy.test/1").unwrap();
                 let q = synthetic_bf16_bytes(16, 256, 4);
                 te.put(
                     "model.layers.0.self_attn.q_proj.weight",
@@ -1014,6 +1016,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                vae.set_arch("cozy.test/1").unwrap();
                 let v = synthetic_bf16_bytes(16, 256, 5);
                 vae.put("decoder.conv_out.weight", Dtype::BF16, &[16, 256], &mut Cursor::new(v))
                     .unwrap();
@@ -1332,6 +1335,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                model.set_arch("cozy.test/1").unwrap();
                 for (key, seed) in [
                     (
                         "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
@@ -1610,6 +1614,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                te.set_arch("cozy.test/1").unwrap();
                 let bytes = synthetic_bf16_bytes(16, 256, 9);
                 te.put(
                     "model.layers.0.self_attn.q_proj.weight",
@@ -1679,6 +1684,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                model.set_arch("cozy.test/1").unwrap();
                 for (key, seed) in [
                     ("model.language_model.layers.0.self_attn.q_proj.weight", 1),
                     ("model.language_model.layers.0.mlp.gate_proj.weight", 2),
@@ -1710,6 +1716,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                model.set_arch("cozy.test/1").unwrap();
                 let bytes = synthetic_bf16_bytes(16, 256, 4);
                 model
                     .put(
@@ -1819,6 +1826,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                model.set_arch("cozy.test/1").unwrap();
                 for (key, seed) in [
                     ("model.language_model.layers.0.self_attn.q_proj.weight", 1),
                     (

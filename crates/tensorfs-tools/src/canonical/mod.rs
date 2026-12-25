@@ -16,7 +16,6 @@ use serde_json::Value as Json;
 use crate::format::{is_valid_arch, Component, Config, GGUF_VALUES};
 use crate::store::{Error, Result};
 
-
 // `cozy.*` architecture tags. The namespace is open: anybody's `<namespace>/<major>` is a tag too (`alice/my_dit/1`).
 pub(crate) const COZY_ARCH_FLUX3_KLEIN_DIT: &str = "cozy.flux_3_klein.dit/1";
 pub(crate) const COZY_ARCH_QWEN_IMAGE_2_DIT: &str = "cozy.qwen_image_2.dit/1";

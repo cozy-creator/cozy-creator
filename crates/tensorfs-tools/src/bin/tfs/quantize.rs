@@ -14,7 +14,7 @@ mod enabled {
 
     use serde_json::json;
     use tensorfs::failure::fail;
-    use tensorfs::format::{label, Value};
+    use tensorfs::format::{label, Provenance, Value};
     use tensorfs::{Checkpoint, Client, Failure, Kind, Open, Ref, Result};
     use tensorfs_tools::quantize::{
         effective_excludes, select_with_observer, SchemeSpec, SelectionOptions,
@@ -254,14 +254,15 @@ mod enabled {
         );
         selection.insert("count".into(), Value::Int(selected.len() as i128));
 
-        let mut root = BTreeMap::new();
-        root.insert("source".into(), Value::Str(source.id().id()));
-        root.insert("selection".into(), Value::Map(selection));
-        root.insert(
-            "implementation".into(),
-            Value::Str(quantization_implementation()),
-        );
-        Value::Map(root)
+        let text = |s: &str| Value::Str(s.to_owned());
+        Value::Map(BTreeMap::from([
+            ("package".into(), text("tensorfs-tools")),
+            ("release".into(), text(tensorfs::VERSION)),
+            ("recipe".into(), text("quantize")),
+            ("fingerprint".into(), Value::Str(quantization_implementation())),
+            ("source".into(), Value::Str(source.id().id())),
+            ("plan".into(), Value::Map(selection)),
+        ]))
     }
 
     fn parse_max_relative_frobenius(args: &Args) -> Result<Option<f64>> {
@@ -387,7 +388,7 @@ mod enabled {
         };
         let mut writer = open_writer(client, writer_options)?;
         writer.set_metadata(
-            "native_quantization",
+            Provenance::KEY,
             provenance_metadata(
                 &source,
                 &scheme,
@@ -610,6 +611,7 @@ mod enabled {
                                 None,
                             )
                             .expect("wan component");
+                        wan.set_arch("cozy.test/1").unwrap();
                         wan.put(
                             "blocks.0.attn1.to_q.weight",
                             Dtype::BF16,
@@ -648,6 +650,7 @@ mod enabled {
                                 None,
                             )
                             .expect("flash component");
+                        flash.set_arch("cozy.test/1").unwrap();
                         flash
                             .put(
                                 "backbone.blocks.0.attention.query.weight",
@@ -711,15 +714,15 @@ mod enabled {
                 // Provenance metadata check.
                 let meta = qck
                     .metadata()
-                    .get("native_quantization")
-                    .expect("native_quantization metadata");
+                    .get(Provenance::KEY)
+                    .expect("provenance");
                 let Value::Map(meta_map) = meta else {
-                    panic!("expected native_quantization map");
+                    panic!("expected a map");
                 };
                 assert!(meta_map.contains_key("source"));
-                assert!(meta_map.contains_key("selection"));
+                assert!(meta_map.contains_key("plan"));
                 assert_eq!(
-                    meta_map.get("implementation").and_then(Value::as_str),
+                    meta_map.get("fingerprint").and_then(Value::as_str),
                     Some(quantization_implementation().as_str())
                 );
 
@@ -902,6 +905,7 @@ mod enabled {
                                 None,
                             )
                             .expect("model component");
+                        comp.set_arch("cozy.test/1").unwrap();
                         comp.put(
                             "model.language_model.layers.0.self_attn.q_proj.weight",
                             Dtype::BF16,

@@ -16,8 +16,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::canonical::detect::files_arch;
 use crate::format::{
-    invalid, Body, Component, ComponentV2, Header, Metadata, ObjectRef, Result, Value, GGUF_VALUES,
+    components, current, invalid, Body, Component, ComponentV2, Header, Metadata, ObjectRef, Result, Value, GGUF_VALUES,
 };
 use crate::family::{self, Record};
 
@@ -36,55 +37,15 @@ struct Taken<'h> {
     from: &'h Component,
 }
 
-/// The chunks and components of `taken`, its tensors re-indexed into one chunk list.
-fn assemble(sources: &[&Header], taken: Vec<Taken<'_>>) -> (Vec<ObjectRef>, Vec<Component>) {
-    let mut touched = vec![BTreeSet::new(); sources.len()];
-    for t in &taken {
-        for (_, at) in t.from.tensors.iter().flat_map(|t| t.locations()) {
-            touched[t.source].extend(sources[t.source].spans(&at).into_iter().map(|s| s.chunk));
-        }
-    }
-    let (mut chunks, mut index) = (Vec::new(), vec![BTreeMap::new(); sources.len()]);
-    for (source, used) in touched.iter().enumerate() {
-        for chunk in used {
-            index[source].insert(*chunk as u64, chunks.len() as u64);
-            chunks.push(sources[source].chunks[*chunk].clone());
-        }
-    }
-    let components = taken
-        .into_iter()
-        .map(|Taken { declared, source, from }| {
-            let mut component = Component { tensors: from.tensors.clone(), ..declared };
-            // The rest may be another file's: which form these values have is the tensors' own.
-            if component.gguf_values() != from.gguf_values() {
-                component.config.insert(GGUF_VALUES.into(), from.gguf_values().into());
-            }
-            // An empty range touches no chunk; it keeps any index.
-            let moved = |chunk: u64| index[source].get(&chunk).copied().unwrap_or_default();
-            for tensor in &mut component.tensors {
-                match &mut tensor.body {
-                    Body::Data(at) => at.chunk = moved(at.chunk),
-                    Body::Encoded { parts, .. } => parts.iter_mut().for_each(|p| p.chunk = moved(p.chunk)),
-                }
-            }
-            component
-        })
-        .collect();
-    (chunks, components)
-}
-
-/// The chunks and `cozytensors/2` components of `taken`, each component re-indexed into its own
-/// disjoint contiguous chunk slice so `Header::new_v2` group invariants hold verbatim.
-fn assemble_v2(sources: &[&Header], taken: Vec<Taken<'_>>) -> Result<(Vec<ObjectRef>, Vec<ComponentV2>)> {
+/// The chunks and components of `taken`, each component's groups in chunks of their own.
+fn assemble(sources: &[&Header], taken: Vec<Taken<'_>>) -> Result<(Vec<ObjectRef>, Vec<ComponentV2>)> {
     let mut chunks = Vec::new();
     let mut components = Vec::with_capacity(taken.len());
     for Taken { declared, source, from } in taken {
-        let v2 = sources[source].component_v2(&from.name).ok_or_else(|| {
-            crate::format::Error::Invalid(format!(
-                "component {:?}: missing cozytensors/2 metadata",
-                from.name
-            ))
-        })?;
+        current(sources[source])?;
+        let Some(stored) = sources[source].component_v2(&from.name) else {
+            return invalid(format!("component {:?}: no groups", from.name));
+        };
         let mut touched: BTreeSet<usize> = BTreeSet::new();
         for tensor in &from.tensors {
             for span in sources[source].tensor_reserved_spans(tensor)? {
@@ -109,26 +70,12 @@ fn assemble_v2(sources: &[&Header], taken: Vec<Taken<'_>>) -> Result<(Vec<Object
         }
         components.push(ComponentV2 {
             component,
-            arch: v2.arch,
-            groups: v2.groups,
-            tensor_groups: v2.tensor_groups,
+            arch: stored.arch,
+            groups: stored.groups,
+            tensor_groups: stored.tensor_groups,
         });
     }
     Ok((chunks, components))
-}
-
-/// Canonical `cozytensors/2` architecture tag for a newly added weightless asset-only component.
-fn weightless_arch(component: &str) -> &'static str {
-    let lower = component.to_ascii_lowercase();
-    if lower.contains("tokenizer") {
-        "cozy.tokenizer/1"
-    } else if lower.contains("scheduler") {
-        "cozy.scheduler/1"
-    } else if lower.contains("processor") || lower.contains("feature_extractor") {
-        "cozy.processor/1"
-    } else {
-        "cozy.metadata/1"
-    }
 }
 
 /// `base` with `supplies`, carrying `metadata`.
@@ -154,73 +101,54 @@ pub(crate) fn compose(base: &Header, supplies: &[Supply<'_>], mut metadata: Meta
     // The base's order, then the added ones.
     let mut taken: Vec<Taken> = Vec::new();
     for own in base.components() {
-        taken.push(match supplied.remove(own.name.as_str()) {
-            Some((source, from)) => Taken { declared: own.clone(), source, from },
-            None => Taken { declared: own.clone(), source: 0, from: own },
-        });
+        let (source, from) = supplied.remove(own.name.as_str()).unwrap_or((0, own));
+        // The base's config is one of its architecture.
+        if let (Some(is), Some(new)) = (base.component_arch(&own.name), sources[source].component_arch(&from.name)) {
+            if is != new && !own.tensors.is_empty() {
+                return invalid(format!(
+                    "the base's {name} is {is}, and the source's was read as {new}: if it is {is}, import it again with --arch {name}={is}",
+                    name = own.name
+                ));
+            }
+        }
+        taken.push(Taken { declared: own.clone(), source, from });
     }
     taken.extend(supplied.into_iter().map(|(name, (source, from))| Taken {
         declared: Component { name: name.to_owned(), ..from.clone() },
         source,
         from,
     }));
-    let any_v2 = base.is_v2() || taken.iter().any(|t| sources[t.source].is_v2());
-    let all_v2 = base.is_v2() && taken.iter().all(|t| sources[t.source].is_v2());
-    if any_v2 && !all_v2 {
-        return invalid("cannot mix cozytensors/1 and cozytensors/2 headers in compose (run tfs migrate-v2)");
-    }
+    let (chunks, components) = assemble(&sources, taken)?;
     let own = Record::read(&base.metadata);
-    let update_family = |metadata: &mut Metadata, components: &[Component]| {
-        match own.clone().or_else(|| supplies.iter().find_map(|s| Record::read(&s.header.metadata))) {
-            Some(mut record) => {
-                record.components = (components.iter())
-                    .map(|c| {
-                        let is = match supplies.iter().find(|s| s.name == c.name) {
-                            Some(s) => Record::read(&s.header.metadata).map_or(s.component.clone(), |r| r.component(&s.component).to_owned()),
-                            None => own.as_ref().map_or(c.name.clone(), |r| r.component(&c.name).to_owned()),
-                        };
-                        (c.name.clone(), is)
-                    })
-                    .collect();
-                metadata.insert(family::FAMILY.into(), record.value());
-            }
-            None => {
-                metadata.remove(family::FAMILY);
-            }
+    match own.clone().or_else(|| supplies.iter().find_map(|s| Record::read(&s.header.metadata))) {
+        Some(mut record) => {
+            record.components = (components.iter())
+                .map(|ComponentV2 { component: c, .. }| {
+                    let is = match supplies.iter().find(|s| s.name == c.name) {
+                        Some(s) => Record::read(&s.header.metadata).map_or(s.component.clone(), |r| r.component(&s.component).to_owned()),
+                        None => own.as_ref().map_or(c.name.clone(), |r| r.component(&c.name).to_owned()),
+                    };
+                    (c.name.clone(), is)
+                })
+                .collect();
+            metadata.insert(family::FAMILY.into(), record.value());
         }
-        family::reverify(metadata, components);
-    };
-    if all_v2 {
-        let (chunks, components_v2) = assemble_v2(&sources, taken)?;
-        let plain: Vec<Component> = components_v2.iter().map(|c| c.component.clone()).collect();
-        update_family(&mut metadata, &plain);
-        metadata.remove("native_quantization");
-        Header::new_v2(chunks, base.pipeline().cloned(), components_v2, metadata)
-    } else {
-        let (chunks, components) = assemble(&sources, taken);
-        update_family(&mut metadata, &components);
-        Header::new(chunks, base.pipeline().cloned(), components, metadata)
+        None => {
+            metadata.remove(family::FAMILY);
+        }
     }
+    family::reverify(&mut metadata, &components);
+    Header::new_v2(chunks, base.pipeline().cloned(), components, metadata)
 }
 
 /// The chunks and components of `header` keeping only `kept`, each `(name, its component)`: the chunks their tensors touch, re-indexed.
-pub(crate) fn cut(header: &Header, kept: &[(String, &str)]) -> Result<(Vec<ObjectRef>, Vec<Component>)> {
+pub(crate) fn cut(header: &Header, kept: &[(String, &str)]) -> Result<(Vec<ObjectRef>, Vec<ComponentV2>)> {
     let mut taken = Vec::new();
     for (name, from) in kept {
         let Some(component) = header.component(from) else { return invalid(format!("the header has no component {from:?}")) };
         taken.push(Taken { declared: Component { name: name.clone(), ..component.clone() }, source: 0, from: component });
     }
-    Ok(assemble(&[header], taken))
-}
-
-/// Like [`cut`], preserving `cozytensors/2` `arch`, `groups`, and `tensor_groups`.
-pub(crate) fn cut_v2(header: &Header, kept: &[(String, &str)]) -> Result<(Vec<ObjectRef>, Vec<ComponentV2>)> {
-    let mut taken = Vec::new();
-    for (name, from) in kept {
-        let Some(component) = header.component(from) else { return invalid(format!("the header has no component {from:?}")) };
-        taken.push(Taken { declared: Component { name: name.clone(), ..component.clone() }, source: 0, from: component });
-    }
-    assemble_v2(&[header], taken)
+    assemble(&[header], taken)
 }
 
 /// Header metadata: what a checkpoint took from its base when it was made complete ([`inherit`]):
@@ -302,26 +230,10 @@ pub fn inherit(child: &Header, checkpoint: &ObjectRef, base: &Header, from: BTre
         return Ok(None);
     }
     let sources = [child, base];
-    let any_v2 = child.is_v2() || base.is_v2();
-    let all_v2 = child.is_v2() && base.is_v2();
-    if any_v2 && !all_v2 {
-        return invalid("cannot mix cozytensors/1 and cozytensors/2 headers in inherit (run tfs migrate-v2)");
-    }
+    let (chunks, components) = assemble(&sources, taken)?;
     let mut metadata = child.metadata.clone();
     let mine = Record::read(&child.metadata);
     let theirs = Record::read(&base.metadata);
-    let update_family = |metadata: &mut Metadata, components: &[Component]| {
-        if let Some(mut record) = mine.clone().or_else(|| theirs.clone()) {
-            record.components = (components.iter())
-                .map(|c| {
-                    let record = if child.component(&c.name).is_some() { mine.as_ref() } else { theirs.as_ref() };
-                    (c.name.clone(), record.map_or(c.name.clone(), |r| r.component(&c.name).to_owned()))
-                })
-                .collect();
-            metadata.insert(family::FAMILY.into(), record.value());
-        }
-        family::reverify(metadata, components);
-    };
     let text = |s: &str| Value::Str(s.to_owned());
     let mut record = match metadata.remove(INHERITED) {
         Some(Value::Map(record)) => record,
@@ -345,17 +257,17 @@ pub fn inherit(child: &Header, checkpoint: &ObjectRef, base: &Header, from: BTre
     record.insert("from".into(), Value::List(bases));
     metadata.insert(INHERITED.into(), Value::Map(record));
     let pipeline = child.pipeline().or(base.pipeline()).cloned();
-    if all_v2 {
-        let (chunks, components_v2) = assemble_v2(&sources, taken)?;
-        let plain: Vec<Component> = components_v2.iter().map(|c| c.component.clone()).collect();
-        update_family(&mut metadata, &plain);
-        metadata.remove("native_quantization");
-        Ok(Some((Header::new_v2(chunks, pipeline, components_v2, metadata)?, gave)))
-    } else {
-        let (chunks, components) = assemble(&sources, taken);
-        update_family(&mut metadata, &components);
-        Ok(Some((Header::new(chunks, pipeline, components, metadata)?, gave)))
+    if let Some(mut record) = mine.clone().or_else(|| theirs.clone()) {
+        record.components = (components.iter())
+            .map(|ComponentV2 { component: c, .. }| {
+                let record = if child.component(&c.name).is_some() { mine.as_ref() } else { theirs.as_ref() };
+                (c.name.clone(), record.map_or(c.name.clone(), |r| r.component(&c.name).to_owned()))
+            })
+            .collect();
+        metadata.insert(family::FAMILY.into(), record.value());
     }
+    family::reverify(&mut metadata, &components);
+    Ok(Some((Header::new_v2(chunks, pipeline, components, metadata)?, gave)))
 }
 
 /// Header metadata: the files added to a checkpoint as assets (`cozy model upload --add`), each `<component>/<path>`.
@@ -376,48 +288,23 @@ pub fn with_assets(header: &Header, added: &[(String, String, ObjectRef)]) -> Re
         }
     }
     metadata.insert(ADDED.into(), Value::List(listed));
-    if header.is_v2() {
-        let mut components_v2 = header
-            .components()
-            .iter()
-            .map(|c| {
-                header.component_v2(&c.name).ok_or_else(|| {
-                    crate::format::Error::Invalid(format!(
-                        "component {:?}: missing cozytensors/2 metadata",
-                        c.name
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for (component, path, object) in added {
-            let at = match components_v2.iter().position(|c| &c.component.name == component) {
-                Some(at) => at,
-                None => {
-                    components_v2.push(ComponentV2 {
-                        component: Component { name: component.clone(), ..Component::default() },
-                        arch: weightless_arch(component).to_owned(),
-                        groups: BTreeMap::new(),
-                        tensor_groups: Vec::new(),
-                    });
-                    components_v2.len() - 1
-                }
-            };
-            components_v2[at].component.assets.insert(path.clone(), object.clone());
-        }
-        return Header::new_v2(header.chunks.clone(), header.pipeline().cloned(), components_v2, metadata);
-    }
-    let mut components = header.components().to_vec();
+    let mut held = components(header)?;
     for (component, path, object) in added {
-        let at = match components.iter().position(|c| &c.name == component) {
+        let at = match held.iter().position(|c| &c.component.name == component) {
             Some(at) => at,
             None => {
-                components.push(Component { name: component.clone(), ..Component::default() });
-                components.len() - 1
+                held.push(ComponentV2 {
+                    component: Component { name: component.clone(), ..Component::default() },
+                    arch: files_arch(component, "").to_owned(),
+                    groups: BTreeMap::new(),
+                    tensor_groups: Vec::new(),
+                });
+                held.len() - 1
             }
         };
-        components[at].assets.insert(path.clone(), object.clone());
+        held[at].component.assets.insert(path.clone(), object.clone());
     }
-    Header::new(header.chunks.clone(), header.pipeline().cloned(), components, metadata)
+    Header::new_v2(header.chunks.clone(), header.pipeline().cloned(), held, metadata)
 }
 
 #[cfg(test)]
@@ -584,11 +471,11 @@ mod v2_preserve_tests {
             Metadata::new(),
         )
         .unwrap_err();
-        assert!(err.to_string().contains("cannot mix cozytensors/1 and cozytensors/2"), "got: {err}");
+        assert!(err.to_string().contains("old format"), "got: {err}");
 
         let v1_ref = ObjectRef::of(&v1_hdr.to_cbor().unwrap());
         let err = inherit(&v1_hdr, &v1_ref, &base_v2, BTreeMap::new()).unwrap_err();
-        assert!(err.to_string().contains("cannot mix cozytensors/1 and cozytensors/2"), "got: {err}");
+        assert!(err.to_string().contains("old format"), "got: {err}");
     }
 
     #[test]

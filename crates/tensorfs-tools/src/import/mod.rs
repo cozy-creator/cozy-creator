@@ -47,7 +47,7 @@ use crate::format::{
     CONFIG_FILE,
 };
 use crate::store::Error;
-use crate::writer::{Data, PartData, Source, Writer};
+use crate::writer::{Data, PartData, Writer};
 
 pub(crate) use engine::{tables, AS_IS};
 pub use engine::tables_digest;
@@ -119,7 +119,7 @@ impl Sink for Writer {
             role: p.role.to_owned(),
             dtype: p.dtype.clone(),
             shape: p.shape.to_vec(),
-            data: Source::Read(p.data),
+            data: p.data,
         });
         let data = match encoding {
             Some(encoding) => Data::Encoded {

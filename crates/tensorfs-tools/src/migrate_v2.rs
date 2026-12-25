@@ -25,7 +25,7 @@ use crate::canonical::plan::{
 use crate::canonical::{self, *};
 use crate::format::decode::elem;
 use crate::format::{
-    self, is_header, Body, Component, Config, Dtype, GroupKind, Header, HeaderVersion, Location, Metadata, Model,
+    self, is_header, Body, Component, Config, Dtype, GroupKind, Header, Location, Metadata, Model,
     ObjectRef, PartBytes, Provenance, Tensor, Tree, Value, HEADER_FORMAT, HEADER_FORMAT_V2,
 };
 use crate::store::{Checkpoint, Error, ReadOnlyStore, Result, Store, StoreWriter};
@@ -683,7 +683,6 @@ fn migrate_source(
         (true, _) => None,
         (false, Some(store)) => {
             let mut w = Writer::open(store, None, None)?;
-            w.set_format_version(HeaderVersion::V2);
             if let Some(p) = v1_header.pipeline() {
                 w.pipeline(p.class.clone(), p.config.clone());
             }

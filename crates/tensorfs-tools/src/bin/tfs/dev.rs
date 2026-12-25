@@ -1,15 +1,16 @@
-//! `tfs dev ckpt`: a synthetic SDXL-shaped checkpoint written through the v2 writer, for
+//! `tfs dev ckpt`: a synthetic SDXL-shaped checkpoint, for
 //! Tensorhub's tests and ours. Bytes are a splitmix64 stream keyed by each part's name, so a
 //! reader can regenerate them. Unless `--plain`, attention and MLP weights are encoded with
-//! every scheme (finite scales); one tensor spans two 64 MiB grid chunks at scale 1, and two
+//! every scheme (finite scales); one tensor spans two chunks at scale 1, and two
 //! tensors share their bytes.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 
 use tensorfs::Result;
 use tensorfs::format::{ClassRef, Dtype, Encoding, GlobalScale, NibbleOrder, ObjectRef, ScaleLayout};
 use tensorfs::store::Store;
-use tensorfs_tools::writer::{Data, PartData, Source, Writer};
+use tensorfs_tools::writer::{Data, PartData, Writer};
 
 pub(crate) struct Noise {
     state: u64,
@@ -77,10 +78,7 @@ enum Scheme {
     Plain,
     Fp8Rowwise,
     Fp8Tensorwise,
-    Int8Tensorwise,
-    Int8Rowwise,
     Int8Convrot,
-    Mxfp8,
     Nvfp4,
 }
 
@@ -145,21 +143,21 @@ fn plan(blocks: u64, scale: u64, plain: bool) -> Vec<Item> {
             k("attn2.to_q.weight"),
             Dtype::BF16,
             square.clone(),
-            Scheme::Mxfp8,
+            Scheme::Fp8Rowwise,
         ));
         v.push(item(
             "unet",
             k("attn2.to_k.weight"),
             Dtype::BF16,
             square.clone(),
-            Scheme::Int8Rowwise,
+            Scheme::Fp8Tensorwise,
         ));
         v.push(item(
             "unet",
             k("attn2.to_v.weight"),
             Dtype::BF16,
             square,
-            Scheme::Int8Tensorwise,
+            Scheme::Nvfp4,
         ));
         v.push(item(
             "unet",
@@ -242,10 +240,15 @@ pub(crate) fn ckpt(store: &Store, blocks: u64, scale: u64, plain: bool, files: b
         }
         let vocab = "<pad>0</pad>\n<pad>1</pad>\n";
         let tokenizer = ClassRef::new("transformers", "4.57.0", "CLIPTokenizer");
-        w.component("tokenizer", tokenizer, Default::default(), None)?
-            .asset("vocab.txt", vocab.as_bytes())?;
+        let mut c = w.component("tokenizer", tokenizer, Default::default(), None)?;
+        c.set_arch("cozy.tokenizer/1")?;
+        c.asset("vocab.txt", vocab.as_bytes())?;
     }
-    for it in plan(blocks, scale, plain) {
+    let items = plan(blocks, scale, plain);
+    for component in items.iter().map(|it| it.component).collect::<BTreeSet<_>>() {
+        w.set_component_arch(component, format!("cozy.test.{component}/1"))?;
+    }
+    for it in items {
         let (rows, cols) = (it.shape[0], it.shape.get(1).copied().unwrap_or(1));
         let seed = |role: &str| format!("{}#{role}", it.seed);
         let numel = rows * cols;
@@ -263,7 +266,7 @@ pub(crate) fn ckpt(store: &Store, blocks: u64, scale: u64, plain: bool, files: b
                     &it.key,
                     &it.dtype,
                     &it.shape,
-                    Data::Plain(Source::Read(&mut noise)),
+                    Data::Plain(&mut noise),
                 )?;
                 continue;
             }
@@ -290,49 +293,11 @@ pub(crate) fn ckpt(store: &Store, blocks: u64, scale: u64, plain: bool, files: b
                     },
                 ],
             ),
-            Scheme::Mxfp8 => (
-                Encoding::mxfp8(ScaleLayout::RowMajor),
+            Scheme::Int8Convrot => (
+                Encoding::int8_convrot(256),
                 vec![
-                    part(
-                        "weight",
-                        Dtype::F8_E4M3,
-                        it.shape.clone(),
-                        fp8(&seed("weight"), numel),
-                    ),
-                    part(
-                        "scale",
-                        Dtype::F8_E8M0,
-                        vec![rows, cols.div_ceil(32)],
-                        (Noise::bytes(&seed("scale"), rows * cols.div_ceil(32)).iter())
-                            .map(|b| 120 + b % 8)
-                            .collect(),
-                    ),
-                ],
-            ),
-            Scheme::Int8Tensorwise | Scheme::Int8Rowwise | Scheme::Int8Convrot => (
-                match it.scheme {
-                    Scheme::Int8Tensorwise => Encoding::int8_tensorwise(),
-                    Scheme::Int8Rowwise => Encoding::int8_rowwise(),
-                    _ => Encoding::int8_convrot(256),
-                },
-                vec![
-                    part(
-                        "weight",
-                        Dtype::I8,
-                        it.shape.clone(),
-                        Noise::bytes(&seed("weight"), numel),
-                    ),
-                    match it.scheme {
-                        Scheme::Int8Tensorwise => {
-                            part("scale", Dtype::F32, vec![], scales(&seed("scale"), 1))
-                        }
-                        _ => part(
-                            "scale",
-                            Dtype::F32,
-                            vec![rows],
-                            scales(&seed("scale"), rows),
-                        ),
-                    },
+                    part("weight", Dtype::I8, it.shape.clone(), Noise::bytes(&seed("weight"), numel)),
+                    part("scale", Dtype::F32, vec![rows], scales(&seed("scale"), rows)),
                 ],
             ),
             Scheme::Nvfp4 => (
@@ -368,7 +333,7 @@ pub(crate) fn ckpt(store: &Store, blocks: u64, scale: u64, plain: bool, files: b
                 role: role.clone(),
                 dtype: dtype.clone(),
                 shape: shape.clone(),
-                data: Source::Read(bytes),
+                data: bytes,
             })
             .collect();
         w.get(it.component).put(
