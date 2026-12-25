@@ -170,6 +170,8 @@ function faceNow(seen: Seen): Face {
   if (run?.status === "failed") return face("failed", `Failed: ${run.reason?.message ?? "the run failed"}`)
   if (waits && !on) return prepared(`Waiting for <${waits}>`, preparing)
   if (!run) {
+    // It has a run, which this page hasn't read yet: nothing is known of its machine.
+    if (view.asset?.making?.length) return face("queued", "", "")
     // None of its machines has room on its disk for its models (cl-1175): it waits, nothing of them downloaded.
     if (view.ui.noRoom) return face("queued", "Needs", "Waiting for disk space", `${view.ui.noRoom.short} more`)
     // Its machines have no GPU, and nothing measured says it runs without one (cl-1279): it waits for a machine that can run it.
