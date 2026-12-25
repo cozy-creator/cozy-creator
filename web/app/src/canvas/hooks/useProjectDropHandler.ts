@@ -10,6 +10,7 @@ import {
   useState,
 } from "react"
 import { say } from "../../ui/notes"
+import { importRaws } from "../character/edit"
 import type { Board } from "../board/Board"
 import type { CanvasStore, ElementNode } from "../CanvasStore"
 import { carriedAt, LET_GO, type LetGo, type Load } from "../carry"
@@ -149,7 +150,9 @@ export function useProjectDropHandler({
       const under = boxAt(store, event.clientX, event.clientY)
       const files = [...event.dataTransfer.files]
       if (!files.length) return
-      if (under && store.joins(under)) placer.join(files, under)
+      const target = under ? store.get(under) : undefined
+      if (target?.asset?.fields?.character) importRaws(store, target, files)
+      else if (under && store.joins(under)) placer.join(files, under)
       else if (under && store.get(under)?.asset?.tool) placer.add(files, point, (other) => store.takeInto(under, [other]))
       else placer.add(files, point)
     },
