@@ -10,7 +10,7 @@
 use std::hash::{BuildHasher as _, RandomState};
 use std::time::{Duration, Instant};
 
-use super::net::{shown, Client, GetError, HeaderMap};
+use super::net::{shown, unnamed, Client, GetError, HeaderMap};
 use super::token::TokenProvider;
 use crate::err::{Code, Refusal};
 
@@ -155,7 +155,7 @@ pub(crate) async fn get(
         let moved = at > from;
         match backoff.again(&why, moved, wait) {
             Some((pause, line)) => {
-                tracing::info!(url = %shown(url), at, "{line}");
+                tracing::info!(at, "{}", unnamed(&line, url));
                 tokio::time::sleep(pause).await;
             }
             None => {

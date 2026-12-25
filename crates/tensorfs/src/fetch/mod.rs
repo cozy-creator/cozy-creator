@@ -77,7 +77,7 @@ pub async fn length_pinned(url: &str, roots: Option<&[u8]>) -> Result<u64> {
         };
         match backoff.again(&why, false, wait) {
             Some((pause, line)) => {
-                tracing::info!("{line}");
+                tracing::info!("{}", net::unnamed(&line, url));
                 tokio::time::sleep(pause).await;
             }
             None => return Err(Refusal { code: Code::HUB_UNREACHABLE, detail: backoff.spent(&why) }),

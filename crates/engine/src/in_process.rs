@@ -2976,13 +2976,49 @@ mod tests {
             ..Default::default()
         };
         let key = format!("{MARK}-item");
+        // The log names a run's package only if the run is no project's; a list's item doesn't say whose it is.
+        let lora = v1::Adapter { model: format!("{MARK}/lora"), ..Default::default() };
+        let model = v1::ModelChoice { parameter: MARK.into(), model: format!("{MARK}/model"), adapters: vec![lora], ..Default::default() };
+        let marked = |release| v1::RunSpec {
+            source: Some(v1::Source::Release(v1::Release { package: format!("{MARK}/package"), ..release })),
+            entrypoint: MARK.into(),
+            payload: Some(v1::Json::parse(&serde_json::json!({"prompt": MARK, MARK: MARK}).to_string()).unwrap()),
+            inputs: vec![],
+            models: vec![model.clone()],
+            ..call("")
+        };
         let predicted = |spec| v1::RunSpec { predicted: Some(key.clone()), ..spec };
         let with_token = v1::RunSpec { providers: Some(v1::ProviderAccess { huggingface: MARK.into(), ..Default::default() }), ..call("a field") };
 
         let host = InProcessMachine::boot_local(options()).await.unwrap();
         let machine = host.machine();
         machine.put_objects(vec![(digest.clone(), LENGTH as u64, picture)]).await.unwrap();
-        machine.prepare(v1::Prepare { items: vec![v1::Predicted { key: key.clone(), spec: call("a field"), interface: None }] }).await.unwrap();
+        // One whose package its caller sends is planned; nothing answers for the other's.
+        let wasm = b"\0asm\x0d\0\x01\0".to_vec();
+        let sha = tensorfs::sha256::hex_digest(&wasm);
+        let interface = serde_json::json!({"format": "cozy.package/1", "package": format!("{MARK}/package"), "release": "0.1.0", "module": {"sha256": sha, "length": wasm.len(), "world": "cozy:package@0.3.0"}, "functions": [{"name": MARK, "accelerator": false,
+            "request": {"fields": [{"name": "prompt", "type": "str"}, {"name": MARK, "type": "str"}]}, "result": {"fields": []}, "models": []}]});
+        let card = serde_json::json!({"interface": interface, "digest": format!("sha256:{sha}"), "wasm": {"sha256": sha, "length": wasm.len(), "wit_version": "cozy:package@0.3.0", "url": ""}});
+        let card = serde_json::to_vec(&card).unwrap();
+        let mut objects = vec![];
+        for bytes in [wasm, card] {
+            let (digest, path) = (format!("sha256:{}", tensorfs::sha256::hex_digest(&bytes)), dir.path().join(format!("object-{}", objects.len())));
+            std::fs::write(&path, &bytes).unwrap();
+            objects.push((digest, bytes.len() as u64, path));
+        }
+        let sent = v1::Release { release: "0.1.0".into(), card: objects[1].0.clone(), ..Default::default() };
+        machine.put_objects(objects).await.unwrap();
+        let items = [(key.clone(), call("a field")), (format!("{MARK}-asks"), marked(Default::default())), (format!("{MARK}-sent"), marked(sent))];
+        let items = items.map(|(key, spec)| v1::Predicted { key, spec, interface: None });
+        machine.prepare(v1::Prepare { items: items.to_vec() }).await.unwrap();
+        says("its request (2 fields)", String::new()).await;
+        let (project, token, _) = project(dir.path());
+        let in_project = machine.with_private(project, token);
+        let run = v1::RunRequest { id: format!("{MARK}-in-project"), spec: marked(Default::default()) };
+        in_project.submit_batch(v1::RunBatch { runs: vec![run], ..Default::default() }).await.unwrap().0.remove(0).unwrap();
+        // Its own project is told by name what it waits for.
+        let mut told = in_project.events(&format!("{MARK}-in-project"), 0).await.unwrap();
+        while !matches!(told.next().await.unwrap().unwrap().event, v1::Event::State(state) if state.waiting.contains("can't connect") && state.waiting.contains(MARK)) {}
         says("can't connect", String::new()).await;
         let runs = [("same", predicted(call("a field"))), ("other", predicted(call("a forest"))), ("with-token", with_token)];
         let runs = runs.map(|(id, spec)| v1::RunRequest { id: format!("{MARK}-{id}"), spec }).to_vec();

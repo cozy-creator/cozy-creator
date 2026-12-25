@@ -296,7 +296,7 @@ impl Client {
             if let Some(provider) = provider {
                 let sent = Presented { method: "GET", url: &url, headers: &presented, payload: None };
                 if provider.retry(&sent, status, answer.response.headers()).map_err(GetError::Caller)? && !challenged {
-                    tracing::info!(status, url = %shown(&url), "asked again with a renewed credential");
+                    tracing::info!(status, from = unnamed(shown(&url), &url), "asked again with a renewed credential");
                     challenged = true;
                     continue;
                 }
@@ -436,6 +436,13 @@ fn cache_public(headers: &HeaderMap) -> Option<bool> {
 /// `url` without its query or fragment, as errors and logs show it: a presigned URL's query is its credential.
 pub fn shown(url: &str) -> &str {
     url.split(['?', '#']).next().unwrap_or(url)
+}
+
+/// `line` about a request of `url`, as a log has it: the site, without the path, which names what is read.
+pub(crate) fn unnamed(line: &str, url: &str) -> String {
+    let path = url.find("://").map_or(0, |at| at + 3);
+    let site = url[path..].find('/').map_or(url, |at| &url[..path + at]);
+    line.replace(shown(url), site)
 }
 
 pub(crate) fn same_origin(a: &str, b: &str) -> bool {

@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use super::ask::{self, Backoff};
 use super::grant::{self, Answer, Grant, Granted, Listing, Wanted};
-use super::net::{join, same_origin, shown, Body, Client, GetError, HeaderMap, Pulse};
+use super::net::{join, same_origin, shown, unnamed, Body, Client, GetError, HeaderMap, Pulse};
 use super::origin::{Boxed, Location, Origin};
 use super::policy::is_local;
 use super::token::{s3_base, Request, TokenProvider};
@@ -538,7 +538,7 @@ impl Endpoint {
             };
             match backoff.again(&why, false, wait) {
                 Some((pause, line)) => {
-                    tracing::info!("{line}");
+                    tracing::info!("{}", unnamed(&line, ask.url));
                     tokio::time::sleep(pause).await;
                 }
                 None => return refuse(Code::HUB_UNREACHABLE, backoff.spent(&why)),
@@ -727,7 +727,7 @@ impl Endpoint {
             }
         }
         let granted = Granted::of(want, pages, asked).map_err(|e| Refusal { code: e.code, detail: format!("POST {url}: {}", e.detail) })?;
-        tracing::info!(?want, objects = granted.listing.objects.len(), unknown = granted.unknown, "a fetch grant from {base}");
+        tracing::info!(objects = granted.listing.objects.len(), unknown = granted.unknown, "a fetch grant from {base}");
         Ok(Some(granted))
     }
 
