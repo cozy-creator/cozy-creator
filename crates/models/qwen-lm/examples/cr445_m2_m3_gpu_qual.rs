@@ -336,7 +336,7 @@ mod user_pkg {
         let fail_opts = GenerateOptions {
             sampling: Sampling::Greedy,
             max_tokens: 0,
-            grammar: Some(Grammar::JsonSchema(
+            grammar: Some(Grammar::json_schema(
                 serde_json::json!({
                     "type": "object",
                     "required": ["answer"],
