@@ -88,6 +88,11 @@ pub(crate) fn hold(used: ScopeUse) {
     let _ = USES.try_with(|held| held.replace(Some(used)));
 }
 
+/// What the request being served uses, for a thread that may go on without it.
+pub(crate) fn used() -> Option<ScopeUse> {
+    USES.try_with(|held| held.borrow().as_ref().map(ScopeUse::again)).ok().flatten()
+}
+
 thread_local! {
     /// Explicit synchronous vault-scope override (`Some(None)` explicitly clears an enclosing
     /// `TASK_VAULT_SCOPE`; `None` means no thread-local override is active).
@@ -1357,10 +1362,17 @@ pub(crate) fn let_go_with_keys(vault: Arc<SealedVaultManager>, keys: crate::api:
     }
 }
 
-/// One request under way in a scope.
+/// One request under way in a scope, or a thread that works for one.
 pub(crate) struct ScopeUse {
     vault: Arc<SealedVaultManager>,
     entry: Arc<ScopeEntry>,
+}
+
+impl ScopeUse {
+    fn again(&self) -> Self {
+        self.entry.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).requests += 1;
+        Self { vault: Arc::clone(&self.vault), entry: Arc::clone(&self.entry) }
+    }
 }
 
 impl Drop for ScopeUse {

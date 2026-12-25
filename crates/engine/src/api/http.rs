@@ -460,14 +460,25 @@ pub(crate) async fn blocking<T: Send + 'static>(
 ) -> Result<T, Error> {
     let runs = runs.clone();
     let scope = crate::private_io::current();
-    let vault_scope = crate::sealed_vault::current_scope();
+    let (vault_scope, used) = (crate::sealed_vault::current_scope(), crate::sealed_vault::used());
     tokio::task::spawn_blocking(move || {
+        let _used = used;
         crate::sealed_vault::within_optional_scope(vault_scope, || {
             crate::private_io::within_http(scope, || f(&runs))
         })
     })
     .await
     .map_err(|_| Error::internal("machine_operation_stopped", "machine operation stopped"))?
+}
+
+/// A thread that takes a request's body and stores it. It ends what it began when the connection breaks, and its project stays open
+/// until then.
+fn storing<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> tokio::task::JoinHandle<T> {
+    let (private, vault_scope, used) = (crate::private_io::current(), crate::sealed_vault::current_scope(), crate::sealed_vault::used());
+    tokio::task::spawn_blocking(move || {
+        let _used = used;
+        crate::private_io::within(private, || crate::sealed_vault::within_optional_scope(vault_scope, f))
+    })
 }
 
 fn unix_now() -> i64 {
@@ -1880,18 +1891,12 @@ async fn put_object(
             return Ok((StatusCode::NO_CONTENT, [(v1::HELD, held(&[(0, length)]))]).into_response());
         };
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
-        let private = crate::private_io::current();
-        let vault_scope = crate::sealed_vault::current_scope();
-        let writer = tokio::task::spawn_blocking(move || {
-            crate::private_io::within(private, || {
-                crate::sealed_vault::within_optional_scope(vault_scope, || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
-                    while let Some(data) = receiver.blocking_recv() {
-                        stream_upload.write(&data)?;
-                    }
-                    drop(receiver);
-                    stream_upload.finish(&runs.objects)
-                })
-            })
+        let writer = storing(move || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
+            while let Some(data) = receiver.blocking_recv() {
+                stream_upload.write(&data)?;
+            }
+            drop(receiver);
+            stream_upload.finish(&runs.objects)
         });
         let mut frames = m.authority(&caller).wrap(Box::pin(body.into_data_stream().map(|frame| {
             frame.map_err(|e| Error::validation("request_body_failed", e.to_string()))
@@ -1928,10 +1933,8 @@ async fn put_object(
     };
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
     let landing = upload.clone();
-    let private = crate::private_io::current();
-    let vault_scope = crate::sealed_vault::current_scope();
-    let said = private.is_none() && !m.runs.service.engine.is_zero_trace();
-    let writer = tokio::task::spawn_blocking(move || crate::private_io::within(private, || crate::sealed_vault::within_optional_scope(vault_scope, || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
+    let said = crate::private_io::current().is_none() && !m.runs.service.engine.is_zero_trace();
+    let writer = storing(move || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
         let mut at = start;
         let mut writer = landing.writer();
         let mut wrote = Ok(());
@@ -1958,7 +1961,7 @@ async fn put_object(
             tracing::info!("objects: one landed whole in parts, {} MiB", length.div_ceil(1 << 20));
         }
         wrote.map(|()| held)
-    })));
+    });
     let mut frames = m.authority(&caller).wrap(Box::pin(body.into_data_stream().map(|frame| {
         frame.map_err(|e| Error::validation("request_body_failed", e.to_string()))
     })));
@@ -2406,6 +2409,40 @@ mod tests {
         open(&mut app, &first).await;
         assert_eq!(part(half, scene.len()).await, holds(half, scene.len()));
         assert_eq!(part(0, half).await, holds(0, scene.len()));
+
+        // The connections end when every byte is there and the file isn't stored yet.
+        let (scene, half) = (&film[..150_000], 100_000);
+        let digest = format!("sha256:{}", tensorfs::sha256::hex(&tensorfs::sha256::digest(scene)));
+        let actor = actor_id(VerifiedActor { public_key: one.verifying_key().actor_bytes(), owner: true, owns_machine: true });
+        let upload = crate::sealed_vault::within_scope(SCOPE.into(), || runs.objects.upload(&actor, &digest, scene.len() as u64)).unwrap().unwrap();
+        let (mut landed, opening) = (upload.follow(), Arc::downgrade(&vault.unlocked_scope(SCOPE).unwrap()));
+        let (feed, fed) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let request = Request::put(format!("/v1/objects/{digest}")).header(header::AUTHORIZATION, &first).header(v1::PROJECT_SCOPE, SCOPE)
+            .header(header::CONTENT_LENGTH, half).header(header::CONTENT_RANGE, format!("bytes 0-{}/{}", half - 1, scene.len()));
+        assert_eq!(send(&mut app, request.body(Body::from(scene[..half].to_vec())).unwrap()).await.status(), StatusCode::NO_CONTENT);
+        let request = Request::put(format!("/v1/objects/{digest}")).header(header::AUTHORIZATION, &first).header(v1::PROJECT_SCOPE, SCOPE)
+            .header(header::CONTENT_LENGTH, scene.len() - half).header(header::CONTENT_RANGE, format!("bytes {half}-{}/{}", scene.len() - 1, scene.len()));
+        let (mut uploading, request) = (app.clone(), request.body(Body::from_stream(received(fed))).unwrap());
+        let last = tokio::spawn(async move { send(&mut uploading, request).await.status() });
+        feed.send(Ok(Bytes::copy_from_slice(&scene[half..half + 1]))).await.unwrap();
+        landed.wait_for(|bytes| *bytes > half as u64).await.unwrap();
+        let guard = runs.objects.guard();
+        feed.send(Ok(Bytes::copy_from_slice(&scene[half + 1..]))).await.unwrap();
+        landed.wait_for(|bytes| *bytes == scene.len() as u64).await.unwrap();
+        drop((upload, landed));
+        last.abort();
+        drop(following);
+        assert!(last.await.unwrap_err().is_cancelled() && stays_open().await, "the file isn't stored yet");
+        drop(guard);
+        assert!(locked().await);
+        for _ in 0..400 {
+            if opening.strong_count() == 0 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(opening.strong_count(), 0);
+        let following = follow(&mut app, &first).await;
+        open(&mut app, &first).await;
+        assert_eq!(crate::sealed_vault::within_scope(SCOPE.into(), || runs.objects.held(&actor, &digest)).unwrap(), [(0, scene.len() as u64)]);
 
         // A run that waits is going, and so is one whose thread still puts away what it used.
         let begun = |id: &str| crate::sealed_vault::within_scope(SCOPE.into(), || {
