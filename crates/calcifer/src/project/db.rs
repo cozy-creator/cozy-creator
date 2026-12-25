@@ -1601,7 +1601,7 @@ pub(super) fn apply_synced_merge(
         false
     };
     let parted = doc.settle_names(&sides)?;
-    let settled = parted.is_some();
+    let settled = doc.part_words(&sides)? || parted.is_some();
     let after = doc.names();
     let held: BTreeSet<String> = after.values().map(|name| name_key(name)).collect();
     // A box whose name another has now: what mentions it is worth a look.

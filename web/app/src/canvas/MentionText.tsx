@@ -16,6 +16,7 @@ import { chipWords, isEditPlate, mentionsIn, slotDisplayLabel, slotFieldFor, wit
 import { paintTriggers, takesWords, typedIn, unpaint, useTriggers } from "./triggers"
 import { UNSUPPORTED, UnsupportedNote, usable } from "./Unsupported"
 import { isSelf, mentionFrom, NO_BARE_SELF } from "./versions"
+import { carried } from "./words"
 
 /** A character span `[start, end)` in what the box says as plain text (`read(box)`). */
 interface TextSpan {
@@ -476,17 +477,6 @@ function placeIn(box: HTMLElement, x: number, y: number): Place {
   const name = (at.node instanceof Element ? at.node : at.node.parentElement)?.closest("[data-mention]")
   if (name?.parentNode && box.contains(name)) return { node: name.parentNode, offset: [...name.parentNode.childNodes].indexOf(name) + 1 }
   return at
-}
-
-/** Where `at`, in `from`, falls in `to`: moved by what changed before it, and to the end of what changed if it was in it. */
-function carried(from: string, to: string, at: number): number {
-  let prefix = 0
-  while (prefix < from.length && prefix < to.length && from[prefix] === to[prefix]) prefix++
-  let suffix = 0
-  while (suffix < from.length - prefix && suffix < to.length - prefix && from[from.length - 1 - suffix] === to[to.length - 1 - suffix]) suffix++
-  if (at <= prefix) return at
-  if (at >= from.length - suffix) return at + to.length - from.length
-  return to.length - suffix
 }
 
 /** What the box says, as the file will hold it: plain text, `<name>` for each chip. */

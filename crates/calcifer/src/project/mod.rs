@@ -69,6 +69,7 @@ pub(crate) use binder::Inline;
 mod tools;
 mod unseen;
 mod draft_takes;
+mod edits;
 mod values;
 mod vlm_routes;
 mod walker;
