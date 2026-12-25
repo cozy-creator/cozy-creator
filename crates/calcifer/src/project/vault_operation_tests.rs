@@ -179,7 +179,7 @@ async fn a_new_recovery_secret_is_answered_whatever_fails_after_it() {
 async fn a_reply_goes_in_time_though_a_clock_stopped_or_was_set_back() {
     let home = tempfile::tempdir().unwrap();
     let _api = crate::project::vault::locking_tests::make_api(home.path());
-    let kept = Duration::from_secs(RESULT_LIFETIME_SECONDS + 1);
+    let kept = Duration::from_secs(RESULT_LIFETIME_SECONDS.load(Ordering::Relaxed) + 1);
     for (case, ready) in [("asleep", (Instant::now(), SystemTime::now() - kept)), ("set back", (Instant::now() - kept, SystemTime::now() + kept))] {
         let id = format!("p3_ready_{case}_{}", std::process::id());
         let (events, mut said) = watch::channel(VaultEvent::Failed { error: Error::new(Kind::Conflict, "project_busy", "a request is still running") });
@@ -195,4 +195,33 @@ async fn a_reply_goes_in_time_though_a_clock_stopped_or_was_set_back() {
         assert!(matches!(&*said.borrow(), VaultEvent::Failed { error } if error.code == "vault_operation_result_expired"), "{case}");
         assert!(!OPERATIONS.lock().unwrap().contains_key(&id), "{case}");
     }
+}
+
+/// An answer no one acknowledges goes when its time is up, though nothing else happens in Cozy until then. In a process of its own, as
+/// answers are kept for a second there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_goes_in_time_though_nothing_else_happens() {
+    if std::env::var_os("COZY_QUIET_FIXTURE").is_none() {
+        let name = "project::vault_operation::tests::an_answer_goes_in_time_though_nothing_else_happens";
+        let ran = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"])
+            .env("COZY_QUIET_FIXTURE", "1").output().unwrap();
+        return assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    }
+    RESULT_LIFETIME_SECONDS.store(1, Ordering::Relaxed);
+    let home = tempfile::tempdir().unwrap();
+    let api = crate::project::vault::locking_tests::make_api(home.path());
+    let folder = home.path().join("nothing").to_str().unwrap().to_owned();
+    let id = "p3_an_answer_no_one_reads".to_owned();
+    let lease: crate::api::MutationLease = Arc::new((Arc::new(tokio::sync::RwLock::new(false)).read_owned().await, None));
+    let body = Bytes::from(serde_json::to_vec(&VaultAsk { action: "lock".into(), passphrase: None, ..ask("") }).unwrap());
+    write(State(api.clone()), Path((folder, id.clone())), Extension(lease), Ok(body)).await.map_err(|why| why.0).unwrap();
+    let kept = || OPERATIONS.lock().unwrap().get(&id).cloned();
+    let operation = kept().unwrap();
+    let mut said = operation.events.subscribe();
+    let ends = async {
+        said.wait_for(terminal).await.unwrap();
+        while kept().is_some() { tokio::time::sleep(Duration::from_millis(20)).await; }
+    };
+    tokio::time::timeout(Duration::from_secs(20), ends).await.expect("it's kept");
+    assert!(!operation.available.load(Ordering::Acquire));
 }

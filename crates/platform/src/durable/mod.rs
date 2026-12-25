@@ -285,6 +285,11 @@ pub fn set_mode(path: &Path, mode: u32) -> Result<()> {
     sys::set_mode(path, mode)
 }
 
+/// Makes the directory at `path` private to this user, as [`private_dir`] does, but never what a link there leads to.
+pub fn protect_own_dir(path: &Path) -> Result<()> {
+    sys::protect_own_dir(path)
+}
+
 /// Where an open file or directory is now, wherever it was moved since it was opened (Linux, macOS): None once it's deleted, or
 /// where that can't be known (Windows).
 pub fn path_now(file: &File) -> Option<PathBuf> {
