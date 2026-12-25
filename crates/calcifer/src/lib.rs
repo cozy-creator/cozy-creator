@@ -2307,11 +2307,9 @@ impl Calcifer {
             return None;
         }
         let card = project::fit::card(&self.gpu_of(machine));
-        let machines = self.machines()?;
+        let api = self.api.get().and_then(std::sync::Weak::upgrade)?;
         let hub = run.hub.as_ref()?.to_string();
-        let (path, release) = run.target.split_once('@')?;
-        let (package, function) = path.rsplit_once('/')?;
-        let speeds = tokio::time::timeout(toolbox::HUB_LATE, project::fit::speeds(&machines.hubs, &hub, package, release, function)).await.ok()?;
+        let speeds = tokio::time::timeout(toolbox::HUB_LATE, Box::pin(project::fit::speeds(&api, &hub, &run.target))).await.ok()?;
         let to = *speeds.get(&card).filter(|speed| **speed > 0.0)?;
         let input: serde_json::Map<String, serde_json::Value> =
             run.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default();

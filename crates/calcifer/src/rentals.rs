@@ -24,6 +24,7 @@ use api::{
 };
 use api::machine::capability::MlDsa65Keypair;
 use ::api::hub::{Client, types};
+pub(crate) use ::api::hub::types::RentalPlacementRequest as Placing;
 use sha2::{Digest as _, Sha256};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -70,7 +71,7 @@ pub(crate) struct NewRental {
     pub gpus: u32,
     /// From its order to serving: its Hub's recent boots of it, else a typical boot.
     pub boot_ms: i64,
-    pub weight_bytes: u64,
+    pub fetch_bytes: u64,
 }
 
 /// A Hub's last word: its listing, and every rental read since by id.
@@ -1033,9 +1034,8 @@ impl Machines {
                     return Ok(ask);
                 }
                 let hub = run.hub.as_deref().unwrap_or_default();
-                // An auto request's routing run rents for the tool it chooses too (cl-1467).
-                let kept = me.calcifer.run_store(run.id.as_str()).and_then(|runs| crate::runs::kept_auto_jobs(&runs, run.id.as_str()));
-                let jobs = kept.map_err(internal)?.unwrap_or_else(|| vec![Placing::of(&run.spec)]);
+                let kept = me.calcifer.run_store(run.id.as_str()).and_then(|runs| crate::runs::kept_jobs(&runs, run.id.as_str()));
+                let jobs = kept.map_err(internal)?;
                 let placed = me.placed_for(hub, &jobs, sku.as_deref()).await?;
                 // The Hub's placement is kept on the run as a warning naming the product, its price and why.
                 if !placed.why.is_empty() {
@@ -1143,9 +1143,13 @@ impl Machines {
             Some(sku) => Some(self.spelled_sku(hub, sku).await),
             None => None,
         };
-        let gpus = jobs.iter().map(|job| job.gpus).max().filter(|gpus| *gpus > 0);
-        if let (Some(sku), Some(_)) = (&sku, gpus) {
+        let gpus = jobs.iter().filter_map(|job| job.gpus).max();
+        if let Some(sku) = sku.as_ref().filter(|_| gpus.is_some() || jobs.is_empty()) {
             return Ok(Placed { sku: sku.clone(), gpus, ..Placed::default() });
+        }
+        if jobs.is_empty() {
+            let said = "Cozy can't tell which GPU this needs. Name the one to rent.";
+            return Err(Error::new(Kind::Usage, "placement_unsized", said).next("cozy machine rent"));
         }
         let mut distinct: Vec<&Placing> = vec![];
         jobs.iter().for_each(|job| if !distinct.contains(&job) { distinct.push(job) });
@@ -1161,17 +1165,13 @@ impl Machines {
         Ok(Placed { gpus: placed.gpus.or(gpus), disk_gb, ..placed })
     }
 
-    /// Where `hub` places `job`, on `sku` when named. A named product the Hub cannot place on (local
-    /// code, weights it does not hold) is rented as named, at one GPU.
+    /// Where `hub` places `job`, on `sku` when named. A named product the Hub can't place it on is rented as named, at one GPU.
     async fn place(&self, hub: &str, job: &Placing, sku: Option<&str>) -> Result<Placed, Error> {
         match (self.placement(hub, job, sku).await, sku) {
             (Ok(placed), _) => Ok(placed),
             (Err(e), Some(sku)) => Ok(Placed {
                 sku: sku.into(),
-                why: match e.code.as_str() {
-                    "placement_needs_release" => String::new(),
-                    _ => format!("{sku}, as you asked (the Hub couldn't pick one itself: {})", e.message.trim_end_matches('.')),
-                },
+                why: format!("{sku}, as you asked (the Hub couldn't pick one itself: {})", e.message.trim_end_matches('.')),
                 ..Placed::default()
             }),
             (Err(e), None) => Err(e),
@@ -1181,23 +1181,7 @@ impl Machines {
     /// What `hub` places `job` on: the pick, why in words, and the alternatives a quote shows (the
     /// cheapest per run and the fastest, else the next machines in the Hub's order).
     async fn placement(&self, hub: &str, job: &Placing, sku: Option<&str>) -> Result<Placed, Error> {
-        let Some((package, release)) = &job.release else {
-            return Err(Error::new(
-                Kind::Usage,
-                "placement_needs_release",
-                "The Hub can only pick a machine for a published package. Run your own code on a machine \
-                 you have, or name the GPU to rent.",
-            )
-            .next("cozy machine rent"));
-        };
-        let request = types::RentalPlacementRequest {
-            package: package.clone(),
-            release: Some(release.clone()).filter(|r| !r.is_empty()),
-            function: job.function.clone(),
-            lane: Some(job.lane.clone()).filter(|lane| !lane.is_empty()),
-            gpus: Some(job.gpus).filter(|gpus| *gpus > 0),
-            sku: sku.map(str::to_owned),
-        };
+        let request = types::RentalPlacementRequest { sku: sku.map(str::to_owned), ..job.clone() };
         let client = self.hubs.client(hub)?;
         let placement = client.place_rental(&request).await.map_err(|e| hub_refusal(hub, e))?;
         let Some(top) = placement.machines.first() else {
@@ -1228,7 +1212,7 @@ impl Machines {
             top.accelerator_count,
             top.accelerator_model,
             top.vram_gb,
-            placement.weight_bytes / 1_000_000_000,
+            top.fetch_bytes / 1_000_000_000,
         );
         // The Hub may buy the next machines down its order instead (as fast, when the pick is),
         // never above the price agreed for the pick.
@@ -1248,7 +1232,7 @@ impl Machines {
             sku: top.name.clone(),
             card: top.accelerator_model.clone(),
             boot_ms: top.boot_seconds.filter(|s| s.is_finite() && *s > 0.0).map(|s| (s * 1e3) as i64),
-            weight_bytes: u64::try_from(placement.weight_bytes).unwrap_or_default(),
+            fetch_bytes: u64::try_from(top.fetch_bytes).unwrap_or_default(),
             gpus: u32::try_from(top.accelerator_count).ok(),
             vram_gb: u32::try_from(top.vram_gb).unwrap_or_default(),
             disk_gb: u32::try_from(disk).ok().filter(|d| *d > 0),
@@ -1259,12 +1243,12 @@ impl Machines {
         })
     }
 
-    /// What a `new` run would rent and its price, as `rent_for` would ask it: nothing is rented.
-    pub(crate) async fn run_quote(&self, submit: &SubmitRun) -> Result<RunQuote, Error> {
+    /// What a `new` run would rent for `jobs` and its price, as `rent_for` would ask it: nothing is rented.
+    pub(crate) async fn run_quote(&self, submit: &SubmitRun, jobs: &[Placing]) -> Result<RunQuote, Error> {
         let On::New(sku) = &submit.on else {
             return Err(Error::new(Kind::Usage, "quote_needs_new", "Only a run on a new rental has a price."));
         };
-        self.rental_quote(&submit.hub, sku.as_deref(), &[Placing::of(&submit.spec)]).await
+        self.rental_quote(&submit.hub, sku.as_deref(), jobs).await
     }
 
     /// What one rental at `hub` for every job of `jobs` costs, on `sku` when named: a `new` run's (one job) and a render's (each job it
@@ -1287,15 +1271,15 @@ impl Machines {
         })
     }
 
-    /// What a `new` run of `spec` would rent, as `rent_for` would ask the Hub to place it, for weighing against machines up or on their
+    /// What a `new` run of `job` would rent, as `rent_for` would ask the Hub to place it, for weighing against machines up or on their
     /// way (cl-915): its product, card and GPUs, how long a rental of it takes to serve, and the weights it fetches. Nothing is rented.
-    pub(crate) async fn new_rental(&self, hub: &str, spec: &v1::RunSpec) -> Result<NewRental, Error> {
-        let placed = self.placement(hub, &Placing::of(spec), None).await?;
+    pub(crate) async fn new_rental(&self, hub: &str, job: &Placing) -> Result<NewRental, Error> {
+        let placed = self.placement(hub, job, None).await?;
         Ok(NewRental {
             card: placed.card,
             gpus: placed.gpus.unwrap_or(1).max(1),
             boot_ms: placed.boot_ms.unwrap_or(BOOT_MS),
-            weight_bytes: placed.weight_bytes,
+            fetch_bytes: placed.fetch_bytes,
         })
     }
 
@@ -2047,27 +2031,6 @@ impl EndBody {
     }
 }
 
-/// One job a rental is placed for, as its Hub places it: a published function's `(package, release)` (none: local code, which the Hub
-/// can't place), its lane and GPUs (0: the Hub's pick). A run is one; a render sends several (cl-1066).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Placing {
-    pub release: Option<(String, String)>,
-    pub function: String,
-    pub lane: String,
-    pub gpus: u32,
-}
-
-impl Placing {
-    /// What a run of `spec` is placed by.
-    pub(crate) fn of(spec: &v1::RunSpec) -> Self {
-        let release = match &spec.source {
-            Some(v1::Source::Release(release)) => Some((release.package.clone(), release.release.clone())),
-            _ => None,
-        };
-        Self { release, function: spec.entrypoint.clone(), lane: spec.lane.clone(), gpus: spec.gpus }
-    }
-}
-
 /// Where a Hub places a run: the product, its GPU count, why in words, and other machines.
 #[derive(Default)]
 struct Placed {
@@ -2075,8 +2038,8 @@ struct Placed {
     /// Its card (`RTX 4090`), and how long a rental of it took to serve lately, by its Hub.
     card: String,
     boot_ms: Option<i64>,
-    /// The weights a run fetches there.
-    weight_bytes: u64,
+    /// What a run downloads there.
+    fetch_bytes: u64,
     gpus: Option<u32>,
     /// Each of its GPUs' memory.
     vram_gb: u32,

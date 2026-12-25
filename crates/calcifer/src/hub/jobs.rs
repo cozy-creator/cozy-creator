@@ -269,7 +269,7 @@ pub(crate) async fn quote(api: &Arc<Api>, ask: RunRequest) -> Result<Job<Option<
         Planned::Request(request) => Ok(Job::Call(request)),
         Planned::Run { submit, .. } => {
             api.machines.hubs.client(&submit.hub)?;
-            Ok(Job::Done(Some(api.machines.run_quote(&submit).await?)))
+            Ok(Job::Done(Some(api.machines.run_quote(&submit, &[]).await?)))
         }
     }
 }

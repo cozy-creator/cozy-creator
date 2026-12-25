@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use crate::{
     api::{Api, Refusal},
+    hub::sizes,
     rentals::Placing,
     runs::target::{self, Resolved},
     store::RunJournal,
@@ -307,9 +308,9 @@ impl Host {
         }).await
     }
 
-    /// What a job of `with` is placed by on a new rental (cl-1066), its package as this computer knows it, nothing installed or moved
-    /// for it: a published function's release. None: it names no function, so goes nowhere.
-    pub(crate) async fn placing(&self, hub: &str, with: &str, folder: &Path) -> Result<Option<Placing>, Error> {
+    /// What a job of `with` with `made`'s choices is placed by on a new rental (cl-1066), its package as this computer knows it, nothing
+    /// installed or moved for it. None: it names no function, so goes nowhere.
+    pub(crate) async fn placing(&self, hub: &str, with: &str, folder: &Path, made: &serde_json::Map<String, Value>) -> Result<Option<Placing>, Error> {
         let scope = crate::private_io::of_path(folder)?;
         crate::private_io::context(scope, async {
             if api::target::written_as_path(with) {
@@ -325,7 +326,8 @@ impl Host {
                 package.is_wasm || package.has_wasm_artifact,
                 false,
             )?;
-            Ok(Some(Placing { release: Some((renderer.package, renderer.release)), function: renderer.function, ..Placing::default() }))
+            let call = sizes::Call { package: &package, function: &renderer.function, request: None, models: super::fit::on_box(made), lane: "", gpus: 0 };
+            Ok(Some(sizes::sized(&self.api, hub, &call).await?.needs))
         }).await
     }
 

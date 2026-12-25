@@ -118,13 +118,6 @@ fn input(row: &store::RunRow) -> Map<String, Value> {
     row.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default()
 }
 
-/// `org/pkg/fn@release` as its package, release and function.
-fn parts(target: &str) -> Option<(&str, &str, &str)> {
-    let (path, release) = target.split_once('@')?;
-    let (package, function) = path.rsplit_once('/')?;
-    Some((package, release, function))
-}
-
 fn minutes(ms: f64) -> String {
     ::api::calcifer::clock(ms as i64)
 }
@@ -163,10 +156,11 @@ impl Calcifer {
         // Its release's benchmark (cl-1024): of its card, else another's scaled to it (estimated); at what it asks. Local code names no
         // release: its source's benchmarks, as placement's quotes take them (cl-1161).
         let machines = self.machines()?;
-        let (package, release, function) = parts(&row.target)?;
         let hub = row.hub.as_ref()?.to_string();
         // The Hub's speeds for it, read as its placement is, so a speed-scaled benchmark has them.
-        let _ = tokio::time::timeout(crate::toolbox::HUB_LATE, fit::speeds(&machines.hubs, &hub, package, release, function)).await;
+        if let Some(api) = self.api.get().and_then(std::sync::Weak::upgrade) {
+            let _ = tokio::time::timeout(crate::toolbox::HUB_LATE, Box::pin(fit::speeds(&api, &hub, &row.target))).await;
+        }
         let (references, whose) = (crate::placement::references(&machines.hubs, std::slice::from_ref(&row.target)), "its release's");
         let size = v1::JobSize::of(&Value::Object(asked.clone()));
         let warm_ms = references.time(&row.target, &gpu, &size, ::api::estimate::Runs { lane: &row.spec.lane, ..Default::default() })?.ms;

@@ -13,6 +13,7 @@ pub(crate) mod models;
 mod orgs;
 mod packages;
 mod quantize;
+pub(crate) mod sizes;
 mod weights;
 
 use std::sync::Arc;

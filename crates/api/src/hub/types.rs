@@ -827,52 +827,57 @@ pub struct PackageYank {
     pub yanked_at: String,
 }
 
-/// One run of a package function to place (`POST /v1/rental-placements`).
-#[derive(Debug, Serialize)]
+/// What one call needs of a machine, in plain sizes (`POST /v1/rental-placements`, th-476): its Hub reads no package or model for it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
 pub struct RentalPlacementRequest {
-    /// `org/name`
-    pub package: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub release: Option<String>,
-    pub function: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lane: Option<String>,
+    pub accelerator: bool,
+    /// Each model it loads, its main one first.
+    pub models: Vec<RentalPlacementModel>,
+    /// Its main model writes its answer token by token: its speed is the card's memory's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub decode: bool,
+    /// The GPU counts it can be split over.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub degrees: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpus: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sku: Option<String>,
 }
 
-/// Where one run of a package function fits: its weights, the machines that hold it, and those that don't.
+/// One model in each lane the call may load it in.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RentalPlacementModel {
+    /// It takes plain weights only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plain: bool,
+    pub lanes: BTreeMap<String, RentalPlacementLane>,
+}
+
+/// A model's checkpoint as its header says it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RentalPlacementLane {
+    pub family: String,
+    pub kinds: Vec<String>,
+    /// The most of it that is on the card at one time, with the memory it works in.
+    pub card_bytes: u64,
+    pub fetch_bytes: u64,
+}
+
+/// The machines that hold a call, the pick first, and those that don't.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct RentalPlacement {
-    pub weight_bytes: i64,
-    /// Whether it runs on a GPU: its own, or the internal functions it calls.
-    pub accelerator: bool,
-    /// Each model slot as the pick loads it, whose bytes sum to `weight_bytes`.
-    #[serde(deserialize_with = "null_is_empty")]
-    pub weights: Vec<RentalPlacementWeights>,
-    /// The pick first.
     #[serde(deserialize_with = "null_is_empty")]
     pub machines: Vec<RentalPlacementMachine>,
     #[serde(deserialize_with = "null_is_empty")]
     pub excluded: Vec<RentalPlacementExclusion>,
-    /// What the Hub changed of the ask, or wants its asker to know.
+    /// What the Hub wants its asker to know.
     #[serde(deserialize_with = "null_is_empty")]
     pub warnings: Vec<String>,
-}
-
-/// One model slot the run loads: its model, release, lane and bytes.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct RentalPlacementWeights {
-    /// `<function>.models.<param>`
-    pub slot: String,
-    pub model: String,
-    pub release: String,
-    pub lane: String,
-    pub bytes: i64,
 }
 
 /// A machine that holds the run: its card, price, disk and speed.
@@ -885,6 +890,10 @@ pub struct RentalPlacementMachine {
     pub accelerator_count: i64,
     pub price_usd_micros_per_hour: i64,
     pub container_disk_gb: i64,
+    /// Each model's lane there, in the question's order.
+    #[serde(deserialize_with = "null_is_empty")]
+    pub lanes: Vec<String>,
+    pub fetch_bytes: i64,
     /// Effective dense TOPS at the lane, from the card's spec sheet.
     pub speed: Option<f64>,
     pub fast: Option<bool>,

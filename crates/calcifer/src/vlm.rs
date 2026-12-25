@@ -1015,7 +1015,7 @@ async fn submit_internal_run(
             && matches!(ask.on.as_slice(), [On::New(_)])
             && let Some(jobs) = rent_for_jobs.filter(|j| !j.is_empty())
         {
-            crate::runs::keep_auto_jobs(api, project_id, &key, jobs).await?;
+            crate::runs::keep_jobs(api, project_id, &key, jobs).await?;
         }
         // Owner decision (2026-12-17, xs-262; 2026-12-18, cl-1426): live user-blocked VLM requests
         // run at `RequestPriority::Interactive`; speculative drafting prep is gated above to idle

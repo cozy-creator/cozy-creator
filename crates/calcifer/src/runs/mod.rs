@@ -24,7 +24,7 @@ use api::{
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use crate::{api::{Api, IdempotencyKey, Refusal, parse}, hub::jobs::Job, project::vault, store::RunJournal};
+use crate::{api::{Api, IdempotencyKey, Refusal, parse}, hub::{jobs::Job, sizes}, project::vault, store::RunJournal};
 
 pub(crate) mod bind;
 pub(crate) mod clip;
@@ -147,8 +147,8 @@ async fn priced_scoped(api: &Arc<Api>, key: Option<&str>, mut ask: RunRequest) -
             return Box::pin(quote_auto_ceiling(api, &ask)).await;
         }
     }
-    let bound = match prepare(api, "quote", &ask, For::Quote).await? {
-        Prepared::Run { submit, .. } => submit,
+    let (bound, jobs) = match prepare(api, "quote", &ask, For::Quote).await? {
+        Prepared::Run { submit, jobs, .. } => (submit, jobs),
         Prepared::Install(_) | Prepared::Cozy(..) => unreachable!("a published target installs nothing first"),
     };
     // A `new` run that a machine up or on its way finishes sooner goes there, and rents nothing (cl-915).
@@ -156,7 +156,7 @@ async fn priced_scoped(api: &Arc<Api>, key: Option<&str>, mut ask: RunRequest) -
         return Ok(None);
     }
     api.machines.hubs.client(&bound.hub)?;
-    Ok(Some(api.machines.run_quote(&bound).await?))
+    Ok(Some(api.machines.run_quote(&bound, &jobs).await?))
 }
 
 /// `POST /v1/run-estimates` (`Idempotency-Key`; cl-816): when each machine the run may go to would finish it, as each says now.
@@ -197,7 +197,7 @@ async fn estimate_asked(api: &Arc<Api>, key: &str, ask: &RunRequest, copies: Cop
             });
         }
     }
-    let Prepared::Run { submit, mut notes, offers } = prepare(api, key, &ask, For::Estimate(count)).await.map_err(Refusal)? else {
+    let Prepared::Run { submit, mut notes, offers, .. } = prepare(api, key, &ask, For::Estimate(count)).await.map_err(Refusal)? else {
         unreachable!("an estimate installs and updates nothing first");
     };
     if let Some(note) = auto_estimate_note {
@@ -400,13 +400,14 @@ async fn request_with_priority_inner(
             }
             Ok(Submitted { run, replay: false, notes, preparing: true })
         }
-        Prepared::Run { mut submit, mut notes, offers } => {
+        Prepared::Run { mut submit, jobs, mut notes, offers } => {
             submit.spec.priority = priority;
             // Its caller asked for a new machine, not this one: were it lost, the run is placed again.
             submit.placed |= as_new.is_some();
             if let Some(auto) = auto_note {
                 notes.insert(0, auto);
             }
+            keep_jobs(api, submit.project.as_deref(), key, &jobs).await?;
             let given = given(&submit);
             let project = submit.out.as_deref().and_then(crate::project::of_landing).map(Path::to_owned);
             let mut offer = offers.into_iter().next().unwrap_or_default().into_iter().find(|offer| offer.machine == submit.on);
@@ -422,7 +423,8 @@ async fn request_with_priority_inner(
                     if let Some(AsNew { on, gpus }) = as_new.take() {
                         (ask.on, ask.gpus) = (on, gpus);
                     }
-                    let Prepared::Run { mut submit, .. } = prepare(api, key, &ask, For::Run).await? else { return Err(e) };
+                    let Prepared::Run { mut submit, jobs, .. } = prepare(api, key, &ask, For::Run).await? else { return Err(e) };
+                    keep_jobs(api, submit.project.as_deref(), key, &jobs).await?;
                     submit.spec.priority = priority;
                     offer = None;
                     calcifer.submit_under(key, &digest, submit, task).await.map_err(refused)?
@@ -863,100 +865,68 @@ async fn auto_jobs(api: &Arc<Api>, ask: &RunRequest, on: &On) -> Result<(Vec<Pla
         }
     }
 
-    let mut jobs: Vec<Placing> = Vec::new();
-    for target_id in &targets {
-        if let Ok(Resolved::Release { package, function, card, .. }) =
-            Box::pin(target::foreseen(api, &resolved_hub, target_id, None, on)).await
-        {
-            let func = function
-                .or_else(|| target::only_function(&card.interface).map(str::to_owned))
-                .unwrap_or_default();
-            if func.is_empty() {
-                continue;
-            }
-            let placing = Placing {
-                release: Some((package, card.release)),
-                function: func,
-                lane: ask.lane.clone().unwrap_or_default(),
-                gpus: ask.gpus.unwrap_or(0),
-            };
-            if !jobs.contains(&placing) {
-                jobs.push(placing);
-            }
+    let each = futures_util::future::try_join_all(targets.iter().map(|target_id| {
+        let resolved_hub = &resolved_hub;
+        Box::pin(async move {
+            let Ok(resolved) = target::foreseen(api, resolved_hub, target_id, None, on).await else { return Ok(None) };
+            let package = resolved.package();
+            let interface = package.interface();
+            let Some(function) = package.named.as_deref().or_else(|| target::only_function(&interface)) else { return Ok(None) };
+            let lane = ask.lane.as_deref().unwrap_or_default();
+            let call = sizes::Call { package: &package, function, request: None, models: sizes::Models::new(), lane, gpus: ask.gpus.unwrap_or(0) };
+            sizes::sized(api, resolved_hub, &call).await.map(|sized| Some(sized.needs))
+        })
+    }));
+    let mut jobs: Vec<Placing> = vec![];
+    for placing in each.await?.into_iter().flatten() {
+        if !jobs.contains(&placing) {
+            jobs.push(placing);
         }
-    }
-    if jobs.is_empty() {
-        jobs.push(Placing {
-            release: Some(("qwen4".to_owned(), String::new())),
-            function: "ask".to_owned(),
-            lane: ask.lane.clone().unwrap_or_default(),
-            gpus: ask.gpus.unwrap_or(0),
-        });
     }
     Ok((jobs, scoped.len()))
 }
 
-/// Keeps what the routing or enhancer run under `route_key` rents for, beside its plan, before
-/// that run is asked: `kept_auto_jobs` reads it.
-pub(crate) async fn keep_auto_jobs(
+/// Keeps what the run asked under `key` rents for, before it is asked (none: it rents nothing): its own call, for a routing run each
+/// tool it may choose too, and for an enhancer's the call it enhances. `rent_for` reads it, also after a restart.
+pub(crate) async fn keep_jobs(
     api: &Arc<Api>,
     project: Option<&str>,
-    route_key: &str,
+    key: &str,
     jobs: &[Placing],
 ) -> Result<(), Error> {
-    let body = serde_json::to_vec(jobs).map_err(|e| Error::internal("auto_jobs_encode", e.to_string()))?;
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let body = serde_json::to_vec(jobs).map_err(|e| Error::internal("jobs_encode", e.to_string()))?;
     let answer = crate::store::Answer { digest: String::new(), status: 200, content_type: "application/json".into(), body };
-    let key = auto_jobs_key(route_key);
+    let key = jobs_key(key);
     match project {
         Some(project) => api.projects.store(api, project).await?.keep_answer(&key, &answer).map_err(store),
         None => api.calcifer.maintenance_store().keep_answer(&key, &answer).map_err(store),
     }
 }
 
-/// The jobs a routing or direct-run enhancer rental serves, read from `runs`, where that run is;
-/// none for any other run.
-pub(crate) fn kept_auto_jobs(runs: &crate::store::RunStore<'_>, run: &str) -> crate::store::Result<Option<Vec<Placing>>> {
-    let Some(key) = runs
-        .key(run)?
-        .filter(|key| key.starts_with(AUTO_ROUTE) || key.starts_with("vlm-"))
-    else {
-        return Ok(None);
-    };
+/// What `run` rents for (`keep_jobs`), read from `runs`, where that run is; empty for a job that calls no function.
+pub(crate) fn kept_jobs(runs: &crate::store::RunStore<'_>, run: &str) -> crate::store::Result<Vec<Placing>> {
+    let Some(key) = runs.key(run)?.map(|key| jobs_key(&key)) else { return Ok(vec![]) };
     let kept = match runs {
-        crate::store::RunStore::Maintenance(store) => store.answer(&auto_jobs_key(&key))?,
-        crate::store::RunStore::Project(store) => store.answer(&auto_jobs_key(&key))?,
+        crate::store::RunStore::Maintenance(store) => store.answer(&key)?,
+        crate::store::RunStore::Project(store) => store.answer(&key)?,
     };
-    Ok(kept.and_then(|answer| serde_json::from_slice(&answer.body).ok()))
+    Ok(kept.and_then(|answer| serde_json::from_slice(&answer.body).ok()).unwrap_or_default())
 }
 
-fn auto_jobs_key(route_key: &str) -> String {
-    format!("{route_key}:jobs")
+fn jobs_key(key: &str) -> String {
+    format!("{key}:jobs")
 }
 
-/// Whether an internal `vlm-*` enhancer call under `key` already carries target-run rental specs
-/// (`keep_auto_jobs`) so `prepare_scoped` must NOT let weightless `instead_of_renting` divert an
-/// outer `--on new` / `--gpus N` run onto an unsuitable existing machine (`cl-1496`).
-async fn has_kept_vlm_jobs(api: &Arc<Api>, project: Option<&str>, key: &str) -> bool {
-    if !key.starts_with("vlm-") {
-        return false;
-    }
-    let jobs_key = auto_jobs_key(key);
-    match project {
-        Some(project) => api
-            .projects
-            .store(api, project)
-            .await
-            .ok()
-            .and_then(|store| store.answer(&jobs_key).ok().flatten())
-            .is_some(),
-        None => api
-            .calcifer
-            .maintenance_store()
-            .answer(&jobs_key)
-            .ok()
-            .flatten()
-            .is_some(),
-    }
+/// What the run to ask under `key` was already said to rent for.
+async fn jobs_said(api: &Arc<Api>, project: Option<&str>, key: &str) -> Vec<Placing> {
+    let kept = match project {
+        Some(project) => (api.projects.store(api, project).await.ok()).and_then(|store| store.answer(&jobs_key(key)).ok().flatten()),
+        None => api.calcifer.maintenance_store().answer(&jobs_key(key)).ok().flatten(),
+    };
+    kept.and_then(|answer| serde_json::from_slice(&answer.body).ok()).unwrap_or_default()
 }
 
 enum AutoStep {
@@ -1035,7 +1005,7 @@ async fn resolve_or_prepare_auto_run(
             let route_ask = build_routing_ask(ask, &prepared.system, &prepared.user);
             if let [on @ On::New(_)] = ask.on.as_slice() {
                 let (jobs, _) = auto_jobs(api, ask, on).await?;
-                keep_auto_jobs(api, ask.project.as_deref(), &route_key, &jobs).await?;
+                keep_jobs(api, ask.project.as_deref(), &route_key, &jobs).await?;
             }
             let submitted = Box::pin(request(api, &route_key, route_ask)).await?;
             if submitted.preparing {
@@ -1158,8 +1128,9 @@ pub(crate) fn digest(ask: &RunRequest) -> String {
 }
 
 enum Prepared {
-    /// The submission, what binding it said, and its machines' offers where they were asked, for each copy quoted.
-    Run { submit: SubmitRun, notes: Vec<Note>, offers: Vec<Vec<crate::placement::Offer>> },
+    /// The submission, what it rents for on a new machine, what binding it said, and its machines' offers where they were asked, for
+    /// each copy quoted.
+    Run { submit: SubmitRun, jobs: Vec<Placing>, notes: Vec<Note>, offers: Vec<Vec<crate::placement::Offer>> },
     /// Local code's install, still running.
     Install(api::calcifer::Run),
     /// cozy's own update for the release the run takes (cl-978), and the line it says.
@@ -1388,8 +1359,27 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let mut placed = set.len() > 1;
     // One machine is quoted too, for its disk's room (cl-1175): a run whose weights it has no room for never starts to download them.
     let one = purpose == For::Run && matches!(on, On::Machine(_));
-    let consider_instead_of_renting = should_consider_instead_of_renting(&on, ask.gpus)
-        && !has_kept_vlm_jobs(api, ask.project.as_deref(), key).await;
+    // What a new machine is rented for: what its asker said, else this call.
+    let said = match &on {
+        On::New(_) => jobs_said(api, ask.project.as_deref(), key).await,
+        _ => vec![],
+    };
+    // An enhancer's run told what to rent for goes on that new machine: one up now may not suit the call it enhances (cl-1496).
+    let consider_instead_of_renting = should_consider_instead_of_renting(&on, ask.gpus) && (said.is_empty() || !key.starts_with("vlm-"));
+    let jobs = match &on {
+        On::New(sku) if said.is_empty() => {
+            let spec = &submit.spec;
+            let package = resolved.package();
+            let call = sizes::Call { package: &package, function: &callable.name, request: input.as_ref(), models: chosen_models(&spec.models), lane: &spec.lane, gpus: spec.gpus };
+            match sizes::sized(api, &hub, &call).await {
+                Ok(sized) => vec![sized.needs],
+                // The GPU it names is rented whatever is known of its models.
+                Err(_) if sku.is_some() => vec![Placing { accelerator: needs_gpu, gpus: Some(spec.gpus).filter(|gpus| *gpus > 0), ..Placing::default() }],
+                Err(why) => return Err(why),
+            }
+        }
+        _ => said,
+    };
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
             let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, count, !estimates, &preferred_machines).await;
@@ -1429,7 +1419,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             offers = offered;
         }
         Resolved::Release { .. } if consider_instead_of_renting => {
-            let run = Weighed { project: ask.project.as_deref(), hub: &hub, read: resolved.package(), function: &callable.name, spec: &submit.spec, size, gpus, gpu: needs_gpu };
+            let run = Weighed { project: ask.project.as_deref(), hub: &hub, read: resolved.package(), function: &callable.name, spec: &submit.spec, jobs: &jobs, size, gpus, gpu: needs_gpu };
             if let Some((machine, said, offered)) = instead_of_renting(api, run).await {
                 // Not what was asked: said as a warning, which every client shows.
                 notes.push(Note { level: NoteLevel::Warning, message: format!("{named}: {said}") });
@@ -1475,7 +1465,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                     .await;
                 let made = direct_run_made_models(&submit.spec.models);
                 // When `--on new` is requested (and no existing machine beat renting above), pass
-                // `[submit.on]` + `submit.agreed` + `Placing::of(&submit.spec)` so Calcifer rents
+                // `[submit.on]` + `submit.agreed` + `jobs` so Calcifer rents
                 // ONE pod sized for the target model, runs enhancement on it, and reuses that same
                 // pod for the target run instead of silently routing to an unintended machine.
                 let enhance_on = match &submit.on {
@@ -1485,7 +1475,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                 let (enhance_agreed, rent_for_jobs) = if matches!(submit.on, On::New(_)) {
                     (
                         submit.agreed.clone(),
-                        vec![Placing::of(&submit.spec)],
+                        jobs.clone(),
                     )
                 } else {
                     (None, Vec::new())
@@ -1591,7 +1581,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         notes.push(moved.clone());
     }
     notes.extend(cozy);
-    Ok(Prepared::Run { submit, notes, offers })
+    Ok(Prepared::Run { submit, jobs, notes, offers })
 }
 
 /// A published function's run asked `--on new`, as placement weighs it.
@@ -1601,6 +1591,8 @@ struct Weighed<'a> {
     read: crate::project::Package,
     function: &'a str,
     spec: &'a v1::RunSpec,
+    /// What it rents for.
+    jobs: &'a [Placing],
     size: v1::JobSize,
     gpus: u32,
     gpu: bool,
@@ -1624,14 +1616,14 @@ async fn instead_of_renting(api: &Arc<Api>, run: Weighed<'_>) -> Option<(On, Str
     let (chosen, offers, _) = crate::project::run_on(api, &set, run.hub, &run.read, run.function, input.as_ref(), &run.spec.models, run.size.clone(), run.gpus, run.gpu, 1, false, &[]).await;
     let (chosen, _) = chosen.ok()?;
     let offer = offers.first()?.iter().find(|offer| offer.machine == chosen && offer.fits)?.clone();
-    let rental = api.machines.new_rental(run.hub, run.spec).await.ok()?;
+    let rental = api.machines.new_rental(run.hub, run.jobs.first()?).await.ok()?;
     let way = crate::rentals::OnItsWay { ready_at_ms: 0, card: rental.card.clone(), gpus: rental.gpus };
     // Its time on that card: this computer's runs there, else its release's benchmarks (cl-1024). A machine whose finish is known wins
     // over a rental whose time is unknown, and one whose finish is unknown never over a rental's known one (Paul, 11-19); with both
     // unknown, what is up now goes before a new rental.
     let target = run.read.estimated(run.function);
     let one_ms = api.calcifer.typical_ms(&target, &way.card, &run.size).map(|(ms, _)| ms);
-    let prepare_ms = api::estimate::prepare_ms(false, rental.weight_bytes, api::estimate::LINK, 0.0);
+    let prepare_ms = api::estimate::prepare_ms(false, rental.fetch_bytes, api::estimate::LINK, 0.0);
     let now = crate::store::now_ms();
     let new_finish = one_ms.map(|one_ms| now + rental.boot_ms + (prepare_ms + one_ms) as i64);
     let card = rental.card.to_uppercase();
@@ -1731,6 +1723,19 @@ async fn hold_staged_prompt_images(
 
 /// Converts bound `RunSpec.models` choices into the `{"models": {<slot>: <ref>}}` shape expected
 /// by `EnhancerService` for official upsampler slot overrides (`model.expander=...`).
+/// The models a run names, by parameter, as its sizes are read.
+fn chosen_models(models: &[v1::ModelChoice]) -> sizes::Models {
+    let written = |choice: &v1::ModelChoice| match choice {
+        choice if choice.model.is_empty() => choice.source.clone(),
+        choice if !choice.manifest.is_empty() => format!("{}@{}", choice.model, choice.manifest),
+        choice if choice.release.is_empty() => choice.model.clone(),
+        choice => format!("{}@{}", choice.model, choice.release),
+    };
+    (models.iter().map(|choice| (::api::model_ref::slot_leaf(&choice.parameter).to_owned(), (written(choice), choice.lane.clone()))))
+        .filter(|(param, (written, _))| !param.is_empty() && !written.is_empty())
+        .collect()
+}
+
 fn direct_run_made_models(
     models: &[v1::ModelChoice],
 ) -> serde_json::Map<String, serde_json::Value> {
@@ -2656,6 +2661,7 @@ mod tests {
             default: default.map(str::to_owned),
             lane: None,
             phase: None,
+            encoded_leaves: None,
             on_demand: false,
             components: vec![],
             component_use: BTreeMap::new(),
@@ -3150,10 +3156,31 @@ mod tests {
         use axum::{Json, Router, routing::{get, post}};
 
         let (quoted, mut quotes) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+        // Each built-in's own models, by their sizes: Qwen4 has 1 GB, any other 40 GB.
+        let slots = api::builtins::BUILTINS.iter().flat_map(|builtin| builtin.interface().callables).flat_map(|callable| callable.models);
+        let versions: std::collections::BTreeSet<String> = slots
+            .filter_map(|slot| Some(slot.default?.split_once('@')?.1.to_owned()))
+            .chain(crate::vlm::default_qwen4_checkpoint().split_once('@').map(|(_, release)| release.to_owned()))
+            .collect();
+        let headers = std::sync::Arc::new([("small", 1), ("large", 40)].map(|(name, gb)| (name, crate::hub::sizes::tests::header(&[("model", "w", gb * 1_000_000_000)]).to_cbor().unwrap())));
+        let read = headers.clone();
+        let card = move |org: String, name: String| {
+            let bytes = &headers[usize::from(!name.starts_with("qwen4"))].1;
+            let header = tensorfs::format::ObjectRef::of(bytes);
+            let lane = serde_json::json!({"checkpoint": format!("sha256:{}", header.sha256), "header": {"sha256": header.sha256, "length": header.length}, "bytes": 1});
+            let releases: Vec<_> = versions.iter().map(|version| serde_json::json!({"version": version, "visibility": "public", "lanes": {"int8": lane}})).collect();
+            serde_json::json!({"model": {"org": org, "name": name}, "releases": releases})
+        };
         let hub = Router::new()
             .route("/v1/rental-skus", get(|| async { Json(serde_json::json!([])) }))
+            .route("/v1/execution-environment", get(|| async { Json(serde_json::json!({"environment": {}})) }))
+            .route("/v1/models/{org}/{name}", get(move |axum::extract::Path((org, name)): axum::extract::Path<(String, String)>| async move { Json(card(org, name)) }))
+            .route("/blobs/{a}/{b}/{sha256}", get(move |axum::extract::Path((_, _, sha256)): axum::extract::Path<(String, String, String)>| async move {
+                read.iter().map(|(_, bytes)| bytes.clone()).find(|bytes| tensorfs::format::ObjectRef::of(bytes).sha256 == sha256).unwrap()
+            }))
             .route("/v1/rental-placements", post(|Json(ask): Json<serde_json::Value>| async move {
-                let (name, vram, disk) = match ask["function"].as_str() { Some("ask") => ("rtx-4090", 24, 60), _ => ("rtx-pro-6000", 96, 400) };
+                let bytes = ask["models"][0]["lanes"]["int8"]["card_bytes"].as_u64().unwrap_or(0);
+                let (name, vram, disk) = if bytes < 24 << 30 { ("rtx-4090", 24, 60) } else { ("rtx-pro-6000", 96, 400) };
                 Json(serde_json::json!({"machines": [
                     {"name": name, "accelerator_model": name, "vram_gb": vram, "accelerator_count": 1, "container_disk_gb": disk},
                 ]}))
@@ -3164,6 +3191,7 @@ mod tests {
             }));
         let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+        tensorfs::fetch::declare_local([origin.as_str()]).unwrap();
         let server = tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
 
         let dir = tempfile::tempdir().unwrap();

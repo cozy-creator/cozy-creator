@@ -870,7 +870,7 @@ impl Client {
         self.json(request.json(&json!({}))).await
     }
 
-    /// The machines that hold one run of a package function, the pick first. Nothing is bought.
+    /// The machines that hold one call, by its sizes, the pick first. Nothing is bought.
     pub async fn place_rental(
         &self,
         ask: &RentalPlacementRequest,

@@ -1464,7 +1464,7 @@ pub struct ToolFit {
     pub names: Vec<String>,
     /// How it would go here, in a line.
     pub line: String,
-    /// Its weights' bytes, as its machine would load them; 0: unknown.
+    /// The memory its models need on a GPU at one time; 0: unknown.
     #[serde(default)]
     pub bytes: u64,
 }

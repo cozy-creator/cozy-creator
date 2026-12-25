@@ -511,6 +511,9 @@ pub struct Slot {
     /// `decode` for an LM token loop; absent is compute.
     #[serde(default, deserialize_with = "or_default")]
     pub phase: Option<String>,
+    /// `accept`: its class runs encoded weights (int8, nvfp4, …), not plain ones only.
+    #[serde(default, deserialize_with = "or_default")]
+    pub encoded_leaves: Option<String>,
     /// Built, and its weights fetched, when the function first reads it.
     #[serde(default, deserialize_with = "or_default")]
     pub on_demand: bool,
@@ -701,6 +704,9 @@ pub struct Callable {
     /// Written only as false: the function never opens a GPU.
     #[serde(default, deserialize_with = "or_default")]
     pub accelerator: Option<bool>,
+    /// The GPU counts one call can be split over.
+    #[serde(default, deserialize_with = "or_default")]
+    pub parallel_degrees: Vec<u32>,
     #[serde(default, deserialize_with = "or_default")]
     pub invocable: Invocable,
     /// `@app.tool`: it's a box. None: it's a function only `cozy run` and other tools call.

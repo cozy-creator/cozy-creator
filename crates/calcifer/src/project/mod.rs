@@ -3323,16 +3323,12 @@ impl Plan {
         let host = Host::new(api);
         let mut jobs = vec![];
         for job in made.into_iter().map(|id| &graph.jobs[id]).filter(|job| !matches!(job.kind, JobKind::Free)) {
-            let with = self.doc.target(job.node);
-            if api::calcifer::tool::is_auto(&with) {
-                if let Some(placing) = auto_placing(&host, &self.ask.target.hub, &self.doc.assets[job.node].kind, &self.project.folder.dir).await
-                    && !jobs.contains(&placing)
-                {
-                    jobs.push(placing);
-                }
-                continue;
-            }
-            if let Some(placing) = host.placing(&self.ask.target.hub, &with, &self.project.folder.dir).await?
+            let asset = &self.doc.assets[job.node];
+            let with = match self.doc.target(job.node) {
+                with if api::calcifer::tool::is_auto(&with) => usual_tool(&asset.kind).to_owned(),
+                with => with,
+            };
+            if let Some(placing) = host.placing(&self.ask.target.hub, &with, &self.project.folder.dir, &asset.made).await?
                 && !jobs.contains(&placing)
             {
                 jobs.push(placing);
@@ -3348,17 +3344,13 @@ impl Plan {
     }
 }
 
-/// Representative placement for a `cozy/auto` box during `render-quotes` / `--on new`
-/// (before Qwen4-35B chooses the concrete tool at render time).
-async fn auto_placing(host: &Host, hub: &str, kind: &str, folder: &FsPath) -> Option<Placing> {
-    let default_target = match kind {
+/// What stands for a `cozy/auto` box's tool in a quote, before Qwen4-35B chooses it as it renders: the usual tool of its kind, or
+/// what chooses, for a kind that has none.
+fn usual_tool(kind: &str) -> &'static str {
+    match kind {
         "video" => "minimax-h3/generate",
-        "audio" => return Some(Placing::default()),
+        "audio" => "qwen4/ask",
         _ => "flux.3-klein/image",
-    };
-    match host.placing(hub, default_target, folder).await {
-        Ok(Some(placing)) => Some(placing),
-        _ => Some(Placing::default()),
     }
 }
 
@@ -4468,14 +4460,8 @@ const PLACED_AGAIN: u32 = 3;
 
 /// Job `key` as its machines `on` quote it: the function its tool `with` names, with `made`'s choices, its package read with nothing
 /// done on any machine for it (`Host::foreseen`, cl-1115: a quote never acts); else why not. The walk's quote, `fit`'s estimate and a
-/// box's guess alike (cl-1004, cl-1104). `asked`: its box in its project, whose render's request its function's needs rules read (cl-1103).
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn job_of(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str, with: &str, made: Map<String, Value>, asked: Option<(&Asking, &str)>) -> Result<placement::Job, String> {
-    job_and_package(host, dir, key, on, hub, with, made, asked).await.map(|(job, _)| job)
-}
-
-/// `job_of`, and the package it read for the first of `on`: a guess reads it once (cl-1123: twice, a local package's guess staged its
-/// checkout twice, 80 ms each, 44204359393).
+/// box's guess alike (cl-1004, cl-1104), and the package it read. `asked`: its box in its project, whose render's request its function's
+/// needs rules read (cl-1103).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn job_and_package(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str, with: &str, made: Map<String, Value>, asked: Option<(&Asking, &str)>) -> Result<(placement::Job, Package), String> {
     job_read(host, dir, key, on, hub, with, made, asked).await.map_err(|unread| match unread {
@@ -4490,7 +4476,7 @@ enum Unquotable {
     Not(String),
 }
 
-/// `job_of`, its reads timed as stages of the quote (`crate::stages`), and why not said as whether asking again may help. `asked`: its
+/// `job_and_package`, its reads timed as stages of the quote (`crate::stages`), and why not said as whether asking again may help. `asked`: its
 /// box in its project, whose render's request its function's needs rules read (cl-1103); none, no request is known and no rule answers.
 #[allow(clippy::too_many_arguments)]
 async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str, with: &str, made: Map<String, Value>, asked: Option<(&Asking, &str)>) -> Result<(placement::Job, Package), Unquotable> {
@@ -4654,6 +4640,13 @@ pub(super) fn wants(package: &Package, function: &str, request: Option<&Value>) 
     };
     // Another package's functions it calls are its machine's to walk, from the environment that holds them (cl-1123).
     ::needs::wants(document, &[], function, &answers)
+}
+
+/// `wants`, off the runtime's threads where rules read a request.
+pub(crate) async fn wanted(package: &Package, function: &str, request: Option<&Value>) -> ::needs::Wants {
+    let Some(request) = request.cloned() else { return wants(package, function, None) };
+    let (package, function) = (package.clone(), function.to_owned());
+    tokio::task::spawn_blocking(move || wants(&package, &function, Some(&request))).await.unwrap_or_default()
 }
 
 /// Why the plan placed no machine for ready job `key`, said when that changes: it goes to the first of its machines that takes it.
