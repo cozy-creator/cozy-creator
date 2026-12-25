@@ -32,6 +32,12 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
         .route("/assets/{file}", get(asset))
 }
 
+/// The notices of everything Cozy ships, which `scripts/notices.sh` puts beside the page.
+pub fn notices() -> Option<&'static str> {
+    let (_, text, _) = FILES.iter().find(|(name, ..)| *name == "assets/NOTICES.txt")?;
+    std::str::from_utf8(text).ok()
+}
+
 fn not_built() -> Refusal {
     let error = Error::new(Kind::Unavailable, "page_not_built", "This cozy was built without its web page.")
         .remedy("cd web/app && pnpm install --frozen-lockfile && pnpm build, then build cozy again");

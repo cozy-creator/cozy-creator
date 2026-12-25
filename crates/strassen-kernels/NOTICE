@@ -23,6 +23,28 @@ NVIDIA permits redistribution of the CUDA runtime libraries as part of applicati
 that use the CUDA toolkit, provided that proper attribution is included.
 
 --------------------------------------------------------------------------------
+NVIDIA cuBLAS, NVRTC and cuDNN
+--------------------------------------------------------------------------------
+Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+License: NVIDIA CUDA Toolkit EULA (cuBLAS, NVRTC), NVIDIA cuDNN license (cuDNN)
+Website: https://developer.nvidia.com/cuda-toolkit, https://developer.nvidia.com/cudnn
+
+On a computer with an NVIDIA card, Cozy downloads these libraries and the CUDA Runtime
+library, unmodified, into its folder of kernel libraries. NVIDIA's licenses lie beside
+them as LICENSE-cudart.txt, LICENSE-cublas.txt, LICENSE-nvrtc.txt and LICENSE-cudnn.txt.
+
+--------------------------------------------------------------------------------
+cudnn-frontend
+--------------------------------------------------------------------------------
+Copyright (c) 2020-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+License: Apache-2.0, some files MIT
+Website: https://github.com/NVIDIA/cudnn-frontend
+
+This product includes software developed at NVIDIA CORPORATION (https://www.nvidia.com/).
+The kernel libraries contain its C++ headers and nlohmann/json, Copyright (c) 2013-2022
+Niels Lohmann, under the MIT license.
+
+--------------------------------------------------------------------------------
 PyTorch
 --------------------------------------------------------------------------------
 Copyright (c) 2016-present, Meta Platforms, Inc. and PyTorch contributors

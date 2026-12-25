@@ -37,6 +37,7 @@ mod outputs;
 mod owed;
 mod packages_store;
 mod page;
+pub use page::notices;
 mod placement;
 mod plan;
 mod prefetch;
