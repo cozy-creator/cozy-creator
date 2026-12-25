@@ -6,6 +6,7 @@ import { useSignal } from "../../ui/signal"
 import type { CanvasStore, NodeRecord } from "../CanvasStore"
 import { useCanvasStore } from "../context"
 import { FocusFrame } from "../FocusFrame"
+import { deepEqualDraftValue } from "../draftTakes"
 import { MentionText } from "../MentionText"
 import { orbitOf } from "../Orbit"
 import { FPS } from "../ranges"
@@ -112,7 +113,7 @@ function Timeline({ view, plan, direct, take }: { view: NodeRecord; plan: VideoP
   function write(next: VideoPlan | null, draft = false) {
     const current = store.getById(view.id)
     if (!current || !store.active) return
-    if (valueIn(current, FIELD) !== saved && JSON.stringify(valueIn(current, FIELD)) !== JSON.stringify(saved)) {
+    if (!deepEqualDraftValue(valueIn(current, FIELD), saved)) {
       say("This timeline has changed. Review the latest version before editing.")
       return
     }
@@ -288,7 +289,7 @@ function Tracks({ plan, playback, selected, select, expanded, source, commit, ad
   }, [])
   // An edit from a second tab can shift the index of the span being dragged.
   const dragging = gesture.current
-  const now = draft && dragging && JSON.stringify(dragging.base) === JSON.stringify(plan) ? draft : plan
+  const now = draft && dragging && deepEqualDraftValue(dragging.base, plan) ? draft : plan
   const fps = rateOf(plan)
   const scale = width / plan.frames
   const s = now.source
@@ -336,7 +337,7 @@ function Tracks({ plan, playback, selected, select, expanded, source, commit, ad
       }}
       onPointerMove={(e) => {
         const g = gesture.current
-        if (!g || g.pointer !== e.pointerId || !scale || JSON.stringify(g.base) !== JSON.stringify(plan)) return
+        if (!g || g.pointer !== e.pointerId || !scale || !deepEqualDraftValue(g.base, plan)) return
         g.candidate = change(range[side] + Math.round((e.clientX - g.x) / scale))
         show(g.candidate)
       }}
@@ -345,8 +346,8 @@ function Tracks({ plan, playback, selected, select, expanded, source, commit, ad
         if (!g || g.pointer !== e.pointerId) return
         show(undefined)
         gesture.current = null
-        if (JSON.stringify(plan) !== JSON.stringify(g.base)) return say("The timeline changed during the drag. Review the new range.")
-        if (JSON.stringify(g.candidate) !== JSON.stringify(plan)) commit(g.candidate)
+        if (!deepEqualDraftValue(plan, g.base)) return say("The timeline changed during the drag. Review the new range.")
+        if (!deepEqualDraftValue(g.candidate, plan)) commit(g.candidate)
       }}
       onLostPointerCapture={() => { gesture.current = null; show(undefined) }}
       onKeyDown={(e) => {
