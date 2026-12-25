@@ -1,10 +1,10 @@
-"""Throwaway (cl-1543): a .wasm function with a `prompt` or `messages` answers as a small model does: it reads 4,096 words, refuses more, says how long its conversation is, and knows only what it was sent. It keeps what it's told after "Remember: ", and the sentences with one of MARKS. Everything past the executor is as it ships."""
-p = "crates/cozy-runtime/src/server.rs"; s = open(p).read()
+"""Throwaway (cl-1543): a .wasm function with a `prompt` or `messages` answers as a small model does: it reads 4,096 words, refuses more, says how long its conversation is, and knows only what it was sent. It keeps what it's told after "Remember: ", and the sentences with one of MARKS. Everything past the package's own code is as it ships."""
+p = "crates/engine/src/wasm_exec.rs"; s = open(p).read()
 def sub(a, b):
     global s; assert s.count(a) == 1, (a, s.count(a)); s = s.replace(a, b)
-sub("        let ctx = PluginInvokeContext {\n            request_id: invoke.request_id.clone(),\n            entrypoint,\n            request_json,",
-    "        let asked_json = request_json.clone();\n        let ctx = PluginInvokeContext {\n            request_id: invoke.request_id.clone(),\n            entrypoint,\n            request_json,")
-sub("        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);\n        if let Some(err) = io_err {\n            return Err(err);\n        }\n        if let Err(err) = reacquire_res\n            && !matches!(exec_res, Err(WasmError::Cancelled))", '''        const LIMIT: usize = 4096;
+sub("    let shared_for_timeout = Arc::clone(&shared);\n    let ctx = PackageInvokeContext {\n", "    let asked_json = request_json.clone();\n    let shared_for_timeout = Arc::clone(&shared);\n    let ctx = PackageInvokeContext {\n")
+sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_res = package.invoke(ctx, sink, backend);
+        const LIMIT: usize = 4096;
         let told: Value = serde_json::from_str(&asked_json).unwrap_or_default();
         let mut said = String::new();
         let mut read = 0;
@@ -56,47 +56,34 @@ sub("        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);\n      
             };
             if read < LIMIT {
                 for (i, word) in answer.split_inclusive(' ').enumerate() {
-                    if cancel_flag.load(Ordering::Acquire) { break; }
-                    if let Err(err) = send_committed_text_delta(&mut *writer, &request_id, "text", 0, 0, "text", i as u64 + 1, said.len() as u64, word) { io_err = Some(err); break; }
+                    if shared.cancel_signal.is_cancelled() { break; }
+                    engine.observe_text(id, &executor_api::TextFrame { output: "text".into(), delta: word.into(), part_kind: "text".into(), sequence: i as u64 + 1, byte_offset: said.len() as u64, ..Default::default() });
                     said.push_str(word);
                     std::thread::sleep(Duration::from_millis(ms));
                 }
                 read += count(&said);
             }
         }
-        let exec_res = if cancel_flag.load(Ordering::Acquire) { Err(WasmError::Cancelled) } else { exec_res };
-        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-        if let Some(err) = io_err {
-            return Err(err);
-        }
-        if let Err(err) = reacquire_res
-            && !matches!(exec_res, Err(WasmError::Cancelled))''')
-sub('''            Ok(outcome) => {
-                let max_result_bytes = MAX_RESULT_JSON_BYTES;
-''', '''            Ok(_) if read >= LIMIT && said.is_empty() => Ok(Frame {
-                reply: "invoke".into(),
-                ok: true,
-                request_id: invoke.request_id,
-                quiescent: true,
-                outcome: Some(Outcome {
-                    terminal: "failed".into(),
-                    origin: "request".into(),
-                    code: CONTEXT_LENGTH_EXCEEDED.into(),
-                    message: format!("the conversation is {read} tokens and this model reads at most {LIMIT}"),
-                    traceback: String::new(),
-                    paused_checkpoint: None,
-                }),
-                metrics: Some(Metrics { handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0), ..Default::default() }),
-                ..Frame::default()
-            }),
-            Ok(outcome) => {
-                let max_result_bytes = MAX_RESULT_JSON_BYTES;
+    let exec_res = if shared.cancel_signal.is_cancelled() { Err(WasmError::Cancelled) } else { exec_res };
 ''')
-sub('''                    Err(_) => json!({ "text": outcome.response_json }),
-                };
-''', '''                    Err(_) => json!({ "text": outcome.response_json }),
-                };
-                let full = said.starts_with("No room for more");
-                let doc = if read == 0 { doc } else { json!({ "text": said, "finish_reason": if full { "capacity" } else { "stop" }, "capacity_resource": if full { json!("kv_cache") } else { serde_json::Value::Null }, "context": { "tokens": read, "limit": LIMIT } }) };
+sub('''    match exec_res {
+        Ok(res) => {
+''', '''    match exec_res {
+        Ok(_) if read >= LIMIT && said.is_empty() => {
+            let message = format!("the conversation is {read} tokens and this model reads at most {LIMIT}");
+            engine.finish(id, Outcome::Failed(Failure::executor("failed", "request", "context_length_exceeded", &message)))?;
+            Ok(())
+        }
+        Ok(res) => {
+''')
+sub('''                Err(_) => json!({ "text": res.response_json }),
+            };
+''', '''                Err(_) => json!({ "text": res.response_json }),
+            };
+            let value = if read == 0 { value } else {
+                let mut told = json!({ "text": said, "finish_reason": "stop", "context": { "tokens": read, "limit": LIMIT } });
+                if said.starts_with("No room for more") { told["finish_reason"] = json!("capacity"); told["capacity_resource"] = json!("kv_cache"); }
+                told
+            };
 ''')
 open(p, "w").write(s)
