@@ -1958,7 +1958,8 @@ pub struct HistoryStepped {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct VaultStatus {
     pub encrypted: bool,
-    /// plain, locked, unlocked, or locking (`holding` says what it waits for).
+    /// plain, unlocked, locking (`holding` says what it waits for), locked: nothing of it is open or mounted, or
+    /// storage_update_required: its last storage change isn't finished, which its next unlock does.
     pub state: String,
     pub path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1969,10 +1970,14 @@ pub struct VaultStatus {
     pub idle_timeout_s: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<String>,
-    /// While locking, what it waits for: `runs` (its runs, which the lock ended, still finishing) or `files` (an app with its files
-    /// open); empty: not said.
+    /// While locking, what it waits for: `runs` (its runs, which the lock ended, still finishing), `files` (an app with its files
+    /// open), `view` (its files being closed, which a slow disk holds up) or `left` (a lock: its files are still open from before
+    /// Calcifer last started); empty: not said.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub holding: String,
+    /// With `files`, the programs that have them open, by name and pid.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub held_by: String,
     /// A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
     /// next unlock removes, or one Cozy moved out beside it, for the person to check and delete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
