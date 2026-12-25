@@ -206,7 +206,7 @@ pub(super) fn takes<'a>(name: &str, lock: &'a Lock, dir: &FsPath, going: &'a [Ta
     }));
     let (running, queued): (Vec<&TakeNow>, Vec<&TakeNow>) = pending.partition(|take| !take.queued);
     takes.extend(running.into_iter().chain(queued).map(|take| Take {
-        number: None, state: if take.queued { "queued" } else { "running" }, file: None,
+        number: take.number, state: if take.queued { "queued" } else { "running" }, file: None,
         id: &take.id, run: take.run, landed: None,
     }));
     takes
@@ -223,8 +223,9 @@ pub(super) enum Shown {
 
 /// What `takes` the file shows, and how many of the rest it counts in its comment.
 fn shown<'a>(takes: &'a [Take<'a>], approved: Option<u32>, which: Shown) -> (Vec<&'a Take<'a>>, usize) {
-    let newest = takes.iter().filter_map(|take| take.number).max();
-    let newest_done = takes.iter().filter(|take| take.state == "done").filter_map(|take| take.number).max();
+    let landed = || takes.iter().filter(|take| take.landed.is_some());
+    let newest = landed().filter_map(|take| take.number).max();
+    let newest_done = landed().filter(|take| take.state == "done").filter_map(|take| take.number).max();
     let kept = |take: &&Take| match which {
         Shown::All => true,
         Shown::One(number) => take.number == Some(number),
@@ -232,7 +233,7 @@ fn shown<'a>(takes: &'a [Take<'a>], approved: Option<u32>, which: Shown) -> (Vec
     };
     let shown: Vec<&Take> = takes.iter().filter(kept).collect();
     let older = match which {
-        Shown::Some => takes.iter().filter(|take| take.number.is_some()).count() - shown.iter().filter(|take| take.number.is_some()).count(),
+        Shown::Some => landed().count() - shown.iter().filter(|take| take.landed.is_some()).count(),
         _ => 0,
     };
     (shown, older)
@@ -467,7 +468,7 @@ mod tests {
         super::super::db::create(&path, &stored, &[], &[]).unwrap();
         let reopened = super::super::db::open(&path).unwrap();
         let loaded = super::super::db::load(&reopened, &path).unwrap();
-        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), run: Some(41), queued: false, asked: None, after: None }];
+        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), number: None, run: Some(41), queued: false, asked: None, after: None }];
         let rows = takes("shot", &loaded.lock, dir.path(), &going);
         assert_eq!(rows.len(), 1);
         let (selected, _) = shown(&rows, None, Shown::One(3));
@@ -534,7 +535,7 @@ mod tests {
             seams: Some(vec![6]), warnings: vec!["seam moved".to_owned()], ..Default::default()
         });
         let loaded: Lock = serde_json::from_slice(&serde_json::to_vec(&lock).unwrap()).unwrap();
-        let pending = [TakeNow { id: "later".to_owned(), run: Some(99), queued: false, asked: None, after: None }];
+        let pending = [TakeNow { id: "later".to_owned(), number: Some(4), run: Some(99), queued: false, asked: None, after: None }];
         let rows = takes("shot", &loaded, FsPath::new("project"), &pending);
         let summary = rows[0].value(false);
         assert_eq!(summary["availability"], "missing");
@@ -549,7 +550,7 @@ mod tests {
         assert_eq!(details["execution_ms"], 127);
         assert_eq!(details["warnings"], json!(["seam moved"]));
         assert_eq!(details["seams"], json!([6]));
-        assert_eq!(rows[1].value(true), json!({"id":"later","run":99,"state":"running"}));
+        assert_eq!(rows[1].value(true), json!({"id":"later","number":4,"run":99,"state":"running"}));
 
         let schema = node::schema(&[]);
         for name in details.as_object().unwrap().keys() {

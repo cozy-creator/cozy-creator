@@ -2424,7 +2424,12 @@ fn project_assets_from_doc(
         if !local.id.is_empty() && projected_ids.contains(&local.id) {
             continue;
         }
-        remnants.push((key.clone(), local.clone()));
+        // The numbers a box gave go with it, whatever name the merge gives it (cl-1573).
+        let name = boxes.and_then(|rows| rows.get(&local.id)).filter(|row| present(row)).map(|row| text(row, "name"));
+        remnants.push(match name.filter(|name| !name.is_empty()) {
+            Some(name) => (name_key(&name), Asset { name, ..local.clone() }),
+            None => (key.clone(), local.clone()),
+        });
     }
 
     tombstones.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));

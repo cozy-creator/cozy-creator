@@ -126,9 +126,8 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
   const pending = takingOf(view)
   const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
   const waiting = !pending.length && !making.length && (view.ui.queued || isRenderAsked(view))
-  const minNumber = Math.max(view.ui.maxVersionSeen ?? 0, asset.version ?? 0, asset.approved ?? 0)
   const { drafts, activeDraftId } = useDraftTakes(name)
-  const items = orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [], minNumber, drafts })
+  const items = orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [], lastNumber: asset.last_number, drafts })
   const canDraft = canDraftNewTake(asset)
   if (!shouldShowTakesRail(view, drafts.length)) return null
   const isImage = asset.kind === "image"
@@ -243,17 +242,17 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
             )
           }
           if (item.kind === "waiting") {
-            const takeLabel = item.number !== undefined ? `v${item.number}` : undefined
+            const takeLabel = `v${item.number}`
             return (
               <span key="waiting" className={`take-at ${rowEntryClass}`}>
-                {hasMediaRail && <span className="variant-number making" aria-hidden="true">{takeLabel ?? ""}</span>}
+                {hasMediaRail && <span className="variant-number making" aria-hidden="true">{takeLabel}</span>}
                 <button
                   type="button"
                   className="take making"
                   data-take-number={item.number}
                   data-portrait={comingPortrait ? "true" : undefined}
-                  aria-label={item.number !== undefined ? `${asset.noun} ${item.number}, queued` : "Queued"}
-                  title={takeLabel ? `${takeLabel} · Queued` : "Queued"}
+                  aria-label={`${asset.noun} ${item.number}, queued`}
+                  title={`${takeLabel} · Queued`}
                   style={comingTile}
                 >
                   <TakeProgress view={view} />
@@ -266,11 +265,11 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
           }
           if (item.kind === "pending") {
             const { take } = item
-            const takeLabel = item.number !== undefined ? `v${item.number}` : undefined
+            const takeLabel = `v${item.number}`
             const runTitle = take.run !== undefined ? `Run ${store.runName(take.run)}` : "Queued"
             return (
               <span key={`pending:${take.id}`} className={`take-at ${rowEntryClass}`}>
-                {hasMediaRail && <span className="variant-number making" aria-hidden="true">{takeLabel ?? ""}</span>}
+                {hasMediaRail && <span className="variant-number making" aria-hidden="true">{takeLabel}</span>}
                 <button
                   type="button"
                   className={`take making ${watch?.id === take.id ? "on" : ""}`}
@@ -278,8 +277,8 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
                   data-take-number={item.number}
                   data-run={take.run}
                   data-portrait={comingPortrait ? "true" : undefined}
-                  aria-label={item.number !== undefined ? `${asset.noun} ${item.number}, ${runTitle.toLowerCase()}` : runTitle}
-                  title={takeLabel ? `${takeLabel} · ${runTitle}` : runTitle}
+                  aria-label={`${asset.noun} ${item.number}, ${runTitle.toLowerCase()}`}
+                  title={`${takeLabel} · ${runTitle}`}
                   style={comingTile}
                   onClick={() => store.watchTake(name, take.id)}
                 >
@@ -293,19 +292,19 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
           }
           if (item.kind === "making") {
             const { run } = item
-            const takeLabel = item.number !== undefined ? `v${item.number}` : undefined
+            const takeLabel = `v${item.number}`
             const runTitle = `Run ${store.runName(run)}`
             return (
               <span key={`making:${run}`} className={`take-at ${rowEntryClass}`}>
-                {hasMediaRail && <span className="variant-number making" aria-hidden="true">{takeLabel ?? ""}</span>}
+                {hasMediaRail && <span className="variant-number making" aria-hidden="true">{takeLabel}</span>}
                 <button
                   type="button"
                   className="take making"
                   data-take-number={item.number}
                   data-run={run}
                   data-portrait={comingPortrait ? "true" : undefined}
-                  aria-label={item.number !== undefined ? `${asset.noun} ${item.number}, ${runTitle.toLowerCase()}` : runTitle}
-                  title={takeLabel ? `${takeLabel} · ${runTitle}` : runTitle}
+                  aria-label={`${asset.noun} ${item.number}, ${runTitle.toLowerCase()}`}
+                  title={`${takeLabel} · ${runTitle}`}
                   style={comingTile}
                 >
                   <TakeProgress view={view} run={run} />

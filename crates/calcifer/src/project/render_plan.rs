@@ -692,8 +692,9 @@ fn preview(
     let draw = !bound.payload.contains_key("seed") && renderer.accepts.contains("seed");
     out.seed_policy = Some(
         if !draw {
+            let own = bound.payload.get("seed").and_then(Value::as_u64);
             out.reuse_take = held
-                .and_then(|held| held.made_of(key?, None))
+                .and_then(|held| held.made_of(key?, own, own))
                 .map(|v| v.number);
             if bound.payload.contains_key("seed") {
                 "fixed"

@@ -535,3 +535,126 @@ fn a_shot_of_a_picture_described_anew_is_another() {
         api.down().await.unwrap();
     });
 }
+
+/// Waits until `take` is on a machine: what was sent.
+async fn sent(project: &Project, take: &str) -> folder::Pending {
+    let sent = async {
+        loop {
+            if let Some(pending) = project.folder.walk_now().unwrap().pending.remove(take).filter(|pending| pending.run > 0) {
+                return pending;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), sent).await.expect("the take was never sent")
+}
+
+/// Waits until nothing asked is left.
+async fn all_ended(project: &Project) {
+    let ended = async {
+        while !project.folder.walk_now().unwrap().walk.asks.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), ended).await.expect("the render never ended");
+}
+
+fn lands(api: &Arc<Api>, project: &Arc<Project>, root: &std::path::Path, take: &str) {
+    let run = super::Run { result: Some(json!({})), output: vec![landing(root, take)], ..super::audit_tests::sample_run(super::RunStatus::Completed, None) };
+    super::Walk::new(api, project).land(take, &run).unwrap();
+}
+
+/// Takes are numbered in the order asked, whichever is sent and lands first. A canceled one's number is no other's, also in a later render
+/// (cl-1573).
+#[test]
+fn takes_are_numbered_in_the_order_asked() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
+        // Two wait for a rewrite nobody makes. The third skips it.
+        let waiting = asked(&api, &project, json!({"seeds": [101, 102]})).await.unwrap().takes;
+        let ahead = asked(&api, &project, json!({"seeds": [103], "no_enhance": true})).await.unwrap().takes.remove(0);
+        let pending = sent(&project, &ahead).await;
+        assert_eq!((pending.version.number, pending.version.seed), (3, Some(103)));
+        let read = Query(super::Read { assets: true });
+        let read = super::state(State(api.clone()), Path(project.id.clone()), read).await.unwrap().0;
+        let row = read.assets.iter().find(|row| row.name == "shot").unwrap();
+        let said: Vec<_> = row.takes.iter().map(|take| (take.id.as_str(), take.number)).collect();
+        assert_eq!((said, row.last_number), (vec![(waiting[0].as_str(), Some(1)), (waiting[1].as_str(), Some(2)), (ahead.as_str(), Some(3))], 3));
+
+        lands(&api, &project, root.path(), &ahead);
+        super::stop_jobs(&api, &project, &|name, _| name == "shot", &|_| "canceled".into()).unwrap();
+        all_ended(&project).await;
+        let next = asked(&api, &project, json!({"seeds": [104], "no_enhance": true})).await.unwrap().takes.remove(0);
+        sent(&project, &next).await;
+        lands(&api, &project, root.path(), &next);
+        let lock = project.folder.lock().unwrap();
+        let listed: Vec<_> = lock.asset("shot").unwrap().versions.iter().map(|version| (version.number, version.seed)).collect();
+        assert_eq!(listed, [(3, Some(103)), (4, Some(104))]);
+        api.down().await.unwrap();
+    });
+}
+
+/// A box with a seed of its own renders with that one after a render with another, while that one goes and once it's made. What it has made
+/// isn't made again.
+#[test]
+fn a_box_renders_with_its_own_seed_after_another() {
+    deep(async {
+        for landed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            applied(&api, &project, json!({TOOL: {"prompt": WORDS, "seed": 5}, "rewriter": "off"})).await;
+            let other = asked(&api, &project, json!({"seeds": [101]})).await.unwrap().takes.remove(0);
+            sent(&project, &other).await;
+            if landed {
+                lands(&api, &project, root.path(), &other);
+            }
+            let own = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+            let run = sent(&project, &own).await.run;
+            let run = api.projects.store(&api, &project.id).await.unwrap().run_by_number(run).unwrap().unwrap();
+            let payload: Value = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
+            assert_eq!(payload["seed"], json!(5), "landed: {landed}");
+            if !landed {
+                lands(&api, &project, root.path(), &other);
+            }
+            lands(&api, &project, root.path(), &own);
+            all_ended(&project).await;
+            for made in [json!({}), json!({"seeds": [5]}), json!({"seeds": [101]})] {
+                asked(&api, &project, made).await.unwrap();
+                all_ended(&project).await;
+            }
+            assert_eq!(project.folder.lock().unwrap().asset("shot").unwrap().versions.len(), 2);
+            api.down().await.unwrap();
+        }
+    });
+}
+
+/// A failed take asked again has its own seed, though another of its box failed after it.
+#[test]
+fn a_take_asked_again_has_its_own_seed() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        let takes = asked(&api, &project, json!({"seeds": [101, 102]})).await.unwrap().takes;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let mut runs = vec![];
+        for take in &takes {
+            let run = store.run_by_number(sent(&project, take).await.run).unwrap().unwrap();
+            let (id, machine) = (run.id.as_str(), run.machine.as_deref().unwrap());
+            assert!(store.mark_sent(id, machine).unwrap());
+            store.accept(id, machine, &api::machine::RunState { id: id.to_owned(), number: run.number, state: "running".into(), ..Default::default() }).unwrap();
+            store.settle(id, &api::machine::Outcome { status: "failed".into(), ..Default::default() }, 1).unwrap();
+            super::Walk::new(&api, &project).land(take, &api.calcifer.record(&store.run(id).unwrap().unwrap()).unwrap()).unwrap_err();
+            runs.push(run.number);
+        }
+        let id = Path((project.id.clone(), runs[0].to_string()));
+        let _ = super::retry(State(api.clone()), id, crate::api::IdempotencyKey("again".into())).await.map_err(|refusal| refusal.0).unwrap();
+        let walk = project.folder.walk_now().unwrap();
+        let waiting = walk.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| take.seed);
+        let seeds: Vec<_> = waiting.chain(walk.pending.values().map(|pending| pending.version.seed)).collect();
+        assert_eq!(seeds, [Some(101)]);
+        api.down().await.unwrap();
+    });
+}

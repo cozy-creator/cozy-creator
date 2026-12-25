@@ -515,10 +515,15 @@ impl Asset {
         self.versions.iter().any(|version| !version.is_failed())
     }
 
-    /// The answer a function gives the same `inputs` (and `seed`, when one is asked) every time, made already. A chat's later turn has
-    /// more than its inputs, and one someone stopped isn't the whole answer.
-    pub(crate) fn made_of(&self, inputs: &str, seed: Option<u64>) -> Option<&Version> {
-        let same = |version: &&Version| version.inputs == inputs && (seed.is_none() || version.seed == seed);
+    /// The highest number it gave, whether that take landed or not, or holds from another computer.
+    pub(crate) fn last_number(&self) -> u32 {
+        self.on_record().map(|version| version.number).fold(self.numbered, u32::max)
+    }
+
+    /// The answer a function gives the same `inputs` and `seed` every time, made already. `own` is the seed `inputs` themselves name, which a
+    /// version made with no other says nothing of. A chat's later turn has more than its inputs, and one someone stopped isn't the whole answer.
+    pub(crate) fn made_of(&self, inputs: &str, seed: Option<u64>, own: Option<u64>) -> Option<&Version> {
+        let same = |version: &&Version| version.inputs == inputs && version.seed.or(own) == seed;
         self.succeeded_versions().rev().filter(same).find(|version| !version.goes_on() && !version.stopped())
     }
 
@@ -685,9 +690,6 @@ pub(crate) struct Owed {
     /// What renders going may still call an asset, (from, to): a run on its way, a job being sent. Its row is under the new name; these find it until the walk ends.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub renames: Vec<(String, String)>,
-    /// The last number each asset's jobs took, by name key: taking one rewrites nothing of the project. One that failed stays taken.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub numbered: BTreeMap<String, u32>,
     /// This walk's runs not over: what they land is their version's. With the version listed whose file is on its way, which a restart follows.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub runs: BTreeMap<u64, Option<Coming>>,
@@ -804,12 +806,8 @@ impl WalkFile {
     /// What was noted as sent under `key` never was: its render owes it again, under the same key and number, unless someone stopped it.
     pub(crate) fn owe_again(&mut self, key: &str) {
         let Some(pending) = self.pending.remove(key) else { return };
-        let name = name_key(&pending.asset);
-        if let Some(last) = self.walk.numbered.get_mut(&name).filter(|last| **last == pending.version.number) {
-            *last -= 1;
-        }
         if let (Some(take), Some(ask)) = (pending.take.filter(|_| !pending.stopped), self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask)) {
-            ask.sent.remove(&name);
+            ask.sent.remove(&name_key(&pending.asset));
             ask.takes.push(Take { asset: pending.asset, ..*take });
         }
     }
@@ -888,6 +886,9 @@ pub(crate) struct Target {
 pub(crate) struct Take {
     pub key: String,
     pub asset: String,
+    /// Its number, given as it's asked and nobody else's from then on (cl-1573). 0: this computer makes it, and numbers it as it lands.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub number: u32,
     /// What its box was when asked, as a digest: its key without its rewrite, its rewriter, and what it read.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub asked_as: String,
@@ -934,24 +935,11 @@ impl Lock {
         !self.walk.asks.is_empty() || !self.pending.is_empty() || !self.walk.renames.is_empty() || !self.walk.runs.is_empty()
     }
 
-    /// The next version of `name`'s number, taken: past what's listed and what this walk gave.
-    pub(crate) fn next_number(&mut self, name: &str) -> u32 {
-        let listed = self.listed_number(name);
-        let last = self.walk.numbered.entry(name_key(name)).or_default();
-        *last = (*last).max(listed) + 1;
-        *last
-    }
-
-    /// The number `version` of `name` lands with: the one it was sent with, else the next when another version took that meanwhile, as one
-    /// from another computer does.
-    pub(crate) fn number_for(&mut self, name: &str, version: &Version) -> u32 {
+    /// The number `version` of `name` lands with: the one it was asked with, else the next, as when another computer's version took that
+    /// one meanwhile.
+    pub(crate) fn number_for(&mut self, name: &str, kind: &str, version: &Version) -> u32 {
         let taken = self.asset(name).is_some_and(|held| held.on_record().any(|other| other.number == version.number && other.id != version.id));
-        if taken && !version.id.is_empty() { self.next_number(name) } else { version.number }
-    }
-
-    /// The number the next version of `name` would take, as far as what's listed says.
-    pub(crate) fn listed_number(&self, name: &str) -> u32 {
-        self.asset(name).map_or(0, |held| held.numbered.max(held.versions.iter().map(|version| version.number).max().unwrap_or(0)))
+        if version.number == 0 || taken && !version.id.is_empty() { self.number(name, kind) } else { version.number }
     }
 
     pub(crate) fn asset(&self, name: &str) -> Option<&Asset> {
@@ -995,7 +983,6 @@ impl Lock {
         let key = name_key(name);
         self.walk.renames.iter().any(|(was, _)| name_key(was) == key)
             || self.assets.get(&key).is_some_and(|held| held.on_record().next().is_none())
-            || self.walk.numbered.contains_key(&key)
     }
 
     /// A new box takes `name`: drop any stale rename alias from `name` and any non-versioned remnant
@@ -1005,11 +992,6 @@ impl Lock {
         self.walk.renames.retain(|(was, _)| name_key(was) != key);
         if self.assets.get(&key).is_some_and(|held| held.on_record().next().is_none()) {
             self.assets.remove(&key);
-        }
-        let active = self.pending.values().any(|pending| name_key(&pending.asset) == key)
-            || self.walk.asks.iter().any(|ask| ask.takes.iter().any(|take| name_key(&take.asset) == key));
-        if !active {
-            self.walk.numbered.remove(&key);
         }
     }
 
@@ -1029,7 +1011,7 @@ impl Lock {
     /// `name`'s next number, given now: one past every number it gave.
     pub(crate) fn number(&mut self, name: &str, kind: &str) -> u32 {
         let asset = self.asset_mut(name, kind);
-        asset.numbered = asset.numbered.max(asset.versions.iter().map(|version| version.number).max().unwrap_or(0)) + 1;
+        asset.numbered = asset.last_number() + 1;
         asset.numbered
     }
 

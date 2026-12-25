@@ -326,14 +326,6 @@ export interface PlaceSpec {
   viewed?: number
 }
 
-const highestVersionIn = (asset: Asset | undefined): number => {
-  let max = Math.max(asset?.version ?? 0, asset?.approved ?? 0)
-  for (const version of asset?.prefixes ?? []) {
-    if (version.number > max) max = version.number
-  }
-  return max
-}
-
 const ROWED = ["tool", "fields", "timeline", "pinned", "approved", "version", "versions", "prefixes", "sha256"] as const
 const rowOf = (asset: Asset): Partial<Asset> => Object.fromEntries(ROWED.map((field) => [field, asset[field]]))
 
@@ -1165,19 +1157,14 @@ export class CanvasStore {
     const pending = takingOf(rec)
     const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
     const waiting = !pending.length && !making.length && (rec.ui.queued || isRenderAsked(rec))
-    const minNumber = Math.max(rec.ui.maxVersionSeen ?? 0, asset.version ?? 0, asset.approved ?? 0)
     const drafts = this.draftTakes.get(rec.id)?.drafts ?? []
-    return orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [], minNumber, drafts })
+    return orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [], lastNumber: asset.last_number, drafts })
   }
 
   private highestTakeNumberOf(rec: NodeRecord): number {
     const asset = rec.asset
     if (!asset) return 0
-    let maxNum = Math.max(rec.ui.maxVersionSeen ?? 0, asset.version ?? 0, asset.approved ?? 0)
-    for (const item of this.orderedRailFor(rec)) {
-      if (typeof item.number === "number" && item.number > maxNum) maxNum = item.number
-    }
-    return maxNum
+    return Math.max(asset.last_number, ...this.orderedRailFor(rec).map((item) => item.number))
   }
 
   private ensureDraftForId(id: NodeId, persistNow = true): DraftTake | null {
@@ -2313,12 +2300,10 @@ export class CanvasStore {
       nextHereWords = undefined
     }
 
-    const nextMaxVersionSeen = Math.max(cur.ui.maxVersionSeen ?? 0, highestVersionIn(asset))
     const nextQueued = snapshot.queued.has(asset.name)
     const nextNoRoom = snapshot.noRoom.get(asset.name)
     const nextNoGpu = snapshot.noGpu.get(asset.name)
     const nextSlid = renderRes.slid !== undefined ? renderRes.slid : cur.ui.slid
-    const nextMaxVersion = nextMaxVersionSeen > 0 ? nextMaxVersionSeen : cur.ui.maxVersionSeen
     let nextTakeSlots = cur.ui.takeSlots
     if (cur.ui.takeSlots) {
       const landedIds = new Set<string>(
@@ -2348,7 +2333,6 @@ export class CanvasStore {
       cur.ui.continuing !== nextContinuing ||
       cur.ui.continuingFps !== nextContinuingFps ||
       cur.ui.slid !== nextSlid ||
-      cur.ui.maxVersionSeen !== nextMaxVersion ||
       cur.ui.takeSlots !== nextTakeSlots
     const nextAsset =
       asset === cur.serverAsset && nextOverlay === cur.overlay
@@ -2375,7 +2359,6 @@ export class CanvasStore {
             continuing: nextContinuing,
             continuingFps: nextContinuingFps,
             ...(renderRes.slid !== undefined ? { slid: renderRes.slid } : {}),
-            ...(nextMaxVersionSeen > 0 ? { maxVersionSeen: nextMaxVersionSeen } : {}),
             takeSlots: nextTakeSlots,
           }
         : cur.ui
@@ -3546,11 +3529,9 @@ export class CanvasStore {
     }
     const wasViewed = rec.ui.viewed === number
     const backToDraft = wasViewed && !nextStanding && !asset.sha256 && Boolean(asset.tool) && !asset.timeline
-    const nextMaxVersionSeen = Math.max(rec.ui.maxVersionSeen ?? 0, highestVersionIn(asset), number)
     this.patchUiById(rec.id, {
       viewed: wasViewed ? undefined : rec.ui.viewed,
       ...(backToDraft ? { hereWords: true } : {}),
-      ...(nextMaxVersionSeen > 0 ? { maxVersionSeen: nextMaxVersionSeen } : {}),
     })
     if (backToDraft && canDraftNewTake(asset)) {
       this.ensureDraftForId(rec.id, true)
@@ -3800,6 +3781,7 @@ export class CanvasStore {
       noun: tool.makes === "video" ? "take" : "version",
       tool: tool.id,
       versions: 0,
+      last_number: 0,
       status: "",
       fields,
       chosen: [],

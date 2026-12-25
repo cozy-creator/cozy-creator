@@ -254,6 +254,9 @@ pub struct Cancel {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct TakeNow {
     pub id: String,
+    /// The number it lands with. None: this computer makes it, and numbers it as it lands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -946,6 +949,9 @@ pub struct Asset {
     pub tool: Option<String>,
     /// How many it has.
     pub versions: u32,
+    /// The highest number a take of it was given, landed or not: the next one's is past it.
+    #[serde(default)]
+    pub last_number: u32,
     /// Each one's hash prefix, what a box's `approved` names it by.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefixes: Vec<VersionPrefix>,
