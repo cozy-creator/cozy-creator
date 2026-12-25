@@ -3493,8 +3493,8 @@ pub struct OpGraph {
     /// their room to others.
     #[serde(default)]
     pub leaving: BTreeSet<ValId>,
-    /// The bytes of `in_place` and `leaving`, if plans are to leave room for them beside their own. Not for a language
-    /// model's state: its session makes that room.
+    /// The GPU memory of `in_place` and `leaving`, if plans are to leave room for them beside their own. Not for a
+    /// language model's state: its session makes that room.
     #[serde(default)]
     pub beside: u64,
     pub states: Vec<StateDecl>,
@@ -3545,7 +3545,8 @@ impl OpGraph {
     /// See [`Self::beside`].
     pub fn with_room_beside(mut self) -> Self {
         let held = self.in_place.iter().chain(&self.leaving);
-        self.beside = held.filter_map(|&val| self.value_desc(val)?.byte_len().ok()).sum();
+        let taken = held.filter_map(|&val| super::planner::round_vmm_window(self.value_desc(val)?.byte_len().ok()?).ok());
+        self.beside = taken.sum();
         self.fingerprint = self.compute_fingerprint();
         self
     }
