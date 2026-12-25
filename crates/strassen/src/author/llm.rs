@@ -2234,7 +2234,8 @@ impl std::hash::Hash for Schema {
 /// Speculative drafting policy (`Off` default on raw [`GenerateOptions`]; `Auto` enables adaptive
 /// `ShiftedOwnKv` MTP speculation when eligible — text-only, `has_mtp_draft=true`, no logit filter
 /// of the host's, ample VRAM headroom, `max_tokens > 2` — with lossless rejection sampling and
-/// adaptive `k` backoff; `Force(k)` forces fixed `k` proposals per round for diagnostics). The head
+/// adaptive `k` backoff; `Force(k)` forces fixed `k` proposals per round for diagnostics, and warns
+/// if the answer goes on undrafted because the head doesn't fit beside the weights). The head
 /// proposes freely under a [`Grammar`] too: a word that doesn't fit is a wrong one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2948,8 +2949,8 @@ pub(crate) struct LlmPrefixQuery {
     pub(crate) mrope_positions: Option<Vec<i32>>,
     pub(crate) kinds: Vec<TokenKind>,
     pub(crate) media_spans: Vec<PrefixMediaSpan>,
-    /// Whether this answer is to be drafted.
-    pub(crate) drafts: bool,
+    /// How this answer is to be drafted; `Off` if it can't be.
+    pub(crate) drafts: DraftPolicy,
 }
 
 /// The tokens a prompt starts with, and what the model keeps of them.
@@ -3006,6 +3007,54 @@ impl CachedPrefixEntry {
 
     fn bytes(&self) -> u64 {
         self.state.values().map(DeviceTensorId::byte_len).sum()
+    }
+}
+
+#[test]
+fn a_shorter_prefix_with_the_head_is_not_worth_reading_a_picture_again() {
+    use DraftPolicy::{Auto, Force, Off};
+    let mut store = crate::exec::DeviceTensorStore::new();
+    let mut tensor = || store.insert_cpu_resident(TensorDesc::contiguous([1], DType::F32), vec![0; 4]).unwrap();
+    // The head has read four tokens, the model ten.
+    for (picture, drafts, best) in
+        [(3, Auto, 4), (4, Auto, 10), (9, Auto, 10), (10, Auto, 4), (4, Force(2), 4), (3, Off, 10)]
+    {
+        let spans = |n: usize| {
+            let span = PrefixMediaSpan { start: picture, len: 1, digest: [7; 32], layout: None };
+            Vec::from_iter(Some(span).filter(|span| span.start < n))
+        };
+        let mut cache = LlmPrefixCache::new(4);
+        for (n, has_head) in [(4, true), (10, false)] {
+            let kept = BTreeMap::from([((0, "gdn"), (Keep::Latest, tensor()))]);
+            let head = has_head.then(|| Head { state: State { cap: 0, kept: BTreeMap::new() }, carry: tensor() });
+            let entry = CachedPrefixEntry {
+                consumed: n,
+                tokens: vec![2; n],
+                positions: (0..n as i32).collect(),
+                kinds: vec![TokenKind::Text; n],
+                media_spans: spans(n),
+                state: ModelState { target: State { cap: 0, kept }, head },
+                ..Default::default()
+            };
+            assert!(cache.insert(entry, 1 << 20).is_empty());
+        }
+        let query = LlmPrefixQuery {
+            authority_scope: None,
+            role: String::new(),
+            model_ptr: 0,
+            config_digest: [0; 32],
+            weights_revision: 0,
+            adapter_digest: 0,
+            template_id: None,
+            tokens: vec![2; 12],
+            positions: (0..12).collect(),
+            mrope_positions: None,
+            kinds: vec![TokenKind::Text; 12],
+            media_spans: spans(12),
+            drafts,
+        };
+        let found = cache.lookup_best(&query).map(|(n, _)| n);
+        assert_eq!(found, Some(best), "a picture at {picture}, {drafts:?}");
     }
 }
 
@@ -3076,9 +3125,11 @@ impl LlmPrefixCache {
                 drafted = (lcp, idx);
             }
         }
-        if query.drafts
+        let mut media = query.media_spans.iter().map(|span| span.start);
+        if query.drafts != DraftPolicy::Off
             && drafted.0 > 0
             && best.0 - drafted.0 <= DRAFT_PREFIX_MAX_REREAD_TOKENS
+            && !(query.drafts == DraftPolicy::Auto && media.any(|start| (drafted.0..best.0).contains(&start)))
         {
             best = drafted;
         }
@@ -6999,7 +7050,6 @@ fn head_reads<'r>(
     stay: usize,
     skip: usize,
     hidden: &Tensor<'r>,
-    keep_weights: bool,
     wrap: &Wrap<'_, 'r>,
 ) -> AuthorResult<()> {
     if session.state.head.is_none() && step.cursor == 0 {
@@ -7029,7 +7079,7 @@ fn head_reads<'r>(
             next: step.next,
             media: step.media,
             carry: Some(&carry),
-            keep_weights,
+            keep_weights: true,
             ..Step::default()
         };
         run_step(host, session, model, &read, wrap)?;
@@ -7166,7 +7216,8 @@ const AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GiB
 const AUTO_DRAFT_WINDOW_ROUNDS: usize = 32;
 const AUTO_DRAFT_MAX_REPREFILL_TOKENS: usize = 512;
 /// How many tokens to read again for a saved prefix that has the draft head's state, when a longer
-/// one hasn't: a turn or two, so one undrafted answer doesn't end drafting for the whole chat.
+/// one hasn't: a turn or two, so one undrafted answer doesn't end drafting for the whole chat. `Auto`
+/// doesn't read media again for it.
 const DRAFT_PREFIX_MAX_REREAD_TOKENS: usize = 1024;
 
 /// Whether `DraftPolicy::Auto` goes on drafting, from the share of its last tokens that were kept.
@@ -7223,6 +7274,25 @@ impl AutoDraftController {
             self.disable();
         }
     }
+}
+
+/// Drafting is only a speed-up: `Auto` goes on without it after any error of the head's, and `Force`
+/// if memory is short.
+fn goes_on_undrafted(is_auto: bool, err: &AuthorError) -> bool {
+    !matches!(err, AuthorError::Cancelled) && (is_auto || err.is_oom())
+}
+
+/// For the run's record: a forced answer isn't drafted, or not to its end.
+fn undrafted_warning(policy: DraftPolicy) -> serde_json::Value {
+    let DraftPolicy::Force(k) = policy else { return serde_json::Value::Null };
+    serde_json::json!({
+        "field": "draft_policy",
+        "kind": "ignored",
+        "requested": format!("force:{k}"),
+        "applied": "off",
+        "reason": "too little GPU memory is free to draft",
+        "source": "handler",
+    })
 }
 
 fn auto_draft_vram_ok(host: &dyn RequestHost, session: &Session<'_>) -> bool {
@@ -7644,6 +7714,11 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         0
                     } else {
                         match self.draft {
+                            // Refused before, and nothing has made room since: the prompt isn't read again for it.
+                            DraftPolicy::Force(k) if k > 0 && !host.may_have_room_now() => {
+                                host.push_warning(undrafted_warning(self.draft));
+                                0
+                            }
                             DraftPolicy::Force(k) => k as usize,
                             DraftPolicy::Auto => {
                                 if auto_eligible {
@@ -7737,7 +7812,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             mrope_positions: self.prompt.mrope_positions().map(ToOwned::to_owned),
                             kinds: self.prompt.kinds().to_vec(),
                             media_spans: query_media_spans,
-                            drafts: drafting,
+                            drafts: if drafting { self.draft } else { DraftPolicy::Off },
                         };
                         if let Some((matched, saved)) = host.llm_prefix_lookup(&query)? {
                             read = matched;
@@ -7859,11 +7934,10 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 let read = hidden.and_then(|hidden| {
                                     host.maybe_inject_speculative_repair_fault("draft_prefill")?;
                                     let n = step.ids.len();
-                                    head_reads(host, session, model, step, n, 0, hidden, is_auto_draft, &wrap_tensor)
+                                    head_reads(host, session, model, step, n, 0, hidden, &wrap_tensor)
                                 });
                                 match read {
-                                    // Drafting is only a speed-up: `Auto` answers without it.
-                                    Err(err) if is_auto_draft && !matches!(err, AuthorError::Cancelled) => {
+                                    Err(err) if goes_on_undrafted(is_auto_draft, &err) => {
                                         undrafted = Some(err.to_string());
                                         Ok(())
                                     }
@@ -7873,6 +7947,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         )?;
                         if let Some(why) = undrafted {
                             tracing::warn!("this answer isn't drafted: {why}");
+                            if !is_auto_draft {
+                                host.push_warning(undrafted_warning(self.draft));
+                            }
                             drafting = false;
                             active_draft_k = 0;
                             auto_controller = None;
@@ -8304,7 +8381,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     argmax: draft_use_argmax,
                                     hidden: true,
                                     carry: Some(&cur_carry),
-                                    keep_weights: auto_controller.is_some(),
+                                    keep_weights: true,
                                     ..Step::default()
                                 };
                                 let d_out = run_step(host, self.session, model, &step, &wrap_tensor)?;
@@ -8377,20 +8454,22 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             }
                             Ok(props)
                             })();
-                            match (proposed, auto_controller.as_mut()) {
-                                (Err(err), Some(ctrl)) if !matches!(err, AuthorError::Cancelled) => {
-                                    // Drafting is only a speed-up: `Auto` goes on without it.
+                            match proposed {
+                                Ok(proposed) => proposed,
+                                Err(err) if goes_on_undrafted(auto_controller.is_some(), &err) => {
                                     tracing::warn!("the rest of this answer isn't drafted: {err}");
-                                    ctrl.disable();
+                                    if auto_controller.is_none() {
+                                        host.push_warning(undrafted_warning(self.draft));
+                                    }
+                                    switch_to_lockstep = true;
                                     self.session.state.head = None;
                                     draft_dists.clear();
                                     Vec::new()
                                 }
-                                (Err(err), _) => {
+                                Err(err) => {
                                     self.session.head_back_to(head_before);
                                     return Err(err);
                                 }
-                                (Ok(proposed), _) => proposed,
                             }
                         } else {
                             Vec::new()
@@ -8641,17 +8720,19 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             consumed_in_round,
                                             usize::from(read),
                                             &hidden,
-                                            auto_controller.is_some(),
                                             &wrap_tensor,
                                         )
                                     });
-                                match (repaired, auto_controller.as_mut()) {
-                                    (Err(err), Some(ctrl)) if !matches!(err, AuthorError::Cancelled) => {
+                                match repaired {
+                                    Err(err) if goes_on_undrafted(auto_controller.is_some(), &err) => {
                                         tracing::warn!("the rest of this answer isn't drafted: {err}");
-                                        ctrl.disable();
+                                        if auto_controller.is_none() {
+                                            host.push_warning(undrafted_warning(self.draft));
+                                        }
+                                        switch_to_lockstep = true;
                                         self.session.state.head = None;
                                     }
-                                    (repaired, _) => repaired?,
+                                    repaired => repaired?,
                                 }
                             }
                             Ok((
@@ -9596,6 +9677,9 @@ mod mtp_auto_tests {
         for stage in ["draft_prefill", "draft_propose", "draft_repair"] {
             assert_eq!(run(DraftPolicy::Auto, Some(stage)).unwrap().tokens, plain.tokens, "{stage}");
             assert!(run(DraftPolicy::Force(2), Some(stage)).is_err(), "{stage}");
+        }
+        for stage in ["draft_prefill_oom", "draft_propose_oom", "draft_repair_oom"] {
+            assert_eq!(run(DraftPolicy::Force(2), Some(stage)).unwrap().tokens, plain.tokens, "{stage}");
         }
         // Too little memory for several tokens at once is enough for one at a time.
         let stage = "target_verify_oom";

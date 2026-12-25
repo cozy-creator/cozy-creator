@@ -831,8 +831,8 @@ fn a_saved_prompt_goes_on_drafted_or_not() {
     });
 }
 
-/// On a card with room for the model but not for the draft head beside it, `auto` never loads the
-/// head, and no weight leaves or is loaded twice. Once there is room, it drafts.
+/// On a card with room for the model but not for the draft head beside it, the head is never loaded,
+/// and no weight leaves or is loaded twice. Once there is room, `auto` drafts.
 #[test]
 fn a_draft_head_without_room_pushes_no_weights_out() {
     let (store, names) = weights();
@@ -842,32 +842,46 @@ fn a_draft_head_without_room_pushes_no_weights_out() {
     let ask = |session: &mut AuthorSession, limit: Option<u64>, prompt: &[u32], policy| {
         session.backend_mut().config_mut().oom_limit_bytes = limit;
         let mut host = host_of(session, &store, &names);
-        with_request(&mut host, |req| {
-            let mut s = req.session("m");
-            say(&BOTH_HEAVY, req, &mut s, prompt, 12, policy).unwrap()
-        })
+        let mut prompt = Tokens::from_ids(prompt);
+        prompt.turn_boundaries = vec![2];
+        let answer = with_request(&mut host, |req| {
+            let mut s = req.session("m").reusable();
+            say(&BOTH_HEAVY, req, &mut s, Prompt(prompt), 12, policy).unwrap()
+        });
+        (answer, host.take_warnings().len())
     };
+    const FORCED: DraftPolicy = DraftPolicy::Force(2);
     let (short, long) = ([2, 9, 4], [2, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12]);
     for engine in engines() {
         let mut session = session_with(Arc::clone(&engine), &store);
-        let drafted = ask(&mut session, None, &long, DraftPolicy::Auto);
+        let (drafted, _) = ask(&mut session, None, &long, DraftPolicy::Auto);
         assert!(drafted.usage.drafted > 0);
         // What one of them needs, and what `prepare` wants free beside that on a GPU.
         let spare = if session.target().is_cuda { 2 << 30 } else { 0 };
         let one = session.peak_plan_vram_bytes() + HEAVY_BYTES / 4 + spare;
 
-        let mut session = session_with(engine, &store);
-        for prompt in [&short[..], &long, &short, &long] {
-            let plain = ask(&mut session, Some(one), prompt, DraftPolicy::Off);
-            let auto = ask(&mut session, Some(one), prompt, DraftPolicy::Auto);
-            assert_eq!((auto.tokens, auto.usage.drafted), (plain.tokens, 0));
-            let stats = session.stats();
-            assert_eq!(stats.pinned_weights_evicted_total, 0);
-            assert!(stats.pinned_bytes_uploaded_total < 2 * HEAVY_BYTES);
+        for policies in [[(DraftPolicy::Auto, 0), (FORCED, 1)], [(FORCED, 1), (DraftPolicy::Auto, 0)]] {
+            let mut session = session_with(Arc::clone(&engine), &store);
+            for (turn, prompt) in [&short[..], &long, &short, &long].into_iter().enumerate() {
+                let (plain, _) = ask(&mut session, Some(one), prompt, DraftPolicy::Off);
+                for (policy, warned) in policies {
+                    let (got, warnings) = ask(&mut session, Some(one), prompt, policy);
+                    assert_eq!((&got.tokens, got.usage.drafted), (&plain.tokens, 0), "{policy:?}");
+                    assert_eq!(warnings, warned, "{policy:?}");
+                    if turn > 0 {
+                        assert!(got.usage.cached >= 2, "{policy:?} reads the prompt from its start again");
+                    }
+                    let stats = session.stats();
+                    assert_eq!(stats.pinned_weights_evicted_total, 0, "{policy:?}");
+                    assert!(stats.pinned_bytes_uploaded_total < 2 * HEAVY_BYTES, "{policy:?}");
+                }
+            }
+            for (policy, _) in policies {
+                let (got, warnings) = ask(&mut session, None, &long, policy);
+                assert_eq!((&got.tokens, warnings), (&drafted.tokens, 0));
+                assert!(got.usage.drafted > 0, "there is room now");
+            }
         }
-        let auto = ask(&mut session, None, &long, DraftPolicy::Auto);
-        assert_eq!(auto.tokens, drafted.tokens);
-        assert!(auto.usage.drafted > 0, "there is room now");
     }
 }
 
@@ -903,6 +917,8 @@ fn a_step_that_fails_halfway_leaves_no_half() {
                 "target_verify_oom",
                 "recurrent_rollback_oom",
                 "draft_repair",
+                "draft_propose_oom",
+                "draft_repair_oom",
             ] {
                 for (policy, drafts) in [
                     (DraftPolicy::Force(2), None),
@@ -944,15 +960,15 @@ fn a_step_that_fails_halfway_leaves_no_half() {
                                             );
                                         }
                                     }
-                                    // `Auto` goes on without the draft head. Without it, an answer
-                                    // stops when memory runs out, and half an object is refused
-                                    // with what stopped it.
+                                    // Without the draft head, an answer stops when memory runs out, and half an
+                                    // object is refused with what stopped it. `Auto` goes on without the head,
+                                    // `Force` if the head ran out of memory.
                                     Err(err) => {
                                         let said = err.to_string();
+                                        let goes_on = policy == DraftPolicy::Auto && stage != "step_halfway"
+                                            || matches!(stage, "draft_propose_oom" | "draft_repair_oom");
                                         assert!(
-                                            said.contains("injected")
-                                                && (policy != DraftPolicy::Auto
-                                                    || stage == "step_halfway"),
+                                            said.contains("injected") && !goes_on,
                                             "{stage} {policy:?}: {said}"
                                         );
                                     }
