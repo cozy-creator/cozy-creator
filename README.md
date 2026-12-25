@@ -305,10 +305,11 @@ Cozy Creator is dual-licensed under either of:
 
 at your option.
 
+`cozy licenses` shows the licenses and notices of everything Cozy ships; so does the `NOTICES.txt` in each archive.
 Third-party attributions and upstream kernel/helper notices are preserved in
 [`crates/strassen-kernels/NOTICE`](crates/strassen-kernels/NOTICE),
 [`crates/project-mount/helper/NOTICE.md`](crates/project-mount/helper/NOTICE.md), and
-[`web/app/public/assets/NOTICES.txt`](web/app/public/assets/NOTICES.txt).
+[`web/app/NOTICES.txt`](web/app/NOTICES.txt).
 
 ### Contribution
 

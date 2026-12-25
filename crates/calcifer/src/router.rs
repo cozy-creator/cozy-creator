@@ -3,7 +3,7 @@
 //! Three-stage pipeline invoked ONLY for opt-in `cozy/auto` nodes (never for explicit tools):
 //! 1. **Deterministic hard filter** (`filter_candidate_tools`): narrows installed tools from
 //!    [`ToolCatalog`] by media kind (`image` | `video` | `audio`), mention constraints
-//!    (`<edit:...>`, `<first-frame:...>`, `<last-frame:...>`), and post-processor exclusions.
+//!    (`<Edit:...>`, `<FirstFrame:...>`, `<LastFrame:...>`), and post-processor exclusions.
 //! 2. **Compact expert catalog digest** (`build_catalog_digest`): packs candidate tools into
 //!    one-line summaries and selects the Top-K (`K <= 12`) compatible checkpoints and LoRAs by
 //!    lightweight keyword/tag/style overlap so the routing prompt stays compact (< ~2,000 tokens).
@@ -338,7 +338,7 @@ fn analyze_constraints(original_prompt: &str, mentions: &[RouteMention]) -> Prom
         if m.kind.eq_ignore_ascii_case("unknown") {
             continue;
         }
-        let role = m.role.trim().to_ascii_lowercase().replace('-', "_");
+        let role = graph::slot_field_key(m.role.trim());
         match role.as_str() {
             "edit" => c.has_edit = true,
             "first_frame" => c.has_first_frame = true,

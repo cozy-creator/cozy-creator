@@ -14,6 +14,7 @@ use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
 use strassen::author::{ChildDispatcher, ChildWaitPermit};
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::{Error, Result};
+use strassen_model::LazyResource;
 use tensorfs::store::{Checkpoint, ObjectFetcher};
 
 use crate::media_io::{ImageFormat, StagedInputError};
@@ -139,7 +140,7 @@ pub struct BoundSlot<'a> {
     pub role: SlotRole,
     pub component: Option<&'a str>,
     pub store_path: Option<&'a Path>,
-    pub tokenizers: Option<&'a BTreeMap<String, Arc<Tokenizer>>>,
+    pub tokenizers: Option<&'a BTreeMap<String, Arc<LazyResource<Tokenizer>>>>,
 }
 
 impl<'a> BoundSlot<'a> {

@@ -964,7 +964,7 @@ pub struct CheckpointWeightStore {
     revision: AtomicU64,
     /// Cached read-only chunk file handles `(checkpoint_sha256, chunk_idx) -> Arc<File>`
     /// verified once against `chunk.length` so single-span TensorFS tensors stream straight into
-    /// `PinnedDmaRing::upload_file_slice` without per-tensor `File::open` or intermediate `Vec<u8>`.
+    /// the `PinnedDmaRing` without per-tensor `File::open` or intermediate `Vec<u8>`.
     chunk_file_cache: Mutex<BTreeMap<(String, usize), Arc<File>>>,
 }
 
