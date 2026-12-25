@@ -921,24 +921,6 @@ mod tests {
         assert!(said.starts_with(&format!("{name} runs Cozy 0.29.0, and this computer ")), "{said}");
         assert!(said.ends_with(&format!(": its update failed: simulated failure. If the run fails, update it with `cozy machine update {name}`.")), "{said}");
 
-        // A job sent there says so in its own log, before the machine is dialed (nothing answers here).
-        let endpoint = crate::store::Endpoint { worker_id: "w".into(), address: "127.0.0.1:9".into(), addresses: vec![], pin: [0; 32] };
-        let row = machines.store().machine(name).unwrap().unwrap();
-        machines.store().put_machine(&crate::store::MachineRow { endpoint: Some(endpoint), key: machines.owner_key().unwrap(), ..row }).unwrap();
-        let job = queue_job(&calcifer, "job-told", name).await;
-        let warned = || {
-            let said = |event| matches!(event, api::calcifer::Event::Log { level, text, .. } if level == "warning" && text.contains(": its update failed: simulated failure."));
-            machines.store().events_after(job.as_str(), 0).unwrap().into_iter().any(said)
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            while !warned() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the job says that its machine is on an older cozy");
-        machines.store().fail(job.as_str(), api::calcifer::Reason { code: "canceled".into(), ..Default::default() }).unwrap();
-
         // A new `boot_id` retries cleanly.
         machines.record_test_frame(name, ready_frame(&open(), "boot-2", "linux/x86_64"));
         let retry = machines.current(name).await.unwrap().update().expect("boot-2 retries bootstrap");
@@ -956,6 +938,22 @@ mod tests {
         insert_rental(&machines, arm_name, "rent-arm-1", &root);
         machines.record_test_frame(arm_name, ready_frame("0.29.0", "boot-1", "linux/aarch64"));
         assert!(matches!(machines.current(arm_name).await.unwrap(), Before::AsItIs(said) if said.contains("has no build for linux/aarch64")));
+        // A job sent there says so in its own log, before the machine is dialed (nothing answers here).
+        let endpoint = crate::store::Endpoint { worker_id: "w".into(), address: "127.0.0.1:9".into(), addresses: vec![], pin: [0; 32] };
+        let row = machines.store().machine(arm_name).unwrap().unwrap();
+        machines.store().put_machine(&crate::store::MachineRow { endpoint: Some(endpoint), key: machines.owner_key().unwrap(), ..row }).unwrap();
+        let job = queue_job(&calcifer, "job-told", arm_name).await;
+        let warned = || {
+            let said = |event| matches!(event, api::calcifer::Event::Log { level, text, .. } if level == "warning" && text.contains("has no build for linux/aarch64"));
+            machines.store().events_after(job.as_str(), 0).unwrap().into_iter().any(said)
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !warned() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the job says that its machine is on an older cozy");
         // On this computer's own minor there's nothing to say.
         machines.record_test_frame(arm_name, ready_frame(&open(), "boot-2", "linux/aarch64"));
         assert!(matches!(machines.current(arm_name).await.unwrap(), Before::Nothing));
