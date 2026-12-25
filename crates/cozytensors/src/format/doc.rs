@@ -805,6 +805,14 @@ impl Header {
                     "component {name:?}: cozytensors/2 requires groups metadata"
                 ));
             };
+            // By-reference runtime LoRA adapter views (`adapter::compose`) graft adapter tensors
+            // into an adapted base component carrying `model_adapters.json` under dedicated
+            // `GroupKind::StageOnly` groups. Base groups (`PinnedShared`, `StreamedBlock`, and
+            // base `StageOnly`) still satisfy the full packed-slab contract; grafted adapter
+            // `StageOnly` groups may start at a 256B intra-slab offset (when a non-grafted `.alpha`
+            // or skipped tensor sat at offset 0 of an immutable v2 LoRA chunk) and may reference
+            // legacy v1 LoRA chunks whose unpadded tail length rounds up to `SLAB_ALIGN`.
+            let is_composed_adapter_view = component.assets.contains_key("model_adapters.json");
             for (&gid, meta) in groups {
                 if !meta.kind.matches_group_id(gid) {
                     return invalid(format!(
@@ -834,12 +842,14 @@ impl Header {
                         tensor.key
                     ));
                 };
-                if !groups.contains_key(&gid) {
+                let Some(group_meta) = groups.get(&gid) else {
                     return invalid(format!(
                         "{name}/{}: group_id {gid} is not declared in component groups",
                         tensor.key
                     ));
-                }
+                };
+                let is_adapter_stage_only =
+                    is_composed_adapter_view && group_meta.kind == GroupKind::StageOnly;
 
                 let layout = crate::exec_layout::ExecLayout::validate_canonical_v2(tensor)?;
                 let ggml_tail = if matches!(layout, crate::exec_layout::ExecLayout::Ggml(_)) {
@@ -866,7 +876,7 @@ impl Header {
                         ));
                     }
                     if track.first_non_empty {
-                        if !loc.offset.is_multiple_of(ALIGN) {
+                        if !is_adapter_stage_only && !loc.offset.is_multiple_of(ALIGN) {
                             return invalid(format!(
                                 "{name}/{}: first location of group {gid} at offset {} is not 4 KiB aligned",
                                 tensor.key, loc.offset
@@ -967,9 +977,19 @@ impl Header {
                             "component {name:?}: group {gid} chunk byte sum overflows"
                         ))
                     })?;
-                if meta.aligned_bytes != owned_bytes {
+                let expected_aligned =
+                    if is_composed_adapter_view && meta.kind == GroupKind::StageOnly {
+                        owned_bytes.checked_next_multiple_of(SLAB_ALIGN).ok_or_else(|| {
+                            Error::Invalid(format!(
+                                "component {name:?}: group {gid} aligned_bytes overflows"
+                            ))
+                        })?
+                    } else {
+                        owned_bytes
+                    };
+                if meta.aligned_bytes != expected_aligned {
                     return invalid(format!(
-                        "component {name:?}: group {gid} aligned_bytes {} != owned chunk bytes {owned_bytes}",
+                        "component {name:?}: group {gid} aligned_bytes {} != owned chunk bytes {expected_aligned}",
                         meta.aligned_bytes
                     ));
                 }
@@ -1010,6 +1030,27 @@ impl Header {
     pub fn component_groups(&self, component: &str) -> Option<&BTreeMap<u32, GroupMeta>> {
         let (ci, _) = self.index.get(component)?;
         self.component_groups.get(ci)
+    }
+
+    /// Extract a full [`ComponentV2`] snapshot for `component` when this header is `cozytensors/2`.
+    pub fn component_v2(&self, component: &str) -> Option<ComponentV2> {
+        if !self.is_v2() {
+            return None;
+        }
+        let (ci, _) = self.index.get(component)?;
+        let comp = self.components[*ci].clone();
+        let arch = self.component_arches.get(ci)?.clone();
+        let groups = self.component_groups.get(ci)?.clone();
+        let mut tensor_groups = Vec::with_capacity(comp.tensors.len());
+        for ti in 0..comp.tensors.len() {
+            tensor_groups.push(*self.tensor_groups.get(&(*ci, ti))?);
+        }
+        Some(ComponentV2 {
+            component: comp,
+            arch,
+            groups,
+            tensor_groups,
+        })
     }
 
     pub(super) fn component_groups_at(
