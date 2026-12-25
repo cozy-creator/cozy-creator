@@ -153,6 +153,8 @@ pub(crate) struct Extra {
     pub answer: Option<(String, Said)>,
     /// `meta` rows set, or with none gone.
     pub meta: Vec<(String, Option<String>)>,
+    /// Fields set to what they are already, each by its box's id: what another computer had for them goes.
+    pub settled: Vec<(String, String)>,
 }
 
 /// A request's answer as its act says it: its status, and its JSON made at the revision and heads the act's commit leaves it at.
@@ -980,7 +982,7 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
     for write in joined {
         write(&tx)?;
     }
-    if tx.total_changes() == was && extra.answer.is_none() {
+    if tx.total_changes() == was && extra.answer.is_none() && extra.settled.is_empty() {
         tx.rollback().map_err(e)?;
         return Ok(None);
     }
@@ -991,6 +993,7 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
         || !Arc::ptr_eq(&before.canvas, &after.canvas)
         || !extra.ops.is_empty()
         || !extra.ops_gone.is_empty()
+        || !extra.settled.is_empty()
         || (!Arc::ptr_eq(&before.lock, &after.lock) && crdt::canonical_assets_changed(&before.lock, &after.lock));
     if !documented {
         (after.crdt, after.heads, after.conflicts, after.rows_held) = (before.crdt.clone(), before.heads.clone(), before.conflicts.clone(), before.rows_held);
@@ -1020,6 +1023,7 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
     ops.retain(|row| !extra.ops_gone.iter().any(|(uid, _)| uid == &row.uid) && !extra.ops.iter().any(|next| next.uid == row.uid));
     ops.extend(extra.ops.iter().cloned());
     doc.update_stored(before, after, &ops)?;
+    doc.settle(&extra.settled)?;
     if doc.doc.get_heads() != old_heads {
         // A fresh staged store's first populated document is its full baseline, not
         // a large change tail on the empty initializer. Normal edits stay incremental.

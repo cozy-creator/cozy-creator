@@ -1163,6 +1163,97 @@ fn crdt_names(dir: &FsPath) -> BTreeMap<String, String> {
     db::read_sync_snapshot(&dir.join(db::DB)).unwrap().doc.names()
 }
 
+/// `dir` open in a Calcifer of its own: the project, its folder, and where it answers.
+async fn calcifer(f: &Fixture, home: &str, dir: &FsPath) -> (Arc<crate::project::Project>, PathBuf, String) {
+    let root = f.home.path().join(home);
+    fs::create_dir(&root).unwrap();
+    let api = crate::project::migrate_tests::build_test_api(&root);
+    let (project, dir) = names::open_with(&api, dir);
+    let routes = crate::project::routes(&api).with_state(api);
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/v1/projects/{}", listen.local_addr().unwrap(), project.id);
+    tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+    (project, dir, at)
+}
+
+/// Computers that each set a field the box didn't have, or are the first to edit a project from before the header's stamp.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_field_two_computers_set_is_there_once() {
+    use serde_json::json;
+    for a_first in [true, false] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.boxes[0].set("tool", json!("qwen-image-2/image")));
+        f.replicas().await;
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+        let (a, b) = (calcifer(&f, "calcifer-a", &f.a).await, calcifer(&f, "calcifer-b", &f.b).await);
+        let http = reqwest::Client::new();
+        let set = async |at: &str, fields: serde_json::Value| {
+            let said = http.patch(format!("{at}/assets/one")).json(&json!({"fields": fields})).send().await.unwrap();
+            assert!(said.status().is_success(), "{}", said.text().await.unwrap());
+        };
+        set(&a.2, json!({"seed": 1, "megapixels": 2, "negative_prompt": "no rain", "description": "a cat"})).await;
+        set(&b.2, json!({"seed": 2, "megapixels": 2, "negative_prompt": "no fog", "description": "a cat"})).await;
+        for (at, x) in [(&a.2, 10.0), (&b.2, 20.0)] {
+            let said = http.patch(format!("{at}/canvas")).json(&json!({"cards": {"one": {"x": x, "y": x}}})).send().await.unwrap();
+            assert!(said.status().is_success(), "{}", said.text().await.unwrap());
+        }
+        edit(&c, |_, written| { written.stamp_vocab(); written.boxes[0].set("seed", json!(3)); });
+        let (first, second) = if a_first { (&a, &b) } else { (&b, &a) };
+        for (project, dir, _) in [first, second, first] {
+            f.sync_open(dir, project).await.unwrap();
+        }
+        let alike = |dirs: &[&PathBuf]| {
+            let held = names::opened(dirs[0]);
+            for dir in dirs {
+                read_boxes(dir);
+                let is = names::opened(dir);
+                assert_eq!((&is.written, &is.conflicts), (&held.written, &held.conflicts), "{}", dir.display());
+            }
+            held
+        };
+        let held = alike(&[&a.1, &b.1]);
+        let times = |key: &str| held.written.boxes[0].fields.iter().chain(&held.written.head).filter(|(is, _)| is == key).count();
+        assert_eq!(["seed", "megapixels", "description", "request_vocab"].map(times), [1; 4], "{:?}", held.written);
+        // Told of what differed, the words that lost among it, and not of what both set alike.
+        let [words, seed, moved] = &held.conflicts[..] else { panic!("{:?}", held.conflicts) };
+        let (is, was) = if held.written.boxes[0].get("seed") == Some(&json!(1)) { (1, 2) } else { (2, 1) };
+        assert!(seed.contains(&format!("`seed` of one before they synced. It's {is} now, and was {was} on another")), "{seed}");
+        let lost = if held.written.boxes[0].get("negative_prompt") == Some(&json!("no fog")) { "no rain" } else { "no fog" };
+        assert!(words.contains("`negative_prompt` of one") && words.ends_with(lost), "{words}");
+        assert!(moved.contains("moved one on the board"), "{moved}");
+
+        // Nothing is told of a box while it's gone, and nothing of what both wrote alike, also when it's written on.
+        for (method, path, told) in [("DELETE", "assets/one", 0), ("POST", "history/undo", 3)] {
+            let said = http.request(method.parse().unwrap(), format!("{}/{path}", b.2)).send().await.unwrap();
+            assert!(said.status().is_success(), "{method} {path}: {}", said.text().await.unwrap());
+            assert_eq!(names::opened(&b.1).conflicts.len(), told, "{method} {path}: {:?}", names::opened(&b.1).conflicts);
+        }
+        set(&b.2, json!({"description": "a cat asleep"})).await;
+
+        names::settled(&f, &[&c, &a.1, &b.1]).await;
+        let merged = alike(&[&a.1, &b.1, &c]);
+        assert_eq!(merged.conflicts.len(), 3, "{:?}", merged.conflicts);
+        if a_first {
+            // Set again as they stand, which is to say: keep them.
+            let value = |field: &str| merged.written.boxes[0].get(field).cloned().unwrap();
+            set(&a.2, json!({"seed": value("seed"), "negative_prompt": value("negative_prompt")})).await;
+            names::settled(&f, &[&a.1, &b.1, &c]).await;
+            let is = alike(&[&a.1, &b.1, &c]);
+            assert_eq!((&is.written, &is.conflicts[..]), (&merged.written, &held.conflicts[2..]));
+        }
+        // An edit on top of it, undone and done again.
+        set(&b.2, json!({"seed": 7})).await;
+        let edited = names::opened(&b.1);
+        for (way, held) in [("undo", &merged), ("redo", &edited)] {
+            let said = http.post(format!("{}/history/{way}", b.2)).send().await.unwrap();
+            assert!(said.status().is_success(), "{way}: {}", said.text().await.unwrap());
+            names::settled(&f, &[&b.1, &a.1, &c]).await;
+            assert_eq!(alike(&[&b.1, &a.1, &c]).written.boxes, held.written.boxes, "{way}");
+        }
+    }
+}
+
 /// cl-1477: two computers each add `hero`, and a `shot` that reads it. The project still opens, each shot reads the hero it was
 /// written for, and the takes and the places on the board stay with their boxes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
