@@ -100,8 +100,6 @@ pub fn live_host_admission_allows(bytes: usize) -> bool {
 pub enum PinnedFor {
     /// What has nowhere else to go: experts beside the card, tensors that had to leave it, the rings all copies pass through.
     Needed,
-    /// Token tables read from RAM.
-    Tables,
     /// Copies of weights that are on the disk too.
     WeightCopies,
 }
@@ -342,31 +340,29 @@ mod tests {
     #[test]
     fn page_locked_ram_goes_to_the_earlier_kind_and_nothing_leaves_in_vain() {
         let budget = PinnedHostBudget::with_limit(10 * MIB);
-        let tables = Holder::new(&budget, PinnedFor::Tables, 4);
-        let copies = Holder::new(&budget, PinnedFor::WeightCopies, 4);
-        let held = || (tables.mib(), copies.mib());
+        let (experts, copies) = (Holder::new(&budget, PinnedFor::Needed, 4), Holder::new(&budget, PinnedFor::WeightCopies, 4));
+        let held = || (experts.mib(), copies.mib());
         let available = |kind| budget.available(kind) / MIB;
-        assert_eq!([PinnedFor::Needed, PinnedFor::Tables, PinnedFor::WeightCopies].map(available), [10, 6, 2]);
+        assert_eq!([PinnedFor::Needed, PinnedFor::WeightCopies].map(available), [6, 2]);
 
         // More than could ever be free: nobody gives anything back.
         assert!(budget.reserve(PinnedFor::WeightCopies, 3 * MIB).is_none());
-        assert!(budget.reserve(PinnedFor::Tables, 7 * MIB).is_none());
-        assert!(budget.reserve(PinnedFor::Needed, 11 * MIB).is_none());
+        assert!(budget.reserve(PinnedFor::Needed, 7 * MIB).is_none());
         assert_eq!(held(), (4, 4));
 
-        // The last kind first, and only what's missing.
-        let table = budget.reserve(PinnedFor::Tables, 3 * MIB).unwrap();
+        // Only what's missing.
+        let first = budget.reserve(PinnedFor::Needed, 3 * MIB).unwrap();
         assert_eq!(held(), (4, 3));
         // With the limit now below what's taken, that comes back as well.
-        budget.set_limit_bytes(8 * MIB);
-        assert_eq!(available(PinnedFor::Needed), 5);
-        let expert = budget.reserve(PinnedFor::Needed, 4 * MIB).unwrap();
-        assert_eq!(held(), (1, 0));
-        assert_eq!((budget.used_bytes(), available(PinnedFor::Needed)), (8 * MIB, 1));
+        budget.set_limit_bytes(9 * MIB);
+        assert_eq!(available(PinnedFor::Needed), 2);
+        let second = budget.reserve(PinnedFor::Needed, MIB).unwrap();
+        assert_eq!(held(), (4, 1));
+        assert_eq!((budget.used_bytes(), available(PinnedFor::Needed)), (9 * MIB, 1));
 
         // A holder that's gone is neither asked nor counted.
-        drop((table, expert, tables));
-        assert_eq!((budget.used_bytes(), available(PinnedFor::Needed)), (0, 8));
+        drop((first, second, copies));
+        assert_eq!((budget.used_bytes(), available(PinnedFor::Needed)), (4 * MIB, 5));
     }
 
     #[test]
