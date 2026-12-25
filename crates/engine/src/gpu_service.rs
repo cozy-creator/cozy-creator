@@ -10466,6 +10466,13 @@ mod option_b_pool_tests {
                                 continue;
                             }
                             let body = br#"{"outputs":{}}"#;
+                            // As the real one does (`finalize_spool_result`): it writes into the run's folder itself, and says what the system told it.
+                            let wrote = if inv.spool.as_os_str().is_empty() { Ok(()) } else { fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body) };
+                            if let Err(error) = wrote {
+                                let outcome = executor_api::Outcome { terminal: "failed".into(), origin: "runtime".into(), code: "output_write_failed".into(), message: error.to_string(), traceback: String::new(), paused_checkpoint: None };
+                                let _ = send(&executor_api::Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, resident_models: Some(res), outcome: Some(outcome), ..Default::default() });
+                                continue;
+                            }
                             let _ = send(&executor_api::Frame {
                                 reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, resident_models: Some(res),
                                 outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }),

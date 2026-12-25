@@ -3962,9 +3962,20 @@ impl Engine {
     fn ended_as(&self, key: &RunKey, outcome: Outcome, processes: Vec<Birth>) -> (Outcome, Vec<Birth>) {
         let canceled = self.write_cancel(key).is_some();
         let kept = self.unwritten_ends.lock().unwrap().get(key).cloned();
-        match kept.unwrap_or_else(|| (self.faulted(&key.id, outcome), processes)) {
+        match kept.unwrap_or_else(|| (self.of_a_folder(key, false, self.faulted(&key.id, outcome)), processes)) {
             (Outcome::Failed(_), processes) if canceled => (Outcome::Canceled, processes),
             end => end,
+        }
+    }
+
+    /// `outcome`, but a GPU worker that couldn't write a project's files as its folder was gone says so. It writes them there itself, and
+    /// tells only what the system told it. The folder is `gone` now, or it was, if the worker didn't find it (3: Windows).
+    fn of_a_folder(&self, key: &RunKey, gone: bool, outcome: Outcome) -> Outcome {
+        let not_found = |why: &str| why.ends_with("(os error 2)") || why.ends_with("(os error 3)");
+        match outcome {
+            Outcome::Failed(why) if why.code == "output_write_failed"
+                && (gone || not_found(&why.message) && self.project_id_of(key).is_some()) => Outcome::Failed(crate::journal::Failure::folder_gone()),
+            outcome => outcome,
         }
     }
 
@@ -4015,10 +4026,10 @@ impl Engine {
     /// Keeps how run `key` ended while `processes` still have to end, if the journal didn't take it now or if its project's folder is
     /// gone, which may come back; else forgets it.
     fn keep_end<T>(&self, key: &RunKey, outcome: Outcome, processes: Vec<Birth>, written: io::Result<T>) -> io::Result<T> {
-        let keeps = match &written {
-            Ok(_) => !processes.is_empty(),
-            Err(error) => crate::journal::unwritten(error) || self.folder_gone(&key.id, error),
-        };
+        let unwritten = written.as_ref().is_err_and(crate::journal::unwritten);
+        let gone = !unwritten && written.as_ref().is_err_and(|error| self.folder_gone(&key.id, error));
+        let keeps = unwritten || gone || (written.is_ok() && !processes.is_empty());
+        let outcome = self.of_a_folder(key, gone, outcome);
         let mut ends = self.unwritten_ends.lock().unwrap();
         if keeps { ends.insert(key.clone(), (outcome, processes)) } else { ends.remove(key) };
         written
@@ -5516,6 +5527,23 @@ pub(crate) mod tests {
             let ended = engine.get(&run).unwrap();
             assert!(ended.state == State::Failed && ended.failure.unwrap().contains("it ended"));
         }
+    }
+
+    /// A GPU worker couldn't write a run's files as the project's folder was away, and the folder is back as the run's end is written: the
+    /// run says so all the same. One whose disk was full says that.
+    #[test]
+    fn a_render_whose_files_had_no_folder_says_so() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let says = |id: &str, why: &str| {
+            let run = goes_in(&engine, id, &storage);
+            let why = crate::journal::Failure::executor("failed", "runtime", "output_write_failed", why);
+            engine.finish(&run, Outcome::Failed(why)).unwrap();
+            engine.over(&engine.run_key(&run));
+            engine.get(&run).unwrap().failure.unwrap()
+        };
+        let (away, full) = (says("away", "No such file or directory (os error 2)"), says("full", "No space left on device (os error 28)"));
+        assert!(away.contains("project_folder_gone") && full.contains("os error 28"), "{away} {full}");
     }
 
     /// A machine stopped as a project rendered, and the project's folder is deleted before the next start: that ends the run's process,

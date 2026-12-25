@@ -486,7 +486,7 @@ pub(crate) fn unreadable(descriptor: &LocalPrivateStorage, token: &str, actor: &
     let opened = VERIFIED.lock().unwrap().get(&descriptor.project_id).cloned();
     // It may never answer, so the list is free by now. Not let in is unread too.
     opened.is_some_and(|scope| scope.descriptor == *descriptor && scope.actor == actor && scope.token_hash == digest(token))
-        && asking(Asked::Marker, &descriptor.view_root, || fs::read(descriptor.view_root.join(LOCAL_PRIVATE_MARKER))).is_err()
+        && asking(Asked::Opening, &descriptor.view_root, || fs::read(descriptor.view_root.join(LOCAL_PRIVATE_MARKER))).is_err()
 }
 
 /// The project has no unfinished run here any more (`Journal::rested`).
