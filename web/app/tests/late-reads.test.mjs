@@ -36,7 +36,12 @@ const page = async (first) => {
   const queries = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
   const bridge = new Bridge(queries, client, stream, new Map(), () => {})
   listeners.add(bridge.handle)
-  const until = async (there) => { while (!there()) await new Promise((done) => setTimeout(done)) }
+  const until = async (there) => {
+    for (let rounds = 0; !there(); rounds++) {
+      assert.ok(rounds < 5000, `never came: ${there}`)
+      await new Promise((done) => setTimeout(done))
+    }
+  }
   const observer = new QueryObserver(queries, projectQuery(client, stream, "p"))
   observer.subscribe(() => {})
   const state = () => queries.getQueryData(["project", "p"])
@@ -138,4 +143,16 @@ it("still reads the whole project when a small change follows a big one", async 
   assert.deepEqual(photos("hero"), ["n3"])
   ;(await next("whole")).answer(whole(6, box("hero", ["n3"]), box("far", ["big"])))
   await until(() => photos("far")[0] === "big")
+})
+
+it("puts nothing that waits for the next frame over a whole read that has it already", async () => {
+  const { say, next, until, photos } = await page(whole(1, box("hero", ["n1"]), box("far", ["y"])))
+  say(many(at(2)))
+  const read = await next("whole")
+  say(changed(at(3), [box("hero", ["n2"])]))
+  read.answer(whole(4, box("hero", ["n3"]), box("far", ["y"])))
+  await until(() => photos("hero")[0] === "n3")
+  say(changed(at(5), [box("far", ["z"])]))
+  await until(() => photos("far")[0] === "z")
+  assert.deepEqual(photos("hero"), ["n3"])
 })

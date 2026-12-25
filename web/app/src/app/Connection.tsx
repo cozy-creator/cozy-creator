@@ -31,6 +31,8 @@ interface PendingInline {
   cursor: ProjectEventCursor | null
   began: number
   beganOf: Record<string, number>
+  /** The whole read it goes onto (`wholeBegan`). One that landed since has all of this, or later. */
+  onto?: number
 }
 
 /** What's to read of a project, and when it last was. */
@@ -379,7 +381,7 @@ export class Bridge {
       const rows = [...batch.rows.values()]
       if (!rows.length && !batch.gone.size && !batch.state && !batch.cursor) continue
       this.queries.setQueryData<Project>(["project", id], (prev) =>
-        prev && {
+        prev && prev.wholeBegan === batch.onto ? {
           ...withAssets(
             prev,
             rows,
@@ -390,7 +392,7 @@ export class Bridge {
             batch.beganOf,
           ),
           began: batch.began,
-        },
+        } : prev,
       )
       if (batch.cursor) this.stream.setCursor(id, batch.cursor)
     }
@@ -545,8 +547,8 @@ export class Bridge {
           }
           if (state && (filteredRows.length || gone.length || event.state != null || inlineCursor)) {
             let batch = this.pendingInline.get(event.id)
-            if (!batch) {
-              batch = { rows: new Map(), gone: new Set(), heads: {}, cursor: null, began, beganOf: {} }
+            if (!batch || batch.onto !== state.wholeBegan) {
+              batch = { rows: new Map(), gone: new Set(), heads: {}, cursor: null, began, beganOf: {}, onto: state.wholeBegan }
               this.pendingInline.set(event.id, batch)
             }
             for (const row of filteredRows) {
