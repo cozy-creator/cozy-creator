@@ -35,6 +35,8 @@ mod rewrite_tests;
 #[cfg(test)]
 mod files_room_tests;
 #[cfg(test)]
+mod video_timeline_tests;
+#[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
 mod inspect;
@@ -8036,11 +8038,11 @@ impl Walk {
             }
             let draft = version.fields.as_ref().and_then(|fields| fields.get(format::VIDEO_TIMELINE))
                 .ok_or_else(|| Error::new(Kind::Validation, "video_span", "Missing frozen source timeline."))?;
-            let video = run.output.iter().find(|file| file.name == "video" && file.index <= 1)
-                .and_then(|file| file.path.as_ref()).filter(|file| file.is_file())
-                .ok_or_else(|| Error::new(Kind::Unavailable, "video_span", "The generated interval was not delivered locally."))?;
             let _access = vault::admit_work_blocking(&self.project)?.here();
-            let digest = video_timeline::finish(folder, draft, span, video.clone())?;
+            let video = run.output.iter().find(|file| file.name == "video" && file.index <= 1).and_then(|file| file.path.as_ref());
+            let video = video.map(|path| vault::resolve_path(path)).transpose()?.filter(|file| file.is_file())
+                .ok_or_else(|| Error::new(Kind::Unavailable, "video_span", "The generated interval was not delivered locally."))?;
+            let digest = video_timeline::finish(folder, draft, span, video)?;
             version.seams = None;
             saved.insert("video".to_owned(), digest);
         }
