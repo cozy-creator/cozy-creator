@@ -104,13 +104,13 @@ def middle(root, known, least):
 
 def output(side, kind):
     h, disk, p, root = project(side, "output", kind); pkg = big(h); n = 100; p.cozy("run", f"{pkg}/module.wasm/big", "input=9", "--on", "local", "--json"); time.sleep(3); subprocess.run(["sync"]); tag = f"{side}, seven outputs of 32 MB, {kind}"
-    for _ in range(5):
-        n += 1; known = {str(f) for f in walk(root, lambda f: True)}; q = p.h.popen("run", f"{pkg}/module.wasm/big", f"input={n}", "--on", "local", "--json", cwd=p.dir); refused, on, off = refuse(disk, q, lambda: [] if sum(1 for _ in walk(root / ".vault-machine/objects/blobs", lambda f: str(f) not in known and f.stat().st_size == 32 << 20)) >= 7 else None, h.pid())
+    for _ in range(12):
+        n += 1; want = expected(n); known = {str(f) for f in walk(root, lambda f: True)}; q = p.h.popen("run", f"{pkg}/module.wasm/big", f"input={n}", "--on", "local", "--json", cwd=p.dir); refused, on, off = refuse(disk, q, lambda: [] if all((root / ".vault-machine/objects/blobs" / x[:2] / x[2:4] / x).exists() for x in want) else None, h.pid())
         try: out, err = q.communicate(timeout=90)
         except subprocess.TimeoutExpired: q.kill(); out, err = q.communicate()
         say(f"{tag}: exit {q.returncode}; the disk refused from {on} to {off} s, {refused} lines of the kernel")
-        if refused: break
-    check(f"{tag}: a write was refused", refused); want = expected(n); t = time.time()
+        if refused and q.returncode == 0: break # else it hit what the machine writes itself, and the run says so
+    check(f"{tag}: a write was refused and the run completed", refused and q.returncode == 0); t = time.time()
     def there(): return list(walk(root, lambda f: str(f) not in known and f.stat().st_size == 32 << 20 and "files" in f.relative_to(root).parts and not f.name.endswith((".part", ".linked"))))
     while len(there()) < 7 and time.time() - t < 60: time.sleep(0.5)
     time.sleep(3); r = (p.runs() or [{}])[0]; show = p.cozy("run", "show", r.get("number") or r.get("id") or "1", "--json").json() or {}; v = show.get("run", show); say("  the run says:", v.get("status"), v.get("reason"), v.get("warnings"), [o.get("export_error") for o in v.get("output") or []]); say("  the box or the project says:", str((p.cozy("status", "--json").json() or {}).get("warnings"))[:500]); say("  logs:", logs(h, ERR))
