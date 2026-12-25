@@ -1201,35 +1201,11 @@ async fn unlock_vault_scope(
                     locked: false,
                 });
             };
-            let was_locked = vault.is_scope_locked(&scope);
-            let resp = vault
-                .unlock_scope(&scope, key_bytes, &actor)
-                .map_err(|err| match err {
-                    crate::sealed_vault::UnlockError::InvalidScope(msg) => {
-                        Error::validation("invalid_project_scope", msg)
-                    }
-                    crate::sealed_vault::UnlockError::InvalidKey => Error::forbidden(
-                        "vault_key_invalid",
-                        "the supplied key does not match this vault scope's keybag",
-                    ),
-                    crate::sealed_vault::UnlockError::Io(e) => {
-                        Error::internal("vault_unlock_failed", e.to_string())
-                    }
-                })?;
-            if was_locked {
-                crate::sealed_vault::within_scope(scope.clone(), || {
-                    let _ = runs.service.engine.reconcile();
-                    let _ = crate::objects::restore(&runs.service.engine);
-                    if let Some(pool) = runs.service.pool() {
-                        let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(
-                            &runs.service.engine,
-                            Some(scope.as_str()),
-                        );
-                    }
-                    let _ = runs.restore_warm_sets();
-                    let _ = crate::runs::resume(runs);
-                });
-            }
+            let resp = runs.open_scope(vault, &scope, key_bytes, &actor).map_err(|err| match err {
+                crate::sealed_vault::UnlockError::InvalidScope(msg) => Error::validation("invalid_project_scope", msg),
+                crate::sealed_vault::UnlockError::InvalidKey => Error::forbidden("vault_key_invalid", "the supplied key does not match this vault scope's keybag"),
+                crate::sealed_vault::UnlockError::Io(e) => Error::internal("vault_unlock_failed", e.to_string()),
+            })?;
             runs.service.engine.notify_activity();
             crate::activity::status_changed();
             Ok(resp)

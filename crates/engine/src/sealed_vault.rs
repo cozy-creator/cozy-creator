@@ -1347,6 +1347,8 @@ struct ScopeEntryState {
     requests: usize,
     /// Nobody has it open: it's locked once nothing goes on in it.
     unused: bool,
+    /// This machine took up the warm set it left here, and has it or a newer one since.
+    warm_set_taken: bool,
 }
 
 /// A key that `keys` names no more has nothing open here any more.
@@ -1498,6 +1500,7 @@ impl SealedVaultManager {
                                     authorized_actors: HashSet::new(),
                                     requests: 0,
                                     unused: false,
+                                    warm_set_taken: false,
                                 }),
                             }),
                         );
@@ -1644,6 +1647,12 @@ impl SealedVaultManager {
         };
         let locked = entry.state.lock().unwrap().unlocked.is_none();
         locked
+    }
+
+    /// Whether the warm set `scope_id` left here is still to be taken up; it counts as taken from now on.
+    pub(crate) fn take_warm_set(&self, scope_id: &str) -> bool {
+        let entry = self.scopes.read().unwrap().get(scope_id).cloned();
+        entry.is_some_and(|entry| !std::mem::replace(&mut entry.state.lock().unwrap().warm_set_taken, true))
     }
 
     /// Returns whether `actor_id` is allowed to access `scope_id` right now:
@@ -1952,6 +1961,7 @@ impl SealedVaultManager {
                             authorized_actors: HashSet::new(),
                             requests: 0,
                             unused: false,
+                            warm_set_taken: false,
                         }),
                     });
                     scopes.insert(scope_id.to_owned(), Arc::clone(&entry));
