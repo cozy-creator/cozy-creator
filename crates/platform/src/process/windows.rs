@@ -44,6 +44,16 @@ use windows_sys::Win32::{
     },
 };
 
+/// A DLL asked for by its name alone comes from `dir` before Windows' own folders and `PATH`.
+pub fn dll_directory(dir: &Path) -> io::Result<()> {
+    let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(dir.as_os_str()).chain([0]).collect();
+    // SAFETY: `wide` ends in a zero and outlives the call, which copies it.
+    match unsafe { windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW(wide.as_ptr()) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Handle(pub(super) OwnedHandle);
 

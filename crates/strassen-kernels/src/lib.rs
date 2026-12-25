@@ -38,7 +38,7 @@ pub use catalog::{
     cuda_runtime_library_candidates, cudart_library_candidates, cudart_library_candidates_for_os,
     cudnn_library_candidates, cudnn_library_candidates_for_os, discover_sidecar_path,
     nvrtc_library_candidates, nvrtc_library_candidates_for_os,
-    sidecar_search_candidates, sidecar_search_candidates_with, windows_cublaslt_library_candidates,
+    sidecar_search_candidates, sidecar_search_candidates_with, use_cuda_runtime, windows_cublaslt_library_candidates,
     windows_cuda_dll_search_dirs, windows_dll_candidates_with,
 };
 pub use pins::{
