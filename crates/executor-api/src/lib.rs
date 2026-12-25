@@ -1788,6 +1788,14 @@ impl std::fmt::Debug for TensorFSOptions {
     }
 }
 
+/// `bytes` as a `T`, or the member that doesn't fit and what was expected there, without its value.
+pub fn read_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let read = serde_path_to_error::deserialize(&mut json).map_err(|e| misread_at(&e))?;
+    json.end().map_err(|e| misread(&e))?;
+    Ok(read)
+}
+
 /// Why a JSON document couldn't be read, for a log, a kept record or an answer: what was expected and where, without the value.
 pub fn misread(error: &serde_json::Error) -> String {
     let said = error.to_string();
