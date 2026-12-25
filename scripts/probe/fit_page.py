@@ -29,7 +29,7 @@ class Page:
     def ask(s, words):
         """Typed when short, pasted when long."""
         s.box.click(); s.page.keyboard.type(words, delay=5) if len(words) < 300 else s.page.keyboard.insert_text(words); s.page.wait_for_timeout(150); s.page.keyboard.press("Enter")
-        s.page.wait_for_function("(words) => [...document.querySelectorAll('.chat-turn')].at(-1)?.querySelector('.chat-asked')?.innerText.toLowerCase().includes(words.toLowerCase())", arg=words[:40], timeout=20000)
+        s.page.wait_for_function("(words) => [...document.querySelectorAll('.chat-turn')].at(-1)?.querySelector('.chat-asked')?.innerText.replace(/\\s/g, '').toLowerCase().includes(words)", arg="".join(words[:40].split()).lower(), timeout=20000)
     @property
     def now(s): return s.chat.locator(".chat-note[data-summing]")
     def says(s):
