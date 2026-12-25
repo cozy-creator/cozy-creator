@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 a = argparse.ArgumentParser(); a.add_argument("bins"); a.add_argument("out"); a.add_argument("--rounds", default="rc records records rc"); a.add_argument("--parts", default="speed beside", help="also: held cut"); a.add_argument("--kinds", default="plain")
 a.add_argument("--tool", default="_/qwen3.5/write"); a.add_argument("--model", default="qwen/qwen3.5-9b@0.2.2"); a.add_argument("--stand-in", action="store_true", help="no card: a tool that says words, to try this script")
-A = a.parse_args(); BINS, OUT = Path(A.bins).resolve(), Path(A.out).resolve(); OUT.mkdir(parents=True, exist_ok=True); H = Path.home(); W = OUT / "projects"; W.mkdir(exist_ok=True); COZY = str(OUT / "cozy"); T0 = time.time(); RAW = open(OUT / "card.jsonl", "a"); BAD = []; FUSE = os.access("/dev/fuse", os.R_OK | os.W_OK) and (shutil.which("fusermount3") or shutil.which("fusermount"));
+A = a.parse_args(); ROUNDS = A.rounds.replace(",", " ").split(); BINS, OUT = Path(A.bins).resolve(), Path(A.out).resolve(); OUT.mkdir(parents=True, exist_ok=True); H = Path.home(); W = OUT / "projects"; W.mkdir(exist_ok=True); COZY = str(OUT / "cozy"); T0 = time.time(); RAW = open(OUT / "card.jsonl", "a"); BAD = []; FUSE = os.access("/dev/fuse", os.R_OK | os.W_OK) and (shutil.which("fusermount3") or shutil.which("fusermount"));
 def say(*x): print(f"{time.time() - T0:7.1f}", *x, flush=True)
 def keep(what, **v): print(json.dumps({"what": what, **v}), file=RAW, flush=True); return v
 def check(what, ok, detail=""): keep("check", name=what, ok=bool(ok), detail=str(detail)[:2000]); say("PASS" if ok else "FAIL", what, "" if ok else str(detail)[:900]); ok or BAD.append(what); return ok
@@ -182,8 +182,8 @@ def beside(b):
         if b == "records": check(f"{b}, {kind}: each run that the kill cut ends, none refused its project", all(x in ("completed", "failed", "canceled", "not sent") and "scope" not in str(why) and "private" not in str(why) for x, why in ends), v)
 def table(rows, head): return "\n".join(["| " + " | ".join(head) + " |", "|" + "---|" * len(head), *("| " + " | ".join(map(str, r)) + " |" for r in rows)])
 def told():
-    md = ["The RC and #5660 (`records`), medians; each turn on its own line.\n"]; rows = []
-    for turn, b in enumerate(A.rounds.split(), 1):
+    md = ["The RC, #5660 (`records`) and cl-1541 on it (`apart`, where it's there), medians; each turn on its own line.\n"]; rows = []
+    for turn, b in enumerate(ROUNDS, 1):
         for kind in A.kinds.split():
             of = lambda path, k: [x[k] for x in SPEED if (x["build"], x["turn"], x["kind"], x["path"]) == (b, turn, kind, path) and x.get(k)]; mid = lambda v: round(statistics.median(v), 1) if v else "none"; m = [x for x in SPEED if (x["build"], x["turn"], x["kind"], x["path"]) == (b, turn, kind, "memory")]
             rows.append([turn, b, kind, mid(of("short", "first_ms")), mid(of("400 tokens", "tok_s")), mid(of("1,500 tokens", "tok_s")), mid([max(of(x, "longest_ms")) for x in ("400 tokens", "1,500 tokens") if of(x, "longest_ms")]), m and m[0]["gpu_mib"], m and m[0]["ram_mib"]])
@@ -191,7 +191,7 @@ def told():
     md += [table([[v["build"], v["kind"], v["how"], v["other_program"], v.get("told", ""), v.get("first_after_release_s", ""), v.get("longest_ms", ""), v["status"]] for v in HELD], ["Held", "Project", "How", "The other program", "What the reader was told", "First word after release, s", "Longest pause, ms", "Status"]), "", *(json.dumps(v) for v in BESIDE), "", "Failed: " + ("; ".join(BAD) or "nothing")]
     (OUT / "card.md").write_text("\n".join(md) + "\n"); print("\n".join(md), flush=True)
 def main():
-    need = sorted({*A.rounds.split(), "rc", "records"}); lacks = [b for b in need if not (BINS / b).is_file()]
+    need = sorted({*ROUNDS, "rc", "records"}); lacks = [b for b in need if not (BINS / b).is_file()]
     if lacks: raise SystemExit(f"no build {lacks} in {BINS}")
     if "encrypted" in A.kinds and not FUSE: raise SystemExit("this machine can't mount an encrypted project: it lacks /dev/fuse or fusermount3")
     say("projects:", A.kinds, "" if FUSE else "(no /dev/fuse here, so no encrypted one)")
@@ -204,7 +204,7 @@ def main():
         for b in need if not A.stand_in else ():
             build(b); r = project(b, "plain").run(short(), 60, bound=1500); check(f"{b}: the model is there and answers", r["status"] == "completed", r); project(b, "plain").run(long(), 400); say(f"{b}: its first answer took {r['took']:.0f} s, with whatever had to be downloaded")
         if BAD: raise SystemExit("so nothing was measured")
-        t = time.time(); parts = A.parts.split(); [speed(b, i) for i, b in enumerate(A.rounds.split(), 1) if "speed" in parts]; [f(b) for f in (beside, held, cut) if f.__name__ in parts for b in ("rc", "records")]
+        t = time.time(); parts = A.parts.split(); [speed(b, i) for i, b in enumerate(ROUNDS, 1) if "speed" in parts]; [f(b) for f in (beside, held, cut) if f.__name__ in parts for b in ("rc", "records")]
     finally:
         for (kind, n), l in WORDS.items(): say(f"question {n}, {kind}: {len({x for _, x in l})} different answers in {len(l)} turns", [(b, len(x), hex(hash(x) & 0xffff)) for b, x in l])
         say(f"the measuring took {(time.time() - t) / 60:.1f} min"); told(); [p.gone() for p in P.values()]; stop(); left = mine(); say("left running:", left or "nothing", "| on the card:", smi("--query-compute-apps=pid") or "nothing")
