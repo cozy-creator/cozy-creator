@@ -4,6 +4,9 @@
 
 #include "cuda_common.cuh"
 #include "kernel_table.hpp"
+#include "launch.cuh"
+
+#include <utility>
 
 using namespace strassen_kernels_detail;
 
@@ -94,27 +97,31 @@ __global__ void __launch_bounds__(256) add_bias_nchw_kernel(
 
 template <typename T>
 __global__ void __launch_bounds__(256) add_kernel(
-    T* __restrict__ dst,
-    const T* __restrict__ a,
-    const T* __restrict__ b,
+    T* STRASSEN_RESTRICT dst,
+    const T* STRASSEN_RESTRICT a,
+    const T* STRASSEN_RESTRICT b,
     int64_t count) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= count) {
         return;
     }
+    strassen::let_next_kernel_start();
+    strassen::wait_for_previous_kernel();
     dst[idx] = store_f32<T>(load_f32<T>(a[idx]) + load_f32<T>(b[idx]));
 }
 
 template <typename T>
 __global__ void __launch_bounds__(256) scale_kernel(
-    const T* __restrict__ src,
-    T* __restrict__ dst,
+    const T* STRASSEN_RESTRICT src,
+    T* STRASSEN_RESTRICT dst,
     float scale,
     int64_t count) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= count) {
         return;
     }
+    strassen::let_next_kernel_start();
+    strassen::wait_for_previous_kernel();
     dst[idx] = store_f32<T>(load_f32<T>(src[idx]) * scale);
 }
 
@@ -152,14 +159,16 @@ __global__ void spatial_gate_kernel(
 
 template <typename T>
 __global__ void mul_kernel(
-    const T* __restrict__ a,
-    const T* __restrict__ b,
-    T* __restrict__ out,
+    const T* STRASSEN_RESTRICT a,
+    const T* STRASSEN_RESTRICT b,
+    T* STRASSEN_RESTRICT out,
     int64_t count) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= count) {
         return;
     }
+    strassen::let_next_kernel_start();
+    strassen::wait_for_previous_kernel();
     out[idx] = store_f32<T>(load_f32(a[idx]) * load_f32(b[idx]));
 }
 
@@ -218,13 +227,15 @@ __global__ void add_bias_nchw_f32_kernel(
 }
 
 __global__ void __launch_bounds__(256) moe_weighted_sum_f32_kernel(
-    const float* __restrict__ expert_out,
-    const float* __restrict__ weights,
-    float* __restrict__ dst,
+    const float* STRASSEN_RESTRICT expert_out,
+    const float* STRASSEN_RESTRICT weights,
+    float* STRASSEN_RESTRICT dst,
     int32_t m,
     int32_t top_k,
     int32_t hidden,
     int32_t accumulate) {
+    strassen::let_next_kernel_start();
+    strassen::wait_for_previous_kernel();
     const int64_t total = static_cast<int64_t>(m) * hidden;
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -764,12 +775,12 @@ STRASSEN_EXPORT int add_bf16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    add_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
+    return strassen::launch(
+        add_kernel<__nv_bfloat16>, blocks, kThreads, stream,
         static_cast<__nv_bfloat16*>(dst),
         static_cast<const __nv_bfloat16*>(a),
         static_cast<const __nv_bfloat16*>(b),
         count);
-    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int add_f16(
@@ -783,12 +794,12 @@ STRASSEN_EXPORT int add_f16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    add_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+    return strassen::launch(
+        add_kernel<__half>, blocks, kThreads, stream,
         static_cast<__half*>(dst),
         static_cast<const __half*>(a),
         static_cast<const __half*>(b),
         count);
-    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int scale_bf16(
@@ -802,12 +813,12 @@ STRASSEN_EXPORT int scale_bf16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    scale_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
+    return strassen::launch(
+        scale_kernel<__nv_bfloat16>, blocks, kThreads, stream,
         static_cast<const __nv_bfloat16*>(src),
         static_cast<__nv_bfloat16*>(dst),
         scale,
         count);
-    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int scale_f16(
@@ -821,12 +832,12 @@ STRASSEN_EXPORT int scale_f16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    scale_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+    return strassen::launch(
+        scale_kernel<__half>, blocks, kThreads, stream,
         static_cast<const __half*>(src),
         static_cast<__half*>(dst),
         scale,
         count);
-    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int add_bias_f32(
@@ -926,12 +937,12 @@ STRASSEN_EXPORT int mul_bf16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    mul_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
+    return strassen::launch(
+        mul_kernel<__nv_bfloat16>, blocks, kThreads, stream,
         static_cast<const __nv_bfloat16*>(a),
         static_cast<const __nv_bfloat16*>(b),
         static_cast<__nv_bfloat16*>(out),
         count);
-    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int mul_f16(
@@ -945,12 +956,12 @@ STRASSEN_EXPORT int mul_f16(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    mul_kernel<__half><<<blocks, kThreads, 0, stream>>>(
+    return strassen::launch(
+        mul_kernel<__half>, blocks, kThreads, stream,
         static_cast<const __half*>(a),
         static_cast<const __half*>(b),
         static_cast<__half*>(out),
         count);
-    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int mul_f32(
@@ -964,12 +975,12 @@ STRASSEN_EXPORT int mul_f32(
     }
     constexpr int kThreads = 256;
     const unsigned int blocks = static_cast<unsigned int>((count + kThreads - 1) / kThreads);
-    mul_kernel<float><<<blocks, kThreads, 0, stream>>>(
+    return strassen::launch(
+        mul_kernel<float>, blocks, kThreads, stream,
         static_cast<const float*>(a),
         static_cast<const float*>(b),
         static_cast<float*>(out),
         count);
-    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int add_f32(
@@ -1079,9 +1090,9 @@ STRASSEN_EXPORT int strassen_moe_weighted_sum_f32(
     constexpr int kThreads = 256;
     const int64_t total = static_cast<int64_t>(m) * hidden;
     const unsigned int blocks = grid_1d(total, kThreads);
-    moe_weighted_sum_f32_kernel<<<blocks, kThreads, 0, stream>>>(
+    return strassen::launch(
+        moe_weighted_sum_f32_kernel, blocks, kThreads, stream,
         expert_out, weights, dst, m, top_k, hidden, accumulate);
-    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int strassen_ple_gather_conv_f32(
@@ -1218,6 +1229,10 @@ STRASSEN_EXPORT int strassen_argmax_f32(
     argmax_f32_stage2_kernel<<<1, kThreads, 0, stream>>>(
         scratch_vals, scratch_idxs, nblocks, dst_token_id);
     return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_stream_tail(int tail) {
+    return std::exchange(strassen::stream_tail(), tail);
 }
 
 }  // extern "C"

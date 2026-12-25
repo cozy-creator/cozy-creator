@@ -12,7 +12,7 @@ use api::calcifer::{
     project::{AssetVersions, Import, NewAsset, Open, Opened},
 };
 use platform::{
-    lock::{Kind, LockFile},
+    lock::LockFile,
     process::{Birth, State},
 };
 use reqwest::{Method, RequestBuilder, StatusCode};
@@ -46,12 +46,8 @@ where
 
 /// The Calcifer running on this computer, if one is.
 pub(crate) fn discover_calcifer_holder() -> Option<Holder> {
-    let path: PathBuf = api::config::load().ok()?.home.calcifer_lock();
-    if !path.exists() {
-        return None;
-    }
-    let lock = LockFile::new(&path);
-    if matches!(lock.try_lock(Kind::Shared), Ok(Some(_))) {
+    let lock = LockFile::new(api::config::load().ok()?.home.calcifer_lock());
+    if matches!(lock.taken(), Ok(false)) {
         return None;
     }
     let holder: Holder = serde_json::from_slice(&lock.holder().ok()??).ok()?;

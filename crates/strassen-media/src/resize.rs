@@ -1263,13 +1263,12 @@ pub fn resize_lanczos_rgba8_premultiplied(
     let wy = build_lanczos3_axis_weights(src_h, dst_h);
 
     let mut horiz = vec![0.0_f64; horiz_len];
-    for r in 0..src_h {
+    horiz.par_chunks_mut(dst_w * 4).enumerate().for_each(|(r, drow)| {
         let srow = &src[r * src_w * 4..(r + 1) * src_w * 4];
-        let drow = &mut horiz[r * dst_w * 4..(r + 1) * dst_w * 4];
-        let mut w_off = 0usize;
         for c in 0..dst_w {
             let start = wx.starts[c];
             let count = wx.counts[c];
+            let w_off = wx.offsets[c];
             let (mut pr, mut pg, mut pb, mut pa) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
             for k in 0..count {
                 let w = wx.weights[w_off + k];
@@ -1281,20 +1280,18 @@ pub fn resize_lanczos_rgba8_premultiplied(
                 pb += f64::from(srow[idx + 2]) * af * w;
                 pa += a * w;
             }
-            w_off += count;
             drow[c * 4] = pr;
             drow[c * 4 + 1] = pg;
             drow[c * 4 + 2] = pb;
             drow[c * 4 + 3] = pa;
         }
-    }
+    });
 
     let mut dst = vec![0u8; dst_len];
-    let mut w_off = 0usize;
-    for r in 0..dst_h {
+    dst.par_chunks_mut(dst_w * 4).enumerate().for_each(|(r, drow)| {
         let start = wy.starts[r];
         let count = wy.counts[r];
-        let drow = &mut dst[r * dst_w * 4..(r + 1) * dst_w * 4];
+        let w_off = wy.offsets[r];
         for c in 0..dst_w {
             let (mut pr, mut pg, mut pb, mut pa) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
             for k in 0..count {
@@ -1323,8 +1320,7 @@ pub fn resize_lanczos_rgba8_premultiplied(
                 drow[out_off + 3] = a_u8;
             }
         }
-        w_off += count;
-    }
+    });
     Ok(dst)
 }
 

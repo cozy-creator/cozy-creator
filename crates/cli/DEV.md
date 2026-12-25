@@ -37,7 +37,7 @@ RC is the minor after this cozy's release, or an RC build's own (`0.26.0-dev+g1a
 - `cozy machine show <m>` (and the panel) says `rc 0.29.0 current|behind|held|none: …`; a run on dev builds says
   `machine: <m> runs RC builds: cozy <sha>`.
 - An update by hand that names software holds a rental where it is, the RC's own builds too. `cozy machine update <m>`
-  with nothing named moves it to the RC again. `--engine <VERSION|PATH>` updates the `cozy` binary and
+  with nothing named lets it follow the RC again: it moves unless its build is newer. `--engine <VERSION|PATH>` updates the `cozy` binary and
   `--strassen <PATH>` hot-swaps the Strassen sidecars (legacy Python `--runtime` and `--tensorfs` flags are removed).
 
 ## Retired: `[calcifer] packages` Python checkouts

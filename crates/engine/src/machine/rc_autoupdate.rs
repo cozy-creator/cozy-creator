@@ -993,26 +993,6 @@ fn api_verify_error(e: ::api::error::Error) -> AutoUpdateError {
     AutoUpdateError::new(code, e.message.clone())
 }
 
-/// Whether pod-boot RC auto-update should replace `current` with `candidate`.
-/// - Already running `candidate` -> `false`.
-/// - Running an RC/dev build (`0.29.0-dev+g...`, `0.29.0-rc.18+g...`) -> only move strictly
-///   forward (`VersionMove::Up`), so a mid-swap `SHA256SUMS.old` or older RC never downgrades.
-/// - Running a plain stable baked image (`0.29.0`) that explicitly opted into RC auto-update ->
-///   move onto the RC channel unless served from `SHA256SUMS.old`.
-fn should_boot_update_cozy(
-    candidate: &str,
-    current: &str,
-    ordered_versions: &[String],
-    from_old_index: bool,
-) -> bool {
-    match ::api::prerelease::compare_rc_build(candidate, current, ordered_versions, from_old_index)
-    {
-        ::api::prerelease::VersionMove::Up => true,
-        ::api::prerelease::VersionMove::Stay => false,
-        ::api::prerelease::VersionMove::Down => !is_rc_version(current) && !from_old_index,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn sync_cozy_on_boot_with<F, G, C, S>(
     base_url: &str,
@@ -1044,9 +1024,8 @@ where
     let Some(build) = all_builds.first().cloned() else {
         return Ok(None);
     };
-    let ordered_versions: Vec<String> = all_builds.iter().map(|b| b.version.clone()).collect();
     let from_old_index = resolved.index == ::api::prerelease::RC_SUMS_OLD;
-    if !should_boot_update_cozy(&build.version, current_version, &ordered_versions, from_old_index) {
+    if !::api::prerelease::moves_onto_rc(&all_builds, current_version, from_old_index) {
         return Ok(None);
     }
     if let Ok(Some(local_sha)) = file_sha256(launch_path) {
@@ -1258,56 +1237,6 @@ mod tests {
         assert_eq!(rc_minor_from_version("0.29.0-rc.18+g12345678").as_deref(), Some("0.29.0"));
         assert_eq!(rc_minor_from_version("0.29.3-rc.1").as_deref(), Some("0.29.0"));
         assert_eq!(rc_minor_from_version("0.29.0"), None);
-
-        // SemVer progression & downgrade guard for boot RC auto-updates.
-        let ordered = vec![
-            "0.29.0-rc.18+g22222222".to_owned(),
-            "0.29.0-rc.17+g11111111".to_owned(),
-            "0.29.0-dev+g00000000".to_owned(),
-        ];
-        assert!(should_boot_update_cozy(
-            "0.29.0-rc.18+g22222222",
-            "0.29.0-dev+g00000000",
-            &ordered,
-            false
-        ));
-        assert!(should_boot_update_cozy(
-            "0.29.0-rc.18+g22222222",
-            "0.29.0-rc.17+g11111111",
-            &ordered,
-            false
-        ));
-        assert!(!should_boot_update_cozy(
-            "0.29.0-rc.18+g22222222",
-            "0.29.0-rc.18+g22222222",
-            &ordered,
-            false
-        ));
-        assert!(!should_boot_update_cozy(
-            "0.29.0-rc.17+g11111111",
-            "0.29.0-rc.18+g22222222",
-            &ordered,
-            false
-        ));
-        assert!(!should_boot_update_cozy(
-            "0.29.0-dev+g00000000",
-            "0.29.0-rc.18+g22222222",
-            &ordered,
-            false
-        ));
-        // Opted-in stable baked image moves onto RC unless served from `.old`.
-        assert!(should_boot_update_cozy(
-            "0.29.0-rc.18+g22222222",
-            "0.29.0",
-            &ordered,
-            false
-        ));
-        assert!(!should_boot_update_cozy(
-            "0.29.0-rc.18+g22222222",
-            "0.29.0",
-            &ordered,
-            true
-        ));
     }
 
     #[test]

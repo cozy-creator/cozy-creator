@@ -28,7 +28,7 @@ pub use crate::kernels::abi::{
     FnStrassenLoraBakeFp8Rowwise, FnStrassenLoraBakeInt8Convrot, FnStrassenLoraBakeNvfp4,
     FnStrassenMoeGroupedGemmSwigluBf16, FnStrassenNa3d, FnStrassenNvfp4Gemm,
     FnStrassenRmsNormFp32, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32,
-    FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Gemm, FnStrassenW4A8Unpack,
+    FnStrassenStreamTail, FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Gemm, FnStrassenW4A8Unpack,
     FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH,
     SidecarError, SidecarKernelCapability, SidecarManifest,
     StrassenCudnnSdpaDesc, StrassenGgmlBundle, StrassenGgmlFattnVecDesc, StrassenGgmlGdnDesc,
@@ -40,6 +40,7 @@ use crate::kernels::abi::{
     StrassenConvVaeBundle, StrassenCudnnBundle, StrassenElementwiseBundle,
 };
 use libloading::Library;
+use varena::stream_tail;
 
 use crate::{Error, Result};
 
@@ -240,16 +241,40 @@ unsafe impl Send for StreamHandle {}
 unsafe impl Sync for StreamHandle {}
 
 impl StreamHandle {
-    /// Raw opaque `CUstream` pointer.
+    /// Raw opaque `CUstream` pointer, for work that isn't one of the sidecar's early kernels: see [`Self::launch`].
+    /// Take it where the work is launched: a kernel launched in between with [`Self::launch`] wouldn't know of that work.
     #[inline]
     pub fn raw(self) -> CuStream {
-        self.0
+        other_work(self.0, || self.0)
     }
 
+    /// An identifier. Whoever puts work on the stream with it calls [`stream_tail::other_work`].
     #[inline]
     pub(crate) fn as_u64(self) -> u64 {
         self.0 as usize as u64
     }
+
+    /// Runs a sidecar export that puts nothing but kernels on the stream. If the last work there is such an export's
+    /// kernel, this one's first kernel may start before that has ended (`csrc/include/launch.cuh`).
+    fn launch(self, tail: FnStrassenStreamTail, export: impl FnOnce(CuStream) -> CuResult) -> CuResult {
+        // STRASSEN_TAIL_* in `strassen_kernels_abi.h`
+        const UNKNOWN: c_int = 0;
+        const OTHER: c_int = 1;
+        const KERNEL: c_int = 2;
+        stream_tail::launch(self.as_u64(), |after_kernel| {
+            // SAFETY: The export only exchanges a thread-local of the loaded sidecar.
+            unsafe { tail(if after_kernel { KERNEL } else { OTHER }) };
+            let rc = export(self.0);
+            // SAFETY: As above.
+            let last = unsafe { tail(UNKNOWN) };
+            (rc, rc == 0 && last == KERNEL)
+        })
+    }
+}
+
+/// Everything put on a stream except through [`StreamHandle::launch`]: the next kernel waits for all of it.
+fn other_work<R>(stream: CuStream, enqueue: impl FnOnce() -> R) -> R {
+    stream_tail::other_work(stream as usize as u64, enqueue)
 }
 
 /// Type-safe wrapper around a retained primary `CUcontext` owned by a [`CudaBlockGraphRuntime`].
@@ -1124,6 +1149,7 @@ impl CudaDriver {
     /// # Safety
     /// `stream` must be a valid live `CUstream` created by this driver and no longer referenced.
     pub unsafe fn stream_destroy(&self, stream: CuStream) -> Result<()> {
+        stream_tail::forget(stream as usize as u64);
         // SAFETY: Caller guarantees stream validity and exclusivity.
         check_cu("cuStreamDestroy_v2", unsafe { (self.cu_stream_destroy)(stream) })
     }
@@ -1157,7 +1183,7 @@ impl CudaDriver {
     /// `event` and `stream` must be valid live handles on the active CUDA context.
     pub unsafe fn event_record(&self, event: CuEvent, stream: CuStream) -> Result<()> {
         // SAFETY: Caller guarantees handle validity.
-        check_cu("cuEventRecord", unsafe { (self.cu_event_record)(event, stream) })
+        check_cu("cuEventRecord", other_work(stream, || unsafe { (self.cu_event_record)(event, stream) }))
     }
 
     /// # Safety
@@ -1179,9 +1205,9 @@ impl CudaDriver {
     /// `stream` and `event` must be valid live handles on the active CUDA context.
     pub unsafe fn stream_wait_event(&self, stream: CuStream, event: CuEvent) -> Result<()> {
         // SAFETY: Caller guarantees handle validity.
-        check_cu("cuStreamWaitEvent", unsafe {
+        check_cu("cuStreamWaitEvent", other_work(stream, || unsafe {
             (self.cu_stream_wait_event)(stream, event, 0)
-        })
+        }))
     }
 
     /// # Safety
@@ -1217,9 +1243,9 @@ impl CudaDriver {
             return Ok(());
         }
         // SAFETY: Caller guarantees valid device/host buffers and stream lifetime.
-        check_cu("cuMemcpyHtoDAsync_v2", unsafe {
+        check_cu("cuMemcpyHtoDAsync_v2", other_work(stream, || unsafe {
             (self.cu_memcpy_htod_async)(dst_device, src_host, byte_count, stream)
-        })
+        }))
     }
 
     /// # Safety
@@ -1235,9 +1261,9 @@ impl CudaDriver {
             return Ok(());
         }
         // SAFETY: Caller guarantees valid host/device buffers and stream lifetime.
-        check_cu("cuMemcpyDtoHAsync_v2", unsafe {
+        check_cu("cuMemcpyDtoHAsync_v2", other_work(stream, || unsafe {
             (self.cu_memcpy_dtoh_async)(dst_host, src_device, byte_count, stream)
-        })
+        }))
     }
 
     /// Safe device-to-device async copy on a live [`StreamHandle`] (capturable inside a CUDA graph).
@@ -1355,9 +1381,9 @@ impl CudaDriver {
             return Ok(());
         }
         // SAFETY: Caller guarantees valid device buffers and stream lifetime.
-        check_cu("cuMemcpyDtoDAsync_v2", unsafe {
+        check_cu("cuMemcpyDtoDAsync_v2", other_work(stream, || unsafe {
             (self.cu_memcpy_dtod_async)(dst_device, src_device, byte_count, stream)
-        })
+        }))
     }
 
     /// Strided 2D device-to-device copy (`cuMemcpy2DAsync_v2`) for zero-CPU tensor/head-slice packing.
@@ -1400,9 +1426,9 @@ impl CudaDriver {
             height,
         };
         // SAFETY: Caller guarantees valid device buffers, pitches, and stream lifetime.
-        check_cu("cuMemcpy2DAsync_v2", unsafe {
+        check_cu("cuMemcpy2DAsync_v2", other_work(stream, || unsafe {
             (self.cu_memcpy_2d_async)(&desc, stream)
-        })
+        }))
     }
 
     /// # Safety
@@ -1418,9 +1444,9 @@ impl CudaDriver {
             return Ok(());
         }
         // SAFETY: Caller guarantees valid device buffer and stream lifetime.
-        check_cu("cuMemsetD8Async", unsafe {
+        check_cu("cuMemsetD8Async", other_work(stream, || unsafe {
             (self.cu_memset_d8_async)(dst_device, value, count, stream)
-        })
+        }))
     }
 
     /// Load a pure-device `.fatbin` module from disk via `cuModuleLoad`.
@@ -1562,7 +1588,7 @@ impl CudaDriver {
         kernel_params: *mut *mut c_void,
     ) -> Result<()> {
         // SAFETY: Caller guarantees kernel parameters, pointers, and stream lifetime.
-        check_cu("cuLaunchKernel", unsafe {
+        check_cu("cuLaunchKernel", other_work(stream, || unsafe {
             (self.cu_launch_kernel)(
                 func,
                 grid[0],
@@ -1576,7 +1602,7 @@ impl CudaDriver {
                 kernel_params,
                 std::ptr::null_mut(),
             )
-        })
+        }))
     }
 
     /// # Safety
@@ -1586,9 +1612,9 @@ impl CudaDriver {
         stream: CuStream,
     ) -> std::result::Result<(), (Error, bool)> {
         // SAFETY: Caller guarantees non-default idle stream.
-        let rc = unsafe {
+        let rc = other_work(stream, || unsafe {
             (self.cu_stream_begin_capture)(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
-        };
+        });
         if rc == 0 {
             Ok(())
         } else {
@@ -1615,7 +1641,7 @@ impl CudaDriver {
     ) -> std::result::Result<CuGraph, (Error, bool)> {
         let mut graph = std::ptr::null_mut();
         // SAFETY: Caller guarantees stream is actively capturing.
-        let rc = unsafe { (self.cu_stream_end_capture)(stream, &mut graph) };
+        let rc = other_work(stream, || unsafe { (self.cu_stream_end_capture)(stream, &mut graph) });
         if rc != 0 {
             let recoverable = !crate::cuda_errors::is_sticky_cu_result(rc);
             return Err((check_cu("cuStreamEndCapture", rc).unwrap_err(), recoverable));
@@ -1776,7 +1802,7 @@ impl CudaDriver {
     /// `exec` and `stream` must be valid, and all baked `varena` VMM addresses must be resident.
     pub unsafe fn graph_launch(&self, exec: CuGraphExec, stream: CuStream) -> Result<()> {
         // SAFETY: Caller guarantees resident stable VAs and live stream/graph handles.
-        check_cu("cuGraphLaunch", unsafe { (self.cu_graph_launch)(exec, stream) })
+        check_cu("cuGraphLaunch", other_work(stream, || unsafe { (self.cu_graph_launch)(exec, stream) }))
     }
 
     /// # Safety
@@ -3023,14 +3049,6 @@ impl CudaBlockGraphRuntime {
 
     pub fn context_handle(&self) -> ContextHandle {
         ContextHandle(self.context)
-    }
-
-    pub fn compute_stream(&self) -> CuStream {
-        self.compute_stream
-    }
-
-    pub fn copy_stream(&self) -> CuStream {
-        self.copy_stream
     }
 
     pub fn compute_stream_handle(&self) -> StreamHandle {
@@ -6847,9 +6865,9 @@ impl StrassenKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
-        check_cu("silu_bf16", unsafe {
-            (self.ew().silu_bf16)(x as *const c_void, out as *mut c_void, count, stream.raw())
-        })
+        check_cu("silu_bf16", stream.launch(self.ew().stream_tail, |stream| unsafe {
+            (self.ew().silu_bf16)(x as *const c_void, out as *mut c_void, count, stream)
+        }))
     }
 
     pub fn silu_f16(
@@ -6863,9 +6881,9 @@ impl StrassenKernelOps {
             Error::Unsupported("loaded sidecar does not export silu_f16".into())
         })?;
         // SAFETY: Caller supplies valid FP16 device buffers of `count` elements.
-        check_cu("silu_f16", unsafe {
-            func(x as *const c_void, out as *mut c_void, count, stream.raw())
-        })
+        check_cu("silu_f16", stream.launch(self.ew().stream_tail, |stream| unsafe {
+            func(x as *const c_void, out as *mut c_void, count, stream)
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8830,16 +8848,16 @@ impl StrassenKernelOps {
             ));
         };
         // SAFETY: Caller supplies valid device buffers matching `count`, `src_dtype`, and `dst_dtype`.
-        check_cu("cast", unsafe {
+        check_cu("cast", stream.launch(self.ew().stream_tail, |stream| unsafe {
             func(
                 src as *const c_void,
                 dst as *mut c_void,
                 count,
                 src_dtype,
                 dst_dtype,
-                stream.raw(),
+                stream,
             )
-        })
+        }))
     }
 
     /// General ND strided-to-contiguous copy (up to 6D, `elem_bytes` in `{1, 2, 4, 8}`).
@@ -9430,7 +9448,7 @@ impl StrassenKernelOps {
             ));
         };
         // SAFETY: Caller supplies valid FP32 device buffers `[m, top_k, hidden]`, `[m, top_k]`, `[m, hidden]`.
-        check_cu("strassen_moe_weighted_sum_f32", unsafe {
+        check_cu("strassen_moe_weighted_sum_f32", stream.launch(self.ew().stream_tail, |stream| unsafe {
             func(
                 expert_out as *const f32,
                 weights as *const f32,
@@ -9439,9 +9457,9 @@ impl StrassenKernelOps {
                 top_k,
                 hidden,
                 i32::from(accumulate),
-                stream.raw(),
+                stream,
             )
-        })
+        }))
     }
 
     /// Gives the experts in `ids` (rows of `top_k`, `ids_stride` apart) slots in `table`, and writes the slots in their
@@ -10946,14 +10964,14 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 buffers of `count` elements.
-        check_cu("silu_bf16", unsafe {
+        check_cu("silu_bf16", stream.launch(self.ew().stream_tail, |stream| unsafe {
             (self.ew().silu_bf16)(
                 x as *const c_void,
                 out as *mut c_void,
                 count as i64,
-                stream.raw(),
+                stream,
             )
-        })
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10990,15 +11008,15 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 buffers of `count` elements.
-        check_cu("add_bf16", unsafe {
+        check_cu("add_bf16", stream.launch(self.ew().stream_tail, |stream| unsafe {
             (self.cv().add_residual_bf16)(
                 dst as *mut c_void,
                 a as *const c_void,
                 b as *const c_void,
                 count as i64,
-                stream.raw(),
+                stream,
             )
-        })
+        }))
     }
 
     pub fn add_residual_f16(
@@ -11014,15 +11032,15 @@ impl StrassenConvVaeOps {
             .add_residual_f16
             .ok_or_else(|| Self::missing_sym("add_f16"))?;
         // SAFETY: Caller supplies valid FP16 buffers of `count` elements.
-        check_cu("add_f16", unsafe {
+        check_cu("add_f16", stream.launch(self.ew().stream_tail, |stream| unsafe {
             f(
                 dst as *mut c_void,
                 a as *const c_void,
                 b as *const c_void,
                 count as i64,
-                stream.raw(),
+                stream,
             )
-        })
+        }))
     }
 
     pub fn scale_bf16(
@@ -11034,15 +11052,15 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         // SAFETY: Caller supplies valid BF16 buffers of `count` elements.
-        check_cu("scale_bf16", unsafe {
+        check_cu("scale_bf16", stream.launch(self.ew().stream_tail, |stream| unsafe {
             (self.cv().scale_bf16)(
                 src as *const c_void,
                 dst as *mut c_void,
                 scale,
                 count as i64,
-                stream.raw(),
+                stream,
             )
-        })
+        }))
     }
 
     pub fn scale_f16(
@@ -11058,15 +11076,15 @@ impl StrassenConvVaeOps {
             .scale_f16
             .ok_or_else(|| Self::missing_sym("scale_f16"))?;
         // SAFETY: Caller supplies valid FP16 buffers of `count` elements.
-        check_cu("scale_f16", unsafe {
+        check_cu("scale_f16", stream.launch(self.ew().stream_tail, |stream| unsafe {
             f(
                 src as *const c_void,
                 dst as *mut c_void,
                 scale,
                 count as i64,
-                stream.raw(),
+                stream,
             )
-        })
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11153,7 +11171,7 @@ impl StrassenConvVaeOps {
     }
 
     // ------------------------------------------------------------------------
-    // Optional vision & strict-FP32 ops (BiRefNet BF16 + DAT2 FP32)
+    // Optional vision & strict-FP32 ops (BF16 + FP32)
     // ------------------------------------------------------------------------
 
     fn missing_sym(name: &str) -> Error {
@@ -11908,9 +11926,9 @@ impl StrassenConvVaeOps {
             }
         };
         // SAFETY: Caller supplies valid buffers of `count` elements matching `dtype`.
-        check_cu(name, unsafe {
-            f(src as *const c_void, dst as *mut c_void, op as c_int, param, count as i64, stream.raw())
-        })
+        check_cu(name, stream.launch(self.ew().stream_tail, |stream| unsafe {
+            f(src as *const c_void, dst as *mut c_void, op as c_int, param, count as i64, stream)
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12223,9 +12241,9 @@ impl StrassenConvVaeOps {
             }
         };
         // SAFETY: Caller supplies valid buffers of `count` elements matching `dtype`.
-        check_cu(name, unsafe {
-            f(a as *const c_void, b as *const c_void, out as *mut c_void, count as i64, stream.raw())
-        })
+        check_cu(name, stream.launch(self.ew().stream_tail, |stream| unsafe {
+            f(a as *const c_void, b as *const c_void, out as *mut c_void, count as i64, stream)
+        }))
     }
 
     pub fn l2_normalize_rows_f32(
@@ -12272,41 +12290,6 @@ impl StrassenConvVaeOps {
                 num_heads as c_int,
                 rows_per_head as c_int,
                 cols as c_int,
-                stream.raw(),
-            )
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn aim_gate_fuse_f32(
-        &self,
-        attened_blc: CuDevicePtr,
-        conv_nchw: CuDevicePtr,
-        c_map: CuDevicePtr,
-        s_map: CuDevicePtr,
-        out_blc: CuDevicePtr,
-        batch: usize,
-        channels: usize,
-        hw: usize,
-        swapped: bool,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let f = self
-            .cv()
-            .aim_gate_fuse_f32
-            .ok_or_else(|| Self::missing_sym("dat2_aim_gate_f32"))?;
-        // SAFETY: Caller supplies valid F32 device buffers sized for DAT2 AIM fusion.
-        check_cu("dat2_aim_gate_f32", unsafe {
-            f(
-                attened_blc as *const c_void,
-                conv_nchw as *const c_void,
-                c_map as *const c_void,
-                s_map as *const c_void,
-                out_blc as *mut c_void,
-                batch as c_int,
-                channels as c_int,
-                hw as i64,
-                c_int::from(swapped),
                 stream.raw(),
             )
         })
@@ -13074,7 +13057,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let g = self.require_ggml()?;
         // SAFETY: Caller supplies valid device buffers matching `x` (`x_type`) and padded `vy` (`block_q8_1`).
-        check_cu("strassen_ggml_quantize_q8_1", unsafe {
+        check_cu("strassen_ggml_quantize_q8_1", stream.launch(self.ew().stream_tail, |stream| unsafe {
             (g.quantize_q8_1)(
                 x as *const c_void,
                 x_type,
@@ -13087,9 +13070,9 @@ impl StrassenKernelOps {
                 ne1,
                 ne2,
                 ne3,
-                stream.raw(),
+                stream,
             )
-        })
+        }))
     }
 
     /// Fused RMSNorm (`F32` input, `F32`/`F16`/`BF16` weight, optional `+1.0` zero-center offset)
@@ -13192,7 +13175,7 @@ impl StrassenKernelOps {
         let g = self.require_ggml()?;
         let ids_ptr = ids.map_or(std::ptr::null(), |p| p as *const i32);
         // SAFETY: Caller supplies valid device buffers for `x`, optional `ids`, and padded `vy`.
-        check_cu("strassen_ggml_quantize_mmq_q8_1", unsafe {
+        check_cu("strassen_ggml_quantize_mmq_q8_1", stream.launch(self.ew().stream_tail, |stream| unsafe {
             (g.quantize_mmq_q8_1)(
                 x as *const c_void,
                 x_type,
@@ -13209,9 +13192,9 @@ impl StrassenKernelOps {
                 ne3,
                 i32::from(scatter_dedup),
                 n_expert_used,
-                stream.raw(),
+                stream,
             )
-        })
+        }))
     }
 
     /// Launch quantized matrix-vector multiply (`mmvq`) for dense decode or MoE `mul_mat_id`.
@@ -13250,7 +13233,7 @@ impl StrassenKernelOps {
             ids_stride: params.ids_stride,
         };
         // SAFETY: `desc` points to caller-validated device buffers matching its dimensions/strides.
-        check_cu("strassen_ggml_mmvq", unsafe { (g.mmvq)(&desc, stream.raw()) })
+        check_cu("strassen_ggml_mmvq", stream.launch(self.ew().stream_tail, |stream| unsafe { (g.mmvq)(&desc, stream) }))
     }
 
     /// Query required Stream-K fixup bytes, optimal tile width `j_best`, and activation tail padding
@@ -13466,14 +13449,14 @@ impl StrassenKernelOps {
     pub fn ggml_hc_pre_gated(&self, x: CuDevicePtr, gate: CuDevicePtr, dst: CuDevicePtr, dtype: i32, n_embd: i32, hc: i32, n_tokens: i32, scale: f32, stream: StreamHandle) -> Result<()> {
         let g = self.require_ggml()?;
         // SAFETY: Caller supplies valid F32/BF16 device buffers `[n_tokens, hc, n_embd]` (x, gate) and `[n_tokens, n_embd]` (dst).
-        check_cu("strassen_ggml_hc_pre_gated", unsafe { (g.hc_pre_gated)(x as _, gate as _, dst as _, dtype, n_embd, hc, n_tokens, scale, stream.raw()) })
+        check_cu("strassen_ggml_hc_pre_gated", stream.launch(self.ew().stream_tail, |stream| unsafe { (g.hc_pre_gated)(x as _, gate as _, dst as _, dtype, n_embd, hc, n_tokens, scale, stream) }))
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn ggml_hc_post_add(&self, block_out: CuDevicePtr, residual: CuDevicePtr, raw_inject: CuDevicePtr, dst: CuDevicePtr, dtype: i32, n_embd: i32, hc: i32, n_tokens: i32, gate_scale_out: f32, stream: StreamHandle) -> Result<()> {
         let g = self.require_ggml()?;
         // SAFETY: Caller supplies valid F32/BF16 device buffers `[n_tokens, n_embd]`, `[n_tokens, hc, n_embd]`, `[n_tokens, hc]`; `dst` may be `residual`.
-        check_cu("strassen_ggml_hc_post_add", unsafe { (g.hc_post_add)(block_out as _, residual as _, raw_inject as _, dst as _, dtype, n_embd, hc, n_tokens, gate_scale_out, stream.raw()) })
+        check_cu("strassen_ggml_hc_post_add", stream.launch(self.ew().stream_tail, |stream| unsafe { (g.hc_post_add)(block_out as _, residual as _, raw_inject as _, dst as _, dtype, n_embd, hc, n_tokens, gate_scale_out, stream) }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13557,9 +13540,9 @@ impl StrassenKernelOps {
         let g = self.require_ggml()?;
         let desc = params.to_abi();
         // SAFETY: `desc` points to caller-validated device buffers and workspace capacity.
-        check_cu("strassen_ggml_fattn_vec", unsafe {
-            (g.fattn_vec)(&desc, stream.raw())
-        })
+        check_cu("strassen_ggml_fattn_vec", stream.launch(self.ew().stream_tail, |stream| unsafe {
+            (g.fattn_vec)(&desc, stream)
+        }))
     }
 
     /// Launch Gated Delta Net step (recurrent decode or chunked Tensor Core MMA prefill).
@@ -13594,7 +13577,7 @@ impl StrassenKernelOps {
             allow_mma_prefill: i32::from(params.allow_mma_prefill),
         };
         // SAFETY: `desc` points to caller-validated FP32 device buffers.
-        check_cu("strassen_ggml_gdn", unsafe { (g.gdn)(&desc, stream.raw()) })
+        check_cu("strassen_ggml_gdn", stream.launch(self.ew().stream_tail, |stream| unsafe { (g.gdn)(&desc, stream) }))
     }
 
     /// Launch fused recurrent-state `ssm_conv_state` (d_conv == 4 + SiLU + ring-state update).
@@ -13630,9 +13613,9 @@ impl StrassenKernelOps {
             d_conv: params.d_conv,
         };
         // SAFETY: `desc` points to caller-validated FP32/I32 device buffers.
-        check_cu("strassen_ggml_ssm_conv_state", unsafe {
-            (g.ssm_conv_state)(&desc, stream.raw())
-        })
+        check_cu("strassen_ggml_ssm_conv_state", stream.launch(self.ew().stream_tail, |stream| unsafe {
+            (g.ssm_conv_state)(&desc, stream)
+        }))
     }
 
     /// Launch fused Top-K MoE router (`topk-moe`).
@@ -13657,9 +13640,9 @@ impl StrassenKernelOps {
             scale_val: params.scale_val,
         };
         // SAFETY: `desc` points to caller-validated device buffers matching `[n_rows, n_experts]`.
-        check_cu("strassen_ggml_topk_moe", unsafe {
-            (g.topk_moe)(&desc, stream.raw())
-        })
+        check_cu("strassen_ggml_topk_moe", stream.launch(self.ew().stream_tail, |stream| unsafe {
+            (g.topk_moe)(&desc, stream)
+        }))
     }
 
     /// The columns of the `k` largest values of each row, in no order. Of equal values the first ones win.
@@ -13691,6 +13674,55 @@ impl StrassenKernelOps {
         })
     }
 
+    /// `batch` rows, at most 8, times a dense `[rows, cols]` weight; the result is F32. `x` is F32, or BF16 like the weight. Types are `GgmlType`'s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_mul_mat_vec_f(
+        &self,
+        (weight, weight_type): (CuDevicePtr, i32),
+        (x, x_type): (CuDevicePtr, i32),
+        out: CuDevicePtr,
+        cols: i32,
+        rows: i32,
+        batch: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies `[rows, cols]` weights, `[batch, cols]` `x` and `[batch, rows]` F32 `out`.
+        check_cu("strassen_ggml_mul_mat_vec_f", stream.launch(self.ew().stream_tail, |stream| unsafe {
+            (g.mul_mat_vec_f)(
+                weight as _,
+                weight_type,
+                x as _,
+                x_type,
+                out as _,
+                cols,
+                rows,
+                batch,
+                stream,
+            )
+        }))
+    }
+
+    /// RMS norm over the last of `[batch, rows, cols]`, times an F32 weight of one row or one for each of `rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_rms_norm(
+        &self,
+        x: CuDevicePtr,
+        x_type: i32,
+        weight: Option<(CuDevicePtr, i32)>,
+        out: CuDevicePtr,
+        [batch, rows, cols]: [i32; 3],
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        let (weight, weight_rows) = weight.map_or((std::ptr::null(), 0), |(w, rows)| (w as *const f32, rows));
+        // SAFETY: Caller supplies `x` and `out` of that shape and type, and `[weight_rows, cols]` F32 weights.
+        check_cu("strassen_ggml_rms_norm", stream.launch(self.ew().stream_tail, |stream| unsafe {
+            (g.rms_norm)(x as _, x_type, weight, weight_rows, out as _, cols, rows, batch, eps, stream)
+        }))
+    }
+
     /// Launch quantized or dense embedding row gather (`get_rows`).
     #[allow(clippy::too_many_arguments)]
     pub fn ggml_get_rows(
@@ -13717,7 +13749,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         let g = self.require_ggml()?;
         // SAFETY: Caller supplies valid device buffers matching `src0_type`, `dst_type`, and strides.
-        check_cu("strassen_ggml_get_rows", unsafe {
+        check_cu("strassen_ggml_get_rows", stream.launch(self.ew().stream_tail, |stream| unsafe {
             (g.get_rows)(
                 src0 as *const c_void,
                 src0_type,
@@ -13737,9 +13769,9 @@ impl StrassenKernelOps {
                 nb1,
                 nb2,
                 nb3,
-                stream.raw(),
+                stream,
             )
-        })
+        }))
     }
 
     /// Launch RoPE / NeoX / M-RoPE / IM-RoPE / Vision RoPE (`rope`).
@@ -13785,7 +13817,7 @@ impl StrassenKernelOps {
             inplace: i32::from(params.inplace),
         };
         // SAFETY: `desc` points to caller-validated device buffers matching its strides and dtypes.
-        check_cu("strassen_ggml_rope", unsafe { (g.rope)(&desc, stream.raw()) })
+        check_cu("strassen_ggml_rope", stream.launch(self.ew().stream_tail, |stream| unsafe { (g.rope)(&desc, stream) }))
     }
 }
 

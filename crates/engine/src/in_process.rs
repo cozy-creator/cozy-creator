@@ -19,7 +19,7 @@ use ::api::{error::Error, machine as v1};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt as _};
 use platform::{
-    lock::{Held, Kind as LockKind, LockFile},
+    lock::{Held, LockFile},
     paths::Home,
     tail as logs,
 };
@@ -307,10 +307,7 @@ impl InProcessHost {
             let layout = grant.layout.clone();
             std::fs::create_dir_all(&layout.state)?;
             let agent_lock = LockFile::new(layout.state.join("agent.lock"));
-            let Some(agent_held) = agent_lock
-                .try_lock(LockKind::Exclusive)
-                .map_err(io::Error::other)?
-            else {
+            let Some(agent_held) = agent_lock.claim().map_err(io::Error::other)? else {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("another machine owns the root {}", layout.root.display()),
@@ -1289,7 +1286,7 @@ impl InProcessMachine {
             })?;
             if let Some(pool) = runs.service.pool() {
                 if let Err(error) = pool.close_project_namespace(&project) {
-                    tracing::warn!("a project whose folder is gone: its executors: {error}");
+                    tracing::warn!("a project whose folder is gone: its executors: {}", crate::private_io::kind(&error));
                 }
             }
             runs.purge_private_wasm_memo(&project);
@@ -1320,7 +1317,7 @@ impl InProcessMachine {
             for project in projects {
                 if let Some(pool) = runs.service.pool() {
                     pool.close_project_namespace(&project).map_err(|error| {
-                        tracing::warn!("a vault view a lock ended: its executors: {error}");
+                        tracing::warn!("a vault view a lock ended: its executors: {}", crate::private_io::kind(&error));
                         Error::conflict(
                             "private_storage_busy",
                             "the project's executors there didn't close; asked again",
@@ -2444,6 +2441,7 @@ mod tests {
     };
     use ::api::machine::capability::MlDsa65Keypair;
     use base64::Engine as _;
+    use platform::lock::Kind as LockKind;
 
     fn test_machine(dir: &Path) -> InProcessMachine {
         let root = dir.join("root");

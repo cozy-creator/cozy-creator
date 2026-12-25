@@ -314,6 +314,7 @@ pub(super) async fn publish(
 
     let client = api.machines.hubs.client(hub)?;
     let (already, uploaded_bytes) = send(&client, [&org, &name, &release], &blobs, &benchmarks).await?;
+    api.releases.forget(hub, &format!("{org}/{name}"));
     Ok(Published {
         package: format!("{org}/{name}"),
         release,
