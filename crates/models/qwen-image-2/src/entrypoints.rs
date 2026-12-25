@@ -450,9 +450,9 @@ enum Qwen2DenoiseOutcome<'r> {
     },
 }
 
-/// The picture from `latent` on. The planner decides how: the pass over prompt and references, and each step, are one
-/// computation where the card can hold it with all keys and values. Otherwise they run block by block, as does a picture
-/// that was paused so (`by_block`): its keys and values may be less exact.
+/// The picture from `latent` on. The pass over prompt and references, and each step, are one computation where the card
+/// can hold it with all keys and values. If there's no plan for that, or memory runs out in it, they run block by
+/// block, as does a picture that was paused so (`by_block`): its keys and values may be less exact.
 #[allow(clippy::too_many_arguments)]
 async fn denoise<'r>(
     req: &mut Request<'r>,
@@ -2477,6 +2477,69 @@ mod tests {
                 "qwen-image-2 (turbo={turbo}, by_block={by_block}) double pause+resume must be bit-exact"
             );
         }
+    }
+
+    #[test]
+    fn a_picture_that_has_no_room_as_a_whole_is_made_block_by_block() {
+        let (cfg, store) = make_tiny_qwen2_2layer_fixture();
+        let (side, sigmas) = (24_u32, [1.0_f64, 0.5, 0.0]);
+        let refs = (side * side) as usize;
+        let wave = |n: usize| (0..n).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect::<Vec<f32>>();
+        let mut pads = vec![true; refs / 4 + 2];
+        (pads[0], pads[refs / 4 + 1]) = (false, false);
+        let made = |limit: u64| {
+            let mut host = HostAuthorSession::open_for_cpu_test(Engine::cpu(SmArch::Sm89), Some(limit), Arc::clone(&store))
+                .unwrap()
+                .with_default_slot(DIT_SLOT);
+            let mut harness = LocalRunHarness::new();
+            harness.weights.insert_resource(VRAM_CAP_BYTES_RESOURCE_KEY, Arc::new(limit));
+            let (cfg, pads) = (cfg.clone(), pads.clone());
+            host.run_request(&mut harness.env(), 1, move |req| {
+                Box::pin(async move {
+                    let sampler = Sampler::new(
+                        SamplerKind::Euler,
+                        Grid::sigmas(sigmas.iter().map(|&s| s as f32).collect(), SigmaSpace::Flow)?,
+                        PredictionKind::Velocity,
+                    )?;
+                    let text = pads.len();
+                    let prompt = req.import(HostTensor::from_f32_as(&wave(text * 4), [1, text, 4], DType::Bf16)?).await?;
+                    let refs = req.import(HostTensor::from_f32_as(&wave(refs * 4), [1, refs, 4], DType::Bf16)?).await?;
+                    let latent = req.import(HostTensor::from_f32(&wave(16), [1, 4, 4])?).await?;
+                    let grids = [(side, side)];
+                    let joint =
+                        crate::build_joint_layout(text, (2, 2), &grids, Some(&pads), false, cfg.axes_dims_rope).unwrap();
+                    // In BF16 both ways make the same picture.
+                    let policy = Qwen2PrefixOptPolicy::for_profile(InferenceProfile::Exact);
+                    match denoise(
+                        req, &cfg, &joint, &prompt, Some(&refs), latent, &sigmas, &sampler, 0, None, &policy, false,
+                    )
+                    .await?
+                    {
+                        Qwen2DenoiseOutcome::Completed { latent, whole, .. } => {
+                            Ok((whole, req.readback(&latent).await?.to_f32()?))
+                        }
+                        Qwen2DenoiseOutcome::Paused { .. } => unreachable!(),
+                    }
+                })
+            })
+        };
+        // The least limit that has room for the whole.
+        let (mut too_little, mut enough) = (0, 64 << 20);
+        let (whole, picture) = made(enough).unwrap();
+        assert!(whole);
+        while enough - too_little > 1 {
+            let limit = (too_little + enough) / 2;
+            match made(limit) {
+                Ok((true, same)) => {
+                    assert_eq!(same, picture);
+                    enough = limit;
+                }
+                _ => too_little = limit,
+            }
+        }
+        let (whole, same) = made(too_little).unwrap_or_else(|err| panic!("at {too_little} bytes: {err}"));
+        assert!(!whole);
+        assert_eq!(same, picture);
     }
 
     #[test]
