@@ -210,7 +210,7 @@ impl NativeScorerArgs {
     }
 }
 
-/// Shared Markdown + JSON output file paths for `compare`, `null-control`, and `trajectory`.
+/// Shared Markdown + JSON output file paths for `compare`.
 #[derive(Debug, Args)]
 pub(crate) struct ReportOutArgs {
     /// Optional output path for Markdown report.

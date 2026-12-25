@@ -28,25 +28,25 @@ use crate::metrics::face_id::{
     FaceIdScorer, FaceIdStatus, NativeFaceIdScorer, discover_face_id_weights,
 };
 use crate::metrics::similarity::{
-    ColorHistogramScorer, SubjectSimilarityScorer, compute_set_diversity, cosine_similarity_f64,
-    dhash_64, perceptual_hash_similarity, rgb_histogram_similarity,
+    ColorHistogramScorer, DiversityAccumulator, SubjectSimilarityScorer, cosine_similarity_f64,
+    dhash_64, rgb_histogram_similarity,
 };
 use crate::metrics::ssim::{
     CopyPasteConfig, compute_copy_paste_report, compute_image_signal_stats, compute_ms_ssim_luma,
     compute_psnr, compute_ssim_luma, compute_ssim_rgb, edge_preservation_diff,
 };
 use crate::metrics::video::{
-    AudioQualityMetrics, SILENCE_DBFS_FLOOR, VideoEvalConfig, compute_audio_metrics,
-    compute_video_face_id_consistency, compute_video_frame_metrics, render_filmstrip,
+    AudioQualityMetrics, SILENCE_DBFS_FLOOR, VideoEvalConfig, compute_audio_metrics_with_channels,
+    compute_video_face_id_report_multi_ref, compute_video_frame_metrics, render_filmstrip,
     save_filmstrip_png,
 };
 use crate::metrics::vlm_judge::{
     VieScore, VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmJudgeBackend, VlmRequest,
-    build_viescore_prompt, parse_viescore_response, strip_think_blocks,
+    build_viescore_prompt_with_refs, parse_viescore_response, strip_think_blocks,
 };
 use crate::report::{
     EvalReport, load_json_report, render_comparison_markdown, render_markdown_scorecard,
-    render_null_control_markdown, render_trajectory_markdown, save_json_report,
+    save_json_report,
 };
 use crate::runner::{
     CheckpointTarget, RunStatus, RunnerConfig, build_cozy_command, build_request_payload,
@@ -55,9 +55,8 @@ use crate::runner::{
 };
 use crate::sheet::{ContactSheetConfig, generate_all_contact_sheets};
 use crate::validity::{
-    CheckpointPoint, ComparisonConfig, EvalProtocol, EvalSeries, FailureFlag, GateThresholds,
-    ItemEvalScore, MetricStats, Verdict, aggregate_report, analyze_trajectory, compare_reports,
-    evaluate_gate, measure_null_control, validate_lane_for_changes,
+    ComparisonConfig, EvalProtocol, FailureFlag, GateThresholds, ItemEvalScore, MetricStats, Verdict,
+    aggregate_report, compare_reports, evaluate_gate, validate_lane_for_changes,
 };
 use crate::EvalError;
 
@@ -113,6 +112,26 @@ fn make_face(cx: f32, cy: f32, w: f32, h: f32, score: f32) -> DetectedFace {
             [x1 + 0.66 * w, y1 + 0.76 * h],
         ],
     }
+}
+
+fn judge_one<B: VlmJudgeBackend>(
+    judge: &VieScoreJudge<B>,
+    item: &EvalItem,
+    media: VlmBatchMedia<'_>,
+    references: Vec<&RgbImage>,
+) -> VieScore {
+    judge.judge_batch_results_with_components(&[VlmBatchItem { item, media, references }]).unwrap().remove(0).unwrap().0
+}
+
+/// Audio metrics of mono samples.
+fn compute_audio_metrics(
+    samples: &[f32],
+    sample_rate: u32,
+    video_duration_s: Option<f64>,
+    probed_audio_duration_s: Option<f64>,
+    cfg: &VideoEvalConfig,
+) -> AudioQualityMetrics {
+    compute_audio_metrics_with_channels(samples, sample_rate, 1, video_duration_s, probed_audio_duration_s, cfg)
 }
 
 struct ScriptedDetector {
@@ -853,7 +872,7 @@ fn runner_drains_large_stdout_and_stderr_without_pipe_deadlock_and_guards_missin
 }
 
 // ============================================================================
-// 3. SSIM, MS-SSIM, Verbatim-Copy Detector & MetricRegistry Lane Tests
+// 3. SSIM, MS-SSIM, Verbatim-Copy Detector & Lane Tests
 // ============================================================================
 
 #[test]
@@ -1034,24 +1053,24 @@ fn viescore_rubrics_think_stripping_json_parsing_and_mock_backend() {
         parent_ids: Vec::new(),
         expected: Some("yes".to_owned()),
     });
-    let p_t2i = build_viescore_prompt(&t2i);
+    let p_t2i = build_viescore_prompt_with_refs(&t2i, 0);
     assert!(p_t2i.contains("Are there three small yellow boxes?"));
     assert!(p_t2i.contains("VIEScore rubric"));
 
     let ref_item = &suite.items[1];
-    let p_ref = build_viescore_prompt(ref_item);
+    let p_ref = build_viescore_prompt_with_refs(ref_item, 1);
     assert!(p_ref.contains("CRITICAL FAILURE RULE"));
     assert!(p_ref.contains("Image 1: The INPUT REFERENCE"));
 
     let edit_item = &suite.items[2];
-    let p_edit = build_viescore_prompt(edit_item);
+    let p_edit = build_viescore_prompt_with_refs(edit_item, 1);
     assert!(p_edit.contains("Image 2: The EDITED output"));
 
     let video_item = EvalItem {
         track: EvalTrack::VideoGeneration,
         ..t2i.clone()
     };
-    assert!(build_viescore_prompt(&video_item).contains("video-generation evaluator"));
+    assert!(build_viescore_prompt_with_refs(&video_item, 0).contains("video-generation evaluator"));
 
     // 2. `<think>...</think>` stripping (even with fake braces inside `<think>`!)
     let raw_think = "<think>Let me analyze {not: valid json} carefully... SC=2? No, looks great.</think>\n\
@@ -1089,7 +1108,7 @@ fn viescore_rubrics_think_stripping_json_parsing_and_mock_backend() {
     let judge = VieScoreJudge::new(mock);
     let img1 = gradient_image(64, 64, 1);
     let img2 = gradient_image(64, 64, 50);
-    let score = judge.judge_item(ref_item, &img2, Some(&img1)).unwrap();
+    let score = judge_one(&judge, ref_item, VlmBatchMedia::Image(&img2), vec![&img1]);
     assert_eq!(score.sc, 8.5);
     assert_eq!(score.pq, Some(9.0));
 }
@@ -1112,24 +1131,30 @@ fn similarity_metrics_and_mode_collapse_diversity_detection() {
 
     assert!((rgb_histogram_similarity(&a, &a, 32) - 1.0).abs() < 1e-9);
     assert_eq!(dhash_64(&a).unwrap(), dhash_64(&a).unwrap());
-    assert!((perceptual_hash_similarity(&a, &a).unwrap() - 1.0).abs() < 1e-9);
 
     let scorer = ColorHistogramScorer::default();
     assert!((scorer.score_subject_pair(&a, &a).unwrap() - 1.0).abs() < 1e-4);
 
     // Identical images -> mode collapse suspected!
-    let collapsed = compute_set_diversity(&[&a, &a, &a]).unwrap();
+    let diversity = |images: [&RgbImage; 3]| {
+        let mut set = DiversityAccumulator::default();
+        for image in images {
+            set.observe(image).unwrap();
+        }
+        set.report()
+    };
+    let collapsed = diversity([&a, &a, &a]);
     assert!(collapsed.mode_collapse_suspected);
     assert!(collapsed.diversity_score < 0.01);
 
     // Visually distinct images -> healthy diversity!
-    let diverse = compute_set_diversity(&[&a, &b, &c]).unwrap();
+    let diverse = diversity([&a, &b, &c]);
     assert!(!diverse.mode_collapse_suspected);
     assert!(diverse.diversity_score > 0.25);
 }
 
 // ============================================================================
-// 7. Validity Gating, Null Controls, Regression Compare & Trajectory Tests
+// 7. Validity Gating & Regression Compare Tests
 // ============================================================================
 
 fn make_scored_item(
@@ -1191,7 +1216,7 @@ fn make_scored_item(
 }
 
 #[test]
-fn validity_gating_null_controls_regression_compare_and_training_trajectory() {
+fn validity_gating_and_regression_compare() {
     // Lane refusal on trajectory-perturbing changes
     assert!(validate_lane_for_changes(EvalLane::PairedParity, &[ChangeKind::PostLatent]).is_ok());
     assert!(matches!(
@@ -1239,30 +1264,12 @@ fn validity_gating_null_controls_regression_compare_and_training_trajectory() {
     let thresholds = GateThresholds::default();
 
     let base_agg = aggregate_report(&base_items, &models, &BTreeMap::new());
-    let base_gate = evaluate_gate(&p_base, &base_agg, &thresholds, None).unwrap();
+    let base_gate = evaluate_gate(&p_base, &base_agg, &thresholds).unwrap();
     assert_eq!(base_gate.verdict, Verdict::Pass);
 
     let cand_agg = aggregate_report(&cand_items, &models, &BTreeMap::new());
-    let cand_gate = evaluate_gate(&p_base, &cand_agg, &thresholds, None).unwrap();
+    let cand_gate = evaluate_gate(&p_base, &cand_agg, &thresholds).unwrap();
     assert_eq!(cand_gate.verdict, Verdict::Fail);
-
-    // Null control caps verdict at INDETERMINATE when zero-change noise exceeds budget
-    let nc_proto = EvalProtocol::new("suite_v1", EvalLane::QualityBenchmark, vec![ChangeKind::SeedOnly], 42);
-    let nc = measure_null_control(&base_items, &cand_items, &nc_proto, 0.5, 0.05).unwrap();
-    assert!(nc.disregarded_checks.contains(&"vlm_overall".to_owned()));
-    let capped_gate = evaluate_gate(&p_base, &base_agg, &thresholds, Some(&nc)).unwrap();
-    assert_eq!(capped_gate.verdict, Verdict::Indeterminate);
-
-    // Empty null control (0 matched items) MUST cap verdict at INDETERMINATE (never vacuous PASS)
-    let empty_nc = measure_null_control(&[], &[], &nc_proto, 0.5, 0.05).unwrap();
-    assert_eq!(empty_nc.sample_count, 0);
-    let empty_nc_gate = evaluate_gate(&p_base, &base_agg, &thresholds, Some(&empty_nc)).unwrap();
-    assert_eq!(empty_nc_gate.verdict, Verdict::Indeterminate);
-
-    // Non-finite (NaN) null-control score MUST be refused explicitly
-    let mut nan_items = base_items.clone();
-    nan_items[0].vlm.as_mut().unwrap().overall = f64::NAN;
-    assert!(measure_null_control(&base_items, &nan_items, &nc_proto, 0.5, 0.05).is_err());
 
     // Baseline vs candidate report comparison + protocol drift warning + JSON persistence + Markdown rendering
     let base_report = EvalReport::build(
@@ -1309,68 +1316,6 @@ fn validity_gating_null_controls_regression_compare_and_training_trajectory() {
     let md_cmp = render_comparison_markdown(&cmp);
     assert!(md_cmp.contains("Regressions"));
     assert!(md_cmp.contains("FAIL") || md_cmp.contains("Fail"));
-
-    // Multi-checkpoint fine-tuning / LoRA trajectory analysis (Pareto + overfitting + mode collapse)
-    let series = EvalSeries {
-        series_name: "character-lora-v1".to_owned(),
-        checkpoints: vec![
-            CheckpointPoint {
-                label: "base".to_owned(),
-                step: 0,
-                identity_score: Some(0.55),
-                adherence_sc: Some(8.6),
-                overall_o: Some(8.65),
-                diversity_score: Some(0.48),
-                copy_paste_flags: 0,
-                pass_rate: 1.0,
-            },
-            CheckpointPoint {
-                label: "step_500".to_owned(),
-                step: 500,
-                identity_score: Some(0.76),
-                adherence_sc: Some(8.4),
-                overall_o: Some(8.55),
-                diversity_score: Some(0.44),
-                copy_paste_flags: 0,
-                pass_rate: 1.0,
-            },
-            CheckpointPoint {
-                label: "step_1000".to_owned(),
-                step: 1000,
-                identity_score: Some(0.86),
-                adherence_sc: Some(8.3),
-                overall_o: Some(8.55),
-                diversity_score: Some(0.41),
-                copy_paste_flags: 0,
-                pass_rate: 1.0,
-            },
-            CheckpointPoint {
-                label: "step_2000_overfit".to_owned(),
-                step: 2000,
-                identity_score: Some(0.92),
-                adherence_sc: Some(6.2),
-                overall_o: Some(7.09),
-                diversity_score: Some(0.09),
-                copy_paste_flags: 2,
-                pass_rate: 0.5,
-            },
-        ],
-    };
-    let traj = analyze_trajectory(&series);
-    assert!(traj.pareto_frontier.contains(&"step_1000".to_owned()));
-    assert_eq!(traj.recommended_checkpoint.as_deref(), Some("step_1000"));
-    assert!(traj
-        .alerts
-        .iter()
-        .any(|a| a.checkpoint == "step_2000_overfit" && a.kind == "overfitting_adherence_drop"));
-    assert!(traj
-        .alerts
-        .iter()
-        .any(|a| a.checkpoint == "step_2000_overfit" && a.kind == "mode_collapse_diversity"));
-
-    let traj_md = render_trajectory_markdown(&traj);
-    assert!(traj_md.contains("Recommended Checkpoint:** `step_1000`"));
-    assert!(traj_md.contains("Overfitting & Mode-Collapse Alerts"));
 }
 
 // ============================================================================
@@ -1487,7 +1432,7 @@ fn markdown_table_escapes_pipes_and_newlines_cleanly() {
     });
     let models = vec!["mod|pipe\nname".to_owned()];
     let agg = aggregate_report(&[row.clone()], &models, &BTreeMap::new());
-    let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+    let gate = evaluate_gate(&proto, &agg, &GateThresholds::default()).unwrap();
     let report = EvalReport::build(proto, models, vec![EvalTrack::ReferenceIdentity], agg, gate, vec![row]).unwrap();
     let md = render_markdown_scorecard(&report);
     assert!(md.contains("mod\\|pipe name"));
@@ -1898,7 +1843,7 @@ fn required_audio_survives_judge_rescoring_and_distinguishes_missing_evidence() 
     assert_eq!(agg["av"].pass_rate, 0.95);
     let protocol = EvalProtocol::new("av", EvalLane::QualityBenchmark, vec![ChangeKind::NewWeights], 42);
     assert_eq!(
-        evaluate_gate(&protocol, &agg, &thresholds, None).unwrap().verdict,
+        evaluate_gate(&protocol, &agg, &thresholds).unwrap().verdict,
         Verdict::Fail
     );
     row.expect_audio = false;
@@ -2094,12 +2039,12 @@ fn filmstrip_rendering_vlm_judge_and_video_contact_sheet() {
     assert_eq!(dw as usize, auto_strip.width);
     assert_eq!(dh as usize, auto_strip.height);
 
-    // VieScoreJudge::judge_video_frames sends the filmstrip to the VLM backend
+    // The judge gets the filmstrip of the keyframes
     let mock = MockVlmBackend::new(
         r#"{"SC": 8.5, "PQ": 8.0, "copy_paste_detected": false, "rationale": "Smooth liquid pouring physics across all frames."}"#,
     );
     let judge = VieScoreJudge::new(mock);
-    let score = judge.judge_video_frames(video_item, &frames, None).unwrap();
+    let score = judge_one(&judge, video_item, VlmBatchMedia::VideoFrames(&frames), vec![]);
     assert_eq!(score.sc, 8.5);
     assert_eq!(score.pq, Some(8.0));
     assert_eq!(score.overall, 8.5);
@@ -2477,14 +2422,14 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
     );
     let models = vec!["ltx-2.5".to_owned()];
     let agg = aggregate_report(std::slice::from_ref(&row), &models, &BTreeMap::new());
-    let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+    let gate = evaluate_gate(&proto, &agg, &GateThresholds::default()).unwrap();
     let report = EvalReport::build(
-        proto.clone(),
+        proto,
         models,
         vec![EvalTrack::VideoGeneration],
         agg,
         gate,
-        vec![row.clone()],
+        vec![row],
     )
     .unwrap();
     let md = render_markdown_scorecard(&report);
@@ -2492,20 +2437,6 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
     assert!(md.contains("Audio RMS (dBFS)"), "missing audio column:\n{md}");
     assert!(md.contains("-14.2"), "missing audio RMS value:\n{md}");
     assert!(md.contains("T-SSIM"), "missing temporal SSIM column:\n{md}");
-
-    let mut nc_proto = proto;
-    nc_proto.changes = vec![ChangeKind::SeedOnly];
-    let nc = measure_null_control(
-        std::slice::from_ref(&row),
-        std::slice::from_ref(&row),
-        &nc_proto,
-        0.5,
-        0.05,
-    )
-    .unwrap();
-    let nc_md = render_null_control_markdown(&nc, 0.5, 0.05);
-    assert!(nc_md.contains("TRANSFERABLE"));
-    assert!(nc_md.contains("vlm_overall"));
 }
 
 #[test]
@@ -2535,7 +2466,9 @@ fn face_id_weight_discovery_and_video_keyframe_consistency() {
     let scorer = FaceIdScorer::new(detector, embedder);
 
     let frames = vec![gradient_image(128, 128, 10); 4];
-    let sim = compute_video_face_id_consistency(&frames, None, &scorer).unwrap();
+    let sim = compute_video_face_id_report_multi_ref(&frames, &[], &scorer)
+        .coverage_weighted_similarity
+        .unwrap();
     assert!(
         sim > 0.99,
         "identical portrait keyframes must have FaceID consistency ~1.0, got {sim}"
@@ -2982,7 +2915,7 @@ fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency()
         );
         let models = vec!["ltx-2.5".to_owned()];
         let agg = aggregate_report(std::slice::from_ref(&row), &models, &BTreeMap::new());
-        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default()).unwrap();
         EvalReport::build(
             proto,
             models,
@@ -3043,9 +2976,7 @@ fn clip_cosine_and_l2_normalize_math_and_bounds() {
 
 #[test]
 fn clip_config_validation_and_preprocessing_bounds() {
-    assert!(ClipVisionConfig::openai_vit_b_32().validate().is_ok());
     assert!(ClipVisionConfig::openai_vit_l_14().validate().is_ok());
-    assert!(ClipVisionConfig::openclip_vit_h_14().validate().is_ok());
 
     let mut bad_v = ClipVisionConfig::tiny_test();
     bad_v.patch_size = 7; // does not divide image_size=16
@@ -3257,7 +3188,7 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
         42,
     );
     proto.clip_backend = scorer.backend_label().to_owned();
-    let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+    let gate = evaluate_gate(&proto, &agg, &GateThresholds::default()).unwrap();
     let report = EvalReport::build(
         proto,
         models,
@@ -3349,7 +3280,7 @@ fn http_vlm_judge_posts_chat_completion_to_external_server() {
 }
 
 #[test]
-fn judge_batch_results_isolates_per_item_parse_failures_with_item_context() {
+fn judge_batch_isolates_per_item_parse_failures_with_item_context() {
     struct BatchScriptedBackend(Vec<String>);
     impl VlmJudgeBackend for BatchScriptedBackend {
         fn name(&self) -> &str {
@@ -3376,9 +3307,9 @@ fn judge_batch_results_isolates_per_item_parse_failures_with_item_context() {
         VlmBatchItem { item: &suite.items[2], media: VlmBatchMedia::Image(&img), references: vec![] },
     ];
 
-    let results = judge.judge_batch_results(&batch).unwrap();
+    let results = judge.judge_batch_results_with_components(&batch).unwrap();
     assert_eq!(results.len(), 3);
-    assert_eq!(results[0].as_ref().unwrap().sc, 9.0);
+    assert_eq!(results[0].as_ref().unwrap().0.sc, 9.0);
     let err_msg = results[1].as_ref().unwrap_err().to_string();
     assert!(err_msg.contains("batch[1]"), "expected batch index in error: {err_msg}");
     assert!(
@@ -3386,8 +3317,8 @@ fn judge_batch_results_isolates_per_item_parse_failures_with_item_context() {
         "expected item id `{}` in error: {err_msg}",
         suite.items[1].id
     );
-    assert_eq!(results[2].as_ref().unwrap().sc, 7.5);
-    assert_eq!(results[2].as_ref().unwrap().rationale, "ok 2");
+    assert_eq!(results[2].as_ref().unwrap().0.sc, 7.5);
+    assert_eq!(results[2].as_ref().unwrap().0.rationale, "ok 2");
 }
 
 #[test]
@@ -3502,7 +3433,7 @@ fn compare_reports_tracks_clip_backend_drift_deltas_and_video_clip_columns() {
         proto.clip_backend = clip_backend.to_owned();
         let models = vec!["ltx-2.5".to_owned()];
         let agg = aggregate_report(&[row.clone()], &models, &BTreeMap::new());
-        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default()).unwrap();
         EvalReport::build(proto, models, vec![EvalTrack::VideoGeneration], agg, gate, vec![row])
             .unwrap()
     };
@@ -3742,8 +3673,9 @@ fn arena_position_swap_bias_detection_bradley_terry_elo_and_security() {
 #[test]
 fn frontier_vlm_presets_and_pickscore_calculation_and_aggregation() {
     use crate::metrics::vlm_judge::{
-        PairwiseChoice, VlmRubricPreset, build_pairwise_prompt, build_vlm_aesthetic_rubric_prompt,
-        build_vlm_reward_rubric_prompt, parse_pairwise_verdict,
+        PairwiseChoice, VlmRubricPreset, build_pairwise_prompt_with_refs,
+        build_vlm_aesthetic_rubric_prompt_with_refs, build_vlm_reward_rubric_prompt_with_refs,
+        parse_pairwise_verdict,
         parse_rubric_response_with_components, parse_vlm_aesthetic_rubric_response,
         parse_vlm_reward_rubric_response,
     };
@@ -3764,7 +3696,7 @@ fn frontier_vlm_presets_and_pickscore_calculation_and_aggregation() {
     assert!("invalid-preset".parse::<VlmRubricPreset>().is_err());
 
     let item = &sample_image_suite().items[0];
-    let ur_prompt = build_vlm_reward_rubric_prompt(item);
+    let ur_prompt = build_vlm_reward_rubric_prompt_with_refs(item, 0);
     assert!(ur_prompt.contains("multi-dimensional VLM quality rubric"));
     assert!(ur_prompt.contains("alignment") && ur_prompt.contains("coherence") && ur_prompt.contains("style"));
 
@@ -3784,7 +3716,7 @@ fn frontier_vlm_presets_and_pickscore_calculation_and_aggregation() {
     assert_eq!(ur_vie.overall, 8.6);
     assert_eq!(ur_comps["vlm_reward_rubric.style"], 8.0);
 
-    let hps_prompt = build_vlm_aesthetic_rubric_prompt(item);
+    let hps_prompt = build_vlm_aesthetic_rubric_prompt_with_refs(item, 0);
     assert!(hps_prompt.contains("VLM aesthetic and human-preference rubric"));
     assert!(hps_prompt.contains("preference_score") && hps_prompt.contains("artifact_free"));
     let hps_raw = r#"{"preference_score": 8.8, "aesthetic": 9.0, "alignment": 8.5, "artifact_free": 9.5, "copy_paste_detected": false, "rationale": "Publication quality."}"#;
@@ -3799,7 +3731,7 @@ fn frontier_vlm_presets_and_pickscore_calculation_and_aggregation() {
     assert_eq!(hps_comps["vlm_aesthetic_rubric.preference_score"], 8.8);
 
     // Pairwise verdict parsing
-    let pw_prompt = build_pairwise_prompt(item, VlmRubricPreset::VlmRewardRubric, false, false);
+    let pw_prompt = build_pairwise_prompt_with_refs(item, VlmRubricPreset::VlmRewardRubric, 0, false);
     assert!(pw_prompt.contains("Image 1") && pw_prompt.contains("Image 2"));
     assert_eq!(
         parse_pairwise_verdict(r#"{"winner": 1, "rationale": "better"}"#)
@@ -3833,8 +3765,8 @@ fn frontier_vlm_presets_and_pickscore_calculation_and_aggregation() {
         vec![ChangeKind::NewWeights],
         42,
     );
-    let gate_b = evaluate_gate(&proto, &agg_b, &GateThresholds::default(), None).unwrap();
-    let gate_c = evaluate_gate(&proto, &agg_c, &GateThresholds::default(), None).unwrap();
+    let gate_b = evaluate_gate(&proto, &agg_b, &GateThresholds::default()).unwrap();
+    let gate_c = evaluate_gate(&proto, &agg_c, &GateThresholds::default()).unwrap();
     let rep_b = EvalReport::build(
         proto.clone(),
         models.clone(),
@@ -3962,28 +3894,20 @@ fn dpg_bench_dependency_graph_propagation_cycle_safety_and_vqa_fallback() {
 #[test]
 fn ocr_levenshtein_unicode_quoted_extraction_and_word_accuracy() {
     use crate::protocols::{
-        effective_expected_text, extract_quoted_text, levenshtein_distance,
-        normalized_levenshtein_similarity, score_ocr_targets,
+        effective_expected_text, extract_quoted_text, levenshtein_distance, normalize_ocr_text,
+        score_ocr_targets,
     };
 
     // Exact match + case/whitespace normalization
     assert_eq!(levenshtein_distance("hello", "hello"), 0);
-    assert_eq!(normalized_levenshtein_similarity("OPEN  24 HOURS", "open 24 hours"), 1.0);
+    assert_eq!(normalize_ocr_text("OPEN  24 HOURS"), normalize_ocr_text("open 24 hours"));
 
     // 1-char typo
     assert_eq!(levenshtein_distance("open 24 hours", "open 24 hourz"), 1);
-    let sim = normalized_levenshtein_similarity("OPEN 24 HOURS", "OPEN 24 HOURZ");
-    assert!((sim - (1.0 - 1.0 / 13.0)).abs() < 1e-3, "got {sim}");
-
-    // Empty cases
-    assert_eq!(normalized_levenshtein_similarity("", ""), 1.0);
-    assert_eq!(normalized_levenshtein_similarity("HELLO", ""), 0.0);
 
     // Unicode
-    assert_eq!(normalized_levenshtein_similarity("CAFÉ 東京", "café   東京"), 1.0);
+    assert_eq!(normalize_ocr_text("CAFÉ 東京"), normalize_ocr_text("café   東京"));
     assert_eq!(levenshtein_distance("café 東京", "cafe 東京"), 1);
-    let uni_sim = normalized_levenshtein_similarity("CAFÉ 東京", "cafe 東京");
-    assert!((uni_sim - (1.0 - 1.0 / 7.0)).abs() < 1e-3, "got {uni_sim}");
 
     // Quoted string extraction ignores contractions
     let extracted = extract_quoted_text(
@@ -4153,7 +4077,7 @@ fn geneval_gedit_vbench2_aggregators_and_scorecard_protocol_sections() {
         42,
     );
     let agg = aggregate_report(&rows, &models, &BTreeMap::new());
-    let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+    let gate = evaluate_gate(&proto, &agg, &GateThresholds::default()).unwrap();
     let report = EvalReport::build(
         proto,
         models,
@@ -4447,7 +4371,7 @@ fn v2_adversarial_fixes_dpg_ocr_gedit_arena_and_preset_drift() {
         proto.vlm_preset = preset.to_owned();
         let models = vec!["m1".to_owned()];
         let agg = aggregate_report(std::slice::from_ref(&row), &models, &BTreeMap::new());
-        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default()).unwrap();
         EvalReport::build(proto, models, vec![EvalTrack::TextToImage], agg, gate, vec![row])
             .unwrap()
     };
@@ -4897,7 +4821,7 @@ fn native_strassen_dinov2_safetensors_standard_registers_swiglu_and_interp_round
         proto.dinov2_backend = backend.to_owned();
         let models = vec!["m1".to_owned()];
         let agg = aggregate_report(std::slice::from_ref(&row), &models, &BTreeMap::new());
-        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default()).unwrap();
         EvalReport::build(
             proto,
             models,
@@ -5179,7 +5103,7 @@ fn multi_ref_vlm_judge_scene_reference_rule_and_sc_only_parsing() {
     assert!(pw_multi.contains("Image 5 (CANDIDATE B"));
     assert!(pw_multi.contains("ANTI-BIAS PROTOCOL"));
 
-    // 4. VieScoreJudge::judge_item_with_refs forwards ALL 3 references + 1 output = 4 images
+    // 4. The judge forwards ALL 3 references + 1 output = 4 images
     //    and parses SC-only JSON (pq = None, overall = sc)
     let backend = CaptureVlmBackend {
         captured: Mutex::new(Vec::new()),
@@ -5190,9 +5114,7 @@ fn multi_ref_vlm_judge_scene_reference_rule_and_sc_only_parsing() {
     let r2 = gradient_image(32, 32, 20);
     let r3 = gradient_image(32, 32, 40);
     let out = gradient_image(32, 32, 80);
-    let score = judge
-        .judge_item_with_refs(&scene_ref_item, &out, &[&r1, &r2, &r3])
-        .unwrap();
+    let score = judge_one(&judge, &scene_ref_item, VlmBatchMedia::Image(&out), vec![&r1, &r2, &r3]);
     assert_eq!(score.sc, 8.5);
     assert_eq!(score.pq, None);
     assert_eq!(score.overall, 8.5);
@@ -5612,7 +5534,7 @@ fn compare_requires_matching_samples_with_no_duplicates() {
             .collect();
         let models = vec!["sdxl".to_owned()];
         let agg = aggregate_report(&rows, &models, &BTreeMap::new());
-        let gate = evaluate_gate(&protocol, &agg, &GateThresholds::default(), None).unwrap();
+        let gate = evaluate_gate(&protocol, &agg, &GateThresholds::default()).unwrap();
         EvalReport::build(protocol, models, vec![EvalTrack::TextToImage], agg, gate, rows).unwrap()
     };
     let base = report(&["a", "b"]);
@@ -5779,8 +5701,8 @@ fn ev020_compare_flags_vanished_metrics_and_dropped_models_and_score_flags_froze
     let models = vec!["sdxl".to_owned()];
     let base_agg = aggregate_report(&[base_row.clone()], &models, &BTreeMap::new());
     let cand_agg = aggregate_report(&[cand_row], &models, &BTreeMap::new());
-    let base_gate = evaluate_gate(&proto, &base_agg, &GateThresholds::default(), None).unwrap();
-    let cand_gate = evaluate_gate(&proto, &cand_agg, &GateThresholds::default(), None).unwrap();
+    let base_gate = evaluate_gate(&proto, &base_agg, &GateThresholds::default()).unwrap();
+    let cand_gate = evaluate_gate(&proto, &cand_agg, &GateThresholds::default()).unwrap();
     let base_rep = EvalReport::build(proto.clone(), models.clone(), vec![EvalTrack::TextToImage], base_agg, base_gate, vec![base_row.clone()]).unwrap();
     let cand_rep = EvalReport::build(proto.clone(), models.clone(), vec![EvalTrack::TextToImage], cand_agg, cand_gate, vec![make_scored_item("sdxl", EvalTrack::TextToImage, "i1", 8.5, 8.5, None, false)]).unwrap();
     // Force candidate aggregate vlm_overall to None to simulate vanished metric
@@ -5798,7 +5720,7 @@ fn ev020_compare_flags_vanished_metrics_and_dropped_models_and_score_flags_froze
     let base_row_2 = make_scored_item("flux-2", EvalTrack::TextToImage, "i1", 8.5, 8.5, None, false);
     let two_models = vec!["sdxl".to_owned(), "flux-2".to_owned()];
     let base_agg_2 = aggregate_report(&[base_row.clone(), base_row_2.clone()], &two_models, &BTreeMap::new());
-    let base_gate_2 = evaluate_gate(&proto, &base_agg_2, &GateThresholds::default(), None).unwrap();
+    let base_gate_2 = evaluate_gate(&proto, &base_agg_2, &GateThresholds::default()).unwrap();
     let base_rep_2 = EvalReport::build(proto.clone(), two_models, vec![EvalTrack::TextToImage], base_agg_2, base_gate_2, vec![base_row.clone(), base_row_2]).unwrap();
     let cmp_dropped = compare_reports(&base_rep_2, &cand_rep, &ComparisonConfig::default()).unwrap();
     assert_eq!(cmp_dropped.verdict, Verdict::Indeterminate);
@@ -5835,7 +5757,7 @@ fn ev020_compare_flags_vanished_metrics_and_dropped_models_and_score_flags_froze
     assert!(!frozen_row.passed());
     let f_models = vec!["h3".to_owned()];
     let f_agg = aggregate_report(&[frozen_row], &f_models, &BTreeMap::new());
-    let f_gate = evaluate_gate(&proto, &f_agg, &GateThresholds::default(), None).unwrap();
+    let f_gate = evaluate_gate(&proto, &f_agg, &GateThresholds::default()).unwrap();
     assert_eq!(f_gate.verdict, Verdict::Fail);
 
     // 4. VLM judge failure must NOT be hidden by averaging parsed-only replies!
@@ -5853,7 +5775,7 @@ fn ev020_compare_flags_vanished_metrics_and_dropped_models_and_score_flags_froze
     );
     let mut vlm_proto = proto.clone();
     vlm_proto.vlm_judge = "cozy-run:qwen3.6/ask@local".to_owned();
-    let j_gate = evaluate_gate(&vlm_proto, &j_agg, &GateThresholds::default(), None).unwrap();
+    let j_gate = evaluate_gate(&vlm_proto, &j_agg, &GateThresholds::default()).unwrap();
     assert_eq!(j_gate.verdict, Verdict::Fail);
 }
 
@@ -5952,7 +5874,7 @@ fn correctness_p0_p1_fixes_gedit_vbench_ocr_retry_ssim_video_and_audio() {
     let judge = VieScoreJudge::new(retry_backend);
     let suite = sample_image_suite();
     let img = gradient_image(32, 32, 0);
-    let score = judge.judge_item(&suite.items[0], &img, None).unwrap();
+    let score = judge_one(&judge, &suite.items[0], VlmBatchMedia::Image(&img), vec![]);
     assert_eq!(score.sc, 8.5);
     assert_eq!(*judge.backend().calls.lock().unwrap(), 3);
 
@@ -6057,9 +5979,9 @@ fn required_identity_missing_in_group_counts_in_denominator() {
 #[test]
 fn required_identity_missing_from_frame_reduces_coverage() {
     let image = gradient_image(128, 128, 0);
-    let video = crate::metrics::video::compute_video_face_id_report(
+    let video = compute_video_face_id_report_multi_ref(
         std::slice::from_ref(&image),
-        Some(&image),
+        std::slice::from_ref(&image),
         &partial_group_scorer(),
     );
     assert_eq!(video.face_detection_coverage, 0.5);
