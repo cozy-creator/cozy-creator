@@ -563,6 +563,11 @@ pub trait ExecBackend {
         None
     }
 
+    /// What the model could hold at most, whatever holds it now. `None`: no limit.
+    fn limit(&self) -> Option<u64> {
+        None
+    }
+
     /// What of [`Self::room`] stays taken beside a step that uses the tensors `in_use`.
     fn kept_bytes(&self, _in_use: &BTreeSet<u64>) -> u64 {
         0
@@ -1462,6 +1467,12 @@ impl OomStepDownRunner {
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
         let in_use = tensors_of(inputs);
         let surviving = surviving_bytes(graph, output_bindings);
+        // Outputs lie beside the plan. If they don't fit with the smallest, no weight is loaded, or leaves, to find out.
+        let least = ladder.peak(ladder.last()).saturating_add(surviving);
+        if let Some(limit) = backend.limit().filter(|&limit| least > limit) {
+            let err = ExecError::past_limit("the smallest plan with its outputs".to_owned(), least, limit);
+            return Err(err.measured_by(backend));
+        }
         let kept = backend.kept_bytes(&in_use).saturating_add(surviving).saturating_add(self.keep_free);
         let room = backend.room().unwrap_or(u64::MAX);
         let (first, lacked_bytes) = self.start(ladder, room, kept);
