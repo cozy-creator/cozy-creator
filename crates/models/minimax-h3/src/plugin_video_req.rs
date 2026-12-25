@@ -188,6 +188,8 @@ pub struct H3ReferenceInput {
     pub kind: RefKind,
     pub source: MediaSource,
     pub has_audio: Option<bool>,
+    /// A sound that only lends a character its voice (`voice_owner`): it's never the video's own.
+    pub lends_voice: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -543,6 +545,7 @@ fn parse_typed_prompt_references(
                 kind: ref_kind,
                 source,
                 has_audio,
+                lends_voice: prompt_ref.voice_owner.is_some(),
             },
             prompt_ref,
             always_include,
@@ -801,7 +804,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
             && plan
                 .parsed_refs
                 .iter()
-                .any(|r| r.prompt_ref.kind == PromptReferenceKind::Audio);
+                .any(|r| r.prompt_ref.kind == PromptReferenceKind::Audio && !r.input.lends_voice);
         let mut prompt_refs: Vec<PromptReference> = Vec::with_capacity(plan.parsed_refs.len() + 1);
         for (idx, r) in plan.parsed_refs.iter().enumerate() {
             if !allow_any_audio && r.prompt_ref.kind == PromptReferenceKind::Audio {
@@ -920,7 +923,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         && guide_video.is_none()
         && !references
             .iter()
-            .any(|r| matches!(r.kind, RefKind::Video | RefKind::Audio))
+            .any(|r| matches!(r.kind, RefKind::Video | RefKind::Audio) && !r.lends_voice)
     {
         warnings.push(
             "hear_source_audio=true with generate_audio=false requires a source video or audio reference; rendering silent video"
@@ -952,7 +955,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         h3_prompt::encoder_prompt(false, &normalized)
     };
     let has_active_public_audio = references.iter().any(|r| {
-        r.kind == RefKind::Audio || (r.kind == RefKind::Video && r.has_audio == Some(true))
+        r.kind == RefKind::Audio && !r.lends_voice || r.kind == RefKind::Video && r.has_audio == Some(true)
     });
     let guide_may_have_audio = guide_video
         .as_ref()
@@ -1141,6 +1144,7 @@ pub fn prepare_edit_request(
                 kind: RefKind::Image,
                 source: MediaSource::PlateOpening,
                 has_audio: Some(false),
+                lends_voice: false,
             },
             prompt_ref: PromptReference::new("Plate opening", PromptReferenceKind::WorldState),
             always_include: true,
@@ -1263,6 +1267,7 @@ pub fn prepare_ref2va_segment_request(
                 kind: ref_kind,
                 source: MediaSource::from_staged_media(&format!("assets[{idx}].asset"), &item.asset),
                 has_audio,
+                lends_voice: false,
             },
             prompt_ref: PromptReference::new(name, prompt_kind),
             always_include: true,
@@ -1388,6 +1393,7 @@ impl MinimaxH3Request {
                     rgb: subject_rgb,
                 },
                 has_audio: Some(false),
+                lends_voice: false,
             }],
             first_frame,
             last_frame,
@@ -1446,7 +1452,7 @@ impl MinimaxH3Request {
 
     #[inline]
     pub fn has_explicit_audio_ref(&self) -> bool {
-        self.references.iter().any(|r| r.kind == RefKind::Audio)
+        self.references.iter().any(|r| r.kind == RefKind::Audio && !r.lends_voice)
     }
 
     #[inline]
@@ -1474,7 +1480,7 @@ impl MinimaxH3Request {
         if !self.hear_source_audio {
             return false;
         }
-        if self.has_explicit_audio_ref() || self.has_video_audio_ref() {
+        if self.references.iter().any(|r| r.kind == RefKind::Audio) || self.has_video_audio_ref() {
             return true;
         }
         if let Some(ref guide) = self.guide_video
@@ -1561,6 +1567,7 @@ impl MinimaxH3Request {
     pub(crate) fn original_audio_source(&self) -> Option<&Path> {
         if let Some(path) = self.references.iter().find_map(|r| {
             if r.kind == RefKind::Audio
+                && !r.lends_voice
                 && let MediaSource::Staged(path) = &r.source
             {
                 Some(path.as_path())
@@ -2472,5 +2479,39 @@ mod tests {
             );
             assert!(voice_req.effective_prompt.contains("[reference generation + audio reference]"));
         }
+    }
+
+    #[test]
+    fn a_voice_sample_leaves_a_clip_its_own_sound() {
+        let staged = |name: &str| MediaSource::Staged(PathBuf::from(name));
+        let edit = |owner: Option<&str>| {
+            let mut sample = json!({ "key": "Sample", "type": "audio", "file": "voice_wav" });
+            if let Some(owner) = owner {
+                sample["voice_owner"] = json!(owner);
+            }
+            let input = EditInput::from_wire_value(json!({
+                "plate": "plate_vid",
+                "edit": "character_swap",
+                "prompt": {
+                    "text": "<Hero> takes the speaker's place.",
+                    "references": [{ "key": "Hero", "type": "image", "file": "eve_face" }, sample]
+                }
+            }))
+            .unwrap();
+            let Ok(MinimaxH3PreparedRequest::Standard(mut req)) = prepare_edit_request(&input, (None, None)) else { panic!() };
+            assert!(req.preserves_source_audio());
+            req.guide_video = Some(staged("plate.mp4"));
+            req.references[1].source = staged("sample.wav");
+            req
+        };
+        let voice = edit(Some("Hero"));
+        assert_eq!(voice.original_audio_source(), Some(Path::new("plate.mp4")));
+        assert!(voice.should_encode_guide_audio(), "H3 hears the clip's sound");
+        assert!(voice.references[1].lends_voice && voice.needs_audio_vae());
+        assert!(voice.effective_prompt.contains("<Audio 1> is the voice-timbre reference for <Hero>."), "{}", voice.effective_prompt);
+
+        let music = edit(None);
+        assert_eq!(music.original_audio_source(), Some(Path::new("sample.wav")));
+        assert!(!music.should_encode_guide_audio());
     }
 }

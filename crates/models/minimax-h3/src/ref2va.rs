@@ -955,9 +955,10 @@ impl Ref2VaPackedPlan {
     }
 
     /// Pack clean (`t = 1.0`) target-aligned conditioning audio rows immediately after text
-    /// inside `protected_prefix` at `target_video[0]`'s exact `rotary_time` (Exact Audio Lock
-    /// for Q1 `hear_source_audio=true, generate_audio=false` across `<Audio 1>` and `<Video 1>`).
-    pub fn apply_locked_target_audio(&mut self, locked_audio_rows: &[f32]) -> Result<usize> {
+    /// inside `protected_prefix`, `first_tick` ticks after `target_video[0]`'s exact `rotary_time`
+    /// (Exact Audio Lock for Q1 `hear_source_audio=true, generate_audio=false` across `<Audio 1>`
+    /// and `<Video 1>`).
+    pub fn apply_locked_target_audio(&mut self, first_tick: usize, locked_audio_rows: &[f32]) -> Result<usize> {
         if !self.row_timestep_plan.is_empty() {
             return Err(MinimaxH3Error::Schedule(
                 "apply_locked_target_audio must be called before build_timestep_plan".into(),
@@ -977,10 +978,13 @@ impl Ref2VaPackedPlan {
         }
         let count_audio = locked_audio_rows.len() / self.audio_in_channels;
         let locked_latents = count_audio / audio_channels;
-        let (new_pos, new_tags) = self.target_aligned_audio_positions(
-            locked_latents,
+        let ticks = first_tick + locked_latents;
+        let (pos, tags) = self.target_aligned_audio_positions(
+            ticks,
             "locked conditioning audio is longer than the render",
         )?;
+        let (new_pos, new_tags) =
+            pos.into_iter().zip(tags).enumerate().filter(|(i, _)| i % ticks >= first_tick).map(|(_, row)| row).unzip();
         self.prepend_condition_rows(
             new_pos,
             new_tags,
@@ -2255,13 +2259,26 @@ mod tests {
         let mut rng_a = DeterministicNormalRng::new(11);
         let vis_a = [VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &img_data }];
         pack_ref2va_noised_latents(&mut plan_a, &mut rng_a, &vis_a, &[], None, &[], v_ch).unwrap();
-        let locked_count = plan_a.apply_locked_target_audio(&trimmed_5s).unwrap();
+        let locked_count = plan_a.apply_locked_target_audio(0, &trimmed_5s).unwrap();
         assert_eq!(locked_count, 2 * ticks_5s);
         assert_eq!(plan_a.num_condition_audio_rows, 2 * ticks_5s);
         assert_eq!(plan_a.target_audio_rows(), 0);
         plan_a.build_timestep_plan(&sched).unwrap();
 
         let target_v0_t = plan_a.position_ids[plan_a.video_indices[plan_a.num_condition_video_rows]][0];
+        // In a part whose first 35 ticks are carried in, the sound starts after them, in both channels.
+        let mut later = Ref2VaPackedPlan::build_with_audio(&text_tags, &refs_img_only, 64, 64, target_5s_frames, patch, v_dim, a_dim, false).unwrap();
+        pack_ref2va_noised_latents(&mut later, &mut DeterministicNormalRng::new(11), &vis_a, &[], None, &[], v_ch).unwrap();
+        let rest = ticks_5s - 35;
+        let rows = trim_stereo_audio_latent_ticks(trimmed_5s.clone(), a_dim, rest);
+        assert_eq!(later.apply_locked_target_audio(35, &rows).unwrap(), 2 * rest);
+        let starts = later.position_ids[later.video_indices[later.num_condition_video_rows]][0];
+        for channel in [0, rest] {
+            let at = |tick: usize| later.position_ids[later.audio_indices[channel + tick]][0] - starts;
+            assert!((at(0) - 35.0).abs() < 1e-9 && (at(rest - 1) - (ticks_5s - 1) as f64).abs() < 1e-9);
+        }
+        assert!(later.apply_locked_target_audio(36, &rows).is_err(), "it goes on past the render");
+
         // Both stereo channels of locked `<Audio 1>` start at `target_video[0]`'s exact `rotary_time`!
         assert!((plan_a.position_ids[plan_a.audio_indices[0]][0] - target_v0_t).abs() < 1e-9);
         assert!((plan_a.position_ids[plan_a.audio_indices[ticks_5s]][0] - target_v0_t).abs() < 1e-9);
@@ -2312,7 +2329,7 @@ mod tests {
             v_ch,
         )
         .unwrap();
-        let locked_b = plan_b.apply_locked_target_audio(&locked_vid_aud).unwrap();
+        let locked_b = plan_b.apply_locked_target_audio(0, &locked_vid_aud).unwrap();
         assert_eq!(locked_b, 2 * target_22f_ticks);
         plan_b.unprotect_reference_videos(&refs_akatz, 0).unwrap();
         plan_b.build_timestep_plan(&sched).unwrap();
