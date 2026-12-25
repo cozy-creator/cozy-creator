@@ -5,9 +5,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod pcrg;
 mod schedules;
 mod solvers;
 
+pub use pcrg::{PcrgPruneConfig, PcrgPruneResult, prune_static_video_tokens};
 pub use schedules::{
     DiscreteSchedule, LogitNormalSchedule, SchedulerSpec, SdxlSigmaSpacing, SdxlTimestepSpacing,
     SigmaScheduleSpec, alphas_cumprod_to_sigmas, beta_ppf_f64, build_sdxl_discrete_schedule,

@@ -37,6 +37,20 @@ use crate::exec::ulysses::UlyssesRankConfig;
 #[cfg(test)]
 mod f32_tests;
 
+/// What a paused call goes on from: its prompt's encodings, latents and source pictures (`Request::finish_paused`). Errors get
+/// logged, so its `Debug` says only how large it is.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PausedState(std::sync::Arc<[u8]>);
+impl PausedState {
+    pub fn bytes(&self) -> &[u8] { &self.0 }
+}
+impl From<&[u8]> for PausedState {
+    fn from(bytes: &[u8]) -> Self { Self(bytes.into()) }
+}
+impl fmt::Debug for PausedState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "PausedState({} bytes)", self.0.len()) }
+}
+
 /// Typed authoring, recording, validation, planning, and execution error surface for thin models.
 #[derive(Debug, thiserror::Error)]
 pub enum AuthorError {
@@ -86,7 +100,8 @@ pub enum AuthorError {
     Cancelled,
     #[error("request paused at step {next_step}/{total_steps}")]
     Paused {
-        checkpoint_path: Option<std::path::PathBuf>,
+        /// None on a follower.
+        state: Option<PausedState>,
         next_step: usize,
         total_steps: usize,
     },
@@ -1025,18 +1040,11 @@ impl<'p> Net<'p> {
         let meta = self.sink.resolve_weight(&self.slot, &full).ok()?;
         let shape = meta.shape?;
         let dtype = match meta.encoding {
-            WeightEncoding::Bf16
-            | WeightEncoding::NvFp4
-            | WeightEncoding::GgmlQ8_0
-            | WeightEncoding::GgmlQ5_0
-            | WeightEncoding::GgmlQ5_1
-            | WeightEncoding::GgmlQ4K
-            | WeightEncoding::GgmlQ5K
-            | WeightEncoding::GgmlQ6K => DType::Bf16,
             WeightEncoding::F16 => DType::Fp16,
             WeightEncoding::F32 => DType::F32,
             WeightEncoding::Int8 => DType::I8,
             WeightEncoding::Fp8 => DType::Fp8E4m3,
+            _ => DType::Bf16,
         };
         Some(TensorDesc::contiguous(shape, dtype))
     }
@@ -4839,16 +4847,7 @@ impl<'p> Net<'p> {
         let out_dtype = match meta.encoding {
             WeightEncoding::F32 => DType::F32,
             WeightEncoding::F16 => DType::Fp16,
-            WeightEncoding::Bf16
-            | WeightEncoding::Int8
-            | WeightEncoding::Fp8
-            | WeightEncoding::NvFp4
-            | WeightEncoding::GgmlQ8_0
-            | WeightEncoding::GgmlQ5_0
-            | WeightEncoding::GgmlQ5_1
-            | WeightEncoding::GgmlQ4K
-            | WeightEncoding::GgmlQ5K
-            | WeightEncoding::GgmlQ6K => DType::Bf16,
+            _ => DType::Bf16,
         };
         let mut out_shape = ids_desc.shape.clone();
         out_shape.push(embed_dim);

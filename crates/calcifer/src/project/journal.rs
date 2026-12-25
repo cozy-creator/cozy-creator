@@ -5,14 +5,6 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use crate::{api::Api, store::{self, Answer, StoreError}};
 use super::{Project, Projects, vault};
 
-/// The sole durable outside reference. Activity and display data belong to project.db.
-#[derive(Clone, Debug)]
-pub(crate) struct ProjectRef {
-    pub id: String,
-    pub path: PathBuf,
-    pub code: String,
-}
-
 /// A bounded operation on one verified mounted owner, under a read of its gate. Never retain across a worker wait.
 pub(crate) struct ProjectStore {
     project: Arc<Project>,
@@ -49,6 +41,7 @@ impl RunOwner {
     pub(crate) fn project_id(&self) -> &str { &self.project.id }
     pub(crate) fn key(&self) -> String { self.project.key() }
     pub(crate) fn root(&self) -> &std::path::Path { &self.project.root }
+    pub(crate) fn in_place(&self) -> bool { self.project.in_place() }
     /// A read of the project for one write into it (cl-1060), waited for behind a lock that has its turn: the lock waits for the
     /// write, and none starts into a view the lock took.
     pub(crate) async fn writing(&self) -> Result<vault::Read, Error> {
@@ -98,6 +91,8 @@ impl SealingStore<'_> {
         self.writable()?;
         self.project.folder.journal_write_held(write)
     }
+    /// What a person reads while the disk refuses what the project saves.
+    pub(super) fn refusal(&self) -> Option<Error> { self.project.folder.refusal() }
     fn writable(&self) -> store::Result<()> {
         if matches!(self.authority, Authority::Inspection(_)) { return Err(StoreError::Locked("project_inspection".into())); }
         self.authority.validate(&self.project).map_err(project_error)
@@ -129,29 +124,6 @@ impl SealingStore<'_> {
 }
 
 impl Projects {
-    pub(crate) fn reference(&self, api: &Arc<Api>, named: &str) -> Result<ProjectRef, Error> {
-        let refs = api.calcifer.maintenance_store().known_projects().map_err(|_| Error::new(api::error::Kind::Unavailable, "project_index", "the project reference index is unavailable"))?;
-        if api::target::written_as_path(named.trim()) {
-            let root = vault::logical(&super::holding(std::path::Path::new(named.trim()))?);
-            if let Some(known) = refs.iter().find(|entry| vault::logical(&entry.path) == root) {
-                return Ok(ProjectRef { id: known.id.clone(), path: root, code: known.code.clone() });
-            }
-            let keybag = project_vault::Keybag::load(&root.join(project_vault::KEYBAG_FILE))
-                .map_err(|_| Error::new(api::error::Kind::NotFound, "project_reference_unavailable", "this project has no registered or public encrypted reference"))?;
-            let reference = ProjectRef { id: keybag.info().project_id, path: root, code: String::new() };
-            // Register only the public reference, never open a mounted view for bootstrap.
-            api.calcifer.maintenance_store().write(|tx| {
-                tx.execute("INSERT INTO projects(id,path,code) VALUES(?1,?2,'') ON CONFLICT(id) DO UPDATE SET path=excluded.path", params![reference.id, reference.path.to_string_lossy()])?;
-                Ok(())
-            }).map_err(|_| Error::new(api::error::Kind::Unavailable, "project_index", "the project reference could not be recorded"))?;
-            return Ok(reference);
-        }
-        let mut matches = refs.into_iter().filter(|entry| entry.id == named || entry.code == named || entry.path.file_name().is_some_and(|value| value.to_string_lossy().eq_ignore_ascii_case(named)));
-        let entry = matches.next().ok_or_else(|| Error::new(api::error::Kind::NotFound, "project_unknown", "this computer knows no such project reference"))?;
-        if matches.next().is_some() { return Err(Error::new(api::error::Kind::Conflict, "project_ambiguous", "use the project's opaque id, code or absolute path")); }
-        Ok(ProjectRef { id: entry.id, path: entry.path, code: entry.code })
-    }
-
     pub(super) fn transition_store<'a>(&self, api: &Arc<Api>, named: &str, transition: &'a vault::ProjectTransition) -> Result<SealingStore<'a>, Error> {
         // The held transition validates the view itself. Ordinary viewing (`open_now`)
         // refuses while this same owner converts the storage, so it cannot be used here.
@@ -268,9 +240,7 @@ impl Projects {
             if pending_keys.is_empty() {
                 return;
             }
-            if !tokio::task::block_in_place(|| super::owes_work(&entry.path)) {
-                continue;
-            }
+            let Some(entry) = tokio::task::block_in_place(|| super::owing(api, &entry)) else { continue };
             let Ok(store) = self.store(api, &entry.id).await else {
                 continue;
             };

@@ -1,5 +1,6 @@
 //! Acceptance, attempt supervision, cancellation, progress coalescing, output custody and
 //! reconcile. Scheduling policy remains with the machine owner (`service`).
+use platform::durable::create_dir_below;
 use platform::process::Birth;
 use crate::{
     journal::{
@@ -116,35 +117,28 @@ fn bounded(text: &str, max: usize) -> String {
     format!("{}…", &text[..end])
 }
 
-/// The journal held for a write. Once it lets go, an emptying its WAL owes (a reader outside Engine held a retirement's
-/// pages) is done on the status reader's connection, which holds that reader off (`Engine::empty_wal`).
+/// The journal held for a write, and for an emptying its WAL owes after it (`JournalBackend::empty_owed`).
 struct Journaled<'a> {
-    journal: Option<std::sync::MutexGuard<'a, Journal>>,
-    reader: Option<&'a Mutex<Journal>>,
-    zero_trace: bool,
+    journal: std::sync::MutexGuard<'a, Journal>,
+    backend: &'a crate::run_table::JournalBackend,
 }
 
 impl std::ops::Deref for Journaled<'_> {
     type Target = Journal;
     fn deref(&self) -> &Journal {
-        self.journal.as_ref().expect("held until dropped")
+        &self.journal
     }
 }
 
 impl std::ops::DerefMut for Journaled<'_> {
     fn deref_mut(&mut self) -> &mut Journal {
-        self.journal.as_mut().expect("held until dropped")
+        &mut self.journal
     }
 }
 
 impl Drop for Journaled<'_> {
     fn drop(&mut self) {
-        drop(self.journal.take());
-        if !self.zero_trace && Journal::wal_retry() {
-            if let Some(reader) = self.reader {
-                reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).empty_wal();
-            }
-        }
+        self.backend.empty_owed(&self.journal);
     }
 }
 
@@ -187,6 +181,26 @@ impl JournalFlush {
     }
 }
 
+/// A run by both its names. Any text says it by the machine's own; its caller's (`sent_as`) is for its caller, never for a log.
+#[derive(Clone, Default)]
+pub(crate) struct RunName {
+    number: String,
+    sent_as: String,
+}
+
+impl RunName {
+    /// The id it was submitted under, else the machine's.
+    pub(crate) fn sent_as(&self) -> &str {
+        &self.sent_as
+    }
+}
+
+impl std::fmt::Display for RunName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.number)
+    }
+}
+
 pub(crate) struct Engine {
     pub root: PathBuf,
     /// True on remote/rental machines (`!lifecycle.is_local()`): encrypted-at-rest per-scope
@@ -209,18 +223,26 @@ pub(crate) struct Engine {
     pub(crate) store: Arc<crate::storage::Store>,
     roots: Mutex<crate::storage::Roots>,
     private_roots: Mutex<HashMap<String, crate::storage::Roots>>,
-    /// Projects whose folders are gone, going as their last runs settle (cl-1031).
+    /// Projects whose folders are gone, whose records go as the last of their runs ends (cl-1031).
     gone: Mutex<HashSet<String>>,
+    /// Projects whose folders were gone as a run of theirs was to be written, and whether a thread looks for each (`look_for_folders`):
+    /// none of their runs is tried again until its folder is back.
+    away: Mutex<HashMap<String, bool>>,
+    /// Hears of a project whose folder is gone, and of its runs that hadn't ended, once their records are erased.
+    erased: OnceLock<Erased>,
     /// Projects currently draining async ops for retirement (`close_private_storage` / `erase_project`),
     /// preventing concurrent async journal ops from slipping past `flush_journal()` (`cl-1495`).
     retiring_projects: Mutex<HashSet<String>>,
     /// Held while a run takes object references, and while unneeded roots are released.
-    pub(crate) object_custody: Mutex<()>,
+    /// Whose object references and roots are held as they are now: a project, or None for the machine's own (`hold_objects`).
+    custody: (Mutex<HashSet<Option<String>>>, Condvar),
     /// Each supervised attempt's stop.
     active: Mutex<HashMap<RunKey, Halt>>,
     /// Processes whose exit is watched for.
     watched: Mutex<HashSet<Birth>>,
     owned: Watched<HashSet<RunKey>>,
+    /// Whether an update holds new runs back, once configured (`hold_while`).
+    held: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     progress: Watched<HashMap<RunKey, ProgressSnapshot>>,
     activity: Mutex<Cursor>,
     activity_changed: Condvar,
@@ -345,12 +367,12 @@ fn all_ended(processes: &[Birth]) -> bool {
 /// Returns the preparation's [`Cancel`] token and [`Halt`] callback so the caller invokes both
 /// AFTER releasing `preparations`, `owned`, and `progress` locks (preventing self-thread
 /// re-entrant lock deadlocks when a cancel callback cancels child runs).
-fn stop_preparation(
+fn stop_preparation<T>(
     preparations: &mut HashMap<RunKey, Preparation>,
     ends: &Mutex<HashMap<RunKey, (Outcome, Vec<Birth>)>>,
     key: &RunKey,
-    journal: impl FnOnce() -> io::Result<Execution>,
-) -> io::Result<(Execution, Option<Cancel>, Option<Halt>)> {
+    journal: impl FnOnce() -> io::Result<T>,
+) -> io::Result<(T, Option<Cancel>, Option<Halt>)> {
     let refused = |why: &str| Err(io::Error::new(io::ErrorKind::ResourceBusy, why));
     if preparations.get(key).is_some_and(|preparation| preparation.committed) {
         return refused("this run's upload is finalizing at its Hub and ends on its own");
@@ -368,10 +390,20 @@ fn stop_preparation(
     Ok((record, prep_stop, halt))
 }
 
+/// See `Engine::hold_objects`.
+pub(crate) struct Custody<'a>(&'a Engine, Option<String>);
+impl Drop for Custody<'_> {
+    fn drop(&mut self) {
+        self.0.custody.0.lock().unwrap().remove(&self.1);
+        self.0.custody.1.notify_all();
+    }
+}
+
 type Halt = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 /// How long the clean-up a lock owed waits for its stopped runs' threads to end (cl-1064); past it, Calcifer asks again.
 const ENDED_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 type Settled = Box<dyn Fn(&Execution) + Send + Sync>;
+type Erased = Box<dyn Fn(&str, &[RunKey]) + Send + Sync>;
 
 impl Engine {
     pub(crate) fn open(root: &Path, store: Arc<crate::storage::Store>) -> io::Result<Arc<Self>> {
@@ -476,11 +508,14 @@ impl Engine {
             roots: Mutex::default(),
             private_roots: Mutex::default(),
             gone: Mutex::default(),
+            away: Mutex::default(),
+            erased: OnceLock::new(),
             retiring_projects: Mutex::default(),
-            object_custody: Mutex::new(()),
+            custody: Default::default(),
             active: Mutex::new(HashMap::new()),
             watched: Mutex::default(),
             owned: Watched::default(),
+            held: OnceLock::new(),
             progress: Watched::default(),
             activity: Mutex::default(),
             activity_changed: Condvar::new(),
@@ -509,7 +544,9 @@ impl Engine {
                 has_active_in_memory: Box::new(move |scope_id| {
                     weak_active
                         .upgrade()
-                        .is_some_and(|e| e.run_table.has_nonterminal_in_scope(Some(scope_id)))
+                        .is_some_and(|e| e.run_table.has_nonterminal_in_scope(Some(scope_id))
+                            // Ended, a run's thread still puts away what it used.
+                            || e.owned.shown().iter().any(|key| key.scope.as_deref() == Some(scope_id)))
                 }),
                 after_lock_purge: Box::new(move |scope_id| {
                     if let Some(e) = weak_purge.upgrade() {
@@ -1014,11 +1051,42 @@ impl Engine {
             .map_or(self.root.as_path(), |vault| vault.scratch_root())
     }
 
-    /// Where the current scope's runs keep their files (`staging/`, `scratch/`, `results/`).
+    /// Where the current scope's runs keep their files (`staging/`, `scratch/`, `results/`): an encrypted project's in memory only, on a machine that isn't its own.
     pub(crate) fn run_root(&self) -> io::Result<PathBuf> {
         let Some(vault) = &self.backend.sealed_vault else { return Ok(self.root.clone()) };
         let scope = crate::sealed_vault::current_scope().ok_or_else(crate::sealed_vault::missing_scope_io_error)?;
-        Ok(vault.run_root(&scope))
+        vault.run_root(&scope)
+    }
+
+    /// The folder in memory that encrypted projects' files are in, if this machine has one.
+    pub(crate) fn memory_root(&self) -> Option<&Path> {
+        self.backend.sealed_vault.as_ref()?.memory_root()
+    }
+
+    /// Where a package that came with the current scope's run is installed: `shared`, or in memory with an encrypted project's files.
+    pub(crate) fn packages_root(&self, shared: &Path) -> io::Result<PathBuf> {
+        match self.backend.sealed_vault.as_ref().filter(|_| crate::sealed_vault::in_project()) {
+            Some(vault) => Ok(vault.need_memory()?.join("generations")),
+            None => Ok(shared.to_path_buf()),
+        }
+    }
+
+    /// Whether the current scope's working files are kept in memory only.
+    pub(crate) fn files_in_memory(&self) -> bool {
+        self.backend.sealed_vault.is_some() && crate::sealed_vault::in_project()
+    }
+
+    /// About what the files of run `id` of the current scope take in memory. 0: it has none, or they aren't kept there.
+    pub(crate) fn files_size(&self, id: &str, function: &Value, payload: &Value, inputs: &[crate::journal::InputFile]) -> io::Result<u64> {
+        if !self.files_in_memory() {
+            return Ok(0);
+        }
+        let tree = |input: &crate::journal::InputFile| -> io::Result<u64> {
+            let list = tensorfs::format::ObjectRef { sha256: input.digest.trim_start_matches("sha256:").into(), length: input.length };
+            Ok(crate::trees::parse(&self.read_run_object(Some(id), &list)?)?.values().fold(0u64, |sum, file| sum.saturating_add(file.length)))
+        };
+        let sizes = inputs.iter().map(|input| Ok((input.media_type.as_str(), if input.media_type == api::tree::MEDIA { tree(input)? } else { input.length })));
+        api::output_capacity::files(function, payload, sizes.collect::<io::Result<Vec<_>>>()?)
     }
 
     /// TensorFS store for per-run input/output objects. Separate from persistent model weights
@@ -1108,6 +1176,11 @@ impl Engine {
         let _ = self.settled.set(settled);
     }
 
+    /// `erased` lets go of what this machine holds of a project beside its records.
+    pub(crate) fn on_erased(&self, erased: Erased) {
+        let _ = self.erased.set(erased);
+    }
+
     pub(crate) fn get(&self, id: &str) -> io::Result<Execution> {
         let scope = self.current_vault_scope();
         let owned = self.owned.shown();
@@ -1119,6 +1192,15 @@ impl Engine {
         };
         overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
         Ok(record)
+    }
+    /// The priority `record` is scheduled at: its root's, and below every run's for a guess.
+    pub(crate) fn priority(&self, record: &Execution) -> api::machine::RequestPriority {
+        let root = Some(&record.invocation.root).filter(|root| !root.is_empty()).and_then(|root| self.get(root).ok());
+        let root = &root.as_ref().unwrap_or(record).invocation;
+        if record.invocation.background || root.background {
+            return api::machine::RequestPriority::Speculative;
+        }
+        root.priority
     }
     pub(crate) fn workspace_id(&self) -> String {
         self.read_journal(|j| Ok(j.workspace_id().to_owned()))
@@ -1136,6 +1218,10 @@ impl Engine {
         }
         let scope = self.read_journal(|j| j.private_descriptor(id))?;
         scope.map(|scope| crate::private_io::resolve(&scope)).transpose()
+    }
+    /// The project `record` is of, as it's open here, its folder not asked (`private_io::as_opened`): for whoever works for every project.
+    pub(crate) fn project_of(record: &Execution) -> io::Result<Option<api::machine::LocalPrivateStorage>> {
+        record.invocation.local_private.as_ref().map(crate::private_io::as_opened).transpose()
     }
     pub(crate) fn private_root(&self, id: &str) -> io::Result<Option<PathBuf>> {
         self.private_storage(id)?.as_ref().map(crate::private_io::root).transpose()
@@ -1199,106 +1285,89 @@ impl Engine {
         Ok(())
     }
     /// After a retirement: the WAL emptied on the status reader's connection, so that reader is held off and only one outside
-    /// Engine can hold an older snapshot of the retired pages. One that does leaves it owed, said once, to the next write.
+    /// Engine can hold an older snapshot of the retired pages. One that does leaves it owed, said once, to the next write. The journal
+    /// is held meanwhile: a write that doesn't wait (`Journal::at_once`) would take this for another program.
     fn empty_wal(&self) {
-        if let Some(reader) = &self.backend.reader {
+        if let (Some(journal), Some(reader)) = (&self.backend.journal, &self.backend.reader) {
+            let _held = journal.lock().unwrap();
             reader.lock().unwrap().empty_wal();
         }
     }
     /// Local unencrypted journal guard (only used when `self.backend.sealed_vault` is `None`).
     fn local_journal(&self) -> Journaled<'_> {
         Journaled {
-            journal: Some(self.backend.journal.as_ref().expect("local journal").lock().unwrap()),
-            reader: self.backend.reader.as_ref(),
-            zero_trace: self.zero_trace,
+            journal: self.backend.journal.as_ref().expect("local journal").lock().unwrap(),
+            backend: &self.backend,
         }
     }
-    /// A project whose folder is gone (deleted, moved, its drive away): every record of it here goes, as a lock's does (cl-1031).
-    /// Refused while a folder holds it: one it ran in, or the one it's open in. Its runs still going are canceled, as a lock ends
-    /// them, and it goes as the last of them settles, if no folder holds it by then (`erase_project`). Answers whether it went now.
-    pub(crate) fn forget_project(&self, project_id: &str, actor: &str) -> io::Result<bool> {
-        self.forget_project_but(project_id, actor, None)
-    }
-    /// [`Engine::forget_project`], `ended` (a view a lock ended without this machine, cl-1064) not counted as holding it: its
-    /// sealed mount point refuses every read, which reads as held.
-    fn forget_project_but(&self, project_id: &str, actor: &str, ended: Option<&std::path::Path>) -> io::Result<bool> {
-        if one_holds(&self.read_journal(|j| ran_in(j, project_id))?, project_id, ended) || (ended.is_none() && crate::private_io::look(project_id).held) {
+    /// A project whose folder is gone (deleted, moved, its drive away: they look the same): every record of it here goes, as a lock's
+    /// does (cl-1031). Refused while a folder holds it: one it ran in, or the one it's open in. A run of it that's going goes on, and
+    /// they go as the last of those ends, if no folder holds it by then (`over`). Answers whether they went now.
+    pub(crate) fn forget_project(&self, project_id: &str) -> io::Result<bool> {
+        if one_holds(&self.read_journal(|j| ran_in(j, project_id))?, project_id, None) || crate::private_io::look(project_id).held {
             return Err(project_held());
         }
         self.gone.lock().unwrap().insert(project_id.to_owned());
-        let mut active: BTreeSet<String> = self
-            .read_journal(|j| j.private_active_ids(project_id))?
-            .into_iter()
-            .collect();
-        active.extend(self.run_table.active_ids_for_project(project_id));
-        for id in active {
-            if let Err(error) = self.cancel(&id, actor) { tracing::warn!("run {id} of a project whose folder is gone: {}", crate::private_io::kind(&error)); }
-        }
-        self.erase_project(project_id, ended, false)
+        self.erase_project(project_id, None)
     }
-    /// A project a lock that couldn't reach this machine ended in vault view `view` (cl-1064): its runs here stopped and every
-    /// record of it gone now, not as the last of them settles. None can settle: their view is gone and its workspace locked, so
-    /// their rows can't be written, and Calcifer settled them as the lock ended them. Their threads end first: one still unwinding
-    /// would write rows keyed by the project, or take this machine's own root for custody once its record is gone. Refused while
-    /// they don't within `ENDED_WAIT` (Calcifer asks again), and, as `forget_project` is, while another folder holds it.
-    pub(crate) fn end_project(&self, project_id: &str, actor: &str, view: &std::path::Path) -> io::Result<()> {
-        if self.forget_project_but(project_id, actor, Some(view))? {
-            return Ok(());
+    /// A project a lock that couldn't reach this machine ended in vault view `view` (cl-1064): its runs here are stopped and every
+    /// record of it goes. None of them can settle: their view is gone and its workspace locked, and Calcifer settled them as the lock
+    /// ended them. Their threads end first: one still unwinding would write rows keyed by the project, or take this machine's own root
+    /// for custody once its record is gone. Refused while they don't within `ENDED_WAIT` (Calcifer asks again), and while another
+    /// folder holds the project: `view`'s sealed mount point, which refuses every read, isn't counted as holding it.
+    pub(crate) fn end_project(&self, project_id: &str, view: &std::path::Path) -> io::Result<()> {
+        if one_holds(&self.read_journal(|j| ran_in(j, project_id))?, project_id, Some(view)) {
+            return Err(project_held());
         }
-        let mut active_set: BTreeSet<String> = self
-            .read_journal(|j| j.private_active_ids(project_id))?
-            .into_iter()
-            .collect();
-        active_set.extend(self.run_table.active_ids_for_project(project_id));
-        let active: Vec<String> = active_set.into_iter().collect();
-        let active_keys: Vec<RunKey> = active.iter().map(|id| self.run_key(id)).collect();
-        let mut stopped = 0;
-        for key in &active_keys {
-            self.cancel_run_stop_key(key);
-            let stop = self.active.lock().unwrap().get(key).cloned();
-            if let Some(stop) = stop {
-                stopped += usize::from(stop().is_ok());
-            }
+        let runs = self.read_journal(|j| self.unfinished(j, project_id))?;
+        for run in &runs {
+            // An upload its Hub is finalizing ends by itself.
+            let _ = self.stop(run);
         }
         let began = std::time::Instant::now();
-        while active_keys.iter().any(|key| self.owned.lock().contains(key)) {
+        while runs.iter().any(|run| self.owned.lock().contains(run)) {
             if began.elapsed() >= ENDED_WAIT {
-                tracing::warn!("a view a lock ended: {} run(s) still going there, {stopped} stopped, not yet ended; asked again", active.len());
+                tracing::warn!("a view a lock ended: of {} run(s) there not all have stopped yet; asked again", runs.len());
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "the project's runs there are still stopping"));
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        for key in &active_keys {
-            self.progress.lock().remove(key);
-            self.active.lock().unwrap().remove(key);
-            self.run_stops.lock().unwrap().remove(key);
-        }
-        if !self.erase_project(project_id, Some(view), true)? {
+        if !self.erase_project(project_id, Some(view))? {
             return Err(project_held());
         }
-        tracing::warn!("a view a lock ended: {} run(s) still going there, {stopped} stopped and ended; its records retired", active.len());
+        if !runs.is_empty() { tracing::warn!("a view a lock ended: {} run(s) there stopped and ended; its records retired", runs.len()); }
         Ok(())
+    }
+    /// Project `project_id`'s runs without an end in their records.
+    fn unfinished(&self, journal: &Journal, project_id: &str) -> io::Result<BTreeSet<RunKey>> {
+        let mut ids = journal.private_active_ids(project_id)?;
+        ids.extend(self.run_table.active_ids_for_project(project_id));
+        Ok(ids.iter().map(|id| self.run_key(id)).collect())
     }
     /// The projects journaled here as having run in vault view `view` (cl-1064).
     pub(crate) fn projects_at(&self, view: &std::path::Path) -> io::Result<Vec<String>> {
         let projects = self.read_journal(|j| j.project_roots())?;
         Ok(projects.into_iter().filter(|(_, roots)| roots.iter().any(|root| root == view)).map(|(project, _)| project).collect())
     }
-    /// Every record of a project whose folder is gone goes, once none of its runs is active (or they're `stopped`). Whether a folder
+    /// Every record of a project whose folder is gone goes, unless a run of it goes: one whose thread hasn't ended it. The others
+    /// can't end, as their records are in the folder, and one in line is sent again if the project comes back. Whether a folder
     /// holds it is looked at here, as they go: one that was put back, or opened where it moved to, keeps them and isn't gone any
     /// more. A view a lock `ended` goes whatever the project is open in since. Answers whether they went.
-    fn erase_project(&self, project_id: &str, ended: Option<&Path>, stopped: bool) -> io::Result<bool> {
+    fn erase_project(&self, project_id: &str, ended: Option<&Path>) -> io::Result<bool> {
+        // Before anything of its other runs is refused, or its folder is asked.
+        if self.read_journal(|j| self.unfinished(j, project_id))?.iter().any(|run| self.owns_key(run)) {
+            return Ok(false);
+        }
         let _retiring = self.enter_retiring_project(project_id);
         self.flush_journal();
-        // A folder may never answer, so the journal isn't held yet. The one it's open in is last: it may have opened there meanwhile.
-        let ran = self.read_journal(|j| ran_in(j, project_id))?;
+        // A folder may never answer, so no lock is held yet. The one it's open in is last: it may have opened there meanwhile.
+        let (ran, left) = self.read_journal(|j| Ok((ran_in(j, project_id)?, self.unfinished(j, project_id)?)))?;
         let held = one_holds(&ran, project_id, ended);
         let open = crate::private_io::look(project_id);
-        let went = self.with_journal(|j| {
-            if !stopped
-                && (j.private_active(project_id)?
-                    || self.run_table.has_active_for_project(project_id))
-            {
+        // No run is accepted or starts from here on.
+        let owned = self.owned.lock();
+        let (went, flush) = self.with_journal_deferred(|j| {
+            if self.unfinished(j, project_id)?.iter().any(|run| owned.contains(run) || !left.contains(run)) {
                 return Ok(false);
             }
             // Run in another folder or opened anew since it was looked at, it keeps them too.
@@ -1318,8 +1387,51 @@ impl Engine {
             self.gone.lock().unwrap().remove(project_id);
             Ok(!held)
         })?;
-        if went { self.empty_wal(); }
-        Ok(went)
+        drop(owned);
+        let flushed = flush.wait();
+        if went {
+            let left: Vec<RunKey> = left.into_iter().collect();
+            for run in &left {
+                self.progress.lock().remove(run);
+                self.active.lock().unwrap().remove(run);
+                self.run_stops.lock().unwrap().remove(run);
+                self.faults.lock().unwrap().remove(run);
+                self.unwritten_ends.lock().unwrap().remove(run);
+            }
+            self.empty_wal();
+            if let Some(erased) = self.erased.get() { erased(project_id, &left); }
+            // The scheduler still has those in line.
+            self.notify_activity();
+        }
+        flushed.map(|()| went)
+    }
+    /// Run `key` has ended, or waits in line. Called by its own thread, so a folder that doesn't answer holds up nothing else here, or by
+    /// the one that couldn't start that thread. The last run of a project whose folder is gone takes its records with it. Else, if this
+    /// one's don't say that it ended or what it waits for, the project is opened anew by who next asks for it, which ends or prepares
+    /// again what is left of its runs (`private_io::admit`).
+    fn over(&self, key: &RunKey) {
+        self.owned.lock().remove(key);
+        self.notify_activity();
+        let Some(project) = self.project_id_of(key) else { return };
+        let gone = self.gone.lock().unwrap().contains(&project);
+        if gone {
+            if let Err(error) = self.erase_project(&project, None) {
+                tracing::warn!("a project whose folder is gone keeps its records here: {}", crate::private_io::kind(&error));
+            }
+        }
+        match self.get(&key.id) {
+            Ok(record) if record.state.terminal() || record.state == State::Queued && record.waiting_reason.as_deref() != Some(crate::journal::PREPARING) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            _ => crate::private_io::opens_anew(self, &project),
+        }
+    }
+    /// The id of the project run `key` is in. Its folder isn't asked.
+    fn project_id_of(&self, key: &RunKey) -> Option<String> {
+        let scope = match self.run_table.get(key) {
+            Some(live) => live.invocation.local_private,
+            None => self.read_journal(|j| j.private_descriptor(&key.id)).ok().flatten(),
+        };
+        scope.map(|scope| scope.project_id)
     }
     /// At start: every project journaled here none of whose folders holds it any more is forgotten (cl-1031), as Calcifer
     /// asks when it finds a folder gone and this machine wasn't running to hear it.
@@ -1333,8 +1445,17 @@ impl Engine {
         };
         for (project, roots) in projects {
             if roots.iter().any(|root| holds_project(root, &project)) { continue; }
-            if let Err(error) = self.forget_project(&project, "machine") { tracing::warn!("a project whose folder is gone keeps its records here: {}", crate::private_io::kind(&error)); }
+            if let Err(error) = self.forget_project(&project) { tracing::warn!("a project whose folder is gone keeps its records here: {}", crate::private_io::kind(&error)); }
         }
+    }
+    /// The current project's, or the machine's own, while a run takes object references or unneeded roots are released: one project's
+    /// folder may take long, and stops no other's.
+    pub(crate) fn hold_objects(&self) -> Custody<'_> {
+        let project = crate::private_io::current().map(|scope| scope.project_id);
+        let (held, freed) = &self.custody;
+        let mut held = freed.wait_while(held.lock().unwrap(), |held| held.contains(&project)).unwrap();
+        held.insert(project.clone());
+        Custody(self, project)
     }
     /// Keeps `objects` from the store's eviction while this machine runs, until the next sweep
     /// judges them again (`Objects::sweep`). Called once the journal names them.
@@ -1552,19 +1673,55 @@ impl Engine {
     }
     /// Read-only journal query: routes to the active encrypted scope (returning `VaultLockedError`
     /// when locked), or to the dedicated WAL reader on local unencrypted machines.
-    pub(crate) fn read_journal<T>(&self, f: impl FnOnce(&Journal) -> io::Result<T>) -> io::Result<T> {
+    /// It has the one connection of all readers, so no project's folder is asked meanwhile: `f` runs again once what it lacks is
+    /// here (`private_journal::reading`).
+    pub(crate) fn read_journal<T>(&self, f: impl Fn(&Journal) -> io::Result<T>) -> io::Result<T> {
         if let Some(vault) = &self.backend.sealed_vault {
             let scope = vault.active_unlocked()?;
             return scope.read_journal(f);
         }
-        let guard = self.backend.reader.as_ref().expect("local reader").lock().unwrap();
-        f(&guard)
+        crate::private_journal::reading(|| f(&self.backend.reader.as_ref().expect("local reader").lock().unwrap()))
+    }
+    /// What only the current project's own database knows, asked with no lock of the machine's held; with no project, `journal`.
+    fn ask<T>(&self, project: impl FnOnce(&rusqlite::Connection) -> io::Result<T>, journal: impl Fn(&Journal) -> io::Result<T>) -> io::Result<T> {
+        match crate::private_io::current() {
+            Some(scope) => crate::project_objects::on(&scope, |connection| project(connection)),
+            None => self.read_journal(journal),
+        }
+    }
+    pub(crate) fn object_meta(&self, actor: &str, sha256: &str) -> io::Result<Option<(u64, bool)>> {
+        self.ask(|project| crate::project_objects::object_meta(project, actor, sha256), |j| j.object_meta(actor, sha256))
+    }
+    pub(crate) fn object(&self, actor: &str, sha256: &str) -> io::Result<Option<u64>> {
+        Ok(self.object_meta(actor, sha256)?.map(|(length, _)| length))
+    }
+    /// See `Journal::held_memo`.
+    pub(crate) fn memo_of(&self, actor: &str, computation: &str) -> io::Result<Option<Vec<u8>>> {
+        self.ask(|project| crate::project_objects::held(project, actor, computation), |j| j.held_memo(actor, computation))
+    }
+    pub(crate) fn artifact_lease(&self, id: &str) -> io::Result<Option<crate::journal::ArtifactLeaseRow>> {
+        self.ask(|project| crate::project_objects::get_lease(project, id), |j| j.get_artifact_lease(id))
+    }
+    pub(crate) fn artifact_leases_by_prefix(&self, prefix: &str) -> io::Result<Vec<(String, String)>> {
+        self.ask(|project| crate::project_objects::list_leases_by_prefix(project, prefix), |j| j.list_artifact_leases_by_prefix(prefix))
+    }
+    /// The objects of the current project's store, or of the machine's own, that something needs now (`Journal::needed_objects`).
+    /// A run accepted between the two looks isn't among `live`, but the objects it names count as used by then.
+    pub(crate) fn needed_objects(&self, since_ms: i64) -> io::Result<Vec<tensorfs::format::ObjectRef>> {
+        let Some(scope) = crate::private_io::current() else { return self.with_journal(|j| j.needed_objects(since_ms)) };
+        let live = self.with_journal(|j| j.live_runs(&scope.project_id, since_ms))?;
+        crate::project_objects::on(&scope, |project| crate::project_objects::needed(project, since_ms, &live))
+    }
+    /// See `Journal::object_releasable`.
+    pub(crate) fn object_releasable(&self, sha256: &str, before_ms: i64) -> io::Result<bool> {
+        let Some(scope) = crate::private_io::current() else { return self.with_journal(|j| j.object_releasable(sha256, before_ms)) };
+        let live = self.with_journal(|j| j.live_runs(&scope.project_id, before_ms))?;
+        crate::project_objects::on(&scope, |project| crate::project_objects::releasable(project, sha256, before_ms, &live))
     }
     /// See `Journal::as_it_reads`; `then` has the journal, not its readers' connection.
     #[cfg(test)]
     pub(crate) fn as_it_reads(self: &Arc<Self>, table: &'static str, then: impl FnOnce(&mut Journal) -> io::Result<()> + Send + 'static) {
         let engine = Arc::downgrade(self);
-        // Not `with_journal`: that may empty the WAL afterwards, on the readers' connection, which is held here.
         let then = move || then(&mut engine.upgrade().unwrap().backend.journal.as_ref().unwrap().lock().unwrap()).unwrap();
         self.backend.reader.as_ref().unwrap().lock().unwrap().as_it_reads(table, then);
     }
@@ -1687,8 +1844,9 @@ impl Engine {
         self.notify_activity();
         Ok(())
     }
+    /// None yet for who asks no folder, if it's in one (`private_journal::for_all`): the run ended since they read it.
     pub(crate) fn public_terminal(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
-        self.read_journal(|j| j.public_terminal(id))
+        self.read_journal(|j| j.public_terminal(id)).or_else(|error| if crate::private_journal::lacks(&error) { Ok(None) } else { Err(error) })
     }
     /// Not waited for: until the run's end is on disk, and this with it, a power loss fails the run anyway.
     pub(crate) fn bind_native_output_for(
@@ -1723,30 +1881,23 @@ impl Engine {
     }
     /// A line the machine writes to the run's log (`{"level", "text"}`).
     pub(crate) fn append_log(&self, id: &str, level: &str, text: &str) -> io::Result<u64> {
-        let key = self.run_key(id);
-        if self.run_table.is_ephemeral_child(&key) {
-            return Ok(0);
-        }
-        let line = serde_json::to_vec(&serde_json::json!({"level": level, "text": text}))?;
-        let private = self.private_storage(id).ok().flatten();
-        let project_id = private.as_ref().map(|p| p.project_id.clone());
-        let seq = self.run_table.next_log_seq(&key, project_id);
-        self.later(key, private, What::Log(line));
-        self.notify_observed();
-        Ok(seq)
+        self.append_line(id, serde_json::json!({"level": level, "text": text}))
     }
     /// A warning the machine says of run `id` itself, by its stable `code` (`slowed`): its controller keeps it among the
     /// run's warnings.
     pub(crate) fn append_coded_warning(&self, id: &str, code: &str, text: &str) -> io::Result<u64> {
+        self.append_line(id, serde_json::json!({"level": "warning", "text": text, "code": code}))
+    }
+    /// A list's item keeps none: nobody reads them, and it doesn't say whose it is (`private_io::said_openly`).
+    fn append_line(&self, id: &str, line: serde_json::Value) -> io::Result<u64> {
         let key = self.run_key(id);
-        if self.run_table.is_ephemeral_child(&key) {
+        if self.run_table.is_ephemeral_child(&key) || crate::ahead::hidden(self.run_name(id).sent_as()) {
             return Ok(0);
         }
-        let line = serde_json::to_vec(&serde_json::json!({"level": "warning", "text": text, "code": code}))?;
         let private = self.private_storage(id).ok().flatten();
         let project_id = private.as_ref().map(|p| p.project_id.clone());
         let seq = self.run_table.next_log_seq(&key, project_id);
-        self.later(key, private, What::Log(line));
+        self.later(key, private, What::Log(serde_json::to_vec(&line)?));
         self.notify_observed();
         Ok(seq)
     }
@@ -2142,19 +2293,26 @@ impl Engine {
     }
 
     /// Reserve only this workspace's interrupted preparations. Selection and reservation share
-    /// one lock so concurrent registration probes cannot start duplicate preparation threads.
+    /// one lock so concurrent registration probes cannot start duplicate preparation threads. What each asked for is in the project's
+    /// folder, which may take long, so that is read without the lock.
     pub(crate) fn interrupted_for(&self, project_id: Option<&str>) -> io::Result<Vec<(String, String, Vec<u8>)>> {
         let scope = self.current_vault_scope();
+        let key = |id: &str| RunKey::new(scope.clone(), id);
+        let ids: Vec<String> = {
+            let mut owned = self.owned.lock();
+            let mut ids = self.read_journal(|j| j.interrupted_ids(project_id))?;
+            let ended = self.unwritten_ends.lock().unwrap();
+            ids.retain(|id| !owned.contains(&key(id)) && !ended.contains_key(&key(id)));
+            owned.extend(ids.iter().map(|id| key(id)));
+            ids
+        };
+        let runs = self.read_journal(|j| j.interrupted(&ids));
+        // One that was canceled meanwhile, or can't be read, is nobody's again.
+        let read: HashSet<&str> = runs.iter().flatten().map(|(id, _, _)| id.as_str()).collect();
         let mut owned = self.owned.lock();
-        let mut runs = self.read_journal(|j| j.interrupted_for(project_id))?;
-        let ended = self.unwritten_ends.lock().unwrap();
-        runs.retain(|(id, _, _)| {
-            let key = RunKey::new(scope.clone(), id);
-            !owned.contains(&key) && !ended.contains_key(&key)
-        });
-        drop(ended);
-        owned.extend(runs.iter().map(|(id, _, _)| RunKey::new(scope.clone(), id)));
-        Ok(runs)
+        for id in ids.iter().filter(|id| !read.contains(id.as_str())) { owned.remove(&key(id)); }
+        drop(owned);
+        runs
     }
 
     /// The child preparations a restart interrupted in `project_id`, which just opened, end (`Journal::interrupt_preparations`).
@@ -2229,11 +2387,8 @@ impl Engine {
             waiters.fire();
             return Ok(record);
         }
-        let record = self.write_preparation_end(id, outcome);
+        let record = self.write_preparation_end(id, outcome).inspect(|record| self.ended(record));
         self.end_observation(id);
-        if let Ok(record) = &record {
-            self.ended(record);
-        }
         record
     }
 
@@ -2246,12 +2401,19 @@ impl Engine {
         self.keep_end(&key, outcome, vec![], written)
     }
 
-    pub(crate) fn end_observation(&self, id: &str) {
+    /// Run `id` can't be taken up now, and stays for its project's next opening, or the next start.
+    pub(crate) fn leave(&self, id: &str) {
         let key = self.run_key(id);
         self.progress.lock().remove(&key);
         self.owned.lock().remove(&key);
-        crate::held_models::changed();
         self.notify_activity();
+    }
+
+    pub(crate) fn end_observation(&self, id: &str) {
+        let key = self.run_key(id);
+        self.progress.lock().remove(&key);
+        crate::held_models::changed();
+        self.over(&key);
     }
 
     pub(crate) fn get_public(&self, actor: Option<&str>, request_id: &str) -> io::Result<Execution> {
@@ -2466,14 +2628,16 @@ impl Engine {
     /// Active (`Starting | Running`) runs across the machine for runtime-update draining
     /// (`Updates::running`).
     ///
-    /// - On unscoped engines: returns caller IDs from the local SQLite journal (where
-    ///   `local_private` runs are already stored as `p:<sha256>`) plus any active in-memory
-    ///   `RunTable` runs (`cl-1495`) not already covered by an active parent/root.
+    /// - On unscoped engines: returns caller IDs from the local SQLite journal plus any active
+    ///   in-memory `RunTable` runs (`cl-1495`) not already covered by an active parent/root; a
+    ///   project's run (`local_private`) is a placeholder too.
     /// - On sealed-vault engines (`zero_trace || encrypt_objects == Ephemeral`): aggregates active
     ///   runs across every unlocked vault scope's in-memory SQLite journal and `RunTable` without
     ///   ever reading or returning raw `request_id`s, `scope_id`s, `project_id`s, or package names,
     ///   emitting only opaque positional placeholders (`"sealed:1"`, `"sealed:2"`, ...).
     pub(crate) fn started_for_drain(&self) -> Vec<String> {
+        // A claim made before the hold on new runs (`held`) is in its journal once this lock is free.
+        drop(self.owned.lock());
         if let Some(vault) = &self.backend.sealed_vault {
             let mut active_by_scope: HashMap<Option<String>, HashSet<String>> = HashMap::new();
             for scope_id in vault.unlocked_scopes() {
@@ -2494,6 +2658,10 @@ impl Engine {
                             "update drain: unable to inspect active sealed runs: {}",
                             crate::private_io::kind(&err)
                         );
+                        // Those of it this process has in hand.
+                        let scope = Some(scope_id);
+                        let owned = self.owned.shown();
+                        active_by_scope.entry(scope.clone()).or_default().extend(owned.iter().filter(|key| key.scope == scope).map(|key| key.id.clone()));
                     }
                 }
             }
@@ -2518,12 +2686,15 @@ impl Engine {
         }
 
         let mut started_exec_ids: HashSet<String> = HashSet::new();
-        let mut out: Vec<String> = Vec::new();
-        if let Ok(rows) = self.read_journal(|journal| journal.started_ids()) {
-            for (exec_id, caller_id) in rows {
-                if started_exec_ids.insert(exec_id) {
-                    out.push(caller_id);
-                }
+        let mut out: Vec<Option<String>> = Vec::new();
+        let rows = self.read_journal(|journal| journal.started_ids()).unwrap_or_else(|err| {
+            tracing::warn!("update drain: unable to inspect active runs: {}", crate::private_io::kind(&err));
+            // Those this process has in hand.
+            self.owned.shown().iter().filter(|key| key.scope.is_none()).map(|key| (key.id.clone(), None)).collect()
+        });
+        for (exec_id, caller_id) in rows {
+            if started_exec_ids.insert(exec_id) {
+                out.push(caller_id);
             }
         }
         for (scope, rec) in self.run_table.active_all() {
@@ -2543,21 +2714,27 @@ impl Engine {
                 };
                 if started_exec_ids.insert(dedup_id) {
                     let caller_id = match rec.submission.as_ref() {
-                        Some(sub) if !sub.request_id.is_empty() => crate::journal::stored_id(
-                            rec.invocation.local_private.as_ref(),
-                            &sub.request_id,
-                        ),
-                        _ => rec.id.clone(),
+                        _ if rec.invocation.local_private.is_some() => None,
+                        Some(sub) if !sub.request_id.is_empty() => Some(sub.request_id.clone()),
+                        _ => Some(rec.id.clone()),
                     };
                     out.push(caller_id);
                 }
             }
         }
-        out
+        let mut sealed = 0;
+        out.into_iter()
+            .map(|id| {
+                id.unwrap_or_else(|| {
+                    sealed += 1;
+                    format!("sealed:{sealed}")
+                })
+            })
+            .collect()
     }
     fn select(
         &self,
-        query: impl FnOnce(&Journal) -> io::Result<Vec<Execution>>,
+        query: impl Fn(&Journal) -> io::Result<Vec<Execution>>,
     ) -> io::Result<Vec<Execution>> {
         let scope = self.current_vault_scope();
         let owned = self.owned.shown();
@@ -2720,6 +2897,13 @@ impl Engine {
         self.custody_inline(id, output_root, value, paths, &[], &HashMap::new())
     }
 
+    /// While `held`, no run starts but one that a started run calls.
+    pub(crate) fn hold_while(&self, held: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.held.set(Box::new(held));
+    }
+    pub(crate) fn held(&self) -> bool {
+        self.held.get().is_some_and(|held| held())
+    }
     /// Trusted adapters share one claim, supervisor reservation and journal. They
     /// register the exact process birth before authorizing any authored code. It takes `width` GPUs.
     pub(crate) fn dispatch_managed<F>(self: &Arc<Self>, id: &str, width: u32, run: F) -> io::Result<bool>
@@ -2747,6 +2931,9 @@ impl Engine {
         })? {
             pending_waiters = waiters;
             ok
+        } else if self.held() && self.read_journal(|j| j.get(id))?.invocation.parent.is_empty() {
+            // It stays in line, and is sent again once the hold ends.
+            false
         } else {
             self.with_journal_coalesced(|j| j.claim(id, width))?
         };
@@ -2790,14 +2977,13 @@ impl Engine {
                     engine.previews.lock().unwrap().remove(&thread_key);
                     engine.texts.lock().unwrap().remove(&thread_key);
                     engine.run_stops.lock().unwrap().remove(&thread_key);
-                    engine.owned.lock().remove(&thread_key);
-                    engine.notify_activity();
+                    engine.over(&thread_key);
                 });
             });
         if let Err(error) = launched {
-            self.owned.lock().remove(&key);
-            self.fail_unstarted(&id, "executor_launch_failed", format!("Couldn't start the process that runs this ({error})."))?;
-            return Err(error);
+            let failed = self.fail_unstarted(&id, "executor_launch_failed", format!("Couldn't start the process that runs this ({error})."));
+            self.over(&key);
+            return Err(failed.err().unwrap_or(error));
         }
         Ok(true)
     }
@@ -2925,6 +3111,20 @@ impl Engine {
         flushed.map(|()| record)
     }
 
+    /// Stops run `key`, and says nothing of it in its record. Refused as a cancel is.
+    fn stop(&self, key: &RunKey) -> io::Result<()> {
+        let ((), prep_stop, halt) = stop_preparation(&mut self.preparations.lock().unwrap(), &self.unwritten_ends, key, || Ok(()))?;
+        if let Some(stop) = prep_stop { stop.cancel(); }
+        if let Some(halt) = halt { let _ = halt(); }
+        self.cancel_run_stop_key(key);
+        let stop = self.active.lock().unwrap().get(key).cloned();
+        if let Some(stop) = stop { let _ = stop(); }
+        for child in self.run_table.all_child_ids(key) {
+            let _ = self.stop(&RunKey::new(key.scope.clone(), child));
+        }
+        Ok(())
+    }
+
     /// Return a cooperative [`Cancel`] (`Stop`) for run `id` that triggers immediately if the run
     /// is already cancelled/faulted or whenever `cancel` / `cancel_run` / `fault` fires (`cr-358`).
     pub(crate) fn run_stop(&self, id: &str) -> Cancel {
@@ -3004,13 +3204,13 @@ impl Engine {
         }
     }
 
-    /// Run `id` as its caller names it (the id it was submitted under), else as this machine does.
-    pub(crate) fn caller_id(&self, id: &str) -> String {
-        self.get(id)
-            .ok()
+    /// Run `id` by both its names.
+    pub(crate) fn run_name(&self, id: &str) -> RunName {
+        let sent_as = (self.get(id).ok())
             .and_then(|record| record.submission.map(|s| s.request_id))
             .filter(|request| !request.is_empty())
-            .unwrap_or_else(|| id.to_string())
+            .unwrap_or_else(|| id.to_string());
+        RunName { number: id.to_owned(), sent_as }
     }
 
     /// Why queued run `id` waits, for people (another run's install, its models' download); `None`
@@ -3667,10 +3867,6 @@ impl Engine {
         // Owner decision (2026-12-16): All inputs, outputs, and prompts stay encrypted on disk on
         // the worker until explicitly deleted or evicted under disk pressure (never unlinked
         // immediately on terminal completion and never expired by a TTL timer).
-        // The last run of a project whose folder is gone takes its records with it (cl-1031).
-        if let Some(scope) = record.invocation.local_private.as_ref().filter(|scope| record.state.terminal() && self.gone.lock().unwrap().contains(&scope.project_id)) {
-            if let Err(error) = self.erase_project(&scope.project_id, None, false) { tracing::warn!("a project whose folder is gone keeps its records here: {}", crate::private_io::kind(&error)); }
-        }
         Ok(record)
     }
 
@@ -3748,7 +3944,61 @@ impl Engine {
     /// How run `key` ended and its processes still to end: as it was kept, whatever failed after, else as given.
     fn ended_as(&self, key: &RunKey, outcome: Outcome, processes: Vec<Birth>) -> (Outcome, Vec<Birth>) {
         let kept = self.unwritten_ends.lock().unwrap().get(key).cloned();
-        kept.unwrap_or_else(|| (self.faulted(&key.id, outcome), processes))
+        kept.unwrap_or_else(|| (self.of_a_folder(key, false, self.faulted(&key.id, outcome)), processes))
+    }
+
+    /// `outcome`, but a GPU worker that couldn't write a project's files as its folder was gone says so. It writes them there itself, and
+    /// tells only what the system or ffmpeg told it. The folder is `gone` now, or it was, if the run's result had no place there.
+    fn of_a_folder(&self, key: &RunKey, gone: bool, outcome: Outcome) -> Outcome {
+        let lost = |why: &crate::journal::Failure| {
+            // 3: Windows, for a folder.
+            let not_found = ["No such file or directory", "(os error 2)", "(os error 3)"].iter().any(|said| why.message.contains(said));
+            let unwritten = why.code == "output_write_failed";
+            if gone { unwritten || not_found } else { unwritten && not_found && self.project_id_of(key).is_some() }
+        };
+        match outcome {
+            Outcome::Failed(why) if lost(&why) => Outcome::Failed(crate::journal::Failure::folder_gone()),
+            outcome => outcome,
+        }
+    }
+
+    /// Whether a write of run `id` was refused with `error` because its project's folder was gone, which may come back: then the project
+    /// is `away`. The folder isn't asked, as it may be back already.
+    pub(crate) fn folder_gone(&self, id: &str, error: &io::Error) -> bool {
+        if !error.to_string().contains(crate::private_io::DENIED) { return false; }
+        let Ok(Some(project)) = self.read_journal(|j| j.private_descriptor(id)) else { return false };
+        let mut new = false;
+        self.away.lock().unwrap().entry(project.project_id).or_insert_with(|| { new = true; false });
+        if new { self.notify_activity(); }
+        true
+    }
+
+    /// Whether a run of project `of` waits for its folder.
+    pub(crate) fn is_away(&self, of: Option<&api::machine::LocalPrivateStorage>) -> bool {
+        of.is_some_and(|project| self.away.lock().unwrap().contains_key(&project.project_id))
+    }
+
+    /// Looks for the folder of each project that is `away`, on a thread of its own, as the folder may turn silent. Each second: a mount
+    /// comes with an event, but a network drive that answers again doesn't. It ends once the folder is back, which wakes dispatch, once
+    /// the project isn't open here any more, or with this engine.
+    pub(crate) fn look_for_folders(self: &Arc<Self>) {
+        for (project, looked_for) in self.away.lock().unwrap().iter_mut().filter(|(_, looked_for)| !**looked_for) {
+            let (engine, project) = (Arc::downgrade(self), project.clone());
+            let looks = move || while engine.strong_count() > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let held = crate::private_io::look(&project).held;
+                if !held && crate::private_io::is_open(&project) { continue; }
+                let Some(engine) = engine.upgrade() else { return };
+                engine.away.lock().unwrap().remove(&project);
+                // It may have been opened since it was looked at, and dispatch passed it over as `away`.
+                if held || crate::private_io::is_open(&project) { engine.notify_activity(); }
+                return;
+            };
+            match std::thread::Builder::new().name("project-folder".into()).spawn(looks) {
+                Ok(_) => *looked_for = true,
+                Err(error) => tracing::warn!("nothing looks for a project's folder yet: {error}"),
+            }
+        }
     }
 
     /// Whether run `key` ended, its processes too, and only its record doesn't say so yet: it holds nothing any more.
@@ -3756,13 +4006,14 @@ impl Engine {
         self.unwritten_ends.lock().unwrap().get(key).is_some_and(|(_, processes)| all_ended(processes))
     }
 
-    /// Keeps how run `key` ended while `processes` still have to end or if the journal didn't take it now, else forgets it.
+    /// Keeps how run `key` ended while `processes` still have to end, if the journal didn't take it now or if its project's folder is
+    /// gone, which may come back; else forgets it.
     fn keep_end<T>(&self, key: &RunKey, outcome: Outcome, processes: Vec<Birth>, written: io::Result<T>) -> io::Result<T> {
+        let unwritten = written.as_ref().is_err_and(crate::journal::unwritten);
+        let gone = !unwritten && written.as_ref().is_err_and(|error| self.folder_gone(&key.id, error));
+        let keeps = unwritten || gone || (written.is_ok() && !processes.is_empty());
+        let outcome = self.of_a_folder(key, gone, outcome);
         let mut ends = self.unwritten_ends.lock().unwrap();
-        let keeps = match &written {
-            Ok(_) => !processes.is_empty(),
-            Err(error) => crate::journal::unwritten(error),
-        };
         if keeps { ends.insert(key.clone(), (outcome, processes)) } else { ends.remove(key) };
         written
     }
@@ -3791,7 +4042,7 @@ impl Engine {
     /// in-memory triage/previews/texts, and purges the run's journal rows. Idempotent if already purged.
     pub(crate) fn purge_run_artifacts(&self, actor: Option<&str>, request_id: &str) -> io::Result<bool> {
         self.flush_journal();
-        let _custody = self.object_custody.lock().unwrap();
+        let _custody = self.hold_objects();
         let prior = self.get_public(actor, request_id).ok();
         let result_paths: Vec<String> = prior
             .as_ref()
@@ -3844,7 +4095,7 @@ impl Engine {
         id: &str,
     ) -> io::Result<crate::journal::DeleteLeaseOutcome> {
         let now_ms = crate::machine::lifecycle::now_ms();
-        let _custody = self.object_custody.lock().unwrap();
+        let _custody = self.hold_objects();
         let outcome = self.with_journal(|j| j.delete_artifact_lease(id, actor, now_ms))?;
         if let crate::journal::DeleteLeaseOutcome::Deleted {
             sha256,
@@ -3868,7 +4119,7 @@ impl Engine {
 
     /// Drops `native_outputs` rows belonging to the released/expired actor whose tree contains the
     /// released digest, and queues their manifests for retirement when the digest itself is being
-    /// unlinked globally. Caller MUST hold `self.object_custody` and MUST NOT hold `self.journal`.
+    /// unlinked globally. Caller MUST hold `self.hold_objects()` and MUST NOT hold `self.journal`.
     fn retire_matching_native_outputs(
         &self,
         purged: &mut crate::journal::PurgedExecution,
@@ -3908,7 +4159,7 @@ impl Engine {
     }
 
     /// Removes filesystem directories, in-memory state, and unreferenced store blobs after a
-    /// journal purge. Caller MUST hold `self.object_custody`.
+    /// journal purge. Caller MUST hold `self.hold_objects()`.
     fn reclaim_purged_artifacts(&self, purged: &crate::journal::PurgedExecution) -> io::Result<()> {
         let scope = self.current_vault_scope();
         for exec_id in &purged.execution_ids {
@@ -4154,7 +4405,11 @@ impl Engine {
         let executor = self.get(id).ok().and_then(|record| record.executor);
         let ephemeral = self.is_ephemeral_child(id);
         let result = if self.zero_trace || ephemeral {
-            crate::triage::build(facts, executor.as_ref()).and_then(|(triage_ref, bytes)| {
+            crate::triage::build(facts, executor.as_ref()).and_then(|(mut triage_ref, bytes)| {
+                // The bundle is in memory only: what travels with the run is kept with it, encrypted as its results are.
+                if self.backend.sealed_vault.is_some() && !ephemeral {
+                    triage_ref.detail = crate::triage::detail(&bytes).unwrap_or_default();
+                }
                 self.triage_memory
                     .lock()
                     .unwrap()
@@ -4205,16 +4460,30 @@ impl Engine {
         let bytes = crate::triage::read(&self.custody_root(id)?, &triage)?;
         Ok(Some((triage, bytes)))
     }
+
+    /// What travels with failed run `id` (`triage::detail`).
+    pub(crate) fn failure_detail(&self, id: &str) -> io::Result<Option<String>> {
+        if let Some((_, bundle)) = self.triage(id)? {
+            return Ok(crate::triage::detail(&bundle));
+        }
+        if self.is_ephemeral_child(id) {
+            return Ok(None);
+        }
+        Ok(self.read_journal(|j| j.triage(id))?.map(|kept| kept.detail).filter(|detail| !detail.is_empty()))
+    }
+
     pub(crate) fn staging(&self, id: &str) -> io::Result<PathBuf> {
-        let root = self.custody_root(id)?.join("staging").join(id);
-        fs::create_dir_all(&root)?;
+        let custody = self.custody_root(id)?;
+        let root = custody.join("staging").join(id);
+        create_dir_below(&custody, &root)?;
         Ok(root)
     }
     /// Run `id`'s own folder inside its project (the machine's for a run of none): its call's temporary files, working
     /// directory, home and output (`Invoke.scratch`, cl-984), there until its call is done (`drop_scratch`).
     pub(crate) fn scratch(&self, id: &str) -> io::Result<PathBuf> {
-        let root = self.custody_root(id)?.join("scratch");
-        fs::create_dir_all(&root)?;
+        let custody = self.custody_root(id)?;
+        let root = custody.join("scratch");
+        create_dir_below(&custody, &root)?;
         platform::durable::set_mode(&root, 0o700)?;
         Ok(root.join(id))
     }
@@ -4355,6 +4624,7 @@ impl Engine {
         for (key, (outcome, processes)) in ends {
             // Its own thread may still be ending it.
             if self.owns_key(&key) { continue; }
+            if self.is_away(self.read_journal(|j| j.private_descriptor(&key.id)).ok().flatten().as_ref()) { continue; }
             let open = if waits { Ok(()) } else { self.writable(&key.id) };
             let record = open.and_then(|()| self.get(&key.id));
             if record.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
@@ -4377,6 +4647,7 @@ impl Engine {
                 Ok(took) => changed |= took,
                 Err(error) => {
                     waits &= !crate::journal::unwritten(&error);
+                    self.folder_gone(&key.id, &error);
                     crate::journal::missed(&mut failed, &key.id, &error);
                 }
             }
@@ -4388,6 +4659,7 @@ impl Engine {
     pub(crate) fn write_last(&self) {
         let waits = self.backend.write_all_records(true);
         self.backend.give_up_records();
+        self.away.lock().unwrap().clear();
         for scope in self.dispatch_scopes() {
             if let (_, Some(error)) = crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.write_ends(waits)) {
                 tracing::warn!("how a run ended couldn't be written: {}", crate::private_io::kind(&error));
@@ -4541,7 +4813,7 @@ impl Engine {
         let storage_root = self.custody_root(id)?;
         let destination = storage_root.join("results").join(id);
         if !encrypt {
-            fs::create_dir_all(&destination)?;
+            create_dir_below(&storage_root, &destination)?;
         }
         let mut artifacts = Vec::new();
         for (index, name) in paths.into_iter().enumerate() {
@@ -4889,9 +5161,24 @@ fn holds_project(root: &Path, project_id: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
+
+    /// cl-1656: a run that was ready waited a second for another program, which was Engine, emptying its journal's log.
+    #[test]
+    fn the_journals_own_emptying_refuses_no_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("engine"), store).unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| while !done.load(Ordering::Relaxed) { engine.empty_wal(); });
+            let refused = (0..200).filter(|_| engine.writable("run").is_err()).count();
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(refused, 0);
+        });
+    }
 
     /// A run accepted just before the machine stops registers its preparation after the stop went by.
     #[test]
@@ -5020,8 +5307,39 @@ mod tests {
         id
     }
 
+    fn failed() -> Outcome {
+        Outcome::Failed(crate::journal::Failure::executor("failed", "author", "test", "it ended"))
+    }
+
     fn ends(engine: &Engine, id: &str) {
-        engine.finish(id, Outcome::Failed(crate::journal::Failure::executor("failed", "author", "test", "it ended"))).unwrap();
+        engine.finish(id, failed()).unwrap();
+        engine.over(&engine.run_key(id));
+    }
+
+    /// Its project's folder isn't there, so its end can't be written.
+    fn ends_unwritten(engine: &Engine, id: &str) {
+        engine.finish(id, failed()).unwrap_err();
+        engine.over(&engine.run_key(id));
+    }
+
+    /// Its project's folder is back, and the engine has seen it.
+    fn is_found(engine: &Arc<Engine>, storage: &api::machine::LocalPrivateStorage) {
+        engine.look_for_folders();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while engine.is_away(Some(storage)) {
+            assert!(std::time::Instant::now() < until, "nothing finds the folder");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn waits_in(engine: &Engine, id: &str, storage: &api::machine::LocalPrivateStorage) -> String {
+        let id = engine.accept_runs("actor", vec![accepted_in(id, storage)], true).unwrap().remove(0).unwrap().0.id;
+        engine.mark_owned_for_test(&id, false);
+        id
+    }
+
+    fn unfinished(engine: &Engine, project: &str) -> usize {
+        engine.read_journal(|journal| engine.unfinished(journal, project)).unwrap().len()
     }
 
     /// An engine, a project's id, the folder it's made in and the one it moves to.
@@ -5075,7 +5393,7 @@ mod tests {
         let (_dir, engine, project, was, now) = a_project_to_move();
         let before = goes_in(&engine, "before", &project_open(&project, &was, 1));
         fs::rename(&was, &now).unwrap();
-        assert!(!engine.forget_project(&project, "actor").unwrap(), "a run of it still goes");
+        assert!(!engine.forget_project(&project).unwrap(), "a run of it still goes");
         let storage = project_open(&project, &now, 1);
         ends(&engine, &before);
         assert_eq!(engine.get(&before).unwrap().state, State::Failed);
@@ -5084,7 +5402,7 @@ mod tests {
         assert_eq!(engine.get(&after).unwrap().state, State::Failed);
 
         fs::remove_dir_all(&now).unwrap();
-        assert!(engine.forget_project(&project, "actor").unwrap(), "gone for good, its records go");
+        assert!(engine.forget_project(&project).unwrap(), "gone for good, its records go");
     }
 
     /// Its folder went and came back while a run of it went, never closed here: the run's end takes nothing with it.
@@ -5093,10 +5411,171 @@ mod tests {
         let (_dir, engine, project, was, now) = a_project_to_move();
         let run = goes_in(&engine, "run", &project_open(&project, &was, 1));
         fs::rename(&was, &now).unwrap();
-        assert!(!engine.forget_project(&project, "actor").unwrap());
+        assert!(!engine.forget_project(&project).unwrap());
         fs::rename(&now, &was).unwrap();
         ends(&engine, &run);
         assert_eq!(engine.get(&run).unwrap().state, State::Failed);
+    }
+
+    /// Its folder is deleted while two runs of it go and one waits in line: both go on, and the last to end takes every record with it.
+    #[test]
+    fn the_last_run_of_a_deleted_project_takes_its_records_with_it() {
+        let (dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let [first, last] = ["first", "last"].map(|id| goes_in(&engine, id, &storage));
+        let waits = waits_in(&engine, "waits", &storage);
+        let (tell, told) = std::sync::mpsc::channel();
+        engine.on_erased(Box::new(move |project, runs| tell.send((project.to_owned(), runs.len())).unwrap()));
+        let stops = [&first, &last].map(|id| engine.run_stop(id));
+        fs::remove_dir_all(&was).unwrap();
+        assert!(!engine.forget_project(&project).unwrap());
+        assert!(!stops.iter().any(|stop| stop.is_cancelled()), "they go on");
+        ends_unwritten(&engine, &first);
+        assert_eq!((unfinished(&engine, &project), told.try_recv().ok()), (3, None));
+        ends_unwritten(&engine, &last);
+        assert_eq!(told.try_recv().unwrap(), (project.clone(), 3));
+        for id in [&first, &last, &waits] {
+            assert_eq!(engine.get(id).unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+        let (holds, _) = scan_dir_for_canaries(&dir.path().join("engine"), &[project.as_bytes()]);
+        assert!(holds.is_empty(), "{holds:?}");
+    }
+
+    /// A project's folder was gone, is back, and doesn't answer as one of its runs ends: what its other run says is kept meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn a_projects_other_run_is_heard_while_one_ends() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let [one, _other] = ["one", "other"].map(|id| goes_in(&engine, id, &storage));
+        let marker = was.join(api::machine::LOCAL_PRIVATE_MARKER);
+        let held = fs::read(&marker).unwrap();
+        fs::remove_file(&marker).unwrap();
+        assert!(!engine.forget_project(&project).unwrap());
+        fs::write(&marker, &held).unwrap();
+        engine.finish(&one, failed()).unwrap();
+        std::thread::scope(|threads| {
+            let silent = Silent::at(&was);
+            let ending = threads.spawn(|| engine.over(&engine.run_key(&one)));
+            let waiting = silent.looked();
+            let heard = !engine.is_project_retiring(Some(&storage));
+            silent.answers(waiting, &held);
+            ending.join().unwrap();
+            assert!(heard);
+        });
+    }
+
+    /// The same, as its one run prepares, waits in line, or uploads and its Hub has it already.
+    #[test]
+    fn a_deleted_projects_run_that_never_started_goes_with_its_records() {
+        for (prepares, commits) in [(false, false), (true, false), (true, true)] {
+            let (_dir, engine, project, was, _) = a_project_to_move();
+            let storage = project_open(&project, &was, 1);
+            let run = if prepares { engine.accept_runs("actor", vec![accepted_in("run", &storage)], true).unwrap().remove(0).unwrap().0.id } else { waits_in(&engine, "run", &storage) };
+            let preparation = prepares.then(|| engine.stoppable(&run));
+            assert!(!commits || preparation.as_ref().unwrap().commit());
+            fs::remove_dir_all(&was).unwrap();
+            assert_eq!(engine.forget_project(&project).unwrap(), !prepares);
+            if let Some(preparation) = preparation {
+                assert!(!preparation.stop.is_cancelled());
+                engine.end_preparation(&run, failed()).unwrap_err();
+            }
+            assert_eq!(engine.get(&run).unwrap_err().kind(), io::ErrorKind::NotFound, "prepares: {prepares}, commits: {commits}");
+        }
+    }
+
+    /// A run ends while its project's folder is away and nobody has said that it's gone, or while it can't be read: its records stay, and
+    /// it ends as it did once the folder is back. So too if the folder is `back` just after its end couldn't be written.
+    #[test]
+    fn a_run_that_ended_while_its_folder_was_away_is_ended_once_it_is_back() {
+        for (unreadable, back) in [(false, false), (true, false), (false, true)] {
+            let (_dir, engine, project, was, now) = a_project_to_move();
+            let storage = project_open(&project, &was, 1);
+            let admit = || crate::private_io::admit(&engine, &storage, &format!("{:064x}", 1), "actor").unwrap();
+            assert!(admit() && !admit());
+            let run = goes_in(&engine, "run", &storage);
+            engine.with_journal(|j| { j.register_process(&run, Birth::own()?)?; j.running(&run, None).map(drop) }).unwrap();
+            fs::rename(&was, &now).unwrap();
+            if unreadable {
+                fs::create_dir_all(was.join(api::machine::LOCAL_PRIVATE_MARKER)).unwrap();
+                assert_eq!(engine.forget_project(&project).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            }
+            if back {
+                engine.finish(&run, failed()).unwrap_err();
+                fs::rename(&now, &was).unwrap();
+                engine.over(&engine.run_key(&run));
+            } else {
+                ends_unwritten(&engine, &run);
+                if unreadable { fs::remove_dir_all(&was).unwrap(); }
+                fs::rename(&now, &was).unwrap();
+            }
+            assert_eq!(unfinished(&engine, &project), 1);
+            assert!(admit(), "its runs are taken up again");
+            is_found(&engine, &storage);
+            engine.reconcile().unwrap();
+            let ended = engine.get(&run).unwrap();
+            assert!(ended.state == State::Failed && ended.failure.unwrap().contains("it ended"));
+        }
+    }
+
+    /// A GPU worker couldn't write a picture or a video as the project's folder was away: the run says so, for a picture also if the folder
+    /// is back as its end is written. A full disk or too little memory stays the reason.
+    #[test]
+    fn a_render_whose_files_had_no_folder_says_so() {
+        let (_dir, engine, project, was, now) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let ends = |id: &str, code: &str, why: &str| {
+            let ended = engine.finish(id, Outcome::Failed(crate::journal::Failure::executor("failed", "runtime", code, why)));
+            engine.over(&engine.run_key(id));
+            ended.is_ok()
+        };
+        let [back, full, picture, video, short] = ["back", "full", "picture", "video", "short"].map(|id| goes_in(&engine, id, &storage));
+        assert!(ends(&back, "output_write_failed", "No such file or directory (os error 2)"));
+        assert!(ends(&full, "output_write_failed", "No space left on device (os error 28)"));
+        fs::rename(&was, &now).unwrap();
+        assert!(!ends(&picture, "output_write_failed", "No such file or directory (os error 2)"));
+        assert!(!ends(&video, "execution_failed", "media I/O error: out.mp4: No such file or directory"));
+        assert!(!ends(&short, "device_out_of_memory", "too little memory"));
+        fs::rename(&now, &was).unwrap();
+        is_found(&engine, &storage);
+        engine.reconcile().unwrap();
+        let says = |id: &str| engine.get(id).unwrap().failure.unwrap();
+        for id in [&back, &picture, &video] {
+            assert!(says(id).contains("project_folder_gone"), "{id}: {}", says(id));
+        }
+        assert!(says(&full).contains("os error 28") && says(&short).contains("too little memory"));
+    }
+
+    /// A machine stopped as a project rendered, and the project's folder is deleted before the next start: that ends the run's process,
+    /// then erases the records which named it.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_ends_a_deleted_projects_process_before_its_records_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = platform::durable::canonical(dir.path()).unwrap();
+        let view = base.join("view");
+        fs::create_dir(&view).unwrap();
+        let store = || crate::storage::open(&base.join("store")).unwrap();
+        let engine = Engine::open(&base.join("machine/execution"), store()).unwrap();
+        let mut renders = accepted_in("renders", &project_open(&crate::uuid::simple().to_string(), &view, 1));
+        renders.invocation.degree = 1;
+        let run = engine.accept_runs("actor", vec![renders], true).unwrap().remove(0).unwrap().0.id;
+        let mut worker = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+        let birth = Birth::of(worker.id()).unwrap();
+        engine.with_journal(|j| { assert!(j.claim(&run, 1)?); j.register_process(&run, birth)?; j.running(&run, None).map(drop) }).unwrap();
+        drop(engine);
+        fs::remove_dir_all(&view).unwrap();
+
+        let service = crate::service::Service::open(&base.join("machine"), &base.join("generations"), 1, store()).unwrap();
+        assert!(service.engine.read_journal(|journal| journal.project_roots()).unwrap().is_empty());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while worker.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() > until {
+                worker.kill().unwrap();
+                panic!("the run's process goes on, and nothing names it any more");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// Told that its folder is gone after it opened where it moved to, nothing having run there yet: refused, and its runs go on.
@@ -5109,10 +5588,10 @@ mod tests {
         let going = goes_in(&engine, "going", &storage);
         fs::rename(&was, &now).unwrap();
         project_open(&project, &now, 1);
-        assert_eq!(engine.forget_project(&project, "actor").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(engine.forget_project(&project).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!([&ended, &going].map(|id| engine.get(id).unwrap().state), [State::Failed, State::Starting]);
         ends(&engine, &going);
-        assert_eq!(engine.forget_project(&project, "actor").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(engine.forget_project(&project).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(engine.get(&ended).unwrap().state, State::Failed);
     }
 
@@ -5140,7 +5619,7 @@ mod tests {
                 if closing {
                     assert_eq!(engine.close_private_storage(&project).unwrap_err().kind(), io::ErrorKind::ResourceBusy);
                 } else {
-                    assert!(!engine.forget_project(&project, "actor").unwrap());
+                    assert!(!engine.forget_project(&project).unwrap());
                 }
                 assert_eq!(engine.get(&run.join().unwrap()).unwrap().state, State::Queued, "closing: {closing}");
             });
@@ -5167,18 +5646,18 @@ mod tests {
                 }).unwrap();
             });
             written.recv().unwrap();
-            assert!(!engine.forget_project(&project, "actor").unwrap());
+            assert!(!engine.forget_project(&project).unwrap());
         });
         assert_eq!(engine.get(&run).unwrap().state, State::Failed);
     }
 
     /// A folder that doesn't answer: whoever reads its marker waits for what `looked` returns.
     #[cfg(unix)]
-    struct Silent(PathBuf);
+    pub(crate) struct Silent(PathBuf);
 
     #[cfg(unix)]
     impl Silent {
-        fn at(folder: &Path) -> Self {
+        pub(crate) fn at(folder: &Path) -> Self {
             let silent = Self(folder.join(api::machine::LOCAL_PRIVATE_MARKER));
             silent.again();
             silent
@@ -5189,7 +5668,7 @@ mod tests {
             assert!(std::process::Command::new("mkfifo").arg(&self.0).status().unwrap().success());
         }
 
-        fn looked(&self) -> fs::File {
+        pub(crate) fn looked(&self) -> fs::File {
             use std::os::unix::fs::OpenOptionsExt as _;
             let began = std::time::Instant::now();
             loop {
@@ -5202,7 +5681,7 @@ mod tests {
         }
 
         /// The marker is a file with `held` from here on, for whoever looks next; the one who waits reads the same.
-        fn answers(&self, mut waiting: fs::File, held: &[u8]) {
+        pub(crate) fn answers(&self, mut waiting: fs::File, held: &[u8]) {
             let next = self.0.with_extension("next");
             fs::write(&next, held).unwrap();
             fs::rename(&next, &self.0).unwrap();
@@ -5256,7 +5735,7 @@ mod tests {
             let run = goes_in(&engine, "run", &project_open(&project, &was, 1));
             if !ending { ends(&engine, &run); }
             fs::rename(&was, &now).unwrap();
-            if ending { assert!(!engine.forget_project(&project, "actor").unwrap()); }
+            if ending { assert!(!engine.forget_project(&project).unwrap()); }
             project_open(&project, &now, 1);
             let (other, theirs) = another_project(&engine, dir.path());
 
@@ -5266,7 +5745,7 @@ mod tests {
                 let silent = Silent::at(folder);
                 let going = threads.spawn(|| {
                     if ending { ends(&engine, &run); }
-                    !ending && engine.forget_project(&project, "actor").unwrap_or(false)
+                    !ending && engine.forget_project(&project).unwrap_or(false)
                 });
                 for _ in 0..answered {
                     let unread = silent.looked();
@@ -5281,6 +5760,220 @@ mod tests {
             });
             assert_eq!(engine.get(&run).unwrap().state, State::Failed);
         }
+    }
+
+    /// Somebody reads an ended run of a project whose folder doesn't answer. Meanwhile other projects' runs go on, and what is read for
+    /// everybody has this project's unfinished run, and when its first call took a GPU, from memory and the machine's own journal.
+    #[cfg(unix)]
+    #[test]
+    fn who_reads_in_a_folder_that_never_answers_holds_up_nobody() {
+        let (dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let ended = goes_in(&engine, "ended", &storage);
+        ends(&engine, &ended);
+        let goes = goes_in(&engine, "goes", &storage);
+        let invocation = Invocation { parent: goes.clone(), root: goes.clone(), degree: 1, local_private: Some(storage), ..Default::default() };
+        let call = crate::journal::Accepting { id: "call", digest: "sha256:a", invocation, objects: &[], spec: b"" };
+        let call = engine.accept_runs("actor", vec![call], true).unwrap().remove(0).unwrap().0.id;
+        assert!(engine.with_journal(|j| j.claim(&call, 1)).unwrap());
+        ends(&engine, &call);
+        let (other, theirs) = another_project(&engine, dir.path());
+        let held = fs::read(was.join(api::machine::LOCAL_PRIVATE_MARKER)).unwrap();
+        std::thread::scope(|threads| {
+            let silent = Silent::at(&was);
+            let reading = threads.spawn(|| engine.get(&ended).unwrap().state);
+            let waiting = silent.looked();
+            let (tell, told) = std::sync::mpsc::channel();
+            let (engine, goes) = (&engine, &goes);
+            threads.spawn(move || {
+                let _ = tell.send(crate::private_journal::for_all(|| {
+                    let lists = [engine.nonterminal(usize::MAX).unwrap(), engine.active(usize::MAX).unwrap()];
+                    let listed = lists.iter().all(|runs| runs.iter().any(|run| run.id == *goes));
+                    (listed, engine.first_gpu_claim(goes).unwrap() > 0)
+                }));
+            });
+            let read = told.recv_timeout(std::time::Duration::from_secs(10));
+            let in_time = others_go_on(threads, engine, &theirs, &other);
+            silent.answers(waiting, &held);
+            assert_eq!(reading.join().unwrap(), State::Failed);
+            assert_eq!((read, in_time), (Ok((true, true)), true));
+        });
+    }
+
+    /// A folder never answers: some requests wait for it, and the next is told so at once. All are answered again once it does.
+    #[cfg(unix)]
+    #[test]
+    fn a_request_is_told_that_the_folder_many_wait_for_is_silent() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let ended = goes_in(&engine, "ended", &project_open(&project, &was, 1));
+        ends(&engine, &ended);
+        let held = fs::read(was.join(api::machine::LOCAL_PRIVATE_MARKER)).unwrap();
+        let ask = || crate::private_io::within_http(None, || engine.get(&ended).map(|run| run.state));
+        std::thread::scope(|threads| {
+            let silent = Silent::at(&was);
+            let (tell, told) = std::sync::mpsc::channel();
+            for _ in 0..=crate::private_io::UNANSWERED_REQUESTS {
+                let tell = tell.clone();
+                threads.spawn(move || tell.send(ask().map_err(|why| crate::private_io::silent(&why))));
+            }
+            let first = told.recv_timeout(std::time::Duration::from_secs(10));
+            let others = told.try_recv();
+            silent.answers(silent.looked(), &held);
+            assert!(matches!(first, Ok(Err(true))), "{first:?}");
+            assert!(others.is_err(), "another was answered too: {others:?}");
+        });
+        assert_eq!(ask().unwrap(), State::Failed);
+    }
+
+    /// Many wait in a mount that never answers, and never return. The folder is mounted anew at the same path, and requests are answered.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_mounted_again_answers_requests() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let ended = goes_in(&engine, "ended", &project_open(&project, &was, 1));
+        ends(&engine, &ended);
+        let marker = was.join(api::machine::LOCAL_PRIVATE_MARKER);
+        let held = fs::read(&marker).unwrap();
+        let ask = |engine: &Engine, ended: &str| crate::private_io::within_http(None, || engine.get(ended).map(|run| run.state));
+        let silent = Silent::at(&was);
+        for _ in 0..crate::private_io::UNANSWERED_REQUESTS {
+            let (engine, ended) = (engine.clone(), ended.clone());
+            std::thread::spawn(move || ask(&engine, &ended));
+        }
+        let _waiting = silent.looked();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let next = marker.with_extension("next");
+        fs::write(&next, &held).unwrap();
+        fs::rename(&next, &marker).unwrap();
+        let again: Vec<_> = (0..100).map(|_| ask(&engine, &ended).is_ok()).collect();
+        assert!(again.contains(&true) && again.ends_with(&[true]));
+    }
+
+    /// A request asks for a project's object as its folder goes silent; another asks for one of no project's.
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_folder_keeps_nobody_from_their_objects() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let objects = crate::objects::Objects::new(engine.clone());
+        let held = fs::read(was.join(api::machine::LOCAL_PRIVATE_MARKER)).unwrap();
+        let digest = |of: &str| format!("sha256:{}", of.repeat(64));
+        std::thread::scope(|threads| {
+            let silent = Silent::at(&was);
+            threads.spawn(|| crate::private_io::within_http(Some(storage.clone()), || objects.held("actor", &digest("a")).is_ok()));
+            let waiting = silent.looked();
+            let (tell, told) = std::sync::mpsc::channel();
+            let objects = &objects;
+            threads.spawn(move || tell.send(crate::private_io::within_http(None, || objects.held("actor", &digest("b")).is_ok())));
+            let in_time = told.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
+            silent.answers(waiting, &held);
+            assert!(in_time, "a request without a project waits for that project's folder");
+        });
+    }
+
+    /// cl-1529: how a run ended is refused as its project's folder is gone, and the folder is back at once: it's kept, and written.
+    #[test]
+    fn an_end_refused_by_a_folder_that_is_back_already_is_kept() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let run = goes_in(&engine, "run", &project_open(&project, &was, 1));
+        let ended = Outcome::Failed(crate::journal::Failure::executor("failed", "author", "test", "it ended"));
+        let gone = crate::private_io::denied();
+        assert!(!engine.folder_gone(&run, &io::Error::new(io::ErrorKind::PermissionDenied, "refused for another reason")));
+        assert!(engine.keep_end(&engine.run_key(&run), ended, vec![], Err::<(), _>(gone)).is_err());
+        engine.owned.lock().clear();
+        engine.look_for_folders();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while engine.is_away(engine.read_journal(|j| j.private_descriptor(&run)).unwrap().as_ref()) {
+            assert!(std::time::Instant::now() < until, "nothing found its folder");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        engine.reconcile().unwrap();
+        assert_eq!(engine.get(&run).unwrap().state, State::Failed);
+    }
+
+    /// A project's interrupted runs are taken up as its folder goes silent: once, and other projects' runs go on.
+    #[cfg(unix)]
+    #[test]
+    fn taking_up_a_projects_runs_holds_up_nobody() {
+        let (dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        engine.accept_runs("actor", vec![accepted_in("run", &storage)], true).unwrap().remove(0).unwrap();
+        engine.owned.lock().clear();
+        let taken_up = || crate::private_io::within(Some(storage.clone()), || engine.interrupted_for(Some(&project)).map(|runs| runs.len()));
+        let taking = || taken_up().unwrap();
+        // What it asked for can't be read: its folder is gone, or the journal fails. The next look has it.
+        let elsewhere = dir.path().join("elsewhere");
+        fs::rename(&was, &elsewhere).unwrap();
+        assert_eq!(taken_up().unwrap_or(0), 0);
+        fs::rename(&elsewhere, &was).unwrap();
+        let journal = rusqlite::Connection::open(dir.path().join("engine/executions.sqlite3")).unwrap();
+        journal.execute_batch("ALTER TABLE run_specs RENAME COLUMN spec TO away").unwrap();
+        assert!(taken_up().is_err());
+        journal.execute_batch("ALTER TABLE run_specs RENAME COLUMN away TO spec").unwrap();
+        drop(journal);
+        assert_eq!((taking(), taking()), (1, 0));
+        engine.owned.lock().clear();
+        let (other, theirs) = another_project(&engine, dir.path());
+        let held = fs::read(was.join(api::machine::LOCAL_PRIVATE_MARKER)).unwrap();
+        std::thread::scope(|threads| {
+            let silent = Silent::at(&was);
+            let taken = threads.spawn(taking);
+            let waiting = silent.looked();
+            let in_time = others_go_on(threads, &engine, &theirs, &other);
+            silent.answers(waiting, &held);
+            assert_eq!((taken.join().unwrap(), in_time), (1, true));
+        });
+    }
+
+    /// The engine starts again and a project opens: its unfinished run and what that prepared are in memory from then on.
+    #[test]
+    fn an_unfinished_run_is_in_memory_once_its_project_opens() {
+        let (dir, engine, project, was, _) = a_project_to_move();
+        let storage = project_open(&project, &was, 1);
+        let scope = || Some(storage.clone());
+        let run = engine.accept_runs("actor", vec![accepted_in("run", &storage)], true).unwrap().remove(0).unwrap().0;
+        let plan = crate::journal::Preparation { actor: "actor".into(), id: "plan".into(), installation: "app".into(), document: b"{}".to_vec() };
+        crate::private_io::within(scope(), || {
+            let app = crate::journal::Installation { actor: "actor".into(), alias: "app".into(), generation: "1".into(), package: "org/app".into(), interface: b"{}".to_vec(), ..Default::default() };
+            engine.bind_installation(app)?;
+            engine.bind_preparation(plan.clone())
+        })
+        .unwrap();
+        engine.bind_prepared(&run.id, run.invocation, "plan", Default::default(), None).unwrap();
+        drop(engine);
+        crate::private_io::close(&storage, "actor").unwrap();
+
+        let base = dir.path();
+        let engine = Engine::open(&base.join("engine"), crate::storage::open(&base.join("store")).unwrap()).unwrap();
+        crate::private_io::admit(&engine, &storage, &format!("{:064x}", 1), "actor").unwrap();
+        crate::private_journal::for_all(|| {
+            assert_eq!(engine.get(&run.id).unwrap().submission.unwrap().preparation_id, "plan");
+            assert_eq!(crate::private_io::within(scope(), || engine.preparation("actor", "plan")).unwrap(), Some(plan));
+        });
+    }
+
+    /// Two writes of a run fail once the run's new record is in its project's folder. What is read from memory is what the journal
+    /// names in the folder, then and after the next write that goes through.
+    #[test]
+    fn memory_has_what_the_journal_names_after_a_write_that_failed() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let run = goes_in(&engine, "run", &project_open(&project, &was, 1));
+        let same = || {
+            let kept = crate::private_journal::for_all(|| engine.read_journal(|j| j.get(&run))).unwrap();
+            crate::private_io::finished(&project, &format!("execution:{run}"));
+            let in_folder = engine.read_journal(|j| j.get(&run)).unwrap();
+            assert_eq!(serde_json::to_value(&in_folder).unwrap(), serde_json::to_value(&kept).unwrap());
+            crate::private_journal::keep_unfinished(engine.read_journal(|j| j.unfinished_records(&project)).unwrap());
+            kept.process
+        };
+        let start = || engine.with_journal(|j| j.register_process(&run, platform::process::Birth::own()?));
+        let beside = rusqlite::Connection::open(engine.root.join("executions.sqlite3")).unwrap();
+        beside.execute_batch("CREATE TRIGGER refused BEFORE UPDATE ON executions BEGIN SELECT RAISE(FAIL,'refused'); END").unwrap();
+        assert!(start().is_err() && start().is_err());
+        assert_eq!(same(), None);
+        beside.execute_batch("DROP TRIGGER refused").unwrap();
+        start().unwrap();
+        assert!(same().is_some());
     }
 
     /// Opened where it moved to while its earlier folder doesn't answer: it alone waits, and opens once that folder no longer holds it.
@@ -5316,11 +6009,11 @@ mod tests {
         fs::create_dir(&marker).unwrap();
         fs::create_dir(&now).unwrap();
         let storage = project_open(&project, &now, 2);
-        engine.end_project(&project, "actor", &was).unwrap();
+        engine.end_project(&project, &was).unwrap();
         assert_eq!(engine.get(&ended).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert!(crate::private_io::look(&project).held);
         let run = goes_in(&engine, "run", &storage);
-        assert_eq!(engine.end_project(&project, "actor", &was).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(engine.end_project(&project, &was).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(engine.get(&run).unwrap().state, State::Starting);
     }
 
@@ -5335,7 +6028,7 @@ mod tests {
             fs::create_dir(&now).unwrap();
             let stopped = || engine.owned.lock().remove(&engine.run_key(&stopping));
             std::thread::scope(|threads| {
-                let ended = threads.spawn(|| engine.end_project(&project, "actor", &was));
+                let ended = threads.spawn(|| engine.end_project(&project, &was));
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 let run = if late {
                     engine.with_journal(|j| {
@@ -6011,7 +6704,71 @@ mod tests {
     }
 
     #[test]
-    fn root_in_flight_stays_true_while_owned_thread_tears_down_after_scope_lock() {
+    fn a_project_whose_runs_have_ended_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open_with_zero_trace(&dir.path().join("exec"), store, true, false).unwrap();
+        let vault = engine.sealed_vault().unwrap().clone();
+        let scope = "project:alpha";
+        let begin = |name: &str| {
+            let accepting = crate::journal::Accepting { id: name, digest: name, invocation: Invocation::default(), objects: &[], spec: b"{}" };
+            let id = engine.accept_runs("actor", vec![accepting], false).unwrap().remove(0).unwrap().0.id;
+            let invocation = Invocation { package: "maker".into(), ..Default::default() };
+            engine.bind_prepared(&id, invocation, "bound", CallMemo::default(), None).map(drop).unwrap();
+            assert!(engine.claim_for_test(&id).unwrap());
+            engine.with_journal_coalesced(|j| j.register_process(&id, Birth::of(std::process::id()).unwrap())).map(drop).unwrap();
+            assert!(engine.authorize_managed(&id, None).unwrap());
+            id
+        };
+        for told in [false, true] {
+            vault.unlock_scope(scope, [0x77; 32], "actor").unwrap();
+            let name = format!("run-{told}");
+            let made = format!("the film of {name}").into_bytes();
+            let object = tensorfs::format::ObjectRef { sha256: tensorfs::sha256::hex_digest(&made), length: made.len() as u64 };
+            let traceback = format!("Traceback\n  why {name} failed");
+            let (id, failed) = crate::sealed_vault::within_scope(scope.into(), || {
+                let id = begin(&name);
+                let spool = engine.staging(&id).unwrap();
+                fs::write(spool.join("film.mp4"), &made).unwrap();
+                crate::products::retain(&engine, "actor", &id, &name, &mut &made[..], &object).map(drop).unwrap();
+                engine.append_product(&id, |_| Ok(Some(b"product".to_vec()))).map(drop).unwrap();
+                assert!(!vault.lock_scope(scope).unwrap(), "a run goes");
+                let result = engine.custody(&id, &spool, json!({ "said": "done" }), vec!["film.mp4".into()]).unwrap();
+                engine.finish(&id, Outcome::Completed(result)).map(drop).unwrap();
+                if told {
+                    engine.commit_public_terminal(&id, b"events".to_vec()).map(drop).unwrap();
+                }
+                let failed = begin(&format!("{name}-failed"));
+                engine.record_triage(&failed, &crate::triage::Facts {
+                    request_id: "failed", attempt: 1, terminal: "failed", origin: "runtime", code: "broke", message: "it broke",
+                    traceback: &traceback, executor_pid: 1, stderr_tail: "", fault: "",
+                });
+                engine.finish(&failed, Outcome::Failed(crate::journal::Failure::custody("it broke"))).map(drop).unwrap();
+                assert_eq!(engine.failure_detail(&failed).unwrap().as_deref(), Some(traceback.as_str()));
+                (id, failed)
+            });
+
+            assert!(vault.lock_scope(scope).unwrap() && !vault.run_root(scope).unwrap().exists());
+            assert!(crate::sealed_vault::within_scope(scope.into(), || engine.get(&id)).is_err(), "locked");
+            vault.unlock_scope(scope, [0x77; 32], "another key").unwrap();
+
+            crate::sealed_vault::within_scope(scope.into(), || {
+                engine.reconcile().unwrap();
+                crate::objects::Objects::new(engine.clone()).sweep().unwrap();
+                assert_eq!(engine.get(&id).unwrap().state, State::Completed);
+                assert_eq!(engine.history(&id, 0).unwrap()[0].len(), 1);
+                let read = |mut part: crate::ephemeral::Part| { let mut kept = vec![]; part.read_to_end(&mut kept).unwrap(); kept };
+                assert_eq!(read(engine.open_run_part(Some(&id), &object).unwrap()), made, "its output");
+                if !told {
+                    assert_eq!(read(engine.open_result(&id, 0).unwrap()), made, "its result file");
+                }
+                assert_eq!(engine.failure_detail(&failed).unwrap().as_deref(), Some(traceback.as_str()));
+            });
+        }
+    }
+
+    #[test]
+    fn no_project_is_locked_while_a_run_is_going() {
         let dir = tempfile::tempdir().unwrap();
         let engine_dir = dir.path().join("engine");
         let store_dir = dir.path().join("store");
@@ -6060,16 +6817,12 @@ mod tests {
         engine.owned.lock().insert(run_key.clone());
         assert!(engine.root_in_flight(&root_key));
 
-        // Lock the scope while the execution thread is still tearing down (still in `owned`).
-        vault.lock_scope(scope).unwrap();
-        assert!(
-            engine.root_in_flight(&root_key),
-            "owned thread in a locked scope must conservatively remain in flight during teardown"
-        );
+        assert!(!vault.lock_scope(scope).unwrap(), "its thread still puts away what it used");
+        assert!(engine.root_in_flight(&root_key));
 
-        // Once the execution thread drops its RunKey from `owned`, it is no longer in flight.
         engine.owned.lock().remove(&run_key);
         assert!(!engine.root_in_flight(&root_key));
+        assert!(vault.lock_if_unused(scope).unwrap());
     }
 
     #[test]
@@ -6146,6 +6899,59 @@ mod tests {
         crate::reclaim::sweep(&crate::reclaim::Caches { engine: &engine, catalog: &catalog, bound: &HashSet::new(), kernels: None, memo: None, disk: &disk }).unwrap();
         let own = projects.map(|scope| tensorfs::sha256::hex_digest(scope.as_bytes()));
         assert_eq!((results, alpha.0.exists(), second.0.exists(), left.exists()), (own, true, true, false));
+    }
+
+    /// cl-1585: beside each other, each scope with a run "1".
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_encrypted_projects_working_files_are_in_memory_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Engine::open_with_zero_trace(&dir.path().join("exec"), crate::storage::open(&dir.path().join("store")).unwrap(), true, false).unwrap();
+        let engine = open();
+        let marker = b"PROJECT-ALPHA-CANARY".as_slice();
+        let folders = ["project:alpha", "project:beta", "scratch:0123456789abcdef0123456789abcdef"].map(|scope| {
+            engine.sealed_vault().unwrap().unlock_scope(scope, [0x77; 32], "actor-a").unwrap();
+            crate::sealed_vault::within_scope(scope.into(), || {
+                let invocation = Invocation { package: "org/a".into(), entrypoint: "generate".into(), ..Invocation::default() };
+                let accepting = crate::journal::Accepting { id: "req-1", digest: "sha256:1", invocation, objects: &[], spec: b"{}" };
+                let (run, _) = engine.accept_runs("actor-a", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
+                let (spool, scratch) = (engine.staging(&run.id).unwrap(), engine.scratch(&run.id).unwrap());
+                let sent_model = crate::private_io::check_model_source("object://sha256:ab/face.safetensors");
+                assert_eq!(sent_model.is_err(), scope.starts_with("project:"));
+                fs::create_dir(&scratch).unwrap();
+                if engine.files_in_memory() {
+                    for file in [spool.join("out.bin"), scratch.join("frames.rgb"), engine.memory_root().unwrap().join("executors/stderr.log")] { fs::write(file, marker).unwrap() }
+                    engine.custody(&run.id, &spool, serde_json::json!({}), vec!["out.bin".into()]).unwrap();
+                }
+                (spool, scratch)
+            })
+        });
+        let on_disk = |path: &PathBuf| path.starts_with(dir.path());
+        assert_eq!(folders.each_ref().map(|(spool, scratch)| (on_disk(spool), on_disk(scratch))), [(false, false), (false, false), (true, true)]);
+        assert_ne!(folders[0].0, folders[1].0);
+        assert_eq!(scan_dir_for_canaries(dir.path(), &[marker]).0, Vec::<PathBuf>::new());
+
+        // A package that came with the project's run.
+        let catalog = crate::catalog::Catalog::new(&dir.path().join("generations")).unwrap().with_private(engine.memory_root().map(|root| root.join("generations")));
+        let (own, identity) = (crate::sealed_vault::within_scope("project:alpha".into(), || engine.packages_root(catalog.root())).unwrap(), "0".repeat(32));
+        assert!(!on_disk(&own));
+        fs::create_dir_all(own.join(&identity)).unwrap();
+        assert_eq!(catalog.directory(&identity).unwrap(), own.join(&identity));
+
+        // A lock takes what is left of the project's own files, not what all share.
+        crate::sealed_vault::within_scope("project:alpha".into(), || engine.cancel("1", "actor-a").map(|_| engine.end_observation("1"))).unwrap();
+        for folder in [&folders[0].0, &folders[0].1] { fs::create_dir_all(folder).unwrap() }
+        assert!(engine.sealed_vault().unwrap().lock_scope("project:alpha").unwrap());
+        assert_eq!(folders.each_ref().map(|(spool, scratch)| (spool.exists(), scratch.exists())), [(false, false), (true, true), (true, true)]);
+        assert!(own.join(&identity).exists());
+
+        // Killed: what it left goes as the next one starts.
+        std::mem::forget(engine);
+        let next = open();
+        assert!(!folders[1].0.exists() && !own.exists());
+        let root = next.memory_root().unwrap().to_path_buf();
+        next.wipe_ephemeral();
+        assert!(!root.exists());
     }
 
     #[test]

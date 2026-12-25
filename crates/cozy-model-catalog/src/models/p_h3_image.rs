@@ -3,7 +3,7 @@
 use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
-    EDIT_FRAME_TYPE_JSON, EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON,
+    EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON,
     OPT_FLOAT_TYPE_JSON, quantize_entrypoint, weights_output,
 };
 
@@ -112,14 +112,12 @@ const PH3_RECIPE_INCLUDE: &[&str] = &[
     "transformer.token_refiner.refiner_blocks.*.ff.net.0.proj.weight",
     "transformer.token_refiner.refiner_blocks.*.ff.net.2.weight",
     "transformer.context_embedder.weight",
-    "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight",
-    "text_encoder.model.language_model.layers.*.mlp.*_proj.weight",
-    "prompt_upsampler.model.language_model.layers.*.mlp.*_proj.weight",
-    "prompt_upsampler.model.language_model.layers.*.linear_attn.in_proj_qkv.weight",
-    "prompt_upsampler.model.language_model.layers.*.linear_attn.in_proj_z.weight",
-    "prompt_upsampler.model.language_model.layers.*.linear_attn.out_proj.weight",
-    "prompt_upsampler.model.language_model.layers.*.self_attn.[qkvo]_proj.weight",
-    "prompt_upsampler.lm_head.weight",
+    "text_encoder.blk.*.attn_[qkvo]*.weight",
+    "text_encoder.blk.*.ffn_[gud]*.weight",
+    "prompt_upsampler.blk.*.ffn_[gud]*.weight",
+    "prompt_upsampler.blk.*.attn_[qkvog]*.weight",
+    "prompt_upsampler.blk.*.ssm_out.weight",
+    "prompt_upsampler.output.weight",
 ];
 
 const fn ph3_recipe(
@@ -131,7 +129,7 @@ const fn ph3_recipe(
         component_use: PH3_COMPONENT_USE,
         plan: QuantizePlanSpec {
             kind: "quantization", encoding, components: &["prompt_upsampler", "text_encoder", "transformer"],
-            include: PH3_RECIPE_INCLUDE, exclude: GGML_DEFAULT_EXCLUDES, encodings,
+            include: PH3_RECIPE_INCLUDE, exclude: &[], encodings,
             output_precision: Some("preserve"), hook: None,
         },
     }

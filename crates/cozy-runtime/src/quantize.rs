@@ -464,6 +464,14 @@ fn select_for_recipe(
     )
     .map_err(|e| e.detail)?;
 
+    if let Some(missed) = plan.components.iter().find(|c| !selected.named_components.contains(*c)) {
+        let component = source.components().iter().find(|c| c.name() == missed);
+        let first = component.and_then(|c| c.tensors().first()).map_or("", |t| t.key.as_str());
+        return Err(format!(
+            "recipe {:?} names no tensor of {missed:?}, so it would leave it as it is (its tensors have names like {first:?})",
+            entry.name
+        ));
+    }
     if selected.tensors.is_empty() {
         return Ok(None);
     }
@@ -962,6 +970,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                tr.set_arch("cozy.test/1").unwrap();
                 let q = synthetic_bf16_bytes(16, 256, 1);
                 tr.put(
                     "transformer_blocks.0.attn.to_q.weight",
@@ -996,6 +1005,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                te.set_arch("cozy.test/1").unwrap();
                 let q = synthetic_bf16_bytes(16, 256, 4);
                 te.put(
                     "model.layers.0.self_attn.q_proj.weight",
@@ -1014,6 +1024,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                vae.set_arch("cozy.test/1").unwrap();
                 let v = synthetic_bf16_bytes(16, 256, 5);
                 vae.put("decoder.conv_out.weight", Dtype::BF16, &[16, 256], &mut Cursor::new(v))
                     .unwrap();
@@ -1111,7 +1122,6 @@ mod tests {
                     shared: false,
                     display_limit: vec![],
                     display_pace: None,
-                    dev: false,
                     wasm_module: None,
                     wasm_sha256: None,
                 }),
@@ -1207,8 +1217,7 @@ mod tests {
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
-                    verify_plan: false,
-                    resume_checkpoint: None,
+                    resume_checkpoint: false,
                 })),
             )
             .unwrap();
@@ -1300,250 +1309,149 @@ mod tests {
         }
     }
 
+    /// `files` (a config, or `[16, 256]` BF16 tensors by name) as an import stores them in `store`: its header.
+    fn imported(dir: &Path, store: &Path, files: &[(&str, JsonValue)]) -> tensorfs::format::ObjectRef {
+        for (path, holds) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let Some(keys) = holds.as_array() else {
+                std::fs::write(path, holds.to_string()).unwrap();
+                continue;
+            };
+            let (mut head, mut data) = (serde_json::Map::new(), Vec::new());
+            for (i, key) in keys.iter().enumerate() {
+                let begin = data.len();
+                data.extend(synthetic_bf16_bytes(16, 256, i));
+                head.insert(
+                    key.as_str().unwrap().into(),
+                    json!({"dtype": "BF16", "shape": [16, 256], "data_offsets": [begin, data.len()]}),
+                );
+            }
+            let head = JsonValue::from(head).to_string();
+            std::fs::write(path, [&(head.len() as u64).to_le_bytes()[..], head.as_bytes(), &data].concat()).unwrap();
+        }
+        let store = tensorfs::store::Store::shared(store).unwrap();
+        let request = tensorfs_tools::import::Request {
+            sources: &[dir.display().to_string()],
+            converter: None,
+            source_variant: None,
+            trained_on: None,
+            to_run: false,
+            archs: &Default::default(),
+            access: &Default::default(),
+            tmp: &store.root().join("tmp"),
+            progress: &|_, _, _| {},
+            stop: None,
+        };
+        tensorfs_tools::import::into_store(&store, &request, None).unwrap().0
+    }
+
+    /// Runs the recipe of `iface` for `lane` on `source`: each component's tensors by name, with their encodings.
+    fn quantized(store: &Path, source: &str, iface: &JsonValue, lane: &str) -> Result<BTreeMap<String, Option<String>>, String> {
+        let req = QuantizeRequest { lane: lane.into(), package: "_/any".into(), release: "0.30.0".into(), recipe: String::new() };
+        validate_request(Some(iface), &req)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let out = execute("req", &req, Some(iface), source, Some(store), Some(store), None, 0, stop, &mut Vec::<u8>::new())?;
+        let client = Client::new(Config { cache_dir: store.to_path_buf(), ..Config::from_env() }).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let open = Open { gpus: Some(vec![]), local_files_only: true, lazy: true, ..Open::default() };
+        let checkpoint = rt.block_on(client.open(&out.tree_id, &open)).unwrap();
+        Ok((checkpoint.components().iter())
+            .flat_map(|c| c.tensors().iter().map(move |t| (format!("{}.{}", c.name(), t.key), t)))
+            .map(|(name, t)| match &t.body {
+                Body::Data(_) => (name, None),
+                Body::Encoded { encoding, .. } => (name, Some(encoding.scheme.clone())),
+            })
+            .collect())
+    }
+
+    /// The recipes name a language model's tensors as an import stores them, whatever its source calls them.
     #[test]
-    fn qwen3_q8_0_and_q4_k_recipes_encode_ggml_and_preserve_vision_and_moe_gates() {
-        let tmp = tempdir().expect("tempdir");
-        let store_dir = tmp.path().join("store");
-        std::fs::create_dir_all(&store_dir).unwrap();
+    fn recipes_quantize_an_imported_language_model_but_for_its_vision_and_expert_gates() {
+        let tmp = tempdir().unwrap();
+        let (source, store) = (tmp.path().join("source"), tmp.path().join("store"));
+        let layer = "model.language_model.layers.0";
+        // Its name at Hugging Face, as it is stored, and its encoding as q8_0 and q4_k.
+        let tensors = [
+            (format!("{layer}.linear_attn.in_proj_qkv"), "blk.0.attn_qkv", Some("ggml.q8_0"), Some("ggml.q8_0")),
+            (format!("{layer}.linear_attn.in_proj_z"), "blk.0.attn_gate", Some("ggml.q8_0"), Some("ggml.q8_0")),
+            (format!("{layer}.linear_attn.out_proj"), "blk.0.ssm_out", Some("ggml.q8_0"), Some("ggml.q8_0")),
+            (format!("{layer}.self_attn.q_proj"), "blk.0.attn_q", Some("ggml.q8_0"), Some("ggml.q8_0")),
+            (format!("{layer}.mlp.experts.0.gate_proj"), "layers.0.mlp.experts.0.gate_proj", Some("ggml.q8_0"), Some("ggml.q4_k")),
+            (format!("{layer}.mlp.shared_expert.up_proj"), "blk.0.ffn_up_shexp", Some("ggml.q8_0"), Some("ggml.q4_k")),
+            (format!("{layer}.mlp.gate"), "blk.0.ffn_gate_inp", None, None),
+            (format!("{layer}.mlp.shared_expert_gate"), "blk.0.ffn_gate_inp_shexp", None, None),
+            ("mtp.layers.0.self_attn.q_proj".into(), "mtp.attn_q", Some("ggml.q8_0"), Some("ggml.q8_0")),
+            ("mtp.layers.0.mlp.up_proj".into(), "mtp.ffn_up", Some("ggml.q8_0"), Some("ggml.q4_k")),
+            ("model.language_model.embed_tokens".into(), "token_embd", None, None),
+            ("model.visual.blocks.0.attn.qkv".into(), "v.blk.0.attn_qkv", None, None),
+            ("model.visual.merger.linear_fc1".into(), "mm.fc1", None, None),
+        ];
+        let id = imported(&source, &store, &[
+            ("config.json", json!({"architectures": ["Qwen3_5MoeForConditionalGeneration"], "model_type": "qwen3_5_moe"})),
+            ("model.safetensors", tensors.iter().map(|t| format!("{}.weight", t.0)).collect()),
+        ]).id();
+        let iface = api::builtins::find("qwen3").unwrap().interface_value();
+        for (lane, q4) in [("q8_0", false), ("q4_k", true)] {
+            let want: BTreeMap<String, Option<String>> = (tensors.iter())
+                .map(|t| (format!("model.{}.weight", t.1), if q4 { t.3 } else { t.2 }.map(str::to_owned)))
+                .collect();
+            assert_eq!(quantized(&store, &id, &iface, lane).unwrap(), want, "{lane}");
+        }
+    }
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let client = Client::new(Config {
-            cache_dir: store_dir.clone(),
-            ..Config::from_env()
-        })
-        .unwrap();
+    #[test]
+    fn a_pipelines_recipe_quantizes_its_text_encoder_or_says_that_it_would_not() {
+        let tmp = tempdir().unwrap();
+        let (source, store) = (tmp.path().join("source"), tmp.path().join("store"));
+        let id = imported(&source, &store, &[
+            ("model_index.json", json!({
+                "_class_name": "ToyPipeline",
+                "transformer": ["diffusers", "ToyTransformer"],
+                "text_encoder": ["transformers", "Qwen3VLForConditionalGeneration"],
+            })),
+            ("transformer/config.json", json!({"_class_name": "ToyTransformer"})),
+            ("transformer/diffusion_pytorch_model.safetensors", json!(["transformer_blocks.0.attn.to_q.weight"])),
+            ("text_encoder/config.json", json!({"architectures": ["Qwen3VLForConditionalGeneration"], "model_type": "qwen3_vl"})),
+            ("text_encoder/model.safetensors", json!([
+                "model.language_model.layers.0.self_attn.o_proj.weight",
+                "model.language_model.layers.0.mlp.down_proj.weight",
+                "model.language_model.embed_tokens.weight",
+                "model.visual.blocks.0.attn.qkv.weight",
+            ])),
+        ]).id();
+        let mut iface = api::builtins::find("qwen-image-2").unwrap().interface_value();
+        let want = [
+            ("text_encoder.blk.0.attn_output.weight", Some("ggml.q8_0")),
+            ("text_encoder.blk.0.ffn_down.weight", Some("ggml.q8_0")),
+            ("text_encoder.token_embd.weight", None),
+            ("text_encoder.v.blk.0.attn_qkv.weight", None),
+            ("transformer.transformer_blocks.0.attn.to_q.weight", Some("int8.convrot")),
+        ];
+        let want = want.map(|(name, scheme)| (name.to_owned(), scheme.map(str::to_owned)));
+        assert_eq!(quantized(&store, &id, &iface, "int8").unwrap(), BTreeMap::from(want));
 
-        let source_ckpt = rt.block_on(async {
-            let mut w = open_writer(&client, WriterOptions::default()).unwrap();
-            {
-                let mut model = w
-                    .component(
-                        "model",
-                        ClassRef::new(
-                            "transformers",
-                            "4.56.1",
-                            "Qwen3_5MoeForConditionalGeneration",
-                        ),
-                        Default::default(),
-                        None,
-                    )
-                    .unwrap();
-                for (key, seed) in [
-                    (
-                        "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
-                        1,
-                    ),
-                    (
-                        "model.language_model.layers.0.linear_attn.out_proj.weight",
-                        2,
-                    ),
-                    ("model.language_model.layers.0.self_attn.q_proj.weight", 3),
-                    (
-                        "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
-                        4,
-                    ),
-                    ("model.language_model.layers.0.mlp.gate.weight", 5),
-                    (
-                        "model.language_model.layers.0.mlp.shared_expert_gate.weight",
-                        6,
-                    ),
-                    ("model.visual.blocks.0.attn.qkv.weight", 7),
-                    ("model.embed_vision.weight", 8),
-                ] {
-                    let bytes = synthetic_bf16_bytes(16, 256, seed);
-                    model
-                        .put(key, Dtype::BF16, &[16, 256], &mut Cursor::new(bytes))
-                        .unwrap();
-                }
-            }
-            w.commit().await.unwrap()
-        });
-        let source_header_id = source_ckpt.id().id();
-        let iface = api::builtins::find("qwen3")
-            .expect("qwen3 builtin")
-            .interface_value();
+        for recipe in iface["recipes"].as_array_mut().unwrap() {
+            recipe["plan"]["include"] =
+                json!(["transformer.*.attn.to_[qkv].weight", "text_encoder.model.language_model.layers.*_proj.weight"]);
+        }
+        let refused = quantized(&store, &id, &iface, "int8").unwrap_err();
+        assert!(refused.contains(r#"names no tensor of "text_encoder""#), "{refused}");
+    }
 
-        // 1. q8_0 lane: language_model linears -> ggml.q8_0; vision + embed_vision + MoE gates stay plain.
-        let mut sink = Vec::new();
-        let q8_req = QuantizeRequest {
-            lane: "q8_0".into(),
-            package: "_/qwen3".into(),
-            release: "0.13.1".into(),
-            recipe: String::new(),
-        };
-        validate_request(Some(&iface), &q8_req).expect("q8_0 recipe must validate");
-        let q8_out = execute(
-            "req-qwen3-q8",
-            &q8_req,
-            Some(&iface),
-            &source_header_id,
-            Some(&store_dir),
-            Some(&store_dir),
-            None,
-            0,
-            Arc::new(AtomicBool::new(false)),
-            &mut sink,
-        )
-        .expect("qwen3 q8_0 quantize must succeed");
-        assert_eq!(q8_out.recipe_name, "q8_0");
-        assert_eq!(q8_out.encoded_keys, 4);
-
-        let q8_ckpt = rt
-            .block_on(client.open(
-                &q8_out.tree_id,
-                &Open {
-                    gpus: Some(vec![]),
-                    local_files_only: true,
-                    lazy: true,
-                    ..Open::default()
-                },
-            ))
-            .unwrap();
-        let q8_model = q8_ckpt.component("model").unwrap();
-        let scheme_of = |comp: &Component, key: &str| -> Option<String> {
-            let t = comp.tensors().iter().find(|t| t.key == key).unwrap();
-            match &t.body {
-                Body::Data(_) => None,
-                Body::Encoded { encoding, .. } => Some(encoding.scheme.clone()),
-            }
-        };
-        assert_eq!(
-            scheme_of(
-                q8_model,
-                "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
-            )
-            .as_deref(),
-            Some("ggml.q8_0")
-        );
-        assert_eq!(
-            scheme_of(
-                q8_model,
-                "model.language_model.layers.0.linear_attn.out_proj.weight"
-            )
-            .as_deref(),
-            Some("ggml.q8_0")
-        );
-        assert_eq!(
-            scheme_of(
-                q8_model,
-                "model.language_model.layers.0.self_attn.q_proj.weight"
-            )
-            .as_deref(),
-            Some("ggml.q8_0")
-        );
-        assert_eq!(
-            scheme_of(
-                q8_model,
-                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight"
-            )
-            .as_deref(),
-            Some("ggml.q8_0")
-        );
-        assert_eq!(
-            scheme_of(q8_model, "model.language_model.layers.0.mlp.gate.weight"),
-            None,
-            "MoE router gate must stay plain BF16/F32"
-        );
-        assert_eq!(
-            scheme_of(
-                q8_model,
-                "model.language_model.layers.0.mlp.shared_expert_gate.weight"
-            ),
-            None,
-            "MoE shared expert gate must stay plain BF16/F32"
-        );
-        assert_eq!(
-            scheme_of(q8_model, "model.visual.blocks.0.attn.qkv.weight"),
-            None,
-            "vision tower must stay plain BF16/F32"
-        );
-        assert_eq!(
-            scheme_of(q8_model, "model.embed_vision.weight"),
-            None,
-            "embed_vision must stay plain BF16/F32"
-        );
-
-        // 2. q4_k lane: MLP experts -> ggml.q4_k; attention & linear_attn.out_proj -> ggml.q8_0;
-        //    vision, embed_vision, and MoE gates stay plain BF16/F32.
-        let mut sink_q4 = Vec::new();
-        let q4_req = QuantizeRequest {
-            lane: "q4_k".into(),
-            package: "_/qwen3".into(),
-            release: "0.13.1".into(),
-            recipe: String::new(),
-        };
-        validate_request(Some(&iface), &q4_req).expect("q4_k recipe must validate");
-        let q4_out = execute(
-            "req-qwen3-q4",
-            &q4_req,
-            Some(&iface),
-            &source_header_id,
-            Some(&store_dir),
-            Some(&store_dir),
-            None,
-            0,
-            Arc::new(AtomicBool::new(false)),
-            &mut sink_q4,
-        )
-        .expect("qwen3 q4_k quantize must succeed");
-        assert_eq!(q4_out.recipe_name, "q4_k");
-        assert_eq!(q4_out.encoded_keys, 4);
-
-        let q4_ckpt = rt
-            .block_on(client.open(
-                &q4_out.tree_id,
-                &Open {
-                    gpus: Some(vec![]),
-                    local_files_only: true,
-                    lazy: true,
-                    ..Open::default()
-                },
-            ))
-            .unwrap();
-        let q4_model = q4_ckpt.component("model").unwrap();
-        assert_eq!(
-            scheme_of(
-                q4_model,
-                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight"
-            )
-            .as_deref(),
-            Some("ggml.q4_k")
-        );
-        assert_eq!(
-            scheme_of(
-                q4_model,
-                "model.language_model.layers.0.linear_attn.out_proj.weight"
-            )
-            .as_deref(),
-            Some("ggml.q8_0")
-        );
-        assert_eq!(
-            scheme_of(
-                q4_model,
-                "model.language_model.layers.0.self_attn.q_proj.weight"
-            )
-            .as_deref(),
-            Some("ggml.q8_0")
-        );
-        assert_eq!(
-            scheme_of(q4_model, "model.language_model.layers.0.mlp.gate.weight"),
-            None
-        );
-        assert_eq!(
-            scheme_of(
-                q4_model,
-                "model.language_model.layers.0.mlp.shared_expert_gate.weight"
-            ),
-            None
-        );
-        assert_eq!(
-            scheme_of(q4_model, "model.visual.blocks.0.attn.qkv.weight"),
-            None
-        );
-        assert_eq!(scheme_of(q4_model, "model.embed_vision.weight"), None);
+    #[test]
+    fn a_whole_model_its_import_didnt_recognize_says_so_when_it_loads() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("store");
+        let header = imported(&tmp.path().join("source"), &root, &[
+            ("config.json", json!({"architectures": ["ToyForCausalLM"], "model_type": "toy"})),
+            ("model.safetensors", json!(["model.embed_tokens.weight"])),
+        ]);
+        let checkpoint = tensorfs::store::Store::shared(&root).unwrap().checkpoint(&header).unwrap();
+        for app in [true, false] {
+            let refused = crate::plugin_host::resolve_checkpoint_for_binding(&checkpoint, app, &[]).err().unwrap().to_string();
+            assert!(refused.contains("its model wasn't recognized when it was imported"), "{refused}");
+        }
     }
 
     #[test]
@@ -1609,6 +1517,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                te.set_arch("cozy.test/1").unwrap();
                 let bytes = synthetic_bf16_bytes(16, 256, 9);
                 te.put(
                     "model.layers.0.self_attn.q_proj.weight",
@@ -1678,6 +1587,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                model.set_arch("cozy.test/1").unwrap();
                 for (key, seed) in [
                     ("model.language_model.layers.0.self_attn.q_proj.weight", 1),
                     ("model.language_model.layers.0.mlp.gate_proj.weight", 2),
@@ -1709,6 +1619,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                model.set_arch("cozy.test/1").unwrap();
                 let bytes = synthetic_bf16_bytes(16, 256, 4);
                 model
                     .put(
@@ -1818,6 +1729,7 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                model.set_arch("cozy.test/1").unwrap();
                 for (key, seed) in [
                     ("model.language_model.layers.0.self_attn.q_proj.weight", 1),
                     (

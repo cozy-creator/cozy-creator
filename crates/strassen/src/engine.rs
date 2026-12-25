@@ -17,6 +17,7 @@ use std::time::Duration;
 #[cfg(feature = "cuda")]
 use crate::dist::UlyssesCrossPlan;
 use crate::dist::UlyssesPlan;
+use crate::exec::signs::Signs;
 use crate::kernels::SmArch;
 use crate::{Error, Result};
 
@@ -431,6 +432,8 @@ pub struct Engine {
     device_ordinal: i32,
     sm_count: i32,
     vram_budget_bytes: u64,
+    /// Never freed: a graph recorded on the card points to it.
+    signs: &'static Signs,
     pub(crate) backend: EngineBackend,
 }
 
@@ -441,6 +444,7 @@ impl Engine {
             device_ordinal: -1,
             sm_count: 1,
             vram_budget_bytes,
+            signs: Box::leak(Box::default()),
             backend,
         })
     }
@@ -543,6 +547,7 @@ impl Engine {
 
         let argmax_f32_nan_safe =
             probe_argmax_f32_nan_safe(&driver, device, compute_stream, &ops);
+        let signs: &'static Signs = Box::leak(Box::new(Signs::on_card(&driver)?));
 
         let eng = Arc::new_cyclic(|weak_eng: &Weak<Self>| {
             let weak_for_hook = weak_eng.clone();
@@ -564,6 +569,7 @@ impl Engine {
                 device_ordinal: config.device,
                 sm_count,
                 vram_budget_bytes,
+                signs,
                 backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
                     cublas_workspace,
                     capturing: AtomicBool::new(false),
@@ -610,6 +616,7 @@ impl Engine {
             device_ordinal: 0,
             sm_count: 1,
             vram_budget_bytes,
+            signs: Box::leak(Box::default()),
             backend: EngineBackend::Metal(Box::new(MetalEngineInner { ctx })),
         }))
     }
@@ -638,6 +645,11 @@ impl Engine {
     #[inline]
     pub fn vram_budget_bytes(&self) -> u64 {
         self.vram_budget_bytes
+    }
+
+    /// Tells while a run computes that it goes on.
+    pub fn signs(&self) -> &'static Signs {
+        self.signs
     }
 
     #[inline]

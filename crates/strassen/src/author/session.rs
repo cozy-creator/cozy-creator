@@ -2240,6 +2240,7 @@ mod tests {
             ulysses_plan: None,
             schedule: Vec::new(),
             segment_opts: Vec::new(),
+            signs: Default::default(),
             verified: Default::default(),
         };
         let ladder = PlanLadder {
@@ -2608,10 +2609,7 @@ mod tests {
         use crate::exec::ulysses::UlyssesRankConfig;
         use crate::yield_gate::StepYieldGate;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let ckpt_path = tmp.path().join("step_checkpoint.bin");
-
-        // 1. Single-GPU: Continue -> YieldNow -> last-step guard -> cancel precedence -> atomic write.
+        // 1. Single-GPU: Continue -> YieldNow -> last-step guard -> cancel precedence -> state handed over.
         let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 4));
         s.rebind_weights(Arc::new(CheckpointWeightStore::new()));
         let gate = StepYieldGate::new_arc();
@@ -2619,8 +2617,7 @@ mod tests {
 
         let pause_err = {
             let mut h = SessionRequestHost::new(&mut s)
-                .with_yield_gate(Arc::clone(&gate))
-                .with_pause_checkpoint_path(ckpt_path.clone());
+                .with_yield_gate(Arc::clone(&gate));
             with_request(&mut h, |r| -> AuthorResult<()> {
                 assert!(r.resume_checkpoint().is_none());
                 assert_eq!(r.check_yield_at_step(0, 4)?, YieldCheck::Continue);
@@ -2630,36 +2627,29 @@ mod tests {
                 assert_eq!(r.check_yield_at_step(4, 4)?, YieldCheck::Continue);
                 // Non-final step returns YieldNow.
                 assert_eq!(r.check_yield_at_step(1, 4)?, YieldCheck::YieldNow);
-                // Follower empty checkpoint returns Paused with checkpoint_path = None.
+                // A follower's empty checkpoint returns Paused without a state.
                 let follower_err = r.finish_paused(&[], 2, 4).unwrap_err();
                 assert!(matches!(
                     follower_err,
                     AuthorError::Paused {
-                        checkpoint_path: None,
+                        state: None,
                         next_step: 2,
                         total_steps: 4,
                     }
                 ));
-                // Rank-0 checkpoint writes atomically to spool path and returns Paused.
                 r.finish_paused(payload, 2, 4)
             })
         };
         match pause_err {
             Err(AuthorError::Paused {
-                checkpoint_path: Some(p),
+                state: Some(state),
                 next_step: 2,
                 total_steps: 4,
             }) => {
-                assert_eq!(p, ckpt_path);
-                assert_eq!(std::fs::read(&p).unwrap(), payload);
-                // Verify atomic rename left no `.tmp` sibling files behind.
-                let entries: Vec<_> = std::fs::read_dir(tmp.path())
-                    .unwrap()
-                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                    .collect();
-                assert_eq!(entries, vec!["step_checkpoint.bin"]);
+                assert_eq!(state.bytes(), payload);
+                assert_eq!(format!("{state:?}"), "PausedState(30 bytes)", "a logged error tells nothing of it");
             }
-            other => panic!("expected Paused with Some(path), got {other:?}"),
+            other => panic!("expected Paused with its state, got {other:?}"),
         }
 
         // 2. Resumed host exposes exact bytes via `Request::resume_checkpoint()` and

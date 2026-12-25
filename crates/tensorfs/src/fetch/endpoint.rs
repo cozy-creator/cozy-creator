@@ -23,7 +23,7 @@ use futures_util::StreamExt;
 use base64::engine::{general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
 
-use super::ask::{self, Backoff};
+use super::ask::{self, Backoff, Weather};
 use super::grant::{self, Answer, Grant, Granted, Listing, Wanted};
 use super::net::{join, same_origin, shown, Body, Client, GetError, HeaderMap, Pulse};
 use super::origin::{Boxed, Location, Origin};
@@ -465,7 +465,7 @@ impl Endpoint {
             // A presigned target carries its own authority; the endpoint's credential stays with it.
             let auth = same_origin(&target, &url);
             let ask = Ask { method: "PUT", url: &target, headers, body: Some(payload), payload: Some(&object.sha256), auth };
-            let (why, wait) = match self.challenged(&ask).await {
+            let (why, status, wait) = match self.challenged(&ask).await {
                 Ok(put) if matches!(put.status, 200 | 201 | 204 | 412) => {
                     sent.push(place);
                     reply = self.exchange(head()).await?;
@@ -473,17 +473,17 @@ impl Endpoint {
                 }
                 Ok(put) if ask::weather(put.status) || !auth && matches!(put.status, 401 | 403) => {
                     let wait = put.header("retry-after").and_then(|s| s.trim().parse().ok()).map(std::time::Duration::from_secs);
-                    (refusal(&put, "PUT"), wait)
+                    (refusal(&put, "PUT"), Some(put.status), wait)
                 }
                 Ok(put) => return Err(refusal(&put, "PUT")),
-                Err(GetError::Exchange(refusal)) if ask::transient(&refusal) => (refusal, None),
+                Err(GetError::Exchange(refusal)) if ask::transient(&refusal) => (refusal, None, None),
                 Err(error) => return Err(error.refusal()),
             };
             // Bytes a failed PUT sent are not kept: it never moved the upload on.
             let Some((pause, line)) = backoff.again(&why.detail, false, wait) else {
                 return Err(Refusal { code: why.code, detail: backoff.spent(&why.detail) });
             };
-            tracing::info!(object = %object.id(), "{line}");
+            tracing::info!("{}", backoff.retried(&target, status, pause));
             note(&line);
             tokio::time::sleep(pause).await;
             reply = self.exchange(head()).await?;
@@ -527,18 +527,18 @@ impl Endpoint {
     async fn exchange(&self, ask: Ask<'_>) -> Result<Reply> {
         let mut backoff = Backoff::transfer();
         loop {
-            let (why, wait) = match self.challenged(&ask).await {
+            let Weather { status, why, wait } = match self.challenged(&ask).await {
                 Ok(reply) if !ask::weather(reply.status) => return Ok(reply),
                 Ok(reply) => {
                     let wait = reply.header("retry-after").and_then(|s| s.trim().parse().ok()).map(std::time::Duration::from_secs);
-                    (format!("{} {}: {}", ask.method, shown(ask.url), reply.status), wait)
+                    Weather { status: Some(reply.status), why: format!("{} {}: {}", ask.method, shown(ask.url), reply.status), wait }
                 }
-                Err(GetError::Exchange(refusal)) if ask::transient(&refusal) => (refusal.detail, None),
+                Err(GetError::Exchange(refusal)) if ask::transient(&refusal) => refusal.into(),
                 Err(error) => return Err(error.refusal()),
             };
-            match backoff.again(&why, false, wait) {
-                Some((pause, line)) => {
-                    tracing::info!("{line}");
+            match backoff.after(false, wait) {
+                Some(pause) => {
+                    tracing::info!("{}", backoff.retried(ask.url, status, pause));
                     tokio::time::sleep(pause).await;
                 }
                 None => return refuse(Code::HUB_UNREACHABLE, backoff.spent(&why)),
@@ -727,7 +727,7 @@ impl Endpoint {
             }
         }
         let granted = Granted::of(want, pages, asked).map_err(|e| Refusal { code: e.code, detail: format!("POST {url}: {}", e.detail) })?;
-        tracing::info!(?want, objects = granted.listing.objects.len(), unknown = granted.unknown, "a fetch grant from {base}");
+        tracing::info!(objects = granted.listing.objects.len(), unknown = granted.unknown, "a fetch grant from {base}");
         Ok(Some(granted))
     }
 

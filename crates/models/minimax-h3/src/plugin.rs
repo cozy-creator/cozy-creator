@@ -442,7 +442,7 @@ mod tests {
     use super::*;
     use crate::plates::PlateMode;
     use crate::plugin_video_req::MediaSource;
-    use crate::regenerate::RegenerateResolution;
+    use crate::upscale::UpscaleResolution;
 
     #[test]
     fn all_three_minimax_h3_packages_register_cleanly_with_valid_schema_hashes() {
@@ -638,7 +638,7 @@ mod tests {
             .as_ref()
         {
             MinimaxH3PreparedRequest::Upscale(u) => {
-                assert_eq!(u.resolution, RegenerateResolution::R1440p);
+                assert_eq!(u.resolution, UpscaleResolution::R1440p);
                 assert_eq!(
                     u.video,
                     MediaSource::Staged(PathBuf::from("/staged/clip.mp4"))

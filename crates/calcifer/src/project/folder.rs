@@ -7,10 +7,11 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError, atomic::{AtomicUsize, Ordering}},
+    sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, atomic::{AtomicUsize, Ordering}},
     time::Instant,
 };
 
+use crate::packages_store::PackagesStore;
 use infer::MatcherType;
 use platform::{durable, paths::Home};
 use api::{
@@ -1003,9 +1004,6 @@ pub(crate) struct Take {
     /// Per-render opt-out of automatic prompt enhancement (`cozy render --no-enhance`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
-    /// Strict live StepVerifier qualification mode (`cozy render --verify-plan`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_plan: bool,
 }
 
 impl Lock {
@@ -1197,7 +1195,7 @@ impl Lock {
         self.restore(name, "")
     }
 
-    /// Box `id`'s row a delete set aside (any of `name`'s with no id), back under `name` as it was before, if its window hasn't ended and
+    /// Box `id`'s row a delete set aside, whatever it was called (any of `name`'s with no id), back under `name` as it was before, if its window hasn't ended and
     /// nothing holds that name. Whether one came back.
     pub(crate) fn restore(&mut self, name: &str, id: &str) -> bool {
         let key = name_key(name);
@@ -1205,17 +1203,11 @@ impl Lock {
             return false;
         }
         let now = super::now_ms();
-        let prefix = format!("{key}{TOMBSTONE}");
-        let latest = |of_box: bool| {
-            (self.assets.iter())
-                .filter(|(at, held)| at.starts_with(&prefix) && (!of_box || held.id == id) && !held.lapsed(now) && held.files().next().is_some())
-                .max_by_key(|(at, _)| at[prefix.len()..].parse::<u32>().unwrap_or(0))
-                .map(|(at, _)| at.clone())
-        };
-        let at = latest(!id.is_empty()).or_else(|| latest(false));
+        let at = self.buried(name, id, |held| !held.lapsed(now) && held.files().next().is_some()).cloned();
         let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else { return false };
         (held.deleted_ms, held.held) = (None, None);
         held.held_media.clear();
+        held.name = name.to_owned();
         if held.on_record().next().is_some() {
             self.assets.insert(key, held);
         }
@@ -1238,14 +1230,18 @@ impl Lock {
 
     /// The tombstone row a delete of box `id` (else of `name`) set aside, the latest.
     pub(crate) fn deleted_box(&self, name: &str, id: &str) -> Option<&Asset> {
-        let prefix = format!("{}{TOMBSTONE}", name_key(name));
-        let latest = |of_box: bool| {
-            (self.assets.iter())
-                .filter(|(at, held)| at.starts_with(&prefix) && (!of_box || held.id == id))
-                .max_by_key(|(at, _)| at[prefix.len()..].parse::<u32>().unwrap_or(0))
-                .map(|(_, held)| held)
+        self.buried(name, id, |_| true).map(|at| &self.assets[at])
+    }
+
+    /// Where the latest row is that a delete of box `id`, whatever it was called, else of `name`, set aside, of those that are `wanted`.
+    fn buried(&self, name: &str, id: &str, wanted: impl Fn(&Asset) -> bool) -> Option<&String> {
+        let key = name_key(name);
+        let latest = |its: &dyn Fn(&str, &Asset) -> bool| {
+            let rows = self.assets.iter().filter_map(|(at, held)| Some((at.split_once(TOMBSTONE)?, at, held)));
+            rows.filter(|((was, _), _, held)| its(was, held) && wanted(held)).max_by_key(|((_, count), ..)| count.parse::<u32>().unwrap_or(0)).map(|(_, at, _)| at)
         };
-        latest(!id.is_empty()).or_else(|| latest(false))
+        let its = if id.is_empty() { None } else { latest(&|_, held| held.id == id) };
+        its.or_else(|| latest(&|was, _| was == key))
     }
 
     /// The row a delete of box `id` set aside under `name`, the latest; none for a box with no id (nothing says it's the same box).
@@ -1314,6 +1310,8 @@ struct Shared {
     /// run outside `writing` and `held` so readers never stall on `fdatasync` and concurrent
     /// writers share a flush.
     durable: platform::durable::Durable,
+    /// Whether whoever has the project open was told that the disk refuses it (`Folder::refusal`).
+    refused: std::sync::atomic::AtomicBool,
     /// Durable flushes in flight outside `writing` (while still holding the vault read lease):
     /// `close_connections` waits for this to hit 0 before checkpointing or unmounting.
     flushing: AtomicUsize,
@@ -1327,6 +1325,8 @@ struct Shared {
     /// Immutable CAS file sizes under `files/`, cached by relative path (`files/<hex>.<ext>`) so
     /// `orphans()` doesn't stat every orphaned file over FUSE on every revision.
     file_sizes: Mutex<HashMap<String, u64>>,
+    /// The packages installed here, once the project is opened with them.
+    packages: OnceLock<Arc<PackagesStore>>,
 }
 
 /// Idle journal readers, and how many are reading now.
@@ -1438,6 +1438,15 @@ impl Drop for FlushGuard<'_> {
         self.0.flushing.fetch_sub(1, Ordering::AcqRel);
         self.0.ended.ring();
     }
+}
+
+pub(super) const DISK_FAILED: &str = "disk_failed";
+
+/// What a person reads of a project whose log the disk refused (`platform::durable`).
+fn disk_failed(why: &std::io::Error) -> Error {
+    Error::new(Kind::Unavailable, DISK_FAILED, "This computer's disk refused a save.")
+        .cause(why.to_string())
+        .remedy("What this project saved last is lost if the computer goes off. Make room on the disk. If it goes on, restart Cozy, or copy the project's folder to another disk and open it there.")
 }
 
 /// A refusal of the writer's turn, as the run journal says it.
@@ -1621,11 +1630,13 @@ fn shared(dir: &Path) -> Arc<Shared> {
         logged: Arc::default(),
         checkpointing: std::sync::atomic::AtomicBool::default(),
         durable,
+        refused: std::sync::atomic::AtomicBool::default(),
         flushing: AtomicUsize::new(0),
         ended,
         book: Mutex::default(),
         films: Mutex::default(),
         file_sizes: Mutex::default(),
+        packages: OnceLock::new(),
     });
     shared.insert(key, Arc::downgrade(&held));
     held
@@ -1767,7 +1778,7 @@ impl Folder {
                 }
             };
             let occupied: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-                .map_err(|e| Error::new(api::error::Kind::Unavailable, "vault_database", format!("Cozy couldn't save the project before closing it: {e}.")))?;
+                .map_err(|e| self.refusal().unwrap_or_else(|| Error::new(api::error::Kind::Unavailable, "vault_database", format!("Cozy couldn't save the project before closing it: {e}."))))?;
             if occupied != 0 { return Err(busy()); }
         }
         let writing = writer.take();
@@ -1816,6 +1827,16 @@ impl Folder {
         Ok((folder, inspected))
     }
 
+    /// What's written from now on asks these packages' tools which of their fields are prose.
+    pub(crate) fn knows(&self, packages: &Arc<PackagesStore>) {
+        drop(self.shared.packages.set(packages.clone()));
+    }
+
+    /// Which fields of a box of `tool` are prose.
+    pub(super) fn prose<'a>(&'a self, tool: Option<&'a Value>) -> super::crdt::Prose<'a> {
+        super::crdt::Prose::of(tool, self.shared.packages.get().map(Arc::as_ref))
+    }
+
     /// Its identity: the document's, as its rows keep it beside it (`db::identity`).
     pub(crate) fn canonical_identity(&self) -> Result<Option<(String, String)>, Error> {
         if let Some(found) = self.held()?.as_ref().and_then(|held| held.stored.crdt.as_ref()).and_then(|doc| doc.identity()) {
@@ -1862,12 +1883,10 @@ impl Folder {
     pub(crate) fn set_identity(&self, id: &str, name: &str, code: &str) -> Result<(), Error> {
         crate::store::blocking(|| {
             let mut turn = self.writer_turn()?;
-            db::set_identity(self.writer(&mut turn)?, &self.db(), id, name, Some(code))?;
+            db::set_identity(self.writer(&mut turn)?, &self.db(), id, name, Some(code)).map_err(|error| self.said_of_disk(error))?;
             *self.shared.held.lock() = None;
             let commit = self.shared.durable.committed();
-            self.flush_turn(turn, commit)
-                .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't save {}: {e}.", self.db().display())))?;
-            Ok(())
+            self.flush_turn(turn, commit).map_err(|why| disk_failed(&why))
         })
     }
 
@@ -2015,7 +2034,11 @@ impl Folder {
         let mut reading = self.shared.reading.lock();
         let conn = match &mut *reading {
             Some(conn) => conn,
-            none => none.insert(db::open(&self.db())?),
+            none => {
+                let conn = db::open(&self.db())?;
+                platform::durable::sealed::watched_by(&conn, &self.shared.durable).map_err(|error| db::sql(&self.db(), error))?;
+                none.insert(conn)
+            }
         };
         if held.as_ref().is_none_or(|held| db::data_version(conn) != held.seen) {
             let (seen, mut stored) = db::read(conn, &self.db())?;
@@ -2138,6 +2161,7 @@ impl Folder {
             extra.key = Some(key);
         }
         extra.answer = said;
+        extra.packages = self.shared.packages.get().cloned();
         if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.key.is_none() && extra.answer.is_none() {
             return Ok(answer);
         }
@@ -2153,7 +2177,7 @@ impl Folder {
         // never see our committed data_version with the cache still on the old view.
         let mut publication = None;
         let seq = db::commit(conn, &self.db(), &act.base, &mut after, &extra, joined, || current = self.version() == seen,
-            || publication = Some(self.shared.held.lock()))?;
+            || publication = Some(self.shared.held.lock())).map_err(|error| self.said_of_disk(error))?;
         let commit = seq.map(|_| self.shared.durable.committed()).filter(|_| synced);
         let (seq, shown) = {
             // A no-op rollback does not call before_commit; local-only file facts
@@ -2176,12 +2200,14 @@ impl Folder {
         // Update the in-memory history cache while `writing` is still held so concurrent acts
         // never reorder `book.entries`, then release `writing` before group-commit `fdatasync`.
         super::history::committed(self, entry);
-        if let Some(commit) = commit {
-            self.flush_turn(turn, commit)
-                .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't save {}: {e}.", self.db().display())))?;
-        } else {
-            drop(turn);
-        }
+        let saved = match commit {
+            Some(commit) => self.flush_turn(turn, commit),
+            None => {
+                drop(turn);
+                Ok(())
+            }
+        };
+        // It's committed and everyone sees it, on the disk or not.
         let now = seq.unwrap_or(act.base.seq);
         for told in act.after.into_inner() {
             told(now);
@@ -2193,7 +2219,7 @@ impl Folder {
         if wait_ms + held_ms >= SLOW_MS {
             info!(phase = "project_write", seq = seq.unwrap_or_default(), wait_ms, held_ms);
         }
-        Ok(answer)
+        saved.map(|()| answer).map_err(|why| disk_failed(&why))
     }
 
     part!(reading_written, writing_written, written, Written);
@@ -2274,10 +2300,43 @@ impl Folder {
 
     /// Flushes `commit` durably outside `self.shared.writing` while keeping `turn`'s vault read
     /// lease and an active `flushing` count until `fdatasync` completes.
-    fn flush_turn(&self, mut turn: WriterTurn<'_>, commit: u64) -> crate::store::Result<()> {
+    fn flush_turn(&self, mut turn: WriterTurn<'_>, commit: u64) -> std::io::Result<()> {
         let _flushing = FlushGuard::begin(&self.shared);
         turn.release_writer();
-        crate::store::flushed(&self.shared.durable, commit)
+        let flushed = crate::store::blocking(|| self.shared.durable.wait(commit));
+        self.tell_refusal();
+        flushed
+    }
+
+    /// Returns once all that was committed here is on the disk: an answer given again says that what it answers is saved. So may one that an
+    /// earlier Calcifer gave, whose log the disk refuses since the project was opened.
+    pub(super) fn settled(&self) -> Result<(), Error> {
+        crate::store::blocking(|| {
+            drop(self.held()?);
+            let Some(commit) = self.shared.durable.owes() else { return self.refusal().map_or(Ok(()), Err) };
+            let mut turn = self.writer_turn()?;
+            self.writer(&mut turn)?;
+            self.flush_turn(turn, commit).map_err(|why| disk_failed(&why))
+        })
+    }
+
+    /// What a person reads while the disk refuses what this project saves.
+    pub(super) fn refusal(&self) -> Option<Error> {
+        self.shared.durable.refused().map(|why| disk_failed(&why))
+    }
+
+    /// Tells whoever has the project open once `refusal` begins or ends.
+    fn tell_refusal(&self) {
+        let refused = self.shared.durable.refused().is_some();
+        if self.shared.refused.swap(refused, Ordering::AcqRel) != refused {
+            crate::events::project_settled(&self.dir);
+        }
+    }
+
+    /// `error` of a write: SQLite only says that it failed, not that the disk refused what came before it.
+    fn said_of_disk(&self, error: Error) -> Error {
+        self.tell_refusal();
+        self.refusal().filter(|_| error.code == "project_db").unwrap_or(error)
     }
 
     #[cfg(test)]
@@ -2310,10 +2369,9 @@ impl Folder {
                 held.seen = self.version();
             }
             drop(held);
-            let value = done?;
+            let value = done.map_err(|error| self.said_of_disk(error))?;
             let commit = self.shared.durable.committed();
-            self.flush_turn(turn, commit)
-                .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't save {}: {e}.", self.db().display())))?;
+            self.flush_turn(turn, commit).map_err(|why| disk_failed(&why))?;
             Ok(value)
         })
     }
@@ -2497,7 +2555,7 @@ impl Folder {
             let value = write(&tx)?;
             tx.commit()?;
             let commit = self.shared.durable.committed();
-            self.flush_turn(turn, commit)?;
+            self.flush_turn(turn, commit).map_err(crate::store::StoreError::Flush)?;
             Ok(value)
         })
     }
@@ -2532,7 +2590,7 @@ impl Folder {
             self.checkpoint_beside();
             if durable {
                 let commit = self.shared.durable.committed();
-                self.flush_turn(turn, commit)?;
+                self.flush_turn(turn, commit).map_err(crate::store::StoreError::Flush)?;
             }
             Ok(value)
         })
@@ -3781,12 +3839,10 @@ fn sync_part(part: &Path) -> std::io::Result<()> {
             }
             Err(e) => return Err(e),
         };
-        let res = match durable::ordered(&file) {
-            Ok(()) => Ok(()),
-            Err(_) => file.sync_data().or_else(|_| file.sync_all()),
-        };
+        // Closed before its attribute is restored.
+        let flushed = durable::ordered(&file);
         drop(file);
-        res
+        flushed
     }
     #[cfg(not(windows))]
     {
@@ -3795,10 +3851,7 @@ fn sync_part(part: &Path) -> std::io::Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::fs::File::open(part)?,
             Err(e) => return Err(e),
         };
-        match durable::ordered(&file) {
-            Ok(()) => Ok(()),
-            Err(_) => file.sync_data().or_else(|_| file.sync_all()),
-        }
+        durable::ordered(&file)
     }
 }
 
@@ -3927,6 +3980,33 @@ mod audit_tests {
         db::create(&db_path, &db::Stored::default(), &[], &[]).unwrap();
         db::set_identity(&mut db::open(&db_path).unwrap(), &db_path, "audit-test-id", "Audit Test", None).unwrap();
         Folder::at(dir)
+    }
+
+    /// An earlier Calcifer left an answer in the log, and the disk still refuses to have that written anew: the answer isn't given again, and
+    /// the project says why. Opened once the disk takes it, it is.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_that_an_earlier_calcifer_left_waits_for_the_disk() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, left) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let folder = init_project(dir.path());
+        folder.keep_answer("key", "asked", 200, "application/json", b"{}").unwrap();
+        for name in ["project.db", "project.db-wal", "project.db-shm"] {
+            std::fs::copy(dir.path().join(name), left.path().join(name)).unwrap();
+        }
+        // No new file in it, as on a full disk.
+        let mode = |mode| std::fs::set_permissions(left.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        let folder = Folder::at(left.path());
+        assert!(folder.keyed("key").unwrap().is_some());
+        assert_eq!(folder.settled().unwrap_err().code, DISK_FAILED);
+        assert_eq!(folder.refusal().unwrap().code, DISK_FAILED);
+        mode(0o755);
+        assert_eq!(folder.settled().unwrap_err().code, DISK_FAILED);
+        folder.close_connections(false, Instant::now()).unwrap();
+        folder.settled().unwrap();
+        assert!(folder.refusal().is_none() && folder.keyed("key").unwrap().is_some());
+        folder.keep_answer("other", "asked", 200, "application/json", b"{}").unwrap();
     }
 
     /// Another connection's write beside the document (its log folded in, a key kept) leaves the decoded one held; one of the document

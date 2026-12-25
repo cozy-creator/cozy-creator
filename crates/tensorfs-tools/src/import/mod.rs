@@ -2,7 +2,7 @@
 //!
 //! 1. List and pin each source, and select what the model is built from (`remote`).
 //! 2. Land each remote member's header into `<tmp>/import/<id>/`, never the store: a large
-//!    safetensors file only its header (by range), every other member whole. Resumable, since
+//!    safetensors or GGUF file only its header (by range), every other member whole. Resumable, since
 //!    `<id>` is the pinned selection's digest, and locked (`<id>.lock`) while one convert uses
 //!    it. Local members are read where they are. Steps 3–4 and the family check read only these
 //!    headers and, by range, the few bytes they need, so a source that is refused is refused
@@ -11,12 +11,13 @@
 //!    (`carriers`). Recognize from safetensors headers alone: a built-in table claims a group
 //!    when its key set is the table's, and a table whose layout headers cannot tell only when the
 //!    file declares one of its producers (`engine`). A layout nothing recognizes is refused unless
-//!    the caller names [`engine::AS_IS`], which stores every group as it is.
+//!    the caller names [`engine::AS_IS`], which converts none.
 //! 4. Map every other file ([`layout`]): `model_index.json` becomes the pipeline, a component's
 //!    config its structured config, the other run files in its folder its assets; README,
 //!    LICENSE, images, code and docs stay repo files. A table's pinned reference supplies the
 //!    configs and tokenizers the source lacks (recorded as `filled`).
-//! 5. Check the planned model against its family ([`verify`], [`crate::family`]).
+//! 5. Check the planned model against its family ([`verify`], [`crate::family`]), then name each component's architecture and
+//!    plan its tensors as `cozytensors/2` holds them ([`held`]).
 //! 6. Land the rest of every member (the downloads resume from the headers), convert row by row
 //!    into the [`Sink`], then delete the tmp area. A mostly-BF16 component's stray F32 tensors are stored as BF16
 //!    unless its class's published rule keeps them ([`keep`]).
@@ -29,6 +30,7 @@ pub(crate) mod carriers;
 pub(crate) mod engine;
 pub(crate) mod experts;
 pub mod gguf;
+mod held;
 mod keep;
 pub(crate) mod lora;
 pub(crate) mod order;
@@ -38,52 +40,36 @@ pub(crate) mod verify;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::err::{refuse, Code, Refusal, Result};
+use crate::canonical::{plan, COZY_ARCH_UNRECOGNIZED};
 use crate::format::{
     ClassRef, Config, ConfigValue, Dtype, Encoding, Metadata, Pipeline, Value,
     CONFIG_FILE,
 };
-use crate::store::Error;
-use crate::writer::{Data, PartData, Source, Writer};
+use crate::store::{self, Error};
+use crate::writer::{Data, Writer};
 
 pub(crate) use engine::{tables, AS_IS};
 pub use engine::tables_digest;
 pub(crate) use order::constructor_order;
 pub use remote::Access;
 
-/// One stored part of an output tensor, `data` yielding exactly its bytes.
-pub(crate) struct Part<'a> {
-    /// `""` for a plain tensor's one part.
-    pub role: &'a str,
-    pub dtype: &'a Dtype,
-    pub shape: &'a [u64],
-    pub data: &'a mut dyn Read,
-}
-
 /// Where a convert's output goes: the writer, or anything that takes a D10 model.
 pub(crate) trait Sink {
-    /// The pipeline, each component's class, config and assets, and the repo files; before any
+    /// The pipeline, each component's class, architecture, config and assets, and the repo files; before any
     /// tensor.
     fn begin(&mut self, layout: &Layout) -> Result<()>;
-    /// One tensor: plain (no encoding, one part) or encoded (its parts in order).
-    fn put(
-        &mut self,
-        component: &str,
-        key: &str,
-        dtype: &Dtype,
-        shape: &[u64],
-        encoding: Option<&Encoding>,
-        parts: Vec<Part>,
-    ) -> Result<()>;
+    /// Announces `out` of `component`, in its group; false when an interrupted convert stored it already.
+    fn wants(&mut self, component: &str, out: &plan::Out) -> store::Result<bool>;
+    fn put(&mut self, component: &str, out: &plan::Out, data: Data<'_>) -> store::Result<()>;
     /// Commits with the header's loading metadata ([`Imported::metadata`]), telling `progress`
     /// the bytes it lays out ([`Writer::commit_with`]).
     fn commit(&mut self, metadata: Metadata, progress: &dyn Fn(u64, u64)) -> Result<()>;
 }
 
-/// A convert writes through the writer; tensors an interrupted convert journaled are skipped.
+/// A convert writes through the writer, whose journal holds the tensors an interrupted one stored.
 impl Sink for Writer {
     fn begin(&mut self, layout: &Layout) -> Result<()> {
         if let Some(p) = &layout.pipeline {
@@ -93,6 +79,7 @@ impl Sink for Writer {
             let config_file = c.config_file.as_deref();
             let mut w = (self.component(&c.name, c.class.clone(), c.config.clone(), config_file))
                 .map_err(Error::refusal)?;
+            w.set_arch(c.arch.as_str()).map_err(Error::refusal)?;
             for (name, bytes) in &c.assets {
                 w.asset(name, bytes).map_err(Error::refusal)?;
             }
@@ -103,32 +90,13 @@ impl Sink for Writer {
         Ok(())
     }
 
-    fn put(
-        &mut self,
-        component: &str,
-        key: &str,
-        dtype: &Dtype,
-        shape: &[u64],
-        encoding: Option<&Encoding>,
-        parts: Vec<Part>,
-    ) -> Result<()> {
-        if self.has(component, key) {
-            return Ok(());
-        }
-        let mut parts = parts.into_iter().map(|p| PartData {
-            role: p.role.to_owned(),
-            dtype: p.dtype.clone(),
-            shape: p.shape.to_vec(),
-            data: Source::Read(p.data),
-        });
-        let data = match encoding {
-            Some(encoding) => Data::Encoded {
-                encoding: encoding.clone(),
-                parts: parts.collect(),
-            },
-            None => Data::Plain(parts.next().expect("a plain tensor's part").data),
-        };
-        (self.get(component).put(key, dtype, shape, data)).map_err(Error::refusal)
+    fn wants(&mut self, component: &str, out: &plan::Out) -> store::Result<bool> {
+        self.set_group_kind(component, out.group.0, out.group.1)?;
+        Ok(!self.has(component, &out.key))
+    }
+
+    fn put(&mut self, component: &str, out: &plan::Out, data: Data<'_>) -> store::Result<()> {
+        self.get(component).with_group(out.group.0, out.group.1)?.put(&out.key, &out.dtype, &out.shape, data)
     }
 
     fn commit(&mut self, metadata: Metadata, progress: &dyn Fn(u64, u64)) -> Result<()> {
@@ -143,6 +111,8 @@ impl Sink for Writer {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Folder {
     pub name: String,
+    /// Its architecture, once its tensors are known ([`held`]).
+    pub arch: String,
     pub class: ClassRef,
     pub config: Config,
     /// The config's file name when it isn't `config.json`.
@@ -263,8 +233,6 @@ pub(crate) struct Imported {
     pub adapters: BTreeMap<String, crate::family::Adapter>,
     /// What the family check found, a line each.
     pub notes: Vec<String>,
-    /// What no format read, kept with its keys as they are: why, source by source.
-    pub unread: Vec<String>,
 }
 
 impl Imported {
@@ -303,11 +271,6 @@ impl Imported {
             let by_component = (self.file_metadata.iter()).map(|(c, m)| (c.clone(), strings(m)));
             out.insert(FILE_METADATA.into(), Value::Map(by_component.collect()));
         }
-        // What the loader reads to say why a construction cannot use it.
-        if self.format.formats.iter().any(|f| f == AS_IS) {
-            out.insert("normalized".into(), Value::Bool(false));
-            out.insert("converters".into(), texts(&self.unread));
-        }
         if let Some(family) = &self.family {
             out.insert(crate::family::FAMILY.into(), family.value());
         }
@@ -328,6 +291,10 @@ pub struct Request<'a> {
     pub source_variant: Option<&'a str>,
     /// The component a LoRA was trained on, as its uploader says (`--trained-on`).
     pub trained_on: Option<&'a str>,
+    /// It's for a run: a part in an encoding no kernel computes with refuses it before its weights are downloaded. Else it's stored as it is.
+    pub to_run: bool,
+    /// What components are, by name (`*`: the only one with weights), in place of what they are detected as.
+    pub archs: &'a BTreeMap<String, String>,
     pub access: &'a Access,
     /// The store's tmp directory.
     pub tmp: &'a Path,
@@ -376,16 +343,16 @@ fn land(
     Ok(out)
 }
 
-/// A remote safetensors file larger than this lands only its header before the family check.
+/// A remote weights file larger than this lands only its header before the family check.
 const HEADER_FIRST: u64 = 64 << 20;
 
 fn header_first(m: &remote::Member) -> bool {
     matches!(m.at, remote::At::Remote { .. })
-        && m.path.ends_with(".safetensors")
+        && (m.path.ends_with(".safetensors") || is_gguf(&m.path))
         && m.length.is_some_and(|l| l > HEADER_FIRST)
 }
 
-/// Each member as the scan reads it, landed under `area`: a large remote safetensors file only
+/// Each member as the scan reads it, landed under `area`: a large remote weights file only
 /// its header (the prefix its download later resumes from, by range), every other member whole.
 fn heads(members: &[remote::Member], area: &Path, req: &Request<'_>) -> Result<Vec<source::Head>> {
     let whole: Vec<remote::Member> = members.iter().filter(|m| !header_first(m)).cloned().collect();
@@ -410,32 +377,53 @@ fn heads(members: &[remote::Member], area: &Path, req: &Request<'_>) -> Result<V
     Ok(out)
 }
 
-/// A remote safetensors file's first bytes at `dest`, through its header: what is there already
+/// A remote file's first bytes, kept in `file` as far as they were asked for.
+struct Prefix<'a> {
+    member: &'a remote::Member,
+    access: &'a Access,
+    dest: &'a Path,
+    file: std::fs::File,
+}
+
+impl gguf::At for Prefix<'_> {
+    fn size(&self) -> u64 {
+        self.member.length.unwrap_or(0)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        use platform::durable::FileAt as _;
+        use std::io::Write as _;
+        let io = |e| crate::err::classify_io(format!("write {}", self.dest.display()), e);
+        let (have, to) = (self.file.metadata().map_err(io)?.len(), offset + buf.len() as u64);
+        if have < to {
+            let bytes = remote::read_range(self.member, have, to, self.access)?;
+            (&self.file).write_all(&bytes).map_err(io)?;
+        }
+        self.file.read_exact_at(buf, offset).map_err(io)
+    }
+}
+
+/// A remote weights file's first bytes at `dest`, through its header: what is there already
 /// is kept, the rest of the header read by range.
 fn header_prefix(m: &remote::Member, dest: &Path, req: &Request<'_>) -> Result<PathBuf> {
-    use std::io::Write as _;
+    use gguf::At as _;
     let io = |e| crate::err::classify_io(format!("write {}", dest.display()), e);
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(io)?;
     }
-    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(dest).map_err(io)?;
-    let mut have = file.metadata().map_err(io)?.len();
-    let mut fetch = |to: u64, have: &mut u64| -> Result<()> {
-        if *have < to {
-            let bytes = remote::read_range(m, *have, to, req.access)?;
-            file.write_all(&bytes).map_err(io)?;
-            *have = to;
-        }
-        Ok(())
-    };
-    fetch(8, &mut have)?;
-    let mut prefix = [0u8; 8];
-    std::fs::File::open(dest).and_then(|mut f| f.read_exact(&mut prefix)).map_err(io)?;
-    let n = u64::from_le_bytes(prefix);
+    let file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(dest).map_err(io)?;
+    let prefix = Prefix { member: m, access: req.access, dest, file };
+    if is_gguf(&m.path) {
+        gguf::read(&prefix)?;
+        return Ok(dest.to_path_buf());
+    }
+    let mut n = [0u8; 8];
+    prefix.read_at(0, &mut n)?;
+    let n = u64::from_le_bytes(n);
     if n > 100 << 20 || m.length.is_some_and(|l| 8 + n > l) {
         return refuse(Code::CARRIER_GEOMETRY, format!("{}: header length {n} outside the file", m.path));
     }
-    fetch(8 + n, &mut have)?;
+    prefix.read_at(8, &mut vec![0; n as usize])?;
     Ok(dest.to_path_buf())
 }
 
@@ -684,6 +672,7 @@ pub(crate) fn layout(
             (None, None) => ClassRef::default(),
         };
         components.push(Folder {
+            arch: String::new(),
             class,
             name,
             config,
@@ -840,8 +829,8 @@ pub fn into_store(store: &crate::store::Store, req: &Request, key: Option<&str>)
             _ => false,
         };
         if native {
-            if req.converter.is_some() || req.source_variant.is_some() || req.trained_on.is_some() {
-                return refuse(Code::MISSING_FIELD, "a native .cozytensors checkpoint is admitted unchanged; converter, source variant and trained-on options do not apply");
+            if req.converter.is_some() || req.source_variant.is_some() || req.trained_on.is_some() || !req.archs.is_empty() {
+                return refuse(Code::MISSING_FIELD, "a native .cozytensors checkpoint is admitted unchanged; converter, source variant, trained-on and arch options do not apply");
             }
             let access = remote::Scope::new(req.access, req.stop);
             access.check()?;
@@ -1019,58 +1008,44 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
     if !as_is && recognized.unclaimed.iter().any(peft) {
         formats.push("peft.lora".into());
     }
-    // What no format reads: a layout the runtime cannot use.
-    let mut unknown: Vec<String> = Vec::new();
+    // What no format reads, and why, by component.
+    let mut unknown: Vec<(String, String)> = Vec::new();
     if !canonical {
         for g in recognized.unclaimed.iter().filter(|g| !peft(g)) {
             let group = &set.groups[*g];
-            unknown.push(match engine::closest(group, tables).as_slice() {
+            let why = match engine::closest(group, tables).as_slice() {
                 [] => format!("{}: no format knows any of its keys", group.label()),
                 near => format!("{}: nearest {}", group.label(), near.join(", ")),
-            });
+            };
+            unknown.push((identity(group), why));
         }
     }
-    let mut ggufs_planned = Vec::new();
+    // Each GGUF's tensors by its file and component, and its record by component and asset.
+    let (mut ggufs_planned, mut records) = (Vec::new(), Vec::new());
     for p in &ggufs {
         let file = name(&p.path);
         let component = component(folder(&p.path), &file[..file.len() - ".gguf".len()]);
         let local = &set.files[p.file];
         let opened = File::open(local)
             .map_err(|e| crate::err::classify_io(format!("open {}", local.display()), e))?;
-        let plan = gguf::plan(&gguf::read(&opened)?, &component)?;
+        let plan = gguf::plan(&gguf::read(&(&opened, p.len))?, &component)?;
         if !plan.normalized {
             let arch = plan.arch.as_deref().unwrap_or("no stated architecture");
-            unknown.push(format!("{}: GGUF of {arch}, whose names no table maps", p.path));
+            unknown.push((component.clone(), format!("{}: GGUF of {arch}, whose names no table maps", p.path)));
         }
         formats.extend(plan.arch.as_ref().map(|a| format!("gguf.{a}")));
         let into = match component.as_str() {
             ROOT_COMPONENT => folder(&p.path),
             own => own,
         };
-        let record = serde_json::to_vec(&plan.meta).expect("the record serializes");
-        files.insert(join(into, &format!("{file}.json")), record);
+        let record = format!("{file}.json");
+        files.insert(join(into, &record), plan.meta.to_bytes());
         if let Some(reference) = &plan.reference {
             let (pin, added) = gguf_documents(reference, into, req, &area, &mut files, &mut versions)?;
             filled.extend((!added.is_empty()).then_some((pin, added)));
         }
-        ggufs_planned.push((p.file, component, plan));
-    }
-    // Paul, 09-28: a layout no format reads is stored as it is, never refused here. A package that
-    // reads its keys raw can use it; one that cannot says so when it loads.
-    if !unknown.is_empty() && !as_is {
-        let built_in: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
-        progress(
-            &format!(
-                "warning: no format reads this layout, so its keys are kept as they are, and only code that \
-                 reads them raw can use it: {}. Name a format to see what the source lacks (--source-format \
-                 <format>; built in: {})",
-                unknown.join("; "),
-                built_in.join(", ")
-            ),
-            0,
-            0,
-        );
-        formats.push(AS_IS.to_owned());
+        records.push((component.clone(), record, plan.meta));
+        ggufs_planned.push((p.file, component, plan.tensors));
     }
     let mut tensored: Vec<String> = Vec::new();
     let names = (planned.iter().map(|p| &p.component)).chain(ggufs_planned.iter().map(|g| &g.1));
@@ -1113,71 +1088,6 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
     if let Some(note) = (!as_is).then(|| keep::narrow(&mut planned, &layout.components)).flatten() {
         progress(&note, 0, 0);
     }
-    stopped(req)?;
-    // Nothing refused: the bulk lands, each download resuming from its header.
-    let rest: Vec<remote::Member> = members.iter().filter(|m| header_first(m)).cloned().collect();
-    land(&rest, &area.join("source"), req)?;
-    stopped(req)?;
-    sink.begin(&layout)?;
-    let opened: Vec<File> = set
-        .files
-        .iter()
-        .map(|f| {
-            File::open(f).map_err(|e| crate::err::classify_io(format!("open {}", f.display()), e))
-        })
-        .collect::<Result<_>>()?;
-    let gguf_tensors: usize = ggufs_planned.iter().map(|(_, _, p)| p.tensors.len()).sum();
-    let total = (planned.len() + gguf_tensors) as u64;
-    for (n, p) in planned.iter().enumerate() {
-        stopped(req)?;
-        progress("converting", n as u64, total);
-        stopped(req)?;
-        let what = format!("{}/{}", p.component, p.key);
-        let mut readers = (p.parts.iter())
-            .map(|part| {
-                engine::TensorReader::new(&opened[part.read.file], &part.read, what.clone())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let parts = (p.parts.iter().zip(&mut readers))
-            .map(|(part, reader)| Part {
-                role: &part.role,
-                dtype: &part.dtype,
-                shape: &part.shape,
-                data: reader,
-            })
-            .collect();
-        stopped(req)?;
-        sink.put(
-            &p.component,
-            &p.key,
-            &p.dtype,
-            &p.shape,
-            p.encoding.as_ref(),
-            parts,
-        )?;
-    }
-    let mut n = planned.len() as u64;
-    for (file, component, plan) in &ggufs_planned {
-        for o in &plan.tensors {
-            stopped(req)?;
-            progress("converting", n, total);
-            n += 1;
-            let mut readers: Vec<gguf::Ranges> = (o.parts.iter())
-                .map(|part| gguf::Ranges::new(&opened[*file], &part.ranges))
-                .collect();
-            let parts = (o.parts.iter().zip(&mut readers))
-                .map(|(part, reader)| Part {
-                    role: part.role,
-                    dtype: &part.dtype,
-                    shape: &part.shape,
-                    data: reader,
-                })
-                .collect();
-            let encoding = o.encoding.as_ref();
-            stopped(req)?;
-            sink.put(component, &o.key, &o.dtype, &o.shape, encoding, parts)?;
-        }
-    }
     let mut file_metadata: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let named = (recognized.claims.iter())
         .map(|c| (c.name.clone(), c.group))
@@ -1194,7 +1104,7 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
         file_metadata.entry(component).or_default().extend(kept);
     }
     file_metadata.retain(|_, m| !m.is_empty());
-    let imported = Imported {
+    let mut imported = Imported {
         format: SourceFormat {
             formats,
             asked: req.converter.map(str::to_owned),
@@ -1206,8 +1116,78 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
         family: checked.family,
         adapters: checked.adapters,
         notes: checked.notes,
-        unread: unknown,
     };
+    let mut inputs: BTreeMap<&str, Vec<held::Input>> = BTreeMap::new();
+    for p in &planned {
+        inputs.entry(&p.component).or_default().push(held::Input::Tensor(p));
+    }
+    for (file, component, tensors) in &ggufs_planned {
+        inputs.entry(component).or_default().extend(tensors.iter().map(|t| held::Input::Gguf(*file, t)));
+    }
+    let held = held::hold(&mut layout.components, inputs, req.archs, &imported.metadata()).map_err(Error::refusal)?;
+    for (component, record, meta) in records {
+        let kept = held.iter().find(|h| h.comp.name == component).map(held::Held::kept).unwrap_or_default();
+        let folder = layout.components.iter_mut().find(|f| f.name == component);
+        folder.expect("a GGUF's component").assets.insert(record, meta.stored(&kept).to_bytes());
+    }
+    // Paul, 09-28: a model nothing here knows is stored as it is, never refused. A package that reads its keys raw can
+    // use it; one that cannot says so when it loads.
+    let unrecognized: Vec<&held::Held> = held.iter().filter(|h| h.unrecognized && !as_is).collect();
+    for h in &unrecognized {
+        let (name, class) = (&h.comp.name, &h.comp.class.name);
+        progress(&format!(
+            "warning: this version doesn't know what {name:?}{} is, so it's stored as it is ({COZY_ARCH_UNRECOGNIZED}), and only \
+             code that reads its own names can use it. If you know, import it again and say so: --arch \
+             {name}=<namespace>/<major>, such as --arch {name}=alice/my_dit/1",
+            if class.is_empty() { String::new() } else { format!(" ({class})") },
+        ), 0, 0);
+    }
+    unknown.retain(|(component, _)| unrecognized.iter().any(|h| h.comp.name == *component));
+    if !unknown.is_empty() {
+        let built_in: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
+        let why: Vec<&str> = unknown.iter().map(|(_, why)| why.as_str()).collect();
+        progress(
+            &format!(
+                "warning: no format reads this layout: {}. Name one to see what the source lacks (--source-format \
+                 <format>; built in: {})",
+                why.join("; "),
+                built_in.join(", ")
+            ),
+            0,
+            0,
+        );
+        imported.format.formats.push(AS_IS.to_owned());
+    }
+    if req.to_run {
+        held::runnable(&held)?;
+    }
+    for note in held.iter().flat_map(held::Held::notes) {
+        progress(&note, 0, 0);
+    }
+    stopped(req)?;
+    // Nothing refused: the bulk lands, each download resuming from its header.
+    let rest: Vec<remote::Member> = members.iter().filter(|m| header_first(m)).cloned().collect();
+    land(&rest, &area.join("source"), req)?;
+    stopped(req)?;
+    sink.begin(&layout)?;
+    let opened: Vec<File> = set
+        .files
+        .iter()
+        .map(|f| {
+            File::open(f).map_err(|e| crate::err::classify_io(format!("open {}", f.display()), e))
+        })
+        .collect::<Result<_>>()?;
+    let total = held.iter().map(|h| h.plan.tensors.len() as u64).sum();
+    let outs = held.iter().flat_map(|h| h.plan.tensors.iter().map(move |out| (h, out)));
+    for (n, (h, out)) in outs.enumerate() {
+        stopped(req)?;
+        progress("converting", n as u64, total);
+        stopped(req)?;
+        let component = &h.comp.name;
+        if sink.wants(component, out).map_err(Error::refusal)? {
+            h.make(out, &opened, &mut |out, data| sink.put(component, out, data)).map_err(Error::refusal)?;
+        }
+    }
     // Reports completed conversion before publication: even the final progress callback
     // can refuse without committing a header. This is the final cooperative cancellation
     // boundary. Once commit starts, a
@@ -1234,9 +1214,9 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{convert, Access, Layout, Part, Request, Sink, AS_IS};
+    use super::{convert, plan, Access, Data, Layout, Request, Sink, AS_IS};
     use crate::err::{Code, Result};
-    use crate::format::{Dtype, Encoding, Metadata};
+    use crate::format::Metadata;
 
     fn safetensors(begin: u64, end: u64, payload: &[u8]) -> tempfile::NamedTempFile {
         let mut file = tempfile::Builder::new()
@@ -1266,18 +1246,15 @@ mod tests {
             Ok(())
         }
 
-        fn put(
-            &mut self,
-            _: &str,
-            key: &str,
-            _: &Dtype,
-            _: &[u64],
-            _: Option<&Encoding>,
-            parts: Vec<Part>,
-        ) -> Result<()> {
-            self.keys.push(key.to_owned());
-            for part in parts {
-                part.data.read_to_end(&mut self.bytes).unwrap();
+        fn wants(&mut self, _: &str, _: &plan::Out) -> crate::store::Result<bool> {
+            Ok(true)
+        }
+
+        fn put(&mut self, _: &str, out: &plan::Out, data: Data<'_>) -> crate::store::Result<()> {
+            self.keys.push(out.key.clone());
+            match data {
+                Data::Plain(data) => drop(data.read_to_end(&mut self.bytes).unwrap()),
+                Data::Encoded { parts, .. } => parts.into_iter().for_each(|p| drop(p.data.read_to_end(&mut self.bytes).unwrap())),
             }
             Ok(())
         }
@@ -1303,8 +1280,28 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         convert(&Request {
             sources: &[path.display().to_string()], converter: Some(AS_IS), source_variant: None,
-            trained_on: None, access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
+            trained_on: None, to_run: false, archs: &Default::default(), access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
         }, sink)
+    }
+
+    /// An adapter no table converts is stored in the names the engine applies it by, as `migrate-v2` stores it.
+    #[test]
+    fn an_adapter_kept_unconverted_has_its_architectures_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lokr.safetensors");
+        weights(&path, &["diffusion_model.proj.lokr_w1", "diffusion_model.proj.lokr_w2"], 7);
+        for (named, arch, keys) in [
+            (None, "cozy.lokr/1", ["proj.lokr_w1", "proj.lokr_w2"]),
+            (Some("cozy.unrecognized/1"), "cozy.unrecognized/1", ["diffusion_model.proj.lokr_w1", "diffusion_model.proj.lokr_w2"]),
+        ] {
+            let mut sink = Collected::default();
+            convert(&Request {
+                sources: &[path.display().to_string()], converter: Some(AS_IS), source_variant: None, trained_on: None, to_run: false,
+                archs: &named.map(|arch: &str| ("*".to_owned(), arch.to_owned())).into_iter().collect(),
+                access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None,
+            }, &mut sink).unwrap();
+            assert_eq!((sink.layout.unwrap().components[0].arch.as_str(), sink.keys), (arch, keys.map(str::to_owned).to_vec()));
+        }
     }
 
     fn factors(dir: &std::path::Path, keys: &[&str]) {
@@ -1335,7 +1332,7 @@ mod tests {
         ).unwrap();
         convert(&Request {
             sources: &[dir.path().display().to_string()], converter: None, source_variant: None,
-            trained_on: None, access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
+            trained_on: None, to_run: false, archs: &Default::default(), access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
         }, sink)
     }
 
@@ -1538,7 +1535,7 @@ mod tests {
         writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
         let store = writer.store().clone();
         let sources = [path.display().to_string()];
-        let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None,
+        let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None, to_run: false, archs: &Default::default(),
             access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };
         let (id, ancillary) = super::into_store(&store, &request, Some("native-import")).unwrap();
         assert_eq!(id, crate::format::ObjectRef::of(&header.to_cbor().unwrap()));
@@ -1565,7 +1562,7 @@ mod tests {
             (name, path, bytes)
         });
         let sources = files.each_ref().map(|(_, path, _)| path.display().to_string());
-        let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None,
+        let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None, to_run: false, archs: &Default::default(),
             access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };
         let (id, _) = super::into_store(&store, &request, None).unwrap();
         let checkpoint = store.checkpoint(&id).unwrap();
@@ -1582,6 +1579,119 @@ mod tests {
         assert_eq!(std::fs::read(out.join("vision/vision.gguf")).unwrap(), files[1].2);
     }
 
+    /// Paul, 09-28: stored as it is, never refused. That nothing runs it is said before anything is downloaded.
+    #[test]
+    fn a_gguf_that_nothing_runs_is_stored_as_it_is_and_says_so_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = store(&dir.path().join("store"));
+        let kv = [("general.type".into(), "string".into(), serde_json::json!("model"))];
+        let tensors = ["q3_k", "iq4_xs", "q8_0"]
+            .map(|name| (format!("{name}.weight"), vec![256, 2], crate::format::decode::ggml::Type::by_name(name).unwrap()));
+        let mut file = super::gguf::header(3, &kv, &tensors).unwrap();
+        for (i, (_, ne, ty)) in tensors.iter().enumerate() {
+            file.resize(file.len() + ty.bytes(ne.iter().product()).unwrap() as usize, i as u8 + 1);
+            file.resize(file.len().next_multiple_of(32), 0);
+        }
+        let path = dir.path().join("model.gguf");
+        std::fs::write(&path, &file).unwrap();
+        let said = std::sync::Mutex::new(Vec::new());
+        let (id, _) = super::into_store(&store, &Request {
+            sources: &[path.display().to_string()], converter: None, source_variant: None, trained_on: None, to_run: false, archs: &Default::default(),
+            access: &Access::default(), tmp: &dir.path().join("staging"),
+            progress: &|stage, _, _| said.lock().unwrap().push(stage.to_owned()), stop: None,
+        }, None).unwrap();
+        let said = said.into_inner().unwrap();
+        let at = |what: &str| said.iter().position(|s| s.starts_with(what)).unwrap_or_else(|| panic!("{what}: {said:?}"));
+        let warned = at("warning: Cozy can't run");
+        assert_eq!(said[warned], "warning: Cozy can't run \"model\" yet: 2 of its 3 tensors are in IQ4_XS, Q3_K. It's stored as it \
+            is. To run it, take the file in Q8_0, Q6_K, Q5_K or Q4_K");
+        assert!(warned < at("converting"));
+
+        let checkpoint = store.checkpoint(&id).unwrap();
+        let refused = crate::ExecLayout::validate_header(checkpoint.header()).unwrap_err().to_string();
+        assert!(refused.contains("is stored as ggml.q3_k, which this version of Cozy can't run"), "{refused}");
+        let out = dir.path().join("out");
+        crate::export::gguf(&checkpoint, &out).unwrap();
+        assert!(std::fs::read(out.join("model.gguf")).unwrap() == file);
+    }
+
+    /// The file is 15 GB, and its server gives no more than the first MiB.
+    #[test]
+    fn a_remote_gguf_is_judged_by_its_header() {
+        use std::io::BufRead as _;
+        let ty = crate::format::decode::ggml::Type::by_name("q3_k").unwrap();
+        let ne = vec![256, 140_000_000];
+        let kv = [("general.type".into(), "string".into(), json!("model"))];
+        let mut head = super::gguf::header(3, &kv, &[("w.weight".into(), ne.clone(), ty)]).unwrap();
+        let length = head.len() as u64 + ty.bytes(ne.iter().product()).unwrap();
+        head.resize(1 << 20, 0);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        let ranges = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let served = ranges.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines().map_while(|line| line.ok());
+                let asked: Vec<String> = lines.take_while(|line| !line.is_empty()).map(|line| line.to_ascii_lowercase()).collect();
+                let whole = "range: bytes=0-1048575".to_owned();
+                if asked.first().is_some_and(|line| line.contains("/resolve/")) {
+                    served.lock().unwrap().push(asked.iter().find(|line| line.starts_with("range:")).cloned().unwrap_or_default());
+                }
+                let (status, body) = match asked.first() {
+                    Some(line) if line.contains("/revision/main") => ("200 OK", json!({"sha": "a".repeat(40)}).to_string().into_bytes()),
+                    Some(line) if line.contains("/tree/") => ("200 OK", json!([{"type": "file", "path": "toy.gguf",
+                        "lfs": {"oid": "b".repeat(64), "size": length}}]).to_string().into_bytes()),
+                    Some(_) if asked.contains(&whole) => ("206 Partial Content", head.clone()),
+                    _ => ("403 Forbidden", Vec::new()),
+                };
+                let range = if status.starts_with("206") { format!("Content-Range: bytes 0-1048575/{length}\r\n") } else { String::new() };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\n{range}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(&body);
+            }
+        });
+        let access = Access { huggingface: origin, ..Access::default() };
+        let (warned, at) = (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::Ordering::SeqCst);
+        let import = |to_run| {
+            let tmp = tempfile::tempdir().unwrap();
+            convert(&Request {
+                sources: &["hf://acme/toy/toy.gguf".into()], converter: None, source_variant: None, trained_on: None, to_run,
+                archs: &Default::default(), access: &access, tmp: tmp.path(),
+                progress: &|stage, _, _| if stage.contains("1 of its 1 tensors are in Q3_K") { warned.store(true, at) },
+                stop: Some(&|| warned.load(at)),
+            }, &mut Collected::default()).map(|_| ())
+        };
+        let refused = import(true).unwrap_err();
+        assert_eq!((refused.code, refused.detail.as_str()), (Code::ENCODING_CANT_RUN, "its model is stored as Q3_K, which this version of Cozy can't compute with."));
+        assert!(!warned.load(at));
+        let stopped = import(false);
+        assert!(warned.load(at), "{stopped:?}");
+        assert_eq!(*ranges.lock().unwrap(), ["range: bytes=0-1048575"; 2]);
+    }
+
+    #[test]
+    fn an_architecture_for_several_components_says_which() {
+        let dir = tempfile::tempdir().unwrap();
+        for component in ["transformer", "vae"] {
+            weights(&dir.path().join(component).join("model.safetensors"), &["proj.weight"], 1);
+        }
+        let index = json!({"_class_name": "ToyPipeline", "transformer": ["diffusers", "Toy"], "vae": ["diffusers", "ToyVAE"]});
+        std::fs::write(dir.path().join("model_index.json"), index.to_string()).unwrap();
+        let import = |archs: &[(&str, &str)]| {
+            let mut sink = Collected::default();
+            convert(&Request {
+                sources: &[dir.path().display().to_string()], converter: None, source_variant: None, trained_on: None, to_run: false,
+                archs: &archs.iter().map(|(c, a)| ((*c).to_owned(), (*a).to_owned())).collect(),
+                access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None,
+            }, &mut sink).map(|_| sink.layout.unwrap().components.iter().map(|c| c.arch.clone()).collect::<Vec<_>>())
+        };
+        let refused = import(&[("*", "alice/dit/1")]).unwrap_err().to_string();
+        assert!(refused.contains("(transformer, vae): say which one it is, as in --arch transformer=alice/dit/1"), "{refused}");
+        // The last is the pipeline's index, which has no weights.
+        assert_eq!(import(&[("*", "alice/dit/1"), ("vae", "alice/vae/1")]).unwrap(), ["alice/dit/1", "alice/vae/1", "cozy.metadata/1"]);
+    }
+
     fn store(dir: &std::path::Path) -> (crate::store::StoreWriter, crate::store::Store) {
         let mut writer = crate::store::StoreWriter::open_exclusive(dir).unwrap();
         writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
@@ -1595,7 +1705,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_writer, store) = store(&dir.path().join("store"));
         let import = |source: std::path::PathBuf, converter| {
-            let request = Request { sources: &[source.display().to_string()], converter, source_variant: None, trained_on: None,
+            let request = Request { sources: &[source.display().to_string()], converter, source_variant: None, trained_on: None, to_run: false, archs: &Default::default(),
                 access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };
             super::into_store(&store, &request, None).unwrap().0
         };
@@ -1635,7 +1745,7 @@ mod tests {
         assert_eq!(config(&toy, "transformer"), json!({"width":2, "text_config":{"depth":3}, "vision_config":{"_name_or_path":"author/eye"}}));
         assert_eq!(config(&toy, "tokenizer"), json!({"unk_token":"/", "pattern":"\\p{L}+"}));
         let adapter = &lora.components()[0].config;
-        assert_eq!((adapter.get("base_model_name_or_path"), &adapter["lora_alpha"]), (None, &json!(2)));
+        assert_eq!((adapter.get("base_model_name_or_path"), &adapter["lora_alpha"]), (None, &json!(2.0)));
     }
 
     /// A header an earlier version wrote, with the path of a file in `source` and `composed`, is published without it, and so is one the
@@ -1683,7 +1793,7 @@ mod tests {
                 sources: &sources,
                 converter: Some(AS_IS),
                 source_variant: None,
-                trained_on: None,
+                trained_on: None, to_run: false, archs: &Default::default(),
                 access: &access,
                 tmp: tmp.path(),
                 progress: &|_, _, _| {},

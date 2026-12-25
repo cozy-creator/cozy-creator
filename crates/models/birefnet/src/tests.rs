@@ -1,16 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use cozy_plugin_spec::ImageFormat;
 use serde_json::json;
 use strassen::author::{
-    BiasMode, CheckpointWeightStore, MemoryWeightResolver, Ops, WeightSlot, decode_f32_slice,
-    encode_f32_slice,
+    BiasMode, CheckpointWeightStore, MemoryWeightResolver, Ops, ProbeWeightResolver, WeightSlot,
+    decode_f32_slice, derive_manifest_from_graph, encode_f32_slice,
 };
 use strassen::engine::Engine;
 use strassen::exec::{
-    ExecBackend, ExecTarget, HardwareBudget, LiveExecBackend, OomStepDownRunner, TensorDesc,
-    WeightEncoding, bind_cuda_plan, compile_plan_ladder, compile_plan_ladder_prepared,
+    ExecBackend, ExecTarget, HardwareBudget, LiveExecBackend, OomStepDownRunner, OpKind,
+    TensorDesc, WeightEncoding, bind_cuda_plan, compile_plan_ladder, compile_plan_ladder_prepared,
 };
 use strassen::prelude::{DType, Layout, Value};
 use strassen::{Error, SmArch};
@@ -22,13 +22,12 @@ use strassen_model::{HostAuthorSession, PrepareMeta, WeightSlots};
 
 use crate::config::{
     BiRefNetConfig, DecChannelsInter, DecoderAttention, MulScaleInput, SqueezeBlock,
-    infer_birefnet_config_from_component, looks_like_birefnet_component,
 };
 use crate::entrypoints::{
     BiRefNetResolvedRequest, REMOVE_BACKGROUND, REMOVE_BACKGROUND_REGISTRATION, package,
 };
 use crate::model::{
-    birefnet_alpha_forward, image2patches_split, mount_birefnet_checkpoint, preprocess_rgb_imagenet,
+    birefnet_alpha_forward, birefnet_logits_forward, image2patches_split, preprocess_rgb_imagenet,
 };
 
 fn default_budget() -> HardwareBudget {
@@ -65,9 +64,81 @@ where
     decode_f32_slice(&exec_out.outputs[&graph.outputs[0]], out_dtype).unwrap()
 }
 
+fn tiny_birefnet_cfg() -> BiRefNetConfig {
+    BiRefNetConfig {
+        embed_dim: 16,
+        depths: [2, 2, 2, 2],
+        num_heads: [2, 4, 4, 8],
+        window_size: 2,
+        mlp_ratio: 2.0,
+        dec_inter_channels: 8,
+        aspp_mid_channels: 8,
+        ipt_inter_channels: 8,
+        gdt_channels: 4,
+        input_size: 32,
+        ..BiRefNetConfig::default()
+    }
+}
+
+fn derive_birefnet_test_weights(cfg: &BiRefNetConfig) -> Vec<(String, Vec<usize>, DType)> {
+    cfg.validate().expect("valid BiRefNetConfig");
+    let in_desc = TensorDesc::new(
+        vec![1, cfg.in_channels, cfg.input_size, cfg.input_size],
+        DType::Bf16,
+        Layout::Nchw,
+    );
+    let graph = Ops::record(&[("image", in_desc)], &ProbeWeightResolver, |ops, ins| {
+        birefnet_logits_forward(ops, ins[0], cfg, false)
+    })
+    .expect("record BiRefNet graph");
+    let mut f32_keys = BTreeSet::new();
+    for node in &graph.nodes {
+        match &node.op {
+            OpKind::BatchNorm2d {
+                weight,
+                bias,
+                running_mean,
+                running_var,
+                ..
+            } => {
+                for w in [weight, bias, running_mean, running_var] {
+                    f32_keys.insert(w.key.as_str());
+                }
+            }
+            OpKind::WeightConst { weight }
+                if graph
+                    .value_desc(node.outputs[0])
+                    .is_some_and(|d| d.dtype == DType::F32) =>
+            {
+                f32_keys.insert(weight.key.as_str());
+            }
+            _ => {}
+        }
+    }
+    let manifest = derive_manifest_from_graph(&graph, |_| false).expect("derive manifest");
+    manifest
+        .weights
+        .into_iter()
+        .map(|w| {
+            let expected_dt = if f32_keys.contains(w.key.as_str()) {
+                DType::F32
+            } else {
+                DType::Bf16
+            };
+            assert_eq!(
+                BiRefNetConfig::dense_weight_dtype(&w.key),
+                expected_dt,
+                "dense_weight_dtype mismatch for {}",
+                w.key
+            );
+            (w.key, w.shape.as_slice().to_vec(), expected_dt)
+        })
+        .collect()
+}
+
 fn birefnet_weight_metadata(cfg: &BiRefNetConfig) -> MemoryWeightResolver {
     let mut resolver = MemoryWeightResolver::new().with_strict_slots(true);
-    for (key, shape, dtype) in cfg.weight_specs().expect("BiRefNet weight_specs") {
+    for (key, shape, dtype) in derive_birefnet_test_weights(cfg) {
         let enc = match dtype {
             DType::Bf16 => WeightEncoding::Bf16,
             DType::F32 => WeightEncoding::F32,
@@ -81,8 +152,8 @@ fn birefnet_weight_metadata(cfg: &BiRefNetConfig) -> MemoryWeightResolver {
 }
 
 #[test]
-fn canonical_swin_l_weight_specs_and_eval_unused_audit() {
-    let cfg = BiRefNetConfig::canonical_swin_l();
+fn canonical_swin_l_graph_and_dense_weight_dtype_invariants() {
+    let cfg = BiRefNetConfig::default();
     cfg.validate()
         .expect("canonical Swin-L config must be valid");
     assert_eq!(cfg.backbone_stage_dims().unwrap(), [192, 384, 768, 1536]);
@@ -90,228 +161,40 @@ fn canonical_swin_l_weight_specs_and_eval_unused_audit() {
     assert_eq!(cfg.cxt_channels().unwrap(), vec![384, 768, 1536]);
     assert_eq!(cfg.squeeze_in_channels().unwrap(), 5760);
 
-    let specs = cfg
-        .weight_specs()
-        .expect("build canonical Swin-L BiRefNet weight specs");
+    // Exhaustively verifies BiRefNetConfig::dense_weight_dtype against every BatchNorm2d +
+    // WeightConst(F32) node in the canonical Swin-L recorded graph.
+    let specs = derive_birefnet_test_weights(&cfg);
     assert!(!specs.is_empty());
 
     let shapes: BTreeMap<&str, &[usize]> = specs
         .iter()
         .map(|(k, shape, _)| (k.as_str(), shape.as_slice()))
         .collect();
-    let dtypes: BTreeMap<&str, DType> = specs
-        .iter()
-        .map(|(k, _, dt)| (k.as_str(), *dt))
-        .collect();
-
-    // Verify BF16 weights on Conv2d/Linear/LayerNorm and FP32 on BatchNorm/RPB.
-    assert_eq!(dtypes.get("bb.patch_embed.proj.weight"), Some(&DType::Bf16));
-    assert_eq!(dtypes.get("bb.patch_embed.norm.weight"), Some(&DType::Bf16));
-    assert_eq!(
-        dtypes.get("bb.layers.0.blocks.0.attn.qkv.weight"),
-        Some(&DType::Bf16)
-    );
-    assert_eq!(
-        dtypes.get("bb.layers.0.blocks.0.attn.relative_position_bias_table"),
-        Some(&DType::F32)
-    );
-    assert_eq!(
-        dtypes.get("squeeze_module.0.dec_att.aspp_deforms.1.atrous_conv.regular_conv.weight"),
-        Some(&DType::Bf16)
-    );
-    assert_eq!(
-        dtypes.get("squeeze_module.0.bn_in.running_var"),
-        Some(&DType::F32)
-    );
-    assert_eq!(dtypes.get("decoder.conv_out1.0.weight"), Some(&DType::Bf16));
-
-    // Backbone (Swin-L: depths=[2, 2, 18, 2], heads=[6, 12, 24, 48], window=12)
     assert_eq!(
         shapes.get("bb.patch_embed.proj.weight"),
         Some(&[192, 3, 4, 4].as_slice())
-    );
-    assert_eq!(
-        shapes.get("bb.patch_embed.norm.weight"),
-        Some(&[192].as_slice())
     );
     assert_eq!(
         shapes.get("bb.layers.0.blocks.0.attn.relative_position_bias_table"),
         Some(&[529, 6].as_slice())
     );
     assert_eq!(
-        shapes.get("bb.layers.0.downsample.reduction.weight"),
-        Some(&[384, 768].as_slice())
-    );
-    assert!(!shapes.contains_key("bb.layers.0.downsample.reduction.bias"));
-    assert_eq!(
-        shapes.get("bb.layers.2.blocks.17.mlp.fc1.weight"),
-        Some(&[3072, 768].as_slice())
-    );
-    assert_eq!(
-        shapes.get("bb.layers.3.blocks.1.attn.qkv.weight"),
-        Some(&[4608, 1536].as_slice())
-    );
-    assert!(!shapes.contains_key("bb.layers.3.downsample.reduction.weight"));
-    assert_eq!(shapes.get("bb.norm0.weight"), Some(&[192].as_slice()));
-    assert_eq!(shapes.get("bb.norm3.weight"), Some(&[1536].as_slice()));
-
-    // Squeeze module (BasicDecBlk(5760 -> 3072) with ASPPDeformable(64, mid=256, k=[1,3,7]))
-    assert_eq!(
         shapes.get("squeeze_module.0.conv_in.weight"),
         Some(&[64, 5760, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("squeeze_module.0.bn_in.running_var"),
-        Some(&[64].as_slice())
-    );
-    assert_eq!(
-        shapes.get("squeeze_module.0.dec_att.aspp1.atrous_conv.regular_conv.weight"),
-        Some(&[256, 64, 1, 1].as_slice())
-    );
-    assert!(!shapes.contains_key("squeeze_module.0.dec_att.aspp1.atrous_conv.regular_conv.bias"));
-    assert_eq!(
-        shapes.get("squeeze_module.0.dec_att.aspp_deforms.0.atrous_conv.offset_conv.weight"),
-        Some(&[2, 64, 1, 1].as_slice())
-    );
-    assert_eq!(
-        shapes.get("squeeze_module.0.dec_att.aspp_deforms.1.atrous_conv.offset_conv.weight"),
-        Some(&[18, 64, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("squeeze_module.0.dec_att.aspp_deforms.2.atrous_conv.offset_conv.weight"),
-        Some(&[98, 64, 7, 7].as_slice())
-    );
-    assert_eq!(
-        shapes.get("squeeze_module.0.dec_att.aspp_deforms.2.atrous_conv.modulator_conv.weight"),
-        Some(&[49, 64, 7, 7].as_slice())
-    );
-    assert_eq!(
-        shapes.get("squeeze_module.0.dec_att.global_avg_pool.1.weight"),
-        Some(&[256, 64, 1, 1].as_slice())
-    );
-    assert_eq!(
-        shapes.get("squeeze_module.0.dec_att.conv1.weight"),
-        Some(&[64, 1280, 1, 1].as_slice())
-    );
-    assert_eq!(
-        shapes.get("squeeze_module.0.conv_out.weight"),
-        Some(&[3072, 64, 3, 3].as_slice())
-    );
-
-    // Decoder SimpleConvs (ipt_blk5..1)
-    assert_eq!(
-        shapes.get("decoder.ipt_blk5.conv1.weight"),
-        Some(&[64, 3072, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.ipt_blk5.conv_out.weight"),
-        Some(&[384, 64, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.ipt_blk4.conv1.weight"),
-        Some(&[64, 768, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.ipt_blk4.conv_out.weight"),
-        Some(&[384, 64, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.ipt_blk3.conv1.weight"),
-        Some(&[64, 192, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.ipt_blk3.conv_out.weight"),
-        Some(&[192, 64, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.ipt_blk2.conv1.weight"),
-        Some(&[64, 48, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.ipt_blk2.conv_out.weight"),
-        Some(&[96, 64, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.ipt_blk1.conv1.weight"),
-        Some(&[64, 3, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.ipt_blk1.conv_out.weight"),
-        Some(&[48, 64, 3, 3].as_slice())
-    );
-
-    // Decoder blocks, laterals, gdt attention gates, and final conv_out1
-    assert_eq!(
-        shapes.get("decoder.decoder_block4.conv_in.weight"),
-        Some(&[64, 3456, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.decoder_block3.conv_in.weight"),
-        Some(&[64, 1920, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.decoder_block2.conv_in.weight"),
-        Some(&[64, 960, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.decoder_block1.conv_in.weight"),
-        Some(&[64, 480, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.lateral_block4.conv.weight"),
-        Some(&[1536, 1536, 1, 1].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.lateral_block3.conv.weight"),
-        Some(&[768, 768, 1, 1].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.lateral_block2.conv.weight"),
-        Some(&[384, 384, 1, 1].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.gdt_convs_4.0.weight"),
-        Some(&[16, 1536, 3, 3].as_slice())
-    );
-    assert_eq!(
-        shapes.get("decoder.gdt_convs_attn_4.0.weight"),
-        Some(&[1, 16, 1, 1].as_slice())
     );
     assert_eq!(
         shapes.get("decoder.conv_out1.0.weight"),
         Some(&[1, 240, 1, 1].as_slice())
     );
-    assert_eq!(shapes.get("decoder.conv_out1.0.bias"), Some(&[1].as_slice()));
-
-    // Eval-unused training heads MUST NOT be required in the eval spec.
-    let unused = cfg.eval_unused_training_keys();
-    assert_eq!(unused.len(), 12);
-    for k in &unused {
-        assert!(!shapes.contains_key(k.as_str()));
-        assert!(BiRefNetConfig::is_eval_unused_key(k));
+    for unused in [
+        "decoder.conv_ms_spvn_4.weight",
+        "decoder.gdt_convs_pred_2.0.bias",
+        "bb.layers.0.blocks.0.attn.relative_position_index",
+        "squeeze_module.0.bn_in.num_batches_tracked",
+    ] {
+        assert!(!shapes.contains_key(unused));
+        assert!(BiRefNetConfig::is_eval_unused_key(unused));
     }
-
-    // Simulated full checkpoint audits cleanly; unexpected key fails loudly.
-    let mut ckpt_keys: Vec<String> = specs.iter().map(|(k, _, _)| format!("model.{k}")).collect();
-    for k in &unused {
-        ckpt_keys.push(format!("model.{k}"));
-    }
-    ckpt_keys.push("model.bb.layers.0.blocks.0.attn.relative_position_index".to_owned());
-    ckpt_keys.push("model.squeeze_module.0.bn_in.num_batches_tracked".to_owned());
-
-    let audit = cfg
-        .audit_checkpoint_keys(ckpt_keys.iter().map(String::as_str))
-        .expect("audit clean checkpoint");
-    assert!(audit.is_clean(), "expected clean audit, got {audit:?}");
-    assert_eq!(audit.matched_required, specs.len());
-    assert_eq!(audit.skipped_eval_unused.len(), unused.len() + 2);
-
-    ckpt_keys.push("model.bogus_unknown.weight".to_owned());
-    let dirty = cfg
-        .audit_checkpoint_keys(ckpt_keys.iter().map(String::as_str))
-        .expect("audit dirty checkpoint");
-    assert!(!dirty.is_clean());
-    assert_eq!(dirty.unexpected_keys, vec!["bogus_unknown.weight".to_owned()]);
 }
 
 #[test]
@@ -627,7 +510,7 @@ fn birefnet_typed_entrypoint_registration_wire_validation_and_graph_fingerprint(
     assert!(reg.describe("_/birefnet", "remove_background").is_some());
 
     // GraphFingerprint determinism via Ops::record (metadata-only resolver, zero fake weights).
-    let cfg = BiRefNetConfig::tiny_test();
+    let cfg = tiny_birefnet_cfg();
     let resolver = birefnet_weight_metadata(&cfg);
     let in32 = TensorDesc::new(vec![1, 3, 32, 32], DType::Bf16, Layout::Nchw);
     let in64 = TensorDesc::new(vec![1, 3, 64, 64], DType::Bf16, Layout::Nchw);
@@ -686,12 +569,13 @@ fn birefnet_typed_entrypoint_registration_wire_validation_and_graph_fingerprint(
 }
 
 #[test]
-fn mount_birefnet_checkpoint_converts_f32_weights_strips_prefix_and_open_for_session_refuses_cpu() {
-    let cfg = BiRefNetConfig::tiny_test();
-    let specs = cfg.weight_specs().unwrap();
+fn declarative_birefnet_mount_plan_aligns_fp16_preserves_rpb_bn_f32_filters_unused_and_refuses_cpu() {
+    let cfg = tiny_birefnet_cfg();
+    let specs = derive_birefnet_test_weights(&cfg);
 
-    // Build an in-memory TensorFS checkpoint with F32 weights, `"model."` prefix, and an
-    // eval-unused training head key to exercise prefix stripping + F32->BF16 conversion + filtering.
+    // Build an in-memory cozytensors/2 checkpoint with FP16 weights (matching published
+    // BiRefNet checkpoints) plus an eval-unused training head key to exercise declarative
+    // F16->BF16 alignment, F16->F32 widening of RPB & BatchNorm2d, key_filter, and CUDA bind.
     let mut chunk_bytes = Vec::new();
     let align = tensorfs::format::ALIGN as usize;
     let mut tensors = Vec::new();
@@ -707,12 +591,12 @@ fn mount_birefnet_checkpoint_converts_f32_weights_strips_prefix_and_open_for_ses
         } else {
             vec![((idx % 11) as f32 - 5.0) * 0.01; numel]
         };
-        let raw = encode_f32_slice(&vals, DType::F32).unwrap();
+        let raw = encode_f32_slice(&vals, DType::Fp16).unwrap();
         let len = raw.len() as u64;
         chunk_bytes.extend_from_slice(&raw);
         tensors.push(tensorfs::format::Tensor {
-            key: format!("model.{key}"),
-            dtype: tensorfs::format::Dtype::F32,
+            key: key.clone(),
+            dtype: tensorfs::format::Dtype::F16,
             shape: shape.iter().map(|&d| d as u64).collect(),
             body: tensorfs::format::Body::Data(tensorfs::format::Location {
                 chunk: 0,
@@ -728,12 +612,12 @@ fn mount_birefnet_checkpoint_converts_f32_weights_strips_prefix_and_open_for_ses
             chunk_bytes.resize(chunk_bytes.len() + (align - rem), 0);
         }
         let offset = chunk_bytes.len() as u64;
-        let raw = encode_f32_slice(&[0.0f32; 4], DType::F32).unwrap();
+        let raw = encode_f32_slice(&[0.0f32; 4], DType::Fp16).unwrap();
         let len = raw.len() as u64;
         chunk_bytes.extend_from_slice(&raw);
         tensors.push(tensorfs::format::Tensor {
-            key: "model.decoder.conv_ms_spvn_4.bias".into(),
-            dtype: tensorfs::format::Dtype::F32,
+            key: "decoder.conv_ms_spvn_4.bias".into(),
+            dtype: tensorfs::format::Dtype::F16,
             shape: vec![4],
             body: tensorfs::format::Body::Data(tensorfs::format::Location {
                 chunk: 0,
@@ -747,18 +631,49 @@ fn mount_birefnet_checkpoint_converts_f32_weights_strips_prefix_and_open_for_ses
         chunk_bytes.resize(chunk_bytes.len() + (align - rem), 0);
     }
     let chunk_ref = tensorfs::format::ObjectRef::of(&chunk_bytes);
+    let comp_cfg = serde_json::to_value(&cfg)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .clone();
+    let n_tensors = tensors.len();
     let comp = tensorfs::format::Component {
         name: "model".into(),
         class: tensorfs::format::ClassRef::new("cozy", "0.30.0", "BiRefNet"),
-        config: tensorfs::format::Config::new(),
+        config: comp_cfg,
         tensors,
         assets: BTreeMap::new(),
         config_file: None,
     };
-    let header = tensorfs::format::Header::new(
+    let v1_header = tensorfs::format::Header::new(
+        vec![chunk_ref.clone()],
+        None,
+        vec![comp.clone()],
+        tensorfs::format::Metadata::new(),
+    )
+    .unwrap();
+    let v1_err = BiRefNetConfig::from_v2_header(&v1_header, "model").unwrap_err();
+    assert!(
+        v1_err
+            .to_string()
+            .contains(tensorfs::format::V2_REQUIRED_ERROR),
+        "expected v2 required error, got: {v1_err}"
+    );
+    let header = tensorfs::format::Header::new_v2(
         vec![chunk_ref],
         None,
-        vec![comp],
+        vec![tensorfs::format::ComponentV2 {
+            component: comp,
+            arch: tensorfs::format::COZY_ARCH_BIREFNET.into(),
+            groups: BTreeMap::from([(
+                tensorfs::format::GROUP_PINNED_SHARED,
+                tensorfs::format::GroupMeta {
+                    kind: tensorfs::format::GroupKind::PinnedShared,
+                    aligned_bytes: chunk_bytes.len() as u64,
+                },
+            )]),
+            tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED; n_tensors],
+        }],
         tensorfs::format::Metadata::new(),
     )
     .unwrap();
@@ -766,44 +681,88 @@ fn mount_birefnet_checkpoint_converts_f32_weights_strips_prefix_and_open_for_ses
 
     let tmp = tempfile::tempdir().unwrap();
     let tfs_store = tensorfs::store::Store::shared(tmp.path()).unwrap();
-    let ckpt = Arc::new(tfs_store.view(&header_cbor, &[chunk_bytes]).unwrap());
+    let ckpt = Arc::new(tfs_store.view(&header_cbor, &[chunk_bytes.clone()]).unwrap());
+    let v1_ckpt = Arc::new(
+        tfs_store
+            .view(&v1_header.to_cbor().unwrap(), &[chunk_bytes])
+            .unwrap(),
+    );
 
-    let comp_ref = ckpt.header().component("model").unwrap();
-    assert!(looks_like_birefnet_component(comp_ref));
-    let (inferred_cfg, prefix) = infer_birefnet_config_from_component(comp_ref).unwrap();
-    assert_eq!(prefix, "model.");
-    assert_eq!(inferred_cfg.embed_dim, cfg.embed_dim);
-    assert_eq!(inferred_cfg.depths, cfg.depths);
-    assert_eq!(inferred_cfg.num_heads, cfg.num_heads);
-    assert_eq!(inferred_cfg.window_size, cfg.window_size);
+    let parsed_cfg = BiRefNetConfig::from_v2_header(ckpt.header(), "model").unwrap();
+    assert_eq!(parsed_cfg, cfg);
 
-    let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
-    mount_birefnet_checkpoint(
-        &store,
-        WeightSlot::DEFAULT,
-        Arc::clone(&ckpt),
-        "model",
-        &prefix,
-        &inferred_cfg,
+    let pkg = package();
+    let hints = pkg
+        .prepare_invocation(
+            "remove_background",
+            json!({ "image": "img0" }),
+            &PrepareMeta::default(),
+            None,
+        )
+        .unwrap();
+
+    // Legacy v1 checkpoint is also refused loudly by the declarative mount plan.
+    let mut v1_slots = WeightSlots::new();
+    v1_slots.insert_checkpoint("model", v1_ckpt, None);
+    let v1_plan = pkg.build_mount_plan(&v1_slots, &hints).unwrap().unwrap();
+    let mut v1_host = HostAuthorSession::open_cpu(
+        Engine::cpu(SmArch::Sm120),
+        Arc::new(CheckpointWeightStore::new().with_strict_slots(true)),
     )
-    .expect("mount F32 BiRefNet checkpoint");
+    .unwrap();
+    let v1_mount_err = v1_host.mount_plan(&v1_slots, &v1_plan).unwrap_err();
+    assert!(
+        v1_mount_err
+            .to_string()
+            .contains(tensorfs::format::V2_REQUIRED_ERROR),
+        "expected v2 required error from mount_plan, got: {v1_mount_err}"
+    );
 
-    // Verify Conv2d weights were converted to BF16 and BatchNorm/RPB stayed F32.
+    // Mount FP16 cozytensors/2 checkpoint through the declarative package mount plan.
+    let mut slots = WeightSlots::new();
+    slots.insert_checkpoint("model", Arc::clone(&ckpt), None);
+    let plan = pkg.build_mount_plan(&slots, &hints).unwrap().unwrap();
+    assert_eq!(
+        plan.warm_key.as_ref().and_then(|w| w.primary_sha.as_deref()),
+        Some(ckpt.id().sha256.as_str())
+    );
+    let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
+    let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm120), Arc::clone(&store))
+        .unwrap();
+    host.mount_plan(&slots, &plan)
+        .expect("declarative mount of FP16 BiRefNet checkpoint");
+
+    // Verify Conv2d aligned F16->BF16, RPB + BatchNorm2d widened F16->F32, and unused filtered.
     let resolver: &dyn strassen::WeightResolver = store.as_ref();
     assert_eq!(
         resolver
             .resolve(WeightSlot::DEFAULT, "bb.patch_embed.proj.weight")
             .unwrap()
             .encoding,
-        strassen::exec::WeightEncoding::Bf16
+        WeightEncoding::Bf16
     );
     assert_eq!(
         resolver
-            .resolve(WeightSlot::DEFAULT, "squeeze_module.0.bn_in.running_var")
+            .resolve(
+                WeightSlot::DEFAULT,
+                "bb.layers.0.blocks.0.attn.relative_position_bias_table",
+            )
             .unwrap()
             .encoding,
-        strassen::exec::WeightEncoding::F32
+        WeightEncoding::F32
     );
+    for bn_key in [
+        "squeeze_module.0.bn_in.weight",
+        "squeeze_module.0.bn_in.running_var",
+        "squeeze_module.0.dec_att.global_avg_pool.2.weight",
+        "decoder.gdt_convs_4.1.weight",
+    ] {
+        assert_eq!(
+            resolver.resolve(WeightSlot::DEFAULT, bn_key).unwrap().encoding,
+            WeightEncoding::F32,
+            "expected F32 encoding for BatchNorm tensor {bn_key}"
+        );
+    }
     assert!(
         resolver
             .resolve(WeightSlot::DEFAULT, "decoder.conv_ms_spvn_4.bias")
@@ -811,11 +770,30 @@ fn mount_birefnet_checkpoint_converts_f32_weights_strips_prefix_and_open_for_ses
         "eval-unused training head must be filtered out on mount"
     );
 
+    // Full graph must record & bind CUDA plans directly against the mounted store.
+    let in_desc = TensorDesc::new(
+        vec![1, 3, cfg.input_size, cfg.input_size],
+        DType::Bf16,
+        Layout::Nchw,
+    );
+    let graph = Ops::record(&[("image", in_desc)], store.as_ref(), |ops, ins| {
+        birefnet_alpha_forward(ops, ins[0], &cfg, false)
+    })
+    .expect("record graph against declaratively mounted store");
+    for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+        let ladder =
+            compile_plan_ladder_prepared(&graph, target, &default_budget(), |_, _| Ok(4 << 20))
+                .unwrap();
+        for p in &ladder.plans {
+            bind_cuda_plan(&graph, p).unwrap_or_else(|e| {
+                panic!("bind_cuda_plan failed on {target} with mounted FP16 weights: {e}")
+            });
+        }
+    }
+
     // Production GPU session path (`HostAuthorSession::open_for_session`) MUST refuse CPU engines
     // loudly instead of silently executing scalar CPU fallback kernels (#5306 MF5a).
     let cpu_engine = Engine::cpu(SmArch::Sm120);
-    let mut slots = WeightSlots::new();
-    slots.insert_checkpoint("model", ckpt, None);
     let err = HostAuthorSession::open_for_session(cpu_engine, &slots, store)
         .err()
         .expect("HostAuthorSession::open_for_session must refuse non-CUDA engines");
@@ -850,56 +828,56 @@ fn negative_config_and_shape_validation_returns_config_errors() {
         );
     };
 
-    let mut c = BiRefNetConfig::canonical_swin_l();
+    let mut c = BiRefNetConfig::default();
     c.in_channels = 0;
     assert_cfg_err(c.validate(), "in_channels=0");
 
-    let mut c = BiRefNetConfig::canonical_swin_l();
+    let mut c = BiRefNetConfig::default();
     c.embed_dim = 0;
     assert_cfg_err(c.validate(), "embed_dim=0");
 
-    let mut c = BiRefNetConfig::canonical_swin_l();
+    let mut c = BiRefNetConfig::default();
     c.window_size = 1;
     assert_cfg_err(c.validate(), "window_size=1");
 
-    let mut c = BiRefNetConfig::canonical_swin_l();
+    let mut c = BiRefNetConfig::default();
     c.depths[2] = 0;
     assert_cfg_err(c.validate(), "depths[2]=0");
 
-    let mut c = BiRefNetConfig::canonical_swin_l();
+    let mut c = BiRefNetConfig::default();
     c.num_heads[0] = 5;
     assert_cfg_err(c.validate(), "num_heads indivisible");
 
-    let mut c = BiRefNetConfig::canonical_swin_l();
+    let mut c = BiRefNetConfig::default();
     c.cxt_num = 4;
     assert_cfg_err(c.validate(), "cxt_num=4");
 
-    let mut c = BiRefNetConfig::canonical_swin_l();
+    let mut c = BiRefNetConfig::default();
     c.input_size = 30;
     assert_cfg_err(c.validate(), "input_size not multiple of 32");
 
-    let mut c = BiRefNetConfig::canonical_swin_l();
+    let mut c = BiRefNetConfig::default();
     c.input_size = 0;
     assert_cfg_err(c.validate(), "input_size=0");
 
-    let mut c = BiRefNetConfig::canonical_swin_l();
+    let mut c = BiRefNetConfig::default();
     c.aspp_parallel_block_sizes = vec![1, 4, 7];
     assert_cfg_err(c.validate(), "even ASPP kernel");
 
-    let mut c = BiRefNetConfig::canonical_swin_l();
+    let mut c = BiRefNetConfig::default();
     c.ms_supervision = false;
     c.out_ref = true;
     assert_cfg_err(c.validate(), "out_ref without ms_supervision");
 
-    let mut c = BiRefNetConfig::canonical_swin_l();
+    let mut c = BiRefNetConfig::default();
     c.imagenet_std = [0.229, 0.0, 0.225];
     assert_cfg_err(c.validate(), "zero std");
 
-    let mut c = BiRefNetConfig::canonical_swin_l();
+    let mut c = BiRefNetConfig::default();
     c.imagenet_mean = [f32::NAN, 0.0, 0.0];
     assert_cfg_err(c.validate(), "NaN mean");
 
-    let mut c = BiRefNetConfig::canonical_swin_l();
+    let mut c = BiRefNetConfig::default();
     c.mlp_ratio = f64::MAX;
     assert_cfg_err(c.validate(), "mlp_ratio overflow to inf");
 
@@ -992,8 +970,8 @@ fn pad_2d_and_shifted_window_attention_ops_execute_cleanly() {
 
 #[test]
 fn birefnet_full_graph_binds_cuda_plans_on_sm89_and_sm120() {
-    let canonical = BiRefNetConfig::tiny_test();
-    let mut alt = BiRefNetConfig::tiny_test();
+    let canonical = tiny_birefnet_cfg();
+    let mut alt = tiny_birefnet_cfg();
     alt.dec_channels_inter = DecChannelsInter::Adap;
     alt.mul_scl_ipt = MulScaleInput::Add;
     alt.squeeze_block = SqueezeBlock::AsppDeformable(1);

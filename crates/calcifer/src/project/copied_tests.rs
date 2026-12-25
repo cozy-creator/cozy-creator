@@ -2,7 +2,7 @@
 use super::*;
 
 /// One computer: a Calcifer with its own home, and its machine.
-fn computer(at: &FsPath) -> Arc<Api> {
+pub(super) fn computer(at: &FsPath) -> Arc<Api> {
     std::fs::create_dir_all(at).unwrap();
     let at = platform::durable::canonical(at).unwrap();
     let home = platform::paths::Home::under(&at.join("cozy-home"));
@@ -17,7 +17,7 @@ fn computer(at: &FsPath) -> Arc<Api> {
     Api::new(calcifer, machines, "copied-project-test")
 }
 
-async fn off(api: &Arc<Api>) {
+pub(super) async fn off(api: &Arc<Api>) {
     assert!(api.machines.local_stopped_if(api.machines.local.host_generation()).await);
     api.machines.close();
     api.calcifer.close();
@@ -35,11 +35,41 @@ fn project(at: &FsPath, id: &str) -> PathBuf {
 
 fn copy(from: &FsPath, to: &FsPath) -> PathBuf {
     std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-    // Held open, or closing the database elsewhere removes its log from under `cp`.
+    // Held open, or closing the database elsewhere empties its log under `cp`.
     let open = db::open(&from.join(db::DB)).unwrap();
     open.query_row("SELECT count(*) FROM meta", [], |row| row.get::<_, i64>(0)).unwrap();
     assert!(std::process::Command::new("cp").arg("-a").args([from, to]).status().unwrap().success());
     platform::durable::canonical(to).unwrap()
+}
+
+/// A copy made while the project was open has a log. One made over it once the project is closed has the newer project, whole.
+#[test]
+fn a_copy_over_an_earlier_one_has_the_newer_project() {
+    let home = tempfile::tempdir().unwrap();
+    let root = project(&home.path().join("film"), "copied-twice");
+    let records = |at: &FsPath| at.join("records.sqlite3");
+    let open = |at: &FsPath| [db::open(&at.join(db::DB)).unwrap(), platform::durable::sealed::open(&records(at), rusqlite::OpenFlags::default(), std::time::Duration::ZERO).unwrap()];
+    let over = || assert!(std::process::Command::new("cp").arg("-a").args([&root, &home.path().join("backup")]).status().unwrap().success());
+    std::fs::create_dir(home.path().join("backup")).unwrap();
+    let edit = |to: &[rusqlite::Connection; 2], said: &str| for conn in to { conn.execute_batch(&format!("INSERT INTO edits VALUES ('{said}')")).unwrap(); };
+    let conns = open(&root);
+    conns[1].execute_batch("PRAGMA journal_mode = WAL").unwrap();
+    for conn in &conns { conn.execute_batch("CREATE TABLE edits (said TEXT)").unwrap(); }
+    edit(&conns, "early");
+    over();
+    for _ in 0..300 { edit(&conns, "late"); }
+    drop(conns);
+    // Opened and closed once more, it still has something to put in the log's place.
+    for conn in open(&root) { conn.query_row("SELECT COUNT(*) FROM edits", [], |row| row.get::<_, i64>(0)).unwrap(); }
+    over();
+    for conn in open(&home.path().join("backup/film")) {
+        let late: i64 = conn.query_row("SELECT COUNT(*) FROM edits WHERE said = 'late'", [], |row| row.get(0)).unwrap();
+        assert_eq!(late, 300, "{:?}", conn.path());
+    }
+    for database in [root.join(db::DB), records(&root)] {
+        let beside = |end: &str| std::fs::metadata(format!("{}{end}", database.display())).ok().map(|file| file.len());
+        assert_eq!((beside("-wal"), beside("-shm")), (Some(0), None), "{database:?}");
+    }
 }
 
 /// The project opened, and its files' place on this computer's machine, as a run of it is sent there.
@@ -65,10 +95,11 @@ async fn holds(link: &crate::link::Link, said: &str) -> bool {
 async fn asked(api: &Arc<Api>, root: &FsPath) -> crate::RunId {
     // Recorded by itself a moment after Cozy starts, or by the first run named for it.
     api.machines.reach("local").await.unwrap();
-    asked_of(api, root, ::api::calcifer::Kind::Call)
+    asked_of(api, root, Some("local"))
 }
 
-fn asked_of(api: &Arc<Api>, root: &FsPath, kind: ::api::calcifer::Kind) -> crate::RunId {
+/// A run of the project recorded for `machine`, or waiting for one.
+pub(super) fn asked_of(api: &Arc<Api>, root: &FsPath, machine: Option<&str>) -> crate::RunId {
     let project = api.projects.open(api, root).unwrap();
     let store = RunOwner::of(&project, &api.calcifer).store().unwrap();
     let mut bytes = [0u8; 12];
@@ -77,11 +108,11 @@ fn asked_of(api: &Arc<Api>, root: &FsPath, kind: ::api::calcifer::Kind) -> crate
     let run = crate::store::NewRun {
         project: Some(project.id.clone()),
         id: id.clone(),
-        kind,
+        kind: ::api::calcifer::Kind::Call,
         target: "test/op".into(),
         hub: None,
-        machine: (kind == ::api::calcifer::Kind::Call).then(|| "local".into()),
-        pinned: true,
+        machine: machine.map(str::to_owned),
+        pinned: machine.is_some(),
         spec: ::api::machine::RunSpec::default(),
         out_dir: landing(root),
         warnings: vec![],
@@ -135,12 +166,15 @@ async fn a_copy_on_another_computer_opens_and_works() {
     let other = temp.path().join("two");
     copy(&root, &other.join("film"));
     std::fs::write(other.join("going"), going.as_str()).unwrap();
+    let marker = || std::fs::read(root.join(::api::machine::LOCAL_PRIVATE_MARKER)).unwrap();
+    let before = marker();
 
     let done = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "project::copied_tests::another_computer_fixture", "--nocapture"]).env(FIXTURE, &other).env("HOME", &other).output().unwrap();
     assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
 
     // The original goes on as it was.
+    assert_eq!(marker(), before);
     assert_eq!(stands(&api, &root, &going), (crate::store::State::Queued, None));
     let (_, link) = working(&api, &root).await.unwrap();
     assert!(holds(&link, "made before the copy").await && !holds(&link, "made on the other computer").await);
@@ -233,25 +267,271 @@ async fn a_copy_resumes_its_own_render() {
     off(&api).await;
 }
 
-/// A project moved by hand while a run of it goes is left where it was: the run lands there.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_project_moved_while_it_runs_is_put_back() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = project(&temp.path().join("film"), "moved-running");
-    let api = computer(temp.path());
-    let (_, link) = working(&api, &root).await.unwrap();
-    put(&link, "made before the move").await;
-    let _open = api.projects.open(&api, &root).unwrap();
-    asked_of(&api, &root, ::api::calcifer::Kind::Here);
-    api.calcifer.attach_project(&RunOwner::of(&_open, &api.calcifer).store().unwrap()).unwrap();
+/// A project of this computer's at work: a render of it is owed as its walk goes, and a run waits its turn to be sent, which the answered
+/// guard holds. The run too.
+async fn at_work_in(api: &Arc<Api>, open: &Arc<Project>) -> (tokio::sync::OwnedMutexGuard<()>, crate::RunId) {
+    let turn = api.calcifer.machine("local").unwrap().3.lock_owned().await;
+    let going = asked(api, &open.root).await;
+    *open.walking.lock().unwrap() = true;
+    open.folder.update_walk(|walk| walk.walk.asks.push(Ask { id: "owed".into(), ..Default::default() })).unwrap();
+    api.calcifer.attach_project(&RunOwner::of(open, &api.calcifer).store().unwrap()).unwrap();
+    until(|| crate::lock(&api.calcifer.driving).contains_key(&going)).await;
+    (turn, going)
+}
 
+fn waits(api: &Arc<Api>, id: &crate::RunId) -> Option<String> {
+    crate::lock(&api.calcifer.live).get(id).and_then(|live| live.waiting.clone())
+}
+
+#[track_caller]
+fn until(there: impl Fn() -> bool) -> impl Future<Output = ()> {
+    let (began, asked) = (Instant::now(), std::panic::Location::caller());
+    async move {
+        while !there() {
+            assert!(began.elapsed().as_secs() < 30, "it never came: {asked}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// The run and the render go on in `root`, though nothing but `open` asked for the project there.
+async fn goes_on_in(api: &Arc<Api>, root: &FsPath, (turn, going): (tokio::sync::OwnedMutexGuard<()>, crate::RunId)) {
+    assert_eq!(stands(api, root, &going), (crate::store::State::Queued, None));
+    drop(turn);
+    until(|| stands(api, root, &going).0 == crate::store::State::Settled).await;
+    // Its machine had it: it names no package.
+    assert_eq!(stands(api, root, &going).1.as_deref(), Some("invalid_source"));
+    let open = api.projects.open(api, root).unwrap();
+    until(|| open.folder.walk_now().unwrap().walk.asks.is_empty()).await;
+}
+
+/// Moved by hand while it works, and back again while it's open there: what goes on is taken up where it is now, whether or not
+/// something looked at every project meanwhile and let it go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_moved_while_it_works_goes_on_where_it_is() {
+    for looked in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let id = format!("moved-working-{looked}");
+        let root = project(&temp.path().join("film"), &id);
+        let api = computer(temp.path());
+        working(&api, &root).await.unwrap();
+        let moved = root.with_file_name("elsewhere");
+        for (from, to) in [(&root, &moved), (&moved, &root)] {
+            let was = api.projects.open(&api, from).unwrap();
+            let work = at_work_in(&api, &was).await;
+            std::fs::rename(from, to).unwrap();
+            if looked { api.calcifer.at_rest(0).unwrap(); }
+            assert_eq!(api.projects.open(&api, to).unwrap().id, id);
+            goes_on_in(&api, to, work).await;
+            assert!(!from.exists(), "nothing is written where it was");
+        }
+        off(&api).await;
+    }
+}
+
+/// Whether the runs without a machine are to be placed now.
+pub(super) async fn placing(api: &Arc<Api>) -> bool {
+    tokio::time::timeout(std::time::Duration::from_secs(2), api.machines.placing.notified()).await.is_ok()
+}
+
+/// Nothing of the machines has runs placed any more, which a machine that comes up or a disk with more room does.
+pub(super) async fn machines_quiet(api: &Arc<Api>) {
+    api.machines.close();
+    while placing(api).await {}
+}
+
+/// A run without a machine isn't placed while its project's folder is away. It is once the project is open again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_without_a_machine_is_placed_once_its_moved_project_is_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "unplaced-moved");
+    let api = computer(temp.path());
+    let id = asked_of(&api, &root, None);
+    let was = api.projects.open(&api, &root).unwrap();
+    crate::lock(&api.calcifer.run_owners).insert(id.to_string(), Some(RunOwner::of(&was, &api.calcifer)));
+    drop(was);
     let moved = root.with_file_name("elsewhere");
     std::fs::rename(&root, &moved).unwrap();
-    let refused = working(&api, &moved).await.map(drop).unwrap_err();
-    assert_eq!(refused.code, "project_busy");
-    std::fs::rename(&moved, &root).unwrap();
-    // Nothing of it changed meanwhile: what is running reads and writes there at once.
-    assert!(holds(&link, "made before the move").await);
+    left(&api, "unplaced-moved");
+    machines_quiet(&api).await;
+    api.projects.open(&api, &moved).unwrap();
+    assert!(placing(&api).await);
+    off(&api).await;
+}
+
+/// The same after a start of Calcifer, whose machines may be ready before the project is taken up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_without_a_machine_is_placed_after_a_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "unplaced-started");
+    let api = computer(temp.path());
+    asked_of(&api, &root, None);
+    off(&api).await;
+    vault::start_tests::closed(&api);
+    let api = computer(temp.path());
+    machines_quiet(&api).await;
+    resume(&api);
+    assert!(placing(&api).await);
+    off(&api).await;
+}
+
+/// This computer's machine works in the folder where a run began. One that fails there as the folder was moved is sent there again and says
+/// why, up to its last attempt, whether or not anything noticed the move before it failed; one that fails in its place has failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_whose_folder_was_moved_is_sent_again() {
+    use ::api::machine as v1;
+    use crate::store::State;
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "moved-from-under");
+    let api = computer(temp.path());
+    let (_, link) = working(&api, &root).await.unwrap();
+    let open = api.projects.open(&api, &root).unwrap();
+    let owner = RunOwner::of(&open, &api.calcifer);
+    let store = owner.store().unwrap();
+    let routed = |id: &crate::RunId| crate::lock(&api.calcifer.run_owners).insert(id.to_string(), Some(owner.clone()));
+    let moved = root.with_file_name("elsewhere");
+    // Run `id` fails on its machine, its project moved by `then` once the machine had it, and then moved back.
+    let fails = async |id: &crate::RunId, then: &dyn Fn()| {
+        store.mark_sent(id.as_str(), "local").unwrap();
+        store.accept(id.as_str(), "local", &v1::RunState { id: id.to_string(), number: 1, state: "running".into(), ..Default::default() }).unwrap();
+        let run = store.run(id.as_str()).unwrap().unwrap();
+        routed(id);
+        then();
+        routed(id);
+        let failed = v1::Outcome { status: "failed".into(), reason: Some(v1::Reason { code: "wasm_trap".into(), message: "it couldn't write".into(), ..Default::default() }), ..Default::default() };
+        let said = futures_util::stream::iter([Ok(v1::RunEvent { sequence: 1, at_ms: 1, event: v1::Event::Outcome(failed) })]);
+        api.calcifer.follow(&run, "local", said, &link, &Notify::new(), false, "running".into()).await.unwrap();
+        std::fs::rename(&moved, &root).ok();
+        let run = store.run(id.as_str()).unwrap().unwrap();
+        (run.state, run.attempt, store.record(&run).unwrap())
+    };
+    let id = asked(&api, &root).await;
+    let rewritten = v1::Json::parse(r#"{"prompt":"as it was rewritten"}"#).unwrap();
+    store.prepared(id.as_str(), Some(rewritten.clone()), None, "info", "Prompt enhanced.").unwrap();
+    let again = |(state, attempt, run): (State, u32, ::api::calcifer::Run), number: u32| {
+        assert_eq!((state, attempt, run.machine.as_deref()), (State::Queued, number, Some("local")));
+        assert_eq!(run.retry.unwrap().to_string(), format!("attempt {number} of 3: its project's folder was moved while it ran"));
+    };
+    again(fails(&id, &|| left(&api, &open.id)).await, 2);
+    // Gone from its place as the run fails: nothing is written of it before the project is there again.
+    let (state, attempt, _) = fails(&id, &|| std::fs::rename(&root, &moved).unwrap()).await;
+    assert_eq!((state, attempt, api.projects.left.lock().unwrap().len()), (State::Accepted, 2, 1));
+    again(fails(&id, &|| {}).await, 3);
+    assert_eq!(store.run(id.as_str()).unwrap().unwrap().spec.payload, Some(rewritten));
+    let (state, _, run) = fails(&id, &|| left(&api, &open.id)).await;
+    let why = run.reason.unwrap();
+    assert_eq!((state, why.code.as_str()), (State::Settled, ::api::calcifer::MACHINE_LOST));
+    assert!(why.message.ends_with("Leave the folder where it is and run it again."), "{}", why.message);
+
+    // Nothing takes its work up here.
+    api.projects.left.lock().unwrap().clear();
+    let (state, _, run) = fails(&asked(&api, &root).await, &|| {}).await;
+    assert_eq!((state, run.reason.unwrap().code), (State::Settled, "wasm_trap".to_owned()));
+    drop(store);
+    off(&api).await;
+}
+
+/// A copy of a project that was moved while it worked, in the very place it was moved from or around the place it was moved to: it gets
+/// an id of its own, nothing of the project goes over to it, and nothing of it changes in the project.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_of_a_moved_project_has_its_own_id() {
+    for (around, looked) in [(false, false), (false, true), (true, false), (true, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let id = format!("moved-from-its-copy-{around}-{looked}");
+        let root = project(&temp.path().join("film"), &id);
+        let api = computer(temp.path());
+        working(&api, &root).await.unwrap();
+        let was = api.projects.open(&api, &root).unwrap();
+        let work = at_work_in(&api, &was).await;
+        let (beside, moved) = match around {
+            true => (copy(&root, &temp.path().join("copy")), root.with_file_name("copy").join("film")),
+            false => (root.clone(), root.with_file_name("elsewhere")),
+        };
+        std::fs::rename(&root, &moved).unwrap();
+        if looked { api.calcifer.at_rest(0).unwrap(); }
+        if !around { copy(&moved, &beside); }
+        let theirs = api.projects.open(&api, &beside).unwrap();
+        assert_ne!(theirs.id, id);
+        assert_eq!(stands(&api, &beside, &work.1), (crate::store::State::Settled, Some("project_copied".into())));
+
+        assert_eq!(api.projects.open(&api, &moved).unwrap().id, id);
+        goes_on_in(&api, &moved, work).await;
+        assert_eq!(api.projects.open(&api, &beside).unwrap().id, theirs.id);
+        off(&api).await;
+    }
+}
+
+/// A run ended, and its file is still to come as the project is moved and a copy put where it was: the file comes where the project is,
+/// whichever is opened first, also once nothing has the project open any more.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_still_to_come_follows_its_moved_project() {
+    use ::api::machine as v1;
+    for copy_first in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let project_id = format!("file-to-come-{copy_first}");
+        let root = project(&temp.path().join("film"), &project_id);
+        let api = computer(temp.path());
+        let said = "the finished picture";
+        put(&working(&api, &root).await.unwrap().1, said).await;
+        let id = asked(&api, &root).await;
+        let owner = RunOwner::of(&api.projects.open(&api, &root).unwrap(), &api.calcifer);
+        crate::lock(&api.calcifer.run_owners).insert(id.to_string(), Some(owner.clone()));
+        let store = owner.store().unwrap();
+        store.mark_sent(id.as_str(), "local").unwrap();
+        store.accept(id.as_str(), "local", &v1::RunState { id: id.to_string(), number: 1, state: "running".into(), ..Default::default() }).unwrap();
+        let product = v1::Product { output: "picture".into(), rev: 1, length: said.len() as u64, digest: ::api::ids::Digest::of(said.as_bytes()).to_string(), media_type: "text/plain".into(), ..Default::default() };
+        store.settle(id.as_str(), &v1::Outcome { status: "succeeded".into(), outputs: vec![product], ..Default::default() }, 1).unwrap();
+
+        let moved = root.with_file_name("elsewhere");
+        std::fs::rename(&root, &moved).unwrap();
+        copy(&moved, &root);
+        let files = |at: &FsPath| std::fs::read_dir(at.join("files")).map_or(0, |files| files.count());
+        let before = files(&root);
+        api.calcifer.export(&id);
+        until(|| !api.calcifer.exporting(&id)).await;
+        assert_eq!((files(&root), store.outputs_to_export(id.as_str()).unwrap().len()), (before, 1));
+        drop((store, owner));
+        until(|| api.projects.now_open().is_empty()).await;
+
+        if copy_first { assert_ne!(api.projects.open(&api, &root).unwrap().id, project_id); }
+        let now = api.projects.open(&api, &moved).unwrap();
+        assert_eq!(now.id, project_id);
+        let store = RunOwner::of(&now, &api.calcifer).store().unwrap();
+        until(|| store.outputs_to_export(id.as_str()).unwrap().is_empty()).await;
+        let path = store.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap().output[0].path.clone().unwrap();
+        assert!(path.starts_with(&moved) && std::fs::read_to_string(&path).unwrap() == said, "{}", path.display());
+        assert_ne!(api.projects.open(&api, &root).unwrap().id, project_id);
+        assert_eq!(files(&root), before);
+        drop(store);
+        off(&api).await;
+    }
+}
+
+/// Written into, `cp` ends at "File exists".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_on_its_way_to_where_a_project_was_is_left_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let id = "copied-to-where-it-was";
+    let root = project(&temp.path().join("film"), id);
+    let api = computer(temp.path());
+    working(&api, &root).await.unwrap();
+    let was = api.projects.open(&api, &root).unwrap();
+    let going = asked(&api, &root).await;
+    let moved = root.with_file_name("elsewhere");
+    std::fs::rename(&root, &moved).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    std::fs::copy(moved.join(db::DB), root.join(db::DB)).unwrap();
+    api.calcifer.attach_project(&RunOwner::of(&was, &api.calcifer).store().unwrap()).unwrap();
+    until(|| !crate::lock(&api.calcifer.drivers).contains_key(&going)).await;
+    assert_eq!(std::fs::read_dir(&root).unwrap().map(|file| file.unwrap().file_name()).collect::<Vec<_>>(), [db::DB]);
+
+    // Opened before what lies where it was, it's still the project, and that is the copy.
+    assert_eq!(api.projects.open(&api, &moved).unwrap().id, id);
+    until(|| stands(&api, &moved, &going).0 == crate::store::State::Settled).await;
+    assert_eq!(stands(&api, &moved, &going).1.as_deref(), Some("invalid_source"));
+    assert_ne!(api.projects.open(&api, &root).unwrap().id, id);
     off(&api).await;
 }
 
@@ -287,45 +567,14 @@ async fn a_run_waits_for_a_project_held_as_it_opens() {
     let open = api.projects.open(&api, &root).unwrap();
     let id = asked(&api, &root).await;
     api.calcifer.attach_project(&RunOwner::of(&open, &api.calcifer).store().unwrap()).unwrap();
-    let waits = || crate::lock(&api.calcifer.live).get(&id).and_then(|live| live.waiting.clone());
-    let until = async |there: &dyn Fn() -> bool| {
-        let began = Instant::now();
-        while !there() {
-            assert!(began.elapsed().as_secs() < 30, "{:?}, it waits for {:?}", stands(&api, &root, &id), waits());
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    };
-    until(&|| waits().is_some_and(|why| why.contains("objects.sqlite3 is open in another program"))).await;
+    until(|| waits(&api, &id).is_some_and(|why| why.contains("objects.sqlite3 is open in another program"))).await;
     assert_eq!(stands(&api, &root, &id), (crate::store::State::Queued, None));
     // How the run that was left ends is the engine's to test.
     runs.execute("DELETE FROM executions WHERE idempotency_key='left'", []).unwrap();
     other.execute_batch("ROLLBACK").unwrap();
-    until(&|| stands(&api, &root, &id).0 == crate::store::State::Settled).await;
+    until(|| stands(&api, &root, &id).0 == crate::store::State::Settled).await;
     // Its machine had it: it names no package.
     assert_eq!(stands(&api, &root, &id).1.as_deref(), Some("invalid_source"));
-    off(&api).await;
-}
-
-/// Moved while its board renders, it's refused in its new place, and asking for it by its id, code or name doesn't say to open it there.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_project_moved_while_it_renders_says_how_to_open_it() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = project(&temp.path().join("film"), "moved-rendering");
-    let api = computer(temp.path());
-    let open = api.projects.open(&api, &root).unwrap();
-    *open.walking.lock().unwrap() = true;
-    let moved = root.with_file_name("elsewhere");
-    std::fs::rename(&root, &moved).unwrap();
-    let refused = api.projects.open(&api, &moved).map(drop).unwrap_err();
-    assert_eq!((refused.code.as_str(), refused.next.as_slice()), ("project_busy", ["cozy restart".to_owned()].as_slice()));
-    assert_eq!(refused.message, format!("film was moved out of {} while it had runs going.", root.display()));
-    for named in [&open.id, &open.code, "film"] {
-        let asked = known(&api, named).map(drop).unwrap_err();
-        assert_eq!((&asked.code, &asked.message), (&refused.code, &refused.message), "{named}");
-    }
-    *open.walking.lock().unwrap() = false;
-    assert_eq!(known(&api, &open.id).map(drop).unwrap_err().code, "project_unknown");
-    assert_eq!(api.projects.open(&api, &moved).unwrap().id, "moved-rendering");
     off(&api).await;
 }
 
@@ -337,18 +586,14 @@ async fn a_project_reached_by_another_path_is_the_same_one() {
     let root = project(&temp.path().join("film"), "two-paths");
     let api = computer(temp.path());
     working(&api, &root).await.unwrap();
-    let open = api.projects.open(&api, &root).unwrap();
-    let going = asked_of(&api, &root, ::api::calcifer::Kind::Here);
-    api.calcifer.attach_project(&RunOwner::of(&open, &api.calcifer).store().unwrap()).unwrap();
+    let was = api.projects.open(&api, &root).unwrap();
+    let work = at_work_in(&api, &was).await;
 
     let moved = root.with_file_name("elsewhere");
     std::fs::rename(&root, &moved).unwrap();
     std::os::unix::fs::symlink(&moved, &root).unwrap();
-    assert_eq!(api.projects.open(&api, &moved).map(drop).unwrap_err().code, "project_busy");
-    api.calcifer.retire_project(&open.id);
-    drop(open);
-    assert_eq!(api.projects.open(&api, &moved).unwrap().id, "two-paths");
-    assert_ne!(stands(&api, &moved, &going).0, crate::store::State::Settled);
+    assert_eq!(api.projects.open(&api, &root).unwrap().id, "two-paths");
+    goes_on_in(&api, &moved, work).await;
     off(&api).await;
 }
 
@@ -425,4 +670,33 @@ fn a_calcifer_id_that_can_t_be_read_is_left_alone() {
     std::fs::write(&id, b"\xff\xfe").unwrap();
     assert_eq!(bind_calcifer(temp.path()).unwrap_err().code, "calcifer_id");
     assert_eq!(std::fs::read(&id).unwrap(), b"\xff\xfe");
+}
+
+/// cl-1585: `cozy` asks whose folder a file is in, also of a backup, a broken project and a locked one: that opens and changes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asking_whether_a_folder_is_encrypted_leaves_a_backup_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let base = platform::durable::canonical(home.path()).unwrap();
+    let api = computer(&base.join("computer"));
+    let root = project(&base.join("film"), "film-original");
+    api.projects.open(&api, &root).unwrap();
+    let backup = copy(&root, &base.join("backups/film"));
+    for folder in ["backups/film/files", "broken/pictures", "locked/pictures", "nobodys"] {
+        std::fs::create_dir_all(base.join(folder)).unwrap();
+    }
+    std::fs::write(base.join("broken").join(db::DB), "another program's file").unwrap();
+    std::fs::write(base.join("locked").join(project_vault::KEYBAG_FILE), "{}").unwrap();
+    let before = (kept_identity(&backup), api.calcifer.store().project_roots().unwrap());
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/v1/projects", listen.local_addr().unwrap());
+    let served = routes(&api).with_state(api.clone());
+    let serving = tokio::spawn(async move { axum::serve(listen, served).await.unwrap() });
+    for (folder, encrypted) in [("backups/film/files", Some(false)), ("broken/pictures", Some(false)), ("locked/pictures", Some(true)), ("nobodys", None)] {
+        let url = format!("{at}/{}/vault", base.join(folder).to_str().unwrap().replace('/', "%2F"));
+        let answer: Value = reqwest::Client::new().get(&url).send().await.unwrap().json().await.unwrap();
+        assert_eq!(answer["encrypted"].as_bool(), encrypted, "{folder}: {answer}");
+    }
+    assert_eq!((kept_identity(&backup), api.calcifer.store().project_roots().unwrap()), before);
+    serving.abort();
+    off(&api).await;
 }

@@ -13,8 +13,8 @@ use strassen::{Error, Result};
 use strassen_model::native_llm::{
     CozytensorsConfigCtx, GGUF_VALUES, GgufConfigCtx, LlmArchRegistry, LlmArchSpec,
     LlmSamplingDefaults, MountedArchFacts, ParsedLlmConfig, compact_arch_tag, count_retained_layers,
-    extract_eos_token_ids, gguf_kv_json_to_common_hf_json, gguf_meta_to_common_hf_json,
-    load_scoped_preprocessor_map, register_global_llm_archs, resolve_mtp_draft,
+    extract_eos_token_ids, gguf_meta_to_common_hf_json, load_scoped_preprocessor_map,
+    register_global_llm_archs, resolve_mtp_draft,
 };
 use tensorfs::format::Component as CozyComponent;
 use tensorfs::store::Checkpoint;
@@ -433,19 +433,8 @@ fn enrich_qwen4_hf_json(kv: &impl KvLookup, hf_val: &mut Json) {
     }
 }
 
-fn cozytensors_hf_cfg_bytes(raw_cfg: &Json, enrich_qwen4: bool) -> Result<Vec<u8>> {
-    let mut hf_val = if raw_cfg.get("general.architecture").is_some() {
-        gguf_kv_json_to_common_hf_json(raw_cfg)?
-    } else {
-        raw_cfg.clone()
-    };
-    if enrich_qwen4
-        && raw_cfg.get("general.architecture").is_some()
-        && let Some(kv) = JsonKv::new(raw_cfg)
-    {
-        enrich_qwen4_hf_json(&kv, &mut hf_val);
-    }
-    serde_json::to_vec(&hf_val)
+fn cozytensors_hf_cfg_bytes(raw_cfg: &Json) -> Result<Vec<u8>> {
+    serde_json::to_vec(raw_cfg)
         .map_err(|e| Error::Config(format!("serialize LLM config json: {e}")))
 }
 
@@ -541,7 +530,7 @@ impl<'a> ConfigSource<'a> {
     }
     fn hf_cfg_bytes(self, enrich_qwen4: bool) -> Result<Vec<u8>> {
         match self {
-            Self::Cozy(c) => cozytensors_hf_cfg_bytes(c.raw_config, enrich_qwen4),
+            Self::Cozy(c) => cozytensors_hf_cfg_bytes(c.raw_config),
             Self::Gguf(c) => gguf_hf_cfg_bytes(c, enrich_qwen4),
         }
     }
@@ -680,6 +669,10 @@ impl LlmArchSpec for Qwen3ArchSpec {
         "qwen3"
     }
 
+    fn arch(&self) -> &'static str {
+        "cozy.qwen3.lm/1"
+    }
+
     fn matches_tag(&self, raw_tag: &str) -> bool {
         let c = compact_arch_tag(raw_tag);
         matches!(c.as_str(), "qwen3" | "qwen3model" | "qwen3forcausallm")
@@ -758,6 +751,10 @@ impl LlmArchSpec for Qwen3VlArchSpec {
         "qwen3_vl"
     }
 
+    fn arch(&self) -> &'static str {
+        "cozy.qwen3_vl.lm/1"
+    }
+
     fn matches_tag(&self, raw_tag: &str) -> bool {
         let c = compact_arch_tag(raw_tag);
         matches!(
@@ -829,6 +826,10 @@ impl Qwen35ArchSpec {
 impl LlmArchSpec for Qwen35ArchSpec {
     fn id(&self) -> &'static str {
         "qwen3_5"
+    }
+
+    fn arch(&self) -> &'static str {
+        "cozy.qwen3_5.lm/1"
     }
 
     fn matches_tag(&self, raw_tag: &str) -> bool {
@@ -1041,6 +1042,10 @@ impl LlmArchSpec for Qwen4ArchSpec {
         "qwen4"
     }
 
+    fn arch(&self) -> &'static str {
+        "cozy.qwen4.lm/1"
+    }
+
     fn matches_tag(&self, raw_tag: &str) -> bool {
         let c = compact_arch_tag(raw_tag);
         matches!(c.as_str(), "qwen4" | "qwen4exp") || c.contains("qwen4")
@@ -1106,10 +1111,10 @@ mod tests {
     use strassen::prelude::Reasoning;
     use strassen_model::native_llm::{
         MountedNativeLlm, has_mtp_draft_weights, mount_cozytensors_llm_into_store_with_registry,
-        normalize_gguf_kv_json,
     };
     use tensorfs::format::{
-        Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor,
+        Body, COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN4_LM, ClassRef, Component, ComponentV2, Config,
+        Dtype, GROUP_PINNED_SHARED, GroupKind, GroupMeta, Header, Location, Metadata, Tensor,
     };
     use tensorfs::store::Store;
 
@@ -1309,16 +1314,33 @@ mod tests {
                 .enumerate()
                 .map(|(idx, key)| make_dummy_tensor(key, idx as u64))
                 .collect();
-            let hdr = Header::new(
+            let tensor_groups = vec![GROUP_PINNED_SHARED; tensors.len()];
+            let groups = if tensors.is_empty() {
+                BTreeMap::new()
+            } else {
+                BTreeMap::from([(
+                    GROUP_PINNED_SHARED,
+                    GroupMeta {
+                        kind: GroupKind::PinnedShared,
+                        aligned_bytes: chunk_ref.length,
+                    },
+                )])
+            };
+            let hdr = Header::new_v2(
                 vec![chunk_ref.clone()],
                 None,
-                vec![Component {
-                    name: "prompt_upsampler".into(),
-                    class: ClassRef::new("transformers", "5", "Qwen3_5ForConditionalGeneration"),
-                    config: cfg.clone(),
-                    tensors,
-                    assets: BTreeMap::from([("tokenizer.json".into(), tok_ref.clone())]),
-                    config_file: None,
+                vec![ComponentV2 {
+                    component: Component {
+                        name: "prompt_upsampler".into(),
+                        class: ClassRef::new("transformers", "5", "Qwen3_5ForConditionalGeneration"),
+                        config: cfg.clone(),
+                        tensors,
+                        assets: BTreeMap::from([("tokenizer.json".into(), tok_ref.clone())]),
+                        config_file: None,
+                    },
+                    arch: COZY_ARCH_QWEN3_5_LM.into(),
+                    groups,
+                    tensor_groups,
                 }],
                 Metadata::new(),
             )
@@ -1420,50 +1442,59 @@ mod tests {
     }
 
     #[test]
-    fn qwen4exp_gguf_kv_json_and_mmproj_parse_shipped_checkpoint_metadata() {
-        let kv = json!({
-            "general.architecture": "qwen4exp",
-            "qwen4exp.vocab_size": 248320,
-            "qwen4exp.embedding_length": 2048,
-            "qwen4exp.block_count": 40,
-            "qwen4exp.full_attention_interval": 4,
-            "qwen4exp.attention.head_count": 16,
-            "qwen4exp.attention.head_count_kv": 2,
-            "qwen4exp.attention.key_length": 256,
-            "qwen4exp.rope.dimension_count": 64,
-            "qwen4exp.rope.dimension_sections": [11, 11, 10, 0],
-            "qwen4exp.rope.freq_base": 10000000.0,
-            "qwen4exp.attention.layer_norm_rms_epsilon": 1e-6,
-            "qwen4exp.ssm.conv_kernel": 4,
-            "qwen4exp.ssm.state_size": 128,
-            "qwen4exp.ssm.group_count": 16,
-            "qwen4exp.ssm.time_step_rank": 32,
-            "qwen4exp.hyper_connection.count": 4,
-            "qwen4exp.hyper_connection.low_rank": 256,
-            "qwen4exp.expert_count": 256,
-            "qwen4exp.expert_used_count": 8,
-            "qwen4exp.expert_feed_forward_length": 512,
-            "qwen4exp.expert_shared_feed_forward_length": 512,
-            "qwen4exp.attention.indexer.head_count": 4,
-            "qwen4exp.attention.indexer.key_length": 128,
-            "qwen4exp.attention.compress_ratios": [
-                0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4,
-                0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4
-            ],
-            "qwen4exp.attention.indexer.top_k": 2048,
-            "qwen4exp.attention.indexer.rotary_dim": 64,
-            "qwen4exp.ple.layers": [1],
-            "qwen4exp.ple.ngram_size": 3,
-            "qwen4exp.ple.heads_per_ngram": 8,
-            "qwen4exp.embedding_length_per_layer_input": 128,
-            "qwen4exp.ple.conv_kernel": 4,
-            "qwen4exp.ple.layer_multipliers": [1, 2, 3],
-            "qwen4exp.ple.head_offsets": [0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500],
-            "qwen4exp.ple.head_vocab_sizes": [100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100],
-            "tokenizer.ggml.eos_token_id": 248044,
-            "qwen4exp.context_length": 262144
+    fn qwen4exp_canonical_v2_json_and_mmproj_parse_shipped_checkpoint_metadata() {
+        // Canonical `cozytensors/2` config produced by `tfs migrate-v2` (retiring legacy
+        // runtime GGUF KV JSON synthesis per Owner decision 2026-12-24).
+        let layer_is_recurrent: Vec<bool> = (0..40).map(|i| i % 4 != 3).collect();
+        let qsa = json!({
+            "indexer_heads": 4,
+            "indexer_dim": 128,
+            "kpool": 4,
+            "top_k_tokens": 2048,
+            "rotary_dim": 64
         });
-        let hf_bytes = cozytensors_hf_cfg_bytes(&kv, true).expect("qwen4exp kv -> hf json");
+        let ple = json!({
+            "layers": [1],
+            "ngram_size": 3,
+            "heads_per_ngram": 8,
+            "embd_dim": 128,
+            "conv_kernel": 4,
+            "eos_token_id": 248044,
+            "layer_multipliers": [1, 2, 3],
+            "head_offsets": [0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500],
+            "head_vocab_sizes": [100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100]
+        });
+        let canonical = json!({
+            "model_type": "qwen4exp",
+            "cozy_gguf_canonical": true,
+            "vocab_size": 248320,
+            "hidden_size": 2048,
+            "num_hidden_layers": 40,
+            "full_attention_interval": 4,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "partial_rotary_factor": 0.25,
+            "rope_scaling": { "mrope_section": [11, 11, 10, 0] },
+            "rope_theta": 10000000.0,
+            "rms_norm_eps": 1e-6,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "hc_count": 4,
+            "hc_lowrank": 256,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "layer_is_recurrent": layer_is_recurrent,
+            "qsa": qsa,
+            "ple": ple,
+            "eos_token_id": 248044,
+            "max_position_embeddings": 262144
+        });
+        let hf_bytes = cozytensors_hf_cfg_bytes(&canonical).expect("serialize canonical qwen4 json");
         let hf_json: Json = serde_json::from_slice(&hf_bytes).unwrap();
         assert_eq!(hf_json["model_type"], json!("qwen4exp"));
         assert_eq!(
@@ -1477,7 +1508,7 @@ mod tests {
         assert_eq!(QWEN4_ARCH.id(), "qwen4");
 
         let cfg = Qwen4Config::from_hf_config_json(&hf_bytes)
-            .expect("Qwen4Config parses exact shipped qwen4exp GGUF metadata");
+            .expect("Qwen4Config parses canonical cozytensors/2 qwen4 metadata");
         assert_eq!(cfg.vocab_size, 248_320);
         assert_eq!(cfg.hidden_size, 2048);
         assert_eq!(cfg.trunk_layers, 40);
@@ -1494,12 +1525,10 @@ mod tests {
         assert!(!cfg.zero_centered_rmsnorm);
         assert!(!cfg.gdn_repeat_interleave);
 
-        // The same file with its MTP head: one more block, and one more entry in each per-layer list.
-        let mut headed = kv.clone();
-        headed["qwen4exp.block_count"] = json!(41);
-        headed["qwen4exp.nextn_predict_layers"] = json!(1);
-        headed["qwen4exp.attention.compress_ratios"].as_array_mut().unwrap().push(json!(4));
-        let headed = cozytensors_hf_cfg_bytes(&headed, true).unwrap();
+        // The same canonical config with an MTP head declared (`has_mtp_draft: true`).
+        let mut headed = canonical.clone();
+        headed["has_mtp_draft"] = json!(true);
+        let headed = cozytensors_hf_cfg_bytes(&headed).unwrap();
         let headed = Qwen4Config::from_hf_config_json(&headed).unwrap();
         assert_eq!((headed.trunk_layers, headed.has_mtp_draft), (40, true));
         assert_eq!(headed.layer_is_recurrent, cfg.layer_is_recurrent);
@@ -1530,26 +1559,22 @@ mod tests {
         );
         assert_eq!(ple.eos_token_id, 248_044);
 
-        let v3_mmproj = json!({
-            "version": 3,
-            "kv": [
-                ["general.architecture", "string", "clip"],
-                ["clip.projector_type", "string", "qwen3vl_merger"],
-                ["clip.vision.block_count", "u32", 27],
-                ["clip.vision.embedding_length", "u32", 1152],
-                ["clip.vision.attention.head_count", "u32", 16],
-                ["clip.vision.feed_forward_length", "u32", 4304],
-                ["clip.vision.projection_dim", "u32", 2048],
-                ["clip.vision.patch_size", "u32", 16],
-                ["clip.vision.spatial_merge_size", "u32", 2],
-                ["clip.vision.image_mean", "array", ["f32", [0.5, 0.5, 0.5]]],
-                ["clip.vision.image_std", "array", ["f32", [0.5, 0.5, 0.5]]]
-            ]
+        let flat_mm = json!({
+            "general.architecture": "clip",
+            "clip.projector_type": "qwen3vl_merger",
+            "clip.vision.block_count": 27,
+            "clip.vision.embedding_length": 1152,
+            "clip.vision.attention.head_count": 16,
+            "clip.vision.feed_forward_length": 4304,
+            "clip.vision.projection_dim": 2048,
+            "clip.vision.patch_size": 16,
+            "clip.vision.spatial_merge_size": 2,
+            "clip.vision.image_mean": [0.5, 0.5, 0.5],
+            "clip.vision.image_std": [0.5, 0.5, 0.5]
         });
-        let flat_mm = normalize_gguf_kv_json(v3_mmproj);
         let store = CheckpointWeightStore::new();
         let vis = build_qwen3vl_vision_config_from_mmproj_json(&store, "model", &flat_mm, 2048)
-            .expect("v3 mmproj GGUF KV parses into Qwen3VlVisionConfig");
+            .expect("flat mmproj config parses into Qwen3VlVisionConfig");
         assert_eq!(vis.depth, 27);
         assert_eq!(vis.hidden_size, 1152);
         assert_eq!(vis.num_heads, 16);
@@ -1891,16 +1916,33 @@ mod tests {
                 .enumerate()
                 .map(|(idx, key)| make_dummy_tensor(key, idx as u64))
                 .collect();
-            let hdr = Header::new(
+            let tensor_groups = vec![GROUP_PINNED_SHARED; tensors.len()];
+            let groups = if tensors.is_empty() {
+                BTreeMap::new()
+            } else {
+                BTreeMap::from([(
+                    GROUP_PINNED_SHARED,
+                    GroupMeta {
+                        kind: GroupKind::PinnedShared,
+                        aligned_bytes: chunk_ref.length,
+                    },
+                )])
+            };
+            let hdr = Header::new_v2(
                 vec![chunk_ref.clone()],
                 None,
-                vec![Component {
-                    name: "model".into(),
-                    class: ClassRef::default(),
-                    config: cfg.clone(),
-                    tensors,
-                    assets: BTreeMap::from([("tokenizer.json".into(), tok_ref.clone())]),
-                    config_file: None,
+                vec![ComponentV2 {
+                    component: Component {
+                        name: "model".into(),
+                        class: ClassRef::default(),
+                        config: cfg.clone(),
+                        tensors,
+                        assets: BTreeMap::from([("tokenizer.json".into(), tok_ref.clone())]),
+                        config_file: None,
+                    },
+                    arch: COZY_ARCH_QWEN4_LM.into(),
+                    groups,
+                    tensor_groups,
                 }],
                 Metadata::new(),
             )
@@ -2007,24 +2049,28 @@ mod tests {
         .to_string();
         assert!(err.contains("mtp.layers.0.self_attn.indexer.q_proj.weight") && err.contains("qsa"), "{err}");
 
-        // 6. GGUF `<arch>.attention.recurrent_layers` sets `layer_is_recurrent` without `compress_ratios` (P1-4).
+        // 6. Standalone GGUF `<arch>.attention.recurrent_layers` enrichment sets
+        //    `layer_is_recurrent` without `compress_ratios` (P1-4), trimming trailing MTP entries.
         let dense_gguf = json!({
             "general.architecture": "qwen4exp",
-            "qwen4exp.vocab_size": 64,
-            "qwen4exp.embedding_length": 16,
-            "qwen4exp.block_count": 5,
-            "qwen4exp.nextn_predict_layers": 1,
-            "qwen4exp.attention.head_count": 2,
-            "qwen4exp.attention.head_count_kv": 1,
-            "qwen4exp.attention.key_length": 8,
-            "qwen4exp.rope.dimension_count": 4,
-            "qwen4exp.rope.dimension_sections": [1, 1, 0, 0],
-            "qwen4exp.attention.recurrent_layers": [true, false, true, false, false],
-            "qwen4exp.expert_count": 4,
-            "qwen4exp.expert_used_count": 2,
-            "qwen4exp.expert_feed_forward_length": 16
+            "qwen4exp.attention.recurrent_layers": [true, false, true, false, false]
         });
-        let hf_bytes = cozytensors_hf_cfg_bytes(&dense_gguf, true).unwrap();
+        let mut dense_hf = json!({
+            "model_type": "qwen4exp",
+            "vocab_size": 64,
+            "hidden_size": 16,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "partial_rotary_factor": 0.5,
+            "rope_scaling": { "mrope_section": [1, 1, 0, 0] },
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 16
+        });
+        enrich_qwen4_hf_json(&JsonKv::new(&dense_gguf).unwrap(), &mut dense_hf);
+        let hf_bytes = cozytensors_hf_cfg_bytes(&dense_hf).unwrap();
         let dense_cfg = Qwen4Config::from_hf_config_json(&hf_bytes).unwrap();
         assert_eq!(dense_cfg.trunk_layers, 4);
         assert_eq!(dense_cfg.layer_is_recurrent, vec![true, false, true, false]);

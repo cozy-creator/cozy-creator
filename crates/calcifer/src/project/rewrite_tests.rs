@@ -6,8 +6,11 @@ use axum::{body::Bytes, extract::{Path, Query, State}};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::{Project, apply, assets, db, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, stage}, vlm_routes};
-use crate::{api::Api, store::{RunFilter, RunJournal as _}};
+use super::{
+    Project, apply, assets, db, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, stage},
+    vault::locking_tests::{VAULT_TEST_SERIAL, open_test_vault}, vlm_routes,
+};
+use crate::{api::Api, store::{NewRun, RunFilter, RunJournal as _, Task}};
 
 const TOOL: &str = "minimax-h3/generate";
 const WORDS: &str = "Medium shot, eye level. <Performer> turns to the camera on a rainy platform, then walks out of frame.\n\nRain on the roof. No music.";
@@ -38,8 +41,38 @@ fn rewritten(project: &Project) {
     assert!(vlm_routes::persist_enhanced_prompt(&project.folder, "shot", TOOL, basis.as_deref(), entry).unwrap());
 }
 
+/// `cozy run show --full` of an encrypted project's ended run that nothing else has open: it has the words the person typed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_of_a_project_no_one_has_open_shows_the_words_typed() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let api = build_test_api(home.path());
+    let vault = open_test_vault(&api, home.path(), "film", "a passphrase");
+    let id = {
+        let store = api.projects.store(&api, &vault.id).await.unwrap();
+        let (asked, id) = (json!({"asked": {"typed": {"prompt": WORDS}}}), api::ids::RunId::mint([9; 12]));
+        store.submit("shot", "shot", NewRun {
+            project: Some(vault.id.clone()), id: id.clone(), kind: api::calcifer::Kind::Call, target: TOOL.into(), hub: None, machine: None, pinned: false,
+            spec: v1::RunSpec { payload: Some(v1::Json::parse(json!({"prompt": REWRITTEN}).to_string()).unwrap()), ..Default::default() }, out_dir: super::landing(&vault.root),
+            warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![], batch: String::new(), job: Some(asked.to_string().into_bytes()), task: Task::None,
+        }).unwrap();
+        store.request_cancel(id.as_str()).unwrap();
+        id
+    };
+    api.calcifer.release_run(&id);
+    assert!(api.projects.open_now(&vault.id).is_none(), "something still has it open");
+
+    let routes = super::routes(&api).with_state(api.clone());
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/v1/projects/{}/runs/{id}?detail=full", listen.local_addr().unwrap(), vault.id);
+    tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+    let run: Value = reqwest::get(at).await.unwrap().json().await.unwrap();
+    assert_eq!((&run["status"], &run["request"]["prompt"]["typed"]["prompt"]), (&json!("canceled"), &json!(WORDS)), "{run}");
+}
+
 /// A render of `shot` sends its prompt word for word, its mention bound, when its file or the render says to skip the rewrite, whatever
 /// rewrite is saved. Else it sends the saved one, or asks the rewriter first, also when one is posted that doesn't say what it was written from.
+/// Its run keeps the words as written, and whether they were to be rewritten.
 #[test]
 fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
     deep(async {
@@ -56,6 +89,7 @@ fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
             let root = tempfile::tempdir().unwrap();
             let (api, project, sha) = stage(root.path()).await;
             let said = format!("{rewriter} {posted:?} {saved} {ask}");
+            let chosen = if ask["no_enhance"] == true { "off" } else { rewriter };
             applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": rewriter})).await;
             if let Some(fields) = posted {
                 let body = Bytes::from(json!({"fields": fields}).to_string());
@@ -73,6 +107,9 @@ fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
                 assert_eq!(payload["prompt"]["text"], json!(words), "{said}");
                 assert_eq!(payload["prompt"]["references"][0]["key"], json!("Performer"), "{said}: {payload}");
                 assert_eq!(payload["prompt"]["references"][0]["file"], json!(sha), "{said}: {payload}");
+                let run = api.projects.store(&api, &project.id).await.unwrap().run_by_number(1).unwrap().unwrap();
+                let typed = if words == WORDS { json!({"rewriter": chosen}) } else { json!({"typed": {"prompt": WORDS}, "rewriter": chosen}) };
+                assert_eq!(json!(api.calcifer.prompt(&run).unwrap().asked), typed, "{said}");
             } else {
                 assert!(target.contains("prompt-enhancer/enhance"), "{said}: {target}");
                 assert!(!payload.to_string().contains(REWRITTEN), "{said}: {payload}");
@@ -293,6 +330,51 @@ fn what_a_stopped_walk_owes_goes_on_as_its_box_is_asked_again() {
             sent_rewritten(&api, &project, &first.takes[0]).await;
             api.down().await.unwrap();
         }
+    });
+}
+
+/// A stop of Calcifer while a take waits for its rewrite never sends the take as it was written: the next Calcifer sends it rewritten.
+#[test]
+fn a_take_outlives_a_stop_while_its_prompt_is_rewritten() {
+    let root = tempfile::tempdir().unwrap();
+    let (first, next) = (root.path().to_owned(), root.path().to_owned());
+    deep(async move {
+        let (api, project, _) = stage(&first).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
+        asked(&api, &project, json!({})).await.unwrap();
+        assert!(first_run(&api, &project).await.0.contains("prompt-enhancer"));
+        api.down().await.unwrap();
+        let sent = async {
+            while !project.folder.walk_now().unwrap().pending.values().any(|pending| pending.run > 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        assert!(tokio::time::timeout(Duration::from_secs(5), sent).await.is_err(), "sent as it was written");
+    });
+    deep(async move {
+        let api = build_test_api(&next);
+        super::resume(&api);
+        let project = api.projects.open(&api, &next.join("project")).unwrap();
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let sent = async {
+            loop {
+                let (runs, ..) = store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap();
+                for run in runs {
+                    if run.target.contains(TOOL) {
+                        return serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap();
+                    }
+                    if run.status.is_none() && store.mark_sent(run.id.as_str(), "rental").unwrap() {
+                        let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
+                        store.accept(run.id.as_str(), "rental", &running).unwrap();
+                        api.calcifer.ended_here(&run.id, Ok(json!({"prompt": REWRITTEN})));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let payload = tokio::time::timeout(Duration::from_secs(60), sent).await.expect("the take is lost");
+        assert_eq!(payload["prompt"]["text"], json!(REWRITTEN));
+        api.down().await.unwrap();
     });
 }
 
@@ -850,5 +932,119 @@ fn takes_an_older_build_left_have_numbers_of_their_own() {
         let listed: Vec<_> = lock.asset("shot").unwrap().versions.iter().map(|version| (version.number, version.seed, version.is_failed())).collect();
         assert_eq!(listed, [(3, Some(101), true)]);
         api.down().await.unwrap();
+    });
+}
+
+/// Owner decision (2026-12-25 / `cl-1629`): `cozy/auto` routes on the verbatim original prompt
+/// and then enhances for the concrete routed tool by default (`qwen4`), respects `rewriter: off`,
+/// and `official` mode falls back cleanly to `qwen4` when a model has no declared native rewriter.
+#[test]
+fn auto_node_enhances_after_routing_and_official_falls_back_to_qwen4() {
+    deep(async {
+        let wait_for_run = |api: Arc<Api>, project: Arc<Project>, seen_count: usize| async move {
+            let store = api.projects.store(&api, &project.id).await.unwrap();
+            loop {
+                let (mut runs, ..) = store.runs(&RunFilter { limit: 16, ..Default::default() }).unwrap();
+                runs.sort_by_key(|r| r.number);
+                if runs.len() > seen_count {
+                    return runs.into_iter().nth(seen_count).unwrap();
+                }
+                if let Some(error) = project.jobs.board().ended.and_then(|ended| ended.error) {
+                    panic!("render ended early: {}", error.message);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let settle = |api: &Arc<Api>, store: &super::ProjectStore, run: &crate::store::RunRow, result: Value| {
+            store.place(run.id.as_str(), "rental").unwrap();
+            store.mark_sent(run.id.as_str(), "rental").unwrap();
+            let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
+            store.accept(run.id.as_str(), "rental", &running).unwrap();
+            api.calcifer.ended_here(&run.id, Ok(result));
+        };
+
+        // 1. `cozy/auto` default (`qwen4`): routes verbatim prompt -> enhances for concrete routed
+        //    `qwen-image-2/image` -> submits `qwen-image-2/image` with the enhanced prompt.
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let auto_prompt = "Portrait of <Performer> standing in moody neon rain.";
+        applied(&api, &project, json!({"cozy/auto": {"prompt": auto_prompt}})).await;
+        let _ = asked(&api, &project, json!({})).await.unwrap();
+
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let router_run = tokio::time::timeout(Duration::from_secs(60), wait_for_run(api.clone(), project.clone(), 0))
+            .await
+            .expect("cozy/auto must submit router run");
+        assert!(router_run.target.contains("qwen4/ask"), "expected router qwen4/ask, got {}", router_run.target);
+        let router_payload: Value = serde_json::from_str(router_run.spec.payload.as_ref().unwrap().get()).unwrap();
+        assert!(
+            router_payload["prompt"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ORIGINAL PROMPT:\nPortrait of Image 1 standing in moody neon rain."),
+            "router must see verbatim original prompt (with canonicalized media label): {router_payload}"
+        );
+        settle(
+            &api,
+            &store,
+            &router_run,
+            json!({
+                "texts": [r#"{"tool":"qwen-image-2/image","params":{"aspect_ratio":"1:1"},"rationale":"Best image edit model."}"#],
+                "finish_reason": "stop"
+            }),
+        );
+
+        let enhance_run = tokio::time::timeout(Duration::from_secs(60), wait_for_run(api.clone(), project.clone(), 1))
+            .await
+            .expect("cozy/auto must enhance prompt for routed concrete tool by default");
+        assert!(
+            enhance_run.target.contains("prompt-enhancer/enhance"),
+            "expected prompt-enhancer/enhance after auto routing, got {}",
+            enhance_run.target
+        );
+        let enhance_payload: Value = serde_json::from_str(enhance_run.spec.payload.as_ref().unwrap().get()).unwrap();
+        assert_eq!(enhance_payload["mode"], json!("qwen4"));
+        assert_eq!(enhance_payload["target_model"], json!("qwen-image-2/image"));
+        let enhanced_text = "Medium portrait of the person from <image1> standing in moody neon-lit rain with wet street reflections.";
+        settle(
+            &api,
+            &store,
+            &enhance_run,
+            json!({
+                "prompt": enhanced_text,
+                "rewriter": "qwen4",
+                "rewriter_label": "Qwen-4",
+                "checkpoint": "openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1"
+            }),
+        );
+
+        let model_run = tokio::time::timeout(Duration::from_secs(60), wait_for_run(api.clone(), project.clone(), 2))
+            .await
+            .expect("routed concrete model run must be submitted after enhancement");
+        assert!(
+            model_run.target.contains("qwen-image-2/image"),
+            "expected qwen-image-2/image, got {}",
+            model_run.target
+        );
+        let model_payload: Value = serde_json::from_str(model_run.spec.payload.as_ref().unwrap().get()).unwrap();
+        assert_eq!(model_payload["prompt"]["text"], json!(enhanced_text));
+        api.down().await.unwrap();
+
+        // 2. `official` mode on a pipeline without a declared native rewriter (`minimax-h3/generate`)
+        //    must fall back cleanly to `qwen4` rather than skipping to raw prompt.
+        let root2 = tempfile::tempdir().unwrap();
+        let (api2, project2, _) = stage(root2.path()).await;
+        applied(&api2, &project2, json!({TOOL: {"prompt": WORDS}, "rewriter": "official"})).await;
+        let _ = asked(&api2, &project2, json!({})).await.unwrap();
+        let (target2, payload2) = tokio::time::timeout(Duration::from_secs(60), first_run(&api2, &project2))
+            .await
+            .expect("official fallback must invoke prompt-enhancer/enhance");
+        assert!(
+            target2.contains("prompt-enhancer/enhance"),
+            "official mode without native rewriter must fall back to prompt-enhancer/enhance, got {target2}"
+        );
+        assert_eq!(payload2["mode"], json!("qwen4"));
+        assert_eq!(payload2["target_model"], json!(TOOL));
+        api2.down().await.unwrap();
     });
 }

@@ -354,6 +354,10 @@ pub(crate) fn project_vault(id: &str, state: &str) {
     let _ = PROJECTS.said.send(StreamEvent::ProjectVault { id: id.to_owned(), state: state.to_owned() });
 }
 
+/// What every stream is told from now on.
+#[cfg(test)]
+pub(crate) fn heard() -> broadcast::Receiver<StreamEvent> { PROJECTS.said.subscribe() }
+
 /// The streams showing project `id` now.
 pub(crate) fn showing(id: &str) -> Vec<String> {
     SHOWN.lock().expect("shown lock").iter()

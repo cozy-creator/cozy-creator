@@ -19,6 +19,7 @@ pub(super) fn build_test_api(root: &std::path::Path) -> std::sync::Arc<crate::ap
     let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
     let config = api::config::Config {
         hub_url: api::config::Origin::parse("http://127.0.0.1:9").unwrap(),
+        machine: api::config::MachineConfig { root: Some(root.join("engine")), visible_devices: Some(String::new()), ..Default::default() },
         ..Default::default()
     };
     let machines = crate::machines::Machines::start(calcifer.clone(), home, root, &config);

@@ -52,6 +52,7 @@ __global__ void __launch_bounds__(kThreads, 1) block_sparse_select_kernel(
     int num_k_words,
     int sink_q_end_blk,
     int sink_k_end_blk,
+    int q_key_offset,
     float scale_log2,
     float tau) {
     constexpr int kMaxCachedWords = kSolRouteMaxCachedBlocks / 32;  // 128 words = 512 B
@@ -237,6 +238,12 @@ __global__ void __launch_bounds__(kThreads, 1) block_sparse_select_kernel(
 
     const bool q0_sink = qi0_active && (qi0 < sink_q_end_blk);
     const bool q1_sink = qi1_active && (qi1 < sink_q_end_blk);
+    // Align diagonal locality band with `Q_live`'s global key offset (`q_key_offset = max(seq_k - seq_q, 0)`),
+    // reducing identically to `abs(qi - j) <= 1` whenever `q_key_offset == 0`.
+    const int q0_k_lo = (q_key_offset + qi0 * kSolBlockQ) / kSolBlockK;
+    const int q0_k_hi = (q_key_offset + (qi0 + 1) * kSolBlockQ - 1) / kSolBlockK;
+    const int q1_k_lo = (q_key_offset + qi1 * kSolBlockQ) / kSolBlockK;
+    const int q1_k_hi = (q_key_offset + (qi1 + 1) * kSolBlockQ - 1) / kSolBlockK;
     const int words_per_warp = ceil_div(num_k_words, kWarps);
     const int w_begin = warp * words_per_warp;
     const int w_end = min(num_k_words, w_begin + words_per_warp);
@@ -249,7 +256,7 @@ __global__ void __launch_bounds__(kThreads, 1) block_sparse_select_kernel(
         if (j < num_k_blk) {
             const bool k_sink = (j < sink_k_end_blk);
             if (qi0_active) {
-                const bool near0 = (abs(qi0 - j) <= 1);
+                const bool near0 = (j >= q0_k_lo - 1) && (j <= q0_k_hi + 1);
                 if (q0_sink || k_sink || near0) {
                     is_exact = true;
                 } else if constexpr (kCached) {
@@ -257,7 +264,7 @@ __global__ void __launch_bounds__(kThreads, 1) block_sparse_select_kernel(
                 }
             }
             if (!is_exact && qi1_active) {
-                const bool near1 = (abs(qi1 - j) <= 1);
+                const bool near1 = (j >= q1_k_lo - 1) && (j <= q1_k_hi + 1);
                 if (q1_sink || k_sink || near1) {
                     is_exact = true;
                 } else if constexpr (kCached) {
@@ -491,6 +498,7 @@ cudaError_t launch_sol_route(
     int num_k_words,
     int sink_q_end_blk,
     int sink_k_end_blk,
+    int q_key_offset,
     float scale_log2,
     float tau,
     cudaStream_t stream) {
@@ -504,12 +512,12 @@ cudaError_t launch_sol_route(
         block_sparse_select_kernel<true><<<grid, kThreads, smem_bytes, stream>>>(
             q_c, k_c, thresh_out, exact_counts, exact_indices, exact_bitmask,
             heads, q_start_row, q_cta_start, num_q_cta, num_q_blk, num_k_blk, num_k_words,
-            sink_q_end_blk, sink_k_end_blk, scale_log2, tau);
+            sink_q_end_blk, sink_k_end_blk, q_key_offset, scale_log2, tau);
     } else {
         block_sparse_select_kernel<false><<<grid, kThreads, 0, stream>>>(
             q_c, k_c, thresh_out, exact_counts, exact_indices, exact_bitmask,
             heads, q_start_row, q_cta_start, num_q_cta, num_q_blk, num_k_blk, num_k_words,
-            sink_q_end_blk, sink_k_end_blk, scale_log2, tau);
+            sink_q_end_blk, sink_k_end_blk, q_key_offset, scale_log2, tau);
     }
     return cudaGetLastError();
 }

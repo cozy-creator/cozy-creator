@@ -15,6 +15,8 @@
 //! `authorized_actors`, and drops `UnlockedScope` (zeroizing `K_scope` in RAM). On engine restart,
 //! every scope with an existing `keybag.json` starts locked until unlocked via
 //! `POST /v1/vault-scopes/{scope}/unlock` by an authorized client supplying `K_scope_worker_W`.
+//!
+//! A machine locks a project once the last computer following it there has disconnected and none of its runs is going (`unused`).
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -68,6 +70,27 @@ static ACTIVE_VAULT: Mutex<Option<Arc<SealedVaultManager>>> = Mutex::new(None);
 
 tokio::task_local! {
     static TASK_VAULT_SCOPE: String;
+    /// What the request being served uses.
+    static USES: RefCell<Option<ScopeUse>>;
+}
+
+/// `fut`, and the scope its request uses (`hold`).
+pub(crate) async fn using<F: Future>(fut: F) -> (F::Output, Option<ScopeUse>) {
+    USES.scope(RefCell::new(None), async {
+        let out = fut.await;
+        (out, USES.with(RefCell::take))
+    })
+    .await
+}
+
+/// `used` lasts as long as the answer to the request being served.
+pub(crate) fn hold(used: ScopeUse) {
+    let _ = USES.try_with(|held| held.replace(Some(used)));
+}
+
+/// What the request being served uses, for a thread that may go on without it.
+pub(crate) fn used() -> Option<ScopeUse> {
+    USES.try_with(|held| held.borrow().as_ref().map(ScopeUse::again)).ok().flatten()
 }
 
 thread_local! {
@@ -159,6 +182,44 @@ pub(crate) fn validate_scope_id(scope: &str) -> Result<(), &'static str> {
         return Err("invalid vault scope identifier");
     }
     Ok(())
+}
+
+/// Whether `scope` is an encrypted project's; `scratch:` holds what belongs to none.
+fn is_project(scope: &str) -> bool {
+    scope.starts_with("project:")
+}
+
+/// Whether the current scope is an encrypted project's, on a machine that isn't its own.
+pub(crate) fn in_project() -> bool {
+    current_scope().is_some_and(|scope| is_project(&scope))
+}
+
+/// An empty folder in memory for the engine at `engine_root`, open to its user only. None: this machine has no memory to keep files in.
+fn memory_root(engine_root: &Path) -> io::Result<Option<PathBuf>> {
+    let shm = Path::new("/dev/shm");
+    if !matches!(platform::durable::filesystem(shm).kind, "tmpfs" | "ramfs") {
+        return Ok(None);
+    }
+    let engine = platform::durable::canonical(engine_root)?;
+    let name = sha256::hex_digest(engine.as_os_str().as_encoded_bytes());
+    let root = shm.join(format!("cozy-runs-{}", &name[..32]));
+    remove_memory(&root)?; // what an engine that was killed left
+    fs::create_dir(&root)?;
+    platform::durable::make_private_dir(&root)?;
+    for sub in ["runs", "executors"] {
+        create_private_dir(&root.join(sub))?;
+    }
+    Ok(Some(root))
+}
+
+fn remove_memory(root: &Path) -> io::Result<()> {
+    loop {
+        match fs::remove_dir_all(root) {
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => (), // an ending executor just wrote there
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => return Ok(()),
+        }
+    }
 }
 
 /// Returns the explicitly selected vault scope on the current task or thread, if any.
@@ -254,8 +315,6 @@ pub(crate) enum UnlockError {
 pub(crate) enum LockError {
     InvalidScope(&'static str),
     NotFound,
-    Forbidden,
-    Busy,
     Io(io::Error),
 }
 
@@ -604,9 +663,9 @@ impl UnlockedScope {
     }
 
     /// Coordinates scope shutdown/locking with in-flight writers: waits for any active disk flush
-    /// under `flush_lock`, optionally rejects if non-terminal runs exist, marks the scope closed
+    /// under `flush_lock`, optionally answers false if non-terminal runs exist, marks the scope closed
     /// so in-flight holders fail with `VaultLockedError`, and flushes any dirty journal state.
-    fn close_and_flush(&self, check_nonterminal: bool) -> Result<(), LockError> {
+    fn close_and_flush(&self, check_nonterminal: bool) -> Result<bool, LockError> {
         let _flush = self
             .flush_lock
             .lock()
@@ -617,7 +676,7 @@ impl UnlockedScope {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.closed {
-                return Ok(());
+                return Ok(true);
             }
             if check_nonterminal
                 && state
@@ -625,7 +684,7 @@ impl UnlockedScope {
                     .has_nonterminal_runs()
                     .map_err(LockError::Io)?
             {
-                return Err(LockError::Busy);
+                return Ok(false);
             }
             self.closing.store(true, Ordering::Release);
             state.closed = true;
@@ -658,7 +717,7 @@ impl UnlockedScope {
             }
             state.dirty = false;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Marks the scope closed immediately without flushing (used by `wipe_all` teardown).
@@ -1133,6 +1192,11 @@ impl ScopeEncryptedPartial {
         self.object.length
     }
 
+    /// Whether what it was written into has been locked since: it takes no more.
+    pub(crate) fn is_over(&self) -> bool {
+        self.scope.is_closing()
+    }
+
     pub(crate) fn held(&self) -> Vec<(u64, u64)> {
         self.state.lock().unwrap().ranges.clone()
     }
@@ -1282,6 +1346,69 @@ struct ScopeEntryState {
     /// CANNOT piggyback on an already-unlocked scope without proving `K_scope` itself (cleared
     /// immediately on `lock_scope` / restart).
     authorized_actors: HashSet<String>,
+    /// Requests under way in it, to the last byte of their answers.
+    requests: usize,
+    /// Nobody has it open: it's locked once nothing goes on in it.
+    unused: bool,
+    /// This machine took up the warm set it left here, and has it or a newer one since.
+    warm_set_taken: bool,
+}
+
+/// A key that `keys` names no more has nothing open here any more.
+pub(crate) fn let_go_with_keys(vault: Arc<SealedVaultManager>, keys: crate::api::auth::Keys) -> impl Future<Output = ()> + Send + 'static {
+    let mut changes = keys.subscribe();
+    async move {
+        while changes.changed().await.is_ok() {
+            let named: HashSet<String> = (keys.admitted().iter())
+                .map(|key| crate::runs::actor_id(crate::api::auth::VerifiedActor { public_key: key.actor_bytes(), owner: false, owns_machine: false }))
+                .collect();
+            vault.let_go(|_, actor| !named.contains(actor));
+        }
+    }
+}
+
+/// One request under way in a scope, or a thread that works for one.
+pub(crate) struct ScopeUse {
+    vault: Arc<SealedVaultManager>,
+    entry: Arc<ScopeEntry>,
+}
+
+impl ScopeUse {
+    fn again(&self) -> Self {
+        self.entry.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).requests += 1;
+        Self { vault: Arc::clone(&self.vault), entry: Arc::clone(&self.entry) }
+    }
+}
+
+impl Drop for ScopeUse {
+    fn drop(&mut self) {
+        let mut state = self.entry.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.requests -= 1;
+        if state.requests == 0 && is_project(&state.keybag.scope_id) && !self.vault.connected(&state) {
+            state.unused = true;
+            self.vault.unused.notify_one();
+        }
+    }
+}
+
+/// One Status stream of a key: while it has any, what it opened stays open.
+pub(crate) struct Connected {
+    vault: Arc<SealedVaultManager>,
+    actor: String,
+}
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        let last = {
+            let mut streams = self.vault.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let left = streams.get_mut(&self.actor).map_or(0, |n| { *n -= 1; *n });
+            if left == 0 { streams.remove(&self.actor); }
+            left == 0
+        };
+        if last {
+            self.vault.leave_projects(&self.actor);
+        }
+    }
 }
 
 struct ScopeEntry {
@@ -1298,11 +1425,12 @@ pub(crate) struct VaultLockHooks {
     pub after_unlock: Box<dyn Fn() + Send + Sync>,
 }
 
-/// Manages all encrypted worker vault scopes under `<engine_root>/vault-scopes/` plus a private
-/// ephemeral scratch directory for transient per-run working files.
+/// Manages all encrypted worker vault scopes under `<engine_root>/vault-scopes/`, and the folders of the runs' working files.
 pub(crate) struct SealedVaultManager {
     vault_root: PathBuf,
     scratch_root: PathBuf,
+    /// Where an encrypted project's working files are: none of them is ever on the disk. None: this machine can't keep any.
+    memory_root: Option<PathBuf>,
     store: Arc<crate::storage::Store>,
     scopes: RwLock<HashMap<String, Arc<ScopeEntry>>>,
     /// Maps stored public `request_id` -> `(run_actor_id, scope_id)` for currently unlocked
@@ -1311,6 +1439,10 @@ pub(crate) struct SealedVaultManager {
     flush_wake: Arc<FlushWake>,
     register_global: bool,
     lock_hooks: OnceLock<VaultLockHooks>,
+    /// The Status streams of each key.
+    streams: Mutex<HashMap<String, usize>>,
+    /// Told when a scope may have nobody left who uses it.
+    pub(crate) unused: Arc<tokio::sync::Notify>,
 }
 
 impl SealedVaultManager {
@@ -1333,6 +1465,10 @@ impl SealedVaultManager {
             create_private_dir(&scratch_root.join(sub))?;
         }
         let store = crate::storage::open(&scratch_root.join("objects"))?;
+        let memory_root = memory_root(engine_root).unwrap_or_else(|error| {
+            tracing::warn!("this machine can't keep an encrypted project's files in memory, and refuses its runs: {error}");
+            None
+        });
 
         let mut loaded_scopes: HashMap<String, Arc<ScopeEntry>> = HashMap::new();
         if let Ok(entries) = fs::read_dir(&vault_root) {
@@ -1365,6 +1501,9 @@ impl SealedVaultManager {
                                     keybag,
                                     unlocked: None,
                                     authorized_actors: HashSet::new(),
+                                    requests: 0,
+                                    unused: false,
+                                    warm_set_taken: false,
                                 }),
                             }),
                         );
@@ -1383,12 +1522,15 @@ impl SealedVaultManager {
         let manager = Arc::new(Self {
             vault_root,
             scratch_root,
+            memory_root,
             store,
             scopes: RwLock::new(loaded_scopes),
             run_scopes: RwLock::new(HashMap::new()),
             flush_wake: Arc::clone(&flush_wake),
             register_global,
             lock_hooks: OnceLock::new(),
+            streams: Mutex::default(),
+            unused: Arc::default(),
         });
         let weak_mgr: Weak<Self> = Arc::downgrade(&manager);
         let _ = std::thread::Builder::new()
@@ -1474,9 +1616,26 @@ impl SealedVaultManager {
         &self.scratch_root
     }
 
+    pub(crate) fn memory_root(&self) -> Option<&Path> {
+        self.memory_root.as_deref()
+    }
+
+    fn clear_memory(&self) {
+        if let Some(Err(err)) = self.memory_root().map(remove_memory) {
+            tracing::warn!("the files in memory stay until this machine ends: {err}");
+        }
+    }
+
     /// Where `scope`'s runs keep their files. A folder for each scope: each counts its runs from 1.
-    pub(crate) fn run_root(&self, scope: &str) -> PathBuf {
-        self.scratch_root.join("runs").join(&scope_dir_hash(scope)[..16])
+    pub(crate) fn run_root(&self, scope: &str) -> io::Result<PathBuf> {
+        let root = if is_project(scope) { self.need_memory()? } else { &self.scratch_root };
+        Ok(root.join("runs").join(&scope_dir_hash(scope)[..16]))
+    }
+
+    pub(crate) fn need_memory(&self) -> io::Result<&Path> {
+        self.memory_root().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Unsupported, "this machine has no memory to keep an encrypted project's files in")
+        })
     }
 
     pub(crate) fn store(&self) -> &Arc<crate::storage::Store> {
@@ -1491,6 +1650,12 @@ impl SealedVaultManager {
         };
         let locked = entry.state.lock().unwrap().unlocked.is_none();
         locked
+    }
+
+    /// Whether the warm set `scope_id` left here is still to be taken up; it counts as taken from now on.
+    pub(crate) fn take_warm_set(&self, scope_id: &str) -> bool {
+        let entry = self.scopes.read().unwrap().get(scope_id).cloned();
+        entry.is_some_and(|entry| !std::mem::replace(&mut entry.state.lock().unwrap().warm_set_taken, true))
     }
 
     /// Returns whether `actor_id` is allowed to access `scope_id` right now:
@@ -1680,23 +1845,72 @@ impl SealedVaultManager {
         out
     }
 
-    /// Prunes revoked actors from every scope's in-RAM `authorized_actors` set so revoked
-    /// devices immediately lose access to any scope they previously unlocked.
-    pub(crate) fn prune_revoked_actors(&self, allowed_actor_ids: &HashSet<String>) {
-        let entries: Vec<Arc<ScopeEntry>> = {
-            self.scopes
-                .read()
-                .unwrap()
-                .values()
-                .cloned()
-                .collect()
-        };
+    /// The keys `gone` names in a scope have it open no more. A project left with nobody who uses it is locked, at once or when
+    /// what goes on in it is over.
+    pub(crate) fn let_go(&self, gone: impl Fn(&str, &str) -> bool) {
+        let entries: Vec<_> = self.scopes.read().unwrap_or_else(std::sync::PoisonError::into_inner).values().cloned().collect();
+        let mut left = false;
         for entry in entries {
-            let mut state = entry.state.lock().unwrap();
-            state
-                .authorized_actors
-                .retain(|actor| allowed_actor_ids.contains(actor));
+            let mut state = entry.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let openers = state.authorized_actors.len();
+            let ScopeEntryState { keybag, authorized_actors, .. } = &mut *state;
+            authorized_actors.retain(|actor| !gone(&keybag.scope_id, actor));
+            if state.authorized_actors.len() < openers && is_project(&state.keybag.scope_id) {
+                (state.unused, left) = (true, true);
+            }
         }
+        if left {
+            self.unused.notify_one();
+        }
+    }
+
+    /// `actor` has no project open any more. Where its ordinary runs are is never locked, and stays open to it.
+    fn leave_projects(&self, actor: &str) {
+        self.let_go(|scope, opener| is_project(scope) && opener == actor);
+    }
+
+    /// A Status stream of `actor` begins. The projects the key opened before count no more: its next request opens what it still has open.
+    pub(crate) fn connect(self: &Arc<Self>, actor: &str) -> Connected {
+        *self.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(actor.to_owned()).or_default() += 1;
+        self.leave_projects(actor);
+        Connected { vault: Arc::clone(self), actor: actor.to_owned() }
+    }
+
+    fn connected(&self, state: &ScopeEntryState) -> bool {
+        let streams = self.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.authorized_actors.iter().any(|actor| streams.contains_key(actor))
+    }
+
+    /// A request of `actor` in `scope_id`, which stays open until it's over. None where `is_scope_accessible` says no.
+    pub(crate) fn enter(self: &Arc<Self>, scope_id: &str, actor: &str) -> Option<ScopeUse> {
+        let entry = self.scopes.read().unwrap().get(scope_id).cloned()?;
+        let mut state = entry.state.lock().unwrap();
+        if state.unlocked.is_none() || !state.authorized_actors.contains(actor) {
+            return None;
+        }
+        state.requests += 1;
+        drop(state);
+        Some(ScopeUse { vault: Arc::clone(self), entry })
+    }
+
+    fn going(&self, scope_id: &str) -> bool {
+        self.lock_hooks.get().is_some_and(|hooks| (hooks.has_active_in_memory)(scope_id))
+    }
+
+    /// The open scopes nobody uses, and whether any waits for something that still goes on in it.
+    pub(crate) fn unused_scopes(&self) -> (Vec<String>, bool) {
+        let entries: Vec<_> = self.scopes.read().unwrap_or_else(std::sync::PoisonError::into_inner).values().cloned().collect();
+        let (mut over, mut waits) = (vec![], false);
+        for entry in entries {
+            let state = entry.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.unused && state.unlocked.is_some() {
+                match state.requests > 0 || self.going(&state.keybag.scope_id) {
+                    true => waits = true,
+                    false => over.push(state.keybag.scope_id.clone()),
+                }
+            }
+        }
+        (over, waits)
     }
 
     /// Attach Engine callbacks for async journal flush, in-memory `RunTable` active checks,
@@ -1748,6 +1962,9 @@ impl SealedVaultManager {
                             keybag,
                             unlocked: None,
                             authorized_actors: HashSet::new(),
+                            requests: 0,
+                            unused: false,
+                            warm_set_taken: false,
                         }),
                     });
                     scopes.insert(scope_id.to_owned(), Arc::clone(&entry));
@@ -1761,7 +1978,10 @@ impl SealedVaultManager {
             return Err(UnlockError::InvalidKey);
         }
         if state.unlocked.is_none() {
-            create_private_dir(&self.run_root(scope_id)).map_err(UnlockError::Io)?;
+            // Without memory to keep them in, a project still opens for what it has here: its runs are refused.
+            if let Ok(root) = self.run_root(scope_id) {
+                create_private_dir(&root).map_err(UnlockError::Io)?;
+            }
             let unlocked = UnlockedScope::open_or_create(
                 entry.dir.clone(),
                 scope_id.to_owned(),
@@ -1778,6 +1998,7 @@ impl SealedVaultManager {
         if !actor_id.is_empty() {
             state.authorized_actors.insert(actor_id.to_owned());
         }
+        state.unused = false;
         drop(state);
         if let Some(hooks) = self.lock_hooks.get() {
             (hooks.after_unlock)();
@@ -1788,72 +2009,67 @@ impl SealedVaultManager {
         })
     }
 
-    /// Locks `scope_id` for `actor_id` (requiring `actor_id` to have proven `K_scope` while the
-    /// scope is unlocked): refuses with `LockError::Forbidden` if unauthorized or `LockError::Busy`
-    /// if any run in that scope is still non-terminal; otherwise marks the scope closing so
-    /// in-flight holders fail closed, flushes `journal.czvb1`, drops the in-memory SQLite
-    /// `Connection`, clears `authorized_actors`, and zeroizes `K_scope` from worker RAM.
-    pub(crate) fn lock_scope_for_actor(
-        &self,
-        scope_id: &str,
-        actor_id: &str,
-    ) -> Result<VaultScopeResponse, LockError> {
-        self.lock_scope_inner(scope_id, Some(actor_id))
-    }
-
-    /// Locks `scope_id` without checking actor authorization (internal/test helper).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn lock_scope(&self, scope_id: &str) -> Result<VaultScopeResponse, LockError> {
-        self.lock_scope_inner(scope_id, None)
-    }
-
-    fn lock_scope_inner(
-        &self,
-        scope_id: &str,
-        require_actor: Option<&str>,
-    ) -> Result<VaultScopeResponse, LockError> {
-        if let Err(msg) = validate_scope_id(scope_id) {
-            return Err(LockError::InvalidScope(msg));
+    /// `actor` closes `scope_id`. It stays open for another key that has it open.
+    pub(crate) fn leave(&self, scope_id: &str, actor: &str) -> Result<(), LockError> {
+        let entry = self.entry(scope_id)?;
+        let left = {
+            let mut state = entry.state.lock().unwrap();
+            let left = state.authorized_actors.remove(actor);
+            state.unused |= left;
+            left
+        };
+        // What still goes on in it, the caller doesn't wait for.
+        if left {
+            self.unused.notify_one();
         }
-        let entry = {
-            let scopes = self.scopes.read().unwrap();
-            scopes.get(scope_id).cloned()
-        };
-        let Some(entry) = entry else {
-            return Err(LockError::NotFound);
-        };
+        Ok(())
+    }
+
+    fn entry(&self, scope_id: &str) -> Result<Arc<ScopeEntry>, LockError> {
+        validate_scope_id(scope_id).map_err(LockError::InvalidScope)?;
+        self.scopes.read().unwrap().get(scope_id).cloned().ok_or(LockError::NotFound)
+    }
+
+    /// Locks `scope_id` whoever has it open; false while something goes on in it.
+    #[cfg(test)]
+    pub(crate) fn lock_scope(&self, scope_id: &str) -> Result<bool, LockError> {
+        let entry = self.entry(scope_id)?;
+        let mut state = entry.state.lock().unwrap();
+        state.authorized_actors.clear();
+        state.unused = true;
+        drop(state);
+        self.lock_if_unused(scope_id)
+    }
+
+    /// Locks `scope_id` if nobody uses it any more: marks the scope closing so holders fail closed, flushes `journal.czvb1`,
+    /// drops the in-memory SQLite `Connection` and zeroizes `K_scope`. Answers whether it's locked.
+    pub(crate) fn lock_if_unused(&self, scope_id: &str) -> Result<bool, LockError> {
+        let entry = self.entry(scope_id)?;
         // Flush any queued async journal writes BEFORE locking `entry.state` so trailing logs/calls
         // are not dropped by vault close and flush never deadlocks on `entry.state`.
         if let Some(hooks) = self.lock_hooks.get() {
             (hooks.before_lock_flush)();
         }
         let mut state = entry.state.lock().unwrap();
+        if self.connected(&state) {
+            state.unused = false;
+        }
         if let Some(unlocked) = state.unlocked.as_ref() {
-            if let Some(actor_id) = require_actor {
-                if actor_id.is_empty() || !state.authorized_actors.contains(actor_id) {
-                    return Err(LockError::Forbidden);
-                }
+            if !state.unused || state.requests > 0 || self.going(scope_id) || !unlocked.close_and_flush(true)? {
+                return Ok(false);
             }
-            if self
-                .lock_hooks
-                .get()
-                .is_some_and(|hooks| (hooks.has_active_in_memory)(scope_id))
-            {
-                return Err(LockError::Busy);
-            }
-            unlocked.close_and_flush(true)?;
             state.unlocked = None;
             state.authorized_actors.clear();
             self.unregister_scope_runs(scope_id);
-            let _ = fs::remove_dir_all(self.run_root(scope_id)); // none of its runs is going, and the next unlock makes it
+            if let Ok(root) = self.run_root(scope_id) {
+                let _ = fs::remove_dir_all(root); // none of its runs is going, and the next unlock makes it
+            }
             if let Some(hooks) = self.lock_hooks.get() {
                 (hooks.after_lock_purge)(scope_id);
             }
         }
-        Ok(VaultScopeResponse {
-            scope: scope_id.to_owned(),
-            locked: true,
-        })
+        state.unused = false;
+        Ok(true)
     }
 
     /// Gracefully flushes all unlocked scopes to `journal.czvb1` and drops/zeroizes every RAM
@@ -1937,6 +2153,7 @@ impl SealedVaultManager {
                 tracing::warn!("ephemeral scratch cleanup failed: {err}");
             }
         }
+        self.clear_memory();
         if self.register_global {
             let mut active = ACTIVE_VAULT
                 .lock()
@@ -1956,6 +2173,8 @@ impl Drop for SealedVaultManager {
         // Normal drop (e.g. simulated restart or graceful shutdown) flushes & zeroizes RAM
         // while preserving ciphertext on disk. True rental teardown calls `wipe_all()` explicitly.
         self.flush_and_lock_all();
+        self.clear_memory();
+        self.unused.notify_one();
     }
 }
 
@@ -1968,6 +2187,7 @@ pub(crate) fn flush_and_lock_active() {
         .take();
     if let Some(vault) = entry {
         vault.flush_and_lock_all();
+        vault.clear_memory();
     }
 }
 
@@ -2217,7 +2437,7 @@ mod tests {
             .seal_object(&p2_obj, p2_canary)
             .unwrap();
 
-        mgr.lock_scope(&scope_2).unwrap();
+        assert!(mgr.lock_scope(&scope_2).unwrap());
         assert!(mgr.is_scope_locked(&scope_2));
         assert!(!mgr.is_scope_accessible(&scope_2, "actor-a"));
         // Scope 1 keeps working unaffected!

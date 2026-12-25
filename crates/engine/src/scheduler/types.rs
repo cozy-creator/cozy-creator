@@ -2,7 +2,6 @@
 //! ZERO I/O, ZERO `Instant`, ZERO `HashMap` (`BTreeMap`/`BTreeSet`/`VecDeque` only).
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 
 use api::machine::{InterconnectClass, RequestPriority};
 use executor_api::{AttemptId, GpuResidency, JobId, PhysicalGpuId, ScopeId, StagePhase};
@@ -262,6 +261,9 @@ pub struct JobSpec {
     pub per_rank_host_ram_credit_bytes: u64,
     pub shared_slab_key: Option<String>,
     pub shared_slab_bytes: u64,
+    /// What its run's files take of the computer's RAM, whatever its width, from its start until `Event::FilesGone`.
+    #[serde(default)]
+    pub files_bytes: u64,
     pub preferred_gpus: Vec<PhysicalGpuId>,
     pub is_gang_capable: bool,
     #[serde(default)]
@@ -300,6 +302,7 @@ impl Default for JobSpec {
             per_rank_host_ram_credit_bytes: 0,
             shared_slab_key: None,
             shared_slab_bytes: 0,
+            files_bytes: 0,
             preferred_gpus: Vec::new(),
             is_gang_capable: false,
             explicit_width: false,
@@ -329,13 +332,14 @@ impl JobSpec {
     }
 }
 
-/// Deterministically paused job holding `0` GPUs and a minimal step-boundary checkpoint (`cr-497`).
+/// Deterministically paused job holding `0` GPUs and a minimal step-boundary checkpoint, in memory (`cr-497`).
 /// Hashed into [`super::Core::state_hash`] and persisted in WAL snapshots.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PausedJob {
     pub spec: JobSpec,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkpoint_path: Option<PathBuf>,
+    /// Computer RAM its state takes until it goes on.
+    #[serde(default)]
+    pub state_bytes: u64,
     pub next_step: u32,
     pub total_steps: u32,
     pub paused_at: Tick,
@@ -405,6 +409,12 @@ pub enum Event {
         warm_models: Vec<String>,
     },
     SubmitJob(JobSpec),
+    /// The folder in memory that runs' files are kept in has room for `bytes`.
+    FilesRoom { bytes: u64 },
+    /// A run without a GPU keeps files of `bytes` in memory from now on.
+    FilesHeld { job_id: JobId, bytes: u64 },
+    /// A run's folder in memory is gone.
+    FilesGone { job_id: JobId },
     PlanFailed {
         job_id: JobId,
         reason: String,
@@ -423,8 +433,8 @@ pub enum Event {
     /// Emitted by the shell when all ranks of a yielding job exit cleanly with `terminal == "paused"` (`cr-497`).
     JobPaused {
         job_id: JobId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        checkpoint_path: Option<PathBuf>,
+        #[serde(default)]
+        state_bytes: u64,
         next_step: u32,
         total_steps: u32,
     },
@@ -537,9 +547,9 @@ pub enum Command {
         comm_generation: Option<u64>,
         host_ram_credit_bytes: u64,
         vram_budget_bytes: u64,
-        /// Step-boundary checkpoint path passed on rank 0 when resuming a paused job (`cr-497`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        resume_checkpoint: Option<PathBuf>,
+        /// Rank 0 gets a paused job's state to go on from (`cr-497`).
+        #[serde(default)]
+        resume_checkpoint: bool,
     },
     /// Send `Command::Yield` to rank 0 so the gang pauses cleanly at the next step boundary (`cr-497`).
     YieldWorkerJob {

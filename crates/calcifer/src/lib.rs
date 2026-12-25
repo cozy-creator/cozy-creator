@@ -112,9 +112,10 @@ pub(crate) struct Calcifer {
     inputs: PathBuf,
     events: broadcast::Sender<(RunId, Event)>,
     live: Mutex<HashMap<RunId, Live>>,
-    drivers: Mutex<HashMap<RunId, Arc<Notify>>>,
-    /// Each driver whose task is going, kept by the task itself (`Driving`): what a run's writes into its project count of it.
-    driving: Mutex<HashSet<RunId>>,
+    drivers: Mutex<HashMap<RunId, Driver>>,
+    /// Each run's drivers whose tasks are going, kept by the tasks themselves (`Driving`): what a run's writes into its project count of
+    /// it. One stopped (`retire_project`) may still be ending as the next begins.
+    driving: Mutex<HashMap<RunId, usize>>,
     /// Runs a lock settled here because their machine didn't answer (cl-1064): their drivers, blocked on it, write nothing, so they
     /// hold no lock (`writing_into`). Each goes as its driver ends.
     let_go: Mutex<HashSet<RunId>>,
@@ -122,6 +123,8 @@ pub(crate) struct Calcifer {
     canceling: Mutex<HashSet<String>>,
     /// Queued runs told to cancel on their machine to go to another that finishes them sooner (cl-1073), by id: where each goes.
     moving: Mutex<HashMap<RunId, String>>,
+    /// The runs whose project's folder was moved as they went (`moved_from_under`).
+    left_behind: Mutex<HashSet<RunId>>,
     machines: Mutex<HashMap<String, Machine>>,
     tasks: Mutex<JoinSet<()>>,
     /// Orders staging a run's inputs against deleting a settled run's.
@@ -535,8 +538,13 @@ impl From<StoreError> for Stop {
     }
 }
 
-/// A driver's task going (cl-1060), gone with the task however it ends: an entry in `drivers` with no task behind it (a drive asked
-/// after close) or one whose task ended counts for nothing.
+/// The one task that drives a run here: what wakes it, and what stops it where it stands.
+struct Driver {
+    wake: Arc<Notify>,
+    task: tokio::task::AbortHandle,
+}
+
+/// A driver's task going (cl-1060), gone with the task however it ends: an entry in `drivers` whose task ended counts for nothing.
 pub(crate) struct Driving {
     calcifer: Arc<Calcifer>,
     id: RunId,
@@ -544,7 +552,10 @@ pub(crate) struct Driving {
 
 impl Drop for Driving {
     fn drop(&mut self) {
-        lock(&self.calcifer.driving).remove(&self.id);
+        if let std::collections::hash_map::Entry::Occupied(mut going) = lock(&self.calcifer.driving).entry(self.id.clone()) {
+            *going.get_mut() -= 1;
+            if *going.get() == 0 { going.remove(); }
+        }
         lock(&self.calcifer.let_go).remove(&self.id);
         crate::project::vault::stir();
     }
@@ -562,7 +573,7 @@ macro_rules! cancel_unanswered {
             if row.machine.as_deref() != Some(machine) { continue; }
             let mut events = store.request_cancel(id.as_str())?;
             events.extend(store.cancel_unanswered(id.as_str(), machine, "machine_not_answering", "the project was locked", &|id| calcifer.unkept(id))?);
-            if lock(&calcifer.driving).contains(&id) { lock(&calcifer.let_go).insert(id.clone()); }
+            if lock(&calcifer.driving).contains_key(&id) { lock(&calcifer.let_go).insert(id.clone()); }
             calcifer.publish(&id, events); calcifer.wake(&id); canceled.push(row.number);
         }
         Ok(canceled)
@@ -595,6 +606,7 @@ impl Calcifer {
             let_go: Mutex::default(),
             canceling: Mutex::default(),
             moving: Mutex::default(),
+            left_behind: Mutex::default(),
             machines: Mutex::default(),
             tasks: Mutex::default(),
             staging: Mutex::default(),
@@ -706,12 +718,8 @@ impl Calcifer {
         F: FnOnce(Here) -> Fut + Send + 'static,
         Fut: Future<Output = Result<serde_json::Value, ::api::error::Error>> + Send + 'static,
     {
-        let wake = Arc::new(Notify::new());
-        lock(&self.drivers).insert(id.clone(), wake.clone());
         let me = self.clone();
-        let mut tasks = lock(&self.tasks);
-        while tasks.try_join_next().is_some() {}
-        tasks.spawn(async move {
+        self.start_driver(id.clone(), |wake| async move {
             let _driving = me.driving(&id);
             let scope=match me.run_scope(id.as_str()) { Ok(scope)=>scope,Err(error)=>{ me.ended_here(&id,Err(error)); me.driver_done(&id); return; } };
             if let Ok(Some(row))=me.with_run_store(id.as_str(),|store|store.run(id.as_str())) {
@@ -736,8 +744,9 @@ impl Calcifer {
     }
 
     /// Settles Calcifer's own run `id` as its work ended: completed with its result, canceled, or failed with the refusal, which
-    /// its result keeps whole as `error`.
+    /// its result keeps whole as `error`. One that failed with its project's folder gone is taken up where that opens next.
     pub(crate) fn ended_here(&self, id: &RunId, end: Result<serde_json::Value, ::api::error::Error>) {
+        if end.is_err() && self.waits_for_folder(id) { return; }
         let json = |value: &serde_json::Value| v1::Json::parse(value.to_string()).ok();
         let outcome = match end {
             Ok(result) => v1::Outcome { status: "succeeded".into(), result: json(&result), ..Default::default() },
@@ -786,8 +795,9 @@ impl Calcifer {
         self.waiting_named(ids,|id| match project {Some(project)=>self.project_store(project).and_then(|store|store.run(id)),None=>self.maintenance_store().run(id)})
     }
     fn waiting_named(&self,ids:&[String],run:impl Fn(&str)->store::Result<Option<RunRow>>)->Option<String> {
-        let name=|id:&String| run(store::calcifer_id(id)).ok().flatten().map(|row|self.named(&row)).unwrap_or_else(||"other work".into());
-        match ids {[]=>None,[one]=>Some(format!("waiting for {} to end",name(one))),many=>Some(format!("waiting for {} to end",many.iter().map(name).collect::<Vec<_>>().join(", ")))}
+        let known:Vec<String>=ids.iter().filter_map(|id|run(store::calcifer_id(id)).ok().flatten().map(|row|self.named(&row))).collect();
+        let others=(known.len()<ids.len()).then(||"other work".into());
+        (!ids.is_empty()).then(||format!("waiting for {} to end",known.into_iter().chain(others).collect::<Vec<_>>().join(", ")))
     }
 
     pub(crate) fn maintenance_store(&self) -> &Store { &self.store }
@@ -819,6 +829,8 @@ impl Calcifer {
         // Only what is routed: a run being recorded is driven by its submitter, one not yet owned once a later attach routes it.
         for id in store.unsettled()? { if lock(&self.run_owners).contains_key(id.as_str()) { self.drive(id); } }
         for (id, _) in store.exports_owed()? { self.export(&id); }
+        // Its runs without a machine missed whatever freed one while the project wasn't open.
+        if fresh && !store.unplaced()?.is_empty() && let Some(machines) = self.machines() { machines.placing.notify_one(); }
         Ok(fresh)
     }
 
@@ -852,8 +864,13 @@ impl Calcifer {
 
     /// The projects open now for a machine-wide view: one whose folder is gone (deleted, moved away) is let go, as a lock lets it go.
     fn owners(&self) -> Vec<project::RunOwner> {
-        let (live, gone): (Vec<_>, Vec<_>) = self.live_owners().into_iter().partition(|owner| owner.root().exists());
-        for owner in gone { self.retire_project(owner.project_id()); }
+        let (live, gone): (Vec<_>, Vec<_>) = self.live_owners().into_iter().partition(project::RunOwner::in_place);
+        for owner in gone {
+            match self.api.get().and_then(Weak::upgrade) {
+                Some(api) => project::left(&api, owner.project_id()),
+                None => self.retire_project(owner.project_id()),
+            }
+        }
         live
     }
 
@@ -867,7 +884,7 @@ impl Calcifer {
 
     /// A run of `project` whose driver still writes into it (`writing_into` without the exporters).
     pub(crate) fn settling_into(&self, project: &str) -> Option<RunId> {
-        self.routed(project).into_iter().find(|id| lock(&self.driving).contains(id) && !lock(&self.let_go).contains(id))
+        self.routed(project).into_iter().find(|id| lock(&self.driving).contains_key(id) && !lock(&self.let_go).contains(id))
     }
 
     /// A run of `project` whose exporter is active (`writing_into` without the drivers, cl-1082, cl-1374).
@@ -885,7 +902,7 @@ impl Calcifer {
 
     /// Run `id`'s driver task going, until the returned guard drops with it (cl-1060).
     fn driving(self: &Arc<Self>, id: &RunId) -> Driving {
-        lock(&self.driving).insert(id.clone());
+        *lock(&self.driving).entry(id.clone()).or_default() += 1;
         Driving { calcifer: self.clone(), id: id.clone() }
     }
 
@@ -908,7 +925,7 @@ impl Calcifer {
 
     /// The runs of `project` whose drivers' tasks are going (cl-1060): sending, settling, handing on.
     pub(crate) fn driven_into(&self, project: &str) -> Vec<RunId> {
-        self.routed(project).into_iter().filter(|id| lock(&self.driving).contains(id)).collect()
+        self.routed(project).into_iter().filter(|id| lock(&self.driving).contains_key(id)).collect()
     }
 
 
@@ -978,9 +995,11 @@ impl Calcifer {
         submitted
     }
 
-    /// Run `id`'s driver ended.
+    /// Run `id`'s driver ends, asked by its own task: not the one that took its place (`retire_project`).
     fn driver_done(&self, id: &RunId) {
-        lock(&self.drivers).remove(id);
+        let mut drivers = lock(&self.drivers);
+        if drivers.get(id).is_some_and(|driver| driver.task.id() == tokio::task::id()) { drivers.remove(id); }
+        drop(drivers);
         self.release_run(id);
     }
 
@@ -1183,13 +1202,55 @@ impl Calcifer {
     }
 
 
+    /// `project`'s folder isn't where its runs began (`moved_from_under`).
+    pub(crate) fn folder_moved(&self, project: &str) {
+        lock(&self.left_behind).extend(self.routed(project));
+    }
+
+    /// Refused once run `id`'s project isn't where it's open. Asked before its folder is: a copy on its way there takes nothing written into
+    /// it, as `cp` ends at a file that's there already.
+    fn still_there(&self, id: &str) -> Result<(), Stop> {
+        let owner = lock(&self.run_owners).get(id).cloned().flatten();
+        match owner.is_none_or(|owner| owner.in_place()) {
+            true => Ok(()),
+            false => Err(Stop::Waiting("its project's folder was moved".into())),
+        }
+    }
+
+    /// Whether run `id` can't go on here as its project's folder isn't where it's open: the project is let go, nothing more is written of
+    /// its runs, and they go on where it opens next.
+    fn waits_for_folder(&self, id: &RunId) -> bool {
+        let owner = lock(&self.run_owners).get(id.as_str()).cloned().flatten();
+        let Some(owner) = owner.filter(|owner| !owner.in_place()) else { return false };
+        let Some(api) = self.api.get().and_then(Weak::upgrade) else { return false };
+        project::left(&api, owner.project_id());
+        true
+    }
+
+    /// Whether run `id`'s project was moved since `machine` took the run, and that's this computer's, which works in the folder where the
+    /// run began. Told once.
+    fn moved_from_under(&self, id: &RunId, machine: &str) -> bool {
+        lock(&self.left_behind).remove(id) && machine == "local"
+    }
+
+    /// Sends run `id` again, `moved_from_under`. False: it can't be.
+    fn sent_after_move(&self, id: &RunId) -> store::Result<bool> {
+        self.keep_all(id)?;
+        let events = self.with_run_store(id.as_str(), |store| store.folder_moved(id.as_str()))?;
+        let sent = !events.is_empty();
+        self.publish(id, events);
+        Ok(sent)
+    }
+
+    /// `project` is let go: its runs' routes go, and what drives and exports them here stops where it stands, as at `close`. Their machines
+    /// go on with them, and the project's next open takes them up (`attach_project`).
     pub(crate) fn retire_project(&self, project: &str) {
         let ids:HashSet<_>=lock(&self.run_owners).iter().filter_map(|(id,owner)|owner.as_ref().filter(|owner|owner.project_id()==project).map(|_|id.clone())).collect();
         lock(&self.run_owners).retain(|id,_|!ids.contains(id));
         lock(&self.project_owners).remove(project);
         lock(&self.live).retain(|id,_|!ids.contains(id.as_str()));
         self.retire_exports(&ids);
-        for (id,wake) in lock(&self.drivers).iter() { if ids.contains(id.as_str()) { wake.notify_waiters(); } }
+        lock(&self.drivers).retain(|id,driver| { if ids.contains(id.as_str()) { driver.task.abort(); false } else { true } });
         lock(&self.warm).clear();
         for behind in lock(&self.behind).values_mut() { behind.retain(|id,_|!ids.contains(id)); }
         crate::project::purge::forget(&self.store, project);
@@ -1310,7 +1371,7 @@ impl Calcifer {
     /// Records a prebuilt run under `key` and starts it; the same key again answers the recorded
     /// run.
     pub(crate) async fn submit(self: &Arc<Self>, key: &str, submit: SubmitRun, task: store::Task) -> Result<Submitted, Error> {
-        self.submit_under(key, &digest_of(&submit), submit, task).await
+        self.submit_under(key, &digest_of(&submit), submit, task, None).await
     }
 
     /// Records `runs` under their keys as one batch, then starts each: those that go to one machine
@@ -1320,7 +1381,7 @@ impl Calcifer {
         let mut answers = vec![];
         let mut fresh = vec![];
         for (key, submit) in runs {
-            let recorded = self.record_run(&key, &digest_of(&submit), submit, &batch, store::Task::None).await;
+            let recorded = self.record_run(&key, &digest_of(&submit), submit, &batch, store::Task::None, None).await;
             answers.push(recorded.map(|(submitted, row)| {
                 fresh.extend(row);
                 submitted
@@ -1344,16 +1405,17 @@ impl Calcifer {
         Ok(store::RunStore::Maintenance(self.maintenance_store()))
     }
 
-    /// Records `submit` under `key` as the ask `digest` names and starts it; the same key again
-    /// answers the recorded run, and another ask under it is a conflict.
+    /// Records `submit` under `key` as the ask `digest` names and starts it, with what's to be done before it's sent (`unwritten`); the
+    /// same key again answers the recorded run, and another ask under it is a conflict.
     pub(crate) async fn submit_under(
         self: &Arc<Self>,
         key: &str,
         digest: &str,
         submit: SubmitRun,
         task: store::Task,
+        unwritten: Option<runs::Unwritten>,
     ) -> Result<Submitted, Error> {
-        let (submitted, fresh) = self.record_run(key, digest, submit, "", task).await?;
+        let (submitted, fresh) = self.record_run(key, digest, submit, "", task, unwritten).await?;
         fresh.into_iter().for_each(|id| self.drive(id));
         Ok(submitted)
     }
@@ -1366,6 +1428,7 @@ impl Calcifer {
         mut submit: SubmitRun,
         batch: &str,
         task: store::Task,
+        unwritten: Option<runs::Unwritten>,
     ) -> Result<(Submitted, Option<RunId>), Error> {
         if let Some(project) = submit.project.as_deref() {
             let (id, root) = {
@@ -1443,7 +1506,7 @@ impl Calcifer {
             agreed: submit.agreed,
             stays: submit.stays,
             batch: batch.to_owned(),
-            job: None,
+            job: runs::Prompt { unwritten, asked: submit.prompt }.job(),
             task,
         };
         let (me, key, given, held, digest) = (self.clone(), key.to_owned(), submit.inputs, submit.held, digest.to_owned());
@@ -1580,6 +1643,7 @@ impl Calcifer {
         let (Some(machine), true) = (row.machine.clone(), should_stop_at_machine(row.state)) else { return };
         let machine = self.machine_name_now(&machine);
         let Ok(Some(link)) = self.link(&machine) else { return };
+        if self.still_there(id.as_str()).is_err() { return; }
         let scope = match self.run_store(id.as_str()) {
             Ok(store::RunStore::Project(store)) => Some((store.project_id().to_owned(), store.execution_scope().1.to_owned())),
             _ => None,
@@ -2507,40 +2571,37 @@ impl Calcifer {
     }
 
     fn wake(&self, id: &RunId) {
-        if let Some(wake) = lock(&self.drivers).get(id) {
-            wake.notify_one();
+        if let Some(driver) = lock(&self.drivers).get(id) {
+            driver.wake.notify_one();
         }
     }
 
     /// Starts the run's driver unless it has one.
     fn drive(self: &Arc<Self>, id: RunId) {
-        // Closed, no driver is recorded: one left recorded would hold an encrypted project open as work (#3454).
-        if self.closed() { return; }
-        let wake = {
-            let mut drivers = lock(&self.drivers);
-            if drivers.contains_key(&id) {
-                return;
-            }
-            let wake = Arc::new(Notify::new());
-            drivers.insert(id.clone(), wake.clone());
-            wake
-        };
         let me = self.clone();
-        let mut tasks = lock(&self.tasks);
-        // Closed meanwhile (asked under the lock `close` aborts under): its entry goes too.
-        if self.closed() {
-            lock(&self.drivers).remove(&id);
-            return;
-        }
-        while tasks.try_join_next().is_some() {}
-        tasks.spawn(async move {
+        self.start_driver(id.clone(), |wake| async move {
             let _driving = me.driving(&id);
-            let scope=match me.run_scope(id.as_str()) { Ok(scope)=>scope,Err(error)=>{ let error=error.into_inner(); let _=me.fail(&id,Reason {code:error.code,message:error.message,..Default::default()}); me.driver_done(&id); return; } };
+            if me.waits_for_folder(&id) { me.driver_done(&id); return; }
+            let scope=match me.run_scope(id.as_str()) { Ok(scope)=>scope,Err(error)=>{ let error=error.into_inner(); if !me.waits_for_folder(&id) { let _=me.fail(&id,Reason {code:error.code,message:error.message,..Default::default()}); } me.driver_done(&id); return; } };
             private_io::context(scope,async { me.recall(&id); me.follow_to_end(&id,&wake).await }).await;
             lock(&me.live).remove(&id);
             me.hand_on(&id).await;
             me.driver_done(&id);
         });
+    }
+
+    /// Starts run `id`'s driver, given what wakes it, unless it has one.
+    fn start_driver<Task: Future<Output = ()> + Send + 'static>(&self, id: RunId, driver: impl FnOnce(Arc<Notify>) -> Task) {
+        let mut drivers = lock(&self.drivers);
+        if drivers.contains_key(&id) { return; }
+        let mut tasks = lock(&self.tasks);
+        // Asked under the lock `close` aborts under. Closed, no driver is recorded: one left recorded would hold an encrypted project
+        // open as work (#3454).
+        if self.closed() { return; }
+        while tasks.try_join_next().is_some() {}
+        let wake = Arc::new(Notify::new());
+        let task = tasks.spawn(driver(wake.clone()));
+        drivers.insert(id, Driver { wake, task });
     }
 
     /// A run held for its machine's update (`update`: its id, and whether the machine runs it) is its user's command (Paul: idle is no
@@ -2556,6 +2617,75 @@ impl Calcifer {
             Ok(_) => *kept = Some(update),
             Err(e) => warn!(run = %id, machine = %name, "the keepalive for the run held behind its update: {}", e.message),
         }
+    }
+
+    /// What the record of call `row` keeps of its prompt.
+    pub(crate) fn prompt(&self, row: &RunRow) -> store::Result<runs::Prompt> {
+        let job = self.row_store(row)?.job(row.id.as_str())?;
+        job.map_or_else(|| Ok(Default::default()), |job| serde_json::from_slice(&job).map_err(|_| StoreError::Corrupt("a run's prompt".into())))
+    }
+
+    /// Has the prompt of `run` rewritten if that's still to be done (`runs::Unwritten`), on `machine`, where the run goes, and puts the words
+    /// into it; canceled with the run. A Calcifer that stops leaves it to be done by the next one. False: there's nothing to be done.
+    async fn write_prompt(self: &Arc<Self>, run: &RunRow, machine: &str, wake: &Notify) -> store::Result<bool> {
+        use crate::enhance::{EnhanceOutcome, Place};
+        let id = &run.id;
+        let runs::Prompt { unwritten: Some(unwritten), mut asked } = self.prompt(run)? else { return Ok(false) };
+        let Some(api) = self.api() else {
+            wake.notified().await;
+            return Ok(true);
+        };
+        self.waiting(id, "waiting for its prompt to be rewritten".into());
+        let project = Some(run.owner.clone()).filter(|owner| !owner.is_empty());
+        unwritten.hold_pictures(&api, project.as_deref(), self.run_input_root(run)?).await;
+        let place = Place {
+            project,
+            on: vec![On::Machine(machine.to_owned())],
+            placed: !run.pinned,
+            hub: run.hub.as_ref().map(ToString::to_string).unwrap_or_default(),
+            ..Place::default()
+        };
+        let mut rewrite = Box::pin(api.enhancer.rewritten(&api, unwritten.rewriting.clone(), place, false, false));
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut rewrite => break outcome,
+                () = wake.notified() => {
+                    let now = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?;
+                    if now.is_none_or(|now| now.state != State::Queued) { return Ok(true) }
+                }
+            }
+        };
+        let (payload, level, said) = match outcome {
+            Ok(EnhanceOutcome::Enhanced(made)) => {
+                let said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
+                let payload = unwritten.payload(run, &made.prompt).map(|(payload, typed)| {
+                    asked.typed = typed;
+                    payload
+                });
+                (payload, "info", said)
+            }
+            // Refused because its machine takes no new runs: the run leaves it too, with its prompt still to be rewritten.
+            Ok(EnhanceOutcome::Skipped { note }) => {
+                let leaves = match api.machines.gone(machine) {
+                    None => Box::pin(api.machines.reach(machine)).await.err().map(|e| format!("{machine} didn't answer ({})", e.message.trim_end_matches('.'))),
+                    gone => gone,
+                };
+                if let Some(why) = leaves {
+                    self.requeue(id, &why, true);
+                    return Ok(true);
+                }
+                (None, "warning", note)
+            }
+            Ok(EnhanceOutcome::Off) => (None, "info", "Prompt used as written.".into()),
+            // Only Calcifer's stop.
+            Err(_) => {
+                wake.notified().await;
+                return Ok(true);
+            }
+        };
+        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, runs::Prompt { unwritten: None, asked }.job(), level, &said))?;
+        self.publish(id, noted);
+        Ok(true)
     }
 
     async fn follow_to_end(self: &Arc<Self>, id: &RunId, wake: &Notify) {
@@ -2842,11 +2972,24 @@ impl Calcifer {
                     }
                 }
             }
+            if run.state == State::Queued && run.kind == ::api::calcifer::Kind::Call {
+                match self.write_prompt(&run, &name, wake).await {
+                    Ok(false) => {}
+                    Ok(true) => continue,
+                    Err(e) => {
+                        warn!(run = %id, "{e}");
+                        self.waiting(id, e.to_string());
+                        pause.wait(wake, Some(&mut changed)).await;
+                        continue;
+                    }
+                }
+            }
             match self
                 .step(&run, &name, &link, &sending, wake, &mut pause)
                 .await
             {
                 Ok(()) => broken = None,
+                Err(_) if self.waits_for_folder(id) => return,
                 Err(Stop::Unreachable(message)) => {
                     // Unsent, it leaves a machine that fails its liveness check too (cl-1132): one that answers is sent it again, paced.
                     if run.state == State::Queued
@@ -2993,7 +3136,10 @@ impl Calcifer {
                 }
                 // Its machine's own word that it holds no such run (it started again): it can't resume there, so it returns to
                 // Calcifer's queue as its next attempt (cl-1132).
-                Err(Stop::Lost) => self.requeue(id, &format!("{name} has no record of it"), false),
+                Err(Stop::Lost) => {
+                    let sent = self.moved_from_under(id, &name) && self.sent_after_move(id).unwrap_or(false);
+                    if !sent { self.requeue(id, &format!("{name} has no record of it"), false); }
+                }
             }
         }
     }
@@ -3084,12 +3230,14 @@ impl Calcifer {
             let error = error.into_inner();
             match error.code.as_str() {
                 "file_held" => Stop::Held(error.message),
+                private_io::MOVED_AWAY => Stop::Waiting(error.message),
                 _ => Stop::Refused(Reason { code: error.code, message: error.message, origin: "project_execution".into(), ..Default::default() }),
             }
         };
         let mut placed: Option<crate::placement::Placed> = None;
         let private = match &project_scope {
             Some((id, root)) => {
+                self.still_there(run.id.as_str())?;
                 let link_res = if run.state == State::Accepted {
                     // Already accepted before any encryption cutover: stay on its machine.
                     private_io::existing_run_link(id, root, machine, link).await
@@ -3144,6 +3292,7 @@ impl Calcifer {
                     }
                 };
                 let _turn = sending.lock().await;
+                self.still_there(run.id.as_str())?;
                 // Looked at again as it goes: work that came while it was written goes first (cl-1201).
                 if run.kind == ::api::calcifer::Kind::Update && self.yields(run, machine) {
                     return Ok(());
@@ -3328,6 +3477,7 @@ impl Calcifer {
                     false => continue,
                 }
             }
+            if row.state == State::Queued { lock(&self.left_behind).remove(&row.id); }
             sent.push((own, (row.sent_id(), spec)));
         }
         let at = sent.iter().position(|(own, _)| *own).expect("its own run is sent");
@@ -3690,6 +3840,7 @@ impl Calcifer {
                     }
                     continue;
                 }
+                Frame::Outcome(_) if self.waits_for_folder(id) => return Ok(()),
                 Frame::Outcome(mut outcome) => {
                     if let Some(reason) = outcome.reason.as_mut() {
                         reason.message = self.runs_named_for(&reason.message, Some(id.as_str()));
@@ -3709,6 +3860,10 @@ impl Calcifer {
                             self.publish(id, events);
                             return Ok(());
                         }
+                    }
+                    if self.moved_from_under(id, machine) && outcome.status == "failed" {
+                        self.record_batch(id, &mut batch)?;
+                        if self.sent_after_move(id)? { return Ok(()); }
                     }
                     // What its ask does once the machine completed it, before it settles.
                     self.after(id, &mut outcome).await;
@@ -4264,6 +4419,8 @@ impl Calcifer {
         if !merges || lock(&self.warm).contains_key(&key) {
             return Ok(());
         }
+        // The machine tells of the set once something was asked where it is.
+        link.held_many(&[]).await?;
         let items=link.status().await?.warm;
         let items=if run.project_root.is_some() {items} else {self.maintenance_warm(machine,items)};
         lock(&self.warm).insert(key,items);
@@ -4662,13 +4819,25 @@ pub(crate) fn should_stop_at_machine(state: State) -> bool {
 
 /// The ask `submit` is: the same run asked again is the same submission whatever price it was quoted since.
 fn digest_of(submit: &SubmitRun) -> String {
-    let asked = SubmitRun { agreed: None, ..submit.clone() };
+    let asked = SubmitRun { agreed: None, prompt: Default::default(), ..submit.clone() };
     format!("sha256:{}", hex::encode(Sha256::digest(serde_json::to_vec(&asked).expect("serializes"))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a machine names no run of is one "other work", however many they are.
+    #[tokio::test]
+    async fn runs_a_machine_does_not_name_are_other_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        let waits = |ids: &[&str]| calcifer.machine_waiting_for(&ids.iter().map(|id| id.to_string()).collect::<Vec<_>>());
+        assert_eq!(waits(&[]), None);
+        for ids in [&["sealed:1"][..], &["sealed:1", "sealed:2"]] {
+            assert_eq!(waits(ids).as_deref(), Some("waiting for other work to end"));
+        }
+    }
 
     /// A machine that says one output both whole and as a list is wrong, and a canceled run of it still keeps its words.
     #[test]

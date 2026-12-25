@@ -56,22 +56,19 @@ const fn call(package: &'static str, function: &'static str, gpu: bool) -> CallS
 }
 const ASK: CallSpec = call("qwen4", "ask", true);
 const IMAGE: CallSpec = call("qwen-image-2", "image", true);
+const CROP: CallSpec = call("character", "crop", false);
 const SHEETS: &str = r#"{"fields":[{"name":"body","type":{"asset":"image"}},{"name":"face","type":{"asset":"image"}},{"name":"description","type":"str"}]}"#;
 const PICTURE: &str = r#"{"fields":[{"name":"image","type":{"asset":"image"}}]}"#;
 const ENTRIES: &[EntrypointSpec] = &[
     entrypoint_spec::<PrepareInput>(OutputKind::Multi)
         .with_module("character")
         .with_accelerator(false)
-        .with_calls(&[
-            ASK,
-            IMAGE,
-            call("character", "crop", false),
-        ])
+        .with_calls(&[ASK, IMAGE, CROP])
         .with_result_json(SHEETS),
     entrypoint_spec::<LookInput>(OutputKind::Image)
         .with_module("character")
         .with_accelerator(false)
-        .with_calls(&[IMAGE])
+        .with_calls(&[IMAGE, CROP])
         .with_result_json(PICTURE),
     entrypoint_spec::<CropInput>(OutputKind::Image)
         .with_module("character")

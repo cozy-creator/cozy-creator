@@ -27,6 +27,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use futures_util::{Stream, StreamExt};
+use http_body_util::BodyExt as _;
 use v1::path;
 use tower_service::Service as _;
 use base64::{Engine as _, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
@@ -88,14 +89,39 @@ pub(crate) async fn vault_scope_middleware(
         }
         None => None,
     };
-    match scope {
-        Some(scope) => crate::sealed_vault::in_scope(scope, next.run(request)).await,
-        None => next.run(request).await,
+    let (response, used) = crate::sealed_vault::using(crate::sealed_vault::in_optional_scope(scope, next.run(request))).await;
+    match used {
+        // Its project stays open to the last byte of the answer.
+        Some(used) => response.map(|body| {
+            Body::new(body.map_frame(move |frame| {
+                let _used = &used;
+                frame
+            }))
+        }),
+        None => response,
+    }
+}
+
+/// Locks each project here that nobody uses any more, as long as `runs` lives.
+async fn lock_unused_projects(runs: std::sync::Weak<Runs>, lifecycle: Arc<crate::machine::lifecycle::Lifecycle>) {
+    let mut changes = crate::activity::status_changes();
+    while let Some(held) = runs.upgrade() {
+        let Some(unused) = held.service.engine.sealed_vault().map(|vault| vault.unused.clone()) else { return };
+        changes.borrow_and_update();
+        let lifecycle = lifecycle.clone();
+        let waits = tokio::task::spawn_blocking(move || held.lock_unused(&lifecycle)).await.unwrap_or(true);
+        tokio::select! {
+            () = unused.notified() => {}
+            _ = changes.changed(), if waits => {}
+        }
     }
 }
 
 pub(crate) fn router(identity: Arc<MachineIdentity>, runs: Arc<Runs>) -> Router {
     let vaults = super::vault::router(identity.clone());
+    if runs.service.engine.sealed_vault().is_some() {
+        tokio::spawn(lock_unused_projects(Arc::downgrade(&runs), identity.lifecycle.clone()));
+    }
     routes()
         .route(path::PRIVATE_CLOSE, post(private_close_request))
         .route(path::PROJECT_EXECUTION, get(private_request).head(private_request).post(private_request).put(private_request).delete(private_request))
@@ -123,7 +149,6 @@ fn routes() -> Router<Machine> {
         .route(path::ARTIFACTS_LEASE, post(lease_artifact))
         .route(path::ARTIFACT_LEASE, delete(release_artifact_lease))
         .route(path::OUTPUTS_SAVED, post(mark_outputs_saved).layer(DefaultBodyLimit::max(4 << 20)))
-        .route(path::OUTPUTS_UNSAVED, get(list_unsaved_outputs))
         .route(path::VAULT_SCOPE_UNLOCK, post(unlock_vault_scope).layer(DefaultBodyLimit::max(64 << 10)))
         .route(path::VAULT_SCOPE_LOCK, post(lock_vault_scope))
         .route(path::OUTPUT, get(output))
@@ -212,8 +237,8 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
     }).await
 }
 
-/// Calcifer found project `project`'s folder gone (cl-1031): its runs here end, and its executors, memo tier, scope and journal
-/// rows go, now or as the last of its runs settles.
+/// Calcifer found project `project`'s folder gone (cl-1031): its journal rows, scope, executors and memo tier go, now or as the last of
+/// its runs here ends.
 async fn project_gone(State(m): State<Machine>, Path(project): Path<String>, headers: HeaderMap) -> Answer {
     if !m.identity.lifecycle.is_local() {
         return Err(Error::forbidden("local_private_only", "only this computer's local machine runs its projects").into());
@@ -221,17 +246,11 @@ async fn project_gone(State(m): State<Machine>, Path(project): Path<String>, hea
     let caller = m.caller(&headers)?;
     caller.machine()?;
     m.require_owner(&caller, "project_owner_only", "only this machine's owner may manage its project storage")?;
-    let actor = actor_id(caller.actor);
     m.call(move |runs| {
-        runs.service.engine.forget_project(&project, &actor).map_err(|error| match error.kind() {
+        runs.service.engine.forget_project(&project).map(drop).map_err(|error| match error.kind() {
             std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
             _ => Error::conflict("private_storage_busy", error.to_string()),
-        })?;
-        if let Some(pool) = runs.service.pool() {
-            if let Err(error) = pool.close_project_namespace(&project) { tracing::warn!("a project whose folder is gone: its executors: {}", crate::private_io::kind(&error)); }
-        }
-        runs.purge_private_wasm_memo(&project);
-        Ok(())
+        })
     }).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -246,22 +265,15 @@ async fn project_gone_at(State(m): State<Machine>, headers: HeaderMap, body: Byt
     caller.machine()?;
     m.require_owner(&caller, "project_owner_only", "only this machine's owner may manage its project storage")?;
     let gone: v1::ViewGone = serde_json::from_slice(&body).map_err(|_| Error::validation("view_gone_invalid", "a view gone names its path"))?;
-    let actor = actor_id(caller.actor);
     m.call(move |runs| {
         let projects = runs.service.engine.projects_at(&gone.view).map_err(|error| Error::conflict("private_storage_busy", error.to_string()))?;
         for project in projects {
-            // Its executors go first, so its stopped runs end; while they don't close, the clean-up isn't done and Calcifer asks again.
-            if let Some(pool) = runs.service.pool() {
-                pool.close_project_namespace(&project).map_err(|error| {
-                    tracing::warn!("a vault view a lock ended: its executors: {}", crate::private_io::kind(&error));
-                    Error::conflict("private_storage_busy", "the project's executors there didn't close; asked again")
-                })?;
-            }
-            runs.service.engine.end_project(&project, &actor, &gone.view).map_err(|error| match error.kind() {
+            // Now too, however long its runs take to stop.
+            runs.drop_caches(&project);
+            runs.service.engine.end_project(&project, &gone.view).map_err(|error| match error.kind() {
                 std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
                 _ => Error::conflict("private_storage_busy", error.to_string()),
             })?;
-            runs.purge_private_wasm_memo(&project);
         }
         // Done: the births kept for the view go with it.
         crate::private_io::forget_births(&gone.view);
@@ -376,7 +388,8 @@ impl Machine {
             .into());
         };
         let actor = actor_id(caller.actor);
-        if vault.is_scope_accessible(&scope, &actor) {
+        if let Some(used) = vault.enter(&scope, &actor) {
+            crate::sealed_vault::hold(used);
             return Ok(());
         }
         let mut err = Error::conflict(
@@ -434,14 +447,25 @@ pub(crate) async fn blocking<T: Send + 'static>(
 ) -> Result<T, Error> {
     let runs = runs.clone();
     let scope = crate::private_io::current();
-    let vault_scope = crate::sealed_vault::current_scope();
+    let (vault_scope, used) = (crate::sealed_vault::current_scope(), crate::sealed_vault::used());
     tokio::task::spawn_blocking(move || {
+        let _used = used;
         crate::sealed_vault::within_optional_scope(vault_scope, || {
             crate::private_io::within_http(scope, || f(&runs))
         })
     })
     .await
     .map_err(|_| Error::internal("machine_operation_stopped", "machine operation stopped"))?
+}
+
+/// A thread that takes a request's body and stores it. It ends what it began when the connection breaks, and its project stays open
+/// until then.
+fn storing<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> tokio::task::JoinHandle<T> {
+    let (private, vault_scope, used) = (crate::private_io::current(), crate::sealed_vault::current_scope(), crate::sealed_vault::used());
+    tokio::task::spawn_blocking(move || {
+        let _used = used;
+        crate::private_io::within(private, || crate::sealed_vault::within_optional_scope(vault_scope, f))
+    })
 }
 
 fn unix_now() -> i64 {
@@ -492,8 +516,12 @@ async fn status(State(m): State<Machine>, headers: HeaderMap) -> Answer {
         let frame = super::machine_status::frame(&m.identity, &m.runs, caller.actor).await?;
         return Ok(json(StatusCode::OK, &frame));
     }
-    let frames = super::machine_status::watch(m.identity.clone(), m.runs.clone(), caller.actor)
-        .map(|frame| frame.and_then(|frame| event("status", &frame)));
+    // What this key opens here stays open while it follows the machine.
+    let connected = m.runs.service.engine.sealed_vault().map(|vault| vault.connect(&actor_id(caller.actor)));
+    let frames = super::machine_status::watch(m.identity.clone(), m.runs.clone(), caller.actor).map(move |frame| {
+        let _connected = &connected;
+        frame.and_then(|frame| event("status", &frame))
+    });
     Ok(sse(m.authority(&caller), frames))
 }
 
@@ -1125,79 +1153,6 @@ async fn mark_outputs_saved(
     Ok(json(StatusCode::OK, &v1::SavedOutputsResponse { marked }))
 }
 
-/// `GET /v1/outputs/unsaved`: lists non-ephemeral completed run outputs across all accessible
-/// unlocked scopes that have not yet been marked durably saved via `POST /v1/outputs/saved`
-/// (`cl-1374`).
-///
-/// - With `Cozy-Project-Scope`, checks strictly that scope (returning `423 vault_locked` if locked
-///   or unauthorized, preserving `#4735`/`#4743` cryptographic isolation).
-/// - Without `Cozy-Project-Scope` on a sealed worker, aggregates across all unlocked `project:*`
-///   and `scratch:*` scopes the caller is authorized to access (`is_scope_accessible`). If zero
-///   accessible scopes are unlocked while locked scopes exist on disk, returns `423 vault_locked`
-///   so `cozy machine end` warns rather than silently assuming zero unsaved outputs; if zero
-///   scopes exist on disk at all (fresh unused worker), returns an empty list (`200 OK`).
-/// - Non-owner callers only see their own runs' unsaved outputs (`reader = Some(actor_id)`).
-async fn list_unsaved_outputs(State(m): State<Machine>, headers: HeaderMap) -> Answer {
-    let caller = m.caller(&headers)?;
-    caller.machine()?;
-    let actor = actor_id(caller.actor);
-    let reader = (!caller.actor.owner).then(|| actor.clone());
-    let explicit_scope = headers
-        .get(v1::PROJECT_SCOPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    if explicit_scope {
-        m.require_scope_unlocked(&headers, &caller)?;
-        let outputs = m
-            .call(move |runs| {
-                runs.objects
-                    .unsaved_outputs(reader.as_deref())
-                    .map_err(|e| Error::internal("storage", e.to_string()))
-            })
-            .await?;
-        return Ok(json(StatusCode::OK, &v1::UnsavedOutputsResponse { outputs }));
-    }
-    if let Some(vault) = m.runs.service.engine.sealed_vault() {
-        let accessible: Vec<String> = vault
-            .unlocked_scopes()
-            .into_iter()
-            .filter(|scope| vault.is_scope_accessible(scope, &actor))
-            .collect();
-        if accessible.is_empty() && vault.scope_statuses().iter().any(|s| s.locked) {
-            let err = Error::conflict(
-                "vault_locked",
-                "encrypted worker vault scopes are locked; unlock with a scope vault key to inspect unsaved outputs",
-            )
-            .with_status(Some(423));
-            return Err(Refusal(err, Some(StatusCode::LOCKED)));
-        }
-        let outputs = m
-            .call(move |runs| {
-                let mut merged = Vec::new();
-                for scope in accessible {
-                    let scoped = crate::sealed_vault::within_scope(scope, || {
-                        runs.objects.unsaved_outputs(reader.as_deref())
-                    })
-                    .map_err(|e| Error::internal("storage", e.to_string()))?;
-                    merged.extend(scoped);
-                }
-                Ok(merged)
-            })
-            .await?;
-        return Ok(json(StatusCode::OK, &v1::UnsavedOutputsResponse { outputs }));
-    }
-    let outputs = m
-        .call(move |runs| {
-            runs.objects
-                .unsaved_outputs(reader.as_deref())
-                .map_err(|e| Error::internal("storage", e.to_string()))
-        })
-        .await?;
-    Ok(json(StatusCode::OK, &v1::UnsavedOutputsResponse { outputs }))
-}
-
-
 /// `POST /v1/vault-scopes/{scope}/unlock`: unlocks or initializes an encrypted worker vault scope.
 async fn unlock_vault_scope(
     State(m): State<Machine>,
@@ -1229,35 +1184,11 @@ async fn unlock_vault_scope(
                     locked: false,
                 });
             };
-            let was_locked = vault.is_scope_locked(&scope);
-            let resp = vault
-                .unlock_scope(&scope, key_bytes, &actor)
-                .map_err(|err| match err {
-                    crate::sealed_vault::UnlockError::InvalidScope(msg) => {
-                        Error::validation("invalid_project_scope", msg)
-                    }
-                    crate::sealed_vault::UnlockError::InvalidKey => Error::forbidden(
-                        "vault_key_invalid",
-                        "the supplied key does not match this vault scope's keybag",
-                    ),
-                    crate::sealed_vault::UnlockError::Io(e) => {
-                        Error::internal("vault_unlock_failed", e.to_string())
-                    }
-                })?;
-            if was_locked {
-                crate::sealed_vault::within_scope(scope.clone(), || {
-                    let _ = runs.service.engine.reconcile();
-                    let _ = crate::objects::restore(&runs.service.engine);
-                    if let Some(pool) = runs.service.pool() {
-                        let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(
-                            &runs.service.engine,
-                            Some(scope.as_str()),
-                        );
-                    }
-                    let _ = runs.restore_warm_sets();
-                    let _ = crate::runs::resume(runs);
-                });
-            }
+            let resp = runs.open_scope(vault, &scope, key_bytes, &actor).map_err(|err| match err {
+                crate::sealed_vault::UnlockError::InvalidScope(msg) => Error::validation("invalid_project_scope", msg),
+                crate::sealed_vault::UnlockError::InvalidKey => Error::forbidden("vault_key_invalid", "the supplied key does not match this vault scope's keybag"),
+                crate::sealed_vault::UnlockError::Io(e) => Error::internal("vault_unlock_failed", e.to_string()),
+            })?;
             runs.service.engine.notify_activity();
             crate::activity::status_changed();
             Ok(resp)
@@ -1266,7 +1197,8 @@ async fn unlock_vault_scope(
     Ok(json(StatusCode::OK, &resp))
 }
 
-/// `POST /v1/vault-scopes/{scope}/lock`: flushes `journal.czvb1`, drops SQLite, and zeroizes `K_scope`.
+/// `POST /v1/vault-scopes/{scope}/lock`: the caller has it open no more. With nobody else who uses it, flushes `journal.czvb1`,
+/// drops SQLite, and zeroizes `K_scope`, now or when what goes on in it is over; answers whether it's locked.
 async fn lock_vault_scope(
     State(m): State<Machine>,
     Path(scope): Path<String>,
@@ -1287,20 +1219,9 @@ async fn lock_vault_scope(
                     "this machine does not have an encrypted worker vault enabled",
                 ));
             };
-            // Flush completed job timestamps into the durable idle ledger before dropping this
-            // scope's in-memory journal so locking immediately after a job never loses job
-            // activity (cl-1423).
-            let epoch = lifecycle.epoch();
-            if let Ok((working, ended_ms)) = crate::sealed_vault::within_optional_scope(None, || {
-                runs.service.engine.jobs(lifecycle.ended_ms())
-            }) {
-                lifecycle.observe(
-                    crate::machine::lifecycle::Jobs { working, ended_ms },
-                    epoch,
-                );
-            }
-            let resp = vault
-                .lock_scope_for_actor(&scope, &actor)
+            let locked = vault
+                .leave(&scope, &actor)
+                .and_then(|()| runs.lock_if_unused(&scope, &lifecycle))
                 .map_err(|err| match err {
                     crate::sealed_vault::LockError::InvalidScope(msg) => {
                         Error::validation("invalid_project_scope", msg)
@@ -1308,22 +1229,11 @@ async fn lock_vault_scope(
                     crate::sealed_vault::LockError::NotFound => {
                         Error::not_found("vault_scope_not_found", "no such vault scope exists")
                     }
-                    crate::sealed_vault::LockError::Forbidden => Error::forbidden(
-                        "vault_scope_forbidden",
-                        "caller has not unlocked this vault scope",
-                    ),
-                    crate::sealed_vault::LockError::Busy => Error::conflict(
-                        "vault_scope_busy",
-                        "cannot lock vault scope while runs are still active",
-                    ),
                     crate::sealed_vault::LockError::Io(e) => {
                         Error::internal("vault_lock_failed", e.to_string())
                     }
                 })?;
-            runs.purge_vault_wasm_memo(&scope);
-            runs.service.engine.notify_activity();
-            crate::activity::status_changed();
-            Ok(resp)
+            Ok(v1::VaultScopeResponse { scope, locked })
         })
         .await?;
     Ok(json(StatusCode::OK, &resp))
@@ -1928,7 +1838,7 @@ async fn put_object(
         .into());
     }
     let (runs, actor) = (m.runs.clone(), actor_id(caller.actor));
-    let (objects, named) = (runs.clone(), digest.clone());
+    let objects = runs.clone();
     if start == 0 && end == length && runs.objects.should_stream_whole(client_sealed) {
         let stream_upload = blocking(&objects, move |runs| {
             runs.objects
@@ -1940,18 +1850,12 @@ async fn put_object(
             return Ok((StatusCode::NO_CONTENT, [(v1::HELD, held(&[(0, length)]))]).into_response());
         };
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
-        let private = crate::private_io::current();
-        let vault_scope = crate::sealed_vault::current_scope();
-        let writer = tokio::task::spawn_blocking(move || {
-            crate::private_io::within(private, || {
-                crate::sealed_vault::within_optional_scope(vault_scope, || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
-                    while let Some(data) = receiver.blocking_recv() {
-                        stream_upload.write(&data)?;
-                    }
-                    drop(receiver);
-                    stream_upload.finish(&runs.objects)
-                })
-            })
+        let writer = storing(move || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
+            while let Some(data) = receiver.blocking_recv() {
+                stream_upload.write(&data)?;
+            }
+            drop(receiver);
+            stream_upload.finish(&runs.objects)
         });
         let mut frames = m.authority(&caller).wrap(Box::pin(body.into_data_stream().map(|frame| {
             frame.map_err(|e| Error::validation("request_body_failed", e.to_string()))
@@ -1988,10 +1892,8 @@ async fn put_object(
     };
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
     let landing = upload.clone();
-    let private = crate::private_io::current();
-    let vault_scope = crate::sealed_vault::current_scope();
-    let said = private.is_none() && !m.runs.service.engine.is_zero_trace();
-    let writer = tokio::task::spawn_blocking(move || crate::private_io::within(private, || crate::sealed_vault::within_optional_scope(vault_scope, || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
+    let said = crate::private_io::current().is_none() && !m.runs.service.engine.is_zero_trace();
+    let writer = storing(move || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
         let mut at = start;
         let mut writer = landing.writer();
         let mut wrote = Ok(());
@@ -2015,10 +1917,10 @@ async fn put_object(
         // What a guess carries ahead lands as a run's inputs do (cl-1123): said where it lands whole. A project's own on this
         // computer (`private`) leaves nothing of itself in this log, its digest and length least of all.
         if stored && said {
-            tracing::info!("objects: {named} landed whole in parts, {length} bytes");
+            tracing::info!("objects: one landed whole in parts, {} MiB", length.div_ceil(1 << 20));
         }
         wrote.map(|()| held)
-    })));
+    });
     let mut frames = m.authority(&caller).wrap(Box::pin(body.into_data_stream().map(|frame| {
         frame.map_err(|e| Error::validation("request_body_failed", e.to_string()))
     })));
@@ -2120,7 +2022,7 @@ async fn put_objects(State(m): State<Machine>, headers: HeaderMap, body: Body) -
         held.push(v1::HeldObject { digest: header.digest, ranges });
     }
     if crate::private_io::current().is_none() && !m.runs.service.engine.is_zero_trace() {
-        tracing::info!("objects: {} landed in one request, {landed} bytes in {} ms", held.len(), began.elapsed().as_millis());
+        tracing::info!("objects: {} landed in one request, {} MiB in {} ms", held.len(), landed.div_ceil(1 << 20), began.elapsed().as_millis());
     }
     Ok(json(StatusCode::OK, &v1::HeldAnswer { held }))
 }
@@ -2335,6 +2237,262 @@ mod tests {
         .await;
         ready.unwrap();
         router.call(request).await.unwrap()
+    }
+
+    /// The Status stream of `auth`'s key, as Calcifer keeps one: it goes on while the answer is held.
+    async fn follow(app: &mut Router, auth: &str) -> Response {
+        let request = Request::get(path::STATUS).header(header::AUTHORIZATION, auth).header(header::ACCEPT, "text/event-stream");
+        let answer = send(app, request.body(Body::empty()).unwrap()).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        answer
+    }
+
+    /// A machine locks a project once the last computer following it there has disconnected and none of its runs is going.
+    #[tokio::test]
+    async fn a_machine_locks_a_project_once_the_last_computer_has_disconnected() {
+        const SCOPE: &str = "project:0123456789abcdef0123456789abcdef";
+        const KEY: [u8; 32] = [0x42; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let worker = "worker-locks-a-project";
+        let [one, two] = [0x51u8, 0x52].map(|seed| api::machine::capability::MlDsa65Keypair::from_seed(&[seed; 32]).unwrap());
+        let keys = crate::api::auth::Keys::fixed(vec![one.verifying_key(), two.verifying_key()]);
+        let (mut app, runs) = test_router(dir.path(), worker, keys.clone(), api::config::EncryptObjects::Ephemeral);
+        let (first, second) = (machine_cap(&one, worker), machine_cap(&two, worker));
+        let engine = runs.service.engine.clone();
+        let vault = engine.sealed_vault().unwrap().clone();
+
+        async fn open(app: &mut Router, auth: &str) {
+            let body = serde_json::to_vec(&v1::VaultUnlockRequest { key_b64: STANDARD.encode(KEY) }).unwrap();
+            let request = Request::post(format!("/v1/vault-scopes/{SCOPE}/unlock")).header(header::AUTHORIZATION, auth);
+            assert_eq!(send(app, request.body(Body::from(body)).unwrap()).await.status(), StatusCode::OK);
+        }
+        async fn close(app: &mut Router, auth: &str) -> bool {
+            let request = Request::post(format!("/v1/vault-scopes/{SCOPE}/lock")).header(header::AUTHORIZATION, auth);
+            let answer = send(app, request.body(Body::empty()).unwrap()).await;
+            assert_eq!(answer.status(), StatusCode::OK);
+            serde_json::from_slice::<v1::VaultScopeResponse>(&axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap()).unwrap().locked
+        }
+        // One request in the project, answered to its last byte.
+        async fn asked(app: &mut Router, auth: &str) -> StatusCode {
+            let request = Request::get("/v1/runs").header(header::AUTHORIZATION, auth).header(v1::PROJECT_SCOPE, SCOPE);
+            let answer = send(app, request.body(Body::empty()).unwrap()).await;
+            let status = answer.status();
+            axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+            status
+        }
+        let locked = async || {
+            for _ in 0..400 {
+                if vault.is_scope_locked(SCOPE) { return true; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        let stays_open = async || {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            !vault.is_scope_locked(SCOPE)
+        };
+
+        // Asking for the Status once is no stream, and ends none.
+        let following = follow(&mut app, &first).await;
+        open(&mut app, &first).await;
+        assert_eq!(asked(&mut app, &first).await, StatusCode::OK);
+        let once = Request::get(path::STATUS).header(header::AUTHORIZATION, &first).body(Body::empty()).unwrap();
+        assert_eq!(send(&mut app, once).await.status(), StatusCode::OK);
+        assert!(stays_open().await);
+        drop(following);
+        assert!(locked().await, "its computer is gone");
+
+        // Two computers.
+        let (following, _other) = (follow(&mut app, &first).await, follow(&mut app, &second).await);
+        open(&mut app, &first).await;
+        open(&mut app, &second).await;
+        drop(following);
+        assert!(stays_open().await && asked(&mut app, &second).await == StatusCode::OK);
+        assert_eq!(asked(&mut app, &first).await, StatusCode::LOCKED, "a computer that left opens it again");
+        let following = follow(&mut app, &first).await;
+        open(&mut app, &first).await;
+        assert!(!close(&mut app, &first).await && stays_open().await, "it's still open for the other one");
+        assert!(close(&mut app, &second).await && vault.is_scope_locked(SCOPE));
+
+        // A computer's next stream begins before its last one has ended.
+        open(&mut app, &first).await;
+        let again = follow(&mut app, &first).await;
+        assert!(locked().await);
+        assert_eq!(asked(&mut app, &first).await, StatusCode::LOCKED);
+        open(&mut app, &first).await;
+        drop(following);
+        assert!(stays_open().await && asked(&mut app, &first).await == StatusCode::OK);
+
+        // An upload and a download under way.
+        let film = vec![7u8; 300_000];
+        let digest = format!("sha256:{}", tensorfs::sha256::hex(&tensorfs::sha256::digest(&film)));
+        let (feed, fed) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let request = Request::put(format!("/v1/objects/{digest}")).header(header::AUTHORIZATION, &first).header(v1::PROJECT_SCOPE, SCOPE)
+            .header(header::CONTENT_LENGTH, film.len()).body(Body::from_stream(received(fed))).unwrap();
+        let mut uploading = app.clone();
+        let upload = tokio::spawn(async move { send(&mut uploading, request).await.status() });
+        feed.send(Ok(Bytes::copy_from_slice(&film[..100_000]))).await.unwrap();
+        feed.send(Ok(Bytes::copy_from_slice(&film[100_000..200_000]))).await.unwrap();
+        let following = follow(&mut app, &first).await;
+        drop(again);
+        assert!(stays_open().await, "an upload is under way");
+        feed.send(Ok(Bytes::copy_from_slice(&film[200_000..]))).await.unwrap();
+        drop(feed);
+        assert_eq!(upload.await.unwrap(), StatusCode::NO_CONTENT);
+        assert!(locked().await, "the upload was the last that used it");
+
+        open(&mut app, &first).await;
+        let request = Request::get(format!("/v1/objects/{digest}")).header(header::AUTHORIZATION, &first).header(v1::PROJECT_SCOPE, SCOPE);
+        let download = send(&mut app, request.body(Body::empty()).unwrap()).await;
+        assert_eq!((download.status(), &download.headers()[header::CONTENT_LENGTH]), (StatusCode::OK, &HeaderValue::from(film.len())));
+        assert!(!close(&mut app, &first).await && stays_open().await, "a download is under way");
+        assert_eq!(axum::body::to_bytes(download.into_body(), 1 << 20).await.unwrap(), film);
+        assert!(locked().await);
+
+        // An upload in parts, between two of which it's locked: opened again, it takes the whole file anew.
+        let (scene, half) = (&film[..200_000], 100_000);
+        let digest = format!("sha256:{}", tensorfs::sha256::hex(&tensorfs::sha256::digest(scene)));
+        let mut parts = app.clone();
+        let mut part = async |from: usize, to: usize| {
+            let request = Request::put(format!("/v1/objects/{digest}")).header(header::AUTHORIZATION, &first).header(v1::PROJECT_SCOPE, SCOPE)
+                .header(header::CONTENT_LENGTH, to - from).header(header::CONTENT_RANGE, format!("bytes {from}-{}/{}", to - 1, scene.len()));
+            let answer = send(&mut parts, request.body(Body::from(scene[from..to].to_vec())).unwrap()).await;
+            (answer.status(), answer.headers().get(v1::HELD).cloned())
+        };
+        let holds = |from: usize, to: usize| (StatusCode::NO_CONTENT, Some(held(&[(from as u64, to as u64)])));
+        open(&mut app, &first).await;
+        let unfinished = vault.unlocked_scope(SCOPE).unwrap().partials_dir.clone();
+        assert_eq!(part(0, half).await, holds(0, half));
+        assert!(close(&mut app, &first).await);
+        assert_eq!(std::fs::read_dir(unfinished).unwrap().count(), 0);
+        open(&mut app, &first).await;
+        assert_eq!(part(half, scene.len()).await, holds(half, scene.len()));
+        assert_eq!(part(0, half).await, holds(0, scene.len()));
+
+        // The connections end when every byte is there and the file isn't stored yet.
+        let (scene, half) = (&film[..150_000], 100_000);
+        let digest = format!("sha256:{}", tensorfs::sha256::hex(&tensorfs::sha256::digest(scene)));
+        let actor = actor_id(VerifiedActor { public_key: one.verifying_key().actor_bytes(), owner: true, owns_machine: true });
+        let upload = crate::sealed_vault::within_scope(SCOPE.into(), || runs.objects.upload(&actor, &digest, scene.len() as u64)).unwrap().unwrap();
+        let (mut landed, opening) = (upload.follow(), Arc::downgrade(&vault.unlocked_scope(SCOPE).unwrap()));
+        let (feed, fed) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let request = Request::put(format!("/v1/objects/{digest}")).header(header::AUTHORIZATION, &first).header(v1::PROJECT_SCOPE, SCOPE)
+            .header(header::CONTENT_LENGTH, half).header(header::CONTENT_RANGE, format!("bytes 0-{}/{}", half - 1, scene.len()));
+        assert_eq!(send(&mut app, request.body(Body::from(scene[..half].to_vec())).unwrap()).await.status(), StatusCode::NO_CONTENT);
+        let request = Request::put(format!("/v1/objects/{digest}")).header(header::AUTHORIZATION, &first).header(v1::PROJECT_SCOPE, SCOPE)
+            .header(header::CONTENT_LENGTH, scene.len() - half).header(header::CONTENT_RANGE, format!("bytes {half}-{}/{}", scene.len() - 1, scene.len()));
+        let (mut uploading, request) = (app.clone(), request.body(Body::from_stream(received(fed))).unwrap());
+        let last = tokio::spawn(async move { send(&mut uploading, request).await.status() });
+        feed.send(Ok(Bytes::copy_from_slice(&scene[half..half + 1]))).await.unwrap();
+        landed.wait_for(|bytes| *bytes > half as u64).await.unwrap();
+        let guard = runs.objects.guard();
+        feed.send(Ok(Bytes::copy_from_slice(&scene[half + 1..]))).await.unwrap();
+        landed.wait_for(|bytes| *bytes == scene.len() as u64).await.unwrap();
+        drop((upload, landed));
+        last.abort();
+        drop(following);
+        assert!(last.await.unwrap_err().is_cancelled() && stays_open().await, "the file isn't stored yet");
+        drop(guard);
+        assert!(locked().await);
+        for _ in 0..400 {
+            if opening.strong_count() == 0 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(opening.strong_count(), 0);
+        let following = follow(&mut app, &first).await;
+        open(&mut app, &first).await;
+        assert_eq!(crate::sealed_vault::within_scope(SCOPE.into(), || runs.objects.held(&actor, &digest)).unwrap(), [(0, scene.len() as u64)]);
+
+        // A run that waits is going, and so is one whose thread still puts away what it used.
+        let begun = |id: &str| crate::sealed_vault::within_scope(SCOPE.into(), || {
+            let accepting = crate::journal::Accepting { id, digest: id, invocation: Default::default(), objects: &[], spec: b"{}" };
+            engine.accept_runs("actor", vec![accepting], false).unwrap().remove(0).unwrap().0.id
+        });
+        let canceled = |id: &str| crate::sealed_vault::within_scope(SCOPE.into(), || engine.cancel(id, "actor").map(drop)).unwrap();
+        let done = |id: &str| {
+            crate::sealed_vault::within_scope(SCOPE.into(), || engine.mark_owned_for_test(id, false));
+            engine.notify_activity();
+        };
+        let id = begun("run-1");
+        drop(following);
+        assert!(stays_open().await, "a run waits");
+        canceled(&id);
+        assert!(stays_open().await, "its thread isn't done");
+        done(&id);
+        assert!(locked().await);
+
+        // Its computer closes it and stays connected.
+        let following = follow(&mut app, &first).await;
+        open(&mut app, &first).await;
+        let id = begun("run-2");
+        canceled(&id);
+        assert!(!close(&mut app, &first).await && stays_open().await, "the run's thread isn't done");
+        done(&id);
+        assert!(locked().await);
+        drop(following);
+
+        // One request, with no stream.
+        open(&mut app, &first).await;
+        assert_eq!(asked(&mut app, &first).await, StatusCode::OK);
+        assert!(locked().await);
+
+        // A key the Hub no longer names, even if only for a moment.
+        tokio::spawn(crate::sealed_vault::let_go_with_keys(vault.clone(), keys.clone()));
+        let _following = follow(&mut app, &first).await;
+        open(&mut app, &first).await;
+        keys.renew(vec![one.verifying_key(), two.verifying_key()]);
+        assert!(stays_open().await);
+        keys.renew(vec![two.verifying_key()]);
+        assert!(locked().await);
+        keys.renew(vec![one.verifying_key(), two.verifying_key()]);
+        open(&mut app, &first).await;
+        assert!(stays_open().await && asked(&mut app, &first).await == StatusCode::OK);
+    }
+
+    /// A computer that connects again is told of its ordinary runs what it was told before.
+    #[tokio::test]
+    async fn each_status_stream_tells_of_the_same_runs_and_warm_set() {
+        const SCOPE: &str = "scratch:44444444444444444444444444444444";
+        let dir = tempfile::tempdir().unwrap();
+        let worker = "worker-status-streams";
+        let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x53; 32]).unwrap();
+        let actor = actor_id(VerifiedActor { public_key: key.verifying_key().actor_bytes(), owner: true, owns_machine: true });
+        let keys = crate::api::auth::Keys::fixed(vec![key.verifying_key()]);
+        let (mut app, runs) = test_router(dir.path(), worker, keys, api::config::EncryptObjects::Ephemeral);
+        let auth = machine_cap(&key, worker);
+        let body = serde_json::to_vec(&v1::VaultUnlockRequest { key_b64: STANDARD.encode([0x43; 32]) }).unwrap();
+        let request = Request::post(format!("/v1/vault-scopes/{SCOPE}/unlock")).header(header::AUTHORIZATION, &auth);
+        assert_eq!(send(&mut app, request.body(Body::from(body)).unwrap()).await.status(), StatusCode::OK);
+
+        let warm = v1::WarmItem { entrypoint: "draw".into(), level: v1::WarmLevel::Installed, ..Default::default() };
+        crate::sealed_vault::within_scope(SCOPE.into(), || {
+            crate::in_process::keep_warm(&runs, &actor, std::slice::from_ref(&warm)).unwrap();
+            let accepting = crate::journal::Accepting { id: "run-1", digest: "run-1", invocation: Default::default(), objects: &[], spec: b"{}" };
+            runs.service.engine.accept_runs(&actor, vec![accepting], false).unwrap().remove(0).unwrap();
+        });
+        let mut followed = app.clone();
+        // A stream and the first picture it sends.
+        let mut follows = async || {
+            let request = Request::get(path::STATUS).header(header::AUTHORIZATION, &auth).header(v1::PROJECT_SCOPE, SCOPE);
+            let request = request.header(header::ACCEPT, "text/event-stream").body(Body::empty()).unwrap();
+            let mut stream = send(&mut followed, request).await.into_body().into_data_stream();
+            let mut said = String::new();
+            while !said.contains("\n\n") {
+                said.push_str(std::str::from_utf8(&stream.next().await.unwrap().unwrap()).unwrap());
+            }
+            let data = said.lines().find_map(|line| line.strip_prefix("data:")).unwrap();
+            let frame: v1::StatusFrame = serde_json::from_str(data).unwrap();
+            let warm: Vec<_> = frame.warm.into_iter().map(|item| (item.entrypoint, item.level)).collect();
+            (stream, frame.queue.unwrap().len(), warm)
+        };
+        let told = (1, vec![(warm.entrypoint.clone(), warm.level)]);
+        let (first, queue, warm) = follows().await;
+        assert_eq!((queue, warm), told);
+        let (second, queue, warm) = follows().await;
+        assert_eq!((queue, warm), told, "a stream that begins while the last one goes on");
+        drop((first, second));
+        let (_third, queue, warm) = follows().await;
+        assert_eq!((queue, warm), told, "one that begins after the last one ended");
     }
 
     #[tokio::test]
@@ -3197,6 +3355,7 @@ mod tests {
                 }),
             )
             .unwrap();
+        runs.service.engine.end_observation(&exec.id);
         format!("sha256:{out_hex}")
     }
 
@@ -3505,6 +3664,7 @@ mod tests {
         ]);
         let (mut app, runs) =
             test_router(dir.path(), worker_id, keys, api::config::EncryptObjects::Ephemeral);
+        let _connected = follow(&mut app, &auth_a).await;
 
         // Client A unlocks Project 1 and Project 2 on Machine B.
         for (scope, key) in [(&scope_1, &key_p1), (&scope_2, &key_p2)] {
@@ -4233,7 +4393,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsaved_outputs_lists_across_clients_excludes_ephemeral_vlm_and_clears_on_saved() {
+    async fn the_clean_up_keeps_each_clients_outputs_until_saved_but_no_internal_runs() {
         let dir = tempfile::tempdir().unwrap();
         let worker_id = "worker-unsaved-list-1";
         let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[0x61u8; 32]).unwrap();
@@ -4247,23 +4407,6 @@ mod tests {
         let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key(), key_b.verifying_key()]);
         let (mut app, runs) =
             test_router(dir.path(), worker_id, keys, api::config::EncryptObjects::Ephemeral);
-
-        // Fresh sealed worker with zero scopes on disk returns 200 OK with empty list.
-        let resp = send(
-            &mut app,
-            Request::builder()
-                .method("GET")
-                .uri("/v1/outputs/unsaved")
-                .header(header::AUTHORIZATION, &auth_b)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let empty: v1::UnsavedOutputsResponse =
-            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap())
-                .unwrap();
-        assert!(empty.outputs.is_empty());
 
         // Both clients unlock a shared SPKI-bound scope (cl-1387 uniform vault model).
         let scratch_secret = [0x91u8; 32];
@@ -4311,6 +4454,7 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        drop(resp);
 
         // Seed a normal user output owned by client A inside the unlocked scope.
         let out_a = b"USER_VIDEO_OUTPUT_FROM_CLIENT_A";
@@ -4327,8 +4471,7 @@ mod tests {
 
         // Also seed canonical ephemeral VLM & prompt-enhancer executions (`_/qwen4/ask`,
         // `_/qwen3/caption`, `_/qwen3.5/ask`, and `_/prompt-enhancer/enhance`) with published
-        // outputs — ALL MUST be excluded from `GET /v1/outputs/unsaved` so `cozy machine end`
-        // never hangs on VLM/official-rewriter/prompt-enhancer/router/caption runs (`cl-1496`).
+        // outputs: none of them is kept (`cl-1496`).
         crate::sealed_vault::within_scope(scope_id.clone(), || {
             for (run_id, digest_suffix, pkg, ep) in [
                 ("run-vlm-rewrite-1", "99", "_/qwen4", "ask"),
@@ -4413,29 +4556,14 @@ mod tests {
                         }),
                     )
                     .unwrap();
+                runs.service.engine.end_observation(&vlm_exec.id);
             }
         });
 
-        // Client B queries unscoped `GET /v1/outputs/unsaved` (as during `cozy machine end` from
-        // another computer): sees client A's unsaved video, and does NOT see the ephemeral
-        // `_/qwen4/ask` or `_/qwen3/caption` runs!
-        let resp = send(
-            &mut app,
-            Request::builder()
-                .method("GET")
-                .uri("/v1/outputs/unsaved")
-                .header(header::AUTHORIZATION, &auth_b)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let list: v1::UnsavedOutputsResponse =
-            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap())
-                .unwrap();
-        assert_eq!(list.outputs.len(), 1, "only non-ephemeral unsaved output should be listed");
-        assert_eq!(list.outputs[0].digest, digest_a);
-        assert_eq!(list.outputs[0].length, out_a.len() as u64);
+        let unsaved = || {
+            crate::sealed_vault::within_scope(scope_id.clone(), || runs.service.engine.read_journal(|j| j.unsaved_output_digests())).unwrap()
+        };
+        assert_eq!(unsaved().into_iter().map(|hex| format!("sha256:{hex}")).collect::<Vec<_>>(), [digest_a.clone()]);
 
         // Client A marks its output saved via `POST /v1/outputs/saved`.
         let resp = send(
@@ -4459,48 +4587,9 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
+        drop(resp);
 
-        // Client B now sees zero unsaved outputs and can release the rental cleanly!
-        let resp = send(
-            &mut app,
-            Request::builder()
-                .method("GET")
-                .uri("/v1/outputs/unsaved")
-                .header(header::AUTHORIZATION, &auth_b)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let list: v1::UnsavedOutputsResponse =
-            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap())
-                .unwrap();
-        assert!(list.outputs.is_empty());
-
-        // Locking the scope causes unscoped `GET /v1/outputs/unsaved` to report 423 vault_locked
-        // rather than silently assuming zero unsaved outputs on locked vaults.
-        let resp = send(
-            &mut app,
-            Request::builder()
-                .method("POST")
-                .uri(format!("/v1/vault-scopes/{scope_id}/lock"))
-                .header(header::AUTHORIZATION, &auth_a)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let resp = send(
-            &mut app,
-            Request::builder()
-                .method("GET")
-                .uri("/v1/outputs/unsaved")
-                .header(header::AUTHORIZATION, &auth_a)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::LOCKED);
+        assert!(unsaved().is_empty());
     }
 
     /// Regression for `cl-1430`:

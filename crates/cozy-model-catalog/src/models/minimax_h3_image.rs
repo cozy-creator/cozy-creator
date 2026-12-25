@@ -3,7 +3,7 @@
 use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
-    EDIT_FRAME_TYPE_JSON, EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON,
+    EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON,
     OPT_FLOAT_TYPE_JSON, quantize_entrypoint, weights_output,
 };
 
@@ -112,10 +112,9 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
 ];
 
 const H3_IMAGE_PE_INCLUDE: &[&str] = &[
-    "model.model.language_model.layers.*.linear_attn.in_proj_[qz]*.weight",
-    "model.model.language_model.layers.*.linear_attn.out_proj.weight",
-    "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight",
-    "model.model.language_model.layers.*.mlp.*_proj.weight",
+    "model.blk.*.attn_[qkvog]*.weight",
+    "model.blk.*.ssm_out.weight",
+    "model.blk.*.ffn_[gud]*.weight",
 ];
 
 const H3_IMAGE_DIT_INCLUDE: &[&str] = &[
@@ -143,7 +142,7 @@ const fn h3_image_pe_recipe(
         component_use: &[("ask", &["model"]), ("expand", &["model"]), ("residuals", &["model"])],
         plan: QuantizePlanSpec {
             kind: "quantization", encoding: "ggml.q8_0", components: &["model"],
-            include: H3_IMAGE_PE_INCLUDE, exclude: GGML_DEFAULT_EXCLUDES, encodings,
+            include: H3_IMAGE_PE_INCLUDE, exclude: &[], encodings,
             output_precision: Some("preserve"), hook: None,
         },
     }
@@ -166,7 +165,7 @@ const fn h3_image_dit_recipe(
 
 const RECIPES: &[RecipeSpec] = &[
     h3_image_pe_recipe("expander_q8_0", "q8_0", "EXPANDER_Q8_0", "sha256:3a9434f0ef680e7c4b3ff5774d885292137bc1b9ad7aaf126e22227147ff05d9", &[]),
-    h3_image_pe_recipe("expander_q4_k", "q4_k", "EXPANDER_Q4_K", "sha256:a5716e2d88870c425238cd2b42245976924049757f7f0106b7d9a9128a8c4700", &[("model.model.language_model.layers.*.mlp.*", "ggml.q4_k")]),
+    h3_image_pe_recipe("expander_q4_k", "q4_k", "EXPANDER_Q4_K", "sha256:a5716e2d88870c425238cd2b42245976924049757f7f0106b7d9a9128a8c4700", &[("model.blk.*.ffn_*", "ggml.q4_k")]),
     h3_image_dit_recipe("int8", "int8", "INT8", "sha256:73bdfd546d21e3a31b41cc19303128a8dc2d6f4a46b11b62ab5167929c06db81", &[]),
     h3_image_dit_recipe("nvfp4", "nvfp4", "NVFP4", "sha256:70f67e244d9be510f0473e289a7ee23274e3332482eecf3f0b014032be2ec99b", &[("transformer.transformer_blocks.*", "nvfp4")]),
 ];

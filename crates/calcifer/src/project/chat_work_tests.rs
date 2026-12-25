@@ -238,11 +238,10 @@ fn a_restart_goes_on_after_the_last_call_done() {
     });
 }
 
-/// Its folder is moved by hand while the calls of an answer are done, no run going: they're done where it was opened, so it's refused in
-/// its new place, as during a render. While a person's yes is waited for nothing is: a copy opens and asks nothing, and moved, it opens and
-/// still asks.
+/// Its folder is moved by hand while the calls of an answer are done, no run going: the next ones are done in its new place, and none twice.
+/// While a person's yes is waited for, a copy opens and asks nothing, and moved, it opens and still asks.
 #[test]
-fn a_project_moved_as_its_chat_works_is_put_back() {
+fn a_project_moved_as_its_chat_works_goes_on_there() {
     deep(async {
         let mut chat = Chat::new().await;
         super::bind_calcifer(chat.root.path()).unwrap();
@@ -255,12 +254,11 @@ fn a_project_moved_as_its_chat_works_is_put_back() {
         ]);
         assert!(chat_work::step(&chat.api, &chat.project, &answer).await.unwrap());
         std::fs::rename(&was, &moved).unwrap();
-        let refused = chat.api.projects.open(&chat.api, &moved).map(drop).unwrap_err();
-        assert_eq!((refused.code.as_str(), refused.next.as_slice()), ("project_busy", ["cozy restart".to_owned()].as_slice()));
-        std::fs::rename(&moved, &was).unwrap();
-        chat.project.working.lock().unwrap().clear();
-        chat_work::go_on(&chat.api, &chat.project);
+        chat.project = chat.api.projects.open(&chat.api, &moved).unwrap();
         chat.till(|chat| chat.went_on(&answer)).await;
+        assert!(chat.project.folder.dir.ends_with("elsewhere") && !was.exists());
+        let made: Vec<_> = chat.history().await.entries.into_iter().filter(|entry| entry.by.via == "chat").flat_map(|entry| entry.names).collect();
+        assert_eq!(made, ["note_2", "note_1"]);
         assert_eq!((chat.field("note_1", "text"), chat.field("note_2", "text")), (json!("One"), json!("Two")));
         chat.api.down().await.unwrap();
 
@@ -942,8 +940,8 @@ fn it_stops_when_it_gets_nowhere() {
             assert_eq!(chat.does(if i == 0 { "Look" } else { "" }, &same).await[0].again, again);
         }
         let answer = id_of(3);
-        chat.till(|chat| !chat.turn(&answer).ended.is_empty()).await;
-        assert!(chat.work().is_empty() && !chat.went_on(&answer));
+        chat.till(|chat| !chat.turn(&answer).ended.is_empty() && chat.work().is_empty()).await;
+        assert!(!chat.went_on(&answer));
         assert_eq!(chat.says(json!({"say": "go_on", "answer": answer, "on": []})).await.0, 200);
         chat.till(|chat| chat.went_on(&answer)).await;
         assert_eq!(chat.says(json!({"say": "go_on", "answer": answer, "on": []})).await.0 / 100, 4);
@@ -1554,7 +1552,8 @@ fn a_walk_an_older_build_saved_is_read_whole() {
     ] {
         let walk = super::folder::WalkFile::read(text.into());
         assert!(walk.unread.is_empty() && walk.pending.len() == 1 && walk.walk.asks.len() == 1 && walk.walk.works.values().any(|work| work.waits.is_some()), "{build}");
-        let mut saved: Value = serde_json::from_str(text).unwrap();
+        // `--verify-plan` checked nothing, and is gone (cr-501).
+        let mut saved: Value = serde_json::from_str(&text.replace(r#","verify_plan":true"#, "")).unwrap();
         // Until rc.280 a question named its boxes (`boxes`), not each one's id (`of`), so a no to it holds for that call alone.
         for work in saved["walk"]["works"].as_object_mut().unwrap().values_mut() {
             work["waits"]["for"]["yes"]["wants"].as_object_mut().unwrap().remove("boxes");

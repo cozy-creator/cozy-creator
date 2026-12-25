@@ -69,9 +69,6 @@ pub(crate) struct Config {
     pub gpu_samples: Option<PathBuf>,
     /// Top-level `dev = true`: unhides dev-only config keys and features.
     pub dev: bool,
-    /// Dev-only opt-in (`dev = true` and `machine.cuda_graph_replay_audit = true`): executors audit
-    /// CUDA graph replays.
-    pub cuda_graph_replay_audit: bool,
     /// Whether this local machine serves zero-knowledge encrypted project vault sync (`machine.vault_enabled`).
     /// Always false on ephemeral rentals.
     pub vault_enabled: bool,
@@ -117,7 +114,6 @@ pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -
         warnings: Vec::new(),
         gpu_samples: config.dev.then(|| machine.gpu_samples.clone()).flatten(),
         dev: config.dev,
-        cuda_graph_replay_audit: config.dev && machine.cuda_graph_replay_audit,
         vault_enabled: machine.vault_enabled,
         vault_quota_bytes: machine.vault_quota_bytes,
         encrypt_objects: encrypt_objects(Lifetime::Local, machine),
@@ -139,8 +135,6 @@ pub(crate) fn reread(config: &mut Config) -> io::Result<()> {
     config.display_pace = display_pace(config.mode, &loaded.config.machine);
     config.gpu_samples = loaded.config.dev.then(|| loaded.config.machine.gpu_samples.clone()).flatten();
     config.dev = loaded.config.dev;
-    config.cuda_graph_replay_audit =
-        loaded.config.dev && loaded.config.machine.cuda_graph_replay_audit;
     config.vault_enabled =
         config.grant.lifetime == Lifetime::Local && loaded.config.machine.vault_enabled;
     config.vault_quota_bytes = loaded.config.machine.vault_quota_bytes;
@@ -208,7 +202,6 @@ fn from_loaded(
         warnings,
         gpu_samples: loaded.config.dev.then(|| machine.gpu_samples.clone()).flatten(),
         dev: loaded.config.dev,
-        cuda_graph_replay_audit: loaded.config.dev && machine.cuda_graph_replay_audit,
         vault_enabled: !rental && machine.vault_enabled,
         vault_quota_bytes: machine.vault_quota_bytes,
         encrypt_objects: encrypt_objects(lifetime, machine),
