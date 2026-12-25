@@ -363,7 +363,7 @@ def by_hand(g):
     if g.words.count() == 0: say("  the take that landed isn't shown by itself; picking it"); g.pick(n)
     expect(g.words).to_have_text(t["prompt"]); check("by hand: once it lands, its prompt is under it and its rewrite can be opened", g.toggle.count() == 1 and g.panel.count() == 0, g.f.inner_text()[:600]); g.click(g.toggle); check("by hand: it is the rewrite it was rendered from", t["rewrite"] in g.panel.inner_text(), g.panel.inner_text()[:200]); g.shot("landed-open"); page.keyboard.press("Escape"); g.clean("by hand")
 
-STEPS = os.environ.get("STEPS", "").split()
+STEPS = os.environ.get("STEPS", "").replace("+", " ").split()
 with sync_playwright() as pw:
     g = Page(pw); g.open(); g.project = re.search(r"/v1/projects/([^/?]+)", " ".join(g.page.evaluate("() => performance.getEntriesByType('resource').map((e) => e.name)"))).group(1); say("project:", g.project)
     o = g.fetch("POST", "/v1/packages/install", {"package": "journeys/pic", "version": "0.1.0", "path": str(d / "module.wasm"), "interface_path": str(d / "interface.json")}); check("the package installs", o[0] < 300, o)
