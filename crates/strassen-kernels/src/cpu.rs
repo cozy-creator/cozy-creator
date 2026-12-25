@@ -39,7 +39,7 @@ struct RawGatedMlp {
 struct RawKernels {
     abi_version: u32,
     struct_size: u32,
-    pool_new: unsafe extern "C" fn(i32, *const i32) -> *mut c_void,
+    pool_new: unsafe extern "C" fn(i32) -> *mut c_void,
     pool_free: unsafe extern "C" fn(*mut c_void),
     pool_pause: unsafe extern "C" fn(*mut c_void),
     gated_mlps: unsafe extern "C" fn(*mut c_void, *const RawGatedMlp, u64, *mut c_char, u64) -> i32,
@@ -103,14 +103,10 @@ impl CpuKernels {
         Ok(Some(Arc::new(Self { raw, _lib: lib })))
     }
 
-    /// Threads for [`CpuPool::gated_mlps`], its caller among them. `cpus` names a processor for each.
-    pub fn pool(self: &Arc<Self>, threads: usize, cpus: Option<&[i32]>) -> Result<CpuPool> {
-        if cpus.is_some_and(|c| c.len() != threads) {
-            return Err(Error::Config(format!("{threads} threads need as many processors")));
-        }
-        let count = i32::try_from(threads).unwrap_or(0);
-        // SAFETY: `cpus` is null or holds `threads` numbers, which is checked above.
-        let raw = unsafe { (self.raw.pool_new)(count, cpus.map_or(std::ptr::null(), <[i32]>::as_ptr)) };
+    /// Threads for [`CpuPool::gated_mlps`], its caller among them.
+    pub fn pool(self: &Arc<Self>, threads: usize) -> Result<CpuPool> {
+        // SAFETY: the library refuses a count out of range.
+        let raw = unsafe { (self.raw.pool_new)(i32::try_from(threads).unwrap_or(0)) };
         let raw = NonNull::new(raw).ok_or_else(|| Error::Kernel(format!("no pool of {threads} threads")))?;
         Ok(CpuPool { raw, kernels: Arc::clone(self) })
     }
@@ -199,7 +195,7 @@ mod tests {
     fn the_built_library_computes_and_refuses() {
         let name = if cfg!(windows) { "strassen_kernels_cpu.dll" } else { "libstrassen_kernels_cpu.so" };
         let kernels = CpuKernels::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build/cpu").join(name)).unwrap();
-        let mut pool = kernels.expect("a processor with AVX2").pool(2, None).unwrap();
+        let mut pool = kernels.expect("a processor with AVX2").pool(2).unwrap();
 
         let (dim, hidden) = (64, 96);
         let numbers = |count: usize, step: f32| (0..count).map(|i| (i as f32 * step).sin()).collect::<Vec<f32>>();

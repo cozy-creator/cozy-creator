@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Gated MLPs by ggml-cpu. ggml ends the process when an assertion fails, so everything it would assert is checked here.
+// Gated MLPs by ggml-cpu. ggml ends the process when an assertion fails, so what it asserts about a call is checked here.
+// One stays: a pool whose threads the system refuses to start.
 #include "strassen_kernels_cpu.h"
 
 #include <cstdio>
@@ -34,9 +35,7 @@ const char* refuses(const StrassenCpuMatrix& m, int64_t inputs, int64_t outputs)
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
         case GGML_TYPE_Q4_0:
-        case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
-        case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
@@ -70,16 +69,11 @@ int32_t fail(char* error, uint64_t len, uint64_t at, const char* part, const cha
     return -1;
 }
 
-StrassenCpuPool* pool_new(int32_t threads, const int32_t* cpus) {
+StrassenCpuPool* pool_new(int32_t threads) {
     if (threads < 1 || threads > GGML_MAX_N_THREADS) return nullptr;
     auto params = ggml_threadpool_params_default(threads);
     params.poll = 100;
     params.paused = true;
-    for (int32_t i = 0; cpus && i < threads; i++) {
-        if (cpus[i] < 0 || cpus[i] >= GGML_MAX_N_THREADS) return nullptr;
-        params.cpumask[cpus[i]] = true;
-        params.strict_cpu = true;
-    }
     auto pool = std::unique_ptr<StrassenCpuPool>(new (std::nothrow) StrassenCpuPool);
     if (!pool) return nullptr;
     pool->threads = ggml_threadpool_new(&params);

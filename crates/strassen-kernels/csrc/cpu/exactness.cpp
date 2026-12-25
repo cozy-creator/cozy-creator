@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// ggml rounds a product's input to 8 bits, in blocks that share one scale: 256 numbers with a 32-bit scale for K weights
-// on a processor (Q8_K), 32 with a 16-bit scale for Q8_0 weights and for everything on the card (Q8_0, Q8_1). The library
-// may differ from exact results (64-bit sums) by that rounding and by nothing else. Printed beside it: the card's
-// rounding, and what packing the weights costs.
+// ggml rounds a product's input: for K weights on a processor to 8 bits in blocks of 256 numbers that share a 32-bit scale
+// (Q8_K), for the other packed weights and for everything on the card in blocks of 32 with a 16-bit scale (Q8_0, Q8_1), and
+// for BF16 weights to BF16. The library may differ from exact results (64-bit sums) by that rounding and
+// by nothing else. Printed beside it: the card's rounding, and what packing the weights costs.
 #include "strassen_kernels_cpu.h"
 
 #include <algorithm>
@@ -46,7 +46,11 @@ struct Matrix {
     }
 };
 
-static Row rounded(Row x, size_t block) {
+static Row rounded(Row x, ggml_type to) {
+    if (to == GGML_TYPE_BF16) {
+        for (double& v : x) v = ggml_bf16_to_fp32(ggml_fp32_to_bf16(static_cast<float>(v)));
+    }
+    const size_t block = to == GGML_TYPE_Q8_K ? 256 : to == GGML_TYPE_Q8_0 ? 32 : 0;
     for (size_t at = 0; block && at < x.size(); at += block) {
         const size_t end = std::min(at + block, x.size());
         double most = 0;
@@ -60,12 +64,12 @@ static Row rounded(Row x, size_t block) {
 
 struct Mlp {
     Matrix gate, up, down;
-    Row through(const Row& x, size_t block, bool unpacked = false) const {
-        const Row in = rounded(x, block);
+    Row through(const Row& x, ggml_type to, bool unpacked = false) const {
+        const Row in = rounded(x, to);
         const Row g = gate.times(in, unpacked);
         Row h = up.times(in, unpacked);
         for (size_t i = 0; i < h.size(); i++) h[i] *= g[i] / (1 + std::exp(-g[i]));
-        return down.times(rounded(h, block), unpacked);
+        return down.times(rounded(h, to), unpacked);
     }
 };
 
@@ -80,43 +84,49 @@ int main() {
     expect(cpu.abi_version == STRASSEN_CPU_ABI_VERSION && cpu.struct_size == sizeof(StrassenCpuKernels), "the table's header");
     std::mt19937 rng(527);
     char why[256] = "";
-    StrassenCpuPool* pool = cpu.pool_new(4, nullptr);
+    StrassenCpuPool* pool = cpu.pool_new(4);
     expect(pool != nullptr, "a pool of 4 threads");
 
     struct Case {
         const char* name;
         int64_t dim, hidden;
-        ggml_type wide, narrow;
-        size_t block;
+        ggml_type wide, narrow, input;
     };
     const Case cases[] = {
-        {"a 27B's MLP, a quarter as wide, Q4_K and Q6_K", 1280, 4352, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 256},
-        {"a Qwen4 expert, Q4_K", 2048, 512, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, 256},
-        {"Q5_K", 1024, 2048, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, 256},
-        {"Q8_0", 1024, 2048, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 32},
-        {"F32", 1024, 2048, GGML_TYPE_F32, GGML_TYPE_F32, 0},
+        {"a 27B's MLP, a quarter as wide, Q4_K and Q6_K", 1280, 4352, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_K},
+        {"a Qwen4 expert, Q4_K", 2048, 512, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_K},
+        {"Q5_K", 1024, 2048, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_K},
+        {"Q8_0", 1024, 2048, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
+        {"Q4_0", 1024, 2048, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0},
+        {"Q5_0", 1024, 2048, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0},
+        {"BF16", 1024, 2048, GGML_TYPE_BF16, GGML_TYPE_BF16, GGML_TYPE_BF16},
+        {"F16", 1024, 2048, GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_F32},
+        {"F32", 1024, 2048, GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32},
     };
     for (const auto& c : cases) {
         const Mlp mlp{Matrix(c.dim, c.hidden, c.wide, rng), Matrix(c.dim, c.hidden, c.wide, rng), Matrix(c.hidden, c.dim, c.narrow, rng)};
         for (const bool outliers : {false, true}) {
-            // One row, then four, in one call, as two MLPs.
-            std::vector<float> x(5 * c.dim), out(5 * c.dim, NAN);
+            // From 8 rows on, K weights take another way through ggml (tiled.cpp).
+            constexpr int64_t kRows[] = {1, 4, 19}, kAll = 24;
+            std::vector<float> x(kAll * c.dim), out(kAll * c.dim, NAN);
             std::normal_distribution<float> dist;
             for (float& v : x) v = dist(rng);
-            for (int64_t row = 0; outliers && row < 5; row++) x[row * c.dim + 7] = x[row * c.dim + c.dim / 2] = 60;
-            StrassenCpuGatedMlp calls[2];
-            for (int i = 0; i < 2; i++) {
-                calls[i] = {mlp.gate.held(), mlp.up.held(), mlp.down.held(), c.dim, c.hidden, i ? 4 : 1,
-                            x.data() + i * c.dim, out.data() + i * c.dim};
+            for (int64_t row = 0; outliers && row < kAll; row++) x[row * c.dim + 7] = x[row * c.dim + c.dim / 2] = 60;
+            std::vector<StrassenCpuGatedMlp> calls;
+            int64_t start = 0;
+            for (const int64_t rows : kRows) {
+                calls.push_back({mlp.gate.held(), mlp.up.held(), mlp.down.held(), c.dim, c.hidden, rows,
+                                 x.data() + start * c.dim, out.data() + start * c.dim});
+                start += rows;
             }
-            const int32_t code = cpu.gated_mlps(pool, calls, 2, why, sizeof why);
+            const int32_t code = cpu.gated_mlps(pool, calls.data(), calls.size(), why, sizeof why);
             if (code) std::printf("%s\n", why);
             expect(code == 0, c.name);
             double size = 0, unexplained = 0, ours = 0, card = 0, packing = 0;
-            for (int64_t row = 0; row < 5; row++) {
+            for (int64_t row = 0; row < kAll; row++) {
                 const Row in(x.begin() + row * c.dim, x.begin() + (row + 1) * c.dim);
-                const Row exact = mlp.through(in, 0), expected = mlp.through(in, c.block), on_card = mlp.through(in, 32);
-                const Row original = mlp.through(in, 0, true);
+                const Row exact = mlp.through(in, GGML_TYPE_F32), expected = mlp.through(in, c.input), on_card = mlp.through(in, GGML_TYPE_Q8_0);
+                const Row original = mlp.through(in, GGML_TYPE_F32, true);
                 for (int64_t i = 0; i < c.dim; i++) {
                     const double got = out[row * c.dim + i];
                     size += exact[i] * exact[i];
@@ -149,6 +159,8 @@ int main() {
     refused(bad, "a weight that's too short");
     bad = good, bad.down.type = 9999;
     refused(bad, "an unknown type");
+    bad = good, bad.gate.type = GGML_TYPE_Q4_1;
+    refused(bad, "Q4_1, which ggml computes less exactly than this file allows");
     bad = good, bad.dim = 250;
     refused(bad, "rows that end within a block");
     bad = good, bad.rows = 0;

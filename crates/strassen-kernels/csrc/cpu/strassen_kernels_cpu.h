@@ -29,8 +29,8 @@ typedef struct StrassenCpuKernels {
     uint32_t abi_version;
     uint32_t struct_size;
 
-    // `threads` counts the caller of `gated_mlps`. `cpus` names one processor for each, or is null.
-    StrassenCpuPool* (*pool_new)(int32_t threads, const int32_t* cpus);
+    // `threads` counts the caller of `gated_mlps`.
+    StrassenCpuPool* (*pool_new)(int32_t threads);
     void (*pool_free)(StrassenCpuPool* pool);
     // Lets the threads sleep until the next call. Before that they spin for a while, since waking up takes longer.
     void (*pool_pause)(StrassenCpuPool* pool);
