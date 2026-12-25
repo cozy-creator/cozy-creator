@@ -1402,7 +1402,7 @@ impl Planning<'_> {
                 }
                 Some(graph::MentionRole::Slot(prefix)) if prompt => {
                     let slot_key = graph::slot_field_key(prefix);
-                    if self.slot_spec(&slot_key).is_some() || raw.ends_with(':') {
+                    if slot_key == "face" || self.slot_spec(&slot_key).is_some() || raw.ends_with(':') {
                         self.told.error(path, format!("<{raw}> is not a valid slot mention; write <{prefix}:name>."));
                         continue;
                     }
@@ -1433,6 +1433,13 @@ impl Planning<'_> {
                             );
                         }
                         _ => {}
+                    }
+                }
+                _ if read.role.is_face() && self.slot_spec("face").is_none() => {
+                    if read.version.is_some() || read.span.is_some()
+                        || self.written.get(read.name).is_none_or(|b| b.get("character").is_none())
+                    {
+                        self.told.error(path, format!("<{mention}> needs a Character or Character.Look."));
                     }
                 }
                 graph::MentionRole::Slot(raw_prefix) => {
