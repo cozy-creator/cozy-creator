@@ -211,12 +211,14 @@ with sync_playwright() as pw:
         """How long a render waits, from its press to its way to Calcifer: with nothing on its way, and right after a file was dropped."""
         tag = os.environ.get("PAGE", "x") + os.environ.get("AGAIN", ""); film = W/"media"/"gb.mp4"
         if not film.exists(): subprocess.run(["ffmpeg", "-v", "error", "-y", "-stream_loop", "3", "-i", str(d/"long.mp4"), "-t", "22", "-c", "copy", str(film)], check=True)
+        g.js("() => { const was = HTMLCanvasElement.prototype.toDataURL; HTMLCanvasElement.prototype.toDataURL = function (...a) { window.__still = Date.now(); return was.apply(this, a) } }")
         make(**{f"{tag}_{x}": f"a {x}" for x in ("lane", "lake", "lamp", "lark")}); print("files", {p: round((d/p).stat().st_size / 1e6, 1) for p in ("drop4k.png", "long.mp4", "gb.mp4")})
         for name, f in (("lane", None), ("lake", "drop4k.png"), ("lamp", "long.mp4"), ("lark", "gb.mp4")):
             name = f"{tag}_{name}"; at = found(name); g.wait(1500); spot = g.spot(); n = len(g.reqs)
             if f: file = fresh(f, tag); t0 = time.time() * 1000; g.drop(spot, file); named()
             else: t0 = time.time() * 1000
             g.p.mouse.dblclick(at["x"], at["y"]); b = g.p.locator("button[aria-label=Render]").first; b.wait_for(timeout=20000); b.click(); t = time.time() * 1000; g.wait(1200); g.shot(f"{kind}-23-{name}-open"); esc(); g.shot(f"{kind}-23-{name}-canvas"); soon(lambda: rendered(n), 240000); r = next((r for r in g.reqs[n:] if r["m"] == "POST" and r["u"].split("?")[0].endswith("/runs")), None); done = next((r for r in g.reqs[n:] if r["m"] == "POST" and r["u"].split("?")[0].endswith("/imports")), None)
+            still = g.js("() => window.__still"); print("PICTURE", tag, f, still and round(still - t0), "ms after the drop")
             print("WAITED", tag, kind, f or "nothing", "pressed", round(t - t0), "ms after the drop; sent", r and round(r["at"] - t), "ms after the press; the file was there", done and round(done["at"] + done.get("ms", 0) - t0), "ms after the drop; its bytes went", [(round(x[0]["at"] - t0), round(x[-1]["at"] + x[-1].get("ms", 0) - t0), len(x)) for x in [[r for r in g.reqs[n:] if r["m"] == "PUT" and "project-files" in r["u"]]] if x], flush=True); g.wait(2500); cancel(name); g.wait(2500)
             if f: (W/f"{kind}-{tag}-{f}").unlink()
     def reloaded_mention():
