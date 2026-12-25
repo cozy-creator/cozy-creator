@@ -2399,8 +2399,7 @@ impl Core {
             shared_slab_bytes: run.spec.shared_slab_bytes,
             preferred_gpus: run.spec.preferred_gpus.clone(),
             total_steps: run.spec.total_steps.map(|t| t.min(u64::from(u32::MAX)) as u32),
-            est_attach_warm_ms: self.join_ms.get(&(run.spec.model_key.clone(), false)).copied(),
-            est_attach_cold_ms: self.join_ms.get(&(run.spec.model_key.clone(), true)).copied(),
+            join_ms: [false, true].map(|cold| self.join_ms.get(&(run.spec.model_key.clone(), cold)).copied()),
             yield_count: run.yield_count,
             skips: 0,
             waiting_comm_init: false,
@@ -2543,8 +2542,7 @@ impl Core {
                 total_steps: Some(p.total_steps).filter(|&t| t > 0).or_else(|| {
                     p.spec.total_steps.map(|t| t.min(u64::from(u32::MAX)) as u32)
                 }),
-                est_attach_warm_ms: None,
-                est_attach_cold_ms: None,
+                join_ms: [None; 2],
                 yield_count: p.yield_count,
                 skips: 0,
                 waiting_comm_init: self.job_already_waiting_comm_init(jid),
@@ -2574,8 +2572,7 @@ impl Core {
                 shared_slab_bytes: e.spec.shared_slab_bytes,
                 preferred_gpus: e.spec.preferred_gpus.clone(),
                 total_steps: e.spec.total_steps.map(|t| t.min(u64::from(u32::MAX)) as u32),
-                est_attach_warm_ms: None,
-                est_attach_cold_ms: None,
+                join_ms: [None; 2],
                 yield_count: 0,
                 skips: e.skips,
                 waiting_comm_init: self.job_already_waiting_comm_init(jid),
@@ -3159,6 +3156,46 @@ mod tests {
         alone_before_a_join(&mut c, 9_000);
         assert_eq!(c.join_ms[&h3], 8_000);
         assert_eq!(alone_before_a_join(&mut c, 9_000), 0);
+    }
+
+    #[test]
+    fn a_join_cost_counts_only_where_it_decides() {
+        let h3 = |cold| ("minimax-h3".to_owned(), cold);
+        // The only idle GPU goes to a render with more left, so it isn't its cost that keeps H3 from it.
+        let mut c = boot(3, PairwiseTopology::NvSwitchFull, 48, 128);
+        c.join_ms.insert(h3(true), 60_000);
+        for (id, model) in [(1, "img"), (2, "minimax-h3"), (3, "wan")] {
+            let mut render = job(id, JobPriority::Normal, model, vec![1]);
+            (render.preferred_gpus, render.total_steps, render.workload_tokens) = (vec![gpu(id as u32 - 1)], Some(40), 60_000);
+            assert_eq!(dispatched(&c.apply(Tick(100_000), Event::SubmitJob(render))), vec![JobId(id)]);
+        }
+        for (id, remaining_ms) in [(2, 36_000), (3, 70_000)] {
+            let spec = &mut c.running.get_mut(&JobId(id)).unwrap().spec;
+            (spec.is_gang_capable, spec.allowed_widths) = (true, vec![1, 2]);
+            step(&mut c, 104_000, id, id as u32 - 1, 2_000, remaining_ms);
+        }
+        done(&mut c, 104_001, 1);
+        assert!(c.running[&JobId(3)].yielding_expand_target.is_some());
+        assert_eq!(c.join_ms[&h3(true)], 60_000);
+
+        // Of two GPUs to join, only GPU 0 has the model loaded: that's a join that loads, whatever one without loading cost.
+        let mut c = boot(4, PairwiseTopology::NvSwitchFull, 48, 256);
+        warm(&mut c, 0, "minimax-h3", 40);
+        c.join_ms.insert(h3(false), 60_000);
+        for id in [1, 2] {
+            let mut other = job(id, JobPriority::Normal, "img", vec![1]);
+            other.preferred_gpus = vec![gpu(id as u32 - 1)];
+            let _ = c.apply(Tick(100_000), Event::SubmitJob(other));
+        }
+        let mut render = job(3, JobPriority::Normal, "minimax-h3", vec![2, 4]);
+        (render.total_steps, render.workload_tokens) = (Some(20), 60_000);
+        let cmds = c.apply(Tick(100_000), Event::SubmitJob(render));
+        let _ = finish_comm(&mut c, 100_001, &cmds);
+        assert_eq!(c.running[&JobId(3)].gang_gpus, vec![gpu(2), gpu(3)]);
+        step(&mut c, 104_000, 3, 2, 2_000, 36_000);
+        done(&mut c, 104_001, 1);
+        done(&mut c, 104_002, 2);
+        assert!(c.running[&JobId(3)].yielding_expand_target.is_some());
     }
 
     #[test]
