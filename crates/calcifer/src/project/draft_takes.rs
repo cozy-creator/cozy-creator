@@ -44,8 +44,15 @@ fn rows(conn: &Connection, held: Option<&str>) -> store::Result<BTreeMap<String,
     let mut found: BTreeMap<String, Vec<Draft>> = BTreeMap::new();
     let mut read = statement.query([held])?;
     while let Some(row) = read.next()? {
-        let Ok((tool, fields)) = serde_json::from_str(&row.get::<_, String>(5)?) else { continue };
-        let draft = Draft { id: row.get(1)?, number: row.get(2)?, at_ms: row.get(3)?, active: row.get(4)?, tool, fields };
+        let id: String = row.get(1)?;
+        let (tool, fields) = match serde_json::from_str(&row.get::<_, String>(5)?) {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(draft = %id, "a box's draft can't be read, so it isn't shown: {}", super::unparsed(&error));
+                continue;
+            }
+        };
+        let draft = Draft { id, number: row.get(2)?, at_ms: row.get(3)?, active: row.get(4)?, tool, fields };
         found.entry(row.get(0)?).or_default().push(draft);
     }
     Ok(found)
@@ -144,8 +151,10 @@ pub(super) fn boxes_moved(project: &Project) {
 
 /// What `settle` forgot goes from what's held of an open project.
 pub(super) fn forget(project: &Project) {
+    // Held from before the read: a draft saved meanwhile stays.
+    let mut held = project.draft_takes.lock().expect("drafts lock");
     if let Ok(kept) = read(&project.folder) {
-        project.draft_takes.lock().expect("drafts lock").retain(|held, _| kept.contains_key(held));
+        held.retain(|held, _| kept.contains_key(held));
     }
 }
 

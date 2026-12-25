@@ -213,6 +213,17 @@ export function updateDraftTake(
   return { ...state, drafts }
 }
 
+/**
+ * The active draft says what the box does (`live`), whoever wrote that. If those are another one's words, and not what the active one
+ * was `kept` as, the box went back to that other one (an Undo of the switch): then it's the active one, and this one keeps its own.
+ */
+export function followBox(state: NodeDraftState, live: DraftSeed, kept?: DraftSeed): NodeDraftState {
+  const active = state.drafts.find((draft) => draft.id === state.activeDraftId)
+  if (!active || saysSame(active, live)) return state
+  const back = kept && saysSame(kept, live) ? undefined : state.drafts.find((draft) => saysSame(draft, live))
+  return back ? { ...state, activeDraftId: back.id } : updateDraftTake(state, active.id, live)
+}
+
 /** Selects `draftId` as active if it exists in `state.drafts`. */
 export function selectDraftTake(state: NodeDraftState, draftId: string): NodeDraftState {
   if (state.activeDraftId === draftId) return state

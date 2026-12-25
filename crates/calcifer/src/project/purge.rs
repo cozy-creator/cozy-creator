@@ -214,11 +214,13 @@ fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> Option<i64>
     let home = api.machines.hubs.home();
     let caches = [home.cache_dir().join("clips"), home.root().join("cache").join("clips")];
     let folder = Folder::at(&dir);
+    let next = purge(&folder, now_ms(), &caches);
+    // After it: its writer makes the table of a project no earlier one opened.
     let drafts = draft_takes::settle(&folder, now_ms());
     if let Some(project) = api.projects.open_now(id) {
         draft_takes::forget(&project);
     }
-    match purge(&folder, now_ms(), &caches).and_then(|next| Ok(next.into_iter().chain(drafts?).min())) {
+    match next.and_then(|next| Ok(next.into_iter().chain(drafts?).min())) {
         Ok(next) => next,
         Err(error) => {
             warn!(code = %error.code, "a project's deleted boxes' files stay for now");
