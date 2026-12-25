@@ -451,8 +451,8 @@ impl UnlockedScope {
         f(&state.journal)
     }
 
-    /// Mutates the in-memory SQLite journal and marks it dirty, returning `(result, flush_gen)`
-    /// without performing disk I/O while holding the journal lock.
+    /// Mutates the in-memory SQLite journal, marked dirty if that wrote anything (a step that failed too), returning
+    /// `(result, flush_gen)` without performing disk I/O while holding the journal lock.
     pub(crate) fn with_journal_unflushed<T>(
         &self,
         f: impl FnOnce(&mut Journal) -> io::Result<T>,
@@ -461,10 +461,13 @@ impl UnlockedScope {
         if state.closed {
             return Err(locked_io_error(&self.scope_id));
         }
-        let out = f(&mut state.journal)?;
-        state.dirty = true;
-        state.flush_gen = state.flush_gen.saturating_add(1);
-        Ok((out, state.flush_gen))
+        let before = state.journal.changes();
+        let out = f(&mut state.journal);
+        if state.journal.changes() != before {
+            state.dirty = true;
+            state.flush_gen = state.flush_gen.saturating_add(1);
+        }
+        Ok((out?, state.flush_gen))
     }
 
     /// Coalesced journal mutation for routine non-terminal progress/log/product writes: updates

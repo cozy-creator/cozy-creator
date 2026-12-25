@@ -80,7 +80,7 @@ fn retain_with_hooks(
             engine.bind_native_output_for(run, actor, owner, &crate::stored::encode(&native))
         })?;
         // The signer's own, so a later run of it may name these bytes by their hash, with nothing written.
-        engine.with_journal(|j| j.adopt_object(actor, run, object))?;
+        engine.with_journal_coalesced(|j| j.adopt_object(actor, run, object))?;
         // Journaled, so the next sweep finds them; held from now so nothing evicts them before it.
         engine.root_objects_for(run, &[tree.manifest, object.clone()])?;
     }

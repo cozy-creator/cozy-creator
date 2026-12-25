@@ -966,11 +966,7 @@ async fn submit(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> An
     let actor = caller.actor;
     let carried = std::mem::take(&mut batch.objects);
     let accepted = m.call(move |runs| {
-        // What the batch carries is written first, as its PUT would write it: its runs read it (cl-1172).
-        for object in carried {
-            runs.objects.carried(&actor_id(actor), &object.digest, &object.data)?;
-        }
-        runs.accept(actor, batch.runs)
+        runs.accept_carrying(actor, carried, batch.runs)
     }).await?;
     drop(admitted);
     let runs: Vec<v1::Admitted> = (accepted.into_iter())

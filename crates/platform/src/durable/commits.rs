@@ -20,9 +20,13 @@ pub struct Durable {
     /// Main database path, synced if the WAL was already checkpointed away.
     db: PathBuf,
     committed: AtomicU64,
+    /// Its connection's `total_changes` at the newest number (`committed_at`).
+    changes: AtomicU64,
     /// `(flushed_commit, wal_dir_synced)`: held while flushing, so one flush runs at a time.
     flushed: Mutex<(u64, bool)>,
     syncs: AtomicU64,
+    /// How long the log was as it was last flushed.
+    flushed_bytes: AtomicU64,
 }
 
 impl Durable {
@@ -34,8 +38,10 @@ impl Durable {
             wal: journal.into(),
             db,
             committed: AtomicU64::new(0),
+            changes: AtomicU64::new(0),
             flushed: Mutex::new((0, false)),
             syncs: AtomicU64::new(0),
+            flushed_bytes: AtomicU64::new(0),
         }
     }
 
@@ -69,6 +75,15 @@ impl Durable {
         self.committed.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    /// The newest commit, under the writer lock, its connection having made `changes` in all: numbered now if any came since the last
+    /// number, whoever made them. So a step that wrote nothing waits only for what isn't on disk yet.
+    pub fn committed_at(&self, changes: u64) -> u64 {
+        if self.changes.swap(changes, Ordering::AcqRel) == changes {
+            return self.committed.load(Ordering::Acquire);
+        }
+        self.committed()
+    }
+
     /// Returns once `commit` is on disk: covered by a flush already made, or by one made now of
     /// every commit numbered so far.
     pub fn wait(&self, commit: u64) -> io::Result<()> {
@@ -82,7 +97,9 @@ impl Durable {
         let covers = self.committed.load(Ordering::Acquire);
         match OpenOptions::new().write(true).open(&self.wal) {
             Ok(file) => {
+                let length = file.metadata()?.len();
                 file.sync_data()?;
+                self.flushed_bytes.store(length, Ordering::Release);
                 if !state.1 {
                     if let Some(parent) = self.wal.parent().filter(|p| !p.as_os_str().is_empty()) {
                         sync_dir(parent).map_err(|e| match e {
@@ -97,6 +114,7 @@ impl Durable {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 state.1 = false;
                 OpenOptions::new().write(true).open(&self.db)?.sync_data()?;
+                self.flushed_bytes.store(0, Ordering::Release);
             }
             Err(e) => return Err(e),
         }
@@ -108,6 +126,11 @@ impl Durable {
     /// How many flushes it made.
     pub fn sync_count(&self) -> u64 {
         self.syncs.load(Ordering::Acquire)
+    }
+
+    /// How much of the log a power loss now is sure to leave.
+    pub fn flushed_bytes(&self) -> u64 {
+        self.flushed_bytes.load(Ordering::Acquire)
     }
 
     /// Holds off every flush, as a stalled disk does.

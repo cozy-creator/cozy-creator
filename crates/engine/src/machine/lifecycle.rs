@@ -516,10 +516,10 @@ impl Lifecycle {
             let mut ledger = state.ledger.clone();
             ledger.last_job_ended_ms = ledger.last_job_ended_ms.max(ended_ms);
             ledger.keepalive_streak_start_ms = 0;
-            if let Err(error) = self.save(&ledger) {
-                tracing::warn!("the idle ledger could not record job activity: {error}");
-            } else {
-                state.ledger = ledger;
+            // This computer's machine is never let go for idling: its ledger is kept in memory.
+            match if self.rental { self.save(&ledger) } else { Ok(()) } {
+                Ok(()) => state.ledger = ledger,
+                Err(error) => tracing::warn!("the idle ledger could not record job activity: {error}"),
             }
         }
     }
