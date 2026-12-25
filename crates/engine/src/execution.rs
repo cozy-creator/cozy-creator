@@ -4826,7 +4826,9 @@ mod tests {
         let said: String = fs::read_dir(&logs).unwrap().map(|file| fs::read_to_string(file.unwrap().path()).unwrap()).collect();
         assert!(crate::private_io::records(&storage).err().unwrap().to_string().contains("objects.sqlite3"), "the run that needs them is told all");
         assert!(said.contains("its size: other error") && said.contains("its size: no room in the machine's own folder"), "{said}");
-        assert!(said.contains("a project's records couldn't be opened: "), "{said}");
+        assert!(said.contains("a project's records couldn't be opened: ") && said.contains("(SQLite error "), "{said}");
+        let kept: String = engine.logs(&theirs).unwrap().iter().map(|line| String::from_utf8_lossy(&line.product).into_owned()).collect();
+        assert!(kept.contains(&format!("its size: no room in {}", was.display())), "the run's own history has it all: {kept}");
         assert!(!said.contains(was.parent().unwrap().to_str().unwrap()), "{said}");
     }
 

@@ -174,7 +174,7 @@ pub(crate) fn installs_of(engine: &Arc<crate::execution::Engine>, run: &str) -> 
     (!run.is_empty()).then(|| {
         Box::new(move |install: Option<(&str, &str)>| {
             if let Err(error) = engine.observe_install(&run, install) {
-                tracing::warn!("run {run}: the install it waits on was not shown: {error}");
+                crate::private_io::failed(&engine, &run, "the install it waits on was not shown", &error);
             }
         }) as Installs
     })
@@ -480,7 +480,7 @@ impl Publisher {
             waiting: (!run.is_empty()).then(|| {
                 Box::new(move |reason| {
                     if let Err(error) = engine.waiting(&run, reason) {
-                        tracing::warn!("run {run}: its waiting reason was not shown: {error}");
+                        crate::private_io::failed(&engine, &run, "its waiting reason was not shown", &error);
                     }
                 }) as Box<dyn Fn(Option<String>) + Send + Sync>
             }),
@@ -1291,7 +1291,7 @@ impl Publisher {
                 Err(error) => {
                     tracing::warn!(
                         package = %request.package,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "treating unreadable cached installation as cache miss"
                     );
                     return Ok(None);
@@ -1345,7 +1345,7 @@ impl Publisher {
                 tracing::warn!(
                     package = %request.package,
                     preparation = %id,
-                    %error,
+                    error = crate::private_io::kind(&error),
                     "treating unreadable cached preparation as cache miss"
                 );
                 return Ok(None);
@@ -1359,7 +1359,7 @@ impl Publisher {
                 tracing::warn!(
                     package = %request.package,
                     preparation = %id,
-                    %error,
+                    error = crate::private_io::kind(&error),
                     "treating unreadable cached model plan as cache miss"
                 );
                 return Ok(None);
@@ -1416,7 +1416,7 @@ impl Publisher {
                 Err(error) => {
                     tracing::warn!(
                         package = %request.package,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "treating unreadable cached installation as cache miss"
                     );
                     None

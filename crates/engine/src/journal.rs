@@ -694,7 +694,7 @@ fn readable(rows: Vec<String>) -> Vec<Execution> {
         .filter_map(|row| match decoded_execution(&row) {
             Ok(record) => Some(record),
             Err(error) => {
-                tracing::warn!("journal: skipping an unreadable execution row: {error}");
+                tracing::warn!("journal: skipping an unreadable execution row: {}", crate::private_io::kind(&error));
                 None
             }
         })
@@ -703,46 +703,57 @@ fn readable(rows: Vec<String>) -> Vec<Execution> {
 
 pub(crate) fn db_error(error: impl std::fmt::Display + 'static) -> io::Error {
     use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, DiskFull, FileLockingProtocolFailed, SystemIoFailure};
-    let code = (&error as &dyn std::any::Any).downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code);
-    match code {
-        Some(CannotOpen | DatabaseBusy | DatabaseLocked | DiskFull | FileLockingProtocolFailed | SystemIoFailure) => {
-            let why = match code {
-                Some(DiskFull) => FULL,
-                Some(DatabaseBusy | DatabaseLocked | FileLockingProtocolFailed) => HELD,
-                _ => FAILING,
-            };
-            io::Error::other(Unwritten { said: error.to_string(), why })
-        }
-        _ => io::Error::other(error.to_string()),
-    }
+    let any = &error as &dyn std::any::Any;
+    let sqlite = any.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error);
+    let why = sqlite.and_then(|error| match error.code {
+        DiskFull => Some(FULL),
+        DatabaseBusy | DatabaseLocked | FileLockingProtocolFailed => Some(HELD),
+        CannotOpen | SystemIoFailure => Some(FAILING),
+        _ => None,
+    });
+    let open = (any.downcast_ref::<&'static str>().map(|text| (*text).to_owned()))
+        .or_else(|| sqlite.map(|error| format!("SQLite error {}", error.extended_code)))
+        .or_else(|| any.downcast_ref::<serde_json::Error>().map(|error| format!("unreadable at line {} column {}", error.line(), error.column())))
+        .or_else(|| any.downcast_ref::<io::Error>().and_then(openly));
+    io::Error::other(Unrecorded { said: error.to_string(), why, open })
 }
-/// The journal takes no write now: another program holds it, or its disk is full or failing. The same write may work later.
+/// What the journal or a project's records couldn't do.
 #[derive(Debug)]
-pub(crate) struct Unwritten {
+struct Unrecorded {
     said: String,
-    /// What a run that waits for it waits for, in a person's words.
-    why: &'static str,
+    /// What a run that waits for it waits for, in a person's words: another program holds the records, or their disk is full or
+    /// failing. The same write may work later.
+    why: Option<&'static str>,
+    /// What any log may say of it: a number or words of our own, nothing of a project's.
+    open: Option<String>,
 }
 const HELD: &str = "waiting for another program, which has this machine's records open";
 const FULL: &str = "waiting for room: the disk is full";
 const FAILING: &str = "waiting for the disk, which can't be written to now";
-impl std::fmt::Display for Unwritten {
+impl std::fmt::Display for Unrecorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.said)
     }
 }
-impl std::error::Error for Unwritten {}
+impl std::error::Error for Unrecorded {}
 pub(crate) fn unwritten(error: &io::Error) -> bool {
     waits_for(error).is_some()
 }
 /// What a run waits for whose write was refused with `error`, if the same write may work later.
 pub(crate) fn waits_for(error: &io::Error) -> Option<&'static str> {
-    error.get_ref()?.downcast_ref::<Unwritten>().map(|unwritten| unwritten.why)
+    error.get_ref()?.downcast_ref::<Unrecorded>()?.why
+}
+/// What any log may say of `error` beside its kind.
+pub(crate) fn openly(error: &io::Error) -> Option<String> {
+    match error.raw_os_error() {
+        Some(code) => Some(format!("os error {code}")),
+        None => error.get_ref()?.downcast_ref::<Unrecorded>()?.open.clone(),
+    }
 }
 /// The error of a write that did not reach the journal's file.
 pub(crate) fn not_written(error: &io::Error) -> io::Error {
     let why = if error.kind() == io::ErrorKind::StorageFull { FULL } else { FAILING };
-    io::Error::other(Unwritten { said: error.to_string(), why })
+    io::Error::other(Unrecorded { said: error.to_string(), why: Some(why), open: openly(error) })
 }
 /// Keeps the first error of a pass that goes on past it, naming the run; one that may pass by itself goes before one that won't.
 pub(crate) fn missed(first: &mut Option<io::Error>, id: &str, error: &io::Error) {
@@ -750,13 +761,9 @@ pub(crate) fn missed(first: &mut Option<io::Error>, id: &str, error: &io::Error)
         *first = Some(said_of(format_args!("run {id}"), error));
     }
 }
-/// `error`, said of `what`: [`Unwritten`] still, if it was.
+/// `error`, said of `what`: one that may pass by itself still.
 pub(crate) fn said_of(what: impl std::fmt::Display, error: &io::Error) -> io::Error {
-    let said = format!("{what}: {error}");
-    match waits_for(error) {
-        Some(why) => io::Error::other(Unwritten { said, why }),
-        None => io::Error::other(said),
-    }
+    io::Error::other(Unrecorded { said: format!("{what}: {error}"), why: waits_for(error), open: openly(error) })
 }
 fn encoded(value: &impl Serialize) -> io::Result<String> {
     serde_json::to_string(value).map_err(db_error)
@@ -870,7 +877,7 @@ impl InstallationRows {
                     tracing::warn!(
                         actor = %actor,
                         alias = %alias,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "skipping undecodable cached installation row"
                     );
                     continue;
@@ -1753,7 +1760,7 @@ impl Journal {
                     tracing::warn!(
                         actor = %record.actor,
                         alias = %record.alias,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "overwriting undecodable cached installation row"
                     );
                     true
@@ -2127,7 +2134,7 @@ impl Journal {
                         tracing::warn!(
                             actor = %real,
                             position,
-                            %error,
+                            error = crate::private_io::kind(&error),
                             "skipping undecodable cached warm set row"
                         );
                         continue;
@@ -2153,7 +2160,7 @@ impl Journal {
                         actor = %actor,
                         installation = %installation,
                         preparation = %id,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "skipping undecodable cached preparation row"
                     );
                 }
@@ -2192,7 +2199,7 @@ impl Journal {
                     tracing::warn!(
                         actor = %record.actor,
                         preparation = %record.id,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "overwriting undecodable cached preparation row"
                     );
                 }
@@ -2245,7 +2252,7 @@ impl Journal {
                 tracing::warn!(
                     actor = %actor,
                     owner = %owner,
-                    %error,
+                    error = crate::private_io::kind(&error),
                     "overwriting undecodable cached native output row"
                 );
             }
