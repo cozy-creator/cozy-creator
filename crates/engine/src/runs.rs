@@ -4067,6 +4067,24 @@ mod model_need_tests {
         }).collect()
     }
 
+    /// The same checkpoint with another of its parts chosen is another plan and another memo, however short ago the last run was.
+    #[test]
+    fn a_run_with_another_part_chosen_takes_no_kept_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/qwen4");
+        let held = crate::storage::local(runs.publisher.store(), "local/other").unwrap().unwrap().header;
+        let ask = |parts: &[&str]| {
+            let manifest = Some(stored::Ref { digest: crate::products::unhex(&held.sha256).unwrap(), length: held.length });
+            let components = parts.iter().map(|part| part.to_string()).collect();
+            prepared(&runs, "ask", json!({"prompt": "Hello"}), &[stored::ModelChoice { manifest, components, ..local_choice("model", "", &[]) }]).unwrap().0
+        };
+        let plans = [ask(&[]), ask(&["text_encoder"]), ask(&["ref2va_turbo"])];
+        assert_eq!(plans[0].slots[0].binding.components.len(), 3);
+        assert_eq!([1, 2].map(|n: usize| plans[n].slots[0].binding.components.concat()), ["text_encoder", "ref2va_turbo"]);
+        let memos: BTreeSet<String> = plans.iter().map(|plan| call_memo::models(Some(plan), &[]).to_string()).collect();
+        assert_eq!(memos.len(), plans.len());
+    }
+
     /// The machine stops while its Hub is asked for a LoRA's strength: no later run gets the 1 that stands in for an unread one.
     #[test]
     fn a_strength_the_stop_left_unread_is_read_again() {
