@@ -1802,6 +1802,9 @@ pub trait RequestHost {
         self.on_progress(step, total, message);
     }
 
+    /// See [`Request::count`].
+    fn on_count(&mut self, _done: usize, _total: usize, _unit: &str) {}
+
     fn maybe_yield_step(&mut self, _step_idx: usize, _total_steps: usize) -> AuthorResult<bool> {
         Ok(false)
     }
@@ -2928,6 +2931,12 @@ impl<'r> Request<'r> {
 
     pub fn progress(&mut self, step: usize, total: usize, message: &str) {
         self.host.borrow_mut().on_progress(step, total, message);
+    }
+
+    /// How far a stage is in something other than steps (`unit`: `slices`). It shows as that stage's share; the run's time left is
+    /// never worked out from it.
+    pub fn count(&mut self, done: usize, total: usize, unit: &str) {
+        self.host.borrow_mut().on_count(done, total, unit);
     }
 
     /// Reports a step of a sampling loop. `can_pause`: the loop checks [`Self::check_yield_at_step`] after it. A machine's scheduler asks a run to pause
@@ -6122,6 +6131,7 @@ pub struct SessionRequestHost<'a> {
     stage_cb: Option<StageFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
     step_cb: Option<ProgressFn<'a>>,
+    count_cb: Option<ProgressFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
     text_delta_cb: Option<TextDeltaFn<'a>>,
     logit_filter: Option<Box<dyn LlmLogitFilter + 'a>>,
@@ -6204,6 +6214,7 @@ impl<'a> SessionRequestHost<'a> {
             stage_cb: None,
             progress_cb: None,
             step_cb: None,
+            count_cb: None,
             preview_sink: None,
             text_delta_cb: None,
             logit_filter: None,
@@ -6544,6 +6555,14 @@ impl<'a> SessionRequestHost<'a> {
         F: FnMut(usize, usize, &str) + 'a,
     {
         self.step_cb = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_count_cb<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(usize, usize, &str) + 'a,
+    {
+        self.count_cb = Some(Box::new(f));
         self
     }
 
@@ -8324,6 +8343,12 @@ impl RequestHost for SessionRequestHost<'_> {
     fn on_step(&mut self, step: usize, total: usize, message: &str) {
         if let Some(cb) = self.step_cb.as_mut().or(self.progress_cb.as_mut()) {
             cb(step, total, message);
+        }
+    }
+
+    fn on_count(&mut self, done: usize, total: usize, unit: &str) {
+        if let Some(cb) = self.count_cb.as_mut() {
+            cb(done, total, unit);
         }
     }
 
