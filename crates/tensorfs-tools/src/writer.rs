@@ -1852,14 +1852,12 @@ mod spool_reclaim_tests {
         let dir = tempfile::tempdir().unwrap();
         let (_handle, store) = open_test_store(dir.path());
         let zeros = vec![0; 32 * 1024];
-        for version in [format::HeaderVersion::V1, format::HeaderVersion::V2] {
-            let mut w = Writer::open(&store, None, None).unwrap();
-            write_two_chunk_model(&mut w, version, &zeros, &zeros);
-            w.spool = File::open("/dev/zero").unwrap();
-            let refused = w.commit().expect_err("the disk refused the spool").to_string();
-            assert!(refused.starts_with("sync "), "{refused}");
-            assert!(w.committed().is_none() && !w.dir.exists());
-        }
+        let mut w = Writer::open(&store, None, None).unwrap();
+        write_two_chunk_model(&mut w, &zeros, &zeros);
+        w.spool = File::open("/dev/zero").unwrap();
+        let refused = w.commit().expect_err("the disk refused the spool").to_string();
+        assert!(refused.starts_with("sync "), "{refused}");
+        assert!(w.committed().is_none() && !w.dir.exists());
     }
 
     #[test]
