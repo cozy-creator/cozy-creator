@@ -1,6 +1,6 @@
 """commands.py <cozy> <commands.jsonl>...: does the real build take each command's input? On a machine without a card, so a run is stopped once it fetches weights: its target, fields, models and lanes are settled by then.
 A model checks a value's limits only when it runs, so they are held against what this build says of itself (`--describe`).
-A line: {"from": …, "args": ["run", …], "input": {…}, "bad": true}; `bad` ones have to be refused, or this check says nothing. INPUT, OUT and PICTURE in args stand for paths. `limits` as first argument: only the limits, nothing is run."""
+A line: {"from": …, "args": ["run", …], "input": {…}, "bad": true}; `bad` ones have to be refused, or this check says nothing. INPUT, OUT, PICTURE and PROJECT (a new folder) in args stand for paths, RUN for the last run. What isn't an endpoint's run has to end without an error. `limits` as first argument: only the limits, nothing is run."""
 import json, os, pathlib, re, select, shutil, signal, struct, subprocess, sys, tempfile, time, zlib
 ONLY = sys.argv[1] == "limits"; ARGS = sys.argv[1 + ONLY:]
 COZY, W, MOST = ARGS[0], pathlib.Path(tempfile.mkdtemp()), 60
@@ -65,19 +65,28 @@ def against(target, args, given):
     return bad
 REFUSED = re.compile(r'"error":\{.{0,400}|error\[.{0,300}|"status":"failed".{0,900}|error: .{0,300}', re.S); HERE = re.compile(r"no (GPU|card|accelerator|CUDA|machine)|no_gpu|cuda_unavailable|libcuda", re.I)
 FETCHES = re.compile(r'"stage":"waiting for [^"]* to download"')
-wrong = []; count = 0
+wrong = []; count = 0; last = "RUN"
 if not ONLY: print(cozy("--version")[1].strip()); print(cozy("new", "p", "--unencrypted", "--no-open", most=120)); P = W / "p"
 for f in ARGS[1:]:
     for n, line in enumerate(l for l in open(f) if l.strip()):
-        c = json.loads(line); count += 1; (W / "in.json").write_text(json.dumps(c.get("input") or {})); a = [str(W / "in.json") if x == "INPUT" else str(W / f"out{count}") if x == "OUT" else x.replace("PICTURE", str(W / "picture.png")) for x in c["args"]]
+        c = json.loads(line); count += 1; (W / "in.json").write_text(json.dumps(c.get("input") or {})); a = [str(W / "in.json") if x == "INPUT" else str(W / f"out{count}") if x == "OUT" else str(W / f"p{count}") if x == "PROJECT" else last if x == "RUN" else x.replace("PICTURE", str(W / "picture.png")) for x in c["args"]]
+        if a[0] != "run" or a[1] in ("show", "watch", "wait", "ls"):
+            if ONLY: continue
+            how, out, took = until(a, P, re.compile(r"(?!)")); ok = how in ("exit 0", "still running"); ok or wrong.append(f"{pathlib.Path(f).stem} {n} ({c['from']})")
+            print(f"{'ok ' if ok else 'BAD'} {pathlib.Path(f).stem} {n} {c['from']}: {' '.join(c['args'])}\n    {how}, {took} s\n    " + out.strip()[-(200 if ok else 1500):].replace("\n", "\n    "), flush=True); continue
         if c.get("input") is not None and "--input" not in a: a += ["--input", str(W / "in.json")]
         a += ["--json"] * ("--json" not in a) + ["--on", "local"] * ("--on" not in a); said = against(a[1], a[2:], c.get("input")); how = took = None; out = ""
         if not ONLY:
             how, out, took = until(a, P, FETCHES); m = REFUSED.search(out)
             if m and not HERE.search(m[0]): said.append(m[0][:900])
             elif how == "still running": print("    not settled in time: its last lines follow")
-            for r in set(re.findall(r"run-[0-9a-f]{24}", out)): cozy("run", "cancel", r, cwd=P)
+            for r in set(re.findall(r"run-[0-9a-f]{24}", out)): last = r; print("    cancelled:", cozy("run", "cancel", r, "-y", cwd=P)[1].strip()[:160])
         ok = bool(said) == bool(c.get("bad")) and (ONLY or bool(said) or how != "still running"); ok or wrong.append(f"{pathlib.Path(f).stem} {n} ({c['from']})")
         print(f"{'ok ' if ok else 'BAD'} {pathlib.Path(f).stem} {n} {c['from']}: {' '.join(c['args'])[:200]}\n    {how or 'limits only'}{f', {took} s' if took else ''}" + "".join(f"\n    refused: {s}" for s in said) + ("" if ok or ONLY else "\n    " + "\n    ".join(l[:600] for l in out.strip().splitlines()[-6:])), flush=True)
+J = pathlib.Path(COZY).with_name("cozy-journeys")
+if not ONLY and J.exists():  # #5702's checks start here; without a card they come as far as the first question
+    for e in ("qwen4/ask", "qwen3.5/ask"):
+        COZY, keep = str(J), COZY; how, out, took = until(["chat", "--on", "local", "--function", e, "--check", "1", "--artifacts", str(W / "j")], P, re.compile(r"(?!)")); COZY = keep
+        ok = how == "still running" or "doesn't answer on local" in out; ok or wrong.append(f"cozy-journeys chat, {e}"); print(f"{'ok ' if ok else 'BAD'} cozy-journeys chat, {e}: {how}, {took} s\n    " + out.strip()[-1200:].replace("\n", "\n    "), flush=True)
 print(f"\n{shutil.disk_usage(W).free >> 30} GiB free on the disk")
 print(f"\nRULE: {'no: ' + '; '.join(wrong) if wrong else f'yes, all {count}: every command is taken, every bad one refused'}"); sys.exit(bool(wrong))

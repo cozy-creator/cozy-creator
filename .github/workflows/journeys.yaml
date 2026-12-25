@@ -10,7 +10,7 @@ on:
         type: string
         default: "[]"
       commands:
-        description: "<run>/<artifact>: no build, but every command in cr521/commands once against that build, without a card"
+        description: "<run>/<artifact> [names…]: no build, but the commands in cr521/commands (all, or those files) once against that build, without a card"
         type: string
         default: ""
 permissions:
@@ -31,8 +31,9 @@ jobs:
           ALL: "1"
         run: |
           set -euo pipefail
-          gh run download "${WHAT%%/*}" -R "$GITHUB_REPOSITORY" -n "${WHAT#*/}" -D "$RUNNER_TEMP/b"; chmod +x "$RUNNER_TEMP/b/cozy"
-          python3 -I cr521/commands.py "$RUNNER_TEMP/b/cozy" cr521/commands/*.jsonl
+          read -r at names <<< "$WHAT"; gh run download "${at%%/*}" -R "$GITHUB_REPOSITORY" -n "${at#*/}" -D "$RUNNER_TEMP/b"; chmod +x "$RUNNER_TEMP"/b/*; export PATH="$RUNNER_TEMP/b:$PATH"
+          files=(cr521/commands/controls.jsonl); for n in ${names:-$(ls cr521/commands | grep -v controls | sed 's/\.jsonl$//')}; do files+=("cr521/commands/$n.jsonl"); done
+          python3 -I cr521/commands.py "$RUNNER_TEMP/b/cozy" "${files[@]}"
   build:
     if: inputs.commands == ''
     strategy:
