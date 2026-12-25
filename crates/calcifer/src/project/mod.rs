@@ -1292,6 +1292,9 @@ fn reserve_code(store: &crate::store::Store, id: &str, name: &str, dir: &FsPath,
 /// project is `id`, in `dir`: one the index still has there was deleted and this made in its place, and holds no name.
 fn unique_name(api: &Api, id: &str, dir: &FsPath, wanted: String) -> Result<String, Error> {
     let known = indexed(api)?;
+    // An encrypted project is opened in its view and listed by its folder, locked under a stand-in id (`Store::project_locked`): that row
+    // is its own too.
+    let dir = vault::logical(dir);
     let taken = |name: &str| known.iter().any(|entry| entry.id != id && entry.path != dir && entry.name.eq_ignore_ascii_case(name));
     let names = std::iter::once(wanted.clone()).chain((2..).map(|n| format!("{wanted}_{n}")));
     Ok(names.into_iter().find(|name| !taken(name)).expect("names go on"))

@@ -1059,6 +1059,12 @@ fn a_client_calls_them_too() {
         chat.edits("note", json!({"fields": {"text": "Mine now"}})).await;
         assert_eq!((keyed().await, chat.field("note", "text")), (first, json!("Mine now")));
 
+        // Where the canvas stands is no such write: it's kept, and its answer isn't.
+        let view = json!({"viewport": {"x": 4.0, "y": 2.0, "zoom": 1.0}});
+        let reply = chat.http.patch(format!("{}/view", chat.at)).header("idempotency-key", "view-1").json(&view).send().await.unwrap();
+        assert_eq!(reply.json::<Value>().await.unwrap()["viewport"], view["viewport"]);
+        assert!(chat.project.folder.keyed("view-1").unwrap().is_none() && chat.project.folder.keyed("note-1").unwrap().is_some());
+
         // Its render is its own to start.
         let (status, answer) = chat.calls("render", json!({"names": ["shot_2"], "takes": 2}), None).await;
         assert_eq!((status, &answer["said"], answer["renders"]["board"]["jobs"].as_array().map(Vec::len)), (200, &json!("Rendering shot_2"), Some(2)), "{answer}");
