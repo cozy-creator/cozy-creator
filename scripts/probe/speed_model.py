@@ -5,8 +5,8 @@ MODEL = "cyberdelia/cyberrealistic-xl"; took = {}; H = {}
 subprocess.run(["df", "-h", str(T)])
 for side in ("rc", "mine"): H[side] = Home(f"home-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); H[side].start()
 for r, side in enumerate("rc mine mine rc rc mine".split()):
-    h = H[side]; subprocess.run(["sync"]); t = time.time(); o = h.cozy("model", "install", MODEL, "--on", "local", "--json", timeout=900); s = time.time() - t; size = sum(f.stat().st_size for f in (h.dir / ".cozy").rglob("*") if f.is_file() and "blobs" in f.parts); took.setdefault(side, []).append((round(s, 1), round(size / s / 1e6))); say(side, f"exit {o.code}, {s:.1f} s, {size / 1e9:.2f} GB, {size / s / 1e6:.0f} MB/s", (o.out + o.err)[-200:] if o.code else ""); check(f"{side}: installed", o.code == 0, o)
+    h = H[side]; subprocess.run(["sync"]); t = time.time(); o = h.cozy("model", "install", MODEL, "--on", "local", "--json", timeout=900); s = time.time() - t; size = sum(f.stat().st_size for f in (h.dir / "cache").rglob("*") if f.is_file() and "blobs" in f.parts); took.setdefault(side, []).append((round(s, 1), round(size / s / 1e6))); say(side, f"exit {o.code}, {s:.1f} s, {size / 1e9:.2f} GB, {size / s / 1e6:.0f} MB/s", (o.out + o.err)[-200:] if o.code else ""); check(f"{side}: installed", o.code == 0, o)
     say("  uninstall", h.cozy("model", "uninstall", MODEL, "--on", "local", "--yes").code); shutil.rmtree(T / "x", ignore_errors=True)
-    left = sum(f.stat().st_size for f in (h.dir / ".cozy").rglob("*") if f.is_file() and "blobs" in f.parts); say(f"  left {left / 1e9:.2f} GB")
+    left = sum(f.stat().st_size for f in (h.dir / "cache").rglob("*") if f.is_file() and "blobs" in f.parts); say(f"  left {left / 1e9:.2f} GB")
 for side, v in took.items(): say(side, v)
 finish()

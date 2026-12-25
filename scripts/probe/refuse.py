@@ -47,18 +47,18 @@ def logs(h, words): # what Calcifer and the machine say of it in their logs
 ERR = r"nput/output error|os error 5|not made durable|disk failed|disk refused"
 
 def model(side):
-    h = Home(f"home-model-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); disk = Disk(f"dmodel{side}", h.dir / ".cozy"); h.start(); at = "?"
+    h = Home(f"home-model-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); disk = Disk(f"dmodel{side}", h.dir / "cache"); h.start(); at = "?"
     def install(break_it):
         q = h.popen("model", "install", MODEL, "--on", "local", "--json"); t = time.time(); bad = None; seen = len(lost())
         while q.poll() is None and time.time() - t < 240:
             if break_it and not bad:
-                big = max(walk(h.dir / ".cozy", lambda f: f.name.startswith("partial-") and not f.name.endswith(".held") and f.stat().st_size >= 48 << 20), key=lambda f: f.stat().st_size, default=None)
+                big = max(walk(h.dir / "cache", lambda f: f.name.startswith("partial-") and not f.name.endswith(".held") and f.stat().st_size >= 48 << 20), key=lambda f: f.stat().st_size, default=None)
                 if big:
                     size = big.stat().st_size; at = size * 3 // 4 // (16 << 20) * (16 << 20); bad = places(big, at, at + (64 << 10)); bad and disk.set(bad); say(f"  {big.name[:20]}… of {size} bytes: 64 KB from byte {at} are refused, {time.time() - t:.2f} s in: {bad}")
             time.sleep(0.004)
         q.poll() is None and q.kill(); out, err = q.communicate(); disk.set([]); return q.returncode, (out + err)[-700:].strip(), len(lost()) - seen
     def stored():
-        drop(); blobs = list(walk(h.dir / ".cozy", lambda f: re.fullmatch(r"[0-9a-f]{64}", f.name) and "blobs" in f.parts)); return len(blobs), [f"{f.name[:12]} ({f.stat().st_size} bytes)" for f in blobs if sha(f) != f.name]
+        drop(); blobs = list(walk(h.dir / "cache", lambda f: re.fullmatch(r"[0-9a-f]{64}", f.name) and "blobs" in f.parts)); return len(blobs), [f"{f.name[:12]} ({f.stat().st_size} bytes)" for f in blobs if sha(f) != f.name]
     for n in range(6):
         code, said, refused = install(True); say(f"{side}, model, try {n}: exit {code}; {refused} lines of the kernel on refused writes\n    {said}")
         if refused: break
