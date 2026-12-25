@@ -5771,11 +5771,11 @@ impl Walk {
         let Ok(walk) = self.folder().walk_now() else { return vec![] };
         let dir = self.folder().dir.display().to_string();
         let named = crate::prefetch::named(&self.folder().dir);
-        let (unsent, ends, foreseen, open) = {
+        let (unsent, ends, foreseen, going) = {
             let walker = self.project.walker.lock().expect("walker lock");
             let graph = &walker.graph;
             // One being sent keeps what it was quoted and where it was placed.
-            let open: HashSet<String> = graph.open_jobs().into_iter().map(|id| graph.jobs[id].key.clone()).collect();
+            let going: HashSet<String> = (graph.open_jobs().into_iter()).filter(|&id| graph.jobs[id].state == walker::State::Going).map(|id| graph.jobs[id].key.clone()).collect();
             let ready: HashSet<usize> = graph.ready(usize::MAX).into_iter().collect();
             let unsent: Vec<Unsent> = (graph.open_jobs().into_iter())
                 .filter(|&id| graph.jobs[id].state == walker::State::Waiting)
@@ -5800,11 +5800,12 @@ impl Walk {
             let ends: HashMap<usize, Option<i64>> = (unsent.iter().flat_map(|unsent| unsent.needs.iter().copied()))
                 .filter_map(|need| Some((need, walker.sent.get(&graph.jobs[need].key)?.finish_at_ms)))
                 .collect();
-            (unsent, ends, walker.foreseen.clone(), open)
+            (unsent, ends, walker.foreseen.clone(), going)
         };
         if unsent.is_empty() {
             return vec![];
         }
+        let kept = |key: &String| going.contains(key) || unsent.iter().any(|unsent| unsent.key == *key);
         // What each asks of a machine, read once, in the walk's work: a ready job's from its package now, a waiting one's statically.
         // None is read on this turn, which would hold every job, landing and arrival of the walk while one read waits (xs-199).
         let (known, foresee): (HashSet<String>, HashSet<String>) = {
@@ -5820,7 +5821,7 @@ impl Walk {
         let quotables = {
             let mut walker = self.project.walker.lock().expect("walker lock");
             let pending: HashSet<&str> = walk.pending.iter().map(|(key, pending)| pending.job_of(key)).collect();
-            walker.quotables.retain(|key, _| pending.contains(key.as_str()) || open.contains(key));
+            walker.quotables.retain(|key, _| pending.contains(key.as_str()) || kept(key));
             walker.quotables.clone()
         };
         let jobs: Vec<(usize, placement::Job)> = (unsent.iter().enumerate())
@@ -6013,7 +6014,7 @@ impl Walk {
                 unplanned(&mut walker, &dir, &unsent.key, why);
             }
         }
-        walker.placed.retain(|key, _| open.contains(key));
+        walker.placed.retain(|key, _| kept(key));
         walker.unplanned.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.foreseen.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.starts.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));

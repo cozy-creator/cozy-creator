@@ -6,12 +6,14 @@ use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Value, json};
 
 use super::{Placed, Project, Walk, apply, folder::{self, File, Files, Version}, migrate_tests::build_test_api, plain_tests::deep, vault::locking_tests::{TestVault, VAULT_TEST_SERIAL, open_test_vault}};
-use crate::{api::Api, placement, store::{Endpoint, MachineRow, RunJournal as _, Trust}};
+use crate::{api::Api, placement, store::{Endpoint, MachineRow, RunFilter, RunJournal as _, Trust}};
 
 const MIB: u64 = 1 << 20;
 const TOOL: &str = "minimax-h3/generate";
 /// Of 100 MiB of zeros.
 const ZEROS: &str = "20492a4d0d84f8beb1767f6616229f85d44c2827b64bdbfb260ee12fa1109e0e";
+/// Of 8 MiB of zeros.
+const ZEROS_8: &str = "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74";
 
 /// An encrypted project, and a rental called rental that has `room` for one run's files.
 fn stage(root: &std::path::Path, room: u64) -> (Arc<Api>, Arc<Project>, TestVault) {
@@ -133,5 +135,52 @@ fn a_render_its_files_are_too_large_for_waits_unsent() {
             assert!(fits || api.projects.store(&api, &project.id).await.unwrap().runs(&Default::default()).unwrap().0.is_empty());
             api.down().await.unwrap();
         }
+    });
+}
+
+/// With 64 waiting ahead of it, one that turns out to need more isn't planned again: it's sent, for its machine to refuse, and doesn't get
+/// its turn again and again.
+#[test]
+fn a_render_behind_those_that_are_planned_has_its_turn_once_more() {
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _vault) = stage(root.path(), 1028 * MIB);
+        let shot = |rewriter: &str, words: &str| json!({TOOL: {"prompt": format!("<Performer> {words}.")}, "rewriter": rewriter});
+        let mut nodes = json!({"Performer": {"kind": "image"}, "first": shot("qwen4", "sits down"), "last": shot("qwen4", "stands up")});
+        let held: Vec<String> = (1..64).map(|n| format!("shot{n}")).collect();
+        held.iter().for_each(|name| nodes[name] = shot("off", "turns to the camera"));
+        let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": nodes}).to_string()))).await.unwrap().0;
+        assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+        made(&project, "Performer", "image", ZEROS_8, 8 * MIB, true);
+        let render = async |names: &[String]| {
+            let ask = serde_json::from_value(json!({"names": names, "on": ["rental"]})).unwrap();
+            super::render(&api, &project.id, ask).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        };
+        let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+            let waited = async { while !is() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(60), waited).await.unwrap_or_else(|_| panic!("never: {what}"));
+        };
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let rewrites = || store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("prompt-enhancer")).collect::<Vec<_>>();
+        let waiting = |count: usize| project.walker.lock().unwrap().unable.len() == count;
+        // The first and the last are quoted and placed, and wait for their rewrite; those between wait for a machine with more room.
+        render(&["first".into()]).await;
+        until("the first is rewritten", &|| rewrites().len() == 1).await;
+        render(&held).await;
+        until("63 wait", &|| waiting(63)).await;
+        render(&["last".into()]).await;
+        until("the last is rewritten", &|| rewrites().len() == 2).await;
+        let mut asked = rewrites();
+        asked.sort_by_key(|run| run.number);
+        for (run, done) in asked.iter().zip([&(|| waiting(64)) as &(dyn Fn() -> bool + Sync), &|| project.folder.walk_now().unwrap().pending.values().any(|pending| pending.run > 0)]) {
+            let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
+            store.place(run.id.as_str(), "rental").unwrap();
+            store.mark_sent(run.id.as_str(), "rental").unwrap();
+            store.accept(run.id.as_str(), "rental", &running).unwrap();
+            api.calcifer.ended_here(&run.id, Ok(json!({"text": format!("The rewriter's words, {}.", run.number)})));
+            until("a rewritten one is held or sent", done).await;
+        }
+        api.down().await.unwrap();
     });
 }
