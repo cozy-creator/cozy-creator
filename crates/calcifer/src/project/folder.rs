@@ -908,6 +908,9 @@ pub(crate) struct Take {
     /// The destination of a generated Character take, independent of later edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
+    /// Render the selected edit by stable span ID, keeping the source outside the interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_span: Option<String>,
     /// Explicit seed override for this take (`cozy render --seed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
