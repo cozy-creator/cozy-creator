@@ -305,6 +305,9 @@ pub(crate) struct Execution {
     /// The bytes one GPU must have available for it, known once a worker refused it for less.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_vram: Option<u64>,
+    /// What that worker said.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vram_refusal: String,
     /// Its size by its function's own variables (`estimate.size`, cl-1286), as its plan read its request: what its time here is kept
     /// under (`timed`) and its measurements say. None: it declares none, and its input is guessed (`JobSize::of`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,14 +347,14 @@ impl CallMemo {
 }
 
 impl Execution {
-    /// A worker refused it for want of GPU memory: it waits again, for a GPU that has `needs` bytes for it.
-    pub(crate) fn wait_for_vram(&mut self, needs: u64) -> io::Result<()> {
+    /// A worker refused it for want of GPU memory, as `said`: it waits again, for a GPU that has `needs` bytes for it.
+    pub(crate) fn wait_for_vram(&mut self, needs: u64, said: &str) -> io::Result<()> {
         if !matches!(self.state, State::Starting | State::Running) || self.pending_completion.is_some() {
             return Err(db_error("only an active attempt without an outcome waits again"));
         }
         (self.process, self.executor) = (None, None);
         (self.running_revision, self.started_at_ms) = (0, 0);
-        self.needs_vram = Some(needs);
+        (self.needs_vram, self.vram_refusal) = (Some(needs), said.to_owned());
         self.state = if self.cancel_actor.is_some() { State::Canceled } else { State::Queued };
         Ok(())
     }
@@ -3442,6 +3445,7 @@ fn insert(
         fetched: None,
         needs: None,
         needs_vram: None,
+        vram_refusal: String::new(),
         size: None,
         executor: None,
         result: None,
@@ -4255,8 +4259,8 @@ impl Journal {
     }
 
     /// See [`Execution::wait_for_vram`].
-    pub(crate) fn wait_for_vram(&mut self, id: &str, needs: u64) -> io::Result<Execution> {
-        self.update(id, |record| record.wait_for_vram(needs).map(|()| true))
+    pub(crate) fn wait_for_vram(&mut self, id: &str, needs: u64, said: &str) -> io::Result<Execution> {
+        self.update(id, |record| record.wait_for_vram(needs, said).map(|()| true))
     }
 
     /// The GPUs root `id` took as its first call bound its lane (cl-1187): what its later calls and its time count.
@@ -5055,6 +5059,7 @@ mod tests {
             fetched: None,
             needs: None,
             needs_vram: None,
+            vram_refusal: String::new(),
             size: None,
             executor: Some(ExecutorFacts::observed(1, "1".into(), "1".into()).with_memory_limit(cap)),
             result: None,
@@ -5134,6 +5139,7 @@ mod tests {
             fetched: None,
             needs: None,
             needs_vram: None,
+            vram_refusal: String::new(),
             size: None,
             executor: None,
             result: None,

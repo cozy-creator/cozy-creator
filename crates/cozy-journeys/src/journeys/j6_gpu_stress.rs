@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::{
     harness::{
         CozyRunner, DurableRenderObservation, GpuLimitGuard, HarnessConfig, JourneyError,
-        ScratchProject, random_hex, validate_durable_render_idempotency, validate_run_varena_fills,
+        ScratchProject, parse_last_json, random_hex, validate_durable_render_idempotency, validate_run_varena_fills,
     },
     journeys::{fetch_run_full, require_gpu_machine, resolve_take_details, run_record},
     media::{VideoVerifyOptions, verify_image, verify_mp4},
@@ -1133,10 +1133,11 @@ fn edits_at_card_sizes(
             args.extend(["megapixels=4", "turbo:=true", "seed=612", "--json", "-y"]);
             let label = format!("{label} at {limit}");
             if !fits {
-                let refused = runner.run_raw(&label, &args, &scratch.path)?;
-                let said = format!("{}{}", refused.stdout, refused.stderr);
-                if refused.exit_code == 0 || !said.contains("smaller references") {
-                    return Err(JourneyError::Assertion(format!("{label} doesn't fit and has to say what would: {said}")));
+                let refused = runner.run_expect_fail(&label, &args, &scratch.path)?;
+                let ended = parse_last_json(&refused.stdout)?;
+                let why = run_record(&ended).pointer("/reason/message").and_then(Value::as_str).unwrap_or_default();
+                if !why.contains("smaller references") {
+                    return Err(JourneyError::Assertion(format!("{label} doesn't fit and has to say what would: {ended}")));
                 }
                 done.push(json!({"run": label, "refused": true}));
                 continue;

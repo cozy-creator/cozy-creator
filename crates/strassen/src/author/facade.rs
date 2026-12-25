@@ -8490,6 +8490,8 @@ mod step_sync_tests {
         inner: SessionRequestHost<'a>,
         /// How many inputs each step reads where they lie.
         in_place: Vec<usize>,
+        /// How many outputs leave the working memory early.
+        leaving: Vec<usize>,
     }
 
     impl RequestHost for OnCardHost<'_> {
@@ -8498,6 +8500,7 @@ mod step_sync_tests {
         }
         fn run_graph_handles(&mut self, graph: &OpGraph, inputs: &[u64]) -> AuthorResult<Vec<HandleRecord>> {
             self.in_place.push(graph.in_place.len());
+            self.leaving.push(graph.leaving.len());
             // The CPU reads copies only.
             self.inner.run_graph_handles(&graph.clone().with_in_place(BTreeSet::new()), inputs)
         }
@@ -8549,6 +8552,28 @@ mod step_sync_tests {
     }
 
     #[test]
+    fn a_passs_large_outputs_leave_when_later_steps_read_them() {
+        // Two of 256 MiB, and two of half that. The last output is small, and nothing reads it.
+        for (row, left) in [(1 << 26, 2), (1 << 25, 0)] {
+            let resolver = MemoryWeightResolver::new();
+            let mut session = test_session();
+            let inner = SessionRequestHost::new(&mut session).with_resolver(&resolver);
+            let mut host = OnCardHost { inner, in_place: Vec::new(), leaving: Vec::new() };
+            with_request(&mut host, |req| {
+                let x = req.zeros(TensorDesc::contiguous([1, row], DType::F32))?;
+                block_on(req.compute_many(&x, |o, x| {
+                    let key = o.reshape(x, [row, 1])?;
+                    let value = o.reshape(key, [1, row])?;
+                    Ok(vec![key, value, o.slice(value, 1, 0, 4)?])
+                }))
+                .map(|made| assert_eq!(made.len(), 3))
+            })
+            .unwrap();
+            assert_eq!(host.leaving, [left]);
+        }
+    }
+
+    #[test]
     fn a_steps_large_inputs_are_read_where_they_lie_while_theyre_on_the_card() {
         const STEPS: usize = 3;
         let base = || {
@@ -8566,6 +8591,7 @@ mod step_sync_tests {
                 let mut host = OnCardHost {
                     inner: SessionRequestHost::new(&mut session).with_resolver(&resolver),
                     in_place: Vec::new(),
+                    leaving: Vec::new(),
                 };
                 with_request(&mut host, |req| {
                     let f32s = |n| TensorDesc::contiguous([1, n], DType::F32);

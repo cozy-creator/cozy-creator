@@ -397,10 +397,11 @@ pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightMani
 }
 
 /// The least that [`forward_prefix`] over `prefix` tokens and [`forward_step`] over `target` take beside weights: all keys
-/// and values, and the values of one block.
+/// and values, and what one block's MLP holds as it multiplies its gate. INT8 weights take 1.5 rows more, but nobody has
+/// chosen the weights yet.
 pub fn least_bytes(prefix: usize, target: usize, cfg: &QwenImage2Config) -> u64 {
     let row = 2 * cfg.hidden_dim() as usize;
-    (2 * cfg.num_layers * row * prefix + 11 * row * prefix.max(target)) as u64
+    (2 * cfg.num_layers * row * prefix + 10 * row * prefix.max(target)) as u64
 }
 
 #[cfg(test)]
@@ -415,12 +416,13 @@ mod tests {
     use super::*;
     use crate::{QwenImage2Model, build_joint_layout};
 
-    struct Int8Blocks(BTreeMap<String, Vec<usize>>);
+    /// The model's weights, with the blocks' linear layers in one encoding.
+    struct Blocks(BTreeMap<String, Vec<usize>>, WeightEncoding);
 
-    impl WeightResolver for Int8Blocks {
+    impl WeightResolver for Blocks {
         fn resolve(&self, _slot: &str, key: &str) -> AuthorResult<WeightMeta> {
-            let int8 = is_quantizable_block_linear(key);
-            WeightMeta::from_shape(self.0[key].clone(), if int8 { WeightEncoding::Int8 } else { WeightEncoding::Bf16 })
+            let encoding = if is_quantizable_block_linear(key) { self.1 } else { WeightEncoding::Bf16 };
+            WeightMeta::from_shape(self.0[key].clone(), encoding)
         }
 
         fn contains(&self, _slot: &str, key: &str) -> bool {
@@ -443,7 +445,10 @@ mod tests {
             OpKind::Linear { .. } => graph.value_desc(node.inputs[0]).unwrap().numel().unwrap() as u64,
             _ => 0,
         };
-        resolve_workspaces(graph, &mut choices, |node, _| Ok(quantized(node))).unwrap();
+        resolve_workspaces(graph, &mut choices, |node, choice| {
+            Ok(if choice.kernel_id == "gemm_int8_mma" { quantized(node) } else { 0 })
+        })
+        .unwrap();
         let ladder = plan_residency_ladder(graph, &allocate_arena(graph, &choices).unwrap(), &budget).unwrap();
         for plan in &ladder.plans {
             verify_schedule(graph, plan).unwrap();
@@ -454,10 +459,11 @@ mod tests {
     }
 
     /// The pass over a prompt with references, one step, and the bytes of the references' keys and values.
-    fn graphs(megapixels: u32, references: usize) -> (OpGraph, OpGraph, u64, u64) {
+    fn graphs(blocks: WeightEncoding, megapixels: u32, references: usize) -> (OpGraph, OpGraph, u64, u64) {
         let cfg = QwenImage2Config::base_21();
         let shapes = QwenImage2Model::base_21().expected_tensors().into_iter();
-        let weights = Int8Blocks(shapes.map(|t| (t.key, t.shape.iter().map(|&n| n as usize).collect())).collect());
+        let shapes = shapes.map(|t| (t.key, t.shape.iter().map(|&n| n as usize).collect()));
+        let weights = Blocks(shapes.collect(), blocks);
         let side = (f64::from(megapixels << 20).sqrt() / 32.0).round() as u32 * 2;
         let grids: Vec<(u32, u32)> = (0..references).map(|i| if i == 0 { (side, side) } else { (64, 64) }).collect();
         // Four tokens of a picture take one place in the text.
@@ -508,16 +514,16 @@ mod tests {
     fn a_references_keys_and_values_are_held_once() {
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         println!("GiB a card must have free: the pass over the references, and a step");
-        for references in 1..=4 {
-            for megapixels in [1, 2, 4, 16] {
-                let (pass, step, kv, least) = graphs(megapixels, references);
+        for blocks in [WeightEncoding::Int8, WeightEncoding::Bf16] {
+            for (references, megapixels) in (1..=4).flat_map(|n| [1, 2, 4, 16].map(|mp| (n, mp))) {
+                let (pass, step, kv, least) = graphs(blocks, megapixels, references);
                 let ((pass_twice, _), (step_twice, _)) = (need(&pass, kv), need(&step, kv));
                 let made: BTreeSet<_> = pass.outputs.iter().copied().collect();
                 let read: BTreeSet<_> = step.inputs[4..].iter().copied().collect();
                 let ((pass, weights), (step, _)) = (need(&pass.with_leaving(made), kv), need(&step.with_in_place(read), kv));
                 let least = least + weights;
                 println!(
-                    "{references} references at {megapixels} MP: held twice {:.2} and {:.2}, once {:.2} and {:.2}; keys and values {:.2}, the check asks for {:.2}",
+                    "{blocks:?}, {references} references at {megapixels} MP: held twice {:.2} and {:.2}, once {:.2} and {:.2}; keys and values {:.2}, the check asks for {:.2}",
                     gib(pass_twice), gib(step_twice), gib(pass), gib(step), gib(kv), gib(least),
                 );
                 // But for a block's own.

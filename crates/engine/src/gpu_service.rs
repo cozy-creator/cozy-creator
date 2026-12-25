@@ -4816,11 +4816,11 @@ impl Pool {
                 }
                 // Its machine stops: it stays in line, and the next start prepares it again.
                 Err(_) if root && pool.stopping() => {}
-                Err(reason) => {
+                Err(mut reason) => {
                     let _ = crate::sealed_vault::within_optional_scope(scope, || {
-                        if engine_cb
-                            .get(&run_id)
-                            .is_ok_and(|rec| !rec.state.terminal() && rec.cancel_actor.is_none())
+                        if let Ok(rec) = engine_cb.get(&run_id)
+                            && !rec.state.terminal()
+                            && rec.cancel_actor.is_none()
                         {
                             let code = if reason.contains("worker initialization failed") {
                                 let stderr_tail = pool
@@ -4842,6 +4842,9 @@ impl Pool {
                             } else if reason.contains("insufficient host RAM") {
                                 "insufficient_host_ram"
                             } else if reason.contains("insufficient GPU memory") {
+                                if !rec.vram_refusal.is_empty() {
+                                    reason = format!("{reason}. {}", rec.vram_refusal);
+                                }
                                 "device_out_of_memory"
                             } else {
                                 "scheduler_failed"
@@ -4951,7 +4954,7 @@ impl Pool {
         engine.drop_scratch(id);
         if let Some(short) = result.as_ref().err().and_then(|err| err.get_ref()?.downcast_ref::<ShortOfVram>()) {
             let _ = engine.append_log(id, "info", &format!("back in line until a GPU has more memory free: {short}"));
-            engine.wait_for_vram(id, short.needs)?;
+            engine.wait_for_vram(id, short.needs, &short.detail)?;
             return Ok(None);
         }
         // Its machine's stop ended it before it computed anything: the next start runs it.
@@ -10707,7 +10710,9 @@ mod option_b_pool_tests {
         machine.reads(12 * GIB, Some(3 * GIB));
         machine.comes_to(&run, State::Failed);
         let ended = get(&run).failure.unwrap();
-        assert!(ended.contains("device_out_of_memory") && ended.contains("it needs 15.06 GiB free, and 15.00 GiB is the most it can get here"), "{ended}");
+        // Its worker's words come last: they may say what would help.
+        let said = "it needs 15.06 GiB free, and 15.00 GiB is the most it can get here. too little memory";
+        assert!(ended.contains("device_out_of_memory") && ended.contains(said), "{ended}");
         // A worker that refuses whatever it gets doesn't get the run over and over.
         *machine.short.lock().unwrap() = vec![(15 * GIB, 14 * GIB); 100];
         machine.reads(15 * GIB, Some(0));

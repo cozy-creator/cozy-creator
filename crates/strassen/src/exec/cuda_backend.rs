@@ -29314,6 +29314,7 @@ mod compound_ops_tests {
 #[cfg(test)]
 mod cr444_runtime_safety_tests {
     use super::*;
+    use crate::exec::SegmentOptEntry;
     use crate::exec::check::{CheckError, verify_schedule};
     use crate::SmArch;
     use crate::author::{CheckpointWeightStore, MemoryWeightResolver, Net, compile_plan_for};
@@ -29856,6 +29857,14 @@ mod cr444_runtime_safety_tests {
         let mut stay = leaving.clone();
         stay.leaving.clear();
         assert!(matches!(verify_schedule(&stay, &plan), Err(CheckError::OverlappingArenaSlice { .. })));
+        // So is one that merges the step that makes such an output into the next.
+        let mut merged = plan;
+        let makes = |op: &ScheduleOp| matches!(op, ScheduleOp::ComputeNode { output_slices, .. } if output_slices.iter().any(|(v, _)| *v == keys[0]));
+        let at = merged.schedule.iter().position(makes).unwrap();
+        let skips = ScheduleOptPlan { skip_ops: BTreeSet::from([at]), ..ScheduleOptPlan::default() };
+        merged.segment_opts = vec![SegmentOptEntry { start_op: at, end_op: at + 1, plan: skips }];
+        let refused = verify_schedule(&leaving, &merged);
+        assert!(matches!(&refused, Err(CheckError::InvalidScheduleOpt { detail, .. }) if detail.contains("leaves the arena")), "{refused:?}");
     }
 
     /// Q1 Option-B: persistent request tensors exceeding `oom_limit_bytes` move automatically
