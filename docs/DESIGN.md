@@ -451,6 +451,8 @@ A warm session retires only enough unused storage to cover the remaining request
 
 Every reclaim pass returns a structured `ReclaimReport` (`requested_bytes`, `reclaimed_bytes`, `rung1_bytes..rung4_bytes`, `evicted_regions`, `rung_reached`) surfaced into worker telemetry and `J6a` cap audits.
 
+**Large tensors that a request keeps are on the card once (`cr-587`):** such as the keys and values of an edit's references, 0.5 MiB a token in Qwen-Image 2.1. A pass that makes 512 MiB or more of values that it reads itself and hands on (`OpGraph::leaving`) copies each to its own buffer right after the step that made it, and the plan gives its room to the next block. The buffers are there before the pass starts and become tensors only when all of it is done. A sampler's step reads what it doesn't change where it lies (`OpGraph::in_place`), from the same size on. Below it, plans stay as they were. A model that knows what a request takes at the least says so with its geometry (`DenoiseGeometry::least_bytes`), and a run that can't fit is refused before anything loads.
+
 ### 4.3 Hard 6 GiB VRAM Cap & Algorithmic Activation Striping
 
 Every built-in Cozy model is engineered to finish end-to-end under `--gpu-memory-limit 6GiB` with zero OOMs (`J6a`, `M06`):

@@ -13,6 +13,7 @@ use crate::author::facade::{LlmLogitFilter, SessionRequestHost, with_request};
 use crate::author::media::ArtifactStore;
 use crate::author::pending::block_on;
 use crate::author::pipeline::{OperationId, RequestSpec};
+use crate::author::sampler::{Grid, PredictionKind, Sampler, SamplerKind};
 use crate::author::session::AuthorSession;
 use crate::author::tool_calls::Function;
 use crate::author::weights::CheckpointWeightStore;
@@ -1348,6 +1349,70 @@ fn a_step_on_a_gpu_has_no_second_room_for_what_it_keeps() {
         assert!(own < many - few);
         assert!(large - small <= own, "{small} {large}, of {few} {many}");
     });
+}
+
+/// As a picture's references are read: a pass makes keys, and every step reads them all.
+#[test]
+fn large_keys_are_held_once_and_read_where_they_lie() {
+    const ROWS: usize = 5 << 16;
+    const LAYERS: usize = 8;
+    const NEW: usize = 1024;
+    /// Small whole numbers, so that every sum is exact.
+    fn row(at: usize) -> f32 {
+        (at % 97) as f32
+    }
+    fn keys_of<'r>(req: &mut Request<'r>, times: f32) -> AuthorResult<Vec<Tensor<'r>>> {
+        let x: Vec<f32> = (0..ROWS * D).map(|at| times * row(at)).collect();
+        let x = block_on(req.import(HostTensor::from_f32(&x, [ROWS, D])?))?;
+        let mut keys = block_on(req.compute_many(&x, |o, x| {
+            let (mut h, mut keys) = (x, Vec::new());
+            for _ in 0..LAYERS {
+                let key = o.reshape(h, [1, ROWS, D])?;
+                h = o.add(o.reshape(key, [ROWS, D])?, x)?;
+                keys.push(key);
+            }
+            keys.push(h);
+            Ok(keys)
+        }))?;
+        keys.pop();
+        Ok(keys)
+    }
+    let (store, names) = weights();
+    for engine in engines().into_iter().filter(|engine| engine.is_cuda()) {
+        let mut session = session_with(engine, &store);
+        session.backend_mut().check_followed_graphs = false;
+        let mut host = host_of(&mut session, &store, &names);
+        let grid = Grid::Times { t: vec![0.0, 0.25, 0.5, 0.75, 1.0], increasing: true };
+        let sampler = Sampler::new(SamplerKind::Euler, grid, PredictionKind::Velocity).unwrap();
+        with_request(&mut host, |req| {
+            // Both at once, so that the second picture's are in other places.
+            let keys = [keys_of(req, 1.0)?, keys_of(req, 2.0)?];
+            for (i, key) in keys[1].iter().enumerate() {
+                let got = block_on(req.readback(key))?.to_f32()?;
+                let of = 2.0 * (i + 1) as f32;
+                assert!(got.iter().enumerate().all(|(at, &v)| v == of * row(at)), "key {i}");
+            }
+            for (times, keys) in [(1.0, &keys[0]), (2.0, &keys[1]), (1.0, &keys[0])] {
+                let x = req.zeros(TensorDesc::contiguous([1, NEW, D], DType::F32))?;
+                let done = block_on(req.sample(x, &sampler, keys, |o, x, _, keys| {
+                    let mut sum = x;
+                    for key in keys {
+                        let all = o.concat(&[key, sum], 1)?;
+                        sum = o.add(o.slice(all, 1, ROWS - NEW, NEW)?, o.slice(all, 1, ROWS, NEW)?)?;
+                    }
+                    o.add(sum, o.scale(x, -1.0)?)
+                }))?;
+                let got = block_on(req.readback(&done))?.to_f32()?;
+                let of = times * (LAYERS * (LAYERS + 1) / 2) as f32;
+                let first = (ROWS - NEW) * D;
+                assert!(got.iter().enumerate().all(|(at, &v)| v == of * row(first + at)), "the sum of picture {times}");
+            }
+            AuthorResult::Ok(())
+        })
+        .unwrap();
+        let keys = (LAYERS * ROWS * D * 4) as u64;
+        assert!(host.session().peak_plan_vram_bytes() < keys, "a plan has room for all keys");
+    }
 }
 
 #[test]
