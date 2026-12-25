@@ -502,6 +502,9 @@ pub struct ToolField {
     /// `Advanced()`: drawn in a collapsed Advanced section under More.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub advanced: bool,
+    /// Words that a person writes: two changes of them merge by character, where any other value is one of the two.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prose: bool,
     /// `Hidden()`: kept in API/CLI schema and validation, hidden from the Focus UI.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
@@ -1568,6 +1571,7 @@ fn field_of(field: &Field, default: Option<Value>) -> Option<ToolField> {
         auto: field.ty.optional(),
         placeholder: text("placeholder"),
         advanced: extra("advanced").and_then(Value::as_bool) == Some(true),
+        prose: extra("prose").and_then(Value::as_bool) == Some(true),
         hidden: extra("hidden").and_then(Value::as_bool) == Some(true),
         when: field.when(),
         role: extra("role").and_then(|v| serde_json::from_value::<FieldRole>(v.clone()).ok()),
@@ -1584,6 +1588,7 @@ fn field_of(field: &Field, default: Option<Value>) -> Option<ToolField> {
         Type::Str => out.auto = false,
         Type::Prompt(spec) => {
             out.ty = FieldType::Prompt;
+            out.prose = true;
             out.auto = false;
             // A prompt is written as its text.
             out.default = out.default.take().map(|value| value.get("text").cloned().unwrap_or(value)).filter(|text| text.as_str() != Some(""));

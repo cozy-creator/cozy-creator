@@ -1,0 +1,272 @@
+import assert from "node:assert/strict"
+import { after, before, it } from "node:test"
+import { fileURLToPath } from "node:url"
+
+import { createServer } from "vite"
+
+const storage = () => {
+  const kept = new Map()
+  return { getItem: (key) => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value), removeItem: (key) => kept.delete(key) }
+}
+globalThis.window = globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} }
+for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement"]) globalThis[kind] ??= class {}
+Object.defineProperty(globalThis, "localStorage", { value: storage(), configurable: true })
+Object.defineProperty(globalThis, "sessionStorage", { value: storage(), configurable: true })
+
+let vite, CanvasStore, ApiError, transitionOverlay, merge, nextProjectOrder
+before(async () => {
+  vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
+  ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
+  ;({ merge } = await vite.ssrLoadModule("/src/canvas/words.ts"))
+  ;({ nextProjectOrder } = await vite.ssrLoadModule("/src/api/projectOrder.ts"))
+  ;({ ApiError } = await vite.ssrLoadModule("/src/api/client.ts"))
+  ;({ transitionOverlay } = await vite.ssrLoadModule("/src/canvas/state/nodeOverlay.ts"))
+})
+after(() => vite.close())
+
+const ID = "e1"
+let chosen = 0
+
+/** Calcifer with one box, `hero`: it knows a row by its id, so what's typed goes to its row, or the whole request is refused. A choice is refused the first time. */
+const serving = () => {
+  const now = { at: 0, prompt: "p", rows: [["r0", "a fox"], ["r1", "it rains"], ["r2", "the end"]] }
+  const was = []
+  const pages = []
+  const refused = new Set()
+  const changed = (next, own) => {
+    Object.assign(now, next, { at: now.at + 1 })
+    was.push(structuredClone(now))
+    for (const page of pages) if (page !== own) page.news.push({ row: said() })
+  }
+  const said = () => ({
+    heads: [`${now.at}`],
+    asset: { name: "hero", kind: "image", tool: "a/paint", etag: `e${now.at}`, versions: 0, prefixes: [], takes: [], making: [], fields: { prompt: now.prompt, shots: now.rows.map(([, prompt]) => ({ prompt, duration: 4 })) } },
+  })
+  was.push(structuredClone(now))
+  const patch = (body, own) => {
+    const next = structuredClone(now)
+    const { choice } = body.fields
+    if (choice && !refused.has(choice)) {
+      refused.add(choice)
+      throw new ApiError(400, { kind: "validation", code: "refused", message: "This box can't use it yet." })
+    }
+    const base = was[body.typed?.heads[0]]
+    const put = (then, [{ at, delete: cut, insert }], is) => merge(then, then.slice(0, at) + insert + then.slice(at + cut), is)
+    for (const [path, splices] of Object.entries(body.typed?.fields ?? {})) {
+      const [field, index] = path.split(".")
+      if (field === "prompt") { next.prompt = put(base.prompt, splices, next.prompt); continue }
+      const [id, then] = base.rows[index]
+      const row = next.rows.find((row) => row[0] === id)
+      if (!row) throw new ApiError(409, { kind: "conflict", code: "words_moved", message: `The row that ${path} was in is gone.` })
+      row[1] = put(then, splices, row[1])
+    }
+    if ("prompt" in body.fields) next.prompt = body.fields.prompt
+    if (body.fields.shots) next.rows = body.fields.shots.map(({ prompt }, at) => next.rows.find((row) => row[1] === prompt) ?? [`n${now.at}-${at}`, prompt])
+    changed(next, own)
+    const { heads, asset } = said()
+    return { name: "hero", etag: asset.etag, heads, fields: asset.fields }
+  }
+  return { now, said, patch, pages, remove: (at) => changed({ rows: now.rows.toSpliced(at, 1) }) }
+}
+
+/** A window on it. A write goes in steps: `go` builds and sends it, `take` is Calcifer doing it, `answer` its answer; `hear` is the next news or read. While it's `unread`, a refused write can't read the box. */
+const page = (calcifer) => {
+  const [queue, notes, news] = [[], [], []]
+  const own = { news, unread: false }
+  let held, asking, going
+  const client = {
+    patchAsset: (_project, _name, body) => new Promise((yes, no) => { held = { body, yes, no } }),
+    readAssets: () => new Promise((yes, no) => {
+      const { heads, asset } = calcifer.said()
+      asking = () => (own.unread ? no(new TypeError("Failed to fetch")) : yes({ found: [asset], gone: [], heads }))
+    }),
+  }
+  const store = new CanvasStore(client, { add: (action) => queue.push(action) }, "p")
+  store.note = (text, error) => notes.push(error?.body?.code ?? text)
+  store.ports = { ...store.ports, readAgain() { news.push({ row: calcifer.said(), began: nextProjectOrder() }) }, readWhole() {}, onFirstRead() {} }
+  const first = calcifer.said()
+  store.commitRecord({ id: ID, localName: "hero", serverName: "hero", asset: first.asset, serverAsset: first.asset, overlay: { kind: "idle" }, pose: { kind: "synced", card: { x: 0, y: 0 } }, render: { kind: "quiet", takes: [], suppressedTakes: new Set() }, ui: { hereWords: true } })
+  store.state = { heads: first.heads, assets: [first.asset] }
+  const hear = () => {
+    if (!news.length) return
+    const { row: { heads, asset: read }, began = nextProjectOrder() } = news.shift()
+    const prev = store.getById(ID)
+    const now = prev.serverAsset.etag === read.etag ? prev.serverAsset : read
+    store.state = { heads, assets: [now] }
+    const { overlay, effects } = transitionOverlay(ID, prev.overlay, { type: "server_snapshot", present: true, asset: now, prevAssetEtag: prev.serverAsset.etag, snapshotSeq: began, rowSeq: began })
+    store.commitRecord({ ...prev, overlay, serverAsset: now, asset: now })
+    for (const { type, asset, mine, runTypedOver } of effects) {
+      if (type === "reconcile_asset") store.applyReconciledAsset(ID, prev, asset, mine, runTypedOver, { began, wholeBegan: began, queued: new Set(), noRoom: new Map(), noGpu: new Map(), warnings: new Map() })
+    }
+  }
+  const go = () => {
+    if (going || !queue.length) return
+    const action = queue.shift()
+    going = { action, said: action.send(undefined, { action: "k" }) }
+    going.said.catch(() => {})
+  }
+  const take = () => {
+    if (!going || going.taken) return
+    going.taken = true
+    try { held.yes(calcifer.patch(held.body, own)) } catch (error) { if (!(error instanceof ApiError)) throw error; held.no(error) }
+  }
+  const answer = async () => {
+    if (!going?.taken) return
+    const { action, said } = going
+    await new Promise((done) => setImmediate(done))
+    asking?.()
+    asking = going = undefined
+    await said.then((said) => action.done(said), (error) => action.refused(error))
+  }
+  const settle = async () => { while (going || queue.length) { go(); take(); await answer() } }
+  const type = (field, value) => { store.setDraft("hero", field, value); void store.save("hero") }
+  const rows = () => store.valueOf("hero", "shots").map(({ prompt }) => prompt)
+  const typeRow = (at, prompt) => type("shots", store.valueOf("hero", "shots").map((row, i) => (i === at ? { ...row, prompt } : row)))
+  calcifer.pages.push(own)
+  return { own, notes, news, hear, go, take, answer, settle, type, typeRow, rows, prompt: () => store.valueOf("hero", "prompt"), choose: () => void store.setField("hero", "choice", `c${++chosen}`) }
+}
+
+const standing = ({ now }) => [now.prompt, now.rows.map(([, prompt]) => prompt)]
+
+for (const gone of [1, 2]) {
+  for (const first of ["the news", "the refusal"]) {
+    it(`saves what's typed after row ${gone + 1} was removed under an edit, ${first} first`, async () => {
+      const calcifer = serving(), { notes, hear, settle, type, typeRow, rows } = page(calcifer)
+      typeRow(gone, "typed")
+      calcifer.remove(gone)
+      if (first === "the news") hear()
+      await settle()
+      if (first === "the refusal") hear()
+      assert.equal(rows()[gone], "typed")
+      type("prompt", "p, and more")
+      await settle()
+      hear()
+      typeRow(0, "a fox, fast")
+      await settle()
+      assert.deepEqual([...standing(calcifer), notes], ["p, and more", ["a fox, fast", "it rains", "the end"].with(gone, "typed"), ["words_moved"]])
+    })
+  }
+}
+
+it("keeps a save that was answered just before the refusal", async () => {
+  const calcifer = serving(), { notes, hear, go, take, answer, settle, type, typeRow } = page(calcifer)
+  typeRow(1, "it rains hard")
+  go(); take()
+  typeRow(1, "it rains hard and long")
+  calcifer.remove(1)
+  await answer()
+  await settle()
+  hear(); hear()
+  type("prompt", "p, and more")
+  await settle()
+  assert.deepEqual([...standing(calcifer), notes], ["p, and more", ["a fox", "it rains hard and long", "the end"], ["words_moved"]])
+})
+
+it("puts nothing in twice when a choice is refused right after a save", async () => {
+  const calcifer = serving(), { notes, choose, settle, type } = page(calcifer)
+  type("prompt", "p, a red fox")
+  choose()
+  await settle()
+  type("prompt", "p, a red fox in snow")
+  await settle()
+  assert.deepEqual([calcifer.now.prompt, notes], ["p, a red fox in snow", ["refused"]])
+})
+
+it("keeps another window's words in a field with nothing typed in it, though their news comes after a refusal", async () => {
+  const calcifer = serving(), a = page(calcifer), b = page(calcifer)
+  a.type("prompt", "p one")
+  await a.settle()
+  for (const one of [a, b]) one.hear()
+  b.type("prompt", "p one, from B")
+  await b.settle()
+  a.typeRow(1, "it rains hard")
+  calcifer.remove(1)
+  await a.settle()
+  a.type("prompt", `${a.prompt()}!`)
+  await a.settle()
+  while (a.news.length) a.hear()
+  assert.deepEqual([...standing(calcifer), a.prompt(), a.notes], ["p one!, from B", ["a fox", "it rains hard", "the end"], "p one!, from B", ["words_moved"]])
+})
+
+it("keeps what's typed when the box can't be read after a refusal", async () => {
+  const calcifer = serving(), { own, notes, hear, settle, type, typeRow, rows } = page(calcifer)
+  own.unread = true
+  typeRow(1, "it rains hard")
+  calcifer.remove(1)
+  await settle()
+  assert.deepEqual([rows(), notes], [["a fox", "it rains hard", "the end"], ["words_moved"]])
+  own.unread = false
+  type("prompt", "p, and more")
+  await settle()
+  while (own.news.length) hear()
+  type("prompt", "p, and more.")
+  await settle()
+  assert.deepEqual(standing(calcifer), ["p, and more.", ["a fox", "it rains hard", "the end"]])
+})
+
+it("saves each letter once, in any order of typing, saving, refusals and news in two windows", async () => {
+  // Only one window types in the rows: a page knows a row by its words, so one that both changed can come twice once another is removed.
+  const steps = ["row", "row", "prompt", "prompt", "go", "take", "answer", "answer", "remove"]
+  const wrong = []
+  let refusals = 0
+  for (let seed = 1; seed <= 1000; seed++) {
+    let rolled = seed * 7919
+    const below = (n) => { rolled = (Math.imul(rolled, 1664525) + 1013904223) >>> 0; return Math.floor((rolled / 2 ** 32) * n) }
+    const calcifer = serving(), windows = [page(calcifer), page(calcifer)]
+    const log = [], typed = [], saved = new Set(), removed = new Set()
+    const look = () => { for (const [letter] of JSON.stringify(standing(calcifer)).matchAll(/[A-Z]/g)) saved.add(letter) }
+    // In every other run the news comes late, to windows that have typed in both fields before: all at once at the end, as when a laptop wakes.
+    const late = seed % 2 === 0, next = [...steps, ...(late ? ["go", "take", "answer"] : ["hear", "hear", "hear", "choose"])]
+    const hearAll = () => { for (const one of windows) for (one.news.splice(0, late ? one.news.length - 1 : 0); one.news.length;) one.hear() }
+    if (late) {
+      windows[0].typeRow(0, "a fox.")
+      for (const one of windows) {
+        one.type("prompt", `${one.prompt()}.`)
+        await one.settle()
+        hearAll()
+      }
+    }
+    for (let i = 0; i < 24; i++) {
+      const what = next[below(next.length)], w = below(2), one = windows[w], letter = String.fromCharCode(65 + typed.length)
+      let more = ""
+      one.own.unread = below(4) === 0
+      if (what === "row") {
+        const rows = windows[0].rows()
+        if (!rows.length) continue
+        const at = below(rows.length)
+        windows[0].typeRow(at, rows[at] + letter)
+        typed.push(letter)
+        more = `${at} ${letter}`
+      } else if (what === "prompt") {
+        one.type("prompt", one.prompt() + letter)
+        typed.push(letter)
+        more = letter
+      } else if (what === "remove") {
+        if (!calcifer.now.rows.length) continue
+        const at = below(calcifer.now.rows.length)
+        more = calcifer.now.rows[at][1]
+        for (const [letter] of more.matchAll(/[A-Z]/g)) removed.add(letter)
+        calcifer.remove(at)
+      } else await one[what]()
+      look()
+      log.push(`${w} ${what} ${more}`.trim())
+    }
+    // What a refusal gave back is saved with the next words.
+    for (const end of ["", ".", "."]) {
+      for (const one of windows) {
+        one.own.unread = false
+        if (end) one.type("prompt", one.prompt() + end)
+        await one.settle()
+        look()
+        hearAll()
+      }
+    }
+    const all = standing(calcifer), times = (letter) => JSON.stringify(all).split(letter).length - 1
+    const never = typed.filter((letter) => !saved.has(letter)), lost = typed.filter((letter) => !times(letter) && !removed.has(letter)), twice = typed.filter((letter) => times(letter) > 1)
+    const screens = windows.map((one) => [one.prompt(), one.rows()])
+    refusals += windows.flatMap(({ notes }) => notes).length
+    if (never.length || lost.length || twice.length || JSON.stringify(screens) !== JSON.stringify([all, all])) wrong.push({ seed, log, never, lost, twice, all, screens })
+  }
+  assert.ok(refusals > 1000)
+  assert.deepEqual(wrong, [])
+})
