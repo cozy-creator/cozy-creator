@@ -406,6 +406,8 @@ pub struct MinimaxH3EditRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_s: Option<f64>,
@@ -480,6 +482,8 @@ pub struct MinimaxH3GenerateRequest {
     pub last_frame: Option<MediaInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turbo: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
