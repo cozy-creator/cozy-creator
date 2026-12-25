@@ -345,7 +345,9 @@ fn a_torn_block_costs_the_last_save_at_most() {
             };
             opened += 1;
             let there = found(&database).unwrap();
-            assert!(!later || there == 19, "block {block} of {last} bytes");
+            // Of a save before it that ends twice the copy may have all that is torn. Then not even the last is lost.
+            let right = !later || there == 19 || twice && there == 20;
+            assert!(right, "block {block} of {last} bytes: {there} saves");
             let before = ends.iter().filter(|end| **end <= begin).count() as i64 - 1;
             assert!((before.max(copied)..=20).contains(&there), "{there} saves");
             // SQLite reads nothing of a page that the log ends in.

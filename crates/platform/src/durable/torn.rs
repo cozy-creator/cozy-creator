@@ -350,8 +350,12 @@ impl Log {
             if once && twice.is_none() && !torn_here && !torn_before {
                 twice = Some(end && self.alike(at, step));
             }
-            let same = torn_before
-                || twice == Some(true) && (torn_here || self.words(at) == self.words(at - step));
+            // With both torn, and this one's end that of a block, it may as well be the save's last page, which then isn't there twice.
+            let either = torn_here && torn_before && next.is_multiple_of(BLOCK);
+            let same = !either
+                && (torn_before
+                    || twice == Some(true)
+                        && (torn_here || self.words(at) == self.words(at - step)));
             // Nor is it if that page was never written the first time, and the log ends with this one. Behind any other page that was
             // never written, whole saves may have been: after a flush that failed, the next one says nothing of what it lost.
             let last = self.is_torn(&(next..(next + PAGE_HEADER).min(self.bytes.len())));
@@ -453,8 +457,8 @@ impl Log {
     }
 
     /// Whether the page at `at` is of this log and whole. One that lost a part is given it back, if its copy behind it, an older one in the
-    /// log, or the one in the database, has it: the checksum says so. A block tears as the next save is written behind the last one's end, and SQLite puts
-    /// what is new in a page before what was there. So that save, which was whole, is mostly not lost.
+    /// log, or the one in the database, has it: the checksum says so. A block tears as the next save is written behind the last one's end,
+    /// and SQLite puts what is new in a page before what was there. So that save, which was whole, is mostly not lost.
     fn whole(
         &mut self,
         at: usize,
