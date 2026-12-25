@@ -10,7 +10,7 @@ random.seed(1631); ROUNDS, N = 150, 10; took = {n: [] for n in FOUR}; all = {n: 
 for turn in range(ROUNDS):
     for name in random.sample(list(FOUR), 4):
         one = []
-        for n in range(N): began = time.time(); code, why = note(PS[name], f"note{turn}x{n}", 10 + n * 37 % 600); one.append((time.time() - began) * 1e3); bad += code != 0
+        for n in range(N): began = time.time(); code, why = note(PS[name], f"note{turn}x{n}", 10 + n * 37 % 600); one.append((time.time() - began) * 1e3); bad += code != 0; code and say(f"{name}, round {turn}, edit {n}: {code} {why}")
         took[name].append(statistics.mean(one)); all[name] += one
 check("all saved", bad == 0)
 for n, h in FOUR.items(): t = sorted(all[n]); say(f"{n}: median {statistics.median(t):.2f} ms, p90 {t[int(len(t) * .9)]:.1f}, mean {statistics.mean(t):.2f}; Calcifer's processor time {(cpu(h) - before[n]) / len(t):.2f} ms an edit")
