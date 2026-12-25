@@ -218,23 +218,26 @@ fn stands_in(said: &str, written: &str) -> bool {
 
 impl InferableParamSpec {
     /// `value` as a rewriter may set it on a call whose prompt a person wrote as `written`, reading it from their words `said`.
-    /// None: the default stays. A number costs more the higher it is, so one above the default takes words that stand in the prompt,
-    /// and so does one that has no default, a switch turned from its default, and a picture of under 2 megapixels, unless its model makes no larger one.
+    /// None: the default stays. Only words that stand in the prompt turn a switch, take a number above its default (it costs more the
+    /// higher it is) or one without a default, or make a picture of under 2 megapixels, unless its model makes no larger one.
     pub fn settle(&self, value: &Value, said: &str, written: &str) -> Option<Chosen> {
         let value = sanitize_param_value(value, self)?;
-        let heard = stands_in(said, written);
-        if !heard && value.is_boolean() && self.default.as_ref() != Some(&value) {
+        if stands_in(said, written) {
+            return Some(Chosen { value, said: said.trim().to_owned() });
+        }
+        let default = self.default.as_ref();
+        if value.is_boolean() || default == Some(&value) {
             return None;
         }
-        if let (false, Some(number)) = (heard, value.as_f64()) {
+        if let Some(number) = value.as_f64() {
             let megapixels = self.name == "megapixels";
-            let usual = self.default.as_ref().and_then(Value::as_f64).or(megapixels.then_some(USUAL_MEGAPIXELS))?;
+            let usual = default.and_then(Value::as_f64).or(megapixels.then_some(USUAL_MEGAPIXELS))?;
             let least = if megapixels { LEAST_MEGAPIXELS.min(self.max.unwrap_or(LEAST_MEGAPIXELS)) } else { f64::NEG_INFINITY };
-            if number > usual || number < least {
+            if number >= usual || number < least {
                 return None;
             }
         }
-        Some(Chosen { value, said: if heard { said.trim().to_owned() } else { String::new() } })
+        Some(Chosen { value, said: String::new() })
     }
 
     /// The JSON schema of its value.
@@ -872,13 +875,16 @@ mod tests {
         for (said, written) in [("a long shot", shot), ("", shot), ("5 s", "15 shots of a lighthouse"), ("ten", "often a lighthouse")] {
             assert_eq!(settle(&length, json!(15), said, written), None, "{said:?} in {written:?}");
         }
-        // The default is anybody's, and nothing goes past what the model makes.
-        assert_eq!(settle(&length, json!(5), "", shot), Some((json!(5), String::new())));
+        // The default isn't a choice, and nothing goes past what the model makes.
+        assert_eq!(settle(&length, json!(5), "", shot), None);
+        assert_eq!(settle(&length, json!(5), "5 seconds", "5 seconds of rain").unwrap().1, "5 seconds");
         assert_eq!(settle(&length, json!(60), "60 seconds", "60 seconds of rain"), None);
 
         for (package, function) in [("qwen-image-2", "image"), ("flux.3-klein", "image"), ("flux.3-klein", "generate"), ("p-h3-image", "generate")] {
             let size = spec(package, function, "megapixels");
-            assert_eq!(settle(&size, json!(1), "", "a cat"), None, "{package}/{function}");
+            for unasked in [1, 4] {
+                assert_eq!(settle(&size, json!(unasked), "", "a cat"), None, "{package}/{function}: {unasked}");
+            }
             assert_eq!(settle(&size, json!(2), "", "a cat").unwrap().0, json!(2), "{package}/{function}");
             assert_eq!(settle(&size, json!(1), "tiny", "a tiny picture of a cat").unwrap().0, json!(1), "{package}/{function}");
         }
@@ -889,7 +895,6 @@ mod tests {
         let sound = spec("minimax-h3", "generate", "generate_audio");
         assert_eq!(settle(&sound, json!(false), "silent", shot), Some((json!(false), "silent".into())));
         assert_eq!(settle(&sound, json!(false), "", "a lighthouse"), None);
-        assert_eq!(settle(&sound, json!(true), "", "a lighthouse"), Some((json!(true), String::new())));
         // A ratio may be chosen without words, and is said to be.
         let ratio = spec("qwen-image-2", "image", "aspect_ratio");
         assert_eq!(settle(&ratio, json!("16:9"), "", "a lake at dawn"), Some((json!("16:9"), String::new())));
