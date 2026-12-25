@@ -7,10 +7,12 @@ use rustix::{
         Pid, PidfdFlags, Signal, getpid, getppid, pidfd_open, pidfd_send_signal, set_child_subreaper,
         set_parent_process_death_signal, setpriority_process,
     },
+    thread::gettid,
 };
 use std::{
     fs, io,
-    os::fd::{AsFd, OwnedFd},
+    os::{fd::{AsFd, OwnedFd}, unix::process::CommandExt as _},
+    process::Command,
     time::Duration,
 };
 
@@ -67,6 +69,10 @@ pub(super) fn open(birth: &Birth) -> io::Result<Option<Handle>> {
     }
 }
 
+pub(super) fn pause(handle: &Handle, paused: bool) -> io::Result<()> {
+    Ok(pidfd_send_signal(&handle.0, if paused { Signal::STOP } else { Signal::CONT })?)
+}
+
 pub(super) fn kill(handle: &Handle, birth: &Birth) -> io::Result<()> {
     // A group's number is not reused while a member lives, so a group this birth leads is its own.
     let leads_group = stat(birth.pid)
@@ -84,13 +90,13 @@ pub(super) fn wait(handle: &Handle, period: Option<Duration>) -> io::Result<bool
 
 pub(super) fn background_thread() {
     // All act on the calling thread alone: Linux keeps nice and the I/O class per thread.
-    let _ = setpriority_process(Some(rustix::thread::gettid()), 19);
+    let _ = setpriority_process(Some(gettid()), 19);
     // SAFETY: ioprio_set takes scalars; IOPRIO_WHO_PROCESS 0 is the caller. rustix has no ioprio_set.
     unsafe { libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13) };
 }
 
 pub(super) fn background_process() {
-    let _ = setpriority_process(Some(rustix::thread::gettid()), 10);
+    let _ = setpriority_process(Some(gettid()), 10);
     // SAFETY: as in `background_thread`; the best-effort class (2) at its lowest level (7).
     unsafe { libc::syscall(libc::SYS_ioprio_set, 1, 0, (2 << 13) | 7) };
 }
@@ -191,9 +197,26 @@ pub(super) fn become_subreaper() -> crate::Result<()> {
     set_child_subreaper(Some(getpid())).map_err(|error| crate::Error::os("become a subreaper")(error.into()))
 }
 
-/// Async-signal-safe: rustix's Linux backend makes these syscalls itself.
 pub(super) fn die_with_parent(parent: u32) -> crate::Result<bool> {
-    set_parent_process_death_signal(Some(Signal::KILL)).map_err(|error| crate::Error::os("die with the parent")(error.into()))?;
+    arm(parent, Signal::KILL).map_err(crate::Error::os("die with the parent"))
+}
+
+pub(super) fn end_with_this_process(command: &mut Command) -> io::Result<()> {
+    if gettid() != getpid() {
+        return Err(io::Error::other("only what the main thread starts ends with the process"));
+    }
+    let parent = getpid().as_raw_nonzero().get() as u32;
+    // SAFETY: `arm` is async-signal-safe, and the error made here doesn't allocate.
+    unsafe {
+        command.pre_exec(move || if arm(parent, Signal::TERM)? { Ok(()) } else { Err(Errno::SRCH.into()) });
+    }
+    Ok(())
+}
+
+/// The one place that arms a parent-death signal: `signal` comes once the thread that forked this process ends. `false` if `parent` was
+/// gone before. Async-signal-safe: rustix makes these syscalls itself, and nothing allocates, not an error either.
+fn arm(parent: u32, signal: Signal) -> io::Result<bool> {
+    set_parent_process_death_signal(Some(signal))?;
     Ok(Pid::as_raw(getppid()) as u32 == parent)
 }
 
@@ -233,7 +256,7 @@ pub(super) fn threads(pid: u32) -> Vec<super::Thread> {
 }
 
 pub(super) fn current_tid() -> u32 {
-    rustix::thread::gettid().as_raw_nonzero().get() as u32
+    gettid().as_raw_nonzero().get() as u32
 }
 
 pub(super) fn thread_meter(pid: u32, tid: u32) -> Option<(u64, u64)> {
