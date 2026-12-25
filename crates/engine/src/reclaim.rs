@@ -244,8 +244,7 @@ impl Entry {
 /// Delete generation `identity` under `generations` now (a removed installation's), unless a
 /// process holds it: renamed first, so no resolve finds it. The bytes it freed, or None when
 /// it is held (an executor of it still runs); reclaim removes it once nothing names it.
-pub(crate) fn remove_generation(generations: &Path, identity: &str) -> io::Result<Option<u64>> {
-    let path = generations.join(identity);
+pub(crate) fn remove_generation(path: PathBuf) -> io::Result<Option<u64>> {
     let Ok(filesystem) = FileId::at(&path).map(|id| id.dev) else {
         return Ok(Some(0));
     };

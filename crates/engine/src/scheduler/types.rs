@@ -261,6 +261,9 @@ pub struct JobSpec {
     pub per_rank_host_ram_credit_bytes: u64,
     pub shared_slab_key: Option<String>,
     pub shared_slab_bytes: u64,
+    /// What its run's files take of the computer's RAM, whatever its width, from its start until `Event::FilesGone`.
+    #[serde(default)]
+    pub files_bytes: u64,
     pub preferred_gpus: Vec<PhysicalGpuId>,
     pub is_gang_capable: bool,
     #[serde(default)]
@@ -299,6 +302,7 @@ impl Default for JobSpec {
             per_rank_host_ram_credit_bytes: 0,
             shared_slab_key: None,
             shared_slab_bytes: 0,
+            files_bytes: 0,
             preferred_gpus: Vec::new(),
             is_gang_capable: false,
             explicit_width: false,
@@ -405,6 +409,12 @@ pub enum Event {
         warm_models: Vec<String>,
     },
     SubmitJob(JobSpec),
+    /// The folder in memory that runs' files are kept in has room for `bytes`.
+    FilesRoom { bytes: u64 },
+    /// A run without a GPU keeps files of `bytes` in memory from now on.
+    FilesHeld { job_id: JobId, bytes: u64 },
+    /// A run's folder in memory is gone.
+    FilesGone { job_id: JobId },
     PlanFailed {
         job_id: JobId,
         reason: String,

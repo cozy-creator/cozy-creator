@@ -1018,11 +1018,40 @@ impl Engine {
             .map_or(self.root.as_path(), |vault| vault.scratch_root())
     }
 
-    /// Where the current scope's runs keep their files (`staging/`, `scratch/`, `results/`).
+    /// Where the current scope's runs keep their files (`staging/`, `scratch/`, `results/`): an encrypted project's in memory only, on a machine that isn't its own.
     pub(crate) fn run_root(&self) -> io::Result<PathBuf> {
         let Some(vault) = &self.backend.sealed_vault else { return Ok(self.root.clone()) };
         let scope = crate::sealed_vault::current_scope().ok_or_else(crate::sealed_vault::missing_scope_io_error)?;
-        Ok(vault.run_root(&scope))
+        vault.run_root(&scope)
+    }
+
+    /// The folder in memory that encrypted projects' files are in, if this machine has one.
+    pub(crate) fn memory_root(&self) -> Option<&Path> {
+        self.backend.sealed_vault.as_ref()?.memory_root()
+    }
+
+    /// Where a package that came with the current scope's run is installed: `shared`, or in memory with an encrypted project's files.
+    pub(crate) fn packages_root(&self, shared: &Path) -> io::Result<PathBuf> {
+        match self.backend.sealed_vault.as_ref().filter(|_| crate::sealed_vault::in_project()) {
+            Some(vault) => Ok(vault.need_memory()?.join("generations")),
+            None => Ok(shared.to_path_buf()),
+        }
+    }
+
+    /// Whether the current scope's working files are kept in memory only.
+    pub(crate) fn files_in_memory(&self) -> bool {
+        self.backend.sealed_vault.is_some() && crate::sealed_vault::in_project()
+    }
+
+    /// About what the files of run `id` of the current scope take in memory. 0: it has none, or they aren't kept there.
+    pub(crate) fn files_size(&self, id: &str, function: &Value, payload: &Value, inputs: &[crate::journal::InputFile]) -> io::Result<u64> {
+        if !self.files_in_memory() {
+            return Ok(0);
+        }
+        crate::output_capacity::files(function, payload, inputs, |tree| {
+            let list = tensorfs::format::ObjectRef { sha256: tree.digest.trim_start_matches("sha256:").into(), length: tree.length };
+            Ok(crate::trees::parse(&self.read_run_object(Some(id), &list)?)?.values().fold(0u64, |sum, file| sum.saturating_add(file.length)))
+        })
     }
 
     /// TensorFS store for per-run input/output objects. Separate from persistent model weights
@@ -6165,6 +6194,59 @@ mod tests {
         crate::reclaim::sweep(&crate::reclaim::Caches { engine: &engine, catalog: &catalog, bound: &HashSet::new(), kernels: None, memo: None, disk: &disk }).unwrap();
         let own = projects.map(|scope| tensorfs::sha256::hex_digest(scope.as_bytes()));
         assert_eq!((results, alpha.0.exists(), second.0.exists(), left.exists()), (own, true, true, false));
+    }
+
+    /// cl-1585: beside each other, each scope with a run "1".
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_encrypted_projects_working_files_are_in_memory_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Engine::open_with_zero_trace(&dir.path().join("exec"), crate::storage::open(&dir.path().join("store")).unwrap(), true, false).unwrap();
+        let engine = open();
+        let marker = b"PROJECT-ALPHA-CANARY".as_slice();
+        let folders = ["project:alpha", "project:beta", "scratch:0123456789abcdef0123456789abcdef"].map(|scope| {
+            engine.sealed_vault().unwrap().unlock_scope(scope, [0x77; 32], "actor-a").unwrap();
+            crate::sealed_vault::within_scope(scope.into(), || {
+                let invocation = Invocation { package: "org/a".into(), entrypoint: "generate".into(), ..Invocation::default() };
+                let accepting = crate::journal::Accepting { id: "req-1", digest: "sha256:1", invocation, objects: &[], spec: b"{}" };
+                let (run, _) = engine.accept_runs("actor-a", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
+                let (spool, scratch) = (engine.staging(&run.id).unwrap(), engine.scratch(&run.id).unwrap());
+                let sent_model = crate::private_io::check_model_source("object://sha256:ab/face.safetensors");
+                assert_eq!(sent_model.is_err(), scope.starts_with("project:"));
+                fs::create_dir(&scratch).unwrap();
+                if engine.files_in_memory() {
+                    for file in [spool.join("out.bin"), scratch.join("frames.rgb"), engine.memory_root().unwrap().join("executors/stderr.log")] { fs::write(file, marker).unwrap() }
+                    engine.custody(&run.id, &spool, serde_json::json!({}), vec!["out.bin".into()]).unwrap();
+                }
+                (spool, scratch)
+            })
+        });
+        let on_disk = |path: &PathBuf| path.starts_with(dir.path());
+        assert_eq!(folders.each_ref().map(|(spool, scratch)| (on_disk(spool), on_disk(scratch))), [(false, false), (false, false), (true, true)]);
+        assert_ne!(folders[0].0, folders[1].0);
+        assert_eq!(scan_dir_for_canaries(dir.path(), &[marker]).0, Vec::<PathBuf>::new());
+
+        // A package that came with the project's run.
+        let catalog = crate::catalog::Catalog::new(&dir.path().join("generations")).unwrap().with_private(engine.memory_root().map(|root| root.join("generations")));
+        let (own, identity) = (crate::sealed_vault::within_scope("project:alpha".into(), || engine.packages_root(catalog.root())).unwrap(), "0".repeat(32));
+        assert!(!on_disk(&own));
+        fs::create_dir_all(own.join(&identity)).unwrap();
+        assert_eq!(catalog.directory(&identity).unwrap(), own.join(&identity));
+
+        // A lock takes what is left of the project's own files, not what all share.
+        crate::sealed_vault::within_scope("project:alpha".into(), || engine.cancel("1", "actor-a")).unwrap();
+        for folder in [&folders[0].0, &folders[0].1] { fs::create_dir_all(folder).unwrap() }
+        engine.sealed_vault().unwrap().lock_scope("project:alpha").unwrap();
+        assert_eq!(folders.each_ref().map(|(spool, scratch)| (spool.exists(), scratch.exists())), [(false, false), (true, true), (true, true)]);
+        assert!(own.join(&identity).exists());
+
+        // Killed: what it left goes as the next one starts.
+        std::mem::forget(engine);
+        let next = open();
+        assert!(!folders[1].0.exists() && !own.exists());
+        let root = next.memory_root().unwrap().to_path_buf();
+        next.wipe_ephemeral();
+        assert!(!root.exists());
     }
 
     #[test]

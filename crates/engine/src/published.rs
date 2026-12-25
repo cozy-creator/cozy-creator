@@ -1165,7 +1165,7 @@ impl Publisher {
         let alias = self.alias(service, actor, request, &expected_native)?;
         let held = service.engine.installation(actor, &alias)?;
         let matches_request = |held: &Installation| {
-            let kept = kept_card(&service.catalog.root().join(&held.generation));
+            let kept = service.catalog.directory(&held.generation).ok().and_then(|at| kept_card(&at));
             let pinned_ok = request.installed.is_some()
                 || request.digest.is_empty()
                 || kept.as_ref().is_some_and(|card| card.digest == request.digest);
@@ -1206,7 +1206,7 @@ impl Publisher {
         let origin = request.origin();
         service.engine.installations(actor).ok()?.into_iter()
             .filter(|i| i.package == request.package && i.release == release && i.hub == origin)
-            .map(|i| service.catalog.root().join(&i.generation))
+            .filter_map(|i| service.catalog.directory(&i.generation).ok())
             .find(|dir| dir.join(CARD).is_file())
     }
 
@@ -1533,7 +1533,7 @@ impl Publisher {
                 "hub": origin,
             });
             let identity = sha256::hex_digest(id_doc.to_string().as_bytes())[..32].to_string();
-            let gen_dir = service.catalog.root().join(&identity);
+            let gen_dir = service.engine.packages_root(service.catalog.root()).map_err(io_failure)?.join(&identity);
             let wasm_dest = gen_dir.join("module.wasm");
             let native = crate::native_executor::NativeExecutor::InProcessWasm {
                 wasm_module: wasm_dest.clone(),
@@ -1564,7 +1564,7 @@ impl Publisher {
                 id_doc["uses_custom_gpu_kernels"] = json!(true);
             }
             let identity = sha256::hex_digest(id_doc.to_string().as_bytes())[..32].to_string();
-            let gen_dir = service.catalog.root().join(&identity);
+            let gen_dir = service.engine.packages_root(service.catalog.root()).map_err(io_failure)?.join(&identity);
             let wasm_dest = gen_dir.join("module.wasm");
             let native = crate::native_executor::NativeExecutor::StrassenWasm {
                 binary: runtime.binary,

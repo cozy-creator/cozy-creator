@@ -222,6 +222,11 @@ pub struct Core {
     #[serde(default)]
     pub(super) aborting_init_gpus: BTreeMap<PhysicalGpuId, (u64, u64)>,
     pub(super) host_ram_by_job: BTreeMap<JobId, u64>,
+    /// What runs' files take of the computer's RAM, by the job that started each, until its folder is gone.
+    #[serde(default)]
+    pub(super) files: BTreeMap<JobId, u64>,
+    #[serde(default)]
+    files_room_bytes: u64,
     pub(super) shared_slabs: BTreeMap<String, (u64, BTreeSet<JobId>)>,
     pub(super) gpu_attached_slabs: BTreeMap<PhysicalGpuId, BTreeMap<String, usize>>,
     pub(super) next_comm_id: u64,
@@ -455,12 +460,58 @@ impl Core {
                 total = total.saturating_add(r.host_used);
             }
         }
-        total.saturating_add(
-            self.shared_slabs
-                .values()
-                .map(|(b, _)| *b)
-                .fold(0u64, u64::saturating_add),
-        )
+        total
+            .saturating_add(self.files_excluding(exclude_job))
+            .saturating_add(
+                self.shared_slabs
+                    .values()
+                    .map(|(b, _)| *b)
+                    .fold(0u64, u64::saturating_add),
+            )
+    }
+
+    fn files_excluding(&self, job: Option<JobId>) -> u64 {
+        self.files.iter().filter(|(id, _)| Some(**id) != job).map(|(_, bytes)| *bytes).fold(0, u64::saturating_add)
+    }
+
+    /// Whether the files of a run without a GPU fit beside everything that is in the computer's RAM now, but for what the workers of
+    /// the idle GPUs `without` hold.
+    pub(super) fn files_fit(&self, bytes: u64, without: &[PhysicalGpuId]) -> bool {
+        self.files_excluding(None).saturating_add(bytes) <= self.files_room_bytes
+            && (self.host_budget_limit_bytes == 0 || self.committed_host_ram_excluding(None, without).saturating_add(bytes) <= self.host_budget_limit_bytes)
+    }
+
+    /// The idle GPUs, of which a waiting job gets the first: it takes over what their workers hold in the computer's RAM.
+    fn idle_by_ram(&self) -> Vec<PhysicalGpuId> {
+        let mut idle: Vec<_> = self.gpus.iter().filter(|(_, r)| r.registered && matches!(r.state, GpuState::Healthy { .. })).collect();
+        idle.sort_by_key(|(_, r)| std::cmp::Reverse(r.host_used));
+        idle.into_iter().map(|(gpu, _)| gpu.clone()).collect()
+    }
+
+    /// The waiting jobs, paused ones too, that the idle GPUs have too little of the computer's RAM for while files are kept in it,
+    /// each with its least number of GPUs.
+    fn short_specs(&self, idle: &[PhysicalGpuId]) -> Vec<(&JobSpec, usize)> {
+        let waiting = self.queued.values().map(|e| &e.spec).chain(self.paused.values().map(|p| &p.spec));
+        waiting
+            .filter(|spec| spec.files_bytes > 0 || !self.files.is_empty())
+            .map(|spec| (spec, self.effective_widths(spec).into_iter().min().unwrap_or(1) as usize))
+            .filter(|&(spec, width)| idle.get(..width).is_some_and(|gpus| !self.host_ram_fits_on_gpus(spec, gpus, width)))
+            .collect()
+    }
+
+    pub(super) fn kept_off_idle_gpus(&self) -> BTreeSet<JobId> {
+        self.short_specs(&self.idle_by_ram()).into_iter().map(|(spec, _)| spec.id).collect()
+    }
+
+    /// The idle GPUs whose workers make room in the computer's RAM if they let go of what they hold there: for one of `files`, of runs
+    /// without a GPU, or for a job that is `kept_off_idle_gpus`, but for the GPUs it would get itself. None if it still wouldn't fit.
+    pub(super) fn idle_that_make_room(&self, files: &[u64]) -> BTreeSet<PhysicalGpuId> {
+        let idle = self.idle_by_ram();
+        if files.iter().any(|&bytes| self.files_fit(bytes, &idle)) {
+            return idle.into_iter().collect();
+        }
+        let short = self.short_specs(&idle).into_iter().filter(|&(spec, width)| self.host_ram_fits_on_gpus(spec, &idle, width));
+        short.flat_map(|(_, width)| idle[width..].iter().cloned()).collect()
     }
 
     /// Deterministic 64-bit FNV-1a hash over canonical `BTree` state for WAL replay verification.
@@ -671,6 +722,7 @@ impl Core {
                             spec.per_rank_host_ram_bytes
                                 .saturating_mul(u64::from(w))
                                 .saturating_add(spec.shared_slab_bytes)
+                                .saturating_add(spec.files_bytes)
                                 <= self.host_budget_limit_bytes
                         });
                         if !widths.is_empty() && !fits_host_budget {
@@ -679,7 +731,8 @@ impl Core {
                             let required_bytes = spec
                                 .per_rank_host_ram_bytes
                                 .saturating_mul(u64::from(min_w))
-                                .saturating_add(spec.shared_slab_bytes);
+                                .saturating_add(spec.shared_slab_bytes)
+                                .saturating_add(spec.files_bytes);
                             cmds.push(Command::FailJob {
                                 job_id: spec.id,
                                 reason: format!(
@@ -697,8 +750,17 @@ impl Core {
                 }
             }
             Event::PlanFailed { job_id, reason } => {
-                self.abort_waiting_job(at, job_id, &reason, &mut cmds);
-                self.pump_all(at, &mut cmds);
+                if !self.running.contains_key(&job_id) {
+                    self.abort_waiting_job(at, job_id, &reason, &mut cmds);
+                    self.pump_all(at, &mut cmds);
+                }
+            }
+            Event::FilesRoom { bytes } => self.files_room_bytes = bytes,
+            Event::FilesHeld { job_id, bytes } => drop(self.files.insert(job_id, bytes)),
+            Event::FilesGone { job_id } => {
+                if self.files.remove(&job_id).is_some() {
+                    self.pump_all(at, &mut cmds);
+                }
             }
             Event::CancelJob { job_id, reason } => {
                 if self.is_waiting_job(job_id) {
@@ -1503,6 +1565,9 @@ impl Core {
     fn reserve_job_host_ram(&mut self, spec: &JobSpec, width: usize) -> Option<String> {
         self.host_ram_by_job
             .insert(spec.id, spec.per_rank_host_ram_bytes.saturating_mul(width as u64));
+        if spec.files_bytes > 0 {
+            self.files.insert(spec.id, spec.files_bytes);
+        }
         slab_key_for(spec).inspect(|k| {
             self.shared_slabs
                 .entry(k.clone())
@@ -1559,6 +1624,9 @@ impl Core {
         target_gpus: &[PhysicalGpuId],
         w: usize,
     ) -> bool {
+        if spec.files_bytes > 0 && self.files_excluding(Some(spec.id)).saturating_add(spec.files_bytes) > self.files_room_bytes {
+            return false;
+        }
         if self.host_budget_limit_bytes == 0 {
             return true;
         }
@@ -1568,6 +1636,7 @@ impl Core {
         self.committed_host_ram_excluding(Some(spec.id), target_gpus)
             .saturating_add(spec.per_rank_host_ram_bytes.saturating_mul(w as u64))
             .saturating_add(delta)
+            .saturating_add(spec.files_bytes)
             <= self.host_budget_limit_bytes
     }
 
@@ -1575,7 +1644,8 @@ impl Core {
         if self.host_budget_limit_bytes == 0 {
             return 0;
         }
-        let other = self.committed_host_ram_excluding(Some(spec.id), gang_gpus);
+        // As much again stays free for the files of the next run, which else waits until this one ends.
+        let other = self.committed_host_ram_excluding(Some(spec.id), gang_gpus).saturating_add(spec.files_bytes.saturating_mul(2));
         let per_rank_cap =
             self.host_budget_limit_bytes.saturating_sub(other) / (gang_gpus.len().max(1) as u64);
         spec.effective_host_ram_credit_bytes()
@@ -1763,7 +1833,7 @@ impl Core {
                         .get(&sp.gpu)
                         .filter(|r| r.nvml_free.is_some())
                         .map_or(0, |r| r.host_used);
-                    retained = retained.saturating_add(observed);
+                    retained = retained.saturating_add(observed).saturating_add(self.files.get(&pid).copied().unwrap_or(0));
                 }
                 if let Some(parent_key) = self.running.get(&pid).and_then(|r| r.slab_id.as_ref()) {
                     if held_slabs.insert(parent_key.clone()) {
@@ -1781,7 +1851,8 @@ impl Core {
             let need = spec
                 .per_rank_host_ram_bytes
                 .saturating_mul(u64::from(min_width))
-                .saturating_add(child_slab);
+                .saturating_add(child_slab)
+                .saturating_add(spec.files_bytes);
             if retained.saturating_add(need) > self.host_budget_limit_bytes {
                 let who = if multi_parent_deadlock { "multiple parents are" } else { "parent is" };
                 return Some(format!(
@@ -2496,6 +2567,7 @@ impl Core {
             paused_state_bytes: if yieldable { run.state_bytes.unwrap_or(PAUSED_STATE_ROOM_BYTES) } else { 0 },
             shared_slab_key: slab_key_for(&run.spec),
             shared_slab_bytes: run.spec.shared_slab_bytes,
+            files_bytes: 0,
             preferred_gpus: run.spec.preferred_gpus.clone(),
             total_steps: run.spec.total_steps.map(|t| t.min(u64::from(u32::MAX)) as u32),
             join_ms: [false, true].map(|cold| self.join_ms.get(&(run.spec.model_key.clone(), cold)).copied()),
@@ -2517,8 +2589,13 @@ impl Core {
         }
     }
 
+    /// What a waiting job's files still take: nothing more once they're held (a paused job's, one's that waits for its GPUs' link).
+    fn files_wanted(&self, spec: &JobSpec) -> u64 {
+        if self.files.contains_key(&spec.id) { 0 } else { spec.files_bytes }
+    }
+
     fn build_and_plan(&self, at: Tick) -> super::allocate::AllocationPlan {
-        let mut fixed_host_ram_bytes = 0u64;
+        let mut fixed_host_ram_bytes = self.files_excluding(None);
         let mut fixed_slabs = BTreeSet::new();
 
         // Parked parents retain their observed host RAM + shared slabs while suspended.
@@ -2639,6 +2716,7 @@ impl Core {
                 paused_state_bytes: p.state_bytes,
                 shared_slab_key: slab_key_for(&p.spec),
                 shared_slab_bytes: p.spec.shared_slab_bytes,
+                files_bytes: self.files_wanted(&p.spec),
                 preferred_gpus: p.spec.preferred_gpus.clone(),
                 total_steps: Some(p.total_steps).filter(|&t| t > 0).or_else(|| {
                     p.spec.total_steps.map(|t| t.min(u64::from(u32::MAX)) as u32)
@@ -2673,6 +2751,7 @@ impl Core {
                 paused_state_bytes: 0,
                 shared_slab_key: slab_key_for(&e.spec),
                 shared_slab_bytes: e.spec.shared_slab_bytes,
+                files_bytes: self.files_wanted(&e.spec),
                 preferred_gpus: e.spec.preferred_gpus.clone(),
                 total_steps: e.spec.total_steps.map(|t| t.min(u64::from(u32::MAX)) as u32),
                 join_ms: [None; 2],
@@ -2701,6 +2780,7 @@ impl Core {
             host_budget_limit_bytes: self.host_budget_limit_bytes,
             fixed_host_ram_bytes,
             fixed_slabs,
+            files_room_bytes: self.files_room_bytes.saturating_sub(self.files_excluding(None)),
             ready_comms,
             aborting_comms,
             last_non_interactive_model: self.last_non_interactive_model.clone(),
