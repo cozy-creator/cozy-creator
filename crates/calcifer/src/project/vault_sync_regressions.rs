@@ -655,29 +655,35 @@ async fn a_copy_replaced_while_it_is_read_gets_every_computers_edits() {
 }
 
 /// The copy is put back and has as many entries again by the time new keys reach it, the last one another computer's: the rotation replaces
-/// only the log it read, and that computer's edit stays.
+/// only the log it read, and that computer's edit stays, also when the rotation is tried again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rotation_names_the_last_entry_it_replaces() {
-    let f = Fixture::new().await;
-    f.replicas().await;
-    add_box(&f.a, "two", "A");
-    f.sync(&f.a).await;
-    let next = new_generation(&f.a, &f.created.keybag, password()).unwrap().0;
-    let (keys, keybag) = (Arc::new(SyncKeys::derive(&next.secret).unwrap()), next.keybag.to_bytes().unwrap());
-    let rotate = || sync_project_dir(&f.a, keys.clone(), &keybag, "nas", &f.client);
-    let running = pause(&f.a, Step::Merge);
-    let (rotated, ()) = tokio::join!(rotate(), async {
-        running.arrived.notified().await;
-        put_back(&f, 1);
-        add_box(&f.b, "three", "B");
-        assert_eq!(f.sync(&f.b).await.remote_latest_seq, 2);
-        running.resume.notify_one();
-    });
-    assert_eq!(rotated.unwrap_err().code, "vault_rotation_conflict");
-    assert_eq!(rotate().await.unwrap_err().code, "vault_rotation_pending");
-    let c = f.home.path().join("C");
-    f.clone_to(&c).await;
-    assert_eq!(box_prompts(&c), box_prompts(&f.b));
+    // Whether an earlier build kept the place, without which entry was the last.
+    for updated in [false, true] {
+        let f = Fixture::new().await;
+        f.replicas().await;
+        add_box(&f.a, "two", "A");
+        f.sync(&f.a).await;
+        if updated {
+            forget_the_entry(&f.a);
+        }
+        let next = new_generation(&f.a, &f.created.keybag, password()).unwrap().0;
+        let (keys, keybag) = (Arc::new(SyncKeys::derive(&next.secret).unwrap()), next.keybag.to_bytes().unwrap());
+        let rotate = || sync_project_dir(&f.a, keys.clone(), &keybag, "nas", &f.client);
+        let running = pause(&f.a, Step::Merge);
+        let (rotated, ()) = tokio::join!(rotate(), async {
+            running.arrived.notified().await;
+            put_back(&f, 1);
+            add_box(&f.b, "three", "B");
+            assert_eq!(f.sync(&f.b).await.remote_latest_seq, 2);
+            running.resume.notify_one();
+        });
+        assert_eq!(rotated.unwrap_err().code, "vault_rotation_conflict", "{updated}");
+        assert_eq!(rotate().await.unwrap_err().code, "vault_rotation_pending", "{updated}");
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+        assert_eq!(box_prompts(&c), box_prompts(&f.b), "{updated}");
+    }
 }
 
 /// This computer's own `project.db` is replaced by an earlier one while a sync runs, before it merges or before it keeps its place. The next

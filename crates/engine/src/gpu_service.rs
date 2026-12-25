@@ -5289,7 +5289,7 @@ impl Pool {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: record.invocation.verify_plan,
-            resume_checkpoint: None,
+            resume_checkpoint: false,
         };
 
         let samples = self.config.gpu_samples.as_deref().and_then(crate::slowed::samples);
@@ -6469,7 +6469,7 @@ impl Pool {
             nccl_bootstrap: None,
             store_leases: invoke_store_leases,
             verify_plan: record.invocation.verify_plan,
-            resume_checkpoint: None,
+            resume_checkpoint: false,
         }));
         worker.executor.set_immediate_kill_on_cancel(uses_custom_gpu);
         let gpu_entries: Vec<String> = gpus.iter().map(|d| d.entry.clone()).collect();
@@ -6684,7 +6684,7 @@ impl Pool {
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
                     verify_plan: false,
-                    resume_checkpoint: None,
+                    resume_checkpoint: false,
                 },
                 slab_lease: None,
                 load_only: true,

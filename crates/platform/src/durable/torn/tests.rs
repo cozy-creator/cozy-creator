@@ -395,6 +395,9 @@ fn only_the_flush_of_a_save_is_left_out() {
     assert_eq!(flushes(&copies), [1, 0]);
     // The log begins anew, and its header is on the disk before a page is.
     assert_eq!(flushes(&|| save(&writer, 2)), [1, 1]);
+    // Nor as the last closes it, which copies the log and then empties it.
+    let writer = std::cell::Cell::new(Some(writer));
+    assert_eq!(flushes(&|| drop(writer.take())), [1, 0]);
 }
 
 /// Whichever blocks of a save reached the disk as the power went, and whichever of them are torn: no save before it is lost, and the

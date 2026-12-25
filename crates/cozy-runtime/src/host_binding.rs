@@ -370,7 +370,6 @@ pub struct RunCtx<'a> {
     child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
     resume_checkpoint: Option<Arc<[u8]>>,
-    pause_checkpoint_path: Option<PathBuf>,
 }
 
 impl<'a> RunCtx<'a> {
@@ -394,7 +393,6 @@ impl<'a> RunCtx<'a> {
             child_dispatcher: None,
             wait_permit: None,
             resume_checkpoint: None,
-            pause_checkpoint_path: None,
         }
     }
 
@@ -405,11 +403,6 @@ impl<'a> RunCtx<'a> {
 
     pub fn with_resume_checkpoint(mut self, bytes: Option<Arc<[u8]>>) -> Self {
         self.resume_checkpoint = bytes;
-        self
-    }
-
-    pub fn with_pause_checkpoint_path(mut self, path: Option<PathBuf>) -> Self {
-        self.pause_checkpoint_path = path;
         self
     }
 
@@ -473,7 +466,6 @@ impl<'a> RunCtx<'a> {
     #[inline] pub fn child_dispatcher(&self) -> Option<&Arc<dyn ChildDispatcher>> { self.child_dispatcher.as_ref() }
     #[inline] pub fn wait_permit(&self) -> Option<&Arc<dyn ChildWaitPermit>> { self.wait_permit.as_ref() }
     #[inline] pub fn resume_checkpoint(&self) -> Option<&Arc<[u8]>> { self.resume_checkpoint.as_ref() }
-    #[inline] pub fn pause_checkpoint_path(&self) -> Option<&Path> { self.pause_checkpoint_path.as_deref() }
 
     /// Allocate an exclusively-owned, non-predictable RAII working directory under the invoke's
     /// scratch/spool root (automatically removed on drop), returning `Ok(None)` in `inline_only`
@@ -548,7 +540,7 @@ pub enum AppOutputs {
     Cancelled { peak_vram_bytes: u64 },
     /// Run paused cleanly at a natural step boundary (`cr-497`).
     Paused {
-        checkpoint_path: Option<PathBuf>,
+        state: Option<strassen::prelude::PausedState>,
         next_step: u32,
         total_steps: u32,
         peak_vram_bytes: u64,

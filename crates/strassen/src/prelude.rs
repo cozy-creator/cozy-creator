@@ -228,7 +228,7 @@ pub use crate::author::multi_stream::{MultiStreamSampler, StreamUpdateSchedule};
 pub use crate::author::needs::{
     AdapterRef, AdapterSet, AdapterUse, Loras, Needs, RoleNeed, SlotConfig, TokenizeOpts,
 };
-pub use crate::author::net::{AuthorError, AuthorResult, BiasMode, Index, Value, WeightSlot};
+pub use crate::author::net::{AuthorError, AuthorResult, BiasMode, Index, PausedState, Value, WeightSlot};
 pub use crate::author::noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
 pub use crate::author::ops::{
     Approx, Attn, Bias, Buckets, Causal, DenseAttention, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq,

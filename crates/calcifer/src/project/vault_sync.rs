@@ -749,6 +749,18 @@ pub(crate) async fn sync_project_dir(
     sync_project_dir_with_gate(Project::Plain(keybag_bytes, None), view_dir, keys, machine_name, client).await
 }
 
+/// Changes what the project remembers of its copy on `machine_name`.
+async fn remember(gate_root: Option<&FsPath>, view_dir: &FsPath, machine_name: &str, change: impl FnOnce(&mut PeerSyncCursor)) -> Result<(), Error> {
+    let _read = admit_opt(gate_root).await?;
+    db::update_sync_meta(&view_dir.join(db::DB), |existing| {
+        let mut store = parse_sync_meta(existing);
+        if let Some(cursor) = store.peers.get_mut(machine_name) {
+            change(cursor);
+        }
+        serde_json::to_string(&store).map_err(|e| Error::internal("vault_sync_meta", e.to_string()))
+    })
+}
+
 /// The tag of the copy's keybag, for a rotation to name. It replaces only a passphrase and recovery secret this project's own came
 /// after, as [`publish_keybag`] does: any other stays, and is remembered, so that one set here from then on replaces it.
 async fn replaced_keybag(
@@ -775,14 +787,7 @@ async fn replaced_keybag(
         (false, true) => ("recovery secret", "a new recovery secret here (cozy vault recovery)"),
         (true, true) => ("passphrase and recovery secret", "a new passphrase and a new recovery secret here (cozy vault passphrase, cozy vault recovery)"),
     };
-    let _read = admit_opt(gate_root).await?;
-    db::update_sync_meta(&view_dir.join(db::DB), |existing| {
-        let mut store = parse_sync_meta(existing);
-        if let Some(cursor) = store.peers.get_mut(machine_name) {
-            cursor.keybag = Some(held);
-        }
-        serde_json::to_string(&store).map_err(|e| Error::internal("vault_sync_meta", e.to_string()))
-    })?;
+    remember(gate_root, view_dir, machine_name, |cursor| cursor.keybag = Some(held)).await?;
     Err(Error::conflict("vault_copy_keys", format!("The copy on {machine_name} has a different {named}, and Cozy can't tell whether it's newer. Nothing was sent, and the copy still opens as it did."))
         .remedy(format!("To replace it, set {set}, then sync again.")))
 }
@@ -922,6 +927,10 @@ async fn sync_project_dir_with_gate(
             "vault_rotation_pending",
             "This backup has unread edits under the previous keys. Restore and reconcile that generation before rotating.",
         ));
+    }
+    if unknown {
+        // Known from here on: if this rotation is refused, the next try has to find the same log.
+        remember(gate_root, view_dir, machine_name, |cursor| cursor.last_envelope.clone_from(&stopped_at)).await?;
     }
     // A changed passphrase or recovery secret goes first: nothing that stops the rest of this sync holds it back. During a
     // rotation the old keybag and log stay active until every upload has been verified, and the new ones replace both at once.
