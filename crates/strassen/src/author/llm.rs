@@ -7452,9 +7452,18 @@ fn auto_draft_vram_ok(host: &dyn RequestHost, session: &Session<'_>) -> bool {
         && !session.state.values().any(|t| host.is_handle_host_spilled(t.handle_id()))
 }
 
-/// The longest a chat gets before it's summed up, whatever its card has room for. With `qwen4-35b-a3b` on an RTX 5090, one of 101,000 tokens is
+/// How long a conversation can get, in tokens ([`crate::Request::room`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    /// A longer one is refused.
+    pub limit: usize,
+    /// A chat is best summed up before it's longer than this.
+    pub target: usize,
+}
+
+/// The longest [`Room::target`], whatever the card has room for. With `qwen4-35b-a3b` on an RTX 5090, one of 101,000 tokens is
 /// read again in 16 to 19 s, as after a restart or another model's run, and answered at 174 to 185 tokens/s. With 194,000 it's 86 to 88 s, and
-/// 10 to 67 tokens/s. A model without experts isn't measured that far yet. Nothing is refused for being longer than this.
+/// 10 to 67 tokens/s. A model without experts isn't measured that far yet.
 pub(crate) const LONGEST_CHAT: usize = 1 << 17;
 
 /// How long a conversation of `tokens` that `model` reads in `session` can get before it's refused.
