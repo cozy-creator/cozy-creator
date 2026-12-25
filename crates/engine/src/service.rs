@@ -399,7 +399,16 @@ impl Service {
         invocation.degree = call.degree;
         invocation.widths = call.widths;
         invocation.parent = call.parent;
-        let record = self.engine.bind_prepared(id, invocation, preparation, memo, answer)?;
+        // A run doesn't fail because the journal can't take what it's bound to, or its known answer, just now: it's asked again, as a pass
+        // of `dispatch_loop` does.
+        let record = loop {
+            match self.engine.bind_prepared(id, invocation.clone(), preparation, memo.clone(), answer.clone()) {
+                Err(error) if crate::journal::unwritten(&error) && !self.stopping() => {
+                    self.engine.wait_activity(self.engine.activity_epoch(), Some(std::time::Duration::from_secs(1)));
+                }
+                bound => break bound?,
+            }
+        };
         self.retain(&record, held.retention());
         Ok(record)
     }
@@ -449,7 +458,7 @@ impl Service {
         if let Some(pool) = self.pool() {
             pool.stop()?;
         }
-        let _ = self.engine.flush_journal();
+        self.engine.flush_journal();
         self.engine.flush_and_lock_sealed();
         self.engine.notify_activity();
         crate::reclaim::wake_all();
@@ -494,7 +503,7 @@ impl Service {
         if let Some(calls) = self.calls.lock().unwrap().take() {
             calls.stop(&self.engine);
         }
-        let _ = self.engine.flush_journal();
+        self.engine.write_last();
         self.engine.flush_and_lock_sealed();
         self.store_writer.lock().unwrap().take();
         pool_result
