@@ -176,6 +176,10 @@ When a native wrapper runs segment functions inside the parent process, Engine b
 
 The output lane identifies a representation. A named recipe identifies the caller's conversion choice within that lane. A release can provide conversion data via the existing manifest, and a model remains usable without it. Preserve exact pins, defaults, declared conversion outputs, supported kinds and runtime refusals. Test changes against the actual published interface and resolved canonical names.
 
+### Prompt attachments in Canvas
+
+Canvas offers `<FirstFrame:Opening>` and `<LastFrame:Closing>` for tools with those frame slots. For an Edit tool with a required single video source, choose `<Edit:Video1>` in the prompt. The source appears once in the references column. Saved hyphenated, underscored and plate spellings remain readable. A conflicting second source shows a warning, and Calcifer validates the final request.
+
 ### Character preparation
 
 The vision child uses constrained JSON for selecting source photos and locating the head. The package checks subject count, bounds and dimensions before cropping. Malformed replies report a failed analysis separately from an ambiguous photo.
