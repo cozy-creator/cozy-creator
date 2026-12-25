@@ -30,7 +30,8 @@ export interface FormattedFailure {
 const MISSING_WEIGHTS_CODES = new Set(["missing_weights"])
 const OOM_CODES = new Set(["device_out_of_memory", "cuda_out_of_memory", "out_of_memory"])
 const DISK_FULL_CODES = new Set(["machine_disk_full", "capacity_exhausted", "disk_full"])
-const DISK_FAILED_CODES = new Set(["machine_disk_failed"])
+/** The machine's, or this computer's as it keeps a person's file. */
+const DISK_FAILED_CODES = new Set(["machine_disk_failed", "disk_failed"])
 const DOWNLOAD_CODES = new Set([
   "model_download_failed",
   "model_fetch_failed",
@@ -329,7 +330,7 @@ export function formatErrorNotice(lead: string, error: unknown): FormattedFailur
     case "disk_failed":
       return {
         category,
-        headline: `${cleanLead} — the machine's disk failed.`,
+        headline: `${cleanLead} — ${codes.has("disk_failed") ? "this computer's" : "the machine's"} disk failed.`,
         remedy,
         technical: copy,
         copy,
