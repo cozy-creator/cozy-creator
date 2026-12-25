@@ -1,4 +1,4 @@
-Texts that Cozy gives to models, taken word for word from their authors.
+Some of the texts that Cozy gives to models are their authors' own words. This names the ones under the Apache License 2.0, not all of them.
 
 flux-3-klein/assets/pup_system_t2i.txt and pup_system_i2i.txt
 By Black Forest Labs, from system_prompts.json of https://huggingface.co/black-forest-labs/flux-3-image-klein-pup (8b069751eb5dcab23829d9c5eccb470eb8b8a4ed)

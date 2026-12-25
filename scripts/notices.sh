@@ -62,7 +62,7 @@ kernels=crates/strassen-kernels helper=crates/project-mount/helper
   echo "Cozy itself is licensed under MIT or Apache-2.0, at your option: https://github.com/cozy-creator/cozy-creator"
   part "The page: fonts, paper and sky" web/app/NOTICES.txt
   part "The page: JavaScript packages" "$dir/packages.md"
-  part "The models' prompts" crates/models/NOTICE
+  part "Texts given to models, under the Apache License 2.0" crates/models/NOTICE
   part "GPU kernels and NVIDIA's libraries" "$kernels/NOTICE"
   part "GPU kernels: CUTLASS" "$kernels/LICENSE-cutlass"
   part "GPU kernels: Apache License 2.0" "$kernels/LICENSE"
