@@ -8,9 +8,9 @@
 //! open as a mix that no save left (`Log::cut`):
 //! - A block that goes bad after it was flushed, in a log whose last checkpoint didn't finish, can hide that the database has only the
 //!   later of two lost saves. So can two in a row, in a log that an earlier build wrote, if fewer than two whole saves are left in it.
-//! - The disk refused a write, the next flush succeeded (cl-1631), and a checkpoint copied the save from memory: a middle that was never
-//!   written then looks as a power loss leaves it, if the pages around it are torn as well.
-use super::{FileAt as _, Mode as _, replace, sealed::Alone, space, sync_file};
+//! - A build from before cl-1631 took the flush after a failed one for all, and a checkpoint copied the save from memory: a middle that was
+//!   never written then looks as a power loss leaves it, if the pages around it are torn as well.
+use super::{FileAt as _, Mode as _, log::Log as Open, replace, sealed::Alone, space, sync_file};
 use rusqlite::ffi;
 use std::{
     fs::{self, File},
@@ -131,6 +131,46 @@ pub(super) fn mend(database: &Alone, path: &Path) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Whether an earlier process left a log beside the database at `path`: this one has none open there.
+pub(super) fn is_left(path: &Path) -> bool {
+    let log = beside(path, "-wal");
+    fs::metadata(&log).is_ok_and(|log| log.len() > 0)
+        && super::canonical(folder(path))
+            .map(|folder| folder.join(log.file_name().unwrap_or_default()))
+            .is_ok_and(|log| !Open::is_open(&log))
+}
+
+/// Writes the log that an earlier process left to a new file, which takes its place once it is on the disk: after a flush that failed, a
+/// part of it may be in memory alone (cl-1631). Returns where its last save ends. None if nothing in it counts, or if there is more of it
+/// behind the first page that isn't whole: then it stays as it is.
+pub(super) fn anew(_: &Alone, path: &Path) -> io::Result<Option<u64>> {
+    let at = beside(path, "-wal");
+    // What can't be read is for `mend`.
+    let Ok(bytes) = fs::read(&at) else {
+        return Ok(None);
+    };
+    let log = Log {
+        bytes,
+        torn: vec![],
+    };
+    let Some(ends) = log.ends() else {
+        return Ok(None);
+    };
+    let index = beside(path, "-shm");
+    match fs::remove_file(&index) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mode = super::mode(&fs::metadata(&at)?).unwrap_or(0o600);
+    replace(&at, &log.bytes[..ends], mode)
+        .and_then(|()| sync_file(&at))
+        .map_err(|why| match why {
+            crate::Error::Io { source, .. } => source,
+            why => io::Error::other(why),
+        })?;
+    Ok(Some(ends as u64))
+}
+
 /// Writes the file `to`, and flushes it.
 fn keep(to: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     let mut anew = File::options();
@@ -152,7 +192,7 @@ fn copy_of(database: &Alone, path: &Path, size: u64, to: &mut File) -> io::Resul
     Ok(())
 }
 
-fn beside(path: &Path, suffix: &str) -> PathBuf {
+pub(super) fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     name.into()
@@ -421,6 +461,43 @@ impl Log {
             }
         }
         Ok(Some((ends, most)))
+    }
+
+    /// Where its last save ends, if one is there, and nothing of this log behind the first page that isn't whole.
+    fn ends(&self) -> Option<usize> {
+        if self.bytes.len() < HEADER
+            || sum(&self.bytes, [0, 0], &self.bytes[..24]) != self.words(24)
+        {
+            return None;
+        }
+        let page = self.word(8) as usize;
+        if !page.is_power_of_two() || !(512..=65536).contains(&page) {
+            return None;
+        }
+        let (step, mut last, mut ends, mut whole) =
+            (PAGE_HEADER + page, self.words(24), None, true);
+        for at in (HEADER..self.bytes.len()).step_by(step) {
+            let end = at + step;
+            let own = at + PAGE_HEADER <= self.bytes.len()
+                && self.bytes[at + 8..at + 16] == self.bytes[16..24];
+            if whole && own && end <= self.bytes.len() {
+                last = sum(
+                    &self.bytes,
+                    sum(&self.bytes, last, &self.bytes[at..at + 8]),
+                    &self.bytes[at + PAGE_HEADER..end],
+                );
+                whole = last == self.words(at + 16);
+                if whole && self.word(at + 4) != 0 {
+                    ends = Some(end);
+                }
+                continue;
+            }
+            if own {
+                return None;
+            }
+            whole = false;
+        }
+        ends
     }
 
     /// Whether the page at `at` begins as the one before it, as far as its first block goes and both can be read.
