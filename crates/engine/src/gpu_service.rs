@@ -874,7 +874,7 @@ impl SpawnerCtx {
         let mut cuda_runtime = None;
         let healer = self.sidecar_healer.lock().unwrap().clone();
         if let Some(healer) = healer {
-            match healer.ensure_ready() {
+            match healer.ensure_ready().map_err(io::Error::other)? {
                 Some(provisioned) => {
                     crate::machine::local_sidecars::apply_executor_env_refresh(
                         &mut environment,

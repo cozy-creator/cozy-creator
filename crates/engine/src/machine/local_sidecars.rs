@@ -1081,6 +1081,7 @@ where
         return Err(ProvisionError::new("binary_incompatible", format!("{} holds no {}", pin.local_name, lacks.join(", "))));
     }
     put_cuda_runtime(&staged, &place.join(&pin.sha256)).map_err(io_error)?;
+    remove_flat_leftovers(dirs, target);
     let _ = fs::remove_file(&archive);
     Ok(files.into_iter().map(|file| file.name).collect())
 }
@@ -1125,43 +1126,78 @@ enum Flat {
     Goes,
 }
 
-/// Up to 25 December 2026 a package's files lay beside each version's kernels, and one with its digest came last. A whole one gets its
-/// folder here, as links where that's possible, and is never fetched again.
+/// NVIDIA's files beside a version's kernels, where a package lay up to 25 December 2026. A file with its digest came last.
+struct Beside {
+    dir: PathBuf,
+    files: Vec<String>,
+    /// If it's whole. Backups only stay from a replacement that was killed: then the files are of two packages.
+    digest: Option<String>,
+}
+
+impl Beside {
+    fn of(dir: &Path, target: &str) -> Self {
+        let nvidias = |name: &str| release::classify_strassen_file(name, true).is_ok() && release::classify_strassen_file(name, false).is_err();
+        let backup = |name: &str| name.strip_prefix('.').and_then(|name| name.split_once(".prev-")).is_some_and(|(name, _)| nvidias(name));
+        let here = fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned());
+        let files: Vec<_> = here.filter(|name| nvidias(name) || backup(name)).collect();
+        let digest = fs::read_to_string(dir.join(".cuda-runtime.sha256")).unwrap_or_default().trim().to_owned();
+        let whole = is_valid_sha256_hex(&digest) && !files.iter().any(|name| backup(name)) && missing_cuda_libs(dir, target).is_empty();
+        Self { dir: dir.to_path_buf(), files, digest: whole.then_some(digest) }
+    }
+
+    fn remove(&self) {
+        for name in std::iter::once(".cuda-runtime.sha256").chain(self.files.iter().map(String::as_str)) {
+            let _ = fs::remove_file(self.dir.join(name));
+        }
+    }
+}
+
+/// A whole package beside the kernels gets its folder here, as links where that's possible, and is never fetched again.
 fn move_flat_cuda_runtime(dirs: &SidecarDirs, target: &str, pin: Option<&str>, flat: Flat) {
-    let nvidias = |name: &str| release::classify_strassen_file(name, true).is_ok() && release::classify_strassen_file(name, false).is_err();
-    // Backups only stay from a replacement that was killed: then the files are of two packages.
-    let backup = |name: &str| name.strip_prefix('.').and_then(|name| name.split_once(".prev-")).is_some_and(|(name, _)| nvidias(name));
     let place = &dirs.cuda_runtimes[0];
     let versions = place.parent().and_then(|versions| fs::read_dir(versions).ok()).into_iter().flatten().flatten().map(|entry| entry.path());
     for from in std::iter::once(dirs.lib_dir.clone()).chain(versions.filter(|version| *version != dirs.lib_dir)) {
-        let ours = from == dirs.lib_dir;
-        let here: Vec<_> = fs::read_dir(&from).into_iter().flatten().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
-        let (files, backups): (Vec<_>, Vec<_>) = here.iter().filter(|name| nvidias(name) || backup(name)).partition(|name| nvidias(name));
-        let stamp = from.join(".cuda-runtime.sha256");
-        let digest = fs::read_to_string(&stamp).unwrap_or_default().trim().to_owned();
-        let whole = is_valid_sha256_hex(&digest) && backups.is_empty() && missing_cuda_libs(&from, target).is_empty();
-        let wanted = ours || pin == Some(&digest) || cuda_runtime(dirs, target, None).is_none();
-        let package = place.join(&digest);
+        let (ours, beside) = (from == dirs.lib_dir, Beside::of(&from, target));
+        let Some(digest) = beside.digest.as_deref() else { continue };
+        let package = place.join(digest);
         let mut goes = ours && flat != Flat::Stays;
-        if whole && wanted && !package.exists() {
+        if (ours || pin == Some(digest) || cuda_runtime(dirs, target, None).is_none()) && !package.exists() {
             let moved = create_staging_dir(place, ".new").map_err(io::Error::other).and_then(|staged| {
                 let _cleanup = StagingCleanup(staged.clone());
-                files.iter().try_for_each(|name| link_or_copy(&from.join(name), &staged.join(name)))?;
+                beside.files.iter().try_for_each(|name| link_or_copy(&from.join(name), &staged.join(name)))?;
                 put_cuda_runtime(&staged, &package)
             });
             if let Err(err) = moved {
                 tracing::warn!(target: crate::config::MACHINE, "NVIDIA's libraries can't move to {}: {err}", package.display());
                 continue;
             }
-            goes &= flat == Flat::Goes || pin != Some(&digest);
+            goes &= flat == Flat::Goes || pin != Some(digest);
         }
         if goes {
-            for name in files.iter().chain(&backups) {
-                let _ = fs::remove_file(from.join(name));
-            }
-            let _ = fs::remove_file(stamp);
+            beside.remove();
         }
     }
+    remove_flat_leftovers(dirs, target);
+}
+
+/// Once there is a package, what lies beside the kernels without a folder of its own goes, since they'd take cuDNN from there. Before
+/// that it stays, so that every start that can't download one refuses ([`refused_runtime`]).
+fn remove_flat_leftovers(dirs: &SidecarDirs, target: &str) {
+    let beside = Beside::of(&dirs.lib_dir, target);
+    let has_folder = beside.digest.as_ref().is_some_and(|digest| dirs.cuda_runtimes[0].join(digest).exists());
+    if !has_folder && cuda_runtime(dirs, target, None).is_some() {
+        beside.remove();
+    }
+}
+
+/// Why no executor may start: a part of a package lies beside the kernels, which would use it, and the whole one can't be downloaded.
+/// With none there they look for the computer's own.
+fn refused_runtime(dirs: &SidecarDirs, target: &str, pins: &KernelPinsReport, failed: &ProvisionError) -> Option<String> {
+    cuda_runtime_pin(pins, target)?;
+    let beside = Beside::of(&dirs.lib_dir, target);
+    (beside.digest.is_none() && !beside.files.is_empty()).then(|| {
+        format!("NVIDIA's libraries on this machine are incomplete, and downloading them failed ({failed}). Run `cozy doctor --install-gpu`.")
+    })
 }
 
 fn link_or_copy(from: &Path, to: &Path) -> io::Result<()> {
@@ -1332,6 +1368,7 @@ fn why_runtime(missing: &[String]) -> &'static str {
 ///   Strassen digest cache on swap.
 /// - With `replace_earlier_runtime` an earlier CUDA runtime of ours is replaced too. If that fails it stays, and the next
 ///   start tries again.
+/// - Refuses when only a part of the runtime is here and its download failed ([`refused_runtime`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_on_boot(
     paths: &Paths,
@@ -1343,8 +1380,8 @@ pub(crate) fn ensure_on_boot(
     allow_unpinned_kernels: bool,
     replace_earlier_runtime: bool,
     downloads: &Downloads,
-) -> Option<ProvisionedEnv> {
-    let backend = detect_gpu_backend(gpus, std::env::consts::OS)?;
+) -> Result<Option<ProvisionedEnv>, String> {
+    let Some(backend) = detect_gpu_backend(gpus, std::env::consts::OS) else { return Ok(None) };
     let dirs = match resolve_dirs(paths, home) {
         Ok(dirs) => dirs,
         Err(err) => {
@@ -1352,7 +1389,7 @@ pub(crate) fn ensure_on_boot(
                 target: crate::config::MACHINE,
                 "GPU sidecar provisioning skipped (cannot prepare sidecar directory): {err}"
             );
-            return None;
+            return Ok(None);
         }
     };
 
@@ -1380,9 +1417,9 @@ pub(crate) fn ensure_on_boot(
                     target: crate::config::MACHINE,
                     "failing closed on GPU sidecars after lock failure: {verify_err}"
                 );
-                return None;
+                return Ok(None);
             }
-            return Some(ProvisionedEnv::of(&dirs, &backend, &pins));
+            return Ok(Some(ProvisionedEnv::of(&dirs, &backend, &pins)));
         }
     };
 
@@ -1408,7 +1445,7 @@ pub(crate) fn ensure_on_boot(
                 "an earlier CUDA runtime stays, since a job may wait; `cozy doctor --install-gpu` replaces it"
             );
         }
-        return Some(ProvisionedEnv::of(&dirs, &backend, &pins));
+        return Ok(Some(ProvisionedEnv::of(&dirs, &backend, &pins)));
     }
 
     tracing::info!(
@@ -1422,6 +1459,7 @@ pub(crate) fn ensure_on_boot(
 
     let mut swapped_any = false;
     let mut kernel_provision_err: Option<ProvisionError> = None;
+    let mut refused = None;
 
     // Track 1: Kernel Sidecars (CUDA `.so`/`.dll` + macOS `.metallib`), 100% `KERNEL_PINS`-driven.
     if !initial.missing_sm_arches.is_empty() {
@@ -1504,6 +1542,7 @@ pub(crate) fn ensure_on_boot(
                     target: crate::config::MACHINE,
                     "NVIDIA's libraries aren't here and can't be downloaded: {err}"
                 );
+                refused = refused_runtime(&dirs, release::TARGET, &pins, &err);
             }
         }
     }
@@ -1511,6 +1550,9 @@ pub(crate) fn ensure_on_boot(
 
     if swapped_any {
         updates.invalidate_strassen_sha256();
+    }
+    if let Some(why) = refused {
+        return Err(why);
     }
 
     // Fail closed: NEVER return a sidecar directory containing a missing, digest-mismatched,
@@ -1521,7 +1563,7 @@ pub(crate) fn ensure_on_boot(
             "refusing to expose unverified GPU sidecar directory {}: {err}",
             dirs.lib_dir.display()
         );
-        return None;
+        return Ok(None);
     }
     if let Err(err) = verify_pinned_kernels_on_disk_with(
         &dirs,
@@ -1537,10 +1579,10 @@ pub(crate) fn ensure_on_boot(
             "refusing to expose unverified GPU sidecar directory {}: {err}",
             dirs.lib_dir.display()
         );
-        return None;
+        return Ok(None);
     }
 
-    Some(ProvisionedEnv::of(&dirs, &backend, &pins))
+    Ok(Some(ProvisionedEnv::of(&dirs, &backend, &pins)))
 }
 
 /// Explicit on-demand GPU sidecar installer entrypoint called by Calcifer (`POST /v1/sidecars/provision`)
@@ -1756,6 +1798,8 @@ struct HealerState {
     verified_stamps: Vec<FileStamp>,
     last_failed: Option<Instant>,
     last_env: Option<ProvisionedEnv>,
+    /// Why the last attempt left nothing an executor can start on ([`ensure_on_boot`]).
+    refused: Option<String>,
 }
 
 /// Single-flight on-demand / JIT sidecar self-healer used by `gpu_service::Pool` right before
@@ -1784,6 +1828,7 @@ impl SidecarHealer {
         rental: bool,
         allow_unpinned_kernels: bool,
         downloads: Downloads,
+        refused: Option<String>,
     ) -> Option<Self> {
         let backend = detect_gpu_backend(&gpus, std::env::consts::OS)?;
         Some(Self {
@@ -1796,7 +1841,8 @@ impl SidecarHealer {
             rental,
             allow_unpinned_kernels,
             downloads,
-            state: Mutex::default(),
+            // What the boot just failed to download isn't fetched again at once.
+            state: Mutex::new(HealerState { last_failed: refused.as_ref().map(|_| Instant::now()), refused, ..Default::default() }),
         })
     }
 
@@ -1815,7 +1861,8 @@ impl SidecarHealer {
     /// sidecar files on disk are unchanged; otherwise acquires the single-flight lock to probe
     /// and heal on demand.
     ///
-    pub(crate) fn ensure_ready(&self) -> Option<ProvisionedEnv> {
+    /// Refuses, saying why to the person, where [`ensure_on_boot`] does.
+    pub(crate) fn ensure_ready(&self) -> Result<Option<ProvisionedEnv>, String> {
         self.ensure_ready_inner(false).0
     }
 
@@ -1835,13 +1882,13 @@ impl SidecarHealer {
         self.ensure_ready_inner(true).1
     }
 
-    fn ensure_ready_inner(&self, force: bool) -> (Option<ProvisionedEnv>, bool) {
+    fn ensure_ready_inner(&self, force: bool) -> (Result<Option<ProvisionedEnv>, String>, bool) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let manual_override =
             self.updates.has_manual_strassen_override() || self.allow_unpinned_kernels;
         set_allow_unpinned_kernels_for_executors(manual_override);
         let Ok(dirs) = resolve_dirs(&self.paths, &self.home) else {
-            return (None, false);
+            return (Ok(None), false);
         };
         let current_stamps = collect_sidecar_stamps(&dirs, release::TARGET, &self.backend);
 
@@ -1850,7 +1897,7 @@ impl SidecarHealer {
             && !guard.verified_stamps.is_empty()
             && current_stamps.as_deref() == Some(guard.verified_stamps.as_slice())
         {
-            return (guard.last_env.clone(), false);
+            return (Ok(guard.last_env.clone()), false);
         }
 
         if force {
@@ -1867,11 +1914,11 @@ impl SidecarHealer {
             }
             guard.last_failed = None;
             guard.last_env = Some(ProvisionedEnv::of(&dirs, &self.backend, &current_pins_report()));
-            return (guard.last_env.clone(), false);
+            return (Ok(guard.last_env.clone()), false);
         }
 
         if guard.last_failed.is_some_and(|failed_at| failed_at.elapsed() < ON_DEMAND_FAILURE_COOLDOWN) {
-            return (guard.last_env.clone(), false);
+            return (guard.refused.clone().map_or_else(|| Ok(guard.last_env.clone()), Err), false);
         }
 
         // Missing or ABI-mismatched: run full verified download + atomic swap on demand.
@@ -1903,14 +1950,15 @@ impl SidecarHealer {
             guard.last_failed = Some(Instant::now());
             false
         };
+        guard.refused = env.as_ref().err().cloned();
         let safe_env = if post.missing_sm_arches.is_empty() {
             env
         } else {
             // Fail closed: never return or cache a sidecar directory containing a missing,
             // digest-mismatched, or ABI-mismatched kernel sidecar.
-            None
+            env.map(|_| None)
         };
-        guard.last_env = safe_env.clone();
+        guard.last_env = safe_env.clone().ok().flatten();
         (safe_env, healed)
     }
 }
@@ -2535,15 +2583,20 @@ mod tests {
     }
 
     fn start_as(flat: Flat, dirs: &SidecarDirs, says: &str, force: bool, transport: &MockTransport) -> KernelPinsReport {
+        transport.set_blob(RUNTIME_URL, bundle(says));
+        let (pins, installed) = try_start(flat, dirs, says, force, transport);
+        installed.unwrap();
+        pins
+    }
+
+    fn try_start(flat: Flat, dirs: &SidecarDirs, says: &str, force: bool, transport: &MockTransport) -> (KernelPinsReport, Result<Vec<String>, ProvisionError>) {
         let target = "x86_64-unknown-linux-gnu";
-        let bundle = bundle(says);
-        let pins = runtime_pins(target, RUNTIME_URL, sha256_bytes(&bundle));
-        transport.set_blob(RUNTIME_URL, bundle);
+        let pins = runtime_pins(target, RUNTIME_URL, sha256_bytes(&bundle(says)));
         tidy_cuda_runtimes(dirs, target, Some(&pins.pins[0].sha256));
         move_flat_cuda_runtime(dirs, target, Some(&pins.pins[0].sha256), flat);
         let staging = dirs.cuda_runtimes[0].with_file_name("staging");
-        provision_cuda_runtime(target, &pins, force, None, false, dirs, &staging, transport, |_, _| Ok(())).unwrap();
-        pins
+        let installed = provision_cuda_runtime(target, &pins, force, None, false, dirs, &staging, transport, |_, _| Ok(()));
+        (pins, installed)
     }
 
     fn put_flat(dirs: &SidecarDirs, says: &str, libs: &[&str]) {
@@ -2560,14 +2613,14 @@ mod tests {
         names
     }
 
-    /// Killed before each change it makes to the disk, on a computer with none, with an earlier one and with one beside the kernels,
-    /// on a rental also on another disk: the next start has a whole package, and nothing else is left.
+    /// Killed before each change it makes to the disk, on a computer with none, with an earlier one, with one or a part of one beside the
+    /// kernels, on a rental also on another disk: the next start has a whole package, and nothing else is left.
     #[cfg(target_os = "linux")]
     #[ignore = "needs strace"]
     #[test]
     fn a_package_is_whole_wherever_its_install_is_killed() {
         let changes = ["openat", "write", "copy_file_range", "rename", "renameat2", "linkat", "symlinkat", "mkdir", "unlink", "unlinkat", "rmdir", "fsync"];
-        for (before, change) in ["none", "earlier", "flat", "rental"].into_iter().flat_map(|before| changes.map(|change| (before, change))) {
+        for (before, change) in ["none", "earlier", "flat", "part", "rental"].into_iter().flat_map(|before| changes.map(|change| (before, change))) {
             for nth in 1.. {
                 let (tmp, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir_in("/dev/shm").unwrap());
                 let own = if before == "rental" { disk.path().join("own") } else { tmp.path().join("own") };
@@ -2575,6 +2628,7 @@ mod tests {
                 match before {
                     "earlier" => drop(start_with(&dirs, "a", false, &MockTransport::new())),
                     "flat" | "rental" => put_flat(&dirs, "a", &CUDA_FILES),
+                    "part" => put_flat(&dirs, "a", &CUDA_FILES[..4]),
                     _ => {}
                 }
                 let mut start = std::process::Command::new("strace")
@@ -2595,6 +2649,8 @@ mod tests {
                 let says = CUDA_FILES.map(|name| fs::read_to_string(package.join(name)).unwrap_or_default());
                 assert!(says == ["a"; 6] || says == ["b"; 6], "{at}: {says:?}");
                 assert!(names(&dirs.cuda_runtimes[0]).iter().all(|name| !name.starts_with('.')), "{at}");
+                let beside = names(&dirs.lib_dir);
+                assert!(beside.iter().all(|name| name.contains("strassen")), "{at}: {beside:?}");
                 if done {
                     println!("{before}, {change}: {} points", nth - 1);
                     break;
@@ -2636,7 +2692,8 @@ mod tests {
         assert!(quiet.downloads().is_empty());
     }
 
-    /// Up to 25 December 2026 a package lay beside each version's kernels. A whole one moves; one that a kill or cr-538 left in part goes.
+    /// Up to 25 December 2026 a package lay beside each version's kernels. A whole one moves; one that a kill or cr-538 left in part goes
+    /// once there is another.
     #[test]
     fn a_package_beside_the_kernels_moves_or_is_fetched_again() {
         let target = "x86_64-unknown-linux-gnu";
@@ -2652,12 +2709,20 @@ mod tests {
                 fs::write(dirs.lib_dir.join(".cuda-runtime.sha256"), sha256_bytes(&bundle("b"))).unwrap();
             }
             let whole = !["one part short", "half replaced"].contains(&state);
+            // No start without internet runs on a part, and each says why.
+            for _ in 0..if whole { 0 } else { 2 } {
+                let (pins, failed) = try_start(Flat::GoesNext, &dirs, "b", false, &MockTransport::new());
+                let failed = failed.unwrap_err();
+                let refused = refused_runtime(&dirs, target, &pins, &failed).unwrap();
+                assert!(refused.contains(&failed.to_string()) && refused.contains("cozy doctor --install-gpu"), "{state}: {refused}");
+            }
             let online = MockTransport::new();
             let pins = start_with(&dirs, "b", false, &online);
             assert_eq!(online.downloads().is_empty(), whole, "{state}");
             let digest = if whole && state != "this build's" { "a".repeat(64) } else { pins.pins[0].sha256.clone() };
             assert_eq!(cuda_runtime(&dirs, target, Some(&pins.pins[0].sha256)), Some(dirs.cuda_runtimes[0].join(&digest)), "{state}");
             assert_eq!(names(&dirs.cuda_runtimes[0]), [digest], "{state}");
+            assert_eq!(refused_runtime(&dirs, target, &pins, &ProvisionError::new("http_error", "offline")), None, "{state}");
             // An update that is taken back finds its package where it was. The next start takes it away.
             assert_eq!(names(&dirs.lib_dir).len(), match state { "this build's" => 8, "another version's" => 0, _ => 1 }, "{state}");
             let quiet = MockTransport::new();
@@ -2688,10 +2753,9 @@ mod tests {
         assert_eq!(names(&dirs.lib_dir), ["libstrassen_kernels_sm89.so"]);
     }
 
-    /// A machine's status asks this while a download holds the state.
     #[test]
     #[cfg(any(target_os = "linux", windows))]
-    fn the_status_doesnt_wait_for_a_download() {
+    fn an_executor_is_refused_as_the_start_was_and_the_status_doesnt_wait_for_a_download() {
         let tmp = tempfile::tempdir().unwrap();
         let (engine_dir, own) = (tmp.path().join("engine"), tmp.path().join("own"));
         for dir in [&engine_dir.join("update"), &own] {
@@ -2701,13 +2765,16 @@ mod tests {
         let paths = Paths::new(&engine_dir, tmp.path()).with_strassen_dirs(own.clone(), own);
         let updates = Updates::open(paths.clone(), engine, None, None).unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let healer = SidecarHealer::new(paths, Home::at(tmp.path().join("home")), updates, vec![fake_gpu("8.9")], runtime.handle().clone(), false, false, Arc::new(|_| {})).unwrap();
+        let refused = "NVIDIA's libraries on this machine are incomplete".to_owned();
+        let healer = SidecarHealer::new(paths, Home::at(tmp.path().join("home")), updates, vec![fake_gpu("8.9")], runtime.handle().clone(), false, false, Arc::new(|_| {}), Some(refused.clone())).unwrap();
+        assert_eq!(healer.ensure_ready().unwrap_err(), refused);
+        // A machine's status asks this while a download holds the state.
         let downloading = healer.state.lock().unwrap();
         assert_eq!(healer.cached_lib_dir(), None);
         drop(downloading);
-        // The card's kernels are missing here.
+        // Its next attempt decides anew. The card's kernels are missing here still.
         assert!(!healer.heal_after_error("libstrassen_kernels_sm89: missing"));
-        assert_eq!(healer.ensure_ready(), None);
+        assert_eq!(healer.ensure_ready(), Ok(None));
     }
 
     #[test]
