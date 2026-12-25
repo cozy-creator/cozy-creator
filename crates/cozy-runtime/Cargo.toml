@@ -77,6 +77,7 @@ varena.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tensorfs-tools = { workspace = true, features = ["import"] }
 wat = "1.264.0"
 
 [lints]

@@ -3,18 +3,14 @@
 //! - `component(name, class, config, config_file)` declares a component and hands back its
 //!   [`ComponentWriter`]: `put` tensors, `copy_as` them from another checkpoint, add `asset`s.
 //!   The header is sealed at `commit`.
-//! - Parts stream into the writer's spool; `commit` packs them into block-scoped `<= 64 MiB`
-//!   aligned slabs by the chunk rule (`format::layout`), never mixing different numbered
-//!   transformer blocks in the same chunk and keeping `>= 16 MiB` block tensors packed with their
-//!   block instead of breaking them out into standalone chunks.
-//! - `copy_as` takes a tensor from any checkpoint and lays it out under the same block-scoped
-//!   chunk rule.
+//! - It writes `cozytensors/2`: every component has an `arch` (`set_arch`) and every tensor a group (`with_group`, or
+//!   its key's). Parts stream into the writer's spool; `commit` packs each group into slabs of its own, 256 B between
+//!   its parts, 4 KiB between groups, in chunks of at most 64 MiB (`format::layout`).
+//! - `copy_as` takes a tensor from another `cozytensors/2` checkpoint.
 //! - With a base, every base component, tensor and asset not written again carries over.
 //! - Order is data: components in the base's order, then in order of declaration; tensors in
 //!   the order the producer `put`s or copies them (a base's keep the base's order, ones written
 //!   again keep their place), or as `set_order` says. Nothing is sorted.
-//! - `Source::Reuse` and `reuse_asset` reference objects already stored elsewhere (another
-//!   store, an origin): never read or copied, and not required here.
 //! - A keyed writer journals finished tensors and assets and, reopened after a crash, skips them
 //!   (`has`); the producer declares its components again. Its fence is `flock` on an O_CLOEXEC
 //!   descriptor: a forked child holds it only until it execs, and a second opener waits.
@@ -34,7 +30,7 @@ use platform::durable::FileId;
 use serde::{Deserialize, Serialize};
 
 use crate::err;
-use crate::format::layout::{self, GRID};
+use crate::format::layout;
 use crate::format::{
     self, segment, Body, ClassRef, Component, Config, Dtype, Encoding, Header, Metadata,
     ObjectRef, Part, Pipeline, Tensor, Tree, Value, CONFIG_FILE,
@@ -54,7 +50,7 @@ const ZEROS: [u8; layout::ALIGN as usize] = [0; layout::ALIGN as usize];
 
 /// What `put` writes: a plain tensor's bytes, or an encoded tensor's parts.
 pub enum Data<'a> {
-    Plain(Source<'a>),
+    Plain(&'a mut dyn Read),
     Encoded {
         encoding: Encoding,
         parts: Vec<PartData<'a>>,
@@ -66,7 +62,7 @@ pub struct PartData<'a> {
     pub role: String,
     pub dtype: Dtype,
     pub shape: Vec<u64>,
-    pub data: Source<'a>,
+    pub data: &'a mut dyn Read,
 }
 
 /// A temporary part file in the writer's directory, removed on drop.
@@ -110,14 +106,6 @@ impl Drop for Scratch {
         drop(self.file.take()); // Windows must close the file before unlinking it.
         let _ = fs::remove_file(&self.path);
     }
-}
-
-/// A part's bytes.
-pub enum Source<'a> {
-    Read(&'a mut dyn Read),
-    /// A part of 16 MiB or more already stored as objects on the 64 MiB grid from its first byte:
-    /// referenced by digest, never read or copied, and not required here.
-    Reuse(Vec<ObjectRef>),
 }
 
 /// A finished tensor; one journal line. A plain tensor is one part with role `""`; an encoded
@@ -181,18 +169,8 @@ struct Stored {
     dtype: Dtype,
     shape: Vec<u64>,
     length: u64,
-    at: At,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum At {
-    /// Its own objects, split on the grid.
-    Grid(Vec<ObjectRef>),
-    /// At this offset of the spool.
-    Spool(u64),
-    /// Objects on the grid that need not be here (`Source::Reuse`).
-    Reused(Vec<ObjectRef>),
+    /// Where it starts in the spool.
+    offset: u64,
 }
 
 /// A conversion bound to a writer: its identity, and the tensors it selected. A journal without
@@ -220,8 +198,6 @@ enum Line {
         component: String,
         name: String,
         object: ObjectRef,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        reused: bool,
     },
 }
 
@@ -232,7 +208,7 @@ struct Spec {
     class: ClassRef,
     config: Config,
     config_file: Option<String>,
-    /// Open, namespaced `cozytensors/2` architecture tag (required when `format_version == V2`).
+    /// Its architecture; a commit needs one.
     arch: Option<String>,
     /// Explicit `GroupKind` overrides for `group_id`s in `cozytensors/2`.
     group_kinds: BTreeMap<u32, format::GroupKind>,
@@ -248,7 +224,7 @@ pub trait Upload: Send + Sync + fmt::Debug {
 }
 
 /// Run on the header's metadata and components just before a commit makes the header.
-pub(crate) type BeforeCommit = Box<dyn Fn(&mut Metadata, &[Component]) + Send + Sync>;
+pub(crate) type BeforeCommit = Box<dyn Fn(&mut Metadata, &[format::ComponentV2]) + Send + Sync>;
 
 /// Where the objects and the header go.
 #[derive(Clone, Debug)]
@@ -280,12 +256,10 @@ pub struct Writer {
     tensors: Tensors,
     /// The conversions bound to this writer, each with the tensors it selected.
     conversions: Vec<Conversion>,
-    /// (component, asset name) → (object, given by `reuse_asset`).
-    assets: BTreeMap<Name, (ObjectRef, bool)>,
+    /// (component, asset name) → its object.
+    assets: BTreeMap<Name, ObjectRef>,
     /// Model files given to `repo_file` (README, LICENSE).
     repo: BTreeMap<String, ObjectRef>,
-    /// Target header format version (`V1` = `cozytensors/1`, `V2` = `cozytensors/2`).
-    format_version: format::HeaderVersion,
     spool: File,
     spool_len: u64,
     /// Set once an ephemeral commit starts hole-punching consumed spool ranges; poisons retry.
@@ -327,6 +301,7 @@ impl Writer {
     }
 
     fn open_dest(dest: Dest, dir: PathBuf, key: Option<&str>, base: Option<&Checkpoint>) -> Result<Writer> {
+        base.map_or(Ok(()), current)?;
         let fence = fence(&dir)?;
         let guard_store = dest.store().cloned();
         let _acquisition = guard_store.as_ref().map(Store::gc_read);
@@ -350,7 +325,6 @@ impl Writer {
             conversions: Vec::new(),
             assets: BTreeMap::new(),
             repo: BTreeMap::new(),
-            format_version: base.map_or(format::HeaderVersion::V1, |b| b.header().version()),
             spool,
             spool_len: 0,
             spool_reclaimed: false,
@@ -456,14 +430,7 @@ impl Writer {
         Ok(self.get(name))
     }
 
-    /// Select the header format major version written by [`Writer::commit`] (`V1` = `cozytensors/1`,
-    /// `V2` = `cozytensors/2` execution-ready 256B-aligned contiguous group slabs).
-    pub fn set_format_version(&mut self, version: format::HeaderVersion) {
-        self.format_version = version;
-    }
-
-    /// Declare the open, namespaced `cozytensors/2` architecture tag for `component` (e.g.
-    /// `"cozy.minimax_h3.dit/1"` or `"alice/my_dit/1"`).
+    /// `component`'s architecture (`cozy.minimax_h3.dit/1`, `alice/my_dit/1`).
     pub fn set_component_arch(&mut self, component: &str, arch: impl Into<String>) -> Result<()> {
         if !segment(component) {
             return Err(bad(format!(
@@ -550,7 +517,7 @@ impl Writer {
     }
 
     /// `hook` runs on the header's metadata and components just before commit makes the header.
-    pub fn before_commit(&mut self, hook: impl Fn(&mut Metadata, &[Component]) + Send + Sync + 'static) {
+    pub fn before_commit(&mut self, hook: impl Fn(&mut Metadata, &[format::ComponentV2]) + Send + Sync + 'static) {
         self.before_commit = Some(Box::new(hook));
     }
 
@@ -594,146 +561,6 @@ impl Writer {
     /// far: packing a model of many small tensors copies most of its bytes.
     pub fn commit_with(&mut self, progress: &dyn Fn(u64, u64)) -> Result<ObjectRef> {
         self.live()?;
-        if self.format_version == format::HeaderVersion::V2 {
-            return self.commit_v2_with(progress);
-        }
-        let base = self.base.take();
-        let built = self.assemble(base.as_ref());
-        self.base = base;
-        let (specs, grouped, assets) = built?;
-        self.present()?;
-
-        let list: Vec<(&Entry, &str, &Stored)> = (grouped.iter())
-            .flatten()
-            .flat_map(|e| e.parts.iter().map(move |(role, s)| (e, role.as_str(), s)))
-            .collect();
-        let items: Vec<layout::Item> = (list.iter())
-            .map(|(e, _, s)| layout::Item {
-                component: &e.component,
-                key: &e.key,
-                length: s.length,
-                standalone: matches!(s.at, At::Grid(_) | At::Reused(_)),
-                group_id: e.group_id,
-            })
-            .collect();
-        let plan = layout::plan(&items);
-
-        struct ChunkSlice {
-            dst_offset: u64,
-            spool_offset: u64,
-            length: u64,
-            item: usize,
-        }
-
-        let mut chunks: Vec<Option<ObjectRef>> = vec![None; plan.chunks.len()];
-        let mut packs: BTreeMap<usize, Vec<ChunkSlice>> = BTreeMap::new();
-        for (i, (_, _, s)) in list.iter().enumerate() {
-            match &s.at {
-                At::Grid(objects) | At::Reused(objects) => {
-                    for (j, object) in objects.iter().enumerate() {
-                        chunks[plan.places[i].chunk as usize + j] = Some(object.clone());
-                    }
-                }
-                At::Spool(spool_base) if s.length > 0 => {
-                    let place = plan.places[i];
-                    let mut chunk_idx = place.chunk as usize;
-                    let mut dst_offset = place.offset;
-                    let mut spool_offset = *spool_base;
-                    let mut left = place.length;
-                    while left > 0 {
-                        let room = plan.chunks[chunk_idx] - dst_offset;
-                        let take = left.min(room);
-                        packs.entry(chunk_idx).or_default().push(ChunkSlice {
-                            dst_offset,
-                            spool_offset,
-                            length: take,
-                            item: i,
-                        });
-                        left -= take;
-                        spool_offset += take;
-                        chunk_idx += 1;
-                        dst_offset = 0;
-                    }
-                }
-                At::Spool(_) => {}
-            }
-        }
-        let total: u64 = packs
-            .values()
-            .flatten()
-            .map(|slice| slice.length)
-            .sum();
-        let mut packed = 0;
-        progress(packed, total);
-        if self.key.is_none() {
-            // Drop any speculative EOF preallocation (e.g. XFS delayed allocation) before packing.
-            let _ = self.spool.set_len(self.spool_len);
-        }
-        for (chunk, mut slices) in packs {
-            slices.sort_by_key(|s| s.dst_offset);
-            let mut admit = self.dest.admit(self.hold.as_ref())?;
-            let mut end = 0;
-            for slice in &slices {
-                write_zeros(&mut admit, slice.dst_offset - end, &self.dir)?;
-                let mut spool = &self.spool;
-                spool
-                    .seek(SeekFrom::Start(slice.spool_offset))
-                    .map_err(fail("seek", self.dir.join(SPOOL)))?;
-                let what = format!("{}/{}", list[slice.item].0.component, list[slice.item].0.key);
-                pour(&mut spool, &mut admit, slice.length, &mut self.buffer, &what)?;
-                end = slice.dst_offset + slice.length;
-                packed += slice.length;
-            }
-            let object = admit.finish()?;
-            debug_assert_eq!(object.length, plan.chunks[chunk]);
-            chunks[chunk] = Some(object);
-            if self.key.is_none() {
-                for slice in &slices {
-                    self.spool_reclaimed = true;
-                    punch_consumed_spool_range(&self.spool, slice.spool_offset, slice.length);
-                }
-            }
-            progress(packed, total);
-        }
-
-        let mut places = plan.places.iter();
-        let components: Vec<Component> = (specs.into_iter().zip(&grouped).zip(assets))
-            .map(|((spec, entries), assets)| Component {
-                tensors: (entries.iter())
-                    .map(|e| tensor(e, &mut places))
-                    .collect(),
-                name: spec.name,
-                class: spec.class,
-                config: spec.config,
-                assets,
-                config_file: spec.config_file,
-            })
-            .collect();
-        let chunks = (chunks.into_iter())
-            .map(|c| c.expect("every chunk is laid"))
-            .collect();
-        let mut metadata = (self.base.as_ref()).map_or_else(Metadata::new, |b| b.header().metadata.clone());
-        // What wrote the base did not write this one.
-        metadata.remove(crate::format::Provenance::KEY);
-        metadata.extend(self.metadata.clone());
-        if let Some(hook) = &self.before_commit {
-            hook(&mut metadata, &components);
-        }
-        let pipeline = self.pipeline.clone().or_else(|| self.base.as_ref()?.pipeline().cloned());
-        let mut header = Header::new(chunks, pipeline, components, metadata)?;
-        // Header indexes are positional. Rebind by name after the final order is known.
-        for entry in grouped.iter().flatten() {
-            if entry.group_id.is_some() {
-                header.set_tensor_group_id(&entry.component, &entry.key, entry.group_id)?;
-            }
-        }
-        self.finalize_header(header)
-    }
-
-    /// Seal a `cozytensors/2` checkpoint with mandatory `arch`, explicit `group_id` + `GroupMeta`,
-    /// 256B intra-slab alignment, 4 KiB group/chunk boundaries, and pre-zeroed 512-element GGML
-    /// row tails baked into the chunk slabs.
-    fn commit_v2_with(&mut self, progress: &dyn Fn(u64, u64)) -> Result<ObjectRef> {
         let base = self.base.take();
         let built = self.assemble(base.as_ref());
         self.base = base;
@@ -778,25 +605,16 @@ impl Writer {
             .flatten()
             .flat_map(|e| e.parts.iter().map(move |(role, s)| (e, role.as_str(), s)))
             .collect();
-        for (entry, _, stored) in &list {
-            if matches!(stored.at, At::Grid(_) | At::Reused(_)) {
-                return Err(bad(format!(
-                    "{}/{}: cozytensors/2 requires contiguous 256B group slab packing; Source::Reuse is not supported",
-                    entry.component, entry.key
-                )));
-            }
-        }
-
-        let items: Vec<layout::ItemV2> = list
+        let items: Vec<layout::Item> = list
             .iter()
-            .map(|(e, role, s)| layout::ItemV2 {
+            .map(|(e, role, s)| layout::Item {
                 component: &e.component,
                 group_id: e.group_id.expect("every v2 entry has a group_id"),
                 length: s.length,
                 zeroed_tail_bytes: ggml_part_zeroed_tail(e, role),
             })
             .collect();
-        let plan = layout::plan_v2(&items);
+        let plan = layout::plan(&items);
 
         struct ChunkSlice {
             dst_offset: u64,
@@ -807,28 +625,24 @@ impl Writer {
 
         let mut packs: BTreeMap<usize, Vec<ChunkSlice>> = BTreeMap::new();
         for (i, (_, _, s)) in list.iter().enumerate() {
-            if let At::Spool(spool_base) = &s.at {
-                if s.length > 0 {
-                    let place = plan.places[i];
-                    let mut chunk_idx = place.chunk as usize;
-                    let mut dst_offset = place.offset;
-                    let mut spool_offset = *spool_base;
-                    let mut left = place.length;
-                    while left > 0 {
-                        let room = plan.chunks[chunk_idx] - dst_offset;
-                        let take = left.min(room);
-                        packs.entry(chunk_idx).or_default().push(ChunkSlice {
-                            dst_offset,
-                            spool_offset,
-                            length: take,
-                            item: i,
-                        });
-                        left -= take;
-                        spool_offset += take;
-                        chunk_idx += 1;
-                        dst_offset = 0;
-                    }
-                }
+            let place = plan.places[i];
+            let mut chunk_idx = place.chunk as usize;
+            let mut dst_offset = place.offset;
+            let mut spool_offset = s.offset;
+            let mut left = s.length;
+            while left > 0 {
+                let room = plan.chunks[chunk_idx] - dst_offset;
+                let take = left.min(room);
+                packs.entry(chunk_idx).or_default().push(ChunkSlice {
+                    dst_offset,
+                    spool_offset,
+                    length: take,
+                    item: i,
+                });
+                left -= take;
+                spool_offset += take;
+                chunk_idx += 1;
+                dst_offset = 0;
             }
         }
 
@@ -922,14 +736,9 @@ impl Writer {
 
         let mut metadata = (self.base.as_ref())
             .map_or_else(Metadata::new, |b| b.header().metadata.clone());
-        // Retire legacy metadata["native_quantization"] and base provenance.
-        metadata.remove("native_quantization");
         metadata.remove(crate::format::Provenance::KEY);
         metadata.extend(self.metadata.clone());
-        if let Some(hook) = &self.before_commit {
-            hook(&mut metadata, &components_plain);
-        }
-        let v2_components: Vec<format::ComponentV2> = components_plain
+        let components: Vec<format::ComponentV2> = components_plain
             .into_iter()
             .zip(component_meta)
             .map(|(component, (arch, groups, tensor_groups))| format::ComponentV2 {
@@ -939,11 +748,14 @@ impl Writer {
                 tensor_groups,
             })
             .collect();
+        if let Some(hook) = &self.before_commit {
+            hook(&mut metadata, &components);
+        }
         let pipeline = self
             .pipeline
             .clone()
             .or_else(|| self.base.as_ref()?.pipeline().cloned());
-        let header = Header::new_v2(chunks, pipeline, v2_components, metadata)?;
+        let header = Header::new_v2(chunks, pipeline, components, metadata)?;
         self.finalize_header(header)
     }
 
@@ -1078,7 +890,7 @@ impl Writer {
                 grouped[i].push(e.clone());
             }
         }
-        for ((component, name), (object, _)) in &self.assets {
+        for ((component, name), object) in &self.assets {
             let i = named(&specs, component).expect("every component is listed");
             assets[i].insert(name.clone(), object.clone());
         }
@@ -1123,11 +935,7 @@ impl Writer {
     }
 
     fn referenced(&self) -> Vec<ObjectRef> {
-        let mut out: Vec<ObjectRef> = self.assets.values().map(|(o, _)| o.clone()).collect();
-        out.extend(self.repo.values().cloned());
-        for e in &self.tensors.list {
-            out.extend(e.stored().flat_map(|p| p.at.objects()));
-        }
+        let mut out: Vec<ObjectRef> = self.assets.values().chain(self.repo.values()).cloned().collect();
         if let Some(base) = &self.base {
             out.push(base.id().clone());
             out.extend(base.header().objects().cloned());
@@ -1135,25 +943,10 @@ impl Writer {
         out
     }
 
-    /// Every object this writer's own tensors and assets use is here; a tensor or asset whose
-    /// objects are gone is forgotten, to be put again.
+    /// Every asset this writer has is here; one whose object is gone is forgotten, to be put again.
     fn present(&mut self) -> Result<()> {
-        let mut gone = None;
-        'find: for e in &self.tensors.list {
-            let here = e.stored().filter(|p| !matches!(p.at, At::Reused(_)));
-            for object in here.flat_map(|p| p.at.objects()) {
-                if !self.dest.has(&object)? {
-                    gone = Some((e.name(), object));
-                    break 'find;
-                }
-            }
-        }
-        if let Some((name, object)) = gone {
-            self.tensors.retain(|e| e.name() != name);
-            return Err(Error::Absent(object.sha256));
-        }
-        for (name, (object, reused)) in self.assets.clone() {
-            if !reused && !self.dest.has(&object)? {
+        for (name, object) in self.assets.clone() {
+            if !self.dest.has(&object)? {
                 self.assets.remove(&name);
                 return Err(Error::Absent(object.sha256));
             }
@@ -1181,9 +974,9 @@ impl Writer {
         Ok(out)
     }
 
-    /// `from`'s tensor as an entry of this writer: streams each part into the spool so `commit`
-    /// packs every block into contiguous block-scoped `<= 64 MiB` aligned slabs.
+    /// `from`'s tensor as an entry of this writer, its parts in the spool.
     fn adopt(&mut self, component: &str, key: &str, from: &Checkpoint) -> Result<Entry> {
+        current(from)?;
         let tensor = from.tensor(component, key)?;
         let (header, what) = (from.header(), format!("{component}/{key}"));
         let parts: Vec<(&str, &Dtype, &[u64], format::Location)> = match &tensor.body {
@@ -1198,13 +991,8 @@ impl Writer {
                 .map(|s| (header.chunks[s.chunk].clone(), s.start, s.length))
                 .collect();
             let mut src = Ranges::new(from, &ranges);
-            let place = At::Spool(self.spool_in(&mut src, at.length, &what)?);
-            let part = Stored {
-                dtype: dtype.clone(),
-                shape: shape.to_vec(),
-                length: at.length,
-                at: place,
-            };
+            let offset = self.spool_in(&mut src, at.length, &what)?;
+            let part = Stored { dtype: dtype.clone(), shape: shape.to_vec(), length: at.length, offset };
             stored.push((role.to_owned(), part));
         }
         Ok(Entry {
@@ -1233,30 +1021,11 @@ impl Writer {
         Ok(offset)
     }
 
-    fn write_part(&mut self, what: &str, dtype: Dtype, shape: Vec<u64>, data: Source) -> Result<Stored> {
-        let data = match data {
-            Source::Read(data) => data,
-            Source::Reuse(objects) => return reused(what, dtype, shape, objects),
+    fn write_part(&mut self, what: &str, dtype: Dtype, shape: Vec<u64>, data: &mut dyn Read) -> Result<Stored> {
+        let Some(length) = dtype.byte_len(&shape) else {
+            return Err(bad(format!("{what}: {dtype} {shape:?} overflows, is not whole bytes, or is no dtype known here")));
         };
-        // A dtype this build does not know is sized by its bytes.
-        let owned: Vec<u8>;
-        let mut slice: &[u8];
-        let (length, data): (u64, &mut dyn Read) = match dtype.byte_len(&shape) {
-            Some(length) => (length, data),
-            None if dtype.bits().is_none() => {
-                let mut all = Vec::new();
-                data.read_to_end(&mut all).map_err(fail("read", &self.dir))?;
-                owned = all;
-                slice = &owned;
-                (owned.len() as u64, &mut slice)
-            }
-            None => {
-                return Err(bad(format!(
-                    "{what}: {dtype} {shape:?} overflows or is not whole bytes"
-                )))
-            }
-        };
-        let at = At::Spool(self.spool_in(data, length, what)?);
+        let offset = self.spool_in(data, length, what)?;
         let more = loop {
             match data.read(&mut [0]) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1270,7 +1039,7 @@ impl Writer {
             dtype,
             shape,
             length,
-            at,
+            offset,
         })
     }
 
@@ -1301,8 +1070,7 @@ impl Writer {
                 component,
                 name,
                 object,
-                reused,
-            } => drop(self.assets.insert((component, name), (object, reused))),
+            } => drop(self.assets.insert((component, name), object)),
         }
     }
 
@@ -1365,29 +1133,10 @@ impl Writer {
         let spooled = (self.spool.metadata())
             .map_err(fail("stat", self.dir.join(SPOOL)))?
             .len();
-        let mut end = 0;
-        let mut lost = Vec::new();
-        for e in &self.tensors.list {
-            let mut ok = true;
-            for p in e.stored() {
-                match &p.at {
-                    At::Spool(offset) => ok &= offset + p.length <= spooled,
-                    At::Reused(_) => {}
-                    At::Grid(objects) => {
-                        for object in objects {
-                            ok &= self.dest.has(object)?;
-                        }
-                    }
-                }
-            }
-            match ok {
-                true => end = e.stored().fold(end, |end, p| end.max(p.spool_end())),
-                false => lost.push(e.name()),
-            }
-        }
-        self.tensors.retain(|e| !lost.contains(&e.name()));
-        for (name, (object, reused)) in self.assets.clone() {
-            if !reused && !self.dest.has(&object)? {
+        self.tensors.retain(|e| e.stored().all(|p| p.offset + p.length <= spooled));
+        let end = self.tensors.list.iter().flat_map(Entry::stored).map(|p| p.offset + p.length).max().unwrap_or(0);
+        for (name, object) in self.assets.clone() {
+            if !self.dest.has(&object)? {
                 self.assets.remove(&name);
             }
         }
@@ -1526,17 +1275,8 @@ impl ComponentWriter<'_> {
         self.w.live()?;
         asset_name(&self.name, name)?;
         let object = self.w.dest.put_bytes(&self.w.dir, bytes, self.w.hold.as_ref())?;
-        self.add_asset(name, object, false, bytes.len() as u64)
-    }
-
-    fn add_asset(&mut self, name: &str, object: ObjectRef, reused: bool, bytes: u64) -> Result<()> {
-        let line = Line::Asset {
-            component: self.name.clone(),
-            name: name.to_owned(),
-            object,
-            reused,
-        };
-        self.w.record(line, bytes)
+        let line = Line::Asset { component: self.name.clone(), name: name.to_owned(), object };
+        self.w.record(line, bytes.len() as u64)
     }
 
     /// The component's tensor order when the producer's calls are not it: these keys first, in
@@ -1573,24 +1313,6 @@ fn tensor<'a>(e: &Entry, places: &mut impl Iterator<Item = &'a format::Location>
         dtype: e.dtype.clone(),
         shape: e.shape.clone(),
         body,
-    }
-}
-
-impl Stored {
-    fn spool_end(&self) -> u64 {
-        match self.at {
-            At::Spool(offset) => offset + self.length,
-            _ => 0,
-        }
-    }
-}
-
-impl At {
-    fn objects(&self) -> Vec<ObjectRef> {
-        match self {
-            At::Grid(objects) | At::Reused(objects) => objects.clone(),
-            At::Spool(_) => vec![],
-        }
     }
 }
 
@@ -1742,29 +1464,9 @@ impl Read for Ranges<'_> {
     }
 }
 
-/// A [`Source::Reuse`] part: whole objects on the grid that add up to its bytes.
-fn reused(what: &str, dtype: Dtype, shape: Vec<u64>, objects: Vec<ObjectRef>) -> Result<Stored> {
-    let length: u64 = objects.iter().map(|o| o.length).sum();
-    let last = objects.len().saturating_sub(1);
-    let on_grid = !objects.is_empty()
-        && (objects.iter().enumerate())
-            .all(|(i, o)| o.length > 0 && o.length <= GRID && (i == last || o.length == GRID));
-    let sized = match dtype.byte_len(&shape) {
-        Some(n) => n == length,
-        None => dtype.bits().is_none(),
-    };
-    if !on_grid || !sized {
-        return Err(bad(format!(
-            "{what}: {} objects of {length} bytes are not a {dtype} {shape:?} part on the grid",
-            objects.len()
-        )));
-    }
-    Ok(Stored {
-        dtype,
-        shape,
-        length,
-        at: At::Reused(objects),
-    })
+/// A checkpoint this writer can start or copy from.
+fn current(from: &Checkpoint) -> Result<()> {
+    format::current(from.header()).map_err(|e| bad(format!("{}: {e}", from.id().id())))
 }
 
 /// Write `count` zero bytes to `dst` in bounded slices without allocating.
@@ -2048,11 +1750,9 @@ mod spool_reclaim_tests {
 
     fn write_two_chunk_model(
         w: &mut Writer,
-        version: format::HeaderVersion,
         a_bytes: &[u8],
         b_bytes: &[u8],
     ) {
-        w.set_format_version(version);
         w.component(
             "model",
             ClassRef::new("cozy", "1", "Test"),
@@ -2060,9 +1760,7 @@ mod spool_reclaim_tests {
             None,
         )
         .unwrap();
-        if version == format::HeaderVersion::V2 {
-            w.set_component_arch("model", "cozy.test/1").unwrap();
-        }
+        w.set_component_arch("model", "cozy.test/1").unwrap();
         w.get("model")
             .with_group(1, GroupKind::StreamedBlock { index: 0 })
             .unwrap()
@@ -2070,7 +1768,7 @@ mod spool_reclaim_tests {
                 "blk.0.w",
                 &Dtype::U8,
                 &[a_bytes.len() as u64],
-                Data::Plain(Source::Read(&mut &a_bytes[..])),
+                Data::Plain(&mut &a_bytes[..]),
             )
             .unwrap();
         w.get("model")
@@ -2080,7 +1778,7 @@ mod spool_reclaim_tests {
                 "blk.1.w",
                 &Dtype::U8,
                 &[b_bytes.len() as u64],
-                Data::Plain(Source::Read(&mut &b_bytes[..])),
+                Data::Plain(&mut &b_bytes[..]),
             )
             .unwrap();
     }
@@ -2093,14 +1791,14 @@ mod spool_reclaim_tests {
         let a_bytes = non_zero_bytes(32 * 1024, 3);
         let b_bytes = non_zero_bytes(32 * 1024, 7);
 
-        // 1. Mid-chunk failure on chunk 2 poisons retry in both V1 and V2.
-        for version in [format::HeaderVersion::V1, format::HeaderVersion::V2] {
+        // 1. Mid-chunk failure on chunk 2 poisons retry.
+        {
             let mut w = Writer::open(&store, None, None).unwrap();
             let upload = FaultyUpload::fail_chunk(2);
             w.uploading(Arc::clone(&upload) as Arc<dyn Upload>);
-            write_two_chunk_model(&mut w, version, &a_bytes, &b_bytes);
+            write_two_chunk_model(&mut w, &a_bytes, &b_bytes);
 
-            assert!(w.commit().is_err(), "{version:?}: chunk 2 upload must fail");
+            assert!(w.commit().is_err(), "chunk 2 upload must fail");
             assert_eq!(upload.sealed_calls.load(Ordering::SeqCst), 2);
             assert!(w.spool_reclaimed);
             assert!(w.committed().is_none());
@@ -2124,7 +1822,7 @@ mod spool_reclaim_tests {
         // 2. Failure during upload.commit keeps fence/hold and raw.committed() intact while poisoning retry.
         let mut w = Writer::open(&store, None, None).unwrap();
         w.uploading(FaultyUpload::fail_commit_once());
-        write_two_chunk_model(&mut w, format::HeaderVersion::V2, &a_bytes, &b_bytes);
+        write_two_chunk_model(&mut w, &a_bytes, &b_bytes);
 
         assert!(w.commit().is_err(), "upload.commit failure must propagate");
         assert!(w.spool_reclaimed);
@@ -2154,14 +1852,12 @@ mod spool_reclaim_tests {
         let dir = tempfile::tempdir().unwrap();
         let (_handle, store) = open_test_store(dir.path());
         let zeros = vec![0; 32 * 1024];
-        for version in [format::HeaderVersion::V1, format::HeaderVersion::V2] {
-            let mut w = Writer::open(&store, None, None).unwrap();
-            write_two_chunk_model(&mut w, version, &zeros, &zeros);
-            w.spool = File::open("/dev/zero").unwrap();
-            let refused = w.commit().expect_err("the disk refused the spool").to_string();
-            assert!(refused.starts_with("sync "), "{refused}");
-            assert!(w.committed().is_none() && !w.dir.exists());
-        }
+        let mut w = Writer::open(&store, None, None).unwrap();
+        write_two_chunk_model(&mut w, &zeros, &zeros);
+        w.spool = File::open("/dev/zero").unwrap();
+        let refused = w.commit().expect_err("the disk refused the spool").to_string();
+        assert!(refused.starts_with("sync "), "{refused}");
+        assert!(w.committed().is_none() && !w.dir.exists());
     }
 
     #[test]
@@ -2174,18 +1870,14 @@ mod spool_reclaim_tests {
         expected_spool.extend_from_slice(&a_bytes);
         expected_spool.extend_from_slice(&b_bytes);
 
-        // 1. Same-writer retry after chunk 2 failure preserves spool and commits exact bytes (V1 & V2).
-        for (idx, version) in [format::HeaderVersion::V1, format::HeaderVersion::V2]
-            .into_iter()
-            .enumerate()
+        // 1. Same-writer retry after chunk 2 failure preserves spool and commits exact bytes.
         {
-            let key = format!("resumable-retry-{idx}");
-            let mut w = Writer::open(&store, None, Some(&key)).unwrap();
+            let mut w = Writer::open(&store, None, Some("resumable-retry")).unwrap();
             let upload = FaultyUpload::fail_chunk(2);
             w.uploading(Arc::clone(&upload) as Arc<dyn Upload>);
-            write_two_chunk_model(&mut w, version, &a_bytes, &b_bytes);
+            write_two_chunk_model(&mut w, &a_bytes, &b_bytes);
 
-            assert!(w.commit().is_err(), "{version:?}: chunk 2 upload must fail");
+            assert!(w.commit().is_err(), "chunk 2 upload must fail");
             assert_eq!(upload.sealed_calls.load(Ordering::SeqCst), 2);
             assert!(!w.spool_reclaimed);
 
@@ -2194,7 +1886,7 @@ mod spool_reclaim_tests {
             w.spool.read_to_end(&mut spool_bytes).unwrap();
             assert_eq!(
                 spool_bytes, expected_spool,
-                "{version:?}: resumable spool must remain 100% unpunched"
+                "resumable spool must remain 100% unpunched"
             );
 
             let header_ref = w.commit().unwrap();
@@ -2209,7 +1901,7 @@ mod spool_reclaim_tests {
             let mut w = Writer::open(&store, None, Some(key)).unwrap();
             let upload = FaultyUpload::fail_chunk(2);
             w.uploading(Arc::clone(&upload) as Arc<dyn Upload>);
-            write_two_chunk_model(&mut w, format::HeaderVersion::V2, &a_bytes, &b_bytes);
+            write_two_chunk_model(&mut w, &a_bytes, &b_bytes);
             assert!(w.commit().is_err());
             assert_eq!(upload.sealed_calls.load(Ordering::SeqCst), 2);
             assert!(!w.spool_reclaimed);
@@ -2217,7 +1909,6 @@ mod spool_reclaim_tests {
         let mut resumed = Writer::open(&store, None, Some(key)).unwrap();
         assert!(resumed.has("model", "blk.0.w"));
         assert!(resumed.has("model", "blk.1.w"));
-        resumed.set_format_version(format::HeaderVersion::V2);
         resumed
             .component(
                 "model",
@@ -2252,7 +1943,6 @@ mod spool_reclaim_tests {
         // Write tensors with unaligned sizes sharing spool 4 KiB blocks and out-of-order groups so
         // earlier-spooled and later-spooled tensors pack into different chunks.
         let mut w = Writer::open(&store, None, None).unwrap();
-        w.set_format_version(format::HeaderVersion::V2);
         let a_bytes: Vec<u8> = (0..10002).map(|i| (i % 251) as u8).collect(); // unaligned, group 2
         let b_bytes: Vec<u8> = (0..20004).map(|i| ((i * 7) % 251) as u8).collect(); // unaligned, group 1
         let c_bytes: Vec<u8> = (0..15006).map(|i| ((i * 13) % 251) as u8).collect(); // unaligned, group 0
@@ -2271,7 +1961,7 @@ mod spool_reclaim_tests {
                 "blk.1.w",
                 &Dtype::BF16,
                 &[5001],
-                Data::Plain(Source::Read(&mut &a_bytes[..])),
+                Data::Plain(&mut &a_bytes[..]),
             )
             .unwrap();
         w.get("model")
@@ -2281,7 +1971,7 @@ mod spool_reclaim_tests {
                 "blk.0.w",
                 &Dtype::BF16,
                 &[10002],
-                Data::Plain(Source::Read(&mut &b_bytes[..])),
+                Data::Plain(&mut &b_bytes[..]),
             )
             .unwrap();
         w.get("model")
@@ -2291,7 +1981,7 @@ mod spool_reclaim_tests {
                 "shared.w",
                 &Dtype::BF16,
                 &[7503],
-                Data::Plain(Source::Read(&mut &c_bytes[..])),
+                Data::Plain(&mut &c_bytes[..]),
             )
             .unwrap();
         let header_ref = w.commit().unwrap();

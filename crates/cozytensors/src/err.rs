@@ -97,6 +97,8 @@ codes![
     // ingest
     PICKLE_REFUSED,
     UNREGISTERED_ENCODING,
+    // a run's model, some of it in an encoding no kernel computes with
+    ENCODING_CANT_RUN,
     EVIDENCE_ARM_AMBIGUOUS,
     CROSS_SUBJECT_REPLAY,
     // ingest border (tfs-003): carrier

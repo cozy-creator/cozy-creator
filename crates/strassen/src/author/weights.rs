@@ -16,7 +16,7 @@ use tensorfs::format::{
     Body, Dtype as CozyDtype, Location, Metadata, Part, Tensor as CozyTensor, Value as CozyValue,
 };
 use tensorfs::store::Checkpoint;
-use tensorfs::{ExecLayout, GgmlQuant};
+use tensorfs::ExecLayout;
 
 use crate::author::gguf::{GgufMetadata, GgufMountOptions, parse_gguf_file};
 use crate::author::host_tensor::HostTensor;
@@ -2190,18 +2190,7 @@ impl WeightResolver for Arc<CheckpointWeightStore> {
 
 impl WeightByteSource for CheckpointWeightStore {
     fn serves_packed_encoding(&self, encoding: WeightEncoding) -> bool {
-        matches!(
-            encoding,
-            WeightEncoding::Int8
-                | WeightEncoding::Fp8
-                | WeightEncoding::NvFp4
-                | WeightEncoding::GgmlQ8_0
-                | WeightEncoding::GgmlQ5_0
-                | WeightEncoding::GgmlQ5_1
-                | WeightEncoding::GgmlQ4K
-                | WeightEncoding::GgmlQ5K
-                | WeightEncoding::GgmlQ6K
-        )
+        !encoding.is_dense()
     }
 
     fn adapters_for_ref(&self, weight: &WeightRef) -> Result<Option<WeightAdapters>, ExecError> {
@@ -2666,14 +2655,7 @@ fn build_checkpoint_entry(
             };
             let layout = ExecLayout::validate_canonical(t).map_err(|e| refuse(e.to_string()))?;
             if let ExecLayout::Ggml(quant) = layout {
-                let w_enc = match quant {
-                    GgmlQuant::Q8_0 => WeightEncoding::GgmlQ8_0,
-                    GgmlQuant::Q5_0 => WeightEncoding::GgmlQ5_0,
-                    GgmlQuant::Q5_1 => WeightEncoding::GgmlQ5_1,
-                    GgmlQuant::Q4K => WeightEncoding::GgmlQ4K,
-                    GgmlQuant::Q5K => WeightEncoding::GgmlQ5K,
-                    GgmlQuant::Q6K => WeightEncoding::GgmlQ6K,
-                };
+                let w_enc = WeightEncoding::from(quant);
                 let blocks = t
                     .part("blocks")
                     .ok_or_else(|| refuse(format!("{w_enc} missing required 'blocks' part")))?;
@@ -4231,6 +4213,7 @@ mod tests {
 
     #[test]
     fn checkpoint_mount_accepts_tensorfs_ggml_q8_0_and_q4_k_with_hf_aliases() {
+        use tensorfs::GgmlQuant;
         use tensorfs::format::{
             ALIGN, Body as TBody, Component, Encoding, Header, Part, Tensor as TTensor,
         };

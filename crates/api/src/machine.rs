@@ -1005,6 +1005,10 @@ pub struct ModelChoice {
     /// The base component a LoRA source was trained on, as its uploader says (`--trained-on`);
     /// empty: what its producer's fields declare, or nothing.
     pub trained_on: String,
+    /// What a source's components are, by name (`*`: the only one with weights), as its uploader says (`--arch`), in place
+    /// of what they're detected as.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub archs: std::collections::BTreeMap<String, String>,
     /// Optional explicit checkpoint component selection (from `REF:component,…`, e.g.
     /// `prunaai/p-h3-image@0.2.1:prompt_upsampler` overriding a generic `model` slot).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2543,8 +2547,8 @@ pub struct VaultLogEnvelope {
 /// The peer can verify completeness of the opaque manifest without the project keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultRotation {
-    /// Last sequence applied by the rotating client before it changed keys.
-    pub expected_seq: u64,
+    /// The id of the last entry of the log it replaces. None: that log has no entry.
+    pub last_entry: Option<String>,
     /// The encrypted portable keybag, preserving its exact JSON bytes.
     pub keybag: String,
     /// The `ETag` of the keybag it replaces.

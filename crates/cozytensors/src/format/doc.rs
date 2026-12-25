@@ -621,7 +621,8 @@ impl Header {
     /// Enforces:
     /// - Valid open, namespaced `arch` on every component (`is_valid_arch`)
     /// - Mandatory `group_id` on every tensor matching an entry in `groups`
-    /// - Canonical `ExecLayout::validate_canonical_v2` on every tensor (including `F32` scales)
+    /// - Canonical `ExecLayout::validate_canonical_v2` on every tensor (including `F32` scales) in an encoding a kernel
+    ///   computes with
     /// - 256B intra-slab part alignment, 4 KiB group boundary alignment, zero cross-group chunk
     ///   sharing, contiguous group chunk ranges, exact `aligned_bytes`, and GGML 512-elem zeroed
     ///   row tail room
@@ -853,12 +854,7 @@ impl Header {
                     && group_meta.kind == GroupKind::StageOnly
                     && gid >= GROUP_ADAPTER_STAGE_BASE;
 
-                let layout = crate::exec_layout::ExecLayout::validate_canonical_v2(tensor)?;
-                let ggml_tail = if matches!(layout, crate::exec_layout::ExecLayout::Ggml(_)) {
-                    crate::exec_layout::ExecLayout::ggml_placement(tensor)?.zeroed_tail_bytes
-                } else {
-                    0
-                };
+                let ggml_tail = crate::exec_layout::ExecLayout::reserved_tail_v2(tensor)?;
 
                 let track = tracks.entry(gid).or_insert_with(|| GroupTrack {
                     chunks: Vec::new(),
@@ -1300,15 +1296,9 @@ impl Header {
     /// `cozytensors/2` GGML 512-element zeroed row tail (`zeroed_tail_bytes`) immediately
     /// following a `ggml.*` `"blocks"` part (which may spill into the next contiguous chunk).
     pub fn tensor_reserved_spans(&self, tensor: &Tensor) -> Result<Vec<Span>> {
-        let ggml_tail = if self.is_v2()
-            && matches!(
-                crate::exec_layout::ExecLayout::validate_canonical_v2(tensor),
-                Ok(crate::exec_layout::ExecLayout::Ggml(_))
-            )
-        {
-            crate::exec_layout::ExecLayout::ggml_placement(tensor)?.zeroed_tail_bytes
-        } else {
-            0
+        let ggml_tail = match self.is_v2() {
+            true => crate::exec_layout::ExecLayout::reserved_tail_v2(tensor)?,
+            false => 0,
         };
         let mut out = Vec::new();
         for (role, loc) in tensor.locations() {

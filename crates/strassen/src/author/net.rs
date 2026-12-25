@@ -1040,18 +1040,11 @@ impl<'p> Net<'p> {
         let meta = self.sink.resolve_weight(&self.slot, &full).ok()?;
         let shape = meta.shape?;
         let dtype = match meta.encoding {
-            WeightEncoding::Bf16
-            | WeightEncoding::NvFp4
-            | WeightEncoding::GgmlQ8_0
-            | WeightEncoding::GgmlQ5_0
-            | WeightEncoding::GgmlQ5_1
-            | WeightEncoding::GgmlQ4K
-            | WeightEncoding::GgmlQ5K
-            | WeightEncoding::GgmlQ6K => DType::Bf16,
             WeightEncoding::F16 => DType::Fp16,
             WeightEncoding::F32 => DType::F32,
             WeightEncoding::Int8 => DType::I8,
             WeightEncoding::Fp8 => DType::Fp8E4m3,
+            _ => DType::Bf16,
         };
         Some(TensorDesc::contiguous(shape, dtype))
     }
@@ -4854,16 +4847,7 @@ impl<'p> Net<'p> {
         let out_dtype = match meta.encoding {
             WeightEncoding::F32 => DType::F32,
             WeightEncoding::F16 => DType::Fp16,
-            WeightEncoding::Bf16
-            | WeightEncoding::Int8
-            | WeightEncoding::Fp8
-            | WeightEncoding::NvFp4
-            | WeightEncoding::GgmlQ8_0
-            | WeightEncoding::GgmlQ5_0
-            | WeightEncoding::GgmlQ5_1
-            | WeightEncoding::GgmlQ4K
-            | WeightEncoding::GgmlQ5K
-            | WeightEncoding::GgmlQ6K => DType::Bf16,
+            _ => DType::Bf16,
         };
         let mut out_shape = ids_desc.shape.clone();
         out_shape.push(embed_dim);

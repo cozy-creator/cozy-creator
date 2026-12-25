@@ -104,7 +104,7 @@ impl From<Refusal> for Failure {
             | WHOLE_DIGEST_MISMATCH
             | PATH_DIGEST_MISMATCH
             | SHORT_READ => Kind::Integrity,
-            UNKNOWN_ENCODING | UNREGISTERED_ENCODING => Kind::UnknownScheme,
+            UNKNOWN_ENCODING | UNREGISTERED_ENCODING | ENCODING_CANT_RUN => Kind::UnknownScheme,
             ENCODING_MISMATCH => Kind::Decode,
             IO_FAILED | DISK_FAILED | NOT_REGULAR_FILE | FD_HEADROOM | STORE_BUSY => Kind::Io,
             CAPACITY_EXHAUSTED | QUOTA_EXHAUSTED => Kind::Full,

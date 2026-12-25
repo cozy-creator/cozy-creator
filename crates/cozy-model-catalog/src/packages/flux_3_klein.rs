@@ -6,7 +6,7 @@ pub use inference::*;
 use inference::{KLEIN_COMPONENT_USE, MODEL};
 
 use cozy_plugin_spec::{ConcurrencyMode, EntrypointSpec, OutputKind, QuantizePlanSpec, RecipeSpec, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
-use crate::shared::{GGML_DEFAULT_EXCLUDES, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, weights_output};
+use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, weights_output};
 
 // Preserve the published function order between image and upscale.
 const POSITION: usize = 3;
@@ -54,18 +54,19 @@ const KLEIN_RECIPE_INCLUDE: &[&str] = &[
     "transformer.*_stream_modulations.*.linear.weight",
     "transformer.context_embedder.weight",
     "transformer.norm_out.linear.weight",
-    "text_encoder.model.language_model.layers.[0-9].*_proj.weight",
-    "text_encoder.model.language_model.layers.[12][0-9].*_proj.weight",
-    "text_encoder.model.language_model.layers.3[01].*_proj.weight",
+    "text_encoder.blk.[0-9].attn_[qkvo]*.weight",
+    "text_encoder.blk.[0-9].ffn_[gud]*.weight",
+    "text_encoder.blk.[12][0-9].attn_[qkvo]*.weight",
+    "text_encoder.blk.[12][0-9].ffn_[gud]*.weight",
+    "text_encoder.blk.3[01].attn_[qkvo]*.weight",
+    "text_encoder.blk.3[01].ffn_[gud]*.weight",
 ];
 
 const UPSAMPLER_RECIPE_INCLUDE: &[&str] = &[
-    "model.model.language_model.layers.*.mlp.*_proj.weight",
-    "model.model.language_model.layers.*.linear_attn.in_proj_qkv.weight",
-    "model.model.language_model.layers.*.linear_attn.in_proj_z.weight",
-    "model.model.language_model.layers.*.linear_attn.out_proj.weight",
-    "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight",
-    "model.lm_head.weight",
+    "model.blk.*.ffn_[gud]*.weight",
+    "model.blk.*.attn_[qkvog]*.weight",
+    "model.blk.*.ssm_out.weight",
+    "model.output.weight",
 ];
 
 const fn klein_quant_recipe(
@@ -90,7 +91,7 @@ const fn klein_quant_recipe(
             encoding,
             components: &["transformer", "text_encoder"],
             include: KLEIN_RECIPE_INCLUDE,
-            exclude: GGML_DEFAULT_EXCLUDES,
+            exclude: &[],
             encodings,
             output_precision: Some("preserve"),
             hook: None,
@@ -118,7 +119,7 @@ const fn upsampler_quant_recipe(
             encoding: "ggml.q8_0",
             components: &["model"],
             include: UPSAMPLER_RECIPE_INCLUDE,
-            exclude: GGML_DEFAULT_EXCLUDES,
+            exclude: &[],
             encodings,
             output_precision: Some("preserve"),
             hook: None,
@@ -175,7 +176,7 @@ const RECIPES: &[RecipeSpec] = &[
     upsampler_quant_recipe(
         "upsampler_q4_k", "q4_k", "UPSAMPLER_Q4_K",
         "sha256:ea542c0d760f1eeac8e7f15e35fc4daec5fc03e712b5ba093d6158c8fcfc1e48",
-        &[("model.model.language_model.layers.*.mlp.*", "ggml.q4_k")],
+        &[("model.blk.*.ffn_*", "ggml.q4_k")],
     ),
     klein_quant_recipe(
         "w4a8", "w4a8", "W4A8",

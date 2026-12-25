@@ -691,6 +691,18 @@ fn first_location(tensor: &Tensor) -> (u64, u64) {
         .map_or((u64::MAX, u64::MAX), |(_, at)| (at.chunk, at.offset))
 }
 
+/// A `cozytensors/2` adapter on a `cozytensors/1` base: no view holds both. `published::outdated` says what to do about the base.
+#[derive(Debug)]
+pub(crate) struct OldBase;
+
+impl std::fmt::Display for OldBase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the base is cozytensors/1, and its adapter is cozytensors/2")
+    }
+}
+
+impl std::error::Error for OldBase {}
+
 /// The view's header: each take's tensor as its source header has it, renamed, its parts in the
 /// source's own chunks. Every source's chunks that a take touches keep their order (a range runs
 /// on into the next chunk); no byte is read. The base's components, its pipeline and metadata
@@ -723,6 +735,9 @@ fn by_reference(
     if base.is_v2() {
         metadata.remove("native_quantization");
         return by_reference_v2(sources, takes, tensors, adapted, graph, extra_assets, metadata);
+    }
+    if sources.iter().any(|source| source.is_v2()) {
+        return Err(io::Error::other(OldBase));
     }
 
     let mut touched = vec![BTreeSet::new(); sources.len()];
@@ -1389,17 +1404,14 @@ mod pdd_compose_tests {
         .unwrap();
         let adapter_ref = store.put_bytes(&adapter_hdr.to_cbor().unwrap()).unwrap();
 
-        let composed = compose(
-            &store,
-            &base_ref,
-            &[Selection {
-                checkpoint: adapter_ref,
-                component: String::new(),
-                source_component: String::new(),
-                strength: 1.0,
-                runs: vec!["transformer".into()],
-            }],
-        )
+        let selected = [Selection {
+            checkpoint: adapter_ref,
+            component: String::new(),
+            source_component: String::new(),
+            strength: 1.0,
+            runs: vec!["transformer".into()],
+        }];
+        let composed = compose(&store, &base_ref, &selected)
         .expect("composing cozytensors/2 LoRA onto cozytensors/2 base must succeed");
 
         let hdr = composed.checkpoint.header();
@@ -1449,6 +1461,37 @@ mod pdd_compose_tests {
         assert_eq!(composed.checkpoint.read("transformer", "img_in.base_layer.weight").unwrap(), img_in_bytes);
         assert_eq!(composed.checkpoint.read("transformer", "img_in.lora_A.adapter_0.weight").unwrap(), img_a_bytes);
         assert_eq!(composed.checkpoint.read("transformer", "blocks.0.to_q.lora_B.adapter_0.weight").unwrap(), q_b_bytes);
+
+        // Onto a cozytensors/1 base it doesn't go, and whoever asked reads what to do about the base.
+        let tensor = |key: &str, chunk| Tensor {
+            key: key.into(),
+            dtype: Dtype::BF16,
+            shape: vec![4, 4],
+            body: Body::Data(Location { chunk, offset: 0, length: 32 }),
+        };
+        let chunk = store.put_bytes(&[0; 4096]).unwrap();
+        let old = Component {
+            name: "transformer".into(),
+            tensors: vec![tensor("img_in.weight", 0), tensor("blocks.0.to_q.weight", 1)],
+            ..Component::default()
+        };
+        let old = Header::new(vec![chunk.clone(), chunk], None, vec![old], Metadata::from([("source".into(), "hf://org/base@0123".into())])).unwrap();
+        let old = store.put_bytes(&old.to_cbor().unwrap()).unwrap();
+        let refused = compose(&store, &old, &selected).err().unwrap();
+        assert!(refused.get_ref().is_some_and(|why| why.is::<OldBase>()), "{refused}");
+        let says = |model| crate::published::outdated(&store, &old, model);
+        assert_eq!(
+            says("local/mine"),
+            "local/mine was imported by an earlier version of Cozy. Import it again, then run this again: cozy model install hf://org/base@0123 local/mine"
+        );
+        assert_eq!(
+            says("local/source-0123"),
+            "hf://org/base@0123 is in the format of an earlier version of Cozy. Run this again with its source. If that is a .cozytensors file, use what the file was made from."
+        );
+        assert_eq!(
+            says("org/base"),
+            "This copy of org/base is from before its conversion on the Hub. Choose org/base again, by its name. If you read this again then, it's still being converted, and this works once that's done."
+        );
     }
 
     #[test]
