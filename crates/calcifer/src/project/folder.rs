@@ -706,6 +706,9 @@ pub(crate) struct Owed {
     /// The chats' answers whose calls of Cozy's own functions are being done (cl-1486), by the answer's id, until their model is asked on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub works: BTreeMap<String, super::chat_work::Work>,
+    /// The chats' answers whose conversations are being summed up ahead of the next question (cl-1543), by the answer's id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sums: BTreeMap<String, super::chat_fit::Sum>,
 }
 
 /// What a walk owes: what it sent and what its renders asked. Kept apart from the project, so it changes as often as it likes.
@@ -940,7 +943,7 @@ fn is_zero_f(n: &f64) -> bool {
 
 impl Owed {
     pub(crate) fn is_empty(&self) -> bool {
-        self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty()
+        self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty() && self.sums.is_empty()
     }
 
     /// `asset` was tried by render `ask`, whichever way it went: it isn't owed again, a restart too.

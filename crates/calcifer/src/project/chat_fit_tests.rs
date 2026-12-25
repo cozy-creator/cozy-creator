@@ -2,14 +2,16 @@
 //! machine that stands in for a small model: it refuses what is longer than it reads, and knows only what it's sent.
 use std::{collections::BTreeMap, sync::{Arc, Mutex}, time::Duration};
 
-use api::{error::Error, machine as v1};
+use api::{calcifer::{GpuWait, project::{Asset, SumNow, SummaryNow}}, error::Error, machine as v1};
 use axum::{body::Bytes, extract::{Path, State}, Json};
+use base64::Engine as _;
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::task::JoinHandle;
 
 use super::{Project, Read, assets, chat_tests::{deep, make}, made_new, migrate_tests::build_test_api, plain_tests::rental, state, takes_now};
 use super::vault::locking_tests::{VAULT_TEST_SERIAL, open_test_vault};
-use crate::{api::{Api, follow_tests}, store::{RunJournal as _, State as Sent}};
+use crate::{WaitKind, api::{Api, follow_tests}, store::{RunJournal as _, RunRow, State as Sent}};
 
 const SMALL: &str = "qwen3/write";
 const LARGE: &str = "qwen3.5/write";
@@ -25,6 +27,8 @@ enum Sums {
     Empty,
     /// Cut short each time.
     Cut,
+    /// The GPU has no room for one.
+    NoMemory,
     /// Not until it's told otherwise.
     Later,
 }
@@ -54,6 +58,8 @@ struct Model {
     /// The most it reads, by function.
     limits: Mutex<BTreeMap<&'static str, u64>>,
     sums: Mutex<Sums>,
+    /// It takes its time over a question that says HOLD.
+    holds: Mutex<bool>,
     heard: Mutex<Vec<Heard>>,
 }
 
@@ -78,7 +84,7 @@ fn facts<'a>(said: impl Iterator<Item = &'a str>) -> String {
 
 impl Model {
     fn new(limit: u64) -> Arc<Self> {
-        Arc::new(Self { limits: Mutex::new([(SMALL, limit), (LARGE, limit)].into()), sums: Mutex::default(), heard: Mutex::default() })
+        Arc::new(Self { limits: Mutex::new([(SMALL, limit), (LARGE, limit)].into()), sums: Mutex::default(), holds: Mutex::new(true), heard: Mutex::default() })
     }
 
     fn reads(&self, function: &'static str, limit: u64) {
@@ -104,7 +110,7 @@ impl Model {
         let said = || std::iter::once(words(heard.input.get("system").unwrap_or(&Value::Null))).chain(all.iter().map(|message| words(&message["text"])));
         let asked = all.last().map(|message| words(&message["text"]).to_owned()).unwrap_or_default();
         let summary = asked.contains(SUMS_UP);
-        if summary && sums == Sums::Later {
+        if (summary && sums == Sums::Later) || (asked.contains("HOLD") && *self.holds.lock().unwrap()) {
             return None;
         }
         let limit = *self.limits.lock().unwrap().iter().find(|(function, _)| target.contains(*function)).unwrap().1;
@@ -113,6 +119,8 @@ impl Model {
         let (text, finish) = match (summary, sums) {
             (true, Sums::Empty) => (String::new(), "stop"),
             (true, Sums::Cut) => ("The person said".into(), "length"),
+            (true, Sums::NoMemory) => ("The person".into(), "capacity"),
+            _ if asked.contains("HEAVY") => ("noted".into(), "capacity"),
             (true, _) => (format!("The person told me these: {}.", facts(said())), "stop"),
             _ if asked.contains("RECALL") => (facts(said()), "stop"),
             _ => ("noted ".repeat(300).trim_end().to_owned(), "stop"),
@@ -121,7 +129,10 @@ impl Model {
             let message = format!("the conversation is {read} tokens and this model reads at most {limit}. Start a new one.");
             v1::Outcome { status: "failed".into(), reason: Some(v1::Reason { code: "context_length_exceeded".into(), message, origin: "request".into(), ..Default::default() }), ..Default::default() }
         } else {
-            let result = json!({"text": text, "finish_reason": finish, "context": {"tokens": read + tokens(&text), "limit": limit}});
+            let mut result = json!({"text": text, "finish_reason": finish, "context": {"tokens": read + tokens(&text), "limit": limit}});
+            if finish == "capacity" {
+                result["capacity_resource"] = json!("kv_cache");
+            }
             v1::Outcome { status: "succeeded".into(), result: Some(v1::Json::parse(&result.to_string()).unwrap()), ..Default::default() }
         };
         (heard.summary, heard.refused) = (summary, refused);
@@ -220,11 +231,11 @@ impl Chat {
         self.project.folder.lock().unwrap().asset(name).map_or(0, |held| held.versions.iter().map(|version| version.number).max().unwrap_or(0))
     }
 
-    /// `question` sent to the chat after its answer `after`, and answered, or kept with why it isn't: its number.
+    /// `question` sent to the chat after its answer `after`, and answered, or kept with why it isn't, and nothing under way then: its number.
     async fn asks_after(&self, after: Option<u32>, question: &str) -> u32 {
         let newest = self.newest("chat");
         self.sends("chat", question, after, 1).await;
-        self.till(question, |chat| chat.newest("chat") > newest && chat.rests()).await;
+        self.till(question, |chat| chat.newest("chat") > newest && chat.idle()).await;
         newest + 1
     }
 
@@ -233,9 +244,14 @@ impl Chat {
         self.asks_after(Some(self.newest("chat")).filter(|newest| *newest > 0), question).await
     }
 
-    /// Nothing is asked, or summed up, any more.
+    /// Nothing is asked any more.
     fn rests(&self) -> bool {
-        self.project.folder.walk_now().unwrap().walk.asks.is_empty() && !self.summing()
+        self.project.folder.walk_now().unwrap().walk.asks.is_empty()
+    }
+
+    /// Nor summed up.
+    fn idle(&self) -> bool {
+        self.rests() && self.project.folder.walk_now().unwrap().walk.sums.is_empty()
     }
 
     /// The first question, and `more` after it, about 900 tokens each with its answer.
@@ -258,21 +274,36 @@ impl Chat {
         }
     }
 
-    /// Box `name`'s versions as the page has them: number, question, answer, summary and why it failed.
-    async fn shown(&self, name: &str) -> Vec<(u32, String, String, Option<String>, Option<Error>)> {
+    /// Box `name` as the page has it.
+    async fn row(&self, name: &str) -> Asset {
         let Json(read) = state(State(self.api.clone()), Path(self.project.id.clone()), axum::extract::Query(Read { assets: true })).await.unwrap();
-        let row = read.assets.into_iter().find(|row| row.name == name).unwrap();
-        let answer = |main: Option<api::calcifer::project::MainFile>| main.and_then(|main| main.text).unwrap_or_default();
-        row.prefixes.into_iter().map(|version| (version.number, version.asked.unwrap().text, answer(version.main), version.summary, version.failure)).collect()
+        read.assets.into_iter().find(|row| row.name == name).unwrap()
     }
 
-    fn summing(&self) -> bool {
-        takes_now(&self.project, &self.project.folder.walk_now().unwrap()).values().flatten().any(|take| take.summing)
+    /// Its versions: number, question, answer, summary and why it failed.
+    async fn shown(&self, name: &str) -> Vec<(u32, String, String, Option<SummaryNow>, Option<Error>)> {
+        let answer = |main: Option<api::calcifer::project::MainFile>| main.and_then(|main| main.text).unwrap_or_default();
+        self.row(name).await.prefixes.into_iter().map(|version| (version.number, version.asked.unwrap().text, answer(version.main), version.summary, version.failure)).collect()
+    }
+
+    /// What the chat's newest question waits for, if that's a summary with a run.
+    fn summing(&self) -> Option<SumNow> {
+        takes_now(&self.project, &self.project.folder.walk_now().unwrap()).into_values().flatten().find_map(|take| take.summing).filter(|sum| sum.run.is_some())
+    }
+
+    fn id_of(&self, number: u32) -> String {
+        self.project.folder.lock().unwrap().asset("chat").unwrap().version(number).unwrap().id.clone()
+    }
+
+    /// The runs that haven't ended.
+    async fn runs(&self) -> Vec<RunRow> {
+        let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
+        store.unsettled().unwrap().iter().filter_map(|id| store.run(id.as_str()).unwrap()).collect()
     }
 
     /// The runs whose key begins with `prefix`.
-    async fn keyed(&self, prefix: &str) -> u32 {
-        let store = self.api.projects.store(&self.api, &self.project.id).await.unwrap();
+    fn keyed_now(&self, prefix: &str) -> u32 {
+        let store = self.api.calcifer.project_store(&self.project.id).unwrap();
         store.journal_read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM runs WHERE idempotency_key LIKE ?1 || '%'", [prefix], |row| row.get(0))?)).unwrap()
     }
 
@@ -288,6 +319,11 @@ fn filler(said: &str) -> String {
     format!("{said} {}", "word ".repeat(580).trim_end())
 }
 
+/// A question that fits its model only once older messages are summed up, after `talks(6)`.
+fn long(said: &str) -> String {
+    format!("{said} {}", "word ".repeat(1_200).trim_end())
+}
+
 /// A chat passes its model's limit twice and still knows what was said first. Each summary is asked for as the next question of the same
 /// conversation, the latest messages stay as they were, no message is gone, and a question from before a summary gets the whole conversation.
 #[test]
@@ -295,7 +331,7 @@ fn a_long_chat_goes_on_from_its_own_summaries() {
     deep(async {
         let chat = Chat::new(SMALL, 8_192).await;
         chat.talks_past(2).await;
-        let last = chat.asks("RECALL").await;
+        let last = chat.asks(&long("RECALL")).await;
         let shown = chat.shown("chat").await;
         assert_eq!(shown.last().unwrap().2, FACTS);
         assert_eq!(shown.len() as u32, last);
@@ -308,7 +344,9 @@ fn a_long_chat_goes_on_from_its_own_summaries() {
         assert!(heard.iter().all(|heard| !heard.refused));
         assert_eq!(heard.iter().filter(|heard| heard.summary).count(), 2);
         for at in (0..heard.len()).filter(|&at| heard[at].summary) {
-            let (before, sums, after) = (&heard[at - 1], &heard[at], &heard[at + 1]);
+            let (before, sums) = (&heard[at - 1], &heard[at]);
+            // The first question that didn't fit with all of it.
+            let after = heard[at + 1..].iter().find(|heard| heard.messages().len() < sums.messages().len()).unwrap();
             // What was saved of the conversation is all used: everything before the request is as it was.
             let said = before.all();
             assert_eq!(&sums.messages()[..said.len()], &said[..]);
@@ -316,20 +354,86 @@ fn a_long_chat_goes_on_from_its_own_summaries() {
             assert_eq!(sums.input["system"], before.input["system"]);
             let (opening, kept) = after.messages().split_first().unwrap();
             assert!(words(&opening["text"]).contains("The person told me these: FACT-marigold FACT-berth-14."), "{opening}");
-            assert!(!kept.is_empty() && kept[0]["role"] == "user" && sums.messages().ends_with(kept));
-            assert!(after.messages().len() < sums.messages().len());
+            let from = sums.messages().iter().position(|message| *message == kept[0]).unwrap();
+            assert!(from > 2 && kept[0]["role"] == "user" && kept.starts_with(&sums.messages()[from..said.len()]));
         }
 
-        // From the answer before the first summary, all of it is there still.
+        // From an answer before the first summary, all of it is there still.
         let before = summed[0] - 1;
-        chat.asks_after(Some(before - 1), "And here?").await;
+        chat.asks_after(Some(before - 3), "And here?").await;
         let branch = chat.model.heard().pop().unwrap();
-        assert_eq!((branch.summary, branch.messages().len() as u32), (false, 2 * (before - 1)));
+        assert_eq!((branch.summary, branch.messages().len() as u32), (false, 2 * (before - 3)));
         assert!(words(&branch.messages()[0]["text"]).starts_with("My boat is called FACT-marigold"));
-        // The next one had to be summed up, and the summary made then serves again.
-        chat.asks_after(Some(before), "Or here?").await;
+        // Another question after the answer it was made at goes on from the same one.
+        chat.asks_after(Some(before), &long("Or here?")).await;
         assert_eq!(chat.model.summaries(), 2);
         assert_eq!(chat.model.heard().pop().unwrap().messages(), heard[before as usize + 1].messages());
+        chat.down().await;
+    });
+}
+
+/// A chat is summed up once an answer leaves little room, behind everything else. A question that fits is answered meanwhile; one that
+/// doesn't waits for that summary, which is then asked for ahead of others.
+#[test]
+fn a_question_waits_for_a_summary_only_if_it_has_to() {
+    deep(async {
+        let chat = Chat::new(SMALL, 8_192).await;
+        chat.talks(5).await;
+        chat.model.sums(Sums::Later);
+        chat.sends("chat", &filler("Point 6."), Some(6), 1).await;
+        chat.till("the answer", |chat| chat.newest("chat") == 7 && chat.rests()).await;
+        chat.till("its summary's run", |chat| super::chat_fit::sums_now(&chat.project, &chat.project.folder.walk_now().unwrap()).values().flatten().any(|sum| sum.run.is_some())).await;
+        let sums = chat.row("chat").await.sums;
+        assert_eq!((sums.len(), &sums[0].answer), (1, &chat.id_of(7)));
+        let runs = chat.runs().await;
+        assert_eq!((runs.len(), runs[0].spec.priority), (1, v1::Priority::Batch));
+
+        chat.sends("chat", "RECALL", Some(7), 1).await;
+        chat.till("an answer meanwhile", |chat| chat.newest("chat") == 8 && chat.rests()).await;
+        let (_, _, answer, summary, _) = chat.shown("chat").await.pop().unwrap();
+        assert_eq!((answer.as_str(), summary, chat.model.heard().pop().unwrap().messages().len()), (FACTS, None, 14));
+
+        chat.sends("chat", &long("RECALL"), Some(7), 1).await;
+        chat.till("the question to wait", |chat| chat.summing().is_some()).await;
+        assert_eq!(chat.summing().unwrap().answer, chat.id_of(7));
+        chat.till("it to go first", |chat| chat.keyed_now("compact-") == 2 && chat.summing().is_some()).await;
+        let runs = chat.runs().await;
+        assert_eq!((runs.len(), runs[0].spec.priority), (1, v1::Priority::Interactive));
+        chat.model.sums(Sums::Well);
+        chat.till("its answer", |chat| chat.newest("chat") == 9 && chat.idle()).await;
+        let (_, _, answer, summary, _) = chat.shown("chat").await.pop().unwrap();
+        assert_eq!((answer.as_str(), summary.is_some(), chat.model.summaries()), (FACTS, true, 1));
+        chat.down().await;
+    });
+}
+
+/// A summary made ahead of time is called off while another run waits for the GPUs it's on, and asked for again once that ended.
+#[test]
+fn a_summary_makes_way_for_other_runs() {
+    deep(async {
+        let chat = Chat::new(SMALL, 8_192).await;
+        make(&chat.api, &chat.project, json!({"name": "other", "exact": true, "kind": "text", "tool": SMALL, "fields": {}})).await;
+        chat.talks(5).await;
+        chat.model.sums(Sums::Later);
+        chat.sends("chat", &filler("Point 6."), Some(6), 1).await;
+        chat.till("its summary", |chat| chat.newest("chat") == 7 && chat.keyed_now("compact-") == 1).await;
+        chat.sends("other", "HOLD on", None, 1).await;
+        chat.till("the other run", |chat| chat.keyed_now("") == 9).await;
+        let other = chat.runs().await.into_iter().find(|run| run.spec.payload.as_ref().unwrap().get().contains("HOLD")).unwrap();
+        // It listens once its run is there.
+        while chat.runs().await.len() == 2 {
+            chat.api.calcifer.waits(&other.id, "waits for a GPU".into(), WaitKind::Other, None);
+            chat.api.calcifer.waits(&other.id, "waits for a GPU".into(), WaitKind::Gpus, Some(GpuWait { width: 1, left_ms: 0 }));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        chat.model.sums(Sums::Well);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!((chat.runs().await.len(), chat.keyed_now("compact-"), chat.model.summaries()), (1, 1, 0));
+        *chat.model.holds.lock().unwrap() = false;
+        chat.till("the summary", |chat| chat.newest("other") == 1 && chat.idle()).await;
+        assert_eq!((chat.keyed_now("compact-"), chat.model.summaries()), (2, 1));
+        chat.asks(&long("RECALL")).await;
+        assert!(chat.shown("chat").await.pop().unwrap().3.is_some());
         chat.down().await;
     });
 }
@@ -355,76 +459,90 @@ fn a_question_refused_as_too_long_is_asked_again() {
         chat.asks(&"word ".repeat(5_000)).await;
         let (_, asked, _, _, failure) = chat.shown("chat").await.pop().unwrap();
         assert!(asked.starts_with("word word"));
-        assert_eq!(failure.unwrap().code, "context_length_exceeded");
+        let failure = failure.unwrap();
+        assert!(failure.code == "context_length_exceeded" && failure.message.contains("this question is about"), "{failure}");
         chat.down().await;
     });
 }
 
-/// No summary comes. While the question may still fit, it goes with all of the conversation. Once its model has refused it, it fails, says
-/// why, and is there to be asked again.
+/// No summary comes. The person sees why, and none is tried again before the chat is noticeably longer. While a question may still fit, it
+/// goes with all of the conversation. Once its model has refused it, it fails, says why, and is there to be asked again, which tries again.
 #[test]
 fn a_chat_goes_on_without_a_summary_while_it_can() {
     deep(async {
         let chat = Chat::new(SMALL, 8_192).await;
         chat.model.sums(Sums::Empty);
-        chat.talks_past(1).await;
+        chat.talks(6).await;
+        let tried = chat.model.summaries();
+        assert!(tried > 0);
+        assert_eq!(chat.row("chat").await.prefixes.pop().unwrap().unsummed.unwrap(), "its model wrote no summary");
+        chat.asks(&filler("Point 7.")).await;
+        assert_eq!((chat.model.summaries(), chat.model.heard().last().unwrap().messages().len()), (tried, 14));
         let shown = chat.shown("chat").await;
         assert!(shown.iter().all(|(_, _, _, summary, failure)| summary.is_none() && failure.is_none()));
-        assert_eq!(chat.model.heard().last().unwrap().messages().len(), 2 * (shown.len() - 1));
 
-        let answered = chat.newest("chat");
         chat.model.reads(SMALL, 5_000);
-        for how in [Sums::Empty, Sums::Cut] {
+        for (how, again, why) in [(Sums::Empty, false, "wrote no summary"), (Sums::Cut, true, "was cut short"), (Sums::NoMemory, true, "the GPU ran out of memory")] {
+            let tried = chat.model.summaries();
             chat.model.sums(how);
-            let before = chat.model.summaries();
-            let last = chat.asks_after(Some(answered), "RECALL").await;
+            let last = chat.asks_after(Some(7), "RECALL").await;
             let (number, asked, answer, summary, failure) = chat.shown("chat").await.pop().unwrap();
             assert_eq!((number, asked.as_str(), answer.as_str(), summary), (last, "RECALL", "", None));
             let failure = failure.unwrap();
             assert_eq!(failure.code, "summary_failed", "{failure}");
-            assert!(failure.message.contains("longer than its model can read"), "{failure}");
-            assert!(chat.model.summaries() > before);
+            assert!(failure.message.contains("longer than its model can read") && failure.message.contains(why), "{failure}");
+            assert_eq!(chat.model.summaries() > tried, again);
         }
         chat.model.sums(Sums::Well);
-        chat.asks_after(Some(answered), "RECALL").await;
+        chat.asks_after(Some(7), "RECALL").await;
         assert_eq!(chat.shown("chat").await.pop().unwrap().2, FACTS);
+        // An answer the GPU had no room for doesn't blame the conversation's length.
+        chat.asks_after(Some(1), "HEAVY").await;
+        assert_eq!(chat.row("chat").await.prefixes.pop().unwrap().main.unwrap().metadata["cut_short"], "memory");
         chat.down().await;
     });
 }
 
-/// Stop, while older messages are summed up, stops that too. Asked again, it is answered.
+/// Stop reaches a summary: the one made ahead, which isn't made again before it's needed, and the one a question waits for, with that.
 #[test]
 fn stop_reaches_a_summary() {
     deep(async {
         let chat = Chat::new(SMALL, 8_192).await;
-        chat.talks(6).await;
+        chat.talks(5).await;
         chat.model.sums(Sums::Later);
-        let newest = chat.newest("chat");
-        chat.sends("chat", "RECALL", Some(newest), 1).await;
-        chat.till("the summary", Chat::summing).await;
-        assert_eq!(chat.keyed("compact-").await, 1);
-        chat.post("cancel", json!({"names": ["chat"]})).await;
-        chat.till("its end", Chat::rests).await;
+        chat.sends("chat", &filler("Point 6."), Some(6), 1).await;
+        chat.till("its summary", |chat| chat.newest("chat") == 7 && chat.keyed_now("compact-") == 1).await;
+        chat.post("cancel", json!({"names": [], "takes": [chat.id_of(7)]})).await;
         let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
-        chat.till("the summary's end", |_| store.unsettled().unwrap().is_empty()).await;
+        let ended = |chat: &Chat| chat.idle() && store.unsettled().unwrap().is_empty();
+        chat.till("its end", ended).await;
+        assert_eq!(chat.row("chat").await.prefixes.pop().unwrap().unsummed, None);
+
+        chat.sends("chat", &long("RECALL"), Some(7), 1).await;
+        chat.till("the question's own", |chat| chat.summing().is_some()).await;
+        assert_eq!((chat.summing().unwrap().answer.as_str(), chat.keyed_now("compact-")), ("", 2));
+        chat.post("cancel", json!({"names": ["chat"]})).await;
+        chat.till("the end of both", ended).await;
         drop(store);
         chat.model.sums(Sums::Well);
-        chat.asks_after(Some(newest), "RECALL").await;
+        chat.asks_after(Some(7), &long("RECALL")).await;
         assert_eq!(chat.shown("chat").await.pop().unwrap().2, FACTS);
         chat.down().await;
     });
 }
 
-/// Calcifer restarts while older messages are summed up: the question goes on from the summary under way, and is answered once.
+/// Calcifer restarts while older messages are summed up and a question waits for that: it goes on from the summary under way, and is
+/// answered once.
 #[test]
 fn a_restart_goes_on_with_the_summary_under_way() {
     deep(async {
         let chat = Chat::new(SMALL, 8_192).await;
-        chat.talks(6).await;
+        chat.talks(5).await;
         chat.model.sums(Sums::Later);
-        let newest = chat.newest("chat");
-        chat.sends("chat", "RECALL", Some(newest), 1).await;
-        chat.till("the summary", Chat::summing).await;
+        chat.sends("chat", &filler("Point 6."), Some(6), 1).await;
+        chat.till("its summary", |chat| chat.newest("chat") == 7 && chat.keyed_now("compact-") == 1).await;
+        chat.sends("chat", &long("RECALL"), Some(7), 1).await;
+        chat.till("the question to wait", |chat| chat.summing().is_some() && chat.keyed_now("compact-") == 2).await;
         let id = chat.project.id.clone();
         let (root, model) = chat.down().await;
 
@@ -433,10 +551,10 @@ fn a_restart_goes_on_with_the_summary_under_way() {
         let project = api.projects.open(&api, &root.path().join("project")).unwrap();
         model.sums(Sums::Well);
         let chat = Chat::open(root, api, project, model).await;
-        chat.till("the answer", |chat| chat.newest("chat") > newest && chat.rests()).await;
+        chat.till("the answer", |chat| chat.newest("chat") == 8 && chat.idle()).await;
         let shown = chat.shown("chat").await;
-        assert_eq!((shown.len() as u32, shown.last().unwrap().2.as_str()), (newest + 1, FACTS));
-        assert_eq!((chat.keyed("compact-").await, chat.model.summaries()), (1, 1));
+        assert_eq!((shown.len(), shown.last().unwrap().2.as_str()), (8, FACTS));
+        assert_eq!((chat.keyed_now("compact-"), chat.model.summaries()), (2, 1));
         chat.down().await;
     });
 }
@@ -448,8 +566,8 @@ fn takes_and_copies_share_a_summary() {
         let chat = Chat::new(SMALL, 8_192).await;
         chat.talks(6).await;
         let newest = chat.newest("chat");
-        chat.sends("chat", "RECALL", Some(newest), 2).await;
-        chat.till("both", |chat| chat.newest("chat") == newest + 2 && chat.rests()).await;
+        chat.sends("chat", &long("RECALL"), Some(newest), 2).await;
+        chat.till("both", |chat| chat.newest("chat") == newest + 2 && chat.idle()).await;
         let shown = chat.shown("chat").await;
         assert!(shown[newest as usize..].iter().all(|(_, _, answer, summary, _)| answer == FACTS && summary.is_some()));
         assert_eq!(chat.model.summaries(), 1);
@@ -491,6 +609,35 @@ fn the_model_that_answered_last_sums_up() {
         chat.asks_after(Some(5), "RECALL again").await;
         let failure = chat.shown("chat").await.pop().unwrap().4.unwrap();
         assert!(failure.message.contains("answered last and is the one that could read all of it, but Cozy can't use it any more"), "{failure}");
+        chat.down().await;
+    });
+}
+
+/// A picture of the older messages is with the summary while that names it, or it's the person's last. The model and the person are told of
+/// one it no longer sees, which a later summary can still name.
+#[test]
+fn a_picture_the_model_no_longer_sees_is_named() {
+    deep(async {
+        let chat = Chat::new(LARGE, 8_192).await;
+        let bytes = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==").unwrap();
+        let path = chat.root.path().join("sky.png");
+        std::fs::write(&path, &bytes).unwrap();
+        let sha256 = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+        let kept = chat.project.folder.take_held(&path, &sha256).unwrap();
+        super::element(&chat.project, &chat.project.id, "sky", None, None, kept, true, BTreeMap::new(), &BTreeMap::new()).unwrap();
+        chat.asks(&filler("Look at <sky>. My boat is called FACT-marigold.")).await;
+        for n in 1.. {
+            chat.asks(&filler(&format!("Point {n}."))).await;
+            if chat.model.summaries() > 0 {
+                break;
+            }
+        }
+        chat.asks(&long("RECALL")).await;
+        let summary = chat.shown("chat").await.pop().unwrap().3.unwrap();
+        assert_eq!(summary.unseen.iter().map(|file| (file.name.as_str(), file.kind.as_str(), &file.sha256)).collect::<Vec<_>>(), [("sky", "image", &sha256)]);
+        let opening = chat.model.heard().pop().unwrap().messages()[0].clone();
+        assert!(words(&opening["text"]).contains("can't see any more, though the person can: [file 1] is an image called sky."), "{opening}");
+        assert_eq!(opening["text"]["references"], json!([]));
         chat.down().await;
     });
 }
@@ -589,18 +736,29 @@ fn an_app_has_its_chat_summed_up_when_it_asks() {
         assert_eq!((kinds(&second), &second["output"][1]["content"][0]["text"]), (vec!["compaction", "message"], &json!(FACTS)), "{second}");
         let said = |messages: &[Value]| messages.iter().map(|message| words(&message["text"]).to_owned()).collect::<Vec<_>>();
         let answered = said(&heard().all());
-        sends("responses", json!({"input": "And now?", "previous_response_id": second["id"]})).await;
+        let third = sends("responses", json!({"input": "And now?", "previous_response_id": second["id"]})).await;
         assert_eq!(said(heard().messages())[..answered.len()], answered);
+        // Going on from one that began with a summary, whoever summed it up: that one is still known for what it is.
+        let fourth = sends("responses", json!({"input": [question("Hm."), {"type": "compaction_trigger"}], "previous_response_id": third["id"]})).await;
+        assert_eq!((kinds(&fourth), &fourth["status"]), (vec!["compaction"], &json!("completed")), "{fourth}");
+        sends("responses", json!({"input": "RECALL", "previous_response_id": fourth["id"]})).await;
+        let all = said(&heard().all()).join("\n");
+        assert!(all.contains(FACTS) && all.matches("[Your own summary").count() == 1, "{all}");
+        // Its last question is too long by itself.
+        let much = sends("responses", json!({"input": filler("Point.").repeat(16), "context_management": managed})).await;
+        assert_eq!((&much["status"], &much["error"]["code"]), (&json!("failed"), &json!("context_length_exceeded")), "{much}");
+        assert!(much["error"]["message"].as_str().unwrap().contains("this question is about"), "{much}");
 
         // Asked for by itself, either way. What a developer message said goes with it.
         let told = [vec![json!({"role": "developer", "content": "Say please."})], history(4)].concat();
         let triggered = sends("responses", json!({"input": with(told.clone(), json!({"type": "compaction_trigger"}))})).await;
         let compacted = sends("responses/compact", json!({"input": told})).await;
         assert_eq!((kinds(&triggered), &triggered["status"], &compacted["object"]), (vec!["compaction"], &json!("completed"), &json!("response.compaction")));
-        for output in [&triggered["output"], &compacted["output"]] {
-            let input = with(output.as_array().unwrap().clone(), question("RECALL"));
-            let recalled = sends("responses", json!({"input": input})).await;
-            assert_eq!(recalled["output"][0]["content"][0]["text"], FACTS);
+        let after = |output: &Value| json!({"input": with(output.as_array().unwrap().clone(), question("RECALL"))});
+        // The summary is in the conversation the response names, so the next request sends its new message alone.
+        for asked in [after(&triggered["output"]), after(&compacted["output"]), json!({"input": "RECALL", "previous_response_id": triggered["id"]})] {
+            let recalled = sends("responses", asked).await;
+            assert_eq!(recalled["output"][0]["content"][0]["text"], FACTS, "{recalled}");
             assert_eq!((&heard().input["system"], heard().messages().len() < 8), (&json!("Say please."), true));
         }
         assert_eq!(sends("responses", json!({"input": "Hm?", "previous_response_id": compacted["id"]})).await["error"]["code"], "previous_response_not_found");
