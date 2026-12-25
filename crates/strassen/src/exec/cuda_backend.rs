@@ -1842,6 +1842,10 @@ impl LiveExecBackend {
         Ok(bytes)
     }
 
+    pub(crate) fn has_weights(&self, keys: &[WeightKey]) -> bool {
+        keys.iter().all(|key| self.has_pinned_weight(key))
+    }
+
     fn has_pinned_weight(&self, key: &WeightKey) -> bool {
         #[cfg(feature = "cuda")]
         if let Some(state) = &self.cuda_state {

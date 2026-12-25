@@ -59,7 +59,7 @@ pub use author::{
     NdRopeTables, Net, NoiseKey, NoiseSpec, NoiseStream, Norm, NormKind, NormWeight, NtkByParts,
     Operation, Ops, Part, PatchGrid, Patches, Penalties, PendingChild, PermitReleaseGuard, Pos,
     Prediction, PredictionKind, Preds, PromptBuilder, Reasoning, Request, RequestSpec, Rng,
-    RopeAxisSpec, RopeLayout, Router, RouterScore, Rows, SafetensorsMountOptions, Sampler,
+    RopeAxisSpec, RopeLayout, RoundCostFn, Router, RouterScore, Rows, SafetensorsMountOptions, Sampler,
     SamplerKind, Sampling, SegKind, Seq, SeqLayout, SeqSegSpec, Session, SharedChildWaitPermit,
     SigmaSpace, SlotFacts, SourceRange, Step, StepInfo, StopReason, Stream, StreamUpdateSchedule,
     Tap, Taps, TargetInfo, TextDelta, ThinkingCutoffFn, TimeEmbed, TimeEmbedOrder, Tokens, Toks,
