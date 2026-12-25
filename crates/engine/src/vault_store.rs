@@ -42,6 +42,10 @@ pub(crate) struct VaultStore {
     conn: Mutex<Connection>,
 }
 
+fn keybag_changed() -> Error {
+    Error::conflict("vault_keybag_changed", "Another computer changed this backup's keys meanwhile. Sync again.")
+}
+
 /// What a keybag is known by, quoted as an `ETag` is.
 pub(crate) fn keybag_tag(raw_json: &[u8]) -> String {
     format!("\"{}\"", api::ids::Digest::of(raw_json))
@@ -210,10 +214,7 @@ impl VaultStore {
             None => 0,
         };
         if self.held_keybag(&tx, vault_id)?.map(|raw| keybag_tag(&raw)).as_deref() != replaces {
-            return Err(Error::conflict(
-                "vault_keybag_changed",
-                "Another computer changed this backup's keys meanwhile. Sync again.",
-            ));
+            return Err(keybag_changed());
         }
 
         let used = total_used_bytes(&tx)?;
@@ -372,6 +373,9 @@ impl VaultStore {
                     "vault_rotation_conflict",
                     "The backup changed before rotation. Resolve pending changes before rotating.",
                 ));
+            }
+            if self.held_keybag(&tx, vault_id)?.is_none_or(|raw| keybag_tag(&raw) != request.replaces) {
+                return Err(keybag_changed());
             }
             let mut blob_size = tx.prepare(
                 "SELECT size_bytes FROM blobs WHERE vault_id = ?1 AND generation = ?2 AND blob_id = ?3"
@@ -1301,6 +1305,7 @@ mod tests {
         );
         let rotation = VaultRotation {
             keybag: String::from_utf8(keybag_json(2, "g2")).unwrap(),
+            replaces: keybag_tag(&keybag_json(1, "g1")),
             expected_seq: 1,
             snapshot: VaultLogEnvelope {
                 kind: "snapshot".into(),
@@ -1376,6 +1381,7 @@ mod tests {
         let mut rotation = VaultRotation {
             expected_seq: 0,
             keybag: String::from_utf8(keybag_json(2, "new")).unwrap(),
+            replaces: keybag_tag(&keybag_json(1, "another")),
             snapshot: VaultLogEnvelope {
                 kind: "snapshot".into(),
                 ..test_envelope(0x20, 2, &[2u8; 24])
@@ -1391,6 +1397,9 @@ mod tests {
         );
         assert_eq!(store.get_keybag(&id).unwrap(), legacy);
         rotation.expected_seq = 1;
+        assert_eq!(store.rotate(&id, &rotation).unwrap_err().code, "vault_keybag_changed");
+        assert_eq!(store.get_keybag(&id).unwrap(), legacy);
+        rotation.replaces = keybag_tag(&legacy);
         store.rotate(&id, &rotation).unwrap();
         drop(store);
         let store = VaultStore::open(&root, DEFAULT_QUOTA_BYTES).unwrap();

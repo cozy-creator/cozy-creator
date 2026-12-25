@@ -803,13 +803,14 @@ paths:
       operationId: rotate_vault
       requestBody:
         required: true
+        description: 'The new keybag and snapshot, and in `replaces` the `ETag` of the keybag they replace'
         content: {application/json: {schema: {type: object}}}
       responses:
         '200':
           description: Vault rotation committed
           content: {application/json: {schema: {type: object}}}
         '400':
-          description: '`invalid_request` or `vault_invalid_id`'
+          description: '`invalid_request`, `vault_invalid_id`, or `vault_keybag_unmatched` (it does not say which keybag it replaces)'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '403':
           description: '`vault_tier_required`'
@@ -818,7 +819,7 @@ paths:
           description: '`vault_sync_disabled`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '409':
-          description: '`vault_generation_downgrade`'
+          description: '`vault_rotation_conflict`, `vault_rotation_incomplete`, or `vault_keybag_changed` (another computer replaced the keybag it names)'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/vaults/{vault_id}/log:
     parameters:

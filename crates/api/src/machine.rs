@@ -2519,6 +2519,9 @@ pub struct VaultRotation {
     pub expected_seq: u64,
     /// The encrypted portable keybag, preserving its exact JSON bytes.
     pub keybag: String,
+    /// The `ETag` of the keybag it replaces.
+    #[serde(default)]
+    pub replaces: String,
     pub snapshot: VaultLogEnvelope,
     pub blob_ids: Vec<String>,
 }

@@ -182,13 +182,7 @@ async fn put_keybag(
     let replaces = match (headers.get(header::IF_MATCH), headers.get(header::IF_NONE_MATCH)) {
         (Some(tag), None) => Some(tag.to_str().unwrap_or_default().to_owned()),
         (None, Some(none)) if none.as_bytes() == b"*" => None,
-        _ => {
-            return Err(Error::validation(
-                "vault_keybag_unmatched",
-                "Update Cozy on the computer that syncs: it doesn't say which keybag this one replaces.",
-            )
-            .into());
-        }
+        _ => return Err(unnamed_keybag().into()),
     };
     let tag = [(header::ETAG, crate::vault_store::keybag_tag(&body))];
     let ack = run_blocking(move || store.put_keybag(&vault_id, &body, replaces.as_deref())).await?;
@@ -210,6 +204,13 @@ async fn get_keybag(
     Ok((StatusCode::OK, headers, raw).into_response())
 }
 
+fn unnamed_keybag() -> Error {
+    Error::validation(
+        "vault_keybag_unmatched",
+        "Update Cozy on the computer that syncs: it doesn't say which keybag this one replaces.",
+    )
+}
+
 /// Commit a key rotation without exposing an incomplete generation to readers.
 async fn rotate(
     State(api): State<VaultApi>,
@@ -220,6 +221,9 @@ async fn rotate(
     let (store, _) = api.authorize(&headers)?;
     let rotation: v1::VaultRotation = serde_json::from_slice(&body)
         .map_err(|_| Error::validation("invalid_request", "invalid vault rotation"))?;
+    if rotation.replaces.is_empty() {
+        return Err(unnamed_keybag().into());
+    }
     let answer = run_blocking(move || store.rotate(&vault_id, &rotation)).await?;
     Ok((StatusCode::OK, Json(answer)).into_response())
 }
@@ -890,15 +894,28 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
-        let rotation = v1::VaultRotation {
+        let mut rotation = v1::VaultRotation {
             expected_seq: 1,
             keybag: r#"{"format_version":1,"generation":2,"slot":"enc-g2"}"#.into(),
+            replaces: String::new(),
             snapshot: v1::VaultLogEnvelope {
                 kind: "snapshot".into(),
                 ..sample_envelope(0x98, 2)
             },
             blob_ids: vec![],
         };
+        let (status, raw) = send(
+            &mut app,
+            Method::POST,
+            &format!("/v1/vaults/{vault_id}/rotate"),
+            Some(&vault_auth),
+            serde_json::to_vec(&rotation).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err: Envelope = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(err.error.code, "vault_keybag_unmatched");
+        rotation.replaces = crate::vault_store::keybag_tag(&keybag_g1);
         let (status, _) = send(
             &mut app,
             Method::POST,

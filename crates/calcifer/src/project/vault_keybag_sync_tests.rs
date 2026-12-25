@@ -1,7 +1,7 @@
 //! A changed passphrase or recovery secret reaches a synced copy, through the routes a client uses and a real
 //! pinned-TLS VaultPeer.
 use super::*;
-use super::super::super::{LOG_PAGE_LIMIT, keybag_replaced, scan_local_media};
+use super::super::super::{LOG_PAGE_LIMIT, first_generation, keybag_replaced, new_generation, scan_local_media};
 use api::calcifer::project::VaultSyncResult;
 use crate::project::vault::locking_tests::{TestVault, VAULT_TEST_SERIAL, open_test_vault};
 use serde_json::{Value, json};
@@ -178,7 +178,7 @@ impl OtherDevice {
     fn change<T>(&mut self, change: impl FnOnce(&mut Keybag, &project_vault::ProjectSecret) -> T) -> T {
         let mut keybag = self.keybag.clone();
         let changed = change(&mut keybag, &self.secret);
-        keybag_replaced(&self.dir, &self.keybag, &keybag).unwrap();
+        keybag_replaced(&self.dir, Some(&self.keybag), &keybag).unwrap();
         self.keybag = keybag;
         changed
     }
@@ -285,7 +285,8 @@ async fn rotated_keys_replace_the_copy_s_keybag_and_content() {
     let boxes = box_prompts(&owner.view);
     let (old_log, old_blobs) = owner.content();
     let first = Keybag::load(&owner.vault.root.join(KEYBAG_FILE)).unwrap();
-    let mut rotated = first.new_generation(SecretString::from("rotated".to_owned())).unwrap();
+    let (mut rotated, copies) = new_generation(&owner.view, &first, SecretString::from("rotated".to_owned())).unwrap();
+    assert_eq!(copies, ["nas"]);
     let keys = Arc::new(SyncKeys::derive(&rotated.secret).unwrap());
     let sync = async |keybag: &Keybag| sync_project_dir(&owner.view, keys.clone(), &keybag.to_bytes().unwrap(), "nas", &owner.f.client).await;
 
@@ -300,7 +301,7 @@ async fn rotated_keys_replace_the_copy_s_keybag_and_content() {
     // The passphrase changed again before the retry: the rotation carries the latest.
     let before = rotated.keybag.clone();
     rotated.keybag.change_passphrase(&rotated.secret, SecretString::from(NEW.to_owned())).unwrap();
-    keybag_replaced(&owner.view, &before, &rotated.keybag).unwrap();
+    keybag_replaced(&owner.view, Some(&before), &rotated.keybag).unwrap();
     let synced = sync(&rotated.keybag).await.unwrap();
     assert_eq!((synced.generation, synced.pushed_deltas, json!(synced.keys)), (2, 1, current()));
     assert_eq!(owner.clone_with(("passphrase", NEW)).await, Ok(boxes));
@@ -369,7 +370,7 @@ async fn a_passphrase_change_that_was_never_saved_replaces_nothing_on_the_copy()
     let secret = |passphrase: &str| SecretString::from(passphrase.to_owned());
     let mut new = old.clone();
     new.change_passphrase(&old.unlock(Credential::Passphrase(secret(OLD))).unwrap(), secret(NEW)).unwrap();
-    assert_eq!(keybag_replaced(&owner.view, &old, &new).unwrap(), ["nas"]);
+    assert_eq!(keybag_replaced(&owner.view, Some(&old), &new).unwrap(), ["nas"]);
 
     assert_eq!(owner.sync().await["keys"], keys("different", "current"));
     assert!(owner.clone_with(("passphrase", "theirs")).await.is_ok());
@@ -496,7 +497,7 @@ async fn two_first_keybags_at_once_make_one_copy() {
     make_project(&f.b, f.created.keybag.project_id(), "Film", &[("one", "theirs")]);
     let mut changed = f.created.keybag.clone();
     changed.change_passphrase(&f.created.secret, SecretString::from(NEW.to_owned())).unwrap();
-    keybag_replaced(&f.b, &f.created.keybag, &changed).unwrap();
+    keybag_replaced(&f.b, Some(&f.created.keybag), &changed).unwrap();
     let (our_raw, their_raw) = (f.created.keybag.to_bytes().unwrap(), changed.to_bytes().unwrap());
     let looked = pause(&f.a, Step::Held);
     let (ours, theirs) = tokio::join!(sync_project_dir(&f.a, f.keys(), &our_raw, "nas", &f.client), async {
@@ -537,5 +538,128 @@ async fn a_machine_that_cannot_compare_keybags_is_refused() {
     assert!(owner.clone_with(("passphrase", OLD)).await.is_ok(), "the copy's keybag is as it was");
     tag(None);
     assert_eq!(owner.sync().await["keys"], current());
+    assert!(owner.clone_with(("passphrase", NEW)).await.is_ok());
+}
+
+/// A rotation carries the passphrase and recovery secret of the computer it's made on. It replaces only those it came after: one set
+/// on another computer stays until a later one is set here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotation_names_the_keybag_it_replaces() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    // Set there before the rotation is sent, and while it is.
+    for during in [false, true] {
+        let owner = Owner::with_content().await;
+        owner.sync().await;
+        let mut other = OtherDevice::clone_of(&owner, OLD).await;
+        if !during { assert_eq!(other.change_and_sync(&owner, "theirs").await, current()); }
+        let first = Keybag::load(&owner.vault.root.join(KEYBAG_FILE)).unwrap();
+        let mut rotated = new_generation(&owner.view, &first, SecretString::from(OLD.to_owned())).unwrap().0;
+        let keys = Arc::new(SyncKeys::derive(&rotated.secret).unwrap());
+        let sync = async |keybag: &Keybag| sync_project_dir(&owner.view, keys.clone(), &keybag.to_bytes().unwrap(), "nas", &owner.f.client).await;
+
+        owner.f.peer.give_keybag_tag(Some(None));
+        assert_eq!(sync(&rotated.keybag).await.unwrap_err().code, "vault_keybag_unsupported");
+        owner.f.peer.give_keybag_tag(None);
+        if during {
+            let began = pause(&owner.view, Step::Listed);
+            let (refused, _) = tokio::join!(sync(&rotated.keybag), async {
+                began.arrived.notified().await;
+                assert_eq!(other.change_and_sync(&owner, "theirs").await, current());
+                began.resume.notify_one();
+            });
+            assert_eq!(refused.unwrap_err().code, "vault_keybag_changed");
+        }
+        let log = owner.content().0;
+        for _ in 0..2 {
+            let refused = sync(&rotated.keybag).await.unwrap_err();
+            assert!(refused.code == "vault_copy_keys" && refused.message.contains("nas has a passphrase set on another computer"), "{refused:?}");
+            assert!(refused.remedy.as_deref().is_some_and(|advice| advice.contains("cozy vault passphrase") && !advice.contains("recovery")), "{refused:?}");
+        }
+        assert_eq!(owner.content().0, log);
+        assert!(owner.clone_with(("passphrase", "theirs")).await.is_ok());
+        assert_eq!(owner.clone_with(("passphrase", OLD)).await, Err("vault_unlock_failed".into()));
+
+        // What it advises works.
+        let before = rotated.keybag.clone();
+        rotated.keybag.change_passphrase(&rotated.secret, SecretString::from(NEW.to_owned())).unwrap();
+        keybag_replaced(&owner.view, Some(&before), &rotated.keybag).unwrap();
+        let synced = sync(&rotated.keybag).await.unwrap();
+        assert_eq!((synced.generation, json!(synced.keys)), (2, current()));
+        assert_eq!(owner.clone_with(("passphrase", NEW)).await, Ok(box_prompts(&owner.view)));
+        assert_eq!(owner.clone_with(("passphrase", "theirs")).await, Err("vault_unlock_failed".into()));
+    }
+}
+
+/// Another computer's copy, under a key of its own, isn't what a rotation here replaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotated_project_leaves_the_copy_of_another_computer() {
+    let f = Fixture::new().await;
+    let id = f.created.keybag.project_id();
+    make_project(&f.b, id, "Film", &[("one", "theirs")]);
+    let password = || SecretString::from(NEW.to_owned());
+    let theirs = new_generation(&f.b, &Keybag::create(id, password()).unwrap().keybag, password()).unwrap().0;
+    let (our_raw, their_raw) = (f.created.keybag.to_bytes().unwrap(), theirs.keybag.to_bytes().unwrap());
+    let their_keys = Arc::new(SyncKeys::derive(&theirs.secret).unwrap());
+    // The first one's keybag is there, its content isn't yet.
+    let began = pause(&f.a, Step::Listed);
+    let (ours, theirs) = tokio::join!(sync_project_dir(&f.a, f.keys(), &our_raw, "nas", &f.client), async {
+        began.arrived.notified().await;
+        let theirs = sync_project_dir(&f.b, their_keys, &their_raw, "nas", &f.client).await;
+        began.resume.notify_one();
+        theirs
+    });
+    assert_eq!(theirs.unwrap_err().code, "vault_copy_other_key");
+    ours.unwrap();
+    let copy = f.home.path().join("copy");
+    f.clone_to(&copy).await;
+    assert_eq!(box_prompts(&copy), box_prompts(&f.a));
+}
+
+/// Decrypted and encrypted again, a project has new keys, and its copy is still its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_encrypted_again_replaces_its_copy() {
+    let f = Fixture::new().await;
+    f.sync(&f.a).await;
+    let password = || SecretString::from(NEW.to_owned());
+    let (again, copies) = first_generation(&f.a, f.created.keybag.project_id(), 2, password()).unwrap();
+    assert_eq!(copies, ["nas"]);
+    let keys = Arc::new(SyncKeys::derive(&again.secret).unwrap());
+    let synced = sync_project_dir(&f.a, keys.clone(), &again.keybag.to_bytes().unwrap(), "nas", &f.client).await.unwrap();
+    assert_eq!((synced.generation, json!(synced.keys)), (2, current()));
+    assert!(fetch_and_unlock_keybag(&f.client, "nas", &keys.vault_id(), Credential::Passphrase(password())).await.is_ok());
+}
+
+/// Keys made by a newer Cozy stay on the copy, whatever they have that this one doesn't know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotation_leaves_the_keys_a_newer_cozy_made() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let owner = Owner::with_content().await;
+    owner.sync().await;
+    let first = Keybag::load(&owner.vault.root.join(KEYBAG_FILE)).unwrap();
+    let rotated = new_generation(&owner.view, &first, SecretString::from(NEW.to_owned())).unwrap().0;
+    let derived = Arc::new(SyncKeys::derive(&rotated.secret).unwrap());
+    let with = |field: &str, value: Value| {
+        let mut held: Value = serde_json::from_slice(&first.to_bytes().unwrap()).unwrap();
+        held[field] = value;
+        serde_json::to_vec(&held).unwrap()
+    };
+    let log = owner.content().0;
+    let newer = [with("format_version", json!(2)), with("added_since", json!("?")), with("envelope_suite", json!("another")), with("passphrase_envelope", json!({"kdf": "another"}))];
+    let sync = async || sync_project_dir(&owner.view, derived.clone(), &rotated.keybag.to_bytes().unwrap(), "nas", &owner.f.client).await;
+    let put = async |keybag: Vec<u8>| {
+        let tag = owner.f.client.get_vault_keybag(&owner.vault_id()).await.unwrap().1;
+        owner.f.client.put_vault_keybag(&owner.vault_id(), keybag, tag.as_ref()).await.unwrap();
+    };
+    for held in newer {
+        put(held.clone()).await;
+        let refused = sync().await.unwrap_err();
+        assert!(refused.code == "vault_keybag_unknown" && refused.message.contains("newer Cozy"), "{refused:?}");
+        // Nor does a sync without a rotation.
+        assert_eq!(owner.sync().await["keys"], keys("different", "different"));
+        assert_eq!(owner.f.client.get_vault_keybag(&owner.vault_id()).await.unwrap().0, held);
+        assert_eq!(owner.content().0, log);
+    }
+    put(first.to_bytes().unwrap()).await;
+    assert_eq!(json!(sync().await.unwrap().keys), current());
     assert!(owner.clone_with(("passphrase", NEW)).await.is_ok());
 }
