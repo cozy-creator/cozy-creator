@@ -530,6 +530,7 @@ Long background video renders never block interactive studio actions (`cozy rout
 3. Rank 0 writes a tiny between-step checkpoint (`~5–50 MiB` latent + RNG + step index, zero weights) and ALL participating ranks exit `Invoke` cleanly (`terminal == "paused"`), immediately freeing the permanent workers for any incoming job (no parked threads, no standalone-borrower side paths).
 4. Interactive work executes directly on the contended machine (`J6b` verifies placement on the contended machine — `M07`, `M08`).
 5. When GPUs become available (at the original width, a shrunk width, or an expanded width), `NodeScheduler` dispatches `Invoke { resume_checkpoint }` on rank 0, which restores the step checkpoint, broadcasts to any resized gang, and finishes seamlessly with zero lost progress.
+6. **Prewarm-Before-Expand:** Before expanding a running `W`-GPU gang onto cold idle joining GPU(s) (`W → W'`), `NodeScheduler` softly reserves the joining GPU(s) (`GpuState::PrewarmingFor`) and overlaps out-of-band `Command::Prewarm` weight uploads while the running gang keeps stepping uninterrupted. Higher-priority work immediately preempts the soft reservation with zero head-of-line blocking, prewarm failures fall back cleanly without disturbing the running job, and once all joining GPUs report `Event::PrewarmDone`, `NodeScheduler` triggers the step-boundary `Resize(W → W')` with zero cold weight-load stall.
 
 ```text
   Studio / CLI           Engine::NodeScheduler (Zero CUDA)        Worker GPU 0        Worker GPU 1

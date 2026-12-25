@@ -101,6 +101,9 @@ pub(crate) struct JobMeta {
     /// ancestor (`GEMINI-NEXT-11` §4 #5 Hang 1).
     pub(crate) ancestor_run_keys: Vec<RunKey>,
     pub(crate) request_id: String,
+    /// Optional eager model checkpoint bindings used when `NodeScheduler` overlaps joining-GPU
+    /// `Command::Prewarm` while this job keeps stepping ahead of `Resize(W -> W')` (`cr-497`).
+    pub(crate) prewarm_models: Vec<executor_api::Binding>,
 }
 
 /// Progress callback invoked from a worker's dedicated reader thread during an active `Invoke`.
@@ -807,6 +810,14 @@ enum InboxMsg {
         detail: String,
         poisoned: bool,
     },
+    PrewarmDone {
+        gpu: PhysicalGpuId,
+        worker_incarnation: u64,
+        prewarm_id: u64,
+        model_key: String,
+        ok: bool,
+        detail: String,
+    },
     ForgetProject(String),
     ReleaseConstructions {
         pid: u32,
@@ -985,6 +996,7 @@ impl NodeScheduler {
             parent_release_waiters: BTreeMap::new(),
             parent_reacquire_waiters: BTreeMap::new(),
             comm_meta: BTreeMap::new(),
+            in_flight_prewarms: BTreeMap::new(),
             slab_leases: BTreeMap::new(),
             leases: Arc::clone(&leases),
             overlays: Arc::clone(&overlays),
@@ -1423,6 +1435,8 @@ struct Reactor {
     parent_release_waiters: BTreeMap<JobId, mpsc::Sender<Result<(), String>>>,
     parent_reacquire_waiters: BTreeMap<JobId, mpsc::Sender<Result<(), String>>>,
     comm_meta: BTreeMap<(u64, u64), CommMeta>,
+    /// Active joining-GPU expand prewarms (`(gpu, prewarm_id) -> (job_id, worker_incarnation, model_key)`).
+    in_flight_prewarms: BTreeMap<(PhysicalGpuId, u64), (JobId, u64, String)>,
     slab_leases: BTreeMap<String, SharedSlabLease>,
     leases: Arc<WorkerLeaseTable>,
     overlays: Arc<RwLock<BTreeMap<PhysicalGpuId, GpuStatusOverlay>>>,
@@ -1593,6 +1607,8 @@ impl Reactor {
     }
 
     fn kill_worker_now(&mut self, gpu: PhysicalGpuId, incarnation: u64, reason: String) {
+        self.in_flight_prewarms
+            .retain(|(g, _), (_, inc, _)| !(g == &gpu && *inc == incarnation));
         if self.workers.get(&gpu).is_some_and(|w| w.incarnation == incarnation) {
             if let Some(w) = self.workers.remove(&gpu) { self.reap_worker_async(w, reason.clone()); }
             self.leases.release_owner(&WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation });
@@ -1712,7 +1728,7 @@ impl Reactor {
                 }
                 InboxMsg::Submit {
                     mut spec,
-                    meta,
+                    mut meta,
                     mut action,
                     yield_flag,
                 } => {
@@ -1742,6 +1758,11 @@ impl Reactor {
                         let _ = self.try_respawn_failed_workers(None);
                     }
                     if let JobAction::GangInvoke { ref mut payload, .. } = action {
+                        if meta.prewarm_models.is_empty() {
+                            if let Some(ref load) = payload.load_template {
+                                meta.prewarm_models = load.models.clone();
+                            }
+                        }
                         if let Some(lease) = payload.slab_lease.take() {
                             let key = spec
                                 .shared_slab_key
@@ -1843,6 +1864,50 @@ impl Reactor {
                         self.kill_worker_now(gpu, incarnation, format!("nccl refused (CUDA error): {detail}"));
                     } else if let Some(p) = pending {
                         self.apply_event(CoreEvent::NcclInitFailed { comm_id: p.comm_id, comm_generation: p.comm_generation, gang_gpus: p.gang_gpus, gpu, worker_incarnation: incarnation, detail });
+                    }
+                }
+                InboxMsg::PrewarmDone {
+                    gpu,
+                    worker_incarnation,
+                    prewarm_id,
+                    model_key,
+                    ok,
+                    detail,
+                } => {
+                    let matched = self
+                        .in_flight_prewarms
+                        .get(&(gpu.clone(), prewarm_id))
+                        .is_some_and(|(_, inc, _)| *inc == worker_incarnation)
+                        .then(|| self.in_flight_prewarms.remove(&(gpu.clone(), prewarm_id)))
+                        .flatten();
+                    if let Some((job_id, _, tracked_model)) = matched {
+                        let resolved_model = if model_key.is_empty() {
+                            tracked_model
+                        } else {
+                            model_key
+                        };
+                        if ok {
+                            self.apply_event(CoreEvent::PrewarmCompleted {
+                                job_id,
+                                gpu,
+                                worker_incarnation,
+                                model_key: resolved_model,
+                                prewarm_id,
+                            });
+                        } else {
+                            self.apply_event(CoreEvent::PrewarmFailed {
+                                job_id,
+                                gpu,
+                                worker_incarnation,
+                                model_key: resolved_model,
+                                prewarm_id,
+                                reason: if detail.is_empty() {
+                                    "prewarm_failed".into()
+                                } else {
+                                    detail
+                                },
+                            });
+                        }
                     }
                 }
                 InboxMsg::ForgetProject(project) => {
@@ -2138,9 +2203,11 @@ impl Reactor {
                 let (out_of_service, busy, job_id) = match st {
                     Some(GpuState::Out { .. }) | None => (true, false, None),
                     Some(GpuState::Busy { job_id, .. }) => (false, true, Some(*job_id)),
-                    Some(GpuState::Healthy { .. } | GpuState::DrainingForGang { .. }) => {
-                        (false, false, None)
-                    }
+                    Some(
+                        GpuState::Healthy { .. }
+                        | GpuState::DrainingForGang { .. }
+                        | GpuState::PrewarmingFor { .. },
+                    ) => (false, false, None),
                 };
                 let (spawn_fault_reason, spawn_retryable, spawn_init_error, spawn_stderr_tail) =
                     if self.spawning_gpus.contains(&info.gpu) {
@@ -2548,6 +2615,110 @@ impl Reactor {
                             }
                         }
                     }
+                }
+                CoreCommand::PrewarmWorker {
+                    job_id,
+                    gpu,
+                    worker_incarnation,
+                    model_key,
+                    prewarm_id,
+                } => {
+                    const PREWARM_EXPAND_VRAM_MARGIN_BYTES: u64 = 1 << 30;
+                    let models = self
+                        .active_jobs
+                        .get(&job_id)
+                        .map(|a| a.meta.prewarm_models.clone())
+                        .unwrap_or_default();
+                    let send_err = if models.is_empty() {
+                        Some("no prewarm bindings available for job".to_owned())
+                    } else {
+                        match self
+                            .workers
+                            .get(&gpu)
+                            .filter(|w| w.incarnation == worker_incarnation)
+                        {
+                            Some(w) if w.hello.prewarms == 0 => {
+                                Some("worker does not support out-of-band prewarm".to_owned())
+                            }
+                            Some(w) => match &w.client {
+                                Some(c) => {
+                                    let wire = WireCommand::Prewarm(Box::new(
+                                        executor_api::Prewarm {
+                                            construction: model_key.clone(),
+                                            models,
+                                            level: executor_api::Level::Gpu,
+                                            vram_margin_bytes: PREWARM_EXPAND_VRAM_MARGIN_BYTES,
+                                            prewarm_id,
+                                        },
+                                    ));
+                                    c.send_wire(&wire).err().map(|e| e.to_string())
+                                }
+                                None => Some("worker has no IPC channel".to_owned()),
+                            },
+                            None => Some("joining worker missing or incarnation stale".to_owned()),
+                        }
+                    };
+                    if let Some(reason) = send_err {
+                        tracing::debug!(
+                            job_id = job_id.0,
+                            %gpu,
+                            worker_incarnation,
+                            prewarm_id,
+                            %reason,
+                            "joining-GPU prewarm unavailable; falling back cleanly"
+                        );
+                        let _ = self.inbox_tx.send(InboxMsg::CoreEvent(
+                            CoreEvent::PrewarmFailed {
+                                job_id,
+                                gpu,
+                                worker_incarnation,
+                                model_key,
+                                prewarm_id,
+                                reason,
+                            },
+                        ));
+                    } else {
+                        tracing::debug!(
+                            job_id = job_id.0,
+                            %gpu,
+                            worker_incarnation,
+                            prewarm_id,
+                            construction = %model_key,
+                            "dispatched overlapped joining-GPU prewarm ahead of expand"
+                        );
+                        self.in_flight_prewarms.insert(
+                            (gpu, prewarm_id),
+                            (job_id, worker_incarnation, model_key),
+                        );
+                    }
+                }
+                CoreCommand::CancelPrewarmWorker {
+                    job_id,
+                    gpu,
+                    worker_incarnation,
+                    model_key,
+                    prewarm_id,
+                    reason,
+                } => {
+                    self.in_flight_prewarms.remove(&(gpu.clone(), prewarm_id));
+                    tracing::debug!(
+                        job_id = job_id.0,
+                        %gpu,
+                        worker_incarnation,
+                        prewarm_id,
+                        %reason,
+                        "canceling overlapped joining-GPU prewarm"
+                    );
+                    let _ = self.send_worker_wire(
+                        &gpu,
+                        worker_incarnation,
+                        &WireCommand::Prewarm(Box::new(executor_api::Prewarm {
+                            construction: model_key,
+                            models: Vec::new(),
+                            prewarm_id,
+                            ..Default::default()
+                        })),
+                    );
                 }
                 CoreCommand::YieldWorkerJob {
                     job_id,
@@ -3841,6 +4012,22 @@ fn handle_worker_frame(
             }
             return;
         }
+        Some(WireEvent::PrewarmDone) => {
+            let inc = if frame.hello.worker_incarnation > 0 {
+                frame.hello.worker_incarnation
+            } else {
+                incarnation
+            };
+            let _ = inbox.send(InboxMsg::PrewarmDone {
+                gpu: gpu.clone(),
+                worker_incarnation: inc,
+                prewarm_id: frame.prewarm_id,
+                model_key: frame.name,
+                ok: frame.ok,
+                detail: frame.detail,
+            });
+            return;
+        }
         Some(WireEvent::Progress) => {
             client.note_progress();
             let cb_info = {
@@ -4060,8 +4247,10 @@ mod tests {
     /// Shared per-request gate modeling rank-0 NCCL broadcast of `Yield` / `Cancel` to followers.
     #[derive(Default)]
     struct RequestGateState {
+        first_attempt_id: Option<executor_api::AttemptId>,
         yielded: bool,
         canceled: bool,
+        finish_now: bool,
         closed: bool,
     }
 
@@ -4075,6 +4264,10 @@ mod tests {
         loads_seen: Arc<Mutex<Vec<(PhysicalGpuId, u64, String, Vec<String>)>>>,
         invoke_leases_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, Vec<String>)>>>,
         yield_cmds_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, Option<executor_api::AttemptId>)>>>,
+        prewarms_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, u64)>>>,
+        prewarm_cancels_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, u64)>>>,
+        hold_prewarm_gate: Arc<Mutex<BTreeMap<PhysicalGpuId, Arc<(Mutex<bool>, Condvar)>>>>,
+        fail_next_prewarm: Arc<Mutex<BTreeMap<PhysicalGpuId, String>>>,
         resume_checkpoints_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, u32, Option<PathBuf>, bool)>>>,
         request_gates: Arc<Mutex<BTreeMap<String, Arc<(Mutex<RequestGateState>, Condvar)>>>>,
         behaviors: Mutex<BTreeMap<PhysicalGpuId, MockWorkerBehavior>>,
@@ -4114,6 +4307,10 @@ mod tests {
                 loads_seen: Arc::new(Mutex::new(Vec::new())),
                 invoke_leases_seen: Arc::new(Mutex::new(Vec::new())),
                 yield_cmds_seen: Arc::new(Mutex::new(Vec::new())),
+                prewarms_seen: Arc::new(Mutex::new(Vec::new())),
+                prewarm_cancels_seen: Arc::new(Mutex::new(Vec::new())),
+                hold_prewarm_gate: Arc::new(Mutex::new(BTreeMap::new())),
+                fail_next_prewarm: Arc::new(Mutex::new(BTreeMap::new())),
                 resume_checkpoints_seen: Arc::new(Mutex::new(Vec::new())),
                 request_gates: Arc::new(Mutex::new(BTreeMap::new())),
                 behaviors: Mutex::new(BTreeMap::new()),
@@ -4242,6 +4439,12 @@ mod tests {
                 Arc::clone(&self.yield_cmds_seen),
                 Arc::clone(&self.request_gates),
                 Arc::clone(&self.resume_checkpoints_seen),
+            );
+            let (prewarms_oob, prewarm_cancels_oob, hold_prewarm_oob, fail_prewarm_oob) = (
+                Arc::clone(&self.prewarms_seen),
+                Arc::clone(&self.prewarm_cancels_seen),
+                Arc::clone(&self.hold_prewarm_gate),
+                Arc::clone(&self.fail_next_prewarm),
             );
             let mut peer_read = peer_stream;
             // `(resumed, canceled, closed)`: wedged mocks ignore `Cancel` and only exit on `closed`.
@@ -4388,7 +4591,25 @@ mod tests {
                             } else if cancel_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "canceled".into(), origin: "request".into(), code: "canceled".into(), message: "canceled cleanly".into(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
                             } else {
-                                let (ok, term, paused_checkpoint) = if let Some((step, total)) = yield_at_step.filter(|_| inv.resume_checkpoint.is_none() && (inv.request_id.starts_with("run-bg-") || inv.request_id.starts_with("bg-"))) {
+                                let is_first_yieldable_attempt = yield_at_step.is_some()
+                                    && inv.resume_checkpoint.is_none()
+                                    && (inv.request_id.starts_with("run-bg-") || inv.request_id.starts_with("bg-"))
+                                    && {
+                                        let rg = req_gates_cmd.lock().unwrap()
+                                            .entry(inv.request_id.clone())
+                                            .or_insert_with(|| Arc::new((Mutex::new(RequestGateState::default()), Condvar::new())))
+                                            .clone();
+                                        let mut st = rg.0.lock().unwrap();
+                                        match (st.first_attempt_id, inv.attempt_id) {
+                                            (None, aid) => {
+                                                st.first_attempt_id = aid;
+                                                true
+                                            }
+                                            (Some(first), Some(cur)) => cur <= first,
+                                            (Some(_), None) => !st.yielded,
+                                        }
+                                    };
+                                let (ok, term, paused_checkpoint) = if let Some((step, total)) = yield_at_step.filter(|_| is_first_yieldable_attempt) {
                                     let rg = req_gates_cmd.lock().unwrap()
                                         .entry(inv.request_id.clone())
                                         .or_insert_with(|| Arc::new((Mutex::new(RequestGateState::default()), Condvar::new())))
@@ -4403,7 +4624,7 @@ mod tests {
                                         ..Frame::default()
                                     });
                                     let mut st = rg.0.lock().unwrap();
-                                    while !st.yielded && !st.canceled && !st.closed {
+                                    while !st.yielded && !st.canceled && !st.finish_now && !st.closed {
                                         st = rg.1.wait(st).unwrap();
                                     }
                                     if st.yielded {
@@ -4414,6 +4635,8 @@ mod tests {
                                             executor_api::PausedCheckpoint { path, next_step: step, total_steps: total }
                                         });
                                         (true, "paused", ckpt)
+                                    } else if st.finish_now {
+                                        (true, "succeeded", None)
                                     } else {
                                         (false, "canceled", None)
                                     }
@@ -4479,6 +4702,48 @@ mod tests {
                             rg.0.lock().unwrap().yielded = true;
                             rg.1.notify_all();
                             None
+                        }
+                        WireCommand::Prewarm(p) => {
+                            if p.construction.is_empty() || p.models.is_empty() {
+                                prewarm_cancels_oob.lock().unwrap().push((g_clone.clone(), p.construction, p.prewarm_id));
+                                None
+                            } else {
+                                prewarms_oob.lock().unwrap().push((g_clone.clone(), p.construction.clone(), p.prewarm_id));
+                                if p.prewarm_id > 0 {
+                                    let fail_reason = fail_prewarm_oob.lock().unwrap().remove(&g_clone);
+                                    let hold_gate = hold_prewarm_oob.lock().unwrap().get(&g_clone).cloned();
+                                    let pw_tx = Arc::clone(&peer_write);
+                                    let g_pw = g_clone.clone();
+                                    let construction = p.construction;
+                                    let pid = p.prewarm_id;
+                                    std::thread::spawn(move || {
+                                        if let Some(hg) = hold_gate {
+                                            let mut ready = hg.0.lock().unwrap();
+                                            while !*ready {
+                                                ready = hg.1.wait(ready).unwrap();
+                                            }
+                                        }
+                                        let (ok, detail) = match fail_reason {
+                                            Some(err) => (false, err),
+                                            None => (true, String::new()),
+                                        };
+                                        let frame = Frame {
+                                            event: Some(WireEvent::PrewarmDone),
+                                            ok,
+                                            quiescent: true,
+                                            detail,
+                                            name: construction,
+                                            prewarm_id: pid,
+                                            hello: Hello { gpu_uuid: g_pw.0, worker_incarnation: incarnation, ..Hello::default() },
+                                            ..Frame::default()
+                                        };
+                                        if let Ok(b) = serde_json::to_vec(&frame) {
+                                            let _ = seam::write_body(&mut pw_tx.lock().unwrap(), &b);
+                                        }
+                                    });
+                                }
+                                None
+                            }
                         }
                         WireCommand::Cancel(c) => {
                             gate.0.lock().unwrap().1 = true;
@@ -6715,5 +6980,197 @@ mod tests {
             "WAL replay must be 100% deterministic: {replay:?}"
         );
         sched.stop();
+    }
+
+    #[test]
+    fn shell_prewarm_before_expand_overlaps_steps_and_handles_high_steal_and_failure() {
+        let spool_dir = tempfile::tempdir().expect("spool dir");
+        let dummy_binding = || vec![executor_api::Binding {
+            application: "minimax-h3".into(),
+            snapshot: "sha256:mock-h3".into(),
+            ..executor_api::Binding::default()
+        }];
+        let make_prewarmable_payload = |req_id: &str| {
+            let mut p = make_gang_payload(req_id, "minimax-h3");
+            p.invoke_template.spool = spool_dir.path().to_path_buf();
+            if let Some(ref mut load) = p.load_template {
+                load.models = dummy_binding();
+            }
+            p
+        };
+
+        // 1. Cold GPU 0 prewarms out-of-band while Job 2 keeps stepping uninterrupted on GPU 1;
+        //    only AFTER PrewarmDone does Job 2 yield and resume at world_size == 2!
+        let sp1 = MockSpawner::new();
+        for i in 0..2 {
+            sp1.behaviors.lock().unwrap().insert(
+                gpu_id(i),
+                MockWorkerBehavior { yield_at_step: Some((2, 40)), ..Default::default() },
+            );
+        }
+        let pw_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        sp1.hold_prewarm_gate.lock().unwrap().insert(gpu_id(0), Arc::clone(&pw_gate));
+        let gpus = (0..2).map(|i| GpuDeviceInfo { gpu: gpu_id(i), ordinal: i, total_vram_bytes: 48 * GIB }).collect();
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), sp1.clone()).expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+
+        let (tx_blk, rx_blk) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(1), priority: JobPriority::Normal, model_key: "other".into(),
+                allowed_widths: vec![1], preferred_gpus: vec![gpu_id(0)],
+                per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default()
+            },
+            JobMeta { request_id: "blk-gpu0".into(), ..Default::default() },
+            JobAction::ExclusiveLease { reply: tx_blk },
+        );
+        let blk = rx_blk.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        assert_eq!(blk.gpu, gpu_id(0));
+
+        let (tx_h3, rx_h3) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(2), priority: JobPriority::Normal, model_key: "minimax-h3".into(),
+                allowed_widths: vec![1, 2], is_gang_capable: true, total_steps: Some(40),
+                cold_load_ms: 4_000, workload_tokens: 60_000,
+                per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default()
+            },
+            JobMeta { request_id: "bg-prewarm-expand".into(), ..Default::default() },
+            JobAction::GangInvoke { payload: make_prewarmable_payload("bg-prewarm-expand"), reply: tx_h3 },
+        );
+        assert!(wait_until(Duration::from_secs(3), || {
+            sched.gpu_status_overlays().get(&gpu_id(1)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())
+        }));
+
+        // Free GPU 0 -> GPU 0 receives WireCommand::Prewarm while Job 2 receives ZERO WireCommand::Yield!
+        blk.finish(true, "");
+        assert!(wait_until(Duration::from_secs(3), || {
+            sp1.prewarms_seen.lock().unwrap().iter().any(|(g, m, pid)| *g == gpu_id(0) && m == "minimax-h3" && *pid > 0)
+        }));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(sp1.yield_cmds_seen.lock().unwrap().is_empty(), "Job 2 must keep stepping uninterrupted while GPU 0 prewarms");
+
+        // Release GPU 0 prewarm -> PrewarmDone triggers Yield on GPU 1 -> Job 2 resumes on [0, 1] (world_size 2)!
+        *pw_gate.0.lock().unwrap() = true;
+        pw_gate.1.notify_all();
+        let h3_reply = rx_h3.recv_timeout(Duration::from_secs(5)).expect("expanded job reply").expect("expanded job ok");
+        assert!(h3_reply.ok);
+        let resumed = sp1.resume_checkpoints_seen.lock().unwrap().clone();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!((resumed[0].1.as_str(), resumed[0].2, resumed[0].4), ("bg-prewarm-expand", 2, true));
+        sched.stop();
+
+        // 2. High job arriving while GPU 0 is prewarming IMMEDIATELY cancels prewarm and runs on GPU 0!
+        let sp2 = MockSpawner::new();
+        for i in 0..2 {
+            sp2.behaviors.lock().unwrap().insert(
+                gpu_id(i),
+                MockWorkerBehavior { yield_at_step: Some((2, 40)), ..Default::default() },
+            );
+        }
+        let pw_gate2 = Arc::new((Mutex::new(false), Condvar::new()));
+        sp2.hold_prewarm_gate.lock().unwrap().insert(gpu_id(0), Arc::clone(&pw_gate2));
+        let gpus2 = (0..2).map(|i| GpuDeviceInfo { gpu: gpu_id(i), ordinal: i, total_vram_bytes: 48 * GIB }).collect();
+        let sched2 = NodeScheduler::boot(gpus2, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), sp2.clone()).expect("boot 2");
+        assert!(wait_until(Duration::from_secs(3), || sched2.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+
+        let (tx_b2, rx_b2) = mpsc::channel();
+        sched2.submit_job(
+            JobSpec { id: JobId(10), priority: JobPriority::Normal, model_key: "other".into(), allowed_widths: vec![1], preferred_gpus: vec![gpu_id(0)], per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
+            JobMeta { request_id: "blk2".into(), ..Default::default() },
+            JobAction::ExclusiveLease { reply: tx_b2 },
+        );
+        let blk2 = rx_b2.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        let (tx_r2, rx_r2) = mpsc::channel();
+        sched2.submit_job(
+            JobSpec {
+                id: JobId(11), priority: JobPriority::Normal, model_key: "minimax-h3".into(),
+                allowed_widths: vec![1, 2], is_gang_capable: true, total_steps: Some(40),
+                cold_load_ms: 4_000, workload_tokens: 60_000,
+                per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default()
+            },
+            JobMeta { request_id: "bg-steal".into(), ..Default::default() },
+            JobAction::GangInvoke { payload: make_prewarmable_payload("bg-steal"), reply: tx_r2 },
+        );
+        assert!(wait_until(Duration::from_secs(3), || {
+            sched2.gpu_status_overlays().get(&gpu_id(1)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())
+        }));
+        blk2.finish(true, "");
+        assert!(wait_until(Duration::from_secs(3), || {
+            sp2.prewarms_seen.lock().unwrap().iter().any(|(g, _, _)| *g == gpu_id(0))
+        }));
+
+        // High arrives while pw_gate2 is STILL HELD -> must immediately cancel prewarm and win GPU 0!
+        let (tx_hi, rx_hi) = mpsc::channel();
+        sched2.submit_job(
+            JobSpec { id: JobId(12), priority: JobPriority::Interactive, model_key: "qwen35".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
+            JobMeta { request_id: "hi-steal".into(), ..Default::default() },
+            JobAction::ExclusiveLease { reply: tx_hi },
+        );
+        let hi_lease = rx_hi.recv_timeout(Duration::from_secs(3)).expect("High must not wait on prewarm").expect("hi lease ok");
+        assert_eq!(hi_lease.gpu, gpu_id(0));
+        assert!(wait_until(Duration::from_secs(2), || {
+            sp2.prewarm_cancels_seen.lock().unwrap().iter().any(|(g, m, _)| *g == gpu_id(0) && m == "minimax-h3")
+        }));
+        assert!(sp2.yield_cmds_seen.lock().unwrap().is_empty(), "Regular must keep stepping uninterrupted on GPU 1");
+
+        // Unblock prewarm thread + let Regular finish cleanly at width 1!
+        *pw_gate2.0.lock().unwrap() = true;
+        pw_gate2.1.notify_all();
+        if let Some(rg) = sp2.request_gates.lock().unwrap().get("bg-steal").cloned() {
+            rg.0.lock().unwrap().finish_now = true;
+            rg.1.notify_all();
+        }
+        assert!(rx_r2.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
+        hi_lease.finish(true, "");
+        sched2.stop();
+
+        // 3. Prewarm failure (OOM) falls back cleanly: Job keeps running uninterrupted and completes at width 1!
+        let sp3 = MockSpawner::new();
+        for i in 0..2 {
+            sp3.behaviors.lock().unwrap().insert(
+                gpu_id(i),
+                MockWorkerBehavior { yield_at_step: Some((2, 40)), ..Default::default() },
+            );
+        }
+        sp3.fail_next_prewarm.lock().unwrap().insert(gpu_id(0), "out_of_memory".into());
+        let gpus3 = (0..2).map(|i| GpuDeviceInfo { gpu: gpu_id(i), ordinal: i, total_vram_bytes: 48 * GIB }).collect();
+        let sched3 = NodeScheduler::boot(gpus3, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), sp3.clone()).expect("boot 3");
+        assert!(wait_until(Duration::from_secs(3), || sched3.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+
+        let (tx_b3, rx_b3) = mpsc::channel();
+        sched3.submit_job(
+            JobSpec { id: JobId(20), priority: JobPriority::Normal, model_key: "other".into(), allowed_widths: vec![1], preferred_gpus: vec![gpu_id(0)], per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
+            JobMeta { request_id: "blk3".into(), ..Default::default() },
+            JobAction::ExclusiveLease { reply: tx_b3 },
+        );
+        let blk3 = rx_b3.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        let (tx_r3, rx_r3) = mpsc::channel();
+        sched3.submit_job(
+            JobSpec {
+                id: JobId(21), priority: JobPriority::Normal, model_key: "minimax-h3".into(),
+                allowed_widths: vec![1, 2], is_gang_capable: true, total_steps: Some(40),
+                cold_load_ms: 4_000, workload_tokens: 60_000,
+                per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default()
+            },
+            JobMeta { request_id: "bg-pw-fail".into(), ..Default::default() },
+            JobAction::GangInvoke { payload: make_prewarmable_payload("bg-pw-fail"), reply: tx_r3 },
+        );
+        assert!(wait_until(Duration::from_secs(3), || {
+            sched3.gpu_status_overlays().get(&gpu_id(1)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())
+        }));
+        blk3.finish(true, "");
+        assert!(wait_until(Duration::from_secs(3), || {
+            sp3.prewarms_seen.lock().unwrap().iter().any(|(g, _, _)| *g == gpu_id(0))
+        }));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(sp3.yield_cmds_seen.lock().unwrap().is_empty(), "prewarm failure must not yield or fail running job");
+        assert_eq!(sp3.prewarms_seen.lock().unwrap().len(), 1, "failed prewarm must not retry in a loop");
+        if let Some(rg) = sp3.request_gates.lock().unwrap().get("bg-pw-fail").cloned() {
+            rg.0.lock().unwrap().finish_now = true;
+            rg.1.notify_all();
+        }
+        assert!(rx_r3.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
+        sched3.stop();
     }
 }

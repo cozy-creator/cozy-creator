@@ -398,6 +398,7 @@ impl Pool {
                     models,
                     level: target_level,
                     vram_margin_bytes: PREWARM_VRAM_SAFETY_MARGIN,
+                    prewarm_id: 0,
                 }));
                 if line.send(&cmd) {
                     tracing::info!(

@@ -111,6 +111,8 @@ pub(super) struct RunningJob {
     pub(super) resumed_awaiting_progress: bool,
     #[serde(default)]
     pub(super) yielding_expand_target: Option<Vec<PhysicalGpuId>>,
+    #[serde(default)]
+    pub(super) prewarm_failed_gpus: BTreeSet<PhysicalGpuId>,
 }
 
 struct PausedResume {
@@ -186,6 +188,8 @@ pub struct Core {
     pub(super) next_comm_id: u64,
     pub(super) next_comm_generation: u64,
     next_attempt_id: u64,
+    #[serde(default)]
+    next_prewarm_id: u64,
     pub(super) interactive_consecutive: usize,
     last_non_interactive_model: Option<String>,
     per_model_served: BTreeMap<String, usize>,
@@ -399,7 +403,12 @@ impl Core {
         for (g, r) in &self.gpus {
             let idle_reclaimable = reset_idle_gpus.contains(g)
                 && !self.has_suspended_parent_on_gpu(g)
-                && matches!(r.state, GpuState::Healthy { .. } | GpuState::DrainingForGang { .. });
+                && matches!(
+                    r.state,
+                    GpuState::Healthy { .. }
+                        | GpuState::DrainingForGang { .. }
+                        | GpuState::PrewarmingFor { .. }
+                );
             if r.is_live() && r.nvml_free.is_some() && !active_gpus.contains(g) && !idle_reclaimable {
                 total = total.saturating_add(r.host_used);
             }
@@ -495,9 +504,11 @@ impl Core {
             }
             Event::WorkerRegistered { gpu, worker_incarnation, step_yield, nccl_version } => {
                 let standalone_jid = self.standalone_job_on_gpu(&gpu);
+                let mut respawned = false;
                 if let Some(r) = self.gpus.get_mut(&gpu).filter(|r| worker_incarnation >= r.incarnation) {
                     if worker_incarnation > r.incarnation {
                         r.worker_reported = false;
+                        respawned = true;
                     }
                     (r.incarnation, r.registered, r.step_yield, r.nccl_version) =
                         (worker_incarnation, true, step_yield, nccl_version);
@@ -514,6 +525,11 @@ impl Core {
                         } else {
                             GpuState::Healthy { idle_since: at }
                         };
+                    }
+                    if respawned {
+                        for run in self.running.values_mut() {
+                            run.prewarm_failed_gpus.remove(&gpu);
+                        }
                     }
                     self.pump(at, &mut cmds);
                 }
@@ -575,6 +591,15 @@ impl Core {
                         .filter(|m| m.tier == ResidencyTier::Gpu && !m.construction.is_empty())
                         .map(|m| m.construction)
                         .collect();
+                    if matches!(&r.state, GpuState::PrewarmingFor { model_key, .. } if r.warm_models.contains(model_key)) {
+                        r.state = GpuState::Healthy { idle_since: at };
+                    }
+                    let warm = r.warm_models.clone();
+                    for run in self.running.values_mut() {
+                        if warm.contains(&run.spec.model_key) {
+                            run.prewarm_failed_gpus.remove(&gpu);
+                        }
+                    }
                     self.pump(at, &mut cmds);
                 }
             }
@@ -602,6 +627,15 @@ impl Core {
                     .filter(|r| r.incarnation == worker_incarnation)
                 {
                     r.warm_models = warm_models.into_iter().filter(|m| !m.is_empty()).collect();
+                    if matches!(&r.state, GpuState::PrewarmingFor { model_key, .. } if r.warm_models.contains(model_key)) {
+                        r.state = GpuState::Healthy { idle_since: at };
+                    }
+                    let warm = r.warm_models.clone();
+                    for run in self.running.values_mut() {
+                        if warm.contains(&run.spec.model_key) {
+                            run.prewarm_failed_gpus.remove(&gpu);
+                        }
+                    }
                     self.pump(at, &mut cmds);
                 }
             }
@@ -679,6 +713,8 @@ impl Core {
                             });
                         }
                     }
+                    self.cancel_prewarms_for_job(at, job_id, "job_canceled", &mut cmds);
+                    self.pump(at, &mut cmds);
                 }
             }
             Event::JobProgress { job_id, gpu, phase, step_ms, remaining_ms } => {
@@ -817,6 +853,7 @@ impl Core {
                             },
                         );
                     }
+                    self.cancel_prewarms_for_job(at, job_id, "job_paused", &mut cmds);
                     self.prune_fairness_state();
                     self.pump_all(at, &mut cmds);
                 }
@@ -872,8 +909,73 @@ impl Core {
                             }
                         }
                     }
+                    self.cancel_prewarms_for_job(at, job_id, "job_finished", &mut cmds);
                     self.prune_fairness_state();
                     self.pump_all(at, &mut cmds);
+                }
+            }
+            Event::PrewarmCompleted {
+                job_id,
+                gpu,
+                worker_incarnation,
+                model_key,
+                prewarm_id,
+            } => {
+                if !self.live_inc(&gpu, worker_incarnation) {
+                    return cmds;
+                }
+                let matched = self.gpus.get_mut(&gpu).is_some_and(|r| {
+                    let is_match = matches!(
+                        &r.state,
+                        GpuState::PrewarmingFor { job_id: j, model_key: m, prewarm_id: pid, .. }
+                            if *j == job_id
+                                && *m == model_key
+                                && (prewarm_id == 0 || *pid == prewarm_id)
+                    );
+                    if is_match {
+                        if !model_key.is_empty() {
+                            r.warm_models.insert(model_key.clone());
+                        }
+                        r.state = GpuState::Healthy { idle_since: at };
+                    }
+                    is_match
+                });
+                if matched {
+                    if let Some(run) = self.running.get_mut(&job_id) {
+                        run.prewarm_failed_gpus.remove(&gpu);
+                    }
+                    self.pump(at, &mut cmds);
+                }
+            }
+            Event::PrewarmFailed {
+                job_id,
+                gpu,
+                worker_incarnation,
+                model_key,
+                prewarm_id,
+                reason: _,
+            } => {
+                if !self.live_inc(&gpu, worker_incarnation) {
+                    return cmds;
+                }
+                let matched = self.gpus.get_mut(&gpu).is_some_and(|r| {
+                    let is_match = matches!(
+                        &r.state,
+                        GpuState::PrewarmingFor { job_id: j, model_key: m, prewarm_id: pid, .. }
+                            if *j == job_id
+                                && *m == model_key
+                                && (prewarm_id == 0 || *pid == prewarm_id)
+                    );
+                    if is_match {
+                        r.state = GpuState::Healthy { idle_since: at };
+                    }
+                    is_match
+                });
+                if matched {
+                    if let Some(run) = self.running.get_mut(&job_id) {
+                        run.prewarm_failed_gpus.insert(gpu);
+                    }
+                    self.pump(at, &mut cmds);
                 }
             }
             Event::NcclUniqueIdMinted {
@@ -1184,6 +1286,35 @@ impl Core {
         for r in self.gpus.values_mut() {
             if matches!(r.state, GpuState::DrainingForGang { target_job } if target_job == job_id) {
                 r.state = GpuState::Healthy { idle_since: at };
+            }
+        }
+    }
+    fn cancel_prewarms_for_job(
+        &mut self,
+        at: Tick,
+        job_id: JobId,
+        reason: &str,
+        cmds: &mut Vec<Command>,
+    ) {
+        for (gpu, r) in &mut self.gpus {
+            let cancel_info = match &r.state {
+                GpuState::PrewarmingFor { job_id: j, model_key, prewarm_id, .. } if *j == job_id => {
+                    Some((model_key.clone(), *prewarm_id, r.is_live(), r.incarnation))
+                }
+                _ => None,
+            };
+            if let Some((model_key, prewarm_id, live, worker_incarnation)) = cancel_info {
+                r.state = GpuState::Healthy { idle_since: at };
+                if live {
+                    cmds.push(Command::CancelPrewarmWorker {
+                        job_id,
+                        gpu: gpu.clone(),
+                        worker_incarnation,
+                        model_key,
+                        prewarm_id,
+                        reason: reason.to_owned(),
+                    });
+                }
             }
         }
     }
@@ -1978,6 +2109,7 @@ impl Core {
                 yield_count,
                 resumed_awaiting_progress,
                 yielding_expand_target: None,
+                prewarm_failed_gpus: BTreeSet::new(),
             },
         );
     }
@@ -2356,6 +2488,7 @@ impl Core {
             yield_count: run.yield_count,
             skips: 0,
             waiting_comm_init: false,
+            prewarm_failed_gpus: run.prewarm_failed_gpus.clone(),
             state: JobRunState::Running {
                 current_gpus: run.gang_gpus.clone(),
                 phase,
@@ -2429,14 +2562,17 @@ impl Core {
                     return None;
                 }
                 let has_parked = self.has_suspended_parent_on_gpu(&g);
-                let (idle, draining_for) = match r.state {
-                    GpuState::Healthy { .. } => (true, None),
+                let (idle, draining_for, prewarming_for) = match r.state {
+                    GpuState::Healthy { .. } => (true, None, None),
                     GpuState::DrainingForGang { target_job } => {
                         let comm_locked =
                             self.waiting_comm_key(target_job).is_some_and(|k| k.contains(&g));
-                        (!comm_locked, Some(target_job))
+                        (!comm_locked, Some(target_job), None)
                     }
-                    _ => (false, None),
+                    GpuState::PrewarmingFor { job_id, started_at, .. } => {
+                        (true, None, Some((job_id, started_at)))
+                    }
+                    _ => (false, None, None),
                 };
                 // Parked parents' host RAM is already in `fixed_host_ram_bytes` (cannot be reclaimed by child).
                 let observed_host_used_bytes = if has_parked || r.nvml_free.is_none() {
@@ -2454,6 +2590,7 @@ impl Core {
                     has_parked_parent: has_parked,
                     idle,
                     draining_for,
+                    prewarming_for,
                     observed_host_used_bytes,
                 })
             })
@@ -2500,6 +2637,7 @@ impl Core {
                 yield_count: p.yield_count,
                 skips: 0,
                 waiting_comm_init: self.job_already_waiting_comm_init(jid),
+                prewarm_failed_gpus: BTreeSet::new(),
                 state: JobRunState::Paused {
                     next_step: p.next_step,
                     total_steps: p.total_steps,
@@ -2531,6 +2669,7 @@ impl Core {
                 yield_count: 0,
                 skips: e.skips,
                 waiting_comm_init: self.job_already_waiting_comm_init(jid),
+                prewarm_failed_gpus: BTreeSet::new(),
                 state: JobRunState::Queued,
             });
         }
@@ -2573,6 +2712,54 @@ impl Core {
             let mut made_progress = false;
             let plan = self.build_and_plan(at);
 
+            // Reconcile soft `PrewarmingFor` reservations FIRST so preempted/obsolete prewarms
+            // emit `CancelPrewarmWorker` strictly before any higher-priority `DispatchGangRank`!
+            let mut desired_prewarms: BTreeMap<PhysicalGpuId, (JobId, String)> = BTreeMap::new();
+            for pd in &plan.prewarms {
+                for g in &pd.prewarm_gpus {
+                    desired_prewarms.insert(g.clone(), (pd.job_id, pd.model_key.clone()));
+                }
+            }
+            let mut claimed_for_other: BTreeMap<PhysicalGpuId, JobId> = BTreeMap::new();
+            for (jid, gang) in &plan.dispatches {
+                for g in gang {
+                    claimed_for_other.insert(g.clone(), *jid);
+                }
+            }
+            for (g, &jid) in &plan.drains {
+                claimed_for_other.entry(g.clone()).or_insert(jid);
+            }
+            for (gpu, r) in &mut self.gpus {
+                let stale = match &r.state {
+                    GpuState::PrewarmingFor { job_id, model_key, prewarm_id, .. }
+                        if desired_prewarms.get(gpu) != Some(&(*job_id, model_key.clone())) =>
+                    {
+                        Some((*job_id, model_key.clone(), *prewarm_id, r.is_live(), r.incarnation))
+                    }
+                    _ => None,
+                };
+                if let Some((job_id, model_key, prewarm_id, live, worker_incarnation)) = stale {
+                    r.state = GpuState::Healthy { idle_since: at };
+                    if live {
+                        let reason = if claimed_for_other.get(gpu).is_some_and(|&cid| cid != job_id) {
+                            "preempted_for_higher_priority"
+                        } else if !self.running.contains_key(&job_id) {
+                            "job_ended"
+                        } else {
+                            "expand_no_longer_beneficial"
+                        };
+                        cmds.push(Command::CancelPrewarmWorker {
+                            job_id,
+                            gpu: gpu.clone(),
+                            worker_incarnation,
+                            model_key,
+                            prewarm_id,
+                            reason: reason.to_owned(),
+                        });
+                    }
+                }
+            }
+
             // Sync soft `DrainingForGang` marks without disturbing active CommInit reservations.
             let active_comm_drains: BTreeSet<(PhysicalGpuId, JobId)> = self
                 .gpus
@@ -2600,6 +2787,33 @@ impl Core {
                     .filter(|r| matches!(r.state, GpuState::Healthy { .. }))
                 {
                     r.state = GpuState::DrainingForGang { target_job };
+                }
+            }
+
+            // Start newly requested overlapped joining-GPU prewarms (`cr-497`).
+            for (gpu, (job_id, model_key)) in desired_prewarms {
+                let can_start = self
+                    .gpus
+                    .get(&gpu)
+                    .is_some_and(|r| r.is_live() && matches!(r.state, GpuState::Healthy { .. }));
+                if can_start {
+                    self.next_prewarm_id = self.next_prewarm_id.saturating_add(1);
+                    let prewarm_id = self.next_prewarm_id;
+                    let r = self.gpus.get_mut(&gpu).expect("checked");
+                    let worker_incarnation = r.incarnation;
+                    r.state = GpuState::PrewarmingFor {
+                        job_id,
+                        model_key: model_key.clone(),
+                        prewarm_id,
+                        started_at: at,
+                    };
+                    cmds.push(Command::PrewarmWorker {
+                        job_id,
+                        gpu,
+                        worker_incarnation,
+                        model_key,
+                        prewarm_id,
+                    });
                 }
             }
 
@@ -3652,5 +3866,278 @@ mod tests {
         let cmds = c.apply(Tick(20), Event::SubmitJob(job(2, JobPriority::Interactive, "qwen4", vec![1])));
         assert!(cmds.is_empty(), "non-yieldable job must never receive YieldWorkerJob: {cmds:?}");
         assert!(!c.is_job_yielding(JobId(1)));
+    }
+
+    // --- Prewarm-Before-Expand State-Machine Tests (`cr-497` PR 4) ---
+
+    fn setup_2gpu_expand_scenario(warm_gpu0: bool) -> Core {
+        let mut c = boot(2, PairwiseTopology::NvSwitchFull, 48, 128);
+        warm(&mut c, 1, "minimax-h3", 40);
+        if warm_gpu0 {
+            warm(&mut c, 0, "minimax-h3", 40);
+        }
+        let mut blk = job(1, JobPriority::Normal, "other-img", vec![1]);
+        blk.preferred_gpus = vec![gpu(0)];
+        assert_eq!(dispatched(&c.apply(Tick(10), Event::SubmitJob(blk))), vec![JobId(1)]);
+
+        let mut h3 = job(2, JobPriority::Normal, "minimax-h3", vec![1, 2]);
+        (h3.total_steps, h3.workload_tokens, h3.cold_load_ms) = (Some(20), 60_000, 4_000);
+        assert_eq!(dispatched(&c.apply(Tick(11), Event::SubmitJob(h3))), vec![JobId(2)]);
+        let _ = c.apply(
+            Tick(12),
+            Event::JobProgress {
+                job_id: JobId(2),
+                gpu: gpu(1),
+                phase: StagePhase::Denoise,
+                step_ms: Some(2_000),
+                remaining_ms: Some(36_000),
+            },
+        );
+        c
+    }
+
+    #[test]
+    fn prewarm_before_expand_warm_immediate_vs_cold_prewarm_then_expand() {
+        // 1. Warm joining GPU -> immediate zero-wait YieldWorkerJob(ExpandIntoIdleGpus), ZERO PrewarmWorker!
+        let mut cw = setup_2gpu_expand_scenario(true);
+        let fin_w = cw.apply(Tick(15), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
+        assert!(
+            !fin_w.iter().any(|x| matches!(x, Command::PrewarmWorker { .. })),
+            "warm joining GPU must expand immediately without prewarming: {fin_w:?}"
+        );
+        assert!(fin_w.iter().any(|x| matches!(
+            x,
+            Command::YieldWorkerJob { job_id: JobId(2), gpu: g, reason, .. }
+                if *g == gpu(1) && reason == "expand_into_idle_gpus"
+        )));
+        assert_eq!(cw.gpu_state(&gpu(0)), Some(&GpuState::DrainingForGang { target_job: JobId(2) }));
+
+        // 2. Cold joining GPU -> PrewarmWorker on GPU 0 while Job 2 keeps stepping uninterrupted on GPU 1!
+        let mut cc = setup_2gpu_expand_scenario(false);
+        let fin_c = cc.apply(Tick(15), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
+        let prewarm_id = fin_c.iter().find_map(|x| match x {
+            Command::PrewarmWorker { job_id: JobId(2), gpu: g, worker_incarnation: 1, model_key, prewarm_id }
+                if *g == gpu(0) && model_key == "minimax-h3" && *prewarm_id > 0 => Some(*prewarm_id),
+            _ => None,
+        }).expect("cold GPU 0 must emit PrewarmWorker");
+        assert!(
+            !fin_c.iter().any(|x| matches!(x, Command::YieldWorkerJob { .. })),
+            "running gang must NOT yield while joining GPU is still cold: {fin_c:?}"
+        );
+        assert!(!cc.is_job_yielding(JobId(2)));
+        assert!(matches!(
+            cc.gpu_state(&gpu(0)),
+            Some(GpuState::PrewarmingFor { job_id: JobId(2), model_key, prewarm_id: pid, started_at: Tick(15) })
+                if model_key == "minimax-h3" && *pid == prewarm_id
+        ));
+
+        // While prewarming, Job 2 keeps stepping uninterrupted: ZERO duplicate PrewarmWorker, ZERO YieldWorkerJob!
+        let prog = cc.apply(
+            Tick(2_015),
+            Event::JobProgress {
+                job_id: JobId(2),
+                gpu: gpu(1),
+                phase: StagePhase::Denoise,
+                step_ms: Some(2_000),
+                remaining_ms: Some(34_000),
+            },
+        );
+        assert!(prog.is_empty(), "in-flight prewarm must not duplicate PrewarmWorker or yield: {prog:?}");
+
+        // Prewarm completes on GPU 0 -> GPU 0 now warm -> triggers YieldWorkerJob(ExpandIntoIdleGpus) immediately!
+        let done = cc.apply(
+            Tick(4_015),
+            Event::PrewarmCompleted {
+                job_id: JobId(2),
+                gpu: gpu(0),
+                worker_incarnation: 1,
+                model_key: "minimax-h3".into(),
+                prewarm_id,
+            },
+        );
+        assert!(done.iter().any(|x| matches!(
+            x,
+            Command::YieldWorkerJob { job_id: JobId(2), gpu: g, reason, .. }
+                if *g == gpu(1) && reason == "expand_into_idle_gpus"
+        )), "PrewarmCompleted must trigger immediate expand yield: {done:?}");
+        assert!(cc.is_job_yielding(JobId(2)));
+        assert_eq!(cc.gpu_state(&gpu(0)), Some(&GpuState::DrainingForGang { target_job: JobId(2) }));
+
+        // Job 2 pauses at step boundary -> resumes on [GPU-0, GPU-1] with checkpoint and 0 ms weight load!
+        let ckpt = PathBuf::from("/spool/h3-prewarm-step-4.bin");
+        let paused = cc.apply(
+            Tick(4_500),
+            Event::JobPaused { job_id: JobId(2), checkpoint_path: Some(ckpt.clone()), next_step: 4, total_steps: 20 },
+        );
+        let (_, _, exp_d) = finish_comm(&mut cc, 4_510, &paused);
+        assert!(exp_d.iter().any(|x| matches!(
+            x,
+            Command::DispatchGangRank { job_id: JobId(2), rank: 0, world_size: 2, resume_checkpoint: Some(p), .. }
+                if p == &ckpt
+        )));
+    }
+
+    #[test]
+    fn prewarm_before_expand_job_finishes_cancels_or_pauses_releases_gpu_cleanly() {
+        // 1. Job finishes while joining GPU is prewarming -> CancelPrewarmWorker + GPU 0 Healthy, zero leak!
+        let mut c1 = setup_2gpu_expand_scenario(false);
+        let fin1 = c1.apply(Tick(15), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
+        let pid1 = fin1.iter().find_map(|x| match x {
+            Command::PrewarmWorker { prewarm_id, .. } => Some(*prewarm_id),
+            _ => None,
+        }).expect("prewarm started");
+        let end = c1.apply(Tick(20), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
+        assert!(end.iter().any(|x| matches!(
+            x,
+            Command::CancelPrewarmWorker { job_id: JobId(2), gpu: g, prewarm_id, reason, .. }
+                if *g == gpu(0) && *prewarm_id == pid1 && reason == "job_finished"
+        )), "job finish must cancel in-flight prewarm: {end:?}");
+        assert_eq!(c1.gpu_state(&gpu(0)), Some(&GpuState::Healthy { idle_since: Tick(20) }));
+        assert_eq!(c1.gpu_state(&gpu(1)), Some(&GpuState::Healthy { idle_since: Tick(20) }));
+        // Stale PrewarmCompleted arriving after job finish must be ignored safely.
+        assert!(c1.apply(Tick(25), Event::PrewarmCompleted {
+            job_id: JobId(2), gpu: gpu(0), worker_incarnation: 1, model_key: "minimax-h3".into(), prewarm_id: pid1,
+        }).is_empty());
+
+        // 2. Job canceled while joining GPU is prewarming -> immediate CancelPrewarmWorker + GPU 0 Healthy!
+        let mut c2 = setup_2gpu_expand_scenario(false);
+        let _ = c2.apply(Tick(15), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
+        let cancel = c2.apply(Tick(20), Event::CancelJob { job_id: JobId(2), reason: "user_cancel".into() });
+        assert!(cancel.iter().any(|x| matches!(
+            x,
+            Command::CancelPrewarmWorker { job_id: JobId(2), gpu: g, reason, .. }
+                if *g == gpu(0) && reason == "job_canceled"
+        )));
+        assert_eq!(c2.gpu_state(&gpu(0)), Some(&GpuState::Healthy { idle_since: Tick(20) }));
+
+        // 3. 2-GPU High job arrives and pauses Job 2 while GPU 0 is prewarming -> cancels prewarm + drains GPU 0 for High!
+        let mut c3 = setup_2gpu_expand_scenario(false);
+        let _ = c3.apply(Tick(15), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
+        let hi2 = c3.apply(Tick(20), Event::SubmitJob(job(3, JobPriority::Interactive, "high2", vec![2])));
+        assert!(hi2.iter().any(|x| matches!(x, Command::CancelPrewarmWorker { job_id: JobId(2), gpu: g, .. } if *g == gpu(0))));
+        assert!(hi2.iter().any(|x| matches!(x, Command::YieldWorkerJob { job_id: JobId(2), reason, .. } if reason == "pause_for_higher_priority")));
+        assert_eq!(c3.gpu_state(&gpu(0)), Some(&GpuState::DrainingForGang { target_job: JobId(3) }));
+    }
+
+    #[test]
+    fn prewarm_before_expand_high_steals_prewarming_gpu_while_flex_cannot() {
+        let mut c = setup_2gpu_expand_scenario(false);
+        let fin1 = c.apply(Tick(15), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
+        let pid1 = fin1.iter().find_map(|x| match x {
+            Command::PrewarmWorker { prewarm_id, .. } => Some(*prewarm_id),
+            _ => None,
+        }).expect("prewarm started");
+
+        // 1. Lower-priority Flex job arrives while GPU 0 is PrewarmingFor(Regular Job 2) -> MUST NOT steal GPU 0!
+        let flex_cmds = c.apply(Tick(18), Event::SubmitJob(job(3, JobPriority::Background, "flex-batch", vec![1])));
+        assert!(flex_cmds.is_empty(), "Flex must not steal Regular's prewarming GPU: {flex_cmds:?}");
+        assert!(matches!(c.gpu_state(&gpu(0)), Some(GpuState::PrewarmingFor { job_id: JobId(2), .. })));
+
+        // 2. High job arrives -> IMMEDIATELY cancels prewarm AND dispatches onto GPU 0 (strictly ordered)!
+        let high_cmds = c.apply(Tick(20), Event::SubmitJob(job(4, JobPriority::Interactive, "qwen35", vec![1])));
+        let cancel_pos = high_cmds.iter().position(|x| matches!(
+            x,
+            Command::CancelPrewarmWorker { job_id: JobId(2), gpu: g, prewarm_id, reason, .. }
+                if *g == gpu(0) && *prewarm_id == pid1 && reason == "preempted_for_higher_priority"
+        )).expect("High must cancel in-flight prewarm on GPU 0");
+        let dispatch_pos = high_cmds.iter().position(|x| matches!(
+            x,
+            Command::DispatchGangRank { job_id: JobId(4), gpu: g, .. } if *g == gpu(0)
+        )).expect("High must dispatch immediately onto GPU 0");
+        assert!(cancel_pos < dispatch_pos, "CancelPrewarmWorker must precede DispatchGangRank: {high_cmds:?}");
+        assert!(!c.is_job_yielding(JobId(2)), "Job 2 must keep stepping uninterrupted on GPU 1");
+
+        // Stale late PrewarmCompleted from old prewarm_id must never corrupt High's Busy GPU 0!
+        let stale = c.apply(Tick(22), Event::PrewarmCompleted {
+            job_id: JobId(2), gpu: gpu(0), worker_incarnation: 1, model_key: "minimax-h3".into(), prewarm_id: pid1,
+        });
+        assert!(stale.is_empty());
+        assert!(matches!(c.gpu_state(&gpu(0)), Some(GpuState::Busy { job_id: JobId(4), .. })));
+    }
+
+    #[test]
+    fn prewarm_before_expand_failure_and_gpu_fault_fallback_keep_job_running() {
+        // 1. PrewarmFailed (OOM) -> clears GPU 0 to Healthy, keeps Job 2 running uninterrupted, never fails Job 2,
+        //    and does NOT retry prewarm on subsequent progress ticks!
+        let mut c = setup_2gpu_expand_scenario(false);
+        let fin1 = c.apply(Tick(15), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
+        let pid1 = fin1.iter().find_map(|x| match x {
+            Command::PrewarmWorker { prewarm_id, .. } => Some(*prewarm_id),
+            _ => None,
+        }).expect("prewarm started");
+
+        let failed = c.apply(
+            Tick(20),
+            Event::PrewarmFailed {
+                job_id: JobId(2),
+                gpu: gpu(0),
+                worker_incarnation: 1,
+                model_key: "minimax-h3".into(),
+                prewarm_id: pid1,
+                reason: "out_of_memory".into(),
+            },
+        );
+        assert!(
+            !failed.iter().any(|x| matches!(x, Command::FailJob { .. } | Command::YieldWorkerJob { .. } | Command::PrewarmWorker { .. })),
+            "PrewarmFailed must fall back gracefully without failing, yielding, or retrying: {failed:?}"
+        );
+        assert_eq!(c.gpu_state(&gpu(0)), Some(&GpuState::Healthy { idle_since: Tick(20) }));
+        assert!(matches!(c.gpu_state(&gpu(1)), Some(GpuState::Busy { job_id: JobId(2), yielding: false, .. })));
+
+        // Subsequent JobProgress ticks must NOT retry failed cold prewarm on GPU 0.
+        let prog = c.apply(
+            Tick(2_020),
+            Event::JobProgress {
+                job_id: JobId(2),
+                gpu: gpu(1),
+                phase: StagePhase::Denoise,
+                step_ms: Some(2_000),
+                remaining_ms: Some(34_000),
+            },
+        );
+        assert!(prog.is_empty(), "must not retry failed prewarm GPU in a loop: {prog:?}");
+        // Another job can still immediately use Healthy GPU 0!
+        assert_eq!(dispatched(&c.apply(Tick(2_030), Event::SubmitJob(job(3, JobPriority::Normal, "other", vec![1])))), vec![JobId(3)]);
+
+        // 2. Joining GPU fault during 2 -> 4 prewarm aborts sibling prewarm cleanly while Job keeps running!
+        let mut c4 = boot(4, PairwiseTopology::NvSwitchFull, 48, 256);
+        warm(&mut c4, 0, "minimax-h3", 40);
+        warm(&mut c4, 1, "minimax-h3", 40);
+        let mut blk2 = job(10, JobPriority::Normal, "blk2", vec![2]);
+        blk2.preferred_gpus = vec![gpu(2), gpu(3)];
+        let m_blk = c4.apply(Tick(10), Event::SubmitJob(blk2));
+        let _ = finish_comm(&mut c4, 11, &m_blk);
+
+        let mut reg = job(11, JobPriority::Normal, "minimax-h3", vec![2, 4]);
+        (reg.total_steps, reg.workload_tokens, reg.cold_load_ms) = (Some(20), 60_000, 4_000);
+        let m_reg = c4.apply(Tick(12), Event::SubmitJob(reg));
+        let _ = finish_comm(&mut c4, 13, &m_reg);
+        let _ = c4.apply(
+            Tick(14),
+            Event::JobProgress {
+                job_id: JobId(11),
+                gpu: gpu(0),
+                phase: StagePhase::Denoise,
+                step_ms: Some(2_500),
+                remaining_ms: Some(45_000),
+            },
+        );
+        let fin_blk = c4.apply(Tick(20), Event::JobFinished { job_id: JobId(10), ok: true, detail: String::new() });
+        let prewarm_gpus: BTreeSet<PhysicalGpuId> = fin_blk.iter().filter_map(|x| match x {
+            Command::PrewarmWorker { job_id: JobId(11), gpu, .. } => Some(gpu.clone()),
+            _ => None,
+        }).collect();
+        assert_eq!(prewarm_gpus, BTreeSet::from([gpu(2), gpu(3)]));
+
+        // GPU 2 faults mid-prewarm -> sibling GPU 3's prewarm cancels cleanly and Job 11 keeps running on [0, 1]!
+        let fault = c4.apply(Tick(25), Event::GpuFault { gpu: gpu(2), reason: "xid_79".into() });
+        assert!(!fault.iter().any(|x| matches!(x, Command::FailJob { job_id: JobId(11), .. })));
+        assert!(fault.iter().any(|x| matches!(
+            x,
+            Command::CancelPrewarmWorker { job_id: JobId(11), gpu: g, .. } if *g == gpu(3)
+        )), "GPU 2 fault must abort orphaned sibling prewarm on GPU 3: {fault:?}");
+        assert_eq!(c4.gpu_state(&gpu(3)), Some(&GpuState::Healthy { idle_since: Tick(25) }));
+        assert!(matches!(c4.gpu_state(&gpu(0)), Some(GpuState::Busy { job_id: JobId(11), yielding: false, .. })));
+        assert!(matches!(c4.gpu_state(&gpu(1)), Some(GpuState::Busy { job_id: JobId(11), yielding: false, .. })));
     }
 }

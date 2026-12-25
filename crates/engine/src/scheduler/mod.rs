@@ -13,8 +13,8 @@ pub mod types;
 pub use self::allocate::{
     AllocationContext, AllocationPlan, EXPAND_HYSTERESIS_MS, FLEX_STARVE_AGE_MS, GpuSlot,
     JobRunState, MAX_CONSECUTIVE_HIGH, MAX_RESIZES_PER_JOB, MIN_RESIDENCY_MS,
-    MIN_RUN_STEPS_BEFORE_REPAUSE, MIN_YIELD_REMAINING_STEPS, PAUSE_MIN_REMAINING_MS, Priority,
-    RunnableJob, YieldDecision, YieldReason, plan_allocation,
+    MIN_RUN_STEPS_BEFORE_REPAUSE, MIN_YIELD_REMAINING_STEPS, PAUSE_MIN_REMAINING_MS,
+    PrewarmDecision, Priority, RunnableJob, YieldDecision, YieldReason, plan_allocation,
 };
 pub use self::core::Core;
 pub use self::event_log::{

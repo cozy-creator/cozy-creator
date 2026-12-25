@@ -113,6 +113,9 @@ fn redact_event_for_wal(ev: &Event) -> Event {
         Event::NcclCommInvalidated { reason, .. } => {
             *reason = redact_reason_code(reason, "nccl_comm_invalidated");
         }
+        Event::PrewarmFailed { reason, .. } => {
+            *reason = redact_reason_code(reason, "prewarm_failed");
+        }
         _ => {}
     }
     out
@@ -674,9 +677,18 @@ mod tests {
             log.apply_and_record(&mut core, Tick(t), ev).unwrap();
         }
         log.apply_and_record(&mut core, Tick(5), Event::JobProgress { job_id: JobId(2), gpu: gpu(1), phase: executor_api::StagePhase::Denoise, step_ms: Some(2_000), remaining_ms: Some(36_000) }).unwrap();
-        // GPU 0 finishes -> H3 yields to expand [1] -> [0, 1].
+        // GPU 0 finishes -> cold GPU 0 starts overlapped PrewarmWorker while H3 keeps stepping on GPU 1!
         let fin = log.apply_and_record(&mut core, Tick(10), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() }).unwrap();
-        assert!(fin.iter().any(|c| matches!(c, Command::YieldWorkerJob { job_id: JobId(2), .. })));
+        let prewarm_id = fin.iter().find_map(|c| match c {
+            Command::PrewarmWorker { job_id: JobId(2), gpu: g, prewarm_id, .. } if *g == gpu(0) => Some(*prewarm_id),
+            _ => None,
+        }).expect("cold GPU 0 must prewarm before expand");
+        assert!(!fin.iter().any(|c| matches!(c, Command::YieldWorkerJob { .. })));
+        // Prewarm completes on GPU 0 -> H3 yields immediately to expand [1] -> [0, 1]!
+        let pw_done = log.apply_and_record(&mut core, Tick(10), Event::PrewarmCompleted {
+            job_id: JobId(2), gpu: gpu(0), worker_incarnation: 1, model_key: "minimax-h3".into(), prewarm_id,
+        }).unwrap();
+        assert!(pw_done.iter().any(|c| matches!(c, Command::YieldWorkerJob { job_id: JobId(2), .. })));
         let p1 = log.apply_and_record(&mut core, Tick(11), Event::JobPaused { job_id: JobId(2), checkpoint_path: Some(std::path::PathBuf::from("/spool/h3-2.bin")), next_step: 2, total_steps: 20 }).unwrap();
         let (cid, cgen) = p1.iter().find_map(|c| match c { Command::MintNcclUniqueId { comm_id, comm_generation, .. } => Some((*comm_id, *comm_generation)), _ => None }).expect("mint");
         log.apply_and_record(&mut core, Tick(12), Event::NcclUniqueIdMinted { comm_id: cid, comm_generation: cgen, gang_gpus: vec![gpu(0), gpu(1)], unique_id_b64: "U".into(), worker_incarnation: 1 }).unwrap();

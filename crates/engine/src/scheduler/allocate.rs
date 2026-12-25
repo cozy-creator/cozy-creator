@@ -48,10 +48,12 @@ pub struct GpuSlot {
     pub step_yield: bool,
     pub warm_models: BTreeSet<String>,
     pub has_parked_parent: bool,
-    /// True when the GPU is free right now (`Healthy` or soft non-comm `DrainingForGang`).
+    /// True when the GPU is free right now (`Healthy`, soft non-comm `DrainingForGang`, or soft `PrewarmingFor`).
     pub idle: bool,
     /// If currently `DrainingForGang { target_job }`, names `target_job`.
     pub draining_for: Option<JobId>,
+    /// If currently `PrewarmingFor { job_id, started_at, .. }`, names `(job_id, started_at)`.
+    pub prewarming_for: Option<(JobId, Tick)>,
     /// Observed worker host RAM usage (bytes); reclaimed when an idle GPU is allocated.
     pub observed_host_used_bytes: u64,
 }
@@ -105,6 +107,8 @@ pub struct RunnableJob {
     pub yield_count: u32,
     pub skips: usize,
     pub waiting_comm_init: bool,
+    /// Joining GPUs where overlapped expand prewarm already failed for this running attempt.
+    pub prewarm_failed_gpus: BTreeSet<PhysicalGpuId>,
     pub state: JobRunState,
 }
 
@@ -154,11 +158,24 @@ pub struct YieldDecision {
     pub reason: YieldReason,
 }
 
+/// Overlapped joining-GPU weight pre-warming action emitted when an expandable running job
+/// targets idle GPU(s) that do not yet have its model resident (`cr-497`).
+/// The running gang keeps stepping uninterrupted until all `prewarm_gpus` become warm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrewarmDecision {
+    pub job_id: JobId,
+    pub current_gpus: Vec<PhysicalGpuId>,
+    pub target_gpus: Vec<PhysicalGpuId>,
+    pub prewarm_gpus: Vec<PhysicalGpuId>,
+    pub model_key: String,
+}
+
 /// Complete deterministic allocation diff returned by [`plan_allocation`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AllocationPlan {
     pub desired: BTreeMap<JobId, Vec<PhysicalGpuId>>,
     pub yields: Vec<YieldDecision>,
+    pub prewarms: Vec<PrewarmDecision>,
     pub dispatches: Vec<(JobId, Vec<PhysicalGpuId>)>,
     pub drains: BTreeMap<PhysicalGpuId, JobId>,
 }
@@ -306,6 +323,35 @@ pub fn plan_allocation(
             }
         }
     }
+    // Soft reservations for active prewarm-before-expand joining GPUs (and any already-warm
+    // sibling GPUs held for the same expanding job): blocks strictly lower-priority jobs (`Flex`
+    // cannot steal `Regular`/`High`), while same-or-higher priority waiting jobs preempt immediately!
+    let mut prewarm_reserved: BTreeMap<PhysicalGpuId, (JobId, Priority)> = BTreeMap::new();
+    let mut active_prewarm_owners: BTreeMap<JobId, Priority> = BTreeMap::new();
+    for slot in gpus {
+        if slot.idle && !gpu_owner.contains_key(&slot.gpu) {
+            if let Some((owner_jid, _)) = slot.prewarming_for {
+                if let Some(owner) = job_by_id.get(&owner_jid) {
+                    if matches!(owner.state, JobRunState::Running { yielding: false, .. }) {
+                        prewarm_reserved.insert(slot.gpu.clone(), (owner_jid, owner.priority));
+                        active_prewarm_owners.insert(owner_jid, owner.priority);
+                    }
+                }
+            }
+        }
+    }
+    for slot in gpus {
+        if slot.idle
+            && !gpu_owner.contains_key(&slot.gpu)
+            && !prewarm_reserved.contains_key(&slot.gpu)
+        {
+            if let Some(dj) = slot.draining_for {
+                if let Some(&oprio) = active_prewarm_owners.get(&dj) {
+                    prewarm_reserved.insert(slot.gpu.clone(), (dj, oprio));
+                }
+            }
+        }
+    }
 
     // Helper: check if GPU `g` is free for a job of tier `prio` (respecting drain barriers from same/higher tier).
     let is_unclaimed_and_undrained = |g: &PhysicalGpuId,
@@ -313,13 +359,19 @@ pub fn plan_allocation(
                                       prio: Priority,
                                       bypass_drain: bool,
                                       gpu_owner: &BTreeMap<PhysicalGpuId, JobId>,
-                                      drains: &BTreeMap<PhysicalGpuId, (JobId, Priority)>| {
+                                      drains: &BTreeMap<PhysicalGpuId, (JobId, Priority)>,
+                                      prewarms: &BTreeMap<PhysicalGpuId, (JobId, Priority)>| {
         if gpu_owner.contains_key(g) {
             return false;
         }
         if !bypass_drain {
             if let Some(&(dj, dprio)) = drains.get(g) {
                 if dj != job_id && dprio <= prio {
+                    return false;
+                }
+            }
+            if let Some(&(pj, pprio)) = prewarms.get(g) {
+                if pj != job_id && pprio < prio {
                     return false;
                 }
             }
@@ -386,6 +438,7 @@ pub fn plan_allocation(
             &running_owner,
             &yielding_owner,
             &drained_for_same_or_lower,
+            &prewarm_reserved,
             ctx,
             total_gpus,
             &host,
@@ -416,6 +469,7 @@ pub fn plan_allocation(
             &running_owner,
             &yielding_owner,
             &drained_for_same_or_lower,
+            &prewarm_reserved,
             ctx,
             total_gpus,
             &host,
@@ -477,6 +531,7 @@ pub fn plan_allocation(
                 &running_owner,
                 &yielding_owner,
                 &drained_for_same_or_lower,
+                &prewarm_reserved,
                 ctx,
                 total_gpus,
                 &host,
@@ -492,6 +547,7 @@ pub fn plan_allocation(
                     &running_owner,
                     &yielding_owner,
                     &drained_for_same_or_lower,
+                    &prewarm_reserved,
                     ctx,
                     total_gpus,
                     &host,
@@ -508,6 +564,7 @@ pub fn plan_allocation(
                     &running_owner,
                     &yielding_owner,
                     &drained_for_same_or_lower,
+                    &prewarm_reserved,
                     ctx,
                     total_gpus,
                     &host,
@@ -526,7 +583,7 @@ pub fn plan_allocation(
                 // High job couldn't fit -> reserve drain target if multi-GPU and blocked by pinned/yielding jobs.
                 if let Some(drain_gpus) = find_drain_target(job, &ordered_gpus, &gpu_by_id, ctx, total_gpus, !pinned.is_empty() || !yielding_now.is_empty()) {
                     for g in drain_gpus {
-                        if is_unclaimed_and_undrained(&g, job.id, Priority::High, true, &gpu_owner, &drained_for_same_or_lower)
+                        if is_unclaimed_and_undrained(&g, job.id, Priority::High, true, &gpu_owner, &drained_for_same_or_lower, &prewarm_reserved)
                             && gpu_by_id[&g].idle
                         {
                             drained_for_same_or_lower.insert(g, (job.id, Priority::High));
@@ -575,6 +632,7 @@ pub fn plan_allocation(
             &running_owner,
             &yielding_owner,
             &drained_for_same_or_lower,
+            &prewarm_reserved,
             ctx,
             total_gpus,
             &host,
@@ -594,7 +652,7 @@ pub fn plan_allocation(
             let any_busy = !pinned.is_empty() || !gpu_owner.is_empty();
             if let Some(drain_gpus) = find_drain_target(job, &ordered_gpus, &gpu_by_id, ctx, total_gpus, any_busy) {
                 for g in drain_gpus {
-                    if is_unclaimed_and_undrained(&g, job.id, Priority::Regular, false, &gpu_owner, &drained_for_same_or_lower)
+                    if is_unclaimed_and_undrained(&g, job.id, Priority::Regular, false, &gpu_owner, &drained_for_same_or_lower, &prewarm_reserved)
                         && gpu_by_id[&g].idle
                     {
                         drained_for_same_or_lower.insert(g, (job.id, Priority::Regular));
@@ -652,6 +710,7 @@ pub fn plan_allocation(
             &running_owner,
             &yielding_owner,
             &drained_for_same_or_lower,
+            &prewarm_reserved,
             ctx,
             total_gpus,
             &host,
@@ -664,8 +723,10 @@ pub fn plan_allocation(
         }
     }
 
-    // Step 2f: Opportunistically expand running yieldable jobs onto leftover idle GPUs when
-    // `estimated_time_saved > attach_overhead_ms + EXPAND_HYSTERESIS_MS`!
+    // Step 2f: Opportunistically expand running yieldable jobs onto leftover idle GPUs!
+    // - All joining GPUs already warm -> immediate zero-wait `YieldReason::ExpandIntoIdleGpus`.
+    // - One or more joining GPUs cold -> overlap `Command::Prewarm` (`PrewarmDecision`) while
+    //   the active gang continues stepping uninterrupted, then expand once warm (`cr-497`).
     let mut leftover_idle: Vec<PhysicalGpuId> = ordered_gpus
         .iter()
         .filter(|g| {
@@ -680,14 +741,23 @@ pub fn plan_allocation(
     if !leftover_idle.is_empty() {
         let ic = ctx.topology.to_interconnect_class();
         let scaling = Scaling::for_interconnect(ic);
+        let mut prewarm_scheduled: BTreeSet<JobId> = BTreeSet::new();
         loop {
-            let mut best_expand: Option<(Reverse<Priority>, u64, Reverse<JobId>, JobId, Vec<PhysicalGpuId>)> = None;
+            let mut best_expand: Option<(
+                Reverse<Priority>,
+                bool,
+                u64,
+                Reverse<JobId>,
+                JobId,
+                Vec<PhysicalGpuId>,
+                Vec<PhysicalGpuId>,
+            )> = None;
             for &jid in &yieldable_running {
                 let job = job_by_id[&jid];
-                if job.yield_count >= MAX_RESIZES_PER_JOB {
+                if job.yield_count >= MAX_RESIZES_PER_JOB || prewarm_scheduled.contains(&jid) {
                     continue;
                 }
-                let JobRunState::Running { current_gpus, .. } = &job.state else { continue };
+                let JobRunState::Running { current_gpus, step_ms, .. } = &job.state else { continue };
                 if plan.desired.get(&jid) != Some(current_gpus) {
                     continue;
                 }
@@ -700,8 +770,10 @@ pub fn plan_allocation(
                     .iter()
                     .filter(|g| {
                         let s = gpu_by_id[*g];
+                        let warm = job.model_key.is_empty() || s.warm_models.contains(&job.model_key);
                         s.total_vram_bytes >= job.per_rank_vram_bytes
                             && s.avail_vram_bytes >= job.per_rank_vram_bytes
+                            && (warm || !job.prewarm_failed_gpus.contains(*g))
                     })
                     .cloned()
                     .collect();
@@ -723,31 +795,70 @@ pub fn plan_allocation(
                     if !host.fits_delta(job, current_gpus, &target) {
                         continue;
                     }
-                    let est_rem_new = ((rem_ms as f64) * (scaling.at(w_new) / scaling.at(cur_w))).round() as u64;
-                    let savings_ms = rem_ms.saturating_sub(est_rem_new);
-                    let attach_ms = estimate_attach_ms(job, &joining, &gpu_by_id);
+                    let cold_joining: Vec<PhysicalGpuId> = if job.model_key.is_empty() {
+                        Vec::new()
+                    } else {
+                        joining
+                            .iter()
+                            .filter(|g| !gpu_by_id[*g].warm_models.contains(&job.model_key))
+                            .cloned()
+                            .collect()
+                    };
+                    let warm_attach_ms = job.est_attach_warm_ms.unwrap_or(DEFAULT_ATTACH_VRAM_WARM_MS);
+                    let (effective_rem_ms, attach_ms, already_prewarming) = if cold_joining.is_empty() {
+                        (rem_ms, warm_attach_ms, false)
+                    } else {
+                        let prewarm_ms = estimate_remaining_prewarm_ms(job, &cold_joining, &gpu_by_id, now);
+                        let rem_after = rem_ms.saturating_sub(prewarm_ms);
+                        let steps_ok = match *step_ms {
+                            Some(ms) if ms > 0 => {
+                                rem_after >= u64::from(MIN_YIELD_REMAINING_STEPS).saturating_mul(ms)
+                            }
+                            _ => true,
+                        };
+                        if rem_after < PAUSE_MIN_REMAINING_MS || !steps_ok {
+                            continue;
+                        }
+                        let sticky = cold_joining
+                            .iter()
+                            .all(|g| gpu_by_id[g].prewarming_for.is_some_and(|(pj, _)| pj == jid));
+                        (rem_after, warm_attach_ms, sticky)
+                    };
+                    let est_rem_new = ((effective_rem_ms as f64) * (scaling.at(w_new) / scaling.at(cur_w))).round() as u64;
+                    let savings_ms = effective_rem_ms.saturating_sub(est_rem_new);
                     if savings_ms <= attach_ms.saturating_add(EXPAND_HYSTERESIS_MS) {
                         continue;
                     }
                     let net_gain = savings_ms.saturating_sub(attach_ms);
-                    let key = (Reverse(job.priority), net_gain, Reverse(jid));
-                    if best_expand.as_ref().is_none_or(|b| key > (b.0, b.1, b.2)) {
-                        best_expand = Some((key.0, key.1, key.2, jid, target));
+                    let key = (Reverse(job.priority), already_prewarming, net_gain, Reverse(jid));
+                    if best_expand.as_ref().is_none_or(|b| key > (b.0, b.1, b.2, b.3)) {
+                        best_expand = Some((key.0, key.1, key.2, key.3, jid, target, cold_joining));
                     }
                 }
             }
-            let Some((_, _, _, jid, target)) = best_expand else { break };
+            let Some((_, _, _, _, jid, target, cold_joining)) = best_expand else { break };
             let job = job_by_id[&jid];
             let JobRunState::Running { current_gpus, .. } = &job.state else { break };
             host.commit(job, &target);
             for g in &target {
                 gpu_owner.insert(g.clone(), jid);
-                if !current_gpus.contains(g) {
+                if !current_gpus.contains(g) && !cold_joining.contains(g) {
                     plan.drains.insert(g.clone(), jid);
                 }
             }
             leftover_idle.retain(|g| !target.contains(g));
-            plan.desired.insert(jid, target);
+            if cold_joining.is_empty() {
+                plan.desired.insert(jid, target);
+            } else {
+                prewarm_scheduled.insert(jid);
+                plan.prewarms.push(PrewarmDecision {
+                    job_id: jid,
+                    current_gpus: current_gpus.clone(),
+                    target_gpus: target,
+                    prewarm_gpus: cold_joining,
+                    model_key: job.model_key.clone(),
+                });
+            }
         }
     }
 
@@ -1125,6 +1236,7 @@ fn choose_placement(
     running_owner: &BTreeMap<PhysicalGpuId, (JobId, Priority, usize, bool)>,
     yielding_owner: &BTreeMap<PhysicalGpuId, (JobId, Priority)>,
     drains: &BTreeMap<PhysicalGpuId, (JobId, Priority)>,
+    prewarms: &BTreeMap<PhysicalGpuId, (JobId, Priority)>,
     ctx: &AllocationContext,
     total_gpus: u32,
     host: &HostAccounting,
@@ -1144,6 +1256,11 @@ fn choose_placement(
             if !bypass_drain {
                 if let Some(&(dj, dprio)) = drains.get(*g) {
                     if dj != job.id && dprio <= job.priority {
+                        return false;
+                    }
+                }
+                if let Some(&(pj, pprio)) = prewarms.get(*g) {
+                    if pj != job.id && pprio < job.priority {
                         return false;
                     }
                 }
@@ -1484,6 +1601,7 @@ fn find_expand_target(
         let s = gpu_by_id[g];
         (
             !job.model_key.is_empty() && s.warm_models.contains(&job.model_key),
+            s.prewarming_for.is_some_and(|(jid, _)| jid == job.id),
             s.warm_models.is_empty(),
             -i64::from(s.ordinal),
         )
@@ -1550,25 +1668,30 @@ fn find_expand_target(
     }
 }
 
-fn estimate_attach_ms(
+fn estimate_remaining_prewarm_ms(
     job: &RunnableJob,
-    joining: &[PhysicalGpuId],
+    cold_joining: &[PhysicalGpuId],
     gpu_by_id: &BTreeMap<PhysicalGpuId, &GpuSlot>,
+    now: Tick,
 ) -> u64 {
-    joining
+    let base_ms = if job.shared_slab_key.is_some() {
+        job.est_attach_warm_ms.unwrap_or(DEFAULT_ATTACH_HOST_WARM_MS)
+    } else {
+        job.est_attach_cold_ms.unwrap_or(if job.cold_load_ms > 0 {
+            job.cold_load_ms
+        } else {
+            DEFAULT_ATTACH_COLD_MS
+        })
+    };
+    cold_joining
         .iter()
         .map(|g| {
-            if !job.model_key.is_empty() && gpu_by_id.get(g).is_some_and(|s| s.warm_models.contains(&job.model_key)) {
-                job.est_attach_warm_ms.unwrap_or(DEFAULT_ATTACH_VRAM_WARM_MS)
-            } else if job.shared_slab_key.is_some() {
-                job.est_attach_warm_ms.unwrap_or(DEFAULT_ATTACH_HOST_WARM_MS)
-            } else {
-                job.est_attach_cold_ms.unwrap_or(if job.cold_load_ms > 0 {
-                    job.cold_load_ms
-                } else {
-                    DEFAULT_ATTACH_COLD_MS
-                })
-            }
+            let elapsed = gpu_by_id
+                .get(g)
+                .and_then(|s| s.prewarming_for)
+                .filter(|(jid, _)| *jid == job.id)
+                .map_or(0, |(_, started_at)| now.elapsed_since(started_at));
+            base_ms.saturating_sub(elapsed)
         })
         .max()
         .unwrap_or(0)
@@ -1593,6 +1716,7 @@ mod tests {
             has_parked_parent: false,
             idle,
             draining_for: None,
+            prewarming_for: None,
             observed_host_used_bytes: 0,
         }
     }
@@ -1620,6 +1744,7 @@ mod tests {
             yield_count: 0,
             skips: 0,
             waiting_comm_init: false,
+            prewarm_failed_gpus: BTreeSet::new(),
             state: JobRunState::Queued,
         }
     }
@@ -1802,5 +1927,57 @@ mod tests {
         let p_flex = plan_allocation(&gpus, &[yielding_reg, flex2], &ctx(2), Tick(100));
         assert!(!p_flex.desired.contains_key(&JobId(3)), "Flex must never claim a yielding GPU: {p_flex:?}");
         assert!(p_flex.drains.is_empty(), "Flex must not drain idle GPU 1 for a yielding GPU: {p_flex:?}");
+    }
+
+    #[test]
+    fn prewarm_before_expand_warm_vs_cold_priority_preemption_and_failure_fallback() {
+        // 1. Warm joining GPU -> immediate zero-wait expand yield, ZERO prewarm!
+        let warm_gpus = vec![slot(0, true, &["minimax-h3"]), slot(1, false, &["minimax-h3"])];
+        let reg = running(1, Priority::Regular, vec![gpu(1)], vec![1, 2], 15, 2_000);
+        let p_warm = plan_allocation(&warm_gpus, &[reg.clone()], &ctx(2), Tick(100));
+        assert!(p_warm.prewarms.is_empty(), "warm GPU must not prewarm: {p_warm:?}");
+        assert_eq!(p_warm.yields.len(), 1);
+        assert_eq!(p_warm.yields[0].reason, YieldReason::ExpandIntoIdleGpus);
+        assert_eq!(p_warm.yields[0].target_gpus, vec![gpu(0), gpu(1)]);
+
+        // 2. Cold joining GPU -> PrewarmDecision on GPU 0 while Job 1 keeps stepping uninterrupted (ZERO yield)!
+        let cold_gpus = vec![slot(0, true, &[]), slot(1, false, &["minimax-h3"])];
+        let p_cold = plan_allocation(&cold_gpus, &[reg.clone()], &ctx(2), Tick(100));
+        assert!(p_cold.yields.is_empty(), "cold joining GPU must NOT yield before prewarm: {p_cold:?}");
+        assert_eq!(p_cold.prewarms.len(), 1);
+        assert_eq!(p_cold.prewarms[0].job_id, JobId(1));
+        assert_eq!(p_cold.prewarms[0].prewarm_gpus, vec![gpu(0)]);
+        assert_eq!(p_cold.prewarms[0].target_gpus, vec![gpu(0), gpu(1)]);
+        assert_eq!(p_cold.desired.get(&JobId(1)), Some(&vec![gpu(1)]));
+
+        // 3. While GPU 0 is softly PrewarmingFor(Regular), Flex MUST NOT steal it,
+        //    whereas High IMMEDIATELY steals GPU 0 (zero head-of-line blocking)!
+        let mut prewarming_gpus = cold_gpus.clone();
+        prewarming_gpus[0].prewarming_for = Some((JobId(1), Tick(100)));
+        let flex = queued(2, Priority::Flex, vec![1], 105);
+        let p_flex = plan_allocation(&prewarming_gpus, &[reg.clone(), flex], &ctx(2), Tick(110));
+        assert!(p_flex.dispatches.is_empty(), "Flex must not steal Regular's prewarming GPU: {p_flex:?}");
+        assert_eq!(p_flex.prewarms.len(), 1);
+        assert_eq!(p_flex.prewarms[0].prewarm_gpus, vec![gpu(0)]);
+
+        let high = queued(3, Priority::High, vec![1], 105);
+        let p_high = plan_allocation(&prewarming_gpus, &[reg.clone(), high], &ctx(2), Tick(110));
+        assert_eq!(p_high.dispatches, vec![(JobId(3), vec![gpu(0)])]);
+        assert!(p_high.prewarms.is_empty(), "High must abort Regular's prewarm on GPU 0: {p_high:?}");
+        assert!(p_high.yields.is_empty(), "Regular must keep running uninterrupted on GPU 1");
+
+        // 4. Failed prewarm GPU is excluded from cold expand targets (no retry loop, no cold stall).
+        let mut reg_failed = reg.clone();
+        reg_failed.prewarm_failed_gpus.insert(gpu(0));
+        let p_fail = plan_allocation(&cold_gpus, &[reg_failed], &ctx(2), Tick(120));
+        assert!(p_fail.prewarms.is_empty());
+        assert!(p_fail.yields.is_empty());
+
+        // 5. Too few remaining ms after cold prewarm latency -> skip futile prewarm cleanly.
+        let mut reg_short = running(1, Priority::Regular, vec![gpu(1)], vec![1, 2], 5, 2_000);
+        reg_short.cold_load_ms = 6_000; // 10_000 - 6_000 = 4_000 < PAUSE_MIN_REMAINING_MS (8_000)
+        let p_short = plan_allocation(&cold_gpus, &[reg_short], &ctx(2), Tick(120));
+        assert!(p_short.prewarms.is_empty());
+        assert!(p_short.yields.is_empty());
     }
 }

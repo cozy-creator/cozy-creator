@@ -512,6 +512,10 @@ pub struct Prewarm {
     /// any secondary-stream H2D pre-upload is attempted.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub vram_margin_bytes: u64,
+    /// Optional monotonic scheduler fencing ID (`cr-497` prewarm-before-expand). When non-zero,
+    /// the worker emits an out-of-band [`Event::PrewarmDone`] frame once prewarm settles.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prewarm_id: u64,
 }
 
 /// A request to stop, by its id: a queued preparation is discarded, a running invoke stops at its next
@@ -918,6 +922,8 @@ pub enum Event {
     NcclInitFailed,
     /// Worker completed `ncclCommAbort` and invalidated captured collectives (`cl-1444`).
     NcclCommAborted,
+    /// Worker completed or failed an out-of-band `Command::Prewarm` with `prewarm_id > 0` (`cr-497`).
+    PrewarmDone,
     #[serde(other)]
     Unknown,
 }
@@ -1302,6 +1308,9 @@ pub struct Frame {
     /// `Event::ResidencyReport`: authoritative per-GPU residency & VRAM/host-RAM snapshot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpu_residency: Vec<GpuResidency>,
+    /// `Event::PrewarmDone`: scheduler fencing ID matching [`Prewarm::prewarm_id`] (`cr-497`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prewarm_id: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1950,6 +1959,7 @@ mod tests {
             }],
             level: Level::Gpu,
             vram_margin_bytes: 2 * 1024 * 1024 * 1024,
+            prewarm_id: 42,
         }));
         assert_eq!(cmd.name(), "prewarm");
         let wire = serde_json::to_vec(&cmd).expect("encode");
@@ -1959,6 +1969,7 @@ mod tests {
                 assert_eq!(p.construction, "gpu-next-model");
                 assert_eq!(p.level, Level::Gpu);
                 assert_eq!(p.vram_margin_bytes, 2 * 1024 * 1024 * 1024);
+                assert_eq!(p.prewarm_id, 42);
                 assert_eq!(p.models.len(), 1);
                 assert_eq!(p.models[0].application, "krea-2");
             }
@@ -1966,7 +1977,22 @@ mod tests {
         }
         // Empty cancel prewarm decodes cleanly.
         let cancel = Command::decode(br#"{"cmd":"prewarm"}"#).expect("decode cancel");
-        assert!(matches!(cancel, Command::Prewarm(p) if p.construction.is_empty()));
+        assert!(matches!(cancel, Command::Prewarm(p) if p.construction.is_empty() && p.prewarm_id == 0));
+        // Event::PrewarmDone round-trips cleanly.
+        let done = Frame {
+            event: Some(Event::PrewarmDone),
+            ok: true,
+            quiescent: true,
+            name: "gpu-next-model".into(),
+            prewarm_id: 42,
+            ..Frame::default()
+        };
+        let decoded_done: Frame =
+            serde_json::from_slice(&serde_json::to_vec(&done).expect("encode done")).expect("decode done");
+        assert_eq!(decoded_done.event, Some(Event::PrewarmDone));
+        assert!(decoded_done.ok);
+        assert_eq!(decoded_done.name, "gpu-next-model");
+        assert_eq!(decoded_done.prewarm_id, 42);
     }
 
     #[test]
