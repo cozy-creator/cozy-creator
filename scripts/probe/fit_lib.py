@@ -41,7 +41,7 @@ for function in about["functions"]:
         turn["fields"] += [optional("calls", CALLS, default=[]), optional("call", "str", default="")]
         for part in turn["fields"]:
             if part["name"] == "text": part.update(default="", wire="optional")
-    fields += [optional("temperature", {"union": ["float", "null"]}), optional("presence_penalty", {"union": ["float", "null"]}), optional("seed", {"union": ["int", "null"]}), optional("draft_policy", {"union": ["str", "null"]}), optional("schema", MAP), optional("tools", MAP)]
+    fields += [optional("prompt", "str", default=""), optional("temperature", {"union": ["float", "null"]}), optional("presence_penalty", {"union": ["float", "null"]}), optional("seed", {"union": ["int", "null"]}), optional("draft_policy", {"union": ["str", "null"]}), optional("schema", MAP), optional("tools", MAP)]
 (d/"interface.json").write_text(json.dumps(about)); say("its interface is written")
 
 def installed(p):
