@@ -17897,30 +17897,54 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     fn families_without_a_plan_have_blocks_and_fit_a_small_card() {
         // cr-554: SeedVR2 & RelayVSR packed into canonical cozytensors/2 groups via
         // `default_group_for_key` expose all transformer blocks and fit a 6 GiB card cleanly.
-        use strassen::DType;
         use tensorfs::format::{
             Body, COZY_ARCH_RELAYVSR_WAN, COZY_ARCH_SEEDVR2_DIT, Component, ComponentV2, Config,
             Dtype, GroupMeta, Header, Location, Metadata, ObjectRef, SLAB_ALIGN, Tensor,
         };
         const GIB: u64 = 1 << 30;
+        let mut seedvr2_specs: Vec<(String, Vec<usize>)> = vec![
+            ("vid_in.proj.weight".into(), vec![3072, 132]),
+            ("txt_in.weight".into(), vec![3072, 5120]),
+            ("emb_in.proj_out.weight".into(), vec![18432, 3072]),
+            ("vid_out.proj.weight".into(), vec![64, 3072]),
+        ];
+        for i in 0..36usize {
+            let p = format!("blocks.{i}");
+            seedvr2_specs.extend([
+                (format!("{p}.attn.proj_qkv.vid.weight"), vec![9216, 3072]),
+                (format!("{p}.attn.proj_qkv.txt.weight"), vec![9216, 3072]),
+                (format!("{p}.attn.proj_out.vid.weight"), vec![3072, 3072]),
+                (format!("{p}.attn.proj_out.txt.weight"), vec![3072, 3072]),
+                (format!("{p}.mlp.vid.proj_in.weight"), vec![12288, 3072]),
+                (format!("{p}.mlp.vid.proj_out.weight"), vec![3072, 12288]),
+                (format!("{p}.mlp.txt.proj_in.weight"), vec![12288, 3072]),
+                (format!("{p}.mlp.txt.proj_out.weight"), vec![3072, 12288]),
+            ]);
+        }
+        let mut relayvsr_specs: Vec<(String, Vec<usize>)> = vec![
+            ("patch_embedding.weight".into(), vec![3072, 48, 1, 2, 2]),
+            ("lq_proj.conv2.weight".into(), vec![3072, 768, 3, 3]),
+            ("prompt_embeds".into(), vec![1, 512, 4096]),
+            ("proj_out.weight".into(), vec![192, 3072]),
+        ];
+        for i in 0..30usize {
+            let p = format!("blocks.{i}");
+            for attn in ["attn1", "attn2"] {
+                for proj in ["to_q", "to_k", "to_v", "to_out.0"] {
+                    relayvsr_specs.push((format!("{p}.{attn}.{proj}.weight"), vec![3072, 3072]));
+                }
+            }
+            relayvsr_specs.push((format!("{p}.ffn.net.0.proj.weight"), vec![14336, 3072]));
+            relayvsr_specs.push((format!("{p}.ffn.net.2.weight"), vec![3072, 14336]));
+        }
         let cases = [
-            (
-                "dit",
-                COZY_ARCH_SEEDVR2_DIT,
-                36,
-                seedvr2::SeedVr2DitConfig::canonical().weight_specs(DType::Bf16).unwrap(),
-            ),
-            (
-                "wan",
-                COZY_ARCH_RELAYVSR_WAN,
-                30,
-                relayvsr::WanVsrConfig::default().weight_specs(DType::Bf16).unwrap(),
-            ),
+            ("dit", COZY_ARCH_SEEDVR2_DIT, 36, seedvr2_specs),
+            ("wan", COZY_ARCH_RELAYVSR_WAN, 30, relayvsr_specs),
         ];
         for (name, arch, block_count, specs) in cases {
             let mut by_group: BTreeMap<u32, (tensorfs::format::GroupKind, Vec<(String, Vec<u64>, u64)>)> =
                 BTreeMap::new();
-            for (key, shape, _) in specs {
+            for (key, shape) in specs {
                 let shape_u64: Vec<u64> = shape.into_iter().map(|d| d as u64).collect();
                 let length = 2 * shape_u64.iter().product::<u64>();
                 let (gid, kind) = tensorfs_tools::format::layout::default_group_for_key(&key);
