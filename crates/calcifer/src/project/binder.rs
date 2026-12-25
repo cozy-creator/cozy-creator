@@ -2731,7 +2731,7 @@ mod tests {
         let media = canonical.media.iter().map(|m| m.asset.clone()).collect::<Vec<_>>();
         assert_eq!(media, ['d','a','b','c'].map(hash));
         assert!(!serde_json::to_string(&canonical).unwrap().contains("tutu"));
-        let rewrite = EnhancedPrompt {prompt:Some("subject_definitions:\n<Subject 1> from <Picture 1> wears a stolen dress.\n<Subject 2> from <Picture 2> and <Picture 3>.\nsummary:\nWaving in daylight.".into()),..Default::default()};
+        let rewrite = EnhancedPrompt {prompt:Some("subject_definitions:\n<Subject 1> from <Picture 1> wears a stolen dress.\n<Subject 2> from <Picture 2> and <Picture 3>.\nsummary:\nWaving in daylight.\nretention_analysis:\n<Subject 1>: fully_preserved - stolen satin suit.\n<Subject 2>: keep green glasses.".into()),..Default::default()};
         for enhanced in [None,Some(&rewrite)] {
             call.enhanced = enhanced;
             let result = bind(&call).unwrap();
@@ -2747,7 +2747,10 @@ mod tests {
             assert!(line(1).contains("<Picture 1> for facial identity only") && line(1).contains("hair, body, clothing, expression and performance"));
             assert!(line(2).contains("<Picture 2>") && line(2).contains("<Picture 3>") && line(2).contains("blue shirt"));
             assert!(!line(2).contains("original hair"));
-            for omitted in ["tutu","silver cape","stolen dress","violet suit",&hash('f'),&hash('e')] {
+            if enhanced.is_some() {
+                assert!(prompt.contains("Waving in daylight.") && prompt.contains("keep green glasses."), "{prompt}");
+            }
+            for omitted in ["tutu","silver cape","stolen dress","stolen satin","violet suit",&hash('f'),&hash('e')] {
                 assert!(!wire.to_string().contains(omitted));
             }
         }

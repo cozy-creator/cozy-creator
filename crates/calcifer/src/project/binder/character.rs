@@ -175,7 +175,7 @@ impl PromptBindState {
                     .map(|s| (labels[&s.face].as_str(), s.body.as_ref().map(|k| labels[k].as_str())))
                     .collect::<Vec<_>>();
                 if six_section::keeps_groups(&text, &groups) {
-                    return six_section::render(&text, &definitions, &faces);
+                    return six_section::render_rewrite(&text, &definitions, &faces);
                 }
             } else if definitions.iter().all(|line| text.contains(line)) {
                 return text;

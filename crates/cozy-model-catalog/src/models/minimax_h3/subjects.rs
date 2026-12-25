@@ -59,6 +59,10 @@ pub fn keeps_groups(text: &str, groups: &[(&str, Option<&str>)]) -> bool {
     })
 }
 
+fn face_retention(i: usize) -> String {
+    format!("{}: partially_preserved - keep the facial identity only.", subject(i))
+}
+
 pub fn render(text: &str, definitions: &[String], faces: &[usize]) -> String {
     let text = text.trim();
     let defs = definitions.join("\n");
@@ -98,7 +102,7 @@ pub fn render(text: &str, definitions: &[String], faces: &[usize]) -> String {
         let keep = (1..=definitions.len())
             .map(|i| {
                 if faces.contains(&i) {
-                    format!("{}: partially_preserved - keep the facial identity only.", subject(i))
+                    face_retention(i)
                 } else {
                     format!("{}: fully_preserved - keep this person's appearance.", subject(i))
                 }
@@ -115,6 +119,31 @@ pub fn render(text: &str, definitions: &[String], faces: &[usize]) -> String {
         )
     };
     format!("subject_definitions:\n{defs}{rest}")
+}
+
+/// Only sanitize model-written retention lines. Leave explicit editor instructions intact.
+pub fn render_rewrite(text: &str, definitions: &[String], faces: &[usize]) -> String {
+    let prompt = render(text, definitions, faces);
+    if faces.is_empty() {
+        return prompt;
+    }
+    // A rewrite can reassert full clothing retention even after its subject
+    // definitions have been corrected. Protect only the affected subject lines.
+    let mut retention = false;
+    prompt.lines().map(|line| {
+        let trimmed = line.trim_start_matches([' ', '\t', '-', '*']);
+        if trimmed.starts_with("retention_analysis:") {
+            retention = true;
+        } else if ["summary:", "detailed_description:", "integrated_multimodal_description:", "overall_soundscape:", "non_diegetic_music:"].iter().any(|h| trimmed.starts_with(h)) {
+            retention = false;
+        }
+        if retention
+            && let Some(&i) = faces.iter().find(|&&n| trimmed.starts_with(&subject(n)))
+        {
+            return face_retention(i);
+        }
+        line.to_owned()
+    }).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]
