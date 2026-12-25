@@ -24,18 +24,18 @@ const PAGE_HEADER: u64 = 24;
 /// What SQLite's index says of a log.
 #[derive(Clone, Debug)]
 pub(super) struct Index {
-    pub page: u64,
+    pub(super) page: u64,
     /// How many of its pages count, and how many of them the database has.
-    pub pages: u64,
-    pub copied: u64,
-    pub salts: [u8; 8],
+    pub(super) pages: u64,
+    pub(super) copied: u64,
+    pub(super) salts: [u8; 8],
     /// The checksum of all up to the last that counts.
-    pub sum: [u32; 2],
+    pub(super) sum: [u32; 2],
 }
 
 impl Index {
     /// Where the last save ends.
-    pub fn end(&self) -> u64 {
+    pub(super) fn end(&self) -> u64 {
         HEADER + self.pages * (PAGE_HEADER + self.page)
     }
 }
@@ -47,7 +47,7 @@ pub(super) struct Log {
     /// One flush at a time.
     flushing: Mutex<()>,
     /// Held as this process takes SQLite's lock on writing: a save then waits for a repair that has it, and doesn't take it for another program.
-    pub turn: Mutex<()>,
+    pub(super) turn: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -134,7 +134,7 @@ impl State {
 
 impl Log {
     /// The one at `path`, which one more connection has open.
-    pub fn opened(path: &Path) -> Arc<Self> {
+    pub(super) fn opened(path: &Path) -> Arc<Self> {
         let mut logs = held(&LOGS);
         let log = logs.entry(path.to_owned()).or_insert_with(|| {
             Arc::new(Self {
@@ -149,12 +149,12 @@ impl Log {
     }
 
     /// Whether a connection of this process has the one at `path` open.
-    pub fn is_open(path: &Path) -> bool {
+    pub(super) fn is_open(path: &Path) -> bool {
         held(&LOGS).contains_key(path)
     }
 
     /// One connection less has it open. The last one's may delete it next.
-    pub fn closed(&self) {
+    pub(super) fn closed(&self) {
         let mut logs = held(&LOGS);
         let mut state = held(&self.state);
         state.open -= 1;
@@ -165,20 +165,20 @@ impl Log {
     }
 
     /// `torn::anew` wrote all that `index` counts, and flushed it.
-    pub fn is_safe(&self, index: &Index) {
+    pub(super) fn is_safe(&self, index: &Index) {
         let mut state = held(&self.state);
         state.begin(index.page, index.salts);
         (state.sure, state.end, state.before) = (index.end(), index.end(), index.sum);
     }
 
     /// Whether another program began the log anew. Then the database has all that this process wrote to it before.
-    pub fn is_another(&self, index: &Index) -> bool {
+    pub(super) fn is_another(&self, index: &Index) -> bool {
         let state = held(&self.state);
         index.pages > 0 && index.salts != state.salts
     }
 
     /// Whether a connection has it open. An error if the last one closed it with something that the disk refused.
-    pub fn stands(&self) -> io::Result<bool> {
+    pub(super) fn stands(&self) -> io::Result<bool> {
         let state = held(&self.state);
         match (&state.refused, state.open) {
             (_, 1..) => Ok(true),
@@ -189,7 +189,7 @@ impl Log {
     }
 
     /// Why no save is taken.
-    pub fn refused(&self) -> Option<io::Error> {
+    pub(super) fn refused(&self) -> Option<io::Error> {
         held(&self.state)
             .refused
             .as_ref()
@@ -197,7 +197,7 @@ impl Log {
     }
 
     /// No save is taken until all have closed the database.
-    pub fn refuse(&self, why: io::Error) -> io::Error {
+    pub(super) fn refuse(&self, why: io::Error) -> io::Error {
         let said = copy(&why);
         held(&self.state).refused = Some(Refused { why, lasts: true });
         said
@@ -212,7 +212,7 @@ impl Log {
     }
 
     /// SQLite is about to write at `at`, and has its lock on writing. An error if the save isn't taken.
-    pub fn writes(&self, at: u64, index: Option<Index>) -> io::Result<()> {
+    pub(super) fn writes(&self, at: u64, index: Option<Index>) -> io::Result<()> {
         let mut state = held(&self.state);
         self.file(&mut state)?;
         let Some(index) = index.filter(|index| index.pages > 0 && at > 0) else {
@@ -242,7 +242,7 @@ impl Log {
     }
 
     /// SQLite wrote `bytes` at `at`, or a part of them, and the log takes room up to `room`.
-    pub fn wrote(&self, bytes: &[u8], at: u64, room: u64) {
+    pub(super) fn wrote(&self, bytes: &[u8], at: u64, room: u64) {
         let mut state = held(&self.state);
         let end = at + bytes.len() as u64;
         if at == 0 && end >= HEADER {
@@ -269,7 +269,7 @@ impl Log {
     }
 
     /// Returns once all written before is on the disk. Else only `again` can take it there.
-    pub fn flush(&self) -> io::Result<()> {
+    pub(super) fn flush(&self) -> io::Result<()> {
         let _one = held(&self.flushing);
         let (file, end) = {
             let mut state = held(&self.state);
@@ -301,7 +301,7 @@ impl Log {
     /// Takes all that counts by `index` to the disk after a flush that failed. The log can't begin anew meanwhile. With SQLite's lock on
     /// writing (`alone`) nothing behind that counts, and zeros go there: a block that the disk lost couldn't be read again in an
     /// encrypted folder. Without it that is left to the next save.
-    pub fn again(&self, index: &Index, alone: bool) -> io::Result<()> {
+    pub(super) fn again(&self, index: &Index, alone: bool) -> io::Result<()> {
         let _one = held(&self.flushing);
         let (file, sure, high) = {
             let mut state = held(&self.state);
