@@ -111,8 +111,8 @@ class Page:
     def focus(s, box):
         at = s.page.evaluate("(box) => document.querySelector('.canvas-root').canvasInspection.pointFor(box, 'body')", box); s.page.mouse.dblclick(at["x"], at["y"]); s.page.locator("section.focus-viewport").wait_for()
     def choose(s, select, label):
-        """By the keyboard, as a person types a list's entry: the list opened, its words typed, Enter."""
-        s.click(select); s.page.keyboard.type(label, delay=15); s.page.keyboard.press("Enter"); s.page.wait_for_timeout(200)
+        """By the keyboard, as a person types a list's entry: the list opened, its words typed, Enter. Only what has a key: a × would be put in at the text cursor, wherever that is."""
+        s.click(select); s.page.keyboard.type(label.split("×")[0], delay=15); s.page.keyboard.press("Enter"); s.page.wait_for_timeout(200)
         now = select.evaluate("(e) => e.selectedOptions[0]?.textContent ?? ''")
         if not now.startswith(label):
             say(f"  typed {label!r}, and it holds {now!r}: by the arrows"); want = select.evaluate("(e, label) => [...e.options].findIndex((o) => o.textContent.startsWith(label))", label); select.focus(); s.page.keyboard.press("Home")
@@ -170,7 +170,8 @@ def listed_machines(g, p):
 def chatted(g, p):
     where = "a chat that asks to render"; g.page.goto(g.url); g.ready(); g.focus("chat"); chat = g.page.locator("section.focus-viewport .chat"); box = chat.get_by_role("textbox", name="Message"); g.click(box); g.page.keyboard.type("Render shot_1", delay=5); g.page.keyboard.press("Enter")
     asks = chat.get_by_role("group", name="It asks you"); asks.wait_for(timeout=90000); g.shot("chat-asks-here"); g.renders_here(False); g.focus("chat"); asks.wait_for(); g.shot("chat-asks"); check(f"{where}: it says no machine is up", "No machine is up. You can rent one for it." in asks.inner_text(), asks.inner_text())
-    rents(g, where, asks, "chat"); check(f"{where}: nothing is ordered", not ordered(), ordered()); g.clean(where)
+    rents(g, where, asks, "chat"); check(f"{where}: nothing is ordered", not ordered(), ordered()); check(f"{where}: nothing of it went into the message", box.inner_text().strip() == "", box.inner_text())
+    g.click(asks.get_by_role("button", name="Don't")); asks.wait_for(state="detached"); g.shot("chat-refused"); check(f"{where}: refused, nothing is ordered", not ordered(), ordered()); g.clean(where)
 
 def installed(g):
     ask = {"package": "journeys/asks", "version": "0.1.0", "path": str(d / "module.wasm"), "interface_path": str(d / "interface.json")}
