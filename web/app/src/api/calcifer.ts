@@ -4508,3 +4508,6 @@ export type WorkSay = { "say": "agree", answer: string, asked: WorkAsks, on: Arr
 
 /** Clean whole-number standard ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */
 export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:4","4:5","5:4","3:2","2:3","21:9","9:21","2:1","1:2"]
+
+/** What every run takes without its function declaring it (`tool::RUNTIME_ENVELOPE_FIELDS`). */
+export const RUNTIME_ENVELOPE_FIELDS: readonly string[] = ["profile","attention_backend","attention_kernel","lora_mode","edit_frame"]
