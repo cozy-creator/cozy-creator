@@ -831,7 +831,7 @@ impl NcclProcessRankComm {
         self.ensure_live()?;
         if self.lib.is_none() { return Err(Error::CudaUnavailable("NCCL library unavailable".into())); }
         let driver = crate::cuda_ffi::CudaDriver::load()?;
-        let mgr = varena::GpuMemoryManager::open(self.device).map_err(crate::cuda_ffi::varena_bridge::map_varena_err)?;
+        let mgr = varena::GpuMemoryManager::open(self.device).map_err(crate::cuda_ffi::map_varena_err)?;
         let free_before = mgr.raw_mem_info().ok().map(|(f, _)| f as u64);
         let ctx = driver.device_primary_ctx_retain(self.device)?;
         if ctx.is_null() {
@@ -864,7 +864,7 @@ impl NcclProcessRankComm {
             }
         };
         let (buf_bytes, stream_u64) = (self.world_size.max(256), raw_stream as usize as u64);
-        let ptr = mgr.alloc_persistent(buf_bytes, stream_u64).map_err(crate::cuda_ffi::varena_bridge::map_varena_err)?;
+        let ptr = mgr.alloc_persistent(buf_bytes, stream_u64).map_err(crate::cuda_ffi::map_varena_err)?;
         if ptr == 0 { return Err(Error::Kernel(format!("null warm_connect buffer on device {}", self.device))); }
         guard.temp_buf = Some((ptr, stream_u64));
         let res = self.as_rank_comm()

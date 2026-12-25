@@ -85,7 +85,7 @@ if [[ -n "$cozytensors_lock_bad" ]]; then
   echo "$cozytensors_lock_bad" >&2
 fi
 
-# 4. #![forbid(unsafe_code)] enforced on core safe crates and 100% of ModelPlugin crates/modules.
+# 4. #![forbid(unsafe_code)] enforced on core safe crates and every model crate/module.
 required_forbid_files=(
   crates/cozytensors/src/lib.rs
   crates/strassen-model/src/lib.rs
