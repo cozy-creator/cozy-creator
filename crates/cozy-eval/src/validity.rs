@@ -1,6 +1,5 @@
-//! Protocol stamping, lane validity enforcement, population statistics, null controls,
-//! hard failure flags, baseline-vs-candidate regression diffing, and multi-checkpoint
-//! fine-tuning/training trajectory analysis.
+//! Protocol stamping, lane validity enforcement, population statistics, hard failure flags, and
+//! baseline-vs-candidate regression diffing.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -937,7 +936,7 @@ fn count_flags(items: &[&ItemEvalScore]) -> BTreeMap<FailureFlag, usize> {
 }
 
 // ---------------------------------------------------------------------------
-// Null Controls & Quality Gate Verdicts
+// Quality Gate Verdicts
 // ---------------------------------------------------------------------------
 
 /// Four-state release/CI gate verdict.
@@ -948,8 +947,7 @@ pub enum Verdict {
     Pass,
     /// At least one hard check or regression threshold failed.
     Fail,
-    /// Cannot declare PASS due to missing evidence, cross-pod mismatch, or disregarded null-control
-    /// budgets.
+    /// Cannot declare PASS due to missing evidence or a cross-pod mismatch.
     Indeterminate,
     /// Output arm emitted blank/constant/no-signal frames; do not rank against healthy arms.
     Degenerate,
@@ -996,121 +994,18 @@ impl Default for GateThresholds {
     }
 }
 
-/// Measured zero-change (`ChangeKind::SeedOnly`) null control proving which thresholds transfer to
-/// a model family before using them to gate candidates.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct NullControlReport {
-    pub protocol_digest: String,
-    pub sample_count: usize,
-    pub vlm_overall_delta_max: Option<f64>,
-    pub face_id_delta_max: Option<f64>,
-    pub disregarded_checks: Vec<String>,
-}
-
-/// Compute a [`NullControlReport`] from two same-weight, different-seed runs.
-///
-/// Refuses unless the control protocol explicitly declares ONLY [`ChangeKind::SeedOnly`].
-pub fn measure_null_control(
-    arm_a: &[ItemEvalScore],
-    arm_b: &[ItemEvalScore],
-    protocol: &EvalProtocol,
-    max_vlm_noise_budget: f64,
-    max_face_noise_budget: f64,
-) -> Result<NullControlReport> {
-    if protocol.changes != [ChangeKind::SeedOnly] {
-        return Err(EvalError::Config(format!(
-            "null control protocol must declare exactly [ChangeKind::SeedOnly], got {:?}",
-            protocol.changes
-        )));
-    }
-    if !max_vlm_noise_budget.is_finite() || !max_face_noise_budget.is_finite() {
-        return Err(EvalError::Config(
-            "null control noise budgets must be finite".into(),
-        ));
-    }
-
-    let map_b: BTreeMap<(&str, &str), &ItemEvalScore> = arm_b
-        .iter()
-        .map(|r| ((r.model.as_str(), r.item_id.as_str()), r))
-        .collect();
-
-    let mut vlm_deltas = Vec::new();
-    let mut face_deltas = Vec::new();
-    let mut matched = 0usize;
-
-    for a in arm_a {
-        if let Some(b) = map_b.get(&(a.model.as_str(), a.item_id.as_str())) {
-            matched += 1;
-            if let (Some(va), Some(vb)) = (&a.vlm, &b.vlm) {
-                let d = (va.overall - vb.overall).abs();
-                if !d.is_finite() {
-                    return Err(EvalError::Metric(format!(
-                        "non-finite VIEScore null-control delta on {}/{}",
-                        a.model, a.item_id
-                    )));
-                }
-                vlm_deltas.push(d);
-            }
-            if let (Some(fa), Some(fb)) = (
-                a.face_id.as_ref().and_then(|f| f.similarity),
-                b.face_id.as_ref().and_then(|f| f.similarity),
-            ) {
-                let d = (fa - fb).abs();
-                if !d.is_finite() {
-                    return Err(EvalError::Metric(format!(
-                        "non-finite FaceID null-control delta on {}/{}",
-                        a.model, a.item_id
-                    )));
-                }
-                face_deltas.push(d);
-            }
-        }
-    }
-
-    let vlm_max = vlm_deltas
-        .into_iter()
-        .max_by(f64::total_cmp)
-        .map(round4);
-    let face_max = face_deltas
-        .into_iter()
-        .max_by(f64::total_cmp)
-        .map(round4);
-
-    let mut disregarded_checks = Vec::new();
-    if matched == 0 {
-        disregarded_checks.push("null_control_empty".to_owned());
-    }
-    if vlm_max.is_some_and(|d| d > max_vlm_noise_budget) {
-        disregarded_checks.push("vlm_overall".to_owned());
-    }
-    if face_max.is_some_and(|d| d > max_face_noise_budget) {
-        disregarded_checks.push("face_id".to_owned());
-    }
-
-    Ok(NullControlReport {
-        protocol_digest: protocol.canonical_digest()?,
-        sample_count: matched,
-        vlm_overall_delta_max: vlm_max,
-        face_id_delta_max: face_max,
-        disregarded_checks,
-    })
-}
-
 /// Gate evaluation summary attached to a report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GateVerdict {
     pub verdict: Verdict,
     pub reasons: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub disregarded_checks: Vec<String>,
 }
 
-/// Evaluate an aggregated set of models against [`GateThresholds`] and optional [`NullControlReport`].
+/// Evaluate an aggregated set of models against [`GateThresholds`].
 pub fn evaluate_gate(
     protocol: &EvalProtocol,
     aggregates: &BTreeMap<String, ModelAggregate>,
     thresholds: &GateThresholds,
-    null_control: Option<&NullControlReport>,
 ) -> Result<GateVerdict> {
     validate_lane_for_changes(protocol.eval_lane, &protocol.changes)?;
 
@@ -1118,13 +1013,8 @@ pub fn evaluate_gate(
         return Ok(GateVerdict {
             verdict: Verdict::Indeterminate,
             reasons: vec!["no evaluated models in report".to_owned()],
-            disregarded_checks: Vec::new(),
         });
     }
-
-    let disregarded: BTreeSet<String> = null_control
-        .map(|nc| nc.disregarded_checks.iter().cloned().collect())
-        .unwrap_or_default();
 
     let mut reasons = Vec::new();
     let mut any_degenerate = false;
@@ -1253,8 +1143,7 @@ pub fn evaluate_gate(
             ));
         }
 
-        if !disregarded.contains("vlm_overall")
-            && let Some(ref vlm_o) = agg.vlm_overall
+        if let Some(ref vlm_o) = agg.vlm_overall
             && vlm_o.mean < thresholds.min_mean_vlm_overall
         {
             any_fail = true;
@@ -1264,8 +1153,7 @@ pub fn evaluate_gate(
             ));
         }
 
-        if !disregarded.contains("face_id")
-            && let Some(ref fid) = agg.face_id
+        if let Some(ref fid) = agg.face_id
             && fid.mean < thresholds.min_face_id
         {
             any_fail = true;
@@ -1299,21 +1187,6 @@ pub fn evaluate_gate(
         }
     }
 
-    if let Some(nc) = null_control
-        && nc.sample_count == 0
-    {
-        any_indeterminate = true;
-        reasons.push("null control matched 0 paired items; verdict capped at INDETERMINATE".to_owned());
-    }
-
-    if !disregarded.is_empty() {
-        any_indeterminate = true;
-        reasons.push(format!(
-            "null control disregarded check(s) {:?}; verdict capped at INDETERMINATE",
-            disregarded
-        ));
-    }
-
     let verdict = if any_degenerate {
         Verdict::Degenerate
     } else if any_fail {
@@ -1324,11 +1197,7 @@ pub fn evaluate_gate(
         Verdict::Pass
     };
 
-    Ok(GateVerdict {
-        verdict,
-        reasons,
-        disregarded_checks: disregarded.into_iter().collect(),
-    })
+    Ok(GateVerdict { verdict, reasons })
 }
 
 // ---------------------------------------------------------------------------
@@ -1940,202 +1809,6 @@ pub fn compare_reports(
         improvements: all_improvements,
         warnings,
     })
-}
-
-// ---------------------------------------------------------------------------
-// Training & Fine-Tuning Trajectory Analysis (`EvalSeries`)
-// ---------------------------------------------------------------------------
-
-/// One checkpoint observation along a fine-tuning, LoRA, or from-scratch training run.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CheckpointPoint {
-    /// Human-readable checkpoint label (e.g. `"base"`, `"step_500"`, `"step_1000"`).
-    pub label: String,
-    /// Monotonic training step (`0` for base checkpoint).
-    pub step: u64,
-    /// Mean identity / subject preservation score (`face_id` or `subject_sim`) in `[0, 1]`.
-    pub identity_score: Option<f64>,
-    /// Mean prompt adherence (`VIEScore SC`, 0–10).
-    pub adherence_sc: Option<f64>,
-    /// Mean primary summary score (equals `adherence_sc` for VIEScore, or preset overall).
-    pub overall_o: Option<f64>,
-    /// Population pairwise diversity score in `[0, 1]` (higher = less mode collapse).
-    pub diversity_score: Option<f64>,
-    /// Number of verbatim-copy collapse flags at this checkpoint.
-    pub copy_paste_flags: usize,
-    /// Overall pass rate in `[0, 1]`.
-    pub pass_rate: f64,
-}
-
-impl CheckpointPoint {
-    /// Extract a [`CheckpointPoint`] from one [`ModelAggregate`].
-    pub fn from_aggregate(label: impl Into<String>, step: u64, agg: &ModelAggregate) -> Self {
-        let identity_score = agg
-            .face_id
-            .as_ref()
-            .or(agg.subject_sim.as_ref())
-            .map(|s| s.mean);
-        Self {
-            label: label.into(),
-            step,
-            identity_score,
-            adherence_sc: agg.vlm_sc.as_ref().map(|s| s.mean),
-            overall_o: agg.vlm_overall.as_ref().map(|s| s.mean),
-            diversity_score: agg.diversity.as_ref().map(|d| d.diversity_score),
-            copy_paste_flags: agg
-                .flag_counts
-                .get(&FailureFlag::VerbatimCopy)
-                .copied()
-                .unwrap_or(0),
-            pass_rate: agg.pass_rate,
-        }
-    }
-}
-
-/// Ordered series of checkpoints across a fine-tuning or training sweep.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EvalSeries {
-    pub series_name: String,
-    pub checkpoints: Vec<CheckpointPoint>,
-}
-
-/// Diagnostic warning emitted when a fine-tuning/training checkpoint exhibits overfitting or
-/// mode collapse.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TrajectoryAlert {
-    pub checkpoint: String,
-    pub step: u64,
-    pub kind: String,
-    pub detail: String,
-}
-
-/// Structured multi-checkpoint Pareto & overfitting analysis produced by [`analyze_trajectory`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TrajectoryReport {
-    pub series_name: String,
-    pub checkpoints: Vec<CheckpointPoint>,
-    /// Labels of checkpoints on the Pareto frontier over `(identity_score, adherence_sc)`.
-    pub pareto_frontier: Vec<String>,
-    /// Recommended best checkpoint (highest composite `overall_o` or balanced score on the Pareto
-    /// frontier without copy-paste/collapse alerts).
-    pub recommended_checkpoint: Option<String>,
-    /// Overfitting, adherence-drop, diversity-collapse, or verbatim-copy alerts.
-    pub alerts: Vec<TrajectoryAlert>,
-}
-
-/// Analyze a fine-tuning / LoRA / training checkpoint series to find Pareto-optimal checkpoints
-/// and detect overfitting or mode collapse.
-pub fn analyze_trajectory(series: &EvalSeries) -> TrajectoryReport {
-    let mut checkpoints = series.checkpoints.clone();
-    checkpoints.sort_by_key(|c| c.step);
-
-    // 1. Pareto frontier over (identity, adherence_sc)
-    let mut pareto_frontier = Vec::new();
-    for (i, a) in checkpoints.iter().enumerate() {
-        let dominated = checkpoints.iter().enumerate().any(|(j, b)| {
-            if i == j {
-                return false;
-            }
-            let a_id = a.identity_score.unwrap_or(0.0);
-            let b_id = b.identity_score.unwrap_or(0.0);
-            let a_sc = a.adherence_sc.unwrap_or(0.0);
-            let b_sc = b.adherence_sc.unwrap_or(0.0);
-
-            let ge_all = b_id >= a_id && b_sc >= a_sc;
-            let gt_any = b_id > a_id || b_sc > a_sc;
-            ge_all && gt_any
-        });
-        if !dominated {
-            pareto_frontier.push(a.label.clone());
-        }
-    }
-
-    // 2. Overfitting & mode-collapse alerts relative to step-0 / baseline checkpoint
-    let mut alerts = Vec::new();
-    if let Some(base) = checkpoints.first() {
-        for ckpt in checkpoints.iter().skip(1) {
-            // Overfitting signature: identity rises noticeably while prompt adherence (SC) drops sharply
-            if let (Some(b_id), Some(c_id), Some(b_sc), Some(c_sc)) = (
-                base.identity_score,
-                ckpt.identity_score,
-                base.adherence_sc,
-                ckpt.adherence_sc,
-            ) && (c_id - b_id) >= 0.05
-                && (b_sc - c_sc) >= 1.0
-            {
-                alerts.push(TrajectoryAlert {
-                    checkpoint: ckpt.label.clone(),
-                    step: ckpt.step,
-                    kind: "overfitting_adherence_drop".to_owned(),
-                    detail: format!(
-                        "identity rose {b_id:.3}->{c_id:.3} while prompt adherence SC dropped {b_sc:.2}->{c_sc:.2}"
-                    ),
-                });
-            }
-
-            // Mode-collapse signature: diversity drops > 35% vs baseline or below 0.12
-            if let Some(c_div) = ckpt.diversity_score {
-                let rel_drop = base
-                    .diversity_score
-                    .filter(|&b| b > 0.05)
-                    .is_some_and(|b| c_div < b * 0.65);
-                if c_div < 0.12 || rel_drop {
-                    alerts.push(TrajectoryAlert {
-                        checkpoint: ckpt.label.clone(),
-                        step: ckpt.step,
-                        kind: "mode_collapse_diversity".to_owned(),
-                        detail: format!(
-                            "diversity_score={c_div:.3} (baseline={:?})",
-                            base.diversity_score
-                        ),
-                    });
-                }
-            }
-
-            if ckpt.copy_paste_flags > base.copy_paste_flags {
-                alerts.push(TrajectoryAlert {
-                    checkpoint: ckpt.label.clone(),
-                    step: ckpt.step,
-                    kind: "verbatim_copy_regression".to_owned(),
-                    detail: format!(
-                        "copy-paste flags increased {} -> {}",
-                        base.copy_paste_flags, ckpt.copy_paste_flags
-                    ),
-                });
-            }
-        }
-    }
-
-    // 3. Pick recommended checkpoint from Pareto frontier preferring zero alerts & highest composite score
-    let alert_labels: BTreeSet<&str> = alerts.iter().map(|a| a.checkpoint.as_str()).collect();
-    let frontier_set: BTreeSet<&str> = pareto_frontier.iter().map(String::as_str).collect();
-
-    let recommended_checkpoint = checkpoints
-        .iter()
-        .filter(|c| frontier_set.contains(c.label.as_str()))
-        .max_by(|a, b| {
-            let a_clean = !alert_labels.contains(a.label.as_str()) && a.copy_paste_flags == 0;
-            let b_clean = !alert_labels.contains(b.label.as_str()) && b.copy_paste_flags == 0;
-            a_clean
-                .cmp(&b_clean)
-                .then_with(|| checkpoint_composite(a).total_cmp(&checkpoint_composite(b)))
-        })
-        .map(|c| c.label.clone());
-
-    TrajectoryReport {
-        series_name: series.series_name.clone(),
-        checkpoints,
-        pareto_frontier,
-        recommended_checkpoint,
-        alerts,
-    }
-}
-
-fn checkpoint_composite(c: &CheckpointPoint) -> f64 {
-    let o = c.overall_o.unwrap_or(0.0);
-    let id = c.identity_score.unwrap_or(0.0) * 10.0;
-    let div = c.diversity_score.unwrap_or(0.5) * 2.0;
-    o + 0.35 * id + 0.15 * div + c.pass_rate
 }
 
 fn round4(v: f64) -> f64 {

@@ -33,7 +33,7 @@ const FORBIDDEN_PROJECT_SUBSTRINGS: &[&str] = &["documents", "desktop"];
 pub struct CheckpointTarget {
     /// Output folder label (e.g. `"flux-3-klein"`, `"base"`, `"step_500"`, `"lora_v2"`).
     pub label: String,
-    /// Optional training step associated with this checkpoint (for trajectory analysis).
+    /// Optional training step of this checkpoint, kept in its run records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<u64>,
     /// Underlying Cozy CLI model specification (may include LoRA/checkpoint `--model` overrides).

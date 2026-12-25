@@ -265,7 +265,7 @@ pub enum ChangeKind {
     LoraOrFinetune,
     /// New model architecture or training from scratch.
     NewWeights,
-    /// Identical weights and config with different RNG seeds (null-control arm).
+    /// Identical weights and config with different RNG seeds.
     SeedOnly,
 }
 
@@ -274,19 +274,6 @@ impl ChangeKind {
     /// to a matched render measures divergence ("different take") rather than quality damage.
     pub fn is_trajectory_perturbing(self) -> bool {
         !matches!(self, Self::PostLatent)
-    }
-
-    /// Minimum required [`EvalLane`] for this change kind.
-    pub fn required_lane(self) -> EvalLane {
-        match self {
-            Self::PostLatent => EvalLane::PairedParity,
-            Self::LoraOrFinetune | Self::NewWeights => EvalLane::TrainingTrajectory,
-            Self::WeightQuantization
-            | Self::ActivationQuantization
-            | Self::AttentionBackend
-            | Self::SchedulerOrSteps
-            | Self::SeedOnly => EvalLane::QualityBenchmark,
-        }
     }
 }
 
@@ -833,16 +820,6 @@ impl ModelSpec {
             primary,
             notes,
         }
-    }
-
-    /// Construct a standard video model spec (`ModelModality::Video`, `.mp4` outputs, no `megapixels`).
-    pub fn video(name: impl Into<String>, target: impl Into<String>) -> Self {
-        let mut spec = Self::standard(name, target);
-        spec.modality = ModelModality::Video;
-        spec.reference_style = ReferenceStyle::FirstFrame;
-        spec.supports_edit = false;
-        spec.supports_megapixels = false;
-        spec
     }
 
     /// Canonical output file extension for this model (`"png"` or `"mp4"`).
