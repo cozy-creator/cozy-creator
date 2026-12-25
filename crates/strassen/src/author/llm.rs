@@ -362,7 +362,7 @@ pub type HostTableGatherFn = fn(&HostTableCtx<'_>) -> AuthorResult<Vec<u8>>;
 /// Generic host-resident per-token table lookup specification for [`Toks::host_table`].
 ///
 /// A step's rows are read from host storage together (e.g. via
-/// `WeightResolver::load_weight_rows_f32`, keeping multi-GB tables completely out of GPU VRAM)
+/// `WeightResolver::load_weight_rows`, keeping multi-GB tables completely out of GPU VRAM)
 /// while streaming only `[seq_len, cols]` bytes per step as a `FastGraphInput::Host` input
 /// (preserving warm CUDA-graph decode replay).
 #[derive(Clone)]
