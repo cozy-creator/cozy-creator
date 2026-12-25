@@ -2485,29 +2485,11 @@ impl LiveExecBackend {
                 .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }));
             let all_capture_safe = plan.arena.kernel_choices.iter().all(|c| c.capture_safe);
 
-            // Distributed Ulysses SP (`world_size > 1`): route through per-segment CUDA graphlets
-            // partitioned at NCCL collective boundaries (`graphlets::partition_schedule_into_segments`)
-            // so EVERY inter-attention ComputeRun gets full planner-verified `ScheduleOptPlan`
-            // fusions (Pass B fused Modulate+INT8 quant, Pass E segmented broadcast / gate_residual,
-            // SwiGLU fusion), the plan's kept receipt, and CUDA Graphlet replay (`cr-469`), while
-            // NCCL All-to-All executes cleanly between graphlets on `comm_stream`.
-            if has_distributed_ulysses {
-                let capture_enabled = allow_graph_capture && self.config.enable_cuda_graphs;
-                return self.execute_cuda_streaming_graphlets_with_bindings(
-                    graph,
-                    plan,
-                    inputs,
-                    output_bindings,
-                    build_ordered,
-                    capture_enabled,
-                );
-            }
-
             // Unified CUDA FullResident execution: route FullResident CUDA plans through the
             // exact same fused compute schedule whether CUDA graph capture is enabled or disabled
             // (eager mode or non-capture-safe prefill/verify) so eager and CUDA-graph replay
             // execute under an identical precision/fusion policy (`cr-445`).
-            if plan.residency_mode == ResidencyMode::FullResident && !has_weight_h2d {
+            if !has_distributed_ulysses && plan.residency_mode == ResidencyMode::FullResident && !has_weight_h2d {
                 let capture_enabled =
                     allow_graph_capture && self.config.enable_cuda_graphs && all_capture_safe;
                 return self.execute_cuda_graphed_with_bindings(
@@ -2520,27 +2502,20 @@ impl LiveExecBackend {
                 );
             }
 
-            if allow_graph_capture
-                && self.config.enable_cuda_graphs
-                && (has_weight_h2d
-                    || matches!(
-                        plan.residency_mode,
-                        ResidencyMode::PartialResidentPin { .. }
-                            | ResidencyMode::FullDoubleBuffered { .. }
-                            | ResidencyMode::SingleSlot
-                    ))
-            {
-                return self.execute_cuda_streaming_graphlets_with_bindings(
-                    graph,
-                    plan,
-                    inputs,
-                    output_bindings,
-                    build_ordered,
-                    true,
-                );
-            }
+            // Everything else runs part by part, between NCCL collectives and copies, with the same
+            // merges whether a part is captured or not (`cr-469`, `cr-527`).
+            let capture_enabled = allow_graph_capture && self.config.enable_cuda_graphs;
+            self.execute_cuda_streaming_graphlets_with_bindings(
+                graph,
+                plan,
+                inputs,
+                output_bindings,
+                build_ordered,
+                capture_enabled,
+            )
         }
 
+        #[cfg(not(feature = "cuda"))]
         execute_plan_inner(graph, plan, self, inputs, output_bindings, build_ordered)
     }
 
