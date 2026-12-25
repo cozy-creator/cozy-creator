@@ -62,6 +62,7 @@ jobs:
             cargo test --locked --profile rc-dev -p strassen --lib --features cuda --no-run --message-format=json | jq -r 'select(.executable != null and .profile.test)|.executable' > tests.txt
             [ "$(wc -l < tests.txt)" = 1 ]; cp "$(cat tests.txt)" "$RUNNER_TEMP/out/tests"; "$RUNNER_TEMP/out/tests" --list | grep kept_state
           fi
+          if [ "$EXTRA" = journeys ]; then cargo build --locked --profile rc-dev -p cozy-journeys --bin cozy-journeys; cp target/rc-dev/cozy-journeys "$RUNNER_TEMP/out/"; fi
           if [ "$EXTRA" = rows ]; then
             cp "$RUNNER_TEMP/cr521/few_rows.rs" crates/strassen/examples/
             cargo build --locked --profile rc-dev -p strassen --features cuda --example few_rows
