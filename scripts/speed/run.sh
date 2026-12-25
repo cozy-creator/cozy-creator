@@ -18,7 +18,7 @@ fi
 if [ -n "${PAGES:-}" ]; then
   npm install -g pnpm@11.0.0 >/dev/null 2>&1
   for one in $PAGES; do src=$RUNNER_TEMP/src-${one%%=*}; git fetch -q --depth 1 origin "${one#*=}"; git worktree add -q "$src" "${one#*=}"; # Calcifer fetches only /src/ and the like of Vite, so that's where the built files go.
-    (cd "$src/web/app" && { pnpm install --frozen-lockfile --ignore-scripts && pnpm exec tsc --noEmit -p . && pnpm exec vite build --assetsDir src; } > "$src.log" 2>&1 || { tail -40 "$src.log"; exit 1; }); done
+    (cd "$src/web/app" && { pnpm install --frozen-lockfile --ignore-scripts && pnpm exec tsc --noEmit -p . && node --test tests/*.test.mjs && pnpm exec vite build --assetsDir src; } > "$src.log" 2>&1 || { tail -40 "$src.log"; exit 1; }); done
   one=${PAGES%% *}; ln -sfn "$RUNNER_TEMP/src-${one%%=*}/web/app/dist" "$RUNNER_TEMP/page"
   (cd "$RUNNER_TEMP/src-${one%%=*}/web/app" && nohup pnpm exec vite preview --host 127.0.0.1 --port 5173 --strictPort --outDir "$RUNNER_TEMP/page" > "$W/out/vite.log" 2>&1 &)
   mkdir -p "$W/home/.cozy"; printf 'dev = true\n[calcifer]\ndevelopment_web = "127.0.0.1:5173"\n' > "$W/home/.cozy/config.toml"
