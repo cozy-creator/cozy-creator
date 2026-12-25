@@ -1392,7 +1392,7 @@ fn select_builtin_entrypoints<'a>(
     Some((primary, None))
 }
 
-/// Canonical catalog of all active servable Cozy models, projected directly from
+/// Canonical catalog of all active servable Cozy models with weight slots, projected directly from
 /// `api::builtins::all()` (`b.servable().is_ok()`).
 ///
 /// Includes every active workspace Strassen and native LLM package (`minimax-h3`, `orbit`,
@@ -1404,7 +1404,9 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
     let mut variant_specs = Vec::new();
 
     for builtin in api::builtins::all() {
-        if builtin.servable().is_err() {
+        // The suite measures individual models. An orchestration package delegates
+        // to its children and may return several artifacts with different roles.
+        if builtin.servable().is_err() || builtin.spec.slots.is_empty() {
             continue;
         }
         let iface = builtin.interface();
@@ -1470,11 +1472,11 @@ pub fn primary_text_model_names() -> Vec<String> {
 
 /// Resolve a comma-separated model selector (`"all"`, `"all-image"`, `"all-video"`, `"all-text"`,
 /// `"all-utility"`, `"all-variants"`, or `"m1,m2,..."` including `api::builtins` aliases such as
-/// `flux-3-klein`, `upscale-dat2`, `qwen-4`) against a model catalog.
+/// `flux-3-klein`, `upscale-dat2`, `relay-vsr`, `seedvr2-7b`, `qwen-4`) against a model catalog.
 ///
-/// Generative bulk selectors (`"all"`, `"all-image"`) exclude promptless image utility tools
-/// (`PromptStyle::None`, e.g. `birefnet`, `upscale-models`); select those explicitly by name/alias
-/// or via `"all-utility"`.
+/// Generative bulk selectors (`"all"`, `"all-image"`, `"all-video"`) exclude promptless utility
+/// tools (`PromptStyle::None`, e.g. `birefnet`, `upscale-models`, `relayvsr`, `seedvr2`); select
+/// those explicitly by name/alias or via `"all-utility"`.
 pub fn resolve_models(selector: &str, catalog: &[ModelSpec]) -> Result<Vec<ModelSpec>> {
     let trimmed = selector.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
@@ -1496,7 +1498,9 @@ pub fn resolve_models(selector: &str, catalog: &[ModelSpec]) -> Result<Vec<Model
     if trimmed.eq_ignore_ascii_case("all-video") || trimmed.eq_ignore_ascii_case("videos") {
         return Ok(catalog
             .iter()
-            .filter(|m| m.primary && m.modality == ModelModality::Video)
+            .filter(|m| {
+                m.primary && m.modality == ModelModality::Video && m.prompt_style != PromptStyle::None
+            })
             .cloned()
             .collect());
     }

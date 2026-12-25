@@ -121,6 +121,8 @@ impl PluginRegistry {
     pub fn default_builtin() -> Self {
         crate::ensure_builtin_llm_architectures_registered();
         let mut reg = Self::new();
+        reg.register_package(character_workflow::package())
+            .expect("character workflow entrypoints must be unique");
         reg.register_package(birefnet::package())
             .expect("built-in birefnet EntrypointPackage registration must never collide");
         reg.register_package(flux_3_klein::package())
@@ -133,6 +135,8 @@ impl PluginRegistry {
             .expect("built-in minimax_h3_image EntrypointPackage registration must never collide");
         reg.register_package(minimax_h3::p_h3_image_package())
             .expect("built-in p_h3_image EntrypointPackage registration must never collide");
+        reg.register_package(prompt_enhancer::package())
+            .expect("built-in prompt_enhancer EntrypointPackage registration must never collide");
         reg.register_package(qwen_lm::qwen3_5_package())
             .expect("built-in qwen3.5 EntrypointPackage registration must never collide");
         reg.register_package(qwen_lm::qwen3_package())
@@ -1687,6 +1691,8 @@ impl PluginHost {
         &self,
         id_or_family: &str,
         call: PreparedPluginCall,
+        invoke_inputs: &BTreeMap<String, executor_api::InputFile>,
+        spool_dir: Option<&Path>,
         run_ctx: &mut HostRunCtx<'_>,
     ) -> Result<AppOutputs> {
         let pkg = self.registry.resolve_for_application(id_or_family, &call.prepare_meta.application).ok_or_else(|| {
@@ -1731,6 +1737,18 @@ impl PluginHost {
             Arc::clone(&cancel_token),
         );
         let fallback_te = strassen_model::NullTextEncoder;
+        let staged = staged_inputs_from_invoke(invoke_inputs);
+        let mut extra_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>> = BTreeMap::new();
+        extra_resources.insert(
+            strassen_model::STAGED_INPUTS_RESOURCE_KEY.to_owned(),
+            Arc::new(staged),
+        );
+        if let Some(spool) = spool_dir {
+            extra_resources.insert(
+                strassen_model::SPOOL_DIR_RESOURCE_KEY.to_owned(),
+                Arc::new(spool.to_path_buf()),
+            );
+        }
         let mut env = InvocationEnv::new(
             Arc::clone(&engine),
             &weights,
@@ -1755,7 +1773,7 @@ impl PluginHost {
             env = env.with_wait_permit(permit);
         }
 
-        let run_res = host.run_entrypoint(
+        let run_res = host.run_entrypoint_with_resources(
             &mut env,
             self.registry.operations(),
             target_pkg,
@@ -1763,6 +1781,7 @@ impl PluginHost {
             expected_hash,
             &call.hints,
             Default::default(),
+            &extra_resources,
         );
         drop(env);
 
@@ -1949,7 +1968,8 @@ impl PluginHost {
             .build_mount_plan(&load_weights, &call.hints)
             .map_err(model_error_to_strassen)?
         else {
-            return self.execute_weightless(id_or_family, call, run_ctx);
+            let empty_inputs = BTreeMap::new();
+            return self.execute_weightless(id_or_family, call, &empty_inputs, None, run_ctx);
         };
 
         #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -2688,24 +2708,19 @@ fn populate_bound_slots_and_tokenizers(
             );
         }
     }
-    // Populate tokenizers in deterministic role priority order (`SlotRole::Primary` ->
+    // A tokenizer is the first one found in deterministic role priority order (`SlotRole::Primary` ->
     // `SlotRole::TextEncoder` -> others) rather than lexicographical `BTreeMap` slot-name order.
     let mut tok_slots: Vec<&crate::host_binding::BoundSlot<'_>> = bind
         .active_bound_slots()
         .filter(|bs| bs.tokenizers.is_some())
         .collect();
     tok_slots.sort_by_key(|bs| (bs.role.tokenizer_priority(), bs.name));
-    for bs in tok_slots {
-        if let Some(toks) = bs.tokenizers {
-            for (tok_key, tok) in toks {
-                if load_weights
-                    .resource::<strassen::internal::tokenizer::Tokenizer>(tok_key)
-                    .is_none()
-                {
-                    load_weights.insert_resource(tok_key.clone(), Arc::clone(tok));
-                }
-            }
-        }
+    let mut tokenizers: BTreeMap<&String, Vec<_>> = BTreeMap::new();
+    for (tok_key, tok) in tok_slots.iter().filter_map(|bs| bs.tokenizers).flatten() {
+        tokenizers.entry(tok_key).or_default().push(Arc::clone(tok));
+    }
+    for (tok_key, in_order) in tokenizers {
+        load_weights.insert_resource(tok_key.clone(), Arc::new(in_order));
     }
 }
 
@@ -2739,6 +2754,16 @@ fn convert_entrypoint_output(
 ) -> Result<AppOutputs> {
     if is_follower && emitted_images.is_empty() && emitted_videos.is_empty() {
         return Ok(AppOutputs::FollowerCompleted { peak_vram_bytes });
+    }
+    if !meta.named_image_outputs.is_empty() {
+        if meta.named_image_outputs.len() != emitted_images.len() || !raw_output.is_object() {
+            return Err(Error::Config("image outputs do not match the declared record".into()));
+        }
+        return Ok(AppOutputs::NamedImages {
+            images: meta.named_image_outputs.into_iter().zip(emitted_images).collect(),
+            document: raw_output,
+            peak_vram_bytes,
+        });
     }
     if !emitted_images.is_empty() {
         if meta.single_image_result && emitted_images.len() == 1 {
@@ -3903,12 +3928,23 @@ mod tests {
         let te_tok2 = Arc::new(Tokenizer::from_whitespace_vocab(&["te_second"]));
         let comp_tok2 = Arc::new(Tokenizer::from_whitespace_vocab(&["comp_second"]));
 
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lazy = |tok: Option<&Arc<Tokenizer>>| {
+            let (tok, reads) = (tok.cloned(), Arc::clone(&reads));
+            Arc::new(strassen_model::LazyResource::new(move || {
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tok.clone()
+            }))
+        };
         let comp_toks = BTreeMap::from([
-            ("tokenizer".to_owned(), Arc::clone(&comp_tok)),
-            ("tokenizer_2".to_owned(), Arc::clone(&comp_tok2)),
+            ("tokenizer".to_owned(), lazy(Some(&comp_tok))),
+            ("tokenizer_2".to_owned(), lazy(Some(&comp_tok2))),
         ]);
-        let primary_toks = BTreeMap::from([("tokenizer".to_owned(), Arc::clone(&primary_tok))]);
-        let te_toks = BTreeMap::from([("tokenizer_2".to_owned(), Arc::clone(&te_tok2))]);
+        let primary_toks = BTreeMap::from([
+            ("tokenizer".to_owned(), lazy(Some(&primary_tok))),
+            ("tokenizer_2".to_owned(), lazy(None)),
+        ]);
+        let te_toks = BTreeMap::from([("tokenizer_2".to_owned(), lazy(Some(&te_tok2)))]);
 
         let mut comp_slot = crate::host_binding::BoundSlot::new(
             "a_companion",
@@ -3950,6 +3986,8 @@ mod tests {
 
         let mut load_weights = strassen_model::WeightSlots::new();
         populate_bound_slots_and_tokenizers(&mut load_weights, &bind, &ck);
+        let read = || reads.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(read(), 0, "a tokenizer is read once a model asks for it");
 
         // Pass 2 must NOT re-inject explicitly unbound `vae_encoder`, while keeping bound `audio_vae`.
         assert!(
@@ -3976,6 +4014,40 @@ mod tests {
         assert!(
             Arc::ptr_eq(&selected_tok2, &te_tok2),
             "SlotRole::TextEncoder tokenizer_2 must beat lexicographically earlier Companion slot"
+        );
+        load_weights.resource::<Tokenizer>("tokenizer_2");
+        assert_eq!(
+            read(),
+            4,
+            "one that's read is kept, a slot that had none is asked again"
+        );
+    }
+
+    #[test]
+    fn prompt_enhancer_is_registered_weightless_and_matches_llm_child_schema_hashes() {
+        let reg = PluginRegistry::default_builtin();
+        let pkg = reg
+            .resolve("_/prompt-enhancer")
+            .expect("_/prompt-enhancer must be registered in PluginRegistry::default_builtin()");
+        assert!(pkg.is_weightless(), "_/prompt-enhancer must be weightless (0 GPU lease)");
+        assert_eq!(pkg.spec().slots.len(), 0);
+        let ep = pkg.spec().entrypoint("enhance").unwrap();
+        assert_eq!(ep.accelerator, Some(false));
+        assert!(ep.ephemeral);
+        assert!(ep.no_enhance);
+        let caps = pkg.spec().entrypoint_capabilities("enhance");
+        assert!(caps.ephemeral_outputs);
+        assert!(caps.is_interactive());
+
+        // Child schema hashes computed by prompt-enhancer MUST match qwen_lm's exact registered
+        // Operation schema hashes bit-for-bit so Engine::calls schema verification never drifts.
+        assert_eq!(
+            prompt_enhancer::qwen4_ask_schema_hash(),
+            qwen_lm::qwen4_ops::ASK.schema_hash()
+        );
+        assert_eq!(
+            prompt_enhancer::qwen3_5_ask_schema_hash(),
+            qwen_lm::qwen3_5_ops::ASK.schema_hash()
         );
     }
 }

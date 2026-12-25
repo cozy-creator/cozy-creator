@@ -2392,6 +2392,33 @@ impl Journal {
             .map_err(db_error)
     }
 
+    /// Lists `(lease_id, actor)` rows whose lease id starts with `prefix` in the active scope.
+    pub(crate) fn list_artifact_leases_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> io::Result<Vec<(String, String)>> {
+        if let Some(scope) = crate::private_io::current() {
+            return crate::project_objects::on(&scope, |project| {
+                crate::project_objects::list_leases_by_prefix(project, prefix)
+            });
+        }
+        let mut stmt = self
+            .connection
+            .prepare("SELECT id, actor FROM artifact_leases")
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(db_error)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, actor) = row.map_err(db_error)?;
+            if id.starts_with(prefix) {
+                out.push((id, actor));
+            }
+        }
+        Ok(out)
+    }
+
     /// Extends an unexpired lease `id` owned by `actor` to `expires_at_ms`.
     pub(crate) fn extend_artifact_lease(
         &mut self,
@@ -4390,6 +4417,9 @@ impl PendingCompletion {
         // Re-read groups as well: a member born after custody was recorded may outlive its
         // leader. Unknown identities never count as exit proof.
         for birth in &self.processes {
+            if Birth::own().is_ok_and(|own| own == *birth) {
+                continue;
+            }
             if !birth.ended()? {
                 return Ok(false);
             }
@@ -4866,5 +4896,76 @@ mod tests {
         let times_uncapped = journal.run_times(&fn_key, 5, 0).unwrap();
         assert_eq!(times_uncapped.len(), 1);
         assert_eq!(times_uncapped[0].ms, 12_000.0);
+    }
+
+    #[test]
+    fn is_ephemeral_execution_covers_vlm_official_rewriters_and_prompt_enhancer() {
+        let exec_of = |package: &str, entrypoint: &str| Execution {
+            id: "1".into(),
+            idempotency_key: "k".into(),
+            invocation: Invocation {
+                package: package.into(),
+                entrypoint: entrypoint.into(),
+                ..Invocation::default()
+            },
+            submission: None,
+            state: State::Completed,
+            revision: 1,
+            accepted_at_ms: 0,
+            finished_at_ms: 0,
+            acceptance_boot_id: String::new(),
+            revision_ceiling: 1,
+            attempt: 1,
+            waiting_reason: None,
+            waiting: None,
+            place: None,
+            process: None,
+            cancel_actor: None,
+            canceled_before_acceptance: false,
+            completed_units: 0,
+            progress: None,
+            progress_at_ms: 0,
+            running_revision: 1,
+            starting_at_ms: 0,
+            started_at_ms: 0,
+            executed_ms: 0,
+            width: 1,
+            fetched: None,
+            needs: None,
+            size: None,
+            executor: None,
+            result: None,
+            pending_completion: None,
+            failure: None,
+            memo: CallMemo::default(),
+        };
+
+        for (pkg, ep) in [
+            ("_/prompt-enhancer", "enhance"),
+            ("prompt-enhancer@0.1.0", "enhance"),
+            ("_/qwen3.5", "ask"),
+            ("qwen3.5@0.2.0", "ask"),
+            ("_/qwen3.5", "caption"),
+            ("_/qwen4", "ask"),
+            ("_/qwen3", "caption"),
+            ("_/flux.3-klein", "quantize"),
+        ] {
+            assert!(
+                is_ephemeral_execution(&exec_of(pkg, ep)),
+                "expected {pkg}/{ep} to be ephemeral"
+            );
+        }
+
+        for (pkg, ep) in [
+            ("_/flux.3-klein", "image"),
+            ("_/minimax-h3-image", "generate"),
+            ("_/qwen4", "write"),
+            ("_/qwen3.5", "write"),
+        ] {
+            assert!(
+                !is_ephemeral_execution(&exec_of(pkg, ep)),
+                "expected {pkg}/{ep} NOT to be ephemeral"
+            );
+        }
     }
 }

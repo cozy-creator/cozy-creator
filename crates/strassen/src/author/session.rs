@@ -1763,21 +1763,38 @@ impl AuthorSession {
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         allow_graph_capture: bool,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
-        self.execute_bound_with_parent(graph, inputs, output_bindings, allow_graph_capture, None)
+        self.execute_bound_with_parent(
+            graph,
+            inputs,
+            output_bindings,
+            allow_graph_capture,
+            None,
+            None,
+        )
     }
 
+    /// `next` is how many tokens the run after this one reads, which attend to these too: the plans
+    /// for that are built while the GPU computes, so that it doesn't wait for them.
     pub(super) fn execute_bound_with_parent(
         &mut self,
         graph: &OpGraph,
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         allow_graph_capture: bool,
+        next: Option<usize>,
         parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
-        let attentions = match self.plan_cache.entries.contains_key(&self.executable_key(graph)) {
+        let planned = self.plan_cache.entries.contains_key(&self.executable_key(graph));
+        let mut attentions = match planned && next.is_none() {
             true => BTreeSet::new(),
-            false => cached_attentions(graph, inputs),
+            false => cached_attentions(graph, inputs, None),
         };
+        let ahead = next.map(|_| cached_attentions(graph, inputs, next)).unwrap_or_default();
+        #[cfg(test)]
+        crate::exec::cuda_backend::attention::ASKED.with_borrow_mut(|asked| {
+            asked.push([cached_attentions(graph, inputs, None), ahead.clone()]);
+        });
+        attentions.extend(ahead);
         if attentions.is_empty() {
             return self.plan_and_execute(graph, inputs, output_bindings, allow_graph_capture, parent);
         }

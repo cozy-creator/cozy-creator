@@ -1099,6 +1099,13 @@ fn extract_text_output(show_val: Option<&Value>, export_dir: &Path) -> Option<St
                 }
             }
         }
+        for ptr in ["/result/prompt", "/output/prompt"] {
+            if let Some(s) = val.pointer(ptr).and_then(Value::as_str)
+                && !s.trim().is_empty()
+            {
+                return Some(s.to_owned());
+            }
+        }
     }
     let entries = fs::read_dir(export_dir).ok()?;
     let mut files: Vec<PathBuf> = entries
@@ -2707,8 +2714,17 @@ esac
             expected_outputs: Vec::new(),
         };
 
+        let expected_servable: Vec<String> = api::builtins::all()
+            .iter()
+            .filter(|b| b.servable().is_ok() && !b.spec.slots.is_empty())
+            .map(api::builtins::BuiltinPackage::shown)
+            .collect();
         let specs = default_model_specs();
-        assert_eq!(specs.len(), api::builtins::all().iter().filter(|b| b.servable().is_ok()).count());
+        let spec_ids: Vec<String> = specs.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(
+            spec_ids, expected_servable,
+            "default_model_specs must match active servable model packages 1-to-1"
+        );
 
         for spec in specs {
             // 1. Every declared target (`cozy_target` and optional `cozy_edit_target`) must map
@@ -2741,8 +2757,10 @@ esac
                         spec.id
                     ),
                     "text" => assert!(
-                        res_fields.contains(&"text") || res_fields.contains(&"texts"),
-                        "text model `{}` target `{target}` missing `text`/`texts` result field: {res_fields:?}",
+                        res_fields.contains(&"text")
+                            || res_fields.contains(&"texts")
+                            || res_fields.contains(&"prompt"),
+                        "text model `{}` target `{target}` missing `text`/`texts`/`prompt` result field: {res_fields:?}",
                         spec.id
                     ),
                     other => panic!("unexpected media_kind `{other}` on model `{}`", spec.id),
@@ -3123,6 +3141,41 @@ esac
         let upscale_payload = build_cozy_bench_payload(&upscale, edit, "");
         assert_eq!(upscale_payload, json!({ "image": edit.ref_paths[0] }));
 
+        // Promptless video restoration utilities (`relayvsr`, `seedvr2`) resolve via aliases and
+        // emit `video` without `prompt`.
+        let vsr_case = PromptCase {
+            id: "vsr".to_owned(),
+            title: "Video Upscale".to_owned(),
+            category: "video".to_owned(),
+            media_kind: "video".to_owned(),
+            prompt: String::new(),
+            cozy_prompt: None,
+            ref_paths: vec!["/tmp/synthetic_video.mp4".to_owned()],
+            ref_roles: Vec::new(),
+            seed: 42,
+            width: None,
+            height: None,
+            aspect_ratio: Some("16:9".to_owned()),
+            duration_s: None,
+            expect_audio: false,
+            is_human: false,
+            expect_scene_change: false,
+            expected_text: Vec::new(),
+            expected_outputs: Vec::new(),
+        };
+        for (alias, canonical, expected_target) in [
+            ("relay-vsr", "relayvsr", "relayvsr/upscale"),
+            ("seedvr2-7b", "seedvr2", "seedvr2/upscale"),
+        ] {
+            let vsr = find_model_spec(alias).unwrap();
+            assert_eq!(vsr.id, canonical);
+            assert_eq!(vsr.cozy_target, expected_target);
+            assert!(!vsr.supports_qwen4_pe);
+            let vsr_payload = build_cozy_bench_payload(&vsr, &vsr_case, "");
+            assert_eq!(vsr_payload["video"], json!("/tmp/synthetic_video.mp4"));
+            assert!(vsr_payload.get("prompt").is_none());
+        }
+
         // 5. Active LLM models (`qwen3`, `qwen3.5`, `qwen4`) resolve and emit valid `ask` payloads
         //    for both text-only and image-bearing cases (`images`, never `references`).
         for llm_id in ["qwen3", "qwen3.5", "qwen4", "qwen-4"] {
@@ -3166,7 +3219,8 @@ esac
         let qwen_huge = build_cozy_bench_payload(&qwen, &huge_case, &huge_case.prompt);
         assert_eq!(qwen_huge["megapixels"], json!(4.0));
 
-        // 8. Text receipt output extraction handles `result.texts`, `result.text`, and export files.
+        // 8. Text receipt output extraction handles `result.texts`, `result.text`, `result.prompt`,
+        //    and export files without mistaking echoed top-level input `prompt` for output.
         let tmp_txt = tempfile::tempdir().unwrap();
         assert_eq!(
             extract_text_output(Some(&json!({"result": {"texts": ["hello", "world"]}})), tmp_txt.path()).as_deref(),
@@ -3175,6 +3229,26 @@ esac
         assert_eq!(
             extract_text_output(Some(&json!({"result": {"text": "answer"}})), tmp_txt.path()).as_deref(),
             Some("answer")
+        );
+        assert_eq!(
+            extract_text_output(
+                Some(&json!({"prompt": "input", "result": {"texts": ["answer"]}})),
+                tmp_txt.path()
+            )
+            .as_deref(),
+            Some("answer")
+        );
+        assert_eq!(
+            extract_text_output(
+                Some(&json!({"result": {"prompt": "enhanced prompt"}})),
+                tmp_txt.path()
+            )
+            .as_deref(),
+            Some("enhanced prompt")
+        );
+        assert!(
+            extract_text_output(Some(&json!({"prompt": "input"})), tmp_txt.path()).is_none(),
+            "bare top-level echoed input prompt must not be treated as text output"
         );
         assert!(extract_text_output(None, tmp_txt.path()).is_none());
 

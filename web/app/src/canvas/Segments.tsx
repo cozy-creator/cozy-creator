@@ -201,7 +201,6 @@ export function LeadIn({ name, view }: { name: string; view: NodeRecord }) {
   const total = durationField ? Number(store.valueOf(name, durationField.field) ?? durationField.default) || 0 : 0
   const gone = version?.latents && held && !held.has(version.latents) ? version.latents : null
   const keptSeconds = going.out_frame / fps
-  const newSeconds = own ? Math.max(0, total - keptSeconds) : Math.max(0, total)
   return (
     <div className="lead-in canvas-control" role="group" aria-label="Continues a video">
       <span className="lead-in-frame" style={{ aspectRatio: file.width && file.height ? file.width / file.height : 16 / 9 }}>
@@ -209,7 +208,7 @@ export function LeadIn({ name, view }: { name: string; view: NodeRecord }) {
       </span>
       <span className="lead-in-words">
         <b>{words}</b>
-        <span className="lead-in-line" style={{ "--kept": keptSeconds, "--new": newSeconds || 1 } as CSSProperties} aria-hidden>
+        <span className="lead-in-line" style={{ "--kept": keptSeconds, "--new": total || 1 } as CSSProperties} aria-hidden>
           <span className="kept" />
           <span className="new" />
         </span>

@@ -25,11 +25,6 @@ pub mod hub;
 pub mod project;
 pub use crate::machine::{GpuReading, GpuUse, HeldAnswer, HeldObject, HeldRequest, RemoveModel, RemovedModel};
 pub use crate::node_status::{NODE_PROTOCOL_VERSION, NodePhase, NodeStatus, PeerTier, node_cap};
-pub use crate::workflow::{
-    MAX_WORKFLOW_WASM_BYTES, WASM_MAGIC, WorkflowEvent, WorkflowEventKind, WorkflowList,
-    WorkflowOutput, WorkflowRequest, WorkflowState, WorkflowStatus, decode_workflow_wasm,
-    validate_wasm_workflow_bytes, validate_workflow_id,
-};
 pub mod report;
 pub mod render_plan;
 pub mod node;
@@ -237,6 +232,9 @@ pub struct RunRequest {
     /// Keep all outputs of this run on its executing machine without downloading them locally (`--stays`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stays: bool,
+    /// Prompt enhancer choice (`"auto"`, `"native"`, `"official"`, `"qwen4"`, `"off"`, or `<org>/<pkg>/<fn>`; Owner decision 2026-12-24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewriter: Option<String>,
     /// Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,

@@ -644,7 +644,7 @@ fn control_metric_rejects_nan_and_inf() {
 }
 
 // ============================================================================
-// Control 7: `dma-repro.sh` — `PinnedDmaConfig` bounds & private `DmaRingCore`
+// Control 7: `dma-repro.sh` — `PinnedDmaConfig` bounds
 // ============================================================================
 
 #[test]

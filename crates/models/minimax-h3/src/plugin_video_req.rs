@@ -11,7 +11,7 @@
 #![deny(clippy::rest_pat_in_fully_bound_structs)]
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cozy_model_catalog::models::minimax_h3::{
     EditInput, Fl2vaSegmentInput, GenerateInput, Ref2vaSegmentInput, RegenerateShotInput,
@@ -29,7 +29,7 @@ use strassen_model::{
 };
 use tensorfs::sha256::hex_digest;
 
-use crate::continuation::{Carry, RETAKE_PREFIX_FRAMES};
+use crate::continuation::{AVContext, Carry, RETAKE_PREFIX_FRAMES};
 use crate::orbit::{
     ORBIT_GENERATED_FRAMES, ORBIT_LOOP_FRAMES, ORBIT_LORA_REF, OrbitLoopMode,
     OrbitOrchestrationPlan, orbit_metadata_json, plan_orbit_turn,
@@ -118,14 +118,6 @@ pub enum MediaSource {
         height: u32,
         rgb: Vec<u8>,
     },
-    InlineVideo {
-        width: u32,
-        height: u32,
-        rgb_frames: Vec<u8>,
-        num_frames: usize,
-        fps: f64,
-        audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
-    },
     InlineAudio {
         left: Vec<f32>,
         right: Vec<f32>,
@@ -162,9 +154,6 @@ impl MediaSource {
 
     pub fn probe_video_dimensions(&self) -> Option<(u32, u32)> {
         match self {
-            Self::InlineVideo { width, height, .. } => {
-                (*width > 0 && *height > 0).then_some((*width, *height))
-            }
             Self::Staged(path) => Mp4Reader::probe(path)
                 .ok()
                 .and_then(|p| (p.width > 0 && p.height > 0).then_some((p.width, p.height))),
@@ -172,15 +161,17 @@ impl MediaSource {
         }
     }
 
-    /// Probe video total frame count on H3's 24 fps presentation clock.
-    pub fn probe_video_24fps_frame_count(&self) -> Option<(usize, bool)> {
-        match self {
-            Self::InlineVideo {
-                num_frames, fps, ..
-            } => resample_frame_count_at_fps(*num_frames, *fps, H3_FPS),
-            Self::Staged(path) => Mp4Reader::probe(path).ok()?.frame_count_at_fps(H3_FPS),
-            _ => None,
-        }
+    /// A video's frames and its frame rate.
+    fn video_frames(&self) -> Option<(usize, f64)> {
+        let Self::Staged(path) = self else { return None };
+        let frames = Mp4Reader::video_frame_times(path).ok()?.len();
+        Some((frames, Mp4Reader::probe(path).ok()?.fps())).filter(|(frames, fps)| *frames > 0 && *fps > 0.0)
+    }
+
+    /// A video's frames on H3's 24 fps clock.
+    pub fn video_frames_at_24fps(&self) -> Option<usize> {
+        let (frames, fps) = self.video_frames()?;
+        resample_frame_count_at_fps(frames, fps, H3_FPS)
     }
 }
 
@@ -208,10 +199,46 @@ pub struct RetakeRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PickupRequest {
     pub take_video: Option<MediaSource>,
-    pub latents: Option<MediaSource>,
-    pub own: bool,
-    pub out_frame: u32,
+    /// Where the new part starts, on the take's clock.
+    pub start_s: f64,
     pub carry_frames: u32,
+    /// Whether the result is the take up to there and the new part, or the new part alone.
+    pub joined: bool,
+}
+
+impl PickupRequest {
+    /// A pickup at `out_frame`, counted in the take's own frames, and what it carries in. `latents` are the
+    /// take's end, so a pickup before it goes on from the video's own frames there.
+    fn new(
+        take_video: Option<MediaSource>,
+        latents: Option<MediaSource>,
+        out_frame: u32,
+        carry: Carry,
+        joined: bool,
+    ) -> ModelResult<(Self, Option<ContinuationRequest>)> {
+        let mut carry_frames = carry.frames;
+        let (frames, fps) = (take_video.as_ref())
+            .and_then(MediaSource::video_frames)
+            .unwrap_or((out_frame as usize, f64::from(H3_FPS)));
+        let continuation = latents.filter(|_| out_frame as usize >= frames).map(|source| {
+            ContinuationRequest { source, carry_frames, carry_audio: carry.audio }
+        });
+        if let Some(ContinuationRequest { source: MediaSource::Staged(path), .. }) = &continuation {
+            let bytes = std::fs::read(path).map_err(|e| {
+                ModelError::InvalidInput(format!("couldn't read the take's latents: {e}"))
+            })?;
+            carry_frames = AVContext::decode_safetensors(&bytes)
+                .map_err(|e| ModelError::InvalidInput(e.to_string()))?
+                .carry()
+                .head_frames();
+        }
+        let start_s = (out_frame as usize).min(frames) as f64 / fps;
+        if start_s * f64::from(H3_FPS) < 1.0 {
+            return Err(ModelError::InvalidInput(format!("a pickup at frame {out_frame} has nothing to go on from")));
+        }
+        let joined = joined && take_video.is_some();
+        Ok((Self { take_video, start_s, carry_frames, joined }, continuation))
+    }
 }
 
 /// Normalized, validated MiniMax-H3 video+audio generation request.
@@ -247,8 +274,7 @@ pub struct MinimaxH3Request {
 }
 
 pub(crate) fn resolve_plate_default_frames(guide_video: Option<&MediaSource>) -> (u32, u32) {
-    if let Some((probed_frames, _exact)) =
-        guide_video.and_then(MediaSource::probe_video_24fps_frame_count)
+    if let Some(probed_frames) = guide_video.and_then(MediaSource::video_frames_at_24fps)
         && let Ok(probed_u32) = u32::try_from(probed_frames)
         && probed_u32 > 0
     {
@@ -861,6 +887,15 @@ fn carry_frames_or_default(n: i64) -> u32 {
     if n > 0 { n as u32 } else { 22 }
 }
 
+/// Frames to sample for a pickup of `duration_s`: the ones it carries in, and that long after them to the nearest
+/// chunk, as many as H3 samples at once.
+fn pickup_sample_frames(duration_s: f64, carry_frames: u32) -> u32 {
+    let chunk = f64::from(H3_FRAMES_PER_CHUNK);
+    let chunks = (duration_s * f64::from(H3_FPS) / chunk).round() as u32;
+    let most = (H3_MAX_FRAMES - carry_frames) / H3_FRAMES_PER_CHUNK;
+    carry_frames + chunks.min(most) * H3_FRAMES_PER_CHUNK
+}
+
 /// Build a prepared [`MinimaxH3PreparedRequest`] from a typed [`GenerateInput`].
 pub fn prepare_generate_request(
     input: &GenerateInput,
@@ -872,30 +907,23 @@ pub fn prepare_generate_request(
         ModelError::InvalidInput(format!("invalid `carried_frames`: {}", input.carried_frames))
     })?;
     let mut continuation = None;
-    let pickup = if let Some(ref p) = input.pickup {
-        Carry::new(carry_frames, true)
+    let mut pickup = None;
+    let mut pickup_frames = None;
+    if let Some(ref p) = input.pickup {
+        let carry = Carry::new(carry_frames, true)
             .map_err(|e| ModelError::InvalidInput(format!("invalid pickup carry_frames: {e}")))?;
-        let take_video = MediaSource::from_opt_staged("pickup.take.file", p.take.video.as_ref());
-        let latents = MediaSource::from_opt_staged("pickup.take.latents", p.take.latents.as_ref());
-        if let Some(ref lat) = latents {
-            continuation = Some(ContinuationRequest {
-                source: lat.clone(),
-                carry_frames,
-                carry_audio: true,
-            });
-        }
-        Some(PickupRequest {
-            take_video,
-            latents,
-            own: p.take.own,
-            out_frame: p.out_frame,
-            carry_frames,
-        })
-    } else {
-        None
-    };
+        let (asked, carried) = PickupRequest::new(
+            MediaSource::from_opt_staged("pickup.take.file", p.take.video.as_ref()),
+            MediaSource::from_opt_staged("pickup.take.latents", p.take.latents.as_ref()),
+            p.out_frame,
+            carry,
+            true,
+        )?;
+        pickup_frames = Some(pickup_sample_frames(input.duration_s, asked.carry_frames));
+        (pickup, continuation) = (Some(asked), carried);
+    }
 
-    let req = build_standard_h3_request(StandardH3Plan {
+    let mut req = build_standard_h3_request(StandardH3Plan {
         prompt: input.prompt.text.clone(),
         parsed_refs,
         bound_count,
@@ -903,6 +931,7 @@ pub fn prepare_generate_request(
         last_frame: MediaSource::from_opt_staged("last_frame", input.last_frame.as_ref()),
         continuation,
         pickup,
+        explicit_frames: pickup_frames,
         explicit_duration_s: Some(input.duration_s),
         aspect_ratio: input.aspect_ratio.clone(),
         dim_overrides,
@@ -913,6 +942,19 @@ pub fn prepare_generate_request(
         successor_carry_frames: carry_frames,
         ..Default::default()
     })?;
+    if let Some((pickup, sampled)) = req.pickup.as_ref().zip(pickup_frames) {
+        let new_s = f64::from(sampled - pickup.carry_frames) / f64::from(H3_FPS);
+        if new_s + 0.5 < input.duration_s {
+            req.warnings.push(format!(
+                "H3 samples the {} frames a pickup goes on from too, {H3_MAX_FRAMES} in all, so the new part is \
+                 {new_s:.1} s, not {} s",
+                pickup.carry_frames, input.duration_s
+            ));
+        }
+        if !pickup.joined {
+            req.warnings.push("the take came without its video, so this is the new part alone".into());
+        }
+    }
     Ok(MinimaxH3PreparedRequest::Standard(Box::new(req)))
 }
 
@@ -1071,28 +1113,20 @@ pub fn prepare_ref2va_segment_request(
             })
         })
         .transpose()?;
-    let pickup = if let Some(ref held) = input.held {
-        let take_video = Some(MediaSource::from_staged_media("held.video", &held.video));
-        let latents = MediaSource::from_opt_staged("held.latents", held.latents.as_ref());
-        if continuation.is_none()
-            && let Some(ref lat) = latents
-        {
-            continuation = Some(ContinuationRequest {
-                source: lat.clone(),
-                carry_frames: carry_in,
-                carry_audio: input.context_audio,
-            });
-        }
-        Some(PickupRequest {
-            take_video,
-            latents,
-            own: false,
-            out_frame: held.at.max(1) as u32,
-            carry_frames: carry_in,
-        })
-    } else {
-        None
-    };
+    let mut pickup = None;
+    if let Some(ref held) = input.held {
+        let carry = Carry::new(carry_in, input.context_audio)
+            .map_err(|e| ModelError::InvalidInput(format!("invalid held carry: {e}")))?;
+        let (asked, carried) = PickupRequest::new(
+            Some(MediaSource::from_staged_media("held.video", &held.video)),
+            MediaSource::from_opt_staged("held.latents", held.latents.as_ref()),
+            held.at.max(1) as u32,
+            carry,
+            false,
+        )?;
+        pickup = Some(asked);
+        continuation = continuation.or(carried);
+    }
 
     let bound_count = parsed_refs.len();
     let req = build_standard_h3_request(StandardH3Plan {
@@ -1249,7 +1283,7 @@ impl MinimaxH3Request {
         hints.set_feature("has_continuation", self.continuation.is_some());
         hints.set_feature("has_pickup", self.pickup.is_some());
         if let Some(ref pick) = self.pickup {
-            hints.set_feature("pickup_out_frame", pick.out_frame);
+            hints.set_feature("pickup_start_s", pick.start_s);
         }
         hints.set_feature("has_retake", self.retake.is_some());
         if let Some(mode) = self.plate {
@@ -1269,13 +1303,22 @@ impl MinimaxH3Request {
         }
     }
 
-    pub fn refresh_canvas_from_media(&mut self) {
-        let holder = self
-            .pickup
-            .as_ref()
-            .and_then(|p| p.take_video.as_ref())
+    /// The take a pickup goes on from, or the video a retake is of.
+    fn take(&self) -> Option<&MediaSource> {
+        (self.pickup.as_ref().and_then(|p| p.take_video.as_ref()))
             .or_else(|| self.retake.as_ref().and_then(|r| r.source_video.as_ref()))
-            .or(self.guide_video.as_ref());
+    }
+
+    /// The file the new part is put into.
+    pub(crate) fn spliced_into(&self) -> Option<&Path> {
+        match self.take()? {
+            MediaSource::Staged(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    pub fn refresh_canvas_from_media(&mut self) {
+        let holder = self.take().or(self.guide_video.as_ref());
         if let Some((vw, vh)) = holder.and_then(MediaSource::probe_video_dimensions)
             && let Some((w, h)) = resolve_canvas_from_media_dims(vw, vh)
         {
@@ -1483,12 +1526,6 @@ impl MinimaxH3UpscaleRequest {
             MediaSource::PlateOpening => "plate opening".to_owned(),
             MediaSource::Ref { value, .. } => value.clone(),
             MediaSource::Staged(p) => p.to_string_lossy().into_owned(),
-            MediaSource::InlineVideo {
-                width,
-                height,
-                num_frames,
-                ..
-            } => format!("inline:{width}x{height}x{num_frames}"),
             MediaSource::InlineBytes(b) => hex_digest(b),
             MediaSource::InlineRgb { width, height, .. } => format!("rgb:{width}x{height}"),
             MediaSource::InlineAudio {
@@ -1716,8 +1753,11 @@ impl MinimaxH3PreparedRequest {
 mod tests {
     use cozy_plugin_spec::ModelInputs as _;
     use serde_json::json;
+    use strassen_media::mux::{Mp4StreamWriter, Mp4StreamWriterConfig};
+    use strassen_media::rational::Rational;
 
     use super::*;
+    use crate::continuation::AVContextVideo;
 
     #[test]
     fn generate_edit_image_uses_partially_preserved_while_donors_stay_fully_preserved() {
@@ -1760,6 +1800,62 @@ mod tests {
         assert!(p.contains(&format!("<Person2>: {}", h3_story::KEEP_LOOK_RETENTION)));
         assert!(p.contains("[reference generation]"));
         assert!(!p.contains("[video editing"));
+    }
+
+    #[test]
+    fn a_pickup_counts_in_its_takes_own_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        // Three seconds at 30 fps: 90 frames, or 72 of H3's.
+        let (take, latents) = (dir.path().join("take.mp4"), dir.path().join("context.safetensors"));
+        let mut writer = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&take, 64, 64).with_silent().with_fps(30),
+        )
+        .unwrap();
+        writer.push_rgb8_chunk(&vec![90; 64 * 64 * 3 * 90], 90).unwrap();
+        writer.finish().unwrap();
+        let context = AVContext::new(
+            Some(AVContextVideo { shape: [1, 24, 12, 2, 2], data: vec![0.0; 24 * 12 * 4] }),
+            None,
+            Rational::from_int(0),
+            r#"{"model_manifest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+        )
+        .unwrap();
+        let held = context.carry().frames;
+        assert_ne!(held, RETAKE_PREFIX_FRAMES);
+        std::fs::write(&latents, context.encode_safetensors().unwrap()).unwrap();
+        let pickup = |take: &PathBuf, out_frame| {
+            let carry = Carry::new(RETAKE_PREFIX_FRAMES, true).unwrap();
+            let staged = |path: &PathBuf| Some(MediaSource::Staged(path.clone()));
+            PickupRequest::new(staged(take), staged(&latents), out_frame, carry, true).unwrap()
+        };
+
+        let (at_the_end, context) = pickup(&take, 90);
+        assert!(context.is_some());
+        assert_eq!((at_the_end.start_s, at_the_end.carry_frames), (3.0, held));
+        // H3's own count of them is not their end: the saved latents belong 0.6 s later.
+        let (inside, context) = pickup(&take, 72);
+        assert_eq!(context, None);
+        assert_eq!((inside.start_s, inside.carry_frames), (2.4, RETAKE_PREFIX_FRAMES));
+
+        // Played at 30 fps, then at 15: Calcifer counts it at its average rate, some 20 a second.
+        let phone = dir.path().join("phone.mp4");
+        let slower = "settb=1/90000,setpts='if(lt(N,45),N/30,1.5+(N-45)/15)/TB'";
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"]).arg(&take)
+            .args(["-vf", slower, "-fps_mode", "passthrough", "-enc_time_base", "1:90000", "-c:v", "libx264"])
+            .arg(&phone).status().unwrap();
+        assert!(made.success());
+        let counted = (3.0 * Mp4Reader::probe(&phone).unwrap().fps()).round() as u32;
+        let (inside, _) = pickup(&phone, counted);
+        assert!(counted < 65 && (inside.start_s - 3.0).abs() < 0.03, "frame {counted} is at {}", inside.start_s);
+    }
+
+    #[test]
+    fn a_pickup_samples_its_carried_frames_on_top_of_its_length() {
+        for (seconds, carried, sampled) in [(5.0, 22, 141), (10.0, 22, 260), (10.0, 39, 277), (15.0, 22, 362), (15.0, 56, 362)] {
+            assert_eq!(pickup_sample_frames(seconds, carried), sampled);
+            assert_eq!(sampled % H3_FRAMES_PER_CHUNK, 5);
+        }
     }
 
     #[test]

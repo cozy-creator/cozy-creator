@@ -280,7 +280,7 @@ fn context(
         &[expanded.as_str()],
         tags,
         true,
-    );
+    )?;
     let images: Vec<_> = image_targets.iter().map(|(sha, _)| sha).collect();
     let expert = public_model
         .as_deref()

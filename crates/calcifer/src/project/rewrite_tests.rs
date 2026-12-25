@@ -72,7 +72,7 @@ fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
                 assert_eq!(payload["prompt"]["references"][0]["key"], json!("Performer"), "{said}: {payload}");
                 assert_eq!(payload["prompt"]["references"][0]["file"], json!(sha), "{said}: {payload}");
             } else {
-                assert!(target.contains("qwen4/ask"), "{said}: {target}");
+                assert!(target.contains("prompt-enhancer/enhance"), "{said}: {target}");
                 assert!(!payload.to_string().contains(REWRITTEN), "{said}: {payload}");
             }
             api.down().await.unwrap();
@@ -152,6 +152,32 @@ fn a_render_asked_again_joins_only_its_own_take() {
         let refused = asked(&api, &project, json!({"rewriter": "qwen/qwen3.5-9b"})).await.unwrap_err();
         assert!(refused.message.starts_with("rewriter is off, qwen4, native or null, not \"qwen/qwen3.5-9b\""), "{}", refused.message);
         assert!(asked(&api, &project, json!({"rewriter": "official"})).await.is_ok());
+        assert!(asked(&api, &project, json!({"rewriter": "acme/my-enhancer/enhance"})).await.is_ok());
+        api.down().await.unwrap();
+    });
+}
+
+/// A cancel saved as its render's walk ends finds nothing left to end, and the project renders on.
+#[test]
+fn a_cancel_saved_as_its_walk_ends_ends_nothing_else() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        {
+            let (lock, mut reading) = (project.folder.lock().unwrap(), super::AskedText::new(super::Doc::load(&project.folder).unwrap()));
+            let mut walker = project.walker.lock().unwrap();
+            let take = super::Named { key: "take".into(), asset: "shot".into(), approve: true, reads: Default::default() };
+            let jobs = walker.graph.add("render", &mut super::Now { reading: &mut reading, lock: &lock }, &super::walker::Asked { takes: vec![take] });
+            walker.graph.go(jobs[0]);
+        }
+        let ended = project.clone();
+        project.folder.act(|| {
+            project.folder.then(move |_| *ended.walker.lock().unwrap() = Default::default());
+            super::stop_jobs(&api, &project, &|name, _| name == "shot", &|_| "canceled".into())
+        }).unwrap();
+        assert_eq!(asked(&api, &project, json!({})).await.unwrap().added, 1);
+        all_sent(&project).await;
         api.down().await.unwrap();
     });
 }

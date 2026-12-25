@@ -22,7 +22,7 @@ use crate::exec::ggml_types::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
 use crate::exec::kernels::ExecTarget;
 use crate::exec::planner::{ArenaLayout, ArenaSlice, ResidencyMode, ScheduleOp, SlotRef};
 
-use super::{ScheduleAnalysis, ScheduleOptPlan, ranges_overlap};
+use super::{ScheduleAnalysis, ScheduleOptPlan, overwrites_unread, ranges_overlap};
 
 /// Estimated `FullResident` optional decode scratch capacities derived purely from `(graph, schedule)`.
 ///
@@ -322,6 +322,12 @@ pub struct FusedAddRmsNormPlan {
     pub requires_bf16_norm_mirror: bool,
 }
 
+/// Whether the merged convolution still reads `raw` once it has begun to write its result: up to 32
+/// rows it takes `raw` in one piece first, F32 values straight from their place.
+pub(in crate::exec) fn reads_raw_while_writing(rows: usize, dtype: DType) -> bool {
+    rows > 32 || dtype == DType::F32
+}
+
 /// Planner-verified Pass F_SSM_CONV: `Concat(hist, raw) + Permute + Conv2d(K=4) + Permute + Silu`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FusedSsmConvPlan {
@@ -376,11 +382,13 @@ pub struct FusedGdnDecayBetaPlan {
     pub depends_on_sibling_ops: Vec<usize>,
 }
 
-/// Planner-verified Pass F_GDN_L2: contiguous `[q | k]` unit-L2 normalization in-place in F32.
+/// Planner-verified Pass F_GDN_L2: unit-L2 normalization of q and k in F32 in one launch. One token's
+/// `[q | k]` in place; several tokens' `[q | k | v]` into `unit_val`, whose v nobody reads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FusedGdnQkL2Plan {
     pub conv_act_val: ValId,
-    pub qk_rows: usize,
+    pub unit_val: ValId,
+    pub rows: usize,
     pub head_dim: usize,
     pub eps_l2: CanonicalF32,
 }
@@ -392,7 +400,8 @@ pub struct FusedGdnOutGatePlan {
     pub z_val: ValId,
     pub norm_weight: WeightRef,
     pub norm_weight_slot: Option<SlotRef>,
-    pub num_v_heads: usize,
+    /// Heads of all tokens.
+    pub rows: usize,
     pub head_dim: usize,
     pub eps: CanonicalF32,
     /// `Silu` or `Sigmoid` on `z`.
@@ -540,11 +549,12 @@ pub struct F32FullAttnPlan {
     pub lin_span: (usize, usize),
 }
 
-/// Planner-verified Pass F_GDN_F32: End-to-end F32 `M == 1` GatedDeltaNet sublayer.
+/// Planner-verified Pass F_GDN_F32: End-to-end F32 GatedDeltaNet sublayer of a step of `rows` tokens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct F32GdnLayerPlan {
-    /// Sibling `Linear`s, or one `Linear` cut into `[raw, z]` when `fused_sibling_linear` lacks it.
-    pub op_sib: usize,
+    pub rows: usize,
+    /// The launches whose results stay in F32: a slab of `fused_sibling_linear` or a GGML `Linear`.
+    pub projections: Vec<usize>,
     pub op_conv_silu: usize,
     pub op_decay: usize,
     pub op_l2_anchor: usize,
@@ -556,9 +566,75 @@ pub struct F32GdnLayerPlan {
     pub out_gate: FusedGdnOutGatePlan,
     pub skipped_ops: Vec<usize>,
     pub f32_val_slots: Vec<(ValId, F32DecodeSlot)>,
+    /// Elements from one token to the next, for a value whose tokens don't follow each other.
+    pub f32_strides: Vec<(ValId, usize)>,
     pub required_f32_lin_bytes: u64,
     pub required_f32_attn_bytes: u64,
     pub lin_span: (usize, usize),
+}
+
+/// Where a gated delta-net layer of `rows` tokens keeps its values in F32: byte offsets into
+/// `f32_decode_scratch.lin`, then into `.attn`.
+#[derive(Debug, Clone, Copy)]
+struct GdnF32Layout {
+    /// `[raw | z]` starts at 0 and `[beta | alpha]` here, each as wide as its projection. One token's
+    /// parts are read where they lie, those of several are cut out to the places below.
+    beta_alpha: u64,
+    raw: u64,
+    z: u64,
+    beta_in: u64,
+    alpha: u64,
+    lin_bytes: u64,
+    /// `[q | k | v]` as the convolution leaves them start at 0.
+    gate: u64,
+    beta: u64,
+    /// The convolution's history, and once that is written, normalized q and k.
+    unit: u64,
+    k_rep: u64,
+    attn_bytes: u64,
+}
+
+impl GdnF32Layout {
+    fn new(k_heads: usize, v_heads: usize, head_dim: usize, rows: usize) -> Self {
+        let val = v_heads * head_dim;
+        let qkv = 2 * k_heads * head_dim + val;
+        let bytes = |elems: usize| (elems * 4) as u64;
+        let after = |at: u64, per_token: usize| at + bytes(rows * per_token).next_multiple_of(256);
+        let gate = after(0, qkv);
+        let beta = after(gate, v_heads);
+        let unit = after(beta, v_heads);
+        let one = Self {
+            beta_alpha: bytes(qkv + val),
+            raw: 0,
+            z: bytes(qkv),
+            beta_in: bytes(qkv + val),
+            alpha: bytes(qkv + val + v_heads),
+            lin_bytes: bytes(qkv + val + 2 * v_heads),
+            gate,
+            beta,
+            unit,
+            k_rep: after(unit, val),
+            attn_bytes: (unit + bytes(3 * qkv)).max(after(after(unit, val), val)),
+        };
+        if rows == 1 {
+            return one;
+        }
+        let beta_alpha = after(0, qkv + val);
+        let raw = after(beta_alpha, 2 * v_heads);
+        let z = after(raw, qkv);
+        let beta_in = after(z, val);
+        let alpha = after(beta_in, v_heads);
+        Self {
+            beta_alpha,
+            raw,
+            z,
+            beta_in,
+            alpha,
+            lin_bytes: after(alpha, v_heads),
+            attn_bytes: unit + bytes(rows.max(3) * qkv),
+            ..one
+        }
+    }
 }
 
 /// One `Add + RmsNorm` step inside Pass F6b (`F32ResidualChainPlan`).
@@ -734,34 +810,22 @@ fn decode_scratch<'a>(
                         kernel_id,
                         "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
                     ) {
-                        if rows <= GGML_MMVQ_MAX_BATCH_SIZE {
-                            let q8_need = ((rows as u64)
-                                .saturating_mul(GgmlType::q8_1_row_bytes(*in_features) as u64))
-                            .next_multiple_of(256);
-                            max_quant = max_quant.max(q8_need);
-                            let f32_need = ((rows as u64)
-                                .saturating_mul(*out_features as u64)
-                                .saturating_mul(4))
-                            .next_multiple_of(256);
-                            max_fused = max_fused.max(f32_need);
-                        } else {
+                        let q8_row = GgmlType::q8_1_row_bytes(*in_features) as u64;
+                        let q8_need = (rows as u64).saturating_mul(q8_row).next_multiple_of(256);
+                        max_quant = max_quant.max(q8_need);
+                        if rows > GGML_MMVQ_MAX_BATCH_SIZE {
                             let padded_m = rows.next_multiple_of(128).max(rows + 32);
-                            let q8_est = ((padded_m as u64)
-                                .saturating_mul(GgmlType::q8_1_row_bytes(*in_features) as u64))
-                            .next_multiple_of(256);
+                            let q8_est =
+                                (padded_m as u64).saturating_mul(q8_row).next_multiple_of(256);
                             if q8_est <= 64 * 1024 * 1024 {
                                 max_quant = max_quant.max(q8_est);
                             }
                         }
-                        let q8_need = ((rows as u64)
-                            .saturating_mul(GgmlType::q8_1_row_bytes(*in_features) as u64))
-                        .next_multiple_of(256);
-                        max_quant = max_quant.max(q8_need);
-                        let f32_need = ((rows as u64)
-                            .saturating_mul(*out_features as u64)
-                            .saturating_mul(4))
-                        .next_multiple_of(256);
-                        max_fused = max_fused.max(f32_need);
+                        // Only the linears of a one-token step are merged to write there.
+                        if rows == 1 {
+                            let f32_need = (*out_features as u64 * 4).next_multiple_of(256);
+                            max_fused = max_fused.max(f32_need);
+                        }
                     }
                     if rows == 1
                         && bias.is_none()
@@ -835,14 +899,16 @@ fn decode_scratch<'a>(
                 head_dim,
                 ..
             } => {
-                let qkv = (2 * (*num_k_heads) + (*num_v_heads)) * (*head_dim);
-                let val = (*num_v_heads) * (*head_dim);
-                let hv = *num_v_heads;
-                let lin_need = (((qkv + val + 2 * hv) * 4) as u64).next_multiple_of(256);
-                let attn_need =
-                    (((4 * qkv + 2 * val + 4 * hv) * 4) as u64).next_multiple_of(256);
-                max_f32_lin = max_f32_lin.max(lin_need);
-                max_f32_attn = max_f32_attn.max(attn_need);
+                let rows = node
+                    .inputs
+                    .first()
+                    .and_then(|&v| graph.value_desc(v))
+                    .and_then(|d| d.shape.get(1).copied())
+                    .filter(|rows| (1..=GGML_MMVQ_MAX_BATCH_SIZE).contains(rows));
+                let layout =
+                    GdnF32Layout::new(*num_k_heads, *num_v_heads, *head_dim, rows.unwrap_or(1));
+                max_f32_lin = max_f32_lin.max(layout.lin_bytes);
+                max_f32_attn = max_f32_attn.max(layout.attn_bytes);
             }
             OpKind::KvAttention {
                 heads,
@@ -2094,6 +2160,13 @@ pub(super) fn plan_analyzed_fusions(
             let raw_sl = base.alias_slice.get(&raw_val).copied().unwrap_or(raw_sl_raw);
             let raw_sib_owner = sib_owner_of_origin.get(&origin_of(raw_val)).copied();
             let op_sl_idx = op_slice_next_opt.map(|(i, _)| i);
+            let raw_read_late = reads_raw_while_writing(seq_len, rd.dtype);
+            // The merged step writes the next history at `op_silu`, so its place has to be its own by then.
+            if op_sl_idx.is_some_and(|op_sl| op_sl > op_silu)
+                || raw_read_late && hist_out_slice.is_some_and(|next| overwrites_unread(next, raw_sl, false))
+            {
+                continue;
+            }
             let mut internal_ops: Vec<usize> = vec![op_cat, op_perm_in, op_conv];
             internal_ops.extend_from_slice(&r_before_pi);
             internal_ops.extend_from_slice(&r_before_cast_in);
@@ -2122,7 +2195,8 @@ pub(super) fn plan_analyzed_fusions(
             let mut requires_direct_inputs: Vec<ValId> = Vec::new();
             let mut depends_on_sibling_op: Option<usize> = None;
             let mut span_ok = true;
-            for mid in op_cat..op_silu {
+            let raw_until = op_silu + usize::from(raw_read_late);
+            for mid in op_cat..raw_until {
                 if internal_ops.contains(&mid) || base.skip_ops.contains(&mid) {
                     continue;
                 }
@@ -2252,7 +2326,8 @@ pub(super) fn plan_analyzed_fusions(
                 let mut req_dir: Option<ValId> = None;
                 let mut dep_sib: Option<usize> = None;
                 let mut safe = true;
-                for mid in (cand + 1)..anchor_op {
+                let until = anchor_op + usize::from(alpha_dtype == DType::F32);
+                for mid in (cand + 1)..until {
                     if base.skip_ops.contains(&mid) || ignored_ops.contains(&mid) {
                         continue;
                     }
@@ -2532,7 +2607,8 @@ pub(super) fn plan_analyzed_fusions(
                     let mut depends_on_sibling_ops: Vec<usize> = Vec::new();
                     let mut requires_direct_inputs: Vec<ValId> = Vec::new();
                     let mut alpha_ok = true;
-                    for mid in (op_add + 1)..idx {
+                    let until = idx + usize::from(ad.dtype == DType::F32);
+                    for mid in (op_add + 1)..until {
                         if decay_internal.contains(&mid) || base.skip_ops.contains(&mid) {
                             continue;
                         }
@@ -3101,7 +3177,7 @@ pub(super) fn plan_analyzed_fusions(
         }
     }
 
-    // Pass F_GDN_F32: End-to-end F32 `M == 1` GatedDeltaNet pipeline.
+    // Pass F_GDN_F32: End-to-end F32 GatedDeltaNet pipeline of a step of one to eight tokens.
     if f32_lin_cap > 0 && f32_attn_cap > 0 {
         let unwrap_gdn_weight_const = |val: ValId,
                                        expected_consumer: usize,
@@ -3174,7 +3250,14 @@ pub(super) fn plan_analyzed_fusions(
                 continue;
             };
             let (hv, d) = (*num_v_heads, *head_dim);
-            if vd.shape != [1, 1, hv, d] || d == 0 || hv == 0 {
+            let [1, rows, v_heads, v_dim] = vd.shape[..] else {
+                continue;
+            };
+            if !(1..=GGML_MMVQ_MAX_BATCH_SIZE).contains(&rows)
+                || (v_heads, v_dim) != (hv, d)
+                || d == 0
+                || hv == 0
+            {
                 continue;
             }
             let infer_rep_hk = |val: ValId| -> Option<usize> {
@@ -3206,21 +3289,12 @@ pub(super) fn plan_analyzed_fusions(
             let key_dim = hk * d;
             let val_dim = hv * d;
             let qkv_dim = 2 * key_dim + val_dim;
-            let lin_need = ((qkv_dim + val_dim + 2 * hv) * 4) as u64;
-            let conv_aligned = ((qkv_dim * 4) as u64).next_multiple_of(256);
-            let hv_aligned = ((hv * 4) as u64).next_multiple_of(256);
-            let g_off = conv_aligned;
-            let beta_off = g_off.saturating_add(hv_aligned);
-            let hist_tmp_off = beta_off.saturating_add(hv_aligned);
-            let q_rep_off = hist_tmp_off;
-            let val_aligned = ((val_dim * 4) as u64).next_multiple_of(256);
-            let k_rep_off = q_rep_off.saturating_add(val_aligned);
-            let attn_need = hist_tmp_off
-                .saturating_add((3 * qkv_dim * 4) as u64)
-                .max(k_rep_off.saturating_add(val_aligned));
-            if lin_need > f32_lin_cap || attn_need > f32_attn_cap {
+            let layout = GdnF32Layout::new(hk, hv, d, rows);
+            if layout.lin_bytes > f32_lin_cap || layout.attn_bytes > f32_attn_cap {
                 continue;
             }
+            let q_unit = if rows == 1 { 0 } else { layout.unit };
+            let k_unit = q_unit + (key_dim * 4) as u64;
             let mut gdn_extra_skips: Vec<usize> = Vec::new();
             let mut gdn_extra_slots: Vec<(ValId, F32DecodeSlot)> = Vec::new();
 
@@ -3278,15 +3352,15 @@ pub(super) fn plan_analyzed_fusions(
                     ins_gdn[0].0,
                     &mut gdn_extra_skips,
                     &mut gdn_extra_slots,
-                    F32DecodeSlot::Attn(q_rep_off),
-                    F32DecodeSlot::Attn(0),
+                    F32DecodeSlot::Attn(layout.unit),
+                    F32DecodeSlot::Attn(q_unit),
                 ),
                 unwrap_rep(
                     ins_gdn[1].0,
                     &mut gdn_extra_skips,
                     &mut gdn_extra_slots,
-                    F32DecodeSlot::Attn(k_rep_off),
-                    F32DecodeSlot::Attn((key_dim * 4) as u64),
+                    F32DecodeSlot::Attn(layout.k_rep),
+                    F32DecodeSlot::Attn(k_unit),
                 ),
             )
             else {
@@ -3418,10 +3492,11 @@ pub(super) fn plan_analyzed_fusions(
             let Some(conv_plan_ro) = opt.fused_ssm_conv.get(&op_conv_silu) else {
                 continue;
             };
-            // In F32 the convolution leaves no copy of its history to take the token back with.
-            if conv_plan_ro.seq_len != 1
+            let mut conv_cuts = [op_sq, op_sk, op_sv];
+            conv_cuts.sort_unstable();
+            if conv_plan_ro.seq_len != rows
                 || conv_plan_ro.channels != qkv_dim
-                || conv_plan_ro.snap_out.is_some()
+                || active_consumers_of(conv_q, &reshape_aliases.ops) != conv_cuts
             {
                 continue;
             }
@@ -3438,7 +3513,7 @@ pub(super) fn plan_analyzed_fusions(
             };
             let gate_cons = r_gate.last().copied().unwrap_or(op_gdn);
             let beta_cons = r_beta.last().copied().unwrap_or(op_gdn);
-            if dec_plan_ro.rows != 1
+            if dec_plan_ro.rows != rows
                 || dec_plan_ro.num_v_heads != hv
                 || dec_plan_ro.beta_out_val.map(origin_of) != Some(beta_root)
                 || is_graph_output_with_aliases(gate_root)
@@ -3451,10 +3526,10 @@ pub(super) fn plan_analyzed_fusions(
             gdn_extra_skips.extend_from_slice(&r_gate);
             gdn_extra_skips.extend_from_slice(&r_beta);
             for &rv in &rv_gate {
-                gdn_extra_slots.push((rv, F32DecodeSlot::Attn(g_off)));
+                gdn_extra_slots.push((rv, F32DecodeSlot::Attn(layout.gate)));
             }
             for &rv in &rv_beta {
-                gdn_extra_slots.push((rv, F32DecodeSlot::Attn(beta_off)));
+                gdn_extra_slots.push((rv, F32DecodeSlot::Attn(layout.beta)));
             }
             let alpha_val = dec_plan_ro.alpha_val;
             let Some(beta_in_val) = dec_plan_ro.beta_in_val else {
@@ -3590,7 +3665,7 @@ pub(super) fn plan_analyzed_fusions(
             let (z_val, r_z, rv_z) = unwrap_back_reshapes(ins_zs[0].0, &all_skip_ops);
             gdn_extra_skips.extend_from_slice(&r_z);
             for &rv in &rv_z {
-                gdn_extra_slots.push((rv, F32DecodeSlot::Lin((qkv_dim * 4) as u64)));
+                gdn_extra_slots.push((rv, F32DecodeSlot::Lin(layout.z)));
             }
             let gated_val = outs_ym[0].0;
             let Some((op_ssm_out, r_after_gated, rv_after_gated)) =
@@ -3610,10 +3685,14 @@ pub(super) fn plan_analyzed_fusions(
             }
             let ssm_out_is_ggml = matches!(
                 k_so,
-                "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
+                "cuda_backend::ggml_q8_0_linear"
+                    | "cuda_backend::ggml_q5_0_linear"
+                    | "cuda_backend::ggml_q5_1_linear"
+                    | "cuda_backend::ggml_q4k_linear"
+                    | "cuda_backend::ggml_q5k_linear"
+                    | "cuda_backend::ggml_q6k_linear"
             );
-            let ssm_out_is_cublas =
-                matches!(k_so, "cublaslt_matmul_bf16" | "cublaslt_matmul_f16");
+            let ssm_out_is_cublas = matches!(k_so, "cublaslt_matmul_bf16" | "cublaslt_matmul_f16");
             if !ssm_out_is_ggml && !ssm_out_is_cublas {
                 continue;
             }
@@ -3621,64 +3700,77 @@ pub(super) fn plan_analyzed_fusions(
                 continue;
             };
 
-            // 6. Match the sibling `Linear` slab producing `[raw, z, beta_in, alpha]` (4-way) OR
-            //    `[raw, z]` (2-way), or one GGML `Linear` whose only readers cut it into `[raw, z]`.
+            // 6. Match what `raw, z, beta_in, alpha` come from: a slab of sibling `Linear`s that has all
+            //    four or the first two, or GGML `Linear`s, each read whole or cut into two of them.
             let raw_root = origin_of(raw_val);
             let z_root = origin_of(z_val);
             let beta_in_root = origin_of(beta_in_val);
             let alpha_root = origin_of(alpha_val);
-            let match_sliced = || -> Option<(usize, ValId, [usize; 2])> {
-                let cut = |root: ValId, at: usize, n: usize, reader: usize| {
-                    let op = *producer.get(&root)?;
-                    let (node, _, ins, _, _) = get_compute(op)?;
-                    let rank = graph.value_desc(ins[0].0)?.shape.len();
-                    (in_range(op)
-                        && !is_graph_output_with_aliases(root)
-                        && active_consumers_of(root, &reshape_aliases.ops) == [reader]
-                        && matches!(node.op, OpKind::Slice { axis, start, len }
-                            if axis + 1 == rank && start == at && len == n))
-                    .then_some((op, origin_of(ins[0].0)))
+            let projected =
+                |parts: &[(ValId, usize, &[usize])]| -> Option<(usize, ValId, Vec<usize>)> {
+                    let mut wide = parts[0].0;
+                    let mut cuts = Vec::new();
+                    let mut at = 0;
+                    for &(root, width, readers) in parts {
+                        let read_by = active_consumers_of(root, &reshape_aliases.ops);
+                        if is_graph_output_with_aliases(root)
+                            || read_by.is_empty()
+                            || !read_by.iter().all(|op| readers.contains(op))
+                        {
+                            return None;
+                        }
+                        if parts.len() > 1 {
+                            let op = *producer.get(&root)?;
+                            let (node, _, ins, _, _) = get_compute(op)?;
+                            let rank = graph.value_desc(ins[0].0)?.shape.len();
+                            let from = origin_of(ins[0].0);
+                            if !in_range(op)
+                                || !matches!(node.op, OpKind::Slice { axis, start, len }
+                                if axis + 1 == rank && start == at && len == width)
+                                || (at > 0 && from != wide)
+                            {
+                                return None;
+                            }
+                            wide = from;
+                            cuts.push(op);
+                        }
+                        at += width;
+                    }
+                    let op_lin = *producer.get(&wide)?;
+                    if !in_range(op_lin)
+                        || all_skip_ops.contains(&op_lin)
+                        || opt.fused_sibling_linear.contains_key(&op_lin)
+                    {
+                        return None;
+                    }
+                    if !cuts.is_empty() {
+                        let mut read_by = cuts.clone();
+                        read_by.sort_unstable();
+                        if is_graph_output_with_aliases(wide)
+                            || active_consumers_of(wide, &reshape_aliases.ops) != read_by
+                        {
+                            return None;
+                        }
+                    }
+                    let (node, _, ins, _, _) = get_compute(op_lin)?;
+                    let OpKind::Linear {
+                        in_features,
+                        out_features,
+                        weight,
+                        bias: None,
+                    } = &node.op
+                    else {
+                        return None;
+                    };
+                    (weight.encoding.is_ggml()
+                        && *out_features == at
+                        && graph.value_desc(ins[0].0)?.numel().ok()? == rows * in_features)
+                        .then_some((op_lin, wide, cuts))
                 };
-                let z_reader = r_z.last().copied().unwrap_or(op_z_silu);
-                let (op_raw, wide) = cut(raw_root, 0, qkv_dim, conv_plan_ro.op_cat)?;
-                let (op_z, wide_z) = cut(z_root, qkv_dim, val_dim, z_reader)?;
-                let op_lin = *producer.get(&wide)?;
-                let mut cuts = [op_raw, op_z];
-                cuts.sort_unstable();
-                if wide != wide_z
-                    || !in_range(op_lin)
-                    || all_skip_ops.contains(&op_lin)
-                    || opt.fused_sibling_linear.contains_key(&op_lin)
-                    || is_graph_output_with_aliases(wide)
-                    || active_consumers_of(wide, &reshape_aliases.ops) != cuts
-                {
-                    return None;
-                }
-                let (node, _, ins, _, _) = get_compute(op_lin)?;
-                let OpKind::Linear {
-                    in_features,
-                    out_features,
-                    weight,
-                    bias: None,
-                } = &node.op
-                else {
-                    return None;
-                };
-                (weight.encoding.is_ggml()
-                    && *out_features == qkv_dim + val_dim
-                    && graph.value_desc(ins[0].0)?.numel().ok()? == *in_features)
-                    .then_some((op_lin, wide, cuts))
-            };
             let Some(&op_raw) = producer.get(&raw_root) else {
                 continue;
             };
             let sib_ro = opt.fused_sibling_linear.get(&op_raw);
-            let sliced = if sib_ro.is_none() {
-                match_sliced()
-            } else {
-                None
-            };
-            let op_sib = sliced.map_or(op_raw, |(op_lin, _, _)| op_lin);
             let is_4way = sib_ro.is_some_and(|sib_ro| {
                 sib_ro.members.len() == 4
                     && sib_ro.total_out == qkv_dim + val_dim + 2 * hv
@@ -3693,26 +3785,66 @@ pub(super) fn plan_analyzed_fusions(
                     && sib_ro.members[0].out_val == raw_root
                     && sib_ro.members[1].out_val == z_root
             });
-            if !is_4way && !((is_2way || sliced.is_some()) && op_decay < op_conv_silu) {
+            let whole = |a, b| Some(vec![projected(&[a])?, projected(&[b])?]);
+            let by_two = |a, b| projected(&[a, b]).map(|both| vec![both]);
+            let raw_part = (raw_root, qkv_dim, &[conv_plan_ro.op_cat][..]);
+            let z_part = (
+                z_root,
+                val_dim,
+                &[r_z.last().copied().unwrap_or(op_z_silu)][..],
+            );
+            let raw_z = if is_4way || is_2way {
+                Vec::new()
+            } else if let Some(found) = by_two(raw_part, z_part).or_else(|| whole(raw_part, z_part))
+            {
+                found
+            } else {
+                continue;
+            };
+            let mut decay_ops = dec_plan_ro.skipped_ops.clone();
+            decay_ops.push(op_decay);
+            let beta_part = (beta_in_root, hv, &decay_ops[..]);
+            let alpha_part = (alpha_root, hv, &decay_ops[..]);
+            let alpha_first = by_two(alpha_part, beta_part);
+            let beta_alpha = if is_4way {
+                None
+            } else {
+                alpha_first
+                    .clone()
+                    .or_else(|| by_two(beta_part, alpha_part))
+                    .or_else(|| whole(beta_part, alpha_part))
+            };
+            // Beta and alpha in the arena are cast where the convolution writes.
+            if !is_4way && beta_alpha.is_none() && op_decay >= op_conv_silu {
                 continue;
             }
-            if !(op_sib < op_conv_silu
-                && op_conv_silu < l2_anchor
-                && l2_anchor < op_gdn
-                && op_gdn < op_ymul)
+            let singles = || raw_z.iter().chain(beta_alpha.iter().flatten());
+            let mut projections: Vec<usize> = singles().map(|&(op, _, _)| op).collect();
+            if is_4way || is_2way {
+                projections.insert(0, op_raw);
+            }
+            let cuts: Vec<usize> = singles().flat_map(|(_, _, cuts)| cuts.clone()).collect();
+            if projections
+                .iter()
+                .chain(&cuts)
+                .any(|&op| op >= op_conv_silu)
+                || !(op_conv_silu < l2_anchor && l2_anchor < op_gdn && op_gdn < op_ymul)
             {
                 continue;
             }
-            if !lin_span_free(&lin_used_spans, op_sib, op_ssm_out) {
+            let first = projections.iter().copied().min().unwrap_or(op_raw);
+            if !lin_span_free(&lin_used_spans, first, op_ssm_out) {
                 continue;
             }
 
             // Commit F_GDN_F32 + F_GDN_L2 + F_GDN_OUT for this GDN layer!
-            if let Some(sib) = opt.fused_sibling_linear.get_mut(&op_sib) {
+            if (is_4way || is_2way)
+                && let Some(sib) = opt.fused_sibling_linear.get_mut(&op_raw)
+            {
                 sib.keep_f32 = true;
             }
             if let Some(cp) = opt.fused_ssm_conv.get_mut(&op_conv_silu) {
-                cp.hist_tmp_attn_off = hist_tmp_off;
+                cp.hist_tmp_attn_off = layout.unit;
             }
             let mut layer_slots: Vec<(ValId, F32DecodeSlot)> = Vec::new();
             for &(v, sl) in &gdn_extra_slots {
@@ -3720,64 +3852,72 @@ pub(super) fn plan_analyzed_fusions(
                     layer_slots.push((vv, sl));
                 }
             }
+            for (found, at) in [(Some(&raw_z), 0), (beta_alpha.as_ref(), layout.beta_alpha)] {
+                if let Some([(_, wide, _)]) = found.map(Vec::as_slice) {
+                    for v in equiv_vals(*wide) {
+                        layer_slots.push((v, F32DecodeSlot::Lin(at)));
+                    }
+                }
+            }
             for v in equiv_vals(raw_val) {
-                layer_slots.push((v, F32DecodeSlot::Lin(0)));
+                layer_slots.push((v, F32DecodeSlot::Lin(layout.raw)));
             }
             for v in equiv_vals(z_val) {
-                layer_slots.push((v, F32DecodeSlot::Lin((qkv_dim * 4) as u64)));
+                layer_slots.push((v, F32DecodeSlot::Lin(layout.z)));
             }
-            if is_4way {
+            if is_4way || beta_alpha.is_some() {
+                let (beta_at, alpha_at) = if rows == 1 && alpha_first.is_some() {
+                    (layout.alpha, layout.beta_in)
+                } else {
+                    (layout.beta_in, layout.alpha)
+                };
                 for v in equiv_vals(beta_in_val) {
-                    layer_slots.push((v, F32DecodeSlot::Lin(((qkv_dim + val_dim) * 4) as u64)));
+                    layer_slots.push((v, F32DecodeSlot::Lin(beta_at)));
                 }
                 for v in equiv_vals(alpha_val) {
-                    layer_slots.push((
-                        v,
-                        F32DecodeSlot::Lin(((qkv_dim + val_dim + hv) * 4) as u64),
-                    ));
+                    layer_slots.push((v, F32DecodeSlot::Lin(alpha_at)));
                 }
             }
             for v in equiv_vals(conv_q)
                 .into_iter()
                 .chain(equiv_vals(q_flat_root))
-                .chain(equiv_vals(q_norm_root))
             {
                 layer_slots.push((v, F32DecodeSlot::Attn(0)));
             }
-            for v in equiv_vals(k_flat_root)
-                .into_iter()
-                .chain(equiv_vals(k_norm_root))
-            {
+            for v in equiv_vals(k_flat_root) {
                 layer_slots.push((v, F32DecodeSlot::Attn((key_dim * 4) as u64)));
+            }
+            for v in equiv_vals(q_norm_root) {
+                layer_slots.push((v, F32DecodeSlot::Attn(q_unit)));
+            }
+            for v in equiv_vals(k_norm_root) {
+                layer_slots.push((v, F32DecodeSlot::Attn(k_unit)));
             }
             for v in equiv_vals(v_flat_root) {
                 layer_slots.push((v, F32DecodeSlot::Attn((2 * key_dim * 4) as u64)));
             }
             for v in equiv_vals(gate_root) {
-                layer_slots.push((v, F32DecodeSlot::Attn(g_off)));
+                layer_slots.push((v, F32DecodeSlot::Attn(layout.gate)));
             }
             for v in equiv_vals(beta_root) {
-                layer_slots.push((v, F32DecodeSlot::Attn(beta_off)));
+                layer_slots.push((v, F32DecodeSlot::Attn(layout.beta)));
             }
             if let Some((_, qr_root)) = q_rep_opt {
                 for v in equiv_vals(qr_root) {
-                    layer_slots.push((v, F32DecodeSlot::Attn(q_rep_off)));
+                    layer_slots.push((v, F32DecodeSlot::Attn(layout.unit)));
                 }
             }
             if let Some((_, kr_root)) = k_rep_opt {
                 for v in equiv_vals(kr_root) {
-                    layer_slots.push((v, F32DecodeSlot::Attn(k_rep_off)));
+                    layer_slots.push((v, F32DecodeSlot::Attn(layout.k_rep)));
                 }
             }
             for v in equiv_vals(y_val) {
                 layer_slots.push((v, F32DecodeSlot::Lin(0)));
             }
             let mut layer_skips: Vec<usize> = gdn_extra_skips;
-            if let Some((_, wide, cuts)) = sliced {
+            if rows == 1 {
                 layer_skips.extend(cuts);
-                for v in equiv_vals(wide) {
-                    layer_slots.push((v, F32DecodeSlot::Lin(0)));
-                }
             }
             if ssm_out_is_ggml {
                 layer_skips.extend_from_slice(&r_after_gated);
@@ -3808,21 +3948,27 @@ pub(super) fn plan_analyzed_fusions(
             for &sk in &layer_skips {
                 record_decode_skip(&mut opt, &mut all_skip_ops, sk);
             }
-            lin_used_spans.push((op_sib, op_ssm_out));
+            lin_used_spans.push((first, op_ssm_out));
             opt.f32_gdn_layers.insert(
                 op_gdn,
                 F32GdnLayerPlan {
-                    op_sib,
+                    rows,
+                    projections,
                     op_conv_silu,
                     op_decay,
                     op_l2_anchor: l2_anchor,
                     op_gdn,
                     op_ymul,
                     op_ssm_out,
-                    hist_tmp_attn_off: hist_tmp_off,
+                    hist_tmp_attn_off: layout.unit,
                     qk_l2: FusedGdnQkL2Plan {
                         conv_act_val: conv_q,
-                        qk_rows: 2 * hk,
+                        unit_val: q_norm_root,
+                        rows: if rows == 1 {
+                            2 * hk
+                        } else {
+                            rows * (2 * hk + hv)
+                        },
                         head_dim: d,
                         eps_l2: CanonicalF32::new(eps_l2),
                     },
@@ -3831,7 +3977,7 @@ pub(super) fn plan_analyzed_fusions(
                         z_val,
                         norm_weight: ssm_norm_w,
                         norm_weight_slot: ssm_norm_slot,
-                        num_v_heads: hv,
+                        rows: rows * hv,
                         head_dim: d,
                         eps: *y_eps,
                         gate: *gate,
@@ -3839,9 +3985,14 @@ pub(super) fn plan_analyzed_fusions(
                     },
                     skipped_ops: layer_skips,
                     f32_val_slots: dedup_slots,
-                    required_f32_lin_bytes: lin_need,
-                    required_f32_attn_bytes: attn_need,
-                    lin_span: (op_sib, op_ssm_out),
+                    f32_strides: if rows == 1 {
+                        Vec::new()
+                    } else {
+                        ins_gdn[..3].iter().map(|&(v, _)| (v, qkv_dim)).collect()
+                    },
+                    required_f32_lin_bytes: layout.lin_bytes,
+                    required_f32_attn_bytes: layout.attn_bytes,
+                    lin_span: (first, op_ssm_out),
                 },
             );
         }

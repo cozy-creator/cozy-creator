@@ -16,6 +16,7 @@ members = [
     "crates/cozy-runtime",
     "crates/cozy-sdk",
     "crates/cozy-wasm-host",
+    "crates/workflows/character",
     "crates/cozytensors",
     "crates/engine",
     "crates/executor-api",
@@ -24,6 +25,7 @@ members = [
     "crates/models/face-swap",
     "crates/models/flux-3-klein",
     "crates/models/minimax-h3",
+    "crates/models/prompt-enhancer",
     "crates/models/qwen-image-2",
     "crates/models/qwen-lm",
     "crates/models/relayvsr",
@@ -98,6 +100,8 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 flate2 = "1.1"
 futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.4"
+# std's own map, with a table that can look a text up without owning it.
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 hex = "0.4"
 http-body-util = "0.1.5"
 hyper = { version = "1.11", default-features = false }

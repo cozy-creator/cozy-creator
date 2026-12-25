@@ -284,12 +284,12 @@ impl Stoppable {
     /// Stop it from inside the machine (a prefetch whose owner ended): its bound executor is
     /// killed now, or at bind when none is bound yet.
     pub(crate) fn halt(&self) {
-        let halt = {
+        let (stop, halt) = {
             let mut preparations = self.engine.preparations.lock().unwrap();
             let Some(preparation) = preparations.get_mut(&self.key) else { return };
-            preparation.stop.cancel();
-            preparation.halt.clone()
+            (preparation.stop.clone(), preparation.halt.clone())
         };
+        stop.cancel();
         if let Some(halt) = halt { let _ = halt(); }
     }
 
@@ -327,16 +327,29 @@ impl Drop for PreparationHalt {
     }
 }
 
+/// Returns `true` when `birth` identifies this Engine host process itself (e.g. an in-process
+/// `.wasm` execution registered with `Birth::own()`). The host process must never be killed by
+/// `end_orphan`, never leak an `exit-of-<self>` watcher thread, and never block `settle_orphan`
+/// once unowned.
+fn is_own_birth(birth: &Birth) -> bool {
+    Birth::own().is_ok_and(|own| own == *birth)
+}
+
 fn all_ended(processes: &[Birth]) -> bool {
-    processes.iter().all(|birth| matches!(birth.ended(), Ok(true)))
+    processes
+        .iter()
+        .all(|birth| is_own_birth(birth) || matches!(birth.ended(), Ok(true)))
 }
 
 /// A cancel of a preparing run past its point of no return is refused; any other stops it.
+/// Returns the preparation's [`Cancel`] token and [`Halt`] callback so the caller invokes both
+/// AFTER releasing `preparations`, `owned`, and `progress` locks (preventing self-thread
+/// re-entrant lock deadlocks when a cancel callback cancels child runs).
 fn stop_preparation(
     preparations: &HashMap<RunKey, Preparation>,
     key: &RunKey,
     journal: impl FnOnce() -> io::Result<Execution>,
-) -> io::Result<(Execution, Option<Halt>)> {
+) -> io::Result<(Execution, Option<Cancel>, Option<Halt>)> {
     if preparations.get(key).is_some_and(|preparation| preparation.committed) {
         return Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
@@ -344,11 +357,12 @@ fn stop_preparation(
         ));
     }
     let record = journal()?;
-    let halt = preparations.get(key).and_then(|preparation| {
-        preparation.stop.cancel();
-        preparation.halt.clone()
-    });
-    Ok((record, halt))
+    let (prep_stop, halt) = preparations
+        .get(key)
+        .map_or((None, None), |preparation| {
+            (Some(preparation.stop.clone()), preparation.halt.clone())
+        });
+    Ok((record, prep_stop, halt))
 }
 
 type Halt = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
@@ -2693,13 +2707,13 @@ impl Engine {
         if !self.run_table.is_ephemeral_child(&key) {
             let _ = self.flush_journal();
         }
-        let (record, halt, flush, pending_waiters) = {
+        let (record, prep_stop, halt, flush, pending_waiters) = {
             let preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
             let mut flush = JournalFlush::Done;
             let mut pending_waiters = crate::run_table::PendingWaiters::empty();
-            let (mut record, halt) = stop_preparation(&preparations, &key, || {
+            let (mut record, prep_stop, halt) = stop_preparation(&preparations, &key, || {
                 if let Some((rec, waiters)) = self.run_table.mutate(&key, |live| {
                     let record = &mut live.record;
                     if record.state.terminal() || record.cancel_actor.is_some() {
@@ -2725,9 +2739,10 @@ impl Engine {
             })?;
             progress.remove(&key);
             overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
-            (record, halt, flush, pending_waiters)
+            (record, prep_stop, halt, flush, pending_waiters)
         };
         let flushed = flush.wait();
+        if let Some(stop) = prep_stop { stop.cancel(); }
         if let Some(halt) = halt { let _ = halt(); }
         self.deliver_cancellation(&key, &record);
         // Immediately propagate parent cancellation to all active in-memory children (`cl-1495`).
@@ -2760,18 +2775,18 @@ impl Engine {
             return self.cancel(&live.id, actor);
         }
         let _ = self.flush_journal();
-        let (record, prior_key, halt, flush) = {
+        let (record, prior_key, prep_stop, halt, flush) = {
             let preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
-            let ((mut record, halt, prior_key), flush) =
+            let ((mut record, prep_stop, halt, prior_key), flush) =
                 self.with_journal_deferred(|journal| {
                     let prior = journal.reserve_run_cancellation(actor, id)?;
                     let prior_key = RunKey::new(scope.clone(), &prior.id);
-                    let (record, halt) = stop_preparation(&preparations, &prior_key, || {
+                    let (record, prep_stop, halt) = stop_preparation(&preparations, &prior_key, || {
                         journal.cancel_observed(&prior.id, actor, progress.get(&prior_key))
                     })?;
-                    Ok((record, halt, prior_key))
+                    Ok((record, prep_stop, halt, prior_key))
                 })?;
             if let Some(vault) = &self.backend.sealed_vault {
                 if let Some(scope_id) = scope.as_deref() {
@@ -2786,9 +2801,10 @@ impl Engine {
             }
             progress.remove(&prior_key);
             overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
-            (record, prior_key, halt, flush)
+            (record, prior_key, prep_stop, halt, flush)
         };
         let flushed = flush.wait();
+        if let Some(stop) = prep_stop { stop.cancel(); }
         if let Some(halt) = halt { let _ = halt(); }
         self.deliver_cancellation(&prior_key, &record);
         for child_id in self.run_table.all_child_ids(&prior_key) {
@@ -2825,7 +2841,10 @@ impl Engine {
     }
 
     fn cancel_run_stop_key(&self, key: &RunKey) {
-        if let Some(stop) = self.run_stops.lock().unwrap().get(key).cloned() {
+        // Bind outside `if let` so the `run_stops` MutexGuard drops BEFORE invoking `stop.cancel()`
+        // callbacks (which may re-enter Engine::cancel on child runs).
+        let stop = self.run_stops.lock().unwrap().get(key).cloned();
+        if let Some(stop) = stop {
             stop.cancel();
         }
     }
@@ -3414,15 +3433,20 @@ impl Engine {
                     format!("execution {id} not found"),
                 ));
             };
-            if record.state.terminal() {
+            let cancel_stop = if record.state.terminal() {
                 progress.remove(&key);
-                if let Some(stop) = self.run_stops.lock().unwrap().remove(&key) {
-                    if matches!(record.state, State::Canceled | State::Failed) {
-                        stop.cancel();
-                    }
-                }
-            }
+                self.run_stops
+                    .lock()
+                    .unwrap()
+                    .remove(&key)
+                    .filter(|_| matches!(record.state, State::Canceled | State::Failed))
+            } else {
+                None
+            };
             drop(progress);
+            if let Some(stop) = cancel_stop {
+                stop.cancel();
+            }
             // Dekker release-check barrier for pre-pinned parent blobs: if the child did NOT end
             // in `Completed` (e.g. canceled in output_phase) OR its parent is already terminal/gone,
             // immediately undo the parent pin so zero `memfd` FDs can ever leak!
@@ -3485,17 +3509,25 @@ impl Engine {
         });
         let (record, flush) = match written {
             Ok(written) => written,
-            Err(error) => return self.keep_end(&key, outcome, vec![], Err(error)),
-        };
-        if record.state.terminal() {
-            progress.remove(&key);
-            if let Some(stop) = self.run_stops.lock().unwrap().remove(&key) {
-                if matches!(record.state, State::Canceled | State::Failed) {
-                    stop.cancel();
-                }
+            Err(error) => {
+                drop(progress);
+                return self.keep_end(&key, outcome, vec![], Err(error));
             }
-        }
+        };
+        let cancel_stop = if record.state.terminal() {
+            progress.remove(&key);
+            self.run_stops
+                .lock()
+                .unwrap()
+                .remove(&key)
+                .filter(|_| matches!(record.state, State::Canceled | State::Failed))
+        } else {
+            None
+        };
         drop(progress);
+        if let Some(stop) = cancel_stop {
+            stop.cancel();
+        }
         self.keep_end(&key, outcome, vec![], flush.wait())?;
         if record.state.terminal() {
             self.run_table.evict_flushed_top_level(&key);
@@ -3800,7 +3832,7 @@ impl Engine {
         self: &Arc<Self>,
         birth: platform::process::Birth,
     ) -> io::Result<()> {
-        if birth.ended()? {
+        if is_own_birth(&birth) || birth.ended()? {
             return Ok(());
         }
         // One worker runs many runs, and each names it: one watcher each process.
@@ -3855,6 +3887,9 @@ impl Engine {
     /// A previous machine's process has no owner channel and is never adopted: kill that
     /// exact birth (and its group) and wake dispatch when its exit is observed.
     pub(crate) fn end_orphan(self: &Arc<Self>, birth: Birth) -> io::Result<()> {
+        if is_own_birth(&birth) {
+            return Ok(());
+        }
         if let Some(exact) = platform::process::Exact::open(&birth)? {
             exact.kill()?;
         }
@@ -4196,13 +4231,17 @@ impl Engine {
                 }
             };
         }
-        match record.process.as_ref().map(Birth::ended) {
-            None | Some(Ok(true)) => (),
-            Some(Ok(false)) => return Ok(false),
-            Some(Err(error)) => {
-                tracing::warn!("execution {id}: cannot prove executor termination: {error}");
-                return Ok(false);
-            }
+        match record.process.as_ref() {
+            None => (),
+            Some(birth) if is_own_birth(birth) => (),
+            Some(birth) => match birth.ended() {
+                Ok(true) => (),
+                Ok(false) => return Ok(false),
+                Err(error) => {
+                    tracing::warn!("execution {id}: cannot prove executor termination: {error}");
+                    return Ok(false);
+                }
+            },
         }
         if record.state == State::Starting {
             journal.requeue_unstarted(id)?;
@@ -5714,5 +5753,76 @@ mod tests {
             assert_eq!(res.artifacts.len(), 1);
             assert!(!engine.custody_root(&rec.id).unwrap().join("results").join(&rec.id).exists());
         });
+    }
+
+    #[test]
+    fn own_birth_skips_watch_and_end_orphan_and_settles_when_unowned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("exec"), store).unwrap();
+        let own = Birth::own().unwrap();
+
+        // 1. `watch_process(Birth::own())` and `end_orphan(Birth::own())` must be safe no-ops:
+        //    never kill this process and never spawn/insert a leaked exit-watcher entry.
+        engine.watch_process(own.clone()).unwrap();
+        assert!(
+            engine.watched.lock().unwrap().is_empty(),
+            "watch_process(Birth::own()) must not register a permanent self-watcher thread"
+        );
+        engine.end_orphan(own.clone()).unwrap();
+        assert!(
+            engine.watched.lock().unwrap().is_empty(),
+            "end_orphan(Birth::own()) must not kill self or watch self"
+        );
+
+        // 2. An owned `State::Running` record with `process = Some(Birth::own())` stays untouched
+        //    during `reconcile()`, while an unowned one (e.g. after an in-process Engine reboot
+        //    in the same host process) settles cleanly as `State::Failed` rather than hanging
+        //    forever on `Birth::own().ended() == false`.
+        let exec_dir = dir.path().join("exec");
+        let accepting = crate::journal::Accepting {
+            id: "req-own-orphan-1",
+            digest: "sha256:own-orphan-1",
+            invocation: Invocation {
+                package: "acme/inproc".into(),
+                entrypoint: "run".into(),
+                ..Invocation::default()
+            },
+            objects: &[],
+            spec: b"{}",
+        };
+        let (rec, _) = engine
+            .accept_runs("actor-a", vec![accepting], false)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        engine
+            .with_journal(|j| {
+                assert!(j.claim(&rec.id, 0)?);
+                j.register_process(&rec.id, own.clone())?;
+                j.running(&rec.id, None)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(engine.get(&rec.id).unwrap().state, State::Running);
+
+        // Owned by this Engine incarnation -> reconcile leaves it Running.
+        engine.reconcile().unwrap();
+        assert_eq!(engine.get(&rec.id).unwrap().state, State::Running);
+
+        // Drop and reopen Engine in the same process (simulating InProcessHost reboot):
+        // the run is now unowned with `process == Some(Birth::own())`, and reconcile must settle it.
+        drop(engine);
+        let store2 = crate::storage::open(&dir.path().join("store")).unwrap();
+        let rebooted = Engine::open(&exec_dir, store2).unwrap();
+        rebooted.reconcile().unwrap();
+        let settled = rebooted.get(&rec.id).unwrap();
+        assert_eq!(
+            settled.state,
+            State::Failed,
+            "unowned Birth::own() orphan must settle cleanly on same-process Engine reboot"
+        );
     }
 }

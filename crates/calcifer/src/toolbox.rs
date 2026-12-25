@@ -215,8 +215,7 @@ fn entry_matches_kind(
         return true;
     };
     if let Some(fam) = entry.family.as_deref() {
-        let norm = fam.trim().to_ascii_lowercase();
-        if !norm.is_empty() && active_families.contains(&norm) {
+        if active_families.contains(&normalize_family(fam)) {
             return true;
         }
     }
@@ -238,17 +237,18 @@ fn entry_matches_kind(
     })
 }
 
-/// The built-in tools with the family of Klein's checkpoints, as `checkpoints::families` reads it from their headers:
-/// the package's name isn't it.
-#[cfg(test)]
-pub(crate) fn builtin_tools_with_families() -> Vec<Tool> {
-    let mut tools = builtins::tools();
-    for tool in tools.iter_mut().filter(|tool| tool.package == "flux.3-klein") {
-        for model in tool.models.iter_mut().chain(tool.model.iter_mut()) {
-            model.family = Some("flux-3-klein".into());
-        }
-    }
-    tools
+pub(crate) fn normalize_family(family: &str) -> String {
+    family.trim().to_ascii_lowercase().replace(['_', ' '], "-")
+}
+
+/// The families whose models and LoRAs a tool takes: those read from its default checkpoints so far (`checkpoints::families`),
+/// what a built-in package declares, and the package's name.
+pub(crate) fn tool_families<'a>(package: &str, read: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut families: BTreeSet<String> = read.map(normalize_family).collect();
+    families.extend(builtins::find(package).and_then(|b| b.checkpoint_family()).map(normalize_family));
+    families.insert(normalize_family(&shown(package.trim())));
+    families.remove("");
+    families
 }
 
 /// Assembles a [`ToolCatalog`] from installed `tools` and cached Hub `entries`, optionally
@@ -276,24 +276,8 @@ pub(crate) fn build_tool_catalog(
 
     let mut active_families: BTreeSet<String> = BTreeSet::new();
     for tool in &filtered_tools {
-        if let Some(fam) = tool.model.as_ref().and_then(|m| m.family.as_deref()) {
-            let norm = fam.trim().to_ascii_lowercase();
-            if !norm.is_empty() {
-                active_families.insert(norm);
-            }
-        }
-        for slot in &tool.models {
-            if let Some(fam) = slot.family.as_deref() {
-                let norm = fam.trim().to_ascii_lowercase();
-                if !norm.is_empty() {
-                    active_families.insert(norm);
-                }
-            }
-        }
-        let pkg = shown(&tool.package).to_ascii_lowercase();
-        if !pkg.is_empty() {
-            active_families.insert(pkg);
-        }
+        let read = tool.model.iter().chain(&tool.models).filter_map(|m| m.family.as_deref());
+        active_families.extend(tool_families(&tool.package, read));
     }
 
     let catalog_tools: Vec<CatalogTool> = filtered_tools
@@ -308,7 +292,8 @@ pub(crate) fn build_tool_catalog(
                 .model
                 .as_ref()
                 .and_then(|m| m.family.clone())
-                .or_else(|| tool.models.iter().find_map(|m| m.family.clone()));
+                .or_else(|| tool.models.iter().find_map(|m| m.family.clone()))
+                .or_else(|| builtins::find(&tool.package)?.checkpoint_family().map(str::to_owned));
             let guide =
                 api::guides::for_tool(&tool.id, family.as_deref(), default_model.as_deref());
             let lineage = guide.map(|g| g.lineage.clone());
@@ -656,6 +641,7 @@ async fn resolve_install_input(
             ),
         ));
     }
+    crate::packages_store::refuse_removed(&canonical_pkg)?;
     let hub = runs::hub(api, asked.hub.as_deref().unwrap_or_default());
     let reader = api.machines.hubs.reader(&hub)?;
     let release = match asked
@@ -1279,7 +1265,7 @@ mod tests {
         let wasm_meta = json!({
             "url": "https://cdn.tensorhub.com/acme/filter/0.1.0/module.wasm",
             "sha256": hub_sha,
-            "wit_version": "cozy:plugin@0.2.0"
+            "wit_version": "cozy:package@0.3.0"
         });
 
         // Empty or whitespace caller sha256/wit_version MUST NOT bypass Hub metadata.
@@ -1294,7 +1280,7 @@ mod tests {
         .unwrap();
         assert_eq!(url, "https://cdn.tensorhub.com/acme/filter/0.1.0/module.wasm");
         assert_eq!(sha.as_deref(), Some(hub_sha.as_str()));
-        assert_eq!(wit.as_deref(), Some("cozy:plugin@0.2.0"));
+        assert_eq!(wit.as_deref(), Some("cozy:package@0.3.0"));
 
         // Matching caller sha256 succeeds.
         let (_, sha, _, _) = resolve_hub_wasm_metadata(
@@ -1387,9 +1373,17 @@ mod tests {
         server.abort();
     }
 
+    /// On a first start, or offline, nothing was read from the Hub yet.
+    #[test]
+    fn every_checkpoint_family_is_taken_by_a_builtin_tool_with_nothing_read() {
+        for family in tensorfs_tools::family::family_names() {
+            assert!(builtins::tools().iter().any(|tool| tool_families(&tool.package, std::iter::empty()).contains(*family)), "{family}");
+        }
+    }
+
     #[test]
     fn build_tool_catalog_filters_by_kind_and_joins_expert_metadata() {
-        let mut tools = builtin_tools_with_families();
+        let mut tools = builtins::tools();
         tools.push(tool::edit());
         let klein_default = tools
             .iter()

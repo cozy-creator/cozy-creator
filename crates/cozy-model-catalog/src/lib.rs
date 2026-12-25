@@ -96,10 +96,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_all_13_unique_builtin_models() {
-        assert_eq!(CATALOG.len(), 13);
-        assert_eq!(ALL_SPECS.len(), 13);
-        assert_eq!(strassen_specs().count(), 10);
+    fn catalog_contains_all_15_unique_builtin_models() {
+        assert_eq!(CATALOG.len(), 15);
+        assert_eq!(ALL_SPECS.len(), 15);
+        assert_eq!(strassen_specs().count(), 12);
         assert_eq!(llm_specs().count(), 3);
 
         let mut ids = HashSet::new();
@@ -481,6 +481,7 @@ mod tests {
             &models::minimax_h3_image::SPEC,
             &models::orbit::SPEC,
             &models::p_h3_image::SPEC,
+            &models::prompt_enhancer::SPEC,
             &models::qwen3::SPEC,
             &models::qwen3_5::SPEC,
             &models::qwen4::SPEC,

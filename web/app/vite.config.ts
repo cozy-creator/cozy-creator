@@ -41,6 +41,8 @@ export default defineConfig(({ command, isPreview }) => ({
     cssCodeSplit: true,
     modulePreload: true,
     chunkSizeWarningLimit: 1024,
+    // `dist/.vite/license.md`, for scripts/notices.sh.
+    license: true,
     rolldownOptions: {
       output: {
         codeSplitting: {

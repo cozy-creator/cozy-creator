@@ -1,25 +1,16 @@
 //! Verified async MP4 muxer wrapping [`crate::mux::Mp4StreamWriter`] with OOM-retry `reset()`,
-//! buffered stereo audio, strict `finish_verified()` checks, and packet-copy `splice_into`.
+//! buffered stereo audio, and strict `finish_verified()` checks.
 
 use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use crate::{MediaError, Result};
 #[cfg(feature = "ffmpeg")]
-use {std::path::Path, crate::{audio::resample_stereo_planar, mux::{Mp4StreamWriter, Mp4StreamWriterConfig, splice_mp4_packet_copy}}};
+use crate::{audio::resample_stereo_planar, mux::{Mp4StreamWriter, Mp4StreamWriterConfig}};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MuxedMp4Info {
     pub output_path: PathBuf, pub frames_written: usize, pub audio_samples_written: usize,
     pub has_audio: bool, pub file_size_bytes: u64,
-}
-impl MuxedMp4Info {
-    #[cfg(feature = "ffmpeg")]
-    pub fn splice_into(&self, source_mp4: &Path, output_mp4: &Path, start_frame: u32, end_frame: u32, fps: u32) -> Result<Self> {
-        splice_mp4_packet_copy(source_mp4, &self.output_path, output_mp4, start_frame, end_frame, fps)?;
-        let file_size_bytes = std::fs::metadata(output_mp4)?.len();
-        if file_size_bytes == 0 { return Err(MediaError::Runtime(format!("spliced MP4 {} is empty", output_mp4.display()))); }
-        Ok(Self { output_path: output_mp4.to_path_buf(), file_size_bytes, ..self.clone() })
-    }
 }
 
 /// Assert strict mux integrity: `frames_written > 0`, optional exact count, and audio integrity.
@@ -93,10 +84,6 @@ impl AsyncVideoMuxer {
         if file_size_bytes == 0 { return Err(MediaError::Runtime("MP4 mux output is 0 bytes".into())); }
         Ok(MuxedMp4Info { output_path: s.output_path, frames_written: s.frames_written, audio_samples_written: s.audio_samples_written, has_audio: s.has_audio, file_size_bytes })
     }
-    /// Finish this replacement clip and packet-copy splice it into `source_mp4`.
-    pub fn splice_into(self, source_mp4: &Path, output_mp4: &Path, start_frame: u32, end_frame: u32, fps: u32) -> Result<MuxedMp4Info> {
-        self.finish_verified()?.splice_into(source_mp4, output_mp4, start_frame, end_frame, fps)
-    }
 }
 
 #[cfg(test)]
@@ -109,7 +96,7 @@ mod tests {
     }
     #[cfg(feature = "ffmpeg")]
     #[test]
-    fn async_video_muxer_reset_verify_splice_and_ffmpeg_audio_decode() {
+    fn async_video_muxer_reset_verify_and_ffmpeg_audio_decode() {
         if !crate::mux::ffmpeg_available() { return; }
         let dir = tempfile::tempdir().unwrap();
         let out_mp4 = dir.path().join("av.mp4");
@@ -125,11 +112,5 @@ mod tests {
         assert!(info.frames_written == 6 && info.audio_samples_written == 8_000 && info.has_audio && info.file_size_bytes > 0);
         let dec = crate::audio::decode_audio_stereo_f32(out_mp4.as_path(), 16_000).unwrap();
         assert!(dec.sample_rate == 16_000 && !dec.left.is_empty() && dec.left.len() == dec.right.len());
-        let (rep_mp4, spliced_mp4) = (dir.path().join("rep.mp4"), dir.path().join("spliced.mp4"));
-        let mut rep = AsyncVideoMuxer::start(Mp4StreamWriterConfig::new(&rep_mp4, 16, 16).with_preset("ultrafast")).unwrap();
-        rep.push_rgb8_frames(&[240u8; 2 * 16 * 16 * 3], 2).unwrap();
-        rep.set_audio_stereo_f32(&[0.05f32; 2 * 2_667], 32_000).unwrap();
-        let spliced = rep.splice_into(&out_mp4, &spliced_mp4, 2, 4, 24).unwrap();
-        assert!(spliced.file_size_bytes > 0 && spliced.output_path == spliced_mp4);
     }
 }

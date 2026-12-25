@@ -121,10 +121,17 @@ pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,
     TextEncodeRgbImage, TextEncodeVideoClip, TextEncoderService, encode_text_bf16,
 };
+/// Host resource key carrying the current attempt's spool directory (`PathBuf`) for weightless
+/// composable packages that stage derived inputs (`ChildCall.saved`) for child calls (`cl-1496`).
+pub const SPOOL_DIR_RESOURCE_KEY: &str = "__cozy_spool_dir__";
+
+/// Host resource key carrying the full [`cozy_plugin_spec::StagedInputs`] table for weightless
+/// composable packages that resolve staged files dynamically from request descriptors (`cl-1496`).
+pub const STAGED_INPUTS_RESOURCE_KEY: &str = "__cozy_staged_inputs__";
 pub use crate::weights::{
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot,
     BoundWeightSlot, HOST_LATENT_MEMO_MAX_BYTES, HOST_LATENT_MEMO_MAX_ENTRIES, HostLatentMemo,
-    INVOKE_UNBOUND_RESOURCE_KEY, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
+    INVOKE_UNBOUND_RESOURCE_KEY, LazyResource, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
     VARIANT_NAME_RESOURCE_KEY, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
     WORK_DIR_RESOURCE_KEY, WeightSlots, align_checkpoint_tensors_on_store,
     load_checkpoint_tokenizer, mount_typed_checkpoint_component, prefetch_checkpoint_needs,

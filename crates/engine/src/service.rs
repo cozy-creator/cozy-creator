@@ -988,7 +988,7 @@ impl Service {
         let cpu_holders = || -> io::Result<Vec<(Option<String>, Execution)>> {
             Ok(all_active()?
                 .into_iter()
-                .filter(|(scope, r)| !gpu(r) && (output(r) || !waits(scope, r)))
+                .filter(|(scope, r)| !gpu(r) && !waits(scope, r))
                 .collect())
         };
         let cpu_active = || cpu_holders().map(|holders| holders.len());

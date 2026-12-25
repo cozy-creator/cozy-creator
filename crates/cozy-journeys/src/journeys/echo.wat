@@ -1,6 +1,6 @@
 ;; `echo` answers its request and logs it; `spin` logs it and works on until it is stopped.
 (component
-  (import "cozy:plugin/host@0.2.0" (instance $host
+  (import "cozy:package/host@0.3.0" (instance $host
     (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
     (export "error" (type $err (eq $err_t)))
     (type $lvl_t (enum "debug" "info" "warn" "error"))

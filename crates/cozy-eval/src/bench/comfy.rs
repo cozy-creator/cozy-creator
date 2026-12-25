@@ -66,6 +66,10 @@ pub const COMFY_PINNED_DEPS: &[&str] = &[
     "ninja==1.13.2",
 ];
 
+/// The maker's `uv` release for a pod without one, with its archive's sha256.
+const UV_VERSION: &str = "0.14.0";
+const UV_SHA256: &str = "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9";
+
 /// Pinned custom node archives `(subdir, github_repo, commit_sha)`.
 const COMFY_CUSTOM_NODES: &[(&str, &str, &str)] = &[
     (
@@ -386,51 +390,6 @@ impl ComfyRunner {
     pub fn ensure_installed(&self, pod_name: &str, models: &[ModelBenchSpec]) -> Result<()> {
         if self.dry_run {
             return Ok(());
-        }
-        // Slim Cozy worker containers omit `uv`; upload our local `uv` binary into `<comfy_dir>/uv`
-        // when the pod lacks `uv` on PATH.
-        let dir_esc = shell_escape_single(&self.comfy_dir);
-        let probe = format!("command -v uv >/dev/null 2>&1 || [ -x '{dir_esc}/uv' ]\n");
-        let (has_uv, _, _) = run_pod_shell_raw(&self.cozy_bin, pod_name, &probe)?;
-        if !has_uv {
-            if let Some(local_uv) = find_local_uv() {
-                let uv_bytes = std::fs::read(&local_uv).map_err(|e| {
-                    EvalError::Runner(format!(
-                        "FATAL PREFLIGHT: failed reading local `uv` binary at {}: {e}",
-                        local_uv.display()
-                    ))
-                })?;
-                let upload_cmd = format!(
-                    "mkdir -p '{dir_esc}' && cat > '{dir_esc}/uv.tmp' && chmod +x '{dir_esc}/uv.tmp' && mv -f '{dir_esc}/uv.tmp' '{dir_esc}/uv'"
-                );
-                let mut child = Command::new(&self.cozy_bin);
-                child
-                    .env_remove("COZY_HOME")
-                    .args(["machine", "ssh", pod_name, &upload_cmd])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                let mut spawned = child.spawn().map_err(|e| {
-                    EvalError::Runner(format!("FATAL PREFLIGHT: failed spawning ssh to upload uv: {e}"))
-                })?;
-                if let Some(mut stdin) = spawned.stdin.take() {
-                    stdin.write_all(&uv_bytes).map_err(|e| {
-                        EvalError::Runner(format!("FATAL PREFLIGHT: failed streaming uv to `{pod_name}`: {e}"))
-                    })?;
-                }
-                let out = spawned.wait_with_output().map_err(|e| {
-                    EvalError::Runner(format!("FATAL PREFLIGHT: failed waiting for uv upload: {e}"))
-                })?;
-                if !out.status.success() {
-                    return Err(EvalError::Runner(format!(
-                        "FATAL PREFLIGHT: uploading `uv` to `{pod_name}` failed: {}",
-                        combine_diagnostics(
-                            &String::from_utf8_lossy(&out.stdout),
-                            &String::from_utf8_lossy(&out.stderr),
-                        )
-                    )));
-                }
-            }
         }
         let need_h3 = models.iter().any(|m| m.id == "minimax-h3");
         let script = build_bootstrap_shell_script(&self.comfy_dir, need_h3);
@@ -1047,26 +1006,6 @@ fn upload_pod_bytes(cozy_bin: &Path, pod_name: &str, bytes: &[u8], remote_path: 
     Ok(())
 }
 
-fn find_local_uv() -> Option<PathBuf> {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("uv");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        for rel in [".local/bin/uv", ".cargo/bin/uv"] {
-            let candidate = PathBuf::from(&home).join(rel);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
 fn upload_pod_file(cozy_bin: &Path, pod_name: &str, local_path: &Path, remote_path: &str) -> Result<()> {
     let bytes = std::fs::read(local_path)?;
     upload_pod_bytes(cozy_bin, pod_name, &bytes, remote_path)
@@ -1206,11 +1145,20 @@ export UV_PYTHON_INSTALL_DIR="$DIR/python" HF_HUB_DISABLE_IMPLICIT_TOKEN=1 HF_HU
 export UV_HTTP_TIMEOUT=300
 unset HF_TOKEN HUGGING_FACE_HUB_TOKEN HUGGINGFACE_HUB_CACHE HF_HUB_CACHE HF_TOKEN_PATH
 # Triton JIT (PyTorch 2.14+ _bmm_outer_product_kernel for Qwen/Llama text encoders) compiles
-# driver.c via gcc + libc6-dev; slim Cozy worker containers omit both (ev-025).
-if ! command -v gcc >/dev/null 2>&1 || [ ! -f /usr/include/stdio.h ]; then
-  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc libc6-dev
+# driver.c via gcc + libc6-dev, and curl fetches uv; slim Cozy worker containers omit all three (ev-025).
+if ! command -v gcc >/dev/null 2>&1 || [ ! -f /usr/include/stdio.h ] || ! command -v curl >/dev/null 2>&1; then
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc libc6-dev curl
 fi
 cd "$DIR"
+if ! command -v uv >/dev/null 2>&1; then
+  curl -fsSL --retry 3 -o uv.tar.gz "https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
+  echo "{UV_SHA256}  uv.tar.gz" | sha256sum -c -
+  tar -xzOf uv.tar.gz uv-x86_64-unknown-linux-gnu/uv > uv.tmp
+  chmod +x uv.tmp
+  mv -f uv.tmp uv
+  rm uv.tar.gz
+fi
 if [ ! -x "$DIR/.venv/bin/python" ]; then
   uv venv --python 3.12 "$DIR/.venv"
 fi

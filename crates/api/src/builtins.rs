@@ -50,12 +50,14 @@ impl BuiltinRuntime {
 /// Re-add each model here as its `#[entrypoint]` port lands.
 pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/birefnet",
+    "_/character",
     "_/flux.3-klein",
     "_/qwen-image-2",
     "_/minimax-h3",
     "_/orbit",
     "_/minimax-h3-image",
     "_/p-h3-image",
+    "_/prompt-enhancer",
     "_/relayvsr",
     "_/seedvr2",
     "_/upscale-models",
@@ -75,6 +77,8 @@ pub enum BuiltinUnavailable {
     Llm(LlmUnavailable),
     /// Built-in Strassen model not yet migrated onto the `#[entrypoint]` runtime (`cr-446` / `#5423`).
     Unmigrated { package: &'static str },
+    /// A model that left the catalog ([`removed`]).
+    Removed(&'static Removed),
 }
 
 impl BuiltinUnavailable {
@@ -85,7 +89,7 @@ impl BuiltinUnavailable {
     pub const fn code(self) -> &'static str {
         match self {
             Self::Llm(_) => LlmUnavailable::CODE,
-            Self::Unmigrated { .. } => Self::UNMIGRATED_CODE,
+            Self::Unmigrated { .. } | Self::Removed(_) => Self::UNMIGRATED_CODE,
         }
     }
 }
@@ -98,11 +102,48 @@ impl std::fmt::Display for BuiltinUnavailable {
                 f,
                 "built-in package `{package}` is not yet enabled in this build (pending migration to the native #[entrypoint] runtime)"
             ),
+            Self::Removed(model) => {
+                write!(f, "{} isn't in this version of Cozy", model.title)?;
+                model.instead.map_or(Ok(()), |tool| write!(f, "; use {tool} instead"))
+            }
         }
     }
 }
 
 impl std::error::Error for BuiltinUnavailable {}
+
+/// A model that left the catalog.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Removed {
+    pub package: &'static str,
+    aliases: &'static [&'static str],
+    pub title: &'static str,
+    /// The built-in `package/function` to use in its place.
+    pub instead: Option<&'static str>,
+}
+
+const fn gone(package: &'static str, aliases: &'static [&'static str], title: &'static str, instead: Option<&'static str>) -> Removed {
+    Removed { package, aliases, title, instead }
+}
+
+/// Models that left the catalog, by the names saved boxes and takes still have for them.
+const REMOVED: &[Removed] = &[
+    gone("_/anima", &[], "Anima", None),
+    gone("_/face-identity", &["_/face-detailer", "_/face-swap", "_/refine-faces", "_/swap-face"], "Face Identity", None),
+    gone("_/fibo-2", &[], "Fibo 2.0", None),
+    gone("_/flux-2", &["_/flux2", "_/flux-2-klein", "_/flux.2-klein"], "FLUX.2 Klein", Some("flux.3-klein/image")),
+    gone("_/hidream-o1", &["_/hidream_o1"], "HiDream-O1", None),
+    gone("_/hunyuan-image-3", &["_/hunyuan-image3"], "HunyuanImage 3.0", None),
+    gone("_/hy-nomas", &["_/hynomas"], "Hy-Nomas", None),
+    gone("_/ideogram-4-6", &["_/ideogram-4.6", "_/ideogram46"], "Ideogram 4.6", None),
+    gone("_/kandinsky-6", &["_/kandinsky6", "_/kandinsky-6.0"], "Kandinsky 6.0", None),
+    gone("_/krea-2", &["_/krea2"], "Krea 2", None),
+    gone("_/ltx-2.5", &["_/ltx-2-5", "_/ltx25"], "LTX-2.5", None),
+    gone("_/moss-image", &[], "MOSS-Image", None),
+    gone("_/qwen3.6", &[], "Qwen3.6", None),
+    gone("_/rmbg-3", &["_/rmbg3", "_/rmbg-3.0", "_/fibo-edit-rmbg"], "RMBG 3.0", None),
+    gone("_/sdxl", &["_/stable-diffusion-xl"], "SDXL", None),
+];
 
 /// One built-in package shipped natively with Cozy, projected from a [`ModelSpec`].
 #[derive(Clone, Copy, Debug)]
@@ -179,6 +220,11 @@ const fn project_spec(spec: &'static ModelSpec) -> BuiltinPackage {
 }
 
 impl BuiltinPackage {
+    /// The family of its checkpoints as the Hub and their headers spell it (`flux-3-klein`).
+    pub fn checkpoint_family(&self) -> Option<&'static str> {
+        self.model_family.map(cozy_model_catalog::shared::canonical_tensorfs_family)
+    }
+
     /// Whether this build can run this specific built-in package natively.
     ///
     /// Matches the exact packages compiled and registered in `cozy-runtime`'s
@@ -608,6 +654,13 @@ pub fn servable(tool_id: &str) -> Result<(), BuiltinUnavailable> {
     find(&package).map_or(Ok(()), BuiltinPackage::servable)
 }
 
+/// The model `tool_or_pkg` names, if it left the catalog.
+pub fn removed(tool_or_pkg: &str) -> Option<&'static Removed> {
+    let plain = node::plain(tool_or_pkg.trim());
+    let package = normalize_package(&Published::parse(plain).map_or_else(|_| plain.to_owned(), |parsed| parsed.package));
+    REMOVED.iter().find(|model| model.package == package || model.aliases.contains(&package.as_str()))
+}
+
 /// Look up a retired-field refusal reason declared by a built-in [`ModelSpec`] for `tool_or_pkg`
 /// (`flux-2/image`, `_/minimax-h3/generate@0.29.0`, `minimax-h3`, etc.).
 pub fn retired_field_reason(tool_or_pkg: &str, field: &str) -> Option<String> {
@@ -677,8 +730,24 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn a_removed_model_is_known_by_every_name_it_had() {
+        for model in REMOVED {
+            for name in std::iter::once(&model.package).chain(model.aliases) {
+                assert!(find(name).is_none(), "{name} is in the catalog");
+            }
+            assert!(model.instead.is_none_or(|tool| tool_of(tool).is_some_and(|found| found.id == tool) && servable(tool).is_ok()), "{:?}", model.instead);
+        }
+        for name in ["sdxl", "_/sdxl", "SDXL/image", "_/sdxl/image@0.13.2", "stable-diffusion-xl/upscale"] {
+            assert_eq!(removed(name).map(|model| model.title), Some("SDXL"), "{name}");
+        }
+        for name in ["acme/sdxl/image", "sdxl/image/generate", "acme/sdxl@1.0.0", "flux.3-klein/image", "qwen3.5/ask", ""] {
+            assert_eq!(removed(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 13);
+        assert_eq!(BUILTINS.len(), 15);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -746,11 +815,19 @@ mod tests {
                 interface.unavailable
             );
             let tools = builtin.tools();
-            assert!(
-                !tools.is_empty(),
-                "{} must expose at least one canvas tool",
-                builtin.package
-            );
+            if builtin.spec.slots.is_empty() && builtin.spec.canvas.is_none() {
+                // Workflow / composable enhancer entrypoints are callable without pretending to be a single model tool.
+                assert!(interface.callables.iter().any(|c| !c.internal && !c.calls.is_empty()));
+                if builtin.package == "_/prompt-enhancer" {
+                    assert!(
+                        tools.is_empty(),
+                        "{} is a composable enhancer and must not expose a canvas tool",
+                        builtin.package
+                    );
+                }
+            } else {
+                assert!(!tools.is_empty(), "{} must expose at least one canvas tool", builtin.package);
+            }
             for tool in &tools {
                 assert!(!tool.id.is_empty());
                 assert!(!tool.makes.is_empty());
@@ -1268,11 +1345,12 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 13);
+        assert_eq!(actual_servable.len(), 15);
 
         for target in [
             "_/birefnet",
             "birefnet/remove_background",
+            "_/character",
             "_/relayvsr",
             "relayvsr/upscale",
             "relay-vsr/upscale",
@@ -1296,6 +1374,8 @@ mod tests {
             "minimax-h3-image/generate",
             "_/p-h3-image",
             "p-h3-image/generate",
+            "_/prompt-enhancer",
+            "prompt-enhancer/enhance",
             "_/qwen3.5",
             "qwen3.5/ask",
             "_/qwen3",

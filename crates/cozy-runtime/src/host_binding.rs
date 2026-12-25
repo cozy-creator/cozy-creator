@@ -14,6 +14,7 @@ use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
 use strassen::author::{ChildDispatcher, ChildWaitPermit};
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::{Error, Result};
+use strassen_model::LazyResource;
 use tensorfs::store::{Checkpoint, ObjectFetcher};
 
 use crate::media_io::{ImageFormat, StagedInputError};
@@ -139,7 +140,7 @@ pub struct BoundSlot<'a> {
     pub role: SlotRole,
     pub component: Option<&'a str>,
     pub store_path: Option<&'a Path>,
-    pub tokenizers: Option<&'a BTreeMap<String, Arc<Tokenizer>>>,
+    pub tokenizers: Option<&'a BTreeMap<String, Arc<LazyResource<Tokenizer>>>>,
 }
 
 impl<'a> BoundSlot<'a> {
@@ -557,6 +558,12 @@ pub enum AppOutputs {
         extra_doc_fields: BTreeMap<String, Value>,
         peak_vram_bytes: u64,
     },
+    /// A typed output record with top-level image fields and ordinary JSON metadata.
+    NamedImages {
+        images: Vec<(String, strassen_model::EmittedImage)>,
+        document: Value,
+        peak_vram_bytes: u64,
+    },
     /// Zero or more image artifacts with per-image metadata and extra top-level result document
     /// fields.
     ImageCollection {
@@ -622,6 +629,7 @@ impl AppOutputs {
             | Self::Paused { peak_vram_bytes, .. }
             | Self::FollowerCompleted { peak_vram_bytes }
             | Self::SingleImage { peak_vram_bytes, .. }
+            | Self::NamedImages { peak_vram_bytes, .. }
             | Self::ImageCollection { peak_vram_bytes, .. }
             | Self::GeneratedImages { peak_vram_bytes, .. }
             | Self::Video { peak_vram_bytes, .. }
