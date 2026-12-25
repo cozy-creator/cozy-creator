@@ -579,7 +579,7 @@ fn prep_stream_closed_error(run: &Run) -> Error {
     };
     Error::new(
         Kind::Unavailable,
-        "vlm_run_failed",
+        "preparation_failed",
         format!("Lost Calcifer event stream while waiting for {target}."),
     )
 }
@@ -597,7 +597,7 @@ fn prep_run_failed_error(run: &Run, canceled: bool) -> Error {
         (false, Some(detail)) => format!("{subject} failed: {detail}"),
         (false, None) => format!("{subject} failed."),
     };
-    Error::new(Kind::Unavailable, "vlm_run_failed", msg)
+    Error::new(Kind::Unavailable, "preparation_failed", msg)
 }
 
 enum PrepareOutcome {
@@ -624,7 +624,7 @@ fn classify_prepare_event(event: &Event) -> PrepareOutcome {
     }
 }
 
-async fn wait_for_preparing_run<F>(
+pub(crate) async fn wait_for_preparing_run<F>(
     run: &Run,
     tail: &mut broadcast::Receiver<(RunId, Event)>,
     stop: &mut watch::Receiver<bool>,
@@ -1146,7 +1146,7 @@ mod tests {
                 .await
                 .expect_err("failed prep run must return error");
         assert_eq!(err.kind, Kind::Unavailable);
-        assert_eq!(err.code, "vlm_run_failed");
+        assert_eq!(err.code, "preparation_failed");
         assert!(
             err.message
                 .contains("Machine kyouko preparation (machine/update)")
@@ -1170,7 +1170,7 @@ mod tests {
         .await
         .expect_err("failed daemon prep run must return error");
         assert_eq!(err.kind, Kind::Unavailable);
-        assert_eq!(err.code, "vlm_run_failed");
+        assert_eq!(err.code, "preparation_failed");
         assert!(err.message.contains("Calcifer preparation (cozy/update)"));
         assert!(err.message.contains("release tarball checksum mismatch"));
 
@@ -1186,7 +1186,7 @@ mod tests {
                 .await
                 .expect_err("canceled prep run must return error");
         assert_eq!(err.kind, Kind::Unavailable);
-        assert_eq!(err.code, "vlm_run_failed");
+        assert_eq!(err.code, "preparation_failed");
         assert!(err.message.contains("canceled"));
         assert!(err.message.contains("superseded by newer release"));
     }
@@ -1282,7 +1282,7 @@ mod tests {
         .await
         .expect_err("live failure must return error");
         assert_eq!(err.kind, Kind::Unavailable);
-        assert_eq!(err.code, "vlm_run_failed");
+        assert_eq!(err.code, "preparation_failed");
         assert!(err.message.contains("no space left on device"));
 
         // 3. User cancellation stops waiting cleanly without canceling the shared prep run.
@@ -1386,7 +1386,7 @@ mod tests {
         .await
         .expect_err("closed stream with failed snapshot must return terminal error");
         assert_eq!(err.kind, Kind::Unavailable);
-        assert_eq!(err.code, "vlm_run_failed");
+        assert_eq!(err.code, "preparation_failed");
         assert!(err.message.contains("ssh unreachable"));
 
         let (closed_lost_tx, mut closed_lost_tail) = broadcast::channel::<(RunId, Event)>(1);
@@ -1401,7 +1401,7 @@ mod tests {
         .await
         .expect_err("closed stream without terminal snapshot must return stream-lost error");
         assert_eq!(err.kind, Kind::Unavailable);
-        assert_eq!(err.code, "vlm_run_failed");
+        assert_eq!(err.code, "preparation_failed");
         assert!(err.message.contains("Lost Calcifer event stream"));
     }
 

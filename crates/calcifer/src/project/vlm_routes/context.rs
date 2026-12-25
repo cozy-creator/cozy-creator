@@ -353,7 +353,7 @@ mod tests {
                 name: "shot".into(),
                 at: None,
                 fields: vec![
-                    ("tool".into(), json!("sdxl/image")),
+                    ("tool".into(), json!("flux.3-klein/image")),
                     ("prompt".into(), json!("A red fox")),
                     (
                         "models".into(),
@@ -386,7 +386,10 @@ mod tests {
         assert!(saved["model_key"].is_null());
         assert_eq!(saved["source"], "original");
         assert_eq!(saved["effective"]["prompt"], "A red fox");
-        assert_eq!(saved["effective"]["negative_prompt"], "fog");
+        // No built-in canvas tool takes a negative prompt: it's kept, not used.
+        assert_eq!(saved["original"]["negative_prompt"], "fog");
+        assert_eq!(saved["supports_negative"], false);
+        assert!(saved["effective"]["negative_prompt"].is_null());
         assert!(!saved.to_string().contains("hidden"));
         assert_eq!(
             get("models.model.ref").unwrap_err().code,

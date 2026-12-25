@@ -5,7 +5,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cozy_model_catalog::models::birefnet::{
@@ -15,11 +14,9 @@ use cozy_plugin_spec::{ImageFormat, ModelInputs as _};
 use strassen::adapter::ModelWorkload;
 use strassen::author::encode_f32_slice;
 use strassen::prelude::*;
-use strassen_model::media::probe_staged_image_dims;
 use strassen_model::{
-    BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount,
-    ModelError, SlotMountKind, StagedMediaRegistration, TypedEntrypointPackage, TypedPrepareCtx,
-    WarmSessionKeySpec, WeightSlots,
+    BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, ModelError,
+    TypedEntrypointPackage, TypedPrepareCtx, WeightSlots, resolve_prepared_or,
 };
 
 use crate::config::{
@@ -112,41 +109,6 @@ fn image_encode_for(mode: BiRefNetOutputMode, format: ImageFormat) -> Result<Ima
     }
 }
 
-fn resolve_request(
-    req: &Request<'_>,
-    input: RemoveBackgroundInput,
-) -> Result<Arc<BiRefNetResolvedRequest>> {
-    if let Some(prepared) = req.prepared::<BiRefNetResolvedRequest>() {
-        return Ok(prepared);
-    }
-    let RemoveBackgroundInputFields {
-        image,
-        output_mode,
-        output_format,
-    } = input.into_fields();
-    let mode = parse_output_mode(&output_mode).map_err(|e| AuthorError::InvalidOp {
-        op: "birefnet::remove_background".into(),
-        detail: e.to_string(),
-    })?;
-    let format = parse_output_format(&output_format).map_err(|e| AuthorError::InvalidOp {
-        op: "birefnet::remove_background".into(),
-        detail: e.to_string(),
-    })?;
-    let artifact_id = if !image.id().trim().is_empty() {
-        image.id().to_owned()
-    } else {
-        INPUT_ARTIFACT_ID.to_owned()
-    };
-    Ok(Arc::new(BiRefNetResolvedRequest {
-        artifact_id,
-        digest: String::new(),
-        output_mode: mode,
-        output_format: format,
-        width: None,
-        height: None,
-    }))
-}
-
 // ============================================================================
 // Pure `#[entrypoint]` (`remove_background`)
 // ============================================================================
@@ -157,7 +119,26 @@ async fn remove_background(
     input: RemoveBackgroundInput,
 ) -> Result<Image> {
     req.check_cancelled()?;
-    let plan = resolve_request(req, input)?;
+    let plan = resolve_prepared_or(req, "birefnet::remove_background", || {
+        let RemoveBackgroundInputFields {
+            image,
+            output_mode,
+            output_format,
+        } = input.into_fields();
+        let artifact_id = if !image.id().trim().is_empty() {
+            image.id().to_owned()
+        } else {
+            INPUT_ARTIFACT_ID.to_owned()
+        };
+        Ok(BiRefNetResolvedRequest {
+            artifact_id,
+            digest: String::new(),
+            output_mode: parse_output_mode(&output_mode)?,
+            output_format: parse_output_format(&output_format)?,
+            width: None,
+            height: None,
+        })
+    })?;
     let cfg: BiRefNetConfig = req.config(MODEL_SLOT)?;
     cfg.validate().map_err(AuthorError::Strassen)?;
     if cfg.in_channels != 3 {
@@ -173,16 +154,15 @@ async fn remove_background(
     let img_handle = req.staged_image(&plan.artifact_id)?;
     let host_img = req.open_image(&img_handle).await?;
     let (iw, ih) = (host_img.width(), host_img.height());
-    let irgb = host_img.to_rgb8()?;
-    let rgb_img = RgbImage::new(iw as usize, ih as usize, irgb).map_err(AuthorError::Strassen)?;
+    let rgb_img =
+        RgbImage::new(iw as usize, ih as usize, host_img.to_rgb8()?).map_err(AuthorError::Strassen)?;
 
     let s = cfg.input_size;
     let nchw = preprocess_rgb_imagenet(&rgb_img, s, cfg.imagenet_mean, cfg.imagenet_std)
         .map_err(AuthorError::Strassen)?;
-    let nchw_bf16 = encode_f32_slice(&nchw, DType::Bf16)?;
     let input_ht = HostTensor::from_raw(
         TensorDesc::new(vec![1, 3, s, s], DType::Bf16, Layout::Nchw),
-        nchw_bf16,
+        encode_f32_slice(&nchw, DType::Bf16)?,
     )?;
 
     req.check_cancelled()?;
@@ -192,11 +172,10 @@ async fn remove_background(
     let alpha_dev = req
         .compute(&x_dev, |ops, x| birefnet_alpha_forward(ops, x, &cfg, false))
         .await?;
-    let alpha_host = req.readback(&alpha_dev).await?;
+    let raw_alpha = req.readback(&alpha_dev).await?.to_f32()?;
     req.progress(1, 1, "segmenting");
     req.check_cancelled()?;
 
-    let raw_alpha = alpha_host.to_f32()?;
     let expected = s.checked_mul(s).ok_or_else(|| AuthorError::InvalidShape {
         op: "birefnet::remove_background".into(),
         detail: "alpha matte size overflow".into(),
@@ -213,43 +192,40 @@ async fn remove_background(
 
     let resized_alpha = resize_bilinear_plane(&raw_alpha, s, s, iw as usize, ih as usize)
         .map_err(AuthorError::Strassen)?;
-    let alpha =
-        AlphaMatte::from_f32(iw as usize, ih as usize, resized_alpha).map_err(AuthorError::Strassen)?;
+    let alpha = AlphaMatte::from_f32(iw as usize, ih as usize, resized_alpha)
+        .map_err(AuthorError::Strassen)?;
 
     if req.tap_enabled() {
-        let alpha_f32: Vec<f32> = alpha
-            .alpha_u8
-            .iter()
-            .map(|&a| f32::from(a) / 255.0)
-            .collect();
+        let alpha_f32: Vec<f32> = alpha.alpha_u8.iter().map(|&a| f32::from(a) / 255.0).collect();
         req.tap_host_f32("alpha.matte", None, vec![ih as usize, iw as usize], &alpha_f32);
     }
 
     let enc = image_encode_for(plan.output_mode, plan.output_format)?;
-    let host_out = match plan.output_mode {
+    let rgba_bytes = match plan.output_mode {
         BiRefNetOutputMode::RgbaCutout => {
-            let cutout = composite_rgba_cutout(&rgb_img, &alpha).map_err(AuthorError::Strassen)?;
-            HostImage::from_rgba8(iw, ih, cutout.0.data)?
+            composite_rgba_cutout(&rgb_img, &alpha)
+                .map_err(AuthorError::Strassen)?
+                .0
+                .data
         }
         BiRefNetOutputMode::WhiteBackground => {
             let white = composite_on_white(&rgb_img, &alpha).map_err(AuthorError::Strassen)?;
-            HostImage::from_rgba8(iw, ih, strassen_media::image::rgb8_to_rgba8(&white.0.data))?
+            strassen_media::image::rgb8_to_rgba8(&white.0.data)
         }
         BiRefNetOutputMode::CustomRgb(bg) => {
             let comp = composite_on_rgb(&rgb_img, &alpha, bg).map_err(AuthorError::Strassen)?;
-            HostImage::from_rgba8(iw, ih, strassen_media::image::rgb8_to_rgba8(&comp.0.data))?
+            strassen_media::image::rgb8_to_rgba8(&comp.0.data)
         }
-        BiRefNetOutputMode::AlphaMask => {
-            let mut mask_rgba = Vec::with_capacity((iw as usize) * (ih as usize) * 4);
-            for &a in &alpha.alpha_u8 {
-                mask_rgba.extend_from_slice(&[a, a, a, 255]);
-            }
-            HostImage::from_rgba8(iw, ih, mask_rgba)?
-        }
+        BiRefNetOutputMode::AlphaMask => alpha
+            .alpha_u8
+            .iter()
+            .flat_map(|&a| [a, a, a, 255])
+            .collect(),
     };
 
     req.set_output_meta("output_mode", serde_json::json!(plan.output_mode.as_str()));
-    req.image_from_host(host_out, &enc).await
+    req.image_from_host(HostImage::from_rgba8(iw, ih, rgba_bytes)?, &enc)
+        .await
 }
 
 // ============================================================================
@@ -263,37 +239,20 @@ fn prepare_remove_background(
     let output_mode = parse_output_mode(&input.output_mode)?;
     let output_format = parse_output_format(&input.output_format)?;
 
-    let mut staged_media = Vec::new();
-    let mut staged_media_digests = BTreeMap::new();
-    let mut digest = String::new();
-    let mut probed_dims = None;
-
-    if ctx.is_staged {
-        probed_dims = probe_staged_image_dims(&input.image);
-        let (reg, dig) =
-            StagedMediaRegistration::from_staged_image(INPUT_ARTIFACT_ID, &input.image)?;
-        if !dig.is_empty() {
-            staged_media_digests.insert(INPUT_ARTIFACT_ID.to_owned(), dig.clone());
-            digest = dig;
-        }
-        staged_media.push(reg);
-    }
-
-    let resolved = BiRefNetResolvedRequest {
+    let mut hints = EntrypointPrepareHints::typed(ctx.entrypoint);
+    let (probed_dims, digest) =
+        hints.stage_single_image(ctx.is_staged, INPUT_ARTIFACT_ID, &input.image)?;
+    hints.set_prepared_state(BiRefNetResolvedRequest {
         artifact_id: INPUT_ARTIFACT_ID.to_owned(),
         digest,
         output_mode,
         output_format,
         width: probed_dims.map(|(w, _)| w),
         height: probed_dims.map(|(_, h)| h),
-    };
-
-    let mut hints = EntrypointPrepareHints::typed(ctx.entrypoint).with_prepared_state(resolved);
+    });
     hints.set_feature("output_mode", output_mode.as_str());
     hints.set_feature("output_format", output_format.as_str());
     hints.steps_hint = 1;
-    hints.staged_media = staged_media;
-    hints.staged_media_digests = staged_media_digests;
     hints.output_meta.format = output_format;
     hints.output_meta.has_alpha = output_mode.has_alpha();
     hints.output_meta.single_image_result = true;
@@ -309,28 +268,12 @@ fn prepare_remove_background(
 }
 
 fn birefnet_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
-    let warm_key = weights
-        .checkpoint(MODEL_SLOT)
-        .or_else(|| weights.checkpoint("primary"))
-        .or_else(|| weights.checkpoint("transformer"))
-        .map(|ck| WarmSessionKeySpec::new().with_primary_sha(ck.id().sha256.clone()));
-
-    let mount = Arc::new(
-        |_engine: &Arc<strassen::Engine>,
-         store: &strassen::author::CheckpointWeightStore,
-         slots: &WeightSlots,
-         slot_configs: &mut BTreeMap<String, serde_json::Value>,
-         _resources: &mut BTreeMap<String, Arc<dyn std::any::Any + Send + Sync>>|
-         -> strassen_model::Result<()> {
-            let ckpt = slots
-                .checkpoint(MODEL_SLOT)
-                .or_else(|| slots.checkpoint("primary"))
-                .or_else(|| slots.checkpoint("transformer"))
-                .ok_or_else(|| {
-                    ModelError::Weights(
-                        "birefnet requires a bound `model` checkpoint".into(),
-                    )
-                })?;
+    EntrypointMountPlan::single_slot_custom(
+        weights,
+        Arc::new(|_engine, store, slots, slot_configs, _resources| {
+            let ckpt = slots.primary_model_checkpoint().ok_or_else(|| {
+                ModelError::Weights("birefnet requires a bound `model` checkpoint".into())
+            })?;
             let comp = ckpt
                 .header()
                 .components()
@@ -343,38 +286,13 @@ fn birefnet_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
                     )
                 })?;
             let (cfg, key_prefix) = infer_birefnet_config_from_component(comp)?;
-            mount_birefnet_checkpoint(
-                store,
-                MODEL_SLOT,
-                Arc::clone(ckpt),
-                &comp.name,
-                &key_prefix,
-                &cfg,
-            )?;
+            mount_birefnet_checkpoint(store, MODEL_SLOT, Arc::clone(ckpt), &comp.name, &key_prefix, &cfg)?;
             let cfg_json = serde_json::to_value(&cfg)
                 .map_err(|e| ModelError::Weights(format!("serialize BiRefNetConfig: {e}")))?;
             slot_configs.insert(MODEL_SLOT.to_owned(), cfg_json);
             Ok(())
-        },
-    );
-
-    EntrypointMountPlan {
-        default_slot: MODEL_SLOT.to_owned(),
-        slots: vec![EntrypointSlotMount {
-            slot_name: MODEL_SLOT.to_owned(),
-            weight_slot: MODEL_SLOT.to_owned(),
-            fallback_weight_slots: vec!["primary".into(), "transformer".into()],
-            required: true,
-            kind: SlotMountKind::Custom { mount },
-        }],
-        extra_slot_configs: BTreeMap::new(),
-        extra_resources: BTreeMap::new(),
-        declared_roles: vec![MODEL_SLOT.to_owned()],
-        warm_key,
-        primary_quant_slot: None,
-        text_encode_template: None,
-        concurrent_llm_worker: false,
-    }
+        }),
+    )
 }
 
 /// Declarative typed [`TypedEntrypointPackage`] registering BiRefNet's `#[entrypoint]`

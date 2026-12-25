@@ -59,7 +59,7 @@ fn rename_updates_saved_and_pending_authoring_references() {
     lock.asset_mut("video", "video").discarded.push(folder::Version { number: 8, ..version.clone() });
     lock.pending.insert("pending".into(), folder::Pending {
         kind: "video".into(), job: "pending".into(), ask: "ask".into(), asset: "video".into(),
-        version, run: 0, approve: false, words: None, target: folder::Target::default(), verify_plan: false,
+        version, run: 0, take: None, words: None, target: folder::Target::default(), stopped: false,
     });
     super::super::renamed(&mut lock, "image", "renamed_image");
     let held = lock.asset("video").unwrap();
@@ -315,7 +315,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
         files: folder::Files::from([("image".to_owned(), hash.clone())]),
         fields: Some(original_fields),
         tool: Some("fixture/image".to_owned()), ..Default::default()
-    }, "version", false, |_| {}).unwrap();
+    }, "version", false, |_, _, _| {}).unwrap();
     let doc = Doc::load(&series.folder).unwrap();
     assert_eq!(doc.stand(&series.folder.lock().unwrap())[at].version(), Some(1));
     series.folder.update_lock(|lock| assert_eq!(lock.number(&original.name, "image"), 3)).unwrap();
@@ -325,7 +325,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
     assert_eq!(Doc::load(&series.folder).unwrap().stand(&series.folder.lock().unwrap())[at].version(), Some(1));
     landing.record(None, &original.name, "image", folder::Version {
         files: folder::Files::from([("image".to_owned(), hash.clone())]), ..Default::default()
-    }, "version", true, |_| {}).unwrap();
+    }, "version", true, |_, _, _| {}).unwrap();
     assert_eq!(Doc::load(&series.folder).unwrap().stand(&series.folder.lock().unwrap())[at].version(), Some(4));
     let _ = super::super::unpin(State(api.clone()), Path(series.id.clone()), Ok(Bytes::from(json!({"name":original.name}).to_string()))).await.unwrap();
     let unpinned = series.folder.written().unwrap();
@@ -347,7 +347,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
     let first = make(&api, &series.id, json!({"name":"first-output","kind":"image","fields":{}})).await;
     landing.record(None, &first, "image", folder::Version {
         files: folder::Files::from([("image".to_owned(), hash.clone())]), ..Default::default()
-    }, "version", false, |_| {}).unwrap();
+    }, "version", false, |_, _, _| {}).unwrap();
     // A box's first take is its state, not approved (cl-908).
     let first_doc = Doc::load(&series.folder).unwrap();
     assert_eq!(first_doc.stand(&series.folder.lock().unwrap())[first_doc.find(&first).unwrap()].version(), Some(1));
@@ -388,7 +388,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
         files: folder::Files::from([("image".to_owned(), hash.clone())]),
         fields: Some(serde_json::from_value(json!({"prompt":format!("Use <{hint}>"),"notes":[{"description":format!("Keep <{hint}>")}]})).unwrap()),
         ..Default::default()
-    }, "version", false, |_| {}).unwrap();
+    }, "version", false, |_, _, _| {}).unwrap();
     let snapshot_number = series.folder.lock().unwrap().asset(&original.name).unwrap().versions.last().unwrap().number;
     super::super::rename_now(&series, &series.id, api::calcifer::project::Rename { from: hint, to: "renamed_hint".into() }).unwrap();
     let Json(history) = read(State(api.clone()), Path((series.id.clone(), original.name.clone())), Query(Asked { call: false })).await.unwrap();
@@ -403,15 +403,20 @@ async fn typed_nodes(root: std::path::PathBuf) {
         let mut graph = Graph::default();
         let background = folder::Ask { id: "background-image".into(), ..Default::default() };
         let jobs = graph.add(&background.id, &mut Now { reading: &mut reading, lock: &lock }, &walker::Asked {
-            takes: vec![Named { key: "image-next".into(), asset: original.name.clone(), approve: true }]
+            takes: vec![Named { key: "image-next".into(), asset: original.name.clone(), approve: true, reads: BTreeSet::new() }]
         });
         graph.go(jobs[0]);
         let video = folder::Ask { id: "named-video".into(), ..Default::default() };
         let jobs = graph.add(&video.id, &mut Now { reading: &mut reading, lock: &lock }, &walker::Asked {
-            takes: vec![Named { key: "video-next".into(), asset: reader.clone(), approve: true }]
+            takes: vec![Named { key: "video-next".into(), asset: reader.clone(), approve: true, reads: BTreeSet::new() }]
         });
         assert!(graph.jobs[jobs[0]].needs.is_empty(), "a selected image does not wait for a background generation");
         assert_eq!(graph.turn(jobs[0], &mut Now { reading: &mut reading, lock: &lock }), Turn::Go);
+        // Canceled between its turn and its quote, it doesn't wait for another turn, and its render is over.
+        graph.go(jobs[0]);
+        assert_eq!(graph.cancel(|name, _| name == reader), (vec![], jobs.clone()));
+        assert!(!graph.put_back(jobs[0]));
+        assert!(!graph.ready(usize::MAX).contains(&jobs[0]) && !graph.owes(&video.id));
     }
 
     // Landing a same-byte replacement must not even change the frozen version number.
@@ -443,7 +448,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
         let mut now = Now { reading: &mut reading, lock: &lock };
         let mut graph = Graph::default();
         let jobs = graph.add("reader-only", &mut now, &walker::Asked {
-            takes: vec![Named { key: "reader-only".into(), asset: waiting.clone(), approve: false }],
+            takes: vec![Named { key: "reader-only".into(), asset: waiting.clone(), approve: false, reads: BTreeSet::new() }],
         });
         assert_eq!(jobs.len(), 1);
         assert!(graph.jobs[jobs[0]].needs.is_empty());

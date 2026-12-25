@@ -1,4 +1,4 @@
-//! Model-agnostic Strassen v1 developer toolkit (`strassen::toolkit`).
+//! Model-agnostic developer toolkit (`strassen::toolkit`).
 //!
 //! Strictly `#![forbid(unsafe_code)]` with ZERO hardcoded Cozy model names:
 //! - [`noise`]: A port of PyTorch's CPU `MT19937` + Box-Muller `torch.randn` (`Noise::torch_cpu`).
@@ -6,12 +6,7 @@
 //!   specs ([`diffusion::SigmaScheduleSpec`] / [`diffusion::SchedulerSpec`]), unified solvers
 //!   ([`diffusion::SolverKind`] / [`diffusion::DiffusionSolver`], `FlowMatchEuler`, `FlowMatchShift`,
 //!   `Euler`, `EulerAncestral`, `DpmPlusPlus2M`, `Ddim`, `UniPc`, `FlashSampler`), compile-time-safe
-//!   named [`diffusion::CfgArgs`] + F32/BF16 [`diffusion::cfg_blend_f32_or_bf16`], and exact
-//!   F32-preserving [`diffusion::img2img_init`].
-//! - [`graph_cache`]: Complete structural [`graph_cache::GraphKey`] and bounded-LRU RAII
-//!   [`graph_cache::GraphCache`] (`cr-416`) whose owner handles immediately release slots on drop.
-//! - [`quant_cache`]: Write-versioned 8-slot inline [`quant_cache::QuantActCache`] (`cr-416`)
-//!   wired live into `StepCtx` and `Linear` for shared quantized activations.
+//!   named [`diffusion::CfgArgs`], and exact F32-preserving [`diffusion::img2img_init`].
 
 #![forbid(unsafe_code)]
 
@@ -33,6 +28,4 @@ pub const fn round_up_vmm_page(bytes: u64) -> u64 {
 }
 
 pub mod diffusion;
-pub mod graph_cache;
 pub mod noise;
-pub mod quant_cache;

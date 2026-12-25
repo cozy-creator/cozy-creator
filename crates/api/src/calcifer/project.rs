@@ -169,6 +169,9 @@ pub struct Asked {
     /// What it added to the walk; 0 with `joined` is no new work.
     #[serde(default)]
     pub added: u32,
+    /// The takes that answer it, by id: those it added, and those going already that it joined (`Runs::join`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes: Vec<String>,
     /// What it added, each with what is ahead of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued: Vec<QueuedNow>,
@@ -255,6 +258,160 @@ pub struct TakeNow {
     pub queued: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u64>,
+    /// A chat's: the question it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Question>,
+    /// A chat's: the id of the answer it goes on from. None: it opens a conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// A chat's question: its words as its box said them, and the files it mentions, by hash, in order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Question {
+    pub text: String,
+    /// Its text is longer than a read of the project says: this is how it begins, and its version's `fields` hold all of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// What the calls of the answer it goes on from returned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned: Vec<Returned>,
+}
+
+/// A function a chat's answer calls, its `arguments` as JSON. Calcifer does Cozy's own; who asked does any other, and says what it returned.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Called {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+    /// One of Cozy's functions, which the box lists by name (cl-1486).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
+    /// What it did, in a few words, once it has: `Changed shot_2`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub did: String,
+    /// It did nothing: `did` says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
+}
+
+/// `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). A chat box whose `tools` lists it by
+/// name lets its model call it, and `POST /v1/projects/{id}/functions/{name}` calls it from anywhere else.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Function {
+    pub name: String,
+    pub description: String,
+    /// The JSON schema of its arguments.
+    #[cfg_attr(feature = "ts", ts(type = "JsonValue"))]
+    pub parameters: Value,
+    /// Called by a chat, it waits for its person's yes. A client's call is its own to make.
+    pub asks: bool,
+}
+
+/// `POST /v1/projects/{id}/functions/{name}`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionCall {
+    /// As its `parameters` say, or a model's own text of that.
+    #[serde(default)]
+    pub arguments: Value,
+    /// The project's revision as last read here: an edit merges with what changed since, or is refused, as an apply's is. None: it's made
+    /// on the box as it stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+}
+
+/// What it did. A call that did nothing is refused, in the words a chat's model reads.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FunctionDid {
+    /// As a model reads it.
+    pub output: String,
+    /// The same in a few words, for a person.
+    pub said: String,
+    /// The file it shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<FunctionFile>,
+    /// The revision it read, or left the project at: what the next edit of that box says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    /// The render it started, as `POST /v1/projects/{id}/render-actions` answers one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renders: Option<Asked>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FunctionFile {
+    /// The box that made it.
+    pub name: String,
+    pub kind: String,
+    /// `files/<sha256>.<ext>`: `GET /v1/projects/{id}/{path}`.
+    pub path: String,
+}
+
+/// A chat whose answer called functions (cl-1486): the answer whose calls Calcifer is doing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct WorkNow {
+    /// The answer's id (`VersionPrefix::id`).
+    pub answer: String,
+    /// What one of them asks a person first. Nothing goes on until they say (`WorkSay`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<WorkAsks>,
+    /// It waits for a render they agreed to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub renders: bool,
+}
+
+/// What a call of a chat's would do once its person agrees (`Function::asks`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct WorkAsks {
+    /// The call that asks (`Called::id`).
+    pub call: String,
+    /// After `It wants to`: `render shot_1 (2 takes) and shot_2`.
+    pub what: String,
+    /// Of a render, as Render of those boxes would make it: each box it makes new takes of, and how many.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub takes: BTreeMap<String, u32>,
+}
+
+/// `POST /v1/projects/{id}/assets/{name}/work`: what a person says to chat `name` as its calls are done, answered with what it's doing
+/// then (`Asset::work`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "say", rename_all = "snake_case")]
+pub enum WorkSay {
+    /// Yes to what it asks, as they were shown it; a render, on these machines, at this price, as `Runs` says them. What would come to
+    /// something else by now is asked again. `answer` is the one whose call asks (`WorkNow::answer`), as a box may hold several conversations.
+    Agree {
+        answer: String,
+        asked: WorkAsks,
+        #[serde(default)]
+        on: Vec<On>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agreed: Option<crate::calcifer::Agreed>,
+    },
+    /// No to it.
+    Refuse { answer: String, call: String },
+    /// It goes on from answer `answer`, where it had stopped (`VersionPrefix::ended`).
+    GoOn {
+        answer: String,
+        #[serde(default)]
+        on: Vec<On>,
+    },
+}
+
+/// What the call of id `call` returned.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Returned {
+    pub call: String,
+    pub output: String,
 }
 
 /// What a cancel did: the names dropped from the queue, and the runs asked to stop.
@@ -630,6 +787,18 @@ pub struct VersionPrefix {
     /// The take it picked up from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pickup: Option<Pickup>,
+    /// A chat's: the question it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Question>,
+    /// A chat's: the id of the answer it goes on from. None: it opens a conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// A chat's: the functions its answer calls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<Called>,
+    /// A chat's that worked on the project: why it stopped here. It goes on if a person says so (`WorkSay::GoOn`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ended: String,
     /// The machine keeping its latents, when one does: the box warns before a pickup if that machine is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latents: Option<String>,
@@ -792,11 +961,14 @@ pub struct Asset {
     /// A person starred it, to find it again (cl-892): `starred: true` in its fields, which `PATCH` sets. Never part of its key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starred: bool,
+    /// The answers of it whose calls Calcifer is doing there now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work: Vec<WorkNow>,
     /// Its memo key's inputs now; None while something it reads has no state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<String>,
     /// What an Enhanced draft written now is written from: its Original prompt and what it references. A draft whose `basis` differs
-    /// is stale, and a render sends Original.
+    /// is stale, and a render doesn't send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis: Option<String>,
     /// Its state by output name (`video`, `image`, `latents`).
@@ -1174,9 +1346,18 @@ pub struct Runs {
     /// The new version is approved when it lands; only with `n` 1.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub approve: bool,
-    /// Pick up from here: one box's new take goes on from this take's frame.
+    /// A take already rendering that is what this asks for answers it, in place of a new one (`cozy render`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub join: bool,
+    /// Pick up from here: one box's new take goes on from this take's frame, or a chat's from this answer (its frame is nothing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pickup: Option<Pickup>,
+    /// What one chat box is asked, in place of the words its prompt field holds: the field is only its composer, and isn't written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned: Vec<Returned>,
     /// Explicit per-take seeds (`cozy render --seed A,B,C`), overriding any seed saved on the node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seeds: Vec<u64>,
@@ -1187,7 +1368,7 @@ pub struct Runs {
     /// With `on` `new[:sku]`, the price its asker agreed to (`POST /v1/projects/{id}/render-quotes`): one rental for all it sends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agreed: Option<crate::calcifer::Agreed>,
-    /// Per-render prompt enhancer override (`"auto"`, `"native"`, `"qwen4"`, `"off"`, or explicit model ref; Owner decision 2026-12-18).
+    /// This render's prompt enhancer (`"auto"`, `"native"`, `"qwen4"` or `"off"`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewriter: Option<String>,
     /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
@@ -1384,6 +1565,9 @@ pub struct Moved {
     /// Where the trash keeps it, when the OS says (not the Windows Recycle Bin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trashed: Option<PathBuf>,
+    /// Deleted: a line for each copy from an earlier storage change that Cozy had kept, as the project's record of them goes with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
 }
 
 /// `POST /v1/projects/{id}/rename`: box `from` called `to`, with its versions, its canvas row and every `<from>` in the
@@ -1651,11 +1835,11 @@ pub struct Preview {
     pub path: String,
 }
 
-/// Who made a change to a project: the page (`client` names its tab), the CLI, or another client of the API.
+/// Who made a change to a project: the page (`client` names its tab), the CLI, a chat box of the project (`client` is its name), or another client of the API.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct By {
-    /// `page`, `cli` or `api`.
+    /// `page`, `cli`, `chat` or `api`.
     pub via: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
@@ -1750,8 +1934,8 @@ pub struct VaultStatus {
     /// open); empty: not said.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub holding: String,
-    /// A line for each copy from an earlier storage change that Cozy moved out beside the project, for the person to check and
-    /// delete: said for as long as the copy is there.
+    /// A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
+    /// next unlock removes, or one Cozy moved out beside it, for the person to check and delete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
 }
@@ -1797,6 +1981,9 @@ pub struct VaultChanged {
     /// What a lock says when this computer's machine didn't answer it (cl-1064): its clean-up runs when it next answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owed: Option<String>,
+    /// Why what comes after the change couldn't be finished. The change itself is made: only this answer has its recovery secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfinished: Option<String>,
     /// What a lock says when another program holds this computer's project index open: the project's id stays in the index's
     /// write log until that program closes (xs-220).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1875,9 +2062,21 @@ pub struct VaultSyncResult {
     pub remote_bytes: u64,
     pub remote_quota_bytes: u64,
     pub synced_at_ms: i64,
+    /// Boxes with another name since this sync, because another box has theirs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renamed: Vec<VaultRenamed>,
     /// What the copy opens with now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<VaultCopyKeys>,
+}
+
+/// A box a sync renamed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultRenamed {
+    pub from: String,
+    pub to: String,
+    /// This computer had it before the sync; else it came with it.
+    pub ours: bool,
 }
 
 /// Per-peer sync cursor and remote usage summary reported by `GET /v1/projects/{id}/vault/status`.

@@ -11,6 +11,7 @@ import {
 } from "../CanvasStore"
 import type { Box } from "../graph"
 import { fieldsOf } from "../controls"
+import { lookupTool } from "../autoRoute"
 import { ratioWords } from "../ratios"
 import { faceOf as runFace, faceSettles, short, type Face } from "../RunFace"
 import { percentOf } from "../../panels/format"
@@ -179,7 +180,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   let words = line?.words ?? "", at = line?.at
   // A box of words a tool wrote shows what it wrote, as a picture shows its picture (xs-204).
   if (shown?.field === "text" && asset?.tool) { words = shown.text ?? ""; at = undefined }
-  const tool = asset?.tool ? tools.get(asset.tool) : undefined
+  const tool = asset?.tool ? lookupTool(tools, asset.tool, asset.kind) : undefined
   const run = node.runContext?.run ?? view.run
   const arriving = Boolean(shown?.absent && run?.status === "completed" && run.output.some((item) => !item.stays && !item.checkpoint && !item.url))
   const output = pictureOf(view)
@@ -229,7 +230,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   let note = ""
   if (shown?.absent && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
   else if (placing && !output) note = ({ waiting: "Waiting", reading: "Reading the file", sending: "Uploading the file", adding: "Adding the file" })[placing.stage]
-  else if (!output && !words) note = asset?.timeline ? "Drag videos and images here" : kind === "audio" ? "Audio" : kind === "file" ? "A file" : makes(view) ? kind === "video" ? "Video" : kind === "image" ? "Image" : "" : ""
+  else if (!output && !words) note = asset?.timeline ? "Drag videos and images here" : kind === "audio" ? "Audio" : kind === "file" ? "A file" : makes(view) ? kind === "video" ? "Video" : kind === "image" ? "Image" : store.chatOf(name) ? "Double-click to chat" : "" : ""
   const unused = (asset?.unused ?? []).filter((one) => one.at === at).map((one) => one.mention)
   const struck = literalWords ? [] : mentionsIn(words).filter((mention) => asset?.missing?.includes(mention) || unused.includes(mention) || store.mentionOf(mention, name)?.gone)
   return {

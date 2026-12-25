@@ -946,6 +946,19 @@ impl Mounted {
         Ok(())
     }
 
+    /// Ends a mount only its owner works in, once what the owner wrote there is on disk. Nobody was given its view, so what still holds
+    /// it (an indexer looking at each new mount, a program the owner is just starting) isn't waited for.
+    pub fn finish(&mut self) -> Result<()> {
+        match self.try_unmount() {
+            Err(Error::Busy(_)) => {
+                #[cfg(target_os = "linux")]
+                reopen(&self.view)?;
+                self.end()
+            }
+            finished => finished,
+        }
+    }
+
     /// Ends the view whatever still holds it, for a lock whose machine doesn't answer and so can't let go of the files it has open
     /// there (cl-1064): the supervisor stops its provider, and the key goes with it. Whatever has files open in the view gets
     /// errors from then on; the dead mount is detached.
@@ -963,7 +976,11 @@ impl Mounted {
         } else {
             self.input.take();
         }
-        if !self.owner.wait_for(CONTROL_ACK)? {
+        let acknowledgement = match &self.control {
+            Some(_) => CONTROL_ACK,
+            None => sys::shutdown_ack(&self.provider.ext),
+        };
+        if !self.owner.wait_for(acknowledgement)? {
             if self.control.is_some() {
                 for process in platform::process::tree(self.owner.birth().pid) {
                     let _ = process.kill();
@@ -987,6 +1004,22 @@ impl Mounted {
         }
         Ok(())
     }
+}
+
+/// Opens each file under `dir` again, so nothing of it stays cached after the mount.
+#[cfg(target_os = "linux")]
+fn reopen(dir: &Path) -> Result<()> {
+    let failed = || io_error("reopen the mount's files");
+    for entry in std::fs::read_dir(dir).map_err(failed())? {
+        let entry = entry.map_err(failed())?;
+        let kind = entry.file_type().map_err(failed())?;
+        if kind.is_dir() {
+            reopen(&entry.path())?;
+        } else if kind.is_file() {
+            std::fs::File::open(entry.path()).map_err(failed())?;
+        }
+    }
+    Ok(())
 }
 
 /// How long letting go of a view waits on what serves it before it ends it (cl-1124): a provider under a backing removed from outside
@@ -1071,6 +1104,12 @@ impl Ender {
 /// mount table is read: a dead provider's endpoint can hang any probe of the view itself.
 pub fn detach_stale(view: &Path) {
     sys::detach_stale(view);
+}
+
+/// Detaches the view mounted at `view` from where its project's folder is now, the folder having moved with it (Linux). What serves
+/// it sees that and ends. macOS and Windows end a moved view with what serves it.
+pub fn detach_moved(view: &Path) {
+    sys::detach_moved(view);
 }
 
 /// A Unix private directory view, or an unused Windows drive root. Drive mounts disappear on

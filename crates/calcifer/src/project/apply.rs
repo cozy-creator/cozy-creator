@@ -29,7 +29,7 @@ use super::{
     crdt::Document,
     db::CardRow,
     folder::{self, Folder, Lock},
-    format::{self, ASSET_TYPE, ENHANCED, EnhancedPrompt, NODE_KIND, TEXT, canonical},
+    format::{self, ASSET_TYPE, ENHANCED, EnhancedPrompt, NODE_KIND, REWRITER, TEXT, canonical},
     graph::{self, name_key},
     history,
     nodes::{self, Shown, View},
@@ -108,14 +108,16 @@ struct Wrote {
     asset_type: FieldPresence<String>,
     /// One project-owned document on a tool-less image. Treat it as a unit so
     /// a concurrent edit cannot silently combine different sets of takes.
-    editorial: Option<(&'static str, Value)>,
+    character: Option<Value>,
     description: Option<String>,
     text: Option<String>,
     /// Canvas attachment target (text node only): `Present(host)` attaches, `Null` detaches.
     attached_to: FieldPresence<String>,
     /// Canvas collapsed state (text node only).
     collapsed: Option<bool>,
-    /// Per-model enhanced prompts (`enhanced[model_key] -> { prompt, negative_prompt }`).
+    /// `off` sends its prompt as written; null leaves it to Settings.
+    rewriter: FieldPresence<String>,
+    /// The rewriter's words by model, which are read-only.
     enhanced: Option<BTreeMap<String, EnhancedPrompt>>,
     /// Its tool block, by the tool as written; a null block takes the tool off.
     tool: Option<(String, Option<Map<String, Value>>)>,
@@ -131,11 +133,12 @@ impl Wrote {
     fn says(&self) -> bool {
         self.kind.is_some()
             || self.asset_type.is_set()
-            || self.editorial.is_some()
+            || self.character.is_some()
             || self.description.is_some()
             || self.text.is_some()
             || self.attached_to.is_set()
             || self.collapsed.is_some()
+            || self.rewriter.is_set()
             || self.enhanced.is_some()
             || self.tool.is_some()
             || self.approved.is_set()
@@ -154,11 +157,12 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
         rev: None,
         kind: None,
         asset_type: FieldPresence::Absent,
-        editorial: None,
+        character: None,
         description: None,
         text: None,
         attached_to: FieldPresence::Absent,
         collapsed: None,
+        rewriter: FieldPresence::Absent,
         enhanced: None,
         tool: None,
         approved: FieldPresence::Absent,
@@ -189,16 +193,13 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
                     Err(_) => told.error(path, format!("asset_type is character, prop, environment or null, not {value}")),
                 },
             },
-            "character" | "storyboard" => {
-                let (field, list) = if key == "character" { ("character", "looks") } else { ("storyboard", "shots") };
-                if wrote.editorial.is_some() {
-                    told.error(path, "a node can hold either a Character or a Storyboard");
-                } else if !value[list].as_array().is_some_and(|items| items.iter().all(Value::is_object)) {
-                    told.error(path, format!("{field} needs a {list} list"));
-                } else if field == "character" && !value["raws"].as_array().is_some_and(|items| items.iter().all(Value::is_string)) {
+            "character" => {
+                if !value["looks"].as_array().is_some_and(|items| items.iter().all(Value::is_object)) {
+                    told.error(path, "character needs a looks list");
+                } else if !value["raws"].as_array().is_some_and(|items| items.iter().all(Value::is_string)) {
                     told.error(path, "character needs a raws list of project references");
                 } else {
-                    wrote.editorial = Some((field, value.clone()));
+                    wrote.character = Some(value.clone());
                 }
             }
             "description" => wrote.description = words(key, value, told),
@@ -215,6 +216,10 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
                 Value::Null => wrote.collapsed = Some(false),
                 Value::Bool(flag) => wrote.collapsed = Some(*flag),
                 other => told.error(path, format!("collapsed is true or false, not {other}")),
+            },
+            REWRITER => match format::rewriter_choice(Some(value)) {
+                Ok(choice) => wrote.rewriter = FieldPresence::from_option(choice),
+                Err(why) => told.error(path, why.into_message()),
             },
             ENHANCED => match value {
                 Value::Null => wrote.enhanced = Some(BTreeMap::new()),
@@ -434,6 +439,18 @@ fn apply_asset_type(
     merge.changed.push(ASSET_TYPE.to_owned());
 }
 
+fn apply_rewriter(
+    planning: &mut Planning<'_>,
+    merge: &mut NodeMerge<'_>,
+    path: &str,
+    before: Value,
+    merged: Value,
+) {
+    merge.ask.fields.insert(REWRITER.to_owned(), merged.clone());
+    planning.change(path, before, merged);
+    merge.changed.push(REWRITER.to_owned());
+}
+
 fn validate_approved(planning: &mut Planning<'_>, merge: &NodeMerge<'_>, path: &str) -> bool {
     let Some(&number) = merge.wrote.approved.present() else {
         return true;
@@ -528,6 +545,16 @@ const NODE_FIELDS: &[NodeFieldSpec] = &[
             extract_view: |v| json!(v.asset_type),
             validate_wrote: always_valid,
             apply: apply_asset_type,
+        },
+    },
+    NodeFieldSpec {
+        key: REWRITER,
+        kind: NodeFieldKind::Scalar {
+            crdt_key: REWRITER,
+            extract_wrote: |w| w.rewriter.as_option().map(|v| json!(v)),
+            extract_view: |v| json!(v.rewriter),
+            validate_wrote: always_valid,
+            apply: apply_rewriter,
         },
     },
     NodeFieldSpec {
@@ -669,17 +696,15 @@ impl Planning<'_> {
 
     fn plan(&mut self, wrote: &Wrote) -> Option<Planned> {
         let existing = self.written.get(&wrote.name);
-        let held = existing.filter(|b| b.get("tool").and_then(Value::as_str).is_none_or(str::is_empty))
-            .and_then(|b| ["character", "storyboard"].into_iter().find(|key| b.get(key).is_some()));
-        if let Some(key) = wrote.editorial.as_ref().map(|(k, _)| *k).or(held) {
+        if wrote.character.is_some() || existing.is_some_and(|b| b.get("character").is_some()) {
             if wrote.tool.is_some() || wrote.kind.as_deref().is_some_and(|k| k != "image")
-                || !wrote.files.is_empty() || held.is_some_and(|old| old != key)
+                || !wrote.files.is_empty()
                 || existing.is_some_and(|b| {
                     let view = nodes::view(b, self.lock, self.folder);
                     view.kind != "image" || view.tool.is_some()
                 })
             {
-                self.told.error(format!("{}.{key}", wrote.name), "use a separate image node with no tool or imported take");
+                self.told.error(format!("{}.character", wrote.name), "use a separate image node with no tool or imported take");
                 return None;
             }
         }
@@ -703,8 +728,8 @@ impl Planning<'_> {
             return None;
         }
         let mut fields = Map::new();
-        if let Some((key, value)) = &wrote.editorial {
-            fields.insert((*key).to_owned(), value.clone());
+        if let Some(value) = &wrote.character {
+            fields.insert("character".to_owned(), value.clone());
         }
         if let Some(description) = wrote.description.as_ref().filter(|words| !words.trim().is_empty()) {
             fields.insert("description".to_owned(), json!(description));
@@ -712,9 +737,10 @@ impl Planning<'_> {
         if let Some(asset_type) = wrote.asset_type.present() {
             fields.insert(ASSET_TYPE.to_owned(), json!(asset_type));
         }
-        if let Some(enhanced) = wrote.enhanced.as_ref().filter(|map| !map.is_empty()) {
-            fields.insert(ENHANCED.to_owned(), format::enhanced_to_value(enhanced));
+        if let Some(rewriter) = wrote.rewriter.present() {
+            fields.insert(REWRITER.to_owned(), json!(rewriter));
         }
+        self.rewrite_kept(name, wrote, &[&BTreeMap::new()]);
         let approved = wrote.approved.present().copied();
         if approved.is_some_and(|number| number as usize > wrote.files.len()) {
             self.told.error(format!("{name}.approved"), format!("a new node's takes are its files: it has {}", wrote.files.len()));
@@ -723,10 +749,10 @@ impl Planning<'_> {
             (ASSET_TYPE, wrote.asset_type.is_present()),
             ("description", wrote.description.is_some()),
             (TEXT, wrote.text.is_some()),
-            (ENHANCED, wrote.enhanced.as_ref().is_some_and(|map| !map.is_empty())),
+            (REWRITER, wrote.rewriter.is_present()),
         ].into_iter().filter(|(_, said)| *said).map(|(key, _)| key.to_owned()).collect();
-        if let Some((key, _)) = &wrote.editorial {
-            changed.push((*key).to_owned());
+        if wrote.character.is_some() {
+            changed.push("character".to_owned());
         }
         let (mut ask, element, kind) = match &wrote.tool {
             Some((id, None)) => {
@@ -850,6 +876,7 @@ impl Planning<'_> {
             }
         });
         let Some(rev) = &wrote.rev else {
+            self.rewrite_kept(&name, wrote, &[&now.enhanced]);
             if wrote.says() && !self.same_as(wrote, &now, tool_now.as_ref()) {
                 self.told.error(name.as_str(), format!("no rev; run `cozy get {name}` first"));
                 return None;
@@ -879,84 +906,23 @@ impl Planning<'_> {
         }
         let NodeMerge { mut ask, mut changed, approved, card: card_change, .. } = merge;
         let path = |key: &str| format!("{name}.{key}");
-        if let Some((key, mine)) = &wrote.editorial {
-            let base = was.fields.get(*key).unwrap_or(&Value::Null);
-            let theirs = now.fields.get(*key).unwrap_or(&Value::Null);
+        if let Some(mine) = &wrote.character {
+            let key = "character";
+            let base = was.fields.get(key).unwrap_or(&Value::Null);
+            let theirs = now.fields.get(key).unwrap_or(&Value::Null);
             self.kept(&path(key), mine, base, theirs, &name, Some(key), rev);
             if let Some(merged) = self.scalar(&path(key), mine, base, theirs, rev, &name, Some(key))
                 && merged != *theirs
             {
                 self.change(&path(key), theirs.clone(), merged.clone());
-                ask.fields.insert((*key).to_owned(), merged);
-                changed.push((*key).to_owned());
+                ask.fields.insert(key.to_owned(), merged);
+                changed.push(key.to_owned());
             }
         }
         if let Some((id, block)) = &wrote.tool {
             self.tool_block(&name, id, block.as_ref(), &was, &now, &heads, rev, &mut ask, &mut changed);
         }
-        if let Some(mine_map) = &wrote.enhanced {
-            let keys: BTreeSet<&String> = mine_map
-                .keys()
-                .chain(was.enhanced.keys())
-                .chain(now.enhanced.keys())
-                .collect();
-            let mut merged_map: BTreeMap<String, EnhancedPrompt> = BTreeMap::new();
-            for model_key in keys {
-                let mine_ep = mine_map.get(model_key);
-                let was_ep = was.enhanced.get(model_key);
-                let now_ep = now.enhanced.get(model_key);
-                let mut merged_ep = EnhancedPrompt::default();
-                for (sub, mine_val, was_val, now_val) in [
-                    (
-                        "prompt",
-                        mine_ep.and_then(EnhancedPrompt::prompt_non_empty).unwrap_or(""),
-                        was_ep.and_then(EnhancedPrompt::prompt_non_empty).unwrap_or(""),
-                        now_ep.and_then(EnhancedPrompt::prompt_non_empty).unwrap_or(""),
-                    ),
-                    (
-                        "negative_prompt",
-                        mine_ep.and_then(EnhancedPrompt::negative_non_empty).unwrap_or(""),
-                        was_ep.and_then(EnhancedPrompt::negative_non_empty).unwrap_or(""),
-                        now_ep.and_then(EnhancedPrompt::negative_non_empty).unwrap_or(""),
-                    ),
-                ] {
-                    let leaf_path = format!("{name}.{ENHANCED}.{model_key}.{sub}");
-                    let crdt_at = format!("{ENHANCED}.{model_key}.{sub}");
-                    self.kept(&leaf_path, &json!(mine_val), &json!(was_val), &json!(now_val), &name, Some(ENHANCED), rev);
-                    let merged_str = self
-                        .words(&leaf_path, &now.id, &crdt_at, &heads, rev, &name, was_val, mine_val, now_val)
-                        .unwrap_or_else(|| now_val.to_owned());
-                    if canonical(&json!(merged_str)) != canonical(&json!(now_val)) {
-                        self.change(&leaf_path, json!(now_val), json!(merged_str));
-                        changed.push(format!("{ENHANCED}.{model_key}.{sub}"));
-                    }
-                    if !merged_str.trim().is_empty() {
-                        let trimmed = merged_str.trim_end().to_owned();
-                        if sub == "prompt" {
-                            merged_ep.prompt = Some(trimmed);
-                        } else {
-                            merged_ep.negative_prompt = Some(trimmed);
-                        }
-                    }
-                }
-                // Which text the box shows, and what its draft was written from: the file's when it changed them, else the project's.
-                let active = |ep: Option<&EnhancedPrompt>| ep.is_some_and(|ep| ep.active);
-                let basis = |ep: Option<&EnhancedPrompt>| ep.and_then(|ep| ep.basis.clone());
-                merged_ep.active = if active(mine_ep) != active(was_ep) { active(mine_ep) } else { active(now_ep) };
-                merged_ep.basis = if basis(mine_ep) != basis(was_ep) { basis(mine_ep) } else { basis(now_ep) };
-                if !merged_ep.is_empty() || merged_ep.active {
-                    merged_map.insert(model_key.clone(), merged_ep);
-                }
-            }
-            let merged_val = format::enhanced_to_value(&merged_map);
-            let now_val = format::enhanced_to_value(&now.enhanced);
-            if canonical(&merged_val) != canonical(&now_val) {
-                ask.fields.insert(
-                    ENHANCED.to_owned(),
-                    if merged_map.is_empty() { Value::Null } else { merged_val },
-                );
-            }
-        }
+        self.rewrite_kept(&name, wrote, &[&was.enhanced, &now.enhanced]);
         // A new frame rate moves an Edit's points, as its write will (`Written::set`): each said with the rest.
         let mut asked = ask.fields.clone();
         if let Some(tool) = &ask.tool {
@@ -1063,6 +1029,20 @@ impl Planning<'_> {
         }
     }
 
+    /// The rewriter's words are read-only (cl-1476): a file that says others than those `held` changes nothing, and that's said.
+    fn rewrite_kept(&mut self, name: &str, wrote: &Wrote, held: &[&BTreeMap<String, EnhancedPrompt>]) {
+        let Some(mine) = &wrote.enhanced else { return };
+        // A node says of each whether it's sent now (`nodes::node`), which isn't theirs to say.
+        let words = |of: &BTreeMap<String, EnhancedPrompt>| {
+            canonical(&format::enhanced_to_value(&of.iter().map(|(key, held)| (key.clone(), EnhancedPrompt { active: false, ..held.clone() })).collect()))
+        };
+        if held.iter().any(|held| words(held) == words(mine)) {
+            return;
+        }
+        let said = "the rewritten prompt is read-only: left as it stands. To send words of your own, put them in the prompt and set `rewriter: off`";
+        self.told.notes.push(Said::new(format!("{name}.{ENHANCED}"), said));
+    }
+
     /// Whether what `wrote` says of a node with no rev is what it holds now: then it changes nothing.
     fn same_as(&self, wrote: &Wrote, now: &View, tool: Option<&Tool>) -> bool {
         let words = |mine: &Option<String>, now: &str| mine.as_ref().is_none_or(|mine| canonical(&json!(mine)) == canonical(&json!(now)));
@@ -1084,15 +1064,13 @@ impl Planning<'_> {
         });
         let same_collapsed = wrote.collapsed.is_none_or(|flag| flag == now_collapsed);
         wrote.kind.as_ref().is_none_or(|kind| *kind == now.kind)
-            && wrote.editorial.as_ref().is_none_or(|(key, mine)| now.fields.get(*key) == Some(mine))
+            && wrote.character.as_ref().is_none_or(|mine| now.fields.get("character") == Some(mine))
             && wrote.asset_type.as_option().is_none_or(|asset_type| asset_type == now.asset_type.as_ref())
             && words(&wrote.description, &now.description)
             && words(&wrote.text, now.text.as_deref().unwrap_or_default())
             && same_attached
             && same_collapsed
-            && wrote.enhanced.as_ref().is_none_or(|mine| {
-                canonical(&format::enhanced_to_value(mine)) == canonical(&format::enhanced_to_value(&now.enhanced))
-            })
+            && wrote.rewriter.as_option().is_none_or(|rewriter| rewriter == now.rewriter.as_ref())
             && block
             && wrote.approved.as_option().is_none_or(|approved| approved.copied() == now.approved)
             && wrote.files.is_empty()
@@ -1301,7 +1279,7 @@ impl Planning<'_> {
         }
         match field.ty {
             // A value alone, as the asset PATCH checks it too (`values::checked`); a prompt's mentions are the plan's.
-            FieldType::Words | FieldType::Prompt | FieldType::Toggle | FieldType::Number | FieldType::Choice | FieldType::Shape | FieldType::Seed => {
+            FieldType::Words | FieldType::Prompt | FieldType::Toggle | FieldType::Number | FieldType::Choice | FieldType::Shape | FieldType::Seed | FieldType::Mapping => {
                 match values::checked(field, value, self.reads) {
                     Ok((kept, said)) => {
                         said.into_iter().for_each(|line| self.told.warn(path, line));
@@ -1636,6 +1614,7 @@ impl Planning<'_> {
         history::last_by(self.folder, name, field).map_or_else(|| "the project".to_owned(), |by| match by.via.as_str() {
             "page" => "the page".to_owned(),
             "cli" => "the CLI".to_owned(),
+            "chat" => format!("the chat {}", by.client.unwrap_or_default()),
             _ => "the API".to_owned(),
         })
     }
@@ -1854,15 +1833,46 @@ fn bases(document: &Document, wrote: &[Wrote], told: &mut Told) -> HashMap<Strin
 /// `POST /v1/projects/{id}/apply`: `nodes` merged into the project as one edit, or with `dry_run` what it would do.
 pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, body: Result<Bytes, BytesRejection>) -> Result<Json<Applied>, Refusal> {
     let asked: Apply = parse(&body?)?;
-    if !asked.dry_run && !asked.preview_media.is_empty() {
-        return Err(Refusal(Error::new(Kind::Validation, "preview_only", "Preview file kinds are valid only in a dry run.")));
-    }
     let project = api.projects.get(&api, &id)?;
+    let worked = worked(&api, &project, &asked).await.map_err(Refusal)?;
+    if !worked.writes {
+        return Ok(Json(worked.answer));
+    }
+    project.folder.act(|| {
+        worked.write(&project)?;
+        // Kept with it, in its transaction: what it did; what it reads as after, and what's next, are kept with the rest of its answer (cl-885).
+        super::keyed::answering(axum::http::StatusCode::OK, &Applied { applied: true, ..worked.answer.clone() });
+        Ok(())
+    }).map_err(Refusal)?;
+    worked.done(&api, &project).await.map(Json).map_err(Refusal)
+}
+
+/// An apply worked out against the project as it was read, with what its writes read first: nothing of it written yet.
+pub(super) struct Worked {
+    /// What it would do, or why it can't.
+    pub(super) answer: Applied,
+    /// It can be written: nothing refuses it, and it isn't a dry run.
+    pub(super) writes: bool,
+    planned: Vec<Planned>,
+    /// What each of `planned` that writes read first, in their order.
+    readied: Vec<Ready>,
+    checks: references::Checks,
+    pins: Vec<(String, String)>,
+    /// What each file take is, and the file kept.
+    fields: HashMap<String, &'static str>,
+    kept: HashMap<String, folder::Kept>,
+}
+
+/// `asked` of `project`, worked out.
+pub(super) async fn worked(api: &Arc<Api>, project: &Arc<Project>, asked: &Apply) -> Result<Worked, Error> {
+    if !asked.dry_run && !asked.preview_media.is_empty() {
+        return Err(Error::new(Kind::Validation, "preview_only", "Preview file kinds are valid only in a dry run."));
+    }
     let folder = &project.folder;
-    let document = folder.document().map_err(Refusal)?.ok_or_else(|| Refusal(Error::new(Kind::Validation, "project_crdt", "This project's document could not be found.")))?;
-    let written = folder.written().map_err(Refusal)?;
-    let lock = folder.lock().map_err(Refusal)?;
-    let canvas_rows = folder.canvas().map_err(Refusal)?;
+    let document = folder.document()?.ok_or_else(|| Error::new(Kind::Validation, "project_crdt", "This project's document could not be found."))?;
+    let written = folder.written()?;
+    let lock = folder.lock()?;
+    let canvas_rows = folder.canvas()?;
     let mut told = Told::default();
     let wrote: Vec<Wrote> = asked.nodes.iter().filter_map(|(name, value)| wrote(name, value, &mut told)).collect();
     let bases = bases(&document, &wrote, &mut told);
@@ -1872,7 +1882,7 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
         named.extend(wrote.iter().filter_map(|wrote| boxes.get(&wrote.name)?.get("tool")?.as_str().map(str::to_owned)));
     }
     named.retain(|tool| !tool.trim().is_empty());
-    let tools = nodes::tools(&api, named, &folder.dir).await;
+    let tools = nodes::tools(api, named, &folder.dir).await;
     // What each file take is, from its bytes; kept for the project once the apply will write.
     let sources: BTreeSet<String> = wrote.iter().flat_map(|wrote| wrote.files.iter().cloned()).collect();
     let mut kept: HashMap<String, folder::Kept> = HashMap::new();
@@ -1947,7 +1957,7 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
     let Planning { mut told, changes, conflicts, kept: stood, .. } = planning;
     let checks = references::Checks::new(&planned, &tools, &mut told);
     let pins = checks.validate(&planned, &written, &lock, folder, &fields, &mut told);
-    let mut answer = Applied {
+    let answer = Applied {
         applied: false,
         nodes: planned.iter().map(|planned| Outcome { name: planned.name.clone(), did: planned.did.to_owned(), changed: planned.changed.clone() }).collect(),
         changes,
@@ -1960,75 +1970,95 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
         next: vec![],
     };
     let refused = !answer.errors.is_empty() || (!answer.conflicts.is_empty() && !asked.force_conflicts);
-    let writes: Vec<&Planned> = planned.iter().filter(|planned| planned.write.is_some()).collect();
+    let mut readied = vec![];
     if refused || asked.dry_run {
-        return Ok(Json(answer));
+        return Ok(Worked { answer, writes: false, planned, readied, checks, pins, fields, kept });
     }
     // What each write reads first, outside the transaction, as the page's own routes read it.
-    let mut readied = vec![];
-    for planned in &writes {
+    for planned in planned.iter().filter(|planned| planned.write.is_some()) {
         let ready = match planned.write.as_ref().expect("a write") {
             // A file's node is an import's element: nothing to read first.
             Write::New { element: true, .. } => Ready::Element,
             Write::New { ask, .. } => {
                 let mut ask = ask.clone();
-                Ready::New(Box::new((assets::ready_new(&api, folder, &mut ask).await.map_err(Refusal)?, ask)))
+                Ready::New(Box::new((assets::ready_new(api, folder, &mut ask).await?, ask)))
             }
-            Write::Edit { ask, .. } if !ask.fields.is_empty() || ask.tool.is_some() => Ready::Edit(Some(assets::ready_patch(&api, folder, &planned.name, ask).await.map_err(Refusal)?)),
+            Write::Edit { ask, .. } if !ask.fields.is_empty() || ask.tool.is_some() => Ready::Edit(Some(assets::ready_patch(api, folder, &planned.name, ask).await?)),
             Write::Edit { .. } => Ready::Edit(None),
         };
         readied.push(ready);
     }
     for source in &sources {
         if !kept.contains_key(source) {
-            let file = super::keep_file(folder, source).await?;
+            let file = super::keep_file(folder, source).await.map_err(|Refusal(why)| why)?;
             if fields.get(source).copied() != Some(file.field) {
-                return Err(Refusal(Error::new(Kind::Conflict, "apply_raced", "An imported file changed type while applying updates. Try again.")));
+                return Err(Error::new(Kind::Conflict, RACED, "An imported file changed type while applying updates. Try again."));
             }
             kept.insert(source.clone(), file);
         }
     }
-    let approving = writes.iter().any(|planned| matches!(&planned.write, Some(Write::Edit { approved: Some(_), .. })));
-    let made: Vec<String> = writes.iter().filter(|planned| planned.did == "created").map(|planned| planned.name.clone()).collect();
-    folder.act(|| {
+    Ok(Worked { answer, writes: true, planned, readied, checks, pins, fields, kept })
+}
+
+/// What it was worked out on changed before it was written: worked out again, it goes.
+pub(super) const RACED: &str = "apply_raced";
+
+impl Worked {
+    /// The box an apply of one node was worked out on. None: there was none, or it's refused.
+    pub(super) fn on(&self) -> Option<&Boxed> {
+        self.planned.first()?.on.as_ref()
+    }
+
+    fn wrote(&self) -> impl Iterator<Item = &Planned> {
+        self.planned.iter().filter(|planned| planned.write.is_some())
+    }
+
+    /// Written, in its caller's act: all of it, or none.
+    pub(super) fn write(&self, project: &Arc<Project>) -> Result<(), Error> {
+        let Self { planned, readied, checks, pins, fields, kept, .. } = self;
+        let folder = &project.folder;
         // Worked out on the boxes as they were read: one changed since is applied again, never over.
-        for planned in &planned {
+        for planned in planned {
             let now = folder.reading_boxes(|written| written.get(&planned.name).cloned())?;
             if now.as_ref().map(|held| (&held.id, &held.fields)) != planned.on.as_ref().map(|held| (&held.id, &held.fields)) {
-                return Err(Error::new(Kind::Conflict, "apply_raced", format!("{} was modified while applying updates. Try again.", planned.name)).next("cozy apply again"));
+                return Err(Error::new(Kind::Conflict, RACED, format!("{} was modified while applying updates. Try again.", planned.name)).next("cozy apply again"));
             }
         }
         if !checks.empty() {
             let mut now = Told::default();
-            let current = checks.validate(&planned, &folder.written()?, &folder.lock()?, folder, &fields, &mut now);
-            if pins != current || !now.errors.is_empty() {
-                return Err(Error::new(Kind::Conflict, "apply_raced", "A referenced take or node changed while this applied.")
+            let current = checks.validate(planned, &folder.written()?, &folder.lock()?, folder, fields, &mut now);
+            if *pins != current || !now.errors.is_empty() {
+                return Err(Error::new(Kind::Conflict, RACED, "A referenced take or node changed while this applied.")
                     .remedy("Review the current takes and retry the edit.")
                     .next("cozy get --all --takes"));
             }
         }
-        for (planned, ready) in writes.iter().zip(&readied) {
-            write(&project, folder, &planned.name, planned.write.as_ref().expect("a write"), ready, &kept)?;
+        for (planned, ready) in self.wrote().zip(readied) {
+            write(project, folder, &planned.name, planned.write.as_ref().expect("a write"), ready, kept)?;
         }
-        folder.keep_shapes(kept.values())?;
-        // Kept with it, in its transaction: what it did; what it reads as after, and what's next, are kept with the rest of its answer (cl-885).
-        super::keyed::answering(axum::http::StatusCode::OK, &Applied { applied: true, ..answer.clone() });
-        Ok(())
-    }).map_err(Refusal)?;
-    answer.applied = true;
-    for reading in project.walker.lock().expect("walker lock").readings.values_mut() {
-        made.iter().for_each(|name| reading.moved(name));
+        folder.keep_shapes(kept.values())
     }
-    if !kept.is_empty() {
-        super::measure_soon(&api, &project);
+
+    /// What follows its write, once that has committed.
+    pub(super) async fn done(self, api: &Arc<Api>, project: &Arc<Project>) -> Result<Applied, Error> {
+        for reading in project.walker.lock().expect("walker lock").readings.values_mut() {
+            self.wrote().filter(|planned| planned.did == "created").for_each(|planned| reading.moved(&planned.name));
+        }
+        if !self.kept.is_empty() {
+            super::measure_soon(api, project);
+        }
+        let approving = self.wrote().any(|planned| matches!(&planned.write, Some(Write::Edit { approved: Some(_), .. })));
+        let Self { mut answer, planned, .. } = self;
+        answer.applied = true;
+        if approving {
+            answer.warnings.extend(super::settle(api, project).await.into_iter().map(|said| Said::new("", said)));
+        }
+        super::chat_work::go_on(api, project);
+        let names: Vec<String> = answer.nodes.iter().map(|node| node.name.clone()).collect();
+        answer.merged = Some(nodes::nodes_of(api, project, &names, Shown::Some).await?);
+        answer.next = next(&project.folder, &planned)?;
+        Ok(answer)
     }
-    if approving {
-        answer.warnings.extend(super::settle(&api, &project).await.into_iter().map(|said| Said::new("", said)));
-    }
-    let names: Vec<String> = asked.nodes.keys().cloned().collect();
-    answer.merged = Some(nodes::nodes_of(&api, &project, &names, Shown::Some).await.map_err(Refusal)?);
-    answer.next = next(folder, &planned).map_err(Refusal)?;
-    Ok(Json(answer))
 }
 
 /// What a write read first.
@@ -2050,8 +2080,8 @@ fn write(project: &Arc<Project>, folder: &Folder, name: &str, write: &Write, rea
             if let Some(asset_type) = ask.fields.get(ASSET_TYPE) {
                 extra.insert(ASSET_TYPE.to_owned(), asset_type.clone());
             }
-            if let Some(enhanced) = ask.fields.get(ENHANCED) {
-                extra.insert(ENHANCED.to_owned(), enhanced.clone());
+            if let Some(rewriter) = ask.fields.get(REWRITER) {
+                extra.insert(REWRITER.to_owned(), rewriter.clone());
             }
             if !extra.is_empty() {
                 folder.edit(|written| written.set(name, &extra).map(drop))?;
@@ -2680,181 +2710,6 @@ mod tests {
         assert!(told.errors.is_empty(), "unexpected errors when detaching child in same batch: {:?}", told.errors);
         assert_eq!(planned.len(), 2);
         assert!(planned.iter().all(|p| matches!(p.write, Some(Write::Edit { card: Some(_), .. }))));
-    }
-
-    #[test]
-    fn apply_validates_creates_merges_and_clears_enhanced_prompts() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join(super::super::db::DB);
-        super::super::db::create(&db_path, &super::super::db::Stored::default(), &[], &[]).unwrap();
-        super::super::db::set_identity(
-            &mut super::super::db::open(&db_path).unwrap(),
-            &db_path,
-            "test-apply-enh",
-            "Test Apply Enh",
-            None,
-        )
-        .unwrap();
-        let folder = Folder::at(dir.path());
-
-        // Seed box with dot-containing model_key in `enhanced`.
-        folder
-            .act(|| {
-                folder.edit(|written| {
-                    written
-                        .added(
-                            "shot",
-                            "flux.3-klein/image",
-                            &Map::from_iter([
-                                ("prompt".to_owned(), json!("a fox")),
-                                (
-                                    ENHANCED.to_owned(),
-                                    json!({
-                                        "flux.3-klein/image": {
-                                            "prompt": "a red fox in snow",
-                                            "negative_prompt": "blurry"
-                                        }
-                                    }),
-                                ),
-                            ]),
-                        )
-                        .map(drop)
-                })
-            })
-            .unwrap();
-        let (written_v1, heads_v1) = folder.reading_document(|w, h| (w.clone(), h)).unwrap();
-        let rev_v1 = node::rev_of(&heads_v1);
-
-        // Concurrent peer edit appends " at dusk" to the prompt.
-        folder
-            .act(|| {
-                folder.edit(|written| {
-                    written
-                        .set(
-                            "shot",
-                            &Map::from_iter([(
-                                ENHANCED.to_owned(),
-                                json!({
-                                    "flux.3-klein/image": {
-                                        "prompt": "a red fox in snow at dusk",
-                                        "negative_prompt": "blurry"
-                                    }
-                                }),
-                            )]),
-                        )
-                        .map(drop)
-                })
-            })
-            .unwrap();
-
-        let written_now = folder.written().unwrap();
-        let document = folder.document().unwrap().unwrap();
-        let lock = folder.lock().unwrap();
-        let canvas_rows = BTreeMap::new();
-        let tools = HashMap::new();
-        let fields = HashMap::new();
-        let bases = HashMap::from([(rev_v1.clone(), (heads_v1, written_v1))]);
-        let names: BTreeSet<String> = ["shot".to_owned()].into_iter().collect();
-        let canonical_names: HashMap<String, String> = [("shot".to_owned(), "shot".to_owned())].into_iter().collect();
-
-        // 1. Non-overlapping edit against `rev_v1` merges cleanly at character level via Automerge!
-        let mut told = Told::default();
-        let parsed = wrote(
-            "shot",
-            &json!({
-                "rev": rev_v1,
-                "enhanced": {
-                    "flux.3-klein/image": {
-                        "prompt": "a silver fox in snow",
-                        "negative_prompt": "blurry, watermark"
-                    }
-                }
-            }),
-            &mut told,
-        )
-        .unwrap();
-        assert!(told.errors.is_empty(), "{:?}", told.errors);
-        let mut planning = Planning {
-            folder: &folder,
-            lock: &lock,
-            written: &written_now,
-            canvas: &canvas_rows,
-            document: &document,
-            tools: &tools,
-            bases: &bases,
-            names: names.clone(),
-            canonical_names: canonical_names.clone(),
-            batch_attached: HashMap::new(),
-            batch_detached: BTreeSet::new(),
-            fields: &fields,
-            force: false,
-            told,
-            changes: vec![],
-            conflicts: vec![],
-            kept: vec![],
-            reads: values::reads_of(""),
-            node_name: String::new(),
-            edit_target: None,
-            tool_slots: vec![],
-            slot_targets: HashMap::new(),
-            explicit_slots: HashMap::new(),
-        };
-        let planned = planning.plan(&parsed).unwrap();
-        assert!(planning.told.errors.is_empty(), "{:?}", planning.told.errors);
-        assert!(planning.conflicts.is_empty(), "{:?}", planning.conflicts);
-        let Some(Write::Edit { ask, .. }) = planned.write else {
-            panic!("expected Write::Edit");
-        };
-        assert_eq!(
-            ask.fields[ENHANCED]["flux.3-klein/image"]["prompt"],
-            json!("a silver fox in snow at dusk")
-        );
-        assert_eq!(
-            ask.fields[ENHANCED]["flux.3-klein/image"]["negative_prompt"],
-            json!("blurry, watermark")
-        );
-
-        // 2. Clearing `enhanced` with `null` against current rev emits `Value::Null`.
-        let rev_now = node::rev_of(&document.heads());
-        let bases_now = HashMap::from([(rev_now.clone(), (document.heads(), written_now.clone()))]);
-        let mut told_clear = Told::default();
-        let parsed_clear = wrote("shot", &json!({ "rev": rev_now, "enhanced": null }), &mut told_clear).unwrap();
-        assert!(told_clear.errors.is_empty());
-        let mut planning_clear = Planning {
-            folder: &folder,
-            lock: &lock,
-            written: &written_now,
-            canvas: &canvas_rows,
-            document: &document,
-            tools: &tools,
-            bases: &bases_now,
-            names,
-            canonical_names,
-            batch_attached: HashMap::new(),
-            batch_detached: BTreeSet::new(),
-            fields: &fields,
-            force: false,
-            told: told_clear,
-            changes: vec![],
-            conflicts: vec![],
-            kept: vec![],
-            reads: values::reads_of(""),
-            node_name: String::new(),
-            edit_target: None,
-            tool_slots: vec![],
-            slot_targets: HashMap::new(),
-            explicit_slots: HashMap::new(),
-        };
-        let planned_clear = planning_clear.plan(&parsed_clear).unwrap();
-        let Some(Write::Edit { ask: ask_clear, .. }) = planned_clear.write else {
-            panic!("expected Write::Edit for clear");
-        };
-        assert_eq!(ask_clear.fields.get(ENHANCED), Some(&Value::Null));
-
-        // 3. Invalid `enhanced` payload is rejected during `wrote()`.
-        let mut told_bad = Told::default();
-        let _ = wrote("shot", &json!({ "enhanced": { "sdxl/image": { "bad_key": "nope" } } }), &mut told_bad);
-        assert!(told_bad.errors.iter().any(|e| e.path == "shot.enhanced"));
     }
 
     #[test]

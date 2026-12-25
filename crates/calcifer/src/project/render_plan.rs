@@ -613,7 +613,7 @@ fn preview(
     }
     if asking.doc.enhanced_stale(i, &asking.stand) {
         out.warnings.push(
-            "Its Enhanced prompt was written for an earlier Original or other references, so a render sends the Original."
+            "Its rewritten prompt is out of date: something it was written from has changed. A render asks for a new one, or sends the prompt as written if rewriting is off."
                 .into(),
         );
     }
@@ -691,7 +691,7 @@ fn preview(
     out.seed_policy = Some(
         if !draw {
             out.reuse_take = held
-                .and_then(|held| held.succeeded_versions().rev().find(|v| Some(&v.inputs) == key))
+                .and_then(|held| held.made_of(key?, None))
                 .map(|v| v.number);
             if bound.payload.contains_key("seed") {
                 "fixed"
@@ -1216,7 +1216,7 @@ mod tests {
         assert!(explicit.blockers.is_empty(), "{explicit:?}");
         assert_eq!(explicit.tool, "minimax-h3/generate");
         assert!(explicit.enhanced_fields.is_empty());
-        assert!(explicit.warnings.iter().any(|w| w.contains("earlier Original")), "{:?}", explicit.warnings);
+        assert!(explicit.warnings.iter().any(|w| w.contains("asks for a new one")), "{:?}", explicit.warnings);
         assert!(explicit.package.is_some());
         assert!(!explicit.models.is_empty());
 

@@ -126,6 +126,7 @@ mod sample_pkg {
         forward: stub_lm_forward,
         media: None,
         draft: None,
+        chat_dialect: None,
     };
 
     #[entrypoint(

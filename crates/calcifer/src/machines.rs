@@ -1841,7 +1841,12 @@ impl Machines {
             }
             status.activity = merged(activity).iter().filter_map(|operation| self.operation(&row.name, operation, projects, &waiters)).collect();
             // Every other client's runs there, as the machine says them (cl-1193): counted with this computer's.
-            status.others = queue.iter().filter(|root| !self.sent_here(root)).map(client_run).collect();
+            let packages = self.calcifer.packages();
+            status.others = queue
+                .iter()
+                .filter(|root| !self.sent_here(root))
+                .map(|root| client_run(root, packages.as_deref()))
+                .collect();
             let going = status.others.iter().filter(|run| run.running).count() as u32;
             machine.running += going;
             machine.queued += status.others.len() as u32 - going;
@@ -1892,9 +1897,11 @@ impl Machines {
             process.command.clear();
         }
         let mut status = status(&visible, &self.hubs);
+        let packages = self.calcifer.packages();
         for item in &mut status.ahead {
             item.speculative = item.id.starts_with(crate::prefetch::PREPARE);
-            let (label, model) = self.lists.describe(name, &item.id, &frame.activity);
+            let (label, model) = self.lists.describe(name, &item.id, &frame.activity, packages.as_deref());
+            item.display_label = label.clone();
             item.label = label;
             item.model = model;
         }
@@ -2031,27 +2038,35 @@ impl Machines {
             names.push(waiter.name.clone());
             unnamed=unnamed.saturating_sub(1);
         }
+        let packages = self.calcifer.packages();
         let speculative=has_speculative&&!has_non_speculative;
         let label=if speculative {
             let described=operation.runs.iter()
                 .find(|id| id.starts_with(crate::prefetch::PREPARE))
-                .map(|id| self.lists.describe(machine, id, std::slice::from_ref(operation)).0)
+                .map(|id| self.lists.describe(machine, id, std::slice::from_ref(operation), packages.as_deref()).0)
                 .unwrap_or_default();
             if !described.is_empty() {
                 described
             } else if operation.kind == "install" {
-                crate::prefetch::human_preload_label(&operation.subject, "")
+                crate::display_label::human_model_label(&operation.subject, "", packages.as_deref())
             } else {
-                crate::prefetch::human_preload_label("", &operation.subject)
+                crate::display_label::human_model_label("", &operation.subject, packages.as_deref())
             }
         } else {
             String::new()
         };
+        let display_label = crate::display_label::for_operation(
+            &operation.kind,
+            &operation.subject,
+            &operation.components,
+            &label,
+            packages.as_deref(),
+        );
         Some(wire::Operation {
             id:operation.id.clone(),kind:operation.kind.clone(),subject:operation.subject.clone(),release:operation.release.clone(),
             components:operation.components.clone(),stage:operation.stage.clone(),bytes_done:operation.bytes_done,bytes_total:operation.bytes_total,
             bytes_here:operation.bytes_here,bytes_per_s:Some(operation.bytes_per_s).filter(|rate|*rate>=1.0),eta_s:operation.eta_s,
-            started_at_ms:operation.started_at_unix_ms,runs,names,unnamed,project,speculative,label,
+            started_at_ms:operation.started_at_unix_ms,runs,names,unnamed,project,speculative,label,display_label,
         })
     }
 
@@ -3653,9 +3668,17 @@ fn resolve_live_run_gpus(
 }
 
 /// Another client's run as the machine says it (cl-1193): what it runs and for whom, how far it is.
-fn client_run(root: &v1::Queued) -> wire::ClientRun {
+fn client_run(root: &v1::Queued, packages: Option<&crate::packages_store::PackagesStore>) -> wire::ClientRun {
+    let display_label = crate::display_label::for_client_run(
+        &root.function,
+        &root.models,
+        root.running,
+        root.bytes_left,
+        packages,
+    );
     wire::ClientRun {
         function: root.function.clone(),
+        display_label,
         client: root.client.clone(),
         running: root.running,
         started_at_ms: (root.started_at_unix_ms > 0).then_some(root.started_at_unix_ms),
@@ -4030,7 +4053,7 @@ mod tests {
             gpus: vec![0, 1],
             ..Default::default()
         };
-        let converted = client_run(&root);
+        let converted = client_run(&root, None);
         assert_eq!(converted.gpus, vec![0, 1]);
         assert_eq!(converted.width, 2);
 
@@ -4039,7 +4062,7 @@ mod tests {
             running: false,
             ..Default::default()
         };
-        assert!(client_run(&queued).gpus.is_empty());
+        assert!(client_run(&queued, None).gpus.is_empty());
     }
 
     #[test]

@@ -21,6 +21,9 @@ pub(crate) struct Row {
     pub cost: &'static str,
     /// What installs it here: a cozy verb, the OS's own command, or what to install.
     pub install: String,
+    /// Copies of it that cozy passed over, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
 /// Every tool this computer uses, probed now.
@@ -49,6 +52,13 @@ pub(crate) fn rows(ctx: &Context, side: Side) -> Vec<Row> {
                 path: found.map(|f| f.path),
                 cost: tool.cost,
                 install: install_hint(tool, &path),
+                problems: match tool.name {
+                    "ffmpeg" => tools::failing_ffmpegs(&tools::ffmpeg_folders(&ctx.home.tools(), &path))
+                        .iter()
+                        .map(|(ffmpeg, why)| format!("{} can't be used: {why}", ffmpeg.display()))
+                        .collect(),
+                    _ => Vec::new(),
+                },
             }
         })
         .collect()
@@ -110,7 +120,7 @@ pub(crate) async fn fix(ctx: &Context) {
     for (name, fetched) in api::tools::prefetch(&ctx.home, &say).await {
         match fetched {
             Ok(build) => say(&format!("{name}: ready ({build})")),
-            Err(why) => say(&format!("{name}: not fetched now ({why}); cozy fetches it when a feature first needs it")),
+            Err(why) => say(&format!("{name}: not ready ({why}); Cozy tries again when it next starts")),
         }
     }
 }

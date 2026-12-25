@@ -452,8 +452,7 @@ async fn native_plain_recovery_fixture() {
         }
     });
     held_rx.recv().unwrap();
-    CONVERTING.lock().unwrap().insert(copying.root.clone());
-    let converting = Converting(copying.root.clone());
+    let converting = Converting::begin(&copying.root).unwrap();
     let gap = root.join("gap-encrypted-source"); fs::rename(&copying.root, &gap).unwrap();
     assert!(!super::super::Folder::is_project(&copying.root) && !encrypted(&copying.root));
     assert!(super::super::indexed(&api).unwrap().iter().any(|project| project.id == id));
@@ -505,9 +504,16 @@ fn native_plain_journal_restart_fixture() {
 thread_local! {
     /// How many more steps of a storage change this thread takes before one stops. None: no end.
     static STEPS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// What happens before a step, after how many others.
+    static BEFORE: std::cell::RefCell<Option<(usize, Box<dyn FnOnce()>)>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn step() -> Result<(), Error> {
+    let now = BEFORE.with_borrow_mut(|before| {
+        if let Some((left @ 1.., _)) = before { *left -= 1; return None; }
+        before.take()
+    });
+    if let Some((_, happens)) = now { happens(); }
     match STEPS.get() {
         Some(0) => Err(error("interrupted", "the test stopped here")),
         left => { STEPS.set(left.map(|left| left - 1)); Ok(()) }
@@ -553,11 +559,13 @@ impl Drop for Replacing {
 }
 
 impl Replacing {
-    fn new(rekeyed: bool) -> Self {
+    fn new(rekeyed: bool) -> Self { Self::at("film", rekeyed) }
+
+    fn at(folder: &str, rekeyed: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
         let api = locking_tests::make_api(home.path());
         let base = platform::durable::canonical(home.path()).unwrap();
-        let (root, view) = (base.join("film"), base.join("view"));
+        let (root, view) = (base.join(folder), base.join("view"));
         let [first, second] = &*KEYS;
         let created = if rekeyed { second } else { first };
         let id = first.keybag.info().project_id;
@@ -634,6 +642,38 @@ impl Replacing {
             && if self.rekeyed { at.join(KEYBAG_FILE).is_file() } else { plain_project_id(at).as_deref() == Some(&self.id) }
     }
 
+    /// Its original, still in its folder, is said to be there, and what it is.
+    fn names_its_original_inside(&self) {
+        let kept = status(&self.root).kept;
+        assert!(kept.len() == 1 && kept[0].contains(self.record.saved.to_str().unwrap()) && kept[0].contains("Unlock the project"), "{kept:?}");
+        assert_eq!(kept[0].contains("an unencrypted copy"), !self.rekeyed, "{kept:?}");
+    }
+
+    /// Its record of them goes as it's looked at, unless the vault clock is looking at it too: then the next time.
+    fn forgets_its_copies(&self) -> bool {
+        (0..100).any(|_| {
+            if !self.root.join(KEPT_COPIES).exists() { return true; }
+            std::thread::sleep(Duration::from_millis(20));
+            kept_copies(&self.root);
+            false
+        })
+    }
+
+    /// Of the folder it's in, sent as a package, nothing is its or its copy's.
+    fn is_no_package_source(&self) {
+        let sent = api::code::source_files(self.root.parent().unwrap(), &mut vec![]).unwrap();
+        assert!(!sent.iter().any(|file| file.to_string_lossy().starts_with("film")), "{sent:?}");
+    }
+
+    /// Its folder copied elsewhere and the copy put back in its place, as from a backup.
+    #[cfg(unix)]
+    fn put_back(&self) {
+        let backup = self.root.with_file_name("backup");
+        assert!(std::process::Command::new("cp").arg("-a").arg(&self.root).arg(&backup).status().unwrap().success());
+        fs::remove_dir_all(&self.root).unwrap();
+        fs::rename(&backup, &self.root).unwrap();
+    }
+
     fn cleaned_up(&self) -> bool {
         !self.record.saved.exists() && !self.record.staged.exists() && !receipt_path(&self.root).exists()
             && ["encrypt", "decrypt", "rotate"].iter().all(|action| require_transition_ready(&self.root, action).is_ok())
@@ -699,10 +739,13 @@ async fn a_storage_change_stopped_while_copying_undoes_itself() {
 async fn a_locked_project_keeps_its_source_until_it_opens() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
     let project = Replacing::new(false);
+    assert!(status(&project.root).kept.is_empty(), "not switched: the original is the project");
     switch_storage(&project.record).unwrap();
     for _ in 0..2 {
         recover_conversion(&project.root).unwrap();
         assert!(project.original_is_whole(&project.record.saved));
+        assert!(status(&project.root).encrypted);
+        project.names_its_original_inside();
     }
     // Its database unreadable: nothing shows the source is no longer needed.
     project.open();
@@ -710,9 +753,344 @@ async fn a_locked_project_keeps_its_source_until_it_opens() {
     fs::write(project.view.join(db::DB), b"not a database").unwrap();
     view(&project.root).unwrap();
     assert!(project.original_is_whole(&project.record.saved));
+    assert_eq!(project.unlock().map(drop).unwrap_err().code, "vault_identity");
+    let kept = status(&project.root).kept;
+    assert!(kept.len() == 1 && kept[0].contains("keep this copy") && !kept[0].contains("Unlock"), "{kept:?}");
     fs::write(project.view.join(db::DB), database).unwrap();
     view(&project.root).unwrap();
-    assert!(project.cleaned_up());
+    assert!(project.cleaned_up() && status(&project.root).kept.is_empty());
+}
+
+/// The locked page's advice holds: here an unlock would be refused, so it isn't what's advised.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_put_back_from_a_copy_still_names_its_original() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::new(false);
+    switch_storage(&project.record).unwrap();
+    project.put_back();
+    let kept = status(&project.root).kept;
+    assert!(kept.len() == 1 && kept[0].contains(project.record.saved.to_str().unwrap()) && kept[0].contains("copied or put back"), "{kept:?}");
+    assert!(!kept[0].contains("Unlock the project"), "{kept:?}");
+    assert_eq!(project.unlock().map(drop).unwrap_err().code, "vault_recovery");
+    assert!(project.original_is_whole(&project.record.saved));
+}
+
+/// A change under way holds its project's guards. Whichever path a request names the folder by, it finds them held, and leaves the
+/// change's stage and receipt alone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_under_way_is_left_alone_by_every_path_to_its_project() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for (by_link, rekeyed) in [(false, false), (true, false), (false, true)] {
+        let project = Replacing::new(rekeyed);
+        save_conversion(&Conversion { ready: false, verified: false, ..project.record.clone() }).unwrap();
+        let copied = project.record.staged.join(BACKING).join("copied-so-far");
+        fs::write(&copied, CLIP).unwrap();
+        let folder = project.root.parent().unwrap();
+        std::os::unix::fs::symlink(folder, folder.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&project.root, folder.join("film-link")).unwrap();
+        fs::create_dir(folder.join("elsewhere")).unwrap();
+        let (linked, link, dotted) = (folder.join("linked/film"), folder.join("film-link"), folder.join("elsewhere/../film"));
+
+        let change = if by_link { linked.clone() } else { project.root.clone() };
+        let ((held, holding), (done, over)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let change = std::thread::spawn(move || {
+            let _guards = (operating(&change), try_transition(&change).unwrap(), Converting::begin(&change).unwrap());
+            held.send(()).unwrap();
+            let _ = over.recv();
+        });
+        holding.recv().unwrap();
+        for path in [&project.root, &linked, &link, &dotted] {
+            // An index row kept by that path too.
+            project.api.calcifer.store().project_opened(&project.id, "film", path, None, None).unwrap();
+            let named = path.to_str().unwrap();
+            assert!(operating_now(path).is_none() && try_transition(path).is_none() && try_read_gate(path).is_none() && lock_waiting(path), "{named}");
+            let asked = [
+                recover_conversion(path),
+                view(path).map(drop),
+                location(&project.api, named).map(drop),
+                super::super::named(&project.api, named).map(drop),
+                super::super::named(&project.api, "film").map(drop),
+                tokio::task::block_in_place(|| project.api.projects.open(&project.api, path)).map(drop),
+            ];
+            assert!(copied.is_file() && receipt_path(&project.root).is_file() && project.original_is_whole(&project.root), "{named}: {:?}", asked.map(|asked| asked.map_err(|why| why.message.clone())));
+            assert_eq!(view(path).unwrap_err().code, "vault_busy", "{named}");
+        }
+        done.send(()).unwrap();
+        change.join().unwrap();
+
+        // Stopped there, any of them puts it right.
+        recover_conversion(if by_link { &link } else { &dotted }).unwrap();
+        assert!(!copied.exists() && project.original_is_whole(&project.root) && project.cleaned_up());
+    }
+}
+
+/// The folder moved while a change of it is under way, itself or the one above it: found where it is now, by its path or the old one,
+/// it's held as before. Once the change ends, nothing is.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_under_way_is_left_alone_where_its_folder_moved() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for (above, linked, rekeyed) in [(true, true, false), (true, true, true), (false, true, true), (false, false, false)] {
+        let project = Replacing::at("was/film", rekeyed);
+        save_conversion(&Conversion { ready: false, verified: false, ..project.record.clone() }).unwrap();
+        let copied = PathBuf::from(project.record.staged.file_name().unwrap()).join(BACKING).join("copied-so-far");
+        fs::write(project.root.join(&copied), CLIP).unwrap();
+        project.api.calcifer.store().project_opened(&project.id, "film", &project.root, None, None).unwrap();
+        let ((held, holding), (done, over)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let change = std::thread::spawn({ let root = project.root.clone(); move || {
+            let _guards = (operating(&root), try_transition(&root).unwrap(), Converting::begin(&root).unwrap());
+            held.send(()).unwrap();
+            let _ = over.recv();
+        } });
+        holding.recv().unwrap();
+        let now = moved(&project.root, above, linked);
+        let paths = [Some(now.clone()), linked.then(|| project.root.clone())];
+        for path in paths.iter().flatten() {
+            assert!(operating_now(path).is_none() && try_transition(path).is_none() && try_read_gate(path).is_none() && lock_waiting(path) && converting(path), "{}", path.display());
+            let asked = [recover_conversion(path), view(path).map(drop), location(&project.api, path.to_str().unwrap()).map(drop), super::super::named(&project.api, "film").map(drop)];
+            assert!(now.join(&copied).is_file() && receipt_path(&now).is_file() && project.original_is_whole(&now), "{:?}", asked.map(|asked| asked.map_err(|why| why.message.clone())));
+            assert_eq!(view(path).unwrap_err().code, "vault_busy", "{}", path.display());
+        }
+        done.send(()).unwrap();
+        change.join().unwrap();
+
+        assert!(paths.iter().flatten().all(|path| operating(path).root == now && !converting(path) && !lock_waiting(path)));
+        recovered(&now);
+        assert!(!now.join(&copied).exists() && !receipt_path(&now).exists() && project.original_is_whole(&now));
+    }
+}
+
+/// [`recover_conversion`], which leaves a project the vault clock is looking at for the next time: here once it has looked.
+#[cfg(unix)]
+fn recovered(root: &FsPath) {
+    let _operation = operating(root);
+    let _access = (0..).find_map(|_| { std::thread::yield_now(); try_transition(root) });
+    recover_under_guards(root).unwrap();
+}
+
+/// `root` moved to a folder beside its own, or its own folder renamed (`above`), with a link left in its place if `linked`: where it is.
+#[cfg(unix)]
+fn moved(root: &FsPath, above: bool, linked: bool) -> PathBuf {
+    let (from, to) = if above { let folder = root.parent().unwrap(); (folder, folder.with_file_name("now")) } else { (root, root.with_file_name("now")) };
+    fs::rename(from, &to).unwrap();
+    if linked { std::os::unix::fs::symlink(&to, from).unwrap(); }
+    if above { to.join(root.file_name().unwrap()) } else { to }
+}
+
+/// The folder moved at any step of a change, and asked for where it is now: the change goes on alone, and the project ends whole. The
+/// answer is an error only where the project still has the keys it had.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_whose_folder_moves_at_any_step_ends_whole() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for (above, linked, rekeyed) in [(true, true, false), (true, true, true), (false, true, false), (false, true, true), (true, false, false), (false, false, true)] {
+        for after in 0.. {
+            let project = Replacing::at("was/film", rekeyed);
+            project.api.calcifer.store().project_opened(&project.id, "film", &project.root, None, None).unwrap();
+            let (tell, told) = std::sync::mpsc::channel();
+            let (root, api, id) = (project.root.clone(), project.api.clone(), project.id.clone());
+            BEFORE.set(Some((after, Box::new(move || {
+                let now = moved(&root, above, linked);
+                // Another request's thread.
+                let asked = std::thread::spawn({ let now = now.clone(); move || {
+                    recover_conversion(&now).unwrap();
+                    api.calcifer.store().known_project(&id).unwrap().unwrap();
+                    operating_now(&now).is_none() && try_read_gate(&now).is_none()
+                } });
+                tell.send((now, asked.join().unwrap())).unwrap();
+            }))));
+            let guards = (operating(&project.root), try_transition(&project.root).unwrap());
+            let converting = Converting::begin(&project.root).unwrap();
+            let answer = switched(&project.record, || { project.open(); drop(converting); Ok(()) });
+            let done = matches!(answer, Ok(None));
+            BEFORE.set(None);
+            let Ok((now, held)) = told.try_recv() else { assert!(done && after >= 6, "{after} steps"); break };
+            let step = format!("above={above} linked={linked} rekeyed={rekeyed} step {after}: {:?}", answer.as_ref().map_err(|why| &why.message));
+            assert!(held, "{step}");
+            // A link in the project's own place isn't its folder, and with none nothing is there: the change stops, and is finished or
+            // undone where the folder is.
+            assert!(done || !(above && linked), "{step}");
+            drop(guards);
+            recovered(&now);
+            if Keybag::load(&now.join(KEYBAG_FILE)).is_ok_and(|bag| bag.info().key_id == project.record.key_id) {
+                let saved = now.join(project.record.saved.file_name().unwrap());
+                assert!(answer.is_ok() && now.join(BACKING).is_dir() && (!saved.exists() || (!done && project.original_is_whole(&saved))), "{step}");
+            } else {
+                assert!(answer.is_err() && project.original_is_whole(&now), "{step}");
+            }
+        }
+    }
+}
+
+/// An operation that waited while the folder moved goes on where the folder is.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operation_that_waited_goes_on_where_the_folder_moved() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::at("was/film", true);
+    let first = operating(&project.root);
+    let lock = operation(&project.root);
+    let next = tokio::task::spawn_blocking({ let (api, root) = (project.api.clone(), project.root.clone()); move || {
+        let mut ask = VaultAsk { action: "lock".into(), passphrase: None, recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+        operate(&api, &root, &mut ask, &mut Progress::quiet()).map(|changed| changed.vault.path)
+    } });
+    // Held here, by the first operation, and by the one waiting for it.
+    while Arc::strong_count(&lock) < 3 { std::thread::yield_now(); }
+    let now = moved(&project.root, true, true);
+    drop(first);
+    assert_eq!(next.await.unwrap().unwrap(), now);
+}
+
+/// What's open of a project whose folder moved isn't taken for a dead Calcifer's while its session lasts.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_where_a_folder_moved_leaves_its_open_view() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::at("was/film", false);
+    switch_storage(&project.record).unwrap();
+    project.open();
+    let open = project.root.join(RUNTIME_DIR).join("one");
+    fs::create_dir_all(open.join("view")).unwrap();
+    fs::write(open.with_file_name("owner"), RUNTIME_MARKER).unwrap();
+    { let mut roots = ROOTS.lock().unwrap(); roots.retain(|_, root| root != &project.root); roots.insert(open.join("view"), project.root.clone()); }
+    let now = moved(&project.root, true, true);
+    let left = now.join(RUNTIME_DIR).join("one");
+    recovered(&now);
+    assert!(left.is_dir() && receipt_path(&now).is_file());
+    project.close();
+    recovered(&now);
+    assert!(!left.exists());
+}
+
+/// Its open view, by a path its folder moved to, is no project of its own: it's refused, and the id in it stays.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_view_whose_folder_moved_is_not_taken_for_a_copy() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::at("was/film", false);
+    switch_storage(&project.record).unwrap();
+    project.open();
+    let view = project.root.join(RUNTIME_DIR).join("one/view");
+    fs::create_dir_all(&view).unwrap();
+    native_project(&view, &project.id);
+    ROOTS.lock().unwrap().insert(view.clone(), project.root.clone());
+    for linked in [true, false] {
+        let now = moved(&project.root, true, linked);
+        let seen = now.join(view.strip_prefix(&project.root).unwrap());
+        let refused = super::super::identify(&project.api, &seen).map(|identified| identified.id).unwrap_err();
+        assert_eq!((refused.code.as_str(), plain_project_id(&seen).as_deref()), ("project_gone", Some(project.id.as_str())));
+        let was = project.root.parent().unwrap();
+        if linked { fs::remove_file(was).unwrap(); }
+        fs::rename(now.parent().unwrap(), was).unwrap();
+    }
+}
+
+/// The index names a folder as requests for it do, though a folder above it has moved and left a link: it's one project, not a copy.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_whose_folder_moved_behind_a_link_is_the_one_it_was() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::new(false);
+    fs::remove_file(receipt_path(&project.root)).unwrap();
+    let (was, now) = (project.root.with_file_name("was"), project.root.with_file_name("now"));
+    fs::create_dir(&now).unwrap();
+    std::os::unix::fs::symlink(&now, &was).unwrap();
+    fs::rename(&project.root, now.join("film")).unwrap();
+    let (store, root) = (project.api.calcifer.store(), now.join("film"));
+    let database = root.join(db::DB);
+    db::set_meta(&db::open(&database).unwrap(), &database, "code", None).unwrap();
+    store.project_opened(&project.id, "film", &was.join("film"), None, None).unwrap();
+    assert_eq!(super::super::identify(&project.api, &root).map_err(|why| why.message.clone()).unwrap().id, project.id);
+    assert_eq!(super::super::named(&project.api, "film").unwrap(), root);
+    assert_eq!(store.known_projects().unwrap().iter().map(|known| known.path.clone()).collect::<Vec<_>>(), [root.clone()]);
+    fs::remove_file(&was).unwrap();
+    assert_eq!(store.known_project(&project.id).unwrap().unwrap().path, root, "kept so");
+}
+
+/// An index that can't be written still says what it knows.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_that_can_t_be_written_is_still_read() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::new(false);
+    let link = project.root.with_file_name("link");
+    std::os::unix::fs::symlink(&project.root, &link).unwrap();
+    let store = project.api.calcifer.store();
+    store.project_opened(&project.id, "film", &link, None, None).unwrap();
+    let index = rusqlite::Connection::open(project.api.machines.hubs.home().calcifer().join("state.db")).unwrap();
+    index.execute_batch("CREATE TRIGGER full BEFORE UPDATE ON projects BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END").unwrap();
+    assert_eq!(store.known_project(&project.id).unwrap().unwrap().path, link);
+    assert_eq!(store.known_projects().unwrap().len(), 1);
+    index.execute_batch("DROP TRIGGER full").unwrap();
+    assert_eq!(store.known_project(&project.id).unwrap().unwrap().path, project.root);
+}
+
+/// The folder whose disk doesn't answer, and how many requests wait on it.
+static STALLED: Mutex<Option<PathBuf>> = Mutex::new(None);
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn resolving(root: &FsPath) {
+    let stalled = || STALLED.lock().unwrap().as_deref() == Some(root);
+    if !stalled() { return; }
+    WAITING.fetch_add(1, Ordering::SeqCst);
+    while stalled() { std::thread::sleep(Duration::from_millis(5)); }
+    WAITING.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// A request waiting on one project's disk holds up no other project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_whose_disk_stalls_holds_up_no_other() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let (stalled, other) = (Replacing::new(false), Replacing::new(false));
+    let api = stalled.api.clone();
+    let asks: [(&str, Box<dyn Fn(&FsPath) + Send + Sync>); 6] = [
+        ("a read", Box::new(|root| drop(try_read_gate(root)))),
+        ("a change", Box::new(|root| drop(try_transition(root)))),
+        ("a conversion", Box::new(|root| drop(Converting::begin(root)))),
+        ("an upload", Box::new(|root| { lock_waiting(root); })),
+        ("whether it's converting", Box::new(|root| { converting(root); })),
+        ("what holds it", Box::new(move |root| { still_holding(&api, root, &locked(root)); })),
+    ];
+    for (what, ask) in asks {
+        *STALLED.lock().unwrap() = Some(stalled.root.clone());
+        let answered = std::thread::scope(|threads| {
+            threads.spawn(|| ask(&stalled.root));
+            while WAITING.load(Ordering::SeqCst) == 0 { std::thread::sleep(Duration::from_millis(5)); }
+            let (say, said) = std::sync::mpsc::channel();
+            let root = other.root.clone();
+            threads.spawn(move || { let _ = say.send((try_read_gate(&root).is_some(), Converting::begin(&root).is_some())); });
+            let answered = said.recv_timeout(Duration::from_secs(5));
+            *STALLED.lock().unwrap() = None;
+            answered
+        });
+        assert_eq!(answered, Ok((true, true)), "{what}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_renamed_before_its_cleanup_opens_and_finishes_it() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for (rekeyed, by_hand, switched) in [(false, false, true), (true, false, true), (false, true, true), (false, true, false), (true, true, false)] {
+        let mut project = Replacing::new(rekeyed);
+        if switched { switch_storage(&project.record).unwrap(); }
+        let renamed = project.root.with_file_name("renamed");
+        if by_hand { fs::rename(&project.root, &renamed).unwrap(); }
+        else { tokio::task::block_in_place(|| relocate(&project.api, &project.root, &Relocation::Rename(renamed.clone()))).unwrap(); }
+        for path in [&mut project.record.staged, &mut project.record.saved] { *path = renamed.join(path.file_name().unwrap()); }
+        project.root = renamed.clone();
+
+        recover_conversion(&renamed).unwrap();
+        if switched {
+            project.names_its_original_inside();
+            project.open();
+            project.unlock().unwrap();
+        } else {
+            assert!(project.original_is_whole(&renamed), "put back where it is now");
+        }
+        assert!(project.cleaned_up() && status(&renamed).kept.is_empty());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -750,20 +1128,137 @@ async fn a_copy_moved_out_is_told_of_until_it_is_gone_wherever_the_move_stopped(
             let aside = project.aside();
             let told = || status(&project.root).kept;
             if cut {
-                assert_eq!(told().len(), usize::from(aside.exists()), "step {after}: {:?}", told());
+                if aside.exists() { assert!(told().len() == 1 && told()[0].contains(aside.to_str().unwrap()), "step {after}: {:?}", told()); }
+                else if receipt_path(&project.root).exists() { project.names_its_original_inside(); }
                 moved += usize::from(aside.exists());
+                project.is_no_package_source();
                 project.unlock().unwrap();
             }
+            project.is_no_package_source();
             assert!(project.original_is_whole(&aside) && project.cleaned_up(), "step {after}");
             for _ in 0..2 {
                 assert!(told().len() == 1 && told()[0].contains(aside.to_str().unwrap()), "step {after}: {:?}", told());
             }
+            assert_eq!(told()[0].contains("which the old passphrase and recovery secret still open"), rekeyed);
             assert_eq!(project.unlock().unwrap().vault.kept, told());
             fs::remove_dir_all(&aside).unwrap();
-            assert!(told().is_empty());
+            assert!(told().is_empty() && project.forgets_its_copies());
             if !cut { break; }
         }
         assert!(moved >= 4, "{moved} stops after the move");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_copy_cozy_moved_out_is_called_that() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let mut after = 0;
+    let project = loop {
+        let project = Replacing::unverified(false);
+        project.used();
+        assert!(stopped(after, || project.unlock().map(drop)));
+        if project.root.join(KEPT_COPIES).exists() && !project.aside().exists() { break project; }
+        after += 1;
+    };
+    let told = || status(&project.root).kept;
+    // Someone's own folder takes the name first.
+    let (theirs, second) = (project.aside(), project.root.with_file_name("film-unencrypted-copy-2"));
+    fs::create_dir(&theirs).unwrap();
+    fs::write(theirs.join("mine.txt"), b"not Cozy's").unwrap();
+    project.names_its_original_inside();
+    project.unlock().unwrap();
+    assert!(told().len() == 1 && told()[0].contains(second.to_str().unwrap()), "{:?}", told());
+    assert!(project.original_is_whole(&second) && theirs.join("mine.txt").is_file());
+
+    // Both on another disk now, so neither folder is the one it was: the copy still holds this project.
+    let copied = project.root.with_file_name("copied");
+    fs::rename(&second, &copied).unwrap();
+    fs::create_dir(&second).unwrap();
+    copy_tree(&copied, &second).unwrap();
+    assert!(told().len() == 1 && told()[0].contains(second.to_str().unwrap()), "{:?}", told());
+
+    // The person encrypts it: it isn't an unencrypted copy any more.
+    project.created.keybag.save(&second.join(KEYBAG_FILE)).unwrap();
+    assert!(told().is_empty());
+    fs::remove_file(second.join(KEYBAG_FILE)).unwrap();
+
+    fs::remove_dir_all(&second).unwrap();
+    assert!(told().is_empty() && project.forgets_its_copies());
+    fs::create_dir(&second).unwrap();
+    assert!(told().is_empty());
+}
+
+/// Before copies were told apart by their folder's id, a record named only where each was put.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_in_an_earlier_build_s_record_is_told_of_until_it_is_gone() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for rekeyed in [false, true] {
+        let project = Replacing::unverified(rekeyed);
+        project.used();
+        project.unlock().unwrap();
+        let aside = project.aside();
+        fs::write(project.root.join(KEPT_COPIES), serde_json::to_vec(&serde_json::json!([{ "path": aside, "unencrypted": !rekeyed }])).unwrap()).unwrap();
+        let told = || status(&project.root).kept;
+        assert!(told().len() == 1 && told()[0].contains(aside.to_str().unwrap()), "{:?}", told());
+        if !rekeyed {
+            // Opened in Cozy, it's a project of its own.
+            let opened = super::super::address(State(project.api.clone()), Path(aside.to_str().unwrap().to_owned())).await.map_err(|why| why.0.message.clone()).unwrap();
+            assert_ne!(opened.0.id, project.id);
+        }
+        assert!(told().len() == 1 && told()[0].contains(aside.to_str().unwrap()), "{:?}", told());
+        assert_eq!(copies_left_by_deleting(&project.root).len(), 1);
+        fs::remove_dir_all(&aside).unwrap();
+        assert!(told().is_empty() && project.forgets_its_copies());
+    }
+}
+
+/// A project in a folder that is a package: the package is captured, as publishing does, without it and without what Cozy kept of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_package_is_captured_without_the_project_in_its_folder() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::unverified(false);
+    let folder = project.root.parent().unwrap();
+    fs::write(folder.join("cozy.toml"), b"[package]\nname = \"fixture\"\n").unwrap();
+    // Only what this test put there is the package's.
+    let package = folder.join("package");
+    fs::create_dir(&package).unwrap();
+    project.used();
+    project.unlock().unwrap();
+    project.close();
+    for at in [folder.join("cozy.toml"), project.root.clone(), project.aside()] { fs::rename(&at, package.join(at.file_name().unwrap())).unwrap(); }
+
+    let headers = axum::http::HeaderMap::from_iter([(header::AUTHORIZATION, HeaderValue::from_static("Bearer vault-locking-test"))]);
+    let ask = serde_json::from_value(serde_json::json!({ "path": package })).unwrap();
+    let code = crate::maintenance_source::capture(State(project.api.clone()), headers, axum::Json(ask)).await.map_err(|why| why.0.message.clone()).unwrap();
+    let plan = api::code::plan(&package).unwrap();
+    assert_eq!(plan.files().collect::<Vec<_>>(), [package.join("cozy.toml")]);
+    assert_eq!(BTreeSet::from_iter(plan.left()), BTreeSet::from([&"film (a Cozy project)".to_owned(), &"film-unencrypted-copy (a Cozy project)".to_owned()]));
+    assert_eq!(plan.stage(None).unwrap().code().tree, code.0.tree);
+}
+
+/// In a process of its own, so that what it deletes goes to a trash of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_project_names_the_copies_its_record_goes_with() {
+    let Some(trash) = std::env::var_os("COZY_TRASH_FIXTURE").map(PathBuf::from) else {
+        let trash = tempfile::tempdir().unwrap();
+        let name = "project::vault::decrypt_tests::deleting_a_project_names_the_copies_its_record_goes_with";
+        let ran = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"])
+            .env("COZY_TRASH_FIXTURE", trash.path()).env("XDG_DATA_HOME", trash.path()).output().unwrap();
+        assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+        return assert!(trash.path().join("Trash/files/film").is_dir());
+    };
+    for (inside, rekeyed) in [(true, false), (false, false), (false, true)] {
+        let project = if inside { Replacing::new(rekeyed) } else { Replacing::unverified(rekeyed) };
+        if inside { switch_storage(&project.record).unwrap(); } else { project.used(); project.unlock().unwrap(); project.close(); }
+        project.api.calcifer.store().project_opened(&project.id, "film", &project.root, None, None).unwrap();
+        let named = Path(project.root.to_str().unwrap().to_owned());
+        let deleted = super::super::delete_project(State(project.api.clone()), named).await.map_err(|why| why.0.message.clone()).unwrap().0;
+        assert!(deleted.trashed.unwrap().starts_with(&trash) && !project.root.exists());
+        let [told] = deleted.kept.as_slice() else { panic!("{:?}", deleted.kept) };
+        assert_eq!(told.contains("an unencrypted copy"), !rekeyed, "{told}");
+        assert_eq!(told.contains("Also in the trash"), inside, "{told}");
+        assert!(inside || told.contains(project.aside().to_str().unwrap()) && project.original_is_whole(&project.aside()), "{told}");
     }
 }
 
@@ -774,19 +1269,19 @@ async fn what_was_kept_beside_a_project_outlives_its_storage_changes_and_moves()
     let folder = project.root.parent().unwrap();
     let aside = folder.join("film-old-keys-copy");
     fs::create_dir(&aside).unwrap();
-    fs::write(project.root.join(KEPT_COPIES), serde_json::to_vec(&[KeptCopy { path: aside.clone(), unencrypted: false }]).unwrap()).unwrap();
+    fs::write(project.root.join(KEPT_COPIES), serde_json::to_vec(&[KeptCopy { path: aside.clone(), unencrypted: false, id: Some(directory_id(&aside).unwrap()) }]).unwrap()).unwrap();
     let copied = folder.join("copied");
     fs::create_dir(&copied).unwrap();
     copy_tree(&project.root, &copied).unwrap();
     assert!(copied.join("clip.mp4").is_file() && !copied.join(KEPT_COPIES).exists());
     switch_storage(&project.record).unwrap();
-    assert_eq!(kept_copies(&project.root).len(), 1);
+    let names = |root: &FsPath, aside: &FsPath| kept_copies(root).iter().filter(|line| line.contains(aside.to_str().unwrap())).count();
+    assert_eq!(names(&project.root, &aside), 1);
 
     let moved = folder.join("moved");
     fs::create_dir(&moved).unwrap();
     for at in [&project.root, &aside] { fs::rename(at, moved.join(at.file_name().unwrap())).unwrap(); }
-    let told = kept_copies(&moved.join("film"));
-    assert!(told.len() == 1 && told[0].contains(moved.join("film-old-keys-copy").to_str().unwrap()), "{told:?}");
+    assert_eq!(names(&moved.join("film"), &moved.join("film-old-keys-copy")), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

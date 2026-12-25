@@ -315,9 +315,10 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
             "/v1/workflows/{id}/outputs/{name}",
             get(crate::workflows::output),
         )
-        // OpenAI's API, under its own base (`/v1/openai`): its paths (`models`, `files`) are Cozy's own under `/v1` (xs-209).
-        .route("/v1/openai/responses", post(crate::responses::create).layer(DefaultBodyLimit::max(crate::responses::MAX_BODY)))
-        .route("/v1/openai/models", get(crate::responses::models))
+        // A project's address for apps that speak OpenAI's API (cl-1485). Outside the project router: an SDK sends an `Idempotency-Key`
+        // with every request, and `project::keyed` holds a whole answer back to keep it, so none would stream.
+        .route("/v1/projects/{id}/openai/responses", post(crate::responses::create).layer(DefaultBodyLimit::max(crate::responses::MAX_BODY)))
+        .route("/v1/projects/{id}/openai/models", get(crate::responses::models))
         .route("/v1/prompts/route", post(crate::prompts_route::route))
         .route("/v1/down", post(down))
         .route("/v1/status", get(status))
@@ -569,7 +570,8 @@ async fn admit(State(api): State<Arc<Api>>, ConnectInfo(peer): ConnectInfo<Peer>
     // Calcifer's own account, then its own page or this computer's cozy (`loopback::admitted`).
     let began = std::time::Instant::now();
     let (method, path, headers) = (request.method(), request.uri().path(), request.headers());
-    let admitted = crate::loopback::admitted(&api, &peer, method, path, headers).await;
+    let route = request.extensions().get::<MatchedPath>().map_or("unrouted", MatchedPath::as_str);
+    let admitted = crate::loopback::admitted(&api, &peer, method, path, route, headers).await;
     if let Some(timing) = request.extensions().get::<crate::loopback::Timing>() {
         timing.admitted(began.elapsed());
     }
@@ -842,7 +844,6 @@ pub(crate) async fn cancel(
     if row.state == RunState::Settled {
         return Ok((StatusCode::OK, Json(api.calcifer.record(&row)?)));
     }
-    if api.calcifer.row_owner(&row)?.as_ref().is_some_and(|owner|owner.project_id()!=row.owner) { return Err(refuse(Kind::Conflict,"copied_run_inert","This run was copied from another project's history, so canceling it here can't stop the original.")); }
     let run = api.calcifer.cancel(&row.id)?;
     let run =
         run.ok_or_else(|| refuse(Kind::NotFound, "run_not_found", format!("There's no run {key}.")))?;
@@ -1299,7 +1300,7 @@ pub(crate) mod follow_tests {
     use crate::{
         compute_machine::tests::FakeMachine,
         link::Link,
-        store::{MachineRow, NewRun, Task, Trust},
+        store::{MachineRow, NewRun, RunJournal, Task, Trust},
     };
 
     fn delta_ev(delta: &str, sequence: u64, byte_offset: u64) -> Event {
@@ -1320,26 +1321,39 @@ pub(crate) mod follow_tests {
         byte: u8,
         key: &str,
     ) -> RunId {
-        let store = calcifer.maintenance_store();
-        store.put_machine(&MachineRow {
+        accept_run(calcifer, calcifer.maintenance_store(), None, v1::RunSpec::default(), dir, byte, key)
+    }
+
+    /// `accept_test_run` in `project`'s journal, asking `spec`.
+    pub(crate) fn accept_run(
+        calcifer: &Calcifer,
+        store: &impl RunJournal,
+        project: Option<String>,
+        spec: v1::RunSpec,
+        dir: &std::path::Path,
+        byte: u8,
+        key: &str,
+    ) -> RunId {
+        calcifer.maintenance_store().put_machine(&MachineRow {
             name: "pod-test".into(), kind: MachineKind::Rental, trust: Trust::Own,
             hub: String::new(), rental_id: None, endpoint: None, key: dir.join("pod.key"),
             state: MachineState::Ready, served: true, reason: None, tier: None,
         }).unwrap();
         let id = RunId::mint([byte; 12]);
+        // A project's runs land in it.
+        let out_dir = if project.is_some() { crate::project::landing(dir) } else { dir.join(key) };
         store.submit(key, key, NewRun {
-            project: None, id: id.clone(), kind: RunKind::Call, target: "qwen3/write".into(),
-            hub: None, machine: None, pinned: false, spec: v1::RunSpec::default(),
-            out_dir: dir.join(key), warnings: vec![], inputs: vec![], wants: None, agreed: None,
+            project, id: id.clone(), kind: RunKind::Call, target: "qwen3/write".into(),
+            hub: None, machine: None, pinned: false, spec,
+            out_dir, warnings: vec![], inputs: vec![], wants: None, agreed: None,
             stays: vec![], batch: String::new(), job: None, task: Task::None,
         }).unwrap();
-        take(calcifer, &id);
+        take(store, &id);
         id
     }
 
     /// `pod-test` takes run `id`.
-    fn take(calcifer: &Calcifer, id: &RunId) {
-        let store = calcifer.maintenance_store();
+    fn take(store: &impl RunJournal, id: &RunId) {
         assert!(store.place(id.as_str(), "pod-test").unwrap());
         assert!(store.mark_sent(id.as_str(), "pod-test").unwrap());
         store
@@ -1363,7 +1377,22 @@ pub(crate) mod follow_tests {
         said: &[(bool, &str)],
         result: Option<serde_json::Value>,
     ) {
-        let store = calcifer.maintenance_store();
+        let lost = result.is_none();
+        say(calcifer, id, said, result).await;
+        if lost {
+            lose(calcifer, id);
+        }
+    }
+
+    /// Run `id`'s machine is lost, and `pod-test` takes it again.
+    pub(crate) fn lose(calcifer: &Calcifer, id: &RunId) {
+        let store = calcifer.run_store(id.as_str()).unwrap();
+        store.requeue_machine("pod-test", "it was lost", &|id| calcifer.unkept(id)).unwrap();
+        take(&store, id);
+    }
+
+    /// Run `id`'s machine says `said`, and ends it with `result`.
+    pub(crate) async fn say(calcifer: &Calcifer, id: &RunId, said: &[(bool, &str)], result: Option<serde_json::Value>) {
         let mut events = vec![v1::Event::State(v1::RunState {
             id: id.to_string(),
             state: "running".into(),
@@ -1391,7 +1420,7 @@ pub(crate) mod follow_tests {
                 event,
             })
         }));
-        let row = store.run(id.as_str()).unwrap().unwrap();
+        let row = calcifer.run_store(id.as_str()).unwrap().run(id.as_str()).unwrap().unwrap();
         let link = Link::from_machine(Arc::new(FakeMachine::new("pod-test")));
         let followed = calcifer
             .follow(
@@ -1407,10 +1436,17 @@ pub(crate) mod follow_tests {
         if let Err(stop) = followed {
             panic!("{stop:?}");
         }
-        if result.is_none() {
-            store.requeue_machine("pod-test", "it was lost").unwrap();
-            take(calcifer, id);
-        }
+    }
+
+    /// Nothing encrypts Calcifer's own database: no run's words go into it.
+    #[tokio::test]
+    async fn no_words_go_into_calcifers_own_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        let id = accept_test_run(&calcifer, dir.path(), 6, "k-own");
+        attempt(&calcifer, &id, &[(true, "Hm."), (false, "The fox is quick")], None).await;
+        assert!(!calcifer.live(&id).is_empty());
+        assert!(calcifer.maintenance_store().words(id.as_str()).unwrap().1.is_empty());
     }
 
     fn make_follow(

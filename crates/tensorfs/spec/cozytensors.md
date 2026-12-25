@@ -154,11 +154,16 @@ location  = [chunk_index, offset, length]
   relative to the component's folder, and MUST NOT be the config's file name.
 - **Closure:** a header's closure is the header, its chunks and every component's assets.
 - **Metadata** is loading metadata: each source file's safetensors `__metadata__` (a LoRA's alpha and rank),
-  `source` (the pinned upstream, `hf://<org>/<name>@<commit>`), and `filled` (`{from, files, note}`) when a migration
+  `source` (the pinned upstream, `hf://<org>/<name>@<commit>`; a local file's name, or its path inside the folder that was imported),
+  and `filled` (`{from, files, note}`) when a migration
   filled run data from upstream. A quantized lane carries `provenance` (`{package, release, recipe, fingerprint,
   source, plan}`): the package release and recipe that wrote it, the recipe's fingerprint (the digest of its plan's
   canonical form; of a code hook, its identity with that release), the source header's id and the plan. No reader
-  needs it to load a lane, a malformed one is ignored, and a writer never carries it over from a base.
+  needs it to load a lane, a malformed one is ignored, and a writer never carries it over from a base. Neither a writer nor an
+  upload to the Hub keeps where a file was on the computer that made the checkpoint: `source` and `composed` name it as above, and a
+  config, with the objects nested in it, loses each absolute path whose key ends in `path`, `file` or `dir` (`_name_or_path`,
+  `tokenizer_file`, an adapter's `base_model_name_or_path`). What else an author wrote is kept, and may hold a path: what a config
+  holds in a list, a source file's `__metadata__`, assets, repository files.
 - **`family`** (`{name, form, reference, components}`): the model family an ingest verified the checkpoint as, written
   only when verified. Every base component's keys and shapes are one `form` of the family's canonical components
   (`canonical`, or a declared edit such as H3's `curve` and `pruned` DiTs), read from its pinned `reference`. Where a
@@ -947,6 +952,7 @@ A `cozytensors/2` checkpoint MUST require zero load-time math, casting, or layou
 3. **Pre-folded `weight_norm` & runtime constants:** `weight_g`/`weight_v` pairs are folded into `weight` (`F32`,
    dim-0 L2 normalization), `audio_vae` QKV biases are pre-concatenated into `pre_block.attn.qkv.bias`, and GDN
    `ssm_a` decay constants are pre-converted to `ssm_a_log = ln(-ssm_a)` (`F32`).
+   An LLM's config MUST say in `cozy_gguf_canonical` whether its tensors hold the values llama.cpp's converter writes (`true`) or Hugging Face's (`false`), whatever their names: for Qwen3.5 and later the norms are `1 + w` and the delta net's value heads go round the key heads in the first, `w` and grouped by key head in the second. Neither is converted into the other: a quantized block can't be.
 4. **Kernel-exact dtypes & shapes:** 1D block norm/bias dtypes are aligned to the kernel's expected dtype; 2D
    depthwise `conv1d` weights `[C, K]` are reshaped to 3D `[C, 1, K]`.
 5. **Pre-zeroed 512-element GGML row tails:** For every `ggml.*` tensor whose row width `ne0` is not divisible by 512,

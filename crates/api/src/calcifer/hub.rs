@@ -671,8 +671,7 @@ pub struct FoundPackage {
     pub updated_at: Option<String>,
 }
 
-/// `GET /v1/packages/{org}/{name}?release=`: a package's releases newest first, or the one named
-/// with what its publish warned of (its owner sees the warnings).
+/// `GET /v1/packages/{org}/{name}?release=`: a package's releases newest first, or the one named.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PackageDetail {
@@ -680,8 +679,6 @@ pub struct PackageDetail {
     pub package: String,
     pub latest_release: Option<String>,
     pub releases: Vec<PackageRelease>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
 }
 
 /// One release of a package: when it was published and whether it is yanked.
@@ -863,7 +860,7 @@ pub struct ModelUpload {
     pub add: std::collections::BTreeMap<String, String>,
 }
 
-/// A Hub checkpoint recorded as a checkpoint of another model when the caller may read its whole closure: nothing uploaded.
+/// A Hub checkpoint recorded as a checkpoint of another model when the caller may read its whole closure: no weight uploaded.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RecordedCheckpoint {
@@ -973,7 +970,7 @@ pub struct PackagePublish {
     pub root: bool,
 }
 
-/// `cozy/package_publish`'s result: the release, its status, bytes uploaded and the Hub's warnings.
+/// `cozy/package_publish`'s result: the release, its status and the bytes uploaded.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Published {
     pub package: String,
@@ -983,7 +980,6 @@ pub struct Published {
     pub changed: bool,
     pub uploaded_bytes: u64,
     pub hub: String,
-    pub warnings: Vec<String>,
 }
 
 #[cfg(test)]

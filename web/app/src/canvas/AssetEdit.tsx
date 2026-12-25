@@ -6,7 +6,7 @@ import { Icon } from "../ui/Icon"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
-import { isAutoTool } from "./autoRoute"
+import { isAutoTool, lookupTool } from "./autoRoute"
 import { carriedAt, carriedFile, LET_GO } from "./carry"
 import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
@@ -105,12 +105,14 @@ function TextField({ name, field, bound, view, place, label, focus, named, block
   const allFields = view.asset ? fieldsOf(view.asset, tools) : []
   const mainField = place === field.field && view.asset ? mainText(allFields)?.field : undefined
   const isPrimaryPrompt = Boolean(mainField && place === mainField)
+  const tool = lookupTool(tools, view.asset?.tool, view.asset?.kind)
   const showEnhancedDrawer = Boolean(
     isPrimaryPrompt &&
       view.asset?.tool &&
       !isAutoTool(view.asset.tool) &&
       view.asset.tool !== "cozy/edit" &&
-      view.asset.kind !== "text",
+      view.asset.kind !== "text" &&
+      !tool?.no_enhance,
   )
   const submit = field.type === "prompt" || isPrimaryPrompt ? () => store.run(name) : undefined
   const text = (
@@ -822,7 +824,7 @@ export function FieldControl(props: Drawn) {
 export function ControlRow({ name, field, view, focus, named, framed }: { name: string; field: ToolField; view: NodeRecord; focus: boolean; named: boolean; framed?: boolean }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
-  const peers = (view.asset?.tool && tools.get(view.asset.tool)?.fields) || []
+  const peers = lookupTool(tools, view.asset?.tool, view.asset?.kind)?.fields ?? []
   return (
     <WhenOff why={whenOff(field, peers, (peer) => store.valueOf(name, peer))}>
       <FieldControl name={name} field={field} bound={topBound(store, name, field.field)} view={view} place={field.field} label={field.label} focus={focus} named={named} block={!framed} framed={framed} />
@@ -947,12 +949,12 @@ function HeldLine({ field, value }: { field: string; value: unknown }) {
 
 /** What a box asks and holds in Focus, under its frame (what it's written in is in the frame, InFrame), the same for a picture and a video
  *  (cl-938): every field at once, nothing under More or Advanced (cl-934). What's only a thing to set is grouped, named. */
-export function AssetEdit({ name, view, editing, children }: { name: string; view: NodeRecord; editing: boolean; children?: ReactNode }) {
+export function AssetEdit({ name, view, editing, asked, children }: { name: string; view: NodeRecord; editing: boolean; /** The field written elsewhere: a chat's composer. */ asked?: ToolField; children?: ReactNode }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   if (!view.asset) return null
   const fields = makes(view) ? fieldsOf(view.asset, tools) : []
-  const inFrame = framedOf(view, fields)
+  const inFrame = asked ? fields.filter((field) => field.field === asked.field) : framedOf(view, fields)
   const first = mainText(fields)
   const values = valuesOf(view)
   // The box's own shape is its shape: its corner sets it; megapixels lives in the Focus model bar when composing.

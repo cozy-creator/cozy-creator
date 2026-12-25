@@ -103,6 +103,8 @@ pub(super) struct How<'a> {
     pub(super) max_tokens: u32,
     pub(super) seed: Option<u64>,
     pub(super) draft: Option<&'a str>,
+    /// The JSON schema its answer must fit.
+    pub(super) schema: Option<&'a Value>,
 }
 
 impl How<'_> {
@@ -248,6 +250,9 @@ impl Target {
         }
         if let Some(draft) = how.draft {
             input["draft_policy"] = json!(draft);
+        }
+        if let Some(schema) = how.schema {
+            input["schema"] = schema.clone();
         }
         // A file: a long conversation is more than one argument may hold.
         let file = project
@@ -532,12 +537,19 @@ impl Responses {
         }
         let body = json!({
             "model": model, "input": input, "stream": true, "temperature": 0, "max_output_tokens": how.max_tokens,
-            "reasoning": {"effort": if how.thinking { "medium" } else { "none" }}, "metadata": {"project": project.path},
+            "reasoning": {"effort": if how.thinking { "medium" } else { "none" }}
         });
+        let id = percent_encoding::utf8_percent_encode(
+            &project.path.to_string_lossy(),
+            percent_encoding::NON_ALPHANUMERIC,
+        )
+        .to_string();
         let request = self
             .http
-            .post(format!("http://{}/v1/openai/responses", self.at.address))
-            .bearer_auth(&self.at.token)
+            .post(format!(
+                "http://{}/v1/projects/{id}/openai/responses",
+                self.at.address
+            ))
             .json(&body);
         let answer = request
             .send()

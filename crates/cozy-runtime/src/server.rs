@@ -8,7 +8,7 @@
 //! executing real `flux-2` and `sdxl` inference pipelines with live progress frames, PNG spool
 //! artifacts, and canonical `result.canonical` + SHA-256 `ResultRef` output.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -22,8 +22,8 @@ pub use executor_api::{
 };
 use executor_api::{
     Answer, CheckpointItem, Command, Event, Frame, Hello, Kind, Level, LoadFacts, Metrics, Outcome,
-    Output, RESULT_DOCUMENT, Residency, ResidencyTier, ResidentModel, ResultRef, StagePhase,
-    SubstepProgress, SEALED_ENV_NAMES,
+    Output, PausedCheckpoint, RESULT_DOCUMENT, Residency, ResidencyTier, ResidentModel, ResultRef,
+    StagePhase, SubstepProgress, SEALED_ENV_NAMES,
 };
 use platform::ipc::{LocalListener, LocalStream};
 use platform::process::{Birth, Exact};
@@ -32,17 +32,24 @@ use serde_json::{Value, json};
 use tensorfs::sha256::hex_digest;
 use tensorfs::store::{Checkpoint, ObjectFetcher, ReadOnlyStore};
 
-use cozy_plugin_spec::LlmUnavailable;
+use cozy_plugin_spec::{
+    AcceleratorBackend, ConcurrencyMode, EntrypointCapabilities, LlmUnavailable, ModelSpec,
+    RuntimeKind,
+};
 use crate::host_binding::{
-    AppBinding, AppOutputs, LoadCtx, PrepareMeta, ResolvePreparedError, RunCtx, RunPolicies,
+    AppBinding, AppOutputs, BoundSlot, LoadCtx, PrepareMeta, ResolvePreparedError, RunCtx,
+    RunPolicies, SlotRole, checkpoint_has_any_vae_component, checkpoint_has_bundled_vae,
+    is_explicit_vae_slot_name,
 };
 use crate::media_io::ImageFormat;
 use crate::plugin_host::{
-    LLM_TEXT_ENCODER_FAMILIES, ResolvedCheckpoint, TeBinding, check_te_binding_servable,
-    resolve_checkpoint, resolve_checkpoint_for_binding,
+    PluginRegistry, ResolvedCheckpoint, TeBinding, check_te_binding_servable,
+    resolve_checkpoint_for_binding,
 };
+#[cfg(test)]
+use crate::plugin_host::resolve_checkpoint;
 use crate::model_need::{
-    AnswerDemux, FrameSink, FrameSinkWriter, IpcObjectFetcher, SharedWriter,
+    AnswerDemux, DeliveredAnswer, FrameSink, FrameSinkWriter, IpcObjectFetcher, SharedWriter,
     SwappableObjectFetcher,
 };
 use crate::worker_state::WorkerState;
@@ -58,8 +65,9 @@ use crate::warm_cache::{
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::WarmRunner;
 use cozy_wasm_host::{
-    CancelSignal, CompiledPlugin, EventSink, HostError, MAX_RESULT_JSON_BYTES, PluginHostBackend,
-    PluginInvokeContext, WIT_PLUGIN_CONTRACT_VERSION, WasmError, WasmHostEvent, WasmSandboxConfig,
+    CallOutcome, CancelSignal, CompiledPlugin, EventSink, GrantedBytes, GrantedInput, HostError,
+    MAX_RESULT_JSON_BYTES, PluginHostBackend, PluginInvokeContext, WIT_PLUGIN_CONTRACT_VERSION,
+    WasmError, WasmHostEvent, WasmSandboxConfig,
 };
 use strassen::internal::kernels::{KernelRegistry, QuantLane, SmArch};
 use strassen::DenoiseGeometry;
@@ -92,6 +100,8 @@ pub struct ServerConfig {
     pub target_arch_explicit: bool,
     pub transport_challenge: String,
     pub root: Option<PathBuf>,
+    /// Optional TensorFS store directory (`--tensorfs-store`), matching Engine's checkpoint store.
+    pub tensorfs_store: Option<PathBuf>,
     pub kernel_cache: Option<PathBuf>,
     pub sidecar_path: Option<PathBuf>,
     /// Optional explicit host-RAM cap (bytes) for retaining demoted `Map(Level::Ram)` warm
@@ -126,6 +136,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("target_arch", &self.target_arch)
             .field("target_arch_explicit", &self.target_arch_explicit)
             .field("root", &self.root)
+            .field("tensorfs_store", &self.tensorfs_store)
             .field("kernel_cache", &self.kernel_cache)
             .field("sidecar_path", &self.sidecar_path)
             .field("wasm_module", &self.wasm_module)
@@ -150,6 +161,7 @@ impl Default for ServerConfig {
             target_arch_explicit: false,
             transport_challenge: String::new(),
             root: None,
+            tensorfs_store: None,
             kernel_cache: None,
             sidecar_path: None,
             host_ram_budget_bytes: None,
@@ -161,6 +173,33 @@ impl Default for ServerConfig {
             verify_plan: false,
         }
     }
+}
+
+impl ServerConfig {
+    /// Configured TensorFS store root (`--tensorfs-store`), falling back to `--root` when set.
+    pub fn store_root(&self) -> Option<&Path> {
+        self.tensorfs_store.as_deref().or(self.root.as_deref())
+    }
+}
+
+/// Resolve `(source_store, output_store)` for `quantize::execute`.
+///
+/// Engine passes `--tensorfs-store` at worker launch (e.g. `/var/lib/tensorfs`) and may also
+/// specify a per-invoke `Invoke.store`. Falling back to `None` writes quantized blobs to
+/// `$HOME/.cache/tensorfs`, where Engine's `checkpoint_item` publish cannot find them.
+fn quantize_store_paths<'a>(
+    config: &'a ServerConfig,
+    invoke_store: Option<&'a Path>,
+) -> (Option<&'a Path>, Option<&'a Path>) {
+    let source_store = config
+        .tensorfs_store
+        .as_deref()
+        .or(invoke_store)
+        .or(config.root.as_deref());
+    let output_store = invoke_store
+        .or(config.tensorfs_store.as_deref())
+        .or(config.root.as_deref());
+    (source_store, output_store)
 }
 
 #[derive(Serialize)]
@@ -187,7 +226,6 @@ struct LoadFields {
     has_vae: bool,
     has_tokenizer: bool,
     has_text_encoder: bool,
-    has_pdd8_turbo: bool,
 }
 
 /// Output asset layout derived from `Start.package_interface` (default: `images` list).
@@ -209,14 +247,37 @@ impl OutputSchema {
 struct LoadedSlot {
     #[allow(dead_code)]
     slot_name: String,
-    #[allow(dead_code)]
     checkpoint: Arc<Checkpoint>,
-    #[allow(dead_code)]
+    role: SlotRole,
     component: Option<String>,
     #[allow(dead_code)]
     snapshot_path: Option<PathBuf>,
-    #[allow(dead_code)]
     store_path: Option<PathBuf>,
+    tokenizers: BTreeMap<String, Arc<Tokenizer>>,
+}
+
+/// Owned snapshot of a [`LoadedSlot`] passed into [`run_prepared_plugin_invoke`] (for both
+/// synchronous `Exclusive` and spawned `Multiplexed` invokes).
+struct OwnedBoundSlot {
+    name: String,
+    checkpoint: Arc<Checkpoint>,
+    role: SlotRole,
+    component: Option<String>,
+    store_path: Option<PathBuf>,
+    tokenizers: BTreeMap<String, Arc<Tokenizer>>,
+}
+
+impl OwnedBoundSlot {
+    fn as_bound(&self) -> BoundSlot<'_> {
+        BoundSlot {
+            name: self.name.as_str(),
+            checkpoint: Arc::clone(&self.checkpoint),
+            role: self.role,
+            component: self.component.as_deref(),
+            store_path: self.store_path.as_deref(),
+            tokenizers: (!self.tokenizers.is_empty()).then_some(&self.tokenizers),
+        }
+    }
 }
 
 /// Compute exact `(total_stored_bytes, pinned_bytes, block_bytes)` directly from a `cozytensors/2`
@@ -300,9 +361,13 @@ struct LoadedConstruction {
     /// Package application name bound to this construction (`Binding::application`), allowing one
     /// unified `cozy-runtime` process per GPU lane to serve multiple distinct apps concurrently.
     application: String,
-    /// Parsed `cozy.package.interface/1` document for this construction's package (if supplied on
-    /// `Load` or matched via `describe::interface_for_application`).
+    /// Parsed `cozy.package/1` document for this construction's package (if supplied on `Load` or
+    /// matched via `describe::interface_for_application`).
     package_interface: Option<Value>,
+    /// Resolved static catalog [`ModelSpec`] for declarative [`EntrypointCapabilities`] lookup.
+    spec: Option<&'static ModelSpec>,
+    /// Package-level [`EntrypointCapabilities`] baseline (derived from `spec` / manifest).
+    capabilities: EntrypointCapabilities,
     model: ResolvedCheckpoint,
     dit_plan: Option<DitLoadedPlan>,
     /// Execution regime selected directly from a `cozytensors/2` header's pack-time
@@ -313,44 +378,82 @@ struct LoadedConstruction {
     /// checkpoint headers (`extract_llm_block_layout`), guaranteeing 100% total weight coverage
     /// for VRAM regime selection and live admission (`cr-445`, `tfs-325`).
     llm_layout: Option<(u64, u64, Vec<u64>)>,
-    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     primary_checkpoint: Arc<Checkpoint>,
-    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
-    vae_checkpoint: Option<Arc<Checkpoint>>,
-    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
-    vae_explicit: bool,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    audio_vae_checkpoint: Option<Arc<Checkpoint>>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    pdd8_checkpoint: Option<Arc<Checkpoint>>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    regenerate_lora_checkpoint: Option<Arc<Checkpoint>>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    connectors_checkpoint: Option<Arc<Checkpoint>>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    text_connector_checkpoint: Option<Arc<Checkpoint>>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    flash_vsr_checkpoint: Option<Arc<Checkpoint>>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    latent_upsampler_checkpoint: Option<Arc<Checkpoint>>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    vocoder_checkpoint: Option<Arc<Checkpoint>>,
-    /// The LLM text encoder this family's prompts need (`None` for families without one).
+    /// The LLM text encoder this model's prompts need (`None` when the model does not use an LLM TE).
     llm_te: Option<LlmTe>,
-    tokenizer: Option<Arc<Tokenizer>>,
-    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
-    tokenizer_2: Option<Arc<Tokenizer>>,
-    #[allow(dead_code)]
+    /// All bound checkpoint slots tagged with [`SlotRole`], explicit component, store path, and
+    /// discovered tokenizers (`cl-1499`).
     slots: BTreeMap<String, LoadedSlot>,
     /// Fallback TensorFS store root (`ServerConfig.root`) used when opening per-invoke
     /// `weights: true` checkpoints delivered in `Invoke.sources` (such as `moss-image`'s
     /// `edit_lora` slot).
-    #[allow(dead_code)]
     store_root: Option<PathBuf>,
     warm_runner: Arc<ConstructionWarmCache>,
 }
 
 impl LoadedConstruction {
+    /// Resolve declarative [`EntrypointCapabilities`] for `entrypoint` (consulting manifest
+    /// function `"capabilities"` first, then static [`ModelSpec`], then package baseline).
+    fn capabilities_for(&self, entrypoint: &str) -> EntrypointCapabilities {
+        if let Some(ref doc) = self.package_interface
+            && let Some(entry) = api::interface::entrypoint(doc, entrypoint)
+            && let Some(caps) = api::interface::function_capabilities(entry)
+        {
+            return caps;
+        }
+        if let Some(spec) = self.spec {
+            return spec.entrypoint_capabilities(entrypoint);
+        }
+        self.capabilities
+    }
+
+    /// Resolve the active VAE checkpoint from bound `slots` (explicit VAE slot -> bundled VAE on
+    /// primary -> any slot carrying a VAE component).
+    fn resolved_vae_checkpoint(&self) -> Option<Arc<Checkpoint>> {
+        let explicit = self
+            .slots
+            .iter()
+            .find(|(k, _)| is_explicit_vae_slot_name(k))
+            .map(|(_, s)| Arc::clone(&s.checkpoint));
+        let bundled = checkpoint_has_bundled_vae(&self.primary_checkpoint)
+            .then(|| Arc::clone(&self.primary_checkpoint));
+        let fallback = self
+            .slots
+            .values()
+            .find(|s| checkpoint_has_any_vae_component(&s.checkpoint))
+            .map(|s| Arc::clone(&s.checkpoint));
+        explicit.or(bundled).or(fallback)
+    }
+
+    /// Return the primary `"tokenizer"` discovered across bound slots in deterministic role
+    /// priority order (`SlotRole::Primary` -> `SlotRole::TextEncoder` -> others), if any.
+    #[cfg(test)]
+    fn primary_tokenizer(&self) -> Option<&Arc<Tokenizer>> {
+        self.slots
+            .values()
+            .filter_map(|s| {
+                s.tokenizers
+                    .get("tokenizer")
+                    .map(|tok| (s.role.tokenizer_priority(), s.slot_name.as_str(), tok))
+            })
+            .min_by_key(|(prio, name, _)| (*prio, *name))
+            .map(|(_, _, tok)| tok)
+    }
+
+    fn snapshot_bound_slots(&self) -> Vec<OwnedBoundSlot> {
+        self.slots
+            .iter()
+            .map(|(k, s)| OwnedBoundSlot {
+                name: k.clone(),
+                checkpoint: Arc::clone(&s.checkpoint),
+                role: s.role,
+                component: s.component.clone(),
+                store_path: s.store_path.clone(),
+                tokenizers: s.tokenizers.clone(),
+            })
+            .collect()
+    }
+
     fn clear_warm_runner(&self, reclaim_device_idle: bool) {
         #[cfg(any(feature = "cuda", feature = "metal"))]
         if let Some(device) = self.warm_runner.clear() {
@@ -367,10 +470,10 @@ impl LoadedConstruction {
     }
 
     /// Demote the warm GPU runner to host RAM (`Map(Level::Ram)`): for VMM-backed runners,
-    /// releases ephemeral GPU buffers, cached `StepGraph` persistent `DeviceBuf`s, shared VAE
+    /// releases ephemeral GPU buffers, captured CUDA graph `DeviceBuf`s, shared VAE
     /// strong refs, and targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`) while
     /// keeping sibling `Level::Gpu` models' resident VRAM pages untouched. For non-VMM runners
-    /// (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`), drops the runner outside the lock (`EvictedToCold`)
+    /// (`supports_host_ram_demotion == false`), drops the runner outside the lock (`EvictedToCold`)
     /// so non-VMM GPU weights are genuinely freed instead of becoming un-evictable `HostRam` zombies.
     fn demote_warm_runner_to_ram(&self, reclaim_device_idle: bool) -> WarmDemoteOutcome {
         #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -390,7 +493,7 @@ impl LoadedConstruction {
         #[cfg(not(any(feature = "cuda", feature = "metal")))]
         {
             let _ = reclaim_device_idle;
-            let can_demote = family_supports_host_ram_demotion(self.family());
+            let can_demote = self.capabilities.supports_host_ram_demotion;
             self.warm_runner
                 .demote_to_ram_or_evict(|_| can_demote, |_| {})
         }
@@ -427,72 +530,19 @@ impl LoadedConstruction {
         allow(dead_code)
     )]
     fn is_weights_only_slot(&self, slot_name: &str) -> bool {
-        let Some(iface) = self.package_interface.as_ref() else {
-            return false;
-        };
-        let entrypoints: Vec<&Value> = api::interface::entrypoints(iface).collect();
-        if entrypoints.is_empty() {
-            return false;
-        }
-        let is_qualified = slot_name.contains('.');
-        let target_leaf = slot_leaf_name(slot_name);
-        if is_qualified {
-            return entrypoints.iter().any(|ep| {
-                ep.get("models")
-                    .and_then(Value::as_array)
-                    .is_some_and(|models| {
-                        models.iter().any(|m| {
-                            m.get("weights").and_then(Value::as_bool) == Some(true)
-                                && m.get("path").and_then(Value::as_str) == Some(slot_name)
-                        })
-                    })
-            });
-        }
-        let mut saw_weights = false;
-        let mut saw_non_weights = false;
-        for ep in entrypoints {
-            let Some(models) = ep.get("models").and_then(Value::as_array) else {
-                continue;
-            };
-            for m in models {
-                if m.get("path")
-                    .and_then(Value::as_str)
-                    .is_some_and(|path| slot_leaf_name(path) == target_leaf)
-                {
-                    if m.get("weights").and_then(Value::as_bool) == Some(true) {
-                        saw_weights = true;
-                    } else {
-                        saw_non_weights = true;
-                    }
-                }
-            }
-        }
-        saw_weights && !saw_non_weights
+        is_weights_only_slot_in_interface(self.package_interface.as_ref(), slot_name)
     }
 
-    /// Whether a bound slot represents an out-of-process text encoder or an inactive optional
-    /// companion (`weights: true`, LoRA, ControlNet, upsampler, expander, etc.) that must NOT be
-    /// summed into the construction's base resident GPU weight footprint.
-    #[cfg_attr(
-        not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
-        allow(dead_code)
-    )]
-    fn is_excluded_from_base_gpu_weight_bytes(&self, slot_name: &str) -> bool {
-        let leaf = slot_leaf_name(slot_name)
-            .trim()
-            .to_ascii_lowercase()
-            .replace('-', "_");
-        matches!(
-            leaf.as_str(),
-            "text_encoder" | "text_encoder_2" | "llm" | "clip" | "lora" | "turbo_lora"
-        ) || leaf.ends_with("_lora")
-            || is_optional_companion_slot(slot_name)
-            || self.is_weights_only_slot(slot_name)
+    /// Whether a bound slot is base-resident (`slot.role.is_base_resident()` AND not declared
+    /// `weights: true` in `self.package_interface`).
+    #[inline]
+    fn slot_is_base_resident(&self, slot_name: &str, slot: &LoadedSlot) -> bool {
+        slot.role.is_base_resident() && !self.is_weights_only_slot(slot_name)
     }
 
     /// Estimated deduplicated GPU weight footprint (bytes) of this construction across its base
-    /// resident GPU checkpoints (excluding out-of-process `text_encoder` slots and inactive
-    /// optional LoRA / ControlNet / `weights: true` companion slots).
+    /// resident GPU checkpoints (`SlotRole::is_base_resident()`, excluding `TextEncoder`,
+    /// hot-swap `Adapter`, and `OnDemand` slots).
     #[cfg_attr(
         not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
         allow(dead_code)
@@ -501,7 +551,7 @@ impl LoadedConstruction {
         let mut seen = BTreeSet::new();
         let mut total = 0u64;
         for (slot_name, slot) in &self.slots {
-            if self.is_excluded_from_base_gpu_weight_bytes(slot_name) {
+            if !self.slot_is_base_resident(slot_name, slot) {
                 continue;
             }
             if seen.insert(slot.checkpoint.id().sha256.as_str()) {
@@ -523,11 +573,11 @@ impl LoadedConstruction {
         total
     }
 
-    /// Bundled `"vae"` component weight bytes when `vae_checkpoint` lives inside the same
+    /// Bundled `"vae"` component weight bytes when the resolved VAE lives inside the same
     /// checkpoint manifest as `primary_checkpoint` (so `seen.insert(primary_sha)` would otherwise
     /// skip it even though `DitLoadedPlan` only accounts for `arch.component_name()`).
     fn bundled_vae_weight_bytes(&self) -> u64 {
-        let Some(vae_ck) = self.vae_checkpoint.as_ref() else {
+        let Some(vae_ck) = self.resolved_vae_checkpoint() else {
             return 0;
         };
         if vae_ck.id().sha256 != self.primary_checkpoint.id().sha256 {
@@ -545,16 +595,15 @@ impl LoadedConstruction {
             .unwrap_or(0)
     }
 
-    /// Separate base companion GPU checkpoints (excluding primary checkpoint, out-of-process text
-    /// encoders, and inactive optional LoRA / ControlNet / `weights: true` slots), plus any
-    /// bundled `"vae"` component living inside the primary checkpoint manifest.
+    /// Separate base companion GPU checkpoints (`SlotRole::is_base_resident()`, excluding primary),
+    /// plus any bundled `"vae"` component living inside the primary checkpoint manifest.
     fn base_companion_gpu_weight_bytes(&self) -> u64 {
         let primary_sha = self.primary_checkpoint.id().sha256.as_str();
         let mut seen = BTreeSet::new();
         seen.insert(primary_sha);
         let mut companion_bytes = self.bundled_vae_weight_bytes();
         for (slot_name, slot) in &self.slots {
-            if self.is_excluded_from_base_gpu_weight_bytes(slot_name) {
+            if !self.slot_is_base_resident(slot_name, slot) {
                 continue;
             }
             if seen.insert(slot.checkpoint.id().sha256.as_str()) {
@@ -733,112 +782,49 @@ impl LoadedConstruction {
         }
     }
 
-    /// Returns `true` when `slot_name` / `ck` represents a runtime adapter/LoRA or non-base
-    /// companion slot that can hot-swap atop a shared resident base `ConstructionWarmCache`.
-    fn is_adapter_or_lora_slot(&self, slot_name: &str, ck: &Checkpoint) -> bool {
-        if self.is_excluded_from_base_gpu_weight_bytes(slot_name) {
-            return true;
-        }
-        let leaf = slot_leaf_name(slot_name)
-            .trim()
-            .to_ascii_lowercase()
-            .replace('-', "_");
-        if matches!(leaf.as_str(), "pdd8" | "turbo" | "restore" | "adapter")
-            || leaf.starts_with("lora_")
-            || leaf.contains("_lora_")
-            || leaf.ends_with("_adapter")
-        {
-            return true;
-        }
-        let sha = ck.id().sha256.as_str();
-        self.pdd8_checkpoint
-            .as_ref()
-            .is_some_and(|p| p.id().sha256 == sha)
-            || self
-                .regenerate_lora_checkpoint
-                .as_ref()
-                .is_some_and(|p| p.id().sha256 == sha)
-    }
-
-    /// Base-checkpoint identity excluding runtime adapter/LoRA/text-encoder/optional-companion
-    /// slots, allowing constructions differing ONLY in adapter/LoRA slots (e.g.,
-    /// `qwen-image-2/generate` vs `qwen-image-2/generate_turbo`) to share one resident
-    /// `Arc<ConstructionWarmCache>` without evicting and reloading the base DiT + VAE.
+    /// Generic base-checkpoint identity over `SlotRole::is_base_resident()` slots
+    /// (`(family, variant, BTreeSet<(canonical_slot_key, sha256)>)`), allowing constructions
+    /// differing ONLY in hot-swap adapter/LoRA or on-demand slots (e.g.
+    /// `qwen-image-2/generate` vs `qwen-image-2/generate_turbo`), primary slot leaf names
+    /// (e.g. `flux.3-klein/generate` `model` vs `flux.3-klein/image (turbo: false)` `full`), or
+    /// bundled-vs-explicit VAE slots backed by the primary checkpoint to share one resident
+    /// `Arc<ConstructionWarmCache>` without evicting and reloading the base DiT + VAE (`cl-1499`).
     fn base_warm_cache_key(&self) -> BaseWarmCacheKey {
-        let opt_sha = |ck: &Option<Arc<Checkpoint>>| ck.as_ref().map(|c| c.id().sha256.clone());
-        let primary_sha256 = self.primary_checkpoint.id().sha256.clone();
-        let vae_sha256 = opt_sha(&self.vae_checkpoint);
-        let audio_vae_sha256 = opt_sha(&self.audio_vae_checkpoint);
-        let connectors_sha256 = opt_sha(&self.connectors_checkpoint);
-        let text_connector_sha256 = opt_sha(&self.text_connector_checkpoint);
-        let flash_vsr_sha256 = opt_sha(&self.flash_vsr_checkpoint);
-        let latent_upsampler_sha256 = opt_sha(&self.latent_upsampler_checkpoint);
-        let vocoder_sha256 = opt_sha(&self.vocoder_checkpoint);
-
-        let mut known_base_shas: BTreeSet<&str> = BTreeSet::new();
-        known_base_shas.insert(primary_sha256.as_str());
-        for s in [
-            vae_sha256.as_deref(),
-            audio_vae_sha256.as_deref(),
-            connectors_sha256.as_deref(),
-            text_connector_sha256.as_deref(),
-            flash_vsr_sha256.as_deref(),
-            latent_upsampler_sha256.as_deref(),
-            vocoder_sha256.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            known_base_shas.insert(s);
-        }
-
-        let mut extra_base_slots = BTreeSet::new();
+        let primary_sha = self.primary_checkpoint.id().sha256.clone();
+        let mut base_slots = BTreeSet::new();
+        base_slots.insert(("primary".to_owned(), primary_sha.clone()));
         for (slot_name, slot) in &self.slots {
-            if self.is_adapter_or_lora_slot(slot_name, &slot.checkpoint) {
+            if !self.slot_is_base_resident(slot_name, slot) || slot.role == SlotRole::Primary {
                 continue;
             }
-            let sha = slot.checkpoint.id().sha256.as_str();
-            if known_base_shas.contains(sha) {
+            let sha = &slot.checkpoint.id().sha256;
+            // Companion slots pointing to the exact same checkpoint manifest as primary
+            // (e.g. explicit `vae` matching a bundled VAE in primary) share identical base
+            // weights and must produce the same warm-cache key.
+            if sha == &primary_sha {
                 continue;
             }
-            extra_base_slots.insert((
-                slot_leaf_name(slot_name).trim().to_ascii_lowercase(),
-                sha.to_owned(),
-            ));
+            let canonical_key = if is_explicit_vae_slot_name(slot_name) {
+                "vae".to_owned()
+            } else {
+                slot_leaf_name(slot_name).trim().to_ascii_lowercase()
+            };
+            base_slots.insert((canonical_key, sha.clone()));
         }
-
         BaseWarmCacheKey {
             family: self.family(),
             variant: self.variant_name(),
-            primary_sha256,
-            vae_sha256,
-            audio_vae_sha256,
-            connectors_sha256,
-            text_connector_sha256,
-            flash_vsr_sha256,
-            latent_upsampler_sha256,
-            vocoder_sha256,
-            extra_base_slots,
+            base_slots,
         }
     }
 
     /// Exact slot-name -> checkpoint-SHA signature across all bound slots (including adapter/LoRA
     /// slots and qualified entrypoint paths) to distinguish base vs adapter-overlay constructions.
     fn full_slot_signature(&self) -> BTreeMap<String, String> {
-        let mut sig: BTreeMap<String, String> = self
-            .slots
+        self.slots
             .iter()
             .map(|(k, s)| (k.clone(), s.checkpoint.id().sha256.clone()))
-            .collect();
-        if let Some(ref pdd8) = self.pdd8_checkpoint {
-            sig.entry("__pdd8".into())
-                .or_insert_with(|| pdd8.id().sha256.clone());
-        }
-        if let Some(ref regen) = self.regenerate_lora_checkpoint {
-            sig.entry("__regenerate_lora".into())
-                .or_insert_with(|| regen.id().sha256.clone());
-        }
-        sig
+            .collect()
     }
 }
 
@@ -846,15 +832,7 @@ impl LoadedConstruction {
 struct BaseWarmCacheKey {
     family: &'static str,
     variant: String,
-    primary_sha256: String,
-    vae_sha256: Option<String>,
-    audio_vae_sha256: Option<String>,
-    connectors_sha256: Option<String>,
-    text_connector_sha256: Option<String>,
-    flash_vsr_sha256: Option<String>,
-    latent_upsampler_sha256: Option<String>,
-    vocoder_sha256: Option<String>,
-    extra_base_slots: BTreeSet<(String, String)>,
+    base_slots: BTreeSet<(String, String)>,
 }
 
 impl Drop for LoadedConstruction {
@@ -1717,6 +1695,7 @@ pub struct ExecutorSession {
     start_display_limit: Vec<u64>,
     shared_gpu: bool,
     constructions: BTreeMap<String, LoadedConstruction>,
+    places: Places,
     weightless_constructions: BTreeMap<String, WeightlessConstruction>,
     prepared: Arc<Mutex<PreparedState>>,
     requested_attention_pins: BTreeMap<String, String>,
@@ -1724,8 +1703,8 @@ pub struct ExecutorSession {
     active_llm_tasks: Arc<(Mutex<usize>, Condvar)>,
     wasm_plugin: Option<Arc<CompiledPlugin>>,
     wasm_constructions: BTreeSet<String>,
+    call_interfaces: Vec<executor_api::CallInterface>,
     request_seq: Arc<AtomicU64>,
-    child_call_index: AtomicU64,
     preview_deadlines: BTreeMap<String, Instant>,
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     yield_registry: Arc<ActiveYieldRegistry>,
@@ -1742,7 +1721,7 @@ pub struct ExecutorSession {
     loaded_sidecar: Mutex<Option<Arc<strassen::internal::kernels::abi::KernelSidecarBundle>>>,
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     reclaim_hooks: BTreeSet<i32>,
-    answer_rx: Option<mpsc::Receiver<Answer>>,
+    answer_rx: Option<mpsc::Receiver<DeliveredAnswer>>,
     active_fetcher: Arc<SwappableObjectFetcher>,
     stage_memo_settings: Option<executor_api::MemoSettings>,
     stage_memo_ipc: Option<Arc<crate::stage_memo::StageMemoIpcTransport>>,
@@ -1819,7 +1798,7 @@ impl ExecutorSession {
         let prewarm_ctx = PrewarmRuntimeContext {
             devices: devices.clone(),
             vram_budget_bytes,
-            root: config.root.clone(),
+            root: config.store_root().map(Path::to_path_buf),
         };
         let vram_authority = worker_state.vram_authority();
         let prepared = Arc::new(Mutex::new(PreparedState::default()));
@@ -1842,6 +1821,7 @@ impl ExecutorSession {
             start_display_limit: Vec::new(),
             shared_gpu: false,
             constructions: BTreeMap::new(),
+            places: Places::default(),
             weightless_constructions: BTreeMap::new(),
             prepared,
             requested_attention_pins: BTreeMap::new(),
@@ -1849,8 +1829,8 @@ impl ExecutorSession {
             active_llm_tasks: Arc::new((Mutex::new(0), Condvar::new())),
             wasm_plugin: None,
             wasm_constructions: BTreeSet::new(),
+            call_interfaces: Vec::new(),
             request_seq: Arc::new(AtomicU64::new(1)),
-            child_call_index: AtomicU64::new(0),
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
             yield_registry: Arc::new(ActiveYieldRegistry::default()),
@@ -1889,8 +1869,8 @@ impl ExecutorSession {
             .expect("plugin_host_mut called while concurrent LLM invoke holds Arc")
     }
 
-    /// Block until all concurrently spawned LLM invoke threads have finished and released their
-    /// handles (used before `Release`, `Map`, non-LLM `Invoke`, or session shutdown).
+    /// Block until all concurrently spawned multiplexed invoke threads have finished and released
+    /// their handles (used before `Release`, `Map`, exclusive `Invoke`, or session shutdown).
     pub(crate) fn wait_for_active_concurrent_llm(&self) {
         let (lock, cvar) = &*self.active_llm_tasks;
         let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1899,587 +1879,22 @@ impl ExecutorSession {
         }
     }
 
-    /// Returns `true` when `invoke` targets a loaded native Strassen LLM construction eligible
-    /// for non-blocking multiplexed execution atop the construction's shared [`WorkerLlmHost`].
-    fn is_concurrent_llm_invoke(&self, invoke: &executor_api::Invoke) -> bool {
-        !self.is_cuda_poisoned()
+    /// Resolve effective [`ConcurrencyMode`] for `invoke` from the construction's declarative
+    /// [`EntrypointCapabilities`] (zero hardcoded family checks, `cl-1499`).
+    fn invoke_concurrency_mode(&self, invoke: &executor_api::Invoke) -> ConcurrencyMode {
+        if !self.is_cuda_poisoned()
             && self.wasm_plugin.is_none()
             && invoke.entrypoint != api::interface::RECIPES
             && resolve_invoke_comm_key(invoke) == 0
             && self
                 .constructions
                 .get(&invoke.construction)
-                .is_some_and(|c| c.family() == "llm")
-    }
-
-    /// Validate upfront admission/preparation on the IPC loop thread and spawn an owned thread
-    /// executing this LLM `Invoke` concurrently against the construction's shared
-    /// `WorkerLlmHost` over `FrameSinkWriter(sink)` so subsequent `PrepareRequest`, concurrent
-    /// `Invoke`, `Cancel`, and `ForgetProject` commands stay immediately responsive (`cr-445`).
-    fn spawn_concurrent_llm_invoke(
-        &mut self,
-        invoke: executor_api::Invoke,
-        sink: Arc<dyn FrameSink>,
-    ) -> io::Result<()> {
-        let t0 = Instant::now();
-        let req_id = invoke.request_id.clone();
-        let send_final = |mut frame: Frame| -> io::Result<()> {
-            if frame.request_id.is_empty() && !req_id.is_empty() {
-                frame.request_id = req_id.clone();
-            }
-            let mut w = FrameSinkWriter(Arc::clone(&sink));
-            write_frame(&mut w, &frame)
-        };
-        let _prepared_pin = self.requested_attention_pins.remove(&req_id);
-        let target_label = self
-            .constructions
-            .get(&invoke.construction)
-            .map(|c| format!("{}/{}", c.family(), invoke.entrypoint))
-            .unwrap_or_else(|| format!("llm/{}", invoke.entrypoint));
-        let cvd = std::env::var("CUDA_VISIBLE_DEVICES").ok();
-        let (devices, target_devs) = match resolve_and_validate_invoke_devices(
-            &self.devices,
-            &invoke.target_devices,
-            cvd.as_deref(),
-            Some("llm"),
-            &invoke.entrypoint,
-            &target_label,
-        ) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                self.prepared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove_request(&req_id);
-                clear_cancel_flag(&self.cancelled_ids, &req_id);
-                let (code, message) = match err {
-                    InvokeDeviceError::InvalidTargetDevices(msg) => ("invalid_target_devices", msg),
-                    InvokeDeviceError::UnsupportedMultiGpu(msg) => ("unsupported_multi_gpu", msg),
-                };
-                return send_final(Frame {
-                    reply: "invoke".into(),
-                    ok: true,
-                    request_id: req_id.clone(),
-                    quiescent: true,
-                    outcome: Some(Outcome {
-                        terminal: "refused".into(),
-                        origin: "runtime".into(),
-                        code: code.into(),
-                        message,
-                        traceback: String::new(),
-                    }),
-                    metrics: Some(Metrics {
-                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
-                        ..Default::default()
-                    }),
-                    ..Frame::default()
-                });
-            }
-        };
-        if !target_devs.is_empty() && self.worker_state.any_device_cuda_poisoned(&target_devs) {
-            self.prepared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove_request(&req_id);
-            clear_cancel_flag(&self.cancelled_ids, &req_id);
-            let reason = self
-                .worker_state
-                .cuda_poisoned_reason_for(&target_devs)
-                .unwrap_or_else(|| {
-                    "CUDA context poisoned by a prior sticky fatal driver fault".into()
-                });
-            return send_final(Frame {
-                reply: "invoke".into(),
-                ok: true,
-                request_id: req_id.clone(),
-                quiescent: false,
-                poisoned: reason.clone(),
-                outcome: Some(Outcome {
-                    terminal: "failed".into(),
-                    origin: "runtime".into(),
-                    code: CUDA_CONTEXT_POISONED_CODE.into(),
-                    message: reason,
-                    traceback: String::new(),
-                }),
-                ..Frame::default()
-            });
+                .is_some_and(|c| c.capabilities_for(&invoke.entrypoint).is_multiplexed())
+        {
+            ConcurrencyMode::Multiplexed
+        } else {
+            ConcurrencyMode::Exclusive
         }
-        let invoke_project_scope = invoke
-            .project_scope
-            .clone()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                self.prepared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .project_scopes
-                    .remove(&req_id)
-            });
-        if let Some(ref scope) = invoke_project_scope {
-            self.worker_state.record_project_scope(scope);
-        }
-        self.apply_invoke_display_limit(&invoke.display_limit, &target_devs);
-
-        let was_cancelled = is_cancelled(&self.cancelled_ids, &req_id);
-        let prepared_app = {
-            let mut prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
-            let app = prepared.apps.remove(&req_id);
-            prepared.project_scopes.remove(&req_id);
-            app
-        };
-        if was_cancelled {
-            clear_cancel_flag(&self.cancelled_ids, &req_id);
-            return send_final(cancelled_invoke_frame(&req_id, t0));
-        }
-        let mut prepared_app = match prepared_app {
-            Some(p) if p.construction == invoke.construction => p,
-            Some(p) => {
-                clear_cancel_flag(&self.cancelled_ids, &req_id);
-                return send_final(refusal(
-                    "invoke",
-                    "invalid_request",
-                    &format!(
-                        "invoke construction {:?} does not match prepare_request construction {:?}",
-                        invoke.construction, p.construction
-                    ),
-                ));
-            }
-            None => {
-                clear_cancel_flag(&self.cancelled_ids, &req_id);
-                return send_final(refusal("invoke", "invalid_request", "invoke without prepare_request"));
-            }
-        };
-        let cancel_flag = Arc::clone(&prepared_app.cancelled);
-        let plugin_id = prepared_app.call.plugin_id;
-        if let Err(err) = self.plugin_host.resolve_prepared_inputs(
-            plugin_id,
-            &mut prepared_app.call,
-            &invoke.inputs,
-        ) {
-            clear_cancel_flag(&self.cancelled_ids, &req_id);
-            return match err {
-                ResolvePreparedError::NotStaged(staged_err) => {
-                    send_final(input_not_staged_invoke_frame(req_id.clone(), &staged_err, t0))
-                }
-                ResolvePreparedError::TypeMismatch(detail) => {
-                    send_final(refusal("invoke", "invalid_request", &detail))
-                }
-            };
-        }
-        if invoke.worker_incarnation > 0 {
-            let current_inc = self.worker_state.worker_incarnation();
-            if current_inc > 1 && invoke.worker_incarnation < current_inc {
-                clear_cancel_flag(&self.cancelled_ids, &req_id);
-                return send_final(refusal(
-                    "invoke",
-                    "stale_worker_incarnation",
-                    &format!(
-                        "stale worker_incarnation {} (worker is at incarnation {current_inc})",
-                        invoke.worker_incarnation
-                    ),
-                ));
-            }
-            self.worker_state
-                .set_worker_incarnation(invoke.worker_incarnation);
-        }
-        if let Some(credit_bytes) = invoke.host_ram_credit_bytes {
-            self.worker_state.set_host_ram_credit_bytes(credit_bytes);
-            self.vram_authority
-                .set_host_ram_budget_bytes(self.effective_host_ram_budget_bytes());
-        }
-
-        self.ensure_external_vram_donor_registered();
-        for &dev in &target_devs {
-            let phys_vram = self.query_device_physical_total_mem(dev).unwrap_or(0);
-            let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
-            record_device_uuid_on_ctx(&ctx, dev, &self.worker_state, target_devs.len() == 1);
-            ctx.set_software_vram_cap(self.vram_cap_bytes);
-        }
-
-        let already_active_worker = self
-            .constructions
-            .get(&invoke.construction)
-            .is_some_and(|c| c.warm_runner.is_leased());
-        let effective_vram_budget = target_devs
-            .iter()
-            .filter_map(|&d| self.vram_authority.device(d))
-            .map(|ctx| ctx.snapshot().effective_capacity_bytes)
-            .filter(|&b| b > 0)
-            .min()
-            .unwrap_or(self.vram_budget_bytes);
-
-        let mut gang_vram_guard = None;
-        let mut active_model_leases = Vec::new();
-        if !target_devs.is_empty() && !already_active_worker {
-            let admission_spec = self
-                .constructions
-                .get(&invoke.construction)
-                .map(|c| c.live_admission_spec(prepared_app.geometry, 1, target_devs.len()))
-                .unwrap_or(LiveAdmissionSpec {
-                    total_weight_bytes: 0,
-                    pinned_weight_bytes: 0,
-                    block_vmm_bytes: Vec::new(),
-                    peak_activation_bytes: 0,
-                    min_activation_bytes: 0,
-                    steps: 1,
-                });
-            let mut protected = BTreeSet::from([invoke.construction.clone()]);
-            if let Some(inc_wr) = self
-                .constructions
-                .get(&invoke.construction)
-                .map(|c| Arc::clone(&c.warm_runner))
-            {
-                for (name, c) in &self.constructions {
-                    if Arc::ptr_eq(&c.warm_runner, &inc_wr) {
-                        protected.insert(name.clone());
-                    }
-                }
-            }
-            let mut decisions = Vec::with_capacity(target_devs.len());
-            let mut per_gpu_floors = Vec::with_capacity(target_devs.len());
-            for &dev in &target_devs {
-                let ctx = self.vram_authority.get_or_create_device(dev, 0);
-                match ctx.evaluate_live_admission(&admission_spec, &protected) {
-                    Ok(decision) => {
-                        per_gpu_floors.push((dev, decision.min_floor_bytes));
-                        decisions.push(decision);
-                    }
-                    Err(refusal_err) => {
-                        clear_cancel_flag(&self.cancelled_ids, &req_id);
-                        let (code, msg) = match refusal_err {
-                            LiveAdmissionRefusal::UnknownDeviceCapacity { gpu_id } => (
-                                "unknown_device_capacity",
-                                format!("unknown device VRAM capacity on gpu={gpu_id}"),
-                            ),
-                            LiveAdmissionRefusal::ZeroUsableCapacity { gpu_id } => (
-                                "zero_usable_capacity",
-                                format!("zero usable VRAM capacity on gpu={gpu_id}"),
-                            ),
-                            LiveAdmissionRefusal::InfeasibleFloor {
-                                gpu_id,
-                                required_bytes,
-                                available_bytes,
-                                shortfall_bytes,
-                                ..
-                            } => (
-                                "device_out_of_memory",
-                                format!(
-                                    "infeasible minimum memory floor on gpu={gpu_id}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B)"
-                                ),
-                            ),
-                        };
-                        return send_final(typed_invoke_refusal(req_id.clone(), code, msg, t0));
-                    }
-                }
-            }
-            match self.vram_authority.reserve_gang_floor_per_gpu(
-                &per_gpu_floors,
-                &req_id,
-                &protected,
-            ) {
-                Ok(g) => gang_vram_guard = Some(g),
-                Err(insuff) => {
-                    clear_cancel_flag(&self.cancelled_ids, &req_id);
-                    let avail = insuff.needed_bytes.saturating_sub(insuff.shortfall_bytes);
-                    return send_final(typed_invoke_refusal(
-                        req_id.clone(),
-                        "device_out_of_memory",
-                        format!(
-                            "insufficient VRAM on gpu={}: required {} B > available {} B (shortfall {} B)",
-                            insuff.gpu_id, insuff.needed_bytes, avail, insuff.shortfall_bytes
-                        ),
-                        t0,
-                    ));
-                }
-            }
-            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-            if let Some(primary_decision) = decisions.first() {
-                let act_bytes = primary_decision.activation_reservation_bytes();
-                let weight_bytes = primary_decision.weight_reservation_bytes();
-                if let Err(err) = self.relieve_vram_pressure_for_invoke(
-                    &invoke.construction,
-                    &target_devs,
-                    primary_decision.varena_regime,
-                    act_bytes,
-                    weight_bytes,
-                    primary_decision.tail_ring_slots.max(1),
-                ) {
-                    clear_cancel_flag(&self.cancelled_ids, &req_id);
-                    let variant_name = self
-                        .constructions
-                        .get(&invoke.construction)
-                        .map(|c| c.variant_name())
-                        .unwrap_or_default();
-                    let block_count = self
-                        .constructions
-                        .get(&invoke.construction)
-                        .map_or(0, |c| c.block_count());
-                    let peak = self
-                        .constructions
-                        .get(&invoke.construction)
-                        .map_or(0, |c| c.default_peak_vram_bytes());
-                    let frame = invoke_error_to_frame(
-                        map_varena_reclaim_invoke_err(err),
-                        req_id.clone(),
-                        &variant_name,
-                        block_count,
-                        peak,
-                        t0,
-                    )?;
-                    return send_final(frame);
-                }
-            }
-            #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-            let _ = decisions;
-        }
-        for &d in &target_devs {
-            let phys_vram = self.query_device_physical_total_mem(d).unwrap_or(0);
-            let ctx = self.vram_authority.get_or_create_device(d, phys_vram);
-            ctx.set_software_vram_cap(self.vram_cap_bytes);
-            active_model_leases.push(ctx.acquire_model_lease(&invoke.construction));
-        }
-
-        let loaded = self
-            .constructions
-            .get(&invoke.construction)
-            .expect("LLM construction checked above");
-        let output_schema = Self::resolve_output_schema_for(
-            loaded
-                .package_interface
-                .as_ref()
-                .or(self.package_interface.as_ref()),
-            &invoke.entrypoint,
-        );
-        let family = loaded.family();
-        let variant_name = loaded.variant_name();
-        let block_count = loaded.block_count();
-        let verified_peak_vram = loaded.verified_peak_vram();
-        let (plugin_call, mut adjustments, active_variant_override) = (
-            prepared_app.call,
-            prepared_app.adjustments,
-            prepared_app.variant_name,
-        );
-        let effective_variant_name =
-            active_variant_override.unwrap_or_else(|| variant_name.clone());
-        let (device_ordinal, sidecar_path) = match probe_plugin_device(
-            loaded,
-            &devices,
-            self.config.target_arch,
-            self.config.target_arch_explicit,
-            self.config.sidecar_path.as_deref(),
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                clear_cancel_flag(&self.cancelled_ids, &req_id);
-                let frame = invoke_error_to_frame(
-                    err,
-                    req_id.clone(),
-                    &effective_variant_name,
-                    block_count,
-                    verified_peak_vram,
-                    t0,
-                )?;
-                return send_final(frame);
-            }
-        };
-
-        let primary_checkpoint = Arc::clone(&loaded.primary_checkpoint);
-        let primary_component = Some(loaded.model.component_name().to_owned());
-        let owned_slots: Vec<(String, Arc<Checkpoint>, Option<String>, Option<PathBuf>)> = loaded
-            .slots
-            .iter()
-            .map(|(k, s)| {
-                (
-                    k.clone(),
-                    Arc::clone(&s.checkpoint),
-                    s.component.clone(),
-                    s.store_path.clone(),
-                )
-            })
-            .collect();
-        let tokenizer = loaded.tokenizer.clone();
-        let tokenizer_2 = loaded.tokenizer_2.clone();
-        let store_root = loaded.store_root.clone();
-        let warm_runner = Arc::clone(&loaded.warm_runner);
-        let plugin_host = Arc::clone(&self.plugin_host);
-        let cancelled_ids = Arc::clone(&self.cancelled_ids);
-        let active_fetcher = Arc::clone(&self.active_fetcher);
-        let worker_state = Arc::clone(&self.worker_state);
-        let invoke_lease_guard = worker_state.acquire_invoke_leases(&req_id, &invoke.store_leases);
-        let authority_scope = derive_authority_scope(
-            invoke_project_scope.as_deref(),
-            invoke.scope_id,
-            &invoke.actor,
-        );
-        let quant_policy = strassen::adapter::QuantPolicy::auto();
-        let vram_cap_bytes = self.vram_cap_bytes;
-        let policies = RunPolicies {
-            device: device_ordinal,
-            vram_budget_bytes: effective_vram_budget,
-            vram_cap_bytes,
-            sidecar_path: sidecar_path.clone(),
-            profile: plugin_call.profile,
-            attention_backend: plugin_call.attention_backend,
-            quant_policy: quant_policy.clone(),
-        };
-        let active_llm_guard = ActiveLlmTaskGuard::enter(Arc::clone(&self.active_llm_tasks));
-        let report_dev = first_device_ordinal(&self.devices).unwrap_or(0);
-        let thread_name = format!(
-            "cozy-llm-inv-{}",
-            req_id.chars().take(16).collect::<String>()
-        );
-        let thread_req_id = req_id.clone();
-        let thread_sink = Arc::clone(&sink);
-        let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
-            let active_guard = active_llm_guard;
-            let held = (gang_vram_guard, active_model_leases, invoke_lease_guard);
-            let _cancel_flag_guard =
-                CancelFlagGuard::new(Arc::clone(&cancelled_ids), thread_req_id.clone());
-
-            let unbound_slots: BTreeSet<String> = invoke.unbound.keys().cloned().collect();
-            let slots_view: Vec<(&str, Arc<Checkpoint>)> = owned_slots
-                .iter()
-                .map(|(k, ck, _, _)| (k.as_str(), Arc::clone(ck)))
-                .collect();
-            let slot_components: BTreeMap<&str, Option<&str>> = owned_slots
-                .iter()
-                .map(|(k, _, comp, _)| (k.as_str(), comp.as_deref()))
-                .collect();
-            let slot_store_paths: BTreeMap<&str, Option<&Path>> = owned_slots
-                .iter()
-                .map(|(k, _, _, p)| (k.as_str(), p.as_deref()))
-                .collect();
-            let binding = AppBinding {
-                family,
-                variant_name: &variant_name,
-                primary_checkpoint,
-                primary_component: primary_component.as_deref(),
-                vae_checkpoint: None,
-                vae_explicit: false,
-                audio_vae_checkpoint: None,
-                vocoder_checkpoint: None,
-                connectors_checkpoint: None,
-                latent_upsampler_checkpoint: None,
-                pdd8_checkpoint: None,
-                regenerate_lora_checkpoint: None,
-                flash_vsr_checkpoint: None,
-                text_connector_checkpoint: None,
-                slots: slots_view,
-                slot_components,
-                slot_store_paths,
-                unbound_slots,
-                invoke_unbound: &invoke.unbound,
-                tokenizer,
-                tokenizer_2,
-                store_root: store_root.as_deref(),
-                invoke_sources: &invoke.sources,
-                invoke_store: invoke.store.as_deref(),
-                object_fetcher: Some(active_fetcher as Arc<dyn ObjectFetcher>),
-            };
-            let load_ctx = LoadCtx {
-                device: device_ordinal,
-                vram_budget_bytes: effective_vram_budget,
-                vram_cap_bytes,
-                sidecar_path: &sidecar_path,
-                quant_policy,
-            };
-            let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
-            let mut sink_writer = FrameSinkWriter(Arc::clone(&thread_sink));
-            // Its first output follows the load: what the model holds is reported before it.
-            let mut output = BeforeFirstWrite {
-                inner: FrameSinkWriter(Arc::clone(&thread_sink)),
-                before: Some(|| {
-                    ActiveYieldRegistry::emit_residency_to_sink(&worker_state, report_dev, &thread_sink, false);
-                }),
-            };
-            let mut run_ctx = RunCtx::new(
-                &invoke.request_id,
-                Arc::clone(&cancel_flag),
-                &mut output,
-                policies,
-            )
-            .with_target_devices(&target_devs)
-            .with_scratch_base(work_base)
-            .with_authority_scope(authority_scope);
-
-            let app_res = plugin_host
-                .execute_prepared(
-                    plugin_id,
-                    &binding,
-                    &warm_runner,
-                    plugin_call,
-                    &load_ctx,
-                    &mut run_ctx,
-                )
-                .map_err(map_strassen_invoke_err);
-            adjustments.extend(run_ctx.take_warnings());
-            drop(run_ctx);
-            clear_cancel_flag(&cancelled_ids, &thread_req_id);
-
-            let mut frame = match app_res {
-                Ok(app_out) if app_out.is_cancelled() => {
-                    cancelled_invoke_frame(&thread_req_id, t0)
-                }
-                Ok(app_out) => {
-                    let peak_vram = app_out.peak_vram_bytes().max(verified_peak_vram);
-                    attach_frame_adjustments(
-                        finalize_spool_result(
-                            write_plugin_spool_outputs(
-                                &invoke,
-                                &output_schema,
-                                &effective_variant_name,
-                                &app_out,
-                            ),
-                            &invoke,
-                            peak_vram,
-                            !devices.is_empty(),
-                            t0,
-                        ),
-                        &adjustments,
-                    )
-                }
-                Err(err) => invoke_error_to_frame(
-                    err,
-                    thread_req_id.clone(),
-                    &effective_variant_name,
-                    block_count,
-                    verified_peak_vram,
-                    t0,
-                )
-                .unwrap_or_else(|e| refusal("invoke", "internal_error", &e.to_string())),
-            };
-            if frame.request_id.is_empty() {
-                frame.request_id = thread_req_id.clone();
-            }
-            if let Some(reason) = frame_cuda_poisoned_reason(&frame) {
-                frame.quiescent = false;
-                if frame.poisoned.is_empty() {
-                    frame.poisoned = reason.clone();
-                }
-                if let Some(ref mut outcome) = frame.outcome {
-                    outcome.code = CUDA_CONTEXT_POISONED_CODE.into();
-                }
-                worker_state.mark_devices_cuda_poisoned(&target_devs, &reason);
-            }
-            // Whoever waits for the last answer to end finds its memory free to take.
-            drop(held);
-            active_guard.finish(|last| {
-                // A poisoned worker's reply says so itself.
-                if frame.poisoned.is_empty() {
-                    ActiveYieldRegistry::emit_residency_to_sink(&worker_state, report_dev, &thread_sink, last);
-                }
-                let _ = write_frame(&mut sink_writer, &frame);
-            });
-        });
-        if let Err(err) = spawn_res {
-            clear_cancel_flag(&self.cancelled_ids, &req_id);
-            return send_final(refusal(
-                "invoke",
-                "thread_spawn_failed",
-                &format!("failed to spawn concurrent LLM invoke thread: {err}"),
-            ));
-        }
-        Ok(())
     }
 
     /// Access this session's Option B pure-executor [`WorkerState`].
@@ -2493,52 +1908,8 @@ impl ExecutorSession {
     /// Emitted on `Map` and `Invoke` replies so Engine immediately learns about in-process
     /// VRAM -> Host RAM demotions, Cold/NVMe evictions, and multi-GPU Ulysses gang quiesce.
     pub fn snapshot_resident_models(&self) -> Vec<ResidentModel> {
-        let mut entries: BTreeMap<(u32, String), ResidencyTier> = BTreeMap::new();
-
-        // 1. Authoritative node-wide per-GPU model residency from `GpuMemoryAuthority`.
-        for ctx in self.vram_authority.device_contexts() {
-            let Ok(gpu) = u32::try_from(ctx.gpu_id()) else {
-                continue;
-            };
-            for rec in ctx.models() {
-                let tier = match rec.residency {
-                    ModelResidencyTier::Gpu => ResidencyTier::Gpu,
-                    ModelResidencyTier::HostRam => ResidencyTier::Ram,
-                    ModelResidencyTier::Cold => ResidencyTier::Cold,
-                };
-                entries.insert((gpu, rec.name), tier);
-            }
-        }
-
-        // 2. Overlay this lane's own loaded constructions (ensuring non-CUDA builds and immediate
-        //    post-`Map`/post-`Invoke` transitions are reflected accurately without downgrading
-        //    sibling lanes on the same GPU).
         let session_devs = parse_all_cuda_devices(&self.devices);
-        for (name, c) in &self.constructions {
-            let tier = match c.warm_runner.residency() {
-                Some(WarmResidency::Gpu) => ResidencyTier::Gpu,
-                Some(WarmResidency::HostRam) => ResidencyTier::Ram,
-                None => ResidencyTier::Cold,
-            };
-            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-            let engine_devs: Vec<i32> = c
-                .warm_runner
-                .resident_engines()
-                .iter()
-                .map(|e| e.device_ordinal())
-                .collect();
-            #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-            let engine_devs: Vec<i32> = Vec::new();
-            let cached_key_dev = c.warm_runner.cached_key().map(|k| k.device);
-            let target_devs =
-                construction_target_devices(&engine_devs, cached_key_dev, &session_devs);
-            for dev in target_devs {
-                let Ok(gpu) = u32::try_from(dev) else {
-                    continue;
-                };
-                entries.insert((gpu, name.clone()), tier);
-            }
-        }
+        let mut models = self.places.resident(&self.vram_authority, &session_devs);
         // Keep weightless & WASM constructions represented at `Cold` so Engine knows they remain
         // loaded in this executor (no redundant `Command::Load`) without reporting GPU/Host VRAM.
         for name in self
@@ -2550,21 +1921,20 @@ impl ExecutorSession {
                 let Ok(gpu) = u32::try_from(dev) else {
                     continue;
                 };
-                entries
-                    .entry((gpu, name.clone()))
-                    .or_insert(ResidencyTier::Cold);
+                if !models
+                    .iter()
+                    .any(|m| m.gpu == gpu && m.construction == *name)
+                {
+                    models.push(ResidentModel {
+                        construction: name.clone(),
+                        gpu,
+                        tier: ResidencyTier::Cold,
+                        ..ResidentModel::default()
+                    });
+                }
             }
         }
-
-        entries
-            .into_iter()
-            .map(|((gpu, construction), tier)| ResidentModel {
-                construction,
-                gpu,
-                tier,
-                needs_load: false,
-            })
-            .collect()
+        models
     }
 
     fn ensure_external_vram_donor_registered(&mut self) {
@@ -2709,7 +2079,7 @@ impl ExecutorSession {
         }
     }
 
-    fn set_answer_receiver(&mut self, rx: mpsc::Receiver<Answer>) {
+    fn set_answer_receiver(&mut self, rx: mpsc::Receiver<DeliveredAnswer>) {
         self.answer_rx = Some(rx);
     }
 
@@ -2754,7 +2124,7 @@ impl ExecutorSession {
         self.prewarm.update_context(PrewarmRuntimeContext {
             devices: self.devices.clone(),
             vram_budget_bytes: self.vram_budget_bytes,
-            root: self.config.root.clone(),
+            root: self.config.store_root().map(Path::to_path_buf),
         });
     }
 
@@ -2958,6 +2328,11 @@ impl ExecutorSession {
                 self.on_cancel(&cancel.request_id);
                 Ok(None)
             }
+            Command::Yield(yield_cmd) => {
+                self.yield_registry
+                    .request_clean_yield(&yield_cmd.request_id, yield_cmd.attempt_id);
+                Ok(None)
+            }
             Command::Preview(preview) => {
                 self.on_preview(&preview.request_id, preview.for_ms);
                 Ok(None)
@@ -2997,41 +2372,8 @@ impl ExecutorSession {
             Command::MintNcclUniqueId(cmd) => Ok(Some(self.on_mint_nccl_unique_id(cmd))),
             Command::InitNcclComm(cmd) => Ok(Some(self.on_init_nccl_comm(cmd))),
             Command::AbortNcclComm(cmd) => Ok(Some(self.on_abort_nccl_comm(cmd))),
-            Command::SuspendGang(cmd) => {
-                let buf = Arc::new(BufferedFrameSink::default());
-                self.yield_registry.suspend_gang(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
-                buf.flush_to(writer)?;
-                Ok(None)
-            }
-            Command::YieldLenderVram(cmd) => {
-                let buf = Arc::new(BufferedFrameSink::default());
-                self.yield_registry.yield_lender_vram(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
-                if !buf.flush_to(writer)? { self.emit_residency_report(writer, false)?; }
-                Ok(None)
-            }
-            Command::RestoreLender(cmd) => {
-                let buf = Arc::new(BufferedFrameSink::default());
-                self.yield_registry.restore_lender(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
-                if !buf.flush_to(writer)? { self.emit_residency_report(writer, false)?; }
-                Ok(None)
-            }
-            Command::ResumeGang(cmd) => {
-                let buf = Arc::new(BufferedFrameSink::default());
-                self.yield_registry.resume_gang(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
-                buf.flush_to(writer)?;
-                Ok(None)
-            }
             Command::AttachSharedWeightSlab(cmd) => Ok(Some(self.on_attach_shared_weight_slab(cmd))),
             Command::DetachSharedWeightSlab(cmd) => Ok(Some(self.on_detach_shared_weight_slab(cmd))),
-            Command::StageExpandRank(cmd) => {
-                write_frame(&mut *writer, &Frame { event: Some(Event::ExpandRankStaged), request_id: cmd.request_id, stamp: Some(cmd.stamp), expand_ready: Some(false), detail: "elastic_gang_not_yet_wired".into(), ..Frame::default() })?;
-                Ok(None)
-            }
-            Command::CancelExpandStage(_) => Ok(None),
-            Command::ReconfigGang(cmd) => {
-                if !cmd.detach { write_frame(&mut *writer, &Frame { event: Some(Event::GangReconfigRejected), request_id: cmd.request_id, stamp: Some(cmd.stamp), detail: "elastic_gang_not_yet_wired".into(), ..Frame::default() })?; }
-                Ok(None)
-            }
         }
     }
 
@@ -3311,7 +2653,11 @@ impl ExecutorSession {
         {
             Vec::new()
         } else {
-            crate::ulysses_runtime::compiled_parallel_capabilities()
+            crate::ulysses_runtime::parallel_capabilities_for_registry(
+                self.plugin_host.registry(),
+                cfg!(feature = "cuda"),
+                crate::ulysses_runtime::nccl_multi_gpu_ready(),
+            )
         };
         let previews = u32::from(self.supports_live_previews());
         let (sidecar_sha256, sidecar_schema_hash) = self.resolve_hello_sidecar_identity();
@@ -3518,6 +2864,7 @@ impl ExecutorSession {
         self.devices = start.devices;
         self.refresh_live_target_arch();
         self.application = start.application;
+        self.call_interfaces = start.call_interfaces;
         // Always reset `package_interface` on `Start` so stale state from an earlier session
         // cannot leak across invocations; fail closed on unreadable/invalid interface files.
         self.package_interface = None;
@@ -3858,31 +3205,22 @@ impl ExecutorSession {
 
         let mut slots = BTreeMap::new();
         let mut primary: Option<(Arc<Checkpoint>, ResolvedCheckpoint)> = None;
-        let mut vae_checkpoint: Option<Arc<Checkpoint>> = None;
-        let mut vae_explicit = false;
-        let mut audio_vae_checkpoint: Option<Arc<Checkpoint>> = None;
-        let mut audio_vae_explicit = false;
-        let mut pdd8_checkpoint: Option<Arc<Checkpoint>> = None;
-        let mut regenerate_lora_checkpoint: Option<Arc<Checkpoint>> = None;
-        let mut connectors_checkpoint: Option<Arc<Checkpoint>> = None;
-        let mut connectors_explicit = false;
-        let mut text_connector_checkpoint: Option<Arc<Checkpoint>> = None;
-        let mut flash_vsr_checkpoint: Option<Arc<Checkpoint>> = None;
-        let mut latent_upsampler_checkpoint: Option<Arc<Checkpoint>> = None;
-        let mut latent_upsampler_explicit = false;
-        let mut vocoder_checkpoint: Option<Arc<Checkpoint>> = None;
-        let mut vocoder_explicit = false;
+        let mut primary_slot_name: Option<String> = None;
         let mut text_encoder_binding: Option<(PathBuf, Option<PathBuf>, String)> = None;
         let mut text_encoder_weights_fingerprint: Option<String> = None;
         let mut text_encoder_model_name: Option<String> = None;
         let mut text_encoder_explicit = false;
-        let mut tokenizer: Option<Arc<Tokenizer>> = None;
-        let mut tokenizer_2: Option<Arc<Tokenizer>> = None;
         let mut first_arch_err: Option<Error> = None;
+        let is_llm_app = is_llm_application(&construction_application)
+            || construction_interface
+                .as_ref()
+                .and_then(|doc| doc.get("family"))
+                .and_then(Value::as_str)
+                == Some("llm");
 
         for (idx, binding) in bindings.iter().enumerate() {
             let slot_name = binding_slot_name(binding, idx);
-            let ck = match open_binding_checkpoint(binding, &slot_name, self.config.root.as_deref())
+            let ck = match open_binding_checkpoint(binding, &slot_name, self.config.store_root())
             {
                 Ok(ck) => Arc::new(
                     ck.with_fetcher(Arc::clone(&self.active_fetcher) as Arc<dyn ObjectFetcher>),
@@ -3893,103 +3231,9 @@ impl ExecutorSession {
             let slot_lower = slot_name.to_ascii_lowercase();
             let store_path = (!binding.store.is_empty()).then(|| PathBuf::from(&binding.store));
 
-            let is_explicit_vae_slot = slot_lower == "vae"
-                || slot_lower == "video_vae"
-                || slot_lower == "vae_decoder"
+            let is_explicit_vae_slot = is_explicit_vae_slot_name(&slot_name)
                 || slot_lower == "vae_encoder"
-                || slot_lower.ends_with(".vae")
-                || slot_lower.ends_with(".vae_decoder")
                 || slot_lower.ends_with(".vae_encoder");
-            let has_vae_comp = ck.header().component("vae").is_some()
-                || ck.header().component("video_vae").is_some()
-                || ck.header().component("vae_decoder").is_some()
-                || ck.header().component("vae_encoder").is_some()
-                || (is_explicit_vae_slot && ck.header().component("model").is_some());
-            if has_vae_comp {
-                if is_explicit_vae_slot {
-                    vae_checkpoint = Some(Arc::clone(&ck));
-                    vae_explicit = true;
-                } else if !vae_explicit && vae_checkpoint.is_none() {
-                    vae_checkpoint = Some(Arc::clone(&ck));
-                }
-            }
-
-            let is_explicit_audio_vae_slot = slot_lower == "audio_vae"
-                || slot_lower == "audio"
-                || slot_lower.ends_with(".audio_vae");
-            if ck.header().component("audio_vae").is_some() {
-                if is_explicit_audio_vae_slot {
-                    audio_vae_checkpoint = Some(Arc::clone(&ck));
-                    audio_vae_explicit = true;
-                } else if !audio_vae_explicit && audio_vae_checkpoint.is_none() {
-                    audio_vae_checkpoint = Some(Arc::clone(&ck));
-                }
-            }
-
-            if pdd8_checkpoint.is_none()
-                && (ck.header().component("fl2va_turbo").is_some()
-                    || ck.header().component("ref2va_turbo").is_some())
-            {
-                pdd8_checkpoint = Some(Arc::clone(&ck));
-            }
-            if regenerate_lora_checkpoint.is_none()
-                && ck.header().component("fl2va_regenerate").is_some()
-            {
-                regenerate_lora_checkpoint = Some(Arc::clone(&ck));
-            }
-
-            let is_explicit_connectors_slot = slot_lower == "connectors"
-                || slot_lower == "text_connectors"
-                || slot_lower.ends_with(".connectors");
-            let has_connectors_comp = ck.header().component("connectors").is_some()
-                || ck.header().component("text_connectors").is_some();
-            if has_connectors_comp {
-                if is_explicit_connectors_slot {
-                    connectors_checkpoint = Some(Arc::clone(&ck));
-                    connectors_explicit = true;
-                } else if !connectors_explicit && connectors_checkpoint.is_none() {
-                    connectors_checkpoint = Some(Arc::clone(&ck));
-                }
-            }
-
-            if text_connector_checkpoint.is_none()
-                && ck.header().component("text_connector").is_some()
-            {
-                text_connector_checkpoint = Some(Arc::clone(&ck));
-            }
-            if flash_vsr_checkpoint.is_none() && ck.header().component("flash").is_some() {
-                flash_vsr_checkpoint = Some(Arc::clone(&ck));
-            }
-
-            let is_explicit_latent_upsampler_slot = slot_lower == "latent_upsampler"
-                || slot_lower == "latent_upscaler"
-                || slot_lower == "upsampler"
-                || slot_lower == "upscaler"
-                || slot_lower.ends_with(".latent_upsampler")
-                || slot_lower.ends_with(".upscaler");
-            let has_latent_upsampler_comp = ck.header().component("latent_upsampler").is_some()
-                || ck.header().component("upsampler").is_some()
-                || ck.header().component("upscaler").is_some();
-            if has_latent_upsampler_comp {
-                if is_explicit_latent_upsampler_slot {
-                    latent_upsampler_checkpoint = Some(Arc::clone(&ck));
-                    latent_upsampler_explicit = true;
-                } else if !latent_upsampler_explicit && latent_upsampler_checkpoint.is_none() {
-                    latent_upsampler_checkpoint = Some(Arc::clone(&ck));
-                }
-            }
-
-            let is_explicit_vocoder_slot =
-                slot_lower == "vocoder" || slot_lower.ends_with(".vocoder");
-            let has_vocoder_comp = ck.header().component("vocoder").is_some();
-            if has_vocoder_comp {
-                if is_explicit_vocoder_slot {
-                    vocoder_checkpoint = Some(Arc::clone(&ck));
-                    vocoder_explicit = true;
-                } else if !vocoder_explicit && vocoder_checkpoint.is_none() {
-                    vocoder_checkpoint = Some(Arc::clone(&ck));
-                }
-            }
 
             let is_explicit_text_encoder_slot = slot_lower == "text_encoder"
                 || slot_lower == "text_encoder_2"
@@ -4021,7 +3265,9 @@ impl ExecutorSession {
                             .and_then(|_| component_weights_fingerprint(&ck, &comp_name).ok());
                         text_encoder_binding = Some((
                             PathBuf::from(&binding.snapshot),
-                            store_path.clone().or_else(|| self.config.root.clone()),
+                            store_path
+                                .clone()
+                                .or_else(|| self.config.store_root().map(Path::to_path_buf)),
                             comp_name,
                         ));
                         text_encoder_model_name = if !binding.model.trim().is_empty() {
@@ -4037,25 +3283,20 @@ impl ExecutorSession {
                     }
                 }
             }
+
+            // Capture per-slot tokenizers; selection across slots uses deterministic
+            // `SlotRole::tokenizer_priority()` order (`Primary` -> `TextEncoder` -> others) rather
+            // than `BTreeMap` slot-name order.
+            let mut slot_tokenizers = BTreeMap::new();
             if !is_optional_companion_slot(&slot_name) {
-                if tokenizer.is_none()
-                    && let Some(tok) = load_tokenizer_from_checkpoint(&ck, binding)
-                {
-                    tokenizer = Some(Arc::new(tok));
+                if let Some(tok) = load_tokenizer_from_checkpoint(&ck, binding) {
+                    slot_tokenizers.insert("tokenizer".to_owned(), Arc::new(tok));
                 }
-                if tokenizer_2.is_none()
-                    && let Some(tok2) = load_second_tokenizer_from_checkpoint(&ck, binding)
-                {
-                    tokenizer_2 = Some(Arc::new(tok2));
+                if let Some(tok2) = load_second_tokenizer_from_checkpoint(&ck, binding) {
+                    slot_tokenizers.insert("tokenizer_2".to_owned(), Arc::new(tok2));
                 }
             }
 
-            let is_llm_app = is_llm_application(&construction_application)
-                || construction_interface
-                    .as_ref()
-                    .and_then(|doc| doc.get("family"))
-                    .and_then(Value::as_str)
-                    == Some("llm");
             let is_explicit_te_for_non_llm = !is_llm_app
                 && (slot_lower == "text_encoder"
                     || slot_lower == "text_encoder_2"
@@ -4074,6 +3315,7 @@ impl ExecutorSession {
                     Ok(Some(model)) => {
                         slot_component = Some(model.component_name().to_owned());
                         primary = Some((Arc::clone(&ck), model));
+                        primary_slot_name = Some(slot_name.clone());
                     }
                     Ok(None) => {}
                     Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
@@ -4096,6 +3338,7 @@ impl ExecutorSession {
                         if should_replace {
                             slot_component = Some(model.component_name().to_owned());
                             primary = Some((Arc::clone(&ck), model));
+                            primary_slot_name = Some(slot_name.clone());
                         }
                     }
                     Err(e) => {
@@ -4128,15 +3371,24 @@ impl ExecutorSession {
                 }
             }
 
+            let role = classify_slot_role(
+                &slot_name,
+                &ck,
+                false,
+                is_llm_app,
+                construction_interface.as_ref(),
+            );
             slots.insert(
                 slot_name.clone(),
                 LoadedSlot {
                     slot_name,
                     checkpoint: ck,
+                    role,
                     component: slot_component,
                     snapshot_path: (!binding.snapshot.is_empty())
                         .then(|| PathBuf::from(&binding.snapshot)),
                     store_path,
+                    tokenizers: slot_tokenizers,
                 },
             );
         }
@@ -4147,6 +3399,11 @@ impl ExecutorSession {
                 .unwrap_or_else(|| "No supported model architecture was found in this run's model checkpoints.".into());
             return refusal("load", "unsupported_architecture", &detail);
         };
+        if let Some(ref p_name) = primary_slot_name
+            && let Some(slot) = slots.get_mut(p_name)
+        {
+            slot.role = SlotRole::Primary;
+        }
         if model.family() == "llm" {
             text_encoder_binding = None;
             text_encoder_weights_fingerprint = None;
@@ -4257,14 +3514,34 @@ impl ExecutorSession {
         {
             return refusal("load", "manifest_field_unsupported", &detail);
         }
+        let (spec, capabilities) = resolve_construction_spec_and_caps(
+            self.plugin_host.registry(),
+            &construction_application,
+            family,
+            construction_interface.as_ref(),
+        );
         let slot_count = slots.len();
-        let has_vae = vae_checkpoint.is_some();
-        let has_tokenizer = tokenizer.is_some();
+        let has_tokenizer = slots
+            .values()
+            .any(|s| s.tokenizers.contains_key("tokenizer"));
         let has_text_encoder = text_encoder_binding.is_some();
-        let has_pdd8_turbo = pdd8_checkpoint.is_some();
-        // An LLM-encoded family resolves its text encoder now, from metadata alone, so a request
-        // that needs it is refused with `llm_unavailable` before any GPU work (cr-445).
-        let llm_te = LLM_TEXT_ENCODER_FAMILIES.contains(&family).then(|| {
+        // An LLM-encoded package resolves its text encoder now, from metadata alone, so a request
+        // that needs it is refused with `llm_unavailable` before any GPU work (cr-445, cl-1499).
+        // Companion specs (e.g. `orbit:app` delegating to `minimax-h3`) inherit the owning
+        // registered package's LLM text encoder requirement when `package_interface` is omitted.
+        let uses_llm_te = family != "llm"
+            && match spec {
+                Some(s) => {
+                    s.uses_llm_text_encoder()
+                        || self
+                            .plugin_host
+                            .registry()
+                            .resolve(s.id)
+                            .is_some_and(|p| p.spec().uses_llm_text_encoder())
+                }
+                None => text_encoder_binding.is_some(),
+            };
+        let llm_te = uses_llm_te.then(|| {
             let binding = text_encoder_binding
                 .map(|(snapshot, store, component)| TeBinding {
                     snapshot,
@@ -4284,28 +3561,19 @@ impl ExecutorSession {
         let mut loaded = LoadedConstruction {
             application: construction_application,
             package_interface: construction_interface,
+            spec,
+            capabilities,
             model,
             dit_plan,
             v2_regime,
             llm_layout,
             primary_checkpoint,
-            vae_checkpoint,
-            vae_explicit,
-            audio_vae_checkpoint,
-            pdd8_checkpoint,
-            regenerate_lora_checkpoint,
-            connectors_checkpoint,
-            text_connector_checkpoint,
-            flash_vsr_checkpoint,
-            latent_upsampler_checkpoint,
-            vocoder_checkpoint,
             llm_te,
-            tokenizer,
-            tokenizer_2,
             slots,
-            store_root: self.config.root.clone(),
+            store_root: self.config.store_root().map(Path::to_path_buf),
             warm_runner: Arc::new(ConstructionWarmCache::new()),
         };
+        let has_vae = loaded.resolved_vae_checkpoint().is_some();
         // Share warm base-checkpoint `ConstructionWarmCache` across constructions that share the
         // exact same base DiT/VAE/companions and differ ONLY in adapter/LoRA slots or entrypoint
         // slot paths (e.g. `qwen-image-2/generate` <-> `qwen-image-2/generate_turbo`), so
@@ -4325,6 +3593,14 @@ impl ExecutorSession {
                 "reusing shared base-checkpoint ConstructionWarmCache across adapter/LoRA construction"
             );
         }
+        self.places
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                load.construction.clone(),
+                Arc::downgrade(&loaded.warm_runner),
+            );
         self.constructions.insert(load.construction.clone(), loaded);
         // Live `varena::select_regime` invocation on EVERY model load (`var-043`, Codex #11).
         let loaded_ref = &self.constructions[&load.construction];
@@ -4353,7 +3629,6 @@ impl ExecutorSession {
             has_vae,
             has_tokenizer,
             has_text_encoder,
-            has_pdd8_turbo,
         })
         .unwrap_or(Value::Null);
         Frame {
@@ -4470,6 +3745,7 @@ impl ExecutorSession {
                     code: String::new(),
                     message: String::new(),
                     traceback: String::new(),
+                    paused_checkpoint: None,
                 }),
                 ..Frame::default()
             };
@@ -4550,6 +3826,7 @@ impl ExecutorSession {
                     code: String::new(),
                     message: String::new(),
                     traceback: String::new(),
+                    paused_checkpoint: None,
                 }),
                 features,
                 ..Frame::default()
@@ -4575,6 +3852,7 @@ impl ExecutorSession {
                 code: String::new(),
                 message: String::new(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             features,
             ..Frame::default()
@@ -4767,7 +4045,9 @@ impl ExecutorSession {
             ));
         }
 
-        if let Err(err) = validate_spool_dir(&invoke.spool) {
+        if !invoke.spool.as_os_str().is_empty()
+            && let Err(err) = validate_spool_dir(&invoke.spool)
+        {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             return Ok(refusal("invoke", "invalid_spool", &err.to_string()));
         }
@@ -4807,17 +4087,8 @@ impl ExecutorSession {
 
         const WASM_HOST_BRIDGE_CAPACITY: usize = 16;
 
-        enum HostBridgeMsg {
-            Event(WasmHostEvent),
-            CallBuiltin {
-                target: String,
-                request_json: String,
-                reply_tx: mpsc::SyncSender<std::result::Result<String, String>>,
-            },
-        }
-
         struct BridgeSink {
-            tx: mpsc::SyncSender<HostBridgeMsg>,
+            tx: mpsc::SyncSender<WasmHostEvent>,
             cancel_flag: Arc<AtomicBool>,
         }
         impl EventSink for BridgeSink {
@@ -4825,13 +4096,21 @@ impl ExecutorSession {
                 if self.cancel_flag.load(Ordering::Acquire) {
                     return;
                 }
-                let _ = self.tx.send(HostBridgeMsg::Event(event));
+                let _ = self.tx.send(event);
             }
         }
 
         struct BridgeBackend {
-            tx: mpsc::SyncSender<HostBridgeMsg>,
+            child_dispatcher: Option<Arc<dyn strassen::author::ChildDispatcher>>,
+            builtin_handler: Option<Arc<dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync>>,
+            call_interfaces: Vec<executor_api::CallInterface>,
+            package_interface: Option<Value>,
+            caller_entrypoint: String,
+            parent_cancel: strassen::author::CancelToken,
             cancel_flag: Arc<AtomicBool>,
+            deadline: Option<Instant>,
+            holds_gpu: bool,
+            fallback_call_index: AtomicU64,
         }
         impl PluginHostBackend for BridgeBackend {
             fn call(
@@ -4839,21 +4118,125 @@ impl ExecutorSession {
                 function: &str,
                 request_json: &str,
             ) -> std::result::Result<String, HostError> {
+                self.call_with_grants(function, request_json)
+                    .map(|outcome| outcome.response_json)
+            }
+
+            fn call_with_grants(
+                &mut self,
+                function: &str,
+                request_json: &str,
+            ) -> std::result::Result<CallOutcome, HostError> {
                 if self.cancel_flag.load(Ordering::Acquire) {
                     return Err(HostError::cancelled());
                 }
-                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                self.tx
-                    .send(HostBridgeMsg::CallBuiltin {
-                        target: function.to_owned(),
-                        request_json: request_json.to_owned(),
-                        reply_tx,
-                    })
-                    .map_err(|_| HostError::internal("wasm host bridge closed"))?;
-                reply_rx
-                    .recv()
-                    .map_err(|_| HostError::internal("wasm host builtin callback closed"))?
-                    .map_err(|msg| HostError::new("call_failed", msg, false))
+                if self.deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(HostError::timed_out());
+                }
+                if let Some(handler) = &self.builtin_handler {
+                    return handler(function, request_json)
+                        .map(|response_json| CallOutcome {
+                            response_json,
+                            grants: Vec::new(),
+                        })
+                        .map_err(|msg| HostError::new("call_failed", msg, false));
+                }
+                let Some(dispatcher) = self.child_dispatcher.as_ref() else {
+                    return Err(HostError::new(
+                        "child_dispatcher_unavailable",
+                        format!("call({function:?}) requires an attached Engine IPC channel"),
+                        false,
+                    ));
+                };
+                let (module, export, schema_hash) = parse_child_call_target(
+                    function,
+                    &self.call_interfaces,
+                    self.package_interface.as_ref(),
+                    &self.caller_entrypoint,
+                )
+                .map_err(HostError::invalid_input)?;
+                let parsed: Value = serde_json::from_str(request_json).map_err(|e| {
+                    HostError::invalid_input(format!("child call request must be valid JSON: {e}"))
+                })?;
+                let payload_json = match parsed {
+                    Value::Object(mut map) => {
+                        let is_envelope = map.get("payload").is_some_and(Value::is_object)
+                            && map.get("models").is_some_and(Value::is_object)
+                            && map
+                                .keys()
+                                .all(|k| matches!(k.as_str(), "payload" | "models" | "assets"));
+                        if is_envelope {
+                            map.insert(
+                                crate::child_dispatch::SERVING_ENVELOPE_MARKER.into(),
+                                Value::Bool(true),
+                            );
+                        }
+                        serde_json::to_string(&Value::Object(map)).map_err(|e| {
+                            HostError::invalid_input(format!(
+                                "child call payload encode failed: {e}"
+                            ))
+                        })?
+                    }
+                    _ => {
+                        return Err(HostError::invalid_input(
+                            "child call request must be a JSON object",
+                        ));
+                    }
+                };
+                let gpu_permit = if self.holds_gpu {
+                    dispatcher.wait_permit()
+                } else {
+                    None
+                };
+                let gpu_guard = if let Some(ref permit) = gpu_permit {
+                    Some(permit.suspend_for_child_wait().map_err(|err| {
+                        HostError::new("gpu_release_refused", err.to_string(), false)
+                    })?)
+                } else {
+                    None
+                };
+                let call_index = dispatcher
+                    .next_call_index()
+                    .unwrap_or_else(|| self.fallback_call_index.fetch_add(1, Ordering::Relaxed));
+                let child_cancel = self.parent_cancel.child();
+                let submit_res = dispatcher
+                    .submit_checked(
+                        call_index,
+                        &module,
+                        &export,
+                        schema_hash,
+                        payload_json,
+                        child_cancel,
+                    )
+                    .map_err(author_err_to_host_err);
+                let outcome = match submit_res {
+                    Ok(mut pending) => {
+                        match await_pending_child(&mut pending, &self.cancel_flag, self.deadline) {
+                            Ok(response_json) => child_byte_grants_to_wasm(pending.byte_grants())
+                                .map(|grants| CallOutcome {
+                                    response_json,
+                                    grants,
+                                })
+                                .map_err(|msg| HostError::new("byte_grant_failed", msg, false)),
+                            Err(err) => Err(author_err_to_host_err(err)),
+                        }
+                    }
+                    Err(err) => Err(err),
+                };
+                // Explicitly release the wait-permit guard BEFORE returning so `gpu_reacquire`
+                // executes and any reacquire refusal is surfaced loudly rather than silently
+                // poisoning the permanent worker (`P1-1`).
+                drop(gpu_guard);
+                if let Some(ref permit) = gpu_permit
+                    && let Some(err) = permit.reacquire_error()
+                {
+                    return Err(HostError::new(
+                        "gpu_reacquire_failed",
+                        err.to_string(),
+                        false,
+                    ));
+                }
+                outcome
             }
         }
 
@@ -4864,6 +4247,7 @@ impl ExecutorSession {
                 .get(&invoke.request_id)
                 .is_some_and(|dl| *dl > now);
 
+        let caller_entrypoint = entrypoint.clone();
         let ctx = PluginInvokeContext {
             request_id: invoke.request_id.clone(),
             entrypoint,
@@ -4877,34 +4261,43 @@ impl ExecutorSession {
         };
 
         let request_id = invoke.request_id.clone();
+        let child_dispatcher = self.child_dispatcher.clone();
         let builtin_handler = self.config.builtin_handler.clone();
+        let call_interfaces = self.call_interfaces.clone();
+        let package_interface = self.package_interface.clone();
+        let holds_gpu = !invoke.gpus.is_empty();
         let mut io_err: Option<io::Error> = None;
 
         let exec_res = std::thread::scope(|scope| {
-            let (tx, rx) = mpsc::sync_channel::<HostBridgeMsg>(WASM_HOST_BRIDGE_CAPACITY);
+            let (tx, rx) = mpsc::sync_channel::<WasmHostEvent>(WASM_HOST_BRIDGE_CAPACITY);
             let sink = Box::new(BridgeSink {
-                tx: tx.clone(),
-                cancel_flag: Arc::clone(&cancel_flag),
-            });
-            let backend = Box::new(BridgeBackend {
                 tx,
                 cancel_flag: Arc::clone(&cancel_flag),
             });
+            let backend = Box::new(BridgeBackend {
+                child_dispatcher,
+                builtin_handler,
+                call_interfaces,
+                package_interface,
+                caller_entrypoint,
+                parent_cancel: strassen::author::CancelToken::from_flag(Arc::clone(&cancel_flag)),
+                cancel_flag: Arc::clone(&cancel_flag),
+                deadline,
+                holds_gpu,
+                fallback_call_index: AtomicU64::new(0),
+            });
             let worker = scope.spawn(move || plugin.invoke(ctx, sink, backend));
 
-            while let Ok(msg) = rx.recv() {
+            while let Ok(event) = rx.recv() {
                 if cancel_flag.load(Ordering::Acquire) {
-                    if let HostBridgeMsg::CallBuiltin { reply_tx, .. } = msg {
-                        let _ = reply_tx.send(Err("cancelled".into()));
-                    }
                     break;
                 }
-                match msg {
-                    HostBridgeMsg::Event(WasmHostEvent::Progress {
+                match event {
+                    WasmHostEvent::Progress {
                         stage,
                         fraction,
                         detail,
-                    }) => {
+                    } => {
                         let frame = Frame {
                             event: Some(Event::Progress),
                             request_id: request_id.clone(),
@@ -4920,7 +4313,7 @@ impl ExecutorSession {
                             break;
                         }
                     }
-                    HostBridgeMsg::Event(WasmHostEvent::Log { level, msg }) => {
+                    WasmHostEvent::Log { level, msg } => {
                         let frame = Frame {
                             event: Some(Event::Progress),
                             request_id: request_id.clone(),
@@ -4935,7 +4328,7 @@ impl ExecutorSession {
                             break;
                         }
                     }
-                    HostBridgeMsg::Event(WasmHostEvent::Preview { mime, bytes }) => {
+                    WasmHostEvent::Preview { mime, bytes } => {
                         if !previews_enabled {
                             continue;
                         }
@@ -4960,37 +4353,6 @@ impl ExecutorSession {
                             break;
                         }
                     }
-                    HostBridgeMsg::CallBuiltin {
-                        target,
-                        request_json,
-                        reply_tx,
-                    } => {
-                        if let Some(handler) = &builtin_handler {
-                            let res = handler(&target, &request_json);
-                            let _ = reply_tx.send(res);
-                        } else {
-                            match self.call_builtin_via_ipc(
-                                &target,
-                                &request_json,
-                                &cancel_flag,
-                                deadline,
-                                writer,
-                            ) {
-                                Ok(resp) => {
-                                    let _ = reply_tx.send(Ok(resp));
-                                }
-                                Err(BuiltinIpcError::Guest(msg)) => {
-                                    let _ = reply_tx.send(Err(msg));
-                                }
-                                Err(BuiltinIpcError::Io(err)) => {
-                                    cancel_flag.store(true, Ordering::Release);
-                                    let _ = reply_tx.send(Err("IPC channel closed".into()));
-                                    io_err = Some(err);
-                                    break;
-                                }
-                            }
-                        }
-                    }
                 }
             }
 
@@ -5004,9 +4366,44 @@ impl ExecutorSession {
             })
         });
 
+        // Reacquire any GPU wait permit and surface sticky `gpu_reacquire` failures before
+        // returning quiescent to Engine (matching native `on_invoke`, `P1-1`).
+        let reacquire_res = if holds_gpu {
+            self.child_dispatcher
+                .as_ref()
+                .and_then(|d| d.wait_permit())
+                .map_or(Ok(()), |p| p.ensure_device_ready())
+        } else {
+            Ok(())
+        };
+
         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
         if let Some(err) = io_err {
             return Err(err);
+        }
+        if let Err(err) = reacquire_res
+            && !matches!(exec_res, Err(WasmError::Cancelled))
+        {
+            return Ok(Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id: invoke.request_id,
+                quiescent: false,
+                poisoned: format!("gpu_reacquire_failed: {err}"),
+                outcome: Some(Outcome {
+                    terminal: "failed".into(),
+                    origin: "runtime".into(),
+                    code: "gpu_reacquire_failed".into(),
+                    message: err.to_string(),
+                    traceback: String::new(),
+                    paused_checkpoint: None,
+                }),
+                metrics: Some(Metrics {
+                    handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                    ..Default::default()
+                }),
+                ..Frame::default()
+            });
         }
 
         match exec_res {
@@ -5027,6 +4424,7 @@ impl ExecutorSession {
                                 outcome.response_json.len()
                             ),
                             traceback: String::new(),
+                            paused_checkpoint: None,
                         }),
                         metrics: Some(Metrics {
                             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -5057,6 +4455,7 @@ impl ExecutorSession {
                                 doc_bytes.len()
                             ),
                             traceback: String::new(),
+                            paused_checkpoint: None,
                         }),
                         metrics: Some(Metrics {
                             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -5065,30 +4464,29 @@ impl ExecutorSession {
                         ..Frame::default()
                     });
                 }
-                let doc_path = invoke.spool.join(RESULT_DOCUMENT);
-                if let Err(err) = write_spool_file_checked(&doc_path, &doc_bytes) {
-                    return Ok(Frame {
-                        reply: "invoke".into(),
-                        ok: true,
-                        request_id: invoke.request_id,
-                        quiescent: true,
-                        outcome: Some(Outcome {
-                            terminal: "failed".into(),
-                            origin: "runtime".into(),
-                            code: "output_write_failed".into(),
-                            message: err.to_string(),
-                            traceback: String::new(),
-                        }),
-                        metrics: Some(Metrics {
-                            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
-                            ..Default::default()
-                        }),
-                        ..Frame::default()
-                    });
-                }
-                let result_ref = ResultRef {
-                    digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-                    length: doc_bytes.len() as u64,
+                let result_ref = match emit_result_doc(&invoke.spool, &doc_bytes) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return Ok(Frame {
+                            reply: "invoke".into(),
+                            ok: true,
+                            request_id: invoke.request_id,
+                            quiescent: true,
+                            outcome: Some(Outcome {
+                                terminal: "failed".into(),
+                                origin: "runtime".into(),
+                                code: "output_write_failed".into(),
+                                message: err.to_string(),
+                                traceback: String::new(),
+                                paused_checkpoint: None,
+                            }),
+                            metrics: Some(Metrics {
+                                handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                                ..Default::default()
+                            }),
+                            ..Frame::default()
+                        });
+                    }
                 };
                 Ok(Frame {
                     reply: "invoke".into(),
@@ -5096,11 +4494,12 @@ impl ExecutorSession {
                     request_id: invoke.request_id,
                     quiescent: true,
                     outcome: Some(Outcome {
-                        terminal: "completed".into(),
+                        terminal: "succeeded".into(),
                         origin: String::new(),
                         code: String::new(),
                         message: String::new(),
                         traceback: String::new(),
+                        paused_checkpoint: None,
                     }),
                     result_ref: Some(result_ref),
                     outputs: outcome.outputs,
@@ -5132,6 +4531,7 @@ impl ExecutorSession {
                         code: err.code().into(),
                         message: err.to_string(),
                         traceback: String::new(),
+                        paused_checkpoint: None,
                     }),
                     metrics: Some(Metrics {
                         handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -5143,150 +4543,9 @@ impl ExecutorSession {
         }
     }
 
-    fn call_builtin_via_ipc<W: Write>(
-        &mut self,
-        target: &str,
-        request_json: &str,
-        cancel_flag: &AtomicBool,
-        deadline: Option<Instant>,
-        writer: &mut W,
-    ) -> std::result::Result<String, BuiltinIpcError> {
-        if cancel_flag.load(Ordering::Acquire)
-            || deadline.is_some_and(|dl| Instant::now() >= dl)
-        {
-            return Err(BuiltinIpcError::Guest("cancelled".into()));
-        }
-        let (module, export) = resolve_builtin_target(target).map_err(BuiltinIpcError::Guest)?;
-        let Some(answer_rx) = self.answer_rx.as_ref() else {
-            return Err(BuiltinIpcError::Guest(format!(
-                "builtin_unavailable: call-builtin({target:?}) requires an attached Engine IPC channel"
-            )));
-        };
-        let parsed: Value = serde_json::from_str(request_json)
-            .map_err(|e| BuiltinIpcError::Guest(format!("call-builtin request must be valid JSON: {e}")))?;
-        let serving_payload = match &parsed {
-            Value::Object(map) if map.get("payload").is_some_and(Value::is_object) => parsed,
-            Value::Object(_) => json!({ "payload": parsed, "models": {} }),
-            _ => return Err(BuiltinIpcError::Guest("call-builtin request must be a JSON object".into())),
-        };
-        let payload_str = serde_json::to_string(&serving_payload)
-            .map_err(|e| BuiltinIpcError::Guest(format!("call-builtin payload encode failed: {e}")))?;
-
-        let call_index = self.child_call_index.fetch_add(1, Ordering::Relaxed);
-        let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
-        let frame = json!({
-            "event": "request",
-            "seq": seq,
-            "kind": "child_call",
-            "call_index": call_index,
-            "module": module,
-            "export": export,
-            "payload": payload_str,
-            "progress_label": target,
-        });
-        write_frame(&mut *writer, &frame).map_err(BuiltinIpcError::Io)?;
-
-        let mut answer = match recv_answer_for_seq(answer_rx, seq, cancel_flag, deadline) {
-            Ok(ans) => ans,
-            Err(RecvAnswerError::Cancelled) => {
-                send_child_cancel(&self.request_seq, call_index, writer)
-                    .map_err(BuiltinIpcError::Io)?;
-                return Err(BuiltinIpcError::Guest("cancelled".into()));
-            }
-            Err(RecvAnswerError::Disconnected) => {
-                return Err(BuiltinIpcError::Io(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "IPC channel closed while waiting for call-builtin answer",
-                )));
-            }
-        };
-        loop {
-            if !answer.ok {
-                return Err(BuiltinIpcError::Guest(format!(
-                    "{}: {}",
-                    if answer.code.is_empty() {
-                        "child_call_failed"
-                    } else {
-                        &answer.code
-                    },
-                    answer.detail
-                )));
-            }
-            match answer.state.as_str() {
-                "completed" | "succeeded" => {
-                    return Ok(if answer.result.is_empty() {
-                        "{}".to_owned()
-                    } else {
-                        answer.result
-                    });
-                }
-                "failed" | "canceled" | "cancelled" | "refused" => {
-                    return Err(BuiltinIpcError::Guest(format!(
-                        "builtin {target} {}: {}",
-                        answer.state,
-                        if answer.detail.is_empty() {
-                            &answer.code
-                        } else {
-                            &answer.detail
-                        }
-                    )));
-                }
-                _ => {
-                    if cancel_flag.load(Ordering::Acquire)
-                        || deadline.is_some_and(|dl| Instant::now() >= dl)
-                    {
-                        send_child_cancel(&self.request_seq, call_index, writer)
-                            .map_err(BuiltinIpcError::Io)?;
-                        return Err(BuiltinIpcError::Guest("cancelled".into()));
-                    }
-                    let sleep_dur = match deadline {
-                        Some(dl) => dl
-                            .saturating_duration_since(Instant::now())
-                            .min(Duration::from_millis(20)),
-                        None => Duration::from_millis(20),
-                    };
-                    if !sleep_dur.is_zero() {
-                        std::thread::sleep(sleep_dur);
-                    }
-                    if cancel_flag.load(Ordering::Acquire)
-                        || deadline.is_some_and(|dl| Instant::now() >= dl)
-                    {
-                        send_child_cancel(&self.request_seq, call_index, writer)
-                            .map_err(BuiltinIpcError::Io)?;
-                        return Err(BuiltinIpcError::Guest("cancelled".into()));
-                    }
-                    let pseq = self.request_seq.fetch_add(1, Ordering::Relaxed);
-                    write_frame(
-                        &mut *writer,
-                        &json!({
-                            "event": "request",
-                            "seq": pseq,
-                            "kind": "child_poll",
-                            "call_index": call_index,
-                        }),
-                    )
-                    .map_err(BuiltinIpcError::Io)?;
-                    answer = match recv_answer_for_seq(answer_rx, pseq, cancel_flag, deadline) {
-                        Ok(ans) => ans,
-                        Err(RecvAnswerError::Cancelled) => {
-                            send_child_cancel(&self.request_seq, call_index, writer)
-                                .map_err(BuiltinIpcError::Io)?;
-                            return Err(BuiltinIpcError::Guest("cancelled".into()));
-                        }
-                        Err(RecvAnswerError::Disconnected) => {
-                            return Err(BuiltinIpcError::Io(io::Error::new(
-                                io::ErrorKind::BrokenPipe,
-                                "IPC channel closed while waiting for call-builtin poll answer",
-                            )));
-                        }
-                    };
-                }
-            }
-        }
-    }
-
     fn on_cancel(&mut self, request_id: &str) {
         mark_cancelled(&self.cancelled_ids, request_id);
+        self.yield_registry.cancel(request_id);
         self.on_cancel_cleanup(request_id);
     }
 
@@ -5435,7 +4694,7 @@ impl ExecutorSession {
             if freed_pinned > 0 {
                 // Account for released pinned host-RAM slabs when budget > 0 so freeing pinned
                 // weight copies actually preserves warm runners (keeping DirectChunkSource +
-                // captured StepGraphs intact) whenever the trim brings `retained <= budget`.
+                // captured CUDA graphs intact) whenever the trim brings `retained <= budget`.
                 if budget > 0 {
                     retained = retained.saturating_sub(freed_pinned as u64);
                 }
@@ -5735,10 +4994,20 @@ impl ExecutorSession {
         } else {
             parse_all_cuda_devices(&self.devices)
         };
+        #[cfg(feature = "cuda")]
+        let gpu_free_mib: Vec<_> = session_devs.iter().map(|&dev| varena::query_nvml_free_bytes(dev).map(|free| free >> 20)).collect();
+        #[cfg(not(feature = "cuda"))]
+        let gpu_free_mib = Vec::<Option<u64>>::new();
+        tracing::info!(?constructions, ?gpu_free_mib, "releasing loaded models: Engine asked");
         let mut removed_owners: Vec<String> = Vec::new();
         for name in constructions {
             self.worker_state.release_construction_leases(name);
             self.prewarm.release(name);
+            self.places
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(name);
             if let Some(loaded) = self.constructions.remove(name) {
                 let still_shared = self
                     .constructions
@@ -5824,6 +5093,8 @@ impl ExecutorSession {
                 "released pinned host weight slabs on Command::Release"
             );
         }
+        // The allocator would keep what was freed until something allocates again, and an idle worker doesn't (cr-514).
+        platform::heap::give_back();
     }
 
     fn on_map(&mut self, map: executor_api::Map) -> Frame {
@@ -5878,6 +5149,7 @@ impl ExecutorSession {
                 // device-wide `reclaim_idle` only when no sibling construction (in this lane or
                 // any sibling daemon lane) remains at `Level::Gpu` or active on this GPU.
                 let outcome = loaded.demote_warm_runner_to_ram(!any_other_gpu);
+                tracing::info!(construction = %map.construction, ?outcome, "moving a loaded model off the GPU: Engine asked for it in RAM");
                 match outcome {
                     WarmDemoteOutcome::EvictedToCold(dev) => Some(dev),
                     WarmDemoteOutcome::DemotedToHostRam(_)
@@ -6027,17 +5299,10 @@ impl ExecutorSession {
         } else {
             first_device_ordinal(&self.devices).into_iter().collect()
         };
-        let active_warm_runner = self
-            .constructions
-            .get(&construction)
-            .map(|c| Arc::clone(&c.warm_runner));
-        let local_device = active_devices.first().copied().unwrap_or(0);
         let _yield_guard = ActiveYieldGuard::register(
             Arc::clone(&self.yield_registry),
             &request_id,
-            active_comm_key,
-            active_warm_runner,
-            local_device,
+            invoke.attempt_id,
         );
         let _invoke_lease_guard = self
             .worker_state
@@ -6047,7 +5312,9 @@ impl ExecutorSession {
         let varena_before = snapshot_varena_device_stats(&self.devices);
         let t_obs = Instant::now();
 
-        let mut res = self.on_invoke_inner(invoke, writer);
+        let mut res = self
+            .execute_invoke(invoke, ConcurrencyMode::Exclusive, InvokeSink::Sync(writer))
+            .map(|opt| opt.expect("Exclusive execute_invoke always returns a Frame"));
         self.preview_deadlines.remove(&request_id);
         drop(_yield_guard);
         if let Ok(ref mut frame) = res {
@@ -6135,11 +5402,32 @@ impl ExecutorSession {
         res
     }
 
-    fn on_invoke_inner<W: Write + Send>(
+    /// Unified invoke pipeline serving both [`ConcurrencyMode::Exclusive`] (synchronous on the
+    /// IPC thread) and [`ConcurrencyMode::Multiplexed`] (spawned cooperatively atop a shared
+    /// worker instance) with zero duplicated admission, binding, or execution logic (`cl-1499`).
+    fn execute_invoke<W: Write + Send>(
         &mut self,
         invoke: executor_api::Invoke,
-        writer: &mut W,
-    ) -> io::Result<Frame> {
+        mode: ConcurrencyMode,
+        mut sink: InvokeSink<'_, W>,
+    ) -> io::Result<Option<Frame>> {
+        let req_id = invoke.request_id.clone();
+        let finish_frame = |sink: &mut InvokeSink<'_, W>, mut frame: Frame| -> io::Result<Option<Frame>> {
+            if frame.request_id.is_empty() && !req_id.is_empty() {
+                frame.request_id = req_id.clone();
+            }
+            match sink {
+                InvokeSink::Sync(_) => Ok(Some(frame)),
+                InvokeSink::Async(s) => {
+                    let mut w = FrameSinkWriter(Arc::clone(s));
+                    write_frame(&mut w, &frame)?;
+                    Ok(None)
+                }
+            }
+        };
+        if mode == ConcurrencyMode::Multiplexed {
+            let _ = self.requested_attention_pins.remove(&req_id);
+        }
         if self.is_cuda_poisoned() {
             let devs = self.session_devices();
             let reason = self
@@ -6148,21 +5436,25 @@ impl ExecutorSession {
                 .unwrap_or_else(|| {
                     "CUDA context poisoned by a prior sticky fatal driver fault".into()
                 });
-            return Ok(Frame {
-                reply: "invoke".into(),
-                ok: true,
-                request_id: invoke.request_id,
-                quiescent: false,
-                poisoned: reason.clone(),
-                outcome: Some(Outcome {
-                    terminal: "failed".into(),
-                    origin: "runtime".into(),
-                    code: CUDA_CONTEXT_POISONED_CODE.into(),
-                    message: reason,
-                    traceback: String::new(),
-                }),
-                ..Frame::default()
-            });
+            return finish_frame(
+                &mut sink,
+                Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id: invoke.request_id,
+                    quiescent: false,
+                    poisoned: reason.clone(),
+                    outcome: Some(Outcome {
+                        terminal: "failed".into(),
+                        origin: "runtime".into(),
+                        code: CUDA_CONTEXT_POISONED_CODE.into(),
+                        message: reason,
+                        traceback: String::new(),
+                        paused_checkpoint: None,
+                    }),
+                    ..Frame::default()
+                },
+            );
         }
         let t0 = Instant::now();
         // Unified fail-closed device validation BEFORE wasm_plugin, quantize, and model dispatch:
@@ -6213,24 +5505,28 @@ impl ExecutorSession {
                     InvokeDeviceError::InvalidTargetDevices(msg) => ("invalid_target_devices", msg),
                     InvokeDeviceError::UnsupportedMultiGpu(msg) => ("unsupported_multi_gpu", msg),
                 };
-                return Ok(Frame {
-                    reply: "invoke".into(),
-                    ok: true,
-                    request_id: invoke.request_id,
-                    quiescent: true,
-                    outcome: Some(Outcome {
-                        terminal: "refused".into(),
-                        origin: "runtime".into(),
-                        code: code.into(),
-                        message,
-                        traceback: String::new(),
-                    }),
-                    metrics: Some(Metrics {
-                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
-                        ..Default::default()
-                    }),
-                    ..Frame::default()
-                });
+                return finish_frame(
+                    &mut sink,
+                    Frame {
+                        reply: "invoke".into(),
+                        ok: true,
+                        request_id: invoke.request_id,
+                        quiescent: true,
+                        outcome: Some(Outcome {
+                            terminal: "refused".into(),
+                            origin: "runtime".into(),
+                            code: code.into(),
+                            message,
+                            traceback: String::new(),
+                            paused_checkpoint: None,
+                        }),
+                        metrics: Some(Metrics {
+                            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                            ..Default::default()
+                        }),
+                        ..Frame::default()
+                    },
+                );
             }
         };
         let invoke_project_scope = invoke
@@ -6259,25 +5555,39 @@ impl ExecutorSession {
                 .unwrap_or_else(|| {
                     "CUDA context poisoned by a prior sticky fatal driver fault".into()
                 });
-            return Ok(Frame {
-                reply: "invoke".into(),
-                ok: true,
-                request_id: invoke.request_id,
-                quiescent: false,
-                poisoned: reason.clone(),
-                outcome: Some(Outcome {
-                    terminal: "failed".into(),
-                    origin: "runtime".into(),
-                    code: CUDA_CONTEXT_POISONED_CODE.into(),
-                    message: reason,
-                    traceback: String::new(),
-                }),
-                ..Frame::default()
-            });
+            return finish_frame(
+                &mut sink,
+                Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id: invoke.request_id,
+                    quiescent: false,
+                    poisoned: reason.clone(),
+                    outcome: Some(Outcome {
+                        terminal: "failed".into(),
+                        origin: "runtime".into(),
+                        code: CUDA_CONTEXT_POISONED_CODE.into(),
+                        message: reason,
+                        traceback: String::new(),
+                        paused_checkpoint: None,
+                    }),
+                    ..Frame::default()
+                },
+            );
         }
         self.apply_invoke_display_limit(&invoke.display_limit, &target_devs);
         if let Some(plugin) = self.wasm_plugin.clone() {
-            return self.on_invoke_wasm(plugin, invoke, writer);
+            let InvokeSink::Sync(writer) = sink else {
+                return finish_frame(
+                    &mut sink,
+                    refusal(
+                        "invoke",
+                        "invalid_request",
+                        "multiplexed invoke is unsupported for wasm plugins",
+                    ),
+                );
+            };
+            return self.on_invoke_wasm(plugin, invoke, writer).map(Some);
         }
         let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
         let (prepared_app, prepared_quantize) = {
@@ -6289,19 +5599,30 @@ impl ExecutorSession {
         };
         if was_cancelled {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+            return finish_frame(&mut sink, cancelled_invoke_frame(&invoke.request_id, t0));
         }
 
         if invoke.entrypoint == api::interface::RECIPES || prepared_quantize.is_some() {
+            let InvokeSink::Sync(writer) = sink else {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return finish_frame(
+                    &mut sink,
+                    refusal(
+                        "invoke",
+                        "invalid_request",
+                        "multiplexed invoke is unsupported for quantize",
+                    ),
+                );
+            };
             if !self.constructions.contains_key(&invoke.construction)
                 && !self.weightless_constructions.contains_key(&invoke.construction)
             {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(refusal(
+                return Ok(Some(refusal(
                     "invoke",
                     "unknown_construction",
                     &format!("construction {:?} is not loaded", invoke.construction),
-                ));
+                )));
             }
             let construction_iface = self
                 .constructions
@@ -6315,11 +5636,11 @@ impl ExecutorSession {
                 .or_else(|| self.package_interface.clone());
             let Some(prep) = prepared_quantize else {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(refusal(
+                return Ok(Some(refusal(
                     "invoke",
                     "invalid_request",
                     "quantize invoke arrived without a matching prepare_request",
-                ));
+                )));
             };
             let Some(source_ref) = invoke
                 .sources
@@ -6329,24 +5650,26 @@ impl ExecutorSession {
                 .filter(|s| !s.is_empty())
             else {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(refusal(
+                return Ok(Some(refusal(
                     "invoke",
                     "invalid_request",
                     "quantize invoke is missing a `source` weights checkpoint",
-                ));
+                )));
             };
             let max_new_bytes = invoke
                 .weights
                 .get(&prep.req.lane)
                 .copied()
                 .unwrap_or(u64::MAX);
+            let (source_store, output_store) =
+                quantize_store_paths(&self.config, invoke.store.as_deref());
             let quant_res = quantize::execute(
                 &invoke.request_id,
                 &prep.req,
                 construction_iface.as_ref(),
                 source_ref,
-                self.config.root.as_deref(),
-                invoke.store.as_deref(),
+                source_store,
+                output_store,
                 invoke.tensorfs.as_ref(),
                 max_new_bytes,
                 Arc::clone(&prep.cancelled),
@@ -6356,7 +5679,7 @@ impl ExecutorSession {
             let out = match quant_res {
                 Ok(out) => out,
                 Err(detail) => {
-                    return Ok(Frame {
+                    return Ok(Some(Frame {
                         reply: "invoke".into(),
                         ok: true,
                         request_id: invoke.request_id,
@@ -6367,17 +5690,18 @@ impl ExecutorSession {
                             code: "quantize_failed".into(),
                             message: detail,
                             traceback: String::new(),
+                            paused_checkpoint: None,
                         }),
                         metrics: Some(Metrics {
                             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
                             ..Default::default()
                         }),
                         ..Frame::default()
-                    });
+                    }));
                 }
             };
             if out.cancelled {
-                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+                return Ok(Some(cancelled_invoke_frame(&invoke.request_id, t0)));
             }
             let item = CheckpointItem {
                 output: out.lane.clone(),
@@ -6387,7 +5711,7 @@ impl ExecutorSession {
                 variant: String::new(),
             };
             if let Err(detail) = self.send_checkpoint_item(writer, &item) {
-                return Ok(Frame {
+                return Ok(Some(Frame {
                     reply: "invoke".into(),
                     ok: true,
                     request_id: invoke.request_id,
@@ -6398,26 +5722,22 @@ impl ExecutorSession {
                         code: "checkpoint_publish_failed".into(),
                         message: detail,
                         traceback: String::new(),
+                        paused_checkpoint: None,
                     }),
                     metrics: Some(Metrics {
                         handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
                         ..Default::default()
                     }),
                     ..Frame::default()
-                });
+                }));
             }
             let res = (|| -> io::Result<(ResultRef, Vec<Output>)> {
-                fs::create_dir_all(&invoke.spool)?;
                 let doc = serde_json::to_vec(&json!(format!("local/quantized@{}", out.tree_id)))
                     .map_err(io::Error::other)?;
-                fs::write(invoke.spool.join(RESULT_DOCUMENT), &doc)?;
-                let result_ref = ResultRef {
-                    digest: format!("sha256:{}", hex_digest(&doc)),
-                    length: doc.len() as u64,
-                };
+                let result_ref = emit_result_doc(&invoke.spool, &doc)?;
                 Ok((result_ref, Vec::new()))
             })();
-            return Ok(finalize_spool_result(res, &invoke, 0, false, t0));
+            return Ok(Some(finalize_spool_result(res, &invoke, 0, false, t0)));
         }
 
         // Weightless CPU-only `#[entrypoint]` package invoke (e.g. multi-child workflow packages
@@ -6426,26 +5746,37 @@ impl ExecutorSession {
             && let Some(wl) = self.weightless_constructions.get(&invoke.construction)
             && let Some(ref pkg_id) = wl.entrypoint_package
         {
+            let InvokeSink::Sync(writer) = sink else {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return finish_frame(
+                    &mut sink,
+                    refusal(
+                        "invoke",
+                        "invalid_request",
+                        "multiplexed invoke is unsupported for weightless packages",
+                    ),
+                );
+            };
             let mut prepared_app = match prepared_app {
                 Some(p) if p.construction == invoke.construction => p,
                 Some(p) => {
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return Ok(refusal(
+                    return Ok(Some(refusal(
                         "invoke",
                         "invalid_request",
                         &format!(
                             "invoke construction {:?} does not match prepare_request construction {:?}",
                             invoke.construction, p.construction
                         ),
-                    ));
+                    )));
                 }
                 None => {
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return Ok(refusal(
+                    return Ok(Some(refusal(
                         "invoke",
                         "invalid_request",
                         "invoke without prepare_request",
-                    ));
+                    )));
                 }
             };
             let cancel_flag = Arc::clone(&prepared_app.cancelled);
@@ -6467,11 +5798,11 @@ impl ExecutorSession {
             ) {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                 return match err {
-                    ResolvePreparedError::NotStaged(staged_err) => {
-                        Ok(input_not_staged_invoke_frame(invoke.request_id, &staged_err, t0))
-                    }
+                    ResolvePreparedError::NotStaged(staged_err) => Ok(Some(
+                        input_not_staged_invoke_frame(invoke.request_id, &staged_err, t0),
+                    )),
                     ResolvePreparedError::TypeMismatch(detail) => {
-                        Ok(refusal("invoke", "invalid_request", &detail))
+                        Ok(Some(refusal("invoke", "invalid_request", &detail)))
                     }
                 };
             }
@@ -6508,13 +5839,14 @@ impl ExecutorSession {
             let app_out = match app_res {
                 Ok(out) => out,
                 Err(err) => {
-                    return invoke_error_to_frame(err, invoke.request_id, &pkg_id, 0, 0, t0);
+                    return invoke_error_to_frame(err, invoke.request_id, &pkg_id, 0, 0, t0)
+                        .map(Some);
                 }
             };
             if app_out.is_cancelled() {
-                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+                return Ok(Some(cancelled_invoke_frame(&invoke.request_id, t0)));
             }
-            return Ok(attach_frame_adjustments(
+            return Ok(Some(attach_frame_adjustments(
                 finalize_spool_result(
                     write_plugin_spool_outputs(&invoke, &output_schema, &pkg_id, &app_out),
                     &invoke,
@@ -6523,16 +5855,19 @@ impl ExecutorSession {
                     t0,
                 ),
                 &adjustments,
-            ));
+            )));
         }
 
         if !self.constructions.contains_key(&invoke.construction) {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            return Ok(refusal(
-                "invoke",
-                "unknown_construction",
-                &format!("construction {:?} is not loaded", invoke.construction),
-            ));
+            return finish_frame(
+                &mut sink,
+                refusal(
+                    "invoke",
+                    "unknown_construction",
+                    &format!("construction {:?} is not loaded", invoke.construction),
+                ),
+            );
         }
 
         // RT-6 (`cr-378`): every `ModelPlugin` `Invoke` must match a prior `PrepareRequest` for
@@ -6541,40 +5876,33 @@ impl ExecutorSession {
             Some(p) if p.construction == invoke.construction => p,
             Some(p) => {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(refusal(
-                    "invoke",
-                    "invalid_request",
-                    &format!(
-                        "invoke construction {:?} does not match prepare_request construction {:?}",
-                        invoke.construction, p.construction
+                return finish_frame(
+                    &mut sink,
+                    refusal(
+                        "invoke",
+                        "invalid_request",
+                        &format!(
+                            "invoke construction {:?} does not match prepare_request construction {:?}",
+                            invoke.construction, p.construction
+                        ),
                     ),
-                ));
+                );
             }
             None => {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(refusal(
-                    "invoke",
-                    "invalid_request",
-                    "invoke without prepare_request",
-                ));
+                return finish_frame(
+                    &mut sink,
+                    refusal("invoke", "invalid_request", "invoke without prepare_request"),
+                );
             }
         };
 
         let cancel_flag = Arc::clone(&prepared_app.cancelled);
 
-        // RAII guard removing `invoke.request_id` from the cancel registry on drop (including
-        // early returns or panics, `cl-1385`) and wiring the cancel flag into on-demand
-        // `model_need` fetches (`cr-358`).
-        let _cancel_flag_guard = CancelFlagGuard::new(
-            Arc::clone(&self.cancelled_ids),
-            invoke.request_id.clone(),
-        );
-        let _model_need_cancel_guard = self.active_fetcher.scoped_cancel(Arc::clone(&cancel_flag));
-
         // Resolve staged inputs BEFORE VRAM pressure planning so family-specific geometry
-        // estimators (e.g. Ideogram 4.6's snapped 32px-per-token reference geometry) can probe
-        // actual reference dimensions instead of falling back to output-dimension upper bounds.
-        if self.constructions.contains_key(&invoke.construction) {
+        // estimators can probe actual reference dimensions instead of falling back to output
+        // dimension upper bounds.
+        {
             let plugin_id = prepared_app.call.plugin_id;
             if let Err(err) = self.plugin_host.resolve_prepared_inputs(
                 plugin_id,
@@ -6582,14 +5910,15 @@ impl ExecutorSession {
                 &invoke.inputs,
             ) {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return match err {
+                let frame = match err {
                     ResolvePreparedError::NotStaged(staged_err) => {
-                        Ok(input_not_staged_invoke_frame(invoke.request_id, &staged_err, t0))
+                        input_not_staged_invoke_frame(invoke.request_id, &staged_err, t0)
                     }
                     ResolvePreparedError::TypeMismatch(detail) => {
-                        Ok(refusal("invoke", "invalid_request", &detail))
+                        refusal("invoke", "invalid_request", &detail)
                     }
                 };
+                return finish_frame(&mut sink, frame);
             }
             if let Some(geom) = prepared_app.call.geometry {
                 prepared_app.geometry = Some(geom);
@@ -6601,14 +5930,17 @@ impl ExecutorSession {
             let current_inc = self.worker_state.worker_incarnation();
             if current_inc > 1 && invoke.worker_incarnation < current_inc {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(refusal(
-                    "invoke",
-                    "stale_worker_incarnation",
-                    &format!(
-                        "stale worker_incarnation {} (worker is at incarnation {current_inc})",
-                        invoke.worker_incarnation
+                return finish_frame(
+                    &mut sink,
+                    refusal(
+                        "invoke",
+                        "stale_worker_incarnation",
+                        &format!(
+                            "stale worker_incarnation {} (worker is at incarnation {current_inc})",
+                            invoke.worker_incarnation
+                        ),
                     ),
-                ));
+                );
             }
             self.worker_state
                 .set_worker_incarnation(invoke.worker_incarnation);
@@ -6617,91 +5949,150 @@ impl ExecutorSession {
             self.worker_state.set_host_ram_credit_bytes(credit_bytes);
             self.vram_authority
                 .set_host_ram_budget_bytes(self.effective_host_ram_budget_bytes());
-            // Explicit zero credit trims ALL retained host-RAM runners (including incoming)
-            // so a warm worker cannot keep a prior non-zero host ceiling under zero grant (`S2`).
-            let exclude = (credit_bytes > 0).then_some(invoke.construction.as_str());
-            self.enforce_host_ram_budget_excluding(exclude);
-        }
-        if let Some(ref boot) = invoke.nccl_bootstrap {
-            let comm_id = boot.effective_comm_id();
-            if !self.worker_state.has_nccl_comm(comm_id) {
-                if let Err(err) = self.worker_state.init_nccl_comm_with_ranks(
-                    comm_id,
-                    boot.comm_generation,
-                    boot.gang_gpus.clone(),
-                    boot.rank as usize,
-                    boot.world_size as usize,
-                    boot.ordered_physical_ranks.clone(),
-                    &boot.unique_id_b64,
-                ) {
-                    let fail_evt = self.nccl_init_failed_frame(
-                        "init_nccl_comm",
-                        "nccl_init_failed",
-                        comm_id,
-                        boot.comm_generation,
-                        boot.gang_gpus.clone(),
-                        err.clone(),
-                    );
-                    let _ = write_frame(writer, &fail_evt);
-                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return Ok(refusal("invoke", "nccl_init_failed", &err));
-                }
+            if mode == ConcurrencyMode::Exclusive {
+                // Explicit zero credit trims ALL retained host-RAM runners (including incoming)
+                // so a warm worker cannot keep a prior non-zero host ceiling under zero grant (`S2`).
+                let exclude = (credit_bytes > 0).then_some(invoke.construction.as_str());
+                self.enforce_host_ram_budget_excluding(exclude);
             }
         }
-        let active_comm_key = resolve_invoke_comm_key(&invoke);
-        let active_comm_gen = invoke
-            .nccl_bootstrap
-            .as_ref()
-            .map_or(invoke.group_generation, |b| b.comm_generation);
-        let active_pg: Option<Arc<strassen::engine::ProcessGroup>> = if active_comm_key != 0 {
-            let Some(pg) = self.worker_state.process_group_for(active_comm_key) else {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(typed_invoke_refusal(
-                    invoke.request_id,
-                    "nccl_comm_missing",
-                    format!(
-                        "Option B multi-GPU invoke references missing or poisoned NCCL comm key {active_comm_key}"
-                    ),
-                    t0,
-                ));
-            };
-            if pg.world_size() > 1 {
-                let fam = self
-                    .constructions
-                    .get(&invoke.construction)
-                    .map(|c| c.family())
-                    .unwrap_or("");
-                if !self.supports_multi_gpu_target(fam, &invoke.entrypoint, pg.world_size()) {
+
+        let (active_comm_key, active_comm_gen, active_pg, resume_checkpoint_bytes, pause_checkpoint_path) =
+            if mode == ConcurrencyMode::Exclusive {
+                if let Some(ref boot) = invoke.nccl_bootstrap {
+                    let comm_id = boot.effective_comm_id();
+                    if !self.worker_state.has_nccl_comm(comm_id)
+                        && let Err(err) = self.worker_state.init_nccl_comm_with_ranks(
+                            comm_id,
+                            boot.comm_generation,
+                            boot.gang_gpus.clone(),
+                            boot.rank as usize,
+                            boot.world_size as usize,
+                            boot.ordered_physical_ranks.clone(),
+                            &boot.unique_id_b64,
+                        )
+                    {
+                        let fail_evt = self.nccl_init_failed_frame(
+                            "init_nccl_comm",
+                            "nccl_init_failed",
+                            comm_id,
+                            boot.comm_generation,
+                            boot.gang_gpus.clone(),
+                            err.clone(),
+                        );
+                        if let InvokeSink::Sync(ref mut writer) = sink {
+                            let _ = write_frame(&mut **writer, &fail_evt);
+                        }
+                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                        return finish_frame(&mut sink, refusal("invoke", "nccl_init_failed", &err));
+                    }
+                }
+                let comm_key = resolve_invoke_comm_key(&invoke);
+                let comm_gen = invoke
+                    .nccl_bootstrap
+                    .as_ref()
+                    .map_or(invoke.group_generation, |b| b.comm_generation);
+                let pg: Option<Arc<strassen::engine::ProcessGroup>> = if comm_key != 0 {
+                    let Some(pg) = self.worker_state.process_group_for(comm_key) else {
+                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                        return finish_frame(
+                            &mut sink,
+                            typed_invoke_refusal(
+                                invoke.request_id,
+                                "nccl_comm_missing",
+                                format!(
+                                    "Option B multi-GPU invoke references missing or poisoned NCCL comm key {comm_key}"
+                                ),
+                                t0,
+                            ),
+                        );
+                    };
+                    if pg.world_size() > 1 {
+                        let fam = self
+                            .constructions
+                            .get(&invoke.construction)
+                            .map(|c| c.family())
+                            .unwrap_or("");
+                        if !self.supports_multi_gpu_target(fam, &invoke.entrypoint, pg.world_size())
+                        {
+                            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                            return finish_frame(
+                                &mut sink,
+                                typed_invoke_refusal(
+                                    invoke.request_id,
+                                    "unsupported_multi_gpu",
+                                    format!(
+                                        "multi-GPU Ulysses degree {} is unsupported for {fam}/{}",
+                                        pg.world_size(),
+                                        invoke.entrypoint
+                                    ),
+                                    t0,
+                                ),
+                            );
+                        }
+                    }
+                    Some(pg)
+                } else if target_devs.len() > 1 {
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return Ok(typed_invoke_refusal(
-                        invoke.request_id,
-                        "unsupported_multi_gpu",
-                        format!(
-                            "multi-GPU Ulysses degree {} is unsupported for {fam}/{}",
-                            pg.world_size(),
-                            invoke.entrypoint
+                    return finish_frame(
+                        &mut sink,
+                        typed_invoke_refusal(
+                            invoke.request_id,
+                            "nccl_bootstrap_required",
+                            format!(
+                                "multi-GPU invoke on devices {target_devs:?} requires Option B nccl_bootstrap or group_generation"
+                            ),
+                            t0,
                         ),
-                        t0,
-                    ));
-                }
-            }
-            Some(pg)
-        } else if target_devs.len() > 1 {
-            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            return Ok(typed_invoke_refusal(
-                invoke.request_id,
-                "nccl_bootstrap_required",
-                format!(
-                    "multi-GPU invoke on devices {target_devs:?} requires Option B nccl_bootstrap or group_generation"
-                ),
-                t0,
-            ));
-        } else {
-            None
-        };
+                    );
+                } else {
+                    None
+                };
+
+                // Load optional step-boundary resume checkpoint once on rank 0 BEFORE VRAM eviction
+                // or kernel probing (`cr-497`); distributed followers receive it over NCCL.
+                let is_follower = pg
+                    .as_ref()
+                    .is_some_and(|p| p.is_distributed() && p.rank() > 0)
+                    || invoke
+                        .nccl_bootstrap
+                        .as_ref()
+                        .is_some_and(|b| b.world_size > 1 && b.rank > 0);
+                let resume_bytes: Option<Arc<[u8]>> = if !is_follower {
+                    if let Some(ref ckpt_path) = invoke.resume_checkpoint {
+                        match fs::read(ckpt_path) {
+                            Ok(bytes) => Some(Arc::from(bytes)),
+                            Err(err) => {
+                                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                                return finish_frame(
+                                    &mut sink,
+                                    typed_invoke_refusal(
+                                        invoke.request_id,
+                                        "invalid_resume_checkpoint",
+                                        format!(
+                                            "failed to read resume checkpoint {}: {err}",
+                                            ckpt_path.display()
+                                        ),
+                                        t0,
+                                    ),
+                                );
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let pause_path = (!is_follower && !invoke.spool.as_os_str().is_empty())
+                    .then(|| invoke.spool.join("step_checkpoint.bin"));
+                (comm_key, comm_gen, pg, resume_bytes, pause_path)
+            } else {
+                (0, 0, None, None, None)
+            };
 
         // Ensure every participating GPU has its own immutable physical capacity, hardware UUID,
-        // and software cap registered before Stage-2 admission and VRAM reservation (`cr-415`).
+        // and software cap registered before live admission and VRAM reservation (`cr-415`).
         self.ensure_external_vram_donor_registered();
         for &dev in &target_devs {
             let phys_vram = self.query_device_physical_total_mem(dev).unwrap_or(0);
@@ -6710,34 +6101,51 @@ impl ExecutorSession {
             ctx.set_software_vram_cap(self.vram_cap_bytes);
         }
 
-        // Cancel and drain any in-flight background prewarm (including partial GPU H2D uploads)
-        // before admission, live free VRAM queries, or filling `invoke.construction`, keeping
-        // completed slabs live until this `on_invoke` exits (including on early admission refusal).
-        self.prewarm.prepare_for_invoke(&invoke.construction);
-        let _prewarm_release_guard = PrewarmInvokeReleaseGuard {
-            prewarm: Arc::clone(&self.prewarm),
-            construction: invoke.construction.clone(),
-        };
+        // For exclusive invokes, cancel/drain any in-flight background prewarm before admission.
+        let _prewarm_release_guard = (mode == ConcurrencyMode::Exclusive).then(|| {
+            self.prewarm.prepare_for_invoke(&invoke.construction);
+            PrewarmInvokeReleaseGuard {
+                prewarm: Arc::clone(&self.prewarm),
+                construction: invoke.construction.clone(),
+            }
+        });
 
-        // Live non-zero invoke admission using `strassen::exec::HardwareBudget` + `varena` live
-        // device capacity + non-zero weight/working-set floors (refusing genuinely impossible
-        // floors upfront while admitting feasible requests optimistically for hybrid OOM-catch
-        // step-down — zero `DryRun`).
         let quant_policy = strassen::adapter::QuantPolicy::auto();
-        let (effective_profile, effective_attention_backend) = (prepared_app.call.profile, prepared_app.call.attention_backend);
-        let effective_vram_budget = target_devs.iter().filter_map(|&d| self.vram_authority.device(d))
-            .map(|ctx| ctx.snapshot().effective_capacity_bytes).filter(|&b| b > 0).min().unwrap_or(self.vram_budget_bytes);
+        let (effective_profile, effective_attention_backend) = (
+            prepared_app.call.profile,
+            prepared_app.call.attention_backend,
+        );
+        let effective_vram_budget = target_devs
+            .iter()
+            .filter_map(|&d| self.vram_authority.device(d))
+            .map(|ctx| ctx.snapshot().effective_capacity_bytes)
+            .filter(|&b| b > 0)
+            .min()
+            .unwrap_or(self.vram_budget_bytes);
 
         let construction_meta = |this: &Self| {
-            this.constructions.get(&invoke.construction)
-                .map(|c| (c.variant_name(), c.block_count(), c.default_peak_vram_bytes()))
+            this.constructions
+                .get(&invoke.construction)
+                .map(|c| {
+                    (
+                        c.variant_name(),
+                        c.block_count(),
+                        c.default_peak_vram_bytes(),
+                    )
+                })
                 .unwrap_or_else(|| (invoke.construction.clone(), 0, 0))
         };
+        let already_active_multiplexed = mode == ConcurrencyMode::Multiplexed
+            && self
+                .constructions
+                .get(&invoke.construction)
+                .is_some_and(|c| c.warm_runner.is_leased());
         let incoming_warm_runner = self
             .constructions
             .get(&invoke.construction)
             .map(|c| Arc::clone(&c.warm_runner));
-        let admitted_regime_and_guard = if !target_devs.is_empty() {
+
+        let admitted_regime_and_guard = if !target_devs.is_empty() && !already_active_multiplexed {
             let steps = prepared_app
                 .call
                 .features
@@ -6782,10 +6190,10 @@ impl ExecutorSession {
                         per_gpu_floors.push((dev, decision.min_floor_bytes));
                         decisions.push(decision);
                     }
-                    Err(refusal) => {
+                    Err(refusal_err) => {
                         let (variant_name, block_count, peak) = construction_meta(self);
                         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                        let (code, msg, extra_fields) = match refusal {
+                        let (code, msg, extra_fields) = match refusal_err {
                             LiveAdmissionRefusal::UnknownDeviceCapacity { gpu_id } => (
                                 "unknown_device_capacity",
                                 format!("unknown device VRAM capacity on gpu={gpu_id}"),
@@ -6828,27 +6236,31 @@ impl ExecutorSession {
                                 }),
                             ),
                         };
-                        return Ok(Frame {
-                            reply: "invoke".into(),
-                            ok: true,
-                            request_id: invoke.request_id,
-                            quiescent: true,
-                            outcome: Some(Outcome {
-                                terminal: "refused".into(),
-                                origin: "runtime".into(),
-                                code: code.into(),
-                                message: msg,
-                                traceback: String::new(),
-                            }),
-                            metrics: Some(Metrics {
-                                handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
-                                peak_vram_bytes: Some(peak as i64),
-                                gpu_count: Some(target_devs.len().max(1) as u32),
-                                ..Default::default()
-                            }),
-                            fields: extra_fields,
-                            ..Frame::default()
-                        });
+                        return finish_frame(
+                            &mut sink,
+                            Frame {
+                                reply: "invoke".into(),
+                                ok: true,
+                                request_id: invoke.request_id,
+                                quiescent: true,
+                                outcome: Some(Outcome {
+                                    terminal: "refused".into(),
+                                    origin: "runtime".into(),
+                                    code: code.into(),
+                                    message: msg,
+                                    traceback: String::new(),
+                                    paused_checkpoint: None,
+                                }),
+                                metrics: Some(Metrics {
+                                    handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                                    peak_vram_bytes: Some(peak as i64),
+                                    gpu_count: Some(target_devs.len().max(1) as u32),
+                                    ..Default::default()
+                                }),
+                                fields: extra_fields,
+                                ..Frame::default()
+                            },
+                        );
                     }
                 }
             }
@@ -6862,37 +6274,41 @@ impl ExecutorSession {
                     let (variant_name, block_count, peak) = construction_meta(self);
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                     let available_bytes = insuff.needed_bytes.saturating_sub(insuff.shortfall_bytes);
-                    return Ok(Frame {
-                        reply: "invoke".into(),
-                        ok: true,
-                        request_id: invoke.request_id,
-                        quiescent: true,
-                        outcome: Some(Outcome {
-                            terminal: "refused".into(),
-                            origin: "runtime".into(),
-                            code: "device_out_of_memory".into(),
-                            message: format!(
-                                "insufficient VRAM on gpu={}: required {} B > available {} B (shortfall {} B)",
-                                insuff.gpu_id, insuff.needed_bytes, available_bytes, insuff.shortfall_bytes
-                            ),
-                            traceback: String::new(),
-                        }),
-                        metrics: Some(Metrics {
-                            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
-                            peak_vram_bytes: Some(peak as i64),
-                            gpu_count: Some(target_devs.len().max(1) as u32),
-                            ..Default::default()
-                        }),
-                        fields: json!({
-                            "variant": variant_name,
-                            "block_count": block_count,
-                            "gpu_id": insuff.gpu_id,
-                            "required_bytes": insuff.needed_bytes,
-                            "available_bytes": available_bytes,
-                            "shortfall_bytes": insuff.shortfall_bytes,
-                        }),
-                        ..Frame::default()
-                    });
+                    return finish_frame(
+                        &mut sink,
+                        Frame {
+                            reply: "invoke".into(),
+                            ok: true,
+                            request_id: invoke.request_id,
+                            quiescent: true,
+                            outcome: Some(Outcome {
+                                terminal: "refused".into(),
+                                origin: "runtime".into(),
+                                code: "device_out_of_memory".into(),
+                                message: format!(
+                                    "insufficient VRAM on gpu={}: required {} B > available {} B (shortfall {} B)",
+                                    insuff.gpu_id, insuff.needed_bytes, available_bytes, insuff.shortfall_bytes
+                                ),
+                                traceback: String::new(),
+                                paused_checkpoint: None,
+                            }),
+                            metrics: Some(Metrics {
+                                handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                                peak_vram_bytes: Some(peak as i64),
+                                gpu_count: Some(target_devs.len().max(1) as u32),
+                                ..Default::default()
+                            }),
+                            fields: json!({
+                                "variant": variant_name,
+                                "block_count": block_count,
+                                "gpu_id": insuff.gpu_id,
+                                "required_bytes": insuff.needed_bytes,
+                                "available_bytes": available_bytes,
+                                "shortfall_bytes": insuff.shortfall_bytes,
+                            }),
+                            ..Frame::default()
+                        },
+                    );
                 }
             };
             let primary_decision = decisions
@@ -6923,13 +6339,7 @@ impl ExecutorSession {
         } else {
             None
         };
-        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-        let _gang_vram_guard = admitted_regime_and_guard;
 
-        let _stage_step_clock_guard = StageStepClockGuard(invoke.request_id.clone());
-        // Uniformly relieve GPU VRAM pressure across ALL GPU sizes (24 GB, 32 GB, 80 GB, 141 GB,
-        // 192 GB) using `GpuMemoryAuthority` and the selected `varena::ExecutionRegime` vs. live
-        // `cuMemGetInfo_v2` free VRAM — zero magic thresholds.
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         struct UpcomingRegionOrderGuard {
             devices: Vec<i32>,
@@ -6945,7 +6355,7 @@ impl ExecutorSession {
             }
         }
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        let (_gang_vram_guard, _upcoming_region_order_guard, _active_model_leases) =
+        let (gang_vram_guard, _upcoming_region_order_guard) =
             if let Some((
                 admitted_regime,
                 admitted_activation_bytes,
@@ -6964,12 +6374,15 @@ impl ExecutorSession {
                         .is_some_and(|te| !te.servable)
                 {
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return Ok(typed_invoke_refusal(
-                        invoke.request_id,
-                        LlmUnavailable::CODE,
-                        LlmUnavailable.to_string(),
-                        t0,
-                    ));
+                    return finish_frame(
+                        &mut sink,
+                        typed_invoke_refusal(
+                            invoke.request_id,
+                            LlmUnavailable::CODE,
+                            LlmUnavailable.to_string(),
+                            t0,
+                        ),
+                    );
                 }
                 if let Err(err) = self.relieve_vram_pressure_for_invoke(
                     &invoke.construction,
@@ -7011,50 +6424,41 @@ impl ExecutorSession {
                         }
                         self.poison_cuda_context_for(&target_devs, &reason);
                     }
-                    return Ok(frame);
+                    return finish_frame(&mut sink, frame);
                 }
-                let leases: Vec<_> = target_devs
-                    .iter()
-                    .map(|&d| {
-                        let phys_vram = self.query_device_physical_total_mem(d).unwrap_or(0);
-                        let ctx = self.vram_authority.get_or_create_device(d, phys_vram);
-                        ctx.set_software_vram_cap(self.vram_cap_bytes);
-                        ctx.acquire_model_lease(&invoke.construction)
-                    })
-                    .collect();
-                (
-                    Some(gang_guard),
-                    Some(UpcomingRegionOrderGuard {
+                let order_guard = (mode == ConcurrencyMode::Exclusive).then(|| {
+                    UpcomingRegionOrderGuard {
                         devices: target_devs.clone(),
-                    }),
-                    leases,
-                )
+                    }
+                });
+                (Some(gang_guard), order_guard)
             } else {
-                (None, None, Vec::new())
+                (None, None)
             };
-        let output_schema = {
-            let loaded_ref = self
-                .constructions
-                .get(&invoke.construction)
-                .expect("construction presence checked above");
-            Self::resolve_output_schema_for(
-                loaded_ref
-                    .package_interface
-                    .as_ref()
-                    .or(self.package_interface.as_ref()),
-                &invoke.entrypoint,
-            )
-        };
-        let vram_cap_bytes = self.vram_cap_bytes;
-        let sidecar_override = self.config.sidecar_path.clone();
-        let target_arch = self.config.target_arch;
-        let target_arch_explicit = self.config.target_arch_explicit;
-        let mut result: io::Result<Frame> = (|| {
+        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+        let gang_vram_guard = admitted_regime_and_guard.map(|(_, _, _, _, g)| g);
+
+        let active_model_leases: Vec<_> = target_devs
+            .iter()
+            .map(|&d| {
+                let phys_vram = self.query_device_physical_total_mem(d).unwrap_or(0);
+                let ctx = self.vram_authority.get_or_create_device(d, phys_vram);
+                ctx.set_software_vram_cap(self.vram_cap_bytes);
+                ctx.acquire_model_lease(&invoke.construction)
+            })
+            .collect();
+
         let loaded = self
             .constructions
-            .get_mut(&invoke.construction)
+            .get(&invoke.construction)
             .expect("construction presence checked above");
-
+        let output_schema = Self::resolve_output_schema_for(
+            loaded
+                .package_interface
+                .as_ref()
+                .or(self.package_interface.as_ref()),
+            &invoke.entrypoint,
+        );
         let family = loaded.family();
         let variant_name = loaded.variant_name();
         let block_count = loaded.block_count();
@@ -7076,10 +6480,7 @@ impl ExecutorSession {
             ))),
             ..te.binding.clone()
         });
-
-        // Unified Strassen v1 `PluginHost` invoke dispatch (`cr-406`, `cr-410` Wave 5):
-        // shares one host-owned lease, cancel/error policy, and spool custody path.
-        let (plugin_call, mut adjustments, active_variant_override) = (
+        let (plugin_call, adjustments, active_variant_override) = (
             prepared_app.call,
             prepared_app.adjustments,
             prepared_app.variant_name,
@@ -7088,74 +6489,33 @@ impl ExecutorSession {
             active_variant_override.unwrap_or_else(|| variant_name.clone());
         let (device_ordinal, sidecar_path) = match probe_plugin_device(
             loaded,
+            &invoke.entrypoint,
             &devices,
-            target_arch,
-            target_arch_explicit,
-            sidecar_override.as_deref(),
+            self.config.target_arch,
+            self.config.target_arch_explicit,
+            self.config.sidecar_path.as_deref(),
         ) {
             Ok(pair) => pair,
             Err(err) => {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return invoke_error_to_frame(
+                let frame = invoke_error_to_frame(
                     err,
                     invoke.request_id,
                     &effective_variant_name,
                     block_count,
                     verified_peak_vram,
                     t0,
-                );
+                )?;
+                return finish_frame(&mut sink, frame);
             }
         };
-        let unbound_slots: BTreeSet<String> = invoke.unbound.keys().cloned().collect();
-        let slots_view: Vec<(&str, Arc<Checkpoint>)> = loaded
-            .slots
-            .iter()
-            .map(|(k, s)| (k.as_str(), Arc::clone(&s.checkpoint)))
-            .collect();
-        let slot_components: BTreeMap<&str, Option<&str>> = loaded
-            .slots
-            .iter()
-            .map(|(k, s)| (k.as_str(), s.component.as_deref()))
-            .collect();
-        let slot_store_paths: BTreeMap<&str, Option<&Path>> = loaded
-            .slots
-            .iter()
-            .map(|(k, s)| (k.as_str(), s.store_path.as_deref()))
-            .collect();
-        let binding = AppBinding {
-            family,
-            variant_name: &variant_name,
-            primary_checkpoint: Arc::clone(&loaded.primary_checkpoint),
-            primary_component: Some(loaded.model.component_name()),
-            vae_checkpoint: loaded.vae_checkpoint.clone(),
-            vae_explicit: loaded.vae_explicit,
-            audio_vae_checkpoint: loaded.audio_vae_checkpoint.clone(),
-            vocoder_checkpoint: loaded.vocoder_checkpoint.clone(),
-            connectors_checkpoint: loaded.connectors_checkpoint.clone(),
-            latent_upsampler_checkpoint: loaded.latent_upsampler_checkpoint.clone(),
-            pdd8_checkpoint: loaded.pdd8_checkpoint.clone(),
-            regenerate_lora_checkpoint: loaded.regenerate_lora_checkpoint.clone(),
-            flash_vsr_checkpoint: loaded.flash_vsr_checkpoint.clone(),
-            text_connector_checkpoint: loaded.text_connector_checkpoint.clone(),
-            slots: slots_view,
-            slot_components,
-            slot_store_paths,
-            unbound_slots,
-            invoke_unbound: &invoke.unbound,
-            tokenizer: loaded.tokenizer.clone(),
-            tokenizer_2: loaded.tokenizer_2.clone(),
-            store_root: loaded.store_root.as_deref(),
-            invoke_sources: &invoke.sources,
-            invoke_store: invoke.store.as_deref(),
-            object_fetcher: Some(Arc::clone(&self.active_fetcher) as Arc<dyn ObjectFetcher>),
-        };
-        let load_ctx = LoadCtx {
-            device: device_ordinal,
-            vram_budget_bytes: effective_vram_budget,
-            vram_cap_bytes,
-            sidecar_path: &sidecar_path,
-            quant_policy: quant_policy.clone(),
-        };
+
+        let authority_scope = derive_authority_scope(
+            invoke_project_scope.as_deref(),
+            invoke.scope_id,
+            &invoke.actor,
+        );
+        let vram_cap_bytes = self.vram_cap_bytes;
         let policies = RunPolicies {
             device: device_ordinal,
             vram_budget_bytes: effective_vram_budget,
@@ -7163,171 +6523,141 @@ impl ExecutorSession {
             sidecar_path: sidecar_path.clone(),
             profile: effective_profile,
             attention_backend: effective_attention_backend,
-            quant_policy,
+            quant_policy: quant_policy.clone(),
         };
-        let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
-        struct NcclInvokeGuard {
-            worker_state: Arc<WorkerState>,
-            comm_key: u64,
-            comm_generation: u64,
-            pg: Arc<strassen::engine::ProcessGroup>,
-            succeeded: bool,
-        }
-        impl Drop for NcclInvokeGuard {
-            fn drop(&mut self) {
-                if !self.succeeded {
-                    let _ = self.worker_state.abort_nccl_comm_by_id(
-                        self.comm_key,
-                        self.comm_generation,
-                        "invoke_error_or_cancel",
-                    );
-                }
-                self.pg.clear_workspaces();
-            }
-        }
-        let mut nccl_guard = active_pg.as_ref().map(|pg| NcclInvokeGuard {
+        let exec = PreparedPluginExecution {
+            invoke,
+            t0,
+            family,
+            variant_name,
+            effective_variant_name,
+            block_count,
+            verified_peak_vram,
+            devices,
+            target_devs: target_devs.clone(),
+            device_ordinal,
+            effective_vram_budget,
+            vram_cap_bytes,
+            sidecar_path,
+            primary_checkpoint: Arc::clone(&loaded.primary_checkpoint),
+            primary_component: Some(loaded.model.component_name().to_owned()),
+            owned_slots: loaded.snapshot_bound_slots(),
+            store_root: loaded.store_root.clone(),
+            warm_runner: Arc::clone(&loaded.warm_runner),
+            plugin_host: Arc::clone(&self.plugin_host),
+            plugin_call,
+            adjustments,
+            output_schema,
+            cancel_flag: Arc::clone(&cancel_flag),
+            cancelled_ids: Arc::clone(&self.cancelled_ids),
+            active_fetcher: Arc::clone(&self.active_fetcher),
             worker_state: Arc::clone(&self.worker_state),
-            comm_key: active_comm_key,
-            comm_generation: active_comm_gen,
-            pg: Arc::clone(pg),
-            succeeded: false,
-        });
-        let authority_scope = derive_authority_scope(
-            invoke_project_scope.as_deref(),
-            invoke.scope_id,
-            &invoke.actor,
-        );
-        let mut run_ctx = RunCtx::new(
-            &invoke.request_id,
-            Arc::clone(&cancel_flag),
-            writer,
+            authority_scope,
             policies,
-        )
-        .with_target_devices(&target_devs)
-        .with_scratch_base(work_base)
-        .with_authority_scope(authority_scope)
-        .with_te_binding(te_binding.as_ref());
-        if let Some(ref pg) = active_pg {
-            run_ctx = run_ctx.with_process_group(Arc::clone(pg));
-        }
-        if let Some(ref dispatcher) = self.child_dispatcher {
-            run_ctx = run_ctx.with_child_dispatcher(Arc::clone(dispatcher));
-            if let Some(permit) = dispatcher.wait_permit() {
-                run_ctx = run_ctx.with_wait_permit(permit);
-            }
-        }
-        let plugin_id = plugin_call.plugin_id;
-        let app_res = self
-            .plugin_host
-            .execute_prepared(
-                plugin_id,
-                &binding,
-                &loaded.warm_runner,
-                plugin_call,
-                &load_ctx,
-                &mut run_ctx,
-            )
-            .map_err(map_strassen_invoke_err);
-        // Reacquire any lazily-suspended GPU grant (e.g. parent returned immediately after
-        // cancelling a child upon receiving its first event) before completing `invoke`.
-        let reacquire_res = self
-            .child_dispatcher
-            .as_ref()
-            .and_then(|d| d.wait_permit())
-            .map_or(Ok(()), |p| p.ensure_device_ready());
-        adjustments.extend(run_ctx.take_warnings());
-        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-        let app_res = match (app_res, reacquire_res) {
-            (Ok(out), Err(err)) if !out.is_cancelled() => Err(InvokeError::Categorized {
-                code: "gpu_reacquire_failed",
-                message: err.to_string(),
-            }),
-            (res, _) => res,
+            quant_policy,
+            te_binding,
+            active_pg,
+            active_comm_key,
+            active_comm_gen,
+            resume_checkpoint_bytes,
+            pause_checkpoint_path,
+            child_dispatcher: self.child_dispatcher.clone(),
+            mode,
         };
-        let app_out = match app_res {
-            Ok(out) => out,
-            Err(err) => {
-                drop(nccl_guard);
-                return invoke_error_to_frame(
-                    err,
-                    invoke.request_id,
-                    &effective_variant_name,
-                    block_count,
-                    verified_peak_vram,
-                    t0,
+
+        match sink {
+            InvokeSink::Sync(writer) => {
+                let _gang_vram_guard = gang_vram_guard;
+                let _active_model_leases = active_model_leases;
+                let _cancel_flag_guard =
+                    CancelFlagGuard::new(Arc::clone(&self.cancelled_ids), req_id.clone());
+                let _model_need_cancel_guard =
+                    self.active_fetcher.scoped_cancel(Arc::clone(&cancel_flag));
+                let _stage_step_clock_guard = StageStepClockGuard(req_id);
+                let mut frame = run_prepared_plugin_invoke(exec, writer);
+                if frame.poisoned.is_empty()
+                    && (!frame.ok
+                        || !frame.quiescent
+                        || frame.outcome.as_ref().is_none_or(|o| {
+                            !matches!(o.terminal.as_str(), "succeeded" | "paused")
+                        }))
+                    && let Some(reason) = self.check_cuda_context_health(&target_devs, false)
+                {
+                    frame.quiescent = false;
+                    frame.poisoned = reason.clone();
+                    if let Some(ref mut outcome) = frame.outcome {
+                        outcome.code = CUDA_CONTEXT_POISONED_CODE.into();
+                    }
+                }
+                if !frame.poisoned.is_empty() {
+                    self.poison_cuda_context_for(&target_devs, &frame.poisoned);
+                }
+                Ok(Some(frame))
+            }
+            InvokeSink::Async(async_sink) => {
+                let invoke_lease_guard = self
+                    .worker_state
+                    .acquire_invoke_leases(&req_id, &exec.invoke.store_leases);
+                let active_guard = ActiveLlmTaskGuard::enter(Arc::clone(&self.active_llm_tasks));
+                let report_dev = first_device_ordinal(&self.devices).unwrap_or(0);
+                let places = self.places.clone();
+                let thread_name = format!(
+                    "cozy-mux-inv-{}",
+                    req_id.chars().take(16).collect::<String>()
                 );
+                let thread_req_id = req_id.clone();
+                let thread_sink = Arc::clone(&async_sink);
+                let worker_state = Arc::clone(&self.worker_state);
+                let cancelled_ids = Arc::clone(&self.cancelled_ids);
+                let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
+                    let held = (gang_vram_guard, active_model_leases, invoke_lease_guard);
+                    let _cancel_flag_guard =
+                        CancelFlagGuard::new(Arc::clone(&cancelled_ids), thread_req_id);
+                    let mut sink_writer = FrameSinkWriter(Arc::clone(&thread_sink));
+                    // Its first output follows the load: what the model holds is reported before it.
+                    let mut output = BeforeFirstWrite {
+                        inner: FrameSinkWriter(Arc::clone(&thread_sink)),
+                        before: Some(|| {
+                            ActiveYieldRegistry::emit_residency_to_sink(
+                                &worker_state,
+                                report_dev,
+                                &places,
+                                &thread_sink,
+                                false,
+                            );
+                        }),
+                    };
+                    let frame = run_prepared_plugin_invoke(exec, &mut output);
+                    // Whoever waits for the last answer to end finds its memory free to take.
+                    drop(held);
+                    active_guard.finish(|last| {
+                        // A poisoned worker's reply says so itself.
+                        if frame.poisoned.is_empty() {
+                            ActiveYieldRegistry::emit_residency_to_sink(
+                                &worker_state,
+                                report_dev,
+                                &places,
+                                &thread_sink,
+                                last,
+                            );
+                        }
+                        let _ = write_frame(&mut sink_writer, &frame);
+                    });
+                });
+                if let Err(err) = spawn_res {
+                    clear_cancel_flag(&self.cancelled_ids, &req_id);
+                    let mut w = FrameSinkWriter(async_sink);
+                    let mut f = refusal(
+                        "invoke",
+                        "thread_spawn_failed",
+                        &format!("failed to spawn multiplexed invoke thread: {err}"),
+                    );
+                    f.request_id = req_id;
+                    write_frame(&mut w, &f)?;
+                }
+                Ok(None)
             }
-        };
-        if app_out.is_cancelled() {
-            drop(nccl_guard);
-            return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
         }
-        if let Some(ref mut g) = nccl_guard {
-            g.succeeded = true;
-        }
-        drop(nccl_guard);
-        if let AppOutputs::FollowerCompleted { peak_vram_bytes } = app_out {
-            let peak_vram = peak_vram_bytes;
-            return Ok(attach_frame_adjustments(
-                Frame {
-                    reply: "invoke".into(),
-                    ok: true,
-                    request_id: invoke.request_id,
-                    quiescent: true,
-                    outcome: Some(Outcome {
-                        terminal: "succeeded".into(),
-                        origin: String::new(),
-                        code: String::new(),
-                        message: String::new(),
-                        traceback: String::new(),
-                    }),
-                    metrics: Some(Metrics {
-                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
-                        peak_vram_bytes: Some(peak_vram as i64),
-                        gpu_count: Some(u32::from(!devices.is_empty())),
-                        ..Default::default()
-                    }),
-                    ..Frame::default()
-                },
-                &adjustments,
-            ));
-        }
-        // Stored checkpoint bytes are a capacity estimate. Streamed weights
-        // need never reside simultaneously, so the estimate cannot lower-bound usage.
-        let peak_vram = app_out.peak_vram_bytes();
-        Ok(attach_frame_adjustments(
-            finalize_spool_result(
-                write_plugin_spool_outputs(
-                    &invoke,
-                    &output_schema,
-                    &effective_variant_name,
-                    &app_out,
-                ),
-                &invoke,
-                peak_vram,
-                !devices.is_empty(),
-                t0,
-            ),
-            &adjustments,
-        ))
-        })();
-        if let Ok(ref mut frame) = result
-            && let Some(reason) = frame_cuda_poisoned_reason(frame).or_else(|| {
-                (!frame.ok || !frame.quiescent || frame.outcome.as_ref().is_none_or(|o| o.terminal != "succeeded"))
-                    .then(|| self.check_cuda_context_health(&target_devs, false))
-                    .flatten()
-            })
-        {
-            frame.quiescent = false;
-            if frame.poisoned.is_empty() {
-                frame.poisoned = reason.clone();
-            }
-            if let Some(ref mut outcome) = frame.outcome {
-                outcome.code = CUDA_CONTEXT_POISONED_CODE.into();
-            }
-            self.poison_cuda_context_for(&target_devs, &reason);
-        }
-        result
     }
 
     #[cfg(test)]
@@ -7528,16 +6858,442 @@ impl ExecutorSession {
 
 }
 
-fn collect_construction_pinned_owners<'a>(name: &'a str, loaded: &'a LoadedConstruction, out: &mut Vec<&'a str>) {
+enum InvokeSink<'a, W: Write + Send> {
+    Sync(&'a mut W),
+    Async(Arc<dyn FrameSink>),
+}
+
+struct PreparedPluginExecution {
+    invoke: executor_api::Invoke,
+    t0: Instant,
+    family: &'static str,
+    variant_name: String,
+    effective_variant_name: String,
+    block_count: usize,
+    verified_peak_vram: u64,
+    devices: String,
+    target_devs: Vec<i32>,
+    device_ordinal: i32,
+    effective_vram_budget: u64,
+    vram_cap_bytes: Option<u64>,
+    sidecar_path: PathBuf,
+    primary_checkpoint: Arc<Checkpoint>,
+    primary_component: Option<String>,
+    owned_slots: Vec<OwnedBoundSlot>,
+    store_root: Option<PathBuf>,
+    warm_runner: Arc<ConstructionWarmCache>,
+    plugin_host: Arc<crate::plugin_host::PluginHost>,
+    plugin_call: crate::plugin_host::PreparedPluginCall,
+    adjustments: Vec<Value>,
+    output_schema: OutputSchema,
+    cancel_flag: Arc<AtomicBool>,
+    cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    active_fetcher: Arc<SwappableObjectFetcher>,
+    worker_state: Arc<WorkerState>,
+    authority_scope: Option<String>,
+    policies: RunPolicies,
+    quant_policy: strassen::adapter::QuantPolicy,
+    te_binding: Option<TeBinding>,
+    active_pg: Option<Arc<strassen::engine::ProcessGroup>>,
+    active_comm_key: u64,
+    active_comm_gen: u64,
+    resume_checkpoint_bytes: Option<Arc<[u8]>>,
+    pause_checkpoint_path: Option<PathBuf>,
+    child_dispatcher: Option<Arc<dyn strassen::author::ChildDispatcher>>,
+    mode: ConcurrencyMode,
+}
+
+fn run_prepared_plugin_invoke(
+    exec: PreparedPluginExecution,
+    writer: &mut (dyn Write + Send),
+) -> Frame {
+    let PreparedPluginExecution {
+        invoke,
+        t0,
+        family,
+        variant_name,
+        effective_variant_name,
+        block_count,
+        verified_peak_vram,
+        devices,
+        target_devs,
+        device_ordinal,
+        effective_vram_budget,
+        vram_cap_bytes,
+        sidecar_path,
+        primary_checkpoint,
+        primary_component,
+        owned_slots,
+        store_root,
+        warm_runner,
+        plugin_host,
+        plugin_call,
+        mut adjustments,
+        output_schema,
+        cancel_flag,
+        cancelled_ids,
+        active_fetcher,
+        worker_state,
+        authority_scope,
+        policies,
+        quant_policy,
+        te_binding,
+        active_pg,
+        active_comm_key,
+        active_comm_gen,
+        resume_checkpoint_bytes,
+        pause_checkpoint_path,
+        child_dispatcher,
+        mode,
+    } = exec;
+
+    let req_id = invoke.request_id.clone();
+    let unbound_slots: BTreeSet<String> = invoke.unbound.keys().cloned().collect();
+    let slots_view: Vec<BoundSlot<'_>> = owned_slots.iter().map(OwnedBoundSlot::as_bound).collect();
+    let binding = AppBinding {
+        family,
+        variant_name: &variant_name,
+        primary_checkpoint,
+        primary_component: primary_component.as_deref(),
+        slots: slots_view,
+        unbound_slots,
+        invoke_unbound: &invoke.unbound,
+        store_root: store_root.as_deref(),
+        invoke_sources: &invoke.sources,
+        invoke_store: invoke.store.as_deref(),
+        object_fetcher: Some(active_fetcher as Arc<dyn ObjectFetcher>),
+    };
+    let load_ctx = LoadCtx {
+        device: device_ordinal,
+        vram_budget_bytes: effective_vram_budget,
+        vram_cap_bytes,
+        sidecar_path: &sidecar_path,
+        quant_policy,
+    };
+    let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
+    struct NcclInvokeGuard {
+        worker_state: Arc<WorkerState>,
+        comm_key: u64,
+        comm_generation: u64,
+        pg: Arc<strassen::engine::ProcessGroup>,
+        succeeded: bool,
+    }
+    impl Drop for NcclInvokeGuard {
+        fn drop(&mut self) {
+            if !self.succeeded {
+                let _ = self.worker_state.abort_nccl_comm_by_id(
+                    self.comm_key,
+                    self.comm_generation,
+                    "invoke_error_or_cancel",
+                );
+            }
+            self.pg.clear_workspaces();
+        }
+    }
+    let mut nccl_guard = active_pg.as_ref().map(|pg| NcclInvokeGuard {
+        worker_state: Arc::clone(&worker_state),
+        comm_key: active_comm_key,
+        comm_generation: active_comm_gen,
+        pg: Arc::clone(pg),
+        succeeded: false,
+    });
+    let mut run_ctx = RunCtx::new(&invoke.request_id, Arc::clone(&cancel_flag), writer, policies)
+        .with_target_devices(&target_devs)
+        .with_scratch_base(work_base)
+        .with_authority_scope(authority_scope)
+        .with_resume_checkpoint(resume_checkpoint_bytes)
+        .with_pause_checkpoint_path(pause_checkpoint_path)
+        .with_te_binding(te_binding.as_ref());
+    if let Some(ref pg) = active_pg {
+        run_ctx = run_ctx.with_process_group(Arc::clone(pg));
+    }
+    if let Some(ref dispatcher) = child_dispatcher {
+        run_ctx = run_ctx.with_child_dispatcher(Arc::clone(dispatcher));
+        if let Some(permit) = dispatcher.wait_permit() {
+            run_ctx = run_ctx.with_wait_permit(permit);
+        }
+    }
+    let plugin_id = plugin_call.plugin_id;
+    let app_res = plugin_host
+        .execute_prepared(
+            plugin_id,
+            &binding,
+            &warm_runner,
+            plugin_call,
+            &load_ctx,
+            &mut run_ctx,
+        )
+        .map_err(map_strassen_invoke_err);
+    // Reacquire any lazily-suspended GPU grant (e.g. parent returned immediately after
+    // cancelling a child upon receiving its first event) before completing `invoke`.
+    let reacquire_res = child_dispatcher
+        .as_ref()
+        .and_then(|d| d.wait_permit())
+        .map_or(Ok(()), |p| p.ensure_device_ready());
+    adjustments.extend(run_ctx.take_warnings());
+    drop(run_ctx);
+    clear_cancel_flag(&cancelled_ids, &req_id);
+    let app_res = match (app_res, reacquire_res) {
+        (Ok(out), Err(err)) if !out.is_cancelled() => Err(InvokeError::Categorized {
+            code: "gpu_reacquire_failed",
+            message: err.to_string(),
+        }),
+        (res, _) => res,
+    };
+
+    let mut frame = match app_res {
+        Ok(app_out) if app_out.is_cancelled() => {
+            drop(nccl_guard);
+            cancelled_invoke_frame(&req_id, t0)
+        }
+        Ok(AppOutputs::Paused {
+            checkpoint_path,
+            next_step,
+            total_steps,
+            peak_vram_bytes,
+        }) => {
+            if let Some(ref mut g) = nccl_guard {
+                g.succeeded = true;
+            }
+            drop(nccl_guard);
+            let peak = if mode == ConcurrencyMode::Multiplexed {
+                peak_vram_bytes.max(verified_peak_vram)
+            } else {
+                peak_vram_bytes
+            };
+            attach_frame_adjustments(
+                paused_invoke_frame(
+                    &req_id,
+                    checkpoint_path,
+                    next_step,
+                    total_steps,
+                    peak,
+                    !devices.is_empty(),
+                    t0,
+                ),
+                &adjustments,
+            )
+        }
+        Ok(AppOutputs::FollowerCompleted { peak_vram_bytes }) => {
+            if let Some(ref mut g) = nccl_guard {
+                g.succeeded = true;
+            }
+            drop(nccl_guard);
+            attach_frame_adjustments(
+                Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id: req_id.clone(),
+                    quiescent: true,
+                    outcome: Some(Outcome {
+                        terminal: "succeeded".into(),
+                        origin: String::new(),
+                        code: String::new(),
+                        message: String::new(),
+                        traceback: String::new(),
+                        paused_checkpoint: None,
+                    }),
+                    metrics: Some(Metrics {
+                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                        peak_vram_bytes: Some(peak_vram_bytes as i64),
+                        gpu_count: Some(u32::from(!devices.is_empty())),
+                        ..Default::default()
+                    }),
+                    ..Frame::default()
+                },
+                &adjustments,
+            )
+        }
+        Ok(app_out) => {
+            if let Some(ref mut g) = nccl_guard {
+                g.succeeded = true;
+            }
+            drop(nccl_guard);
+            let peak_vram = if mode == ConcurrencyMode::Multiplexed {
+                app_out.peak_vram_bytes().max(verified_peak_vram)
+            } else {
+                app_out.peak_vram_bytes()
+            };
+            attach_frame_adjustments(
+                finalize_spool_result(
+                    write_plugin_spool_outputs(
+                        &invoke,
+                        &output_schema,
+                        &effective_variant_name,
+                        &app_out,
+                    ),
+                    &invoke,
+                    peak_vram,
+                    !devices.is_empty(),
+                    t0,
+                ),
+                &adjustments,
+            )
+        }
+        Err(err) => {
+            drop(nccl_guard);
+            invoke_error_to_frame(
+                err,
+                req_id.clone(),
+                &effective_variant_name,
+                block_count,
+                verified_peak_vram,
+                t0,
+            )
+            .unwrap_or_else(|e| refusal("invoke", "internal_error", &e.to_string()))
+        }
+    };
+    if frame.request_id.is_empty() {
+        frame.request_id = req_id;
+    }
+    if let Some(reason) = frame_cuda_poisoned_reason(&frame) {
+        frame.quiescent = false;
+        if frame.poisoned.is_empty() {
+            frame.poisoned = reason.clone();
+        }
+        if let Some(ref mut outcome) = frame.outcome {
+            outcome.code = CUDA_CONTEXT_POISONED_CODE.into();
+        }
+        worker_state.mark_devices_cuda_poisoned(&target_devs, &reason);
+    }
+    frame
+}
+
+fn is_weights_only_slot_in_interface(package_interface: Option<&Value>, slot_name: &str) -> bool {
+    let Some(iface) = package_interface else {
+        return false;
+    };
+    let entrypoints: Vec<&Value> = api::interface::entrypoints(iface).collect();
+    if entrypoints.is_empty() {
+        return false;
+    }
+    let is_qualified = slot_name.contains('.');
+    let target_leaf = slot_leaf_name(slot_name);
+    if is_qualified {
+        return entrypoints.iter().any(|ep| {
+            ep.get("models")
+                .and_then(Value::as_array)
+                .is_some_and(|models| {
+                    models.iter().any(|m| {
+                        m.get("weights").and_then(Value::as_bool) == Some(true)
+                            && m.get("path").and_then(Value::as_str) == Some(slot_name)
+                    })
+                })
+        });
+    }
+    let mut saw_weights = false;
+    let mut saw_non_weights = false;
+    for ep in entrypoints {
+        let Some(models) = ep.get("models").and_then(Value::as_array) else {
+            continue;
+        };
+        for m in models {
+            if m.get("path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| slot_leaf_name(path) == target_leaf)
+            {
+                if m.get("weights").and_then(Value::as_bool) == Some(true) {
+                    saw_weights = true;
+                } else {
+                    saw_non_weights = true;
+                }
+            }
+        }
+    }
+    saw_weights && !saw_non_weights
+}
+
+fn classify_slot_role(
+    slot_name: &str,
+    ck: &Checkpoint,
+    is_primary: bool,
+    is_llm_app: bool,
+    package_interface: Option<&Value>,
+) -> SlotRole {
+    if is_primary {
+        return SlotRole::Primary;
+    }
+    let leaf = slot_leaf_name(slot_name)
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    if !is_llm_app && matches!(leaf.as_str(), "text_encoder" | "text_encoder_2" | "llm" | "clip") {
+        return SlotRole::TextEncoder;
+    }
+    let is_hot_swap_adapter = matches!(
+        leaf.as_str(),
+        "lora" | "turbo_lora" | "pdd8" | "turbo" | "restore" | "adapter"
+    ) || leaf.starts_with("lora_")
+        || leaf.ends_with("_lora")
+        || leaf.contains("_lora_")
+        || leaf.ends_with("_adapter")
+        || ck.header().component("fl2va_turbo").is_some()
+        || ck.header().component("ref2va_turbo").is_some()
+        || ck.header().component("fl2va_regenerate").is_some();
+    if is_hot_swap_adapter {
+        return SlotRole::Adapter { hot_swap: true };
+    }
+    if is_optional_companion_slot(slot_name)
+        || is_weights_only_slot_in_interface(package_interface, slot_name)
+    {
+        return SlotRole::OnDemand;
+    }
+    SlotRole::Companion
+}
+
+fn resolve_construction_spec_and_caps(
+    registry: &PluginRegistry,
+    application: &str,
+    family: &str,
+    package_interface: Option<&Value>,
+) -> (Option<&'static ModelSpec>, EntrypointCapabilities) {
+    let app_trimmed = application.trim();
+    let spec = (!app_trimmed.is_empty())
+        .then(|| {
+            registry
+                .packages()
+                .into_iter()
+                .find(|s| s.application.eq_ignore_ascii_case(app_trimmed))
+        })
+        .flatten()
+        .or_else(|| {
+            package_interface
+                .and_then(|doc| doc.get("package").and_then(Value::as_str))
+                .and_then(|pkg| registry.resolve(pkg).map(|p| p.spec()))
+        })
+        .or_else(|| {
+            (!app_trimmed.is_empty())
+                .then(|| cozy_model_catalog::find_spec_by_application(app_trimmed))
+                .flatten()
+        })
+        .or_else(|| {
+            package_interface
+                .and_then(|doc| doc.get("package").and_then(Value::as_str))
+                .and_then(cozy_model_catalog::find_spec)
+        })
+        .or_else(|| {
+            cozy_model_catalog::ALL_SPECS
+                .iter()
+                .copied()
+                .find(|s| s.family_name() == family)
+        });
+    let caps = spec.map(|s| s.capabilities).unwrap_or_else(|| {
+        if family == "llm" {
+            EntrypointCapabilities::MULTIPLEXED_LLM
+        } else {
+            EntrypointCapabilities::DEFAULT
+        }
+    });
+    (spec, caps)
+}
+
+fn collect_construction_pinned_owners<'a>(
+    name: &'a str,
+    loaded: &'a LoadedConstruction,
+    out: &mut Vec<&'a str>,
+) {
     out.push(name);
     out.push(loaded.primary_checkpoint.id().sha256.as_str());
-    for opt_ck in [
-        &loaded.vae_checkpoint, &loaded.audio_vae_checkpoint, &loaded.pdd8_checkpoint,
-        &loaded.regenerate_lora_checkpoint, &loaded.connectors_checkpoint, &loaded.text_connector_checkpoint,
-        &loaded.flash_vsr_checkpoint, &loaded.latent_upsampler_checkpoint, &loaded.vocoder_checkpoint,
-    ].into_iter().flatten() {
-        out.push(opt_ck.id().sha256.as_str());
-    }
     for slot in loaded.slots.values() {
         out.push(slot.checkpoint.id().sha256.as_str());
     }
@@ -7698,6 +7454,9 @@ impl std::fmt::Display for InvokeError {
     }
 }
 
+/// How `AuthorError::ContextLengthExceeded` begins: a conversation longer than its model reads.
+const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
+
 fn map_strassen_invoke_err(err: Error) -> InvokeError {
     // Reserve `InvokeError::Io` strictly for outer IPC socket writer failures so clients always
     // receive an explicit error frame instead of raw EOF when an internal call hits an I/O error.
@@ -7739,6 +7498,16 @@ fn map_strassen_invoke_err(err: Error) -> InvokeError {
             InvokeError::Categorized {
                 code: executor_api::INPUT_NOT_STAGED_CODE,
                 message: msg.clone(),
+            }
+        }
+        Error::Config(ref msg) if msg.starts_with(CONTEXT_LENGTH_EXCEEDED) => {
+            InvokeError::Categorized {
+                code: CONTEXT_LENGTH_EXCEEDED,
+                message: format!(
+                    "{}. Start a new one.",
+                    msg.trim_start_matches(CONTEXT_LENGTH_EXCEEDED)
+                        .trim_start_matches(": ")
+                ),
             }
         }
         other => {
@@ -7796,6 +7565,7 @@ fn invoke_error_to_frame(
                 code: "cuda_kernels_unavailable".into(),
                 message: detail,
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             metrics: Some(Metrics {
                 handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -7808,7 +7578,8 @@ fn invoke_error_to_frame(
             if code == LlmUnavailable::CODE {
                 return Ok(typed_invoke_refusal(request_id, code, message, t0));
             }
-            if code == executor_api::INPUT_NOT_STAGED_CODE {
+            // The request's own doing, said in its words alone.
+            if matches!(code, executor_api::INPUT_NOT_STAGED_CODE | CONTEXT_LENGTH_EXCEEDED) {
                 return Ok(Frame {
                     reply: "invoke".into(),
                     ok: true,
@@ -7820,6 +7591,7 @@ fn invoke_error_to_frame(
                         code: code.into(),
                         message,
                         traceback: String::new(),
+                        paused_checkpoint: None,
                     }),
                     metrics: Some(Metrics {
                         handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -7846,6 +7618,7 @@ fn invoke_error_to_frame(
                     code: code.into(),
                     message: formatted,
                     traceback: String::new(),
+                    paused_checkpoint: None,
                 }),
                 metrics: Some(Metrics {
                     handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -7878,6 +7651,7 @@ fn invoke_error_to_frame(
                     code: code.into(),
                     message: formatted,
                     traceback: String::new(),
+                    paused_checkpoint: None,
                 }),
                 metrics: Some(Metrics {
                     handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -7915,6 +7689,7 @@ fn finalize_spool_result(
                 code: String::new(),
                 message: String::new(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             result_ref: Some(result_ref),
             outputs,
@@ -7938,6 +7713,7 @@ fn finalize_spool_result(
                 code: "output_write_failed".into(),
                 message: err.to_string(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             metrics: Some(Metrics {
                 handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -8413,16 +8189,6 @@ pub(crate) fn estimate_reference_tokens(width: u32, height: u32, ref_image_count
 /// models). Unresolved references prior to `Invoke` staging fall back to snapping
 /// `(output_width, output_height)` at 32 px stride. Total is clamped to
 /// `IDEOGRAM46_MAX_REFERENCE_TOKENS`.
-/// Whether a model family's GPU runner uses VMM weight paging and can cleanly demote GPU weights
-/// to warm host RAM (`Map(Level::Ram)`) without stranding non-VMM GPU buffers.
-///
-/// Utility runners (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`) drop to `Cold` on demotion
-/// rather than staging host-RAM demotion snapshots.
-#[cfg_attr(any(feature = "cuda", feature = "metal"), allow(dead_code))]
-fn family_supports_host_ram_demotion(family: &str) -> bool {
-    !matches!(family, "bi-ref-net" | "upscale-dat2" | "face-identity")
-}
-
 /// Minimum GPU driver/context overhead subtracted from `total_vram_bytes` when capping demanded
 /// free headroom so streaming models on tight GPUs never demand `>= total_vram_bytes`.
 #[cfg_attr(
@@ -8585,7 +8351,7 @@ fn construction_target_devices(
 #[cfg(all(feature = "metal", not(feature = "cuda")))]
 fn unsupported_on_metal_err(family: &str) -> InvokeError {
     InvokeError::ExecutionFailed(format!(
-        "model family `{family}` is not yet enabled on the Metal backend (supported: sdxl, flux-2)"
+        "model family `{family}` does not declare Metal backend support"
     ))
 }
 
@@ -9401,8 +9167,61 @@ fn write_spool_file_checked(path: &Path, bytes: &[u8]) -> io::Result<()> {
     ))
 }
 
-/// Write PNG/WebP artifact files into `<spool>/image-{i}` and the canonical `result.canonical`
-/// document, returning `(ResultRef, Vec<Output>)` matching TensorD's exact wire & custody rules.
+/// Emit canonical result JSON (`cl-1495`): always inlines `< 4 MiB` payloads on `ResultRef`
+/// so Engine reads directly from memory, and skips writing `result.canonical` to disk when
+/// `spool` is empty (zero-spool child fast path).
+///
+/// When `spool` is empty (`inline_only` mode), canonical JSON `>= 4 MiB` (up to `MAX_FRAME / 4`)
+/// is still inlined directly on `ResultRef` rather than omitting `inline_json` without a backing
+/// `result.canonical` file on disk; anything larger or non-UTF-8 returns an explicit error.
+fn emit_result_doc(spool: &Path, doc_bytes: &[u8]) -> io::Result<ResultRef> {
+    let digest = format!("sha256:{}", hex_digest(doc_bytes));
+    if !spool.as_os_str().is_empty() {
+        validate_spool_dir(spool)?;
+        write_spool_file_checked(&spool.join(RESULT_DOCUMENT), doc_bytes)?;
+        return Ok(ResultRef::from_canonical_bytes(digest, doc_bytes));
+    }
+    let result_ref = ResultRef::from_canonical_bytes(digest.clone(), doc_bytes);
+    if result_ref.inline_json.is_some() {
+        return Ok(result_ref);
+    }
+    const INLINE_ONLY_MAX_JSON_BYTES: usize = MAX_FRAME / 4;
+    if doc_bytes.len() > INLINE_ONLY_MAX_JSON_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "inline-only canonical result ({} bytes) exceeds maximum inline frame cap ({INLINE_ONLY_MAX_JSON_BYTES} bytes) without a spool directory",
+                doc_bytes.len()
+            ),
+        ));
+    }
+    let inline_json = std::str::from_utf8(doc_bytes).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("inline-only canonical result is not valid UTF-8: {err}"),
+        )
+    })?;
+    Ok(ResultRef {
+        digest,
+        length: doc_bytes.len() as u64,
+        inline_json: Some(inline_json.to_owned()),
+    })
+}
+
+/// Emit one output artifact (`cl-1495`): inlines base64 on the frame when `spool` is empty and
+/// `bytes.len() < INLINE_RESULT_MAX_BYTES`, else writes checked bytes into `spool/<filename>`.
+fn emit_output_bytes(spool: &Path, filename: &str, bytes: &[u8]) -> io::Result<Option<String>> {
+    if spool.as_os_str().is_empty() && bytes.len() < executor_api::INLINE_RESULT_MAX_BYTES {
+        use base64::Engine as _;
+        return Ok(Some(base64::engine::general_purpose::STANDARD.encode(bytes)));
+    }
+    validate_spool_dir(spool)?;
+    write_spool_file_checked(&spool.join(filename), bytes)?;
+    Ok(None)
+}
+
+/// Write PNG/WebP artifact files into `<spool>/image-{i}` (or inline `< 4 MiB` when spool-less)
+/// and the canonical `result.canonical` document, returning `(ResultRef, Vec<Output>)`.
 #[allow(clippy::too_many_arguments)]
 fn write_invoke_outputs_with_format(
     invoke: &executor_api::Invoke,
@@ -9417,7 +9236,9 @@ fn write_invoke_outputs_with_format(
     references: &[crate::media_io::BoundReference],
     extra_doc_fields: &BTreeMap<String, Value>,
 ) -> io::Result<(ResultRef, Vec<Output>)> {
-    validate_spool_dir(&invoke.spool)?;
+    if !invoke.spool.as_os_str().is_empty() {
+        validate_spool_dir(&invoke.spool)?;
+    }
     let media_type = format.media_type();
 
     let mut total_bytes = 0u64;
@@ -9440,8 +9261,7 @@ fn write_invoke_outputs_with_format(
         // Exact TensorD spool naming convention (`crates/tensord/src/device_executor.rs::spool_name`):
         // `attempt:<request_id>/image/<idx>` -> `<spool>/image-<idx>`.
         let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
-        let spool_file = invoke.spool.join(format!("image-{idx}"));
-        write_spool_file_checked(&spool_file, &img.png_bytes)?;
+        let inline_bytes_b64 = emit_output_bytes(&invoke.spool, &format!("image-{idx}"), &img.png_bytes)?;
 
         let png_digest = format!("sha256:{}", hex_digest(&img.png_bytes));
         outputs.push(Output {
@@ -9450,6 +9270,8 @@ fn write_invoke_outputs_with_format(
             kind: "image".into(),
             media_type: media_type.into(),
             size_bytes: Some(size_bytes),
+            inline_bytes_b64,
+            blob_id: String::new(),
         });
         asset_objects.push(json!({
             "asset_ref": asset_ref,
@@ -9494,13 +9316,7 @@ fn write_invoke_outputs_with_format(
 
     let doc_bytes = serde_json::to_vec(&Value::Object(doc))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let doc_path = invoke.spool.join(RESULT_DOCUMENT);
-    write_spool_file_checked(&doc_path, &doc_bytes)?;
-
-    let result_ref = ResultRef {
-        digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-        length: doc_bytes.len() as u64,
-    };
+    let result_ref = emit_result_doc(&invoke.spool, &doc_bytes)?;
     Ok((result_ref, outputs))
 }
 
@@ -9508,6 +9324,7 @@ fn write_invoke_outputs_with_format(
 #[allow(unused_variables)]
 fn probe_plugin_device(
     loaded: &LoadedConstruction,
+    entrypoint: &str,
     devices: &str,
     target_arch: SmArch,
     target_arch_explicit: bool,
@@ -9525,7 +9342,10 @@ fn probe_plugin_device(
     }
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
     {
-        if matches!(loaded.family(), "flux2" | "sdxl" | "llm") {
+        if loaded
+            .capabilities_for(entrypoint)
+            .supports_backend(AcceleratorBackend::Metal)
+        {
             Ok(probe_metal_runtime_ready(sidecar_override))
         } else {
             Err(unsupported_on_metal_err(loaded.family()))
@@ -9557,7 +9377,9 @@ fn write_plugin_spool_outputs(
             extra_doc_fields,
             ..
         } => {
-            validate_spool_dir(&invoke.spool)?;
+            if !invoke.spool.as_os_str().is_empty() {
+                validate_spool_dir(&invoke.spool)?;
+            }
             let size_bytes = bytes.len() as u64;
             if invoke.max_output_bytes > 0 && size_bytes > invoke.max_output_bytes {
                 return Err(io::Error::new(
@@ -9569,7 +9391,7 @@ fn write_plugin_spool_outputs(
                 ));
             }
             let asset_ref = format!("attempt:{}/image/0", invoke.request_id);
-            write_spool_file_checked(&invoke.spool.join("image-0"), bytes)?;
+            let inline_bytes_b64 = emit_output_bytes(&invoke.spool, "image-0", bytes)?;
             let digest = format!("sha256:{}", hex_digest(bytes));
             let outputs = vec![Output {
                 output_id: "image".into(),
@@ -9577,6 +9399,8 @@ fn write_plugin_spool_outputs(
                 kind: "image".into(),
                 media_type: (*media_type).into(),
                 size_bytes: Some(size_bytes),
+                inline_bytes_b64,
+                blob_id: String::new(),
             }];
             let mut doc = serde_json::Map::new();
             doc.insert(
@@ -9601,11 +9425,7 @@ fn write_plugin_spool_outputs(
             }
             let doc_bytes = serde_json::to_vec(&Value::Object(doc))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-            let result_ref = ResultRef {
-                digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-                length: doc_bytes.len() as u64,
-            };
+            let result_ref = emit_result_doc(&invoke.spool, &doc_bytes)?;
             Ok((result_ref, outputs))
         }
         AppOutputs::ImageCollection {
@@ -9614,7 +9434,9 @@ fn write_plugin_spool_outputs(
             extra_doc_fields,
             ..
         } => {
-            validate_spool_dir(&invoke.spool)?;
+            if !invoke.spool.as_os_str().is_empty() {
+                validate_spool_dir(&invoke.spool)?;
+            }
             let mut total_bytes = 0u64;
             let mut outputs = Vec::with_capacity(images.len());
             let mut asset_objects = Vec::with_capacity(images.len());
@@ -9631,7 +9453,7 @@ fn write_plugin_spool_outputs(
                     ));
                 }
                 let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
-                write_spool_file_checked(&invoke.spool.join(format!("image-{idx}")), &item.bytes)?;
+                let inline_bytes_b64 = emit_output_bytes(&invoke.spool, &format!("image-{idx}"), &item.bytes)?;
                 let digest = format!("sha256:{}", hex_digest(&item.bytes));
                 outputs.push(Output {
                     output_id: format!("images[{idx}]"),
@@ -9639,6 +9461,8 @@ fn write_plugin_spool_outputs(
                     kind: "image".into(),
                     media_type: (*media_type).into(),
                     size_bytes: Some(size_bytes),
+                    inline_bytes_b64,
+                    blob_id: String::new(),
                 });
                 let mut item_doc = serde_json::Map::new();
                 item_doc.insert("asset_ref".into(), json!(asset_ref));
@@ -9661,11 +9485,7 @@ fn write_plugin_spool_outputs(
             }
             let doc_bytes = serde_json::to_vec(&Value::Object(doc))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-            let result_ref = ResultRef {
-                digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-                length: doc_bytes.len() as u64,
-            };
+            let result_ref = emit_result_doc(&invoke.spool, &doc_bytes)?;
             Ok((result_ref, outputs))
         }
         AppOutputs::GeneratedImages {
@@ -9704,7 +9524,9 @@ fn write_plugin_spool_outputs(
             extra_doc_fields,
             ..
         } => {
-            validate_spool_dir(&invoke.spool)?;
+            if !invoke.spool.as_os_str().is_empty() {
+                validate_spool_dir(&invoke.spool)?;
+            }
             let video_size_bytes = bytes.len() as u64;
             let total_bytes = sidecars
                 .iter()
@@ -9719,7 +9541,7 @@ fn write_plugin_spool_outputs(
                 ));
             }
             let asset_ref = format!("attempt:{}/video/0", invoke.request_id);
-            write_spool_file_checked(&invoke.spool.join("video-0"), bytes)?;
+            let video_inline_b64 = emit_output_bytes(&invoke.spool, "video-0", bytes)?;
             let digest = format!("sha256:{}", hex_digest(bytes));
             let mut outputs = Vec::with_capacity(1 + sidecars.len());
             outputs.push(Output {
@@ -9728,6 +9550,8 @@ fn write_plugin_spool_outputs(
                 kind: "video".into(),
                 media_type: (*media_type).into(),
                 size_bytes: Some(video_size_bytes),
+                inline_bytes_b64: video_inline_b64,
+                blob_id: String::new(),
             });
             let mut video_obj = serde_json::Map::new();
             video_obj.insert("asset_ref".into(), json!(asset_ref));
@@ -9748,8 +9572,9 @@ fn write_plugin_spool_outputs(
                     "attempt:{}/{}/{}",
                     invoke.request_id, sidecar.kind, sidecar.ref_name
                 );
-                write_spool_file_checked(
-                    &invoke.spool.join(&sidecar.spool_filename),
+                let sc_inline_b64 = emit_output_bytes(
+                    &invoke.spool,
+                    &sidecar.spool_filename,
                     &sidecar.bytes,
                 )?;
                 let sc_digest = format!("sha256:{}", hex_digest(&sidecar.bytes));
@@ -9759,6 +9584,8 @@ fn write_plugin_spool_outputs(
                     kind: sidecar.kind.clone(),
                     media_type: sidecar.media_type.clone(),
                     size_bytes: Some(sc_size),
+                    inline_bytes_b64: sc_inline_b64,
+                    blob_id: String::new(),
                 });
                 let mut sc_doc = serde_json::Map::new();
                 sc_doc.insert("asset_ref".into(), json!(sc_ref));
@@ -9780,11 +9607,7 @@ fn write_plugin_spool_outputs(
             }
             let doc_bytes = serde_json::to_vec(&Value::Object(doc))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-            let result_ref = ResultRef {
-                digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-                length: doc_bytes.len() as u64,
-            };
+            let result_ref = emit_result_doc(&invoke.spool, &doc_bytes)?;
             Ok((result_ref, outputs))
         }
         AppOutputs::Text { text, extra_doc_fields, .. } => {
@@ -9794,19 +9617,18 @@ fn write_plugin_spool_outputs(
             write_text_spool_doc(&invoke.spool, "texts", json!(texts), extra_doc_fields)
         }
         AppOutputs::Json { document, .. } => {
-            validate_spool_dir(&invoke.spool)?;
             let doc_bytes = serde_json::to_vec(document)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-            let result_ref = ResultRef {
-                digest: format!("sha256:{}", hex_digest(&doc_bytes)),
-                length: doc_bytes.len() as u64,
-            };
+            let result_ref = emit_result_doc(&invoke.spool, &doc_bytes)?;
             Ok((result_ref, Vec::new()))
         }
         AppOutputs::Cancelled { .. } => Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "cannot spool cancelled plugin output",
+        )),
+        AppOutputs::Paused { .. } => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "cannot spool paused plugin output",
         )),
         AppOutputs::FollowerCompleted { .. } => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -9837,6 +9659,7 @@ fn typed_invoke_refusal(request_id: String, code: &str, message: String, t0: Ins
             code: code.into(),
             message,
             traceback: String::new(),
+            paused_checkpoint: None,
         }),
         metrics: Some(Metrics {
             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -9866,9 +9689,47 @@ fn cancelled_invoke_frame(request_id: &str, t0: Instant) -> Frame {
             code: "canceled".into(),
             message: "canceled cleanly".into(),
             traceback: String::new(),
+            paused_checkpoint: None,
         }),
         metrics: Some(Metrics {
             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+            ..Default::default()
+        }),
+        ..Frame::default()
+    }
+}
+
+fn paused_invoke_frame(
+    request_id: &str,
+    checkpoint_path: Option<PathBuf>,
+    next_step: u32,
+    total_steps: u32,
+    peak_vram_bytes: u64,
+    has_gpu: bool,
+    t0: Instant,
+) -> Frame {
+    Frame {
+        reply: "invoke".into(),
+        ok: true,
+        request_id: request_id.to_owned(),
+        quiescent: true,
+        outcome: Some(Outcome {
+            terminal: "paused".into(),
+            origin: String::new(),
+            code: String::new(),
+            message: String::new(),
+            traceback: String::new(),
+            paused_checkpoint: checkpoint_path.map(|path| PausedCheckpoint {
+                path,
+                next_step,
+                total_steps,
+                blob_id: String::new(),
+            }),
+        }),
+        metrics: Some(Metrics {
+            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+            peak_vram_bytes: Some(peak_vram_bytes as i64),
+            gpu_count: Some(u32::from(has_gpu)),
             ..Default::default()
         }),
         ..Frame::default()
@@ -9932,122 +9793,323 @@ impl Drop for CancelFlagGuard {
     }
 }
 
-enum BuiltinIpcError {
-    Guest(String),
-    Io(io::Error),
-}
-
-enum RecvAnswerError {
-    Cancelled,
-    Disconnected,
-}
-
-fn send_child_cancel<W: Write>(
-    request_seq: &AtomicU64,
-    call_index: u64,
-    writer: &mut W,
-) -> std::result::Result<(), io::Error> {
-    let cseq = request_seq.fetch_add(1, Ordering::Relaxed);
-    write_frame(
-        &mut *writer,
-        &json!({
-            "event": "request",
-            "seq": cseq,
-            "kind": "child_cancel",
-            "call_index": call_index,
-        }),
-    )
-}
-
-/// Resolve a `call-builtin` target strictly against this runtime's registered built-in
-/// packages (`describe::default_registry()`).
-///
-/// Accepts `<package>/<function>`, `<org>/<package>/<function>`, or `<module>:<export>`,
-/// rejecting any non-builtin, unmigrated, or internal callable so a `.wasm` guest can never
-/// escape the built-in Strassen/LLM registry or invoke arbitrary/self targets.
-pub fn resolve_builtin_target(target: &str) -> std::result::Result<(String, String), String> {
-    let trimmed = target.trim();
-    if trimmed.is_empty() {
-        return Err("call-builtin target must not be empty".into());
-    }
-    let registry = crate::describe::default_registry();
-    if let Some((module, export)) = trimmed.split_once(':') {
-        if module.is_empty() || export.is_empty() {
-            return Err(format!(
-                "invalid call-builtin target {target:?}; expected `<module>:<export>`"
-            ));
-        }
-        for pkg in &registry.packages {
-            for entry in api::interface::entrypoints(&pkg.interface) {
-                if api::interface::internal(entry) {
-                    continue;
-                }
-                if api::interface::callable(entry) == Some((module, export)) {
-                    return Ok((module.to_owned(), export.to_owned()));
-                }
+fn author_err_to_host_err(err: strassen::author::AuthorError) -> HostError {
+    match err {
+        strassen::author::AuthorError::Cancelled
+        | strassen::author::AuthorError::ChildCancelled { .. } => HostError::cancelled(),
+        strassen::author::AuthorError::ChildDispatch { code, detail } => {
+            if code == "workflow_timeout" {
+                HostError::timed_out()
+            } else {
+                HostError::new(code, detail, false)
             }
         }
-        return Err(format!(
-            "builtin_not_found: {target:?} does not match any public built-in Strassen/LLM callable"
-        ));
+        strassen::author::AuthorError::ChildSerialization(detail) => {
+            HostError::invalid_input(detail)
+        }
+        strassen::author::AuthorError::ResourceExhausted(detail) => {
+            HostError::new("resource_exhausted", detail, true)
+        }
+        other => HostError::new("call_failed", other.to_string(), false),
     }
-    let parts: Vec<&str> = trimmed.split('/').filter(|p| !p.is_empty()).collect();
-    let (pkg, func) = match parts.as_slice() {
-        [pkg, func] => (format!("_/{pkg}"), *func),
-        [org, pkg, func] => (format!("{org}/{pkg}"), *func),
-        _ => {
-            return Err(format!(
-                "invalid call-builtin target {target:?}; expected `<package>/<function>` or `<org>/<package>/<function>`"
-            ));
-        }
-    };
-    let Some(entry) = registry.find(&pkg) else {
-        return Err(format!(
-            "builtin_not_found: {target:?} does not match any installed built-in Strassen/LLM package"
-        ));
-    };
-    for func_entry in api::interface::entrypoints(&entry.interface) {
-        if api::interface::internal(func_entry) {
-            continue;
-        }
-        if api::interface::name(func_entry) == Some(func)
-            && let Some((module, export)) = api::interface::callable(func_entry)
-        {
-            return Ok((module.to_owned(), export.to_owned()));
-        }
-    }
-    Err(format!(
-        "builtin_entrypoint_not_found: {target:?} does not match any public entrypoint of {pkg}"
-    ))
 }
 
-fn recv_answer_for_seq(
-    rx: &mpsc::Receiver<Answer>,
-    expected_seq: u64,
+struct WasmGrantBytesSlice(strassen::author::ChildGrantBytes);
+impl AsRef<[u8]> for WasmGrantBytesSlice {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+fn child_byte_grants_to_wasm(
+    byte_grants: Vec<strassen::author::ChildByteGrant>,
+) -> std::result::Result<Vec<GrantedInput>, String> {
+    let mut out = Vec::new();
+    for g in byte_grants {
+        let granted_bytes = if let Some(shared) = g.bytes {
+            Some(GrantedBytes::from_shared(WasmGrantBytesSlice(shared)))
+        } else if !g.local.is_empty() {
+            let bytes = fs::read(&g.local).map_err(|e| {
+                format!(
+                    "byte_grant_read_failed: grant {} ({}): {e}",
+                    g.output_id, g.digest
+                )
+            })?;
+            Some(GrantedBytes::from_vec(bytes))
+        } else {
+            None
+        };
+        if let Some(bytes) = granted_bytes {
+            if !g.digest.is_empty() {
+                out.push(GrantedInput {
+                    handle: g.digest.clone(),
+                    bytes: bytes.clone(),
+                });
+            }
+            if !g.blob_id.is_empty() && g.blob_id != g.digest {
+                out.push(GrantedInput {
+                    handle: g.blob_id.clone(),
+                    bytes: bytes.clone(),
+                });
+            }
+            if !g.output_id.is_empty()
+                && g.output_id != g.digest
+                && g.output_id != g.blob_id
+            {
+                out.push(GrantedInput {
+                    handle: g.output_id,
+                    bytes,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn await_pending_child(
+    pending: &mut strassen::author::PendingChild,
     cancel_flag: &AtomicBool,
     deadline: Option<Instant>,
-) -> std::result::Result<Answer, RecvAnswerError> {
-    loop {
-        if cancel_flag.load(Ordering::Acquire)
-            || deadline.is_some_and(|dl| Instant::now() >= dl)
-        {
-            return Err(RecvAnswerError::Cancelled);
+) -> strassen::author::AuthorResult<String> {
+    struct Notify {
+        ready: Mutex<bool>,
+        cv: Condvar,
+    }
+    impl std::task::Wake for Notify {
+        fn wake(self: Arc<Self>) {
+            *self.ready.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.cv.notify_one();
         }
-        let timeout = match deadline {
+        fn wake_by_ref(self: &Arc<Self>) {
+            *self.ready.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.cv.notify_one();
+        }
+    }
+
+    let notify = Arc::new(Notify {
+        ready: Mutex::new(false),
+        cv: Condvar::new(),
+    });
+    let waker = std::task::Waker::from(Arc::clone(&notify));
+    let mut cx = std::task::Context::from_waker(&waker);
+
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            pending.cancel();
+            return Err(strassen::author::AuthorError::Cancelled);
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            pending.cancel();
+            return Err(strassen::author::AuthorError::ChildDispatch {
+                code: "workflow_timeout".into(),
+                detail: "child call exceeded invocation deadline".into(),
+            });
+        }
+        *notify.ready.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        if let std::task::Poll::Ready(outcome) = pending.poll_outcome(&mut cx) {
+            return outcome;
+        }
+        let wait_dur = match deadline {
             Some(dl) => dl
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(25)),
             None => Duration::from_millis(25),
         };
-        match rx.recv_timeout(timeout) {
-            Ok(ans) if ans.seq == expected_seq => return Ok(ans),
-            Ok(_) => continue,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(RecvAnswerError::Disconnected);
+        let guard = notify.ready.lock().unwrap_or_else(|e| e.into_inner());
+        if !*guard {
+            let _ = notify.cv.wait_timeout(guard, wait_dur);
+        }
+    }
+}
+
+fn canonical_pkg_or_builtin(raw: &str) -> String {
+    let norm = api::registry::normalize_package(raw);
+    api::builtins::find(&norm)
+        .map(|b| b.package.to_owned())
+        .unwrap_or(norm)
+}
+
+fn parse_schema_hash_u64(raw: &str) -> Option<u64> {
+    let norm = api::registry::normalize_schema_hash(raw)?;
+    u64::from_str_radix(&norm, 16).ok().filter(|&h| h != 0)
+}
+
+fn lookup_pinned_call_schema_hash(
+    package_interface: Option<&Value>,
+    caller_entrypoint: &str,
+    canonical_pkg: Option<&str>,
+    export: &str,
+) -> Option<u64> {
+    let iface = package_interface?;
+    let want_pkg = canonical_pkg?;
+    let caller_ep = caller_entrypoint.trim();
+    if caller_ep.is_empty() {
+        return None;
+    }
+    let entry = api::interface::entrypoint(iface, caller_ep)?;
+    let calls = entry.get("calls").and_then(Value::as_array)?;
+    for call in calls {
+        let Some(pkg) = call.get("package").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(func) = call.get("function").and_then(Value::as_str) else {
+            continue;
+        };
+        if func == export
+            && canonical_pkg_or_builtin(pkg) == want_pkg
+            && let Some(hash) = call
+                .get("schema_hash")
+                .and_then(Value::as_str)
+                .and_then(parse_schema_hash_u64)
+        {
+            return Some(hash);
+        }
+    }
+    None
+}
+
+/// Parse a `.wasm` guest child call target (`<package>/<function>`, `<org>/<package>/<function>`,
+/// or `<module>:<export>`) into `(module, export, schema_hash)` without refusing non-builtins
+/// (`cl-1497`).
+///
+/// Looks up authorized `Start.call_interfaces` (and built-in module/alias normalizations from
+/// `describe::default_registry()`), scoping any caller-pinned `calls[].schema_hash` strictly to
+/// `caller_entrypoint`, and forwarding any syntactically valid `.wasm` or built-in target
+/// uniformly to Engine for authoritative resolution, allowlist, cycle, depth, actor, and strict
+/// `schema_hash` enforcement.
+pub fn parse_child_call_target(
+    target: &str,
+    call_interfaces: &[executor_api::CallInterface],
+    package_interface: Option<&Value>,
+    caller_entrypoint: &str,
+) -> std::result::Result<(String, String, u64), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b == 0)
+    {
+        return Err("child call target must be a non-empty identifier without whitespace".into());
+    }
+
+    let valid_segment = |seg: &str| {
+        !seg.is_empty() && seg != "." && seg != ".." && !seg.contains('\\')
+    };
+
+    let (parsed_module, parsed_pkg, export) = if let Some((module, export)) = trimmed.split_once(':')
+    {
+        if module.is_empty()
+            || export.is_empty()
+            || export.contains(':')
+            || export.contains('/')
+            || !valid_segment(export)
+            || !module.split('/').all(valid_segment)
+        {
+            return Err(format!(
+                "invalid child call target {target:?}; expected `<module>:<export>`"
+            ));
+        }
+        let pkg = module
+            .contains('/')
+            .then(|| canonical_pkg_or_builtin(module));
+        (Some(module.to_owned()), pkg, export.to_owned())
+    } else {
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        if !parts.iter().all(|p| valid_segment(p)) {
+            return Err(format!(
+                "invalid child call target {target:?}; expected `<package>/<function>` or `<org>/<package>/<function>`"
+            ));
+        }
+        let (pkg, func) = match parts.as_slice() {
+            [pkg, func] => (canonical_pkg_or_builtin(pkg), (*func).to_owned()),
+            [org, pkg, func] => (
+                canonical_pkg_or_builtin(&format!("{org}/{pkg}")),
+                (*func).to_owned(),
+            ),
+            _ => {
+                return Err(format!(
+                    "invalid child call target {target:?}; expected `<package>/<function>` or `<org>/<package>/<function>`"
+                ));
+            }
+        };
+        (None, Some(pkg), func)
+    };
+
+    let caller_pinned_hash = lookup_pinned_call_schema_hash(
+        package_interface,
+        caller_entrypoint,
+        parsed_pkg.as_deref(),
+        &export,
+    );
+
+    // 1. Prefer Engine-supplied `Start.call_interfaces` (covers own, built-in, and installed `.wasm`).
+    for ci in call_interfaces {
+        if ci.export != export {
+            continue;
+        }
+        let module_match = parsed_module.as_deref().is_some_and(|m| ci.module == m)
+            || parsed_pkg.as_deref().is_some_and(|p| ci.module == p);
+        let pkg_match = !ci.package.is_empty()
+            && parsed_pkg
+                .as_deref()
+                .is_some_and(|p| canonical_pkg_or_builtin(&ci.package) == p);
+        if module_match || pkg_match {
+            let ci_hash = parse_schema_hash_u64(&ci.schema_hash).unwrap_or(0);
+            return Ok((
+                ci.module.clone(),
+                ci.export.clone(),
+                caller_pinned_hash.unwrap_or(ci_hash),
+            ));
+        }
+    }
+
+    // 2. Normalize built-in aliases/modules and resolve verified built-in `schema_hash` when matched.
+    let registry = crate::describe::default_registry();
+    if let Some(ref module) = parsed_module {
+        for pkg in &registry.packages {
+            for entry in api::interface::entrypoints(&pkg.interface) {
+                if api::interface::internal(entry) {
+                    continue;
+                }
+                if api::interface::callable(entry) == Some((module.as_str(), export.as_str())) {
+                    let reg_hash = api::interface::resolved_schema_hash(&pkg.package, entry)
+                        .and_then(|h| parse_schema_hash_u64(&h))
+                        .unwrap_or(0);
+                    return Ok((
+                        module.clone(),
+                        export,
+                        caller_pinned_hash.unwrap_or(reg_hash),
+                    ));
+                }
             }
         }
     }
+    if let Some(ref pkg_id) = parsed_pkg
+        && let Some(entry) = registry.find(pkg_id)
+    {
+        for func_entry in api::interface::entrypoints(&entry.interface) {
+            if api::interface::internal(func_entry) {
+                continue;
+            }
+            if api::interface::name(func_entry) == Some(export.as_str()) {
+                let (mod_name, exp_name) = api::interface::callable(func_entry)
+                    .map(|(m, e)| (m.to_owned(), e.to_owned()))
+                    .unwrap_or_else(|| (entry.package.clone(), export.clone()));
+                let reg_hash = api::interface::resolved_schema_hash(&entry.package, func_entry)
+                    .and_then(|h| parse_schema_hash_u64(&h))
+                    .unwrap_or(0);
+                return Ok((
+                    mod_name,
+                    exp_name,
+                    caller_pinned_hash.unwrap_or(reg_hash),
+                ));
+            }
+        }
+    }
+
+    // 3. Forward non-builtin (`.wasm` or registered release) targets uniformly to Engine.
+    let wire_module = parsed_module
+        .or(parsed_pkg)
+        .ok_or_else(|| format!("invalid child call target {target:?}"))?;
+    Ok((wire_module, export, caller_pinned_hash.unwrap_or(0)))
 }
 
 /// Run the blocking `executor-api` frame loop over a connected byte stream until clean EOF.
@@ -10085,7 +10147,6 @@ fn write_text_spool_doc(
     val: Value,
     extra_doc_fields: &BTreeMap<String, Value>,
 ) -> io::Result<(ResultRef, Vec<Output>)> {
-    validate_spool_dir(spool)?;
     let mut doc = serde_json::Map::new();
     doc.insert(key.into(), val);
     for (k, v) in extra_doc_fields {
@@ -10093,18 +10154,21 @@ fn write_text_spool_doc(
     }
     let doc_bytes = serde_json::to_vec(&Value::Object(doc))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    write_spool_file_checked(&spool.join(RESULT_DOCUMENT), &doc_bytes)?;
-    Ok((ResultRef { digest: format!("sha256:{}", hex_digest(&doc_bytes)), length: doc_bytes.len() as u64 }, Vec::new()))
+    Ok((emit_result_doc(spool, &doc_bytes)?, Vec::new()))
 }
 
 fn is_llm_application(app: &str) -> bool {
     let t = app.trim();
-    if t.is_empty() { return false; }
+    if t.is_empty() {
+        return false;
+    }
     if let Some(entry) = crate::describe::default_registry().find_by_application(t) {
         return entry.is_llm();
     }
-    let lc = t.to_ascii_lowercase();
-    lc == "llm:app" || ["qwen3:", "qwen3_5:", "qwen3_6:", "qwen4:", "gemma4:"].iter().any(|p| lc.starts_with(p))
+    if let Some(spec) = cozy_model_catalog::find_spec_by_application(t) {
+        return spec.runtime == RuntimeKind::NativeLlm || spec.capabilities.is_multiplexed();
+    }
+    t.eq_ignore_ascii_case("llm:app")
 }
 
 /// Compute disjoint `(varena_reclaimable_bytes, varena_pinned_bytes)` reported to
@@ -10133,6 +10197,72 @@ fn compute_reported_reclaimable_and_pinned_vram(
             weight_resident_bytes.saturating_sub(pinned_bytes),
             pinned_bytes.saturating_add(persistent_and_scratch_bytes),
         )
+    }
+}
+
+/// The models a session has loaded, for all who report where each of them is now: the session, and each chat's thread
+/// once its model is on the GPU and when it ends.
+#[derive(Clone, Default)]
+struct Places(Arc<Mutex<BTreeMap<String, std::sync::Weak<ConstructionWarmCache>>>>);
+
+impl Places {
+    fn resident(&self, authority: &GpuMemoryAuthority, session_devs: &[i32]) -> Vec<ResidentModel> {
+        let mut entries: BTreeMap<(u32, String), (ResidencyTier, bool)> = BTreeMap::new();
+
+        // 1. Authoritative node-wide per-GPU model residency from `GpuMemoryAuthority`.
+        for ctx in authority.device_contexts() {
+            let Ok(gpu) = u32::try_from(ctx.gpu_id()) else {
+                continue;
+            };
+            for rec in ctx.models() {
+                let tier = match rec.residency {
+                    ModelResidencyTier::Gpu => ResidencyTier::Gpu,
+                    ModelResidencyTier::HostRam => ResidencyTier::Ram,
+                    ModelResidencyTier::Cold => ResidencyTier::Cold,
+                };
+                entries.insert((gpu, rec.name), (tier, tier == ResidencyTier::Ram));
+            }
+        }
+
+        // 2. Overlay this lane's own loaded constructions (ensuring non-CUDA builds and immediate
+        //    post-`Map`/post-`Invoke` transitions are reflected accurately without downgrading
+        //    sibling lanes on the same GPU).
+        for (name, cache) in self.0.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let Some(cache) = cache.upgrade() else {
+                continue;
+            };
+            let tier = match cache.residency() {
+                Some(WarmResidency::Gpu) => ResidencyTier::Gpu,
+                Some(WarmResidency::HostRam) => ResidencyTier::Ram,
+                None => ResidencyTier::Cold,
+            };
+            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+            let engine_devs: Vec<i32> = cache
+                .resident_engines()
+                .iter()
+                .map(|e| e.device_ordinal())
+                .collect();
+            #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+            let engine_devs: Vec<i32> = Vec::new();
+            let cached_key_dev = cache.cached_key().map(|k| k.device);
+            for dev in construction_target_devices(&engine_devs, cached_key_dev, session_devs) {
+                let Ok(gpu) = u32::try_from(dev) else {
+                    continue;
+                };
+                entries.insert((gpu, name.clone()), (tier, cache.holds_ram()));
+            }
+        }
+
+        entries
+            .into_iter()
+            .map(|((gpu, construction), (tier, holds_ram))| ResidentModel {
+                construction,
+                gpu,
+                tier,
+                holds_ram,
+                ..ResidentModel::default()
+            })
+            .collect()
     }
 }
 
@@ -10199,62 +10329,128 @@ fn build_residency_report_frame(
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct BufferedFrameSink { frames: Mutex<Vec<Value>> }
+#[cfg(test)]
 impl FrameSink for BufferedFrameSink {
     fn send_frame(&self, value: &Value) -> io::Result<()> {
         self.frames.lock().unwrap_or_else(|e| e.into_inner()).push(value.clone());
         Ok(())
     }
 }
-impl BufferedFrameSink {
-    fn flush_to<W: Write + ?Sized>(&self, writer: &mut W) -> io::Result<bool> {
-        let frames = std::mem::take(&mut *self.frames.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut saw_residency = false;
-        for val in frames {
-            saw_residency |= val.get("event").and_then(Value::as_str) == Some("residency_report");
-            write_frame(&mut *writer, &val)?;
-        }
-        Ok(saw_residency)
-    }
-}
 
 #[derive(Clone)]
 struct ActiveYieldEntry {
     gate: Arc<strassen::yield_gate::StepYieldGate>,
-    active_comm_key: u64,
-    warm_runner: Option<Arc<ConstructionWarmCache>>,
-    local_device: i32,
+    attempt_id: Option<executor_api::AttemptId>,
 }
 
-fn drain_rank_streams_for_suspend(
-    worker_state: &WorkerState,
-    active_comm_key: u64,
-    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
-    warm_runner: Option<&Arc<ConstructionWarmCache>>,
-) -> std::result::Result<(), String> {
-    if active_comm_key != 0 {
-        let Some(pg) = worker_state.process_group_for(active_comm_key) else {
-            return Err(format!("nccl_comm_missing: comm_key={active_comm_key}"));
-        };
-        if pg.is_poisoned() { return Err(format!("nccl_comm_poisoned: comm_key={active_comm_key}")); }
+const MAX_PENDING_CLEAN_YIELDS: usize = 64;
+const MAX_FINISHED_ATTEMPT_FENCES: usize = 256;
+
+fn yield_attempt_matches(
+    yield_attempt: Option<executor_api::AttemptId>,
+    target_attempt: Option<executor_api::AttemptId>,
+) -> bool {
+    match (yield_attempt, target_attempt) {
+        (Some(y), Some(t)) => y == t,
+        (Some(_), None) => false,
+        (None, _) => true,
     }
-    #[cfg(any(feature = "cuda", feature = "metal"))]
-    if let Some(cache) = warm_runner {
-        for engine in cache.resident_engines() {
-            engine.make_current().map_err(|e| format!("bind_context_failed: {e}"))?;
-            engine.sync_compute().map_err(|e| format!("sync_compute_failed: {e}"))?;
-            engine.sync_copy().map_err(|e| format!("sync_copy_failed: {e}"))?;
+}
+
+/// Out-of-band cooperative yield & cancel registry shared between the IPC reader thread and
+/// active `on_invoke` calls (`cr-497`).
+#[derive(Default)]
+struct ActiveYieldRegistryState {
+    entries: BTreeMap<String, ActiveYieldEntry>,
+    /// Attempts already read off IPC (`Command::Invoke`) and queued for `on_invoke`.
+    queued_attempts: BTreeMap<String, Option<executor_api::AttemptId>>,
+    /// Bounded early-arrival clean yield latches keyed by `request_id -> attempt_id`.
+    pending_clean_yields: BTreeMap<String, Option<executor_api::AttemptId>>,
+    pending_clean_yields_order: VecDeque<String>,
+    /// Bounded fence of recently finished attempts so a late `Command::Yield` arriving after an
+    /// attempt unregisters is dropped immediately instead of leaking or pausing a resumed attempt.
+    finished_attempts: BTreeMap<String, Option<executor_api::AttemptId>>,
+    finished_attempts_order: VecDeque<String>,
+}
+
+impl ActiveYieldRegistryState {
+    fn remove_pending_clean_yield(
+        &mut self,
+        request_id: &str,
+    ) -> Option<Option<executor_api::AttemptId>> {
+        let removed = self.pending_clean_yields.remove(request_id);
+        if removed.is_some() {
+            self.pending_clean_yields_order
+                .retain(|id| id != request_id);
+        }
+        removed
+    }
+
+    fn latch_pending_clean_yield(
+        &mut self,
+        request_id: &str,
+        attempt_id: Option<executor_api::AttemptId>,
+    ) {
+        if self
+            .pending_clean_yields
+            .insert(request_id.to_owned(), attempt_id)
+            .is_some()
+        {
+            self.pending_clean_yields_order
+                .retain(|id| id != request_id);
+        }
+        self.pending_clean_yields_order
+            .push_back(request_id.to_owned());
+        while self.pending_clean_yields.len() > MAX_PENDING_CLEAN_YIELDS {
+            let Some(oldest) = self.pending_clean_yields_order.pop_front() else {
+                break;
+            };
+            self.pending_clean_yields.remove(&oldest);
         }
     }
-    Ok(())
+
+    fn remove_finished_attempt(&mut self, request_id: &str) {
+        if self.finished_attempts.remove(request_id).is_some() {
+            self.finished_attempts_order.retain(|id| id != request_id);
+        }
+    }
+
+    fn record_finished_attempt(
+        &mut self,
+        request_id: &str,
+        attempt_id: Option<executor_api::AttemptId>,
+    ) {
+        let updated = match (
+            self.finished_attempts.get(request_id).copied().flatten(),
+            attempt_id,
+        ) {
+            (Some(prev), Some(curr)) => Some(prev.max(curr)),
+            (prev, curr) => curr.or(prev),
+        };
+        if self
+            .finished_attempts
+            .insert(request_id.to_owned(), updated)
+            .is_some()
+        {
+            self.finished_attempts_order.retain(|id| id != request_id);
+        }
+        self.finished_attempts_order
+            .push_back(request_id.to_owned());
+        while self.finished_attempts.len() > MAX_FINISHED_ATTEMPT_FENCES {
+            let Some(oldest) = self.finished_attempts_order.pop_front() else {
+                break;
+            };
+            self.finished_attempts.remove(&oldest);
+        }
+    }
 }
 
-/// Out-of-band Option B 8-step cross-process gang preemption coordinator shared between the IPC
-/// reader thread and active `on_invoke` calls (`cl-1445`, Owner decision D2 2026-12-18).
 #[derive(Default)]
 pub(crate) struct ActiveYieldRegistry {
-    entries: Mutex<BTreeMap<String, ActiveYieldEntry>>,
+    state: Mutex<ActiveYieldRegistryState>,
 }
 
 thread_local! {
@@ -10265,7 +10461,7 @@ thread_local! {
 }
 
 /// Look up the active [`strassen::yield_gate::StepYieldGate`] for the current in-flight
-/// `request_id` (`cl-1445`).
+/// `request_id` (`cr-497`).
 pub(crate) fn active_yield_gate(
     request_id: &str,
 ) -> Option<Arc<strassen::yield_gate::StepYieldGate>> {
@@ -10281,220 +10477,180 @@ pub(crate) fn active_yield_gate(
 }
 
 impl ActiveYieldRegistry {
-    fn register(&self, request_id: &str, active_comm_key: u64, warm_runner: Option<Arc<ConstructionWarmCache>>, local_device: i32) -> Arc<strassen::yield_gate::StepYieldGate> {
+    /// Record an incoming `Command::Invoke` read on the IPC thread before `on_invoke` registers
+    /// its gate, clearing any stale clean-yield latch from an earlier attempt of `request_id`.
+    pub(crate) fn note_queued_invoke(
+        &self,
+        request_id: &str,
+        attempt_id: Option<executor_api::AttemptId>,
+    ) {
+        if request_id.is_empty() {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .queued_attempts
+            .insert(request_id.to_owned(), attempt_id);
+        if let Some(&latched) = guard.pending_clean_yields.get(request_id)
+            && !yield_attempt_matches(latched, attempt_id)
+        {
+            guard.remove_pending_clean_yield(request_id);
+        }
+        // Clear finished-attempt fence when a newer attempt (or unscoped re-invocation) is queued.
+        let clear_fence = match (
+            guard.finished_attempts.get(request_id).copied().flatten(),
+            attempt_id,
+        ) {
+            (Some(prev), Some(curr)) => curr > prev,
+            (_, None) | (None, Some(_)) => true,
+        };
+        if clear_fence {
+            guard.remove_finished_attempt(request_id);
+        }
+    }
+
+    fn register(
+        &self,
+        request_id: &str,
+        attempt_id: Option<executor_api::AttemptId>,
+    ) -> Arc<strassen::yield_gate::StepYieldGate> {
         let gate = strassen::yield_gate::StepYieldGate::new_arc();
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.queued_attempts.remove(request_id);
+        // Clear any stale latch for this `request_id`; only apply if it matches this attempt.
+        if let Some(latched_attempt) = guard.remove_pending_clean_yield(request_id)
+            && yield_attempt_matches(latched_attempt, attempt_id)
+        {
+            gate.request_clean_yield();
+        }
+        guard.remove_finished_attempt(request_id);
+        guard.entries.insert(
             request_id.to_owned(),
-            ActiveYieldEntry { gate: Arc::clone(&gate), active_comm_key, warm_runner, local_device },
+            ActiveYieldEntry {
+                gate: Arc::clone(&gate),
+                attempt_id,
+            },
         );
         gate
     }
 
     fn unregister(&self, request_id: &str) {
-        let removed = self
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(request_id);
+        let removed = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entries.remove(request_id);
+            let finished_attempt = entry.as_ref().and_then(|e| e.attempt_id);
+            if guard
+                .queued_attempts
+                .get(request_id)
+                .is_some_and(|&queued| queued == finished_attempt)
+            {
+                guard.queued_attempts.remove(request_id);
+            }
+            if guard
+                .pending_clean_yields
+                .get(request_id)
+                .is_some_and(|&latched| match (latched, finished_attempt) {
+                    (Some(y), Some(f)) => y <= f,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                })
+            {
+                guard.remove_pending_clean_yield(request_id);
+            }
+            if let Some(ref e) = entry {
+                guard.record_finished_attempt(request_id, e.attempt_id);
+            }
+            entry
+        };
         if let Some(entry) = removed {
             entry.gate.cancel();
         }
     }
 
-    fn entry_for(&self, request_id: &str) -> Option<ActiveYieldEntry> {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).get(request_id).cloned()
-    }
-
-    fn gate_for(&self, request_id: &str) -> Option<Arc<strassen::yield_gate::StepYieldGate>> {
-        self.entry_for(request_id).map(|e| e.gate)
-    }
-
-    fn emit_frame(sink: Option<&Arc<dyn FrameSink>>, frame: &Frame) {
-        let Some(sink) = sink else {
+    /// Out-of-band nonblocking clean step-boundary pause trigger (`Command::Yield`, `cr-497`).
+    ///
+    /// Scoped by `(request_id, attempt_id)`: drops stale yields from finished/older attempts
+    /// immediately so they never leak in `pending_clean_yields` or falsely pause a resumed
+    /// attempt reusing `request_id`.
+    pub(crate) fn request_clean_yield(
+        &self,
+        request_id: &str,
+        attempt_id: Option<executor_api::AttemptId>,
+    ) {
+        if request_id.is_empty() {
             return;
-        };
-        if let Ok(val) = serde_json::to_value(frame) {
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.entries.get(request_id) {
+            if yield_attempt_matches(attempt_id, entry.attempt_id) {
+                entry.gate.request_clean_yield();
+            }
+            return;
+        }
+        if let Some(&queued_attempt) = guard.queued_attempts.get(request_id) {
+            if yield_attempt_matches(attempt_id, queued_attempt) {
+                guard.latch_pending_clean_yield(request_id, attempt_id);
+            }
+            return;
+        }
+        if let Some(&finished_attempt) = guard.finished_attempts.get(request_id) {
+            let stale = match (attempt_id, finished_attempt) {
+                (Some(y), Some(f)) => y <= f,
+                // Late unscoped yield arriving after the request already finished: drop it so it
+                // cannot leak or poison a subsequent resumed attempt with the same `request_id`.
+                (None, _) => true,
+                (Some(_), None) => false,
+            };
+            if stale {
+                return;
+            }
+        }
+        guard.latch_pending_clean_yield(request_id, attempt_id);
+    }
+
+    fn emit_residency_to_sink(
+        ws: &WorkerState,
+        local_device: i32,
+        places: &Places,
+        sink: &Arc<dyn FrameSink>,
+        quiescent: bool,
+    ) {
+        let frame = build_residency_report_frame(
+            ws,
+            local_device,
+            places.resident(&ws.vram_authority(), &[local_device]),
+            quiescent,
+        );
+        if let Ok(val) = serde_json::to_value(&frame) {
             let _ = sink.send_frame(&val);
         }
     }
 
-    fn worker_hello(worker_state: &WorkerState) -> executor_api::Hello {
-        executor_api::Hello {
-            gpu_uuid: worker_state.gpu_uuid().0,
-            worker_incarnation: worker_state.worker_incarnation(),
-            ..executor_api::Hello::default()
-        }
-    }
-    fn emit_not_yieldable(sink: &Arc<dyn FrameSink>, request_id: String, stamp: executor_api::GangControlStamp, lending_gpu: executor_api::PhysicalGpuId, reason: impl Into<String>, eta_ms: u64, ws: &WorkerState) {
-        Self::emit_frame(Some(sink), &Frame {
-            event: Some(Event::AckNotYieldable), request_id, stamp: Some(stamp), lending_gpu: Some(lending_gpu),
-            not_yieldable_reason: reason.into(), eta_ms: Some(eta_ms), hello: Self::worker_hello(ws), ..Frame::default()
-        });
-    }
-    fn emit_restored(sink: &Arc<dyn FrameSink>, request_id: String, stamp: executor_api::GangControlStamp, lending_gpu: executor_api::PhysicalGpuId, ok: bool, detail: impl Into<String>, ws: &WorkerState) {
-        Self::emit_frame(Some(sink), &Frame {
-            event: Some(Event::LenderRestored), request_id, stamp: Some(stamp), lending_gpu: Some(lending_gpu),
-            restore_ok: Some(ok), registration_valid: Some(ok), detail: detail.into(), hello: Self::worker_hello(ws), ..Frame::default()
-        });
-    }
-    fn emit_residency_to_sink(ws: &WorkerState, local_device: i32, sink: &Arc<dyn FrameSink>, quiescent: bool) {
-        let mut models = Vec::new();
-        for ctx in ws.vram_authority().device_contexts() {
-            let Ok(gpu) = u32::try_from(ctx.gpu_id()) else { continue };
-            for rec in ctx.models() {
-                let tier = match rec.residency { ModelResidencyTier::Gpu => ResidencyTier::Gpu, ModelResidencyTier::HostRam => ResidencyTier::Ram, ModelResidencyTier::Cold => ResidencyTier::Cold };
-                models.push(ResidentModel { construction: rec.name, gpu, tier, ..ResidentModel::default() });
-            }
-        }
-        Self::emit_frame(Some(sink), &build_residency_report_frame(ws, local_device, models, quiescent));
-    }
-
-    /// Step 1/2 (`cl-1445`): stop this rank at its next step boundary, drain active CUDA/NCCL
-    /// streams so `collectives_drained: true` is truthful, and emit `GangStepStopped` or `AckNotYieldable`.
-    pub(crate) fn suspend_gang(&self, cmd: executor_api::SuspendGang, ws: Arc<WorkerState>, sink: Option<Arc<dyn FrameSink>>) {
-        let Some(sink) = sink else { return };
-        if cmd.stamp.worker_incarnation > 0 && cmd.stamp.worker_incarnation != ws.worker_incarnation() {
-            Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "stale_worker_incarnation", 0, &ws);
-            return;
-        }
-        let Some(entry) = self.entry_for(&cmd.request_id) else {
-            Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "no_active_yield_gate", 0, &ws);
-            return;
-        };
-        let (s2, ws2, req2, st2, gpu2) = (Arc::clone(&sink), Arc::clone(&ws), cmd.request_id.clone(), cmd.stamp.clone(), cmd.lending_gpu.clone());
-        if let Err(err) = std::thread::Builder::new().name("cozy-suspend-gang".into()).spawn(move || {
-            match entry.gate.request_cross_process_suspend(cmd.stamp.pause_epoch, cmd.is_lender) {
-                strassen::yield_gate::CrossProcessStopOutcome::Stopped { step_idx } => {
-                    if let Err(reason) = drain_rank_streams_for_suspend(&ws, entry.active_comm_key, entry.warm_runner.as_ref()) {
-                        entry.gate.cancel();
-                        Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, reason, 0, &ws);
-                        return;
-                    }
-                    Self::emit_frame(Some(&sink), &Frame {
-                        event: Some(Event::GangStepStopped), request_id: cmd.request_id, stamp: Some(cmd.stamp),
-                        lending_gpu: Some(cmd.lending_gpu), step_idx: Some(step_idx as u64), collectives_drained: true,
-                        hello: Self::worker_hello(&ws), ..Frame::default()
-                    });
-                }
-                strassen::yield_gate::CrossProcessStopOutcome::NotYieldable { reason, eta_ms } =>
-                    Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, reason, eta_ms, &ws),
-                strassen::yield_gate::CrossProcessStopOutcome::Completed | strassen::yield_gate::CrossProcessStopOutcome::Cancelled =>
-                    Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "completed_or_cancelled", 0, &ws),
-            }
-        }) { Self::emit_not_yieldable(&s2, req2, st2, gpu2, format!("spawn_failed: {err}"), 1_000, &ws2); }
-    }
-
-    /// Step 3 (`cl-1445`): unmap lender VMM weights and emit `AckYielded` + fresh `ResidencyReport`
-    /// (or `AckNotYieldable` on every non-yielded path so every control command gets a reply).
-    pub(crate) fn yield_lender_vram(&self, cmd: executor_api::YieldLenderVram, ws: Arc<WorkerState>, sink: Option<Arc<dyn FrameSink>>) {
-        let Some(sink) = sink else { return };
-        if cmd.stamp.worker_incarnation > 0 && cmd.stamp.worker_incarnation != ws.worker_incarnation() {
-            Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "stale_worker_incarnation", 0, &ws);
-            return;
-        }
-        let Some(entry) = self.entry_for(&cmd.request_id) else {
-            Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "no_active_yield_gate", 0, &ws);
-            return;
-        };
-        let (s2, ws2, req2, st2, gpu2) = (Arc::clone(&sink), Arc::clone(&ws), cmd.request_id.clone(), cmd.stamp.clone(), cmd.lending_gpu.clone());
-        if let Err(err) = std::thread::Builder::new().name("cozy-yield-lender".into()).spawn(move || {
-            match entry.gate.trigger_cross_process_lender_yield(cmd.stamp.pause_epoch) {
-                strassen::yield_gate::CrossProcessYieldOutcome::Yielded { step_idx, freed_vram_bytes } => {
-                    #[cfg(feature = "cuda")]
-                    let live_free = varena::query_nvml_free_bytes(entry.local_device).or_else(|| varena::device_stats(entry.local_device).map(|s| s.free_bytes as u64));
-                    #[cfg(not(feature = "cuda"))]
-                    let live_free: Option<u64> = None;
-                    let post_reclaim_free_bytes = live_free.unwrap_or_else(|| {
-                        ws.vram_authority().device(entry.local_device).or_else(|| ws.vram_authority().device(0))
-                            .map_or(0, |ctx| ctx.snapshot().accounted_free_vram_bytes)
-                    });
-                    Self::emit_frame(Some(&sink), &Frame {
-                        event: Some(Event::AckYielded), request_id: cmd.request_id, stamp: Some(cmd.stamp),
-                        lending_gpu: Some(cmd.lending_gpu), step_idx: Some(step_idx as u64),
-                        freed_vram_bytes: Some(freed_vram_bytes), post_reclaim_free_bytes: Some(post_reclaim_free_bytes),
-                        hello: Self::worker_hello(&ws), ..Frame::default()
-                    });
-                    Self::emit_residency_to_sink(&ws, entry.local_device, &sink, false);
-                }
-                strassen::yield_gate::CrossProcessYieldOutcome::Failed { error } =>
-                    Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, error, 1_000, &ws),
-                strassen::yield_gate::CrossProcessYieldOutcome::Cancelled =>
-                    Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "cancelled", 0, &ws),
-            }
-        }) { Self::emit_not_yieldable(&s2, req2, st2, gpu2, format!("spawn_failed: {err}"), 1_000, &ws2); }
-    }
-
-    /// Step 6 (`cl-1445`): remap lender VMM weights and emit `LenderRestored` + fresh `ResidencyReport`.
-    pub(crate) fn restore_lender(&self, cmd: executor_api::RestoreLender, ws: Arc<WorkerState>, sink: Option<Arc<dyn FrameSink>>) {
-        let Some(sink) = sink else { return };
-        if cmd.stamp.worker_incarnation > 0 && cmd.stamp.worker_incarnation != ws.worker_incarnation() {
-            Self::emit_restored(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, false, "stale_worker_incarnation", &ws);
-            return;
-        }
-        if let Some(credit_bytes) = cmd.host_ram_credit_bytes {
-            ws.set_host_ram_credit_bytes(credit_bytes);
-            if credit_bytes == 0 { let _ = strassen::internal::weights::evict_pinned_host_slabs_to_fit_excluding_any(usize::MAX, &[]); }
-        }
-        let Some(entry) = self.entry_for(&cmd.request_id) else {
-            Self::emit_restored(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, false, "no_active_yield_gate", &ws);
-            return;
-        };
-        let (s2, ws2, req2, st2, gpu2) = (Arc::clone(&sink), Arc::clone(&ws), cmd.request_id.clone(), cmd.stamp.clone(), cmd.lending_gpu.clone());
-        if let Err(err) = std::thread::Builder::new().name("cozy-restore-lender".into()).spawn(move || {
-            let (ok, detail) = match entry.gate.trigger_cross_process_lender_restore(cmd.stamp.pause_epoch) {
-                strassen::yield_gate::CrossProcessRestoreOutcome::Restored => (true, String::new()),
-                strassen::yield_gate::CrossProcessRestoreOutcome::Failed { error } => (false, error),
-                strassen::yield_gate::CrossProcessRestoreOutcome::Cancelled => (false, "cancelled".into()),
-            };
-            Self::emit_restored(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, ok, detail, &ws);
-            Self::emit_residency_to_sink(&ws, entry.local_device, &sink, false);
-        }) { Self::emit_restored(&s2, req2, st2, gpu2, false, format!("spawn_failed: {err}"), &ws2); }
-    }
-
-    /// Step 7 (`cl-1445`): commit `ResumeGang` for `pause_epoch`, wake the worker at
-    /// `step_idx + 1`, and emit `Event::GangResumed`.
-    pub(crate) fn resume_gang(
-        &self,
-        cmd: executor_api::ResumeGang,
-        worker_state: Arc<WorkerState>,
-        sink: Option<Arc<dyn FrameSink>>,
-    ) {
-        if cmd.stamp.worker_incarnation > 0
-            && cmd.stamp.worker_incarnation != worker_state.worker_incarnation()
-        {
-            return;
-        }
-        if let Some(gate) = self.gate_for(&cmd.request_id) {
-            if gate.commit_cross_process_resume(cmd.stamp.pause_epoch) {
-                Self::emit_frame(
-                    sink.as_ref(),
-                    &Frame {
-                        event: Some(Event::GangResumed),
-                        request_id: cmd.request_id,
-                        stamp: Some(cmd.stamp),
-                        step_idx: Some(cmd.step_idx),
-                        hello: Self::worker_hello(&worker_state),
-                        ..Frame::default()
-                    },
-                );
-            }
-        }
-    }
-
     pub(crate) fn cancel(&self, request_id: &str) {
-        if let Some(gate) = self.gate_for(request_id) {
+        let gate = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.queued_attempts.remove(request_id);
+            guard.remove_pending_clean_yield(request_id);
+            guard.entries.get(request_id).map(|e| Arc::clone(&e.gate))
+        };
+        if let Some(gate) = gate {
             gate.cancel();
         }
     }
 
     pub(crate) fn cancel_all(&self) {
-        let drained: Vec<ActiveYieldEntry> = {
-            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *map).into_values().collect()
+        let drained: Vec<Arc<strassen::yield_gate::StepYieldGate>> = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.queued_attempts.clear();
+            guard.pending_clean_yields.clear();
+            guard.pending_clean_yields_order.clear();
+            std::mem::take(&mut guard.entries)
+                .into_values()
+                .map(|e| e.gate)
+                .collect()
         };
-        for entry in drained {
-            entry.gate.cancel();
+        for gate in drained {
+            gate.cancel();
         }
     }
 }
@@ -10505,11 +10661,17 @@ struct ActiveYieldGuard {
     previous_tls: Option<(String, Arc<strassen::yield_gate::StepYieldGate>)>,
 }
 impl ActiveYieldGuard {
-    fn register(registry: Arc<ActiveYieldRegistry>, request_id: &str, active_comm_key: u64, warm_runner: Option<Arc<ConstructionWarmCache>>, local_device: i32) -> Self {
+    fn register(
+        registry: Arc<ActiveYieldRegistry>,
+        request_id: &str,
+        attempt_id: Option<executor_api::AttemptId>,
+    ) -> Self {
         let previous_tls = if !request_id.is_empty() {
-            let gate = registry.register(request_id, active_comm_key, warm_runner, local_device);
+            let gate = registry.register(request_id, attempt_id);
             LANE_ACTIVE_YIELD_GATE.with(|slot| slot.replace(Some((request_id.to_owned(), gate))))
-        } else { None };
+        } else {
+            None
+        };
         Self { registry, request_id: request_id.to_owned(), previous_tls }
     }
 }
@@ -10540,10 +10702,8 @@ fn is_nccl_cuda_error_message(msg: &str) -> bool {
 }
 
 /// Shared split-stream IPC reader/writer loop powering both [`serve_stream_split`] and
-/// [`serve_stream_split_owned`]. Keeps `Command::Cancel`, `Command::Prewarm`,
-/// `Command::AbortNcclComm`, and the 8-step Option B gang preemption commands (`SuspendGang`,
-/// `YieldLenderVram`, `RestoreLender`, `ResumeGang`) out-of-band so active invokes never block
-/// control frames (`cl-1444`, `cl-1445`).
+/// [`serve_stream_split_owned`]. Keeps `Command::Cancel`, `Command::Yield`, `Command::Prewarm`,
+/// and `Command::AbortNcclComm` out-of-band so active invokes never block control frames (`cr-497`).
 fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     mut reader: R,
     writer: &mut W,
@@ -10585,7 +10745,44 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                             && val.get("event").and_then(Value::as_str) == Some("answer")
                             && let Ok(answer) = serde_json::from_value::<Answer>(val)
                         {
-                            reader_demux.deliver(answer);
+                            let slab_count = answer
+                                .byte_grants
+                                .iter()
+                                .filter(|g| g.slab_fd)
+                                .count();
+                            let mut slabs = Vec::with_capacity(slab_count);
+                            if slab_count > 0 {
+                                let Some(recv_slab_fn) = recv_slab else {
+                                    cancel_all_active(&cancel_reg);
+                                    yield_reg.cancel_all();
+                                    reader_demux.close();
+                                    let _ = tx.send(ReaderMsg::IoError(io::Error::new(
+                                        io::ErrorKind::Unsupported,
+                                        "received Answer with slab_fd byte grants on a stream without SCM_RIGHTS support",
+                                    )));
+                                    break;
+                                };
+                                let mut recv_err = None;
+                                for _ in 0..slab_count {
+                                    match recv_slab_fn(&reader) {
+                                        Ok(slab) => slabs.push(Arc::new(slab)),
+                                        Err(err) => {
+                                            recv_err = Some(err);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(err) = recv_err {
+                                    cancel_all_active(&cancel_reg);
+                                    yield_reg.cancel_all();
+                                    reader_demux.close();
+                                    let _ = tx.send(ReaderMsg::IoError(io::Error::other(format!(
+                                        "failed receiving SCM_RIGHTS byte grant slab: {err}"
+                                    ))));
+                                    break;
+                                }
+                            }
+                            reader_demux.deliver(DeliveredAnswer::new(answer, slabs));
                             continue;
                         }
                         match Command::decode(&raw) {
@@ -10596,6 +10793,12 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 if tx.send(ReaderMsg::CancelCleanup(cancel.request_id)).is_err() {
                                     break;
                                 }
+                            }
+                            Ok(Command::Yield(yield_cmd)) => {
+                                yield_reg.request_clean_yield(
+                                    &yield_cmd.request_id,
+                                    yield_cmd.attempt_id,
+                                );
                             }
                             Ok(Command::Prewarm(prewarm)) => {
                                 if !reader_worker_state.is_process_cuda_poisoned() {
@@ -10654,34 +10857,6 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 };
                                 if tx.send(ReaderMsg::Reply(frame)).is_err() { break; }
                             }
-                            Ok(Command::SuspendGang(cmd)) => {
-                                yield_reg.suspend_gang(
-                                    cmd,
-                                    Arc::clone(&reader_worker_state),
-                                    yield_sink.clone(),
-                                );
-                            }
-                            Ok(Command::YieldLenderVram(cmd)) => {
-                                yield_reg.yield_lender_vram(
-                                    cmd,
-                                    Arc::clone(&reader_worker_state),
-                                    yield_sink.clone(),
-                                );
-                            }
-                            Ok(Command::RestoreLender(cmd)) => {
-                                yield_reg.restore_lender(
-                                    cmd,
-                                    Arc::clone(&reader_worker_state),
-                                    yield_sink.clone(),
-                                );
-                            }
-                            Ok(Command::ResumeGang(cmd)) => {
-                                yield_reg.resume_gang(
-                                    cmd,
-                                    Arc::clone(&reader_worker_state),
-                                    yield_sink.clone(),
-                                );
-                            }
                             Ok(cmd) => {
                                 match &cmd {
                                     Command::PrepareRequest(prep) => {
@@ -10691,6 +10866,8 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                     }
                                     Command::Invoke(inv) => {
                                         let _ = acquire_cancel_flag(&cancel_reg, &inv.request_id);
+                                        yield_reg
+                                            .note_queued_invoke(&inv.request_id, inv.attempt_id);
                                         prewarm_coord
                                             .note_handover(&inv.request_id, &inv.construction);
                                     }
@@ -10723,10 +10900,15 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     while let Ok(msg) = rx.recv() {
         match msg {
             ReaderMsg::Command(Command::Invoke(invoke))
-                if llm_yield_sink.is_some() && session.is_concurrent_llm_invoke(&invoke) =>
+                if llm_yield_sink.is_some()
+                    && session.invoke_concurrency_mode(&invoke) == ConcurrencyMode::Multiplexed =>
             {
                 let sink = Arc::clone(llm_yield_sink.as_ref().expect("checked Some"));
-                if let Err(err) = session.spawn_concurrent_llm_invoke(*invoke, sink) {
+                if let Err(err) = session.execute_invoke::<io::Sink>(
+                    *invoke,
+                    ConcurrencyMode::Multiplexed,
+                    InvokeSink::Async(sink),
+                ) {
                     result = Err(Error::Io(err));
                     break;
                 }
@@ -10794,7 +10976,7 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
     writer: &mut W,
     session: &mut ExecutorSession,
 ) -> Result<()> {
-    let (answer_tx, answer_rx) = mpsc::channel::<Answer>();
+    let (answer_tx, answer_rx) = mpsc::channel::<DeliveredAnswer>();
     session.set_answer_receiver(answer_rx);
     let demux = Arc::new(AnswerDemux::new(Some(answer_tx)));
     serve_stream_split_impl(reader, writer, session, demux, None, None)
@@ -10826,7 +11008,7 @@ fn prepare_gpu_park_release(
     #[cfg(feature = "cuda")]
     crate::gpu_residency::try_reclaim_pending_persistent_vram(local_device)
         .map_err(|err| format!("ephemeral VRAM drain before gpu_release failed: {err}"))?;
-    ActiveYieldRegistry::emit_residency_to_sink(ws, local_device, sink, false);
+    ActiveYieldRegistry::emit_residency_to_sink(ws, local_device, &Places::default(), sink, false);
     Ok(())
 }
 
@@ -10835,7 +11017,7 @@ fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send
     recv_slab: Option<fn(&R) -> std::result::Result<platform::shm::SharedSlabRo, String>>,
 ) -> Result<()> {
     let mut shared_writer = SharedWriter::new(writer);
-    let (answer_tx, answer_rx) = mpsc::channel::<Answer>();
+    let (answer_tx, answer_rx) = mpsc::channel::<DeliveredAnswer>();
     session.set_answer_receiver(answer_rx);
     let demux = Arc::new(AnswerDemux::new(Some(answer_tx)));
     let ipc_fetcher: Arc<dyn ObjectFetcher> = Arc::new(IpcObjectFetcher::with_cancel_slot(
@@ -10869,6 +11051,7 @@ fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send
                 ActiveYieldRegistry::emit_residency_to_sink(
                     &wait_ws_reacquire,
                     0,
+                    &Places::default(),
                     &wait_sink_reacquire,
                     false,
                 );
@@ -11071,26 +11254,15 @@ fn select_active_dit_and_vae(
             .unwrap_or_else(|| Arc::clone(&loaded.primary_checkpoint))
     };
 
-    let active_vae = if loaded.vae_explicit {
-        let explicit_bound = loaded
-            .slots
-            .iter()
-            .find(|(k, _)| {
-                let leaf = slot_leaf_name(k).to_ascii_lowercase();
-                matches!(leaf.as_str(), "vae" | "video_vae" | "vae_decoder")
-                    && !is_slot_unbound(invoke, k)
-            })
-            .map(|(_, s)| Arc::clone(&s.checkpoint));
-        explicit_bound
-            .or_else(|| {
-                (active_dit.header().component("vae").is_some()).then(|| Arc::clone(&active_dit))
-            })
-            .or_else(|| loaded.vae_checkpoint.clone())
-    } else if active_dit.header().component("vae").is_some() {
-        Some(Arc::clone(&active_dit))
-    } else {
-        loaded.vae_checkpoint.clone()
-    };
+    let explicit_vae = loaded
+        .slots
+        .iter()
+        .find(|(k, _)| is_explicit_vae_slot_name(k) && !is_slot_unbound(invoke, k))
+        .map(|(_, s)| Arc::clone(&s.checkpoint));
+    let bundled_vae = checkpoint_has_bundled_vae(&active_dit).then(|| Arc::clone(&active_dit));
+    let active_vae = explicit_vae
+        .or(bundled_vae)
+        .or_else(|| loaded.resolved_vae_checkpoint());
 
     (active_dit, active_vae)
 }
@@ -11156,7 +11328,7 @@ pub(crate) fn open_invoke_source_checkpoints_from_binding(
             candidate_stores.push(p.to_path_buf());
         }
     };
-    for p in bind.slot_store_paths.values().copied().flatten() {
+    for p in bind.slots.iter().filter_map(|s| s.store_path) {
         push_store(p);
     }
     if let Some(inv_store) = bind.invoke_store {
@@ -11171,7 +11343,7 @@ pub(crate) fn open_invoke_source_checkpoints_from_binding(
         if trimmed.is_empty()
             || bind.is_slot_unbound(param)
             || bind.is_slot_leaf_unbound(slot_leaf_name(param))
-            || bind.slots.iter().any(|(k, _)| *k == param.as_str())
+            || bind.slots.iter().any(|s| s.name == param.as_str())
             || bind
                 .active_slots()
                 .any(|(k, _)| slot_leaf_name(k) == slot_leaf_name(param))
@@ -11619,6 +11791,7 @@ fn input_not_staged_invoke_frame(
             code: executor_api::INPUT_NOT_STAGED_CODE.into(),
             message: err.to_string(),
             traceback: String::new(),
+            paused_checkpoint: None,
         }),
         metrics: Some(Metrics {
             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -11900,6 +12073,7 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
+            resume_checkpoint: None,
         }))
     }
 
@@ -12520,6 +12694,7 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
+            resume_checkpoint: None,
         }))
     }
 
@@ -13034,9 +13209,8 @@ mod tests {
             .get("c-klein-vae-priority")
             .expect("loaded construction");
         let chosen_vae = loaded
-            .vae_checkpoint
-            .as_ref()
-            .expect("vae_checkpoint must be populated");
+            .resolved_vae_checkpoint()
+            .expect("resolved VAE checkpoint must be populated");
         let vae_comp = chosen_vae
             .header()
             .component("vae")
@@ -13516,9 +13690,11 @@ mod tests {
             LoadedSlot {
                 slot_name: "image.models.full".into(),
                 checkpoint: Arc::clone(&full_ck),
+                role: SlotRole::Primary,
                 component: None,
                 snapshot_path: None,
                 store_path: None,
+                tokenizers: BTreeMap::new(),
             },
         );
         slots.insert(
@@ -13526,33 +13702,25 @@ mod tests {
             LoadedSlot {
                 slot_name: "image.models.model".into(),
                 checkpoint: Arc::clone(&model_ck),
+                role: SlotRole::Companion,
                 component: None,
                 snapshot_path: None,
                 store_path: None,
+                tokenizers: BTreeMap::new(),
             },
         );
 
         let mut loaded = LoadedConstruction {
             application: String::new(),
             package_interface: None,
+            spec: None,
+            capabilities: EntrypointCapabilities::DEFAULT,
             model: ResolvedCheckpoint::from_dit(Box::new(Flux3KleinModel::distilled())),
             dit_plan: None,
             v2_regime: None,
             llm_layout: None,
             primary_checkpoint: Arc::clone(&full_ck),
-            vae_checkpoint: Some(Arc::clone(&full_ck)),
-            vae_explicit: false,
-            audio_vae_checkpoint: None,
-            pdd8_checkpoint: None,
-            regenerate_lora_checkpoint: None,
-            connectors_checkpoint: None,
-            text_connector_checkpoint: None,
-            flash_vsr_checkpoint: None,
-            latent_upsampler_checkpoint: None,
-            vocoder_checkpoint: None,
             llm_te: None,
-            tokenizer: None,
-            tokenizer_2: None,
             slots,
             store_root: None,
             warm_runner: Arc::new(ConstructionWarmCache::new()),
@@ -13597,6 +13765,7 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
+            resume_checkpoint: None,
         };
         let (dit_t, vae_t) = select_active_dit_and_vae(&loaded, &invoke_turbo, true);
         assert_eq!(dit_t.id().sha256, model_ck.id().sha256);
@@ -13613,16 +13782,16 @@ mod tests {
         assert_eq!(vae_f.unwrap().id().sha256, full_ck.id().sha256);
 
         // When an explicit `image.models.vae` slot is bound (like Krea 2 / Qwen-Image 2.1), keep it.
-        loaded.vae_explicit = true;
-        loaded.vae_checkpoint = Some(Arc::clone(&explicit_vae_ck));
         loaded.slots.insert(
             "image.models.vae".into(),
             LoadedSlot {
                 slot_name: "image.models.vae".into(),
                 checkpoint: Arc::clone(&explicit_vae_ck),
+                role: SlotRole::Companion,
                 component: None,
                 snapshot_path: None,
                 store_path: None,
+                tokenizers: BTreeMap::new(),
             },
         );
         let (_, vae_exp) = select_active_dit_and_vae(&loaded, &invoke_turbo, false);
@@ -13679,6 +13848,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(te_frame.outcome.unwrap().code, "text_encoder_failed");
+
+        // A conversation longer than its model reads says so in words, by its own code.
+        let long = strassen_model::ModelError::InvalidInput(
+            strassen::AuthorError::ContextLengthExceeded { prompt: 50_000, limit: 40_960 }.to_string(),
+        );
+        let long = map_strassen_invoke_err(crate::plugin_host::model_error_to_strassen(long));
+        let long = invoke_error_to_frame(long, "req-long".into(), "qwen3", 1, 0, t0).unwrap().outcome.unwrap();
+        assert_eq!(long.code, CONTEXT_LENGTH_EXCEEDED);
+        assert_eq!(
+            long.message,
+            "the conversation is 50000 tokens and this model reads at most 40960. Start a new one."
+        );
 
         // A plugin's typed `LlmUnavailable` is refused as `llm_unavailable`, never a generic failure.
         let llm_frame = invoke_error_to_frame(
@@ -14098,6 +14279,7 @@ mod tests {
                 nccl_bootstrap: None,
                 store_leases: Vec::new(),
                 verify_plan: false,
+                resume_checkpoint: None,
             })))
             .unwrap();
         assert!(inv.ok, "{inv:?}");
@@ -14151,7 +14333,7 @@ mod tests {
             InvokeError::ExecutionFailed(msg) => {
                 assert!(msg.contains("qwen-image-2"), "got: {msg}");
                 assert!(
-                    msg.contains("is not yet enabled on the Metal backend (supported: sdxl, flux-2)"),
+                    msg.contains("does not declare Metal backend support"),
                     "got: {msg}"
                 );
             }
@@ -14851,9 +15033,11 @@ mod tests {
             LoadedSlot {
                 slot_name: "generate.models.model".into(),
                 checkpoint: Arc::clone(&primary_ck),
+                role: SlotRole::Primary,
                 component: None,
                 snapshot_path: None,
                 store_path: Some(dir.path().to_path_buf()),
+                tokenizers: BTreeMap::new(),
             },
         );
 
@@ -14894,6 +15078,7 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
+            resume_checkpoint: None,
         };
 
         let source_slots = open_invoke_source_checkpoints(&invoke, &loaded_slots, None)
@@ -15046,14 +15231,23 @@ mod tests {
             ("generate.models.sketch", sketch_ck),
             ("generate.models.custom_adapter", custom_weights_slot),
         ] {
+            let role = classify_slot_role(
+                name,
+                &ck,
+                name == "generate.models.model",
+                false,
+                Some(&pkg_iface),
+            );
             slots.insert(
                 name.to_owned(),
                 LoadedSlot {
                     slot_name: name.to_owned(),
                     checkpoint: ck,
+                    role,
                     component: None,
                     snapshot_path: None,
                     store_path: None,
+                    tokenizers: BTreeMap::new(),
                 },
             );
         }
@@ -15065,24 +15259,14 @@ mod tests {
         let loaded = LoadedConstruction {
             application: "moss_image:app".into(),
             package_interface: Some(pkg_iface),
+            spec: None,
+            capabilities: EntrypointCapabilities::DEFAULT,
             model,
             dit_plan: None,
             v2_regime: None,
             llm_layout: None,
             primary_checkpoint: base_dit,
-            vae_checkpoint: Some(vae_ck),
-            vae_explicit: true,
-            audio_vae_checkpoint: None,
-            pdd8_checkpoint: None,
-            regenerate_lora_checkpoint: None,
-            connectors_checkpoint: None,
-            text_connector_checkpoint: None,
-            flash_vsr_checkpoint: None,
-            latent_upsampler_checkpoint: None,
-            vocoder_checkpoint: None,
             llm_te: None,
-            tokenizer: None,
-            tokenizer_2: None,
             slots,
             store_root: None,
             warm_runner: Arc::new(ConstructionWarmCache::new()),
@@ -15110,9 +15294,11 @@ mod tests {
             LoadedSlot {
                 slot_name: "prepare.models.vae".to_owned(),
                 checkpoint: prepare_vae_ck,
+                role: SlotRole::Companion,
                 component: None,
                 snapshot_path: None,
                 store_path: None,
+                tokenizers: BTreeMap::new(),
             },
         );
         h3_img_loaded.package_interface = Some(serde_json::json!({
@@ -15966,15 +16152,25 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
     #[test]
     fn non_vmm_utility_families_cannot_demote_to_host_ram_and_evict_to_cold() {
-        for fam in ["bi-ref-net", "upscale-dat2", "face-identity"] {
+        let reg = PluginRegistry::default_builtin();
+        let caps_of = |fam: &str| {
+            let (spec, caps) = resolve_construction_spec_and_caps(&reg, "", fam, None);
+            // An unknown family gets defaults, which would pass most checks below.
+            assert!(spec.is_some(), "`{fam}` is not in the catalog");
+            caps
+        };
+        for fam in ["bi-ref-net", "upscale-dat2"] {
             assert!(
-                !family_supports_host_ram_demotion(fam),
+                !caps_of(fam).supports_host_ram_demotion,
                 "non-VMM utility family `{fam}` must evict to Cold instead of stranding HostRam"
             );
         }
-        for fam in ["flux2", "fibo-2", "krea2", "ideogram-4-6", "flux3-klein"] {
-            assert!(family_supports_host_ram_demotion(fam));
+        for fam in ["flux3-klein", "qwen-image-2", "minimax-h3", "llm"] {
+            assert!(caps_of(fam).supports_host_ram_demotion, "{fam}");
         }
+        // Declarative Metal backend capability check (replaces hardcoded Metal family allowlist).
+        assert!(caps_of("llm").supports_backend(AcceleratorBackend::Metal));
+        assert!(!caps_of("qwen-image-2").supports_backend(AcceleratorBackend::Metal));
     }
 
     #[test]
@@ -15992,10 +16188,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 .iter()
                 .map(|c| c.family.as_str())
                 .collect();
-            assert_eq!(
-                families,
-                vec!["minimax-h3", "minimax-h3-image", "ltx25", "kandinsky-6"]
-            );
+            assert_eq!(families, vec!["minimax-h3"]);
             let h3 = hello
                 .hello
                 .parallel_capabilities
@@ -16168,9 +16361,14 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         .unwrap_err();
         assert!(matches!(uuid_err, InvokeDeviceError::UnsupportedMultiGpu(_)));
 
-        // Non-Ulysses entrypoints on Ulysses families (`minimax-h3/latent_upscale`,
-        // `kandinsky-6/upscale`) MUST always fail closed even under `--features cuda`!
-        for (fam, ep) in [("minimax-h3", "latent_upscale"), ("kandinsky-6", "upscale")] {
+        // Non-Ulysses entrypoints and single-GPU models MUST always fail closed on multi-GPU even
+        // under `--features cuda`!
+        for (fam, ep) in [
+            ("minimax-h3", "latent_upscale"),
+            ("minimax-h3-image", "generate"),
+            ("flux3-klein", "generate"),
+            ("qwen-image-2", "generate"),
+        ] {
             let label = format!("{fam}/{ep}");
             let res = resolve_and_validate_invoke_devices(
                 "0,1",
@@ -16186,13 +16384,13 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             );
         }
 
-        // The 4 wired flagship Ulysses families admit multi-GPU under `--features cuda` and fail
-        // closed under `--no-default-features`!
+        // Active multi-GPU entrypoints (`#[entrypoint(ranks = [1, 2, 4, 7, 8])]`) admit multi-GPU
+        // under `--features cuda` when NCCL >= 2.28 (`ncclCommRevoke`) is available and fail closed
+        // otherwise!
         for (fam, ep) in [
             ("minimax-h3", "generate"),
-            ("minimax-h3-image", "generate"),
-            ("ltx25", "generate"),
-            ("kandinsky-6", "generate"),
+            ("minimax-h3", "edit"),
+            ("orbit", "orbit"),
         ] {
             let label = format!("{fam}/{ep}");
             let res = resolve_and_validate_invoke_devices(
@@ -16203,10 +16401,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 ep,
                 &label,
             );
-            #[cfg(feature = "cuda")]
-            assert_eq!(res.unwrap(), ("0,1".to_owned(), vec![0, 1]));
-            #[cfg(not(feature = "cuda"))]
-            assert!(matches!(res, Err(InvokeDeviceError::UnsupportedMultiGpu(_))));
+            if cfg!(feature = "cuda") && crate::ulysses_runtime::nccl_multi_gpu_ready() {
+                assert_eq!(res.unwrap(), ("0,1".to_owned(), vec![0, 1]));
+            } else {
+                assert!(matches!(res, Err(InvokeDeviceError::UnsupportedMultiGpu(_))));
+            }
         }
 
         // Single-device `Start.devices` and logical `Invoke.target_devices` under partitioned,
@@ -16393,6 +16592,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 digest: digest.clone(),
                 length: 0,
                 order: 0,
+                ..executor_api::InputFile::default()
             },
         );
         let frames_ok = round_trip_commands(
@@ -16914,23 +17114,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             variant_name: "minimax-h3-fl2va",
             primary_checkpoint: Arc::clone(&primary_ck),
             primary_component: None,
-            vae_checkpoint: None,
-            vae_explicit: false,
-            text_connector_checkpoint: None,
-            audio_vae_checkpoint: None,
-            vocoder_checkpoint: None,
-            connectors_checkpoint: None,
-            latent_upsampler_checkpoint: None,
-            pdd8_checkpoint: None,
-            regenerate_lora_checkpoint: None,
-            flash_vsr_checkpoint: None,
             slots: Vec::new(),
-            slot_components: BTreeMap::new(),
-            slot_store_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::new(),
             invoke_unbound: &empty_unbound,
-            tokenizer: None,
-            tokenizer_2: None,
             store_root: Some(store_dir.as_path()),
             invoke_sources: &invoke_sources,
             invoke_store: Some(store_dir.as_path()),
@@ -17352,60 +17538,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(doc.get("guidance_scale"), None);
     }
 
-    #[test]
-    fn worker_preemption_polish_replies_drains_and_emits_residency_reports() {
-        struct ChannelSink(mpsc::Sender<Frame>);
-        impl FrameSink for ChannelSink {
-            fn send_frame(&self, v: &Value) -> io::Result<()> { let _ = self.0.send(serde_json::from_value(v.clone()).unwrap()); Ok(()) }
-        }
-        let (tx, rx) = mpsc::channel();
-        let sink: Arc<dyn FrameSink> = Arc::new(ChannelSink(tx));
-        let (reg, ws) = (ActiveYieldRegistry::default(), WorkerState::new(&[0]));
-        let gpu = ws.gpu_uuid();
-        let st = |ep| executor_api::GangControlStamp { pause_epoch: ep, worker_incarnation: ws.worker_incarnation(), ..Default::default() };
-
-        // 1. Missing gate & cancelled/un-stopped gate BOTH emit `AckNotYieldable` (never silent!).
-        reg.yield_lender_vram(executor_api::YieldLenderVram { request_id: "missing".into(), stamp: st(1), lending_gpu: gpu.clone(), step_idx: 0 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
-        let f = rx.recv().unwrap();
-        assert_eq!((f.event, f.not_yieldable_reason.as_str()), (Some(Event::AckNotYieldable), "no_active_yield_gate"));
-        let _u = reg.register("req-u", 0, None, 0);
-        reg.yield_lender_vram(executor_api::YieldLenderVram { request_id: "req-u".into(), stamp: st(1), lending_gpu: gpu.clone(), step_idx: 0 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
-        let f = rx.recv().unwrap();
-        assert_eq!((f.event, f.not_yieldable_reason.as_str()), (Some(Event::AckNotYieldable), "cancelled"));
-        reg.unregister("req-u");
-
-        // 2. Missing active NCCL comm refuses `collectives_drained: true` with `AckNotYieldable`.
-        let bad = reg.register("req-bad", 999, None, 0);
-        let bg = Arc::clone(&bad);
-        let bw = std::thread::spawn(move || { let _lg = bg.enter_loop(); while !bg.is_yield_requested() { std::thread::yield_now(); } let _ = bg.maybe_yield_at_step_boundary(1, None, || Ok(0), || Ok(())); });
-        reg.suspend_gang(executor_api::SuspendGang { request_id: "req-bad".into(), stamp: st(2), lending_gpu: gpu.clone(), is_lender: true, reason: String::new() }, Arc::clone(&ws), Some(Arc::clone(&sink)));
-        let f = rx.recv().unwrap();
-        assert!(f.event == Some(Event::AckNotYieldable) && f.not_yieldable_reason.contains("nccl_comm_missing"));
-        bw.join().unwrap(); reg.unregister("req-bad");
-
-        // 3. Valid comm -> `GangStepStopped`, `YieldLenderVram` -> `AckYielded` + `ResidencyReport`, `RestoreLender` -> `LenderRestored` + `ResidencyReport`.
-        ws.nccl_comm_table().insert_stub_for_test(42, 42, vec![gpu.clone()], 0, 1, vec![0], 0);
-        let gate = reg.register("req-ok", 42, None, 0);
-        let g = Arc::clone(&gate);
-        let w = std::thread::spawn(move || { let _lg = g.enter_loop(); while !g.is_yield_requested() { std::thread::yield_now(); } g.maybe_yield_at_step_boundary(2, None, || Ok(4096), || Ok(())).unwrap(); });
-        reg.suspend_gang(executor_api::SuspendGang { request_id: "req-ok".into(), stamp: st(3), lending_gpu: gpu.clone(), is_lender: true, reason: String::new() }, Arc::clone(&ws), Some(Arc::clone(&sink)));
-        let stopped = rx.recv().unwrap();
-        assert!(stopped.event == Some(Event::GangStepStopped) && stopped.collectives_drained && stopped.step_idx == Some(2));
-        reg.yield_lender_vram(executor_api::YieldLenderVram { request_id: "req-ok".into(), stamp: st(3), lending_gpu: gpu.clone(), step_idx: 2 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
-        let y = rx.recv().unwrap();
-        let y_rep = rx.recv().unwrap();
-        assert_eq!((y.event, y.freed_vram_bytes, y_rep.event), (Some(Event::AckYielded), Some(4096), Some(Event::ResidencyReport)));
-        assert!(y_rep.gpu_residency.first().is_some_and(|g| !g.quiescent && !g.varena_poisoned));
-        reg.restore_lender(executor_api::RestoreLender { request_id: "req-ok".into(), stamp: st(3), lending_gpu: gpu.clone(), host_ram_credit_bytes: None }, Arc::clone(&ws), Some(Arc::clone(&sink)));
-        let r = rx.recv().unwrap();
-        let r_rep = rx.recv().unwrap();
-        assert_eq!((r.event, r.restore_ok, r_rep.event), (Some(Event::LenderRestored), Some(true), Some(Event::ResidencyReport)));
-        assert!(r_rep.gpu_residency.first().is_some_and(|g| !g.quiescent && !g.varena_poisoned));
-        reg.resume_gang(executor_api::ResumeGang { request_id: "req-ok".into(), stamp: st(3), step_idx: 2 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
-        assert_eq!(rx.recv().unwrap().event, Some(Event::GangResumed));
-        w.join().unwrap(); reg.unregister("req-ok");
-    }
-
     pub(super) struct ExecutorTestHooks {
         pub(super) device_total_mem: Option<Option<u64>>,
         pub(super) parallel_capabilities: Option<Vec<executor_api::ParallelCapability>>,
@@ -17447,7 +17579,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     fn invoke_settled_failed_or_cancelled_classifies_terminal_outcomes() {
         let mk = |t: &str| Frame {
             reply: "invoke".into(), ok: true, quiescent: true,
-            outcome: Some(Outcome { terminal: t.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }),
+            outcome: Some(Outcome { terminal: t.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }),
             ..Frame::default()
         };
         assert!(invoke_settled_failed_or_cancelled(&mk("failed")) && invoke_settled_failed_or_cancelled(&mk("canceled")));
@@ -17556,6 +17688,88 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(cancel_reply.outcome.as_ref().map(|o| o.terminal.as_str()), Some("canceled"));
         assert!(invoke_settled_failed_or_cancelled(&cancel_reply));
         assert_warm(&session);
+    }
+
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    #[test]
+    fn a_chat_reports_where_each_model_is_when_it_ends() {
+        // cr-514: the memory records a chat starts with say its model is parked. Loaded since, it holds no RAM any more.
+        use crate::warm_cache::WarmRunnerKey;
+        let dir = tempfile::tempdir().unwrap();
+        let (hdr_a, hdr_b) = (
+            dir.path().join("chat-a.cozytensors"),
+            dir.path().join("chat-b.cozytensors"),
+        );
+        fs::write(&hdr_a, build_synthetic_klein_base_header_cbor()).unwrap();
+        fs::write(&hdr_b, build_synthetic_flux2_header_cbor()).unwrap();
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        let Command::Start(mut start) = sample_start_command() else {
+            unreachable!()
+        };
+        start.application = "flux_3_klein:app".into();
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+        let run = |session: &ExecutorSession, name: &str| {
+            let key = WarmRunnerKey::new(
+                "flux3-klein",
+                0,
+                name,
+                "",
+                strassen::adapter::QuantPolicy::auto(),
+            );
+            session.constructions[name].warm_runner.insert(key, ());
+        };
+        for (name, path) in [("model-a", &hdr_a), ("model-b", &hdr_b)] {
+            let Command::Load(mut load) = sample_load_command(path) else {
+                unreachable!()
+            };
+            load.construction = name.into();
+            assert!(session.handle_command(Command::Load(load)).unwrap().ok);
+            run(&session, name);
+            assert!(
+                session.constructions[name]
+                    .warm_runner
+                    .demote_to_ram()
+                    .is_some()
+            );
+        }
+        let records = session.vram_authority.get_or_create_device(0, 0);
+        for name in ["model-a", "model-b"] {
+            records.set_model_residency(name, ModelResidencyTier::HostRam, 0, 0, 0, 1);
+        }
+        let places = session.places.clone();
+        let report = |session: &ExecutorSession| {
+            let sink = Arc::new(BufferedFrameSink::default());
+            let dyn_sink: Arc<dyn FrameSink> = sink.clone();
+            ActiveYieldRegistry::emit_residency_to_sink(
+                &session.worker_state,
+                0,
+                &places,
+                &dyn_sink,
+                true,
+            );
+            let frame: Frame =
+                serde_json::from_value(sink.frames.lock().unwrap()[0].clone()).unwrap();
+            frame.gpu_residency[0]
+                .resident_models
+                .iter()
+                .map(|m| (m.construction.clone(), m.tier, m.holds_ram))
+                .collect::<Vec<_>>()
+        };
+        run(&session, "model-a");
+        assert_eq!(
+            report(&session),
+            [
+                ("model-a".to_owned(), ResidencyTier::Gpu, false),
+                ("model-b".to_owned(), ResidencyTier::Ram, true)
+            ]
+        );
+        let _ = session.handle_command(Command::Release(executor_api::Release {
+            constructions: vec!["model-b".into()],
+        }));
+        assert_eq!(
+            report(&session),
+            [("model-a".to_owned(), ResidencyTier::Gpu, false)]
+        );
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
@@ -17945,8 +18159,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 .sha256
                 .clone();
             let vae_sha = session.constructions["qwen-base"]
-                .vae_checkpoint
-                .as_ref()
+                .resolved_vae_checkpoint()
                 .unwrap()
                 .id()
                 .sha256
@@ -18012,9 +18225,182 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             }));
             assert!(!turbo_wr.is_occupied());
         }
+    }
 
-        #[test]
-        fn llm_physical_block_layout_blocks_false_full_resident_on_tight_vram() {
+    #[test]
+    fn base_warm_cache_key_matches_across_primary_slot_leaf_names_and_bundled_vs_explicit_vae() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor};
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+
+        let klein_dit_path = dir.path().join("klein-base-dit.cozytensors");
+        fs::write(
+            &klein_dit_path,
+            build_header_cbor_for_dit(&Flux3KleinModel::base()),
+        )
+        .unwrap();
+
+        let separate_vae_path = dir.path().join("separate-vae.cozytensors");
+        let vae_chunk = ObjectRef {
+            sha256: "e".repeat(64),
+            length: align_chunk(16),
+        };
+        let vae_comp = Component {
+            name: "vae".into(),
+            class: ClassRef::new("cozy", "1", "AutoencoderKLFlux2"),
+            config: Config::new(),
+            tensors: vec![Tensor {
+                key: "vae.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![2, 4],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: 16,
+                }),
+            }],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        fs::write(
+            &separate_vae_path,
+            Header::new(vec![vae_chunk], None, vec![vae_comp], Metadata::new())
+                .unwrap()
+                .to_cbor()
+                .unwrap(),
+        )
+        .unwrap();
+
+        let mk_binding = |path: &str, ck: &Path| Binding {
+            model_binding_path: path.into(),
+            model_parameter_name: path.rsplit('.').next().unwrap_or(path).into(),
+            application: "flux_3_klein:app".into(),
+            snapshot: ck.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+
+        let mut session = ExecutorSession::new(ServerConfig::default())
+            .with_simulated_device_total_mem(Some(24 * GIB));
+        let Command::Start(mut start) = sample_start_command() else {
+            unreachable!()
+        };
+        start.application = "flux_3_klein:app".into();
+        start.gpu_memory_limit = Some(24 * GIB);
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+
+        // 1. `generate.models.model` (primary leaf `"model"`, bundled VAE).
+        assert!(
+            session
+                .handle_command(Command::Load(Box::new(Load {
+                    construction: "klein-generate".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: "cuda:0".into(),
+                    models: vec![mk_binding("generate.models.model", &klein_dit_path)],
+                    attention_pin: String::new(),
+                    store_leases: Vec::new(),
+                })))
+                .unwrap()
+                .ok
+        );
+
+        // 2. `image.models.full` (primary leaf `"full"`, identical base checkpoint SHA).
+        assert!(
+            session
+                .handle_command(Command::Load(Box::new(Load {
+                    construction: "klein-image-full".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: "cuda:0".into(),
+                    models: vec![mk_binding("image.models.full", &klein_dit_path)],
+                    attention_pin: String::new(),
+                    store_leases: Vec::new(),
+                })))
+                .unwrap()
+                .ok
+        );
+
+        // 3. Explicit `vae` slot pointing to the exact same checkpoint manifest as primary.
+        assert!(
+            session
+                .handle_command(Command::Load(Box::new(Load {
+                    construction: "klein-explicit-same-vae".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: "cuda:0".into(),
+                    models: vec![
+                        mk_binding("generate.models.model", &klein_dit_path),
+                        mk_binding("generate.models.vae", &klein_dit_path),
+                    ],
+                    attention_pin: String::new(),
+                    store_leases: Vec::new(),
+                })))
+                .unwrap()
+                .ok
+        );
+
+        // 4. Explicit `vae` slot pointing to a DIFFERENT checkpoint manifest.
+        assert!(
+            session
+                .handle_command(Command::Load(Box::new(Load {
+                    construction: "klein-different-vae".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: "cuda:0".into(),
+                    models: vec![
+                        mk_binding("generate.models.model", &klein_dit_path),
+                        mk_binding("generate.models.vae", &separate_vae_path),
+                    ],
+                    attention_pin: String::new(),
+                    store_leases: Vec::new(),
+                })))
+                .unwrap()
+                .ok
+        );
+
+        let k_gen = session.constructions["klein-generate"].base_warm_cache_key();
+        let k_full = session.constructions["klein-image-full"].base_warm_cache_key();
+        let k_same_vae = session.constructions["klein-explicit-same-vae"].base_warm_cache_key();
+        let k_diff_vae = session.constructions["klein-different-vae"].base_warm_cache_key();
+
+        assert_eq!(
+            k_gen, k_full,
+            "`model` and `full` primary slots with identical SHA must produce equal BaseWarmCacheKey"
+        );
+        assert_eq!(
+            k_gen, k_same_vae,
+            "bundled VAE vs explicit `vae` slot backed by primary checkpoint must produce equal BaseWarmCacheKey"
+        );
+        assert_ne!(
+            k_gen, k_diff_vae,
+            "distinct explicit VAE checkpoint must produce a distinct BaseWarmCacheKey"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &session.constructions["klein-generate"].warm_runner,
+                &session.constructions["klein-image-full"].warm_runner,
+            ),
+            "`flux.3-klein/generate` and `flux.3-klein/image (turbo: false)` must share ConstructionWarmCache"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &session.constructions["klein-generate"].warm_runner,
+                &session.constructions["klein-explicit-same-vae"].warm_runner,
+            ),
+            "bundled-vs-explicit same-SHA VAE constructions must share ConstructionWarmCache"
+        );
+        assert!(
+            !Arc::ptr_eq(
+                &session.constructions["klein-generate"].warm_runner,
+                &session.constructions["klein-different-vae"].warm_runner,
+            ),
+            "different explicit VAE must NOT share ConstructionWarmCache"
+        );
+    }
+
+    #[test]
+    fn llm_physical_block_layout_blocks_false_full_resident_on_tight_vram() {
             use tensorfs::format::{
                 Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef,
                 Tensor,
@@ -18025,7 +18411,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             let mut tensors = vec![Tensor {
                 key: "model.embed_tokens.weight".into(),
                 dtype: Dtype::BF16,
-                shape: vec![1024, 1024],
+                shape: vec![1024, GIB / 2048],
                 body: Body::Data(Location {
                     chunk: 0,
                     offset: 0,
@@ -18038,7 +18424,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 tensors.push(Tensor {
                     key: format!("model.layers.{i}.mlp.gate_proj.weight"),
                     dtype: Dtype::BF16,
-                    shape: vec![1024, 1024],
+                    shape: vec![1024, block_bytes / 2048],
                     body: Body::Data(Location {
                         chunk: 0,
                         offset: GIB + (i as u64) * block_bytes,
@@ -18085,7 +18471,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 tensors: vec![Tensor {
                     key: "monolith.weight".into(),
                     dtype: Dtype::BF16,
-                    shape: vec![1024, 1024],
+                    shape: vec![1024, 16 * GIB / 2048],
                     body: Body::Data(Location {
                         chunk: 0,
                         offset: 0,
@@ -18114,7 +18500,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 varena::ExecutionRegime::FullResident,
                 "unknown 16 GiB layout under 4 GiB VRAM MUST NOT select FullResident"
             );
-        }
     }
 
     #[test]
@@ -18374,7 +18759,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             loaded.slots["ask.models.model"].component.as_deref(),
             Some("prompt_upsampler")
         );
-        let tok = loaded.tokenizer.as_ref().expect("tokenizer loaded");
+        let tok = loaded.primary_tokenizer().expect("tokenizer loaded");
         assert!(tok.token_to_id("pup_qwen35_tok").is_some());
         assert!(tok.token_to_id("te_qwen3vl_tok").is_none());
 
@@ -18407,5 +18792,251 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             "unexpected detail: {}",
             encode_only.detail
         );
+    }
+
+    #[test]
+    fn command_yield_and_paused_invoke_frame_preserve_warm_worker_and_validate_resume_path() {
+        // 1. Early `request_clean_yield` (before Invoke registers its gate) latches cleanly for
+        //    the matching attempt and never trips legacy parking `is_yield_requested`.
+        let reg = ActiveYieldRegistry::default();
+        reg.request_clean_yield("req-early", Some(executor_api::AttemptId(1)));
+        let g_early = reg.register("req-early", Some(executor_api::AttemptId(1)));
+        assert!(g_early.is_clean_yield_requested());
+        assert!(!g_early.is_yield_requested());
+        reg.cancel("req-early");
+        assert!(g_early.is_cancelled() && !g_early.is_clean_yield_requested());
+        reg.unregister("req-early");
+
+        // 1b. Regression (PR #5598 P1): a late `Yield` for attempt 1 arriving AFTER attempt 1
+        //     unregisters MUST NOT leak in `pending_clean_yields` and MUST NEVER falsely pause
+        //     resumed attempt 2 reusing the same `request_id` (both attempt-fenced & unscoped!).
+        let g_a1 = reg.register("req-reuse", Some(executor_api::AttemptId(1)));
+        assert!(!g_a1.is_clean_yield_requested());
+        reg.unregister("req-reuse");
+        reg.request_clean_yield("req-reuse", Some(executor_api::AttemptId(1)));
+        reg.request_clean_yield("req-reuse", None);
+        assert!(
+            reg.state.lock().unwrap().pending_clean_yields.is_empty(),
+            "late yields after attempt 1 unregister must be dropped without leaking"
+        );
+        let g_a2 = reg.register("req-reuse", Some(executor_api::AttemptId(2)));
+        assert!(
+            !g_a2.is_clean_yield_requested(),
+            "late yield for attempt 1 must NEVER pause resumed attempt 2"
+        );
+        // Late yield for attempt 1 arriving while attempt 2 is active is also ignored.
+        reg.request_clean_yield("req-reuse", Some(executor_api::AttemptId(1)));
+        assert!(!g_a2.is_clean_yield_requested());
+        // Yield targeting attempt 2 DOES pause attempt 2 cleanly.
+        reg.request_clean_yield("req-reuse", Some(executor_api::AttemptId(2)));
+        assert!(g_a2.is_clean_yield_requested());
+        reg.unregister("req-reuse");
+
+        // 1c. Queued attempt 2 ignores stale attempt-1 yield and latches genuine early attempt-2 yield.
+        reg.note_queued_invoke("req-reuse", Some(executor_api::AttemptId(2)));
+        reg.request_clean_yield("req-reuse", Some(executor_api::AttemptId(1)));
+        assert!(reg.state.lock().unwrap().pending_clean_yields.is_empty());
+        reg.request_clean_yield("req-reuse", Some(executor_api::AttemptId(2)));
+        let g_q2 = reg.register("req-reuse", Some(executor_api::AttemptId(2)));
+        assert!(g_q2.is_clean_yield_requested());
+        reg.unregister("req-reuse");
+
+        // 2. Live `Command::Yield` via `ExecutorSession` sets the active gate's clean yield flag
+        //    with zero reply frame, and synchronous `on_cancel` cancels the active yield gate.
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        let g_live = session.yield_registry().register(
+            "req-live",
+            Some(executor_api::AttemptId(1)),
+        );
+        assert!(!g_live.is_clean_yield_requested());
+        let mut sink = Vec::new();
+        let reply = session
+            .handle_command_with_writer(
+                Command::Yield(executor_api::Yield {
+                    request_id: "req-live".into(),
+                    attempt_id: Some(executor_api::AttemptId(1)),
+                }),
+                &mut sink,
+            )
+            .unwrap();
+        assert!(reply.is_none());
+        assert!(g_live.is_clean_yield_requested());
+        assert!(!g_live.is_yield_requested());
+        session.on_cancel("req-live");
+        assert!(
+            g_live.stats().is_cancelled,
+            "synchronous ExecutorSession::on_cancel must cancel the active yield gate"
+        );
+        session.yield_registry().unregister("req-live");
+
+        // 3. `paused_invoke_frame` reports `terminal == "paused"`, `quiescent == true`, carries
+        //    `PausedCheckpoint` on rank 0 (None on followers), and is NOT classified as failed/canceled.
+        let ckpt_path = PathBuf::from("/tmp/spool/step_checkpoint.bin");
+        let r0_frame = paused_invoke_frame(
+            "req-pause-r0",
+            Some(ckpt_path.clone()),
+            3,
+            20,
+            128 << 20,
+            true,
+            Instant::now(),
+        );
+        assert!(r0_frame.ok && r0_frame.quiescent);
+        assert!(!invoke_settled_failed_or_cancelled(&r0_frame));
+        let r0_out = r0_frame.outcome.as_ref().expect("outcome");
+        assert_eq!(r0_out.terminal, "paused");
+        assert_eq!(
+            r0_out.paused_checkpoint,
+            Some(PausedCheckpoint {
+                path: ckpt_path,
+                next_step: 3,
+                total_steps: 20,
+                blob_id: String::new(),
+            })
+        );
+        let follower_frame =
+            paused_invoke_frame("req-pause-f", None, 3, 20, 64 << 20, true, Instant::now());
+        assert_eq!(
+            follower_frame.outcome.as_ref().and_then(|o| o.paused_checkpoint.as_ref()),
+            None
+        );
+
+        // 4. `Invoke.resume_checkpoint` pointing to a missing file fails closed with
+        //    `invalid_resume_checkpoint` before GPU kernel probing.
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+        let spool = dir.path().join("spool-resume-missing");
+        fs::create_dir_all(&spool).unwrap();
+        let mut inv = match sample_invoke_command("req-missing-ckpt", &spool) {
+            Command::Invoke(i) => *i,
+            _ => unreachable!(),
+        };
+        inv.resume_checkpoint = Some(dir.path().join("does-not-exist.bin"));
+        let frames = round_trip_commands(
+            vec![
+                sample_start_command(),
+                sample_load_command(&header_path),
+                Command::PrepareRequest(PrepareRequest {
+                    request_id: "req-missing-ckpt".into(),
+                    construction: "c1".into(),
+                    entrypoint: "generate_turbo".into(),
+                    payload: Json(json!({ "width": 512, "height": 512, "steps": 4 })),
+                    attention_kernel: String::new(),
+                    bits: 8,
+                    input_metadata: BTreeMap::new(),
+                    project_scope: None,
+                }),
+                Command::Invoke(Box::new(inv)),
+            ],
+            ServerConfig::default(),
+        );
+        let inv_reply = frames.last().expect("invoke reply");
+        assert_eq!(inv_reply.reply, "invoke");
+        assert!(inv_reply.ok && inv_reply.quiescent);
+        assert_eq!(
+            inv_reply.outcome.as_ref().map(|o| (o.terminal.as_str(), o.code.as_str())),
+            Some(("refused", "invalid_resume_checkpoint"))
+        );
+    }
+
+    #[test]
+    fn quantize_store_paths_propagates_configured_tensorfs_store() {
+        let tfs_store = PathBuf::from("/var/lib/tensorfs");
+        let inv_store = PathBuf::from("/var/lib/custom-invoke-store");
+        let work_root = PathBuf::from("/var/lib/cozy/work-root");
+
+        // Production worker case (`leviathan`): `--tensorfs-store` is set, `--root` and
+        // `Invoke.store` are both `None`. Both source and output MUST target `--tensorfs-store`
+        // rather than falling back to `None` (`$HOME/.cache/tensorfs`).
+        let cfg_tfs = ServerConfig {
+            tensorfs_store: Some(tfs_store.clone()),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            quantize_store_paths(&cfg_tfs, None),
+            (Some(tfs_store.as_path()), Some(tfs_store.as_path()))
+        );
+        assert_eq!(cfg_tfs.store_root(), Some(tfs_store.as_path()));
+
+        // Per-invoke `Invoke.store` overrides output_store while preserving configured source store.
+        assert_eq!(
+            quantize_store_paths(&cfg_tfs, Some(inv_store.as_path())),
+            (Some(tfs_store.as_path()), Some(inv_store.as_path()))
+        );
+
+        // When `--tensorfs-store` is absent, `Invoke.store` takes precedence over `--root`.
+        let cfg_root_only = ServerConfig {
+            root: Some(work_root.clone()),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            quantize_store_paths(&cfg_root_only, Some(inv_store.as_path())),
+            (Some(inv_store.as_path()), Some(inv_store.as_path()))
+        );
+        assert_eq!(
+            quantize_store_paths(&cfg_root_only, None),
+            (Some(work_root.as_path()), Some(work_root.as_path()))
+        );
+
+        // `--tensorfs-store` wins over `--root` when both are set.
+        let cfg_both = ServerConfig {
+            root: Some(work_root),
+            tensorfs_store: Some(tfs_store.clone()),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            quantize_store_paths(&cfg_both, None),
+            (Some(tfs_store.as_path()), Some(tfs_store.as_path()))
+        );
+        assert_eq!(cfg_both.store_root(), Some(tfs_store.as_path()));
+    }
+
+    #[test]
+    fn cl1495_inline_only_empty_spool_handles_work_dir_and_large_canonical_json() {
+        // 1. `RunCtx::with_scratch_base(Path::new(""))` must allow `create_optional_work_dir()`
+        //    to return `Ok(None)` instead of crashing with `"invoke.spool path must not be empty"`.
+        let mut sink = Vec::<u8>::new();
+        let policies = RunPolicies {
+            device: 0,
+            vram_budget_bytes: 0,
+            vram_cap_bytes: None,
+            sidecar_path: PathBuf::new(),
+            profile: strassen::adapter::InferenceProfile::Quality,
+            attention_backend: None,
+            quant_policy: strassen::adapter::QuantPolicy::auto(),
+        };
+        let run_ctx = RunCtx::new(
+            "inline-child-1",
+            Arc::new(AtomicBool::new(false)),
+            &mut sink,
+            policies,
+        )
+        .with_scratch_base(Path::new(""));
+        assert!(
+            run_ctx
+                .create_optional_work_dir()
+                .expect("empty spool must succeed cleanly")
+                .is_none()
+        );
+
+        // 2. Small JSON with empty spool inlines directly without creating any file.
+        let small = br#"{"text":"ok"}"#;
+        let small_ref = emit_result_doc(Path::new(""), small).expect("small inline_only doc");
+        assert_eq!(small_ref.inline_json.as_deref(), Some(r#"{"text":"ok"}"#));
+        assert_eq!(small_ref.length, small.len() as u64);
+
+        // 3. >= 4 MiB canonical JSON with empty spool STILL inlines cleanly instead of omitting
+        //    `inline_json` without a `result.canonical` file on disk.
+        let large_str = format!(r#"{{"payload":"{}"}}"#, "x".repeat(5 * 1024 * 1024));
+        let large_ref =
+            emit_result_doc(Path::new(""), large_str.as_bytes()).expect("5 MiB inline_only doc");
+        assert_eq!(large_ref.inline_json.as_deref(), Some(large_str.as_str()));
+        assert_eq!(large_ref.length, large_str.len() as u64);
+
+        // 4. Non-UTF-8 bytes with empty spool fail loudly rather than returning `inline_json: None`.
+        let err = emit_result_doc(Path::new(""), &[0xff, 0xfe, 0x00])
+            .expect_err("non-utf8 inline_only must fail loudly");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

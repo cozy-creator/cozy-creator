@@ -324,7 +324,7 @@ async fn vault_stream_keeps_progress_separate_from_the_final_secret() {
             serde_json::json!({"type":"completed", "changed":vault_changed()})),
     }));
     let mut progress = Vec::new();
-    let changed = fixture.client.vault("/v1/projects/project/vault", &vault_ask(), |event| {
+    let answer = fixture.client.vault("/v1/projects/project/vault", &vault_ask(), |event| {
         progress.push(match event {
             VaultProgress::Accepted { action } => format!("accepted {action}"),
             VaultProgress::Notice { message } => format!("notice {message}"),
@@ -332,7 +332,7 @@ async fn vault_stream_keeps_progress_separate_from_the_final_secret() {
         });
     }).await.unwrap();
     assert_eq!(progress, ["accepted encrypt", "copying 2/0 128/0", "copying 2/4 128/1000000"]);
-    assert_eq!(changed.recovery_secret.as_deref(), Some("terminal-secret"));
+    assert_eq!(answer.changed.recovery_secret.as_deref(), Some("terminal-secret"));
     let requests = fixture.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].method, "PUT");
@@ -369,8 +369,8 @@ async fn vault_disconnect_reattaches_to_the_same_operation_and_admits_once() {
         operation = Some(request.path.clone());
         Some(Reply::event(serde_json::json!({"type":"accepted", "action":"encrypt"})))
     });
-    let changed = fixture.client.vault("/v1/projects/project/vault", &vault_ask(), |_| {}).await.unwrap();
-    assert_eq!(changed.recovery_secret.as_deref(), Some("terminal-secret"));
+    let answer = fixture.client.vault("/v1/projects/project/vault", &vault_ask(), |_| {}).await.unwrap();
+    assert_eq!(answer.changed.recovery_secret.as_deref(), Some("terminal-secret"));
     assert_eq!(admitted.load(Ordering::Relaxed), 1);
     let requests = fixture.requests();
     assert_eq!(requests.len(), 2);
@@ -410,7 +410,43 @@ async fn vault_failed_event_preserves_the_typed_refusal_without_retry() {
     }))));
     let error = fixture.client.vault("/v1/projects/project/vault", &vault_ask(), |_| {}).await.err().unwrap();
     assert_eq!(error, refusal);
-    assert_eq!(fixture.requests().len(), 1);
+    let methods: Vec<_> = fixture.requests().into_iter().map(|request| request.method).collect();
+    assert_eq!(methods, ["PUT", "DELETE"]);
+}
+
+/// Calcifer is told a new recovery secret was read once it's shown here, or saved where it was asked for, and not before.
+#[tokio::test]
+async fn a_new_recovery_secret_is_kept_until_it_was_shown_or_saved() {
+    #[derive(clap::Parser)]
+    struct Vault { #[command(flatten)] args: crate::project::vault::Args }
+    let out = tempfile::tempdir().unwrap();
+    for (case, json, taken, kept) in [("shown", false, false, false), ("json", true, false, false), ("saved", false, false, false), ("not saved", false, true, true)] {
+        let (file, saves) = (out.path().join(case), case.contains("saved"));
+        let saved = Arc::new(Mutex::new(None));
+        let (at, seen) = (file.clone(), saved.clone());
+        let fixture = Fixture::new(move |request, _, _| Some(match request.method.as_str() {
+            "GET" => Reply::json(vault_changed()["vault"].clone()),
+            "PUT" => {
+                // Another file takes its name meanwhile.
+                if taken { std::fs::write(&at, "other").unwrap(); }
+                Reply::event(serde_json::json!({"type":"completed", "changed":vault_changed()}))
+            }
+            _ => {
+                *seen.lock().unwrap() = std::fs::read_to_string(&at).ok();
+                Reply { status: "204 No Content", body: String::new(), content_type: "text/plain", headers: vec![] }
+            }
+        }));
+        let loaded = api::config::Loaded { config: Default::default(), home: Home::under(out.path()), user_home: out.path().into(), warnings: vec![] };
+        let ctx = Context::new(json, false, false, loaded, output::Term::detect()).with_calcifer(fixture.client.clone());
+        let mut line = vec!["vault", "--directory", "/project", "recovery"];
+        if saves { line.extend(["--recovery-out", file.to_str().unwrap()]); }
+        let answer = crate::project::vault::exec(&ctx, <Vault as clap::Parser>::parse_from(line).args).await;
+        assert_eq!(answer.is_err(), kept, "{case}");
+        let asked: Vec<_> = fixture.requests().into_iter().filter(|request| request.method != "GET").collect();
+        assert_eq!(asked.iter().map(|request| request.method.as_str()).collect::<Vec<_>>(), if kept { vec!["PUT"] } else { vec!["PUT", "DELETE"] }, "{case}");
+        assert!(asked.iter().all(|request| request.path == asked[0].path), "{case}");
+        assert_eq!(saved.lock().unwrap().as_deref(), (saves && !kept).then_some("terminal-secret\n"), "{case}");
+    }
 }
 
 // Legacy `POST /v1/projects/{id}/vault` fallback (`legacy_vault`) was removed in commit

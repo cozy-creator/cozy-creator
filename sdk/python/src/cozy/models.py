@@ -53,50 +53,12 @@ class ModelSpecMeta(TypedDict):
 
 
 ModelTarget: TypeAlias = Literal[
-    "anima/generate",
-    "anima/image",
-    "anima/quantize",
     "birefnet/remove_background",
-    "face-identity/extract_faces",
-    "face-identity/refine_faces",
-    "face-identity/swap_face",
-    "fibo-2/generate",
-    "fibo-2/generate_turbo",
-    "fibo-2/image",
-    "fibo-2/quantize",
-    "flux-2/generate",
-    "flux-2/generate_turbo",
-    "flux-2/image",
-    "flux-2/quantize",
-    "flux-2/upscale",
     "flux.3-klein/generate",
     "flux.3-klein/generate_turbo",
     "flux.3-klein/image",
     "flux.3-klein/quantize",
     "flux.3-klein/upscale",
-    "hidream-o1/generate",
-    "hidream-o1/generate_turbo",
-    "hidream-o1/quantize",
-    "hunyuan-image-3/generate",
-    "hunyuan-image-3/generate_turbo",
-    "hunyuan-image-3/image",
-    "hunyuan-image-3/quantize",
-    "hunyuan-image-3/think",
-    "hy-nomas/generate",
-    "hy-nomas/quantize",
-    "ideogram-4-6/generate",
-    "ideogram-4-6/image",
-    "ideogram-4-6/quantize",
-    "kandinsky-6/generate",
-    "kandinsky-6/quantize",
-    "kandinsky-6/upscale",
-    "krea-2/generate",
-    "krea-2/generate_turbo",
-    "krea-2/image",
-    "krea-2/quantize",
-    "ltx-2.5/generate",
-    "ltx-2.5/quantize",
-    "ltx-2.5/retake",
     "minimax-h3/edit",
     "minimax-h3/fl2va_segment",
     "minimax-h3/generate",
@@ -107,14 +69,6 @@ ModelTarget: TypeAlias = Literal[
     "minimax-h3/upscale",
     "minimax-h3-image/generate",
     "minimax-h3-image/quantize",
-    "moss-image/control",
-    "moss-image/edit",
-    "moss-image/generate",
-    "moss-image/image",
-    "moss-image/image_to_image",
-    "moss-image/quantize",
-    "moss-image/text_to_image",
-    "moss-image/upscale",
     "orbit/orbit",
     "p-h3-image/generate",
     "p-h3-image/quantize",
@@ -132,67 +86,22 @@ ModelTarget: TypeAlias = Literal[
     "qwen3.5/caption",
     "qwen3.5/quantize",
     "qwen3.5/write",
-    "qwen3.6/ask",
-    "qwen3.6/caption",
-    "qwen3.6/quantize",
-    "qwen3.6/write",
     "qwen4/ask",
     "qwen4/caption",
     "qwen4/quantize",
     "qwen4/write",
     "relayvsr/upscale",
-    "rmbg-3/remove_background",
-    "sdxl/generate",
-    "sdxl/image",
-    "sdxl/quantize",
-    "sdxl/upscale",
+    "seedvr2/upscale",
+    "seedvr2/upscale_image",
     "upscale-models/upscale_image",
 ]
 
-ANIMA_GENERATE: Final[Literal["anima/generate"]] = "anima/generate"
-ANIMA_IMAGE: Final[Literal["anima/image"]] = "anima/image"
-ANIMA_QUANTIZE: Final[Literal["anima/quantize"]] = "anima/quantize"
 BIREFNET_REMOVE_BACKGROUND: Final[Literal["birefnet/remove_background"]] = "birefnet/remove_background"
-FACE_IDENTITY_EXTRACT_FACES: Final[Literal["face-identity/extract_faces"]] = "face-identity/extract_faces"
-FACE_IDENTITY_REFINE_FACES: Final[Literal["face-identity/refine_faces"]] = "face-identity/refine_faces"
-FACE_IDENTITY_SWAP_FACE: Final[Literal["face-identity/swap_face"]] = "face-identity/swap_face"
-FIBO_2_GENERATE: Final[Literal["fibo-2/generate"]] = "fibo-2/generate"
-FIBO_2_GENERATE_TURBO: Final[Literal["fibo-2/generate_turbo"]] = "fibo-2/generate_turbo"
-FIBO_2_IMAGE: Final[Literal["fibo-2/image"]] = "fibo-2/image"
-FIBO_2_QUANTIZE: Final[Literal["fibo-2/quantize"]] = "fibo-2/quantize"
-FLUX_2_GENERATE: Final[Literal["flux-2/generate"]] = "flux-2/generate"
-FLUX_2_GENERATE_TURBO: Final[Literal["flux-2/generate_turbo"]] = "flux-2/generate_turbo"
-FLUX_2_IMAGE: Final[Literal["flux-2/image"]] = "flux-2/image"
-FLUX_2_QUANTIZE: Final[Literal["flux-2/quantize"]] = "flux-2/quantize"
-FLUX_2_UPSCALE: Final[Literal["flux-2/upscale"]] = "flux-2/upscale"
 FLUX_3_KLEIN_GENERATE: Final[Literal["flux.3-klein/generate"]] = "flux.3-klein/generate"
 FLUX_3_KLEIN_GENERATE_TURBO: Final[Literal["flux.3-klein/generate_turbo"]] = "flux.3-klein/generate_turbo"
 FLUX_3_KLEIN_IMAGE: Final[Literal["flux.3-klein/image"]] = "flux.3-klein/image"
 FLUX_3_KLEIN_QUANTIZE: Final[Literal["flux.3-klein/quantize"]] = "flux.3-klein/quantize"
 FLUX_3_KLEIN_UPSCALE: Final[Literal["flux.3-klein/upscale"]] = "flux.3-klein/upscale"
-HIDREAM_O1_GENERATE: Final[Literal["hidream-o1/generate"]] = "hidream-o1/generate"
-HIDREAM_O1_GENERATE_TURBO: Final[Literal["hidream-o1/generate_turbo"]] = "hidream-o1/generate_turbo"
-HIDREAM_O1_QUANTIZE: Final[Literal["hidream-o1/quantize"]] = "hidream-o1/quantize"
-HUNYUAN_IMAGE_3_GENERATE: Final[Literal["hunyuan-image-3/generate"]] = "hunyuan-image-3/generate"
-HUNYUAN_IMAGE_3_GENERATE_TURBO: Final[Literal["hunyuan-image-3/generate_turbo"]] = "hunyuan-image-3/generate_turbo"
-HUNYUAN_IMAGE_3_IMAGE: Final[Literal["hunyuan-image-3/image"]] = "hunyuan-image-3/image"
-HUNYUAN_IMAGE_3_QUANTIZE: Final[Literal["hunyuan-image-3/quantize"]] = "hunyuan-image-3/quantize"
-HUNYUAN_IMAGE_3_THINK: Final[Literal["hunyuan-image-3/think"]] = "hunyuan-image-3/think"
-HY_NOMAS_GENERATE: Final[Literal["hy-nomas/generate"]] = "hy-nomas/generate"
-HY_NOMAS_QUANTIZE: Final[Literal["hy-nomas/quantize"]] = "hy-nomas/quantize"
-IDEOGRAM_4_6_GENERATE: Final[Literal["ideogram-4-6/generate"]] = "ideogram-4-6/generate"
-IDEOGRAM_4_6_IMAGE: Final[Literal["ideogram-4-6/image"]] = "ideogram-4-6/image"
-IDEOGRAM_4_6_QUANTIZE: Final[Literal["ideogram-4-6/quantize"]] = "ideogram-4-6/quantize"
-KANDINSKY_6_GENERATE: Final[Literal["kandinsky-6/generate"]] = "kandinsky-6/generate"
-KANDINSKY_6_QUANTIZE: Final[Literal["kandinsky-6/quantize"]] = "kandinsky-6/quantize"
-KANDINSKY_6_UPSCALE: Final[Literal["kandinsky-6/upscale"]] = "kandinsky-6/upscale"
-KREA_2_GENERATE: Final[Literal["krea-2/generate"]] = "krea-2/generate"
-KREA_2_GENERATE_TURBO: Final[Literal["krea-2/generate_turbo"]] = "krea-2/generate_turbo"
-KREA_2_IMAGE: Final[Literal["krea-2/image"]] = "krea-2/image"
-KREA_2_QUANTIZE: Final[Literal["krea-2/quantize"]] = "krea-2/quantize"
-LTX_2_5_GENERATE: Final[Literal["ltx-2.5/generate"]] = "ltx-2.5/generate"
-LTX_2_5_QUANTIZE: Final[Literal["ltx-2.5/quantize"]] = "ltx-2.5/quantize"
-LTX_2_5_RETAKE: Final[Literal["ltx-2.5/retake"]] = "ltx-2.5/retake"
 MINIMAX_H3_EDIT: Final[Literal["minimax-h3/edit"]] = "minimax-h3/edit"
 MINIMAX_H3_FL2VA_SEGMENT: Final[Literal["minimax-h3/fl2va_segment"]] = "minimax-h3/fl2va_segment"
 MINIMAX_H3_GENERATE: Final[Literal["minimax-h3/generate"]] = "minimax-h3/generate"
@@ -203,14 +112,6 @@ MINIMAX_H3_RETAKE: Final[Literal["minimax-h3/retake"]] = "minimax-h3/retake"
 MINIMAX_H3_UPSCALE: Final[Literal["minimax-h3/upscale"]] = "minimax-h3/upscale"
 MINIMAX_H3_IMAGE_GENERATE: Final[Literal["minimax-h3-image/generate"]] = "minimax-h3-image/generate"
 MINIMAX_H3_IMAGE_QUANTIZE: Final[Literal["minimax-h3-image/quantize"]] = "minimax-h3-image/quantize"
-MOSS_IMAGE_CONTROL: Final[Literal["moss-image/control"]] = "moss-image/control"
-MOSS_IMAGE_EDIT: Final[Literal["moss-image/edit"]] = "moss-image/edit"
-MOSS_IMAGE_GENERATE: Final[Literal["moss-image/generate"]] = "moss-image/generate"
-MOSS_IMAGE_IMAGE: Final[Literal["moss-image/image"]] = "moss-image/image"
-MOSS_IMAGE_IMAGE_TO_IMAGE: Final[Literal["moss-image/image_to_image"]] = "moss-image/image_to_image"
-MOSS_IMAGE_QUANTIZE: Final[Literal["moss-image/quantize"]] = "moss-image/quantize"
-MOSS_IMAGE_TEXT_TO_IMAGE: Final[Literal["moss-image/text_to_image"]] = "moss-image/text_to_image"
-MOSS_IMAGE_UPSCALE: Final[Literal["moss-image/upscale"]] = "moss-image/upscale"
 ORBIT_ORBIT: Final[Literal["orbit/orbit"]] = "orbit/orbit"
 P_H3_IMAGE_GENERATE: Final[Literal["p-h3-image/generate"]] = "p-h3-image/generate"
 P_H3_IMAGE_QUANTIZE: Final[Literal["p-h3-image/quantize"]] = "p-h3-image/quantize"
@@ -228,67 +129,22 @@ QWEN3_5_ASK: Final[Literal["qwen3.5/ask"]] = "qwen3.5/ask"
 QWEN3_5_CAPTION: Final[Literal["qwen3.5/caption"]] = "qwen3.5/caption"
 QWEN3_5_QUANTIZE: Final[Literal["qwen3.5/quantize"]] = "qwen3.5/quantize"
 QWEN3_5_WRITE: Final[Literal["qwen3.5/write"]] = "qwen3.5/write"
-QWEN3_6_ASK: Final[Literal["qwen3.6/ask"]] = "qwen3.6/ask"
-QWEN3_6_CAPTION: Final[Literal["qwen3.6/caption"]] = "qwen3.6/caption"
-QWEN3_6_QUANTIZE: Final[Literal["qwen3.6/quantize"]] = "qwen3.6/quantize"
-QWEN3_6_WRITE: Final[Literal["qwen3.6/write"]] = "qwen3.6/write"
 QWEN4_ASK: Final[Literal["qwen4/ask"]] = "qwen4/ask"
 QWEN4_CAPTION: Final[Literal["qwen4/caption"]] = "qwen4/caption"
 QWEN4_QUANTIZE: Final[Literal["qwen4/quantize"]] = "qwen4/quantize"
 QWEN4_WRITE: Final[Literal["qwen4/write"]] = "qwen4/write"
 RELAYVSR_UPSCALE: Final[Literal["relayvsr/upscale"]] = "relayvsr/upscale"
-RMBG_3_REMOVE_BACKGROUND: Final[Literal["rmbg-3/remove_background"]] = "rmbg-3/remove_background"
-SDXL_GENERATE: Final[Literal["sdxl/generate"]] = "sdxl/generate"
-SDXL_IMAGE: Final[Literal["sdxl/image"]] = "sdxl/image"
-SDXL_QUANTIZE: Final[Literal["sdxl/quantize"]] = "sdxl/quantize"
-SDXL_UPSCALE: Final[Literal["sdxl/upscale"]] = "sdxl/upscale"
+SEEDVR2_UPSCALE: Final[Literal["seedvr2/upscale"]] = "seedvr2/upscale"
+SEEDVR2_UPSCALE_IMAGE: Final[Literal["seedvr2/upscale_image"]] = "seedvr2/upscale_image"
 UPSCALE_MODELS_UPSCALE_IMAGE: Final[Literal["upscale-models/upscale_image"]] = "upscale-models/upscale_image"
 
 ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
-    ANIMA_GENERATE,
-    ANIMA_IMAGE,
-    ANIMA_QUANTIZE,
     BIREFNET_REMOVE_BACKGROUND,
-    FACE_IDENTITY_EXTRACT_FACES,
-    FACE_IDENTITY_REFINE_FACES,
-    FACE_IDENTITY_SWAP_FACE,
-    FIBO_2_GENERATE,
-    FIBO_2_GENERATE_TURBO,
-    FIBO_2_IMAGE,
-    FIBO_2_QUANTIZE,
-    FLUX_2_GENERATE,
-    FLUX_2_GENERATE_TURBO,
-    FLUX_2_IMAGE,
-    FLUX_2_QUANTIZE,
-    FLUX_2_UPSCALE,
     FLUX_3_KLEIN_GENERATE,
     FLUX_3_KLEIN_GENERATE_TURBO,
     FLUX_3_KLEIN_IMAGE,
     FLUX_3_KLEIN_QUANTIZE,
     FLUX_3_KLEIN_UPSCALE,
-    HIDREAM_O1_GENERATE,
-    HIDREAM_O1_GENERATE_TURBO,
-    HIDREAM_O1_QUANTIZE,
-    HUNYUAN_IMAGE_3_GENERATE,
-    HUNYUAN_IMAGE_3_GENERATE_TURBO,
-    HUNYUAN_IMAGE_3_IMAGE,
-    HUNYUAN_IMAGE_3_QUANTIZE,
-    HUNYUAN_IMAGE_3_THINK,
-    HY_NOMAS_GENERATE,
-    HY_NOMAS_QUANTIZE,
-    IDEOGRAM_4_6_GENERATE,
-    IDEOGRAM_4_6_IMAGE,
-    IDEOGRAM_4_6_QUANTIZE,
-    KANDINSKY_6_GENERATE,
-    KANDINSKY_6_QUANTIZE,
-    KANDINSKY_6_UPSCALE,
-    KREA_2_GENERATE,
-    KREA_2_GENERATE_TURBO,
-    KREA_2_IMAGE,
-    KREA_2_QUANTIZE,
-    LTX_2_5_GENERATE,
-    LTX_2_5_QUANTIZE,
-    LTX_2_5_RETAKE,
     MINIMAX_H3_EDIT,
     MINIMAX_H3_FL2VA_SEGMENT,
     MINIMAX_H3_GENERATE,
@@ -299,14 +155,6 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     MINIMAX_H3_UPSCALE,
     MINIMAX_H3_IMAGE_GENERATE,
     MINIMAX_H3_IMAGE_QUANTIZE,
-    MOSS_IMAGE_CONTROL,
-    MOSS_IMAGE_EDIT,
-    MOSS_IMAGE_GENERATE,
-    MOSS_IMAGE_IMAGE,
-    MOSS_IMAGE_IMAGE_TO_IMAGE,
-    MOSS_IMAGE_QUANTIZE,
-    MOSS_IMAGE_TEXT_TO_IMAGE,
-    MOSS_IMAGE_UPSCALE,
     ORBIT_ORBIT,
     P_H3_IMAGE_GENERATE,
     P_H3_IMAGE_QUANTIZE,
@@ -324,57 +172,17 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     QWEN3_5_CAPTION,
     QWEN3_5_QUANTIZE,
     QWEN3_5_WRITE,
-    QWEN3_6_ASK,
-    QWEN3_6_CAPTION,
-    QWEN3_6_QUANTIZE,
-    QWEN3_6_WRITE,
     QWEN4_ASK,
     QWEN4_CAPTION,
     QWEN4_QUANTIZE,
     QWEN4_WRITE,
     RELAYVSR_UPSCALE,
-    RMBG_3_REMOVE_BACKGROUND,
-    SDXL_GENERATE,
-    SDXL_IMAGE,
-    SDXL_QUANTIZE,
-    SDXL_UPSCALE,
+    SEEDVR2_UPSCALE,
+    SEEDVR2_UPSCALE_IMAGE,
     UPSCALE_MODELS_UPSCALE_IMAGE,
 )
 
 MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
-    ANIMA_GENERATE: {
-        "target": ANIMA_GENERATE,
-        "package": "anima",
-        "function": "generate",
-        "title": "Anima",
-        "summary": "Anima Base 1.0 image, as a WebP: from words, an inpaint control map, or a start picture.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": (),
-    },
-    ANIMA_IMAGE: {
-        "target": ANIMA_IMAGE,
-        "package": "anima",
-        "function": "image",
-        "title": "Anima",
-        "summary": "Anima Base 1.0 on a canvas: `generate` from the box. A start picture or inpaint mask makes it an edit.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": (),
-    },
-    ANIMA_QUANTIZE: {
-        "target": ANIMA_QUANTIZE,
-        "package": "anima",
-        "function": "quantize",
-        "title": "Anima",
-        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-        "runtime": "strassen",
-        "output": "multi",
-        "internal": False,
-        "aliases": (),
-    },
     BIREFNET_REMOVE_BACKGROUND: {
         "target": BIREFNET_REMOVE_BACKGROUND,
         "package": "birefnet",
@@ -385,138 +193,6 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "output": "image",
         "internal": False,
         "aliases": (),
-    },
-    FACE_IDENTITY_EXTRACT_FACES: {
-        "target": FACE_IDENTITY_EXTRACT_FACES,
-        "package": "face-identity",
-        "function": "extract_faces",
-        "title": "Face Identity",
-        "summary": "Detect faces in reference images and return cropped, upscaled face portraits.",
-        "runtime": "strassen",
-        "output": "multi",
-        "internal": False,
-        "aliases": ("face-detailer", "face-swap", "refine-faces", "swap-face"),
-    },
-    FACE_IDENTITY_REFINE_FACES: {
-        "target": FACE_IDENTITY_REFINE_FACES,
-        "package": "face-identity",
-        "function": "refine_faces",
-        "title": "Face Identity",
-        "summary": "Detect, match, and refine faces in an image against supplied reference portraits.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("face-detailer", "face-swap", "refine-faces", "swap-face"),
-    },
-    FACE_IDENTITY_SWAP_FACE: {
-        "target": FACE_IDENTITY_SWAP_FACE,
-        "package": "face-identity",
-        "function": "swap_face",
-        "title": "Face Identity",
-        "summary": "Swap and lock matched reference identities onto detected faces with occlusion-aware blending.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("face-detailer", "face-swap", "refine-faces", "swap-face"),
-    },
-    FIBO_2_GENERATE: {
-        "target": FIBO_2_GENERATE,
-        "package": "fibo-2",
-        "function": "generate",
-        "title": "Fibo 2.0",
-        "summary": "Fibo 2.0 Dev, 50 steps with CFG 5: text to image, or an edit of up to four ordered pictures.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": (),
-    },
-    FIBO_2_GENERATE_TURBO: {
-        "target": FIBO_2_GENERATE_TURBO,
-        "package": "fibo-2",
-        "function": "generate_turbo",
-        "title": "Fibo 2.0",
-        "summary": "Fibo 2.0 Edit Turbo, 4 steps without guidance: text to image, or an edit of up to four ordered pictures.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": (),
-    },
-    FIBO_2_IMAGE: {
-        "target": FIBO_2_IMAGE,
-        "package": "fibo-2",
-        "function": "image",
-        "title": "Fibo 2.0",
-        "summary": "Fibo 2.0 on a canvas: Edit Turbo, or Dev.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": (),
-    },
-    FIBO_2_QUANTIZE: {
-        "target": FIBO_2_QUANTIZE,
-        "package": "fibo-2",
-        "function": "quantize",
-        "title": "Fibo 2.0",
-        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-        "runtime": "strassen",
-        "output": "multi",
-        "internal": False,
-        "aliases": (),
-    },
-    FLUX_2_GENERATE: {
-        "target": FLUX_2_GENERATE,
-        "package": "flux-2",
-        "function": "generate",
-        "title": "FLUX.2 Klein",
-        "summary": "FLUX.2 Klein text-to-image and reference editing (defaults to 9B; 4B selectable via `model=`).",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("flux2", "flux-2-klein", "flux.2-klein"),
-    },
-    FLUX_2_GENERATE_TURBO: {
-        "target": FLUX_2_GENERATE_TURBO,
-        "package": "flux-2",
-        "function": "generate_turbo",
-        "title": "FLUX.2 Klein",
-        "summary": "Fast 4-step FLUX.2 Klein generation (defaults to 9B; 4B selectable via `model=`).",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("flux2", "flux-2-klein", "flux.2-klein"),
-    },
-    FLUX_2_IMAGE: {
-        "target": FLUX_2_IMAGE,
-        "package": "flux-2",
-        "function": "image",
-        "title": "FLUX.2 Klein",
-        "summary": "FLUX.2 Klein on a canvas: defaults to FLUX.2 Klein 9B (switch to 4B in Models & LoRAs).",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("flux2", "flux-2-klein", "flux.2-klein"),
-    },
-    FLUX_2_QUANTIZE: {
-        "target": FLUX_2_QUANTIZE,
-        "package": "flux-2",
-        "function": "quantize",
-        "title": "FLUX.2 Klein",
-        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-        "runtime": "strassen",
-        "output": "multi",
-        "internal": False,
-        "aliases": ("flux2", "flux-2-klein", "flux.2-klein"),
-    },
-    FLUX_2_UPSCALE: {
-        "target": FLUX_2_UPSCALE,
-        "package": "flux-2",
-        "function": "upscale",
-        "title": "FLUX.2 Klein",
-        "summary": "The picture larger: FLUX.2 Klein edits it at the size asked, Lanczos-upscaled to the canvas both as the reference and, below `denoise`, as the start.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("flux2", "flux-2-klein", "flux.2-klein"),
     },
     FLUX_3_KLEIN_GENERATE: {
         "target": FLUX_3_KLEIN_GENERATE,
@@ -572,259 +248,6 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "output": "image",
         "internal": False,
         "aliases": ("flux-3-klein", "flux3-klein"),
-    },
-    HIDREAM_O1_GENERATE: {
-        "target": HIDREAM_O1_GENERATE,
-        "package": "hidream-o1",
-        "function": "generate",
-        "title": "HiDream-O1",
-        "summary": "HiDream-O1-Image: 50 UniPC steps with CFG 5.0 over the first 40. The model HiDream recommends for editing.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("hidream_o1",),
-    },
-    HIDREAM_O1_GENERATE_TURBO: {
-        "target": HIDREAM_O1_GENERATE_TURBO,
-        "package": "hidream-o1",
-        "function": "generate_turbo",
-        "title": "HiDream-O1",
-        "summary": "HiDream-O1-Image-Dev: 28 distilled steps, no CFG. A one-picture edit samples flow-match Euler.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("hidream_o1",),
-    },
-    HIDREAM_O1_QUANTIZE: {
-        "target": HIDREAM_O1_QUANTIZE,
-        "package": "hidream-o1",
-        "function": "quantize",
-        "title": "HiDream-O1",
-        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-        "runtime": "strassen",
-        "output": "multi",
-        "internal": False,
-        "aliases": ("hidream_o1",),
-    },
-    HUNYUAN_IMAGE_3_GENERATE: {
-        "target": HUNYUAN_IMAGE_3_GENERATE,
-        "package": "hunyuan-image-3",
-        "function": "generate",
-        "title": "HunyuanImage 3.0",
-        "summary": "HunyuanImage 3.0 Instruct, 50 steps with CFG 2.5: text to image, or an edit of up to three pictures.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("hunyuan-image3",),
-    },
-    HUNYUAN_IMAGE_3_GENERATE_TURBO: {
-        "target": HUNYUAN_IMAGE_3_GENERATE_TURBO,
-        "package": "hunyuan-image-3",
-        "function": "generate_turbo",
-        "title": "HunyuanImage 3.0",
-        "summary": "HunyuanImage 3.0 Instruct-Distil, 8 steps at guidance 2.5: text to image, or an edit of up to three pictures.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("hunyuan-image3",),
-    },
-    HUNYUAN_IMAGE_3_IMAGE: {
-        "target": HUNYUAN_IMAGE_3_IMAGE,
-        "package": "hunyuan-image-3",
-        "function": "image",
-        "title": "HunyuanImage 3.0",
-        "summary": "HunyuanImage 3.0 on a canvas: Instruct-Distil (8 steps), or Instruct (50 steps).",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("hunyuan-image3",),
-    },
-    HUNYUAN_IMAGE_3_QUANTIZE: {
-        "target": HUNYUAN_IMAGE_3_QUANTIZE,
-        "package": "hunyuan-image-3",
-        "function": "quantize",
-        "title": "HunyuanImage 3.0",
-        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-        "runtime": "strassen",
-        "output": "multi",
-        "internal": False,
-        "aliases": ("hunyuan-image3",),
-    },
-    HUNYUAN_IMAGE_3_THINK: {
-        "target": HUNYUAN_IMAGE_3_THINK,
-        "package": "hunyuan-image-3",
-        "function": "think",
-        "title": "HunyuanImage 3.0",
-        "summary": "HunyuanImage 3.0 native think-then-recaption prompt enhancer.",
-        "runtime": "strassen",
-        "output": "text",
-        "internal": False,
-        "aliases": ("hunyuan-image3",),
-    },
-    HY_NOMAS_GENERATE: {
-        "target": HY_NOMAS_GENERATE,
-        "package": "hy-nomas",
-        "function": "generate",
-        "title": "Hy-Nomas",
-        "summary": "Hy-Nomas (tencent/Hy-Nomas, Apache 2.0 8.55B 8-step segment-autoregressive interactive world model): 720p 24fps T2V, I2V reference seeding, and persistent multi-turn KV continuation with SE(3) camera control. Defaults to the authors' fine-tuned PixelUMM 1-step DMD2 decoder; Apache/MIT DC-AE-V is available as an explicit option.",
-        "runtime": "strassen",
-        "output": "video",
-        "internal": False,
-        "aliases": ("hynomas",),
-    },
-    HY_NOMAS_QUANTIZE: {
-        "target": HY_NOMAS_QUANTIZE,
-        "package": "hy-nomas",
-        "function": "quantize",
-        "title": "Hy-Nomas",
-        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-        "runtime": "strassen",
-        "output": "multi",
-        "internal": False,
-        "aliases": ("hynomas",),
-    },
-    IDEOGRAM_4_6_GENERATE: {
-        "target": IDEOGRAM_4_6_GENERATE,
-        "package": "ideogram-4-6",
-        "function": "generate",
-        "title": "Ideogram 4.6",
-        "summary": "Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("ideogram-4.6", "ideogram46"),
-    },
-    IDEOGRAM_4_6_IMAGE: {
-        "target": IDEOGRAM_4_6_IMAGE,
-        "package": "ideogram-4-6",
-        "function": "image",
-        "title": "Ideogram 4.6",
-        "summary": "Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("ideogram-4.6", "ideogram46"),
-    },
-    IDEOGRAM_4_6_QUANTIZE: {
-        "target": IDEOGRAM_4_6_QUANTIZE,
-        "package": "ideogram-4-6",
-        "function": "quantize",
-        "title": "Ideogram 4.6",
-        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-        "runtime": "strassen",
-        "output": "multi",
-        "internal": False,
-        "aliases": ("ideogram-4.6", "ideogram46"),
-    },
-    KANDINSKY_6_GENERATE: {
-        "target": KANDINSKY_6_GENERATE,
-        "package": "kandinsky-6",
-        "function": "generate",
-        "title": "Kandinsky 6.0",
-        "summary": "Kandinsky 6.0 native 44.1 kHz audio and video generation (Lite 3B and Pro 29B, PiFlow 10-step distill and base 50-step): text-to-AV, text-to-video, image/first-last-frame to AV, audio-to-video lip-sync, and video-to-audio foley.",
-        "runtime": "strassen",
-        "output": "video",
-        "internal": False,
-        "aliases": ("kandinsky6", "kandinsky-6.0"),
-    },
-    KANDINSKY_6_QUANTIZE: {
-        "target": KANDINSKY_6_QUANTIZE,
-        "package": "kandinsky-6",
-        "function": "quantize",
-        "title": "Kandinsky 6.0",
-        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-        "runtime": "strassen",
-        "output": "multi",
-        "internal": False,
-        "aliases": ("kandinsky6", "kandinsky-6.0"),
-    },
-    KANDINSKY_6_UPSCALE: {
-        "target": KANDINSKY_6_UPSCALE,
-        "package": "kandinsky-6",
-        "function": "upscale",
-        "title": "Kandinsky 6.0",
-        "summary": "Kandinsky 6.0 VSR 2.0 2-step Full HD video super-resolution (2x / 2.25x / 4x) with Hann-blended spatial tiling and original stereo audio preservation.",
-        "runtime": "strassen",
-        "output": "video",
-        "internal": False,
-        "aliases": ("kandinsky6", "kandinsky-6.0"),
-    },
-    KREA_2_GENERATE: {
-        "target": KREA_2_GENERATE,
-        "package": "krea-2",
-        "function": "generate",
-        "title": "Krea 2",
-        "summary": "The full model, Krea 2 Raw (or a fine-tune of it): 52 steps at guidance 3.5, 2048².",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("krea2",),
-    },
-    KREA_2_GENERATE_TURBO: {
-        "target": KREA_2_GENERATE_TURBO,
-        "package": "krea-2",
-        "function": "generate_turbo",
-        "title": "Krea 2",
-        "summary": "The fast model, Krea 2 Turbo (or a fine-tune of it): 8 steps without guidance at its fixed shift, 2048².",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("krea2",),
-    },
-    KREA_2_IMAGE: {
-        "target": KREA_2_IMAGE,
-        "package": "krea-2",
-        "function": "image",
-        "title": "Krea 2",
-        "summary": "Krea 2 on a canvas: Turbo, or Raw, which loads only when asked for; an edit of the pictures it mentions.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("krea2",),
-    },
-    KREA_2_QUANTIZE: {
-        "target": KREA_2_QUANTIZE,
-        "package": "krea-2",
-        "function": "quantize",
-        "title": "Krea 2",
-        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-        "runtime": "strassen",
-        "output": "multi",
-        "internal": False,
-        "aliases": ("krea2",),
-    },
-    LTX_2_5_GENERATE: {
-        "target": LTX_2_5_GENERATE,
-        "package": "ltx-2.5",
-        "function": "generate",
-        "title": "LTX-2.5",
-        "summary": "LTX-2.5 Distilled, in two stages: a scene and its synchronized sound, then x2 spatial refinement. A pickup instead continues its take on one canvas: the take's last 25 frames and their sound held, what follows made.",
-        "runtime": "strassen",
-        "output": "video",
-        "internal": False,
-        "aliases": ("ltx-2-5", "ltx25"),
-    },
-    LTX_2_5_QUANTIZE: {
-        "target": LTX_2_5_QUANTIZE,
-        "package": "ltx-2.5",
-        "function": "quantize",
-        "title": "LTX-2.5",
-        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-        "runtime": "strassen",
-        "output": "multi",
-        "internal": False,
-        "aliases": ("ltx-2-5", "ltx25"),
-    },
-    LTX_2_5_RETAKE: {
-        "target": LTX_2_5_RETAKE,
-        "package": "ltx-2.5",
-        "function": "retake",
-        "title": "LTX-2.5",
-        "summary": "A range of a take made again from text, the frames and sound on both sides held as context: upstream's retake (`TemporalRegionMask`) on LTX Desktop's window and sampler, at most 20 s a canvas, a longer range in pieces left to right. Only the range's span is read for the model. The take's own frames and sound come back outside the range, blending into the made ones over 16 frames and 40 ms; at a shot change the range ends there instead.",
-        "runtime": "strassen",
-        "output": "video",
-        "internal": False,
-        "aliases": ("ltx-2-5", "ltx25"),
     },
     MINIMAX_H3_EDIT: {
         "target": MINIMAX_H3_EDIT,
@@ -933,94 +356,6 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
         "runtime": "strassen",
         "output": "multi",
-        "internal": False,
-        "aliases": (),
-    },
-    MOSS_IMAGE_CONTROL: {
-        "target": MOSS_IMAGE_CONTROL,
-        "package": "moss-image",
-        "function": "control",
-        "title": "MOSS-Image",
-        "summary": "`generate` under its first control map, the kind's adapter stacked on `model` by its caller (thedeoxen's workflows, ComfyUI's `ai-toolkit` edit format): the map at the picture's size is the one noise-free reference at t = 0, the image beside it at f = 0 (`MossImage.denoise`'s `edit_format`), and the text encoder sees it before the text in both branches; 30 Euler steps at CFG 4 against `CONTROL_NEGATIVE`, at the map's size unless the request names `aspect_ratio` or `megapixels` (their workflows' latent is the map's size). Each adapter trained alone on one map, so one map steers.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": True,
-        "aliases": (),
-    },
-    MOSS_IMAGE_EDIT: {
-        "target": MOSS_IMAGE_EDIT,
-        "package": "moss-image",
-        "function": "edit",
-        "title": "MOSS-Image",
-        "summary": "`generate` with pictures, Moss-Image-Edit stacked on `model` by its caller: each picture a noise-free reference at t = 0 (`MossImage.denoise`'s `references`), 30 Euler steps at CFG 4 against an empty negative that attends to them too, at the first picture's ratio (ComfyUI's Moss-Image-Edit workflows).",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": True,
-        "aliases": (),
-    },
-    MOSS_IMAGE_GENERATE: {
-        "target": MOSS_IMAGE_GENERATE,
-        "package": "moss-image",
-        "function": "generate",
-        "title": "MOSS-Image",
-        "summary": "MOSS-Image from the text (`text_to_image`); with a control map, `control` under its kind's LoRA slot (at the map's strength); else with pictures mentioned, `edit` under the `edit_lora` slot (Moss-Image-Edit).",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": (),
-    },
-    MOSS_IMAGE_IMAGE: {
-        "target": MOSS_IMAGE_IMAGE,
-        "package": "moss-image",
-        "function": "image",
-        "title": "MOSS-Image",
-        "summary": "MOSS-Image on a canvas: `generate` from the box, steered by its first control map when it has one, else an edit of its pictures when it mentions any.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": (),
-    },
-    MOSS_IMAGE_IMAGE_TO_IMAGE: {
-        "target": MOSS_IMAGE_IMAGE_TO_IMAGE,
-        "package": "moss-image",
-        "function": "image_to_image",
-        "title": "MOSS-Image",
-        "summary": "The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `denoise` skipped.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": (),
-    },
-    MOSS_IMAGE_QUANTIZE: {
-        "target": MOSS_IMAGE_QUANTIZE,
-        "package": "moss-image",
-        "function": "quantize",
-        "title": "MOSS-Image",
-        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-        "runtime": "strassen",
-        "output": "multi",
-        "internal": False,
-        "aliases": (),
-    },
-    MOSS_IMAGE_TEXT_TO_IMAGE: {
-        "target": MOSS_IMAGE_TEXT_TO_IMAGE,
-        "package": "moss-image",
-        "function": "text_to_image",
-        "title": "MOSS-Image",
-        "summary": "MOSS-Image SFT, 50 Euler steps at CFG 3, with `regions` laid out as upstream's layout JSON.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": True,
-        "aliases": (),
-    },
-    MOSS_IMAGE_UPSCALE: {
-        "target": MOSS_IMAGE_UPSCALE,
-        "package": "moss-image",
-        "function": "upscale",
-        "title": "MOSS-Image",
-        "summary": "The picture larger: `remake` at the size asked, from `UPSCALE_PROMPT` (50-step schedule, CFG 3).",
-        "runtime": "strassen",
-        "output": "image",
         "internal": False,
         "aliases": (),
     },
@@ -1161,7 +496,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "qwen3",
         "function": "write",
         "title": "Qwen3",
-        "summary": "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
+        "summary": "A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.",
         "runtime": "native_llm",
         "output": "text",
         "internal": False,
@@ -1205,51 +540,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "qwen3.5",
         "function": "write",
         "title": "Qwen3.5",
-        "summary": "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
-        "runtime": "native_llm",
-        "output": "text",
-        "internal": False,
-        "aliases": (),
-    },
-    QWEN3_6_ASK: {
-        "target": QWEN3_6_ASK,
-        "package": "qwen3.6",
-        "function": "ask",
-        "title": "Qwen3.6",
-        "summary": "Answer each prompt about its text, images and videos, all prompts in one pass.",
-        "runtime": "native_llm",
-        "output": "text",
-        "internal": False,
-        "aliases": (),
-    },
-    QWEN3_6_CAPTION: {
-        "target": QWEN3_6_CAPTION,
-        "package": "qwen3.6",
-        "function": "caption",
-        "title": "Qwen3.6",
-        "summary": "What a picture or a video shows, in this package's own question: `images` or `videos`, and nothing to ask.",
-        "runtime": "native_llm",
-        "output": "text",
-        "internal": False,
-        "aliases": (),
-    },
-    QWEN3_6_QUANTIZE: {
-        "target": QWEN3_6_QUANTIZE,
-        "package": "qwen3.6",
-        "function": "quantize",
-        "title": "Qwen3.6",
-        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-        "runtime": "native_llm",
-        "output": "multi",
-        "internal": False,
-        "aliases": (),
-    },
-    QWEN3_6_WRITE: {
-        "target": QWEN3_6_WRITE,
-        "package": "qwen3.6",
-        "function": "write",
-        "title": "Qwen3.6",
-        "summary": "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
+        "summary": "A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.",
         "runtime": "native_llm",
         "output": "text",
         "internal": False,
@@ -1293,7 +584,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "qwen4",
         "function": "write",
         "title": "Qwen4",
-        "summary": "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
+        "summary": "A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.",
         "runtime": "native_llm",
         "output": "text",
         "internal": False,
@@ -1310,60 +601,27 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "internal": False,
         "aliases": ("relay-vsr",),
     },
-    RMBG_3_REMOVE_BACKGROUND: {
-        "target": RMBG_3_REMOVE_BACKGROUND,
-        "package": "rmbg-3",
-        "function": "remove_background",
-        "title": "RMBG 3.0",
-        "summary": "Bria RMBG 3.0 generative soft alpha matting (4-step Fibo 2.0 + FLUX.2 VAE): transparent RGBA cutout, white composite, or 8-bit grayscale alpha matte.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("rmbg3", "rmbg-3.0", "fibo-edit-rmbg"),
-    },
-    SDXL_GENERATE: {
-        "target": SDXL_GENERATE,
-        "package": "sdxl",
-        "function": "generate",
-        "title": "SDXL",
-        "summary": "SDXL 1.0 image, as a WebP: from words, steered by the pictures they mention and by control maps, or from a start picture.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("stable-diffusion-xl",),
-    },
-    SDXL_IMAGE: {
-        "target": SDXL_IMAGE,
-        "package": "sdxl",
-        "function": "image",
-        "title": "SDXL",
-        "summary": "SDXL on a canvas: `generate` from the box. Mentioned pictures steer it, a start picture makes it an edit.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("stable-diffusion-xl",),
-    },
-    SDXL_QUANTIZE: {
-        "target": SDXL_QUANTIZE,
-        "package": "sdxl",
-        "function": "quantize",
-        "title": "SDXL",
-        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
-        "runtime": "strassen",
-        "output": "multi",
-        "internal": False,
-        "aliases": ("stable-diffusion-xl",),
-    },
-    SDXL_UPSCALE: {
-        "target": SDXL_UPSCALE,
-        "package": "sdxl",
+    SEEDVR2_UPSCALE: {
+        "target": SEEDVR2_UPSCALE,
+        "package": "seedvr2",
         "function": "upscale",
-        "title": "SDXL",
-        "summary": "The picture larger: Lanczos to the size asked, then SDXL img2img over the whole canvas (DPM++ 2M Karras).",
+        "title": "SeedVR2 7B",
+        "summary": "A video restored and upscaled by SeedVR2 7B, preserving frame rate and audio.",
+        "runtime": "strassen",
+        "output": "video",
+        "internal": False,
+        "aliases": ("seedvr2-7b", "seed-vr2"),
+    },
+    SEEDVR2_UPSCALE_IMAGE: {
+        "target": SEEDVR2_UPSCALE_IMAGE,
+        "package": "seedvr2",
+        "function": "upscale_image",
+        "title": "SeedVR2 7B",
+        "summary": "A picture restored and upscaled by SeedVR2 7B as an RGBA PNG/WebP, enlarging transparency alongside.",
         "runtime": "strassen",
         "output": "image",
         "internal": False,
-        "aliases": ("stable-diffusion-xl",),
+        "aliases": ("seedvr2-7b", "seed-vr2"),
     },
     UPSCALE_MODELS_UPSCALE_IMAGE: {
         "target": UPSCALE_MODELS_UPSCALE_IMAGE,
@@ -1378,234 +636,12 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
     },
 }
 
-class AnimaGenerateControlItem(TypedDict, total=False):
-    image: MediaInput
-    kind: Literal["inpaint"]
-    strength: float
-
-
-class AnimaGenerateRequest(TypedDict, total=False):
-    """Request payload for `anima/generate`: Anima Base 1.0 image, as a WebP: from words, an inpaint control map, or a start picture."""
-
-    prompt: str
-    aspect_ratio: str | None
-    megapixels: float | None
-    seed: int | None
-    image: MediaInput | None
-    denoise: float
-    control: Sequence[AnimaGenerateControlItem]
-    steps: int | None
-    guidance: float | None
-    negative_prompt: str | None
-    cfg_interval_start: float
-    cfg_interval_stop: float
-    first_block_cache: float
-    mask: MediaInput | None
-
-
-class AnimaImageControlItem(TypedDict, total=False):
-    image: MediaInput
-    kind: Literal["inpaint"]
-    strength: float
-
-
-class AnimaImageRequest(TypedDict, total=False):
-    """Request payload for `anima/image`: Anima Base 1.0 on a canvas: `generate` from the box. A start picture or inpaint mask makes it an edit."""
-
-    prompt: str
-    image: MediaInput | None
-    denoise: float
-    control: Sequence[AnimaImageControlItem]
-    aspect_ratio: str | None
-    megapixels: Literal["1", "2.25", "4"]
-    negative_prompt: str | None
-    seed: int | None
-    mask: MediaInput | None
-
-
-class AnimaQuantizeRequest(TypedDict, total=False):
-    """Request payload for `anima/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
-
-    lane: str
-    package: str
-    release: str
-    recipe: str
-
-
 class BirefnetRemoveBackgroundRequest(TypedDict, total=False):
     """Request payload for `birefnet/remove_background`: An image's subject cut out as transparent RGBA, onto a white background, or as an alpha matte, in WebP or PNG."""
 
     image: MediaInput
     output_mode: Literal["rgba", "white", "mask"]
     output_format: Literal["webp", "png"]
-
-
-class FaceIdentityExtractFacesRequest(TypedDict, total=False):
-    """Request payload for `face-identity/extract_faces`: Detect faces in reference images and return cropped, upscaled face portraits."""
-
-    references: Sequence[MediaInput]
-    max_crops_per_reference: int
-    max_total_crops: int
-    target_size: int
-    max_face_area_fraction: float
-
-
-class FaceIdentityRefineFacesRequest(TypedDict, total=False):
-    """Request payload for `face-identity/refine_faces`: Detect, match, and refine faces in an image against supplied reference portraits."""
-
-    image: MediaInput
-    references: Sequence[MediaInput]
-    strength: float
-    max_faces: int
-
-
-class FaceIdentitySwapFaceRequest(TypedDict, total=False):
-    """Request payload for `face-identity/swap_face`: Swap and lock matched reference identities onto detected faces with occlusion-aware blending."""
-
-    image: MediaInput
-    references: Sequence[MediaInput]
-    strength: float
-    max_faces: int
-
-
-class Fibo2GenerateEditFrame(TypedDict, total=False):
-    x: float
-    y: float
-    w: float
-    h: float
-
-
-class Fibo2GenerateRequest(TypedDict, total=False):
-    """Request payload for `fibo-2/generate`: Fibo 2.0 Dev, 50 steps with CFG 5: text to image, or an edit of up to four ordered pictures."""
-
-    prompt: PromptInput
-    aspect_ratio: str | None
-    megapixels: float | None
-    seed: int | None
-    steps: int | None
-    guidance: float | None
-    negative_prompt: str | None
-    edit_frame: None | Fibo2GenerateEditFrame
-    mask: MediaInput | None
-
-
-class Fibo2GenerateTurboEditFrame(TypedDict, total=False):
-    x: float
-    y: float
-    w: float
-    h: float
-
-
-class Fibo2GenerateTurboRequest(TypedDict, total=False):
-    """Request payload for `fibo-2/generate_turbo`: Fibo 2.0 Edit Turbo, 4 steps without guidance: text to image, or an edit of up to four ordered pictures."""
-
-    prompt: PromptInput
-    aspect_ratio: str | None
-    megapixels: float | None
-    seed: int | None
-    steps: int | None
-    edit_frame: None | Fibo2GenerateTurboEditFrame
-    mask: MediaInput | None
-
-
-class Fibo2ImageEditFrame(TypedDict, total=False):
-    x: float
-    y: float
-    w: float
-    h: float
-
-
-class Fibo2ImageRequest(TypedDict, total=False):
-    """Request payload for `fibo-2/image`: Fibo 2.0 on a canvas: Edit Turbo, or Dev."""
-
-    prompt: PromptInput
-    turbo: bool
-    aspect_ratio: str | None
-    megapixels: Literal[1, 2, 4]
-    seed: int | None
-    edit_frame: None | Fibo2ImageEditFrame
-    mask: MediaInput | None
-
-
-class Fibo2QuantizeRequest(TypedDict, total=False):
-    """Request payload for `fibo-2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
-
-    lane: str
-    package: str
-    release: str
-    recipe: str
-
-
-class Flux2GenerateEditFrame(TypedDict, total=False):
-    x: float
-    y: float
-    w: float
-    h: float
-
-
-class Flux2GenerateRequest(TypedDict, total=False):
-    """Request payload for `flux-2/generate`: FLUX.2 Klein text-to-image and reference editing (defaults to 9B; 4B selectable via `model=`)."""
-
-    prompt: PromptInput
-    aspect_ratio: str | None
-    megapixels: float | None
-    seed: int | None
-    guidance: float | None
-    steps: int | None
-    edit_frame: None | Flux2GenerateEditFrame
-
-
-class Flux2GenerateTurboEditFrame(TypedDict, total=False):
-    x: float
-    y: float
-    w: float
-    h: float
-
-
-class Flux2GenerateTurboRequest(TypedDict, total=False):
-    """Request payload for `flux-2/generate_turbo`: Fast 4-step FLUX.2 Klein generation (defaults to 9B; 4B selectable via `model=`)."""
-
-    prompt: PromptInput
-    aspect_ratio: str | None
-    megapixels: float | None
-    seed: int | None
-    edit_frame: None | Flux2GenerateTurboEditFrame
-
-
-class Flux2ImageEditFrame(TypedDict, total=False):
-    x: float
-    y: float
-    w: float
-    h: float
-
-
-class Flux2ImageRequest(TypedDict, total=False):
-    """Request payload for `flux-2/image`: FLUX.2 Klein on a canvas: defaults to FLUX.2 Klein 9B (switch to 4B in Models & LoRAs)."""
-
-    prompt: PromptInput
-    turbo: bool
-    aspect_ratio: str | None
-    megapixels: Literal[1, 2, 4]
-    seed: int | None
-    edit_frame: None | Flux2ImageEditFrame
-
-
-class Flux2QuantizeRequest(TypedDict, total=False):
-    """Request payload for `flux-2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
-
-    lane: str
-    package: str
-    release: str
-    recipe: str
-
-
-class Flux2UpscaleRequest(TypedDict, total=False):
-    """Request payload for `flux-2/upscale`: The picture larger: FLUX.2 Klein edits it at the size asked, Lanczos-upscaled to the canvas both as the reference and, below `denoise`, as the start."""
-
-    image: MediaInput
-    megapixels: Literal[2, 4]
-    denoise: float
-    seed: int | None
 
 
 class Flux3KleinGenerateRegionsItem(TypedDict, total=False):
@@ -1706,353 +742,6 @@ class Flux3KleinUpscaleRequest(TypedDict, total=False):
     image: MediaInput
     megapixels: Literal[2, 4]
     denoise: float
-    seed: int | None
-
-
-class HidreamO1GeneratePicturesItem(TypedDict, total=False):
-    image: MediaInput
-    name: str
-    box: None | Sequence[float]
-
-
-class HidreamO1GenerateRequest(TypedDict, total=False):
-    """Request payload for `hidream-o1/generate`: HiDream-O1-Image: 50 UniPC steps with CFG 5.0 over the first 40. The model HiDream recommends for editing."""
-
-    prompt: PromptInput
-    pictures: Sequence[HidreamO1GeneratePicturesItem]
-    aspect_ratio: str | None
-    megapixels: float | None
-    seed: int | None
-    steps: int | None
-    guidance: float | None
-    negative_prompt: str | None
-    guidance_interval: bool
-
-
-class HidreamO1GenerateTurboPicturesItem(TypedDict, total=False):
-    image: MediaInput
-    name: str
-    box: None | Sequence[float]
-
-
-class HidreamO1GenerateTurboRequest(TypedDict, total=False):
-    """Request payload for `hidream-o1/generate_turbo`: HiDream-O1-Image-Dev: 28 distilled steps, no CFG. A one-picture edit samples flow-match Euler."""
-
-    prompt: PromptInput
-    pictures: Sequence[HidreamO1GenerateTurboPicturesItem]
-    aspect_ratio: str | None
-    megapixels: float | None
-    seed: int | None
-
-
-class HidreamO1QuantizeRequest(TypedDict, total=False):
-    """Request payload for `hidream-o1/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
-
-    lane: str
-    package: str
-    release: str
-    recipe: str
-
-
-class HunyuanImage3GeneratePicturesItem(TypedDict, total=False):
-    name: str
-    image: MediaInput
-
-
-class HunyuanImage3GenerateRequest(TypedDict, total=False):
-    """Request payload for `hunyuan-image-3/generate`: HunyuanImage 3.0 Instruct, 50 steps with CFG 2.5: text to image, or an edit of up to three pictures."""
-
-    prompt: PromptInput
-    pictures: Sequence[HunyuanImage3GeneratePicturesItem]
-    aspect_ratio: str | None
-    megapixels: float | None
-    steps: int | None
-    guidance: float | None
-    seed: int | None
-
-
-class HunyuanImage3GenerateTurboPicturesItem(TypedDict, total=False):
-    name: str
-    image: MediaInput
-
-
-class HunyuanImage3GenerateTurboRequest(TypedDict, total=False):
-    """Request payload for `hunyuan-image-3/generate_turbo`: HunyuanImage 3.0 Instruct-Distil, 8 steps at guidance 2.5: text to image, or an edit of up to three pictures."""
-
-    prompt: PromptInput
-    pictures: Sequence[HunyuanImage3GenerateTurboPicturesItem]
-    aspect_ratio: str | None
-    megapixels: float | None
-    steps: int | None
-    guidance: float | None
-    seed: int | None
-
-
-class HunyuanImage3ImageRequest(TypedDict, total=False):
-    """Request payload for `hunyuan-image-3/image`: HunyuanImage 3.0 on a canvas: Instruct-Distil (8 steps), or Instruct (50 steps)."""
-
-    prompt: PromptInput
-    turbo: bool
-    aspect_ratio: str | None
-    megapixels: Literal[1, 2, 4, 8, 16]
-    seed: int | None
-
-
-class HunyuanImage3QuantizeRequest(TypedDict, total=False):
-    """Request payload for `hunyuan-image-3/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
-
-    lane: str
-    package: str
-    release: str
-    recipe: str
-
-
-class HunyuanImage3ThinkRequest(TypedDict, total=False):
-    """Request payload for `hunyuan-image-3/think`: HunyuanImage 3.0 native think-then-recaption prompt enhancer."""
-
-    prompt: str
-    images: Sequence[MediaInput]
-    aspect_ratio: str | None
-    max_tokens: int
-    thinking: bool
-    temperature: float | None
-    top_p: float | None
-    seed: int | None
-
-
-class HyNomasGenerateCameraExtrinsicsItem(TypedDict, total=False):
-    m: Sequence[float]
-
-
-class HyNomasGenerateCameraWasd(TypedDict, total=False):
-    forward: float
-    right: float
-    up: float
-    yaw_deg_per_sec: float
-    pitch_deg_per_sec: float
-
-
-class HyNomasGenerateRequest(TypedDict, total=False):
-    """Request payload for `hy-nomas/generate`: Hy-Nomas (tencent/Hy-Nomas, Apache 2.0 8.55B 8-step segment-autoregressive interactive world model): 720p 24fps T2V, I2V reference seeding, and persistent multi-turn KV continuation with SE(3) camera control. Defaults to the authors' fine-tuned PixelUMM 1-step DMD2 decoder; Apache/MIT DC-AE-V is available as an explicit option."""
-
-    prompt: str
-    first_frame: MediaInput | None
-    session_id: str
-    reset_session: bool
-    rollback_turn: bool
-    camera_preset: Literal["none", "static", "pan_left", "pan_right", "tilt_up", "tilt_down", "dolly_in", "dolly_out", "truck_left", "truck_right", "orbit_left", "orbit_right"]
-    decoder: Literal["pixelumm", "dcae_v"]
-    kv_precision: Literal["float", "int8"]
-    duration_s: float
-    width: int
-    height: int
-    steps: int
-    seed: int | None
-    camera_extrinsics: None | Sequence[HyNomasGenerateCameraExtrinsicsItem]
-    camera_wasd: None | HyNomasGenerateCameraWasd
-
-
-class HyNomasQuantizeRequest(TypedDict, total=False):
-    """Request payload for `hy-nomas/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
-
-    lane: str
-    package: str
-    release: str
-    recipe: str
-
-
-class Ideogram46GenerateEditFrame(TypedDict, total=False):
-    x: float
-    y: float
-    w: float
-    h: float
-
-
-class Ideogram46GenerateRequest(TypedDict, total=False):
-    """Request payload for `ideogram-4-6/generate`: Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing."""
-
-    prompt: PromptInput
-    aspect_ratio: str | None
-    megapixels: float | None
-    seed: int | None
-    steps: int | None
-    edit_frame: None | Ideogram46GenerateEditFrame
-    mask: MediaInput | None
-
-
-class Ideogram46ImageEditFrame(TypedDict, total=False):
-    x: float
-    y: float
-    w: float
-    h: float
-
-
-class Ideogram46ImageRequest(TypedDict, total=False):
-    """Request payload for `ideogram-4-6/image`: Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing."""
-
-    prompt: PromptInput
-    aspect_ratio: str | None
-    megapixels: Literal[1, 2, 4, 8, 16]
-    seed: int | None
-    edit_frame: None | Ideogram46ImageEditFrame
-    mask: MediaInput | None
-
-
-class Ideogram46QuantizeRequest(TypedDict, total=False):
-    """Request payload for `ideogram-4-6/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
-
-    lane: str
-    package: str
-    release: str
-    recipe: str
-
-
-class Kandinsky6GenerateRequest(TypedDict, total=False):
-    """Request payload for `kandinsky-6/generate`: Kandinsky 6.0 native 44.1 kHz audio and video generation (Lite 3B and Pro 29B, PiFlow 10-step distill and base 50-step): text-to-AV, text-to-video, image/first-last-frame to AV, audio-to-video lip-sync, and video-to-audio foley."""
-
-    prompt: str
-    negative_prompt: str
-    first_frame: MediaInput | None
-    last_frame: MediaInput | None
-    audio_input: MediaInput | None
-    video_input: MediaInput | None
-    duration_s: float
-    aspect_ratio: str | None
-    steps: int | None
-    guidance: float | None
-    seed: int | None
-    audio: bool
-
-
-class Kandinsky6QuantizeRequest(TypedDict, total=False):
-    """Request payload for `kandinsky-6/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
-
-    lane: str
-    package: str
-    release: str
-    recipe: str
-
-
-class Kandinsky6UpscaleRequest(TypedDict, total=False):
-    """Request payload for `kandinsky-6/upscale`: Kandinsky 6.0 VSR 2.0 2-step Full HD video super-resolution (2x / 2.25x / 4x) with Hann-blended spatial tiling and original stereo audio preservation."""
-
-    video: MediaInput
-    resolution_scale: float
-    steps: int | None
-    lq_noise_scale: float
-    seed: int | None
-
-
-class Krea2GenerateControlItem(TypedDict, total=False):
-    image: MediaInput
-    kind: Literal["depth", "inpaint", "lineart", "pose"]
-    strength: float
-
-
-class Krea2GenerateRequest(TypedDict, total=False):
-    """Request payload for `krea-2/generate`: The full model, Krea 2 Raw (or a fine-tune of it): 52 steps at guidance 3.5, 2048²."""
-
-    prompt: PromptInput
-    aspect_ratio: str | None
-    megapixels: float | None
-    seed: int | None
-    steps: int | None
-    image: MediaInput | None
-    denoise: float | None
-    control: Sequence[Krea2GenerateControlItem]
-    guidance: float | None
-    negative_prompt: str | None
-    mask: MediaInput | None
-
-
-class Krea2GenerateTurboControlItem(TypedDict, total=False):
-    image: MediaInput
-    kind: Literal["depth", "inpaint", "lineart", "pose"]
-    strength: float
-
-
-class Krea2GenerateTurboRequest(TypedDict, total=False):
-    """Request payload for `krea-2/generate_turbo`: The fast model, Krea 2 Turbo (or a fine-tune of it): 8 steps without guidance at its fixed shift, 2048²."""
-
-    prompt: PromptInput
-    aspect_ratio: str | None
-    megapixels: float | None
-    seed: int | None
-    steps: int | None
-    image: MediaInput | None
-    denoise: float | None
-    control: Sequence[Krea2GenerateTurboControlItem]
-    mask: MediaInput | None
-
-
-class Krea2ImageControlItem(TypedDict, total=False):
-    image: MediaInput
-    kind: Literal["depth", "inpaint", "lineart", "pose"]
-    strength: float
-
-
-class Krea2ImageRequest(TypedDict, total=False):
-    """Request payload for `krea-2/image`: Krea 2 on a canvas: Turbo, or Raw, which loads only when asked for; an edit of the pictures it mentions."""
-
-    prompt: PromptInput
-    turbo: bool
-    aspect_ratio: str | None
-    megapixels: Literal[1, 2, 4]
-    seed: int | None
-    image: MediaInput | None
-    denoise: float | None
-    control: Sequence[Krea2ImageControlItem]
-    mask: MediaInput | None
-
-
-class Krea2QuantizeRequest(TypedDict, total=False):
-    """Request payload for `krea-2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
-
-    lane: str
-    package: str
-    release: str
-    recipe: str
-
-
-class Ltx25GeneratePickup(TypedDict, total=False):
-    take: MediaInput
-    out_frame: int
-
-
-class Ltx25GenerateRequest(TypedDict, total=False):
-    """Request payload for `ltx-2.5/generate`: LTX-2.5 Distilled, in two stages: a scene and its synchronized sound, then x2 spatial refinement. A pickup instead continues its take on one canvas: the take's last 25 frames and their sound held, what follows made."""
-
-    prompt: str
-    first_frame: MediaInput | None
-    last_frame: MediaInput | None
-    duration_s: float
-    resolution: Literal["720p", "1080p", "4k"]
-    aspect_ratio: str | None
-    seed: int | None
-    audio: bool
-    audio_input: MediaInput | None
-    video_input: MediaInput | None
-    dfr: bool
-    pickup: None | Ltx25GeneratePickup
-
-
-class Ltx25QuantizeRequest(TypedDict, total=False):
-    """Request payload for `ltx-2.5/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
-
-    lane: str
-    package: str
-    release: str
-    recipe: str
-
-
-class Ltx25RetakeRequest(TypedDict, total=False):
-    """Request payload for `ltx-2.5/retake`: A range of a take made again from text, the frames and sound on both sides held as context: upstream's retake (`TemporalRegionMask`) on LTX Desktop's window and sampler, at most 20 s a canvas, a longer range in pieces left to right. Only the range's span is read for the model. The take's own frames and sound come back outside the range, blending into the made ones over 16 frames and 40 ms; at a shot change the range ends there instead."""
-
-    video: MediaInput
-    start_s: float
-    end_s: float
-    prompt: str
-    redo: Literal["both", "sound", "video"]
     seed: int | None
 
 
@@ -2254,165 +943,6 @@ class MinimaxH3ImageQuantizeRequest(TypedDict, total=False):
     recipe: str
 
 
-class MossImageControlRegionsItem(TypedDict, total=False):
-    box: Sequence[float]
-    prompt: str
-    text: None | str
-
-
-class MossImageControlControlItem(TypedDict, total=False):
-    image: MediaInput
-    kind: Literal["canny", "depth", "lineart", "pose", "sketch"]
-    strength: float
-
-
-class MossImageControlRequest(TypedDict, total=False):
-    """Request payload for `moss-image/control` [internal]: `generate` under its first control map, the kind's adapter stacked on `model` by its caller (thedeoxen's workflows, ComfyUI's `ai-toolkit` edit format): the map at the picture's size is the one noise-free reference at t = 0, the image beside it at f = 0 (`MossImage.denoise`'s `edit_format`), and the text encoder sees it before the text in both branches; 30 Euler steps at CFG 4 against `CONTROL_NEGATIVE`, at the map's size unless the request names `aspect_ratio` or `megapixels` (their workflows' latent is the map's size). Each adapter trained alone on one map, so one map steers."""
-
-    prompt: PromptInput
-    aspect_ratio: str | None
-    megapixels: float | None
-    seed: int | None
-    steps: int | None
-    guidance: float | None
-    negative_prompt: str | None
-    regions: None | Sequence[MossImageControlRegionsItem]
-    control: Sequence[MossImageControlControlItem]
-
-
-class MossImageEditRegionsItem(TypedDict, total=False):
-    box: Sequence[float]
-    prompt: str
-    text: None | str
-
-
-class MossImageEditControlItem(TypedDict, total=False):
-    image: MediaInput
-    kind: Literal["canny", "depth", "lineart", "pose", "sketch"]
-    strength: float
-
-
-class MossImageEditRequest(TypedDict, total=False):
-    """Request payload for `moss-image/edit` [internal]: `generate` with pictures, Moss-Image-Edit stacked on `model` by its caller: each picture a noise-free reference at t = 0 (`MossImage.denoise`'s `references`), 30 Euler steps at CFG 4 against an empty negative that attends to them too, at the first picture's ratio (ComfyUI's Moss-Image-Edit workflows)."""
-
-    prompt: PromptInput
-    aspect_ratio: str | None
-    megapixels: float | None
-    seed: int | None
-    steps: int | None
-    guidance: float | None
-    negative_prompt: str | None
-    regions: None | Sequence[MossImageEditRegionsItem]
-    control: Sequence[MossImageEditControlItem]
-
-
-class MossImageGenerateRegionsItem(TypedDict, total=False):
-    box: Sequence[float]
-    prompt: str
-    text: None | str
-
-
-class MossImageGenerateControlItem(TypedDict, total=False):
-    image: MediaInput
-    kind: Literal["canny", "depth", "lineart", "pose", "sketch"]
-    strength: float
-
-
-class MossImageGenerateRequest(TypedDict, total=False):
-    """Request payload for `moss-image/generate`: MOSS-Image from the text (`text_to_image`); with a control map, `control` under its kind's LoRA slot (at the map's strength); else with pictures mentioned, `edit` under the `edit_lora` slot (Moss-Image-Edit)."""
-
-    prompt: PromptInput
-    aspect_ratio: str | None
-    megapixels: float | None
-    seed: int | None
-    steps: int | None
-    guidance: float | None
-    negative_prompt: str | None
-    regions: None | Sequence[MossImageGenerateRegionsItem]
-    control: Sequence[MossImageGenerateControlItem]
-
-
-class MossImageImageControlItem(TypedDict, total=False):
-    image: MediaInput
-    kind: Literal["canny", "depth", "lineart", "pose", "sketch"]
-    strength: float
-
-
-class MossImageImageRegionsItem(TypedDict, total=False):
-    box: Sequence[float]
-    prompt: str
-    text: None | str
-
-
-class MossImageImageRequest(TypedDict, total=False):
-    """Request payload for `moss-image/image`: MOSS-Image on a canvas: `generate` from the box, steered by its first control map when it has one, else an edit of its pictures when it mentions any."""
-
-    prompt: PromptInput
-    aspect_ratio: str | None
-    megapixels: Literal[1, 2, 4]
-    negative_prompt: str | None
-    seed: int | None
-    control: Sequence[MossImageImageControlItem]
-    regions: None | Sequence[MossImageImageRegionsItem]
-
-
-class MossImageImageToImageRequest(TypedDict, total=False):
-    """Request payload for `moss-image/image_to_image`: The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `denoise` skipped."""
-
-    image: MediaInput
-    prompt: str
-    denoise: float
-    megapixels: float | None
-    steps: int | None
-    guidance: float | None
-    negative_prompt: str | None
-    seed: int | None
-
-
-class MossImageQuantizeRequest(TypedDict, total=False):
-    """Request payload for `moss-image/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
-
-    lane: str
-    package: str
-    release: str
-    recipe: str
-
-
-class MossImageTextToImageRegionsItem(TypedDict, total=False):
-    box: Sequence[float]
-    prompt: str
-    text: None | str
-
-
-class MossImageTextToImageControlItem(TypedDict, total=False):
-    image: MediaInput
-    kind: Literal["canny", "depth", "lineart", "pose", "sketch"]
-    strength: float
-
-
-class MossImageTextToImageRequest(TypedDict, total=False):
-    """Request payload for `moss-image/text_to_image` [internal]: MOSS-Image SFT, 50 Euler steps at CFG 3, with `regions` laid out as upstream's layout JSON."""
-
-    prompt: PromptInput
-    aspect_ratio: str | None
-    megapixels: float | None
-    seed: int | None
-    steps: int | None
-    guidance: float | None
-    negative_prompt: str | None
-    regions: None | Sequence[MossImageTextToImageRegionsItem]
-    control: Sequence[MossImageTextToImageControlItem]
-
-
-class MossImageUpscaleRequest(TypedDict, total=False):
-    """Request payload for `moss-image/upscale`: The picture larger: `remake` at the size asked, from `UPSCALE_PROMPT` (50-step schedule, CFG 3)."""
-
-    image: MediaInput
-    megapixels: Literal[2, 4]
-    denoise: float
-    seed: int | None
-
-
 class OrbitOrbitRequest(TypedDict, total=False):
     """Request payload for `orbit/orbit`: The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions."""
 
@@ -2532,10 +1062,18 @@ class Qwen3AskPromptsItem(TypedDict, total=False):
     videos: Sequence[MediaInput]
 
 
+class Qwen3AskMessagesItemCallsItem(TypedDict, total=False):
+    id: str
+    name: str
+    arguments: str
+
+
 class Qwen3AskMessagesItem(TypedDict, total=False):
-    role: Literal["system", "user", "assistant"]
+    role: Literal["system", "user", "assistant", "tool"]
     text: str
     thinking: str
+    calls: Sequence[Qwen3AskMessagesItemCallsItem]
+    call: str
     images: Sequence[MediaInput]
     videos: Sequence[MediaInput]
 
@@ -2564,6 +1102,7 @@ class Qwen3AskRequest(TypedDict, total=False):
     max_edge: int | None
     video_end: float | None
     schema: Mapping[str, JsonValue] | None
+    tools: Mapping[str, JsonValue] | None
     draft_policy: str | None
 
 
@@ -2592,10 +1131,25 @@ class Qwen3QuantizeRequest(TypedDict, total=False):
     recipe: str
 
 
+class Qwen3WriteMessagesItemCallsItem(TypedDict, total=False):
+    id: str
+    name: str
+    arguments: str
+
+
+class Qwen3WriteMessagesItem(TypedDict, total=False):
+    role: Literal["system", "user", "assistant", "tool"]
+    text: PromptInput
+    thinking: str
+    calls: Sequence[Qwen3WriteMessagesItemCallsItem]
+    call: str
+
+
 class Qwen3WriteRequest(TypedDict, total=False):
-    """Request payload for `qwen3/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions."""
+    """Request payload for `qwen3/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before."""
 
     prompt: PromptInput
+    messages: Sequence[Qwen3WriteMessagesItem]
     thinking: bool
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     system: str
@@ -2605,6 +1159,8 @@ class Qwen3WriteRequest(TypedDict, total=False):
     top_k: int | None
     presence_penalty: float | None
     seed: int | None
+    schema: Mapping[str, JsonValue] | None
+    tools: Mapping[str, JsonValue] | None
     draft_policy: str | None
 
 
@@ -2614,10 +1170,18 @@ class Qwen35AskPromptsItem(TypedDict, total=False):
     videos: Sequence[MediaInput]
 
 
+class Qwen35AskMessagesItemCallsItem(TypedDict, total=False):
+    id: str
+    name: str
+    arguments: str
+
+
 class Qwen35AskMessagesItem(TypedDict, total=False):
-    role: Literal["system", "user", "assistant"]
+    role: Literal["system", "user", "assistant", "tool"]
     text: str
     thinking: str
+    calls: Sequence[Qwen35AskMessagesItemCallsItem]
+    call: str
     images: Sequence[MediaInput]
     videos: Sequence[MediaInput]
 
@@ -2632,6 +1196,7 @@ class Qwen35AskRequest(TypedDict, total=False):
     messages: Sequence[Qwen35AskMessagesItem]
     system: str
     thinking: bool
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     max_tokens: int | None
     temperature: float | None
     top_p: float | None
@@ -2645,6 +1210,7 @@ class Qwen35AskRequest(TypedDict, total=False):
     max_edge: int | None
     video_end: float | None
     schema: Mapping[str, JsonValue] | None
+    tools: Mapping[str, JsonValue] | None
     draft_policy: str | None
 
 
@@ -2663,6 +1229,7 @@ class Qwen35CaptionRequest(TypedDict, total=False):
     prompts: Sequence[Qwen35CaptionPromptsItem]
     system: str
     thinking: bool
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     max_tokens: int
     temperature: float
     top_p: float
@@ -2686,97 +1253,36 @@ class Qwen35QuantizeRequest(TypedDict, total=False):
     recipe: str
 
 
+class Qwen35WriteMessagesItemCallsItem(TypedDict, total=False):
+    id: str
+    name: str
+    arguments: str
+
+
+class Qwen35WriteMessagesItem(TypedDict, total=False):
+    role: Literal["system", "user", "assistant", "tool"]
+    text: PromptInput
+    thinking: str
+    calls: Sequence[Qwen35WriteMessagesItemCallsItem]
+    call: str
+
+
 class Qwen35WriteRequest(TypedDict, total=False):
-    """Request payload for `qwen3.5/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions."""
+    """Request payload for `qwen3.5/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before."""
 
     prompt: PromptInput
+    messages: Sequence[Qwen35WriteMessagesItem]
     thinking: bool
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     system: str
     max_tokens: int | None
     temperature: float | None
     top_p: float | None
     presence_penalty: float | None
     seed: int | None
-    draft_policy: str | None
-
-
-class Qwen36AskPromptsItem(TypedDict, total=False):
-    text: str
-    images: Sequence[MediaInput]
-    videos: Sequence[MediaInput]
-
-
-class Qwen36AskRequest(TypedDict, total=False):
-    """Request payload for `qwen3.6/ask`: Answer each prompt about its text, images and videos, all prompts in one pass."""
-
-    prompt: str
-    images: Sequence[MediaInput]
-    videos: Sequence[MediaInput]
-    prompts: Sequence[Qwen36AskPromptsItem]
-    system: str
-    thinking: bool
-    max_tokens: int
-    temperature: float
-    top_p: float
-    seed: int
-    presence_penalty: float
-    stop: Sequence[str]
-    fps: float | None
-    min_frames: int | None
-    max_frames: int | None
-    max_edge: int | None
-    video_end: float | None
     schema: Mapping[str, JsonValue] | None
-
-
-class Qwen36CaptionPromptsItem(TypedDict, total=False):
-    text: str
-    images: Sequence[MediaInput]
-    videos: Sequence[MediaInput]
-
-
-class Qwen36CaptionRequest(TypedDict, total=False):
-    """Request payload for `qwen3.6/caption`: What a picture or a video shows, in this package's own question: `images` or `videos`, and nothing to ask."""
-
-    prompt: str
-    images: Sequence[MediaInput]
-    videos: Sequence[MediaInput]
-    prompts: Sequence[Qwen36CaptionPromptsItem]
-    system: str
-    thinking: bool
-    max_tokens: int
-    temperature: float
-    top_p: float
-    seed: int
-    presence_penalty: float
-    stop: Sequence[str]
-    fps: float | None
-    min_frames: int | None
-    max_frames: int | None
-    max_edge: int | None
-    video_end: float | None
-
-
-class Qwen36QuantizeRequest(TypedDict, total=False):
-    """Request payload for `qwen3.6/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
-
-    lane: str
-    package: str
-    release: str
-    recipe: str
-
-
-class Qwen36WriteRequest(TypedDict, total=False):
-    """Request payload for `qwen3.6/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions."""
-
-    prompt: PromptInput
-    thinking: bool
-    system: str
-    max_tokens: int
-    temperature: float
-    top_p: float
-    presence_penalty: float
-    seed: int | None
+    tools: Mapping[str, JsonValue] | None
+    draft_policy: str | None
 
 
 class Qwen4AskPromptsItem(TypedDict, total=False):
@@ -2785,10 +1291,18 @@ class Qwen4AskPromptsItem(TypedDict, total=False):
     videos: Sequence[MediaInput]
 
 
+class Qwen4AskMessagesItemCallsItem(TypedDict, total=False):
+    id: str
+    name: str
+    arguments: str
+
+
 class Qwen4AskMessagesItem(TypedDict, total=False):
-    role: Literal["system", "user", "assistant"]
+    role: Literal["system", "user", "assistant", "tool"]
     text: str
     thinking: str
+    calls: Sequence[Qwen4AskMessagesItemCallsItem]
+    call: str
     images: Sequence[MediaInput]
     videos: Sequence[MediaInput]
 
@@ -2803,6 +1317,7 @@ class Qwen4AskRequest(TypedDict, total=False):
     messages: Sequence[Qwen4AskMessagesItem]
     system: str
     thinking: bool
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     max_tokens: int | None
     temperature: float | None
     top_p: float | None
@@ -2816,6 +1331,7 @@ class Qwen4AskRequest(TypedDict, total=False):
     max_edge: int | None
     video_end: float | None
     schema: Mapping[str, JsonValue] | None
+    tools: Mapping[str, JsonValue] | None
     draft_policy: str | None
 
 
@@ -2834,6 +1350,7 @@ class Qwen4CaptionRequest(TypedDict, total=False):
     prompts: Sequence[Qwen4CaptionPromptsItem]
     system: str
     thinking: bool
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     max_tokens: int
     temperature: float
     top_p: float
@@ -2857,17 +1374,35 @@ class Qwen4QuantizeRequest(TypedDict, total=False):
     recipe: str
 
 
+class Qwen4WriteMessagesItemCallsItem(TypedDict, total=False):
+    id: str
+    name: str
+    arguments: str
+
+
+class Qwen4WriteMessagesItem(TypedDict, total=False):
+    role: Literal["system", "user", "assistant", "tool"]
+    text: PromptInput
+    thinking: str
+    calls: Sequence[Qwen4WriteMessagesItemCallsItem]
+    call: str
+
+
 class Qwen4WriteRequest(TypedDict, total=False):
-    """Request payload for `qwen4/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions."""
+    """Request payload for `qwen4/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before."""
 
     prompt: PromptInput
+    messages: Sequence[Qwen4WriteMessagesItem]
     thinking: bool
+    reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     system: str
     max_tokens: int | None
     temperature: float | None
     top_p: float | None
     presence_penalty: float | None
     seed: int | None
+    schema: Mapping[str, JsonValue] | None
+    tools: Mapping[str, JsonValue] | None
     draft_policy: str | None
 
 
@@ -2881,90 +1416,31 @@ class RelayvsrUpscaleRequest(TypedDict, total=False):
     window_size: int
 
 
-class Rmbg3RemoveBackgroundRequest(TypedDict, total=False):
-    """Request payload for `rmbg-3/remove_background`: Bria RMBG 3.0 generative soft alpha matting (4-step Fibo 2.0 + FLUX.2 VAE): transparent RGBA cutout, white composite, or 8-bit grayscale alpha matte."""
+class Seedvr2UpscaleRequest(TypedDict, total=False):
+    """Request payload for `seedvr2/upscale`: A video restored and upscaled by SeedVR2 7B, preserving frame rate and audio."""
 
-    image: MediaInput
-    output_mode: Literal["rgba", "white", "mask"]
-    output_format: Literal["webp", "png"]
+    video: MediaInput
+    resolution: Literal["1080p", "1440p", "2160p"]
     seed: int
-
-
-class SdxlGenerateControlItem(TypedDict, total=False):
-    image: MediaInput
-    kind: Literal["canny", "depth", "inpaint", "lineart", "pose", "sketch"]
-    strength: float
-
-
-class SdxlGenerateEditFrame(TypedDict, total=False):
-    x: float
-    y: float
-    w: float
-    h: float
-
-
-class SdxlGenerateRequest(TypedDict, total=False):
-    """Request payload for `sdxl/generate`: SDXL 1.0 image, as a WebP: from words, steered by the pictures they mention and by control maps, or from a start picture."""
-
-    prompt: PromptInput
     aspect_ratio: str | None
-    megapixels: float | None
-    seed: int | None
-    image: MediaInput | None
-    denoise: float
-    control: Sequence[SdxlGenerateControlItem]
-    reference_strength: float
-    steps: int | None
-    guidance: float | None
-    negative_prompt: str | None
-    hidiffusion: bool | None
-    edit_frame: None | SdxlGenerateEditFrame
+    batch_size: int | None
+    uniform_batch_size: bool
+    temporal_overlap: int
+    prepend_frames: int
+    color_correction: Literal["lab", "wavelet", "wavelet_adaptive", "hsv", "adain", "none"]
+    input_noise_scale: float
+    latent_noise_scale: float
 
 
-class SdxlImageControlItem(TypedDict, total=False):
-    image: MediaInput
-    kind: Literal["canny", "depth", "inpaint", "lineart", "pose", "sketch"]
-    strength: float
-
-
-class SdxlImageEditFrame(TypedDict, total=False):
-    x: float
-    y: float
-    w: float
-    h: float
-
-
-class SdxlImageRequest(TypedDict, total=False):
-    """Request payload for `sdxl/image`: SDXL on a canvas: `generate` from the box. Mentioned pictures steer it, a start picture makes it an edit."""
-
-    prompt: PromptInput
-    image: MediaInput | None
-    denoise: float
-    control: Sequence[SdxlImageControlItem]
-    reference_strength: float
-    aspect_ratio: str | None
-    megapixels: Literal[1, 2, 4, 8, 16]
-    negative_prompt: str | None
-    seed: int | None
-    edit_frame: None | SdxlImageEditFrame
-
-
-class SdxlQuantizeRequest(TypedDict, total=False):
-    """Request payload for `sdxl/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
-
-    lane: str
-    package: str
-    release: str
-    recipe: str
-
-
-class SdxlUpscaleRequest(TypedDict, total=False):
-    """Request payload for `sdxl/upscale`: The picture larger: Lanczos to the size asked, then SDXL img2img over the whole canvas (DPM++ 2M Karras)."""
+class Seedvr2UpscaleImageRequest(TypedDict, total=False):
+    """Request payload for `seedvr2/upscale_image`: A picture restored and upscaled by SeedVR2 7B as an RGBA PNG/WebP, enlarging transparency alongside."""
 
     image: MediaInput
-    megapixels: Literal[2, 4, 8]
-    denoise: float
-    seed: int | None
+    resolution: Literal["1080p", "1440p", "2160p"]
+    seed: int
+    color_correction: Literal["lab", "wavelet", "wavelet_adaptive", "hsv", "adain", "none"]
+    input_noise_scale: float
+    latent_noise_scale: float
 
 
 class UpscaleModelsUpscaleImageRequest(TypedDict, total=False):
@@ -2972,112 +1448,6 @@ class UpscaleModelsUpscaleImageRequest(TypedDict, total=False):
 
     image: MediaInput
     resolution: Literal["1080p", "1440p", "2160p"]
-
-
-class AnimaModels:
-    """Typed endpoint helpers for `_/anima`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def generate(
-        self,
-        request: AnimaGenerateRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `anima/generate`."""
-        return self._client.run(
-            ANIMA_GENERATE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def image(
-        self,
-        request: AnimaImageRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `anima/image`."""
-        return self._client.run(
-            ANIMA_IMAGE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def quantize(
-        self,
-        request: AnimaQuantizeRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `anima/quantize`."""
-        return self._client.run(
-            ANIMA_QUANTIZE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
 
 
 class BirefnetModels:
@@ -3105,423 +1475,6 @@ class BirefnetModels:
         """Invoke `birefnet/remove_background`."""
         return self._client.run(
             BIREFNET_REMOVE_BACKGROUND,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
-class FaceIdentityModels:
-    """Typed endpoint helpers for `_/face-identity`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def extract_faces(
-        self,
-        request: FaceIdentityExtractFacesRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `face-identity/extract_faces`."""
-        return self._client.run(
-            FACE_IDENTITY_EXTRACT_FACES,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def refine_faces(
-        self,
-        request: FaceIdentityRefineFacesRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `face-identity/refine_faces`."""
-        return self._client.run(
-            FACE_IDENTITY_REFINE_FACES,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def swap_face(
-        self,
-        request: FaceIdentitySwapFaceRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `face-identity/swap_face`."""
-        return self._client.run(
-            FACE_IDENTITY_SWAP_FACE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
-class Fibo2Models:
-    """Typed endpoint helpers for `_/fibo-2`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def generate(
-        self,
-        request: Fibo2GenerateRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `fibo-2/generate`."""
-        return self._client.run(
-            FIBO_2_GENERATE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def generate_turbo(
-        self,
-        request: Fibo2GenerateTurboRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `fibo-2/generate_turbo`."""
-        return self._client.run(
-            FIBO_2_GENERATE_TURBO,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def image(
-        self,
-        request: Fibo2ImageRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `fibo-2/image`."""
-        return self._client.run(
-            FIBO_2_IMAGE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def quantize(
-        self,
-        request: Fibo2QuantizeRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `fibo-2/quantize`."""
-        return self._client.run(
-            FIBO_2_QUANTIZE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
-class Flux2Models:
-    """Typed endpoint helpers for `_/flux-2`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def generate(
-        self,
-        request: Flux2GenerateRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `flux-2/generate`."""
-        return self._client.run(
-            FLUX_2_GENERATE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def generate_turbo(
-        self,
-        request: Flux2GenerateTurboRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `flux-2/generate_turbo`."""
-        return self._client.run(
-            FLUX_2_GENERATE_TURBO,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def image(
-        self,
-        request: Flux2ImageRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `flux-2/image`."""
-        return self._client.run(
-            FLUX_2_IMAGE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def quantize(
-        self,
-        request: Flux2QuantizeRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `flux-2/quantize`."""
-        return self._client.run(
-            FLUX_2_QUANTIZE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def upscale(
-        self,
-        request: Flux2UpscaleRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `flux-2/upscale`."""
-        return self._client.run(
-            FLUX_2_UPSCALE,
             request,
             project=project,
             on=on,
@@ -3694,814 +1647,6 @@ class Flux3KleinModels:
         """Invoke `flux.3-klein/upscale`."""
         return self._client.run(
             FLUX_3_KLEIN_UPSCALE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
-class HidreamO1Models:
-    """Typed endpoint helpers for `_/hidream-o1`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def generate(
-        self,
-        request: HidreamO1GenerateRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `hidream-o1/generate`."""
-        return self._client.run(
-            HIDREAM_O1_GENERATE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def generate_turbo(
-        self,
-        request: HidreamO1GenerateTurboRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `hidream-o1/generate_turbo`."""
-        return self._client.run(
-            HIDREAM_O1_GENERATE_TURBO,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def quantize(
-        self,
-        request: HidreamO1QuantizeRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `hidream-o1/quantize`."""
-        return self._client.run(
-            HIDREAM_O1_QUANTIZE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
-class HunyuanImage3Models:
-    """Typed endpoint helpers for `_/hunyuan-image-3`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def generate(
-        self,
-        request: HunyuanImage3GenerateRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `hunyuan-image-3/generate`."""
-        return self._client.run(
-            HUNYUAN_IMAGE_3_GENERATE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def generate_turbo(
-        self,
-        request: HunyuanImage3GenerateTurboRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `hunyuan-image-3/generate_turbo`."""
-        return self._client.run(
-            HUNYUAN_IMAGE_3_GENERATE_TURBO,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def image(
-        self,
-        request: HunyuanImage3ImageRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `hunyuan-image-3/image`."""
-        return self._client.run(
-            HUNYUAN_IMAGE_3_IMAGE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def quantize(
-        self,
-        request: HunyuanImage3QuantizeRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `hunyuan-image-3/quantize`."""
-        return self._client.run(
-            HUNYUAN_IMAGE_3_QUANTIZE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def think(
-        self,
-        request: HunyuanImage3ThinkRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `hunyuan-image-3/think`."""
-        return self._client.run(
-            HUNYUAN_IMAGE_3_THINK,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
-class HyNomasModels:
-    """Typed endpoint helpers for `_/hy-nomas`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def generate(
-        self,
-        request: HyNomasGenerateRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `hy-nomas/generate`."""
-        return self._client.run(
-            HY_NOMAS_GENERATE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def quantize(
-        self,
-        request: HyNomasQuantizeRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `hy-nomas/quantize`."""
-        return self._client.run(
-            HY_NOMAS_QUANTIZE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
-class Ideogram46Models:
-    """Typed endpoint helpers for `_/ideogram-4-6`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def generate(
-        self,
-        request: Ideogram46GenerateRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `ideogram-4-6/generate`."""
-        return self._client.run(
-            IDEOGRAM_4_6_GENERATE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def image(
-        self,
-        request: Ideogram46ImageRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `ideogram-4-6/image`."""
-        return self._client.run(
-            IDEOGRAM_4_6_IMAGE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def quantize(
-        self,
-        request: Ideogram46QuantizeRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `ideogram-4-6/quantize`."""
-        return self._client.run(
-            IDEOGRAM_4_6_QUANTIZE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
-class Kandinsky6Models:
-    """Typed endpoint helpers for `_/kandinsky-6`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def generate(
-        self,
-        request: Kandinsky6GenerateRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `kandinsky-6/generate`."""
-        return self._client.run(
-            KANDINSKY_6_GENERATE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def quantize(
-        self,
-        request: Kandinsky6QuantizeRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `kandinsky-6/quantize`."""
-        return self._client.run(
-            KANDINSKY_6_QUANTIZE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def upscale(
-        self,
-        request: Kandinsky6UpscaleRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `kandinsky-6/upscale`."""
-        return self._client.run(
-            KANDINSKY_6_UPSCALE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
-class Krea2Models:
-    """Typed endpoint helpers for `_/krea-2`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def generate(
-        self,
-        request: Krea2GenerateRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `krea-2/generate`."""
-        return self._client.run(
-            KREA_2_GENERATE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def generate_turbo(
-        self,
-        request: Krea2GenerateTurboRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `krea-2/generate_turbo`."""
-        return self._client.run(
-            KREA_2_GENERATE_TURBO,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def image(
-        self,
-        request: Krea2ImageRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `krea-2/image`."""
-        return self._client.run(
-            KREA_2_IMAGE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def quantize(
-        self,
-        request: Krea2QuantizeRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `krea-2/quantize`."""
-        return self._client.run(
-            KREA_2_QUANTIZE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
-class Ltx25Models:
-    """Typed endpoint helpers for `_/ltx-2.5`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def generate(
-        self,
-        request: Ltx25GenerateRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `ltx-2.5/generate`."""
-        return self._client.run(
-            LTX_2_5_GENERATE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def quantize(
-        self,
-        request: Ltx25QuantizeRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `ltx-2.5/quantize`."""
-        return self._client.run(
-            LTX_2_5_QUANTIZE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def retake(
-        self,
-        request: Ltx25RetakeRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `ltx-2.5/retake`."""
-        return self._client.run(
-            LTX_2_5_RETAKE,
             request,
             project=project,
             on=on,
@@ -4846,277 +1991,6 @@ class MinimaxH3ImageModels:
         """Invoke `minimax-h3-image/quantize`."""
         return self._client.run(
             MINIMAX_H3_IMAGE_QUANTIZE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
-class MossImageModels:
-    """Typed endpoint helpers for `_/moss-image`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def control(
-        self,
-        request: MossImageControlRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `moss-image/control`."""
-        return self._client.run(
-            MOSS_IMAGE_CONTROL,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def edit(
-        self,
-        request: MossImageEditRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `moss-image/edit`."""
-        return self._client.run(
-            MOSS_IMAGE_EDIT,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def generate(
-        self,
-        request: MossImageGenerateRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `moss-image/generate`."""
-        return self._client.run(
-            MOSS_IMAGE_GENERATE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def image(
-        self,
-        request: MossImageImageRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `moss-image/image`."""
-        return self._client.run(
-            MOSS_IMAGE_IMAGE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def image_to_image(
-        self,
-        request: MossImageImageToImageRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `moss-image/image_to_image`."""
-        return self._client.run(
-            MOSS_IMAGE_IMAGE_TO_IMAGE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def quantize(
-        self,
-        request: MossImageQuantizeRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `moss-image/quantize`."""
-        return self._client.run(
-            MOSS_IMAGE_QUANTIZE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def text_to_image(
-        self,
-        request: MossImageTextToImageRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `moss-image/text_to_image`."""
-        return self._client.run(
-            MOSS_IMAGE_TEXT_TO_IMAGE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def upscale(
-        self,
-        request: MossImageUpscaleRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `moss-image/upscale`."""
-        return self._client.run(
-            MOSS_IMAGE_UPSCALE,
             request,
             project=project,
             on=on,
@@ -5728,145 +2602,6 @@ class Qwen35Models:
         )
 
 
-class Qwen36Models:
-    """Typed endpoint helpers for `_/qwen3.6`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def ask(
-        self,
-        request: Qwen36AskRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `qwen3.6/ask`."""
-        return self._client.run(
-            QWEN3_6_ASK,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def caption(
-        self,
-        request: Qwen36CaptionRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `qwen3.6/caption`."""
-        return self._client.run(
-            QWEN3_6_CAPTION,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def quantize(
-        self,
-        request: Qwen36QuantizeRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `qwen3.6/quantize`."""
-        return self._client.run(
-            QWEN3_6_QUANTIZE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def write(
-        self,
-        request: Qwen36WriteRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `qwen3.6/write`."""
-        return self._client.run(
-            QWEN3_6_WRITE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
 class Qwen4Models:
     """Typed endpoint helpers for `_/qwen4`."""
 
@@ -6046,154 +2781,15 @@ class RelayvsrModels:
         )
 
 
-class Rmbg3Models:
-    """Typed endpoint helpers for `_/rmbg-3`."""
+class Seedvr2Models:
+    """Typed endpoint helpers for `_/seedvr2`."""
 
     def __init__(self, client: CozyClient) -> None:
         self._client = client
-
-    def remove_background(
-        self,
-        request: Rmbg3RemoveBackgroundRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `rmbg-3/remove_background`."""
-        return self._client.run(
-            RMBG_3_REMOVE_BACKGROUND,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
-class SdxlModels:
-    """Typed endpoint helpers for `_/sdxl`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def generate(
-        self,
-        request: SdxlGenerateRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `sdxl/generate`."""
-        return self._client.run(
-            SDXL_GENERATE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def image(
-        self,
-        request: SdxlImageRequest | None = None,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `sdxl/image`."""
-        return self._client.run(
-            SDXL_IMAGE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-    def quantize(
-        self,
-        request: SdxlQuantizeRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `sdxl/quantize`."""
-        return self._client.run(
-            SDXL_QUANTIZE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
 
     def upscale(
         self,
-        request: SdxlUpscaleRequest,
+        request: Seedvr2UpscaleRequest,
         *,
         project: str | None = None,
         on: str | Sequence[str] | None = None,
@@ -6207,9 +2803,42 @@ class SdxlModels:
         on_event: EventCallback | None = None,
         timeout: float | None = None,
     ) -> RunResult:
-        """Invoke `sdxl/upscale`."""
+        """Invoke `seedvr2/upscale`."""
         return self._client.run(
-            SDXL_UPSCALE,
+            SEEDVR2_UPSCALE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def upscale_image(
+        self,
+        request: Seedvr2UpscaleImageRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `seedvr2/upscale_image`."""
+        return self._client.run(
+            SEEDVR2_UPSCALE_IMAGE,
             request,
             project=project,
             on=on,
@@ -6269,32 +2898,18 @@ class CozyModels:
     """Typed endpoint helpers for every built-in Cozy model."""
 
     def __init__(self, client: CozyClient) -> None:
-        self.anima: Final[AnimaModels] = AnimaModels(client)
         self.birefnet: Final[BirefnetModels] = BirefnetModels(client)
-        self.face_identity: Final[FaceIdentityModels] = FaceIdentityModels(client)
-        self.fibo_2: Final[Fibo2Models] = Fibo2Models(client)
-        self.flux_2: Final[Flux2Models] = Flux2Models(client)
         self.flux_3_klein: Final[Flux3KleinModels] = Flux3KleinModels(client)
-        self.hidream_o1: Final[HidreamO1Models] = HidreamO1Models(client)
-        self.hunyuan_image_3: Final[HunyuanImage3Models] = HunyuanImage3Models(client)
-        self.hy_nomas: Final[HyNomasModels] = HyNomasModels(client)
-        self.ideogram_4_6: Final[Ideogram46Models] = Ideogram46Models(client)
-        self.kandinsky_6: Final[Kandinsky6Models] = Kandinsky6Models(client)
-        self.krea_2: Final[Krea2Models] = Krea2Models(client)
-        self.ltx_2_5: Final[Ltx25Models] = Ltx25Models(client)
         self.minimax_h3: Final[MinimaxH3Models] = MinimaxH3Models(client)
         self.minimax_h3_image: Final[MinimaxH3ImageModels] = MinimaxH3ImageModels(client)
-        self.moss_image: Final[MossImageModels] = MossImageModels(client)
         self.orbit: Final[OrbitModels] = OrbitModels(client)
         self.p_h3_image: Final[PH3ImageModels] = PH3ImageModels(client)
         self.qwen_image_2: Final[QwenImage2Models] = QwenImage2Models(client)
         self.qwen3: Final[Qwen3Models] = Qwen3Models(client)
         self.qwen3_5: Final[Qwen35Models] = Qwen35Models(client)
-        self.qwen3_6: Final[Qwen36Models] = Qwen36Models(client)
         self.qwen4: Final[Qwen4Models] = Qwen4Models(client)
         self.relayvsr: Final[RelayvsrModels] = RelayvsrModels(client)
-        self.rmbg_3: Final[Rmbg3Models] = Rmbg3Models(client)
-        self.sdxl: Final[SdxlModels] = SdxlModels(client)
+        self.seedvr2: Final[Seedvr2Models] = Seedvr2Models(client)
         self.upscale_models: Final[UpscaleModelsModels] = UpscaleModelsModels(client)
 
 
@@ -6305,57 +2920,15 @@ def create_models(client: CozyClient) -> CozyModels:
 
 __all__: list[str] = [
     "ALL_TARGETS",
-    "ANIMA_GENERATE",
-    "ANIMA_IMAGE",
-    "ANIMA_QUANTIZE",
-    "AnimaGenerateControlItem",
-    "AnimaGenerateRequest",
-    "AnimaImageControlItem",
-    "AnimaImageRequest",
-    "AnimaModels",
-    "AnimaQuantizeRequest",
     "BIREFNET_REMOVE_BACKGROUND",
     "BirefnetModels",
     "BirefnetRemoveBackgroundRequest",
     "CozyModels",
-    "FACE_IDENTITY_EXTRACT_FACES",
-    "FACE_IDENTITY_REFINE_FACES",
-    "FACE_IDENTITY_SWAP_FACE",
-    "FIBO_2_GENERATE",
-    "FIBO_2_GENERATE_TURBO",
-    "FIBO_2_IMAGE",
-    "FIBO_2_QUANTIZE",
-    "FLUX_2_GENERATE",
-    "FLUX_2_GENERATE_TURBO",
-    "FLUX_2_IMAGE",
-    "FLUX_2_QUANTIZE",
-    "FLUX_2_UPSCALE",
     "FLUX_3_KLEIN_GENERATE",
     "FLUX_3_KLEIN_GENERATE_TURBO",
     "FLUX_3_KLEIN_IMAGE",
     "FLUX_3_KLEIN_QUANTIZE",
     "FLUX_3_KLEIN_UPSCALE",
-    "FaceIdentityExtractFacesRequest",
-    "FaceIdentityModels",
-    "FaceIdentityRefineFacesRequest",
-    "FaceIdentitySwapFaceRequest",
-    "Fibo2GenerateEditFrame",
-    "Fibo2GenerateRequest",
-    "Fibo2GenerateTurboEditFrame",
-    "Fibo2GenerateTurboRequest",
-    "Fibo2ImageEditFrame",
-    "Fibo2ImageRequest",
-    "Fibo2Models",
-    "Fibo2QuantizeRequest",
-    "Flux2GenerateEditFrame",
-    "Flux2GenerateRequest",
-    "Flux2GenerateTurboEditFrame",
-    "Flux2GenerateTurboRequest",
-    "Flux2ImageEditFrame",
-    "Flux2ImageRequest",
-    "Flux2Models",
-    "Flux2QuantizeRequest",
-    "Flux2UpscaleRequest",
     "Flux3KleinGenerateEditFrame",
     "Flux3KleinGenerateRegionsItem",
     "Flux3KleinGenerateRequest",
@@ -6368,71 +2941,6 @@ __all__: list[str] = [
     "Flux3KleinModels",
     "Flux3KleinQuantizeRequest",
     "Flux3KleinUpscaleRequest",
-    "HIDREAM_O1_GENERATE",
-    "HIDREAM_O1_GENERATE_TURBO",
-    "HIDREAM_O1_QUANTIZE",
-    "HUNYUAN_IMAGE_3_GENERATE",
-    "HUNYUAN_IMAGE_3_GENERATE_TURBO",
-    "HUNYUAN_IMAGE_3_IMAGE",
-    "HUNYUAN_IMAGE_3_QUANTIZE",
-    "HUNYUAN_IMAGE_3_THINK",
-    "HY_NOMAS_GENERATE",
-    "HY_NOMAS_QUANTIZE",
-    "HidreamO1GeneratePicturesItem",
-    "HidreamO1GenerateRequest",
-    "HidreamO1GenerateTurboPicturesItem",
-    "HidreamO1GenerateTurboRequest",
-    "HidreamO1Models",
-    "HidreamO1QuantizeRequest",
-    "HunyuanImage3GeneratePicturesItem",
-    "HunyuanImage3GenerateRequest",
-    "HunyuanImage3GenerateTurboPicturesItem",
-    "HunyuanImage3GenerateTurboRequest",
-    "HunyuanImage3ImageRequest",
-    "HunyuanImage3Models",
-    "HunyuanImage3QuantizeRequest",
-    "HunyuanImage3ThinkRequest",
-    "HyNomasGenerateCameraExtrinsicsItem",
-    "HyNomasGenerateCameraWasd",
-    "HyNomasGenerateRequest",
-    "HyNomasModels",
-    "HyNomasQuantizeRequest",
-    "IDEOGRAM_4_6_GENERATE",
-    "IDEOGRAM_4_6_IMAGE",
-    "IDEOGRAM_4_6_QUANTIZE",
-    "Ideogram46GenerateEditFrame",
-    "Ideogram46GenerateRequest",
-    "Ideogram46ImageEditFrame",
-    "Ideogram46ImageRequest",
-    "Ideogram46Models",
-    "Ideogram46QuantizeRequest",
-    "KANDINSKY_6_GENERATE",
-    "KANDINSKY_6_QUANTIZE",
-    "KANDINSKY_6_UPSCALE",
-    "KREA_2_GENERATE",
-    "KREA_2_GENERATE_TURBO",
-    "KREA_2_IMAGE",
-    "KREA_2_QUANTIZE",
-    "Kandinsky6GenerateRequest",
-    "Kandinsky6Models",
-    "Kandinsky6QuantizeRequest",
-    "Kandinsky6UpscaleRequest",
-    "Krea2GenerateControlItem",
-    "Krea2GenerateRequest",
-    "Krea2GenerateTurboControlItem",
-    "Krea2GenerateTurboRequest",
-    "Krea2ImageControlItem",
-    "Krea2ImageRequest",
-    "Krea2Models",
-    "Krea2QuantizeRequest",
-    "LTX_2_5_GENERATE",
-    "LTX_2_5_QUANTIZE",
-    "LTX_2_5_RETAKE",
-    "Ltx25GeneratePickup",
-    "Ltx25GenerateRequest",
-    "Ltx25Models",
-    "Ltx25QuantizeRequest",
-    "Ltx25RetakeRequest",
     "MINIMAX_H3_EDIT",
     "MINIMAX_H3_FL2VA_SEGMENT",
     "MINIMAX_H3_GENERATE",
@@ -6444,14 +2952,6 @@ __all__: list[str] = [
     "MINIMAX_H3_RETAKE",
     "MINIMAX_H3_UPSCALE",
     "MODEL_SPECS",
-    "MOSS_IMAGE_CONTROL",
-    "MOSS_IMAGE_EDIT",
-    "MOSS_IMAGE_GENERATE",
-    "MOSS_IMAGE_IMAGE",
-    "MOSS_IMAGE_IMAGE_TO_IMAGE",
-    "MOSS_IMAGE_QUANTIZE",
-    "MOSS_IMAGE_TEXT_TO_IMAGE",
-    "MOSS_IMAGE_UPSCALE",
     "MediaInput",
     "MinimaxH3EditRequest",
     "MinimaxH3Fl2vaSegmentRequest",
@@ -6479,25 +2979,6 @@ __all__: list[str] = [
     "ModelRuntimeKind",
     "ModelSpecMeta",
     "ModelTarget",
-    "MossImageControlControlItem",
-    "MossImageControlRegionsItem",
-    "MossImageControlRequest",
-    "MossImageEditControlItem",
-    "MossImageEditRegionsItem",
-    "MossImageEditRequest",
-    "MossImageGenerateControlItem",
-    "MossImageGenerateRegionsItem",
-    "MossImageGenerateRequest",
-    "MossImageImageControlItem",
-    "MossImageImageRegionsItem",
-    "MossImageImageRequest",
-    "MossImageImageToImageRequest",
-    "MossImageModels",
-    "MossImageQuantizeRequest",
-    "MossImageTextToImageControlItem",
-    "MossImageTextToImageRegionsItem",
-    "MossImageTextToImageRequest",
-    "MossImageUpscaleRequest",
     "ORBIT_ORBIT",
     "OrbitModels",
     "OrbitOrbitRequest",
@@ -6516,10 +2997,6 @@ __all__: list[str] = [
     "QWEN3_5_CAPTION",
     "QWEN3_5_QUANTIZE",
     "QWEN3_5_WRITE",
-    "QWEN3_6_ASK",
-    "QWEN3_6_CAPTION",
-    "QWEN3_6_QUANTIZE",
-    "QWEN3_6_WRITE",
     "QWEN3_ASK",
     "QWEN3_CAPTION",
     "QWEN3_QUANTIZE",
@@ -6534,34 +3011,36 @@ __all__: list[str] = [
     "QWEN_IMAGE_2_QUANTIZE",
     "QWEN_IMAGE_2_UPSCALE",
     "Qwen35AskMessagesItem",
+    "Qwen35AskMessagesItemCallsItem",
     "Qwen35AskPromptsItem",
     "Qwen35AskRequest",
     "Qwen35CaptionPromptsItem",
     "Qwen35CaptionRequest",
     "Qwen35Models",
     "Qwen35QuantizeRequest",
+    "Qwen35WriteMessagesItem",
+    "Qwen35WriteMessagesItemCallsItem",
     "Qwen35WriteRequest",
-    "Qwen36AskPromptsItem",
-    "Qwen36AskRequest",
-    "Qwen36CaptionPromptsItem",
-    "Qwen36CaptionRequest",
-    "Qwen36Models",
-    "Qwen36QuantizeRequest",
-    "Qwen36WriteRequest",
     "Qwen3AskMessagesItem",
+    "Qwen3AskMessagesItemCallsItem",
     "Qwen3AskPromptsItem",
     "Qwen3AskRequest",
     "Qwen3CaptionRequest",
     "Qwen3Models",
     "Qwen3QuantizeRequest",
+    "Qwen3WriteMessagesItem",
+    "Qwen3WriteMessagesItemCallsItem",
     "Qwen3WriteRequest",
     "Qwen4AskMessagesItem",
+    "Qwen4AskMessagesItemCallsItem",
     "Qwen4AskPromptsItem",
     "Qwen4AskRequest",
     "Qwen4CaptionPromptsItem",
     "Qwen4CaptionRequest",
     "Qwen4Models",
     "Qwen4QuantizeRequest",
+    "Qwen4WriteMessagesItem",
+    "Qwen4WriteMessagesItemCallsItem",
     "Qwen4WriteRequest",
     "QwenImage2GenerateEditFrame",
     "QwenImage2GenerateRequest",
@@ -6573,24 +3052,13 @@ __all__: list[str] = [
     "QwenImage2QuantizeRequest",
     "QwenImage2UpscaleRequest",
     "RELAYVSR_UPSCALE",
-    "RMBG_3_REMOVE_BACKGROUND",
     "RelayvsrModels",
     "RelayvsrUpscaleRequest",
-    "Rmbg3Models",
-    "Rmbg3RemoveBackgroundRequest",
-    "SDXL_GENERATE",
-    "SDXL_IMAGE",
-    "SDXL_QUANTIZE",
-    "SDXL_UPSCALE",
-    "SdxlGenerateControlItem",
-    "SdxlGenerateEditFrame",
-    "SdxlGenerateRequest",
-    "SdxlImageControlItem",
-    "SdxlImageEditFrame",
-    "SdxlImageRequest",
-    "SdxlModels",
-    "SdxlQuantizeRequest",
-    "SdxlUpscaleRequest",
+    "SEEDVR2_UPSCALE",
+    "SEEDVR2_UPSCALE_IMAGE",
+    "Seedvr2Models",
+    "Seedvr2UpscaleImageRequest",
+    "Seedvr2UpscaleRequest",
     "UPSCALE_MODELS_UPSCALE_IMAGE",
     "UpscaleModelsModels",
     "UpscaleModelsUpscaleImageRequest",

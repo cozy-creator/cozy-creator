@@ -320,7 +320,7 @@ mod user_pkg {
             Turn::Assistant(&a1),
             Turn::Tool {
                 id: "t1",
-                content: "verified",
+                content: &[UserPart::Text("verified")],
             },
         ];
         let p_t1 = req.template(
@@ -2130,6 +2130,7 @@ fn run_cases_2_and_3_chat_and_prefix(
             sampling: Sampling::Greedy,
             penalties: Penalties::default(),
             max_tokens: cli.decode_tokens,
+            thinking_limit: None,
             stop: Bounded::empty(),
             stop_tokens: Bounded::empty(),
             grammar: None,

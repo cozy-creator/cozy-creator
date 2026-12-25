@@ -22,6 +22,7 @@ import type {
   NoGpu,
   NoRoom,
   RentFor,
+  Returned,
   Run,
   RunQuote,
   Splice,
@@ -30,6 +31,8 @@ import type {
   ToolField as BoxField,
   VersionMoved,
   VersionPrefix,
+  WorkNow,
+  WorkSay,
 } from "../api/calcifer"
 import type { Entity, Project } from "../types"
 import { bodyDiagnostics } from "../ui/CopyError"
@@ -38,7 +41,7 @@ import { dismiss, say, type SayOffer } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
-import { autoToolForKind, isAutoTool, type PinSetupPatch } from "./autoRoute"
+import { isAutoTool, lookupTool, type PinSetupPatch } from "./autoRoute"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -51,6 +54,7 @@ import {
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, readsOf, warningsOf } from "./graph"
 import { homesFor } from "./homes"
+import { branch, chatField, endOf, ownFunctions, type Turn, turnsOf, wentOn } from "./chat"
 import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
 import {
   angleOf,
@@ -349,6 +353,7 @@ export const CARD_WIDTH = 240
 const GAP_BESIDE = 48
 const NOT_THERE = Symbol("the box went before its turn came")
 const TYPING_PAUSE_MS = 300
+const KEPT_THOUGHTS = 32
 const lasts = (body: AssetPatch) => JSON.stringify(body).length < 48_000
 const LANDED_MS = 1200
 const CLEAR_OF_FRAME = 24
@@ -499,6 +504,8 @@ export class CanvasStore {
   private landedNow: { id: NodeId; name: string; takeId?: string; number: number; sha256?: string }[] = []
   private landedTimer = 0
   private readonly lifecycle = new AbortController()
+  /** What each answer of its chats was thought from, by turn, as this page heard it: it's only ever live, so nothing else keeps it. */
+  private thoughts = new Map<string, string>()
 
   constructor(
     client: Client,
@@ -830,6 +837,7 @@ export class CanvasStore {
     this.estimates.set(new Map())
     this.typedFrom.clear()
     this.lastWords.clear()
+    this.thoughts.clear()
     this.aims.clear()
     this.draftTakes.clear()
     this.persistedDraftTakes = {}
@@ -974,7 +982,7 @@ export class CanvasStore {
     const control = fields.find((held) => held.type === "shape")
     if (!asset || !control) return {}
     if (!control.auto) return { ratio: heldTo(control, ratioOf(control.default) ?? 1) }
-    const kind = tools.get(asset.tool ?? "")?.makes ?? asset.kind
+    const kind = lookupTool(tools, asset.tool, asset.kind)?.makes ?? asset.kind
     const shapeOf = (mention: string, media: string[]) => {
       const read = this.mentionOf(mention, rec.localName)
       const of = read ? this.get(read.name) : undefined
@@ -1604,7 +1612,7 @@ export class CanvasStore {
     this.syncActiveDraftFromLive(rec.id, true, false)
   }
 
-  private mentionsOf(rec: NodeRecord): string[] {
+  mentionsOf(rec: NodeRecord): string[] {
     if (!rec.asset?.tool) return []
     const fields = fieldsOf(rec.asset, this.tools.get())
     // Enhanced may contain model labels that happen to be real asset names.
@@ -1640,9 +1648,7 @@ export class CanvasStore {
   toolFieldsOf(name: string): BoxField[] {
     const asset = this.get(name)?.asset
     if (!asset?.tool) return []
-    return isAutoTool(asset.tool)
-      ? autoToolForKind(asset.kind).fields
-      : (this.tools.get().get(asset.tool)?.fields ?? [])
+    return lookupTool(this.tools.get(), asset.tool, asset.kind)?.fields ?? []
   }
 
   slotTargetsOf(name: string): Map<string, string> {
@@ -1664,14 +1670,14 @@ export class CanvasStore {
     return bound
   }
 
-  private promptOf(tool: string): string {
-    return mainText(this.tools.get().get(tool)?.fields ?? [])?.field ?? "prompt"
+  private promptOf(tool: string, kind?: string): string {
+    return mainText(lookupTool(this.tools.get(), tool, kind)?.fields ?? [])?.field ?? "prompt"
   }
 
   private selfOf(asset: Asset): { field: string; slot: boolean } {
-    const tool = this.tools.get().get(asset.tool ?? "")
+    const tool = lookupTool(this.tools.get(), asset.tool, asset.kind)
     const read = tool ? readsFrom(tool, asset.kind) : undefined
-    return read?.type === "slot" ? { field: read.field, slot: true } : { field: this.promptOf(asset.tool ?? ""), slot: false }
+    return read?.type === "slot" ? { field: read.field, slot: true } : { field: this.promptOf(asset.tool ?? "", asset.kind), slot: false }
   }
 
   private readersOf(localName: string): NodeId[] {
@@ -2952,7 +2958,7 @@ export class CanvasStore {
   async beginVideoPickup(name: string, frame: number) {
     const rec = this.get(name)
     const shown = rec && shownOf(rec)
-    const tool = this.tools.get().get(rec?.asset?.tool ?? "")
+    const tool = lookupTool(this.tools.get(), rec?.asset?.tool, rec?.asset?.kind)
     if (!rec?.asset || shown?.field !== "video" || shown.number === undefined || !tool?.pickup || !this.projectId) return
     const id = rec.id
     const number = shown.number
@@ -2995,7 +3001,7 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec) return
     const file = this.fileOf(`${from}.${number}`, rec.localName)
-    const snap = this.tools.get().get(rec.asset?.tool ?? "")?.pickup
+    const snap = lookupTool(this.tools.get(), rec.asset?.tool, rec.asset?.kind)?.pickup
     if (!snap || file?.field !== "video") return
     const fps = file.fps ?? FPS
     const last = framesIn(file.duration_ms, fps)
@@ -3073,6 +3079,123 @@ export class CanvasStore {
     if (rec) this.patchUiById(rec.id, { seek: { at, ask: (rec.ui.seek?.ask ?? 0) + 1 } })
   }
 
+  /** The question field of a box that holds a conversation. */
+  chatOf(name: string): BoxField | undefined {
+    const asset = this.get(name)?.asset
+    return chatField(lookupTool(this.tools.get(), asset?.tool, asset?.kind))
+  }
+
+  thoughtOf(turn: string): string | undefined {
+    return this.thoughts.get(turn)
+  }
+
+  /** Keeps what `turn` was thought from, the newest few turns'. Nothing once retired: a locked project's words leave the page. */
+  keepThought(turn: string, text: string) {
+    if (this.retired) return
+    this.thoughts.delete(turn)
+    this.thoughts.set(turn, text)
+    for (const old of this.thoughts.keys()) {
+      if (this.thoughts.size <= KEPT_THOUGHTS) break
+      this.thoughts.delete(old)
+    }
+  }
+
+  /** Asks chat `name` `words` after `answer`, or, with none, as a conversation of its own. `instead`: the unanswered turn it asks again.
+   *  `returned`: what the functions `answer` called returned, with or without words. */
+  ask(name: string, words: string, answer: Turn | undefined, instead?: Turn, returned?: Returned[]) {
+    const rec = this.get(name)
+    if (!rec) return
+    const take = newTakeId()
+    const at = Math.max(0, ...(rec.asset?.prefixes ?? []).map((version) => version.number))
+    const sent = (rec.ui.chat?.sent ?? []).filter((one) => one.take !== instead?.id)
+    this.patchUi(name, { chat: { end: take, sent: [...sent, { take, asked: { text: words, returned }, after: answer?.id, at }], editing: rec.ui.chat?.editing } })
+    const pickup = answer?.number === undefined ? undefined : { take: `<${rec.localName}.${answer.number}>`, out_frame: 0 }
+    this.run(name, { take, pickup, question: words, returned })
+  }
+
+  /** Asks chat `name`'s `turn` again, where it was asked. */
+  async askAgain(name: string, turn: Turn, words?: string) {
+    const said = words ?? (turn.asked?.cut ? await this.wordsOf(name, turn) : turn.asked?.text)
+    const rec = this.get(name)
+    if (!rec || said === undefined) return
+    this.ask(name, said, turnsOf(rec).find((held) => held.id === turn.after), turn, turn.asked?.returned)
+  }
+
+  /** All of what `turn` asked: a read of the project holds only how a long question begins. */
+  async wordsOf(name: string, turn: Turn): Promise<string | undefined> {
+    const field = this.chatOf(name)?.field
+    if (!turn.asked?.cut || !field || !this.projectId) return turn.asked?.text
+    try {
+      const { versions } = await this.client.asset(this.projectId, this.servedName(name))
+      const fields = versions.find((version) => version.number === turn.number)?.fields as Record<string, unknown> | null | undefined
+      if (typeof fields?.[field] === "string") return fields[field]
+      this.note("That question isn't kept any more")
+    } catch (error) {
+      this.note("Couldn't read the whole question", error)
+    }
+  }
+
+  /** Stops `turn` being answered. What it said stays; with nothing said yet, its question does, if someone asked one. */
+  stopAsking(name: string, turn: Turn) {
+    const rec = this.get(name)
+    if (!rec) return
+    if (wentOn(turn)) {
+      this.patchUi(name, { chat: { ...rec.ui.chat, end: turn.after } })
+    } else if (!rec.ui.chat?.sent?.some((one) => one.take === turn.id) && turn.asked) {
+      const at = Math.max(0, ...(rec.asset?.prefixes ?? []).map((version) => version.number))
+      this.patchUi(name, { chat: { ...rec.ui.chat, sent: [...(rec.ui.chat?.sent ?? []), { take: turn.id, asked: turn.asked, after: turn.after, at }] } })
+    }
+    if (turn.waits) this.patchUi(name, { waiting: undefined, newOpen: undefined })
+    else this.cancelTake(name, { id: turn.id, run: turn.run })
+  }
+
+  /** Lists functions of Cozy's in chat `name`, beside those its app wrote out: those it had when it last lost them, else `names`. No `names`: it loses them (cl-1486). */
+  giveFunctions(name: string, names: string[]) {
+    const rec = this.get(name)
+    if (!rec) return
+    const key = rec.localName
+    const was = (valueIn(rec, "tools") ?? {}) as { [setting: string]: JsonValue }
+    const had = names.length ? rec.ui.hadTools : undefined
+    const own = had ? ownFunctions(had) : names
+    const theirs = ((was.functions ?? []) as JsonValue[]).filter((one) => typeof one !== "string")
+    const tools = own.length || theirs.length ? { ...had, ...was, functions: [...own, ...theirs] } : null
+    this.patchUi(name, { hadTools: names.length ? undefined : was })
+    const edit = this.step(names.length ? `Let ${key} work on this project` : `No longer let ${key} work on this project`, [key])
+    this.over(
+      key,
+      { fields: { ...rec.asset?.fields, tools: tools as JsonValue } },
+      (served, write) => this.client.patchAsset(this.projectId!, served, { fields: { tools: tools as JsonValue } }, write),
+      "change that",
+      edit,
+    )
+  }
+
+  /** Says `said` to chat `name` as it works on the project: what it's doing then, or nothing when it was refused, which is said. */
+  async sayToChat(name: string, said: WorkSay): Promise<WorkNow[] | undefined> {
+    if (!this.projectId) return
+    try {
+      return await this.client.chatWork(this.projectId, this.servedName(name), said)
+    } catch (error) {
+      this.note(said.say === "agree" ? "Couldn't do it" : said.say === "go_on" ? "Couldn't go on" : "Couldn't say no", error)
+    }
+  }
+
+  /** Stops chat `name` working on the project from its answer `turn`, and whatever it has asked its model since. */
+  async stopWork(turn: string) {
+    if (!this.projectId) return
+    try {
+      await this.client.cancelTakes(this.projectId, [turn])
+    } catch (error) {
+      this.note("Couldn't stop it", error)
+    }
+  }
+
+  /** Keeps why the question `take` asked wasn't sent, with it. */
+  private notAsked(id: NodeId, take: string, failure: ErrorBody) {
+    const chat = this.getById(id)?.ui.chat
+    if (chat) this.patchUiById(id, { chat: { ...chat, sent: chat.sent?.map((one) => (one.take === take ? { ...one, failure } : one)) } })
+  }
+
   run(name: string, also: Also = {}) {
     const rec = this.get(name)
     const asset = rec?.asset
@@ -3080,7 +3203,7 @@ export class CanvasStore {
     const key = rec.localName
     const id = rec.id
     if (!also.take) this.sayLeftOut(key, asset)
-    if (!also.pickup && rec.ui.continuing) also = { ...also, pickup: rec.ui.continuing }
+    if (!also.pickup && rec.ui.continuing && also.question === undefined) also = { ...also, pickup: rec.ui.continuing }
     const wasEditingDraft = Boolean(rec.ui.hereWords) && !watched(rec)
     const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
     const submittingSlotNumber = submittingDraftId ? this.draftTakeById(key, submittingDraftId)?.number : undefined
@@ -3161,25 +3284,29 @@ export class CanvasStore {
                 pickup: also.pickup,
                 takes: [take],
                 ...(also.agreed ? { agreed: also.agreed } : {}),
+                question: also.question,
+                returned: also.returned,
               },
               write.once,
             )
           : null,
       done: (answer) => {
         settle(answer ? nextProjectOrder() : undefined)
+        if (!answer && also.question !== undefined) this.notAsked(id, take, { kind: "conflict", code: "not_saved", message: "This box's settings couldn't be saved, so the question wasn't sent." })
         this.readAfter([id])
       },
       refused: (error) => {
         settle()
-        this.note(`Couldn't render ${name}`, error)
+        if (also.question === undefined) return this.note(`Couldn't render ${name}`, error)
+        this.notAsked(id, take, error instanceof ApiError ? error.body : { kind: "unavailable", code: "not_sent", message: "Cozy couldn't be reached, so the question wasn't sent." })
       },
     })
   }
 
-  async renderQuote(name: string, on: string): Promise<RunQuote | null> {
+  async renderQuote(name: string, on: string, also: Also = {}): Promise<RunQuote | null> {
     const rec = this.get(name)
     if (!rec || !this.projectId || !(await this.save(rec.localName))) throw new Error(`${name} isn't saved yet`)
-    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on)
+    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
   }
 
   private seedNotifiedFailures(id: NodeId, asset?: Asset) {
@@ -3211,7 +3338,8 @@ export class CanvasStore {
       if (!rec) return
       this.ports.openHere(rec.localName)
       if (versionNumber !== undefined && rec.asset?.prefixes?.some((held) => held.number === versionNumber)) {
-        this.pickTake(rec.localName, versionNumber)
+        if (this.chatOf(rec.localName)) this.patchUi(rec.localName, { chat: { ...rec.ui.chat, fresh: undefined, end: rec.asset.prefixes.find((held) => held.number === versionNumber)?.id } })
+        else this.pickTake(rec.localName, versionNumber)
       }
     }
     const retryTarget = () => {
@@ -3235,6 +3363,10 @@ export class CanvasStore {
   retry(name: string) {
     const rec = this.get(name)
     if (!rec?.asset) return
+    if (this.chatOf(name)) {
+      const failed = turnsOf(rec).filter((turn) => turn.failure && turn.asked).at(-1)
+      return failed ? this.askAgain(name, failed) : undefined
+    }
     if (!this.ports.machines().length) {
       this.patchUiById(rec.id, { waiting: {} })
       this.note(`No machine is up to render ${name} on: rent one, and it renders there`, undefined, {
@@ -3618,7 +3750,7 @@ export class CanvasStore {
       return true
     }
     const own = file.from !== undefined && nameKey(file.from) === nameKey(key)
-    if (!own && file.from && file.number && file.field === "video" && this.tools.get().get(asset.tool ?? "")?.pickup) {
+    if (!own && file.from && file.number && file.field === "video" && lookupTool(this.tools.get(), asset.tool, asset.kind)?.pickup) {
       this.continueFrom(key, file.from, file.number)
       return true
     }
@@ -3641,7 +3773,7 @@ export class CanvasStore {
     if (wont) return void this.note(wont)
     if (readsBox(tool, rec.asset)) return void this.madeFrom(key, rec.asset, tool)
     void this.save(key)
-    const step = goingOn(rec.asset, valuesOf(rec), this.tools.get().get(rec.asset.tool ?? ""), tool, rec.ui.viewed)
+    const step = goingOn(rec.asset, valuesOf(rec), lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind), tool, rec.ui.viewed)
     this.retool(
       rec.id,
       key,
@@ -3712,7 +3844,7 @@ export class CanvasStore {
     this.persistDraftTakesNow()
     void this.save(key)
     const before = rec.asset.tool ?? ""
-    const known = isAutoTool(before) ? autoToolForKind(rec.asset.kind) : this.tools.get().get(before)
+    const known = lookupTool(this.tools.get(), before, rec.asset.kind)
     const word = known ? toolName(known) : isAutoTool(before) ? "Auto" : "the tool"
     const words = holdsPictures(rec.asset)
       ? "Its images stay."
@@ -3824,7 +3956,10 @@ export class CanvasStore {
 
   private lookedAt(name: string, number: number): boolean {
     const rec = this.get(name)
-    return Boolean(rec && this.focusedName.get() === rec.localName && shownOf(rec)?.number === number)
+    if (!rec || this.focusedName.get() !== rec.localName) return false
+    if (!this.chatOf(name)) return shownOf(rec)?.number === number
+    const turns = turnsOf(rec)
+    return branch(turns, endOf(turns, rec.ui.chat)).turns.some((turn) => turn.number === number)
   }
 
   private sayLanded() {
@@ -3870,7 +4005,8 @@ export class CanvasStore {
     if (!rec || !asset || !project) return
     if (take.id && suppressedTakesOf(rec).has(take.id)) return
     const id = rec.id
-    const run = take.run
+    // A chat's answer by its take: that also stops what it calls for, and offers to go on (cl-1486).
+    const run = take.id && this.chatOf(name) ? undefined : take.run
     const priorRun = run !== undefined ? (this.runs.get(run) ?? (rec.run?.number === run ? rec.run : undefined)) : undefined
     if (priorRun && (priorRun.cancel_requested || settled(priorRun))) return
 
@@ -3958,6 +4094,7 @@ export class CanvasStore {
         isRenderAsked(rec) ||
         (rec.run && !settled(rec.run)),
     )
+    const asked = this.chatOf(name) ? turnsOf(rec).filter((turn) => turn.live).at(-1) : undefined
     const priorRun = rec.run && !settled(rec.run) && !rec.run.cancel_requested ? rec.run : undefined
     const optimisticRun = priorRun ? { ...priorRun, cancel_requested: true } : undefined
     if (optimisticRun) this.runs.set(optimisticRun.number, optimisticRun)
@@ -3991,7 +4128,7 @@ export class CanvasStore {
         }
         this.readAfter([id])
         const currentName = this.getById(id)?.localName ?? name
-        this.note(`Canceled ${name}'s render`, undefined, { action: { label: "Undo", run: () => this.run(currentName) } })
+        this.note(`Canceled ${name}'s render`, undefined, { action: { label: "Undo", run: () => (asked ? this.askAgain(currentName, asked) : this.run(currentName)) } })
       },
       refused: (error) => {
         const current = this.getById(id)
@@ -4461,6 +4598,7 @@ export class CanvasStore {
         edit,
         done: (answer) => {
           this.typedAnswered(id, answer, fields, Boolean(opts.typed))
+          if (asked && !Object.keys({ ...asked.fields, ...asked.typed?.fields }).length) this.history.unmade(edit)
           const ackSeq = nextProjectOrder()
           this.applyOverlayEvent(id, { type: "server_ack", op: "write", ackSeq, etag: answer.etag })
           for (const warning of answer.warnings ?? []) this.note(warning)
@@ -4541,10 +4679,8 @@ export class CanvasStore {
     const key = rec.localName
     if (rec.asset.tool === tool || (isAutoTool(tool) && isAutoTool(rec.asset.tool))) return
     void this.save(key)
-    const fromTool = isAutoTool(rec.asset.tool)
-      ? autoToolForKind(rec.asset.kind)
-      : this.tools.get().get(rec.asset.tool ?? "")
-    const toTool = isAutoTool(tool) ? autoToolForKind(rec.asset.kind) : this.tools.get().get(tool)
+    const fromTool = lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind)
+    const toTool = lookupTool(this.tools.get(), tool, rec.asset.kind)
     const label = toTool ? toolName(toTool) : isAutoTool(tool) ? "Auto" : tool.split(/[/\\]/).at(-1)
     const edit = this.step(`Switched ${key} to ${label}`, [key])
     const currentFields: Record<string, unknown> = valuesOf(rec)
@@ -4597,10 +4733,8 @@ export class CanvasStore {
     if (!rec?.asset || !patch.tool) return
     const key = rec.localName
     void this.save(key)
-    const fromTool = isAutoTool(rec.asset.tool)
-      ? autoToolForKind(rec.asset.kind)
-      : this.tools.get().get(rec.asset.tool ?? "")
-    const toTool = this.tools.get().get(patch.tool)
+    const fromTool = lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind)
+    const toTool = lookupTool(this.tools.get(), patch.tool, rec.asset.kind)
     const label = toTool ? toolName(toTool) : patch.tool.split(/[/\\]/).at(-1) ?? patch.tool
     const edit = this.step(`Pinned ${key} to ${label}`, [key])
     const currentFields: Record<string, unknown> = valuesOf(rec)

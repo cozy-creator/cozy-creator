@@ -38,188 +38,102 @@ macro_rules! video_params {
     };
 }
 
-fn qwen35_ask_req(i: &qwen3_5::AskInput) -> LlmAskRequest<'_> {
-    LlmAskRequest {
-        prompt: &i.prompt,
-        images: &i.images,
-        videos: &i.videos,
-        prompts: &i.prompts,
-        messages: &i.messages,
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: None,
-        max_tokens: i.max_tokens,
-        temperature: i.temperature,
-        top_p: i.top_p,
-        top_k: i.top_k,
-        seed: i.seed,
-        presence_penalty: i.presence_penalty,
-        stop: &i.stop,
-        video: video_params!(i),
-        schema: i.schema.as_ref(),
-        draft_policy: i.draft_policy.as_deref(),
-        batch_output: true,
-    }
+macro_rules! ask_req {
+    ($i:expr) => {{
+        let i = $i;
+        LlmAskRequest {
+            prompt: &i.prompt,
+            images: &i.images,
+            videos: &i.videos,
+            prompts: &i.prompts,
+            messages: &i.messages,
+            system: &i.system,
+            thinking: i.thinking,
+            reasoning_effort: i.reasoning_effort.as_deref(),
+            max_tokens: i.max_tokens,
+            temperature: i.temperature,
+            top_p: i.top_p,
+            top_k: i.top_k,
+            seed: i.seed,
+            presence_penalty: i.presence_penalty,
+            stop: &i.stop,
+            video: video_params!(i),
+            schema: i.schema.as_ref(),
+            tools: i.tools.as_ref(),
+            draft_policy: i.draft_policy.as_deref(),
+            batch_output: true,
+        }
+    }};
 }
 
-fn qwen35_caption_req(i: &qwen3_5::CaptionInput) -> LlmAskRequest<'_> {
-    LlmAskRequest {
-        prompt: &i.prompt,
-        images: &i.images,
-        videos: &i.videos,
-        prompts: &i.prompts,
-        messages: &[],
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: None,
-        max_tokens: Some(i.max_tokens),
-        temperature: Some(i.temperature),
-        top_p: Some(i.top_p),
-        top_k: None,
-        seed: Some(i.seed),
-        presence_penalty: Some(i.presence_penalty),
-        stop: &i.stop,
-        video: video_params!(i),
-        schema: None,
-        draft_policy: i.draft_policy.as_deref(),
-        batch_output: true,
-    }
+macro_rules! caption_ask_req {
+    ($i:expr) => {{
+        let i = $i;
+        LlmAskRequest {
+            prompt: &i.prompt,
+            images: &i.images,
+            videos: &i.videos,
+            prompts: &i.prompts,
+            messages: &[],
+            system: &i.system,
+            thinking: i.thinking,
+            reasoning_effort: i.reasoning_effort.as_deref(),
+            max_tokens: Some(i.max_tokens),
+            temperature: Some(i.temperature),
+            top_p: Some(i.top_p),
+            top_k: None,
+            seed: Some(i.seed),
+            presence_penalty: Some(i.presence_penalty),
+            stop: &i.stop,
+            video: video_params!(i),
+            schema: None,
+            tools: None,
+            draft_policy: i.draft_policy.as_deref(),
+            batch_output: true,
+        }
+    }};
 }
 
+macro_rules! turn_req {
+    ($i:expr, messages: $messages:expr, top_k: $top_k:expr, schema: $schema:expr, tools: $tools:expr) => {{
+        let i = $i;
+        LlmPromptTurnRequest {
+            prompt: &i.prompt,
+            messages: $messages,
+            system: &i.system,
+            thinking: i.thinking,
+            reasoning_effort: i.reasoning_effort.as_deref(),
+            max_tokens: i.max_tokens,
+            temperature: i.temperature,
+            top_p: i.top_p,
+            top_k: $top_k,
+            seed: i.seed,
+            presence_penalty: i.presence_penalty,
+            schema: $schema,
+            tools: $tools,
+            draft_policy: i.draft_policy.as_deref(),
+        }
+    }};
+}
+
+fn qwen35_ask_req(i: &qwen3_5::AskInput) -> LlmAskRequest<'_> { ask_req!(i) }
+fn qwen35_caption_req(i: &qwen3_5::CaptionInput) -> LlmAskRequest<'_> { caption_ask_req!(i) }
 fn qwen35_write_req(i: &qwen3_5::WriteInput) -> LlmPromptTurnRequest<'_> {
-    LlmPromptTurnRequest {
-        prompt: &i.prompt,
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: None,
-        max_tokens: i.max_tokens,
-        temperature: i.temperature,
-        top_p: i.top_p,
-        top_k: None,
-        seed: i.seed,
-        presence_penalty: i.presence_penalty,
-        draft_policy: i.draft_policy.as_deref(),
-    }
+    turn_req!(i, messages: &i.messages, top_k: None, schema: i.schema.as_ref(), tools: i.tools.as_ref())
 }
 
-fn qwen3_ask_req(i: &qwen3::AskInput) -> LlmAskRequest<'_> {
-    LlmAskRequest {
-        prompt: &i.prompt,
-        images: &i.images,
-        videos: &i.videos,
-        prompts: &i.prompts,
-        messages: &i.messages,
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: i.reasoning_effort.as_deref(),
-        max_tokens: i.max_tokens,
-        temperature: i.temperature,
-        top_p: i.top_p,
-        top_k: i.top_k,
-        seed: i.seed,
-        presence_penalty: i.presence_penalty,
-        stop: &i.stop,
-        video: video_params!(i),
-        schema: i.schema.as_ref(),
-        draft_policy: i.draft_policy.as_deref(),
-        batch_output: true,
-    }
-}
-
+fn qwen3_ask_req(i: &qwen3::AskInput) -> LlmAskRequest<'_> { ask_req!(i) }
 fn qwen3_caption_req(i: &qwen3::CaptionInput) -> LlmPromptTurnRequest<'_> {
-    LlmPromptTurnRequest {
-        prompt: &i.prompt,
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: i.reasoning_effort.as_deref(),
-        max_tokens: i.max_tokens,
-        temperature: i.temperature,
-        top_p: i.top_p,
-        top_k: i.top_k,
-        seed: i.seed,
-        presence_penalty: i.presence_penalty,
-        draft_policy: i.draft_policy.as_deref(),
-    }
+    turn_req!(i, messages: &[], top_k: i.top_k, schema: None, tools: None)
 }
-
 fn qwen3_write_req(i: &qwen3::WriteInput) -> LlmPromptTurnRequest<'_> {
-    LlmPromptTurnRequest {
-        prompt: &i.prompt,
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: i.reasoning_effort.as_deref(),
-        max_tokens: i.max_tokens,
-        temperature: i.temperature,
-        top_p: i.top_p,
-        top_k: i.top_k,
-        seed: i.seed,
-        presence_penalty: i.presence_penalty,
-        draft_policy: i.draft_policy.as_deref(),
-    }
+    turn_req!(i, messages: &i.messages, top_k: i.top_k, schema: i.schema.as_ref(), tools: i.tools.as_ref())
 }
 
-fn qwen4_ask_req(i: &qwen4::AskInput) -> LlmAskRequest<'_> {
-    LlmAskRequest {
-        prompt: &i.prompt,
-        images: &i.images,
-        videos: &i.videos,
-        prompts: &i.prompts,
-        messages: &i.messages,
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: None,
-        max_tokens: i.max_tokens,
-        temperature: i.temperature,
-        top_p: i.top_p,
-        top_k: i.top_k,
-        seed: i.seed,
-        presence_penalty: i.presence_penalty,
-        stop: &i.stop,
-        video: video_params!(i),
-        schema: i.schema.as_ref(),
-        draft_policy: i.draft_policy.as_deref(),
-        batch_output: true,
-    }
-}
-
-fn qwen4_caption_req(i: &qwen4::CaptionInput) -> LlmAskRequest<'_> {
-    LlmAskRequest {
-        prompt: &i.prompt,
-        images: &i.images,
-        videos: &i.videos,
-        prompts: &i.prompts,
-        messages: &[],
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: None,
-        max_tokens: Some(i.max_tokens),
-        temperature: Some(i.temperature),
-        top_p: Some(i.top_p),
-        top_k: None,
-        seed: Some(i.seed),
-        presence_penalty: Some(i.presence_penalty),
-        stop: &i.stop,
-        video: video_params!(i),
-        schema: None,
-        draft_policy: i.draft_policy.as_deref(),
-        batch_output: true,
-    }
-}
-
+fn qwen4_ask_req(i: &qwen4::AskInput) -> LlmAskRequest<'_> { ask_req!(i) }
+fn qwen4_caption_req(i: &qwen4::CaptionInput) -> LlmAskRequest<'_> { caption_ask_req!(i) }
 fn qwen4_write_req(i: &qwen4::WriteInput) -> LlmPromptTurnRequest<'_> {
-    LlmPromptTurnRequest {
-        prompt: &i.prompt,
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: None,
-        max_tokens: i.max_tokens,
-        temperature: i.temperature,
-        top_p: i.top_p,
-        top_k: None,
-        seed: i.seed,
-        presence_penalty: i.presence_penalty,
-        draft_policy: i.draft_policy.as_deref(),
-    }
+    turn_req!(i, messages: &i.messages, top_k: None, schema: i.schema.as_ref(), tools: i.tools.as_ref())
 }
 
 fn fallback_ask(op: &'static str, req: &LlmAskRequest<'_>) -> Result<strassen_model::LlmResolvedPlan> {
@@ -587,6 +501,39 @@ mod tests {
         }
         let words = read(&pkg3, "caption", "", &["a", "b"]);
         assert_eq!(words, ["a.png", "b.png", DEFAULT_CAPTION_PROMPT]);
+
+        // Said again as an earlier turn, a question reads as it did when asked, or the model would
+        // read the whole conversation anew at each turn.
+        let asked =
+            |text: &str| json!({ "text": text, "references": [{ "name": "a", "file": "a" }] });
+        let plan = |input: Value| {
+            pkg35
+                .prepare_invocation("write", input, &PrepareMeta::default(), Some(&staged))
+                .unwrap()
+                .prepared_state::<LlmResolvedPlan>()
+                .unwrap()
+        };
+        let words = |parts: &[PlanPart]| -> Vec<Option<String>> {
+            let part = |part: &PlanPart| match part {
+                PlanPart::Text { text } => Some(text.clone()),
+                _ => None,
+            };
+            parts.iter().map(part).collect()
+        };
+        for question in ["What is in <a>?", "What is this?", "Plain words"] {
+            let first = plan(json!({ "prompt": asked(question) }));
+            let next = plan(json!({
+                "messages": [
+                    { "role": "user", "text": asked(question) },
+                    { "role": "assistant", "text": "A fox." }
+                ],
+                "prompt": "And its colour?"
+            }));
+            let turns = &next.conversations[0];
+            assert_eq!(turns.len(), 3);
+            assert_eq!(words(&turns[0].parts), words(&first.conversations[0][0].parts));
+            assert_eq!(words(&turns[2].parts), [Some("And its colour?".to_owned())]);
+        }
     }
 
     #[test]

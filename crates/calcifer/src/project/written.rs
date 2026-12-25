@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     folder::prefix_of,
-    format::{ASSET_TYPE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed},
+    format::{ASSET_TYPE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed, read_as},
     graph::{mention, mention_moved, name_key},
 };
 
@@ -88,6 +88,11 @@ impl Written {
 
     pub(crate) fn get(&self, name: &str) -> Option<&Boxed> {
         self.find(name).map(|at| &self.boxes[at])
+    }
+
+    /// Whether the box of `id` is called `name` in this, as the project's reader reads names.
+    pub(crate) fn calls(&self, id: &str, name: &str) -> bool {
+        self.boxes.iter().any(|held| held.id == id && name_key(&read_as(&held.name)) == name_key(&read_as(name)))
     }
 
     fn get_mut(&mut self, name: &str) -> Result<&mut Boxed, Error> {
@@ -311,6 +316,13 @@ impl Written {
         }
         to.clone_into(&mut self.boxes[at].name);
         Ok(())
+    }
+
+    /// Each box in `names`, `(was, is)`, by its new name, as a render's snapshot takes them. False, and not to be used: it has none of them, or
+    /// a box since gone by one of the new names.
+    pub(super) fn called(&mut self, names: &[(String, String)]) -> bool {
+        let renamed = names.iter().filter(|(was, is)| self.renamed(was, is).is_ok()).count();
+        renamed > 0 && self.names().len() == self.boxes.len()
     }
 
     /// Box `name` gone, and what puts it back where it was.

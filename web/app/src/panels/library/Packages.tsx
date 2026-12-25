@@ -412,11 +412,6 @@ export function PackageDrawer() {
       <Failure error={error} lead={`Couldn't load ${shown(name)}`} />
       <Failure error={ask.error} />
       {target?.summary && <p>{target.summary}</p>}
-      {data?.warnings?.map((warning) => (
-        <p className="warn" key={warning}>
-          {warning}
-        </p>
-      ))}
       {Boolean(target?.functions?.length) && (
         <Section title="Functions">
           <ul className="rows choose">

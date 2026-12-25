@@ -40,15 +40,18 @@ pub(crate) fn native_command(binary: &Path) -> io::Result<Command> {
     Ok(command)
 }
 
-/// Default executor `PATH` on Unix: preserves Apple Silicon Homebrew (`/opt/homebrew/bin`) on
-/// macOS so Homebrew-installed tools (e.g. `ffmpeg`) work out of the box without altering Linux
-/// behavior.
-pub(crate) fn default_executor_path() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-    } else {
-        "/usr/local/bin:/usr/bin:/bin"
-    }
+/// A model process's `PATH`: the folders `platform::tools::ffmpeg` searches, so it runs the ffmpeg cozy uses. It runs the first there is, so
+/// a folder whose ffmpeg doesn't work goes last; cozy's own is first while it's empty, as Calcifer may install ffmpeg after this process
+/// starts. On Unix the person's `path` stays out (cl-1379), but for the folder of an ffmpeg that works nowhere else.
+pub(crate) fn executor_path(tools: &Path, path: &[PathBuf], is_windows: bool) -> String {
+    let folders = platform::tools::ffmpeg_folders(tools, path);
+    let kept = if is_windows { folders.len() } else { folders.len() - path.len() };
+    let used = folders.iter().position(|folder| platform::tools::working_ffmpeg(std::slice::from_ref(folder)).is_some());
+    let holds_one = |folder: &PathBuf| platform::tools::on_path("ffmpeg", std::slice::from_ref(folder)).is_some();
+    let named = folders.iter().enumerate().filter(|(at, _)| *at < kept || Some(*at) == used);
+    let (last, first): (Vec<_>, Vec<_>) = named.partition(|(at, folder)| used.is_none_or(|used| *at < used) && holds_one(folder));
+    let named: Vec<_> = first.iter().chain(&last).map(|(_, folder)| folder.to_string_lossy()).collect();
+    named.join(if is_windows { ";" } else { ":" })
 }
 
 /// Windows system and CUDA Toolkit environment variables kept from the host so executors can
@@ -143,26 +146,22 @@ fn insert_env(
 
 /// Default `GpuConfig.environment` entries for executors.
 ///
-/// On Unix, pins `PATH` via [`default_executor_path`] (preserving `/opt/homebrew/bin` on macOS).
-/// On Windows, leaves `PATH` unset here so [`Seal::environment`] preserves the host Windows `PATH`
-/// (required for system and CUDA DLL resolution) without creating duplicate `Path`/`PATH` keys.
-pub(crate) fn default_executor_environment(home: &Path) -> BTreeMap<String, String> {
-    default_executor_environment_for_os(home, cfg!(windows))
+/// Its `PATH` is [`executor_path`]; on Windows that holds the host's, which system and CUDA DLLs are found by.
+pub(crate) fn default_executor_environment(home: &Path, tools: &Path) -> BTreeMap<String, String> {
+    default_executor_environment_for_os(home, tools, &::api::tools::path(), cfg!(windows))
 }
 
 pub(crate) fn default_executor_environment_for_os(
     home: &Path,
+    tools: &Path,
+    path: &[PathBuf],
     is_windows: bool,
 ) -> BTreeMap<String, String> {
-    let home = home.to_string_lossy().into_owned();
-    let mut env = BTreeMap::from([
+    BTreeMap::from([
         ("LANG".into(), "C.UTF-8".into()),
-        ("HOME".into(), home),
-    ]);
-    if !is_windows {
-        env.insert("PATH".into(), default_executor_path().into());
-    }
-    env
+        ("HOME".into(), home.to_string_lossy().into_owned()),
+        ("PATH".into(), executor_path(tools, path, is_windows)),
+    ])
 }
 
 /// What the machine imposes on an executor before CUDA can initialize (Runtime
@@ -425,14 +424,97 @@ fn boundary_directory(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn own_ffmpeg() -> String {
+        platform::tools::ffmpeg_dir(Path::new("/home/u/.cozy/tools")).to_string_lossy().into_owned()
+    }
+
+    fn environment_for_os(home: &Path, path: &str, is_windows: bool) -> BTreeMap<String, String> {
+        let path: Vec<PathBuf> = path.split(if is_windows { ';' } else { ':' }).map(PathBuf::from).collect();
+        default_executor_environment_for_os(home, Path::new("/home/u/.cozy/tools"), &path, is_windows)
+    }
+
+    /// The model process starts the ffmpeg cozy found, by its name: cozy's own the moment it's installed, whatever the system has.
+    #[cfg(unix)]
     #[test]
-    fn default_executor_path_includes_homebrew_only_on_macos() {
-        let path = default_executor_path();
-        if cfg!(target_os = "macos") {
-            assert_eq!(path, "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
-        } else {
-            assert_eq!(path, "/usr/local/bin:/usr/bin:/bin");
+    fn a_model_process_runs_the_ffmpeg_cozy_found() {
+        let root = tempfile::tempdir().unwrap();
+        let (tools, person) = (root.path().join(".cozy/tools"), root.path().join("person/bin"));
+        let path = [person.clone()];
+        install(&person, "person");
+        let started = |environment: &BTreeMap<String, String>| started(root.path(), environment);
+        let found = || platform::tools::ffmpeg(&tools, &path).unwrap().0;
+
+        let environment = default_executor_environment_for_os(root.path(), &tools, &path, false);
+        assert_eq!(started(&environment), found().version);
+        // The person's own folders join only for an ffmpeg that's nowhere else.
+        assert_eq!(environment["PATH"].contains(&*person.to_string_lossy()), found().path.starts_with(&person));
+
+        install(&platform::tools::ffmpeg_dir(&tools), "cozy");
+        assert_eq!(found().version, "ffmpeg version cozy");
+        assert_eq!(started(&environment), "ffmpeg version cozy", "installed after the process got its PATH");
+    }
+
+    /// cozy's build needs a newer glibc than some systems cozy runs on have, and some systems' ffmpeg has no libx264: another that works is
+    /// used, by the model process too.
+    #[cfg(unix)]
+    #[test]
+    fn an_ffmpeg_that_does_not_work_hides_no_other() {
+        let no_libx264 = "echo 'ffmpeg version own'\necho ' V....D libopenh264 H.264'";
+        for (lines, why) in [(NEEDS_A_LIBRARY, "it doesn't start: libblas.so.3: cannot open"), (no_libx264, "it can't encode H.264, as it has no libx264")] {
+            let root = tempfile::tempdir().unwrap();
+            let (tools, person) = (root.path().join(".cozy/tools"), root.path().join("person/bin"));
+            let (own, path) = (platform::tools::ffmpeg_dir(&tools), [person.clone()]);
+            install(&person, "person");
+            script(&own, lines);
+
+            let (found, ffprobe) = platform::tools::ffmpeg(&tools, &path).expect("the one that works");
+            assert!(!found.path.starts_with(&own) && ffprobe.parent() == found.path.parent(), "{found:?}");
+            let environment = default_executor_environment_for_os(root.path(), &tools, &path, false);
+            assert_eq!(started(root.path(), &environment), found.version);
+            assert!(environment["PATH"].ends_with(&*own.to_string_lossy()), "{environment:?}");
+            let folders = platform::tools::ffmpeg_folders(&tools, &path);
+            assert_eq!(platform::tools::failing_ffmpegs(&folders)[0], (own.join("ffmpeg"), why.to_owned()));
         }
+    }
+
+    /// A package manager puts ffmpeg there some seconds before its libraries: the same file then works. Only that answer is kept.
+    #[cfg(unix)]
+    #[test]
+    fn an_ffmpeg_whose_library_comes_later_is_used_then() {
+        let root = tempfile::tempdir().unwrap();
+        script(root.path(), NEEDS_A_LIBRARY);
+        let works = || platform::tools::working_ffmpeg(&[root.path().to_owned()]).is_some();
+        assert!(!works() && !works());
+        fs::write(root.path().join("ffmpeg.library"), "").unwrap();
+        assert!(works() && works() && works());
+        assert_eq!(fs::read_to_string(root.path().join("ffmpeg.runs")).unwrap().lines().count(), 3, "once it works, it isn't run again");
+    }
+
+    /// Starts once `ffmpeg.library` is beside it, and writes each run down.
+    #[cfg(unix)]
+    const NEEDS_A_LIBRARY: &str = "echo ran >> \"$0.runs\"
+        [ -e \"$0.library\" ] || { echo \"$0: libblas.so.3: cannot open (required by $0)\" >&2; exit 127; }
+        echo 'ffmpeg version later' >&2; echo ' V....D libx264 H.264'";
+
+    #[cfg(unix)]
+    fn script(folder: &Path, lines: &str) {
+        fs::create_dir_all(folder).unwrap();
+        for name in ["ffmpeg", "ffprobe"] {
+            crate::program(&folder.join(name), &format!("#!/bin/sh\n{lines}\n"));
+        }
+    }
+
+    #[cfg(unix)]
+    fn install(folder: &Path, version: &str) {
+        script(folder, &format!("echo 'ffmpeg version {version}'\necho 'ffmpeg version {version}' >&2\necho ' V....D libx264 H.264'"));
+    }
+
+    /// What `ffmpeg` answers in a process with `environment`.
+    #[cfg(unix)]
+    fn started(root: &Path, environment: &BTreeMap<String, String>) -> String {
+        let sealed = test_seal(root).environment_from(&BTreeMap::new(), environment, false);
+        let out = Command::new("ffmpeg").arg("-version").env_clear().envs(sealed).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().lines().next().unwrap().to_owned()
     }
 
     fn test_seal(root: &Path) -> Seal {
@@ -485,12 +567,7 @@ mod tests {
         let root = Path::new("/tmp/seal-win-test");
         let seal = test_seal(root);
         let host = windows_host_env();
-        let configured = default_executor_environment_for_os(&root.join("exec-home"), true);
-
-        assert!(
-            !configured.keys().any(|k| k.eq_ignore_ascii_case("PATH")),
-            "Windows default executor environment must not inject a Unix PATH"
-        );
+        let configured = environment_for_os(&root.join("exec-home"), &host["Path"], true);
 
         let env = seal.environment_from(&host, &configured, true);
 
@@ -503,8 +580,8 @@ mod tests {
             1,
             "expected exactly one PATH key on Windows, got {path_entries:?}"
         );
-        assert_eq!(path_entries[0].1, host.get("Path").unwrap());
-        assert_ne!(path_entries[0].1, "/usr/local/bin:/usr/bin:/bin");
+        let path = path_entries[0].1;
+        assert!(path.starts_with(&own_ffmpeg()) && path.ends_with(&format!(";{}", host["Path"])), "{path}");
 
         assert_eq!(env.get("SystemRoot").map(String::as_str), Some(r"C:\Windows"));
         assert_eq!(env.get("WINDIR").map(String::as_str), Some(r"C:\Windows"));
@@ -548,7 +625,7 @@ mod tests {
         let root = Path::new("/tmp/seal-win-dedup");
         let seal = test_seal(root);
         let host = windows_host_env();
-        let mut configured = default_executor_environment_for_os(&root.join("exec-home"), true);
+        let mut configured = environment_for_os(&root.join("exec-home"), &host["Path"], true);
         configured.insert("PATH".into(), r"C:\Custom\Bin;C:\Windows\System32".into());
 
         let env = seal.environment_from(&host, &configured, true);
@@ -569,7 +646,7 @@ mod tests {
     fn linux_env_allowlist_strips_non_allowlisted_vars() {
         let root = Path::new("/tmp/seal-linux-test");
         let seal = test_seal(root);
-        let host = BTreeMap::from([
+        let host: BTreeMap<String, String> = BTreeMap::from([
             ("PATH".into(), "/custom/host/bin:/usr/bin".into()),
             ("LD_LIBRARY_PATH".into(), "/opt/sidecars".into()),
             ("CUDA_PATH".into(), "/usr/local/cuda".into()),
@@ -589,17 +666,10 @@ mod tests {
             ("SSL_CERT_FILE".into(), "/tmp/evil.pem".into()),
             ("UNLISTED_VAR".into(), "must_not_pass".into()),
         ]);
-        let configured = default_executor_environment_for_os(&root.join("exec-home"), false);
-        assert_eq!(
-            configured.get("PATH").map(String::as_str),
-            Some("/usr/local/bin:/usr/bin:/bin")
-        );
-
+        let configured = environment_for_os(&root.join("exec-home"), &host["PATH"], false);
         let env = seal.environment_from(&host, &configured, false);
-        assert_eq!(
-            env.get("PATH").map(String::as_str),
-            Some(default_executor_path())
-        );
+        let system = if cfg!(target_os = "macos") { "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" } else { "/usr/local/bin:/usr/bin:/bin" };
+        assert_eq!(env["PATH"], format!("{}:{system}", own_ffmpeg()));
         assert_eq!(
             env.get("LD_LIBRARY_PATH").map(String::as_str),
             Some("/opt/sidecars")
@@ -693,7 +763,7 @@ mod tests {
             ("NCCL_LOCAL_REGISTER".into(), "1".into()),
             ("NCCL_RUNTIME_CONNECT".into(), "1".into()),
         ]);
-        let configured = default_executor_environment_for_os(&root.join("exec-home"), false);
+        let configured = environment_for_os(&root.join("exec-home"), "", false);
         let env = single_seal.environment_from(&host, &configured, false);
         assert_eq!(env.get("NCCL_GRAPH_REGISTER").map(String::as_str), Some("0"));
         assert_eq!(env.get("NCCL_LOCAL_REGISTER").map(String::as_str), Some("0"));

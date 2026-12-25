@@ -13,9 +13,9 @@
 //! `1q`/`llm`) with zero multi-GB checkpoint dependencies.
 //!
 //! Usage:
-//!   `cargo run --release -p strassen --features cuda --example cr434_gpu_conformance -- --require-cuda`
-//!   `cargo run -p strassen --example cr434_gpu_conformance -- --cpu --out /tmp/smoke.json`
-//!   `cargo run --release -p strassen --features cuda --example cr434_gpu_conformance -- --require-cuda --case lanes,capture_replay --ranks 1`
+//!   `cargo run --release -p strassen --features cuda,test-hooks --example cr434_gpu_conformance -- --require-cuda`
+//!   `cargo run -p strassen --features test-hooks --example cr434_gpu_conformance -- --cpu --out /tmp/smoke.json`
+//!   `cargo run --release -p strassen --features cuda,test-hooks --example cr434_gpu_conformance -- --require-cuda --case lanes,capture_replay --ranks 1`
 
 #![forbid(unsafe_code)]
 
@@ -50,23 +50,23 @@ use strassen::exec::graph::{
     AccumulationMask, CanonicalF32, GateMode, GraphBuilder, NormKind, OpKind, PrecisionReq,
     WeightEncoding, WeightRef,
 };
+use strassen::exec::cuda_backend::WeightSpan;
 use strassen::exec::{
-    BakedWeightCache, BakedWeightKey, CompiledPlan, DenseWeightSpec, EngineDenseLoraGpuBaker,
-    ExecBackend, ExecError, ExecInput, ExecOutputBinding, ExecTarget, LiveBackendConfig,
-    LiveExecBackend, MAX_PINNED_DMA_STAGE_BYTES, NumericDiff, OomStepDownRunner, PinnedDmaConfig,
-    PlanError, ResidencyMode, ScheduleOp, SmMask, StepDownOutcome, UlyssesRankConfig,
-    VmmHandleRole, WeightByteSource, bake_fp8_rowwise_weight_bytes,
-    bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes, bake_weight_bytes, bind_cuda_plan,
-    checked_diff_f32, checked_exact_bytes, checked_max_abs_diff_f32,
-    compile_plan_ladder_prepared, compute_lora_set_digest, decode_fp8_rowwise_packed,
-    decode_nvfp4_packed, digest_plan_layout, encode_fp8_rowwise_packed, encode_nvfp4_packed,
-    partition_schedule_into_segments, with_request_cancellation,
+    BakedWeightCache, BakedWeightKey, CompiledPlan, DenseWeightSpec, ExecBackend, ExecError,
+    ExecInput, ExecOutputBinding, ExecTarget, LiveBackendConfig, LiveExecBackend,
+    MAX_PINNED_DMA_STAGE_BYTES, NumericDiff, OomStepDownRunner, PinnedDmaConfig, PlanError,
+    ResidencyMode, ScheduleOp, SmMask, StepDownOutcome, UlyssesRankConfig, VmmHandleRole,
+    WeightAdapters, WeightByteSource, bake_fp8_rowwise_weight_bytes, bake_int8_convrot_weight_bytes,
+    bake_nvfp4_weight_bytes, bake_weight_bytes, bind_cuda_plan, checked_diff_f32,
+    checked_exact_bytes, checked_max_abs_diff_f32, compile_plan_ladder_prepared,
+    compute_lora_set_digest, decode_fp8_rowwise_packed, decode_nvfp4_packed, digest_plan_layout,
+    encode_fp8_rowwise_packed, encode_nvfp4_packed, partition_schedule_into_segments,
+    with_request_cancellation,
 };
 #[cfg(feature = "cuda")]
 use strassen::internal::cuda_ffi::CudaDriver;
 #[cfg(feature = "cuda")]
 use strassen::internal::nccl_ffi::{NcclLib, NcclProcessRankComm};
-use strassen::nn::ggml::f32_to_fp8_e4m3fn_cpu;
 use strassen::prelude::{
     Accum, Approx, Attn, Bounded, Causal, Children, DType, DraftPolicy, FfnAct, GenerateOptions,
     Grid, Guidance, Guided, Image, Layout, Mod, Moe, MoeKeys, Norm, Operation, Ops, Penalties,
@@ -76,6 +76,26 @@ use strassen::prelude::{
 };
 use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
+
+/// E4M3FN with nearest-even rounding and finite saturation, matching the CUDA KV encoder.
+fn f32_to_fp8_e4m3fn_cpu(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0x7f;
+    }
+    let sign = ((v.to_bits() >> 24) as u8) & 0x80;
+    let mag = v.abs();
+    if mag >= 448.0 {
+        return sign | 0x7e;
+    }
+    if mag < 1.0 / 64.0 {
+        // The rounding carry into the smallest normal is valid here, too.
+        return sign | (mag * 512.0).round_ties_even() as u8;
+    }
+    // Drop 20 fraction bits, carrying directly into the exponent before rebiasing.
+    let bits = mag.to_bits();
+    let rounded = bits + 0x0007_ffff + ((bits >> 20) & 1);
+    sign | ((rounded >> 20) - ((127 - 7) << 3)) as u8
+}
 
 const ALL_CASE_NAMES: &[&str] = &[
     "lanes",
@@ -3526,6 +3546,20 @@ impl WeightByteSource for CancelOnBlockSource {
         }
         self.inner.load_weight_bytes(slot, key)
     }
+
+    fn adapters_for_ref(&self, weight: &WeightRef) -> Result<Option<WeightAdapters>, ExecError> {
+        self.inner.adapters_for_ref(weight)
+    }
+
+    fn checkpoint_spans_for_ref(
+        &self,
+        weight: &WeightRef,
+    ) -> Result<Option<Vec<WeightSpan>>, ExecError> {
+        if self.armed.load(Ordering::Acquire) && weight.key.contains(&self.trigger_substring) {
+            self.cancel_flag.store(true, Ordering::Release);
+        }
+        self.inner.checkpoint_spans_for_ref(weight)
+    }
 }
 
 fn case_6_plan_scoped_residency_and_memory(
@@ -4342,23 +4376,262 @@ fn case_7_streaming_graphlets(engine: &Arc<Engine>, is_cuda: bool) -> Result<Cas
 // Case 8: `adapters_cold_streamed` (shared BakedWeightCache isolation + cold streamed LoRA)
 // ============================================================================
 
+/// Fails a merge in three ways, with the weights kept on the card and streamed: no GPU memory left
+/// after the upload, canceled before the fourth weight, and a second LoRA that fails once the first
+/// has been merged in place. The same backend must then give what one gives that never failed, both
+/// with the cause gone and without LoRAs.
+#[cfg(feature = "cuda")]
+fn runs_after_failed_merges(engine: &Arc<Engine>) -> Result<usize, String> {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Failure {
+        NoMemory,
+        Canceled,
+        SecondLora,
+    }
+    struct Case {
+        source: Arc<CancelOnBlockSource>,
+        backend: LiveExecBackend,
+        graph: strassen::OpGraph,
+        plan: CompiledPlan,
+        inputs: BTreeMap<strassen::exec::graph::ValId, Vec<u8>>,
+    }
+    impl Case {
+        fn run(&mut self) -> Result<Vec<u8>, ExecError> {
+            self.backend
+                .execute_plan_with_graph_capture(&self.graph, &self.plan, &self.inputs)
+                .map(|out| out.outputs[&self.graph.outputs[0]].clone())
+        }
+        fn rebind(&mut self) {
+            self.backend
+                .bind_weight_source(Arc::clone(&self.source) as Arc<dyn WeightByteSource>);
+        }
+        /// Whether the weights before which `source` cancels are streamed every step.
+        fn streams_fourth(&self) -> bool {
+            self.plan.schedule.iter().any(|op| match op {
+                ScheduleOp::WeightH2D { weights, .. } => weights
+                    .iter()
+                    .any(|w| w.key.contains(&self.source.trigger_substring)),
+                _ => false,
+            })
+        }
+    }
+    let plan_for = |graph: &strassen::OpGraph,
+                    backend: &LiveExecBackend,
+                    budget: &HardwareBudget|
+     -> Result<CompiledPlan, String> {
+        Ok(compile_plan_for(graph, backend, budget)
+            .map_err(|e| e.to_string())?
+            .primary()
+            .ok_or("empty plan")?
+            .clone())
+    };
+    let (blocks, dim, rank) = (6usize, 1024usize, 4usize);
+    let lora = |name: &str, strength: f32| -> Result<AdapterOverlay, String> {
+        let layers = (0..blocks as u64)
+            .map(|i| {
+                LoraLayerDelta::new(
+                    format!("blocks.{i}.proj"),
+                    dim,
+                    dim,
+                    rank,
+                    rank as f32 * 4.0,
+                    det_f32(rank * dim, 920 + i, 0.05),
+                    det_f32(dim * rank, 940 + i, 0.05),
+                    None,
+                    LoraFormat::StandardLora,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(AdapterOverlay::from_lora_set(Arc::new(
+            LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+                name,
+                LoraFormat::StandardLora,
+                strength,
+                layers,
+            )),
+        )))
+    };
+    let new_case = |budget: &HardwareBudget| -> Result<Case, String> {
+        let store = CheckpointWeightStore::new();
+        store.attach_baked_cache(Arc::new(BakedWeightCache::new(64 << 20)));
+        for i in 0..blocks {
+            store
+                .insert_bf16(
+                    "model",
+                    format!("blocks.{i}.proj.weight"),
+                    [dim, dim],
+                    &det_f32(dim * dim, 900 + i as u64, 0.02),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        store
+            .push_adapter("first", lora("first", 1.0)?)
+            .map_err(|e| e.to_string())?;
+        let source = Arc::new(CancelOnBlockSource {
+            inner: Arc::new(store),
+            trigger_substring: "blocks.3.".to_owned(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            armed: AtomicBool::new(false),
+        });
+        let graph = Ops::record(
+            &[("x", TensorDesc::contiguous(vec![1, 4, dim], DType::Bf16))],
+            source.inner.as_ref(),
+            |ops, xs| {
+                let mut h = xs[0];
+                for i in 0..blocks {
+                    h = ops.block(i, "blocks", |b| b.linear("proj", h, dim))?;
+                }
+                Ok(h)
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let backend = LiveExecBackend::new_cuda(Arc::clone(engine)).map_err(|e| e.to_string())?;
+        let plan = plan_for(&graph, &backend, budget)?;
+        let input = encode_f32_slice(&det_f32(4 * dim, 960, 0.25), DType::Bf16)
+            .map_err(|e| e.to_string())?;
+        let inputs = BTreeMap::from([(graph.inputs[0], input)]);
+        let mut case = Case {
+            source,
+            backend,
+            graph,
+            plan,
+            inputs,
+        };
+        case.rebind();
+        Ok(case)
+    };
+    let gpu = varena::GpuMemoryManager::open(engine.device_ordinal()).map_err(|e| e.to_string())?;
+    let cap = gpu.vram_cap_bytes();
+    let mut runs = 0;
+    let budgets = [
+        (false, default_budget(256 << 20)),
+        (true, default_budget(6 << 20)),
+    ];
+    // Weights that one backend's next plan streams instead of keeping, and the other way round.
+    for first in [0, 1] {
+        let mut case = new_case(&budgets[first].1)?;
+        let merged = case.run().map_err(|e| e.to_string())?;
+        for next in [1 - first, first, 1 - first] {
+            let (streamed, budget) = &budgets[next];
+            case.plan = plan_for(&case.graph, &case.backend, budget)?;
+            if case.streams_fourth() != *streamed {
+                return Err(format!("the fourth weight should be streamed: {streamed}"));
+            }
+            if case.run().map_err(|e| e.to_string())? != merged {
+                return Err(format!(
+                    "a new plan (streamed: {streamed}) changed the output"
+                ));
+            }
+        }
+    }
+    for (streamed, budget) in budgets {
+        let mut case = new_case(&budget)?;
+        if case.streams_fourth() != streamed {
+            return Err(format!("the fourth weight should be streamed: {streamed}"));
+        }
+        let merged = case.run().map_err(|e| e.to_string())?;
+        let clean = {
+            let mut case = new_case(&budget)?;
+            case.source.inner.clear_adapters();
+            case.rebind();
+            case.run().map_err(|e| e.to_string())?
+        };
+        if merged == clean {
+            return Err("the LoRA doesn't change the output".into());
+        }
+        for failure in [Failure::NoMemory, Failure::Canceled, Failure::SecondLora] {
+            for keep_lora in [true, false] {
+                let mut case = new_case(&budget)?;
+                let failed = match failure {
+                    Failure::NoMemory => {
+                        // The most room in which the weights fit and a merge doesn't.
+                        let mut failed = case.run();
+                        gpu.set_vram_cap(Some(4 << 30));
+                        let slack = (4usize << 30) - gpu.effective_ceiling_bytes();
+                        let most = gpu.total_accounted_bytes() + slack + (64 << 20);
+                        for less in (0..256)
+                            .map(|n| n * (2usize << 20))
+                            .take_while(|n| *n < most)
+                        {
+                            case = new_case(&budget)?;
+                            engine.sync_compute().map_err(|e| e.to_string())?;
+                            engine.sync_copy().map_err(|e| e.to_string())?;
+                            gpu.set_vram_cap(Some(most - less));
+                            failed = case.run();
+                            gpu.set_vram_cap(cap);
+                            if failed.is_err() {
+                                break;
+                            }
+                        }
+                        failed
+                    }
+                    Failure::Canceled => {
+                        case.source.armed.store(true, Ordering::Release);
+                        let flag = Arc::clone(&case.source.cancel_flag);
+                        let failed = with_request_cancellation(flag, || case.run());
+                        case.source.armed.store(false, Ordering::Release);
+                        failed
+                    }
+                    Failure::SecondLora => {
+                        // The strength times alpha / rank overflows.
+                        let store = Arc::clone(&case.source.inner);
+                        store
+                            .push_adapter("second", lora("second", f32::MAX)?)
+                            .map_err(|e| e.to_string())?;
+                        case.rebind();
+                        let failed = case.run();
+                        store.remove_adapter("second");
+                        case.rebind();
+                        failed
+                    }
+                };
+                let said = match (&failed, failure) {
+                    (Err(ExecError::Cancelled), Failure::Canceled) => "",
+                    (Err(ExecError::OutOfMemory { .. }), Failure::NoMemory) => "first",
+                    (Err(ExecError::Backend { .. }), Failure::SecondLora) => "second",
+                    _ => {
+                        return Err(format!(
+                            "{failure:?}: expected a failed merge, got {:?}",
+                            failed.map(|out| out.len())
+                        ));
+                    }
+                };
+                let error = failed.err().map(|e| e.to_string()).unwrap_or_default();
+                if !said.is_empty() && !error.contains(&format!("LoRA {said}")) {
+                    return Err(format!("{failure:?}: the error names no LoRA: {error}"));
+                }
+                if !keep_lora {
+                    case.source.inner.clear_adapters();
+                    case.rebind();
+                }
+                let got = case
+                    .run()
+                    .map_err(|e| format!("{failure:?}: the next run: {e}"))?;
+                if &got != if keep_lora { &merged } else { &clean } {
+                    return Err(format!(
+                        "{failure:?} changed the next output (LoRA kept: {keep_lora}, budget {})",
+                        budget.usable_vram_bytes
+                    ));
+                }
+                runs += 1;
+            }
+        }
+    }
+    Ok(runs)
+}
+
 fn case_8_adapters_cold_streamed(
     engine: &Arc<Engine>,
     is_cuda: bool,
 ) -> Result<CaseReceipt, String> {
     // 8a. Shared BakedWeightCache across Checkpoint A (10.0) and Checkpoint B (20.0) -> 11.0 & 21.0
     let shared_cache = Arc::new(BakedWeightCache::new(64 << 20));
-    let bake_eng = if is_cuda {
-        Some(Arc::clone(engine))
-    } else {
-        None
-    };
-
     let d_iso = 16usize;
     let store_a = Arc::new(CheckpointWeightStore::new());
     let store_b = Arc::new(CheckpointWeightStore::new());
-    store_a.attach_baked_cache(Arc::clone(&shared_cache), bake_eng.clone());
-    store_b.attach_baked_cache(Arc::clone(&shared_cache), bake_eng.clone());
+    store_a.attach_baked_cache(Arc::clone(&shared_cache));
+    store_b.attach_baked_cache(Arc::clone(&shared_cache));
     store_a
         .insert_bf16(
             "model",
@@ -4446,7 +4719,7 @@ fn case_8_adapters_cold_streamed(
     let (num_blocks, seq, dim, rank) = (6usize, 8usize, 1024usize, 4usize);
     let cold_cache = Arc::new(BakedWeightCache::new(64 << 20));
     let cold_store = Arc::new(CheckpointWeightStore::new());
-    cold_store.attach_baked_cache(Arc::clone(&cold_cache), bake_eng);
+    cold_store.attach_baked_cache(Arc::clone(&cold_cache));
 
     let mut lora_layers = Vec::with_capacity(num_blocks);
     let mut merged_ref_weights = Vec::with_capacity(num_blocks);
@@ -4499,8 +4772,6 @@ fn case_8_adapters_cold_streamed(
             LoraSet::empty().with_adapter(cold_adapter),
         )))
         .map_err(|e| e.to_string())?;
-    // Evict opportunistic pre-bake so `prepare()` MUST perform cold pre-Ready baking!
-    cold_cache.clear();
     let bakes_before = cold_cache.stats().bakes;
 
     let g_cold = Ops::record(
@@ -4526,7 +4797,7 @@ fn case_8_adapters_cold_streamed(
             ..Default::default()
         },
     );
-    be_cold.bind_weight_source(cold_store);
+    be_cold.bind_weight_source(Arc::clone(&cold_store) as Arc<dyn WeightByteSource>);
     let mut tracker = CompileTracker::default();
     // 6 blocks × 2 MiB = 12 MiB total weights -> 10 MiB tight cap forces streaming tier!
     let plan_cold = tracker
@@ -4549,15 +4820,12 @@ fn case_8_adapters_cold_streamed(
     }
 
     let x_cold = bf16_roundtrip(&det_f32(seq * dim, 899, 0.25));
+    let in_cold = BTreeMap::from([(
+        g_cold.inputs[0],
+        encode_f32_slice(&x_cold, DType::Bf16).map_err(|e| e.to_string())?,
+    )]);
     let out_cold = be_cold
-        .execute_plan_with_graph_capture(
-            &g_cold,
-            &plan_cold,
-            &BTreeMap::from([(
-                g_cold.inputs[0],
-                encode_f32_slice(&x_cold, DType::Bf16).map_err(|e| e.to_string())?,
-            )]),
-        )
+        .execute_plan_with_graph_capture(&g_cold, &plan_cold, &in_cold)
         .map_err(|e| format!("cold streamed LoRA exec failed: {e}"))?;
     if out_cold.allocations_during_run != 0 {
         return Err(format!(
@@ -4599,6 +4867,73 @@ fn case_8_adapters_cold_streamed(
     }
 
     let st = be_cold.stats().clone();
+    // RAM for two of the merged weights: the other streamed ones are merged in their slot each time.
+    let merges_per_run = if is_cuda {
+        let small_cache = Arc::new(BakedWeightCache::new(2 * dim * dim * 2));
+        cold_store.attach_baked_cache(Arc::clone(&small_cache));
+        let mut be_small = LiveExecBackend::with_config(
+            Arc::clone(engine),
+            LiveBackendConfig {
+                enable_cuda_graphs: true,
+                ..Default::default()
+            },
+        );
+        be_small.bind_weight_source(cold_store);
+        let plan = tracker
+            .compile_plan(&g_cold, &be_small, &default_budget(10 << 20))
+            .map_err(|e| e.to_string())?
+            .primary()
+            .ok_or("empty plan")?
+            .clone();
+        let streamed: BTreeSet<_> = plan
+            .schedule
+            .iter()
+            .flat_map(|op| match op {
+                ScheduleOp::WeightH2D { weights, .. } => weights.as_slice(),
+                _ => &[],
+            })
+            .map(|w| w.key.clone())
+            .collect();
+        let mut merges = Vec::new();
+        for run in 0..4 {
+            let before = small_cache.stats().gpu_bakes;
+            let out = be_small
+                .execute_plan_with_graph_capture(&g_cold, &plan, &in_cold)
+                .map_err(|e| format!("run {run} with little RAM failed: {e}"))?;
+            if out.allocations_during_run != 0 {
+                return Err(format!("run {run} with little RAM allocated after Ready"));
+            }
+            if out.outputs != out_cold.outputs {
+                return Err(format!("run {run} with little RAM changed the output"));
+            }
+            merges.push(small_cache.stats().gpu_bakes - before);
+        }
+        // Later runs merge the streamed weights that aren't in RAM, and nothing else.
+        let unkept = streamed.len() as u64 - small_cache.stats().entries as u64;
+        if small_cache.stats().entries != 2 || unkept == 0 || merges[1..] != [unkept; 3] {
+            return Err(format!(
+                "{} streamed weights, {} kept in RAM, merges per run {merges:?}",
+                streamed.len(),
+                small_cache.stats().entries
+            ));
+        }
+        be_small.drain_ephemeral_keep_pinned();
+        if be_small.idle_scratch_bytes() != 0 {
+            return Err("a full drain left scratch on the card".into());
+        }
+        merges
+    } else {
+        Vec::new()
+    };
+    // 8c. A merge that fails leaves nothing behind that a later run uses.
+    #[cfg(feature = "cuda")]
+    let failed_merges = if is_cuda {
+        runs_after_failed_merges(engine)?
+    } else {
+        0
+    };
+    #[cfg(not(feature = "cuda"))]
+    let failed_merges = 0;
     let mut open_refusals = Vec::new();
     let status = if is_cuda {
         CaseStatus::Passed
@@ -4625,6 +4960,8 @@ fn case_8_adapters_cold_streamed(
             "cold_cache_bakes": cold_stats.bakes,
             "cold_cache_gpu_bakes": cold_stats.gpu_bakes,
             "cold_cache_cpu_bakes": cold_stats.cpu_bakes,
+            "same_output_after_failed_merges": failed_merges,
+            "merges_per_run_with_ram_for_two": merges_per_run,
         }),
         peak_vram_plan_bytes: plan_cold.peak_total_vram_bytes,
         peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),
@@ -6864,6 +7201,7 @@ mod author_prelude_pkg {
         forward: mini_lm_forward,
         media: None,
         draft: None,
+        chat_dialect: None,
     };
 
     pub(super) fn mini_lm_forward<'g>(
@@ -7870,6 +8208,21 @@ fn case_13_host_author_session_qwen_int8(
 //     on both BF16 and `int8.convrot` + A8 atomic adapter-state preservation.
 // ============================================================================
 
+fn merged_on_gpu(
+    engine: &Arc<Engine>,
+    store: &Arc<CheckpointWeightStore>,
+    weight: &WeightRef,
+) -> Result<Vec<u8>, String> {
+    let mut backend = LiveExecBackend::new_cuda(Arc::clone(engine)).map_err(|e| e.to_string())?;
+    backend.bind_weight_source(Arc::clone(store) as Arc<dyn WeightByteSource>);
+    #[cfg(feature = "cuda")]
+    return backend
+        .merged_weight_bytes(weight)
+        .map_err(|e| format!("GPU merge of {}: {e}", weight.key));
+    #[cfg(not(feature = "cuda"))]
+    Err(format!("GPU merge of {}: built without cuda", weight.key))
+}
+
 fn case_14_int8_convrot_lora_and_dora_refusal(
     engine: &Arc<Engine>,
     is_cuda: bool,
@@ -7967,16 +8320,8 @@ fn case_14_int8_convrot_lora_and_dora_refusal(
     if !can_run_int8_cuda {
         // Offline CPU smoke check: verify `bake_int8_convrot_weight_bytes` CPU parity vs our
         // independent F64 oracle while honestly marking `Unqualified` without CUDA!
-        let (cpu_baked, _) = bake_int8_convrot_weight_bytes(
-            &lora_set,
-            "proj",
-            &packed_base,
-            n,
-            k,
-            None,
-            None,
-        )
-        .map_err(|e| format!("cpu bake_int8_convrot_weight_bytes failed: {e}"))?;
+        let cpu_baked = bake_int8_convrot_weight_bytes(&lora_set, "proj", &packed_base, n, k)
+            .map_err(|e| format!("cpu bake_int8_convrot_weight_bytes failed: {e}"))?;
         let layout = WeightEncoding::Int8
             .quant_layout(&[n, k])
             .ok_or("missing Int8 layout")?;
@@ -8042,7 +8387,7 @@ fn case_14_int8_convrot_lora_and_dora_refusal(
     //      `CheckpointWeightStore::set_adapters` + `BakedWeightCache` + `AuthorSession`!
     let cache = Arc::new(BakedWeightCache::new(64 << 20));
     let store = Arc::new(CheckpointWeightStore::new());
-    store.attach_baked_cache(Arc::clone(&cache), Some(Arc::clone(engine)));
+    store.attach_baked_cache(Arc::clone(&cache));
     store
         .insert_bytes(
             "model",
@@ -8174,25 +8519,21 @@ fn case_14_int8_convrot_lora_and_dora_refusal(
     if dora_int8_digest == valid_digest {
         return Err("GPU DoRA set_adapters must produce a distinct adapter_digest".into());
     }
-    let (dora_int8_gpu_bytes, dora_int8_on_gpu) = bake_weight_bytes(
+    let dora_int8_gpu_bytes = merged_on_gpu(
+        engine,
+        &store,
+        &WeightRef::new(
+            "model",
+            "proj.weight",
+            packed_base.len() as u64,
+            WeightEncoding::Int8,
+        ),
+    )?;
+    let dora_int8_cpu_bytes = bake_weight_bytes(
         &dora_set,
         "proj",
         &packed_base,
         DenseWeightSpec::new(WeightEncoding::Int8, n, k),
-        Some(engine.as_ref()),
-        Some(&EngineDenseLoraGpuBaker),
-    )
-    .map_err(|e| format!("direct GPU DoRA int8.convrot bake failed: {e}"))?;
-    if !dora_int8_on_gpu {
-        return Err("GPU DoRA int8.convrot unexpectedly fell back to CPU".into());
-    }
-    let (dora_int8_cpu_bytes, _) = bake_weight_bytes(
-        &dora_set,
-        "proj",
-        &packed_base,
-        DenseWeightSpec::new(WeightEncoding::Int8, n, k),
-        None,
-        None,
     )
     .map_err(|e| format!("CPU DoRA int8.convrot reference bake failed: {e}"))?;
     let int8_layout = WeightEncoding::Int8
@@ -8232,7 +8573,7 @@ fn case_14_int8_convrot_lora_and_dora_refusal(
 
     let store_bf16 = Arc::new(CheckpointWeightStore::new());
     let bf16_cache = Arc::new(BakedWeightCache::new(16 << 20));
-    store_bf16.attach_baked_cache(Arc::clone(&bf16_cache), Some(Arc::clone(engine)));
+    store_bf16.attach_baked_cache(Arc::clone(&bf16_cache));
     store_bf16
         .insert_bf16("model", "proj.weight", [n, k], &bf16_roundtrip(&w_logical))
         .map_err(|e| e.to_string())?;
@@ -8241,25 +8582,21 @@ fn case_14_int8_convrot_lora_and_dora_refusal(
         .map_err(|e| format!("GPU DoRA on BF16 set_adapters failed: {e}"))?;
     let bf16_bytes = encode_f32_slice(&bf16_roundtrip(&w_logical), DType::Bf16)
         .map_err(|e| e.to_string())?;
-    let (dora_bf16_gpu_bytes, dora_bf16_on_gpu) = bake_weight_bytes(
+    let dora_bf16_gpu_bytes = merged_on_gpu(
+        engine,
+        &store_bf16,
+        &WeightRef::new(
+            "model",
+            "proj.weight",
+            bf16_bytes.len() as u64,
+            WeightEncoding::Bf16,
+        ),
+    )?;
+    let dora_bf16_cpu_bytes = bake_weight_bytes(
         &dora_set,
         "proj",
         &bf16_bytes,
         DenseWeightSpec::new(WeightEncoding::Bf16, n, k),
-        Some(engine.as_ref()),
-        Some(&EngineDenseLoraGpuBaker),
-    )
-    .map_err(|e| format!("direct GPU DoRA BF16 bake failed: {e}"))?;
-    if !dora_bf16_on_gpu {
-        return Err("GPU DoRA BF16 unexpectedly fell back to CPU".into());
-    }
-    let (dora_bf16_cpu_bytes, _) = bake_weight_bytes(
-        &dora_set,
-        "proj",
-        &bf16_bytes,
-        DenseWeightSpec::new(WeightEncoding::Bf16, n, k),
-        None,
-        None,
     )
     .map_err(|e| format!("CPU DoRA BF16 reference bake failed: {e}"))?;
     let dora_bf16_gpu_f32 = decode_f32_slice(&dora_bf16_gpu_bytes, DType::Bf16)
@@ -8424,12 +8761,10 @@ fn case_16_fp8_nvfp4_lora(
     )));
 
     if !is_cuda {
-        let (fp8_cpu, _) =
-            bake_fp8_rowwise_weight_bytes(&lora_set, "proj", &fp8_base, n, k, None, None)
-                .map_err(|e| format!("cpu fp8 bake: {e}"))?;
-        let (nvfp4_cpu, _) =
-            bake_nvfp4_weight_bytes(&lora_set, "proj", &nvfp4_base, n, k, None, None)
-                .map_err(|e| format!("cpu nvfp4 bake: {e}"))?;
+        let fp8_cpu = bake_fp8_rowwise_weight_bytes(&lora_set, "proj", &fp8_base, n, k)
+            .map_err(|e| format!("cpu fp8 bake: {e}"))?;
+        let nvfp4_cpu = bake_nvfp4_weight_bytes(&lora_set, "proj", &nvfp4_base, n, k)
+            .map_err(|e| format!("cpu nvfp4 bake: {e}"))?;
         let d_fp8 = checked_diff_f32(
             &decode_fp8_rowwise_packed(&fp8_cpu, n, k).map_err(|e| e.to_string())?,
             &fp8_oracle_w,
@@ -8475,16 +8810,23 @@ fn case_16_fp8_nvfp4_lora(
     // 16a. FP8 native GPU LoRA bake (`lora_bake_fp8_rowwise`) + live FP8 GEMM (`cublaslt_matmul_fp8` on sm_89 or `gemm_fp8_tma` on sm_90+).
     let fp8_cache = Arc::new(BakedWeightCache::new(64 << 20));
     let fp8_store = Arc::new(CheckpointWeightStore::new());
-    fp8_store.attach_baked_cache(Arc::clone(&fp8_cache), Some(Arc::clone(engine)));
+    fp8_store.attach_baked_cache(Arc::clone(&fp8_cache));
     fp8_store
         .insert_bytes("model", "proj.weight", [n, k], WeightEncoding::Fp8, fp8_base.clone())
         .map_err(|e| e.to_string())?;
     let fp8_digest = fp8_store
         .set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&lora_set)))
         .map_err(|e| format!("fp8 set_adapters failed: {e}"))?;
-    let fp8_baked_bytes = fp8_store
-        .load_weight_bytes("model", "proj.weight")
-        .map_err(|e| format!("fp8 load baked bytes: {e}"))?;
+    let fp8_baked_bytes = merged_on_gpu(
+        engine,
+        &fp8_store,
+        &WeightRef::new(
+            "model",
+            "proj.weight",
+            fp8_base.len() as u64,
+            WeightEncoding::Fp8,
+        ),
+    )?;
     let fp8_baked_deq =
         decode_fp8_rowwise_packed(&fp8_baked_bytes, n, k).map_err(|e| e.to_string())?;
     let fp8_weight_diff = checked_diff_f32(&fp8_baked_deq, &fp8_oracle_w)?;
@@ -8606,7 +8948,7 @@ fn case_16_fp8_nvfp4_lora(
     //      or explicit pre-Ready `gemm_nvfp4` refusal on `sm_89` (while still verifying GPU bake!).
     let nvfp4_cache = Arc::new(BakedWeightCache::new(64 << 20));
     let nvfp4_store = Arc::new(CheckpointWeightStore::new());
-    nvfp4_store.attach_baked_cache(Arc::clone(&nvfp4_cache), Some(Arc::clone(engine)));
+    nvfp4_store.attach_baked_cache(Arc::clone(&nvfp4_cache));
     nvfp4_store
         .insert_bytes(
             "model",
@@ -8619,9 +8961,16 @@ fn case_16_fp8_nvfp4_lora(
     let nvfp4_digest = nvfp4_store
         .set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&lora_set)))
         .map_err(|e| format!("nvfp4 set_adapters failed: {e}"))?;
-    let nvfp4_baked_bytes = nvfp4_store
-        .load_weight_bytes("model", "proj.weight")
-        .map_err(|e| format!("nvfp4 load baked bytes: {e}"))?;
+    let nvfp4_baked_bytes = merged_on_gpu(
+        engine,
+        &nvfp4_store,
+        &WeightRef::new(
+            "model",
+            "proj.weight",
+            nvfp4_base.len() as u64,
+            WeightEncoding::NvFp4,
+        ),
+    )?;
     let nvfp4_baked_deq =
         decode_nvfp4_packed(&nvfp4_baked_bytes, n, k).map_err(|e| e.to_string())?;
     let nvfp4_weight_diff = checked_diff_f32(&nvfp4_baked_deq, &nvfp4_oracle_w)?;
@@ -8825,7 +9174,7 @@ fn case_16_fp8_nvfp4_lora(
             };
             let cache_op = Arc::new(BakedWeightCache::new(32 << 20));
             let store_op = Arc::new(CheckpointWeightStore::new());
-            store_op.attach_baked_cache(Arc::clone(&cache_op), Some(Arc::clone(engine)));
+            store_op.attach_baked_cache(Arc::clone(&cache_op));
             store_op
                 .insert_bytes("model", "proj.weight", [on, ok], enc, base_bytes.clone())
                 .map_err(|e| e.to_string())?;
@@ -8835,18 +9184,13 @@ fn case_16_fp8_nvfp4_lora(
             store_op
                 .push_adapter("pos", ov_pos.clone())
                 .map_err(|e| format!("{enc_name} push pos: {e}"))?;
-            // Clear opportunistic cache from single-overlay prebake so the stacked ("pos"+"neg")
-            // load proves ONE combined GPU refit with 0 CPU fallbacks!
-            cache_op.clear();
-            let bakes_before_stack = cache_op.stats().gpu_bakes;
             store_op
                 .push_adapter("neg", ov_neg.clone())
                 .map_err(|e| format!("{enc_name} push neg: {e}"))?;
-            let stacked_bytes = store_op
-                .load_weight_bytes("model", "proj.weight")
-                .map_err(|e| format!("{enc_name} stacked load: {e}"))?;
+            let both_ref = WeightRef::new("model", "proj.weight", base_bytes.len() as u64, enc);
+            let stacked_bytes = merged_on_gpu(engine, &store_op, &both_ref)?;
             let stats_after_stack = cache_op.stats();
-            let stack_gpu_bakes = stats_after_stack.gpu_bakes.saturating_sub(bakes_before_stack);
+            let stack_gpu_bakes = stats_after_stack.gpu_bakes;
             if stack_gpu_bakes != 1 || stats_after_stack.cpu_bakes != 0 {
                 return Err(format!(
                     "{enc_name} opposing stack expected exactly 1 combined GPU refit & 0 CPU bakes, got gpu_delta={stack_gpu_bakes} stats={stats_after_stack:?}"
@@ -8878,12 +9222,7 @@ fn case_16_fp8_nvfp4_lora(
             // Subset ("pos" only) applies +1.0 on col 1 on GPU.
             let pos_ref = WeightRef::new("model", "proj.weight", base_bytes.len() as u64, enc)
                 .with_adapter_subset(Some(vec!["pos".to_owned()]));
-            store_op
-                .prepare_adapters_for_refs(&[pos_ref.clone()])
-                .map_err(|e| e.to_string())?;
-            let pos_only_bytes = store_op
-                .load_weight_bytes_for_ref(&pos_ref)
-                .map_err(|e| e.to_string())?;
+            let pos_only_bytes = merged_on_gpu(engine, &store_op, &pos_ref)?;
             let pos_dec = match enc {
                 WeightEncoding::Fp8 => {
                     decode_fp8_rowwise_packed(&pos_only_bytes, on, ok).map_err(|e| e.to_string())?
@@ -9106,7 +9445,7 @@ fn case_16_fp8_nvfp4_lora(
         let (sm, sdim, nblocks) = (16usize, 256usize, 6usize);
         let cache_st = Arc::new(BakedWeightCache::new(64 << 20));
         let store_st = Arc::new(CheckpointWeightStore::new());
-        store_st.attach_baked_cache(Arc::clone(&cache_st), Some(Arc::clone(engine)));
+        store_st.attach_baked_cache(Arc::clone(&cache_st));
         let mut block_deqs = Vec::with_capacity(nblocks);
         let mut pos_deltas = Vec::with_capacity(nblocks);
         let mut neg_deltas = Vec::with_capacity(nblocks);
@@ -9161,8 +9500,6 @@ fn case_16_fp8_nvfp4_lora(
                 .with_slot("model"),
             )
             .map_err(|e| format!("streamed push neg: {e}"))?;
-        // Evict opportunistic pre-bake so cold streaming prepare MUST run GPU baking!
-        cache_st.clear();
         let bakes_before_stream = cache_st.stats().gpu_bakes;
 
         let g_st = Ops::record(
@@ -9725,6 +10062,7 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
                     sampling: Sampling::Greedy,
                     penalties: Penalties::default(),
                     max_tokens: 12,
+                    thinking_limit: None,
                     stop: Bounded::new(vec!["END".to_owned()])?,
                     stop_tokens: Bounded::empty(),
                     grammar: None,
@@ -9751,7 +10089,7 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
                     });
                 }
 
-                // Presence penalty BEFORE Greedy flips `loop -> loop` to `loop -> alt`!
+                // The presence penalty counts the reply, not the prompt: `loop` once, then `alt`.
                 let opts_pen = GenerateOptions {
                     sampling: Sampling::Greedy,
                     penalties: Penalties {
@@ -9760,7 +10098,8 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
                         repeat: 1.0,
                         last_n: 16,
                     },
-                    max_tokens: 1,
+                    max_tokens: 2,
+                    thinking_limit: None,
                     stop: Bounded::empty(),
                     stop_tokens: Bounded::empty(),
                     grammar: None,
@@ -9775,11 +10114,11 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
                     &opts_pen,
                 )
                 .await?;
-                if out_pen.tokens != vec![id_alt as u32] {
+                if out_pen.tokens != vec![id_loop as u32, id_alt as u32] {
                     return Err(AuthorError::InvalidOp {
                         op: "options_penalty_greedy".into(),
                         detail: format!(
-                            "expected presence penalty to flip loop->alt ({id_alt}), got {:?}",
+                            "expected loop ({id_loop}), then alt ({id_alt}), got {:?}",
                             out_pen.tokens
                         ),
                     });
@@ -10062,13 +10401,8 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
     let (q1_reusable_hits, q1_prepare_stays_1, q1_subset_diff_full, q1_subset_diff_a, q1_subset_diff_b) = {
         let (seq, dim, rank) = (8usize, 256usize, 2usize);
         let cache = Arc::new(BakedWeightCache::new(64 << 20));
-        let bake_eng = if is_cuda {
-            Some(Arc::clone(engine))
-        } else {
-            None
-        };
         let store = Arc::new(CheckpointWeightStore::new());
-        store.attach_baked_cache(Arc::clone(&cache), bake_eng);
+        store.attach_baked_cache(Arc::clone(&cache));
 
         let w_reus = bf16_roundtrip(&det_f32(dim * dim, 1551, 0.1));
         store
@@ -10178,14 +10512,7 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
         // Part B: `ops.slot_with` `adapter_subset` isolation on GPU (`adapter_a` + `adapter_b`)!
         let sub_cache = Arc::new(BakedWeightCache::new(64 << 20));
         let sub_store = Arc::new(CheckpointWeightStore::new());
-        sub_store.attach_baked_cache(
-            Arc::clone(&sub_cache),
-            if is_cuda {
-                Some(Arc::clone(engine))
-            } else {
-                None
-            },
-        );
+        sub_store.attach_baked_cache(Arc::clone(&sub_cache));
         let w_base = bf16_roundtrip(&det_f32(dim * dim, 1560, 0.08));
         sub_store
             .insert_bf16("dit", "sub_proj.weight", [dim, dim], &w_base)
@@ -10614,6 +10941,7 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
             sampling: Sampling::Greedy,
             penalties: Penalties::default(),
             max_tokens: 12,
+            thinking_limit: None,
             stop: Bounded::empty(),
             stop_tokens: Bounded::empty(),
             grammar: None,

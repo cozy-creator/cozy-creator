@@ -179,10 +179,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A prepare item's identity: the request it predicts, the same however many boxes or jobs ask it, its access aside. A draft edited is
+/// A prepare item's identity: the request it predicts, the same however many boxes or jobs ask it, its access and priority aside. A draft edited is
 /// another item (cl-1123), so its machine ends what only the old one wanted.
 fn identity(item: &v1::Predicted) -> String {
-    let spec = v1::RunSpec { hub: None, tensorfs: None, providers: None, ..item.spec.clone() };
+    let spec = v1::RunSpec { hub: None, tensorfs: None, providers: None, priority: v1::RequestPriority::default(), ..item.spec.clone() };
     let shape = serde_json::to_value(&spec).unwrap_or_default();
     let digest = Sha256::digest(shape.to_string().as_bytes());
     digest.iter().take(12).map(|byte| format!("{byte:02x}")).collect()
@@ -314,7 +314,13 @@ impl Lists {
     /// Human-readable label and model repository slug for a machine's predicted item (`id`:
     /// `cozy:prepare:<key>` or `cozy:upcoming:<key>`), resolved from the last list sent to
     /// `machine` and any active operation in `activity` waiting on `id`.
-    pub(crate) fn describe(&self, machine: &str, id: &str, activity: &[v1::Operation]) -> (String, String) {
+    pub(crate) fn describe(
+        &self,
+        machine: &str,
+        id: &str,
+        activity: &[v1::Operation],
+        packages: Option<&crate::packages_store::PackagesStore>,
+    ) -> (String, String) {
         let (spec_pkg, spec_model) = {
             let sent = lock(&self.sent);
             let predicted = sent.get(machine).and_then(|s| {
@@ -364,10 +370,8 @@ impl Lists {
         } else {
             op_pkg
         };
-        let mut label = human_preload_label(pkg, &model);
-        if let Some(op) = op {
-            label = disambiguate_component_label(label, &op.components);
-        }
+        let components: &[String] = op.map_or(&[], |op| op.components.as_slice());
+        let label = crate::display_label::for_readied(pkg, &model, components, packages);
         (label, model)
     }
 
@@ -933,217 +937,17 @@ fn line(message: &str) -> String {
     }
 }
 
-/// Whether a callable's declared model slot is a primary model weight (as opposed to an
-/// auxiliary LoRA, text encoder, VAE, prompt enhancer, or upscaler).
-fn is_primary_model_slot(slot: &api::interface::Slot) -> bool {
-    let name = if !slot.param.is_empty() {
-        slot.param.as_str()
-    } else {
-        slot.path.rsplit('.').next().unwrap_or(slot.path.as_str())
-    };
-    matches!(name, "model" | "base_model" | "full")
-}
-
-/// Format a Hugging Face / Hub repository name segment into readable words, preserving ML acronyms
-/// (`MiniMax`, `LoRA`, `VAE`, `VL`, `VLM`, `PE`, `H3`, `32B`, etc.).
-fn format_repo_label(repo_name: &str, trim_tuning_suffix: bool) -> String {
-    let raw_parts: Vec<&str> = repo_name.split(['-', '_']).filter(|p| !p.is_empty()).collect();
-    let trimmed_parts: Vec<&str> = if trim_tuning_suffix && raw_parts.len() > 3 {
-        let mut kept: Vec<&str> = raw_parts
-            .iter()
-            .copied()
-            .filter(|part| {
-                !matches!(
-                    part.to_ascii_lowercase().as_str(),
-                    "instruct" | "ultra" | "uncensored" | "heretic" | "abliterated" | "native" | "mtp" | "preserved"
-                )
-            })
-            .collect();
-        if kept.is_empty() {
-            kept = raw_parts;
-        }
-        kept
-    } else {
-        raw_parts
-    };
-    trimmed_parts
-        .into_iter()
-        .map(|part| {
-            let lower = part.to_ascii_lowercase();
-            match lower.as_str() {
-                "minimax" => "MiniMax".to_owned(),
-                "qwen4" => "Qwen 4".to_owned(),
-                "qwen3.5" => "Qwen 3.5".to_owned(),
-                "qwen3" => "Qwen3".to_owned(),
-                "ltx" => "LTX".to_owned(),
-                "vl" => "VL".to_owned(),
-                "vlm" => "VLM".to_owned(),
-                "vae" => "VAE".to_owned(),
-                "llm" => "LLM".to_owned(),
-                "lora" => "LoRA".to_owned(),
-                "pe" => "PE".to_owned(),
-                "t2i" => "T2I".to_owned(),
-                "i2i" => "I2I".to_owned(),
-                "t2v" => "T2V".to_owned(),
-                "i2v" => "I2V".to_owned(),
-                "vfx" => "VFX".to_owned(),
-                "sdxl" => "SDXL".to_owned(),
-                "rmbg" => "RMBG".to_owned(),
-                "vsr" => "VSR".to_owned(),
-                "seedvr2" => "SeedVR2".to_owned(),
-                "birefnet" => "BiRefNet".to_owned(),
-                "controlnet" => "ControlNet".to_owned(),
-                _ => {
-                    let bytes = part.as_bytes();
-                    let is_size = bytes.len() >= 2
-                        && bytes[..bytes.len() - 1].iter().all(u8::is_ascii_digit)
-                        && matches!(bytes[bytes.len() - 1], b'b' | b'B' | b'k' | b'K');
-                    let is_code = (bytes.len() == 2 || bytes.len() == 3)
-                        && bytes[0].is_ascii_alphabetic()
-                        && bytes[1].is_ascii_digit()
-                        && bytes[1..].iter().all(|b| b.is_ascii_alphanumeric());
-                    if is_size || is_code {
-                        part.to_ascii_uppercase()
-                    } else {
-                        let mut chars = part.chars();
-                        match chars.next() {
-                            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                            None => String::new(),
-                        }
-                    }
-                }
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Appends a clear component role when a download operation targets a single auxiliary component
-/// (e.g. `vae_encoder` on `minimaxai/minimax-h3-image`), so it is never confused with the main
-/// model checkpoint (Owner decision 2026-12-18).
+/// Appends a clear component role when a download operation targets a single auxiliary component.
+/// Delegates to [`crate::display_label::disambiguate_component_label`].
+#[cfg(test)]
 fn disambiguate_component_label(label: String, components: &[String]) -> String {
-    if components.len() != 1 || label.is_empty() {
-        return label;
-    }
-    let lower = label.to_ascii_lowercase();
-    let suffix = match components[0].as_str() {
-        "vae_encoder" if !lower.contains("vae") => Some(" (VAE Encoder)"),
-        "vae_decoder" if !lower.contains("vae") => Some(" (VAE Decoder)"),
-        "vae" if !lower.contains("vae") => Some(" (VAE)"),
-        "audio_vae" if !lower.contains("vae") => Some(" (Audio VAE)"),
-        "text_encoder" | "text_encoder_2" if !lower.contains("text encoder") => Some(" (Text Encoder)"),
-        "upscaler" if !lower.contains("upscaler") => Some(" (Upscaler)"),
-        "fl2va_turbo" | "ref2va_turbo" | "fl2va_regenerate" if !lower.contains("lora") => Some(" LoRA"),
-        _ => None,
-    };
-    match suffix {
-        Some(tag) => format!("{label}{tag}"),
-        None => label,
-    }
+    crate::display_label::disambiguate_component_label(label, components)
 }
 
-/// Human-readable name for a predicted preload (`Readied::label`), derived from package manifest
-/// metadata when the preload matches a built-in package's primary default model (or has no model
-/// ref), and disambiguated for auxiliary LoRAs, text encoders, VAEs, prompt enhancers, and
-/// upscalers so distinct downloads never collapse to the same label (Owner decision 2026-12-18).
+/// Human-readable name for a predicted preload (`Readied::label`).
+/// Delegates to [`crate::display_label::human_model_label`].
 pub(crate) fn human_preload_label(package: &str, model: &str) -> String {
-    let pkg_base = package.trim().split('@').next().unwrap_or("");
-    let pkg = pkg_base.strip_prefix("_/").unwrap_or(pkg_base);
-    let repo_raw = model.trim().strip_prefix("hf://").unwrap_or(model.trim());
-    let repo_no_ver = repo_raw.split('@').next().unwrap_or(repo_raw);
-    let repo_name = repo_no_ver
-        .split_once('/')
-        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
-        .unwrap_or(repo_no_ver);
-    let mut matched_aux: Option<(String, String)> = None;
-    if !repo_no_ver.is_empty() {
-        let find_slot = |builtin: &api::builtins::BuiltinPackage| -> Option<(bool, String, String)> {
-            let mut aux: Option<(String, String)> = None;
-            for callable in &builtin.interface().callables {
-                for slot in &callable.models {
-                    let matches = slot
-                        .default
-                        .as_deref()
-                        .and_then(|d| d.split('@').next())
-                        .is_some_and(|d| d.eq_ignore_ascii_case(repo_no_ver));
-                    if !matches {
-                        continue;
-                    }
-                    if is_primary_model_slot(slot) {
-                        return Some((true, String::new(), String::new()));
-                    }
-                    if aux.is_none() {
-                        let param = if !slot.param.is_empty() {
-                            slot.param.clone()
-                        } else {
-                            slot.path.rsplit('.').next().unwrap_or("").to_owned()
-                        };
-                        aux = Some((param, slot.class.clone()));
-                    }
-                }
-            }
-            aux.map(|(param, class)| (false, param, class))
-        };
-        if let Some(builtin) = api::builtins::find(pkg)
-            && let Some((primary, param, class)) = find_slot(builtin)
-        {
-            if primary {
-                return builtin.title();
-            }
-            matched_aux = Some((param, class));
-        }
-        if matched_aux.is_none() && pkg.is_empty() {
-            for builtin in api::builtins::all() {
-                if let Some((primary, param, class)) = find_slot(builtin) {
-                    if primary {
-                        return builtin.title();
-                    }
-                    if matched_aux.is_none() {
-                        matched_aux = Some((param, class));
-                    }
-                }
-            }
-        }
-    }
-    if !repo_name.is_empty() {
-        let is_text_encoder = matched_aux.as_ref().is_some_and(|(param, class)| {
-            param.contains("text_encoder") || class.to_ascii_lowercase().contains("textencoder")
-        });
-        let formatted = format_repo_label(repo_name, is_text_encoder);
-        if !formatted.is_empty() {
-            if let Some((param, class)) = matched_aux {
-                let lower = formatted.to_ascii_lowercase();
-                let class_lower = class.to_ascii_lowercase();
-                if (param.contains("lora") || class_lower.contains("lora")) && !lower.contains("lora") {
-                    return format!("{formatted} LoRA");
-                }
-                if is_text_encoder && !lower.contains("text encoder") {
-                    return format!("{formatted} (Text Encoder)");
-                }
-                if (param.contains("upsampler") || param.contains("expander"))
-                    && !lower.contains("pe")
-                    && !lower.contains("upsampler")
-                    && !lower.contains("enhancer")
-                {
-                    return format!("{formatted} (Upsampler)");
-                }
-                if param == "vae_encoder" && !lower.contains("vae") {
-                    return format!("{formatted} (VAE Encoder)");
-                }
-                if param == "vae" && !lower.contains("vae") {
-                    return format!("{formatted} (VAE)");
-                }
-                if param.contains("upscaler") && !lower.contains("upscaler") {
-                    return format!("{formatted} (Upscaler)");
-                }
-            }
-            return formatted;
-        }
-    }
-    if let Some(builtin) = api::builtins::find(pkg) {
-        return builtin.title();
-    }
-    pkg.strip_prefix("local/").unwrap_or(pkg).to_owned()
+    crate::display_label::human_model_label(package, model, None)
 }
 
 /// Minimum per-GPU VRAM required to auto-prefetch the default Qwen4 universal prompt rewriter
@@ -1854,7 +1658,7 @@ mod demand_tests {
                 prepare: vec![qwen],
             },
         );
-        let (label, model) = lists.describe("pod-a", "cozy:prepare:qwen-key", &[]);
+        let (label, model) = lists.describe("pod-a", "cozy:prepare:qwen-key", &[], None);
         assert_eq!(label, qwen4_title);
         assert_eq!(model, qwen4_model);
 
@@ -1867,7 +1671,7 @@ mod demand_tests {
             ..Default::default()
         };
         let (fallback_label, fallback_model) =
-            lists.describe("pod-a", "cozy:prepare:after-restart", &[op]);
+            lists.describe("pod-a", "cozy:prepare:after-restart", &[op], None);
         assert_eq!(fallback_label, qwen4_title);
         assert_eq!(fallback_model, qwen4_model);
     }
@@ -1896,8 +1700,8 @@ mod demand_tests {
             "MiniMax H3 Image PE"
         );
         assert_eq!(
-            human_preload_label("_/flux-2", "fal/flux-2-dev-turbo"),
-            "Flux 2 Dev Turbo LoRA"
+            human_preload_label("_/qwen-image-2", "alibaba-pai/qwen-image-2.1-fun-acc"),
+            "Qwen Image 2.1 Fun Acc LoRA"
         );
         assert_eq!(
             disambiguate_component_label("MiniMax H3 Image".into(), &["vae_encoder".into()]),

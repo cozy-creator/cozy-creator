@@ -1,6 +1,6 @@
 [package]
 name = "strassen-model"
-description = "Acyclic model-author execution library (EntrypointPackage, HostAuthorSession, RunCtx, TextEncoderService, and WeightSlots) with zero cozy-runtime dependency"
+description = "Acyclic model-author execution library (EntrypointPackage, ExecHostCore, HostAuthorSession, InvocationEnv, TextEncoderService, and WeightSlots) with zero cozy-runtime dependency"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,15 +13,15 @@ path = "src/lib.rs"
 
 [features]
 default = []
-cuda = ["strassen/cuda", "strassen-components/cuda"]
-metal = ["strassen/metal", "strassen-components/metal"]
+cuda = ["strassen/cuda"]
+metal = ["strassen/metal"]
 
 [dependencies]
 cozy-plugin-spec.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# A schema's fields reach the model in the order they were written.
+serde_json = { workspace = true, features = ["preserve_order"] }
 strassen = { path = "../strassen" }
-strassen-components.workspace = true
 strassen-media.workspace = true
 tensorfs = { workspace = true, default-features = false }
 tempfile.workspace = true

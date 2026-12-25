@@ -706,8 +706,10 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     backend("cuda_backend::batch_norm_2d", OpTag::BatchNorm2d, W_F32),
     backend("cuda_backend::adaptive_avg_pool_2d", OpTag::AdaptiveAvgPool2d, NO_W),
     backend("cuda_backend::interpolate_2d_bilinear", OpTag::Interpolate2dBilinear, NO_W),
+    backend("cuda_backend::interpolate_2d_bicubic", OpTag::Interpolate2dBicubic, NO_W),
     KernelRow { activation: BF16_F32, ..backend("cuda_backend::window_partition_shift", OpTag::WindowPartitionShift, NO_W) },
     KernelRow { activation: BF16_F32, ..backend("cuda_backend::window_attention", OpTag::WindowAttention, NO_W) },
+    KernelRow { activation: HALF, supports_gqa: true, ..backend("cuda_backend::window_attention_3d", OpTag::WindowAttention3d, NO_W) },
     KernelRow { activation: BF16_F32, ..backend("cuda_backend::window_unpartition_unshift", OpTag::WindowUnpartitionUnshift, NO_W) },
     // Strip-tiled im2col + cuBLASLt: its im2col and output strips come from a planned workspace.
     KernelRow { activation: BF16_F32, layouts: LayoutMask::NCHW, workspace: WorkspaceRule::Prepared { query: "deform_conv2d_im2col_bytes" }, ..backend("cuda_backend::deform_conv2d", OpTag::DeformConv2d, EncodingMatch::DenseFloat) },
@@ -727,8 +729,10 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_batch_norm_2d", OpTag::BatchNorm2d, EXACT),
     cpu("cpu_ref_adaptive_avg_pool_2d", OpTag::AdaptiveAvgPool2d, EXACT),
     cpu("cpu_ref_interpolate_2d_bilinear", OpTag::Interpolate2dBilinear, EXACT),
+    cpu("cpu_ref_interpolate_2d_bicubic", OpTag::Interpolate2dBicubic, EXACT),
     cpu("cpu_ref_window_partition_shift", OpTag::WindowPartitionShift, EXACT),
     cpu("cpu_ref_window_attention", OpTag::WindowAttention, EXACT),
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_window_attention_3d", OpTag::WindowAttention3d, EXACT) },
     cpu("cpu_ref_window_unpartition_unshift", OpTag::WindowUnpartitionUnshift, EXACT),
     cpu("cpu_ref_deform_conv2d", OpTag::DeformConv2d, EXACT),
     cpu("cpu_ref_mul_spatial_gate", OpTag::MulSpatialGate, EXACT),
@@ -767,6 +771,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_delta_net", OpTag::DeltaNet, EXACT),
     cpu("cpu_ref_gdn_decay_gate", OpTag::GdnDecayGate, EXACT),
     cpu("cpu_ref_ple_gate_value", OpTag::PleGateValue, EXACT),
+    cpu("cpu_ref_gated_stream_sum", OpTag::GatedStreamSum, EXACT),
+    cpu("cpu_ref_gated_stream_add", OpTag::GatedStreamAdd, EXACT),
     cpu("cpu_ref_qsa_index_mask", OpTag::QsaIndexMask, EXACT),
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::embedding", OpTag::Embedding, EncodingMatch::DenseFloat) },
     KernelRow { activation: DTypeMask::ANY, effects: GGML_Q8_0_EXACT_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_embedding_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q8_0_embedding", OpTag::Embedding, W_GGML_Q8_0) },
@@ -783,6 +789,8 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::FLOAT, capture_safe: false, workspace: WorkspaceRule::Prepared { query: "delta_net_workspace_bytes" }, ..backend("cuda_backend::delta_net", OpTag::DeltaNet, NO_W) },
     KernelRow { activation: DTypeMask::FLOAT, workspace: WorkspaceRule::Prepared { query: "gdn_decay_gate_workspace_bytes" }, ..backend("cuda_backend::gdn_decay_gate", OpTag::GdnDecayGate, EncodingMatch::DenseFloat) },
     KernelRow { activation: DTypeMask::FLOAT, workspace: WorkspaceRule::Prepared { query: "ple_gate_value_workspace_bytes" }, ..backend("cuda_backend::ple_gate_value", OpTag::PleGateValue, NO_W) },
+    KernelRow { activation: BF16_F32, ..backend("cuda_backend::gated_stream_sum", OpTag::GatedStreamSum, NO_W) },
+    KernelRow { activation: BF16_F32, ..backend("cuda_backend::gated_stream_add", OpTag::GatedStreamAdd, NO_W) },
     KernelRow { activation: DTypeMask::FLOAT, capture_safe: false, workspace: WorkspaceRule::Prepared { query: "qsa_index_mask_workspace_bytes" }, ..backend("cuda_backend::qsa_index_mask", OpTag::QsaIndexMask, EncodingMatch::DenseFloat) },
     cpu("cpu_ref_timestep_embedding", OpTag::TimestepEmbedding, EXACT),
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_tap", OpTag::Tap, EXACT) },
@@ -924,9 +932,16 @@ pub fn select_kernel_from_table(
         });
     };
 
-    let (workspace_bytes, workspace_query) = match chosen.workspace {
-        WorkspaceRule::Zero => (Some(0), None),
-        WorkspaceRule::Prepared { query } => (None, Some(query.to_owned())),
+    let (workspace_bytes, workspace_query) = match (&node.op, chosen.source, chosen.workspace) {
+        // `SwiGluLinear` runs `silu_mul_bf16` into a scratch buffer before the GEMM even when
+        // the underlying GEMM row (such as `gemm_nvfp4`) takes zero workspace for plain `Linear`.
+        (OpKind::SwiGluLinear { .. }, s, WorkspaceRule::Zero)
+            if s != KernelSource::CpuReference =>
+        {
+            (None, Some("swiglu_linear_workspace_bytes".to_owned()))
+        }
+        (_, _, WorkspaceRule::Zero) => (Some(0), None),
+        (_, _, WorkspaceRule::Prepared { query }) => (None, Some(query.to_owned())),
     };
     let capture_safe = if chosen.kernel_id == "cuda_backend::gather_rows" {
         match (&node.op, input_descs.first(), input_descs.get(1)) {
@@ -1631,5 +1646,62 @@ mod tests {
             chosen(&g, ExecTarget::Sm86),
             Err(PlanError::KernelSelectionRefused { .. })
         ));
+    }
+
+    #[test]
+    fn nvfp4_swiglu_linear_requests_scratch_workspace_while_plain_linear_keeps_zero() {
+        use crate::exec::graph::WeightRef;
+
+        let w = WeightRef::new(
+            "model",
+            "ff.net.2.weight",
+            WeightEncoding::NvFp4.device_bytes(&[64, 256]).unwrap(),
+            WeightEncoding::NvFp4,
+        );
+
+        let mut gb_lin = GraphBuilder::new();
+        let x_lin = gb_lin.input("x", TensorDesc::contiguous(vec![16, 256], DType::Bf16));
+        let y_lin = gb_lin.linear(
+            "nvfp4_lin",
+            x_lin,
+            256,
+            64,
+            w.clone(),
+            None,
+            PrecisionReq::for_weight_encoding(WeightEncoding::NvFp4),
+        );
+        gb_lin.mark_output(y_lin);
+        let g_lin = gb_lin.finish().expect("nvfp4 linear graph");
+        let lin_choice = chosen(&g_lin, ExecTarget::Sm120).expect("nvfp4 linear on sm120");
+        assert_eq!(lin_choice.kernel_id, "gemm_nvfp4");
+        assert_eq!(lin_choice.workspace_bytes, Some(0));
+        assert_eq!(lin_choice.workspace_query, None);
+
+        let mut gb_swi = GraphBuilder::new();
+        let x_swi = gb_swi.input("x", TensorDesc::contiguous(vec![16, 512], DType::Bf16));
+        let y_swi = gb_swi.push_op(
+            "nvfp4_swiglu",
+            OpKind::SwiGluLinear {
+                in_features: 256,
+                out_features: 64,
+                gate_first: false,
+                weight: w,
+                bias: None,
+            },
+            vec![x_swi],
+            vec![("nvfp4_swiglu.out".to_owned(), TensorDesc::contiguous(vec![16, 64], DType::Bf16))],
+            PrecisionReq::for_weight_encoding(WeightEncoding::NvFp4),
+            &[],
+            &[],
+        )[0];
+        gb_swi.mark_output(y_swi);
+        let g_swi = gb_swi.finish().expect("nvfp4 swiglu graph");
+        let swi_choice = chosen(&g_swi, ExecTarget::Sm120).expect("nvfp4 swiglu on sm120");
+        assert_eq!(swi_choice.kernel_id, "gemm_nvfp4");
+        assert_eq!(swi_choice.workspace_bytes, None);
+        assert_eq!(
+            swi_choice.workspace_query.as_deref(),
+            Some("swiglu_linear_workspace_bytes")
+        );
     }
 }

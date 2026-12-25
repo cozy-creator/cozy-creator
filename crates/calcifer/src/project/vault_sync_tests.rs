@@ -376,6 +376,24 @@ async fn push_clone_bidirectional_sync_idempotency_and_zero_knowledge() {
         assert!(db::integrity(&conn, &dir.join(db::DB)).unwrap().is_empty());
     }
 
+    // A chat's question comes over as it was sent, its numbers' types too: the model is sent it again, and reads only what differs.
+    let sent = r#"{"references":[{"at":2.0,"file":"sha256:ab","key":"image_1"}],"scale":-3,"seed":18446744073709551615,"steps":4,"text":"A fox"}"#;
+    {
+        let db_path = proj_a.join(db::DB);
+        let mut conn = db::open(&db_path).unwrap();
+        let before = db::load(&conn, &db_path).unwrap();
+        let mut after = before.clone();
+        let turn = super::super::chat::Turn { prompt: serde_json::from_str(sent).unwrap(), ..Default::default() };
+        Arc::make_mut(&mut after.lock).asset_mut("scene-2", "text").list(folder::Version { number: 1, turn: Some(turn), ..Default::default() });
+        db::commit(&mut conn, &db_path, &before, &mut after, &db::Extra::default(), vec![], || (), || ()).unwrap();
+    }
+    sync_project_dir(&proj_a, Arc::clone(&keys), &keybag_bytes, "nas", &peer_client).await.expect("A pushes its answer");
+    sync_project_dir(&proj_b, Arc::clone(&cloned_keys), &cloned_keybag_bytes, "nas", &peer_client).await.expect("B pulls it");
+    let db_path = proj_b.join(db::DB);
+    let held = db::load(&db::open(&db_path).unwrap(), &db_path).unwrap();
+    let turn = held.lock.asset("scene-2").unwrap().versions[0].turn.clone().unwrap();
+    assert_eq!(turn.prompt.to_string(), sent);
+
     // 5. Server-side zero-knowledge guarantee: ZERO plaintext prompts, project name, or media bytes
     //    exist anywhere inside the Engine peer's `vaults/` directory on disk!
     for canary in [

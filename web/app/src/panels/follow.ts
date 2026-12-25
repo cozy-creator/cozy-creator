@@ -9,7 +9,7 @@ export type Following =
   | { state: "refused"; error: unknown }
 
 /**
- * Reads one log stream, holding the one slot for it across tabs: `open` opens it at the place it has reached. `finished` says a stream
+ * Reads one log stream, holding a slot for it across tabs (`hold`): `open` opens it at the place it has reached. `finished` says a stream
  * that ended has nothing more; one that ended otherwise (Calcifer restarting) is opened again. Ends when aborted.
  */
 export async function follow(
@@ -18,11 +18,12 @@ export async function follow(
   onData: (data: string) => void,
   finished: () => boolean,
   onState: (state: Following) => void,
+  hold = holdLog,
 ) {
   onState({ state: "waiting" })
   let release: () => void
   try {
-    release = await holdLog(signal)
+    release = await hold(signal)
   } catch {
     return
   }

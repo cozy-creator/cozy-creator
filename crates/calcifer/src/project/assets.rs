@@ -274,7 +274,17 @@ pub(super) async fn copy(
                 if lock.bury(&key) {
                     buried.set(true);
                 }
-                let versions = held.versions.into_iter().map(|version| folder::Version { id: String::new(), ..version }).collect();
+                // Versions of its own, a chat's still going on from each other.
+                let mut versions = held.versions;
+                let ids: BTreeMap<String, String> = versions.iter_mut().map(|version| {
+                    let id = super::new_key();
+                    (std::mem::replace(&mut version.id, id.clone()), id)
+                }).collect();
+                for after in versions.iter_mut().filter_map(|version| version.turn.as_mut()?.after.as_mut()) {
+                    if let Some(id) = ids.get(after) {
+                        after.clone_from(id);
+                    }
+                }
                 lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, discarded: vec![], tried: None, failed: None, ..held });
             }
         })?;
@@ -420,6 +430,10 @@ pub(super) async fn patch(
         }).map_err(Refusal)?;
         if !fields.is_empty() {
             (patched.fields, patched.heads) = folder.reading_document(|written, heads| (came(written), heads)).map_err(Refusal)?;
+        }
+        // With a function taken away, its chat does no more with it.
+        if asked.fields.contains_key(super::functions::FIELD) {
+            super::chat_work::go_on(&api, &project);
         }
         Ok(Json(patched))
     }).await

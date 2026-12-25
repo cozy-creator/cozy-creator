@@ -52,6 +52,36 @@ fn source_bundle_excludes_direnv_credentials_and_keeps_project_resources() {
 }
 
 #[test]
+fn source_bundle_leaves_out_projects_and_their_storage() {
+    let package = tempfile::tempdir().unwrap();
+    let write = |name: &str| {
+        let path = package.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "contents\n").unwrap();
+    };
+    for name in ["manifest.json", "examples/prompt.txt", "examples/film/clip.mp4", "examples/film/shots/a.txt",
+        "film/project.vault.keys.json", "film/notes.txt", "film-unencrypted-copy/project.db", "film-unencrypted-copy/clip.mp4",
+        "stopped/.vault-transition.json", "stopped/clip.mp4"] { write(name); }
+    let sent = || {
+        let mut left = Vec::new();
+        (source_files(package.path(), &mut left).unwrap(), left)
+    };
+    assert!(sent().0.contains(&"examples/film/clip.mp4".into()), "an ordinary folder");
+    write("examples/film/project.db");
+    let (files, left) = sent();
+    assert_eq!(files, [std::path::PathBuf::from("examples/prompt.txt"), "manifest.json".into()]);
+    for name in ["examples/film", "film", "film-unencrypted-copy", "stopped"] {
+        assert!(left.contains(&format!("{name} (a Cozy project)")), "{left:?}");
+    }
+
+    // A package that is a project's folder is still its source, without the project's storage.
+    for name in ["project.db", ".vault-transition.json", ".vault-transition.verify.json", ".vault-kept.json"] { write(name); }
+    let (files, left) = sent();
+    assert_eq!(files, [std::path::PathBuf::from("examples/prompt.txt"), "manifest.json".into()]);
+    assert!(left.contains(&".vault-kept.json (project storage)".into()), "{left:?}");
+}
+
+#[test]
 fn retired_run_options_remain_readable_without_being_serialized() {
     let request: api::calcifer::RunRequest = serde_json::from_value(serde_json::json!({
         "target": "example/generate", "no_memo": true,
