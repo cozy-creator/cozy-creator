@@ -2605,15 +2605,6 @@ mod tests {
         assert!(matches!(err_d, CheckError::InvalidScheduleOpt { .. }), "got {err_d:?}");
     }
 
-    /// Regression test for RTX 4090 uncapped vs 6 GiB cap MiniMax-H3 `SSIM 0.889` parity bug:
-    /// 1. `required_quant_act_scratch_bytes` must NOT inflate for single-consumer non-prologue
-    ///    `gemm_int8_mma` linears (e.g. `to_out.0` `[S, 7168]`) that use their own arena workspace.
-    /// 2. Across `FullResident`, tight `PartialResidentPin` (RTX 4090 24 GiB boundary), tight
-    ///    `FullResident` boundary, and tight `FullDoubleBuffered` (6 GiB boundary), the planner
-    ///    must reserve `QuantActScratch` rather than greedily pinning 1 extra block at the cost of
-    ///    silently dropping Pass B (`fused_mod_quant`) and introducing BF16 truncation drift.
-    /// 3. Extreme floor caps where even `FullDoubleBuffered + QuantActScratch` cannot fit must
-    ///    still succeed without inflating `min_floor_bytes`.
     #[test]
     fn query_and_key_norms_with_a_weight_for_each_head_stay_out_of_the_attention() {
         use crate::author::net::{MemoryWeightResolver, Net};
@@ -2654,10 +2645,20 @@ mod tests {
             let (graph, mut by_head) = one_token(for_q, for_k);
             assert_eq!(merged(&by_head), 0);
             by_head.segment_opts = shared.segment_opts.clone();
-            assert!(matches!(verify_schedule(&graph, &by_head), Err(CheckError::InvalidScheduleOpt { .. })));
+            let refused = verify_schedule(&graph, &by_head).unwrap_err().to_string();
+            assert!(refused.contains("parallel QK op kinds or ordering violated"), "{refused}");
         }
     }
 
+    /// Regression test for RTX 4090 uncapped vs 6 GiB cap MiniMax-H3 `SSIM 0.889` parity bug:
+    /// 1. `required_quant_act_scratch_bytes` must NOT inflate for single-consumer non-prologue
+    ///    `gemm_int8_mma` linears (e.g. `to_out.0` `[S, 7168]`) that use their own arena workspace.
+    /// 2. Across `FullResident`, tight `PartialResidentPin` (RTX 4090 24 GiB boundary), tight
+    ///    `FullResident` boundary, and tight `FullDoubleBuffered` (6 GiB boundary), the planner
+    ///    must reserve `QuantActScratch` rather than greedily pinning 1 extra block at the cost of
+    ///    silently dropping Pass B (`fused_mod_quant`) and introducing BF16 truncation drift.
+    /// 3. Extreme floor caps where even `FullDoubleBuffered + QuantActScratch` cannot fit must
+    ///    still succeed without inflating `min_floor_bytes`.
     #[test]
     fn partial_resident_pin_reserves_quant_act_scratch_and_preserves_pass_b_across_caps() {
         const MIB: u64 = 1024 * 1024;
