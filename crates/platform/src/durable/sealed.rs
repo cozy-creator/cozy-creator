@@ -476,9 +476,7 @@ pub(super) fn settle(log: &Log, path: &Path) -> io::Result<bool> {
                 }
             });
         if !taken {
-            return Err(io::Error::other(
-                "the disk refused a write, and another program has the database",
-            ));
+            return Err(io::Error::other("another program has the database"));
         }
         let done = match index(file) {
             // All is in the database.
@@ -487,9 +485,7 @@ pub(super) fn settle(log: &Log, path: &Path) -> io::Result<bool> {
                 said(flushed).map_err(io::Error::other)
             }
             Some(index) => log.again(&index, alone),
-            None => Err(io::Error::other(
-                "the disk refused a write, and the log's index can't be read",
-            )),
+            None => Err(io::Error::other("the log's index can't be read")),
         };
         lock(file, which, 1, ffi::SQLITE_SHM_UNLOCK | how);
         drop(turn);
