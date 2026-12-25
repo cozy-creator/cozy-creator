@@ -296,7 +296,7 @@ impl Service {
     }
     pub(crate) fn configure_store_writer(&self, writer: crate::storage::SharedStoreWriter) {
         writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .add_staging_dir(self.engine.run_data_root().join("staging"));
+            .add_staging_dir(self.engine.run_data_root().join(if self.engine.sealed_vault().is_some() { "runs" } else { "staging" }));
         if let Some(pool) = self.pool() { pool.set_store_writer(writer.clone()); }
         *self.store_writer.lock().unwrap() = Some(writer);
     }
