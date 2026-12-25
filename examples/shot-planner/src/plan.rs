@@ -675,6 +675,7 @@ pub(crate) fn compose_shot_prompt(
     visible: &[(&BoundRole, String)],
     global_edit: Option<&str>,
     scene: Option<&str>,
+    generate_audio: bool,
 ) -> String {
     let mut sentences = Vec::new();
 
@@ -719,15 +720,21 @@ pub(crate) fn compose_shot_prompt(
     }
 
     if global_edit.is_some() {
-        sentences.push(
+        sentences.push(if generate_audio {
             "Apply the global edit across the shot while preserving the original camera motion, staging, unaltered subjects, and audio unless requested otherwise."
-                .to_owned(),
-        );
+                .to_owned()
+        } else {
+            "Apply the global edit across the shot while preserving the original camera motion, staging, and unaltered subjects."
+                .to_owned()
+        });
     } else {
-        sentences.push(
+        sentences.push(if generate_audio {
             "Keep the original camera, framing, lighting, background, other people, and audio unchanged."
-                .to_owned(),
-        );
+                .to_owned()
+        } else {
+            "Keep the original camera, framing, lighting, background, and other people unchanged."
+                .to_owned()
+        });
     }
 
     sentences.join(" ")
@@ -1364,6 +1371,7 @@ fn evaluate_shot(
         &visible,
         brief.global_edit.as_deref(),
         scene_opt.as_deref(),
+        options.h3.include_generated_audio_reuse(),
     );
     let h3_prompt = compose_direct_h3_prompt(
         &visible,

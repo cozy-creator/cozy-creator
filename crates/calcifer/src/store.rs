@@ -1564,6 +1564,18 @@ pub(crate) trait RunJournal {
         })
     }
 
+    /// Sends run `id` to this computer's machine again, as its project's folder was moved from under it there. Past its last attempt it
+    /// fails, saying so. Nothing of one canceled, or that machine never had.
+    fn folder_moved(&self, id: &str) -> Result<Vec<Event>> {
+        const WHY: &str = "its project's folder was moved while it ran";
+        self.journal_write(|tx| {
+            let Some(row) = run_in(tx, id)?.filter(|row| row.state == State::Accepted && !row.cancel_requested) else { return Ok(vec![]) };
+            if row.attempt < ATTEMPTS { return again(tx, &row, false, &format!("stopped, as {WHY}: sent again"), WHY); }
+            let message = format!("{WHY}, and this was its last attempt ({ATTEMPTS} of {ATTEMPTS}). Leave the folder where it is and run it again.");
+            end(tx, id, Status::Failed, Some(Reason { code: api::calcifer::MACHINE_LOST.into(), message, ..Default::default() }))
+        })
+    }
+
     /// Points the unsettled run `id`, recorded under `from`, at `to`: its machine's name now (cl-1089, `Calcifer::machine_now`).
     fn repoint(&self, id: &str, from: &str, to: &str) -> Result<Vec<Event>> {
         self.journal_write(|tx| {

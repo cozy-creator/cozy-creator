@@ -1167,7 +1167,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         &crate::placement::Work::named(ask.project.as_deref(), &ask.on),
     )?;
     let set = candidates.machines;
-    let placement_warnings = candidates.warnings;
+    let (encrypted, placement_warnings) = (candidates.encrypted, candidates.warnings);
     let mut on = set.first().cloned().unwrap_or_else(|| default_on(api));
     validate_provisioning_gpus(&on, ask.gpus, ask.warm.is_some())?;
     // A machine on an older minor this computer may move is updated first, which the client follows, then asks again (cl-1069). Before
@@ -1310,7 +1310,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let one = purpose == For::Run && matches!(on, On::Machine(_));
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
-            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, count, !estimates, &preferred_machines).await;
+            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), count, !estimates, &preferred_machines).await;
             named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
@@ -1319,7 +1319,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             // None of them can run it (no room for its weights; no GPU, and nothing measured says it runs without one;
             // or fewer GPUs in service than explicitly asked): refused before anything downloads, with the rental its asker may choose instead.
             if let Err(e) = &chosen
-                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | api::estimate::INSUFFICIENT_GPUS)
+                && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
                 && !estimates
                 && !named_gpuless
             {
@@ -1368,7 +1368,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         && !ask.recipes
         && (!ask.plain || ask.rewriter.is_some())
         && !interface.runs_recipes(callable)
-        && (::api::builtins::find(package).is_some() || interface.prompt_guide.is_some() || ask.rewriter.is_some())
+        && (ask.rewriter.is_some() || crate::enhance::rewrites(package, interface, callable))
         && let Some(field) = crate::project::binder::primary_prompt_field(callable)
         && let Some(canonical) = bound.as_ref().and_then(|payload| crate::enhance::compile_bound_prompt(callable, payload))
     {
@@ -2460,11 +2460,108 @@ pub(crate) mod tests {
                     false => (Some(REWRITTEN), Some("a cat")),
                     true => (Some("a cat"), None),
                 });
-                assert!(api.calcifer.prompt(&sent.id).unwrap().unwritten.is_none());
+                assert!(api.calcifer.prompt(&sent).unwrap().unwritten.is_none());
                 let log = serde_json::to_string(&store.events_after(&run, 0).unwrap()).unwrap();
                 assert!(log.contains(if fails { "It wrote nothing." } else { "Prompt enhanced by" }), "{log}");
                 api.down().await.unwrap();
             }
+        });
+    }
+
+    /// `Target::rewrites` is what a run does that says nothing of a rewriter, for each function of Cozy's own that a prompt alone runs.
+    #[test]
+    fn a_target_says_whether_a_run_of_it_is_rewritten() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            api.calcifer.maintenance_store().put_machine(&rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting)).unwrap();
+            let on = super::On::Machine("rental".into());
+            let (mut rewritten, mut typed) = (vec![], vec![]);
+            for package in ::api::builtins::all() {
+                for function in package.interface().public() {
+                    let target = format!("{}/{function}", package.package);
+                    let ask = RunRequest {
+                        target: target.clone(), on: vec![on.clone()], project: Some(id.clone()),
+                        input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
+                    };
+                    let Ok(super::Prepared::Run { unwritten, .. }) = super::prepare(&api, &target, &ask, super::For::Run).await else { continue };
+                    let said = super::target::describe(&api, "", &target, None, None, &on).await.expect(&target);
+                    assert_eq!(said.rewrites, unwritten.is_some(), "{target}");
+                    if said.rewrites { rewritten.push(target) } else { typed.push(target) }
+                }
+            }
+            for (of, target) in [(&rewritten, "_/flux.3-klein/image"), (&rewritten, "_/minimax-h3-image/generate"), (&typed, "_/qwen4/ask"), (&typed, "_/prompt-enhancer/enhance")] {
+                assert!(of.iter().any(|name| name == target), "{target}: {rewritten:?}, {typed:?}");
+            }
+            // Another's package is rewritten if it brings a prompt guide.
+            let mut other = ::api::builtins::find("flux.3-klein").unwrap().interface();
+            let image = other.callables.iter().find(|c| c.name == "image").unwrap().clone();
+            for guide in [None, Some("Name the subject first.".to_owned())] {
+                other.prompt_guide = guide;
+                assert_eq!(crate::enhance::rewrites("acme/klein", &other, &image), other.prompt_guide.is_some());
+            }
+            api.down().await.unwrap();
+        });
+    }
+
+    /// An answer comes though its run's end was among the events its reader fell behind, and nothing else has the project open: for a question
+    /// Cozy asks itself and at the Responses endpoint, also if the project was moved meanwhile. If the run was deleted, it ends too.
+    #[test]
+    fn an_answer_comes_though_its_runs_end_was_missed() {
+        use axum::{body::Bytes, extract::{Path, State}, response::IntoResponse as _};
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
+            up_with(&api, rented(dir.path(), "rental", ::api::calcifer::MachineState::Ready), crate::compute_machine::tests::FakeMachine::serving);
+            api.machines.watch(&api.calcifer.maintenance_store().machine("rental").unwrap().unwrap());
+            let keep = reqwest::Client::new().put(format!("{base}/v1/projects/{id}/machines")).header("idempotency-key", "kept").json(&serde_json::json!({"machines": ["rental"]}));
+            assert!(keep.send().await.unwrap().status().is_success());
+            let mut film = dir.path().join("film");
+            for (asks_itself, meanwhile) in [(true, ""), (true, "deleted"), (true, "moved"), (false, ""), (false, "deleted"), (false, "moved")] {
+                let (asking, project, on) = (api.clone(), id.clone(), vec![super::On::Machine("rental".into())]);
+                let mut answer = Box::pin(async move {
+                    if asks_itself {
+                        let backend = crate::vlm::VlmBackend::CalciferRun { api: asking, project_id: Some(project), on, hub: String::new(), agreed: None, target: "qwen4/ask".into(), checkpoint: crate::vlm::default_qwen4_checkpoint().into(), loras: vec![] };
+                        let question = crate::vlm::ChatRequest {
+                            system: String::new(), user: "a cat".into(), plain: true, images: vec![], max_edge: None, max_tokens: 64, temperature: 0.0, top_p: None, top_k: None, presence_penalty: None,
+                            thinking: false, stop: vec![], priority: ::api::machine::RequestPriority::Interactive, allow_rent: false, cancel: None,
+                        };
+                        return format!("{:?}", crate::vlm::complete_chat_with_execution(&backend, question).await);
+                    }
+                    let body = Bytes::from(serde_json::json!({"model": "qwen3/write", "input": "a cat"}).to_string());
+                    let reply = crate::responses::create(State(asking), Path(project), Ok(body)).await.into_response();
+                    String::from_utf8(axum::body::to_bytes(reply.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap()
+                });
+                let run = tokio::select! {
+                    said = &mut answer => panic!("answered before its run ended: {said}"),
+                    run = run_that(&api, &id, "is asked", |row| row.state == crate::store::State::Accepted) => run,
+                };
+                // Not asked for its next event from here on.
+                if meanwhile == "moved" {
+                    let next = film.with_file_name(format!("moved_{asks_itself}"));
+                    std::fs::rename(&film, &next).unwrap();
+                    assert_eq!(api.projects.store(&api, next.to_str().unwrap()).await.unwrap().project_id(), id);
+                    film = next;
+                }
+                api.calcifer.ended_here(&run.id, Ok(serde_json::json!({"text": REWRITTEN})));
+                while crate::lock(&api.calcifer.run_owners).contains_key(run.id.as_str()) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let deleted = meanwhile == "deleted";
+                if deleted {
+                    let records = rusqlite::Connection::open(film.join("project.db")).unwrap();
+                    assert_eq!(records.execute("DELETE FROM runs WHERE id = ?1", [run.id.as_str()]).unwrap(), 1);
+                }
+                let other = ::api::ids::RunId::mint([0; 12]);
+                for _ in 0..5000 {
+                    let _ = api.calcifer.events.send((other.clone(), ::api::calcifer::Event::Waiting { reason: String::new(), gpus: None }));
+                }
+                api.projects.close_lingering(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                let said = tokio::time::timeout(std::time::Duration::from_secs(20), answer).await.expect("it waits for an end that came");
+                assert!(said.contains(if deleted { "run_not_found" } else { REWRITTEN }), "{meanwhile}: {said}");
+                assert!(deleted || !asks_itself || said.contains("rental"), "where it ran, {meanwhile}: {said}");
+            }
+            api.down().await.unwrap();
         });
     }
 
@@ -2535,7 +2632,7 @@ pub(crate) mod tests {
                 if kept.len() == 1 {
                     let left = run_that(&api, &id, "left the rental", |row| row.id == run && row.machine.is_none()).await;
                     assert_eq!((left.state, sent_prompt(&left)), (State::Queued, "a cat".into()));
-                    assert!(api.calcifer.prompt(&run).unwrap().unwritten.is_some());
+                    assert!(api.calcifer.prompt(&left).unwrap().unwritten.is_some());
                     // Long enough for it to go there again and again, as it once did.
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     second();
@@ -2588,7 +2685,7 @@ pub(crate) mod tests {
             let retried = post(format!("{runs}/{}/retry", sent.id), serde_json::json!({})).await;
             let again = run_that(&api, &id, "is sent again", |row| retried["run"]["id"] == row.id.as_str() && row.state == crate::store::State::Accepted).await;
             assert_eq!(sent_prompt(&again), REWRITTEN);
-            assert_eq!(serde_json::json!(api.calcifer.prompt(&again.id).unwrap().asked), serde_json::json!({"typed": {"prompt": "a cat"}}));
+            assert_eq!(serde_json::json!(api.calcifer.prompt(&again).unwrap().asked), serde_json::json!({"typed": {"prompt": "a cat"}}));
             api.down().await.unwrap();
         });
     }
@@ -2607,7 +2704,7 @@ pub(crate) mod tests {
             let run = super::request(&api, "cat", ask).await.unwrap().run.id;
             let sent = run_that(&api, &id, "is sent", |row| row.id == run && row.state == crate::store::State::Accepted).await;
             assert_eq!(sent_prompt(&sent), "a cat");
-            assert_eq!(serde_json::json!(api.calcifer.prompt(&run).unwrap().asked), serde_json::json!({"rewriter": "off"}));
+            assert_eq!(serde_json::json!(api.calcifer.prompt(&sent).unwrap().asked), serde_json::json!({"rewriter": "off"}));
             api.down().await.unwrap();
         });
     }

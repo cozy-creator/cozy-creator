@@ -80,7 +80,8 @@ impl Runs {
         };
         let signer = actor_id(actor);
         if let Some(scope) = crate::sealed_vault::current_scope() {
-            if vault.is_scope_accessible(&scope, &signer) {
+            if let Some(used) = vault.enter(&scope, &signer) {
+                crate::sealed_vault::hold(used);
                 return Ok(Some(scope));
             }
             let mut err = Error::conflict(
@@ -96,7 +97,10 @@ impl Runs {
         let private = crate::private_io::current();
         let stored = crate::journal::stored_id(private.as_ref(), request_id);
         if let Some(scope) = vault.scope_for_run(&stored, &signer, actor.owner) {
-            return Ok(Some(scope));
+            if let Some(used) = vault.enter(&scope, &signer) {
+                crate::sealed_vault::hold(used);
+                return Ok(Some(scope));
+            }
         }
         if vault.has_inaccessible_scope(&signer) {
             return Err(Error::conflict(
@@ -778,10 +782,8 @@ impl Runs {
             body["error_code"] = json!(error_code);
         }
         // Observation only: the failed attempt's bundle, written before the run settled.
-        if let Some((_, bundle)) = self.service.engine.triage(&record.id).map_err(problem)? {
-            if let Some(detail) = crate::triage::detail(&bundle) {
-                body["failure_detail"] = json!(detail);
-            }
+        if let Some(detail) = self.service.engine.failure_detail(&record.id).map_err(problem)? {
+            body["failure_detail"] = json!(detail);
         }
         if !output_entries.is_empty() {
             body["output_manifest"] = json!({"outputs":output_entries});
@@ -1091,7 +1093,6 @@ impl Runs {
                 Err(error) => {
                     tracing::warn!(
                         installation = %installed.alias,
-                        package = %installed.package,
                         %error,
                         "skipping environment with undecodable cached interface"
                     );
@@ -1835,6 +1836,7 @@ impl Runs {
                         .and_then(|w| u32::try_from(w).ok())
                 });
                 outcome.measurements = measured.and_then(raw);
+                outcome.priority = Some(self.service.engine.priority(&record));
                 // Its own time running its callable, every attempt summed (0: unknown).
                 outcome.execution_ms = record.executed_ms;
                 let memo = record.memo;

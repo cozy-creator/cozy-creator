@@ -137,7 +137,13 @@ export function isFieldRelevant(field: ToolField, fields: readonly ToolField[], 
     const mentions = promptMentions(fields, values)
     const hasRefs = mentions.length > 0 || hasNonEmptyValue(values.image)
     const hasEditRef = mentions.some((m) => mentionRoleOf(m).kind === "edit")
-    if (!matchesVisibleWhen(field.visible_when, { hasImageRefs: hasRefs, hasEditRef, hasRefs, values })) {
+    const effectiveValues: Record<string, unknown> = { ...values }
+    for (const candidate of fields) {
+      if (effectiveValues[candidate.field] == null && candidate.default !== undefined) {
+        effectiveValues[candidate.field] = candidate.default
+      }
+    }
+    if (!matchesVisibleWhen(field.visible_when, { hasImageRefs: hasRefs, hasEditRef, hasRefs, values: effectiveValues })) {
       return hasExplicitNonDefault(field, values)
     }
   }

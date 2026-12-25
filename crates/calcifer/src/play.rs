@@ -81,6 +81,7 @@ pub(crate) async fn play(
     let expires_s = lifetime(&ask.expires)?;
     let row = find_scoped(&api, path.project(), path.key()).await?;
     // A link plays from the machine to whoever holds it: never an encrypted project's output, which only its owner reads (cl-1066).
+    // A machine doesn't count a stream to a player (the engine's `cozy1`) as use of its project either.
     if row.project_root.as_deref().is_some_and(crate::project::vault::encrypted) {
         return Err(Refusal(Error::new(Kind::Forbidden, "project_play_encrypted", "An encrypted project's results play only in the project, not by a link.")));
     }

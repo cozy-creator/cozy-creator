@@ -66,8 +66,8 @@ pub(crate) fn resolve_field_type(field: &InputFieldSpec) -> Result<TypeExpr, Str
 
 fn resolve_rust_field_type(field: &InputFieldSpec) -> TypeExpr {
     for c in field.constraints {
-        match *c {
-            FieldConstraint::ChoicesStr(choices) if matches!(field.ty, FieldType::String) => {
+        match (*c, field.ty) {
+            (FieldConstraint::ChoicesStr(choices), FieldType::String) => {
                 return TypeExpr::Literal(
                     choices
                         .iter()
@@ -75,10 +75,25 @@ fn resolve_rust_field_type(field: &InputFieldSpec) -> TypeExpr {
                         .collect(),
                 );
             }
-            FieldConstraint::ChoicesI64(choices)
-                if matches!(field.ty, FieldType::I64 | FieldType::U64) =>
+            (FieldConstraint::ChoicesStr(choices), FieldType::List(inner))
+                if matches!(*inner, FieldType::String) =>
             {
+                return TypeExpr::List(Box::new(TypeExpr::Literal(
+                    choices
+                        .iter()
+                        .map(|&s| LiteralVal::Str(s.to_owned()))
+                        .collect(),
+                )));
+            }
+            (FieldConstraint::ChoicesI64(choices), FieldType::I64 | FieldType::U64) => {
                 return TypeExpr::Literal(choices.iter().map(|&n| LiteralVal::Int(n)).collect());
+            }
+            (FieldConstraint::ChoicesI64(choices), FieldType::List(inner))
+                if matches!(*inner, FieldType::I64 | FieldType::U64) =>
+            {
+                return TypeExpr::List(Box::new(TypeExpr::Literal(
+                    choices.iter().map(|&n| LiteralVal::Int(n)).collect(),
+                )));
             }
             _ => {}
         }

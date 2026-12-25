@@ -701,9 +701,7 @@ impl Store {
             let temp = self.root.join("tmp").join(format!("partial-{}", object.sha256));
             let opened = match OpenOptions::new().read(true).write(true).create_new(true).open(&temp) {
                 Ok(file) => Ok((file, false)),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    OpenOptions::new().read(true).write(true).open(&temp).map(|file| (file, true))
-                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => reopen(&temp).map(|file| (file, true)),
                 Err(error) => Err(error),
             };
             let (file, found) = match opened {
@@ -1393,6 +1391,20 @@ impl Drop for Partial {
     }
 }
 
+/// A cut fetch's file, to go on with. `prepare_commit` protects a whole one before `install` names it: a kill in between leaves it
+/// read-only (tfs-330).
+fn reopen(temp: &Path) -> io::Result<File> {
+    let open = || OpenOptions::new().read(true).write(true).open(temp);
+    let opened = open();
+    #[cfg(unix)]
+    if matches!(&opened, Err(error) if error.kind() == io::ErrorKind::PermissionDenied) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(temp, fs::Permissions::from_mode(0o600))?;
+        return open();
+    }
+    opened
+}
+
 /// Where a partial records the stretches it holds.
 pub(super) fn journal_path(temp: &Path) -> PathBuf {
     let mut name = temp.as_os_str().to_owned();
@@ -1821,6 +1833,36 @@ mod tests {
         assert!(p_bad.commit().is_err());
         assert!(!bad_path.exists());
         assert!(!bad_jpath.exists());
+    }
+
+    /// Killed after `prepare_commit` protected the file: with its journal still there, and with it just removed. The next process
+    /// finishes both, the first without fetching a byte again.
+    #[cfg(unix)]
+    #[test]
+    fn a_whole_partial_left_read_only_by_a_kill_is_finished_by_the_next_process() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (journaled, bare) = (&b"protected, its journal still there"[..], &b"protected, its journal gone"[..]);
+        let path = |store: &Store, data: &[u8]| store.root().join("tmp").join(format!("partial-{}", ObjectRef::of(data).sha256));
+        {
+            let (_w, store) = test_store(dir.path());
+            for data in [journaled, bare] {
+                store.partial(&ObjectRef::of(data)).unwrap().writer().write_at(0, data).unwrap();
+                fs::set_permissions(path(&store, data), fs::Permissions::from_mode(0o444)).unwrap();
+            }
+            fs::remove_file(journal_path(&path(&store, bare))).unwrap();
+        }
+        let (_w, store) = test_store(dir.path());
+        assert!(path(&store, journaled).exists() && !path(&store, bare).exists(), "the start keeps what can go on, and only that");
+        for (data, held) in [(journaled, vec![(0, journaled.len() as u64)]), (bare, vec![])] {
+            let partial = store.partial(&ObjectRef::of(data)).unwrap();
+            assert_eq!(partial.held(), held);
+            if held.is_empty() {
+                partial.writer().write_at(0, data).unwrap();
+            }
+            partial.commit().unwrap();
+            assert_eq!(store.read(&ObjectRef::of(data)).unwrap(), data);
+        }
     }
 
     /// The disk's refusal is told to one writer, once: after it the bytes still read whole, and a flush succeeds.

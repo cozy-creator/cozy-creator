@@ -1580,8 +1580,9 @@ fn h3_ref2va_step_predict<'g>(
 ) -> AuthorResult<Vec<Option<Value<'g>>>> {
     let (st_v, pz, c, s) = cond;
     let regime = (st.regime() as usize).min(1);
+    let has_audio_stream = xs.len() > 1;
     let update_video = st.stream_active(0);
-    let update_audio = st.stream_active(1);
+    let update_audio = has_audio_stream && st.stream_active(1);
     let adaln_step = st.tensor("adaln")?;
     let norm_out_step = st.tensor("norm_out")?;
     let pdd_v = (has_pdd_heads && target_v_len > 0 && update_video)
@@ -1615,7 +1616,7 @@ fn h3_ref2va_step_predict<'g>(
         cfg,
         &spec,
         xs[0],
-        Some(xs[1]),
+        has_audio_stream.then(|| xs[1]),
         st_v,
         pz,
         adaln_step,
@@ -1625,7 +1626,11 @@ fn h3_ref2va_step_predict<'g>(
         pdd_v,
         pdd_a,
     )?;
-    Ok(vec![v_pred, a_pred])
+    if has_audio_stream {
+        Ok(vec![v_pred, a_pred])
+    } else {
+        Ok(vec![v_pred])
+    }
 }
 
 /// Execute complete MiniMax-H3 audio+video denoising (`FL2VA`, `Ref2VA`, `PDD-8 Turbo`,
@@ -2380,12 +2385,20 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     let target_v_len = stage.video_shard.local_row_count;
     let target_a_len = stage.audio_shard.local_row_count;
 
-    let local_v_init = stage
-        .video_shard
-        .gather_local_rows_f32(&cur_target_video, v_dim);
-    let local_a_init = stage
-        .audio_shard
-        .gather_local_rows_f32(&cur_target_audio, a_dim);
+    let local_v_init = if target_v_len > 0 {
+        stage
+            .video_shard
+            .gather_local_rows_f32(&cur_target_video, v_dim)
+    } else {
+        vec![0.0_f32; v_dim]
+    };
+    let local_a_init = if target_a_len > 0 {
+        stage
+            .audio_shard
+            .gather_local_rows_f32(&cur_target_audio, a_dim)
+    } else {
+        vec![0.0_f32; a_dim]
+    };
     let init_v = req
         .import(HostTensor::from_f32(
             &local_v_init,
@@ -2513,15 +2526,21 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
         regimes.push(regime as u32);
     }
 
+    let has_audio_stream = total_a_rows > 0;
     let video_sched = StreamUpdateSchedule::from_dataward_euler(
         &schedule.video.sigmas[step_lo..=step_hi],
         &schedule.video.timesteps[step_lo..step_hi],
     )?;
-    let audio_sched = StreamUpdateSchedule::from_dataward_euler(
-        &schedule.audio.sigmas[step_lo..=step_hi],
-        &schedule.audio.timesteps[step_lo..step_hi],
-    )?;
-    let mut sampler = MultiStreamSampler::new(vec![video_sched, audio_sched])?
+    let streams = if has_audio_stream {
+        let audio_sched = StreamUpdateSchedule::from_dataward_euler(
+            &schedule.audio.sigmas[step_lo..=step_hi],
+            &schedule.audio.timesteps[step_lo..step_hi],
+        )?;
+        vec![video_sched, audio_sched]
+    } else {
+        vec![video_sched]
+    };
+    let mut sampler = MultiStreamSampler::new(streams)?
         .with_step_regimes(regimes)?
         .with_step_window(step_lo, num_steps)?
         .with_progress_stage(report_steps.then_some("denoising"))
@@ -2530,31 +2549,34 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
 
     let has_pdd_heads = pdd8_heads.is_some();
     if let Some(heads) = pdd8_heads {
-        let (mut vws, mut vbs, mut aws, mut abs) = (
-            Vec::with_capacity(run_steps),
-            Vec::with_capacity(run_steps),
-            Vec::with_capacity(run_steps),
-            Vec::with_capacity(run_steps),
-        );
+        let mut vws = Vec::with_capacity(run_steps);
+        let mut vbs = Vec::with_capacity(run_steps);
+        let mut aws = Vec::with_capacity(if has_audio_stream { run_steps } else { 0 });
+        let mut abs = Vec::with_capacity(if has_audio_stream { run_steps } else { 0 });
         for s_idx in step_lo..step_hi {
             let (vw, vb) = heads
                 .video
                 .head_params(s_idx)
                 .map_err(|e| invalid_op("h3_pdd_heads", e))?;
-            let (aw, ab) = heads
-                .audio
-                .head_params(s_idx)
-                .map_err(|e| invalid_op("h3_pdd_heads", e))?;
             vws.push(HostTensor::from_f32(vw, vec![v_dim, h])?);
             vbs.push(HostTensor::from_f32(vb, vec![v_dim])?);
-            aws.push(HostTensor::from_f32(aw, vec![a_dim, h])?);
-            abs.push(HostTensor::from_f32(ab, vec![a_dim])?);
+            if has_audio_stream {
+                let (aw, ab) = heads
+                    .audio
+                    .head_params(s_idx)
+                    .map_err(|e| invalid_op("h3_pdd_heads", e))?;
+                aws.push(HostTensor::from_f32(aw, vec![a_dim, h])?);
+                abs.push(HostTensor::from_f32(ab, vec![a_dim])?);
+            }
         }
         sampler = sampler
             .with_tensor_table("pdd_vw", vws)?
-            .with_tensor_table("pdd_vb", vbs)?
-            .with_tensor_table("pdd_aw", aws)?
-            .with_tensor_table("pdd_ab", abs)?;
+            .with_tensor_table("pdd_vb", vbs)?;
+        if has_audio_stream {
+            sampler = sampler
+                .with_tensor_table("pdd_aw", aws)?
+                .with_tensor_table("pdd_ab", abs)?;
+        }
     }
 
     // 3. Execute on-device denoising strictly via `Request::sample_streams`
@@ -2573,10 +2595,15 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
 
     let t_run = Instant::now();
     let cond = (static_dev.as_ref(), pad_dev.as_ref(), &cos_dev, &sin_dev);
+    let init_streams = if has_audio_stream {
+        vec![init_v, init_a]
+    } else {
+        vec![init_v]
+    };
     let (finals, paused_info) = if resumable {
         match req
             .sample_streams_resumable(
-                vec![init_v, init_a],
+                init_streams,
                 &sampler,
                 &cond,
                 |ops, xs, st, c| {
@@ -2614,7 +2641,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
         }
     } else {
         let ts = req
-            .sample_streams(vec![init_v, init_a], &sampler, &cond, |ops, xs, st, c| {
+            .sample_streams(init_streams, &sampler, &cond, |ops, xs, st, c| {
                 h3_ref2va_step_predict(
                     ops,
                     cfg,
@@ -2646,7 +2673,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     } else {
         Vec::new()
     };
-    let local_a_out = if target_a_len > 0 {
+    let local_a_out = if has_audio_stream && target_a_len > 0 {
         req.readback(&finals[1]).await?.to_f32()?
     } else {
         Vec::new()
@@ -2667,10 +2694,11 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     {
         cur_target_video = gathered_v;
     }
-    if let Some(gathered_a) =
-        stage
-            .audio_shard
-            .gather_all_f32(req, &local_a_out, total_a_rows, a_dim)?
+    if has_audio_stream
+        && let Some(gathered_a) =
+            stage
+                .audio_shard
+                .gather_all_f32(req, &local_a_out, total_a_rows, a_dim)?
     {
         cur_target_audio = gathered_a;
     }

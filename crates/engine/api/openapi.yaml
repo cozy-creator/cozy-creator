@@ -576,11 +576,13 @@ paths:
     parameters:
       - {name: scope, in: path, required: true, description: '`project:<opaque_id>` or `scratch:<opaque_id>`', schema: {type: string}}
     post:
-      summary: Locks an encrypted worker vault scope, flushing `journal.czvb1`, dropping SQLite, and zeroizing RAM keys.
+      summary: >-
+        The caller has an encrypted worker vault scope open no more. With nobody else who uses it, it's locked, now or when what
+        goes on in it is over: flushes `journal.czvb1`, drops SQLite and zeroizes RAM keys.
       operationId: lock_vault_scope
       responses:
         '200':
-          description: Vault scope locked
+          description: Left; `locked` says whether the scope is locked now
           content: {application/json: {schema: {type: object}}}
         '400':
           description: '`invalid_project_scope`'
@@ -589,7 +591,7 @@ paths:
           description: '`vault_scope_not_found`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '409':
-          description: '`vault_not_sealed` or `vault_scope_busy`'
+          description: '`vault_not_sealed`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/runs/{id}/events:
     get:
@@ -1445,6 +1447,10 @@ components:
             identity). Empty from a machine that predates it.
         memoized: {type: boolean, description: 'Answered from a result this machine held: nothing ran.'}
         outputs: {type: array, items: {$ref: '#/components/schemas/Product'}}
+        priority:
+          type: string
+          enum: [speculative, background, interactive]
+          description: 'The priority it was scheduled at, whatever it asked for. Absent from a machine that predates it.'
         reason: {oneOf: [{$ref: '#/components/schemas/Reason'}, {type: 'null'}]}
         result:
           description: The result, canonical JSON, assets as digests.
@@ -1948,6 +1954,7 @@ components:
         drive_bytes_per_s: {type: number, description: "What its downloads read off its datacenter's NFS drive, bytes a second, once 1 GiB came; 0 before; absent: it has no drive (cl-1282)."}
         serving_gpus: {type: integer, format: int32, minimum: 0, description: The most GPUs side by side in service.}
         nvlink: {type: boolean, description: Its GPUs talk over NVLink.}
+        files_memory_bytes: {type: integer, description: "The most room one run of an encrypted project may take for its files, on a machine that keeps them only in memory."}
         ahead:
           type: array
           items: {$ref: '#/components/schemas/RunState'}

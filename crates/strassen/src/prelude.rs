@@ -194,7 +194,8 @@
 #![forbid(unsafe_code)]
 
 pub use cozy_inputs_derive::{
-    Bindings, StrassenModelInputs as ModelInputs, WireSchema, entrypoint,
+    Bindings, StrassenModelChoice as ModelChoice, StrassenModelInputs as ModelInputs, WireSchema,
+    entrypoint,
 };
 
 pub use crate::author::child::{

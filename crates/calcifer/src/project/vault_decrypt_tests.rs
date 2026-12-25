@@ -24,6 +24,8 @@ fn vault_inventory_matches_copied_file_and_byte_totals() {
     fs::write(source.join("files/first"), b"retained").unwrap();
     fs::write(source.join("files/second"), b"media").unwrap();
     fs::write(source.join("empty"), []).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(source.join("files"), std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
     fs::write(source.join("project.db-wal"), [1u8; 100]).unwrap();
     fs::write(source.join("project.db-shm"), [2u8; 100]).unwrap();
     let mut progress = Progress::quiet();
@@ -32,6 +34,7 @@ fn vault_inventory_matches_copied_file_and_byte_totals() {
     assert_eq!(progress.counts(), (0, 3, 0, 13));
     walk_tree(&source, Some(&target), FsPath::new(""), false, false, &mut progress).unwrap();
     assert_eq!(progress.counts(), (3, 3, 13, 13));
+    assert_eq!(fs::metadata(target.join("files")).unwrap().permissions(), fs::metadata(source.join("files")).unwrap().permissions());
     assert!(!target.join("project.db-wal").exists());
     assert!(!target.join("project.db-shm").exists());
     // What the copy must hold is what was read of the original, not what the disk made of it since.
@@ -40,6 +43,8 @@ fn vault_inventory_matches_copied_file_and_byte_totals() {
     fs::write(target.join("files/first"), b"lost for").unwrap();
     save_snapshot(&target, &progress.read).unwrap();
     assert!(!snapshot_holds(&target, true).unwrap());
+    #[cfg(unix)]
+    open_up(temp.path()).unwrap();
 }
 
 #[cfg(unix)]
@@ -1202,15 +1207,29 @@ impl Changing {
         Self { home, record, replacing, made: target.clone(), target }
     }
 
-    fn finish(&self) {
+    fn finish(&self) { self.go().unwrap(); }
+
+    fn go(&self) -> Result<(), Error> {
         let mut ready = Conversion { verified: true, ..self.record.clone() };
         if let Some(plain) = &mut ready.plain { plain.ready = true; }
-        save_conversion(&ready).unwrap();
-        let Some(project) = &self.replacing else { return recover_internal(&ready).unwrap() };
-        switch_storage(&ready).unwrap();
+        save_conversion(&ready)?;
+        let Some(project) = &self.replacing else { return recover_internal(&ready) };
+        switch_storage(&ready)?;
         project.open();
-        finish_conversion(&project.root).unwrap();
+        finish_conversion(&project.root)?;
         project.close();
+        Ok(())
+    }
+
+    /// After a stop: Calcifer starts again, and the project is unlocked if it's encrypted now.
+    fn go_on(&self) {
+        if let Some(project) = &self.replacing { project.close(); }
+        recover_conversion(&self.record.root).unwrap();
+        if let Some(project) = self.replacing.as_ref().filter(|project| receipt_path(&project.root).exists()) {
+            project.open();
+            finish_conversion(&project.root).unwrap();
+            project.close();
+        }
     }
 
     /// Whether `places` together have each of `files`, as it was.
@@ -2540,6 +2559,147 @@ async fn a_project_that_can_t_be_recovered_leaves_the_others_found() {
     }
     assert_eq!(view(&record.root).unwrap_err().code, "vault_verify");
     assert!(record.saved.join(KEYBAG_FILE).is_file() && record.saved.join(BACKING).is_dir());
+}
+
+/// Nothing in a read-only folder can be deleted, nor can the folder be moved. What Cozy deletes goes all the same, and in the project it's
+/// read-only as before.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_only_folder_holds_up_no_storage_change() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let mode = |at: &FsPath| fs::metadata(at).unwrap().permissions().mode() & 0o777;
+    let made = |at: PathBuf| {
+        fs::create_dir_all(&at).unwrap();
+        fs::write(at.join("clip"), CLIP).unwrap();
+        fs::set_permissions(&at, fs::Permissions::from_mode(0o500)).unwrap();
+        at
+    };
+    let still = |at: &FsPath| fs::read(at.join("clip")).is_ok_and(|held| held == CLIP) && mode(at) == 0o500;
+    let outside = made(elsewhere.path().join("finished"));
+    for kind in ["encrypt", "rotate", "decrypt"] {
+        let mut undone = 0;
+        for after in 0.. {
+            let change = Changing::new(kind);
+            let (root, staged, saved) = (&change.record.root, &change.record.staged, &change.record.saved);
+            let was_encrypted = encrypted(root);
+            // In each side, with a link to one that's neither's. In the unencrypted one at its top too.
+            for (side, unencrypted) in [(root, kind == "encrypt"), (staged, kind == "decrypt")] {
+                let deeper = made(if unencrypted { side.clone() } else { side.join(BACKING) }.join("clips/finished"));
+                std::os::unix::fs::symlink(&outside, deeper.with_file_name("link")).unwrap();
+                if unencrypted { made(side.join("finished")); }
+            }
+            let cut = stopped(after, || change.go());
+            if cut { change.go_on(); }
+            assert!(!saved.exists() && !staged.exists() && !receipt_path(root).exists(), "{kind}, step {after}");
+            let holds = if encrypted(root) { root.join(BACKING).join("clips/finished") } else { assert!(still(&root.join("clips/finished"))); root.join("finished") };
+            assert!(still(&holds) && still(&outside), "{kind}, step {after}: {holds:?}");
+            undone += usize::from(cut && encrypted(root) == was_encrypted && kind != "rotate");
+            open_up(&root.join("clips/link")).or_else(|why| if why.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(why) }).unwrap();
+            assert!(still(&outside));
+            // So that the test's own folder can go.
+            open_up(root).unwrap();
+            if !cut { break; }
+        }
+        assert_eq!(undone > 0, kind != "rotate", "{kind}: {undone} undone");
+    }
+    let project = Replacing::unverified(false);
+    project.used();
+    // One in another.
+    let deeper = made(project.record.saved.join("clips/finished/cut"));
+    fs::set_permissions(deeper.parent().unwrap(), fs::Permissions::from_mode(0o500)).unwrap();
+    finish_or_set_aside(&project.root).unwrap();
+    project.take_in();
+    assert!(!project.aside().exists() && project.kept().join("clips/finished/cut/clip").is_file());
+    open_up(elsewhere.path()).unwrap();
+}
+
+/// Nor does it keep a copy shut that was made of the project's folder in the middle of one, the folder's mode copied with it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_made_in_a_storage_change_opens_with_a_read_only_folder_in_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let read_only = |at: &FsPath| for at in [at, up(at)] { fs::set_permissions(at, fs::Permissions::from_mode(0o500)).unwrap(); };
+    for kind in ["encrypt", "rotate", "decrypt"] {
+        for after in 0.. {
+            let mut change = Changing::new(kind);
+            let (root, staged) = (&change.record.root.clone(), &change.record.staged.clone());
+            let of = |side: &FsPath, unencrypted: bool| if unencrypted { side.join("finished/cut") } else { side.join(BACKING).join("clips/finished/cut") };
+            for (side, unencrypted, name, files) in [(root, kind == "encrypt", "clip", &mut change.record.source_files), (staged, kind == "decrypt", "new", &mut change.record.target_files)] {
+                let at = of(side, unencrypted);
+                fs::create_dir_all(&at).unwrap();
+                fs::write(at.join(name), name).unwrap();
+                files.push((at.join(name).strip_prefix(side).unwrap().to_owned(), hash(&at.join(name)).unwrap()));
+                read_only(&at);
+            }
+            save_conversion(&Conversion { ready: false, verified: false, target_files: vec![], ..change.record.clone() }).unwrap();
+            let cut = stopped(after, || change.go());
+            let elsewhere = tempfile::tempdir().unwrap();
+            let copy = platform::durable::canonical(elsewhere.path()).unwrap().join("film");
+            assert!(std::process::Command::new("cp").arg("-a").args([root, &copy]).status().unwrap().success());
+            if kind == "rotate" && receipt_path(&copy).exists() {
+                // It caught both sides' files in one place, as the change moved them.
+                let at = of(&copy, false);
+                open_up(up(&at)).unwrap();
+                fs::create_dir_all(&at).unwrap();
+                for name in ["clip", "new"] { fs::write(at.join(name), name).unwrap(); }
+                read_only(&at);
+            }
+            if let Some(project) = &change.replacing { project.close(); }
+            recover_opening(&copy).unwrap_or_else(|why| panic!("{kind}, step {after}: {}", why.message));
+            let has = ["clip", "new"].map(|name| of(&copy, !encrypted(&copy)).join(name).is_file());
+            assert!(has[0] != has[1], "{kind}, step {after}: {:?}", listing(elsewhere.path()));
+            for at in [root, &copy] { open_up(at).unwrap(); }
+            if !cut { break; }
+        }
+    }
+}
+
+/// Makes the storage change's folder `part` one that can't be deleted: by another writer's mark, or `closed`, which root can delete.
+pub(super) fn undeletable(part: &FsPath, closed: bool) {
+    let at = part.join(if closed { "closed" } else { RUNTIME_DIR });
+    fs::create_dir_all(&at).unwrap();
+    fs::write(at.join("owner"), "someone's").unwrap();
+    #[cfg(unix)]
+    if closed { fs::set_permissions(&at, std::os::unix::fs::PermissionsExt::from_mode(0o300)).unwrap(); }
+}
+
+/// [`undeletable`]'s ways, for who runs this.
+pub(super) fn ways() -> &'static [bool] {
+    #[cfg(unix)]
+    if !rustix::process::geteuid().is_root() { return &[false, true]; }
+    &[false]
+}
+
+/// Once a decryption is through, or an encryption undone, a folder of it that can't be deleted keeps nobody out of the project. It moves
+/// out if it can, encrypted as it is, and the project's status names it for as long as it's there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_s_folder_that_can_t_go_keeps_no_unencrypted_project_shut() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for (kind, &closed) in ["decrypt", "encrypt"].into_iter().flat_map(|kind| ways().iter().map(move |closed| (kind, closed))) {
+        let change = Changing::new(kind);
+        let (root, staged, saved) = (&change.record.root, &change.record.staged, &change.record.saved);
+        undeletable(&if !closed { staged.clone() } else if kind == "encrypt" { staged.join(BACKING) } else { root.join(BACKING) }, closed);
+        if kind == "decrypt" { assert_eq!(change.go().unwrap_err().code, "vault_cleanup_pending"); }
+        recover_conversion(root).unwrap();
+        // As whoever opens it does.
+        let open = || recover_opening(root).and_then(|()| view(root)).unwrap_or_else(|why| panic!("{kind}: {}", why.message));
+        assert_eq!(open(), *root);
+        let beside = root.with_file_name(format!("{}-encrypted-copy", root.file_name().unwrap().to_str().unwrap()));
+        let left = if closed { &beside } else { staged };
+        let names = || kept_copies(root).iter().filter(|said| said.contains(left.to_str().unwrap())).count();
+        assert_eq!((&open(), names(), receipt_path(root).exists(), status(root).state.as_str()), (root, 1, false, "plain"), "{kind}");
+        assert_eq!((beside.exists(), saved.exists(), staged.exists() && holds_files(staged).unwrap()), (closed, false, !closed), "{kind}");
+        #[cfg(unix)]
+        if closed {
+            assert!(beside.join(BACKING).join("closed").exists() && !readable_part(&beside), "{kind}");
+            fs::set_permissions(beside.join(BACKING).join("closed"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        }
+        fs::remove_dir_all(left).unwrap();
+        assert_eq!((&open(), names()), (root, 0), "{kind}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

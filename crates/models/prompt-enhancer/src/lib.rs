@@ -429,22 +429,20 @@ pub mod ops {
             }
         }
 
-        let mode = input.mode.trim().to_ascii_lowercase();
         let has_images = !capped_images.is_empty();
 
         // Owner decision (2026-12-25 / cl-1629): `official` uses the pipeline's declared native
         // rewriter when present and falls back cleanly to `qwen4` otherwise.
-        let official_plan = if mode == "official" {
-            resolve_official_plan(
+        let official_plan = match input.mode {
+            prompt_enhancer::EnhancerMode::Official => resolve_official_plan(
                 input.target_model.as_deref(),
                 &canonical,
                 has_images,
                 input.checkpoint.as_deref(),
                 &input.loras,
             )
-            .ok()
-        } else {
-            None
+            .ok(),
+            prompt_enhancer::EnhancerMode::Qwen4 => None,
         };
 
         if let Some(plan) = official_plan {

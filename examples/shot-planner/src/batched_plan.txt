@@ -28,5 +28,7 @@ For EVERY shot listed in `shots`, emit exactly one object in `shots` with matchi
   - Refer to seen replacement performers by `[slot_1]`, `[slot_2]`, ... and untouched bystanders by `[bystander_1]`, `[bystander_2]`, ... inside `description`. Never invent personal names.
   - NEVER describe a bystander as present before their `first_seen_s`. When early frames show only `[slot_1]` alone, state clearly that they are alone, and describe each late bystander entering at the timestamp they first appear.
   - For full-replacement slots (`scope: "full"`), describe body posture, gestures, turns, gaze, and screen position without mentioning the original performer's replaced clothing or headwear.
+  - NEVER infer or invent speech, talking, singing, or lip-syncing (do NOT write "speaking", "talking to the camera", "continues to speak", etc.) from still frames unless speech was explicitly requested in `instruction`; describe only visible posture, facial expression, and hand gestures.
+  - NEVER carry the original source performer's gendered pronouns ("his", "her", "himself", "herself") onto a replaced slot (`[slot_1]`, ...); use gender-neutral phrasing ("their chest", "toward themselves", "one arm") so pronouns never conflict with the replacement character.
 
 Never use angle brackets (less-than or greater-than signs) anywhere in any JSON string value. State only what is visible in the attached frames.

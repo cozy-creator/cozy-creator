@@ -1276,19 +1276,11 @@ impl InProcessMachine {
             .into());
         }
         let project = project.to_owned();
-        let actor = actor_id(self.actor);
         blocking(&live.runs, move |runs| {
-            runs.service.engine.forget_project(&project, &actor).map_err(|error| match error.kind() {
+            runs.service.engine.forget_project(&project).map(drop).map_err(|error| match error.kind() {
                 std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
                 _ => Error::conflict("private_storage_busy", error.to_string()),
-            })?;
-            if let Some(pool) = runs.service.pool() {
-                if let Err(error) = pool.close_project_namespace(&project) {
-                    tracing::warn!("a project whose folder is gone: its executors: {}", crate::private_io::kind(&error));
-                }
-            }
-            runs.purge_private_wasm_memo(&project);
-            Ok(())
+            })
         })
         .await?;
         Ok(())
@@ -1305,7 +1297,6 @@ impl InProcessMachine {
             .into());
         }
         let view = view.to_owned();
-        let actor = actor_id(self.actor);
         blocking(&live.runs, move |runs| {
             let projects = runs
                 .service
@@ -1313,20 +1304,12 @@ impl InProcessMachine {
                 .projects_at(&view)
                 .map_err(|error| Error::conflict("private_storage_busy", error.to_string()))?;
             for project in projects {
-                if let Some(pool) = runs.service.pool() {
-                    pool.close_project_namespace(&project).map_err(|error| {
-                        tracing::warn!("a vault view a lock ended: its executors: {}", crate::private_io::kind(&error));
-                        Error::conflict(
-                            "private_storage_busy",
-                            "the project's executors there didn't close; asked again",
-                        )
-                    })?;
-                }
-                runs.service.engine.end_project(&project, &actor, &view).map_err(|error| match error.kind() {
+                // Now too, however long its runs take to stop.
+                runs.drop_caches(&project);
+                runs.service.engine.end_project(&project, &view).map_err(|error| match error.kind() {
                     std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
                     _ => Error::conflict("private_storage_busy", error.to_string()),
                 })?;
-                runs.purge_private_wasm_memo(&project);
             }
             crate::private_io::forget_births(&view);
             Ok(())
@@ -2252,6 +2235,20 @@ impl Drop for VaultPeerServer {
     }
 }
 
+pub(crate) fn keep_warm(runs: &Runs, actor: &str, items: &[v1::WarmItem]) -> io::Result<()> {
+    let kept = |item: &v1::WarmItem| {
+        let member = crate::gpu_service::KeptMember {
+            installation: String::new(),
+            level: serde_json::to_value(item.level)?.as_str().unwrap_or_default().to_owned(),
+            preparation: String::new(),
+            item: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, serde_json::to_vec(item)?),
+        };
+        Ok(serde_json::to_string(&member)?)
+    };
+    let members = items.iter().map(kept).collect::<io::Result<Vec<_>>>()?;
+    runs.service.engine.with_journal(|journal| journal.replace_warm_set(actor, &members))
+}
+
 /// Real pinned-TLS Engine HTTP server with encrypted-at-rest sealed worker vaults enabled
 /// (`EncryptObjects::Ephemeral`), used by Calcifer integration tests to exercise the full
 /// `Cozy-Project-Scope` + `423 project_locked` auto-unlock + `POST /v1/vault-scopes/{scope}/lock`
@@ -2261,6 +2258,7 @@ pub struct SealedVaultWorkerServer {
     cert_pin: [u8; 32],
     spki_id: [u8; 32],
     engine_dir: PathBuf,
+    runs: Arc<Runs>,
     task: tokio::task::AbortHandle,
 }
 
@@ -2370,7 +2368,7 @@ impl SealedVaultWorkerServer {
             wasm_memo: Default::default(),
             need_fetches: Default::default(),
         });
-        let router = crate::api::http::router(identity, runs);
+        let router = crate::api::http::router(identity, runs.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -2400,8 +2398,15 @@ impl SealedVaultWorkerServer {
             cert_pin,
             spki_id,
             engine_dir,
+            runs,
             task,
         })
+    }
+
+    /// `items` are the warm set of `key` in the open `scope`, as a warm run there leaves them.
+    pub fn keep_warm(&self, scope: &str, key: &::api::machine::capability::MlDsa65VerifyingKey, items: &[v1::WarmItem]) -> io::Result<()> {
+        let actor = actor_id(VerifiedActor { public_key: key.actor_bytes(), owner: true, owns_machine: true });
+        crate::sealed_vault::within_scope(scope.to_owned(), || keep_warm(&self.runs, &actor, items))
     }
 
     pub fn address(&self) -> &str {
@@ -2916,13 +2921,17 @@ mod tests {
     #[ignore = "run by the_log_says_a_run_by_the_machines_own_number"]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn runs_to_look_for() {
-        use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
+        use tracing_subscriber::{filter::LevelFilter, layer::SubscriberExt as _, util::SubscriberInitExt as _, Layer as _};
         const MARK: &str = "qz7sunflower";
         const LENGTH: usize = 1_234_567;
         let dir = tempfile::tempdir().unwrap();
         let options = || local_options(dir.path(), 18);
         let logs = [dir.path().join("logs"), dir.path().join("tensorfs-store/logs"), dir.path().join("machine-root/var/lib/cozy/machine/logs")];
-        tracing_subscriber::registry().with(crate::config::log_layer(&logs[0]).unwrap()).init();
+        let engine = crate::config::log_layer(&logs[0]).unwrap();
+        // A rental prints the other crates' lines too.
+        let printed = std::fs::File::create(logs[0].join("printed.log")).unwrap();
+        let printed = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(Mutex::new(printed)).with_filter(LevelFilter::INFO);
+        tracing_subscriber::registry().with(engine).with(printed).init();
         let log = || -> String {
             let files = logs.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flatten();
             files.map(|file| String::from_utf8_lossy(&std::fs::read(file.unwrap().path()).unwrap()).into_owned()).collect()
@@ -2940,7 +2949,17 @@ mod tests {
 
         // Nothing answers there: a run says so, and asks again.
         let origin = format!("http://{}", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
-        tensorfs::fetch::declare_local([&origin]).unwrap();
+        // This one sends every read on to there.
+        let moved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub = format!("http://{}", moved.local_addr().unwrap());
+        tensorfs::fetch::declare_local([&origin, &hub]).unwrap();
+        let on = format!("HTTP/1.1 302 Found\r\nLocation: {origin}/{MARK}.safetensors\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        std::thread::spawn(move || {
+            for mut socket in moved.incoming().map(Result::unwrap) {
+                let _ = socket.read(&mut [0; 4096]);
+                let _ = std::io::Write::write_all(&mut socket, on.as_bytes());
+            }
+        });
         let picture = dir.path().join(format!("{MARK}.png"));
         std::fs::write(&picture, vec![7; LENGTH]).unwrap();
         let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&vec![7; LENGTH]));
@@ -2954,13 +2973,67 @@ mod tests {
             ..Default::default()
         };
         let key = format!("{MARK}-item");
+        // The log names a run's package only if the run is no project's; a list's item doesn't say whose it is.
+        let lora = v1::Adapter { model: format!("{MARK}/lora"), ..Default::default() };
+        let model = v1::ModelChoice { parameter: MARK.into(), model: format!("{MARK}/model"), adapters: vec![lora], ..Default::default() };
+        let marked = |release| v1::RunSpec {
+            source: Some(v1::Source::Release(v1::Release { package: format!("{MARK}/package"), ..release })),
+            entrypoint: MARK.into(),
+            payload: Some(v1::Json::parse(&serde_json::json!({"prompt": MARK, MARK: MARK}).to_string()).unwrap()),
+            inputs: vec![],
+            models: vec![model.clone()],
+            ..call("")
+        };
         let predicted = |spec| v1::RunSpec { predicted: Some(key.clone()), ..spec };
         let with_token = v1::RunSpec { providers: Some(v1::ProviderAccess { huggingface: MARK.into(), ..Default::default() }), ..call("a field") };
 
         let host = InProcessMachine::boot_local(options()).await.unwrap();
         let machine = host.machine();
         machine.put_objects(vec![(digest.clone(), LENGTH as u64, picture)]).await.unwrap();
-        machine.prepare(v1::Prepare { items: vec![v1::Predicted { key: key.clone(), spec: call("a field"), interface: None }] }).await.unwrap();
+        // One whose package its caller sends is planned, and warned of its call's rule, which asks for a field it hasn't. Nothing answers
+        // for the other's.
+        let wasm = b"\0asm\x0d\0\x01\0".to_vec();
+        let sha = tensorfs::sha256::hex_digest(&wasm);
+        let interface = serde_json::json!({"format": "cozy.package/1", "package": format!("{MARK}/package"), "release": "0.1.0", "module": {"sha256": sha, "length": wasm.len(), "world": "cozy:package@0.3.0"}, "functions": [{"name": MARK, "accelerator": false,
+            "request": {"fields": [{"name": "prompt", "type": "str"}, {"name": MARK, "type": "str"}]}, "result": {"fields": []}, "models": [], "calls": [{"function": format!("{MARK}/package/{MARK}"), "needs": "request.nowhere == 1"}]}]});
+        let card = serde_json::json!({"interface": interface, "digest": format!("sha256:{sha}"), "wasm": {"sha256": sha, "length": wasm.len(), "wit_version": "cozy:package@0.3.0", "url": ""}});
+        let card = serde_json::to_vec(&card).unwrap();
+        let mut objects = vec![];
+        for bytes in [wasm, card] {
+            let (digest, path) = (format!("sha256:{}", tensorfs::sha256::hex_digest(&bytes)), dir.path().join(format!("object-{}", objects.len())));
+            std::fs::write(&path, &bytes).unwrap();
+            objects.push((digest, bytes.len() as u64, path));
+        }
+        let sent = v1::Release { release: "0.1.0".into(), card: objects[1].0.clone(), ..Default::default() };
+        machine.put_objects(objects).await.unwrap();
+        let items = [(key.clone(), call("a field")), (format!("{MARK}-asks"), marked(Default::default())), (format!("{MARK}-sent"), marked(sent))];
+        let items = items.map(|(key, spec)| v1::Predicted { key, spec, interface: None });
+        machine.prepare(v1::Prepare { items: items.to_vec() }).await.unwrap();
+        says("its request (2 fields)", String::new()).await;
+        // A project's run, its function no interactive one.
+        let (project, token, _) = project(dir.path());
+        let in_project = machine.with_private(project, token);
+        let run = v1::RunRequest { id: format!("{MARK}-in-project"), spec: v1::RunSpec { priority: v1::RequestPriority::Interactive, ..marked(Default::default()) } };
+        in_project.submit_batch(v1::RunBatch { runs: vec![run], ..Default::default() }).await.unwrap().0.remove(0).unwrap();
+        says("interactive priority", String::new()).await;
+        // Its own project is told by name what it waits for.
+        let mut told = in_project.events(&format!("{MARK}-in-project"), 0).await.unwrap();
+        while !matches!(told.next().await.unwrap().unwrap().event, v1::Event::State(state) if state.waiting.contains("can't connect") && state.waiting.contains(MARK)) {}
+        // A download sent on, an executor's read, and a plan whose model isn't here.
+        let from = format!("{hub}/{MARK}");
+        let download = tokio::spawn(async move { tensorfs::fetch::get_pinned(&from, 0, &mut |_, _| Ok(())).await });
+        says("; attempt 2/", String::new()).await;
+        download.abort();
+        let claims = serde_json::json!({"iat": 1, "cnf": {"jkt": crate::hub::workload_key().thumbprint()}}).to_string();
+        let claims = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, claims);
+        let access = v1::HubAccess { origin: hub, capability: format!("_.{claims}._"), ..Default::default() };
+        let capability = crate::hub::Capability::offer("actor", &access).unwrap().unwrap();
+        let read = format!("{}/v1/models/{MARK}/{MARK}/resolve", crate::gateway::url().unwrap());
+        let _ = crate::hub::rental_http(None).unwrap().get(read).bearer_auth(capability.secret()).send().await;
+        says("through the gateway", String::new()).await;
+        let wants = needs::Wants { needed: vec![format!("{MARK}.models.{MARK}")], ..Default::default() };
+        crate::gpu_service::Plan::weightless("generation", "application", MARK, 0).needs(&wants);
+        says("no checkpoint here", String::new()).await;
         says("can't connect", String::new()).await;
         let runs = [("same", predicted(call("a field"))), ("other", predicted(call("a forest"))), ("with-token", with_token)];
         let runs = runs.map(|(id, spec)| v1::RunRequest { id: format!("{MARK}-{id}"), spec }).to_vec();
@@ -2972,13 +3045,19 @@ mod tests {
         machine.prepare(v1::Prepare::default()).await.unwrap();
         says("dropped", String::new()).await;
         stop(host);
+        // What the machine's own records keep of what its runs' work said, read before the next start forgets the items.
+        let records = rusqlite::Connection::open(dir.path().join("machine-root/var/lib/cozy/engine/execution/executions.sqlite3")).unwrap();
+        let mut lines = records.prepare("SELECT CAST(record AS TEXT) FROM run_logs").unwrap();
+        let kept: Vec<String> = lines.query_map([], |line| line.get(0)).unwrap().map(Result::unwrap).collect();
+        drop(lines);
+        drop(records);
         let next = InProcessMachine::boot_local(options()).await.unwrap();
         says("needs_access", format!(" run={}", numbers[2])).await;
         stop(next);
 
         let log = log();
         assert!(log.contains(&format!("run {} is the request list item ", numbers[0])) && log.contains(&format!("run {} names list item ", numbers[1])), "{log}");
-        let found: Vec<&str> = log.lines().filter(|line| [MARK, &LENGTH.to_string()].iter().any(|told| line.contains(told))).collect();
+        let found: Vec<&str> = log.lines().chain(kept.iter().map(String::as_str)).filter(|line| [MARK, &LENGTH.to_string()].iter().any(|told| line.contains(told))).collect();
         assert!(found.is_empty(), "{found:#?}");
     }
 
@@ -3171,6 +3250,8 @@ mod tests {
         let next = InProcessMachine::boot_local(options()).await.expect("the next start");
         let machine = next.machine();
         let in_project = machine.with_private(project, token);
+        // Dispatch may take the kept runs up before the start does, which then doesn't wait for it.
+        comes(machine.clone(), "signed-in", "needs_access").await;
         // Its project is asked for several times at once, and each run is still taken up once; the canceled one isn't.
         let listed = futures_util::future::join_all([&machine, &in_project, &in_project, &in_project].map(|of| of.runs(0, 10))).await;
         let runs: Vec<_> = listed.into_iter().flat_map(|list| list.unwrap().runs).collect();
@@ -3193,21 +3274,33 @@ mod tests {
         stop(next);
     }
 
-    /// A package whose one function runs `body`.
+    /// A package whose log says that it computes, before it does `body`.
     fn build_pkg(body: &str) -> Vec<u8> {
         wat::parse_str(format!(
             r#"(component
               (import "cozy:package/host@0.3.0" (instance $host
                 (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
-                (export "error" (type $err (eq $err_t)))))
+                (export "error" (type $err (eq $err_t)))
+                (type $lvl_t (enum "debug" "info" "warn" "error"))
+                (export "log-level" (type $lvl (eq $lvl_t)))
+                (export "log" (func (param "level" $lvl) (param "msg" string)))))
               (alias export $host "error" (type $herr))
-              (core module $m
+              (alias export $host "log" (func $log))
+              (core module $memory
                 (memory (export "memory") 1)
-                (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
-                (func (export "invoke") (param i32 i32 i32 i32) (result i32) {body} (i32.const 0)))
-              (core instance $i (instantiate $m))
-              (alias core export $i "memory" (core memory $mem))
-              (alias core export $i "cabi_realloc" (core func $realloc))
+                (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024)))
+              (core instance $held (instantiate $memory))
+              (alias core export $held "memory" (core memory $mem))
+              (alias core export $held "cabi_realloc" (core func $realloc))
+              (core func $says (canon lower (func $log) (memory $mem)))
+              (core instance $h (export "log" (func $says)))
+              (core module $m
+                (import "held" "memory" (memory 1))
+                (import "h" "log" (func $log (param i32 i32 i32)))
+                (data (i32.const 16) "it computes")
+                (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+                  (call $log (i32.const 1) (i32.const 16) (i32.const 11)) {body} (i32.const 0)))
+              (core instance $i (instantiate $m (with "held" (instance $held)) (with "h" (instance $h))))
               (alias core export $i "invoke" (core func $invoke))
               (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
                 (canon lift (core func $invoke) (memory $mem) (realloc $realloc))))"#
@@ -3318,6 +3411,53 @@ mod tests {
         stop(host);
     }
 
+    /// cl-1650: a project's folder is deleted while a package computes in it. The run goes on, and as it ends the project's records go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deleted_projects_run_goes_on_and_takes_its_records_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = InProcessMachine::boot_local(local_options(dir.path(), 18)).await.unwrap();
+        let (project, token, _) = project(dir.path());
+        let machine = host.machine().with_private(project.clone(), token);
+        let (sha, wasm, card_digest, card) = stage_pkg("acme/endless", build_pkg("(loop $s (br $s))"));
+        let (wasm_path, card_path) = (dir.path().join("endless.wasm"), dir.path().join("endless.card.json"));
+        std::fs::write(&wasm_path, &wasm).unwrap();
+        std::fs::write(&card_path, &card).unwrap();
+        machine.put_objects(vec![(sha, wasm.len() as u64, wasm_path), (card_digest.clone(), card.len() as u64, card_path)]).await.unwrap();
+        let spec = v1::RunSpec {
+            kind: v1::RunKind::Call,
+            source: Some(v1::Source::Release(v1::Release { package: "acme/endless".into(), release: "0.1.0".into(), card: card_digest, ..Default::default() })),
+            entrypoint: "run".into(),
+            payload: Some(v1::Json::parse("{}").unwrap()),
+            ..Default::default()
+        };
+        machine.submit_batch(v1::RunBatch { runs: vec![v1::RunRequest { id: "endless".into(), spec }], ..Default::default() }).await.unwrap();
+        let engine = host.live().unwrap().runs.service.engine.clone();
+        let number = engine.read_journal(|journal| journal.private_active_ids(&project.project_id)).unwrap().remove(0);
+        let told_to_stop = engine.run_stop(&number);
+        let goes = || engine.owns_key(&engine.run_key(&number)) && !told_to_stop.is_cancelled();
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let said = engine.logs(&number).unwrap().iter().map(|line| String::from_utf8_lossy(&line.product).into_owned()).collect::<String>();
+            if said.contains("it computes") { break; }
+            let run = engine.get(&number).unwrap();
+            assert!(!run.state.terminal() && std::time::Instant::now() < until, "it doesn't compute: {:?}, {:?}, {said}", run.state, run.failure);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        std::fs::remove_dir_all(&project.view_root).unwrap();
+        host.machine().project_gone(&project.project_id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(goes(), "it goes on");
+        told_to_stop.cancel();
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !engine.get(&number).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            assert!(std::time::Instant::now() < until, "its records are still here");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(engine);
+        stop(host);
+    }
+
     /// One weightless `.wasm` run ended and one still runs; neither may keep the store from the next boot.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_machine_that_ran_wasm_packages_stops_and_boots_again() {
@@ -3395,7 +3535,9 @@ mod tests {
         let (project, token, other) = project(dir.path());
         let mut held = None;
         let mut host = host;
-        for (id, ahead) in [("running", ""), ("compiling", &*slow_to_compile)] {
+        use v1::RequestPriority::{Background, Interactive, Speculative};
+        // Only Cozy's own functions run as interactive.
+        for (id, ahead, asked, ran_at) in [("running", "", Speculative, Speculative), ("compiling", &*slow_to_compile, Interactive, Background)] {
             drop(held.take());
             let machine = host.machine().with_private(project.clone(), token.clone());
             let (sha, wasm, card_digest, card) = stage_pkg(&format!("acme/{id}"), build_pkg(&format!("{ahead} (loop $s (br $s))")));
@@ -3408,6 +3550,7 @@ mod tests {
                 source: Some(v1::Source::Release(v1::Release { package: format!("acme/{id}"), release: "0.1.0".into(), card: card_digest, ..Default::default() })),
                 entrypoint: "run".into(),
                 payload: Some(v1::Json::parse("{}").unwrap()),
+                priority: asked,
                 ..Default::default()
             };
             machine.submit_batch(v1::RunBatch { runs: vec![v1::RunRequest { id: id.into(), spec }], ..Default::default() }).await.unwrap();
@@ -3445,7 +3588,7 @@ mod tests {
                     break ended;
                 }
             };
-            assert_eq!(ended.reason.unwrap().code, "machine_stopped", "{id} went on until its fuel was gone");
+            assert_eq!((ended.reason.unwrap().code.as_str(), ended.priority), ("machine_stopped", Some(ran_at)), "{id} went on until its fuel was gone");
         }
         host.shutdown();
     }

@@ -316,6 +316,9 @@ pub struct Target {
     /// The named function's request schema (`--describe --json`), with the release and why when it is a published one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<serde_json::Value>,
+    /// Whether a run of the named function has its prompt rewritten first, unless Settings or the run say otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewrites: bool,
     /// Commands to run next.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<String>,
@@ -1784,6 +1787,9 @@ pub struct MachineStatus {
     /// When a keepalive last restarted its idle clock, while the clock counts from it (cl-1193).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_alive_ms: Option<i64>,
+    /// Encrypted projects locked there: what they hold isn't counted anywhere here.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub locked_projects: u32,
 }
 
 /// A predicted request on a machine (cl-1123): its item's id there (`cozy:upcoming:<key>`, `cozy:prepare:<key>`), its run's state

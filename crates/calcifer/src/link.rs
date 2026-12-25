@@ -86,7 +86,7 @@ impl From<Error> for LinkError {
                 LinkError::Unanswered(format!("{}: {}", error.code, error.message))
             }
             Error::Unreachable(message) => LinkError::Unreachable(message),
-            Error::Transport(message) | Error::Answer(message) => LinkError::Unanswered(message),
+            Error::Transport(message) | Error::Opened(message) | Error::Answer(message) => LinkError::Unanswered(message),
         }
     }
 }

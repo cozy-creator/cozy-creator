@@ -291,7 +291,7 @@ pub(crate) struct Upload {
     placement: crate::run::Placement,
 }
 
-/// `[COMPONENT=]ARCHITECTURE`; none is `*`, every component with weights.
+/// `[COMPONENT=]ARCHITECTURE`; none is `*`, the only component with weights.
 fn arch(value: &str) -> Result<(String, String), String> {
     let (component, arch) = value.split_once('=').unwrap_or(("*", value));
     match component.is_empty() || arch.is_empty() {
