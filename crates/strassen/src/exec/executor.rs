@@ -511,11 +511,13 @@ pub trait ExecBackend {
     /// Copy an output tensor's bytes out of its planned arena slice after `TerminalJoin`.
     fn read_output(&self, slice: &ArenaSlice) -> Result<Vec<u8>, ExecError>;
 
-    /// Execute an async H2D weight transfer into a pre-allocated staging/ring slot.
+    /// Execute an async H2D weight transfer into a pre-allocated staging/ring slot, with the block's `inputs` behind them
+    /// ([`OpGraph::travels`]).
     fn weight_h2d(
         &mut self,
         slot: SlotRef,
         weights: &[WeightRef],
+        inputs: &[(ValId, u64)],
         bytes: u64,
     ) -> Result<(), ExecError>;
 
@@ -568,8 +570,9 @@ pub trait ExecBackend {
         None
     }
 
-    /// What of [`Self::room`] stays taken beside a step that uses the tensors `in_use`.
-    fn kept_bytes(&self, _in_use: &BTreeSet<u64>) -> u64 {
+    /// What of [`Self::room`] stays taken beside a step that uses the tensors `in_use`. Its plans count those that are
+    /// `planned` themselves.
+    fn kept_bytes(&self, _in_use: &BTreeSet<u64>, _planned: &BTreeSet<u64>) -> u64 {
         0
     }
 
@@ -924,10 +927,11 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
             ScheduleOp::WeightH2D {
                 slot,
                 weights,
+                inputs,
                 bytes,
                 ..
             } => {
-                backend.weight_h2d(*slot, weights, *bytes)?;
+                backend.weight_h2d(*slot, weights, inputs, *bytes)?;
             }
             ScheduleOp::SignalCopyReady { event, slot, .. } => {
                 backend.signal_copy_ready(*event, *slot)?;
@@ -1434,7 +1438,8 @@ impl OomStepDownRunner {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
     ) -> usize {
-        let kept = backend.kept_bytes(&tensors_of(inputs)).saturating_add(surviving_bytes(graph, output_bindings));
+        let kept = backend.kept_bytes(&tensors_of(inputs), &planned_tensors(graph, inputs));
+        let kept = kept.saturating_add(surviving_bytes(graph, output_bindings));
         let room = backend.room().unwrap_or(u64::MAX);
         self.start(ladder, room, kept.saturating_add(self.keep_free)).0.max(self.ram_rung(ladder))
     }
@@ -1473,7 +1478,8 @@ impl OomStepDownRunner {
             let err = ExecError::past_limit("the smallest plan with its outputs".to_owned(), least, limit);
             return Err(err.measured_by(backend));
         }
-        let kept = backend.kept_bytes(&in_use).saturating_add(surviving).saturating_add(self.keep_free);
+        let kept = backend.kept_bytes(&in_use, &planned_tensors(graph, inputs));
+        let kept = kept.saturating_add(surviving).saturating_add(self.keep_free);
         let room = backend.room().unwrap_or(u64::MAX);
         let (first, lacked_bytes) = self.start(ladder, room, kept);
         let mut fit = Fit { rung: first, ram_rung: self.ram_rung(ladder), lacked_bytes, room_bytes: room };
@@ -1602,6 +1608,15 @@ pub(crate) fn tensors_of(inputs: &BTreeMap<ValId, ExecInput<'_>>) -> BTreeSet<u6
         ExecInput::Device(handle) | ExecInput::DeviceDirect(handle) => Some(handle.id()),
     });
     handles.collect()
+}
+
+/// Those whose bytes are in the plans of `graph`, on the card or in a slot.
+pub(crate) fn planned_tensors(graph: &OpGraph, inputs: &BTreeMap<ValId, ExecInput<'_>>) -> BTreeSet<u64> {
+    let bound = graph.travels.keys().filter_map(|val| match inputs.get(val)? {
+        ExecInput::DeviceDirect(handle) => Some(handle.id()),
+        _ => None,
+    });
+    bound.collect()
 }
 
 pub(crate) fn surviving_bytes(graph: &OpGraph, bindings: &BTreeMap<ValId, ExecOutputBinding>) -> u64 {
@@ -2065,8 +2080,12 @@ impl ExecBackend for CpuRefBackend {
         &mut self,
         slot: SlotRef,
         weights: &[WeightRef],
+        inputs: &[(ValId, u64)],
         _bytes: u64,
     ) -> Result<(), ExecError> {
+        if let Some(&(val, _)) = inputs.first() {
+            return Err(ExecError::MissingInput(val));
+        }
         let staged = self.staged_slots.get_mut(&slot.slot).ok_or_else(|| ExecError::Backend {
             context: format!("weight_h2d({slot})"),
             detail: "staging slot was not pre-allocated in prepare()".to_owned(),
@@ -4757,9 +4776,10 @@ mod tests {
                 &mut self,
                 slot: SlotRef,
                 weights: &[WeightRef],
+                inputs: &[(ValId, u64)],
                 bytes: u64,
             ) -> Result<(), ExecError> {
-                self.inner.weight_h2d(slot, weights, bytes)
+                self.inner.weight_h2d(slot, weights, inputs, bytes)
             }
             fn signal_copy_ready(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
                 self.inner.signal_copy_ready(event, slot)
