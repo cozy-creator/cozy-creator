@@ -4,7 +4,21 @@ use std::collections::BTreeSet;
 
 fn digests<'a>(character: Option<&'a Value>, timeline: Option<&'a Value>) -> impl Iterator<Item = &'a str> {
     let items = |field: &str| character.and_then(|value| value.get(field)?.as_array()).into_iter().flatten();
-    let raws = items("rawPins").filter_map(|pin| pin["sha256"].as_str());
+    let raws_arr = character.and_then(|value| value.get("raws")?.as_array());
+    let raws = items("rawPins").enumerate().filter_map(move |(i, pin)| {
+        // Only pinned `<Node.N>` references retain an independent file pin; unpinned `<Node>`
+        // references follow the live source node's own retention.
+        let is_unpinned = raws_arr
+            .and_then(|arr| arr.get(i))
+            .and_then(Value::as_str)
+            .and_then(|s| s.strip_prefix('<')?.strip_suffix('>'))
+            .and_then(super::graph::mention)
+            .is_some_and(|m| m.version.is_none() && m.part.is_none());
+        if is_unpinned {
+            return None;
+        }
+        pin["sha256"].as_str()
+    });
     let takes = items("looks").flat_map(|look| look["takes"].as_array().into_iter().flatten());
     // A Look copied with its Character can still select these sheets, even without a local version row.
     let sheets = takes.flat_map(|take| {
