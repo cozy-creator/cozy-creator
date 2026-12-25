@@ -535,7 +535,6 @@ impl WorkerLlmHost {
         let dev = engine.device_ordinal();
         let est_gate = Arc::clone(&reclaim_gate);
         let est_residency = Arc::clone(&residency);
-        let est_engine = Arc::downgrade(&engine);
         let hook_gate = Arc::clone(&reclaim_gate);
         let hook_tx = cmd_tx.clone();
         let reclaim_guard = Some(engine.register_warm_cache_reclaim_hook(
@@ -544,15 +543,12 @@ impl WorkerLlmHost {
                 if !est_gate.is_idle() {
                     return 0;
                 }
-                let vmm = est_engine
-                    .upgrade()
-                    .map_or(0, |e| e.vmm_weight_vram_bytes());
-                est_residency.total_gpu_bytes().saturating_add(vmm) as usize
+                est_residency.total_gpu_bytes() as usize
             },
             move |target_bytes| {
-                hook_gate
-                    .try_reclaim_idle(&hook_tx, target_bytes)
-                    .direct_varena_freed_bytes()
+                let _ = hook_gate.try_reclaim_idle(&hook_tx, target_bytes);
+                // varena counts the freed slabs itself once their fences complete.
+                0
             },
         ));
 
@@ -609,11 +605,11 @@ impl WorkerLlmHost {
 
     /// Whether this worker currently holds mapped GPU weights or arena allocations.
     pub fn has_mapped_gpu_weights(&self) -> bool {
-        self.residency.total_gpu_bytes() > 0 || self.engine.vmm_weight_vram_bytes() > 0
+        self.residency.total_gpu_bytes() > 0
     }
 
-    /// Deterministically reclaim idle pinned weights, arena buffers, cached prefix tensors, and
-    /// VMM weights without blocking active tasks or using any wall-clock timeout.
+    /// Deterministically reclaim idle pinned weights, arena buffers and cached prefix tensors
+    /// without blocking active tasks or using any wall-clock timeout.
     pub fn try_reclaim_idle(&self, target_bytes: usize) -> WorkerReclaimReport {
         self.reclaim_gate
             .try_reclaim_idle(&self.cmd_tx, target_bytes)
@@ -777,7 +773,7 @@ fn handle_idle_cmd(
             target_bytes,
             reply_tx,
         } => {
-            let report = state.core.reclaim_idle_with_vmm(target_bytes);
+            let report = state.core.reclaim_idle(target_bytes);
             state.reclaim_gate.finish_reclaim();
             let _ = reply_tx.send(report);
             None

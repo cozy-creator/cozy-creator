@@ -1430,8 +1430,7 @@ pub fn verify_plan_evidence(
     validate_plan_verification_evidence(machine, &runs, &format!("{}\n{}", logs.stdout, logs.stderr))
 }
 
-/// Observation of an asynchronous deduplicated weight fill (`RetainedAsyncFill` / `HostChunkPool`)
-/// validated before downstream generation consumes the chunk (`M10`).
+/// Observation of an asynchronous deduplicated weight fill, validated before downstream generation consumes the chunk (`M10`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AsyncDedupFillObservation {
     pub chunk_id: String,

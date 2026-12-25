@@ -7991,19 +7991,16 @@ impl RequestHost for SessionRequestHost<'_> {
                 let pinned_before = sess.backend().resident_pinned_bytes();
                 let arena_before = sess.backend().allocated_arena_bytes() as u64;
                 sess.drain_ephemeral();
-                engine.release_ephemeral_buffers();
+                engine.trim_vram();
                 let _ = engine.flush_pending_persistent_vram();
-                let vmm_freed = engine.reclaim_own_vmm_weights() as u64;
-                let _ = engine.trim_device_graph_mempool();
                 let used_after = engine.mem_info().map_or(0, |(u, _)| u);
                 let freed = used_before
                     .saturating_sub(used_after)
-                    .max(pinned_before.saturating_add(vmm_freed));
+                    .max(pinned_before);
                 tracing::info!(
                     step_idx,
                     pinned_before_mib = pinned_before >> 20,
                     arena_before_mib = arena_before >> 20,
-                    vmm_freed_mib = vmm_freed >> 20,
                     used_before_mib = used_before >> 20,
                     used_after_mib = used_after >> 20,
                     freed_mib = freed >> 20,

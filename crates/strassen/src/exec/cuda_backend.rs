@@ -266,7 +266,7 @@ impl LoadedWeightBytes {
                         } => {
                             // Not by the file's position: the ring's readers use the same handle.
                             let part = &mut buf[dst_off..dst_off + *length];
-                            crate::raw_weights::read_exact_at_file_ref(file, *offset, part).ok()?;
+                            cozytensors::direct::read_file_exact_at(file, part, *offset).ok()?;
                             dst_off += *length;
                         }
                         WeightSpan::Inline(v) => {
@@ -12817,7 +12817,7 @@ impl LiveExecBackend {
         }
         let mut rooms = graph.expert_rooms();
         rooms.retain(|k, _| required_pinned.contains_key(k) && !state.pinned.contains_key(k));
-        experts::make_way_in_ram(rooms.values().map(|(slots, _, experts)| slots.stride as usize * experts).sum())?;
+        experts::room_in_ram(rooms.values().map(|(slots, _, experts)| slots.stride as usize * experts).sum())?;
         let mut missing_keys: Vec<(WeightKey, u64)> = required_pinned
             .iter()
             .filter(|(k, _)| {

@@ -127,12 +127,11 @@ pub fn is_sticky_device_fault_error(err: &strassen::Error) -> bool {
 /// Residency tier of a cached warm runner inside [`WarmRunnerCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WarmResidency {
-    /// Runner is mapped on GPU (weight regions and captured graphs live in VRAM / paging).
+    /// Runner's weights and captured graphs are on the GPU.
     Gpu,
-    /// Runner has been demoted to host RAM via `Command::Map(Level::Ram)`: all idle GPU physical
-    /// pages were reclaimed through `varena::reclaim_idle`, while pre-packed host-RAM weight
-    /// buffers (`CheckpointRegionSource`) and stable-VA CUDA graphs remain resident in host RAM
-    /// for fast PCIe H2D reload on the next `Invoke` or `Map(Level::Gpu)`.
+    /// Runner was demoted by `Command::Map(Level::Ram)`: its GPU weights, scratch and captured
+    /// graphs are freed, and its session stays, so the next `Invoke` uploads the weights again
+    /// without rebuilding it.
     HostRam,
 }
 
@@ -558,9 +557,8 @@ impl<T> WarmRunnerCache<T> {
     }
 
     /// Demote the cached runner from GPU residency to host-RAM residency (`WarmResidency::HostRam`)
-    /// WITHOUT dropping the underlying runner (preserving pre-packed `CheckpointRegionSource` host
-    /// buffers and stable-VA CUDA graphs). Returns the runner's GPU device ordinal so the caller
-    /// can reclaim 100% of its idle GPU physical pages via `varena::reclaim_idle`.
+    /// without dropping it. Returns the runner's GPU device ordinal so the caller can reclaim that
+    /// GPU's idle pages.
     pub fn demote_to_ram(&self) -> Option<i32> {
         self.demote_to_ram_with(|_| {})
     }
@@ -1178,8 +1176,7 @@ impl WarmRunner {
         }
     }
 
-    /// Live GPU-resident weight bytes currently mapped on `dev` (covering both VMM weight regions
-    /// and pinned `LiveExecBackend` arena weights on `WorkerLlmHost`).
+    /// Live GPU-resident weight bytes on `dev`.
     #[cfg_attr(
         not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
         allow(dead_code)
@@ -1190,7 +1187,6 @@ impl WarmRunner {
             Self::LlmWorker(w) => {
                 if w.engine().device_ordinal() == dev {
                     w.resident_pinned_bytes()
-                        .max(w.engine().vmm_weight_vram_bytes())
                 } else {
                     0
                 }
