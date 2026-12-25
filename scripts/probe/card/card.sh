@@ -1,6 +1,6 @@
 #!/bin/bash
 # card.sh <phase> <minutes>, as root in /opt/fit on the rental (run.sh starts it): plain:<model>:<arm>[:<GPU memory limit>[:<round>]],
-# outgrown:<model>[:<arm>:<limit>], summaries:<model>[:<arm>:<limit>], and wordings:<model>[:<arm>:<limit>] after summaries.
+# outgrown:<model>[:<arm>:<limit>], near:<model>[:<arm>:<limit>], knows:<model>[:<arm>:<limit>], summaries:<model>[:<arm>:<limit>], and wordings:<model>[:<arm>:<limit>] after summaries.
 # An arm is a build with an account of its own: in a home that both share, the base started the head's engine on 2026-12-25.
 set -uo pipefail
 minutes=$2; IFS=: read -r what model arm limit round <<< "$1"; arm=${arm:-head}; O=/opt/fit/out; name=${1//:/-}; U=fit-$arm; H=/home/$U
@@ -48,6 +48,10 @@ outgrown)
     asks 13;;
 plain) # A chat that isn't summed up, on both builds: the same program asks.
     asks 1,2,3,5;;
+near) # How usable a conversation is that takes most of the room, and how it comes back after another model's answer.
+    fit "timeout -k 10 ${minutes}m python3 -I /opt/fit/near.py ~ ~/w $(of 2) $(awk -v model="$model" '$1 != model {print $2; exit}' models.txt) $O/$name 0.9 0.45"; rc=$?;;
+knows) # What the model says when it's asked for something its summary left out.
+    fit "python3 -I /opt/fit/knows.py ~ ~/w $(of 2) $O/$name $((minutes * 60 - 30))"; rc=$?;;
 summaries) # One long chat that is summed up when asked, and what the model still knows.
     fit "timeout -k 10 ${minutes}m python3 -I /opt/fit/summaries.py ~ ~/w $(of 2) $O/$name"; rc=$?;;
 wordings) # The request for a summary against a narrower one, on that chat and what comes after it in long-chat.json.

@@ -3,7 +3,9 @@ plain:9b:base::1 3 2
 plain:9b:head::1 3 2
 plain:9b:head::2 3 2
 plain:9b:base::2 3 2
-outgrown:qwen4:head:12GiB 9 4
+outgrown:qwen4:head:10GiB 6 4
+near:qwen4:head:10GiB 4 2
+knows:9b:head 2 2
 plain:qwen4:base::1 3 2
 plain:qwen4:head::1 3 2
 outgrown:9b:head:12GiB 8 3

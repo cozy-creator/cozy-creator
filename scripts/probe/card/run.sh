@@ -37,7 +37,7 @@ done
 cp $F/head/bin/cozy-journeys $F/base/bin/; rm -rf $D $F/out; chmod -R a+rX $F; mkdir -p $F/out
 { sha256sum $F/*/bin/* $F/*/lib/cozy/strassen/libstrassen_kernels_sm120.so; for arm in head base; do echo "$arm $($F/$arm/bin/cozy --version)"; done; nvidia-smi --query-gpu=name,driver_version,memory.total,power.limit --format=csv,noheader; nproc; free -g | sed -n 2p; df -h / | tail -1; } | tee $F/out/machine.txt
 S
-    } > "$t"; on nice -n 19 bash -s < "$t"; rm -f "$t"; for f in card.sh chats.py summaries.py tries.py requests.json long-chat.json models.txt; do on "cat > /opt/fit/$f" < $f; done
+    } > "$t"; on nice -n 19 bash -s < "$t"; rm -f "$t"; for f in card.sh chats.py summaries.py tries.py near.py knows.py knows.json requests.json long-chat.json models.txt; do on "cat > /opt/fit/$f" < $f; done
 }
 # It runs on the machine by itself, so that a broken line here doesn't stop it.
 phase() {

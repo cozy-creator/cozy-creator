@@ -3,7 +3,7 @@ from lib import *
 here = T / "card"; shutil.copytree(HERE / "card", here); BIN = T / "shims"; BIN.mkdir(); run = os.environ.get("BUILD_RUN") or os.environ["GITHUB_RUN_ID"]
 def script(path, text): path.write_text("#!/bin/bash\n" + text); path.chmod(0o755)
 script(BIN / "cozy", 'case "$1 $2" in "machine ssh") shift 3; [ "$1" = -- ] && shift; exec sudo bash -c "$*";; *) echo "$@" >> ' + str(T / "shim.log") + ";; esac\n")
-script(T / "nvidia-smi", 'case "$*" in *"-l 1"*) while :; do echo "now, 1234, 50"; sleep 1; done;; *) echo "Stand-in, 0, 32000 MiB, 400 W";; esac\n')
+script(T / "nvidia-smi", 'case "$*" in *"-l 1"*) while :; do echo "now, 1234, 50"; sleep 1; done;; *"=memory.used "*) echo 300;; *) echo "Stand-in, 0, 32000 MiB, 400 W";; esac\n')
 subprocess.run(["sudo", "install", "-m755", T / "nvidia-smi", "/usr/local/bin/nvidia-smi"], check=True)
 # A rental has no systemd, whose service would end with each login here.
 script(T / "systemctl", "exit 1\n"); subprocess.run(["sudo", "install", "-m755", T / "systemctl", "/usr/local/bin/systemctl"], check=True)
@@ -24,15 +24,16 @@ long = json.loads((here / "long-chat.json").read_text()); long["turns"] = [" ".j
 # Both builds, each with its own engine, and the fault of 2026-12-25 put back: a home whose record names the other build's `cozy`.
 env = {**os.environ, "PATH": f"{BIN}:{os.environ['PATH']}"}
 def go(at, minutes, phases): o = subprocess.run(["bash", here / "run.sh", "trial", T / at, minutes], env={**env, "PHASES": phases}, timeout=1500); return o.returncode == 0 and "all done" in (T / at / "run.log").read_text()
-t = time.time(); check("both builds get to their end", go("short", "20", "setup plain:9b:base::1 plain:9b:head::1 outgrown:qwen4:head:12GiB")); say("minutes", round((time.time() - t) / 60, 1))
+t = time.time(); check("both builds get to their end", go("short", "20", "setup plain:9b:base::1 plain:9b:head::1 outgrown:qwen4:head:10GiB knows:9b:head")); say("minutes", round((time.time() - t) / 60, 1))
 engine = lambda at: json.loads(at.read_text())["engine"].split()[-1] if at.exists() else None
 wants = {arm: subprocess.run([f"/opt/fit/{arm}/bin/cozy", "--version"], capture_output=True, text=True).stdout.split("+g")[-1].strip()[:8] for arm in ("head", "base")}; say(wants)
 for arm in ("base", "head"):
     out = T / "short/out"; said = (out / f"plain-9b-{arm}--1.txt").read_text(); say(said[:1500])
     check(f"{arm}: its report is home and names its own engine", (engine(out / f"plain-9b-{arm}--1/chat.json") or "").startswith(wants[arm]), engine(out / f"plain-9b-{arm}--1/chat.json"))
     check(f"{arm}: the engine was checked before and after", said.count(f"the {arm}'s") == 2)
+said = (T / "short/out/knows-9b-head.txt").read_text(); say(said[-900:]); check("what a model knows after a summary was asked", (T / "short/out/knows-9b-head/knows.json").exists())
 check("the two builds differ", wants["head"] != wants["base"], wants)
-chats = json.loads((T / "short/out/outgrown-qwen4-head-12GiB/chats.json").read_text()); check("the long chat is home, with its summaries", any(made["summed"] for project in chats.values() for chat in project.values() for made in chat.values()))
+chats = json.loads((T / "short/out/outgrown-qwen4-head-10GiB/chats.json").read_text()); check("the long chat is home, with its summaries", any(made["summed"] for project in chats.values() for chat in project.values() for made in chat.values()))
 subprocess.run(["sudo", "bash", "-c", "pkill -9 -u fit-base; echo /opt/fit/head/bin/cozy > /home/fit-base/.cozy/installed; cat /home/fit-base/.cozy/installed"], check=True)
 check("run.sh goes on with a wrong record", go("wrong", "6", "plain:9b:base::1")); at = T / "wrong/out/plain-9b-base--1"
 said = (T / "wrong/out/plain-9b-base--1.txt").read_text(); say(said[-1500:]); counted = engine(at / "chat.json")
