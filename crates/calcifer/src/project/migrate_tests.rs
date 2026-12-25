@@ -1050,10 +1050,15 @@ async fn h3s_audio_becomes_its_two_switches() {
     saved.in_stored_order();
     legacy_database(&dir, saved.clone());
     let folder = Folder::open(&dir, &api.machines.home).unwrap();
-    folder.update_lock(|lock| lock.asset_mut("silent", "video").list(Version {
-        id: "barn-1".into(), number: 1, files: std::collections::BTreeMap::from([("video".into(), VOCAB_FILE.into())]),
-        fields: Some(json!({"prompt": "A barn", "audio": "mute"}).as_object().unwrap().clone()), ..Default::default()
-    })).unwrap();
+    let take = |number: u32, fields: Value| Version {
+        id: format!("barn-{number}"), number, files: std::collections::BTreeMap::from([("video".into(), VOCAB_FILE.into())]),
+        fields: Some(fields.as_object().unwrap().clone()), ..Default::default()
+    };
+    folder.update_lock(|lock| {
+        lock.asset_mut("silent", "video").list(take(1, json!({"prompt": "A barn", "audio": "mute"})));
+        // Made since the switches: `audio` was ignored, and it sounds.
+        lock.asset_mut("silent", "video").list(take(2, json!({"prompt": "A barn", "audio": "mute", "generate_audio": true})));
+    }).unwrap();
 
     migrate::on_open(&folder).unwrap();
     let migrated = folder.written().unwrap();
@@ -1062,11 +1067,13 @@ async fn h3s_audio_becomes_its_two_switches() {
     assert_eq!(held("silent"), switches(false, false));
     assert_eq!(held("made"), switches(false, true));
     assert_eq!(held("kept"), switches(true, false));
-    assert_eq!(held("since"), switches(false, true), "what was set since stays");
+    assert_eq!(held("since"), [None, None, Some(json!(true))], "what was set since stays, and what it showed beside it");
     assert_eq!(held("unset"), [None, None, None]);
     assert_eq!(held("custom")[0], Some(json!("mute")));
     let (doc, lock) = (Doc::load(&folder).unwrap(), folder.lock().unwrap());
-    assert_eq!(Value::Object(lock.asset("silent").unwrap().versions[0].fields.clone().unwrap()), json!({"prompt": "A barn", "hear_source_audio": false, "generate_audio": false}));
+    let takes = lock.asset("silent").unwrap().versions.iter().map(|take| Value::Object(take.fields.clone().unwrap())).collect::<Vec<_>>();
+    assert!(takes.contains(&json!({"prompt": "A barn", "hear_source_audio": false, "generate_audio": false})), "{takes:?}");
+    assert!(takes.contains(&json!({"prompt": "A barn", "generate_audio": true})), "{takes:?}");
     let bound = bind_box(&doc, &lock, "silent", "minimax-h3", "generate").unwrap();
     assert_eq!((&bound.payload["hear_source_audio"], &bound.payload["generate_audio"]), (&json!(false), &json!(false)));
     assert!(migrate::on_open(&folder).unwrap().is_empty() && folder.written().unwrap() == migrated);

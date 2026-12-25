@@ -7128,25 +7128,13 @@ impl Walk {
                                     && !ep.is_empty()
                                     && ep.basis.as_deref() == standing.basis.as_deref()
                                     && ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ep.inferred_params.keys().all(|k| {
-                                        !::api::param_inference::is_param_locked(
-                                            &callable,
-                                            k,
-                                            &explicit_fields,
-                                        )
-                                    })
+                                    && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
                             })
                     } else {
                         doc.enhanced_in_force(i, stand)
                             .filter(|ep| {
                                 ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ep.inferred_params.keys().all(|k| {
-                                        !::api::param_inference::is_param_locked(
-                                            &callable,
-                                            k,
-                                            &explicit_fields,
-                                        )
-                                    })
+                                    && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
                             })
                     };
                     if let Some(ep) = cached_ep {

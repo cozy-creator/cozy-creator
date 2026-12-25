@@ -200,6 +200,14 @@ pub fn is_param_locked(
     false
 }
 
+/// Whether a rewrite that chose `names` may still be sent: each is a rewriter's to choose, and nobody has set it since. Else its words
+/// may fit settings that don't go out.
+pub fn still_fits<'a>(callable: &Callable, names: impl IntoIterator<Item = &'a String>, explicit_fields: &BTreeSet<String>) -> bool {
+    names.into_iter().all(|name| {
+        callable.field(name).is_some_and(Field::is_inferable) && !is_param_locked(callable, name, explicit_fields)
+    })
+}
+
 /// Collect all declared `extra.inferable` parameters on `callable` that are NOT present in
 /// `explicit_fields`.
 ///
@@ -692,6 +700,14 @@ mod tests {
         assert_eq!(offered(&generate, json!({"prompt": "a sunset"})), ["duration_s", "generate_audio"]);
         // `duration` is another name of `duration_s`.
         assert_eq!(offered(&generate, json!({"prompt": "a sunset", "duration": 5.0})), ["generate_audio"]);
+
+        // A rewrite is sent while all it chose may still be chosen.
+        let fits = |callable: &Callable, names: &[&str], set: Value| {
+            still_fits(callable, &names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>(), &collect_explicit_fields(set.as_object().unwrap()))
+        };
+        assert!(fits(&generate, &["duration_s"], json!({})) && fits(&generate, &[], json!({"duration_s": 5.0})));
+        assert!(!fits(&generate, &["duration_s"], json!({"duration": 5.0})));
+        assert!(!fits(&generate, &["turbo"], json!({})), "not a rewriter's to choose");
     }
 
     /// What the page shows is what's sent: it draws an unset field's default, and a shape's ratio beside "Auto" (xs-291).

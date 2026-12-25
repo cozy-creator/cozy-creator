@@ -144,8 +144,9 @@ fn migrate_boxes(written: &Written, makes: &BTreeMap<String, String>) -> Boxes {
         }
         if let Some(switches) = audio_switches(&tool, step, held.get("audio")) {
             held.set("audio", Value::Null);
-            for (switch, on) in switches.into_iter().filter(|(switch, _)| held.get(switch).is_none()).collect::<Vec<_>>() {
-                held.set(switch, on);
+            // One of the two set since was set while the other showed its default.
+            if switches.iter().all(|(switch, _)| held.get(switch).is_none()) {
+                switches.into_iter().for_each(|(switch, on)| held.set(switch, on));
             }
             needs_stamp = true;
         }
@@ -210,7 +211,9 @@ fn migrate_take(version: &mut Version, box_tool: &str, keys: &Keys, name: &str, 
     }
     if let Some(switches) = audio_switches(tool, step, fields.get("audio")) {
         fields.remove("audio");
-        fields.extend(switches.map(|(switch, on)| (switch.to_owned(), on)));
+        if switches.iter().all(|(switch, _)| !fields.contains_key(*switch)) {
+            fields.extend(switches.map(|(switch, on)| (switch.to_owned(), on)));
+        }
     }
 }
 
