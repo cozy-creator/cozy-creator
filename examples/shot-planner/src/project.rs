@@ -78,6 +78,7 @@ pub(crate) fn sanitize_character_description(raw: &str) -> Option<String> {
 ///   `look.description` followed by that approved take's `description`. Never leaks unapproved
 ///   draft takes, other Looks, or top-level `node.description`.
 /// - For a non-Character image node with `look_name.is_none()`: falls back to `node.description`.
+///
 /// Returns `None` gracefully when absent or invalid.
 pub(crate) fn parse_character_description_json(
     root: &Value,
