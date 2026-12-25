@@ -51,18 +51,17 @@ pub mod story;
 pub mod video_io;
 pub mod video_vae;
 
-pub use image_h3::{
-    MinimaxH3ImageModel, looks_like_minimax_h3_image_component, register_global_llm_prompt_loaders,
-};
-pub use p_h3_image::{PH3ImageModel, looks_like_ph3_text_connector_component};
+pub use image_h3::{MinimaxH3ImageConfig, register_global_llm_prompt_loaders};
+pub use p_h3_image::{PH3ImageConfig, TextConnectorConfig};
 pub use plugin::video_package;
 pub use plugin_image::image_package;
 pub use plugin_p_h3::p_h3_image_package;
 
 use serde::{Deserialize, Serialize};
-use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
-use strassen::manifest::WeightManifest;
-use tensorfs::format::Component;
+use tensorfs::format::{
+    COZY_ARCH_MINIMAX_H3_DIT, COZY_ARCH_MINIMAX_H3_IMAGE_DIT, COZY_ARCH_P_H3_IMAGE_DIT, Component,
+    Header, V2_REQUIRED_ERROR,
+};
 
 /// Fixed frame rate of MiniMax-H3 (24 fps).
 pub const H3_FPS: u32 = 24;
@@ -273,9 +272,14 @@ pub enum MinimaxH3Modulation {
     AdalnPruned,
 }
 
+fn default_minimax_h3_variant() -> MinimaxH3Variant {
+    MinimaxH3Variant::Fl2va
+}
+
 /// Exact structural hyperparameters of `MiniMaxH3Transformer3DModel`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MinimaxH3Config {
+    #[serde(default = "default_minimax_h3_variant")]
     pub variant: MinimaxH3Variant,
     pub modulation: MinimaxH3Modulation,
     pub num_attention_heads: u64,
@@ -382,174 +386,27 @@ impl MinimaxH3Config {
             && self.time_embed_dim == canon.time_embed_dim
     }
 
-    /// Infer exact `MinimaxH3Config` from a real `tensorfs::format::Component` header
-    /// (reads Diffusers JSON `config` when present and falls back to exact tensor shapes
-    /// regardless of tensor ordering).
-    pub fn from_component(component: &Component) -> Result<Self> {
-        let mut cfg = if component.name == "transformer_ref" {
-            Self::ref2va()
-        } else {
-            Self::fl2va()
-        };
+    /// Canonical variant label for this validated configuration.
+    pub fn variant_name(&self) -> String {
+        match self.variant {
+            MinimaxH3Variant::Fl2va => "minimax-h3-fl2va".into(),
+            MinimaxH3Variant::Ref2va => "minimax-h3-ref2va".into(),
+            MinimaxH3Variant::Custom => format!(
+                "minimax-h3-custom-{}l-h{}",
+                self.num_layers, self.hidden_size
+            ),
+        }
+    }
 
-        let json: serde_json::Value = component
-            .config_as()
-            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-
-        let get_u64 = |key: &str| json.get(key).and_then(serde_json::Value::as_u64);
-        let get_f64 = |key: &str| json.get(key).and_then(serde_json::Value::as_f64);
-
-        let mut max_layer: Option<usize> = None;
-        let mut max_refiner: Option<usize> = None;
-        let mut has_adaln_table = false;
-        let mut has_adaln_linear = false;
-        let mut attn_inner_dim: Option<u64> = None;
-        let mut inferred_head_dim: Option<u64> = None;
-        let mut video_patch_dim: Option<u64> = None;
-
-        for t in &component.tensors {
-            let key = strassen::weights::canonical_component_tensor_key(component, &t.key);
-            let key: &str = &key;
-            if let Some(rest) = key.strip_prefix("transformer_blocks.")
-                && let Some((idx_str, suffix)) = rest.split_once('.')
-                && let Ok(idx) = idx_str.parse::<usize>()
-            {
-                max_layer = Some(max_layer.map_or(idx, |m| m.max(idx)));
-                if suffix == "adaln_proj.table" {
-                    has_adaln_table = true;
-                } else if suffix == "adaln_proj.linear.weight" {
-                    has_adaln_linear = true;
-                    if t.shape.len() == 2 {
-                        cfg.time_embed_dim = t.shape[1];
-                    }
-                }
-            } else if let Some(rest) = key.strip_prefix("token_refiner.refiner_blocks.")
-                && let Some((idx_str, _)) = rest.split_once('.')
-                && let Ok(idx) = idx_str.parse::<usize>()
-            {
-                max_refiner = Some(max_refiner.map_or(idx, |m| m.max(idx)));
-            }
-
-            if key == "proj_in.weight" && t.shape.len() == 2 {
-                cfg.hidden_size = t.shape[0];
-                video_patch_dim = Some(t.shape[1]);
-            } else if key == "audio_proj_in.weight" && t.shape.len() == 2 {
-                cfg.hidden_size = t.shape[0];
-                cfg.audio_in_channels = t.shape[1];
-            } else if key == "context_embedder.weight" && t.shape.len() == 2 {
-                cfg.hidden_size = t.shape[0];
-                cfg.text_dim = t.shape[1];
-            } else if key == "time_embedder.linear_1.weight" && t.shape.len() == 2 {
-                cfg.time_embed_hidden_dim = t.shape[0];
-                cfg.freq_dim = t.shape[1];
-            } else if key == "time_embedder.linear_2.weight" && t.shape.len() == 2 {
-                cfg.time_embed_dim = t.shape[0];
-                cfg.time_embed_hidden_dim = t.shape[1];
-            } else if key == "transformer_blocks.0.attn.norm_q.weight" && t.shape.len() == 1 {
-                inferred_head_dim = Some(t.shape[0]);
-            } else if key == "transformer_blocks.0.attn.to_q.weight" && t.shape.len() == 2 {
-                attn_inner_dim = Some(t.shape[0]);
-                cfg.hidden_size = t.shape[1];
-            } else if key == "transformer_blocks.0.ff.net.2.weight" && t.shape.len() == 2 {
-                cfg.hidden_size = t.shape[0];
-                cfg.ffn_dim = t.shape[1];
-            }
-        }
-
-        if let Some(patch_arr) = json.get("patch_size").and_then(serde_json::Value::as_array)
-            && patch_arr.len() == 3
-            && let (Some(pt), Some(ph), Some(pw)) = (
-                patch_arr[0].as_u64(),
-                patch_arr[1].as_u64(),
-                patch_arr[2].as_u64(),
-            )
-        {
-            cfg.patch_size = [pt, ph, pw];
-        }
-        if let Some(v) = get_u64("hidden_size") {
-            cfg.hidden_size = v;
-        }
-        if let Some(v) = get_u64("attention_head_dim") {
-            cfg.attention_head_dim = v;
-        } else if let Some(h) = inferred_head_dim {
-            cfg.attention_head_dim = h;
-        }
-        if let Some(v) = get_u64("num_attention_heads") {
-            cfg.num_attention_heads = v;
-        } else if let Some(inner) = attn_inner_dim {
-            if cfg.attention_head_dim == 0 || !inner.is_multiple_of(cfg.attention_head_dim) {
-                return Err(MinimaxH3Error::Config(format!(
-                    "attn inner dim ({inner}) is not divisible by attention_head_dim ({})",
-                    cfg.attention_head_dim
-                )));
-            }
-            cfg.num_attention_heads = inner / cfg.attention_head_dim;
-        }
-        if let Some(v) = get_u64("num_layers") {
-            cfg.num_layers = v as usize;
-        } else if let Some(m) = max_layer {
-            cfg.num_layers = m + 1;
-        }
-        if let Some(v) = get_u64("num_refiner_layers") {
-            cfg.num_refiner_layers = v as usize;
-        } else if let Some(m) = max_refiner {
-            cfg.num_refiner_layers = m + 1;
-        }
-        if let Some(v) = get_u64("ffn_dim") {
-            cfg.ffn_dim = v;
-        }
-        if let Some(v) = get_u64("in_channels") {
-            cfg.in_channels = v;
-        } else if let Some(vpd) = video_patch_dim {
-            let prod = cfg.patch_size[0] * cfg.patch_size[1] * cfg.patch_size[2];
-            if prod == 0 || !vpd.is_multiple_of(prod) {
-                return Err(MinimaxH3Error::Config(format!(
-                    "proj_in width ({vpd}) is not divisible by patch product ({prod})"
-                )));
-            }
-            cfg.in_channels = vpd / prod;
-        }
-        if let Some(v) = get_u64("audio_in_channels") {
-            cfg.audio_in_channels = v;
-        }
-        if let Some(v) = get_u64("text_dim") {
-            cfg.text_dim = v;
-        }
-        if let Some(v) = get_u64("freq_dim") {
-            cfg.freq_dim = v;
-        }
-        if let Some(v) = get_u64("time_embed_hidden_dim") {
-            cfg.time_embed_hidden_dim = v;
-        }
-        if let Some(v) = get_u64("time_embed_dim") {
-            cfg.time_embed_dim = v;
-        }
-        if let Some(v) = get_u64("rope_freq_dim") {
-            cfg.rope_freq_dim = v as usize;
-        }
-        if let Some(v) = get_f64("rope_theta") {
-            cfg.rope_theta = v;
-        }
-        if let Some(v) = get_f64("norm_eps") {
-            cfg.norm_eps = v as f32;
-        }
-        if let Some(v) = get_f64("qk_norm_eps") {
-            cfg.qk_norm_eps = v as f32;
-        }
-        if let Some(v) = get_f64("final_norm_eps") {
-            cfg.final_norm_eps = v as f32;
-        }
-
-        let mod_str = json
-            .get("cozy_h3")
-            .and_then(|c| c.get("modulation"))
-            .and_then(serde_json::Value::as_str);
-        cfg.modulation = match mod_str {
-            Some("adaln-pruned") => MinimaxH3Modulation::AdalnPruned,
-            Some("full") => MinimaxH3Modulation::Full,
-            _ if has_adaln_table && !has_adaln_linear => MinimaxH3Modulation::AdalnPruned,
-            _ => MinimaxH3Modulation::Full,
-        };
+    /// Parse and validate [`MinimaxH3Config`] directly from a `cozytensors/2` component's
+    /// canonical typed `config` JSON (zero tensor-shape heuristics, `tfs-324` Phase 3).
+    pub fn from_config(component: &Component) -> Result<Self> {
+        let mut cfg: Self = component.config_as().map_err(|e| {
+            MinimaxH3Error::Config(format!(
+                "invalid MinimaxH3Config in cozytensors/2 component {:?}: {e}",
+                component.name
+            ))
+        })?;
 
         if cfg.num_layers == 0
             || cfg.hidden_size == 0
@@ -571,18 +428,31 @@ impl MinimaxH3Config {
 
         Ok(cfg)
     }
-}
 
-/// Structural heuristic for identifying a MiniMax-H3 transformer component even when `ClassRef` is absent.
-pub fn looks_like_minimax_h3_component(component: &Component) -> bool {
-    let has = |k: &str| {
-        strassen::weights::resolve_component_tensor(component, k).is_some()
-    };
-    let has_audio_in = has("audio_proj_in.weight");
-    let has_refiner = has("token_refiner.final_norm.weight");
-    let has_adaln = has("transformer_blocks.0.adaln_proj.linear.weight")
-        || has("transformer_blocks.0.adaln_proj.table");
-    has_audio_in && has_refiner && has_adaln
+    /// Resolve [`MinimaxH3Config`] from a `cozytensors/2` [`Header`], refusing legacy
+    /// `cozytensors/1` headers loudly and verifying a canonical MiniMax-H3 DiT `arch` tag.
+    pub fn from_v2_header(header: &Header, component_name: &str) -> Result<Self> {
+        if !header.is_v2() {
+            return Err(MinimaxH3Error::Config(V2_REQUIRED_ERROR.into()));
+        }
+        let comp = header.component(component_name).ok_or_else(|| {
+            MinimaxH3Error::Config(format!(
+                "minimax-h3 checkpoint missing component {component_name:?}"
+            ))
+        })?;
+        let arch = header.component_arch(component_name);
+        if !matches!(
+            arch,
+            Some(COZY_ARCH_MINIMAX_H3_DIT)
+                | Some(COZY_ARCH_MINIMAX_H3_IMAGE_DIT)
+                | Some(COZY_ARCH_P_H3_IMAGE_DIT)
+        ) {
+            return Err(MinimaxH3Error::Config(format!(
+                "component {component_name:?} has arch {arch:?}, expected a MiniMax-H3 DiT arch"
+            )));
+        }
+        Self::from_config(comp)
+    }
 }
 
 // ============================================================================
@@ -1348,84 +1218,6 @@ pub fn h3_block_is_exact_layer(
     has_outlier_keys || (block_index <= 1 && policy.backend.is_quantized())
 }
 
-// ============================================================================
-// Core MiniMaxH3Model Topology & `DitArchitecture` Implementation
-// ============================================================================
-
-/// Complete MiniMax-H3 DiT model topology (`MiniMaxH3Transformer3DModel`).
-#[derive(Debug, Clone)]
-pub struct MinimaxH3Model {
-    pub config: MinimaxH3Config,
-}
-
-impl MinimaxH3Model {
-    pub fn new(config: MinimaxH3Config) -> Self {
-        Self { config }
-    }
-
-    pub fn fl2va() -> Self {
-        Self::new(MinimaxH3Config::fl2va())
-    }
-
-    pub fn ref2va() -> Self {
-        Self::new(MinimaxH3Config::ref2va())
-    }
-
-    pub fn from_component(component: &Component) -> Result<Self> {
-        Ok(Self::new(MinimaxH3Config::from_component(component)?))
-    }
-
-    pub fn variant_name(&self) -> String {
-        match self.config.variant {
-            MinimaxH3Variant::Fl2va => "minimax-h3-fl2va".into(),
-            MinimaxH3Variant::Ref2va => "minimax-h3-ref2va".into(),
-            MinimaxH3Variant::Custom => format!(
-                "minimax-h3-custom-{}l-h{}",
-                self.config.num_layers, self.config.hidden_size
-            ),
-        }
-    }
-
-    pub fn component_name(&self) -> &'static str {
-        self.config.variant.component_name()
-    }
-
-    /// Build the authoritative [`WeightManifest`] purely via `Ops::record` +
-    /// `derive_manifest_from_graphs` (single source of truth).
-    pub fn manifest(&self) -> WeightManifest {
-        crate::runner::derive_h3_video_dit_manifest(&self.config)
-            .expect("MinimaxH3Model manifest derivation must succeed")
-    }
-
-    /// All 638 canonical transformer tensors derived directly from [`Self::manifest`].
-    pub fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        self.manifest().to_expected_tensors()
-    }
-}
-
-/// Implement `strassen`'s [`DitArchitecture`] trait cleanly via [`MinimaxH3Model::manifest`].
-impl DitArchitecture for MinimaxH3Model {
-    fn family(&self) -> &'static str {
-        "minimax-h3"
-    }
-
-    fn variant_name(&self) -> String {
-        self.variant_name()
-    }
-
-    fn component_name(&self) -> &'static str {
-        self.component_name()
-    }
-
-    fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        self.expected_tensors()
-    }
-
-    fn block_groups(&self) -> Vec<BlockGroupSpec> {
-        self.manifest().to_block_group_specs()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1464,12 +1256,19 @@ mod tests {
             })
             .collect();
 
-        let model = MinimaxH3Model::fl2va();
-        let expected = model.expected_tensors();
-        assert_eq!(expected.len(), H3_CANONICAL_TENSOR_COUNT);
-        let rust_map: BTreeMap<String, Vec<u64>> = expected.iter().map(|t| (t.key.clone(), t.shape.clone())).collect();
+        let manifest = crate::runner::derive_h3_video_dit_manifest(&MinimaxH3Config::fl2va())
+            .expect("derive MiniMax-H3 manifest");
+        assert_eq!(manifest.weights.len(), H3_CANONICAL_TENSOR_COUNT);
+        let rust_map: BTreeMap<String, Vec<u64>> = manifest
+            .weights
+            .iter()
+            .map(|t| (t.key.clone(), t.shape.to_u64_vec()))
+            .collect();
         assert_eq!(rust_map, canonical);
-        assert_eq!(expected.iter().filter(|t| t.quantizable).count(), H3_QUANTIZABLE_LINEAR_COUNT);
+        assert_eq!(
+            manifest.weights.iter().filter(|t| t.quantizable).count(),
+            H3_QUANTIZABLE_LINEAR_COUNT
+        );
     }
 
     #[test]

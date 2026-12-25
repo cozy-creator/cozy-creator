@@ -15,10 +15,8 @@ pub use entrypoints::package;
 
 use serde::{Deserialize, Serialize};
 use strassen::diffusion::quantize_bf16;
-use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::prelude::{NdRope, NdRopeTables, RopeAxisSpec, RopeLayout};
-use strassen::manifest::WeightManifest;
-use tensorfs::format::Component;
+use tensorfs::format::{COZY_ARCH_QWEN_IMAGE_2_DIT, Component, Header, V2_REQUIRED_ERROR};
 
 pub const QWEN2_SIZE_MULTIPLE: u32 = 32;
 pub const QWEN2_IMG_TOKENS_PER_SLOT: usize = 4;
@@ -65,8 +63,13 @@ pub enum QwenImage2Variant {
     Custom,
 }
 
+fn default_qwen_image_2_variant() -> QwenImage2Variant {
+    QwenImage2Variant::Custom
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QwenImage2Config {
+    #[serde(default = "default_qwen_image_2_variant")]
     pub variant: QwenImage2Variant,
     pub patch_size: u64,
     pub in_channels: u64,
@@ -118,101 +121,27 @@ impl QwenImage2Config {
         self.out_channels * self.patch_size * self.patch_size
     }
 
-    pub fn from_component(component: &Component) -> Result<Self> {
-        let mut cfg = Self::base_21();
-        let json: serde_json::Value = component
-            .config_as()
-            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-        let get_u64 = |k: &str| json.get(k).and_then(serde_json::Value::as_u64);
-        let (mut max_blk, mut img_h, mut img_c, mut out_c) = (None, None, None, None);
-        let (mut txt_c, mut t_c, mut hd_norm, mut ratio_out) = (None, None, None, None);
+    /// Canonical variant label for this validated configuration.
+    pub fn variant_name(&self) -> String {
+        match self.variant {
+            QwenImage2Variant::Base21 => "qwen-image-2.1".into(),
+            QwenImage2Variant::Custom => format!(
+                "qwen-image-2.1-custom-{}l-h{}",
+                self.num_layers,
+                self.hidden_dim()
+            ),
+        }
+    }
 
-        for t in &component.tensors {
-            let key = strassen::weights::canonical_component_tensor_key(component, &t.key);
-            if let Some(rest) = key.strip_prefix("transformer_blocks.")
-                && let Some((idx_s, _)) = rest.split_once('.')
-                && let Ok(idx) = idx_s.parse::<usize>()
-            {
-                max_blk = Some(max_blk.map_or(idx, |m: usize| m.max(idx)));
-            }
-            match key.as_ref() {
-                "img_in.weight" if t.shape.len() == 2 => {
-                    img_h = Some(t.shape[0]);
-                    img_c = Some(t.shape[1]);
-                }
-                "proj_out.weight" if t.shape.len() == 2 => out_c = Some(t.shape[0]),
-                "txt_in.in_layer.weight" if t.shape.len() == 2 => txt_c = Some(t.shape[1]),
-                "time_text_embed.timestep_embedder.linear_1.weight" if t.shape.len() == 2 => {
-                    t_c = Some(t.shape[1]);
-                }
-                "transformer_blocks.0.attn.norm_q.weight" if t.shape.len() == 1 => {
-                    hd_norm = Some(t.shape[0]);
-                }
-                "transformer_blocks.0.img_mlp.out.weight"
-                    if t.shape.len() == 2
-                        && t.shape[0] > 0
-                        && t.shape[1].is_multiple_of(t.shape[0]) =>
-                {
-                    ratio_out = Some(t.shape[1] / t.shape[0]);
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(v) = get_u64("patch_size") {
-            cfg.patch_size = v;
-        }
-        let p2 = cfg.patch_size.saturating_mul(cfg.patch_size).max(1);
-        if let Some(v) = get_u64("in_channels").or_else(|| img_c.map(|c| c / p2)) {
-            cfg.in_channels = v;
-        }
-        cfg.out_channels = get_u64("out_channels")
-            .or_else(|| out_c.map(|c| c / p2))
-            .unwrap_or(cfg.in_channels);
-        if let Some(v) = get_u64("context_in_dim").or(txt_c) {
-            cfg.context_in_dim = v;
-        }
-        if let Some(v) = t_c {
-            cfg.timestep_embed_dim = v;
-        }
-        if let Some(v) = get_u64("attention_head_dim").or(hd_norm) {
-            cfg.attention_head_dim = v;
-        }
-        if let Some(v) = get_u64("num_attention_heads") {
-            cfg.num_attention_heads = v;
-        } else if let Some(hidden) = img_h {
-            if cfg.attention_head_dim == 0 || !hidden.is_multiple_of(cfg.attention_head_dim) {
-                return Err(QwenImage2Error::Config(format!(
-                    "img_in hidden_dim ({hidden}) not divisible by head_dim ({})",
-                    cfg.attention_head_dim
-                )));
-            }
-            cfg.num_attention_heads = hidden / cfg.attention_head_dim;
-        }
-        if let Some(v) = get_u64("num_layers").or_else(|| max_blk.map(|m| (m + 1) as u64)) {
-            cfg.num_layers = v as usize;
-        }
-        if let Some(v) = get_u64("mlp_ratio").or(ratio_out) {
-            cfg.mlp_ratio = v;
-        }
-        if let Some(axes) = json
-            .get("axes_dims_rope")
-            .and_then(serde_json::Value::as_array)
-            && axes.len() == 3
-            && let (Some(a0), Some(a1), Some(a2)) =
-                (axes[0].as_u64(), axes[1].as_u64(), axes[2].as_u64())
-        {
-            cfg.axes_dims_rope = [a0 as usize, a1 as usize, a2 as usize];
-        }
-        if let Some(eps) = json.get("eps").and_then(serde_json::Value::as_f64) {
-            cfg.eps = eps as f32;
-        }
-        if let Some(cc) = json
-            .get("causal_condition")
-            .and_then(serde_json::Value::as_bool)
-        {
-            cfg.causal_condition = cc;
-        }
+    /// Deserialize and validate [`QwenImage2Config`] directly from a `cozytensors/2` component's
+    /// canonical typed `config` JSON (zero tensor-shape heuristics, `tfs-324` Phase 3).
+    pub fn from_config(component: &Component) -> Result<Self> {
+        let mut cfg: Self = component.config_as().map_err(|e| {
+            QwenImage2Error::Config(format!(
+                "invalid QwenImage2Config in cozytensors/2 component {:?}: {e}",
+                component.name
+            ))
+        })?;
         if !cfg.causal_condition {
             return Err(QwenImage2Error::Config(
                 "Qwen-Image 2.1 requires `causal_condition: true`".into(),
@@ -220,18 +149,15 @@ impl QwenImage2Config {
         }
         if cfg.num_layers == 0 || cfg.hidden_dim() == 0 || cfg.attention_head_dim == 0 {
             return Err(QwenImage2Error::Config(
-                "invalid QwenImage21Transformer2DModel dimensions in checkpoint".into(),
+                "invalid QwenImage21Transformer2DModel dimensions in checkpoint config".into(),
             ));
         }
         let rope_sum: usize = cfg.axes_dims_rope.iter().sum();
-        if rope_sum as u64 != cfg.attention_head_dim && json.get("axes_dims_rope").is_none() {
-            let hd = cfg.attention_head_dim as usize;
-            if hd.is_multiple_of(2) {
-                let f = ((hd / 8) & !1).max(2);
-                let rem = hd.saturating_sub(f);
-                let h = (rem / 2) & !1;
-                cfg.axes_dims_rope = [f, h, rem.saturating_sub(h)];
-            }
+        if rope_sum as u64 != cfg.attention_head_dim {
+            return Err(QwenImage2Error::Config(format!(
+                "axes_dims_rope {:?} sum ({rope_sum}) != attention_head_dim ({})",
+                cfg.axes_dims_rope, cfg.attention_head_dim
+            )));
         }
         let base = Self::base_21();
         cfg.variant = if cfg.patch_size == base.patch_size
@@ -251,16 +177,27 @@ impl QwenImage2Config {
         };
         Ok(cfg)
     }
+
+    /// Validate a `cozytensors/2` header's `arch` tag (`cozy.qwen_image_2.dit/1`) and deserialize
+    /// [`QwenImage2Config`] from `component_name`.
+    pub fn from_v2_header(header: &Header, component_name: &str) -> Result<Self> {
+        if !header.is_v2() {
+            return Err(QwenImage2Error::Config(V2_REQUIRED_ERROR.to_owned()));
+        }
+        let arch = header.component_arch(component_name);
+        if arch != Some(COZY_ARCH_QWEN_IMAGE_2_DIT) {
+            return Err(QwenImage2Error::Config(format!(
+                "component {component_name:?}: expected arch {COZY_ARCH_QWEN_IMAGE_2_DIT:?}, found {arch:?}"
+            )));
+        }
+        let comp = header.component(component_name).ok_or_else(|| {
+            QwenImage2Error::Config(format!("missing component {component_name:?}"))
+        })?;
+        Self::from_config(comp)
+    }
 }
 
-pub fn looks_like_qwen_image_2_component(component: &Component) -> bool {
-    let has = |k: &str| strassen::weights::resolve_component_tensor(component, k).is_some();
-    has("img_in.weight")
-        && has("modulation.1.weight")
-        && has("txt_in.text_norm.weight")
-        && has("transformer_blocks.0.img_mlp.gate_layer.weight")
-}
-
+#[cfg(test)]
 pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
     key.starts_with("transformer_blocks.")
         && (key.ends_with(".attn.to_q.weight")
@@ -270,53 +207,6 @@ pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
             || key.ends_with(".img_mlp.gate_layer.weight")
             || key.ends_with(".img_mlp.proj.weight")
             || key.ends_with(".img_mlp.out.weight"))
-}
-
-/// Qwen-Image 2.1 DiT model topology derived directly from recording `model::{forward_prefix,
-/// forward_step}`.
-#[derive(Debug, Clone)]
-pub struct QwenImage2Model {
-    pub config: QwenImage2Config,
-}
-
-impl QwenImage2Model {
-    pub fn new(config: QwenImage2Config) -> Self {
-        Self { config }
-    }
-    pub fn base_21() -> Self {
-        Self::new(QwenImage2Config::base_21())
-    }
-    pub fn from_component(component: &Component) -> Result<Self> {
-        Ok(Self::new(QwenImage2Config::from_component(component)?))
-    }
-    pub fn manifest(&self) -> WeightManifest {
-        model::derive_manifest(&self.config).expect("valid QwenImage2Config manifest")
-    }
-}
-
-impl DitArchitecture for QwenImage2Model {
-    fn family(&self) -> &'static str {
-        "qwen-image-2"
-    }
-    fn variant_name(&self) -> String {
-        match self.config.variant {
-            QwenImage2Variant::Base21 => "qwen-image-2.1".into(),
-            QwenImage2Variant::Custom => format!(
-                "qwen-image-2.1-custom-{}l-h{}",
-                self.config.num_layers,
-                self.config.hidden_dim()
-            ),
-        }
-    }
-    fn component_name(&self) -> &'static str {
-        "transformer"
-    }
-    fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        self.manifest().to_expected_tensors()
-    }
-    fn block_groups(&self) -> Vec<BlockGroupSpec> {
-        self.manifest().to_block_group_specs()
-    }
 }
 
 // ============================================================================
@@ -812,13 +702,16 @@ mod tests {
                 })
                 .collect();
 
-        let model = QwenImage2Model::base_21();
-        let expected = model.expected_tensors();
-        assert_eq!(expected.len(), QWEN2_EXPECTED_TRANSFORMER_TENSORS);
-        let rust_map: BTreeMap<String, Vec<u64>> =
-            expected.into_iter().map(|t| (t.key, t.shape)).collect();
+        let manifest = model::derive_manifest(&QwenImage2Config::base_21())
+            .expect("valid QwenImage2Config manifest");
+        assert_eq!(manifest.weights.len(), QWEN2_EXPECTED_TRANSFORMER_TENSORS);
+        let rust_map: BTreeMap<String, Vec<u64>> = manifest
+            .weights
+            .iter()
+            .map(|t| (t.key.clone(), t.shape.to_u64_vec()))
+            .collect();
         assert_eq!(rust_map, canonical);
-        assert_eq!(model.block_groups().len(), 1 + 32);
+        assert_eq!(manifest.groups.len(), 1 + 32);
     }
 
     #[test]

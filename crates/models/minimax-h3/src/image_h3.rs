@@ -6,7 +6,6 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 use strassen::adapter::AttentionPolicy;
 use strassen::author::{ProbeWeightResolver, derive_manifest_from_graphs};
-use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::prelude::*;
 use strassen::manifest::WeightManifest;
 use tensorfs::format::Component;
@@ -321,18 +320,36 @@ impl MinimaxH3ImageConfig {
         }
     }
 
-    pub fn from_component(component: &Component) -> Result<Self> {
+    /// Canonical variant label for this validated image DiT configuration.
+    pub fn variant_name(&self) -> String {
+        let c = Self::canonical().dit;
+        if self.dit.hidden_size == c.hidden_size
+            && self.dit.num_layers == c.num_layers
+            && self.dit.num_attention_heads == c.num_attention_heads
+        {
+            "minimax-h3-image".into()
+        } else {
+            format!(
+                "minimax-h3-image-custom-{}L-d{}",
+                self.dit.num_layers, self.dit.hidden_size
+            )
+        }
+    }
+
+    /// Parse and validate [`MinimaxH3ImageConfig`] directly from a `cozytensors/2` component's
+    /// canonical typed `config` JSON (zero tensor-shape heuristics, `tfs-324` Phase 3).
+    pub fn from_config(component: &Component) -> Result<Self> {
         let mut cfg = Self::canonical();
-        let mut dit = MinimaxH3Config::from_component(component)?;
+        let mut dit = MinimaxH3Config::from_config(component)?;
         dit.audio_in_channels = 0;
-        let json: serde_json::Value = component
-            .config_as()
-            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component.config_as().map_err(|e| {
+            MinimaxH3Error::Config(format!(
+                "invalid MinimaxH3ImageConfig JSON in component {:?}: {e}",
+                component.name
+            ))
+        })?;
         if let Some(n) = json.get("num_pdd_heads").and_then(serde_json::Value::as_u64) {
             cfg.num_pdd_heads = n as usize;
-        }
-        if component.tensors.iter().any(|t| t.key == "norm_out.table") {
-            dit.modulation = MinimaxH3Modulation::AdalnPruned;
         }
         cfg.adaln_table_layout = if dit.modulation == MinimaxH3Modulation::AdalnPruned {
             Some(AdalnTableLayout::from_config_json(&json).or_else(|_| h3_image_adaln_table_layout())?)
@@ -876,51 +893,6 @@ pub fn h3_image_dit_weight_manifest(config: &MinimaxH3ImageConfig) -> Result<Wei
                 && (key.contains(".attn.to_") || key.contains(".ff.net.")))
     })
     .map_err(|e| MinimaxH3Error::Config(e.to_string()))
-}
-
-pub fn looks_like_minimax_h3_image_component(component: &Component) -> bool {
-    let has = |k: &str| strassen::weights::resolve_component_tensor(component, k).is_some();
-    !has("audio_proj_in.weight")
-        && has("pdd_proj_out.0.weight")
-        && has("token_refiner.final_norm.weight")
-        && (has("transformer_blocks.0.adaln_proj.linear.weight")
-            || has("transformer_blocks.0.adaln_proj.table"))
-}
-
-#[derive(Debug, Clone)]
-pub struct MinimaxH3ImageModel {
-    pub config: MinimaxH3ImageConfig,
-}
-
-impl MinimaxH3ImageModel {
-    pub fn new(config: MinimaxH3ImageConfig) -> Self { Self { config } }
-    pub fn canonical() -> Self { Self::new(MinimaxH3ImageConfig::canonical()) }
-    pub fn from_component(component: &Component) -> Result<Self> {
-        Ok(Self::new(MinimaxH3ImageConfig::from_component(component)?))
-    }
-    pub fn manifest(&self) -> Result<WeightManifest> { h3_image_dit_weight_manifest(&self.config) }
-}
-
-impl DitArchitecture for MinimaxH3ImageModel {
-    fn family(&self) -> &'static str { "minimax-h3-image" }
-    fn variant_name(&self) -> String {
-        let c = MinimaxH3ImageConfig::canonical().dit;
-        if self.config.dit.hidden_size == c.hidden_size
-            && self.config.dit.num_layers == c.num_layers
-            && self.config.dit.num_attention_heads == c.num_attention_heads
-        {
-            "minimax-h3-image".into()
-        } else {
-            format!("minimax-h3-image-custom-{}L-d{}", self.config.dit.num_layers, self.config.dit.hidden_size)
-        }
-    }
-    fn component_name(&self) -> &'static str { "transformer" }
-    fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        self.manifest().map(|m| m.to_expected_tensors()).unwrap_or_default()
-    }
-    fn block_groups(&self) -> Vec<BlockGroupSpec> {
-        self.manifest().map(|m| m.to_block_group_specs()).unwrap_or_default()
-    }
 }
 
 // ============================================================================

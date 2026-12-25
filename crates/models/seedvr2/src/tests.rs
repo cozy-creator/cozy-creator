@@ -167,4 +167,82 @@ fn prepare_upscale_image_sets_single_image_rgba_contract_and_migrated_config_des
     partial_vae.validate().unwrap();
     assert_eq!(partial_vae.in_channels, 3);
     assert_eq!(partial_vae.out_channels, 3);
+
+    // v2 headers deserialize cleanly while legacy v1 headers are refused loudly.
+    use std::collections::BTreeMap;
+    use tensorfs::format::{
+        COZY_ARCH_SEEDVR2_DIT, COZY_ARCH_SEEDVR2_VAE, ClassRef, Component, ComponentV2, Header,
+        Metadata, V2_REQUIRED_ERROR,
+    };
+    let dit_comp = Component {
+        name: crate::config::DIT_COMPONENT_NAME.into(),
+        class: ClassRef::default(),
+        config: serde_json::to_value(&partial_dit)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+        tensors: Vec::new(),
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+    let vae_comp = Component {
+        name: crate::config::VAE_COMPONENT_NAME.into(),
+        class: ClassRef::default(),
+        config: serde_json::to_value(&partial_vae)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+        tensors: Vec::new(),
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+    let v1 = Header::new(
+        Vec::new(),
+        None,
+        vec![dit_comp.clone(), vae_comp.clone()],
+        Metadata::new(),
+    )
+    .unwrap();
+    assert!(
+        crate::config::SeedVr2DitConfig::from_v2_header(&v1)
+            .unwrap_err()
+            .to_string()
+            .contains(V2_REQUIRED_ERROR)
+    );
+    assert!(
+        crate::config::SeedVr2VaeConfig::from_v2_header(&v1)
+            .unwrap_err()
+            .to_string()
+            .contains(V2_REQUIRED_ERROR)
+    );
+    let v2 = Header::new_v2(
+        Vec::new(),
+        None,
+        vec![
+            ComponentV2 {
+                component: dit_comp,
+                arch: COZY_ARCH_SEEDVR2_DIT.into(),
+                groups: BTreeMap::new(),
+                tensor_groups: Vec::new(),
+            },
+            ComponentV2 {
+                component: vae_comp,
+                arch: COZY_ARCH_SEEDVR2_VAE.into(),
+                groups: BTreeMap::new(),
+                tensor_groups: Vec::new(),
+            },
+        ],
+        Metadata::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::config::SeedVr2DitConfig::from_v2_header(&v2).unwrap(),
+        (crate::config::DIT_COMPONENT_NAME.into(), partial_dit)
+    );
+    assert_eq!(
+        crate::config::SeedVr2VaeConfig::from_v2_header(&v2).unwrap(),
+        (crate::config::VAE_COMPONENT_NAME.into(), partial_vae)
+    );
 }
