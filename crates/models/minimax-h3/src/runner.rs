@@ -4018,7 +4018,11 @@ mod tests {
                 let whole_steps = run(8, &H3CondOptConfig::disabled());
                 let with_cache = run(8, &as_shipped);
                 assert_ne!(with_cache, whole_steps, "{case}: the card has room for the model, a step and the cache");
-                for mib in 2..8 { let v = run(mib, &as_shipped); eprintln!("TRY {case} {mib} {:?} same as cache {} as whole {}", PLACE.get(), v == with_cache, v == whole_steps); }
+                assert_eq!(PLACE.get(), Some(KvResidencyPolicy::ForceVram), "{case}");
+                let in_ram = H3CondOptConfig { kv_policy: KvResidencyPolicy::ForceHost, ..as_shipped.clone() };
+                assert_eq!(run(8, &in_ram), with_cache, "{case}: the same video wherever the cache lies");
+                assert_eq!(run(6, &as_shipped), whole_steps, "{case}: this card hasn't");
+                assert_eq!(PLACE.get(), None, "{case}");
                 // It has by the count, but is full when the second block is computed, writes its keys and values, or reads them.
                 for (step, doing) in [(0, "compute"), (0, "write"), (1, "read")] {
                     FULL_AT.set(Some((step, 1, doing)));

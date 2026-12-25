@@ -1322,7 +1322,7 @@ pub struct RoomBeside {
     pub on_card: u64,
     /// Of `on_card`, what is free now.
     pub now: u64,
-    /// By the most that this machine pins of its RAM: the same each time.
+    /// By the most that this machine may pin of its RAM: the same each time.
     pub in_ram: u64,
 }
 
@@ -7353,8 +7353,7 @@ impl RequestHost for SessionRequestHost<'_> {
             self.memory_phase(MemoryPhase::PreDecode { min_free_bytes: needed, aggressive: false });
         }
         let now = self.speculative_vram_headroom_bytes().map_or(on_card, |free| free.saturating_sub(missing).min(on_card));
-        let in_ram = self.session.backend().tensor_store().host_ram_budget().limit_bytes() as u64;
-        Ok(RoomBeside { on_card, now, in_ram })
+        Ok(RoomBeside { on_card, now, in_ram: varena::most_pinned_host_bytes() })
     }
 
     fn run_graph_handles(
