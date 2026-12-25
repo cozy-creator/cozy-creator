@@ -935,13 +935,12 @@ fn a_step_that_fails_halfway_leaves_no_half() {
                                         }
                                     }
                                     // `Auto` goes on without the draft head. Without it, an answer
-                                    // stops when memory runs out, and half an object is refused.
+                                    // stops when memory runs out, and half an object is refused
+                                    // with what stopped it.
                                     Err(err) => {
                                         let said = err.to_string();
-                                        let half = stage.ends_with("_oom")
-                                            && said.contains("it ended partway");
                                         assert!(
-                                            (said.contains("injected") || half)
+                                            said.contains("injected")
                                                 && (policy != DraftPolicy::Auto
                                                     || stage == "step_halfway"),
                                             "{stage} {policy:?}: {said}"
