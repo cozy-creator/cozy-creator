@@ -716,9 +716,26 @@ mod tests {
     use super::*;
     use std::io::{Read, Seek, SeekFrom};
 
+    /// The memory file behind `key`, as `(device, inode)`: a duplicated or received descriptor has the same.
     #[cfg(target_os = "linux")]
-    fn open_fd_count() -> usize {
-        fs::read_dir("/proc/self/fd").unwrap().count()
+    fn memfd_of(store: &BlobStore, key: &BlobKey) -> (u64, u64) {
+        use std::os::{fd::{AsFd, AsRawFd}, unix::fs::MetadataExt};
+        let Some(ChildBlobExport::Slab(slab)) = store.export_for_child_grant(key).unwrap() else {
+            panic!("expected SharedSlabRo export");
+        };
+        let meta = fs::metadata(format!("/proc/self/fd/{}", slab.as_fd().as_raw_fd())).unwrap();
+        (meta.dev(), meta.ino())
+    }
+
+    /// This process's open descriptors of `memfds` only: tests running beside this one open and close others.
+    #[cfg(target_os = "linux")]
+    fn open_fds_of(memfds: &HashSet<(u64, u64)>) -> usize {
+        use std::os::unix::fs::MetadataExt;
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|fd| fs::metadata(fd.ok()?.path()).ok())
+            .filter(|meta| memfds.contains(&(meta.dev(), meta.ino())))
+            .count()
     }
 
     fn local_scope(actor: &str) -> BlobScope {
@@ -742,6 +759,8 @@ mod tests {
         assert!(meta.in_ram);
         assert_eq!(meta.length, payload.len() as u64);
         assert!(!spill_dir.exists(), "RAM blob must never create disk spill dir");
+        #[cfg(target_os = "linux")]
+        let mut memfds = HashSet::from([memfd_of(&store, &key)]);
 
         // Tenant isolation: another actor/project/vault MUST NOT see actor-a's blob!
         assert!(!store.contains(&local_scope("actor-b").key(meta.id)));
@@ -788,8 +807,6 @@ mod tests {
         assert_eq!(store.stats().ram_bytes, 0);
 
         // 2. Verify ZERO FD leaks across 100 consecutive allocations & releases!
-        #[cfg(target_os = "linux")]
-        let fds_before = open_fd_count();
         for i in 0..100u32 {
             let mut buf = vec![0u8; 64 * 1024];
             buf[0..4].copy_from_slice(&i.to_le_bytes());
@@ -800,19 +817,19 @@ mod tests {
             let k = scope.key(m.id);
             assert!(m.in_ram);
             assert_eq!(store.read_bytes(&k).unwrap(), buf);
+            #[cfg(target_os = "linux")]
+            {
+                let memfd = memfd_of(&store, &k);
+                assert_eq!(open_fds_of(&HashSet::from([memfd])), 1, "a stored blob holds one FD");
+                assert!(memfds.insert(memfd), "each blob has its own memfd");
+            }
             store.release_owner(None, &owner);
             assert!(!store.contains(&k));
         }
         assert_eq!(store.stats().live_blobs, 0);
         assert_eq!(store.stats().ram_bytes, 0);
         #[cfg(target_os = "linux")]
-        {
-            let fds_after = open_fd_count();
-            assert_eq!(
-                fds_after, fds_before,
-                "zero FD leaks across 100 memfd blob allocations (before={fds_before}, after={fds_after})"
-            );
-        }
+        assert_eq!(open_fds_of(&memfds), 0, "zero FD leaks across {} memfd blobs", memfds.len());
     }
 
     #[test]
