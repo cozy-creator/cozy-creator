@@ -499,6 +499,14 @@ impl Calls {
             pool.wasm_packages().attach_memo_store(&runs.wasm_memo);
         }
         service.configure_calls(calls.clone());
+        service.engine.on_canceled(Box::new({
+            let service = Arc::downgrade(service);
+            move |id| {
+                if let Some(calls) = service.upgrade().and_then(|service| service.calls()) {
+                    calls.let_go(id);
+                }
+            }
+        }));
         Ok(calls)
     }
 
@@ -711,9 +719,19 @@ impl Calls {
         let Some(service) = self.service.upgrade() else {
             return;
         };
-        if service.engine.get(id).is_ok_and(|r| r.state == State::Queued) {
+        let key = service.engine.run_key(id);
+        // One that was refused has ended, though its record may not say so yet.
+        if service.engine.state_in_scope(&key).is_ok_and(|state| state == State::Queued) && !service.engine.ended_unwritten(&key) {
             return;
         }
+        self.let_go(id);
+    }
+
+    /// Run `id` computes no more: its children follow and prepare no more, and its access and the models held for it go.
+    pub(crate) fn let_go(&self, id: &str) {
+        let Some(service) = self.service.upgrade() else {
+            return;
+        };
         let key = service.engine.run_key(id);
         let is_ephemeral = service.engine.is_ephemeral_child(id);
         self.fetches.lock().unwrap().remove(&key);
@@ -1571,8 +1589,8 @@ impl Seen {
             self.stage = (frame.stage.clone(), now);
         }
         let elapsed = (now - started) as f64;
-        // A decode's tokens are no share of their cap; byte transfers are tracked separately.
-        let counted_units = frame.unit != api::calcifer::TOKENS && frame.unit != BYTES;
+        // Only steps time the run: a decode's tokens are no share of their cap, a load's bytes and a stage's slices only that stage's.
+        let counted_units = frame.unit.is_empty();
         let step_counts = match (frame.position, frame.total) {
             (Some(position), Some(total)) if total > 0 && counted_units => Some((position, total)),
             _ => None,
@@ -1678,8 +1696,8 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
             payload[name] = value;
         }
     }
-    if frame.unit == api::calcifer::TOKENS {
-        payload["unit"] = api::calcifer::TOKENS.into();
+    if !frame.unit.is_empty() && !bytes {
+        payload["unit"] = frame.unit.as_str().into();
     }
     if let Some(phase) = frame.phase.filter(|p| *p != executor_api::StagePhase::Unknown) {
         if let Ok(val) = serde_json::to_value(phase) {
@@ -1703,9 +1721,9 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
                 .filter(|ms| ms.is_finite() && *ms > 0.0);
         }
         (None, Some(position), Some(ms)) => {
-            // A step of its loop, or a token (not a load's bytes, which come timed too): past its loads, so a stage may read beside
+            // A step of its loop, a token or a slice (not a load's bytes, which come timed too): past its loads, so a stage may read beside
             // it now (cl-1318: a load's frame let one restart during SDXL's construction, 44652269206).
-            if frame.total.is_some() && (frame.unit.is_empty() || frame.unit == api::calcifer::TOKENS) {
+            if frame.total.is_some() && !bytes {
                 pool.stepped(engine, id, frame);
             }
             if seen.steps.0 != frame.stage {

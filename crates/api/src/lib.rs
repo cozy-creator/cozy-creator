@@ -29,6 +29,7 @@ pub mod names;
 pub mod node_status;
 pub mod output_capacity;
 pub mod package_manifest;
+pub mod param_inference;
 pub mod prerelease;
 pub mod registry;
 pub mod release;

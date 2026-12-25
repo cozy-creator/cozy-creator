@@ -7,10 +7,9 @@ use cozy_plugin_spec::{
 use serde_json::Value;
 
 use crate::shared::{
-    LLM_MESSAGES_TYPE_JSON, LLM_PROMPTS_TYPE_JSON,
-    LLM_WRITE_MESSAGES_TYPE_JSON, OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON, OPT_JSON_MAP_TYPE_JSON,
-    Q4K_Q80_WEIGHTS_OUTPUTS, RETIRED_INSTRUCTIONS, TEXT_RESULT_JSON, TEXTS_RESULT_JSON,
-    quantize_entrypoint,
+    LANGUAGE_MODELS, LLM_MESSAGES_TYPE_JSON, LLM_PROMPTS_TYPE_JSON, LLM_WRITE_MESSAGES_TYPE_JSON,
+    OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON, OPT_JSON_MAP_TYPE_JSON, Q4K_Q80_WEIGHTS_OUTPUTS,
+    RETIRED_INSTRUCTIONS, TEXT_RESULT_JSON, TEXTS_RESULT_JSON, quantize_entrypoint,
 };
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -161,6 +160,7 @@ const SLOTS: &[SlotSpec] = &[SlotSpec {
     phase: Some("decode"),
     min_bits: Some(4),
     encoded_leaves: Some("accept"),
+    archs: &[("model", LANGUAGE_MODELS)],
     ..SlotSpec::EMPTY
 }];
 

@@ -102,6 +102,14 @@ impl Error {
         }
     }
 
+    /// What went wrong, without the path it was at: for a log that may not name it.
+    pub fn cause(&self) -> String {
+        match self {
+            Self::Io { op, source, .. } => format!("{op}: {source}"),
+            other => other.to_string(),
+        }
+    }
+
     pub fn is_unsupported(&self) -> bool {
         matches!(self, Self::Unsupported { .. })
     }

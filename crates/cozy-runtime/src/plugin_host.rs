@@ -1134,14 +1134,15 @@ impl<'a> IpcRunProgressSink<'a> {
         self.io_error.take()
     }
 
-    fn report(&mut self, step: usize, total: usize, phase: Option<executor_api::StagePhase>) {
+    /// `unit` is empty for steps (`Frame::unit`); `phase` marks those a run can pause after.
+    fn report(&mut self, done: usize, total: usize, unit: &str, phase: Option<executor_api::StagePhase>) {
         if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
             return;
         }
         let elapsed_ms = self.last_at.elapsed().as_secs_f64() * 1000.0;
         self.last_at = Instant::now();
         self.global_step = self.global_step.saturating_add(1);
-        let one_based_done = (step as u64).max(1);
+        let one_based_done = (done as u64).max(1);
         let one_based_total = (total as u64).max(one_based_done);
         if let Err(err) = send_progress_frame(
             &mut self.writer,
@@ -1150,6 +1151,7 @@ impl<'a> IpcRunProgressSink<'a> {
             phase,
             one_based_done,
             one_based_total,
+            unit,
             elapsed_ms,
             self.global_step,
         ) {
@@ -1194,11 +1196,15 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
     }
 
     fn on_progress(&mut self, step: usize, total: usize, _sigma: Option<f64>) {
-        self.report(step, total, None);
+        self.report(step, total, "", None);
     }
 
     fn on_step(&mut self, step: usize, total: usize) {
-        self.report(step, total, Some(executor_api::StagePhase::Denoise));
+        self.report(step, total, "", Some(executor_api::StagePhase::Denoise));
+    }
+
+    fn on_count(&mut self, done: usize, total: usize, unit: &str) {
+        self.report(done, total, unit, None);
     }
 
     fn on_sign(&mut self) {

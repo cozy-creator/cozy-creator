@@ -560,6 +560,39 @@ async fn a_decrypted_project_keeps_its_id() {
     assert_eq!(names(), [moved.clone(), moved]);
 }
 
+/// Calcifer's log names what's known to be unencrypted. A folder that's gone or empty, as a drive's is once it's out, doesn't tell, and gets
+/// no log of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_names_only_what_is_known_to_be_unencrypted() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(&platform::durable::canonical(temp.path()).unwrap());
+    let vault = open_test_vault(&api, temp.path(), "film", "one");
+    clocks_off(&vault.root);
+    let (plain, view) = (plain_backup(&vault, "plain"), vault.root.join(RUNTIME_DIR).join("one").join("view"));
+    let named = |dir: &FsPath| {
+        let named = crate::prefetch::named(dir);
+        assert_eq!(nameable(&dir.join(super::super::folder::RUNS)), named, "{}", dir.display());
+        named
+    };
+    assert!(named(&plain) && nameable(plain.parent().unwrap()));
+    assert!(!named(&vault.root) && !named(&vault.mount.view) && !named(&view), "open");
+    let logs = |storage: &FsPath| crate::private_io::own_log(storage).is_some();
+    assert!(logs(&plain) && logs(&vault.mount.view) && !logs(&vault.root));
+
+    let_go(&api, &vault);
+    tokio::task::block_in_place(|| operate(&api, &vault.root, &mut asked("lock", None), &mut Progress::quiet())).unwrap();
+    assert!(!named(&vault.root) && !named(&view), "locked");
+    for gone in [&vault.root, &plain] {
+        fs::remove_dir_all(gone).unwrap();
+        assert!(!named(gone) && !named(&view), "removed: {}", gone.display());
+        assert!(!logs(gone) && !logs(&view) && !gone.exists(), "it stays gone: {}", gone.display());
+        fs::create_dir(gone).unwrap();
+        assert!(!named(gone) && !logs(gone), "empty: {}", gone.display());
+        assert!(fs::read_dir(gone).unwrap().next().is_none());
+    }
+}
+
 /// What an unlock opened goes again if it fails: nothing mounted, no keys. One that was open before stays so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_unlock_leaves_the_project_locked() {
@@ -2205,6 +2238,28 @@ async fn a_copy_of_an_unlocked_project_leaves_it_open() {
     let at = location(&api, copy.to_str().unwrap()).unwrap();
     assert_eq!((status(&at).state.as_str(), at), ("locked", copy));
     assert_eq!(status(&location(&api, &vault.id).unwrap()).state, "unlocked");
+}
+
+/// cl-1529: the machine's journal doesn't say where an encrypted project is, so it asks, as it starts, whether a folder still holds it. A
+/// locked one's says so in its keybag; one whose keybag can't be read may be it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_encrypted_project_is_nowhere_once_no_folder_holds_it() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "film", "one");
+    let store = api.calcifer.store();
+    let nowhere = || super::super::nowhere(store, &vault.id);
+    assert!(!nowhere());
+    let locked = vault.root.with_file_name("locked film");
+    fs::create_dir_all(locked.join(BACKING)).unwrap();
+    fs::copy(vault.root.join(KEYBAG_FILE), locked.join(KEYBAG_FILE)).unwrap();
+    store.project_locked(&vault.id, &locked).unwrap();
+    assert!(store.known_project(&vault.id).unwrap().is_none() && !nowhere());
+    fs::write(locked.join(KEYBAG_FILE), "torn").unwrap();
+    assert!(!nowhere());
+    fs::remove_dir_all(&locked).unwrap();
+    assert!(nowhere());
 }
 
 /// Locked, a project is listed by its folder under a stand-in id (`Store::project_locked`). Unlocked, it's still called what it was, with

@@ -104,11 +104,13 @@ fn transition(view: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
 }
 
 impl Error {
-    /// What a failed provider said on stderr, for a log: never shown whole to a person.
-    pub fn provider_detail(&self) -> Option<&str> {
+    /// What went wrong, without a path or the provider's own words: for a log that may not name the project.
+    pub fn cause(&self) -> String {
         match self {
-            Error::Provider { detail, .. } if !detail.is_empty() => Some(detail),
-            _ => None,
+            Self::Provider { operation, code, .. } => format!("{operation} failed ({code:?})"),
+            Self::Busy(_) => "in use".into(),
+            Self::Platform(error) => error.cause(),
+            other => other.to_string(),
         }
     }
 }
@@ -149,8 +151,6 @@ pub enum Error {
         code: Option<i32>,
         /// Its last line on stderr, the cause in its words; empty when it said nothing.
         said: String,
-        /// Everything it said on stderr before it failed, its last `TAIL` bytes: for Calcifer's log.
-        detail: String,
         requirements: &'static str,
     },
     #[error(
@@ -708,7 +708,7 @@ impl Provider {
         self.failure_said(operation, status, &[])
     }
 
-    /// A provider's failure with what it said on stderr: its last line in the error, all of it (its tail) for the log.
+    /// A provider's failure with what it said on stderr: its last line in the error.
     pub(crate) fn failure_said(
         &self,
         operation: &'static str,
@@ -716,8 +716,7 @@ impl Provider {
         stderr: &[u8],
     ) -> Error {
         let text = String::from_utf8_lossy(stderr);
-        let detail = text.trim().to_owned();
-        let said = detail
+        let said = text
             .lines()
             .rev()
             .map(str::trim)
@@ -732,7 +731,6 @@ impl Provider {
             operation,
             code: status.code(),
             said,
-            detail,
             requirements: requirements(),
         }
     }
@@ -1146,7 +1144,7 @@ pub fn run_supervisor() -> Option<i32> {
     };
     Some(match outcome {
         Ok(()) => 0,
-        // Its stderr is read by the mount that started it, and only when it fails: securefs's words, then the cause on one line.
+        // Its stderr is read by the mount that started it, and only when it fails: the cause on one line.
         // Written, never `eprintln!`: once its mount has returned no one reads this pipe, and a closed one must not panic.
         Err(error) => {
             let mut stderr = io::stderr().lock();
@@ -1155,17 +1153,11 @@ pub fn run_supervisor() -> Option<i32> {
                     operation,
                     code,
                     said,
-                    detail,
                     ..
-                } => {
-                    if !detail.is_empty() {
-                        let _ = writeln!(stderr, "{detail}");
-                    }
-                    match said.is_empty() {
-                        true => writeln!(stderr, "securefs {operation} failed ({code:?})"),
-                        false => writeln!(stderr, "securefs {operation} failed ({code:?}): {said}"),
-                    }
-                }
+                } => match said.is_empty() {
+                    true => writeln!(stderr, "securefs {operation} failed ({code:?})"),
+                    false => writeln!(stderr, "securefs {operation} failed ({code:?}): {said}"),
+                },
                 other => writeln!(stderr, "{other}"),
             };
             1

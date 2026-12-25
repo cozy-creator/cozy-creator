@@ -182,7 +182,7 @@ async fn drive(api: Arc<Api>, mut working: Working) {
                 walk.until_free().await;
                 continue;
             }
-            Err(error) => warn!("a chat's work on its project: {}", error.message),
+            Err(error) => warn!("a chat's work on its project: {}", error.code),
         }
         if working.over() {
             return;

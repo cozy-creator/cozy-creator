@@ -88,6 +88,7 @@ pub(crate) struct FieldArgs {
     pub(crate) advanced: bool,
     pub(crate) prose: bool,
     pub(crate) hidden: bool,
+    pub(crate) inferable: bool,
     pub(crate) type_json: Option<Expr>,
     pub(crate) extra_json: Option<Expr>,
 }
@@ -356,6 +357,7 @@ pub(crate) fn parse_field_args(attrs: &[Attribute]) -> syn::Result<FieldArgs> {
         advanced: false,
         prose: false,
         hidden: false,
+        inferable: false,
         type_json: None,
         extra_json: None,
     };
@@ -529,6 +531,21 @@ pub(crate) fn parse_field_args(attrs: &[Attribute]) -> syn::Result<FieldArgs> {
                     }
                     "hidden" => {
                         out.hidden = true;
+                    }
+                    "inferable" => {
+                        if out.inferable {
+                            return Err(syn::Error::new(
+                                key.span(),
+                                "duplicate `inferable` in #[cozy(...)]",
+                            ));
+                        }
+                        if input.peek(Token![=]) {
+                            return Err(syn::Error::new(
+                                key.span(),
+                                "`inferable` is a boolean flag (`#[cozy(inferable)]`); document model-specific parameter guidance in PROMPT_GUIDE.md",
+                            ));
+                        }
+                        out.inferable = true;
                     }
                     "gt" => {
                         input.parse::<Token![=]>()?;

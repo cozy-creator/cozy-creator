@@ -416,6 +416,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                 fields: version.fields.clone().or_else(|| recovered.get(&version.inputs).cloned()),
                 execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
                 routed: version.routed.clone(),
+                inferred_params: version.inferred_params.clone(),
                 failure: version.failure.clone(),
             })
             .collect();
@@ -464,10 +465,11 @@ pub(super) async fn read_many(State(api): State<Arc<Api>>, Path(id): Path<String
         return Err(Refusal(Error::new(Kind::Validation, "read_too_many", format!("You named {} boxes, more than the {READ_MOST} Cozy reads at once.", asked.names.len())).remedy("Read the whole project instead.")));
     }
     let project = api.projects.get(&api, &id)?;
+    let covered = crate::events::snapshot_cursor_for(&project.id);
     let model = model::of(&api, &project).await.map_err(Refusal)?;
     let (found, gone): (Vec<_>, Vec<_>) = asked.names.into_iter().map(|name| (model.doc.find(&name), name)).partition(|(i, _)| i.is_some());
     let is: Vec<usize> = found.iter().filter_map(|(i, _)| *i).collect();
-    Ok(Json(AssetsRead { found: model.rows_of(&project, &is), gone: gone.into_iter().map(|(_, name)| name).collect(), heads: model.heads() }))
+    Ok(Json(AssetsRead { found: model.rows_of(&project, &is), gone: gone.into_iter().map(|(_, name)| name).collect(), heads: model.heads(), covered }))
 }
 
 #[derive(Deserialize)]

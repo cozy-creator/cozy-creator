@@ -175,6 +175,9 @@ crates/engine/src/machine/receipt.rs | opened#2 | recv_timeout | 250ms | e | pos
 crates/engine/src/machine/speed.rs | first_download | tokio::timeout | GAP | d | link-speed floor observation window (owner ruling)
 crates/engine/src/machine/ssh.rs | sessions | elapsed_cmp | 10s | n | SSH session status cache TTL
 crates/engine/src/memory.rs | Running::wait_interval_or_stopped | wait_timeout_while | duration | n | interruptible sleep slice for memory monitor
+crates/engine/src/private_io.rs | taken | elapsed_cmp | 20ms | e | a run gives its GPU back once the thread that takes its files from its project's folder hasn't moved for platform::contain::STALL; one that moves is waited for
+crates/engine/src/private_io.rs | taken | wait_timeout | 20ms | n | how often that thread is looked at
+crates/engine/src/private_io.rs | wait_out | elapsed_cmp | 20ms | e | a machine that stops leaves threads in projects' folders once none has moved for platform::contain::STALL; as long as one moves it waits
 crates/engine/src/process.rs | reap | elapsed_cmp | 1s | e | TERM-to-KILL grace while reaping stopped child process
 crates/engine/src/project_objects.rs | Records::open | busy_timeout | ZERO | a | a write to a project's records is one try: the machine's journal is locked meanwhile
 crates/engine/src/published.rs | Publisher::resolve_by | elapsed_cmp | ASKED_FOR | n | published release resolution cache TTL

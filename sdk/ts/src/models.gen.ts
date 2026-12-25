@@ -699,7 +699,6 @@ export interface Flux3KleinGenerateRequest {
   boxes?: Record<string, number[]>;
   steps?: number | null;
   regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
-  prompt_drafting?: boolean;
   guidance?: number | null;
   negative_prompt?: string | null;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
@@ -714,7 +713,6 @@ export interface Flux3KleinGenerateTurboRequest {
   boxes?: Record<string, number[]>;
   steps?: number | null;
   regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
-  prompt_drafting?: boolean;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
 }
 
@@ -727,7 +725,6 @@ export interface Flux3KleinImageRequest {
   seed?: number | null;
   boxes?: Record<string, number[]>;
   regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
-  prompt_drafting?: boolean;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
 }
 
@@ -937,6 +934,8 @@ export interface PromptEnhancerEnhanceRequest {
   checkpoint?: string | null;
   /** Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot). */
   loras?: string[];
+  /** Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`). */
+  inferable_params?: JsonValue[];
 }
 
 /** Request payload for `qwen-image-2/generate`: Qwen-Image-2.1, the 40-step base model. */

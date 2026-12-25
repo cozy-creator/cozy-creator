@@ -885,7 +885,6 @@ pub(crate) fn build_h3_image_prepare_hints<T: Send + Sync + 'static>(
         reference_count: ref_count,
         aspect_ratio,
         guidance_scale: None,
-        prompt_drafting: None,
         upscale_denoise,
         edit_preserve,
         transparent: false,
