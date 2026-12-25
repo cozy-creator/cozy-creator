@@ -396,32 +396,40 @@ pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightMani
     )
 }
 
+/// The least that [`forward_prefix`] over `prefix` tokens and [`forward_step`] over `target` take beside weights: all keys
+/// and values, and the values of one block.
+pub fn least_bytes(prefix: usize, target: usize, cfg: &QwenImage2Config) -> u64 {
+    let row = 2 * cfg.hidden_dim() as usize;
+    (2 * cfg.num_layers * row * prefix + 11 * row * prefix.max(target)) as u64
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use strassen::exec::graph::{OpGraph, OpKind};
+    use strassen::models::DitArchitecture as _;
     use strassen::exec::{ExecTarget, allocate_arena, plan_residency_ladder, resolve_workspaces, select_kernels_for_graph, verify_schedule};
     use strassen::HardwareBudget;
 
     use super::*;
-    use crate::build_joint_layout;
+    use crate::{QwenImage2Model, build_joint_layout};
 
-    struct Int8Blocks;
+    struct Int8Blocks(BTreeMap<String, Vec<usize>>);
 
     impl WeightResolver for Int8Blocks {
         fn resolve(&self, _slot: &str, key: &str) -> AuthorResult<WeightMeta> {
             let int8 = is_quantizable_block_linear(key);
-            Ok(WeightMeta::new(2, if int8 { WeightEncoding::Int8 } else { WeightEncoding::Bf16 }))
+            WeightMeta::from_shape(self.0[key].clone(), if int8 { WeightEncoding::Int8 } else { WeightEncoding::Bf16 })
         }
 
         fn contains(&self, _slot: &str, key: &str) -> bool {
-            !key.ends_with(".bias")
+            self.0.contains_key(key)
         }
     }
 
-    /// What the smallest plan for `graph` takes beside `kept` bytes.
-    fn need(graph: &OpGraph, kept: u64) -> u64 {
+    /// The least of the card's memory that a run of `graph` takes beside `kept` bytes, and how much of it are weights.
+    fn need(graph: &OpGraph, kept: u64) -> (u64, u64) {
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 42,
             vram_cap_bytes: None,
@@ -440,12 +448,16 @@ mod tests {
         for plan in &ladder.plans {
             verify_schedule(graph, plan).unwrap();
         }
-        ladder.plans.iter().map(|plan| plan.peak_total_vram_bytes).min().unwrap() + kept
+        let bytes = |weights: &[strassen::exec::graph::WeightRef]| weights.iter().map(|w| w.bytes).sum::<u64>();
+        let block = graph.blocks.iter().map(|block| bytes(&block.weights)).max().unwrap();
+        (ladder.plans.iter().map(|plan| plan.peak_total_vram_bytes).min().unwrap() + kept, bytes(&graph.pinned_weights) + block)
     }
 
     /// The pass over a prompt with references, one step, and the bytes of the references' keys and values.
-    fn graphs(megapixels: u32, references: usize) -> (OpGraph, OpGraph, u64) {
+    fn graphs(megapixels: u32, references: usize) -> (OpGraph, OpGraph, u64, u64) {
         let cfg = QwenImage2Config::base_21();
+        let shapes = QwenImage2Model::base_21().expected_tensors().into_iter();
+        let weights = Int8Blocks(shapes.map(|t| (t.key, t.shape.iter().map(|&n| n as usize).collect())).collect());
         let side = (f64::from(megapixels << 20).sqrt() / 32.0).round() as u32 * 2;
         let grids: Vec<(u32, u32)> = (0..references).map(|i| if i == 0 { (side, side) } else { (64, 64) }).collect();
         // Four tokens of a picture take one place in the text.
@@ -471,7 +483,7 @@ mod tests {
             ("cp", f32(&[prefix, hd / 2])),
             ("sp", f32(&[prefix, hd / 2])),
         ];
-        let pass = Ops::record_multi(&inputs, &Int8Blocks, |ops, i| {
+        let pass = Ops::record_multi(&inputs, &weights, |ops, i| {
             let (runs, segments) = (&joint.prefix_runs, &joint.token_metadata.prefix_segments);
             forward_prefix(ops, i[0], Some(i[1]), i[2], i[3], i[4], runs, segments, &cfg)
         })
@@ -484,11 +496,12 @@ mod tests {
         ];
         inputs.extend((0..2 * cfg.num_layers).map(|i| (format!("kv{i}"), bf16(&[1, prefix, heads, hd]))));
         let inputs: Vec<(&str, TensorDesc)> = inputs.iter().map(|(name, desc)| (name.as_str(), desc.clone())).collect();
-        let step = Ops::record(&inputs, &Int8Blocks, |ops, i| {
+        let step = Ops::record(&inputs, &weights, |ops, i| {
             forward_step(ops, i[0], i[1], i[2], i[3], &i[4..], &cfg, None, &DenseAttention::default())
         })
         .unwrap();
-        (pass, step, (2 * cfg.num_layers * prefix * heads * hd * 2) as u64)
+        let kv = 2 * cfg.num_layers * prefix * heads * hd * 2;
+        (pass, step, kv as u64, least_bytes(prefix, target, &cfg))
     }
 
     #[test]
@@ -497,18 +510,21 @@ mod tests {
         println!("GiB a card must have free: the pass over the references, and a step");
         for references in 1..=4 {
             for megapixels in [1, 2, 4, 16] {
-                let (pass, step, kv) = graphs(megapixels, references);
-                let twice = (need(&pass, kv), need(&step, kv));
+                let (pass, step, kv, least) = graphs(megapixels, references);
+                let ((pass_twice, _), (step_twice, _)) = (need(&pass, kv), need(&step, kv));
                 let made: BTreeSet<_> = pass.outputs.iter().copied().collect();
                 let read: BTreeSet<_> = step.inputs[4..].iter().copied().collect();
-                let once = (need(&pass.with_leaving(made), kv), need(&step.with_in_place(read), kv));
+                let ((pass, weights), (step, _)) = (need(&pass.with_leaving(made), kv), need(&step.with_in_place(read), kv));
+                let least = least + weights;
                 println!(
-                    "{references} references at {megapixels} MP: held twice {:.2} and {:.2}, once {:.2} and {:.2}; keys and values {:.2}",
-                    gib(twice.0), gib(twice.1), gib(once.0), gib(once.1), gib(kv),
+                    "{references} references at {megapixels} MP: held twice {:.2} and {:.2}, once {:.2} and {:.2}; keys and values {:.2}, the check asks for {:.2}",
+                    gib(pass_twice), gib(step_twice), gib(pass), gib(step), gib(kv), gib(least),
                 );
                 // But for a block's own.
-                assert!(twice.0 - once.0 > kv / 10 * 9, "{references} at {megapixels} MP");
-                assert!(twice.1 - once.1 > kv / 10 * 9, "{references} at {megapixels} MP");
+                assert!(pass_twice - pass > kv / 10 * 9 && step_twice - step > kv / 10 * 9);
+                // What is refused can't run, and little is let in that can't.
+                let need = pass.max(step);
+                assert!(least <= need && least > need / 100 * 95);
             }
         }
     }

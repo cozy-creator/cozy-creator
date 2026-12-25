@@ -143,7 +143,8 @@ pub fn estimate_invoke_activation_working_set(
         let raw_peak = rank_tokens.saturating_mul(h).saturating_mul(16);
         let peak_vmm = vmm_align_saturating(raw_peak).max(min_page);
         let min_vmm = vmm_align_saturating(raw_peak.div_ceil(4)).max(min_page);
-        (peak_vmm, min_vmm)
+        let least = vmm_align_saturating(g.least_bytes);
+        (peak_vmm.max(least), min_vmm.max(least))
     } else {
         let max_default = 256 * 1024 * 1024;
         let raw = (total_weight_bytes / 16).clamp(min_page, max_default);

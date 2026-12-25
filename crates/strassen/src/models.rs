@@ -19,6 +19,10 @@ pub struct DenoiseGeometry {
     pub text_tokens: u32,
     /// Extra concatenated reference image tokens (multi-image edit).
     pub reference_tokens: u32,
+    /// What a step takes on the card beside weights at the least, with all that the request keeps there, if the model
+    /// knows it. A run for which the card has less is refused before anything loads.
+    #[serde(default)]
+    pub least_bytes: u64,
 }
 
 impl DenoiseGeometry {
@@ -38,6 +42,7 @@ impl DenoiseGeometry {
             batch,
             text_tokens,
             reference_tokens,
+            least_bytes: 0,
         }
     }
 
@@ -50,6 +55,7 @@ impl DenoiseGeometry {
             batch: 1,
             text_tokens: 512,
             reference_tokens: 0,
+            least_bytes: 0,
         }
     }
 
@@ -62,6 +68,7 @@ impl DenoiseGeometry {
             batch: 1,
             text_tokens: 128,
             reference_tokens: 0,
+            least_bytes: 0,
         }
     }
 
@@ -96,6 +103,11 @@ impl DenoiseGeometry {
 
     pub const fn with_reference_tokens(mut self, reference_tokens: u32) -> Self {
         self.reference_tokens = reference_tokens;
+        self
+    }
+
+    pub const fn with_least_bytes(mut self, least_bytes: u64) -> Self {
+        self.least_bytes = least_bytes;
         self
     }
 
