@@ -141,6 +141,8 @@ impl PluginRegistry {
             .expect("built-in qwen4 EntrypointPackage registration must never collide");
         reg.register_package(relayvsr::package())
             .expect("built-in relayvsr EntrypointPackage registration must never collide");
+        reg.register_package(seedvr2::package())
+            .expect("built-in seedvr2 EntrypointPackage registration must never collide");
         reg.register_package(upscale_dat2::package())
             .expect("built-in upscale_dat2 EntrypointPackage registration must never collide");
         reg
@@ -853,6 +855,14 @@ fn try_resolve_non_dit_component(comp: &Component) -> Result<Option<ResolvedChec
         return Ok(Some(ResolvedCheckpoint::non_dit(
             "relay-vsr",
             "relayvsr-wan5b-flash-s",
+            comp.name.clone(),
+        )));
+    }
+    if seedvr2::config::looks_like_seedvr2_dit_component(comp) {
+        let _ = seedvr2::SeedVr2DitConfig::from_component(comp, None)?;
+        return Ok(Some(ResolvedCheckpoint::non_dit(
+            "seedvr2",
+            "seedvr2-7b",
             comp.name.clone(),
         )));
     }
@@ -1704,7 +1714,7 @@ impl PluginHost {
             resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
             pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
         };
-        let work_dir = run_ctx.create_work_dir()?;
+        let work_dir = run_ctx.create_optional_work_dir()?;
         let cancel_token = run_ctx.cancel_token();
         let child_dispatcher = run_ctx.child_dispatcher().cloned();
         let wait_permit = run_ctx.wait_permit().cloned();
@@ -1729,13 +1739,15 @@ impl PluginHost {
             yield_gate,
             Arc::clone(&cancel_token),
         )
-        .with_work_dir(work_dir.path().to_path_buf())
         .with_policies(
             call.profile,
             call.attention_backend,
             strassen::adapter::QuantPolicy::auto(),
         )
         .with_invoke_meta(invoke_meta);
+        if let Some(ref wd) = work_dir {
+            env = env.with_work_dir(wd.path().to_path_buf());
+        }
         if let Some(dispatcher) = child_dispatcher {
             env = env.with_child_dispatcher(dispatcher);
         }
@@ -2370,7 +2382,7 @@ impl PluginHost {
                 resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
                 pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
             };
-            let work_dir = run_ctx.create_work_dir()?;
+            let work_dir = run_ctx.create_optional_work_dir()?;
             let cancel_token = run_ctx.cancel_token();
             let active_pg = run_ctx.process_group().cloned();
             let is_follower = active_pg
@@ -2435,7 +2447,6 @@ impl PluginHost {
                     Arc::clone(&cancel_token),
                 )
                 .with_vram_monitor(&vram_monitor)
-                .with_work_dir(work_dir.path().to_path_buf())
                 .with_loras(active_loras)
                 .with_policies(
                     call.profile,
@@ -2444,6 +2455,9 @@ impl PluginHost {
                 )
                 .with_vram_reliever(&vram_reliever)
                 .with_invoke_meta(invoke_meta);
+                if let Some(ref wd) = work_dir {
+                    env = env.with_work_dir(wd.path().to_path_buf());
+                }
                 if let Some(pg) = active_pg {
                     env = env.with_ulysses(UlyssesContext::new(pg));
                 }
@@ -2725,6 +2739,16 @@ fn convert_entrypoint_output(
 ) -> Result<AppOutputs> {
     if is_follower && emitted_images.is_empty() && emitted_videos.is_empty() {
         return Ok(AppOutputs::FollowerCompleted { peak_vram_bytes });
+    }
+    if !meta.named_image_outputs.is_empty() {
+        if meta.named_image_outputs.len() != emitted_images.len() || !raw_output.is_object() {
+            return Err(Error::Config("image outputs do not match the declared record".into()));
+        }
+        return Ok(AppOutputs::NamedImages {
+            images: meta.named_image_outputs.into_iter().zip(emitted_images).collect(),
+            document: raw_output,
+            peak_vram_bytes,
+        });
     }
     if !emitted_images.is_empty() {
         if meta.single_image_result && emitted_images.len() == 1 {
@@ -3056,7 +3080,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registry_serves_flux_3_klein_and_reports_unmigrated_models_cleanly() {
+    fn builtin_registry_serves_every_builtin_and_refuses_an_unknown_model_by_name() {
         let host = PluginHost::default_builtin();
         assert!(host.registry().contains("birefnet"));
         assert!(host.registry().contains("_/birefnet"));
@@ -3176,8 +3200,7 @@ mod tests {
             }
         }
 
-        // Unmigrated legacy family refuses loudly with `model_unmigrated`.
-        assert!(host.registry().is_known_unmigrated("sdxl"));
+        // A model without a crate is refused before a run, by its name.
         let meta = HostPrepareMeta {
             application: "sdxl:app",
             variant_name: "sdxl",
@@ -3189,11 +3212,8 @@ mod tests {
         let err = host
             .prepare_request("sdxl", "generate", &json!({"prompt": "hi"}), &meta)
             .err()
-            .expect("unmigrated sdxl must fail cleanly");
-        assert!(
-            err.contains("model_unmigrated"),
-            "expected model_unmigrated refusal, got: {err}"
-        );
+            .expect("sdxl has no crate");
+        assert_eq!(err, "no #[entrypoint] package registered for `sdxl`");
     }
 
     #[test]
@@ -3360,6 +3380,7 @@ mod tests {
                 media_type: "image/png".to_owned(),
                 length: png.len() as u64,
                 order: 0,
+                ..executor_api::InputFile::default()
             },
         );
         host.resolve_prepared_inputs("flux3-klein", &mut call, &inputs)

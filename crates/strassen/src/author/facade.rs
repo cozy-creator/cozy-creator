@@ -1420,7 +1420,7 @@ pub trait RequestHost {
         false
     }
     /// Runs one step of a language model: `graph.outputs[0]` comes back to the host if
-    /// `first_to_host`, the rest stay on the device.
+    /// `first_to_host`, the rest stay on the device. `next` is how many tokens the step after it reads.
     #[allow(private_interfaces)]
     fn run_lm_graph(
         &mut self,
@@ -1428,6 +1428,7 @@ pub trait RequestHost {
         _inputs: &[FastGraphInput<'_>],
         _first_to_host: bool,
         _allow_graph_capture: bool,
+        _next: Option<usize>,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::run_lm_graph".into(),
@@ -5014,7 +5015,11 @@ impl<'r> Request<'r> {
         let cancel_token = h.cancel_token();
         let wait_permit = h.child_wait_permit();
         let dispatcher = h.child_dispatcher();
-        spawn_via_dispatcher(call_index, op, args, &cancel_token, dispatcher, wait_permit)
+        let child = spawn_via_dispatcher(call_index, op, args, &cancel_token, dispatcher, wait_permit);
+        match h.artifact_store() {
+            Ok(store) => child.attach_artifacts(&store),
+            Err(_) => child,
+        }
     }
 }
 
@@ -6744,6 +6749,7 @@ impl RequestHost for SessionRequestHost<'_> {
             &input_map,
             &output_bindings,
             true,
+            None,
             self.encoder_parent.as_deref_mut(),
         )?;
         let st = self.session.stats();
@@ -6871,6 +6877,7 @@ impl RequestHost for SessionRequestHost<'_> {
         inputs: &[FastGraphInput<'_>],
         first_to_host: bool,
         allow_graph_capture: bool,
+        next: Option<usize>,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
@@ -6907,6 +6914,7 @@ impl RequestHost for SessionRequestHost<'_> {
             &input_map,
             &output_bindings,
             allow_graph_capture,
+            next,
             self.encoder_parent.as_deref_mut(),
         )?;
         let st = self.session.stats();

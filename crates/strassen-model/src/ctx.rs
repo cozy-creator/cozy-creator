@@ -391,6 +391,8 @@ pub struct RunArtifactMeta {
     pub has_alpha: bool,
     pub single_image_result: bool,
     pub image_collection_result: bool,
+    /// Ordered output fields for a record with named images. Empty for single/list image results.
+    pub named_image_outputs: Vec<String>,
     pub per_image_meta: Vec<BTreeMap<String, Value>>,
     pub references: Vec<BoundReferenceRecord>,
     pub peak_vram_bytes: u64,
