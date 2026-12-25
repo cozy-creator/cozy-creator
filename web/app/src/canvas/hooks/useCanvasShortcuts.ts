@@ -7,6 +7,7 @@ import type { CanvasStore } from "../CanvasStore"
 import { importRaws } from "../character/edit"
 import { copyBoxes, ownCopy } from "../copy"
 import { isFocusedRenameShortcut } from "../focusedRename"
+import { inMemory } from "../pageFiles"
 import type { Placer } from "../place"
 import { isDraftMode, shownOf, takeScope, viewedFailedVersion } from "../shown"
 
@@ -295,6 +296,7 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
       const files = [...data.files].filter((file) => file.type.startsWith("image/"))
       if (!own && !files.length) return
       event.preventDefault()
+      for (const file of files) inMemory.add(file)
       const here = store.inPlace?.name
       const hereView = here ? store.get(here) : undefined
       const hereChar = Boolean(hereView?.asset?.fields?.character)

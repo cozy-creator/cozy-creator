@@ -128,6 +128,6 @@ export function moveBytes(
     return digest
   }, signal)
   const ended = moved.then(() => {}, () => {})
-  outbox?.add({ about: [], until: () => ended, send: () => ended })
+  outbox?.add({ until: () => ended, send: () => ended })
   return moved
 }

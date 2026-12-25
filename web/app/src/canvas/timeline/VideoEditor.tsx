@@ -11,6 +11,7 @@ import { useCanvasStore, useElement } from "../context"
 import { FocusFrame } from "../FocusFrame"
 import { Thumb } from "../Media"
 import { valuesOf } from "../shown"
+import { sentFieldsOf } from "../state"
 import { clipOf, frameAt, indexAt, isStill, lay, moved, named, type Placed, split, timecode, trimmedIn, trimmedOut, wire, xOf } from "./model"
 import { Monitor, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport } from "./Player"
@@ -168,6 +169,10 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   }, [])
   const gesture = useRef(false)
   const awaited = useRef<string | null>(null)
+  // A clip of a file still on its way isn't in what's read yet, and one that just came isn't measured yet.
+  const coming = Boolean(sentFieldsOf(view)?.timeline)
+  const unmeasured = draft?.some(({ clip, holds }, i) => holds && written[i]?.clip === clip && !written[i].holds && !written[i].missing)
+  const comes = useRef(false)
   const armed = useRef<{ index: number; side: "in" | "out" } | null>(null)
   const writing = useRef(false)
   const pendingWrite = useRef<Record<string, unknown> | null>(null)
@@ -196,7 +201,8 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       void flushWrite()
     } else if (mounted.current) {
       const currentEtag = nodeIdRef.current ? store.getById(nodeIdRef.current)?.asset?.etag : undefined
-      if (!answered || currentEtag === answered) {
+      comes.current = Boolean(nodeIdRef.current && sentFieldsOf(store.getById(nodeIdRef.current))?.timeline)
+      if (!answered || (!comes.current && currentEtag === answered)) {
         awaited.current = null
         if (!gesture.current) setDraft(null)
       } else {
@@ -206,19 +212,22 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   }, [resolveName, store])
 
   useEffect(() => {
-    if (draft !== null && !gesture.current && awaited.current && asset?.etag === awaited.current) {
+    if (draft !== null && !gesture.current && awaited.current && !coming && !unmeasured && (comes.current || asset?.etag === awaited.current)) {
       awaited.current = null
+      comes.current = false
       setDraft(null)
     }
-  }, [asset?.etag, draft])
+  }, [asset?.etag, draft, coming, unmeasured])
 
-  // The cut as the project holds it: once that changes and settles, it's joined into the next version. Leaving joins what's waiting at once.
+  // The cut as the project holds it: once that changes and settles, its files there too, it's joined into the next version. Leaving joins what's waiting at once.
   const fields = asset?.fields
   const cut = JSON.stringify([fields?.timeline ?? fields?.tracks ?? null, fields?.fps ?? null, fields?.aspect_ratio ?? null, fields?.resolution ?? null])
   const opened = useRef(cut)
   const joining = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const waits = useRef(false)
+  waits.current = coming && cut !== opened.current
   useEffect(() => {
-    if (cut === opened.current) return
+    if (cut === opened.current || coming) return
     opened.current = cut
     clearTimeout(joining.current)
     joining.current = setTimeout(() => {
@@ -227,10 +236,10 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       const targetName = resolveName()
       if (targetName && current.current.length) store.join(targetName)
     }, JOIN_MS)
-  }, [cut, resolveName, store])
+  }, [cut, coming, resolveName, store])
   useEffect(
     () => () => {
-      if (joining.current === undefined) return
+      if (joining.current === undefined && !waits.current) return
       clearTimeout(joining.current)
       const targetName = resolveName()
       if (targetName && current.current.length) store.join(targetName)

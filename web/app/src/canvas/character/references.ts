@@ -33,8 +33,6 @@ function pinnedMedia(node: ReturnType<RawStore["get"]>, number: number) {
   const version = versionIn(node?.asset, number)
   if (version) return { version, media: version.main }
   if (number !== 1) return { version: undefined, media: undefined }
-  const landed = landedOf(node)
-  if (landed) return { version: undefined, media: landed }
   const asset = node?.asset
   if (asset?.sha256 && asset.field && !asset.absent && !(asset.prefixes?.length)) {
     return { version: undefined, media: { sha256: asset.sha256, field: asset.field } }
@@ -121,7 +119,7 @@ export function characterReferences(store: RawStore, name: string, character: Ch
       return {
         key: `${i}:${raw}`, mention, displayName: said.name, targetName,
         sha256, aspect, kind: "image", kindLabel: "Image", role: "reference",
-        missing: false, making, clickable: Boolean(!placingOf(node)),
+        missing: false, making, clickable: true,
       }
     }
 
@@ -144,7 +142,7 @@ export function characterReferences(store: RawStore, name: string, character: Ch
         role: "reference",
         missing: false,
         making: false,
-        clickable: Boolean(matchedPin && node && !placingOf(node)),
+        clickable: Boolean(matchedPin && node),
       }
     }
 
@@ -169,7 +167,7 @@ export function characterReferences(store: RawStore, name: string, character: Ch
       role: "reference",
       missing: !liveSha,
       making: false,
-      clickable: Boolean(liveSha && node && !placingOf(node)),
+      clickable: Boolean(liveSha && node),
     }
   })
 }

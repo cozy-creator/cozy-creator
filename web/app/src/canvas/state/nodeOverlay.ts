@@ -299,8 +299,10 @@ function reconcileWriteSnapshot(
     return { overlay: { kind: "idle" }, effects: [{ type: "remove_node", id }], dropRecord: true }
   }
   const asset = event.asset
+  // A read of other boxes says nothing of what was sent to this one, and a row that came as news may be from before it.
+  const has = (seq: MutationSeq) => event.rowSeq > seq || Boolean(asset.etag && asset.etag === w.lastOwnEtag)
   const patches = w.patches.filter(
-    (p) => p.seq >= event.snapshotSeq || (p.adds !== undefined && p.seq >= event.rowSeq && !asset.prefixes?.some((held) => held.number === p.adds)),
+    (p) => p.seq >= event.snapshotSeq || !(has(p.seq) || (p.adds !== undefined && asset.prefixes?.some((held) => held.number === p.adds))),
   )
   const maxPatchSeq = w.patches.reduce((max, p) => Math.max(max, p.seq), -1)
   const effectiveSeq = Math.max(w.seq, maxPatchSeq)
@@ -313,7 +315,7 @@ function reconcileWriteSnapshot(
 
   const settledOwnEtags =
     !stale && !between && patches.length === 0 && w.inFlightCount === 0 && !hasKeys(w.sentFields)
-  const shouldClearSent = !stale && !between && (asset.etag !== event.prevAssetEtag || w.seq >= 0 || settledOwnEtags)
+  const shouldClearSent = !stale && !between && (has(w.seq) || !hasKeys(w.sentFields)) && (asset.etag !== event.prevAssetEtag || w.seq >= 0 || settledOwnEtags)
   const nextWrite: PendingWriteState = shouldClearSent
     ? {
         ...w,

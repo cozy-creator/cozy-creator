@@ -5,10 +5,14 @@ import { isProjectRetired, projectRetired } from "./transport"
 
 /** One thing a person did. The page already shows it; this is its way to Calcifer. */
 export interface Action<T = unknown> {
-  /** The boxes it changes or names, by their ids on their page: it goes after what's queued before it about any of them. */
-  about: readonly string[]
-  /** What it can't be sent without: a file's bytes. Until that's there, only what's about the same boxes waits behind it. Asked again with a
-   *  refusal, which may only mean that it's gone since; nothing to wait for, and it's refused. */
+  /** What it changes, by names of the page's own: it goes after what's queued before it that changes or needs any of that. */
+  changes?: readonly string[]
+  /** What it uses as it was when this was done: it goes after what changes any of that, and is refused with what won't come (`giveUp`). */
+  needs?: readonly string[]
+  /** What it only goes after: what changes that later may go before it. */
+  after?: readonly string[]
+  /** What it can't be sent without: a file's bytes. Until that's there, only what changes, needs or comes after the same waits behind it. Asked
+   *  again with a refusal, which may only mean that it's gone since; nothing to wait for, and it's refused. */
   until?(refusal?: unknown): Promise<unknown> | undefined
   /** The edit of the project's history it's part of. */
   edit?: string
@@ -51,11 +55,11 @@ export function lost(error: unknown): boolean {
 }
 
 /** What a canvas uses of the queue. */
-export type OutboxPort = Pick<Outbox, "add" | "back" | "wait" | "owed" | "edits">
+export type OutboxPort = Pick<Outbox, "add" | "back" | "wait" | "owed" | "edits"> & { giveUp(error: unknown, things?: readonly string[]): void }
 
 /**
  * Ordered, one at a time, for every project this tab has open: frontend first, then this, then the answer. What can't reach Calcifer waits here,
- * however long, and goes when it can; only an upload is overtaken, by what isn't about its boxes. It lives as long as the tab: leaving with
+ * however long, and goes when it can; only an upload is overtaken, by what has nothing to do with it. It lives as long as the tab: leaving with
  * something in it asks the browser's own question.
  */
 
@@ -86,6 +90,7 @@ export class Outbox {
         this.add({ ...action, get project() { return owned() } })
       },
       edits: () => this.edits(),
+      giveUp: (error, things) => this.giveUp(owned(), error, things),
       back: () => this.back(),
       wait: (tries, signal) => this.wait(tries, signal),
     }
@@ -98,14 +103,14 @@ export class Outbox {
     this.blocked.add(project)
     const error = new ApiError(423, { kind: "conflict", code: "project_locked", message: "The project was locked before this change was saved" })
     const discarded = new Set([...this.queue, ...this.active.keys()].filter((action) => action.project === project))
+    this.queue = this.queue.filter((action) => !discarded.has(action))
     for (const action of discarded) {
       this.cancelled.add(action)
+      this.waiting.delete(action)
       this.active.get(action)?.abort(projectRetired())
       this.active.delete(action)
       action.refused?.(error)
     }
-    this.queue = this.queue.filter((action) => !discarded.has(action))
-    for (const action of discarded) this.waiting.delete(action)
     for (const wake of [...this.wakes]) wake()
     this.tell({ slow: false, held: undefined })
   }
@@ -160,15 +165,38 @@ export class Outbox {
     )
   }
 
-  /** The first that can go: it waits for nothing, and none before it that does is about the same boxes. */
+  /** Those that can't go yet: they wait for something, or for one before them that does. */
+  private held(): Set<Action<any>> {
+    const held = new Set<Action<any>>()
+    const changed = new Set<string>()
+    const used = new Set<string>()
+    for (const action of this.queue) {
+      const named = (things: readonly string[] = []) => things.map((thing) => `${action.project} ${thing}`)
+      const changes = named(action.changes)
+      const needs = named(action.needs)
+      if (!this.waiting.has(action) && !changes.some((thing) => changed.has(thing) || used.has(thing)) && ![...needs, ...named(action.after)].some((thing) => changed.has(thing))) continue
+      held.add(action)
+      for (const thing of changes) changed.add(thing)
+      for (const thing of needs) used.add(thing)
+    }
+    return held
+  }
+
   private next(): Action<any> | undefined {
-    const held = new Set<string>()
-    return this.queue.find((action) => {
-      const about = action.about.map((box) => `${action.project} ${box}`)
-      const waits = this.waiting.has(action) || about.some((box) => held.has(box))
-      if (waits) for (const box of about) held.add(box)
-      return !waits
-    })
+    const held = this.held()
+    return this.queue.find((action) => !held.has(action))
+  }
+
+  /** Refuses what of `project` needs any of `things`, which won't come. None said: whatever of it waits for what it needs. */
+  private giveUp(project: string | null, error: unknown, things?: readonly string[]) {
+    const held = this.held()
+    for (const action of [...this.queue]) {
+      if (action.project !== project || this.active.has(action)) continue
+      if (!(things ? action.needs?.some((thing) => things.includes(thing)) : action.needs && held.has(action))) continue
+      this.settle(action)
+      action.refused?.(error)
+    }
+    void this.drain()
   }
 
   /** `action` is answered. */

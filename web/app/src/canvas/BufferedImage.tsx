@@ -236,8 +236,8 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
     const selected = buffer.pictures.get(buffer.selected)
     const standIn = buffer.pictures.get(buffer.standIn)
     if (selected?.ready) reveal(buffer, selected)
-    // A cut picture is its next file's own pixels: no thumbnail stands in for it meanwhile.
-    else if (standIn?.ready && (!buffer.displayed?.rect || standIn.rect)) reveal(buffer, standIn)
+    // A cut picture is its next file's own pixels, and one drawn from this page's file its own: no thumbnail stands in for either meanwhile.
+    else if (standIn?.ready && buffer.displayed?.sha !== standIn.sha && (!buffer.displayed?.rect || standIn.rect)) reveal(buffer, standIn)
     if (selected && !selected.ready && selected.gone) {
       if (buffer.displayed?.sha !== selected.sha) hide(buffer)
       setFailed(true)

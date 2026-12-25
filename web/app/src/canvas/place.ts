@@ -20,7 +20,7 @@ import { CHARACTER_TOOL, startingFields, TEXT_TOOL } from "./controls"
 import { type CopiedBox, copyOf } from "./copy"
 import { tile } from "./homes"
 import { asName, nameKey, stemName } from "./names"
-import { letGo, type Read, readDropped } from "./pageFiles"
+import { inMemory, letGo, type Read, readDropped } from "./pageFiles"
 import { heightFor, hexOf, underOf, valuesOf } from "./shown"
 import { QUIET_RENDER } from "./state"
 import { indefiniteArticle, mentionsMoved } from "./text"
@@ -48,7 +48,7 @@ export interface Hooks {
 /**
  * One act, from the drop to a constant in the project. The element is there at once, an asset like any other with its file shown from here
  * (`PageFiles`); its name and its bytes go on side by side, and `POST imports` goes when both are ready. What's done meanwhile goes on past it,
- * but for what's about it (`Outbox`). A tab closed before that leaves nothing in the project.
+ * but for what changes or needs it (`Outbox`). A tab closed before that leaves nothing in the project.
  */
 export class Placer {
   private store: CanvasStore
@@ -94,6 +94,7 @@ export class Placer {
       if ("ready" in file) {
         file.ready.then((made) => {
           if (!this.store.active) return
+          inMemory.add(made)
           Object.assign(read.file, { picture: URL.createObjectURL(made), file: made })
           this.store.redraw([here])
         }, () => {})
@@ -103,7 +104,7 @@ export class Placer {
         stemName(file.name) || "file",
         { asset, aspect, naming: files.length === 1 && !dropper },
         at,
-        async (clear, write, pushes, name) => this.client.import(await this.project(), once, { source: digest, name, at: clear, moves: pushes.moves, placed: pushes.placed }, write),
+        async (clear, write, pushes, _, name) => this.client.import(await this.project(), once, { source: digest, name, at: clear, moves: pushes.moves, placed: pushes.placed }, write),
         (error) => {
           const closed = error instanceof ApiError && error.body.code === "project_locked"
           if (!closed) say(file.name, error, { project: this.store.projectId ?? undefined })
@@ -154,10 +155,10 @@ export class Placer {
   private box(wanted: string, { kind, tool, fields, timeline }: Pick<Asset, "kind" | "tool" | "fields" | "timeline">, at: Card, failed: string, edit?: string): string {
     const key = `asset-${crypto.randomUUID()}`
     const text = kind === "text"
-    const body = { tool: tool ?? "", name: wanted, fields, kind }
+    const body = { tool: tool ?? "", name: wanted, kind }
     // Made here, it holds none of what its tool's rules choose yet: they're brought in (cl-1281).
     const row: Asset = { name: "", standing: text ? "current" : "missing", kind, noun: kind === "video" ? "take" : "version", tool, versions: 0, last_number: 0, status: "", fields, timeline, chosen: [] }
-    return this.store.place(wanted, { asset: row }, at, async (clear, write, pushes) => this.client.newAsset(await this.project(), key, { ...body, at: clear, moves: pushes.moves, placed: pushes.placed }, write), (error) => say(failed, error, { project: this.store.projectId ?? undefined }), { edit })
+    return this.store.place(wanted, { asset: row }, at, async (clear, write, pushes, fields) => this.client.newAsset(await this.project(), key, { ...body, fields, at: clear, moves: pushes.moves, placed: pushes.placed }, write), (error) => say(failed, error, { project: this.store.projectId ?? undefined }), { edit })
   }
 
   /**
@@ -212,10 +213,12 @@ export class Placer {
       { edit, copied: boxes.map(({ from }) => this.store.get(from)!.id) },
     )
     const moved = new Map(boxes.map(({ from }, i) => [nameKey(from), names[i]]))
-    for (const name of names) {
-      const asset = this.store.get(name)?.asset
-      if (asset) this.store.patchCreatingAsset(name, { ...asset, fields: mentionsMoved(asset.fields, moved) as Asset["fields"] })
-    }
+    names.forEach((name, i) => {
+      const copy = this.store.get(name)
+      if (!copy?.asset) return
+      this.store.patchCreatingAsset(name, { ...copy.asset, fields: mentionsMoved(copy.asset.fields, moved) as Asset["fields"] })
+      this.store.copied(this.store.idOf(boxes[i].from)!, copy.id, edit)
+    })
     return names
   }
 

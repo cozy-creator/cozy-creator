@@ -50,7 +50,7 @@ export interface OverlayPatch {
   readonly id: number
   readonly row: RowEdit
   readonly seq: MutationSeq
-  /** The take it adds (a crop, a dropped file): the patch stays until the box's row holds that take or was itself read after the answer, not until any later event. */
+  /** The take it adds (a crop, a dropped file): a row that holds it has the change, whenever it was read. */
   readonly adds?: number
 }
 

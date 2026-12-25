@@ -126,7 +126,7 @@ import {
   updateDraftTake,
 } from "./draftTakes"
 import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
-import { indefiniteArticle, isEditPlate, mentionsIn, mentionsMoved, rowsIn, slotFieldFor, slotMentionPrefix, textsIn, toolSlotsOf } from "./text"
+import { indefiniteArticle, isEditPlate, mentionsIn, mentionsMoved, mentionsSaid, rowsIn, slotFieldFor, slotMentionPrefix, textsIn, toolSlotsOf } from "./text"
 import { clipOf, wire } from "./timeline/model"
 import { PageHistory, type Target } from "./history"
 import { onlyHere, type PageFile, PageFiles, type Read } from "./pageFiles"
@@ -191,6 +191,7 @@ import {
   transitionOverlay,
   watchTakeOf,
   watchTakeOverlay,
+  type PendingWriteState,
   writeStateOf,
   writingCountOf,
   type Also,
@@ -381,8 +382,27 @@ export interface Ghost {
   making?: boolean
 }
 
+/** Box `id`'s takes and which it shows, among what a change touches (`Action.changes`): its words and settings go by `id` itself. */
+const takesOf = (id: NodeId) => `${id} takes`
+const bothOf = (id: NodeId) => [id, takesOf(id)]
+/** What a box says that couldn't go whole: `full`, and what went, `sent`, which Calcifer has once it's `there`. */
+interface LeftOut {
+  full: unknown
+  sent: unknown
+  there?: boolean
+}
+/** Fields of a box's on their way in the queue: what they name can still be called otherwise, or never come (`sayOtherwise`). */
+interface Saying {
+  id: NodeId
+  fields: Record<string, unknown>
+}
+/** Whether `body` changes any field. */
+const saysAny = (body: AssetPatch) => Object.keys({ ...body.fields, ...body.typed?.fields }).length > 0
+
 /** An upload its person took back: nothing went wrong. */
 const tookBack = (error: unknown) => error instanceof DOMException && error.name === "AbortError"
+/** How often a file goes again because Calcifer, started anew say, had let it go before its box was made. */
+const UPLOADS_AGAIN = 3
 /** What was held of a file went since it was looked for: moved by another import, or dropped after a day. */
 const notHeld = (error: unknown) => error instanceof ApiError && error.body.code === "file_not_held"
 
@@ -524,6 +544,16 @@ export class CanvasStore {
   readonly filesChanged = signal(0)
   /** The files on their way to Calcifer, each by its page name: until it has all of one, what it's for can still be taken back. */
   private uploads = new Map<string, { stop: AbortController; edit: string }>()
+  /** The same files once they're there, by their hash, until Calcifer says what it called their boxes. */
+  private arriving = new Set<string>()
+  /** By box and field, what went without the names of boxes and takes Calcifer didn't have. */
+  private unsaid = new Map<NodeId, Map<string, LeftOut>>()
+  /** What boxes' changes in the queue say, until they go. */
+  private sayings = new Set<Saying>()
+  /** What says it once that's there, by box and what it waits for: whether it was saved. */
+  private owed = new Map<string, Promise<boolean>>()
+  /** The edits of which nothing went yet, all of it left out. */
+  private silent = new Set<string>()
   /** The boxes whose first name is still being typed, each with who waits for it. */
   private naming = new Map<NodeId, (name: string) => void>()
   private stepped = 0
@@ -824,6 +854,8 @@ export class CanvasStore {
 
   async prepareClose() {
     if (this.retired) return
+    // A file may take longer than the project stays open. What was typed after what waits for it goes now.
+    this.outbox.giveUp(new ApiError(409, { kind: "conflict", code: "file_not_saved", message: "The project closed before its files were saved" }))
     const saved = await Promise.all([...this.byLocalName.keys()].map((name) => this.save(name)))
     this.sendMoves()
     if (saved.some((ok) => !ok)) throw new Error("A canvas edit still needs attention")
@@ -891,6 +923,11 @@ export class CanvasStore {
     for (const told of [...this.hearing]) told()
     this.subscribers.clear()
     this.uploads.clear()
+    this.arriving.clear()
+    this.unsaid.clear()
+    this.sayings.clear()
+    this.owed.clear()
+    this.silent.clear()
     this.naming.clear()
     this.files.clear()
     this.hearing.clear()
@@ -1179,7 +1216,28 @@ export class CanvasStore {
       ...held.kept.filter((was) => !now.some((draft) => draft.id === was.id)).map((was) => ({ id: was.id, draft: null })),
     ]
     held.kept = now
-    held.owed.push(...sends)
+    const later = sends.flatMap(({ id: draft }) => [...new Set(this.comingIn(now.find((one) => one.id === draft)?.fields, id))].map((thing) => ({ id: draft, draft: null, thing })))
+    held.owed.push(...sends, ...later)
+    // Said again once what it names is there, as it is by then: unless it's the active one, whose words are the box's.
+    for (const sent of later) {
+      const settle = (answer: Drafts | null) => {
+        held.owed.splice(held.owed.indexOf(sent), 1)
+        this.hearDrafts(id, answer ?? undefined)
+        if (!held.owed.length) this.takeDrafts(id)
+      }
+      this.act<Drafts | null>(id, {
+        changes: [],
+        after: [id, sent.thing],
+        send: async (served, { once }) => {
+          const { drafts, activeDraftId } = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
+          const draft = drafts.find((one) => one.id === sent.id && one.id !== activeDraftId)
+          return draft ? this.client.putDraft(this.projectId!, served, sent.id, this.sayableDraft(id, asKept(draft, false)), { once }) : null
+        },
+        done: settle,
+        refused: () => settle(null),
+        gone: () => settle(null),
+      })
+    }
     return Promise.all(sends.map((sent) => new Promise<boolean>((ended) => {
       const settle = (answer?: Drafts) => {
         held.owed.splice(held.owed.indexOf(sent), 1)
@@ -1189,7 +1247,7 @@ export class CanvasStore {
         ended(Boolean(answer))
       }
       this.act(id, {
-        send: (served, { once }) => this.client.putDraft(this.projectId!, served, sent.id, sent.draft, { once }),
+        send: (served, { once }) => this.client.putDraft(this.projectId!, served, sent.id, sent.draft && this.sayableDraft(id, sent.draft), { once }),
         done: settle,
         refused: (error) => {
           held.kept = held.kept.filter((was) => was.id !== sent.id)
@@ -1437,14 +1495,10 @@ export class CanvasStore {
         }
         const pruneTyped = this.pruneTouchedFields(id, new Set(Object.keys(sendFields)))
         const edit = this.step(`Switched ${key} draft`, [key])
-        const body: AssetPatch = {
-          tool: nextTool,
-          ...(Object.keys(sendFields).length ? { fields: sendFields } : {}),
-        }
-        this.over(
+        this.patch(
           key,
           { tool: nextTool, fields: nextAssetFields },
-          (served, write) => this.client.patchAsset(this.projectId!, served, body, write),
+          { tool: nextTool, ...(Object.keys(sendFields).length ? { fields: sendFields } : {}) },
           "switch draft on",
           edit,
           {
@@ -2205,7 +2259,8 @@ export class CanvasStore {
 
     // Spawn genuinely fresh server assets & entities.
     const freshItems: Array<{ name: string; asset?: Asset; entity?: Entity; linked?: Standing | "failed"; queued?: boolean; noRoom?: NoRoom; noGpu?: NoGpu; warnings?: string[] }> = [
-      ...result.freshAssets.map((asset) => ({
+      // One whose file has just come from here is a box of this page's, whatever Calcifer called it: the answer says which.
+      ...result.freshAssets.filter((asset) => !this.arriving.has(hexOf(asset.sha256 ?? ""))).map((asset) => ({
         name: asset.name,
         asset,
         queued: snapshot.queued.has(asset.name),
@@ -2283,6 +2338,9 @@ export class CanvasStore {
   ) {
     const cur = this.getById(id)
     if (!cur || !prev) return
+    for (const sha256 of [asset.sha256, ...(asset.prefixes ?? []).map((held) => held.main?.sha256)]) {
+      if (sha256 && this.files.onlyInMemory(sha256)) queueMicrotask(() => this.lostFile(sha256))
+    }
     const prevAsset = prev.serverAsset ?? prev.asset
     const assetChanged = prevAsset !== asset
     if (assetChanged) {
@@ -3053,10 +3111,13 @@ export class CanvasStore {
       {
         adds: next,
         done: (answer) => {
-          cut.take = answer.version
+          this.takeSaved(rec.id, next, cut, answer.version)
           saved?.()
         },
-        refused: () => this.view(key, viewed),
+        refused: () => {
+          this.takeLost(rec.id, next, here, `The crop of ${key}`)
+          this.view(key, viewed)
+        },
       },
     )
     this.pickTake(key, next)
@@ -3292,10 +3353,10 @@ export class CanvasStore {
     const tools = own.length || theirs.length ? { ...had, ...was, functions: [...own, ...theirs] } : null
     this.patchUi(name, { hadTools: names.length ? undefined : was })
     const edit = this.step(names.length ? `Let ${key} work on this project` : `No longer let ${key} work on this project`, [key])
-    this.over(
+    this.patch(
       key,
       { fields: { ...rec.asset?.fields, tools: tools as JsonValue } },
-      (served, write) => this.client.patchAsset(this.projectId!, served, { fields: { tools: tools as JsonValue } }, write),
+      { fields: { tools: tools as JsonValue } },
       "change that",
       edit,
     )
@@ -3346,7 +3407,9 @@ export class CanvasStore {
 
     const local = !also.videoSpan && madeHere(asset.tool)
     const on = also.on ? [also.on] : local ? ["local"] : this.ports.machines()
-    const saved = this.save(key)
+    const typed = this.save(key)
+    const needs = this.needsOf(id)
+    const saved = Promise.all([typed, ...needs.flatMap((thing) => this.owed.get(`${id} ${thing}`) ?? [])]).then((all) => all.every(Boolean))
     if (!on.length) {
       this.updateRecord(id, (cur) => ({
         ...cur,
@@ -3406,6 +3469,8 @@ export class CanvasStore {
     }
     const once = `take-${crypto.randomUUID()}`
     this.act(id, {
+      changes: [],
+      needs,
       send: async (served, write) =>
         (await saved)
           ? this.client.render(
@@ -3529,6 +3594,8 @@ export class CanvasStore {
       this.updateRecord(id, (cur) => ({ ...cur, render: ackRenderOverlay(cur.render, { ackSeq }) }))
     const once = `join-${crypto.randomUUID()}`
     this.act(id, {
+      changes: [],
+      needs: this.needsOf(id),
       send: (served, write) => this.client.render(this.projectId!, [served], ["local"], once, {}, write.once),
       done: (answer) => {
         settle(answer ? nextProjectOrder() : undefined)
@@ -3605,13 +3672,48 @@ export class CanvasStore {
     }
   }
 
+  /** A change of a box's tool or settings: `row` as it shows meanwhile, `body` as it goes. */
+  private patch(
+    name: string,
+    row: RowEdit,
+    body: AssetPatch,
+    what: string,
+    edit: string,
+    then?: { done?(answer: AssetPatched): void; refused?(): void },
+  ) {
+    const id = this.get(name)?.id
+    if (!id) return
+    const saying = this.saying(id, body.fields ?? {})
+    let asked: AssetPatch | undefined
+    this.over<AssetPatched>(
+      name,
+      row,
+      (served, write) => this.client.patchAsset(this.projectId!, served, (asked ??= body.fields ? { ...body, fields: this.going(id, this.goingOut(saying)) } : body), write),
+      what,
+      edit,
+      {
+        ...then,
+        changes: [id],
+        done: (answer) => {
+          this.went(id, saying.fields)
+          then?.done?.(answer)
+        },
+        refused: () => {
+          this.disown(id, this.goingOut(saying))
+          then?.refused?.()
+        },
+      },
+    )
+    this.oweNames(id, saying.fields, edit)
+  }
+
   private over<T extends object>(
     name: string,
     row: RowEdit | null,
     send: (served: string, write: Write, show: (row: Partial<Asset>) => void) => Promise<T | null>,
     what: string,
     edit: string | undefined,
-    then?: Pick<Action, "until"> & { adds?: number; done?(answer: T): void; refused?(): void; gone?(): void },
+    then?: Pick<Action, "until" | "changes"> & { adds?: number; done?(answer: T): void; refused?(error: unknown): void; gone?(): void },
   ) {
     const rec = this.get(name)
     if (!rec?.asset) return
@@ -3621,6 +3723,7 @@ export class CanvasStore {
       if (!shown && this.getById(id)) shown = this.overlayPatch(id, later)
     }
     this.act<T | null>(id, {
+      changes: then?.changes ?? [takesOf(id)],
       send: (served, write) => send(served, write, show),
       until: then?.until,
       edit,
@@ -3637,7 +3740,7 @@ export class CanvasStore {
         shown?.drop()
         if (edit) this.history.forget(edit)
         if (!tookBack(error)) this.note(`Couldn't ${what} ${name}`, error)
-        then?.refused?.()
+        then?.refused?.(error)
       },
       gone: () => {
         shown?.drop()
@@ -3849,6 +3952,7 @@ export class CanvasStore {
     let note = 0
     const undo = () => {
       dismiss(note)
+      this.takeLost(id, number, here, what)
       const now = this.getById(id)
       if (now?.ui.viewed === number) this.view(now.localName, viewed)
     }
@@ -3863,11 +3967,12 @@ export class CanvasStore {
         adds: number,
         done: (answer) => {
           this.files.saved(here, source)
-          read.file.take = answer.number
+          this.takeSaved(id, number, read.file, answer.number)
           const now = this.getById(id)
           if (now?.ui.viewed === number) this.view(now.localName, answer.number)
           if (!answer.already) return
           dismiss(note)
+          this.history.forget(edit)
           this.note(`${now?.localName ?? key} already has that ${main.field}`)
         },
         refused: undo,
@@ -3879,10 +3984,28 @@ export class CanvasStore {
     void read.picturing?.then(() => this.redraw([here, source]))
   }
 
+  /** Take `number` of the page's own is Calcifer's now, as take `as`: what boxes say of it that hasn't gone yet says so. */
+  private takeSaved(id: NodeId, number: number, file: PageFile, as: number) {
+    file.take = as
+    if (as !== number) this.sayOtherwise((mention, said) => (said?.id === id && said.number === number ? mention.replace(`.${number}`, `.${as}`) : mention))
+  }
+
+  /** Take `number` won't be: no box says it, and what needs it is refused. */
+  private takeLost(id: NodeId, number: number, here: string, what: string) {
+    this.sayOtherwise((mention, said) => (said?.id === id && said.number === number ? null : mention))
+    this.files.drop(here)
+    this.wontCome([takesOf(id)], what)
+  }
+
+  private wontCome(things: string[], what: string) {
+    this.outbox.giveUp(new ApiError(409, { kind: "conflict", code: "file_not_saved", message: `${what} wasn't saved` }), things)
+  }
+
   /** What `bytes` brings to Calcifer for `edit`, shown from here meanwhile. It can be taken back until it's all there. */
   private uploading(here: string, edit: string, bytes: (...of: Parameters<Bytes>) => Promise<unknown>): Action["until"] {
+    let tries = 0
     return (refusal) => {
-      if (refusal && !notHeld(refusal)) return
+      if (refusal && (!notHeld(refusal) || ++tries > UPLOADS_AGAIN)) return
       const stop = new AbortController()
       const signal = AbortSignal.any([stop.signal, this.signal])
       this.uploads.set(here, { stop, edit })
@@ -3907,7 +4030,7 @@ export class CanvasStore {
     this.patchCreatingAsset(rec.localName, { ...asset, sha256, prefixes: asset.prefixes?.map((held) => (held.main?.sha256 === here ? { ...held, main: { ...held.main, sha256 } } : held)) })
   }
 
-  /** What this page draws of a file itself can't be read (any more): from now on it's as Calcifer draws it. */
+  /** What this page draws of a file itself is let go, or can't be read (any more): from now on it's as Calcifer draws it. */
   lostFile(sha256: string) {
     const of = this.files.get(sha256)?.of?.sha256 ?? sha256
     const names = this.files.drop(of)
@@ -4007,11 +4130,13 @@ export class CanvasStore {
     })
     const at = { x: bounded.x, y: bounded.y }
     const once = `asset-${crypto.randomUUID()}`
+    const source = this.idOf(from)!
+    let reads: { name?: string } | undefined
     const name = this.place(
       asName(tool.name || tool.label),
       { asset: row },
       at,
-      (clear, write, pushes) =>
+      (clear, write, pushes, fields) =>
         this.client.newAsset(
           project,
           once,
@@ -4020,7 +4145,7 @@ export class CanvasStore {
             name: asName(tool.name || tool.label),
             fields,
             kind: tool.makes,
-            reads: from,
+            reads: (reads ??= { name: this.getById(source)?.serverName ?? undefined }).name,
             at: clear,
             moves: pushes.moves,
             placed: pushes.placed,
@@ -4054,10 +4179,10 @@ export class CanvasStore {
     const touched = new Set([...Object.keys(step.fields), ...Object.keys(step.row.fields ?? {})])
     const pruneTyped = this.pruneTouchedFields(id, touched)
     let note = 0
-    this.over(
+    this.patch(
       key,
       step.row,
-      (served, write) => this.client.patchAsset(this.projectId!, served, { tool: step.tool, fields: step.fields }, write),
+      { tool: step.tool, fields: step.fields },
       "change the tool on",
       edit,
       {
@@ -4095,10 +4220,10 @@ export class CanvasStore {
     if (!rec) return
     const key = rec.localName
     const edit = this.step(`${on ? "Starred" : "Unstarred"} ${key}`, [key])
-    this.over(
+    this.patch(
       key,
       { starred: on },
-      (served, write) => this.client.patchAsset(this.projectId!, served, { fields: { starred: on || null } }, write),
+      { fields: { starred: on || null } },
       on ? "star" : "unstar",
       edit,
     )
@@ -4407,6 +4532,9 @@ export class CanvasStore {
     this.unsettled.delete(id)
     this.estimating.delete(id)
     this.typedFrom.delete(id)
+    this.unsaid.delete(id)
+    for (const saying of this.sayings) if (saying.id === id) this.sayings.delete(saying)
+    for (const key of this.owed.keys()) if (key.startsWith(`${id} `)) this.owed.delete(key)
     this.aims.delete(id)
     this.draftTakes.delete(id)
     this.applyingDraftSnapshot.delete(id)
@@ -4575,14 +4703,14 @@ export class CanvasStore {
     const typed: Record<string, Splice[]> = {}
     const to: Record<string, string> = {}
     let heads: string[] | undefined
-    for (const [field, value] of Object.entries(fields)) {
+    const goes = (field: string, value: unknown) => (asking ? this.goes(id, field, value) : this.sayable(id, value))
+    for (const [field, whole] of Object.entries(fields)) {
       const base = from?.get(field)
-      const local = sent && field in sent ? sent[field] : value
-      const changed =
-        base && base.sent === undefined && (!heads || heads.join() === base.heads.join())
-          ? wordsChanged(base.value, local)
-          : null
-      if (base && asking) base.sent = changed ? local : value
+      const typing = base && base.sent === undefined && (!heads || heads.join() === base.heads.join())
+      const local = typing ? goes(field, sent && field in sent ? sent[field] : whole) : undefined
+      const changed = typing ? wordsChanged(base.value, local) : null
+      const value = changed ? local : goes(field, whole)
+      if (base && asking) base.sent = value
       if (!base || !changed) {
         plain[field] = value
         continue
@@ -4595,6 +4723,150 @@ export class CanvasStore {
       }
     }
     return { fields: plain, ...(heads ? { typed: { heads, fields: typed, to } } : {}) } as AssetPatch
+  }
+
+  /** What `mention` says in box `id`, where Calcifer doesn't have it yet: another box, or a take, still being saved. */
+  private comingOf(mention: string, id: NodeId): string | undefined {
+    const said = this.mentionOf(mention, this.getById(id)?.localName ?? "")
+    const rec = said && this.get(said.name)
+    if (!rec) return undefined
+    if (isCreatingUnacked(rec)) return rec.id === id ? undefined : rec.id
+    const file = said.number === undefined ? undefined : this.files.get(versionIn(rec.asset, said.number)?.main?.sha256)
+    return file && file.take === undefined && onlyHere(versionIn(rec.asset, said.number!)?.main?.sha256) ? takesOf(rec.id) : undefined
+  }
+
+  private comingIn(value: unknown, id: NodeId): string[] {
+    return textsIn(value).flatMap(mentionsIn).flatMap((mention) => this.comingOf(mention, id) ?? [])
+  }
+
+  /** `value` of box `id` without the names Calcifer doesn't have yet: the words never wait for a file, and no box there names one that may not come. */
+  private sayable(id: NodeId, value: unknown): unknown {
+    if (!this.comingIn(value, id).length) return value
+    const said = mentionsSaid(value, (mention) => (this.comingOf(mention, id) ? null : mention))
+    return Array.isArray(said) && !said.length ? null : said
+  }
+
+  private sayableDraft(id: NodeId, draft: Draft): Draft {
+    return { ...draft, fields: Object.fromEntries(Object.entries(draft.fields).map(([field, value]) => [field, this.sayable(id, value)])) as Draft["fields"] }
+  }
+
+  /** `sayable`, as it goes: what that leaves out is kept, to be said once it can be. */
+  private goes(id: NodeId, field: string, full: unknown): unknown {
+    const sent = this.sayable(id, full)
+    const left = this.unsaid.get(id) ?? new Map<string, LeftOut>()
+    if (sent === full) left.delete(field)
+    else this.unsaid.set(id, left.set(field, { full, sent }))
+    return sent
+  }
+
+  private saying(id: NodeId, fields: Record<string, unknown>): Saying {
+    const saying = { id, fields }
+    this.sayings.add(saying)
+    return saying
+  }
+
+  /** What `saying` says now that it goes. */
+  private goingOut(saying: Saying): Record<string, unknown> {
+    this.sayings.delete(saying)
+    return saying.fields
+  }
+
+  private going(id: NodeId, fields: Record<string, unknown>): AssetPatch["fields"] {
+    return Object.fromEntries(Object.entries(fields).map(([field, value]) => [field, this.goes(id, field, value)])) as AssetPatch["fields"]
+  }
+
+  /** What was left out of `fields` as they went is said once each box or take it names is there, before anything that needs it goes. */
+  oweNames(id: NodeId, fields: Record<string, unknown>, edit: string) {
+    for (const thing of new Set(this.comingIn(fields, id))) {
+      const key = `${id} ${thing}`
+      const naming = Object.fromEntries(Object.entries(fields).filter(([, value]) => this.comingIn(value, id).includes(thing)))
+      if (this.owed.has(key)) {
+        this.changeWords(id, ({ sentFields }) => ({ sentFields: { ...sentFields, ...naming } }))
+        continue
+      }
+      this.applyOverlayEvent(id, { type: "user_write", fields: naming, baseRev: this.getById(id)?.serverAsset?.etag ?? null })
+      const left = () =>
+        Object.fromEntries([...(this.unsaid.get(id) ?? [])].flatMap(([field, { full, sent }]) => (same(full, sent) ? [] : [[field, full]])))
+      const said = this.sendFields(id, left, edit, { changes: [], after: [id, thing] })
+      this.owed.set(key, said)
+      void said.then(() => {
+        if (this.owed.get(key) === said) this.owed.delete(key)
+      })
+    }
+  }
+
+  /** Calcifer has box `id` saying `fields`, but for the names it doesn't have yet: those are owed. */
+  private owes(id: NodeId, fields: Record<string, unknown>, edit: string) {
+    const late = Object.fromEntries(Object.entries(fields).filter(([, value]) => this.comingIn(value, id).length))
+    this.oweNames(id, late, edit)
+    this.going(id, late)
+    this.went(id, late)
+  }
+
+  /** Calcifer has what went of `fields`: only the names left out are still to be said. */
+  private went(id: NodeId, fields: Record<string, unknown>) {
+    const left = this.unsaid.get(id)
+    for (const field of Object.keys(fields)) if (left?.has(field)) left.get(field)!.there = true
+  }
+
+  /** `fields` were refused: nothing of them is owed. */
+  private disown(id: NodeId, fields: Record<string, unknown>) {
+    const left = this.unsaid.get(id)
+    this.pruneTouchedFields(id, new Set(Object.keys(fields).filter((field) => left?.delete(field))))
+  }
+
+  /** Box `to` is a copy of box `from` as Calcifer has it: what that lacks still is said of both. */
+  copied(from: NodeId, to: NodeId, edit: string) {
+    const fields: Record<string, unknown> = this.getById(to)?.asset?.fields ?? {}
+    const late = Object.entries(valuesOf(this.getById(from))).filter(([, value]) => this.comingIn(value, from).length)
+    this.owes(to, Object.fromEntries(late.map(([field]) => [field, fields[field]])), edit)
+  }
+
+  /** Box `id`'s words that aren't with Calcifer yet, changed. */
+  private changeWords(id: NodeId, change: (words: PendingWriteState) => Partial<PendingWriteState>) {
+    this.updateRecord(id, (cur) => {
+      const words = writeStateOf(cur.overlay)
+      if (!words) return cur
+      const next = { ...words, ...change(words) }
+      if (cur.overlay.kind === "writing") return { ...cur, overlay: { ...cur.overlay, ...next } }
+      if (cur.overlay.kind === "creating" || cur.overlay.kind === "renaming") return { ...cur, overlay: { ...cur.overlay, pendingWrite: next } }
+      return cur
+    })
+  }
+
+  /** What boxes say that Calcifer hasn't heard yet, with each mention as `to` says it: null, and it's gone. */
+  private sayOtherwise(to: (mention: string, said: ReturnType<CanvasStore["mentionOf"]> & { id?: NodeId } | null) => string | null) {
+    for (const { id, localName } of [...this.activeRecords()]) {
+      const change = (value: unknown) =>
+        mentionsSaid(value, (mention) => {
+          const said = this.mentionOf(mention, localName)
+          return to(mention, said && { ...said, id: this.byLocalName.get(said.name) })
+        })
+      const all = (fields: Readonly<Record<string, unknown>>) => Object.fromEntries(Object.entries(fields).map(([field, value]) => [field, change(value)]))
+      const words = writeStateOf(this.getById(id)!.overlay)
+      if (words && !(same(all(words.sentFields), words.sentFields) && same(all(words.fieldDrafts), words.fieldDrafts))) {
+        this.changeWords(id, ({ sentFields, fieldDrafts }) => ({ sentFields: all(sentFields), fieldDrafts: all(fieldDrafts) }))
+        this.syncActiveDraftFromLive(id)
+        this.keepWords(id)
+        this.reshape(localName)
+      }
+      const takes = this.draftTakes.get(id)
+      if (takes?.drafts.some(({ fields }) => !same(all(fields), fields))) {
+        this.draftTakes.set(id, { ...takes, drafts: takes.drafts.map((draft) => ({ ...draft, fields: all(draft.fields) })) })
+        for (const sent of this.heldDrafts(id).owed) if (sent.draft) sent.draft = { ...sent.draft, fields: all(sent.draft.fields) as Draft["fields"] }
+        void this.keepDrafts(id)
+        this.notify(localName)
+      }
+      for (const left of this.unsaid.get(id)?.values() ?? []) left.full = change(left.full)
+      for (const saying of this.sayings) if (saying.id === id) saying.fields = all(saying.fields)
+    }
+  }
+
+  /** Box `id`, which Calcifer may not have yet, is called `to`: so say the others that name it. */
+  private callOtherwise(id: NodeId, to: string, ours: boolean) {
+    const renamed = new Map([[nameKey(this.getById(id)!.localName), to]])
+    this.sayOtherwise((mention, said) => (said?.id === id ? String(mentionsMoved(`<${mention}>`, renamed)).slice(1, -1) : mention))
+    this.renameLocalRecord(id, to, ours)
   }
 
   private typedAnswered(
@@ -4614,7 +4886,9 @@ export class CanvasStore {
     }
     for (const field of keys) {
       const merged = answer.fields && field in answer.fields ? answer.fields[field] : null
-      if (!from.has(field) && typed && sentFields && field in sentFields) {
+      // A cut is kept as `tracks`, so the answer says nothing of it.
+      const unanswered = merged === null && Boolean(sentFields?.[field])
+      if (!from.has(field) && typed && sentFields && field in sentFields && !unanswered) {
         from.set(field, { value: sentFields[field], heads: answer.heads, sent: sentFields[field] })
       }
       const base = from.get(field)
@@ -4623,27 +4897,12 @@ export class CanvasStore {
       const kept = endTrimmed(base.sent)
       if (rec && !same(merged, kept)) {
         const onto = (local: unknown) => mergeValue(kept, local, merged)
-        const w = writeStateOf(rec.overlay)
-        if (w) {
-          const nextSent = field in w.sentFields ? { ...w.sentFields, [field]: onto(w.sentFields[field]) } : w.sentFields
-          const nextDrafts =
-            field in w.fieldDrafts ? { ...w.fieldDrafts, [field]: onto(w.fieldDrafts[field]) } : w.fieldDrafts
-          this.updateRecord(id, (cur) => {
-            if (cur.overlay.kind === "writing") {
-              return { ...cur, overlay: { ...cur.overlay, sentFields: nextSent, fieldDrafts: nextDrafts } }
-            }
-            if ((cur.overlay.kind === "creating" || cur.overlay.kind === "renaming") && cur.overlay.pendingWrite) {
-              return {
-                ...cur,
-                overlay: {
-                  ...cur.overlay,
-                  pendingWrite: { ...cur.overlay.pendingWrite, sentFields: nextSent, fieldDrafts: nextDrafts },
-                },
-              }
-            }
-            return cur
-          })
-        }
+        this.changeWords(id, ({ sentFields, fieldDrafts }) => ({
+          sentFields: field in sentFields ? { ...sentFields, [field]: onto(sentFields[field]) } : sentFields,
+          fieldDrafts: field in fieldDrafts ? { ...fieldDrafts, [field]: onto(fieldDrafts[field]) } : fieldDrafts,
+        }))
+        const left = this.unsaid.get(id)?.get(field)
+        if (left) Object.assign(left, { full: onto(left.full), sent: merged })
       }
       Object.assign(base, { value: merged, heads: answer.heads, sent: undefined })
     }
@@ -4702,7 +4961,9 @@ export class CanvasStore {
   private wordsNow(id: NodeId): AssetPatch | null {
     const rec = this.getById(id)
     if (!rec?.asset || !(draftsOf(rec) || writingCountOf(rec) > 0)) return null
-    return this.body(id, { ...sentFieldsOf(rec), ...draftsOf(rec) }, undefined, false)
+    const left = this.unsaid.get(id)
+    const words = Object.entries({ ...sentFieldsOf(rec), ...draftsOf(rec) }).filter(([field, value]) => !(left?.get(field)?.there && same(left.get(field)!.sent, this.sayable(id, value))))
+    return words.length ? this.body(id, Object.fromEntries(words), undefined, false) : null
   }
 
   private keepWords(id: NodeId | undefined) {
@@ -4733,7 +4994,7 @@ export class CanvasStore {
       // Each as it is by now, once, and none as the active one: the box may never get that one's words. Its words show which one it is.
       for (const owed of new Set(held.owed.map((sent) => sent.id))) {
         const draft = this.draftTakes.get(id)?.drafts.find((one) => one.id === owed)
-        const body = draft ? asKept(draft, false) : null
+        const body = draft ? this.sayableDraft(id, asKept(draft, false)) : null
         void this.client.putDraft(project, name, owed, body, { keepalive: lasts(body) }).catch(() => {})
       }
     }
@@ -4744,7 +5005,6 @@ export class CanvasStore {
     if (!project) return
     for (const word of lastWordsOf(project)) {
       this.outbox.add({
-        about: [],
         send: (once) => this.client.patchAsset(project, word.name, word.body, { once, action: word.action }),
         done: () => keepLastWord(project, null, word.action),
         refused: (error) => {
@@ -4789,6 +5049,7 @@ export class CanvasStore {
     const rec = this.get(key)
     if (!rec?.asset) return Promise.resolve(true)
     const id = rec.id
+    const before = this.history.latest()?.edit
     const edit = opts.edit ?? this.writeStep(id, key, fields, opts.typed)
     this.applyOverlayEvent(id, {
       type: "user_write",
@@ -4799,14 +5060,37 @@ export class CanvasStore {
       this.syncActiveDraftFromLive(id)
     }
     this.keepWords(id)
-    let asked: AssetPatch | undefined
+    const saying = this.saying(id, fields)
+    const saved = this.sendFields(id, () => this.goingOut(saying), edit, { changes: [id] }, what, { ...opts, first: edit !== opts.edit && edit !== before })
+    this.oweNames(id, fields, edit)
+    return saved
+  }
+
+  /** Sends what `read` says of box `id`'s fields once it's its turn, but for the names Calcifer doesn't have yet: nothing, and nothing goes.
+   *  Whether it's saved. */
+  private sendFields(
+    id: NodeId,
+    read: () => Record<string, unknown>,
+    edit: string,
+    turn: Pick<Action, "changes" | "after">,
+    what?: string,
+    opts: { typed?: boolean; going?: boolean; first?: boolean; refused?(): void } = {},
+  ): Promise<boolean> {
+    let fields: Record<string, unknown> | undefined
+    let asked: AssetPatch
+    let sent: Record<string, unknown>
     return new Promise((settledPromise) => {
-      this.act(id, {
-        send: (served, write) => {
-          if (!asked) {
-            asked = this.body(id, fields, this.getById(id))
+      this.act<AssetPatched | null>(id, {
+        ...turn,
+        send: async (served, write) => {
+          if (!fields) {
+            fields = read()
+            asked = this.body(id, fields, what === undefined ? undefined : this.getById(id))
+            const left = this.unsaid.get(id)
+            sent = Object.fromEntries(Object.entries(fields).map(([field, value]) => [field, left?.has(field) ? left.get(field)!.sent : value]))
             this.keepWords(id)
           }
+          if (!saysAny(asked)) return null
           return this.client.patchAsset(
             this.projectId!,
             served,
@@ -4816,30 +5100,41 @@ export class CanvasStore {
         },
         edit,
         done: (answer) => {
-          this.typedAnswered(id, answer, fields, Boolean(opts.typed))
-          if (asked && !Object.keys({ ...asked.fields, ...asked.typed?.fields }).length) this.history.unmade(edit)
+          const left = this.unsaid.get(id)
+          const leaves = Object.keys(sent).some((field) => left?.has(field))
+          if (answer) this.typedAnswered(id, answer, sent, Boolean(opts.typed) || leaves)
+          else for (const field of Object.keys(sent)) delete this.typedFrom.get(id)?.get(field)?.sent
+          this.went(id, sent)
+          if (!answer || answer.etag === answer.was) {
+            if (leaves && opts.first) this.silent.add(edit)
+            else if (what === undefined ? this.silent.delete(edit) : !answer) this.history.unmade(edit)
+          } else this.silent.delete(edit)
           const ackSeq = nextProjectOrder()
-          this.applyOverlayEvent(id, { type: "server_ack", op: "write", ackSeq, etag: answer.etag })
-          for (const warning of answer.warnings ?? []) this.note(warning)
+          this.applyOverlayEvent(id, { type: "server_ack", op: "write", ackSeq, etag: answer?.etag })
+          for (const warning of answer?.warnings ?? []) this.note(warning)
           this.readAfter([id])
           this.keepWords(id)
           settledPromise(true)
         },
         refused: (error) => {
-          for (const field of Object.keys(fields)) delete this.typedFrom.get(id)?.get(field)?.sent
+          const failedFields = fields ?? read()
+          for (const field of Object.keys(failedFields)) {
+            delete this.typedFrom.get(id)?.get(field)?.sent
+            this.unsaid.get(id)?.delete(field)
+          }
           const cur = this.getById(id)
           if (cur) {
             this.applyOverlayEvent(id, {
               type: "server_error",
               op: "write",
               error,
-              failedFields: fields,
+              failedFields,
               fallbackSeq: nextProjectOrder(),
             })
-            this.note(`Couldn't ${what}`, error)
+            this.note(`Couldn't ${what ?? `save ${cur.localName}`}`, error)
           }
           this.keepWords(id)
-          this.history.forget(edit)
+          this.history.unmade(edit)
           opts.refused?.()
           settledPromise(false)
         },
@@ -4859,15 +5154,26 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec) return Promise.reject(new Error(`Unknown box ${name}`))
     const edit = this.step(`Set ${this.fieldLabels(fields)} on ${rec.localName}`, [rec.localName])
-    return new Promise((done, refused) =>
+    const saying = this.saying(rec.id, fields)
+    let asked: AssetPatch | undefined
+    return new Promise((done, refused) => {
       this.act(rec.id, {
-        send: (served, write) => this.client.patchAsset(this.projectId!, served, { fields }, write),
+        send: (served, write) => this.client.patchAsset(this.projectId!, served, (asked ??= { fields: this.going(rec.id, this.goingOut(saying)) }), write),
         edit,
-        done,
-        refused,
+        done: (answer) => {
+          this.went(rec.id, saying.fields)
+          done(answer)
+        },
+        refused: (error) => {
+          this.disown(rec.id, this.goingOut(saying))
+          refused(error)
+        },
         gone: () => refused(new Error(`Box ${name} was deleted`)),
-      }, fields),
-    )
+      })
+      const now = (sent: Readonly<Record<string, unknown>>) => Object.fromEntries(Object.entries(sent).map(([field, value]) => [field, field in fields ? fields[field] : value]))
+      this.changeWords(rec.id, ({ sentFields }) => ({ sentFields: now(sentFields) }))
+      this.oweNames(rec.id, fields, edit)
+    })
   }
 
   setFields(name: string, fields: Record<string, unknown>, edit?: string) {
@@ -4927,14 +5233,11 @@ export class CanvasStore {
       if (value !== null && value !== undefined) nextFields[field] = value as JsonValue
     }
     const pruneTyped = this.pruneTouchedFields(rec.id, new Set(Object.keys(sendFields)))
-    const body: AssetPatch = {
-      tool,
-      ...(Object.keys(sendFields).length ? { fields: sendFields } : {}),
-    }
-    this.over(
+    const changed = Object.keys(sendFields).length > 0
+    this.patch(
       key,
-      { tool, ...(Object.keys(sendFields).length ? { fields: nextFields } : {}) },
-      (served, write) => this.client.patchAsset(this.projectId!, served, body, write),
+      { tool, ...(changed ? { fields: nextFields } : {}) },
+      { tool, ...(changed ? { fields: sendFields } : {}) },
       "change the tool on",
       edit,
       {
@@ -4976,14 +5279,10 @@ export class CanvasStore {
       if (value !== null && value !== undefined) nextFields[field] = value as JsonValue
     }
     const pruneTyped = this.pruneTouchedFields(rec.id, new Set(Object.keys(sendFields)))
-    const body: AssetPatch = {
-      tool: patch.tool,
-      ...(Object.keys(sendFields).length ? { fields: sendFields } : {}),
-    }
-    this.over(
+    this.patch(
       key,
       { tool: patch.tool, fields: nextFields },
-      (served, write) => this.client.patchAsset(this.projectId!, served, body, write),
+      { tool: patch.tool, ...(Object.keys(sendFields).length ? { fields: sendFields } : {}) },
       "pin the Auto setup on",
       edit,
       {
@@ -5418,7 +5717,7 @@ export class CanvasStore {
         return (cur?.overlay.kind === "deleting" ? cur.overlay.serverName : cur?.serverName) ?? serverName
       }
       this.outbox.add<AssetDeleted>({
-        about: [id],
+        changes: bothOf(id),
         edit,
         send: (once, action) => this.client.deleteAsset(this.projectId!, currentServerName(), { once, edit, action }),
         done: () => {
@@ -5574,7 +5873,7 @@ export class CanvasStore {
     const note = this.note(`${back ? "Undone" : "Redone"}: ${taken.length} ${taken.length === 1 ? "edit" : "edits"}`)
     this.stepped = note
     this.outbox.add<HistoryStepped>({
-      about: listed.flatMap((target) => this.changedBy(target)),
+      changes: listed.flatMap((target) => this.changedBy(target)),
       send: (once, action) => this.client[verb](id, { to: entry }, { once, action }),
       done: (answer) => {
         shown.forEach((one) => one.settle())
@@ -5604,7 +5903,7 @@ export class CanvasStore {
     this.typing = null
     for (const edit of this.history.editsOf(target)) dismiss(this.offers.get(edit) ?? 0)
     dismiss(this.stepped)
-    if (back && this.takeAllBack(target)) return void (this.stepped = this.note(`Undone: ${words}`))
+    if (back && (this.takeAllBack(target) || this.unsay(target))) return void (this.stepped = this.note(`Undone: ${words}`))
     const shown = this.showStep(target, back)
     this.history.mark(target, back)
     const verb = back ? "undo" : "redo"
@@ -5613,7 +5912,7 @@ export class CanvasStore {
     })
     this.stepped = note
     this.outbox.add<HistoryStepped>({
-      about: this.changedBy(target),
+      changes: this.changedBy(target),
       send: (once, action) => this.client[verb](id, target, { once, action }),
       done: (answer) => {
         shown.settle()
@@ -5639,19 +5938,31 @@ export class CanvasStore {
     })
   }
 
-  /** The boxes `target` changed, and those they name. */
+  /** What `target` changed: its boxes. */
   private changedBy(target: Target): string[] {
     const step = this.history.stepOf(target)
-    return this.aboutOf((step?.before ?? []).flatMap((held) => held.node ?? this.byLocalName.get(held.name) ?? []))
+    return (step?.before ?? []).flatMap((held) => held.node ?? this.byLocalName.get(held.name) ?? []).flatMap(bothOf)
   }
 
   /** Stops the uploads `target` is made of. Whether that's all of it, none of it saved: then there's nothing to undo at Calcifer. */
-  private takeAllBack({ edit }: Target): boolean {
-    if (!edit) return false
-    const files = [...this.uploads].flatMap(([here, upload]) => (upload.edit === edit ? [here] : []))
-    const all = files.length > 0 && this.madeBy(edit).every((id) => files.includes(this.getById(id)?.asset?.sha256 ?? ""))
+  private takeAllBack(target: Target): boolean {
+    const edits = this.history.editsOf(target)
+    const files = [...this.uploads].flatMap(([here, upload]) => (edits.includes(upload.edit) ? [here] : []))
+    const all = files.length > 0 && edits.flatMap((edit) => this.madeBy(edit)).every((id) => files.includes(this.getById(id)?.asset?.sha256 ?? ""))
     for (const here of files) this.takeBack(here)
     return all
+  }
+
+  /** Takes back an edit of which nothing went yet: it only named what isn't there. Whether it was one. */
+  private unsay(target: Target): boolean {
+    const edits = this.history.editsOf(target)
+    if (!edits.length || !edits.every((edit) => this.silent.has(edit))) return false
+    this.showStep(target, true).settle()
+    for (const edit of edits) {
+      this.silent.delete(edit)
+      this.history.forget(edit)
+    }
+    return true
   }
 
   private showStep(target: Target, back: boolean): { settle(): void; release(): void } {
@@ -5660,10 +5971,10 @@ export class CanvasStore {
     if (back) {
       step.after = step.before.map((held) => this.snap((held.node && this.nameOfId(held.node)) || held.name))
     }
-    return step.after && !back ? this.showAs(step.after) : back ? this.showAs(step.before) : { settle: () => {}, release: () => {} }
+    return step.after && !back ? this.showAs(step.after, step.edit) : back ? this.showAs(step.before, step.edit) : { settle: () => {}, release: () => {} }
   }
 
-  private showAs(snaps: Snap[]): { settle(): void; release(): void } {
+  private showAs(snaps: Snap[], edit: string): { settle(): void; release(): void } {
     const overlays: Array<{ ack(seq: MutationSeq): void; drop(): void }> = []
     const backIds: NodeId[] = []
     const hidden: Array<{ id: NodeId; serverName: string }> = []
@@ -5700,6 +6011,7 @@ export class CanvasStore {
           },
           true,
         )
+        this.owes(restoreId, valuesOf(snap.record), edit)
         backIds.push(restoreId)
         continue
       }
@@ -5721,7 +6033,9 @@ export class CanvasStore {
         this.pauses.delete(cur.id)
         this.typedFrom.delete(cur.id)
         this.applyOverlayEvent(cur.id, { type: "user_clear_write" })
+        this.unsaid.delete(cur.id)
         overlays.push(this.overlayPatch(cur.id, rowOf(snap.record.asset)))
+        this.owes(cur.id, valuesOf(snap.record), edit)
         this.reshape(cur.localName)
         this.keepWords(cur.id)
       }
@@ -6333,13 +6647,12 @@ export class CanvasStore {
 
   private act<T>(
     id: NodeId,
-    action: Omit<Action<T>, "send" | "about"> & { send(served: string, write: Write): Promise<T>; gone?(): void },
-    /** What it says that its box doesn't yet. */
-    said?: unknown,
-  ): Action<T | typeof NOT_THERE> {
+    /** It changes its box's words or settings, unless it says otherwise. */
+    action: Omit<Action<T>, "send"> & { send(served: string, write: Write): Promise<T>; gone?(): void },
+  ) {
     const inTurn = {
+      changes: [id],
       ...action,
-      about: [...this.aboutOf([id]), ...this.namedIn(said, id)],
       send: async (once: AbortSignal, outboxed: string) => {
         let refusedAs: string | undefined
         for (;;) {
@@ -6365,20 +6678,13 @@ export class CanvasStore {
       },
     } as Action<T | typeof NOT_THERE>
     this.outbox.add(inTurn)
-    return inTurn
   }
 
-  /** Boxes, and those their words, slots and clips name: a change to one can't go before what it names is there. */
-  private aboutOf(ids: NodeId[]): string[] {
-    return ids.flatMap((id) => {
-      const rec = this.getById(id)
-      return rec?.asset ? [id, ...this.namedIn(valuesOf(rec), id)] : [id]
-    })
-  }
-
-  private namedIn(said: unknown, id: NodeId): string[] {
-    const name = this.getById(id)?.localName ?? ""
-    return textsIn(said).flatMap(mentionsIn).flatMap((mention) => this.byLocalName.get(this.mentionOf(mention, name)?.name ?? "") ?? [])
+  /** What using box `id` as it is takes (`Action.needs`): it, and what its words, slots and clips name. */
+  private needsOf(id: NodeId): string[] {
+    const rec = this.getById(id)
+    const named = textsIn(rec && valuesOf(rec)).flatMap(mentionsIn).flatMap((mention) => this.byLocalName.get(this.mentionOf(mention, rec!.localName)?.name ?? "") ?? [])
+    return [...new Set([id, ...named])].flatMap(bothOf)
   }
 
   private heardOf(id: NodeId, served: string, signal: AbortSignal, refusal: unknown): Promise<void> {
@@ -6417,29 +6723,6 @@ export class CanvasStore {
     return freeName(wanted, taken)
   }
 
-  /** Changes what other boxes say of box `name`. */
-  private changeMentions(name: string, change: (value: unknown) => unknown) {
-    const said = `<${name}>`
-    for (const rec of [...this.activeRecords()]) {
-      const changed = Object.entries(valuesOf(rec)).filter(([, value]) => textsIn(value).some((text) => text.includes(said)))
-      if (changed.length) void this.setFields(rec.localName, Object.fromEntries(changed.map(([field, value]) => [field, change(value)])))
-    }
-  }
-
-  /** A box that was never saved leaves no name of its own in what others say. */
-  private unmention(name: string) {
-    const said = `<${name}>`
-    const without = (value: unknown): unknown =>
-      typeof value === "string"
-        ? value === said ? null : value.replaceAll(` ${said}`, "").replaceAll(said, "")
-        : Array.isArray(value)
-          ? value.filter((item) => item !== said && (item as { clip?: string } | null)?.clip !== said).map(without)
-          : value && typeof value === "object"
-            ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, without(item)]))
-            : value
-    this.changeMentions(name, without)
-  }
-
   deletedName(mention: string): boolean {
     const key = nameKey(baseOf(mention))
     return (this.state?.orphans ?? []).some((orphan) => nameKey(orphan.name) === key)
@@ -6449,12 +6732,12 @@ export class CanvasStore {
     wanted: string,
     spec: PlaceSpec,
     dropped: Card,
-    ask: (at: Card, write: Write, pushes: Pushes, name: string) => Promise<T>,
+    ask: (at: Card, write: Write, pushes: Pushes, fields: AssetPatch["fields"], name: string) => Promise<T>,
     refused: (error: unknown) => void,
     more?: Placement<T>,
   ): string {
-    const one = async ([at]: Card[], write: Write, pushes: Pushes, [name]: string[]) => {
-      const answer = await ask(at, write, pushes, name)
+    const one = async ([at]: Card[], write: Write, pushes: Pushes, [fields]: AssetPatch["fields"][], [name]: string[]) => {
+      const answer = await ask(at, write, pushes, fields, name)
       return { made: [answer], kept: answer.kept }
     }
     return this.placeAll([{ wanted, spec, dropped }], one, refused, more)[0]
@@ -6462,7 +6745,7 @@ export class CanvasStore {
 
   placeAll<T extends { name: string; etag?: string }>(
     boxes: { wanted: string; spec: PlaceSpec; dropped: Card }[],
-    ask: (at: Card[], write: Write, pushes: Pushes, names: string[]) => Promise<{ made: T[]; kept?: Record<string, Card | null> }>,
+    ask: (at: Card[], write: Write, pushes: Pushes, fields: AssetPatch["fields"][], names: string[]) => Promise<{ made: T[]; kept?: Record<string, Card | null> }>,
     refused: (error: unknown) => void,
     { done, edit, bytes, copied = [] }: Placement<T> = {},
   ): string[] {
@@ -6526,36 +6809,45 @@ export class CanvasStore {
       return { id, name, at }
     })
 
+    // Copies are made at Calcifer: their fields aren't sent.
+    const sayings = copied.length ? [] : placed.map(({ id }, i) => this.saying(id, boxes[i].spec.asset.fields ?? {}))
+    let fields: AssetPatch["fields"][] | undefined
     let pushes: Pushes | undefined
     let names = placed.map(({ name }) => name)
     const here = boxes[0].spec.asset.sha256 ?? ""
     let digest = ""
     const named = boxes[0].spec.naming && new Promise<string>((done) => this.naming.set(placed[0].id, done))
     this.outbox.add<{ made: T[]; kept?: Record<string, Card | null> }>({
-      about: this.aboutOf([...placed.map(({ id }) => id), ...copied]),
+      changes: placed.flatMap(({ id }) => bothOf(id)),
+      needs: copied.length ? copied.flatMap(bothOf) : undefined,
       edit: by,
       until: bytes && this.uploading(here, by, async (signal, again) => {
         const [sent, name] = await Promise.all([bytes(signal, again), named])
         digest = sent
+        this.arriving.add(hexOf(digest))
         if (name) names = [name]
       }),
       send: (once, action) => {
         pushes ??= this.pushesFor(by)
+        fields ??= sayings.map((saying) => this.going(saying.id, this.goingOut(saying)))
         return ask(
           placed.map(({ at }) => at),
           { once, edit: by, action },
           pushes,
+          fields,
           names,
         )
       },
       done: (answer) => {
         if (pushes) this.pushesSent(pushes, answer.kept)
+        this.arriving.delete(hexOf(digest))
         if (bytes) this.fileSaved(placed[0].id, here, digest)
         placed.forEach(({ id, at }, i) => {
           const made: Partial<T> | undefined = answer.made ? answer.made[i] : {}
           if (!made) return
           const cur = this.getById(id)
           if (!cur) return
+          this.went(id, cur.asset?.fields ?? {})
           const serverName = made.name ?? cur.localName
           this.applyOverlayEvent(id, {
             type: "server_ack",
@@ -6573,10 +6865,7 @@ export class CanvasStore {
             updated.overlay.kind !== "renaming" &&
             !(updated.overlay.kind === "creating" && updated.overlay.pendingRename)
           ) {
-            const was = updated.localName
-            const now = made.name
-            this.renameLocalRecord(id, now, false)
-            this.changeMentions(was, (value) => mentionsMoved(value, new Map([[nameKey(was), now]])))
+            this.callOtherwise(id, made.name, false)
           }
           const final = this.getById(id)
           if (!final) return
@@ -6598,14 +6887,17 @@ export class CanvasStore {
         this.sendMoves()
       },
       refused: (error) => {
-        for (const { id } of placed) {
+        this.arriving.delete(hexOf(digest))
+        if (bytes) this.files.drop(here)
+        for (const { id, name } of placed) {
           this.naming.delete(id)
           const cur = this.getById(id)
+          this.sayOtherwise((mention, said) => (said?.id === id ? null : mention))
+          this.wontCome([id], cur?.localName ?? name)
           if (!cur) continue
           for (const note of this.attachedTo(cur.localName)) this.detachNote(note)
           this.serverRows?.delete(cur.localName)
           this.removeRecord(id, cur)
-          if (bytes) this.unmention(cur.localName)
         }
         // Boxes placed together, each saved by itself, are one edit: it's there while any of them is.
         if (!this.alive(by)) {
@@ -6616,6 +6908,7 @@ export class CanvasStore {
         this.sendMoves()
       },
     })
+    if (!copied.length) placed.forEach(({ id }, i) => this.oweNames(id, boxes[i].spec.asset.fields ?? {}, by))
     return placed.map(({ name }) => name)
   }
 
@@ -6735,7 +7028,6 @@ export class CanvasStore {
       !(rec.pose.kind === "moving" && rec.pose.from !== undefined && [...rec.pose.edits].some((edit) => this.coming(edit)))
     let sent = new Map<NodeId, { target: Card; edits: ReadonlySet<string> }>()
     this.outbox.add({
-      about: [],
       send: (once, action) => {
         sent = new Map()
         const cards: Array<[string, Card, Card | null | undefined, number]> = []
@@ -6830,7 +7122,7 @@ export class CanvasStore {
     const named = this.naming.get(rec.id)
     if (!named) return this.rename(rec.id, chosen)
     this.naming.delete(rec.id)
-    if (chosen) this.renameLocalRecord(rec.id, freeName(chosen, this.takenBesides(rec.localName)), true)
+    if (chosen) this.callOtherwise(rec.id, freeName(chosen, this.takenBesides(rec.localName)), true)
     named(this.getById(rec.id)?.localName ?? rec.localName)
   }
 
@@ -6856,7 +7148,9 @@ export class CanvasStore {
       currentServerName: rec.serverName,
       baseRev: rec.serverAsset?.etag ?? null,
     })
-    this.renameLocalRecord(id, free, true)
+    // Calcifer changes what it has of the others; it has none that name a box it doesn't have.
+    if (isCreatingUnacked(rec)) this.callOtherwise(id, free, true)
+    else this.renameLocalRecord(id, free, true)
 
     this.act(id, {
       send: (served, write) => this.client.rename(this.projectId!, served, free, write),

@@ -21,6 +21,9 @@ export interface PageFile {
   take?: number
 }
 
+/** Those that are only in this page's memory, as what's pasted is: Calcifer's are drawn once it has them, and these are let go. */
+export const inMemory = new WeakSet<Blob>()
+
 const HERE = "page:"
 /** Whether only this page has it: Calcifer knows no file by this name. */
 export const onlyHere = (sha256: string | null | undefined) => Boolean(sha256?.startsWith(HERE))
@@ -45,11 +48,18 @@ export class PageFiles {
     return Boolean(file) && file!.picture !== null
   }
 
+  /** Whether what it's drawn from is only in the page's memory. */
+  onlyInMemory(sha256: string): boolean {
+    const file = this.get(sha256)?.file
+    return Boolean(file && inMemory.has(file))
+  }
+
   /** Calcifer has `name` too now, as `sha256`: it's still drawn from here, so nothing on the screen changes. */
   saved(name: string, sha256: string) {
     const file = this.held.get(name)
     if (!file) return
     file.picture ??= null
+    for (const cut of this.held.values()) if (cut.of?.sha256 === name) cut.of = { ...cut.of, sha256: hexOf(sha256) }
     if (!this.held.has(hexOf(sha256))) this.held.set(hexOf(sha256), file)
   }
 
@@ -172,7 +182,7 @@ async function stillOf(video: HTMLVideoElement): Promise<string | null> {
   canvas.width = Math.min(STILL_WIDTH, video.videoWidth)
   canvas.height = Math.max(1, Math.round((canvas.width * video.videoHeight) / video.videoWidth))
   canvas.getContext("2d")!.drawImage(video, 0, 0, canvas.width, canvas.height)
-  // Text in memory: a blob may be written to the disk.
+  // Text in the page's own memory, no blob.
   return canvas.toDataURL("image/jpeg", 0.85)
 }
 

@@ -30,7 +30,6 @@ interface PendingInline {
   heads: Record<string, string[]>
   cursor: ProjectEventCursor | null
   began: number
-  beganOf: Record<string, number>
 }
 
 /** What's to read of a project, and when it last was. */
@@ -383,7 +382,6 @@ class Bridge {
             batch.state ? { ...batch.state, ...(prev.entities !== undefined ? { entities: prev.entities } : {}) } : undefined,
             batch.heads,
             batch.cursor,
-            batch.beganOf,
           ),
           began: batch.began,
         },
@@ -541,13 +539,12 @@ class Bridge {
           if (state && (filteredRows.length || gone.length || event.state != null || inlineCursor)) {
             let batch = this.pendingInline.get(event.id)
             if (!batch) {
-              batch = { rows: new Map(), gone: new Set(), heads: {}, cursor: null, began, beganOf: {} }
+              batch = { rows: new Map(), gone: new Set(), heads: {}, cursor: null, began }
               this.pendingInline.set(event.id, batch)
             }
             for (const row of filteredRows) {
               batch.rows.set(row.name, row)
               batch.gone.delete(row.name)
-              batch.beganOf[row.name] = began
               if (at.length) batch.heads[row.name] = at
             }
             for (const name of gone) {

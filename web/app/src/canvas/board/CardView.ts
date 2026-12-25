@@ -523,7 +523,7 @@ export class CardView {
       if (request.standIn && !held.next.texture && !held.cut && (!held.handle?.texture || held.shownSha !== held.nextSha)) {
         held.standIn = env.media.acquire(request.standIn, () => { this.reveal(held, env); env.invalidate() })
       }
-    }
+    } else if (picture.shownKey === wanted && source.sha256) picture.shownSha = hexOf(source.sha256)
     this.reveal(picture, env)
   }
 
