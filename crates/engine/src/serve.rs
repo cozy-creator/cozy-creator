@@ -324,9 +324,13 @@ fn run_machine(
     lifecycle.observe(crate::machine::lifecycle::Jobs { working, ended_ms }, lifecycle.epoch());
     // An update's activation holds queued runs; one that ends without its restart lets them start.
     // An admission or a follower letting go may start the idle clock.
-    let (holding, executions) = (lifecycle.clone(), service.engine.clone());
+    let (holding, executions) = (lifecycle.clone(), Arc::downgrade(&service.engine));
     service.hold_while(move || holding.holding());
-    lifecycle.on_change(move || executions.notify_activity());
+    lifecycle.on_change(move || {
+        if let Some(executions) = executions.upgrade() {
+            executions.notify_activity();
+        }
+    });
     boot.at("updates");
     let updates = crate::machine::update::Updates::open(
         paths.clone(),
