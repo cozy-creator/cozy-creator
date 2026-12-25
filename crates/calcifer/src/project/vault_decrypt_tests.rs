@@ -34,6 +34,12 @@ fn vault_inventory_matches_copied_file_and_byte_totals() {
     assert_eq!(progress.counts(), (3, 3, 13, 13));
     assert!(!target.join("project.db-wal").exists());
     assert!(!target.join("project.db-shm").exists());
+    // What the copy must hold is what was read of the original, not what the disk made of it since.
+    save_snapshot(&target, &progress.read).unwrap();
+    assert!(snapshot_holds(&target, true).unwrap());
+    fs::write(target.join("files/first"), b"lost for").unwrap();
+    save_snapshot(&target, &progress.read).unwrap();
+    assert!(!snapshot_holds(&target, true).unwrap());
 }
 
 #[cfg(unix)]
@@ -85,6 +91,12 @@ fn decrypt_recovery_and_plain_retention() {
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "native decrypt fixture: {}", output.status);
     owned.close().expect("native decrypt fixture cleanup");
+}
+
+fn list_what_it_holds(copy: &FsPath) {
+    let mut files = vec![];
+    snapshot_files(copy, copy, &mut files).unwrap();
+    save_snapshot(copy, &files).unwrap();
 }
 
 fn native_project(path: &FsPath, id: &str) {
@@ -170,7 +182,7 @@ fn staged(root: &FsPath, name: &str, bag: &Keybag) -> Conversion {
     fs::create_dir(&saved).unwrap();
     native_project(&stage, &bag.info().project_id);
     fs::write(stage.join("retained.txt"), b"unchanged retained bytes").unwrap();
-    save_snapshot(&stage).unwrap();
+    list_what_it_holds(&stage);
     Conversion {
         root: directory.clone(),
         staged: stage.clone(),
@@ -257,7 +269,7 @@ async fn native_plain_recovery_fixture() {
     fs::write(ready.staged.join(".vault-machine/objects/source"), b"original immutable source").unwrap();
     fs::create_dir_all(ready.staged.join(".vault-machine/generations")).unwrap();
     fs::write(ready.staged.join(".vault-machine/generations/rebuildable"), b"old physical environment").unwrap();
-    save_snapshot(&ready.staged).unwrap();
+    list_what_it_holds(&ready.staged);
     sync_tree(&ready.staged).unwrap();
     ready.plain.as_mut().unwrap().ready = true;
     save_conversion(&ready).unwrap();
@@ -599,7 +611,7 @@ impl Replacing {
         }
         native_project(&view, &id);
         fs::write(view.join("clip.mp4"), CLIP).unwrap();
-        save_snapshot(&view).unwrap();
+        list_what_it_holds(&view);
         let source_files = if rekeyed { encrypted_files(&root).unwrap() } else { listing(&root) };
         let suffix = fresh();
         let (staged, saved) = (root.join(format!(".cozy-vault-stage-{suffix}")), root.join(format!(".cozy-project-source-{suffix}")));
@@ -805,7 +817,7 @@ async fn a_decryption_left_at_any_step_is_finished_and_its_project_taken_up_afte
         conn.execute("UPDATE meta SET value = ?1 WHERE key = 'code'", [&code]).unwrap();
         conn.execute("INSERT INTO walk (id, record) VALUES (1, '{}')", []).unwrap();
         drop(conn);
-        save_snapshot(&record.staged).unwrap();
+        list_what_it_holds(&record.staged);
         record.plain.as_mut().unwrap().ready = true;
         record.verified = true;
         save_conversion(&record).unwrap();
@@ -1183,7 +1195,7 @@ impl Changing {
             let view = platform::durable::canonical(home.path()).unwrap().join("view");
             copy_all(&project.view, &view, FsPath::new(""));
             fs::write(view.join("clip.mp4"), CLIP).unwrap();
-            save_snapshot(&view).unwrap();
+            list_what_it_holds(&view);
             missing = !replaced;
             if missing { fs::remove_file(view.join("clip.mp4")).unwrap(); }
             locking_tests::hold(root, &view, project.created.keybag.clone(), project.created.secret.duplicate());
@@ -1385,6 +1397,43 @@ async fn an_encrypted_copy_with_an_older_log_has_its_last_edits() {
             assert!(kept.len() == 1 && kept[0].contains(aside.to_str().unwrap()), "{case}: {kept:?}");
         }
     }
+}
+
+/// The copying read an encrypted project's log and its index while the project was open, and the database once it was closed. The change's
+/// list has what a close leaves.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_encrypted_copy_with_the_log_of_an_open_project_has_its_last_edits() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let sealed = |held: &[u8]| [&b"sixteen bytes..."[..], held].concat();
+    let names = [(db::DB, "k3v9"), ("project.db-wal", "p8d2"), ("project.db-shm", "x5s1")].map(|(name, stored)| (name, FsPath::new(BACKING).join(stored)));
+    let view = tempfile::tempdir().unwrap();
+    let conn = platform::durable::sealed::open(&view.path().join(db::DB), rusqlite::OpenFlags::default(), std::time::Duration::ZERO).unwrap();
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE edits (n INTEGER PRIMARY KEY, text TEXT)").unwrap();
+    let edit = |rows: std::ops::Range<i32>, text: &str| for n in rows { conn.execute("INSERT OR REPLACE INTO edits VALUES (?1, ?2)", rusqlite::params![n, text.repeat(30)]).unwrap(); };
+    edit(0..200, "early");
+    let open: Vec<_> = names[1..].iter().map(|(name, stored)| (stored, sealed(&fs::read(view.path().join(name)).unwrap()))).collect();
+    edit(100..2000, "late");
+    drop(conn);
+    let changing = Changing::new("decrypt");
+    let mut record = changing.record.clone();
+    for (name, stored) in &names {
+        let Ok(held) = fs::read(view.path().join(name)) else { continue };
+        fs::write(record.root.join(stored), sealed(&held)).unwrap();
+        record.source_files.push((stored.clone(), hash(&record.root.join(stored)).unwrap()));
+    }
+    save_conversion(&Conversion { ready: false, verified: false, target_files: vec![], ..record.clone() }).unwrap();
+    let root = changing.home.path().join("copy/film");
+    copy_all(&record.root, &root, FsPath::new(""));
+    let root = platform::durable::canonical(&root).unwrap();
+    for (stored, held) in &open { fs::write(root.join(stored), held).unwrap(); }
+    recover_opening(&root).unwrap();
+    // As its provider would show them.
+    let read = tempfile::tempdir().unwrap();
+    for (name, stored) in &names { if let Ok(held) = fs::read(root.join(stored)) { fs::write(read.path().join(name), &held[16..]).unwrap(); } }
+    let conn = rusqlite::Connection::open(read.path().join(db::DB)).unwrap();
+    let late: i64 = conn.query_row("SELECT COUNT(*) FROM edits WHERE text LIKE 'late%'", [], |row| row.get(0)).unwrap();
+    assert_eq!(late, 1900, "{:?}", kept_copies(&root));
 }
 
 /// A program that keeps the folder on two computers may still be at it, and would take what a start moved for deleted.

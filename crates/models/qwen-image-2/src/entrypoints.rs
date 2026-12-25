@@ -22,6 +22,7 @@ use strassen_components::vae::{
 };
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, aspect_ratio_mismatches,
+    is_blank_edit_prompt, is_pure_outpaint,
 };
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
@@ -402,6 +403,12 @@ async fn run_qwen2_entrypoint<'r>(
         )
     } else {
         // 1. Preprocess staged references for VLM + 4-channel RGBA QwenImage21VAE + edit preservation.
+        let interior_preserve = !layout.upscale
+            && is_pure_outpaint(
+                layout.edit_frame,
+                &layout.effective_prompt,
+                layout.references.len(),
+            );
         let prep_refs = prepare_staged_image_references(
             req,
             layout,
@@ -410,8 +417,13 @@ async fn run_qwen2_entrypoint<'r>(
                 vae_in_channels: vae_cfg.in_channels,
                 patch_px: vae_scale,
                 outpaint_fill: QWEN2_OUTPAINT_STRATEGY.fill_or(OutpaintFill::White),
-                outpaint_blend: QWEN2_OUTPAINT_BLEND,
-                allow_pixel_preserve: layout.has_edit_target,
+                outpaint_blend: if interior_preserve {
+                    QWEN2_OUTPAINT_BLEND
+                } else {
+                    OutpaintBlendMode::None
+                },
+                allow_outpaint_padding: interior_preserve,
+                allow_pixel_preserve: interior_preserve,
                 stage_vlm_media: true,
             },
             |r, _| Ok((r.prep_width, r.prep_height)),
@@ -576,7 +588,8 @@ async fn run_qwen2_entrypoint<'r>(
         let picture = req.open_image(&picture).await?;
         let (width, height) = (picture.width() as usize, picture.height() as usize);
         keep_outline(&mut rgba, (out_w as usize, out_h as usize), &picture.to_rgba8()?, (width, height))?;
-    } else if layout.has_edit_target {
+    } else if is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, layout.references.len())
+    {
         rgba = preserve_outpaint_rgba8(
             rgba, out_w, out_h, outpaint_mask.as_deref(), edit_source.as_ref(), "qwen_image_2::edit_preserve",
         )?;
@@ -598,14 +611,17 @@ async fn run_qwen2_entrypoint<'r>(
 // Pure-Rust Typed Preparation & Declarative `TypedEntrypointPackage` (0 Raw JSON!)
 // ============================================================================
 
+fn catalog_edit_frame(f: &CatalogEditFrame) -> EditFrame {
+    EditFrame::rect(f.x, f.y, f.w, f.h).with_preserve_interior(f.preserve_interior)
+}
 fn qwen2_from_generate(i: &GenerateInput) -> ImageDitRequestInput {
-    ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, false, i.edit_frame.as_ref().map(CatalogEditFrame::to_rect))
+    ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, false, i.edit_frame.as_ref().map(catalog_edit_frame))
 }
 fn qwen2_from_turbo(i: &GenerateTurboInput) -> ImageDitRequestInput {
-    ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, true, i.edit_frame.as_ref().map(CatalogEditFrame::to_rect))
+    ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, true, i.edit_frame.as_ref().map(catalog_edit_frame))
 }
 fn qwen2_from_image(i: &ImageInput) -> ImageDitRequestInput {
-    ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, i.turbo, i.edit_frame.as_ref().map(CatalogEditFrame::to_rect))
+    ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, i.turbo, i.edit_frame.as_ref().map(catalog_edit_frame))
 }
 /// Gives `rgba` the alpha of `picture`, resized to it.
 fn keep_outline(rgba: &mut [u8], (out_w, out_h): (usize, usize), picture: &[u8], (w, h): (usize, usize)) -> Result<()> {
@@ -637,13 +653,33 @@ fn qwen2_from_upscale(i: &UpscaleInput) -> ImageDitRequestInput {
 }
 
 fn resolve_ref_dims(
-    upscale: bool, has_edit_target: bool, edit_frame: Option<EditFrame>, idx: usize,
+    upscale: bool, has_edit_target: bool, edit_frame: Option<EditFrame>,
+    allow_outpaint_padding: bool, ref_count: usize, idx: usize,
     src_w: u32, src_h: u32, canvas_w: u32, canvas_h: u32,
 ) -> strassen_model::Result<(u32, u32)> {
     if src_w == 0 || src_h == 0 {
         return Err(ModelError::InvalidInput(format!("Qwen-Image 2.1 reference image has zero dimension: {src_w}x{src_h}")));
     }
     if idx == 0 && (upscale || has_edit_target || edit_frame.is_some()) {
+        if !upscale && !allow_outpaint_padding && ref_count > 1 {
+            // For multi-ref edits (`ref_count > 1`), cap `<image1>` to upstream
+            // `QwenImage21Pipeline`'s 1 MP condition area using the cropped/overlap aspect ratio
+            // (handling no-frame, pure-crop, and outpaint uniformly with zero letterbox slabs) so
+            // 4+ references never blow the 32-layer BF16 prefix KV budget on 24–32 GiB GPUs.
+            let (rw, rh) = edit_frame.map_or((src_w, src_h), |ef| ef.overlap_dimensions(src_w, src_h));
+            return Ok(calculate_qwen2_reference_dimensions(rw, rh)?);
+        }
+        if let Some(ef) = edit_frame
+            && !upscale
+            && ef.has_outpaint()
+            && !allow_outpaint_padding
+        {
+            // Clean unpadded overlap conditioning (`cr-584`): keep source overlap's unstretched
+            // aspect ratio so `<image1>` is neither white-padded nor cover-cropped.
+            let (ov_w, ov_h) = ef.overlap_dimensions(src_w, src_h);
+            let canvas_mp = (f64::from(canvas_w) * f64::from(canvas_h)) / ((1u64 << 20) as f64);
+            return QWEN2_CANVAS.resolve_aspect_size("Qwen-Image 2.1", ov_w, ov_h, canvas_mp);
+        }
         if upscale || edit_frame.is_some() || !aspect_ratio_mismatches(src_w, src_h, canvas_w, canvas_h) {
             return if u64::from(canvas_w) * u64::from(canvas_h) <= QWEN2_MAX_PIXELS {
                 Ok((canvas_w, canvas_h))
@@ -693,6 +729,21 @@ fn build_qwen2_layout(
         renumbered
     };
 
+    let interior_preserve =
+        !f.upscale && is_pure_outpaint(f.edit_frame, &effective_prompt, references.len());
+    if interior_preserve {
+        // Carry the resolved Workflow (1) pure-outpaint decision into `layout.edit_frame` so
+        // filling a blank prompt below never flips `is_pure_outpaint` back to `false` at run time.
+        f.edit_frame = f.edit_frame.map(|ef| ef.with_preserve_interior(true));
+    }
+    // When the user leaves the prompt blank (empty or bare `<image1>` tag from Canvas) on a
+    // Workflow (1) pure outpaint, `OutpaintFill::White` needs an explicit continuation prompt so
+    // Qwen-Image 2.1 extends the scene instead of keeping the padded border margins blank.
+    let effective_prompt = if interior_preserve && is_blank_edit_prompt(&effective_prompt) {
+        "Extend <image1> naturally to expand the scene seamlessly to the edges of the frame, continuing the existing environment, lighting, textures, and background while keeping the original subject and composition unchanged.".to_owned()
+    } else {
+        effective_prompt
+    };
     let planned = plan_image_dit_geometry(
         ImageDitGeometryPolicy {
             model_name: "Qwen-Image 2.1", ref_id_prefix: "qwen2_ref", init_id_prefix: "qwen2_init",
@@ -701,10 +752,12 @@ fn build_qwen2_layout(
             fallback_ref_dims: Some((1024, 1024)),
         },
         &f, &references, (overrides.width, overrides.height), is_staged,
-        |idx, sw, sh, ew, eh, ef| resolve_ref_dims(f.upscale, has_edit_target, ef, idx, sw, sh, ew, eh),
+        |idx, sw, sh, ew, eh, ef| {
+            resolve_ref_dims(f.upscale, has_edit_target, ef, interior_preserve, references.len(), idx, sw, sh, ew, eh)
+        },
     )?;
 
-    let edit_preserve = has_edit_target && planned.edit_frame.is_some_and(|ef| ef.has_outpaint());
+    let edit_preserve = interior_preserve && planned.edit_frame.is_some_and(|ef| ef.has_outpaint());
     let text_tokens = estimate_qwen2_text_tokens(&effective_prompt);
     Ok(planned.finish(f, ImageDitPlanExtras {
         effective_prompt, steps, guidance_scale: None, denoise: 1.0, upscale_denoise: None,
@@ -1569,8 +1622,6 @@ mod tests {
         )
         .unwrap();
         let sigmas = [1.0_f64, 0.75, 0.5, 0.25, 0.0];
-        let tmp = tempfile::tempdir().unwrap();
-        let ckpt_path = tmp.path().join("qwen2_step.bin");
 
         let run_segment = |host: &mut HostAuthorSession,
                            turbo: bool,
@@ -1583,7 +1634,6 @@ mod tests {
                 harness.yield_gate = Some(Arc::clone(&gate));
             }
             let meta = InvokeMeta {
-                pause_checkpoint_path: Some(ckpt_path.clone()),
                 resume_checkpoint: resume.map(Arc::from),
                 ..Default::default()
             };
@@ -1707,10 +1757,10 @@ mod tests {
             match res {
                 Ok(v) => Ok(v),
                 Err(ModelError::Paused {
-                    checkpoint_path: Some(p),
+                    state: Some(state),
                     next_step,
                     total_steps,
-                }) => Err((next_step, total_steps, std::fs::read(p).unwrap())),
+                }) => Err((next_step, total_steps, state.bytes().to_vec())),
                 Err(other) => panic!("unexpected error: {other:?}"),
             }
         };
@@ -1750,5 +1800,288 @@ mod tests {
         assert_eq!(req.drop_prefix.as_deref(), Some(QWEN_IMAGE_2_SYS_PREFIX));
         assert_eq!(req.drop_idx, 0);
         assert_eq!(req.expected_hidden_dim, Some(3584));
+    }
+
+    #[test]
+    fn headlock_multi_ref_edit_frame_keeps_clean_unpadded_image1_without_white_slab_while_pure_outpaint_keeps_white_pad() {
+        use cozy_plugin_spec::ResolvedStagedMedia;
+        use strassen_model::diffusion::prepare_image_reference_rgba;
+
+        let pkg = package();
+        let meta = PrepareMeta::default();
+        let headlock_frame = EditFrame::rect(-0.0954, 0.0, 1.5155, 0.9354);
+        let pure_frame = headlock_frame.with_preserve_interior(true);
+        let frame_json = json!({
+            "x": headlock_frame.x,
+            "y": headlock_frame.y,
+            "w": headlock_frame.w,
+            "h": headlock_frame.h,
+        });
+        let pure_frame_json = json!({
+            "x": pure_frame.x,
+            "y": pure_frame.y,
+            "w": pure_frame.w,
+            "h": pure_frame.h,
+            "preserve_interior": true,
+        });
+        let make_staged = |entries: &[(&str, u32, u32)]| -> StagedInputs {
+            let mut staged = StagedInputs::default();
+            for (idx, &(id, w, h)) in entries.iter().enumerate() {
+                let mut item = ResolvedStagedMedia::from_path(
+                    id,
+                    MediaKind::Image,
+                    std::path::PathBuf::from(format!("/virtual/{id}.png")),
+                );
+                item.width = Some(w);
+                item.height = Some(h);
+                item.sha256 = Some(format!("{:064x}", idx + 1));
+                staged.insert(item);
+            }
+            staged
+        };
+
+        // Solid green portrait source (`100x160`): any accidental `OutpaintFill::White` slab
+        // will immediately show up as pure `[255, 255, 255]` pixels!
+        let (sw, sh) = (100u32, 160u32);
+        let green_rgba = [20u8, 200, 20, 255].repeat((sw * sh) as usize);
+
+        // 1. Exact `headlock.27` 4-ref Character swap with outpaint `edit_frame`:
+        //    ZERO white padding slabs, ZERO pixel paste, portrait aspect preserved on `<image1>`.
+        let staged_4 = make_staged(&[
+            ("hold", sw, sh),
+            ("char_face", 1024, 1024),
+            ("char_body", 1024, 1536),
+            ("sophia", 1024, 1024),
+        ]);
+        let swap_prompt = "Edit <image1> to replace the seated woman with <image2> and <image3> and the standing woman with <image4> in a dark stone dungeon.";
+        let hints_4 = pkg
+            .prepare_invocation(
+                "image",
+                json!({
+                    "prompt": {
+                        "text": swap_prompt,
+                        "references": [
+                            {"key": "hold", "type": "image", "file": "hold", "role": "edit"},
+                            {"key": "Character face", "type": "image", "file": "char_face", "role": "reference"},
+                            {"key": "Character body", "type": "image", "file": "char_body", "role": "reference"},
+                            {"key": "sophia", "type": "image", "file": "sophia", "role": "reference"}
+                        ]
+                    },
+                    "aspect_ratio": "1:1",
+                    "edit_frame": &frame_json
+                }),
+                &meta,
+                Some(&staged_4),
+            )
+            .unwrap();
+        assert!(hints_4.features.get("edit_preserve").is_none());
+        let layout_4 = hints_4.prepared_state::<Qwen2ResolvedLayout>().unwrap();
+        let ref0 = &layout_4.references[0];
+        assert!(
+            ref0.prep_width < ref0.prep_height,
+            "unpadded portrait overlap must preserve portrait aspect (got {}x{})",
+            ref0.prep_width,
+            ref0.prep_height
+        );
+        assert!(
+            u64::from(ref0.prep_width) * u64::from(ref0.prep_height) <= 1_200_000,
+            "4-ref <image1> must stay near upstream 1 MP cap to avoid 32-layer BF16 KV OOM (got {}x{})",
+            ref0.prep_width,
+            ref0.prep_height
+        );
+        let interior_4 = layout_4.has_edit_target
+            && is_pure_outpaint(
+                layout_4.edit_frame,
+                &layout_4.effective_prompt,
+                layout_4.references.len(),
+            );
+        assert!(!interior_4);
+        let prep_4 = prepare_image_reference_rgba(
+            &green_rgba,
+            (sw, sh),
+            0,
+            &layout_4,
+            Some(headlock_frame),
+            ImageRefPrepPolicy {
+                op_prefix: "qwen_image_2",
+                vae_in_channels: 4,
+                patch_px: QWEN2_VAE_SCALE_FACTOR,
+                outpaint_fill: QWEN2_OUTPAINT_STRATEGY.fill_or(OutpaintFill::White),
+                outpaint_blend: OutpaintBlendMode::None,
+                allow_outpaint_padding: false,
+                allow_pixel_preserve: false,
+                stage_vlm_media: true,
+            },
+            |_| Ok((ref0.prep_width, ref0.prep_height)),
+            |rgba, (w, h)| {
+                let (r_rgba, r_rgb) = resize_rgba8_and_white_rgb8(
+                    rgba, w, h, ref0.prep_width, ref0.prep_height, RoundingMode::TiesToEven, "qwen_image_2",
+                )?;
+                Ok((r_rgba, Some(r_rgb), ref0.prep_width, ref0.prep_height))
+            },
+        )
+        .unwrap();
+        assert!(prep_4.outpaint_mask.is_none());
+        assert!(prep_4.edit_source.is_none());
+        assert!(
+            prep_4.rgba.chunks_exact(4).all(|px| px[1] > 180 && px[0] < 40 && px[2] < 40),
+            "4-ref swap must NEVER inject white padding slabs into <image1>"
+        );
+        assert!(
+            prep_4.vlm_rgb.as_ref().unwrap().chunks_exact(3).all(|px| px[1] > 180 && px[0] < 40 && px[2] < 40),
+            "4-ref swap must NEVER inject white padding slabs into VLM <image1>"
+        );
+
+        // 2. Workflow (1) Pure Outpainting (`preserve_interior: true`) keeps `OutpaintFill::White`
+        //    + `PixelPaste` (`cl-1463` intact).
+        let staged_1 = make_staged(&[("hold", sw, sh)]);
+        let pure_prompt = "Extend <image1> seamlessly beyond the right border, continuing the green studio backdrop.";
+        let hints_1 = pkg
+            .prepare_invocation(
+                "image",
+                json!({
+                    "prompt": {
+                        "text": pure_prompt,
+                        "references": [
+                            {"key": "hold", "type": "image", "file": "hold", "role": "edit"}
+                        ]
+                    },
+                    "aspect_ratio": "1:1",
+                    "edit_frame": &pure_frame_json
+                }),
+                &meta,
+                Some(&staged_1),
+            )
+            .unwrap();
+        assert_eq!(hints_1.features.get("edit_preserve"), Some(&json!(true)));
+        let layout_1 = hints_1.prepared_state::<Qwen2ResolvedLayout>().unwrap();
+        let ref0_1 = &layout_1.references[0];
+        let mut small_layout_1 = (*layout_1).clone();
+        small_layout_1.width = 128;
+        small_layout_1.height = 128;
+        let prep_1 = prepare_image_reference_rgba(
+            &green_rgba,
+            (sw, sh),
+            0,
+            &small_layout_1,
+            Some(pure_frame),
+            ImageRefPrepPolicy {
+                op_prefix: "qwen_image_2",
+                vae_in_channels: 4,
+                patch_px: QWEN2_VAE_SCALE_FACTOR,
+                outpaint_fill: QWEN2_OUTPAINT_STRATEGY.fill_or(OutpaintFill::White),
+                outpaint_blend: QWEN2_OUTPAINT_BLEND,
+                allow_outpaint_padding: true,
+                allow_pixel_preserve: true,
+                stage_vlm_media: true,
+            },
+            |_| Ok((128, 128)),
+            |rgba, (w, h)| {
+                let (r_rgba, r_rgb) = resize_rgba8_and_white_rgb8(
+                    rgba, w, h, ref0_1.prep_width, ref0_1.prep_height, RoundingMode::TiesToEven, "qwen_image_2",
+                )?;
+                Ok((r_rgba, Some(r_rgb), ref0_1.prep_width, ref0_1.prep_height))
+            },
+        )
+        .unwrap();
+        assert!(prep_1.outpaint_mask.is_some());
+        assert!(prep_1.edit_source.is_some());
+        // Rightmost column in outpaint margin is solid white (`[255, 255, 255, 255]`).
+        let right_px = &prep_1.rgba[(64 * 128 + 127) * 4..(64 * 128 + 127) * 4 + 4];
+        assert_eq!(right_px, &[255, 255, 255, 255]);
+
+        // 3. Direct single-ref `role: "reference"` + `edit_frame.preserve_interior: true`
+        //    (without `role: "edit"`) also honors Workflow (1) Pure Outpainting consistently.
+        let hints_ref = pkg
+            .prepare_invocation(
+                "image",
+                json!({
+                    "prompt": {
+                        "text": pure_prompt,
+                        "references": [
+                            {"key": "hold", "type": "image", "file": "hold", "role": "reference"}
+                        ]
+                    },
+                    "aspect_ratio": "1:1",
+                    "edit_frame": &pure_frame_json
+                }),
+                &meta,
+                Some(&staged_1),
+            )
+            .unwrap();
+        assert_eq!(hints_ref.features.get("edit_preserve"), Some(&json!(true)));
+
+        // 4. Blank-prompt single-image outpaint (both empty `""` and Canvas bare `"<image1>"`)
+        //    auto-enables pure outpainting, stamps `preserve_interior: true` onto the resolved
+        //    layout, and supplies a continuation prompt so `OutpaintFill::White` never leaves
+        //    white margins blank.
+        for blank_text in ["", "<image1>"] {
+            let hints_blank = pkg
+                .prepare_invocation(
+                    "image",
+                    json!({
+                        "prompt": {
+                            "text": blank_text,
+                            "references": [
+                                {"key": "hold", "type": "image", "file": "hold", "role": "edit"}
+                            ]
+                        },
+                        "aspect_ratio": "1:1",
+                        "edit_frame": &frame_json
+                    }),
+                    &meta,
+                    Some(&staged_1),
+                )
+                .unwrap();
+            assert_eq!(hints_blank.features.get("edit_preserve"), Some(&json!(true)));
+            let layout_blank = hints_blank.prepared_state::<Qwen2ResolvedLayout>().unwrap();
+            assert!(layout_blank.edit_frame.is_some_and(|ef| ef.preserve_interior));
+            assert!(!is_blank_edit_prompt(&layout_blank.effective_prompt));
+            assert!(is_pure_outpaint(
+                layout_blank.edit_frame,
+                &layout_blank.effective_prompt,
+                layout_blank.references.len()
+            ));
+        }
+
+        // 5. Multi-ref pure crop (portrait 1000x1600 cropped to landscape 5:4 box) sizes `<image1>`
+        //    from the cropped overlap aspect ratio (landscape, <=1.2 MP) so no white letterbox
+        //    bars are injected.
+        let crop_frame_json = json!({"x": 0.0, "y": 0.25, "w": 1.0, "h": 0.5});
+        let staged_crop = make_staged(&[
+            ("hold", 1000, 1600),
+            ("char_face", 1024, 1024),
+        ]);
+        let hints_crop = pkg
+            .prepare_invocation(
+                "image",
+                json!({
+                    "prompt": {
+                        "text": "Replace the subject in <image1> with <image2> in a rainy alley.",
+                        "references": [
+                            {"key": "hold", "type": "image", "file": "hold", "role": "edit"},
+                            {"key": "char_face", "type": "image", "file": "char_face", "role": "reference"}
+                        ]
+                    },
+                    "edit_frame": &crop_frame_json
+                }),
+                &meta,
+                Some(&staged_crop),
+            )
+            .unwrap();
+        let layout_crop = hints_crop.prepared_state::<Qwen2ResolvedLayout>().unwrap();
+        let ref0_crop = &layout_crop.references[0];
+        assert!(
+            ref0_crop.prep_width > ref0_crop.prep_height,
+            "multi-ref landscape crop of portrait source must produce landscape <image1> (got {}x{})",
+            ref0_crop.prep_width,
+            ref0_crop.prep_height
+        );
+        assert!(
+            u64::from(ref0_crop.prep_width) * u64::from(ref0_crop.prep_height) <= 1_200_000,
+            "multi-ref pure crop <image1> must stay near 1 MP cap (got {}x{})",
+            ref0_crop.prep_width,
+            ref0_crop.prep_height
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! Source-frame intervals, rational frame rate, and photographic evidence.
+//! Source-frame intervals, rational frame rate, exact timestamps, and photographic evidence.
 //! No time resampling in either pass.
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ use strassen_media::{
 const MAX_FRAMES: usize = 3600;
 const MAX_SHOTS: usize = 12;
 const LONG_SHOT_SECS: f64 = 4.0;
+const EXTENDED_SHOT_SECS: f64 = 9.0;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SourceMedia {
@@ -29,8 +30,32 @@ pub(crate) struct Shot {
     pub(crate) start_s: f64,
     pub(crate) end_s: f64,
     pub(crate) sample_frames: Vec<u32>,
+    pub(crate) sample_times_s: Vec<f64>,
     #[serde(skip_serializing)]
     pub(crate) stills: Vec<PathBuf>,
+}
+
+/// Format non-negative seconds as canonical `MM:SS.mmm` using integer millisecond rounding
+/// so values like `59.9999` carry cleanly to `01:00.000` instead of `00:60.000`.
+pub(crate) fn format_timestamp_mmss_mmm(seconds: f64) -> String {
+    let clamped = if seconds.is_finite() && seconds > 0.0 {
+        seconds
+    } else {
+        0.0
+    };
+    let total_ms = (clamped * 1000.0).round() as u64;
+    let mins = total_ms / 60_000;
+    let secs = (total_ms % 60_000) / 1_000;
+    let millis = total_ms % 1_000;
+    format!("{mins:02}:{secs:02}.{millis:03}")
+}
+
+/// Round non-negative seconds to exact millisecond precision (`f64` with 3 fractional digits).
+pub(crate) fn round_ms_secs(seconds: f64) -> f64 {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return 0.0;
+    }
+    (seconds * 1000.0).round() / 1000.0
 }
 
 /// Reduce a rational frame rate `(num, den)` into a validated [`Rate`].
@@ -51,13 +76,18 @@ pub(crate) fn reduce_rate(num: u32, den: u32) -> Result<Rate, String> {
 }
 
 /// Select representative frame indices within half-open `[first, end)`.
-/// Uses 3 stills near 15%, 50%, 85% for shots <= 4s, and up to 5 evenly-spaced stills
-/// (10%, 30%, 50%, 70%, 90%) for shots > 4s to reduce missed brief entrances.
+/// - Shots `<= 4s`: 3 stills (15%, 50%, 85%).
+/// - Shots `4s < d <= 9s`: 5 evenly-spaced stills (10%, 30%, 50%, 70%, 90%).
+/// - Shots `> 9s` (e.g., 15s single-pass shots): 7 timestamped stills starting at the opening
+///   frame (`0%, 17%, 34%, 50%, 67%, 84%, 97%`) so early-frame absence of late bystanders,
+///   mid-shot entrances, and late-frame identity anchoring are all observed directly.
 pub(crate) fn sample_indices(first: u32, end: u32, shot_duration_s: f64) -> Vec<u32> {
     if first >= end {
         return Vec::new();
     }
-    let percents: &[u64] = if shot_duration_s > LONG_SHOT_SECS {
+    let percents: &[u64] = if shot_duration_s > EXTENDED_SHOT_SECS {
+        &[0, 17, 34, 50, 67, 84, 97]
+    } else if shot_duration_s > LONG_SHOT_SECS {
         &[10, 30, 50, 70, 90]
     } else {
         &[15, 50, 85]
@@ -145,9 +175,12 @@ pub(crate) fn inspect(
         let start_s = times[first as usize];
         let end_s = times[end as usize];
         let sample_frames = sample_indices(first, end, end_s - start_s);
+        let mut sample_times_s = Vec::with_capacity(sample_frames.len());
         let mut stills = Vec::with_capacity(sample_frames.len());
         for &n in &sample_frames {
             selected.push(n);
+            let t = round_ms_secs(times[n as usize]);
+            sample_times_s.push(t);
             if extract_stills {
                 let ms = (times[n as usize] * 1000.0).round() as u64;
                 stills.push(dir.join(format!("frame-{n:04}-{ms}ms.png")));
@@ -159,6 +192,7 @@ pub(crate) fn inspect(
             start_s,
             end_s,
             sample_frames,
+            sample_times_s,
             stills,
         });
         first = end;

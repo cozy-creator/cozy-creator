@@ -20,6 +20,7 @@ pub struct RuntimeFieldSpec {
     pub is_prompt: bool,
     pub is_list: bool,
     pub advanced: bool,
+    pub prose: bool,
     pub hidden: bool,
 }
 
@@ -139,6 +140,7 @@ fn runtime_spec_from_static(f: &InputFieldSpec) -> RuntimeFieldSpec {
         is_prompt: matches!(f.ty, FieldType::Prompt),
         is_list: matches!(f.ty, FieldType::List(_)),
         advanced: f.advanced,
+        prose: f.prose,
         hidden: f.hidden,
     }
 }
@@ -540,6 +542,9 @@ pub trait ModelInputs: Sized {
                 }
                 if f.advanced {
                     m.insert("advanced".into(), serde_json::Value::Bool(true));
+                }
+                if f.prose {
+                    m.insert("prose".into(), serde_json::Value::Bool(true));
                 }
                 if f.hidden {
                     m.insert("hidden".into(), serde_json::Value::Bool(true));

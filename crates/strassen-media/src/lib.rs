@@ -80,7 +80,8 @@ pub use color::{ColorCorrection, correct_frame_chw_f32};
 pub use edit_frame::{
     DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy,
     PreparedEditFrame, PreparedUnpaddedOutpaint, aspect_ratio_mismatches,
-    build_latent_keep_weights_f32, outpaint_paste_allowed, prepare_edit_frame,
+    build_latent_keep_weights_f32, crop_edit_frame_overlap_rgb8, crop_edit_frame_overlap_rgba8,
+    is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
     prepare_edit_frame_rgba8, prepare_edit_frame_rgba8_with_fill, prepare_edit_frame_with_feather,
     prepare_edit_frame_with_options, prepare_unpadded_outpaint_rgb,
     prepare_unpadded_outpaint_rgba8, resolve_effective_edit_frame, resolve_inherited_canvas_aspect,

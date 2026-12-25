@@ -1212,6 +1212,30 @@ impl<'a> IpcRunProgressSink<'a> {
     pub fn take_io_error(&mut self) -> Option<std::io::Error> {
         self.io_error.take()
     }
+
+    fn report(&mut self, step: usize, total: usize, phase: Option<executor_api::StagePhase>) {
+        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
+            return;
+        }
+        let elapsed_ms = self.last_at.elapsed().as_secs_f64() * 1000.0;
+        self.last_at = Instant::now();
+        self.global_step = self.global_step.saturating_add(1);
+        let one_based_done = (step as u64).max(1);
+        let one_based_total = (total as u64).max(one_based_done);
+        if let Err(err) = send_progress_frame(
+            &mut self.writer,
+            &self.request_id,
+            &self.stage,
+            phase,
+            one_based_done,
+            one_based_total,
+            elapsed_ms,
+            self.global_step,
+        ) {
+            self.cancel.store(true, Ordering::Release);
+            self.io_error = Some(err);
+        }
+    }
 }
 
 impl RunProgressSink for IpcRunProgressSink<'_> {
@@ -1249,26 +1273,11 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
     }
 
     fn on_progress(&mut self, step: usize, total: usize, _sigma: Option<f64>) {
-        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
-            return;
-        }
-        let elapsed_ms = self.last_at.elapsed().as_secs_f64() * 1000.0;
-        self.last_at = Instant::now();
-        self.global_step = self.global_step.saturating_add(1);
-        let one_based_done = (step as u64).max(1);
-        let one_based_total = (total as u64).max(one_based_done);
-        if let Err(err) = send_progress_frame(
-            &mut self.writer,
-            &self.request_id,
-            &self.stage,
-            one_based_done,
-            one_based_total,
-            elapsed_ms,
-            self.global_step,
-        ) {
-            self.cancel.store(true, Ordering::Release);
-            self.io_error = Some(err);
-        }
+        self.report(step, total, None);
+    }
+
+    fn on_step(&mut self, step: usize, total: usize) {
+        self.report(step, total, Some(executor_api::StagePhase::Denoise));
     }
 
     fn on_text_delta(&mut self, output: &str, index: u32, delta: &str) {
@@ -1704,7 +1713,6 @@ impl PluginHost {
             operation_package: Some(target_pkg.to_owned()),
             operation_name: Some(call.hints.canonical_entrypoint.clone()),
             resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
-            pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
         };
         let work_dir = run_ctx.create_optional_work_dir()?;
         let cancel_token = run_ctx.cancel_token();
@@ -1779,13 +1787,13 @@ impl PluginHost {
             return Ok(AppOutputs::Cancelled { peak_vram_bytes: 0 });
         }
         if let Err(ModelError::Paused {
-            checkpoint_path,
+            state,
             next_step,
             total_steps,
         }) = run_res
         {
             return Ok(AppOutputs::Paused {
-                checkpoint_path,
+                state,
                 next_step: next_step as u32,
                 total_steps: total_steps as u32,
                 peak_vram_bytes: 0,
@@ -2389,7 +2397,6 @@ impl PluginHost {
                 operation_package: Some(target_pkg.to_owned()),
                 operation_name: Some(call.hints.canonical_entrypoint.clone()),
                 resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
-                pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
             };
             let work_dir = run_ctx.create_optional_work_dir()?;
             let cancel_token = run_ctx.cancel_token();
@@ -2512,13 +2519,13 @@ impl PluginHost {
                         peak_vram_bytes: fallback_peak_vram,
                     })
                 } else if let Err(ModelError::Paused {
-                    checkpoint_path,
+                    state,
                     next_step,
                     total_steps,
                 }) = run_res
                 {
                     Ok(AppOutputs::Paused {
-                        checkpoint_path,
+                        state,
                         next_step: next_step as u32,
                         total_steps: total_steps as u32,
                         peak_vram_bytes: fallback_peak_vram,
@@ -2954,7 +2961,9 @@ mod tests {
     use cozy_plugin_spec::{ModelSpec, OutputKind, PromptingSpec, RuntimeKind, entrypoint_spec};
     use cozy_plugin_spec::ModelInputs as _;
     use serde_json::json;
-    use strassen::prelude::{HostImage, Image, ImageEncode, ModelInputs, Request, entrypoint};
+    use strassen::prelude::{
+        Grid, HostImage, HostTensor, Image, ImageEncode, ModelInputs, PredictionKind, Request, Sampler, SamplerKind, SigmaSpace, entrypoint,
+    };
     use strassen_model::{EntrypointPrepareHints, LocalRunHarness, TypedEntrypointPackage};
 
     use super::*;
@@ -2976,6 +2985,15 @@ mod tests {
         let SyntheticInputsFields { prompt, steps } = args.into_fields();
         req.set_output_meta("prompt", json!(prompt));
         req.set_output_meta("steps", json!(steps));
+        for clip in 1..=3 {
+            req.progress(clip, 3, "encoding reference video");
+        }
+        let sigmas = (0..=steps).map(|i| 1.0 - i as f32 / steps as f32).collect();
+        let sampler = Sampler::new(SamplerKind::Euler, Grid::Sigmas { sigmas, space: SigmaSpace::Flow }, PredictionKind::Velocity)?
+            .with_progress_stage(Some("denoising"));
+        let x = req.import(HostTensor::from_f32(&[0.5; 4], [1, 4])?).await?;
+        req.sample_resumable(x, 0, &sampler, &(), |ops, cur, _st, ()| ops.scale(cur, 0.0)).await?;
+        req.progress(1, 1, "decoding");
         let img = HostImage::from_rgb8(8, 8, vec![64u8; 8 * 8 * 3])?;
         req.image_from_host(img, &ImageEncode::png()).await
     }
@@ -3052,6 +3070,34 @@ mod tests {
         assert_eq!((img.width(), img.height()), (8, 8));
         assert_eq!(outcome.meta.extra_doc_fields["steps"], json!(6));
         assert_eq!(outcome.emitted_images.len(), 1);
+    }
+
+    /// cr-592: the scheduler took a reference clip's three pieces for 6, 7 and 8 of the run's 8 steps, and a chat waited for the whole video.
+    #[test]
+    fn only_the_steps_a_run_can_pause_after_are_marked_as_such() {
+        let mut reg = PluginRegistry::new();
+        reg.register_package(synthetic_package()).unwrap();
+        let (engine, weights) = (Engine::cpu(SmArch::Sm120), strassen_model::WeightSlots::default());
+        let mut host = HostAuthorSession::open_cpu(Arc::clone(&engine), Arc::new(CheckpointWeightStore::new())).unwrap();
+        let mut wire = Vec::<u8>::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut sink = IpcRunProgressSink::new("r1", &mut wire, Arc::clone(&cancel));
+        let mut env = InvocationEnv::new(engine, &weights, &strassen_model::NullTextEncoder, &mut sink, None, cancel);
+        let payload = json!({ "prompt": "a red kite", "steps": 8 });
+        PluginHost::new(reg).invoke_entrypoint(&mut host, "_/synthetic-migrated", "generate", payload, None, &mut env).unwrap();
+
+        let mut wire = std::io::Cursor::new(wire);
+        let mut counted = Vec::new();
+        while let Some(bytes) = executor_api::read_frame(&mut wire).unwrap() {
+            let frame: executor_api::Frame = serde_json::from_slice(&bytes).unwrap();
+            if let (Some(at), Some(of)) = (frame.position, frame.total) {
+                counted.push((frame.stage, at, of, frame.phase));
+            }
+        }
+        let mut expected: Vec<_> = (1..=3).map(|n| ("encoding reference video".to_owned(), n, 3, None)).collect();
+        expected.extend((1..=8).map(|n| ("denoising".to_owned(), n, 8, Some(executor_api::StagePhase::Denoise))));
+        expected.push(("decoding".to_owned(), 1, 1, None));
+        assert_eq!(counted, expected);
     }
 
     #[test]

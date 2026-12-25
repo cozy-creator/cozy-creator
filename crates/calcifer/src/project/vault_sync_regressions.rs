@@ -1,6 +1,6 @@
 //! Controlled interleavings against a real pinned TLS VaultPeer. Every operation reopens project.db.
 use super::*;
-use super::super::{KEYBAG_FILE, keybag_replaced, new_generation, stage_clone};
+use super::super::{EnvelopeKind, KEYBAG_FILE, LOG_PAGE_LIMIT, SYNC_PAYLOAD_VERSION, keybag_replaced, new_generation, sealed_to_wire, stage_clone};
 use automerge::AutoCommit;
 use crate::project::crdt;
 use std::{
@@ -16,6 +16,8 @@ const MEDIA: &[u8] = b"shared media";
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub(crate) enum Step {
     CloneLog,
+    /// Between two parts of a log, by its vault's id.
+    Part,
     Asked,
     Held,
     Listed,
@@ -577,6 +579,76 @@ async fn a_replaced_copy_gets_every_computers_edits() {
             let steady = f.sync(dir).await;
             assert_eq!((steady.pulled_deltas, steady.pushed_deltas, steady.replaced), (0, 0, false));
         }
+    }
+}
+
+/// An older copy is put back while a sync runs, and another computer syncs to it: there are as many entries again as that sync had read when
+/// its own comes behind them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_replaced_while_a_sync_runs_gets_every_computers_edits() {
+    for step in [Step::Listed, Step::Merge] {
+        let f = Fixture::new().await;
+        f.replicas().await;
+        add_box(&f.a, "two", "first");
+        f.sync(&f.a).await;
+        edit(&f.a, |_, written| written.boxes.iter_mut().find(|held| held.name == "two").unwrap().set("prompt", serde_json::json!("A")));
+        let running = pause(&f.a, step);
+        tokio::join!(f.sync(&f.a), async {
+            running.arrived.notified().await;
+            put_back(&f, 1);
+            add_box(&f.b, "three", "B");
+            f.sync(&f.b).await;
+            running.resume.notify_one();
+        });
+        assert!(f.sync(&f.a).await.replaced);
+        names::settled(&f, &[&f.b, &f.a]).await;
+        f.verify_edits().await;
+    }
+}
+
+/// The copy is replaced as a sync is about to read it, or between two parts of a long log, and has as many entries again. That sync keeps
+/// nothing of it, whether it has something to send or not, and the next one reads it whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_replaced_while_it_is_read_gets_every_computers_edits() {
+    for (long, unsent) in [(false, false), (false, true), (true, false), (true, true)] {
+        let f = Fixture::new().await;
+        let (keys, keybag) = (f.keys(), f.created.keybag.to_bytes().unwrap());
+        let vault_id = keys.vault_id();
+        let set = |dir: &FsPath, name: &str, words: &str| edit(dir, |_, written| written.boxes.iter_mut().find(|held| held.name == name).unwrap().set("prompt", serde_json::json!(words)));
+        let grow = async || {
+            for _ in 0..LOG_PAGE_LIMIT {
+                let nothing = serde_json::json!({"version": SYNC_PAYLOAD_VERSION, "automerge_b64": ""});
+                let entry = keys.seal_envelope(EnvelopeKind::Delta, nothing.to_string().as_bytes()).unwrap();
+                f.client.post_vault_log(&vault_id, &sealed_to_wire(entry)).await.unwrap();
+            }
+        };
+        f.replicas().await;
+        add_box(&f.a, "two", if unsent { "first" } else { "A" });
+        f.sync(&f.a).await;
+        add_box(&f.b, "three", "first");
+        f.sync(&f.b).await;
+        if long {
+            grow().await;
+        }
+        if unsent {
+            set(&f.a, "two", "A");
+        }
+        let running = if long { pause(FsPath::new(&vault_id), Step::Part) } else { pause(&f.a, Step::Listed) };
+        let (stopped, ()) = tokio::join!(sync_project_dir(&f.a, f.keys(), &keybag, "nas", &f.client), async {
+            running.arrived.notified().await;
+            put_back(&f, 1);
+            f.sync(&f.b).await;
+            set(&f.b, "three", "B");
+            f.sync(&f.b).await;
+            if long {
+                grow().await;
+            }
+            running.resume.notify_one();
+        });
+        assert_eq!(stopped.unwrap_err().code, "vault_copy_replaced", "{long} {unsent}");
+        assert!(f.sync(&f.a).await.replaced, "{long} {unsent}");
+        names::settled(&f, &[&f.b, &f.a]).await;
+        f.verify_edits().await;
     }
 }
 
@@ -1751,3 +1823,6 @@ mod keybag;
 
 #[path = "vault_sync_names_tests.rs"]
 mod names;
+
+#[path = "vault_sync_values_tests.rs"]
+mod values;

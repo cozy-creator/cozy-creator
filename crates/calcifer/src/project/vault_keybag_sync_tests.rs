@@ -572,7 +572,7 @@ async fn a_rotation_names_the_keybag_it_replaces() {
         let log = owner.content().0;
         for _ in 0..2 {
             let refused = sync(&rotated.keybag).await.unwrap_err();
-            assert!(refused.code == "vault_copy_keys" && refused.message.contains("nas has a passphrase set on another computer"), "{refused:?}");
+            assert!(refused.code == "vault_copy_keys" && refused.message.contains("nas has a different passphrase, and Cozy can't tell"), "{refused:?}");
             assert!(refused.remedy.as_deref().is_some_and(|advice| advice.contains("cozy vault passphrase") && !advice.contains("recovery")), "{refused:?}");
         }
         assert_eq!(owner.content().0, log);

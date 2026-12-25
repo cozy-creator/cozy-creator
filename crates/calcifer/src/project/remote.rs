@@ -90,7 +90,11 @@ async fn fetch(project: &Project, endpoint: &Endpoint, wanted: folder::File) -> 
         }
         start = end;
     }
-    file.sync_all().map_err(named)?;
+    if let Err(refused) = file.sync_all() {
+        // It looks whole until it leaves memory: the next try starts from nothing.
+        let _ = std::fs::remove_file(&part);
+        return Err(named(refused));
+    }
     drop(file);
     let checking = part.clone();
     let access = super::vault::admit_work(project).await.map_err(|e| local(e.into_message()))?;
