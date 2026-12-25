@@ -586,24 +586,16 @@ async fn gpu_sidecars_check(ctx: &Context, install_gpu: bool, fix: bool) -> Opti
 fn cudnn_check(ctx: &Context) -> Option<Check> {
     let exe = installed(&ctx.home).ok();
     let status = api::sidecars::inspect_local(&ctx.home, exe.as_deref());
-    if !matches!(status.probe.backend, Some(api::sidecars::GpuBackend::Cuda(_)))
-        || !status.completeness?.missing_runtime_items.is_empty()
-    {
+    if !matches!(status.probe.backend, Some(api::sidecars::GpuBackend::Cuda(_))) {
         return None;
     }
-    let dirs = status.dirs?;
-    let lib_dirs = dirs.all_lib_dirs();
-    match platform::gpu::probe_cudnn_version(&lib_dirs) {
+    let target = api::sidecars::CURRENT_TARGET;
+    let package = api::sidecars::cuda_runtime(status.dirs.as_ref()?, target, api::sidecars::cuda_runtime_digest(target))?;
+    match platform::gpu::probe_cudnn_version(&[&package]) {
         Some((major, minor, patch)) => {
             Some(Check::ok("cudnn", format!("cuDNN {major}.{minor}.{patch}")))
         }
-        // Only that file: the folder may hold other programs' too, and without it the package counts as missing.
-        None => Some(Check::bad("cudnn", {
-            let name = if cfg!(windows) { "cudnn64_9.dll" } else { "libcudnn.so.9" };
-            let files = lib_dirs.iter().map(|dir| dir.join(name)).filter(|file| file.is_file());
-            let files = files.map(|file| file.display().to_string()).collect::<Vec<_>>().join(" and ");
-            format!("cuDNN 9 can't be opened: delete {files}, then run `cozy doctor --install-gpu`")
-        })),
+        None => Some(Check::bad("cudnn", format!("cuDNN 9 can't be opened: delete {}, then run `cozy doctor --install-gpu`", package.display()))),
     }
 }
 
