@@ -1844,6 +1844,10 @@ pub trait RequestHost {
         DenseAttention::default()
     }
 
+    fn inference_profile(&self) -> crate::adapter::InferenceProfile {
+        crate::adapter::InferenceProfile::Quality
+    }
+
     fn set_output_meta(&mut self, _key: &str, _value: serde_json::Value) {}
 
     fn push_warning(&mut self, _warning: serde_json::Value) {}
@@ -2720,6 +2724,13 @@ impl<'r> Request<'r> {
     #[inline]
     pub fn dense_attention(&self) -> DenseAttention {
         self.host.borrow().dense_attention()
+    }
+
+    /// Active [`crate::adapter::InferenceProfile`] (`Exact`, `Quality`, `Fast`, `Aggressive`)
+    /// configured on this request.
+    #[inline]
+    pub fn inference_profile(&self) -> crate::adapter::InferenceProfile {
+        self.host.borrow().inference_profile()
     }
 
     /// Attach structured JSON output metadata to the active request receipt.
@@ -8393,6 +8404,10 @@ impl RequestHost for SessionRequestHost<'_> {
 
     fn dense_attention(&self) -> DenseAttention {
         self.dense_attention.clone()
+    }
+
+    fn inference_profile(&self) -> crate::adapter::InferenceProfile {
+        self.inference_profile
     }
 
     fn set_output_meta(&mut self, key: &str, value: serde_json::Value) {
