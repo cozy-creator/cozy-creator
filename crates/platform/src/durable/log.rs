@@ -112,11 +112,13 @@ const NOTHING: Span = Span {
 };
 
 impl State {
-    /// The log began anew. What a flush lost behind its end stays lost.
+    /// The log began anew, or this process hears of it for the first time: then a refusal is of this one. What a flush lost behind its end
+    /// stays lost.
     fn begin(&mut self, page: u64, salts: [u8; 8]) {
         *self = Self {
             open: self.open,
             file: self.file.take(),
+            refused: self.refused.take().filter(|_| self.page == 0),
             page,
             salts,
             high: self.high,
