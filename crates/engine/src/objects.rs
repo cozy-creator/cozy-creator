@@ -30,10 +30,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard, Weak,
-    },
+    sync::{Arc, Mutex, MutexGuard, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tensorfs::format::ObjectRef;
@@ -109,26 +106,21 @@ pub(crate) struct Upload {
     storage: Arc<storage::Store>,
     private: Option<api::machine::LocalPrivateStorage>,
     object: ObjectRef,
-    /// The backing partial (TensorFS plaintext or encrypted `CZVB1` segments), until settle takes it.
+    /// The backing partial (TensorFS plaintext or encrypted `CZVB1` segments), until settle takes it: later writes
+    /// land nowhere, and a new upload starts afresh.
     backing: Mutex<Option<UploadBacking>>,
     /// The bytes held, for those following the upload as it lands.
     landed: tokio::sync::watch::Sender<u64>,
     /// One settle at a time.
     settling: Mutex<()>,
-    /// Stored or dropped: later writes to it land nowhere, and a new upload starts afresh.
-    ended: AtomicBool,
 }
 
 impl Upload {
     /// A writer for one request's bytes; None once the upload ended.
-    pub(crate) fn writer(&self) -> Result<Option<UploadWriter>, Refused> {
-        let backing = self.backing.lock().unwrap();
-        match backing.as_ref() {
-            Some(UploadBacking::Plain(partial)) => Ok(Some(UploadWriter::Plain(
-                partial.writer().map_err(store_refused)?,
-            ))),
-            Some(UploadBacking::Encrypted(_)) => Ok(Some(UploadWriter::Encrypted)),
-            None => Ok(None),
+    pub(crate) fn writer(&self) -> Option<UploadWriter> {
+        match self.backing.lock().unwrap().as_ref()? {
+            UploadBacking::Plain(partial) => Some(UploadWriter::Plain(partial.writer())),
+            UploadBacking::Encrypted(_) => Some(UploadWriter::Encrypted),
         }
     }
 
@@ -145,7 +137,7 @@ impl Upload {
                 "more bytes than the object's declared length",
             ));
         }
-        let Some(writer) = writer.as_mut().filter(|_| !self.ended.load(Ordering::Acquire)) else {
+        let Some(writer) = writer.as_mut() else {
             return Ok(());
         };
         match writer {
@@ -1455,7 +1447,6 @@ impl Objects {
                 backing: Mutex::new(Some(UploadBacking::Encrypted(partial))),
                 landed,
                 settling: Mutex::default(),
-                ended: AtomicBool::new(false),
             });
             uploads.insert(key, Arc::downgrade(&upload));
             return Ok(Some(upload));
@@ -1502,7 +1493,6 @@ impl Objects {
             backing: Mutex::new(Some(UploadBacking::Plain(partial))),
             landed,
             settling: Mutex::default(),
-            ended: AtomicBool::new(false),
         });
         uploads.insert(key, Arc::downgrade(&upload));
         Ok(Some(upload))
@@ -1524,7 +1514,7 @@ impl Objects {
         let Some(upload) = self.upload(actor, digest, length)? else {
             return Ok(());
         };
-        let mut writer = upload.writer()?;
+        let mut writer = upload.writer();
         upload.write_at(&mut writer, 0, data)?;
         drop(writer);
         match self.settle(&upload)? == whole(length) {
@@ -1551,7 +1541,7 @@ impl Objects {
     fn settle_in_with_hooks(&self, upload: &Upload, after_commit: impl FnOnce(), after_keep: impl FnOnce()) -> Result<(Ranges, bool), Refused> {
         let digest = format!("sha256:{}", upload.object.sha256);
         let _settling = upload.settling.lock().unwrap();
-        if upload.ended.load(Ordering::Acquire) {
+        if upload.backing.lock().unwrap().is_none() {
             return Ok((self.held(&upload.actor, &digest)?, false));
         }
         let held = upload.held();
@@ -1559,7 +1549,6 @@ impl Objects {
             return Ok((held, false));
         }
         let _custody = self.guard();
-        upload.ended.store(true, Ordering::Release);
         self.uploads
             .lock()
             .unwrap()
@@ -1577,7 +1566,7 @@ impl Objects {
             .lock()
             .unwrap()
             .take()
-            .expect("an upload has its backing until it ends");
+            .expect("only a settle takes it");
         let _pin = match backing {
             UploadBacking::Plain(partial) => {
                 let pin = partial.commit_pinned().map_err(store_refused)?;
@@ -1667,7 +1656,7 @@ impl From<Refused> for api::error::Error {
 mod pin_regression_tests {
     use super::*;
     use std::collections::BTreeSet;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tensorfs::store::StoreWriter;
 
     fn test_objects() -> (tempfile::TempDir, StoreWriter, Arc<storage::Store>, Arc<Engine>, Objects) {
@@ -1689,7 +1678,7 @@ mod pin_regression_tests {
         let digest = format!("sha256:{}", obj.sha256);
 
         let upload = objects.upload(actor, &digest, obj.length).unwrap().expect("new upload");
-        let mut writer = upload.writer().unwrap();
+        let (mut writer, mut late) = (upload.writer(), upload.writer());
         upload.write_at(&mut writer, 0, &payload).unwrap();
         drop(writer);
         objects.settle_in_with_hooks(
@@ -1697,6 +1686,7 @@ mod pin_regression_tests {
             || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
             || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
         ).expect("upload settle must survive aggressive GC");
+        upload.write_at(&mut late, 0, &[0; 1024]).expect("a write after the settle lands nowhere");
 
         let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
         assert_eq!(objects.read(actor, &digest).unwrap().as_deref(), Some(payload.as_slice()));

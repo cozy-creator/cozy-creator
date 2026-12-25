@@ -762,7 +762,7 @@ impl Store {
             }
             return Err(fail("size", &temp)(error));
         }
-        Ok(Partial { store: self.clone(), object: object.clone(), temp, file: Some(file), journal: journal.map(|j| Arc::new(Mutex::new(j))), held: Arc::new(Mutex::new(held)), keep })
+        Ok(Partial { store: self.clone(), object: object.clone(), temp, file: Arc::new(RwLock::new(Some(file))), journal: journal.map(|j| Arc::new(Mutex::new(j))), held: Arc::new(Mutex::new(held)), keep })
     }
 
     /// `length` bytes of `file` (at `temp`), `incoming` of them new, taken on the disk now, so admissions at once never
@@ -1157,7 +1157,8 @@ pub struct Partial {
     store: Store,
     object: ObjectRef,
     temp: PathBuf,
-    file: Option<File>,
+    /// Shared with its writers, and gone for them too once the partial commits or drops.
+    file: Arc<RwLock<Option<File>>>,
     journal: Option<Arc<Mutex<File>>>,
     held: Arc<Mutex<Vec<(u64, u64)>>>,
     /// Whether what it holds outlives it.
@@ -1169,7 +1170,7 @@ const JOURNAL_BATCH: u64 = 16 << 20;
 
 /// Bytes written at their offsets, each stretch recorded once written.
 pub struct Stretch {
-    file: File,
+    file: Arc<RwLock<Option<File>>>,
     journal: Option<Arc<Mutex<File>>>,
     held: Arc<Mutex<Vec<(u64, u64)>>>,
     path: PathBuf,
@@ -1179,15 +1180,20 @@ pub struct Stretch {
 }
 
 impl Stretch {
-    /// `bytes` at `at`, the stretch recorded once written.
+    /// `bytes` at `at`, the stretch recorded once written. The partial's commit or drop waits for a write
+    /// under way; what comes later lands nowhere.
     pub fn write_at(&mut self, at: u64, bytes: &[u8]) -> crate::err::Result<()> {
-        write_all_at(&self.file, bytes, at).map_err(|error| fail("write", &self.path)(error).refusal())?;
-        self.paced.wrote(&self.file, at, bytes.len() as u64);
         if bytes.is_empty() {
             return Ok(());
         }
         let end = at + bytes.len() as u64;
         {
+            let open = self.file.read().unwrap_or_else(PoisonError::into_inner);
+            let Some(file) = open.as_ref() else {
+                return Ok(());
+            };
+            write_all_at(file, bytes, at).map_err(|error| fail("write", &self.path)(error).refusal())?;
+            self.paced.wrote(file, at, bytes.len() as u64);
             let mut held = self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             record_stretch(&mut held, at, end);
         }
@@ -1237,13 +1243,17 @@ impl Partial {
     }
 
     /// A writer of bytes at their offsets, one per request.
-    pub fn writer(&self) -> crate::err::Result<Stretch> {
-        let file = self.file.as_ref().expect("a partial has its file until it commits").try_clone().map_err(|error| fail("open", &self.temp)(error).refusal())?;
-        Ok(Stretch { file, journal: self.journal.clone(), held: self.held.clone(), path: self.temp.clone(), paced: durable::Paced::default(), pending: None })
+    pub fn writer(&self) -> Stretch {
+        Stretch { file: self.file.clone(), journal: self.journal.clone(), held: self.held.clone(), path: self.temp.clone(), paced: durable::Paced::default(), pending: None }
+    }
+
+    /// Takes the file from every writer, once the writes under way are done.
+    fn end(&self) -> Option<File> {
+        self.file.write().unwrap_or_else(PoisonError::into_inner).take()
     }
 
     fn prepare_commit(&mut self) -> crate::err::Result<(ObjectRef, PathBuf)> {
-        let mut file = self.file.take().expect("a partial has its file until it commits");
+        let mut file = self.end().expect("a partial has its file until it commits");
         let hashed = (|| -> io::Result<ObjectRef> {
             file.seek(SeekFrom::Start(0))?;
             let (mut hash, mut length, mut buffer) = (Sha256::new(), 0u64, vec![0; 1 << 20]);
@@ -1329,7 +1339,7 @@ impl Partial {
 
 impl Drop for Partial {
     fn drop(&mut self) {
-        self.file.take();
+        self.end();
         self.journal.take();
         if self.keep {
             self.store.active.lock().unwrap_or_else(PoisonError::into_inner).partials.remove(&self.object.sha256);
@@ -1596,7 +1606,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&jpath).unwrap(), "");
 
         // Writing real bytes and dropping flushes the batched journal; reopening sees them.
-        let mut writer = partial.writer().unwrap();
+        let mut writer = partial.writer();
         writer.write_at(0, data).unwrap();
         assert_eq!(partial.held(), vec![(0, data.len() as u64)]);
         drop(writer);
@@ -1637,7 +1647,7 @@ mod tests {
         let active = ObjectRef::of(b"active-partial");
 
         let p_idle = store.partial(&idle).unwrap();
-        let mut w = p_idle.writer().unwrap();
+        let mut w = p_idle.writer();
         w.write_at(0, b"idle").unwrap();
         drop(w);
         drop(p_idle);
@@ -1668,7 +1678,7 @@ mod tests {
         let jpath = journal_path(&store.root().join("tmp").join(format!("partial-{}", obj.sha256)));
 
         let partial = store.partial(&obj).unwrap();
-        let mut writer = partial.writer().unwrap();
+        let mut writer = partial.writer();
         // Write 16 MiB in 1 MiB steps: nothing written to `.held` until the 16 MiB threshold hits.
         let step = 1 << 20;
         for i in 0..15 {
@@ -1736,7 +1746,7 @@ mod tests {
         let p = store.partial(&obj).unwrap();
         let partial_path = store.root().join("tmp").join(format!("partial-{}", obj.sha256));
         let jpath = journal_path(&partial_path);
-        let mut w = p.writer().unwrap();
+        let mut w = p.writer();
         w.write_at(0, good).unwrap();
         drop(w);
         p.commit().unwrap();
@@ -1748,12 +1758,69 @@ mod tests {
         let p_bad = store.partial(&bad_obj).unwrap();
         let bad_path = store.root().join("tmp").join(format!("partial-{}", bad_obj.sha256));
         let bad_jpath = journal_path(&bad_path);
-        let mut w = p_bad.writer().unwrap();
+        let mut w = p_bad.writer();
         w.write_at(0, b"corrupted-wrong-payload!").unwrap();
         drop(w);
         assert!(p_bad.commit().is_err());
         assert!(!bad_path.exists());
         assert!(!bad_jpath.exists());
+    }
+
+    #[test]
+    fn a_write_after_the_commit_does_not_change_the_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_w, store) = test_store(dir.path());
+        let good = [1u8; 4096];
+        let obj = ObjectRef::of(&good);
+        let partial = store.partial(&obj).unwrap();
+        let mut late = partial.writer();
+        partial.writer().write_at(0, &good).unwrap();
+        partial.commit().unwrap();
+        late.write_at(0, &[2; 4096]).unwrap();
+        assert!(fs::read(store.path(&obj).unwrap()).unwrap() == good);
+    }
+
+    #[test]
+    fn a_dropped_partials_writer_does_not_reach_the_next_partial_of_the_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_w, store) = test_store(dir.path());
+        let good = [1u8; 4096];
+        let obj = ObjectRef::of(&good);
+        let cut = store.partial(&obj).unwrap();
+        let mut late = cut.writer();
+        drop(cut);
+        let partial = store.partial(&obj).unwrap();
+        partial.writer().write_at(0, &good).unwrap();
+        late.write_at(0, &[2; 4096]).unwrap();
+        partial.commit().unwrap();
+    }
+
+    /// On Windows a write moves the position the commit reads by.
+    #[test]
+    fn a_commit_is_not_disturbed_by_parts_sent_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_w, store) = test_store(dir.path());
+        let good: Vec<u8> = (0..8u32 << 20).map(|at| (at / 4096) as u8).collect();
+        let obj = ObjectRef::of(&good);
+        let partial = store.partial(&obj).unwrap();
+        partial.writer().write_at(0, &good).unwrap();
+
+        let done = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            for _ in 0..2 {
+                let mut again = partial.writer();
+                let (good, done) = (&good, &done);
+                threads.spawn(move || {
+                    for _ in (0..20_000).take_while(|_| !done.load(Ordering::Acquire)) {
+                        again.write_at(0, &good[..4096]).unwrap();
+                    }
+                });
+            }
+            let committed = partial.commit();
+            done.store(true, Ordering::Release);
+            committed.unwrap();
+        });
+        assert_eq!(store.read(&obj).unwrap(), good);
     }
 
     #[test]

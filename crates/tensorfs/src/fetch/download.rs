@@ -1147,7 +1147,7 @@ impl<'s> Part<'s> {
         if stealable {
             lock(&shared.flights).push(Arc::clone(&flight));
         }
-        Ok(Part { shared, flight, hedged, reached: from, written: from, writer: Some(admission.writer()?), buffer: Vec::new() })
+        Ok(Part { shared, flight, hedged, reached: from, written: from, writer: Some(admission.writer()), buffer: Vec::new() })
     }
 
     fn end(&self) -> u64 {
