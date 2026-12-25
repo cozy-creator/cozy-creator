@@ -18,7 +18,6 @@ use strassen_model::native_llm::{
 use tensorfs::store::{Checkpoint, Store, StoreWriter};
 use tensorfs_tools::import::base::{Base, on_base};
 use tensorfs_tools::import::{self, Access, Request};
-use tensorfs_tools::migrate_v2::{MigrateOptions, migrate_checkpoint};
 
 mod package {
     use qwen_lm::qwen3_5;
@@ -350,6 +349,7 @@ fn import(store: &Store, source: &Path, tmp: &Path) -> Arc<Checkpoint> {
         converter: None,
         source_variant: None,
         trained_on: None,
+        archs: &Default::default(),
         access: &Access::default(),
         tmp,
         progress: &|_, _, _| {},
@@ -425,18 +425,12 @@ fn one_model_gives_the_same_logits_from_either_form() {
     }
     write_config(&at("beside"), &vocab);
 
-    let (_v1_writer, v1) = open_store(&at("v1"));
-    let (_v2_writer, v2) = open_store(&at("v2"));
-    let imported = |source: &Path| import(&v1, source, &at("tmp"));
-    let migrated = |ck: &Checkpoint| {
-        let options = MigrateOptions { verify_parity: true, ..Default::default() };
-        let header = migrate_checkpoint(ck, &v2, &options).unwrap().output_header.unwrap();
-        Arc::new(v2.checkpoint(&header).unwrap())
-    };
+    let (_writer, store) = open_store(&at("store"));
+    let imported = |source: &Path| import(&store, source, &at("tmp"));
 
     let original = imported(&at("hf"));
     let expected = mounted(&original, vocab.len()).unwrap();
-    let mut found = vec![("Hugging Face, v2".to_owned(), mounted(&migrated(&original), vocab.len()))];
+    let mut found = vec![];
     for (name, path, _) in &ggufs {
         let opened = logits(
             |w| mount_gguf_llm_into_store_with_registry(&registry(), w, "lm", path, None, false),
@@ -445,7 +439,6 @@ fn one_model_gives_the_same_logits_from_either_form() {
         let ck = imported(path.parent().unwrap());
         found.push((format!("{name}, opened"), opened));
         found.push((format!("{name}, imported"), mounted(&ck, vocab.len())));
-        found.push((format!("{name}, imported, v2"), mounted(&migrated(&ck), vocab.len())));
     }
 
     // `cozy model upload <one> --base <the other>`: one's tensors under the other's config, tokenizer and record.
@@ -454,10 +447,9 @@ fn one_model_gives_the_same_logits_from_either_form() {
         [("a GGUF on Hugging Face's base", &original, &gguf), ("Hugging Face's on a GGUF base", &gguf, &original)]
     {
         let component = base.header().components()[0].name.clone();
-        let composed = on_base(&v1, base.id(), source.id(), &[component], &Base::default()).unwrap();
-        let ck = Arc::new(v1.checkpoint(&composed.header).unwrap());
+        let composed = on_base(&store, base.id(), source.id(), &[component], &Base::default()).unwrap();
+        let ck = Arc::new(store.checkpoint(&composed.header).unwrap());
         found.push((name.into(), mounted(&ck, vocab.len())));
-        found.push((format!("{name}, v2"), mounted(&migrated(&ck), vocab.len())));
     }
 
     let largest = expected.iter().fold(0f32, |m, v| m.max(v.abs()));

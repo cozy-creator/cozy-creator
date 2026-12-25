@@ -527,7 +527,7 @@ impl Publisher {
             ));
         }
         let import = crate::activity::Import::new(&choice.source, &job.caller);
-        let made = self.make(ModelSource::Named(&choice.source), &choice.profiles, &choice.trained_on, providers, job.ends(&self.machine), &|stage, moved, total| {
+        let made = self.make(ModelSource::Named(&choice.source), choice, providers, job.ends(&self.machine), &|stage, moved, total| {
             import.moved(stage, moved, total);
             job.set(format!("{stage} for {path}"), moved, total)
         })?;
@@ -606,18 +606,17 @@ impl Publisher {
     pub(crate) fn make_source(
         &self,
         source: ModelSource<'_>,
-        profiles: &[String],
-        trained_on: &str,
+        choice: &stored::ModelChoice,
         providers: &Providers,
         stop: &Stop,
         progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Refused> {
-        self.make(source, profiles, trained_on, providers, stop, progress)
+        self.make(source, choice, providers, stop, progress)
             .map_err(|(code, message)| Refused { code, message, locked: None })
     }
 
-    /// A provider source or a written file made into a local model (`make_source`), one maker per source.
-    fn make(&self, source: ModelSource<'_>, profiles: &[String], trained_on: &str, providers: &Providers,
+    /// A provider source or a written file made into a local model as `choice` asks (`make_source`), one maker per source.
+    fn make(&self, source: ModelSource<'_>, choice: &stored::ModelChoice, providers: &Providers,
         stop: &Stop, progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Failure> {
         let _inventory = crate::held_models::ModelChange;
@@ -630,10 +629,10 @@ impl Publisher {
         };
         let source = source.as_str();
         crate::private_io::check_model_source(source).map_err(|error| ("private_model_import_unsupported", error.to_string()))?;
-        let mut sorted = profiles.to_vec();
+        let mut sorted = choice.profiles.clone();
         sorted.sort();
-        let key = json!([source, sorted, trained_on]).to_string();
-        self.making.at(&key, || make_source(&self.store, (source, written), profiles, trained_on, providers, stop, progress))
+        let key = json!([source, sorted, choice.trained_on, choice.archs]).to_string();
+        self.making.at(&key, || make_source(&self.store, (source, written), choice, providers, stop, progress))
     }
 
     /// `named` from its Hub into the store, its ref recording the pull: its tree and header (now: a
@@ -2438,15 +2437,14 @@ pub(crate) fn served(source: &str, providers: &Providers, stop: &Stop) -> Result
     })
 }
 
-/// `source` imported into a local model (normalized at ingest, design §6), or the one already
-/// made from its pinned spelling by the same converter tables: a moving revision is read again,
+/// `source` imported into a local model as `choice` asks (normalized at ingest, design §6), or the one already
+/// made from its pinned spelling in the same format by the same converter tables: a moving revision is read again,
 /// a pinned one is reused. A `written` file is pinned by its object, its digest and name: its path
 /// is this machine's alone.
 fn make_source(
     store: &Store,
     (source, written): (&str, Option<&str>),
-    profiles: &[String],
-    trained_on: &str,
+    choice: &stored::ModelChoice,
     providers: &Providers,
     stop: &Stop,
     progress: &(dyn Fn(&str, u64, u64) + Sync),
@@ -2456,7 +2454,7 @@ fn make_source(
         true => canceled(),
         false => refused("model_source_failed", e),
     };
-    let [converter] = match profiles {
+    let [converter] = match choice.profiles.as_slice() {
         [] => [None],
         [one] => [Some(one.as_str())],
         _ => return Err(("model_source_failed", "Multiple conversion tables matched this model source; expected exactly one.".into())),
@@ -2467,7 +2465,8 @@ fn make_source(
     let pinned = written.unwrap_or(&listed.pinned);
     let tables = tensorfs_tools::import::tables_digest();
     let families = tensorfs_tools::family::families_digest();
-    let identity = serde_json_canonicalizer::to_vec(&json!(["cozy.machine-source-model/1", pinned, converter, tables, families, trained_on]))
+    let identity = json!(["cozy.machine-source-model/1", tensorfs::format::HEADER_FORMAT_V2, pinned, converter, tables, families, choice.trained_on, choice.archs]);
+    let identity = serde_json_canonicalizer::to_vec(&identity)
         .map_err(|e| io_failure(io::Error::other(e)))?;
     let name = format!("source-{}", &sha256::hex_digest(&identity)[..40]);
     let made = |header: ObjectRef| {
@@ -2479,7 +2478,7 @@ fn make_source(
             format: family.map_or(format.clone(), |f| format!("{format}; {f}")),
             header,
             resolved: pinned.to_owned(),
-            profiles: profiles.to_vec(),
+            profiles: choice.profiles.clone(),
             trigger: listed.trigger.clone(),
         }
     };
@@ -2500,7 +2499,8 @@ fn make_source(
         sources: &[source.to_string()],
         converter,
         source_variant: None,
-        trained_on: (!trained_on.is_empty()).then_some(trained_on),
+        trained_on: Some(choice.trained_on.as_str()).filter(|on| !on.is_empty()),
+        archs: &choice.archs,
         access: &access,
         tmp: &store.root().join("tmp"),
         progress: &counted,
@@ -2524,6 +2524,27 @@ fn make_source(
     crate::storage::transport(store, "import", tensorfs::fetch::shown(source), &detail);
     crate::storage::set_local(store, &name, &header, &files, "").map_err(io_failure)?;
     Ok(made(header))
+}
+
+/// Why nothing new is made from `model`, whose `header` is `cozytensors/1`, and what to do about it: its owner imports it again; a
+/// Hub model is converted there.
+pub(crate) fn outdated(store: &Store, header: &ObjectRef, model: &str) -> String {
+    let Some(name) = model.strip_prefix("local/").or(Some(model).filter(|m| m.is_empty())) else {
+        // A project can hold a checkpoint from before its model was converted.
+        return format!("This copy of {model} is from before its conversion on the Hub. Choose {model} again, by its name. If you \
+            read this again then, it's still being converted, and this works once that's done.");
+    };
+    let read = store.read(header).ok().and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).ok());
+    let noun = if read.as_ref().and_then(tensorfs_tools::family::Facts::of).is_some_and(|facts| facts.lora) { "lora" } else { "model" };
+    let source = (read.as_ref()).and_then(|h| h.metadata.get("source")?.as_str().map(str::to_owned));
+    match name {
+        "" => format!("The checkpoint {} was made by an earlier version of Cozy. Make it again, then run this again.", header.id()),
+        // Made for the run that named its source, which imports it again by itself.
+        made if made.starts_with("source-") => format!("{} is in the format of an earlier version of Cozy. Run this again with its source. If that is a \
+            .cozytensors file, use what the file was made from.", source.as_deref().unwrap_or(model)),
+        _ => format!("{model} was imported by an earlier version of Cozy. Import it again, then run this again: cozy {noun} install {} {model}",
+            source.as_deref().unwrap_or("<its source>")),
+    }
 }
 
 /// The reader a request with no sign-in reads as: public content only.
@@ -3361,7 +3382,8 @@ fn apply_adapters(
         } else {
             // A provider-source LoRA (civitai://, hf://) is made here, normalized at ingest.
             let import = crate::activity::Import::new(&adapter.source, &job.caller);
-            let made = publisher.make(ModelSource::Named(&adapter.source), &adapter.profiles, "", providers, job.ends(&publisher.machine), &|stage, moved, total| {
+            let asked = stored::ModelChoice { profiles: adapter.profiles.clone(), ..Default::default() };
+            let made = publisher.make(ModelSource::Named(&adapter.source), &asked, providers, job.ends(&publisher.machine), &|stage, moved, total| {
                 import.moved(stage, moved, total);
                 job.set(format!("{stage} for an adapter of {}", grant.slot), moved, total)
             })?;
@@ -3402,8 +3424,10 @@ fn apply_adapters(
     // waited behind its LoRA'd base's pull (cl-1077). One the base lacks is `prepare_root`'s to refuse, by name.
     let base = object(&grant.manifest)?;
     // The view is composed by reference and kept in memory, never written; Load sends its bytes.
-    let composed = crate::adapter::compose(store, &base, &selections)
-        .map_err(|e| ("model_adapter_refused", e.to_string()))?;
+    let composed = crate::adapter::compose(store, &base, &selections).map_err(|e| match e.get_ref() {
+        Some(old) if old.is::<crate::adapter::OldBase>() => ("model_outdated", outdated(store, &base, &grant.model)),
+        _ => ("model_adapter_refused", e.to_string()),
+    })?;
     // The run's record names the base model and what each LoRA adapts (`Plan::models`).
     let adapters = (names.iter().zip(&selections).zip(&composed.adapted).zip(&composed.layers))
         .map(|(((name, selection), components), layers)| crate::gpu_service::Applied {

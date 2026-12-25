@@ -680,6 +680,10 @@ impl LlmArchSpec for Qwen3ArchSpec {
         "qwen3"
     }
 
+    fn arch(&self) -> &'static str {
+        "cozy.qwen3.lm/1"
+    }
+
     fn matches_tag(&self, raw_tag: &str) -> bool {
         let c = compact_arch_tag(raw_tag);
         matches!(c.as_str(), "qwen3" | "qwen3model" | "qwen3forcausallm")
@@ -758,6 +762,10 @@ impl LlmArchSpec for Qwen3VlArchSpec {
         "qwen3_vl"
     }
 
+    fn arch(&self) -> &'static str {
+        "cozy.qwen3_vl.lm/1"
+    }
+
     fn matches_tag(&self, raw_tag: &str) -> bool {
         let c = compact_arch_tag(raw_tag);
         matches!(
@@ -829,6 +837,10 @@ impl Qwen35ArchSpec {
 impl LlmArchSpec for Qwen35ArchSpec {
     fn id(&self) -> &'static str {
         "qwen3_5"
+    }
+
+    fn arch(&self) -> &'static str {
+        "cozy.qwen3_5.lm/1"
     }
 
     fn matches_tag(&self, raw_tag: &str) -> bool {
@@ -1039,6 +1051,10 @@ impl Qwen4ArchSpec {
 impl LlmArchSpec for Qwen4ArchSpec {
     fn id(&self) -> &'static str {
         "qwen4"
+    }
+
+    fn arch(&self) -> &'static str {
+        "cozy.qwen4.lm/1"
     }
 
     fn matches_tag(&self, raw_tag: &str) -> bool {

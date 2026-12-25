@@ -653,6 +653,17 @@ struct Present {
     own_store: Option<Arc<crate::storage::Store>>,
 }
 
+/// Refuses `model`, whose `header` is `cozytensors/1`: nothing new is made from it.
+fn current(store: &tensorfs::store::Store, header: &ObjectRef, model: &str) -> Result<(), Refused> {
+    let read = store.read(header).map_err(|e| e.to_string())
+        .and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).map_err(|e| e.to_string()))
+        .map_err(|e| refused("model_resolution_failed", format!("{}: {e}", header.id())))?;
+    match read.is_v2() {
+        true => Ok(()),
+        false => Err(refused("model_outdated", crate::published::outdated(store, header, model))),
+    }
+}
+
 /// A commit's repo files (configs, a tokenizer), which go with its header.
 fn repo_files(store: &tensorfs::store::Store, tree: Option<&ObjectRef>) -> Result<std::collections::BTreeMap<String, ObjectRef>, Refused> {
     let Some(tree) = tree else { return Ok(Default::default()) };
@@ -1314,6 +1325,9 @@ impl Runs {
             }
             let upload_store = folder.as_ref().map_or(own_store.as_deref().unwrap_or(publisher.store().as_ref()), |folder| &folder.store);
             self.uploads_no_local(spec, choice, upload_store, &header, tree.as_ref(), &stoppable.stop)?;
+            if structure {
+                current(upload_store, &header, &choice.model)?;
+            }
             if !kept.is_empty() {
                 if folder.is_some() {
                     return Err(refused("invalid_request", "a CozyTensors folder uploads as it is; cut a model to components"));
@@ -1336,6 +1350,7 @@ impl Runs {
                 // Its header and tree only: what the composition keeps stays the Hub's objects.
                 let on = self.present(actor, id, spec, base, true, observe, stoppable)?;
                 self.uploads_no_local(spec, base, publisher.store(), &on.header, on.tree.as_ref(), &stoppable.stop)?;
+                current(publisher.store(), &on.header, &base.model)?;
                 let record = tensorfs_tools::import::base::Base {
                     model: base.model.clone(),
                     release: on.row["release"].as_str().unwrap_or_default().to_owned(),
@@ -1582,7 +1597,14 @@ impl Runs {
                 None => crate::published::ModelSource::Named(&choice.source),
             };
             let import = crate::activity::Import::new(&choice.source, &self.service.engine.caller_id(id));
-            let made = publisher.make_source(source, &choice.profiles, &choice.trained_on, &spec.providers, &stoppable.stop, &|stage, done, total| {
+            let made = publisher.make_source(source, choice, &spec.providers, &stoppable.stop, &|stage, done, total| {
+                // Said before the model is downloaded, so that who reads it can still stop.
+                if let Some(warning) = stage.strip_prefix("warning: ") {
+                    if let Err(error) = self.service.engine.append_warning(id, warning) {
+                        crate::private_io::warning(&self.service.engine, id, format_args!("{warning} ({error})"));
+                    }
+                    return;
+                }
                 import.moved(stage, done, total);
                 observe(stage, done, total)
             })?;

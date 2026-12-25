@@ -347,7 +347,7 @@ struct DitLoadedPlan {
     regime: varena::ExecutionRegime,
 }
 
-/// A construction's LLM text encoder and whether a native encoder can serve it on this build.
+/// A construction's LLM text encoder, and why no native encoder can serve it on this build, when none can.
 #[derive(Clone, Debug)]
 struct LlmTe {
     binding: TeBinding,
@@ -355,7 +355,7 @@ struct LlmTe {
         not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
         allow(dead_code)
     )]
-    servable: bool,
+    unservable: Option<String>,
 }
 
 struct LoadedConstruction {
@@ -3045,8 +3045,8 @@ impl ExecutorSession {
                 .unwrap_or_default();
             let bound: Vec<(&str, &Arc<Checkpoint>)> =
                 slots.iter().map(|(k, s)| (k.as_str(), &s.checkpoint)).collect();
-            let servable = check_te_binding_servable(&binding, &bound).is_ok();
-            LlmTe { binding, servable }
+            let unservable = check_te_binding_servable(&binding, &bound).err();
+            LlmTe { binding, unservable }
         });
 
         let mut loaded = LoadedConstruction {
@@ -6160,11 +6160,10 @@ impl ExecutorSession {
                 // A prompt no native encoder can serve is refused before idle models are evicted
                 // for it (cr-445).
                 if !prepared_app.call.hints.output_meta.prompt.is_empty()
-                    && self
+                    && let Some(why) = self
                         .constructions
                         .get(&invoke.construction)
-                        .and_then(|c| c.llm_te.as_ref())
-                        .is_some_and(|te| !te.servable)
+                        .and_then(|c| c.llm_te.as_ref()?.unservable.clone())
                 {
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                     return finish_frame(
@@ -6172,7 +6171,7 @@ impl ExecutorSession {
                         typed_invoke_refusal(
                             invoke.request_id,
                             LlmUnavailable::CODE,
-                            LlmUnavailable.to_string(),
+                            why,
                             t0,
                         ),
                     );
@@ -12351,7 +12350,7 @@ mod tests {
         assert_eq!(te.binding.snapshot, klein_path);
         assert_eq!(te.binding.store.as_deref(), Some(store_root.as_path()));
         assert_eq!(te.binding.component.as_deref(), Some("text_encoder"));
-        assert!(!te.servable);
+        assert!(te.unservable.is_some());
     }
 
     fn build_header_cbor_for_dit(arch: &dyn strassen::internal::models::DitArchitecture) -> Vec<u8> {

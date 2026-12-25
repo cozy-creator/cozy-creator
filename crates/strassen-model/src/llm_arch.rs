@@ -200,6 +200,9 @@ pub trait LlmArchSpec: Send + Sync + 'static {
     /// Canonical architecture ID (e.g. `"qwen3"`, `"qwen3_vl"`, `"qwen3_5"`, `"qwen4"`).
     fn id(&self) -> &'static str;
 
+    /// Its architecture as a `cozytensors/2` component names it (`"cozy.qwen3.lm/1"`).
+    fn arch(&self) -> &'static str;
+
     /// Return `true` if a raw HF `architectures[]` / `model_type` or GGUF `general.architecture`
     /// tag identifies this architecture.
     fn matches_tag(&self, raw_tag: &str) -> bool;
@@ -374,6 +377,11 @@ impl LlmArchRegistry {
         self.archs.iter().copied().find(|spec| spec.id() == id)
     }
 
+    /// The spec of a `cozytensors/2` component's `arch`.
+    pub fn by_arch(&self, arch: &str) -> Option<&'static dyn LlmArchSpec> {
+        self.archs.iter().copied().find(|spec| spec.arch() == arch)
+    }
+
     /// Match a raw HF `architectures[]` / `model_type` or GGUF `general.architecture` tag.
     pub fn match_tag(&self, raw_tag: &str) -> Option<&'static dyn LlmArchSpec> {
         self.archs
@@ -527,6 +535,10 @@ mod tests {
     impl LlmArchSpec for FakeArchSpec {
         fn id(&self) -> &'static str {
             "fake_lm"
+        }
+
+        fn arch(&self) -> &'static str {
+            "test.fake_lm/1"
         }
 
         fn matches_tag(&self, raw_tag: &str) -> bool {

@@ -2903,6 +2903,9 @@ mod tests {
             fn id(&self) -> &'static str {
                 "tiny_test_te"
             }
+            fn arch(&self) -> &'static str {
+                "test.tiny_te/1"
+            }
             fn matches_tag(&self, raw_tag: &str) -> bool {
                 compact_arch_tag(raw_tag) == "tinytestte"
             }

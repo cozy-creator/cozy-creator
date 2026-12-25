@@ -1,5 +1,5 @@
-//! `cozytensors/1` format & pure-Rust CPU reference decoder re-exports plus offline quantizer
-//! encoders (`encode`) and block-scoped pack planner (`layout`).
+//! The `cozytensors` format and its CPU reference decoder, re-exported, with the quantizers' encoders (`encode`) and
+//! the planner of a file's layout (`layout`).
 
 pub mod encode;
 mod hf_json;
@@ -18,3 +18,19 @@ pub use cozytensors::format::{
     SCHEMES, SLAB_ALIGN, TABLE_INDEX_FORMAT, TABLE_INDEX_PATH, TREE_FORMAT,
 };
 pub use hf_json::config_json;
+
+/// Refuses a checkpoint nothing new can be made from.
+pub(crate) fn current(header: &Header) -> Result<()> {
+    match header.is_v2() {
+        true => Ok(()),
+        false => invalid("it is in the old format, cozytensors/1, and nothing new can be made from it: `tfs migrate-v2` converts it"),
+    }
+}
+
+/// `header`'s components, each with its architecture and groups.
+pub(crate) fn components(header: &Header) -> Result<Vec<ComponentV2>> {
+    current(header)?;
+    (header.components().iter())
+        .map(|c| header.component_v2(&c.name).ok_or_else(|| Error::Invalid(format!("component {:?}: no groups", c.name))))
+        .collect()
+}
