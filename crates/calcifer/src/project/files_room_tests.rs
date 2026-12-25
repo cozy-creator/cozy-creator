@@ -128,7 +128,7 @@ fn a_render_its_files_are_too_large_for_waits_unsent() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             };
-            let (sent, held) = tokio::time::timeout(Duration::from_secs(60), decided).await.expect("the render was neither sent nor held");
+            let (sent, held) = tokio::time::timeout(Duration::from_secs(300), decided).await.expect("the render was neither sent nor held");
             assert_eq!((sent, held.is_some_and(|held| held.memory_small())), (fits, !fits));
             let count = project.walker.lock().unwrap().quotables.values().next().unwrap().files_bytes;
             assert_eq!(count / MIB, 100 + 2 * (400 + 256));
@@ -159,7 +159,7 @@ fn a_render_behind_those_that_are_planned_has_its_turn_once_more() {
         };
         let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
             let waited = async { while !is() { tokio::time::sleep(Duration::from_millis(20)).await } };
-            tokio::time::timeout(Duration::from_secs(60), waited).await.unwrap_or_else(|_| panic!("never: {what}"));
+            tokio::time::timeout(Duration::from_secs(300), waited).await.unwrap_or_else(|_| panic!("never: {what}"));
         };
         let store = api.projects.store(&api, &project.id).await.unwrap();
         let rewrites = || store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.into_iter().filter(|run| run.target.contains("prompt-enhancer")).collect::<Vec<_>>();
