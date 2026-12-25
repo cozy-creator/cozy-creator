@@ -2190,18 +2190,7 @@ impl WeightResolver for Arc<CheckpointWeightStore> {
 
 impl WeightByteSource for CheckpointWeightStore {
     fn serves_packed_encoding(&self, encoding: WeightEncoding) -> bool {
-        matches!(
-            encoding,
-            WeightEncoding::Int8
-                | WeightEncoding::Fp8
-                | WeightEncoding::NvFp4
-                | WeightEncoding::GgmlQ8_0
-                | WeightEncoding::GgmlQ5_0
-                | WeightEncoding::GgmlQ5_1
-                | WeightEncoding::GgmlQ4K
-                | WeightEncoding::GgmlQ5K
-                | WeightEncoding::GgmlQ6K
-        )
+        !encoding.is_dense()
     }
 
     fn adapters_for_ref(&self, weight: &WeightRef) -> Result<Option<WeightAdapters>, ExecError> {
@@ -2666,14 +2655,7 @@ fn build_checkpoint_entry(
             };
             let layout = ExecLayout::validate_canonical(t).map_err(|e| refuse(e.to_string()))?;
             if let ExecLayout::Ggml(quant) = layout {
-                let w_enc = match quant {
-                    GgmlQuant::Q8_0 => WeightEncoding::GgmlQ8_0,
-                    GgmlQuant::Q5_0 => WeightEncoding::GgmlQ5_0,
-                    GgmlQuant::Q5_1 => WeightEncoding::GgmlQ5_1,
-                    GgmlQuant::Q4K => WeightEncoding::GgmlQ4K,
-                    GgmlQuant::Q5K => WeightEncoding::GgmlQ5K,
-                    GgmlQuant::Q6K => WeightEncoding::GgmlQ6K,
-                };
+                let w_enc = WeightEncoding::from(quant);
                 let blocks = t
                     .part("blocks")
                     .ok_or_else(|| refuse(format!("{w_enc} missing required 'blocks' part")))?;

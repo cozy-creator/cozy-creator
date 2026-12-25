@@ -97,6 +97,15 @@ impl GgmlQuant {
         }
     }
 
+    /// The values of whole `blocks`, as `llama.cpp` reads them.
+    pub fn dequantize(self, blocks: &[u8], values: &mut [f32]) {
+        let known = crate::format::decode::ggml::STRUCTS.iter().find(|known| self.scheme_name().strip_prefix("ggml.") == Some(known.name));
+        let kind = known.expect("every ggml encoding that runs has a decoder");
+        for (block, values) in blocks.chunks_exact(kind.size).zip(values.chunks_exact_mut(kind.n)) {
+            (kind.decode)(block, values);
+        }
+    }
+
     /// Required zeroed trailing byte count past the end of a GGML tensor whose row width is
     /// `row_elements` (`ne0`) so ggml-cuda MMQ/MMVQ kernels can safely read up to
     /// [`GGML_MATRIX_ROW_PADDING`] (512 elements) past `ne0`.

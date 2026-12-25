@@ -19,7 +19,7 @@ use crate::exec::graph::{
     CanonicalF32, DType, ElementwiseOp, OpGraph, OpKind, OpNode, ValId, WeightEncoding, WeightRef,
 };
 use crate::exec::ggml_types::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
-use crate::exec::kernels::ExecTarget;
+use crate::exec::kernels::{ExecTarget, is_cuda_ggml_linear_kernel};
 use crate::exec::planner::{ArenaLayout, ArenaSlice, ResidencyMode, ScheduleOp, SlotRef};
 
 use super::{ScheduleAnalysis, ScheduleOptPlan, overwrites_unread, ranges_overlap};
@@ -122,20 +122,6 @@ pub(crate) fn weight_dense_dtype(w: &WeightRef) -> Option<DType> {
         WeightEncoding::F32 => Some(DType::F32),
         WeightEncoding::Bf16 => Some(DType::Bf16),
         WeightEncoding::F16 => Some(DType::Fp16),
-        _ => None,
-    }
-}
-
-/// Map a supported GGML quantized `WeightEncoding` to its [`GgmlType`].
-#[inline]
-pub(crate) fn ggml_weight_encoding_type(enc: WeightEncoding) -> Option<GgmlType> {
-    match enc {
-        WeightEncoding::GgmlQ8_0 => Some(GgmlType::Q8_0),
-        WeightEncoding::GgmlQ5_0 => Some(GgmlType::Q5_0),
-        WeightEncoding::GgmlQ5_1 => Some(GgmlType::Q5_1),
-        WeightEncoding::GgmlQ4K => Some(GgmlType::Q4K),
-        WeightEncoding::GgmlQ5K => Some(GgmlType::Q5K),
-        WeightEncoding::GgmlQ6K => Some(GgmlType::Q6K),
         _ => None,
     }
 }
@@ -806,10 +792,7 @@ fn decode_scratch<'a>(
                     && let Ok(numel) = in_desc.numel()
                 {
                     let rows = numel / (*in_features).max(1);
-                    if matches!(
-                        kernel_id,
-                        "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-                    ) {
+                    if is_cuda_ggml_linear_kernel(kernel_id) {
                         let q8_row = GgmlType::q8_1_row_bytes(*in_features) as u64;
                         let q8_need = (rows as u64).saturating_mul(q8_row).next_multiple_of(256);
                         max_quant = max_quant.max(q8_need);
@@ -830,17 +813,7 @@ fn decode_scratch<'a>(
                     if rows == 1
                         && bias.is_none()
                         && matches!(in_desc.dtype, DType::Bf16 | DType::Fp16)
-                        && matches!(
-                            weight.encoding,
-                            WeightEncoding::Bf16
-                                | WeightEncoding::F16
-                                | WeightEncoding::GgmlQ8_0
-                                | WeightEncoding::GgmlQ5_0
-                                | WeightEncoding::GgmlQ5_1
-                                | WeightEncoding::GgmlQ4K
-                                | WeightEncoding::GgmlQ5K
-                                | WeightEncoding::GgmlQ6K
-                        )
+                        && (matches!(weight.encoding, WeightEncoding::Bf16 | WeightEncoding::F16) || weight.encoding.is_ggml())
                     {
                         let entry = sibling_out_bytes
                             .entry((node.inputs[0], weight.encoding))
@@ -1180,10 +1153,7 @@ pub(super) fn plan_analyzed_fusions(
             else {
                 continue;
             };
-            if !matches!(
-                k_lin,
-                "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-            ) {
+            if !is_cuda_ggml_linear_kernel(k_lin) {
                 continue;
             }
             let Some(in_d) = graph.value_desc(ins_lin[0].0) else {
@@ -1289,10 +1259,7 @@ pub(super) fn plan_analyzed_fusions(
         else {
             continue;
         };
-        if !matches!(
-            k_gate,
-            "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-        ) || k_gate != k_up
+        if !is_cuda_ggml_linear_kernel(k_gate) || k_gate != k_up
         {
             continue;
         }
@@ -1322,7 +1289,7 @@ pub(super) fn plan_analyzed_fusions(
         {
             continue;
         }
-        let Some(wt) = ggml_weight_encoding_type(w_g.encoding) else {
+        let Some(wt) = GgmlType::of(w_g.encoding) else {
             continue;
         };
         let x_val = ins_gate[0].0;
@@ -1420,10 +1387,7 @@ pub(super) fn plan_analyzed_fusions(
                 && !all_skip_ops.contains(&op_dn)
                 && scratch_span_free(&fused_scratch_spans, idx, op_dn)
                 && get_compute(op_dn).is_some_and(|(n_dn, k_dn, _, _, _)| {
-                    matches!(
-                        k_dn,
-                        "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-                    ) && matches!(&n_dn.op, OpKind::Linear { in_features, .. } if *in_features == *n_g)
+                    is_cuda_ggml_linear_kernel(k_dn) && matches!(&n_dn.op, OpKind::Linear { in_features, .. } if *in_features == *n_g)
                 }));
         let silu_out_is_f32 = graph
             .value_desc(silu_out_val)
@@ -1489,30 +1453,10 @@ pub(super) fn plan_analyzed_fusions(
             else {
                 continue;
             };
-            if !matches!(
-                k_id,
-                "cublaslt_matmul_bf16"
-                    | "cublaslt_matmul_f16"
-                    | "cuda_backend::ggml_q8_0_linear"
-                    | "cuda_backend::ggml_q5_0_linear"
-                    | "cuda_backend::ggml_q5_1_linear"
-                    | "cuda_backend::ggml_q4k_linear"
-                    | "cuda_backend::ggml_q5k_linear"
-                    | "cuda_backend::ggml_q6k_linear"
-            ) {
+            if !(matches!(k_id, "cublaslt_matmul_bf16" | "cublaslt_matmul_f16") || is_cuda_ggml_linear_kernel(k_id)) {
                 continue;
             }
-            if !matches!(
-                weight.encoding,
-                WeightEncoding::Bf16
-                    | WeightEncoding::F16
-                    | WeightEncoding::GgmlQ8_0
-                    | WeightEncoding::GgmlQ5_0
-                    | WeightEncoding::GgmlQ5_1
-                    | WeightEncoding::GgmlQ4K
-                    | WeightEncoding::GgmlQ5K
-                    | WeightEncoding::GgmlQ6K
-            ) {
+            if !(matches!(weight.encoding, WeightEncoding::Bf16 | WeightEncoding::F16) || weight.encoding.is_ggml()) {
                 continue;
             }
             if get_weight_slot(idx).is_some()
@@ -1773,10 +1717,7 @@ pub(super) fn plan_analyzed_fusions(
                     continue;
                 }
                 let is_plain_ggml = get_compute(c_op).is_some_and(|(cn, ck, _, _, _)| {
-                    matches!(
-                        ck,
-                        "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-                    ) && cn.inputs.first() == Some(&norm_out)
+                    is_cuda_ggml_linear_kernel(ck) && cn.inputs.first() == Some(&norm_out)
                         && matches!(&cn.op, OpKind::Linear { in_features, .. } if *in_features == dim)
                 });
                 if is_plain_ggml {
@@ -1829,17 +1770,7 @@ pub(super) fn plan_analyzed_fusions(
                     return false;
                 }
                 !get_compute(mid).is_some_and(|(_, ck, _, _, _)| {
-                    matches!(
-                        ck,
-                        "gemm_int8_mma"
-                            | "gemm_fp8_tma"
-                            | "cuda_backend::ggml_q8_0_linear"
-                            | "cuda_backend::ggml_q5_0_linear"
-                            | "cuda_backend::ggml_q5_1_linear"
-                            | "cuda_backend::ggml_q4k_linear"
-                            | "cuda_backend::ggml_q5k_linear"
-                            | "cuda_backend::ggml_q6k_linear"
-                    )
+                    matches!(ck, "gemm_int8_mma" | "gemm_fp8_tma") || is_cuda_ggml_linear_kernel(ck)
                 })
             });
             if !scratch_clean {
@@ -2914,10 +2845,7 @@ pub(super) fn plan_analyzed_fusions(
                 let Some((n_o, k_o, _, _, _)) = get_compute(op_o) else {
                     continue;
                 };
-                if !matches!(
-                    k_o,
-                    "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-                ) || !matches!(&n_o.op, OpKind::Linear { in_features, bias: None, .. } if *in_features == q_dim)
+                if !is_cuda_ggml_linear_kernel(k_o) || !matches!(&n_o.op, OpKind::Linear { in_features, bias: None, .. } if *in_features == q_dim)
                 {
                     continue;
                 }
@@ -3085,10 +3013,7 @@ pub(super) fn plan_analyzed_fusions(
                 let Some((n_o, k_o, _, _, _)) = get_compute(op_o) else {
                     continue;
                 };
-                if !matches!(
-                    k_o,
-                    "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-                ) || !matches!(&n_o.op, OpKind::Linear { in_features, bias: None, .. } if *in_features == q_dim)
+                if !is_cuda_ggml_linear_kernel(k_o) || !matches!(&n_o.op, OpKind::Linear { in_features, bias: None, .. } if *in_features == q_dim)
                 {
                     continue;
                 }
@@ -3686,15 +3611,7 @@ pub(super) fn plan_analyzed_fusions(
             {
                 continue;
             }
-            let ssm_out_is_ggml = matches!(
-                k_so,
-                "cuda_backend::ggml_q8_0_linear"
-                    | "cuda_backend::ggml_q5_0_linear"
-                    | "cuda_backend::ggml_q5_1_linear"
-                    | "cuda_backend::ggml_q4k_linear"
-                    | "cuda_backend::ggml_q5k_linear"
-                    | "cuda_backend::ggml_q6k_linear"
-            );
+            let ssm_out_is_ggml = is_cuda_ggml_linear_kernel(k_so);
             let ssm_out_is_cublas = matches!(k_so, "cublaslt_matmul_bf16" | "cublaslt_matmul_f16");
             if !ssm_out_is_ggml && !ssm_out_is_cublas {
                 continue;
@@ -4179,10 +4096,7 @@ pub(super) fn plan_analyzed_fusions(
                     continue;
                 }
                 let is_plain_ggml = get_compute(c_op).is_some_and(|(cn, ck, _, _, _)| {
-                    matches!(
-                        ck,
-                        "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-                    ) && equiv_vals(norm_out).contains(&cn.inputs[0])
+                    is_cuda_ggml_linear_kernel(ck) && equiv_vals(norm_out).contains(&cn.inputs[0])
                         && matches!(&cn.op, OpKind::Linear { in_features, .. } if *in_features == dim)
                 });
                 if is_plain_ggml {
@@ -4229,17 +4143,7 @@ pub(super) fn plan_analyzed_fusions(
                     return false;
                 }
                 !get_compute(mid).is_some_and(|(_, ck, _, _, _)| {
-                    matches!(
-                        ck,
-                        "gemm_int8_mma"
-                            | "gemm_fp8_tma"
-                            | "cuda_backend::ggml_q8_0_linear"
-                            | "cuda_backend::ggml_q5_0_linear"
-                            | "cuda_backend::ggml_q5_1_linear"
-                            | "cuda_backend::ggml_q4k_linear"
-                            | "cuda_backend::ggml_q5k_linear"
-                            | "cuda_backend::ggml_q6k_linear"
-                    )
+                    matches!(ck, "gemm_int8_mma" | "gemm_fp8_tma") || is_cuda_ggml_linear_kernel(ck)
                 })
             })
         };
@@ -4325,10 +4229,7 @@ pub(super) fn plan_analyzed_fusions(
                     let Some((n_sub, k_sub, ins_sub, _, _)) = get_compute(op_sub) else {
                         break;
                     };
-                    let sub_ok = matches!(
-                        k_sub,
-                        "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
-                    ) && matches!(
+                    let sub_ok = is_cuda_ggml_linear_kernel(k_sub) && matches!(
                         &n_sub.op,
                         OpKind::Linear { in_features, out_features, bias: None, .. }
                         if *out_features == hidden_dim
@@ -4434,15 +4335,7 @@ pub(super) fn plan_analyzed_fusions(
                                     && sel_cs.iter().all(|&c| {
                                         in_range(c)
                                             && get_compute(c).is_some_and(|(cn, ck, _, _, _)| {
-                                                matches!(
-                                                    ck,
-                                                    "cuda_backend::ggml_q8_0_linear"
-                                                        | "cuda_backend::ggml_q5_0_linear"
-                                                        | "cuda_backend::ggml_q5_1_linear"
-                                                        | "cuda_backend::ggml_q4k_linear"
-                                                        | "cuda_backend::ggml_q5k_linear"
-                                                        | "cuda_backend::ggml_q6k_linear"
-                                                ) && matches!(
+                                                is_cuda_ggml_linear_kernel(ck) && matches!(
                                                     &cn.op,
                                                     OpKind::Linear { in_features, .. }
                                                     if *in_features == hidden_dim

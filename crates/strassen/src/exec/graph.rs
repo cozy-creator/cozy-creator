@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use cozytensors::GgmlQuant;
 use serde::{Deserialize, Serialize};
 
 use crate::exec::expert_slots::{ExpertLayer, ExpertSlots, SlotLayers};
@@ -343,18 +344,24 @@ impl WeightEncoding {
         matches!(self, Self::Bf16 | Self::F16 | Self::F32)
     }
 
-    /// Native GGML block-quantized encoding (`Q8_0`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, or `Q6_K`).
+    /// The ggml encoding this is: `GgmlQuant` knows its blocks.
+    #[inline]
+    pub const fn ggml(self) -> Option<GgmlQuant> {
+        Some(match self {
+            Self::GgmlQ8_0 => GgmlQuant::Q8_0,
+            Self::GgmlQ5_0 => GgmlQuant::Q5_0,
+            Self::GgmlQ5_1 => GgmlQuant::Q5_1,
+            Self::GgmlQ4K => GgmlQuant::Q4K,
+            Self::GgmlQ5K => GgmlQuant::Q5K,
+            Self::GgmlQ6K => GgmlQuant::Q6K,
+            Self::Bf16 | Self::F16 | Self::F32 | Self::Int8 | Self::Fp8 | Self::NvFp4 => return None,
+        })
+    }
+
+    /// Whether this is one of ggml's encodings.
     #[inline]
     pub const fn is_ggml(self) -> bool {
-        matches!(
-            self,
-            Self::GgmlQ8_0
-                | Self::GgmlQ5_0
-                | Self::GgmlQ5_1
-                | Self::GgmlQ4K
-                | Self::GgmlQ5K
-                | Self::GgmlQ6K
-        )
+        self.ggml().is_some()
     }
 
     /// Device layout of a quantized `[n, k]` linear weight, the `cozytensors` parts its GEMM reads:
@@ -402,12 +409,10 @@ impl WeightEncoding {
             Self::F32 => numel.checked_mul(4),
             Self::Bf16 | Self::F16 => numel.checked_mul(2),
             Self::Int8 | Self::Fp8 | Self::NvFp4 => self.quant_layout(shape).map(|l| l.bytes),
-            Self::GgmlQ8_0 => numel.div_ceil(32).checked_mul(34),
-            Self::GgmlQ5_0 => numel.div_ceil(32).checked_mul(22),
-            Self::GgmlQ5_1 => numel.div_ceil(32).checked_mul(24),
-            Self::GgmlQ4K => numel.div_ceil(256).checked_mul(144),
-            Self::GgmlQ5K => numel.div_ceil(256).checked_mul(176),
-            Self::GgmlQ6K => numel.div_ceil(256).checked_mul(210),
+            _ => {
+                let quant = self.ggml()?;
+                numel.div_ceil(quant.block_size()).checked_mul(quant.struct_bytes())
+            }
         }
     }
 }
@@ -462,6 +467,19 @@ pub fn staged_weights_bytes(weights: &[WeightRef]) -> Option<u64> {
         }
     }
     Some(cursor)
+}
+
+impl From<GgmlQuant> for WeightEncoding {
+    fn from(quant: GgmlQuant) -> Self {
+        match quant {
+            GgmlQuant::Q8_0 => Self::GgmlQ8_0,
+            GgmlQuant::Q5_0 => Self::GgmlQ5_0,
+            GgmlQuant::Q5_1 => Self::GgmlQ5_1,
+            GgmlQuant::Q4K => Self::GgmlQ4K,
+            GgmlQuant::Q5K => Self::GgmlQ5K,
+            GgmlQuant::Q6K => Self::GgmlQ6K,
+        }
+    }
 }
 
 impl fmt::Display for WeightEncoding {
@@ -915,21 +933,11 @@ impl PrecisionReq {
             WeightEncoding::Int8 => OperandQuantMask::FULL.union(OperandQuantMask::INT8),
             WeightEncoding::Fp8 => OperandQuantMask::FULL.union(OperandQuantMask::FP8),
             WeightEncoding::NvFp4 => OperandQuantMask::FULL.union(OperandQuantMask::NVFP4),
-            WeightEncoding::GgmlQ8_0
-            | WeightEncoding::GgmlQ5_0
-            | WeightEncoding::GgmlQ5_1
-            | WeightEncoding::GgmlQ4K
-            | WeightEncoding::GgmlQ5K
-            | WeightEncoding::GgmlQ6K => OperandQuantMask::FULL.union(OperandQuantMask::INT8),
+            _ => OperandQuantMask::FULL.union(OperandQuantMask::INT8),
         };
         let allowed_accumulation = match encoding {
-            WeightEncoding::Int8
-            | WeightEncoding::GgmlQ8_0
-            | WeightEncoding::GgmlQ5_0
-            | WeightEncoding::GgmlQ5_1
-            | WeightEncoding::GgmlQ4K
-            | WeightEncoding::GgmlQ5K
-            | WeightEncoding::GgmlQ6K => AccumulationMask::F32_OR_I32,
+            WeightEncoding::Int8 => AccumulationMask::F32_OR_I32,
+            ggml if ggml.is_ggml() => AccumulationMask::F32_OR_I32,
             _ => AccumulationMask::F32,
         };
         Self {

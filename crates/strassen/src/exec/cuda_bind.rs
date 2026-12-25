@@ -11,6 +11,7 @@ use crate::exec::graph::{
     AttentionMask, DType, ElementwiseOp, GateMode, Layout, NormKind, OpGraph, OpKind, OpNode,
     OpTag, TensorDesc, ValId, WeightEncoding, WeightRef,
 };
+use crate::exec::kernels::ggml_kernel;
 use crate::exec::planner::{CompiledPlan, ScheduleOp};
 use crate::exec::ulysses::{UlyssesRankConfig, UlyssesShardPlan};
 
@@ -27,6 +28,9 @@ const ANY: &[DType] = &[];
 /// backend implements (`strassen_kernels_abi.h` names, cuBLASLt, or `cuda_backend::` lowerings). Every other
 /// id (block-sparse attention) is refused.
 fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType])> {
+    if let Some((_, op)) = ggml_kernel(kernel_id) {
+        return Some((op, if op == OpTag::Embedding { ANY } else { DENSE }));
+    }
     Some(match kernel_id {
         "rms_norm_bf16" => (OpTag::RmsNorm, BF16),
         "rms_norm_f16" => (OpTag::RmsNorm, FP16),
@@ -41,12 +45,6 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cublaslt_matmul_f32" => (OpTag::Linear, F32),
         "cublaslt_matmul_fp8" => (OpTag::Linear, BF16),
         "gemm_int8_mma" | "gemm_fp8_tma" | "gemm_nvfp4" => (OpTag::Linear, BF16),
-        "cuda_backend::ggml_q8_0_linear"
-        | "cuda_backend::ggml_q5_0_linear"
-        | "cuda_backend::ggml_q5_1_linear"
-        | "cuda_backend::ggml_q4k_linear"
-        | "cuda_backend::ggml_q5k_linear"
-        | "cuda_backend::ggml_q6k_linear" => (OpTag::Linear, DENSE),
         "cuda_backend::modulate" => (OpTag::Modulate, DENSE),
         "cuda_backend::modulate_linear" => (OpTag::ModulateLinear, DENSE),
         "cuda_backend::modulate_linear_int8" => (OpTag::ModulateLinear, BF16),
@@ -76,20 +74,8 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::scale_by" => (OpTag::ScaleBy, DENSE),
         "cuda_backend::shard_sequence" => (OpTag::ShardSequence, ANY),
         "cuda_backend::gather_sequence" => (OpTag::GatherSequence, ANY),
-        "cuda_backend::moe"
-        | "cuda_backend::ggml_q8_0_moe"
-        | "cuda_backend::ggml_q5_0_moe"
-        | "cuda_backend::ggml_q5_1_moe"
-        | "cuda_backend::ggml_q4k_moe"
-        | "cuda_backend::ggml_q5k_moe"
-        | "cuda_backend::ggml_q6k_moe" => (OpTag::Moe, DENSE),
-        "cuda_backend::embedding"
-        | "cuda_backend::ggml_q8_0_embedding"
-        | "cuda_backend::ggml_q5_0_embedding"
-        | "cuda_backend::ggml_q5_1_embedding"
-        | "cuda_backend::ggml_q4k_embedding"
-        | "cuda_backend::ggml_q5k_embedding"
-        | "cuda_backend::ggml_q6k_embedding" => (OpTag::Embedding, ANY),
+        "cuda_backend::moe" => (OpTag::Moe, DENSE),
+        "cuda_backend::embedding" => (OpTag::Embedding, ANY),
         "cuda_backend::gather_rows" => (OpTag::GatherRows, ANY),
         "cuda_backend::argmax" => (OpTag::Argmax, DENSE),
         "cuda_backend::rope_pos" => (OpTag::RopePos, DENSE),
@@ -392,32 +378,7 @@ fn check_weight_any_dense(w: &WeightRef, elements: usize) -> Result<(), String> 
     })
 }
 
-/// The GGML block-quantized weight encoding a GGML linear/embedding/moe kernel reads.
-fn ggml_kernel_encoding(kernel_id: &str) -> Option<WeightEncoding> {
-    match kernel_id {
-        "cuda_backend::ggml_q8_0_linear"
-        | "cuda_backend::ggml_q8_0_embedding"
-        | "cuda_backend::ggml_q8_0_moe" => Some(WeightEncoding::GgmlQ8_0),
-        "cuda_backend::ggml_q5_0_linear"
-        | "cuda_backend::ggml_q5_0_embedding"
-        | "cuda_backend::ggml_q5_0_moe" => Some(WeightEncoding::GgmlQ5_0),
-        "cuda_backend::ggml_q5_1_linear"
-        | "cuda_backend::ggml_q5_1_embedding"
-        | "cuda_backend::ggml_q5_1_moe" => Some(WeightEncoding::GgmlQ5_1),
-        "cuda_backend::ggml_q4k_linear"
-        | "cuda_backend::ggml_q4k_embedding"
-        | "cuda_backend::ggml_q4k_moe" => Some(WeightEncoding::GgmlQ4K),
-        "cuda_backend::ggml_q5k_linear"
-        | "cuda_backend::ggml_q5k_embedding"
-        | "cuda_backend::ggml_q5k_moe" => Some(WeightEncoding::GgmlQ5K),
-        "cuda_backend::ggml_q6k_linear"
-        | "cuda_backend::ggml_q6k_embedding"
-        | "cuda_backend::ggml_q6k_moe" => Some(WeightEncoding::GgmlQ6K),
-        _ => None,
-    }
-}
-
-/// Validate a GGML block-quantized `[rows_w, cols_w]` weight tensor (`Q8_0`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`).
+/// Validate a GGML block-quantized `[rows_w, cols_w]` weight tensor.
 fn check_ggml_weight(
     kernel_id: &str,
     enc: WeightEncoding,
@@ -434,11 +395,7 @@ fn check_ggml_weight(
     ensure(rows_w > 0 && cols_w > 0, || {
         format!("{kernel_id} requires non-zero weight shape, got [{rows_w}, {cols_w}]")
     })?;
-    let block = match enc {
-        WeightEncoding::GgmlQ8_0 | WeightEncoding::GgmlQ5_0 | WeightEncoding::GgmlQ5_1 => 32usize,
-        WeightEncoding::GgmlQ4K | WeightEncoding::GgmlQ5K | WeightEncoding::GgmlQ6K => 256usize,
-        other => return Err(format!("{kernel_id} unexpected GGML encoding {other}")),
-    };
+    let block = enc.ggml().ok_or_else(|| format!("{kernel_id} unexpected GGML encoding {enc}"))?.block_size() as usize;
     ensure(cols_w.is_multiple_of(block), || {
         format!("{kernel_id} requires inner dim a multiple of {block}, got {cols_w}")
     })?;
@@ -775,7 +732,7 @@ fn check_operands(
                     )
                 },
             )?;
-            if let Some(enc) = ggml_kernel_encoding(kernel_id) {
+            if let Some((enc, _)) = ggml_kernel(kernel_id) {
                 ensure(rows > 0, || format!("{kernel_id} requires rows > 0"))?;
                 check_ggml_weight(kernel_id, enc, weight, *out_features, *in_features)?;
                 ensure(has_workspace, || {
@@ -2260,7 +2217,7 @@ fn check_operands(
                     outs[0].dtype
                 )
             })?;
-            if let Some(enc) = ggml_kernel_encoding(kernel_id) {
+            if let Some((enc, _)) = ggml_kernel(kernel_id) {
                 check_ggml_weight(kernel_id, enc, weight, *vocab_size, *embed_dim)?;
                 ensure(
                     outs[0].dtype == DType::F32 || ins[0].numel().ok() == Some(0) || has_workspace,

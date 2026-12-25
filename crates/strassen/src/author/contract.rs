@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cozytensors::format::decode::{PartMetadata, check_metadata};
-use cozytensors::{ExecLayout, GgmlQuant};
+use cozytensors::ExecLayout;
 use serde::{Deserialize, Serialize};
 use tensorfs::format::{Body, Dtype as CozyDtype, Header, Tensor};
 
@@ -382,12 +382,7 @@ fn validate_tensor_encoding(tensor: &Tensor) -> Result<Enc, String> {
             ExecLayout::Fp8Rowwise | ExecLayout::Fp8Tensorwise => Ok(Enc::Fp8),
             ExecLayout::Int8ConvRot | ExecLayout::W4a8ConvRot => Ok(Enc::Int8),
             ExecLayout::Nvfp4 | ExecLayout::SvdqNvfp4 => Ok(Enc::NvFp4),
-            ExecLayout::Ggml(GgmlQuant::Q8_0) => Ok(Enc::GgmlQ8_0),
-            ExecLayout::Ggml(GgmlQuant::Q5_0) => Ok(Enc::GgmlQ5_0),
-            ExecLayout::Ggml(GgmlQuant::Q5_1) => Ok(Enc::GgmlQ5_1),
-            ExecLayout::Ggml(GgmlQuant::Q4K) => Ok(Enc::GgmlQ4K),
-            ExecLayout::Ggml(GgmlQuant::Q5K) => Ok(Enc::GgmlQ5K),
-            ExecLayout::Ggml(GgmlQuant::Q6K) => Ok(Enc::GgmlQ6K),
+            ExecLayout::Ggml(quant) => Ok(quant.into()),
             ExecLayout::Plain(_) => Err("unexpected plain layout".into()),
         },
     }
