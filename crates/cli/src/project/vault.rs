@@ -705,6 +705,9 @@ async fn sync_cmd(
         output::warn(&format!("{what} If something that mentions one of them should use the other, change it there."));
     }
     for line in copy_differs(&result.machine, result.keys) { output::warn(&line); }
+    if result.replaced {
+        output::warn(&format!("The copy on {} isn't the one of your last sync: it was lost, or an older one was put back. Cozy sent again what was missing there. Edits from your other computers may be missing there until each of them syncs once more.", result.machine));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
