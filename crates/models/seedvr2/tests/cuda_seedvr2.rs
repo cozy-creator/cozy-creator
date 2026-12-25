@@ -207,9 +207,7 @@ fn cuda_real_checkpoint_seedvr2_qual() {
         let hints_run = pkg
             .prepare_invocation(&qcfg.entrypoint, payload.clone(), &meta, Some(&staged))
             .expect("prepare_invocation");
-        let mut harness = LocalRunHarness::new()
-            .with_engine(Arc::clone(&engine))
-            .with_staged_inputs(staged.clone());
+        let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
         let mut env = harness.env();
         let t0 = Instant::now();
         let outcome = host
