@@ -2430,8 +2430,9 @@ impl Machines {
 
     /// Its frame as it answers now, each ask at most the machine client's bound (xs-199). One connected that doesn't answer is said not
     /// to (its reason on the board) and asked again in the background (`unanswered`); meanwhile this answers at once, never waiting on it.
+    /// Nor on one no connection reaches, which `follow_status` keeps trying: switched off, it cost every quote 5 s (cr-571).
     pub(crate) async fn status_read(self: &Arc<Self>, name: &str, link: &Link) -> Result<v1::StatusFrame, String> {
-        if let Some((why, _)) = self.not_answering(name) {
+        if let Some(why) = self.not_answering(name).map(|(why, _)| why).or_else(|| self.cut_off(name)) {
             return Err(why);
         }
         match link.status().await {
@@ -2448,6 +2449,15 @@ impl Machines {
                 Err(self.not_answering(name).map_or_else(|| e.to_string(), |(why, _)| why))
             }
         }
+    }
+
+    /// Why no connection to `name` could be made, while `follow_status` tries again (at most 10 s after the last try). Never `local`:
+    /// asking it costs nothing, and it may have just started.
+    fn cut_off(&self, name: &str) -> Option<String> {
+        if name == "local" || !lock(&self.watching).get(name).is_some_and(|(_, _, task)| !task.is_finished()) {
+            return None;
+        }
+        lock(&self.seen).get(name).filter(|seen| !seen.streaming).and_then(|seen| seen.unreachable.clone())
     }
 
     /// Why `name` isn't answering its frame, and whether it answered none of its attempts (no job waits for it); none while it answers.
@@ -4093,6 +4103,62 @@ mod tests {
         // Queued / non-active runs never inherit stale live or queue indices.
         assert!(resolve_live_run_gpus("run-q", "queued", vec![0], &queue).is_empty());
         assert!(resolve_live_run_gpus("run-wait", "running", vec![], &queue).is_empty());
+    }
+
+    /// A machine that's switched off costs a quote nothing once that is known, and is a candidate again when it answers (cr-571).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_quote_doesnt_wait_for_a_machine_thats_switched_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(&dir.path().join("cozy"));
+        home.open().unwrap();
+        std::fs::create_dir_all(home.calcifer()).unwrap();
+        std::fs::create_dir_all(home.links_dir()).unwrap();
+        let key = home.link_key(&[1u8; 32]);
+        std::fs::write(&key, MlDsa65Keypair::from_seed(&[51u8; 32]).unwrap().to_pkcs8_pem().unwrap().as_bytes()).unwrap();
+        let calcifer = Calcifer::open(&home.calcifer()).unwrap();
+        let config = config::Config { hub_url: config::Origin::parse("http://127.0.0.1:9").unwrap(), ..Default::default() };
+        let machines = Machines::start(calcifer.clone(), home, dir.path(), &config);
+        let api = crate::api::Api::new(calcifer.clone(), machines.clone(), "quote-test");
+        // Its port refuses the first connection, so it's known at once; then it takes them and says nothing, as an address without a
+        // computer behind it does.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let address = format!("127.0.0.1:{port}");
+        let row = MachineRow {
+            name: "box".into(),
+            kind: MachineKind::Peer,
+            trust: crate::store::Trust::Peer,
+            hub: String::new(),
+            rental_id: None,
+            endpoint: Some(Endpoint {
+                worker_id: api::ids::Digest::from_bytes([1u8; 32]).to_string(),
+                address: address.clone(),
+                addresses: vec![address.clone()],
+                pin: [1u8; 32],
+            }),
+            key,
+            state: MachineState::Ready,
+            served: true,
+            reason: None,
+            tier: Some(api::machine::PeerTier::Compute),
+        };
+        calcifer.put_machine(&row).unwrap();
+        machines.watch(&row);
+        while lock(&machines.seen).get("box").is_none_or(|seen| seen.unreachable.is_none()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _silent = std::net::TcpListener::bind(&address).unwrap();
+
+        let on = [On::Machine("box".into())];
+        let mut waited = vec![];
+        for _ in 0..3 {
+            let asked = std::time::Instant::now();
+            assert!(crate::placement::pictures(&api, &on, false, 0).await[0].is_err());
+            waited.push(asked.elapsed());
+        }
+        assert!(waited.iter().all(|waited| *waited < Duration::from_secs(1)), "quotes waited for a machine that's off: {waited:?}");
+
+        machines.observe("box", frame_with_runs(v1::NodePhase::Ready, &[]));
+        assert!(crate::placement::pictures(&api, &on, false, 0).await[0].is_ok(), "it answers, so it's a candidate again");
     }
 }
 
