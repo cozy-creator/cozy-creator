@@ -2304,7 +2304,9 @@ impl Folder {
     pub(super) fn settled(&self) -> Result<(), Error> {
         crate::store::blocking(|| {
             let Some(commit) = self.shared.durable.owes() else { return Ok(()) };
-            self.flush_turn(self.writer_turn()?, commit).map_err(|why| disk_failed(&why))
+            let mut turn = self.writer_turn()?;
+            self.writer(&mut turn)?;
+            self.flush_turn(turn, commit).map_err(|why| disk_failed(&why))
         })
     }
 
