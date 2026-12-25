@@ -609,6 +609,10 @@ impl Machine {
         let body = VaultUnlockRequest {
             key_b64: STANDARD.encode(key.as_bytes()),
         };
+        // Recorded before it's sent.
+        if let Some(RemoteProjectScope::Unlocked(binder)) = &self.project_scope {
+            crate::project::vault::note_remote_scope_used(binder, self.pin, &scope_id);
+        }
         let first = self.answer(
             self.request(Method::POST, path::VAULT_SCOPE_UNLOCK, &[&scope_id])
                 .json(&body),
@@ -625,9 +629,6 @@ impl Machine {
             other => {
                 other?;
             }
-        }
-        if let Some(RemoteProjectScope::Unlocked(binder)) = &self.project_scope {
-            crate::project::vault::note_remote_scope_used(binder, self.pin, &scope_id);
         }
         Ok(true)
     }

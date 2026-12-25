@@ -2947,7 +2947,7 @@ pub(crate) mod tests {
         pub(crate) calls: Calls,
         /// Whether the Hub has it as this account's.
         pub(crate) ours: Arc<AtomicBool>,
-        /// The machine takes calls and answers none.
+        /// The machine takes calls and answers none, as it never answers an unlock.
         pub(crate) silent: Arc<AtomicBool>,
         serving: [tokio::task::AbortHandle; 2],
     }
@@ -2988,6 +2988,12 @@ pub(crate) mod tests {
                     }
                     if let Err(why) = signed {
                         return refuse(StatusCode::UNAUTHORIZED, "credential", "capability_invalid", why.to_string());
+                    }
+                    if path.ends_with("/unlock") {
+                        return std::future::pending().await;
+                    }
+                    if method == Method::GET && path == "/v1/runs" {
+                        return refuse(StatusCode::LOCKED, "conflict", "vault_locked", "it isn't open here".into());
                     }
                     if method == Method::POST && path.ends_with("/lock") {
                         return Json(serde_json::json!({"scope": "", "locked": true})).into_response();
@@ -3065,7 +3071,7 @@ pub(crate) mod tests {
             *lock(&self.lease) = vec![key.to_owned()];
         }
 
-        async fn soon(&self, what: &str, done: impl Fn() -> bool) {
+        pub(crate) async fn soon(&self, what: &str, done: impl Fn() -> bool) {
             let done = async { while !done() { tokio::time::sleep(Duration::from_millis(20)).await } };
             tokio::time::timeout(Duration::from_secs(30), done).await.unwrap_or_else(|_| {
                 let calls: Vec<_> = lock(&self.calls).iter().map(|(call, signer)| (call.clone(), signer.as_ref().map(|key| key[..8].to_owned()))).collect();

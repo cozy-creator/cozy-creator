@@ -2206,16 +2206,17 @@ impl Machines {
             }
         };
         rows.retain(|row| row.hub == hub.as_str() && !self.ordered_here(row));
-        let mut open: BTreeSet<(String, String)> = crate::project::vault::remote_scopes(self).into_iter().collect();
-        for (name, scopes) in lock(&self.owed_scope_locks).iter() {
-            open.extend(scopes.iter().map(|scope| (name.clone(), scope.clone())));
-        }
         let mut last = HashMap::new();
         for row in &rows {
             last.insert(row.name.as_str(), self.calcifer.cut_link(&row.name));
             if let Some((_, _, task)) = lock(&self.watching).remove(&row.name) {
                 task.abort();
             }
+        }
+        // Read after the cut.
+        let mut open: BTreeSet<(String, String)> = crate::project::vault::remote_scopes(self).into_iter().collect();
+        for (name, scopes) in lock(&self.owed_scope_locks).iter() {
+            open.extend(scopes.iter().map(|scope| (name.clone(), scope.clone())));
         }
         let targets = open.into_iter().filter_map(|(name, scope)| {
             let link = last.get(name.as_str())?.clone();

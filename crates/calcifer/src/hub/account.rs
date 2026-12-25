@@ -238,7 +238,7 @@ pub(super) async fn prove(
         match pending.enrollment.finish(&anonymous, &code).await {
             Ok((key, bearer)) => {
                 api.codes.answered(pending);
-                return Ok(Json(finished(&api, &hub, purpose, key, bearer).await?));
+                return to_its_end(async move { finished(&api, &hub, purpose, key, bearer).await }).await;
             }
             Err(e) if wrong_code(&e) => {}
             Err(e) => return Err(stepped(&api, &id, pending, &code, e)),
@@ -269,7 +269,7 @@ pub(super) async fn step(
     match pending.enrollment.finish(&anonymous, &code).await {
         Ok((key, bearer)) => {
             api.codes.answered(&pending);
-            Ok(Json(finished(&api, &pending.hub, pending.purpose, key, bearer).await?))
+            to_its_end(async move { finished(&api, &pending.hub, pending.purpose, key, bearer).await }).await
         }
         Err(e) => Err(stepped(&api, &id, &pending, &code, e)),
     }
@@ -333,8 +333,11 @@ pub(super) async fn install(
     if key.hub.trim_end_matches('/') != hub.as_str().trim_end_matches('/') {
         return Err(refuse(Kind::Usage, "key_other_hub", format!("That key is for {}, not {hub}.", key.hub)));
     }
-    keep(&api, &hub, &key, None).await?;
-    Ok(Json(enrolled(&api, &hub).await?))
+    to_its_end(async move {
+        keep(&api, &hub, &key, None).await?;
+        enrolled(&api, &hub).await
+    })
+    .await
 }
 
 /// `DELETE /v1/account`: this computer's key, erased here, and revoked at the Hub when this
@@ -344,7 +347,12 @@ pub(super) async fn sign_out(
     query: Result<Query<At>, QueryRejection>,
 ) -> Result<Json<SignedOut>, Refusal> {
     let hub = origin(&api, query?.0.hub.as_deref())?;
-    Ok(Json(erase(&api, &hub, false).await?))
+    to_its_end(async move { erase(&api, &hub, false).await }).await
+}
+
+/// Signing in or out, once begun, goes on to its end when its caller leaves.
+async fn to_its_end<T: Send + 'static>(work: impl Future<Output = Result<T, Refusal>> + Send + 'static) -> Result<Json<T>, Refusal> {
+    tokio::spawn(work).await.map_err(|e| Refusal(Error::internal("account_task", e.to_string())))?.map(Json)
 }
 
 /// Erases this computer's key, whatever the Hub answers. A key this computer enrolled is revoked at
@@ -640,6 +648,43 @@ mod tests {
             assert!(lock < at("revoked"), "{calls:?}");
             assert_eq!(calls[lock].1.as_ref(), Some(&key));
             rental.silent.store(false, Ordering::Release);
+        }
+
+        // An unlock is under way, and its caller leaves while the rental is asked: signing out still revokes the key, and signing in follows the rentals again.
+        let sent = |what: &str, signer: Option<&String>| rental.calls.lock().unwrap().iter().any(|(call, by)| call == what && by.as_ref() == signer);
+        for signs_in in [false, true] {
+            let old = rental.sign_in(api.machines.hubs.home());
+            rental.admit(&old);
+            api.machines.account_signed_in(&hub).await;
+            assert!(api.calcifer.link("ryuk").unwrap().unwrap().status().await.is_ok());
+            rental.calls.lock().unwrap().clear();
+            let scoped = api.calcifer.link("ryuk").unwrap().unwrap().with_project_scope(worker_scope_for_project(&vault.root));
+            let opening = tokio::spawn(async move { scoped.runs(u64::MAX, 1).await.map(|_| ()) });
+            let unlock = || rental.calls.lock().unwrap().iter().find(|(call, _)| call.ends_with("/unlock")).map(|(call, _)| call.clone());
+            rental.soon("no unlock was sent", || unlock().is_some()).await;
+            let lock = unlock().unwrap().replace("/unlock", "/lock");
+            rental.silent.store(true, Ordering::Release);
+
+            let new = sample_mldsa65_device_key(&hub, "dk_new");
+            let body = json!({"hub": hub.as_str(), "key": String::from_utf8(new.document()).unwrap()}).to_string();
+            let (state, at) = (State(api.clone()), At { hub: Some(hub.to_string()) });
+            let caller = match signs_in {
+                true => tokio::spawn(async move { install(state, Ok(body.into())).await.map(|_| ()) }),
+                false => tokio::spawn(async move { sign_out(state, Ok(Query(at))).await.map(|_| ()) }),
+            };
+            rental.soon("it didn't begin", || DeviceKey::load(&hub.device_key(api.machines.hubs.home())).ok().is_none_or(|key| key.public_key() != old)).await;
+            rental.soon("what an unlock under way opened isn't locked", || sent(&lock, Some(&old))).await;
+            caller.abort();
+            assert!(caller.await.err().is_some_and(|e| e.is_cancelled()), "it was done before its caller left");
+            if signs_in {
+                rental.admit(&new.public_key());
+            }
+            rental.silent.store(false, Ordering::Release);
+            assert!(opening.await.unwrap().is_err());
+            match signs_in {
+                true => rental.soon("the rental isn't followed again", || sent("GET /v1/status", Some(&new.public_key()))).await,
+                false => rental.soon("the key wasn't revoked", || sent("revoked", None) && !hub.bearer(api.machines.hubs.home()).exists()).await,
+            }
         }
         api.machines.close();
     }
