@@ -1484,7 +1484,10 @@ mod pdd_compose_tests {
             says("local/mine"),
             "local/mine was imported by an earlier version of Cozy. Import it again, then run this again: cozy model install hf://org/base@0123 local/mine"
         );
-        assert_eq!(says("org/base"), "org/base is still being converted on the Hub, and this works once that's done.");
+        assert_eq!(
+            says("org/base"),
+            "This copy of org/base is from before its conversion on the Hub. Choose org/base again, by its name. If you read this again then, it's still being converted, and this works once that's done."
+        );
     }
 
     #[test]

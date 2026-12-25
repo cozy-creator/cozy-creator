@@ -2538,7 +2538,9 @@ fn make_source(
 /// Hub model is converted there.
 pub(crate) fn outdated(store: &Store, header: &ObjectRef, model: &str) -> String {
     let Some(name) = model.strip_prefix("local/").or(Some(model).filter(|m| m.is_empty())) else {
-        return format!("{model} is still being converted on the Hub, and this works once that's done.");
+        // A project can hold a checkpoint from before its model was converted.
+        return format!("This copy of {model} is from before its conversion on the Hub. Choose {model} again, by its name. If you \
+            read this again then, it's still being converted, and this works once that's done.");
     };
     let read = store.read(header).ok().and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).ok());
     let noun = if read.as_ref().and_then(tensorfs_tools::family::Facts::of).is_some_and(|facts| facts.lora) { "lora" } else { "model" };
