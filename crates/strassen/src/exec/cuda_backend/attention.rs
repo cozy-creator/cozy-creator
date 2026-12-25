@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(feature = "cuda")]
-use crate::cuda_ffi::{CuDevicePtr, GgmlFattnVecLaunch, StrassenGgmlFattnRowsDesc, StreamHandle};
+use crate::cuda_ffi::{CuDevicePtr, GgmlFattnVecLaunch, GgmlFattnVecWorkspace, StrassenGgmlFattnRowsDesc, StreamHandle};
 use crate::engine::Engine;
 #[cfg(feature = "cuda")]
 use crate::engine::CudaEngineInner;
@@ -207,14 +207,19 @@ impl RowsAttention {
     /// For the queries and the result in F32, and what the kernel needs.
     pub(super) fn workspace_bytes(&self, cuda: &CudaEngineInner) -> crate::Result<usize> {
         let kernel = if self.tokens_a_list == 1 {
-            cuda.ops()
-                .ggml_fattn_vec_workspace_bytes(&self.one_token(RowsAt::default()))?
-                .workspace_bytes
+            self.one_token_workspace(cuda)?.workspace_bytes
         } else {
             cuda.ops()
                 .ggml_fattn_rows_workspace_bytes(&self.eight_tokens(RowsAt::default()))?
         };
         Ok(2 * self.query_bytes() + kernel)
+    }
+
+    /// The plan and the run ask this same question, so they get the same number of blocks. The kernel depends on whether there
+    /// are lists, not on where they lie.
+    fn one_token_workspace(&self, cuda: &CudaEngineInner) -> crate::Result<GgmlFattnVecWorkspace> {
+        let any = RowsAt { lists: 256, ..RowsAt::default() };
+        cuda.ops().ggml_fattn_vec_workspace_bytes(&self.one_token(any))
     }
 
     pub(super) fn run(
@@ -233,10 +238,7 @@ impl RowsAttention {
         let in_f32 = RowsAt { q, out, ..at };
         if self.tokens_a_list == 1 {
             let mut launch = self.one_token(in_f32);
-            launch.parallel_blocks = cuda
-                .ops()
-                .ggml_fattn_vec_workspace_bytes(&launch)?
-                .parallel_blocks;
+            launch.parallel_blocks = self.one_token_workspace(cuda)?.parallel_blocks;
             launch.workspace = Some(own);
             launch.workspace_bytes = left;
             cuda.ops().ggml_fattn_vec(&launch, stream)?;
