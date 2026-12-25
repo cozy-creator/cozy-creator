@@ -254,8 +254,10 @@ struct Binary {
     version: String,
     /// The binary to put at the launch path; None when `cozy update` already renamed it there.
     staged: Option<PathBuf>,
-    /// A dev build the caller staged, not a release.
+    /// A dev build, not a release.
     dev: bool,
+    /// The caller staged it: this machine's next start doesn't replace it with the RC's build.
+    by_hand: bool,
 }
 
 /// In the engine directory while a committed dev binary runs.
@@ -1493,7 +1495,7 @@ impl Updates {
             status: self.state.lock().unwrap().status.clone().unwrap_or_default(),
             binary: binary.as_ref().map(|b| b.launch.clone()),
             dev: binary.as_ref().is_some_and(|b| b.dev),
-            manual_engine: binary.as_ref().is_some_and(|b| b.dev),
+            manual_engine: binary.as_ref().is_some_and(|b| b.by_hand),
             manual_strassen: explicit_strassen_sha256.is_some(),
             strassen: strassen_backups.clone(),
         };
@@ -1651,7 +1653,7 @@ impl Updates {
         if let Some(named) = request.cozy.as_ref().filter(|named| **named != version) {
             return Err(coded("binary_mismatch", format!("{} is cozy {version}, not {named}", launch.path.display())));
         }
-        Ok(Some(Binary { launch: launch.path.clone(), version, staged: None, dev: false }))
+        Ok(Some(Binary { launch: launch.path.clone(), version, staged: None, dev: false, by_hand: false }))
     }
 
     /// That the launch path, holding a binary `cozy update` did not place, has a binary to roll
@@ -1712,7 +1714,7 @@ impl Updates {
             let placed = super::binary::version(&launch.path).ok();
             let release = choice.file.is_empty() && choice.url.is_empty();
             if let Some(version) = placed.filter(|placed| release && *placed == choice.version) {
-                return Ok(Binary { launch: launch.path.clone(), version, staged: None, dev: false });
+                return Ok(Binary { launch: launch.path.clone(), version, staged: None, dev: false, by_hand: false });
             }
         }
         self.set(|s| s.enter("preparing"))?;
@@ -1727,7 +1729,9 @@ impl Updates {
         if let Some(named) = named.filter(|named| **named != version) {
             return Err(coded("binary_mismatch", format!("the binary is cozy {version}, not {named}")));
         }
-        Ok(Binary { launch: launch.path.clone(), version, staged: Some(staged), dev: choice.version.is_empty() })
+        let by_hand = choice.version.is_empty();
+        let dev = by_hand || ::api::prerelease::dev(&version);
+        Ok(Binary { launch: launch.path.clone(), version, staged: Some(staged), dev, by_hand })
     }
 
     /// Whether this machine runs a dev binary: one a committed dev update activated.
@@ -1808,7 +1812,13 @@ impl Updates {
         if choice.version.is_empty() {
             return Err(invalid("an update member names a staged file or a version"));
         }
-        let machine = self.machine.as_ref().ok_or_else(|| invalid("This machine is not configured to download software releases."))?;
+        let unconfigured = || invalid("This machine is not configured to download software releases.");
+        if distribution == "cozy" && ::api::prerelease::dev(&choice.version) {
+            let runtime = &self.sidecar_context.get().ok_or_else(unconfigured)?.runtime;
+            return super::rc_autoupdate::candidate(&choice.version, &self.paths.update("downloads"), runtime)
+                .map_err(|e| io::Error::other(Coded { code: e.code, message: e.message }));
+        }
+        let machine = self.machine.as_ref().ok_or_else(unconfigured)?;
         let stop = self.stop.lock().unwrap().clone();
         let downloads = self.paths.update("downloads");
         match distribution {

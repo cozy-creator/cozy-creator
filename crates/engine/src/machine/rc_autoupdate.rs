@@ -817,16 +817,8 @@ fn sync_cozy_on_boot(
         paths,
         updates,
         transport,
-        |rc, sums, bundles_url, bundles_text| {
-            ::api::prerelease::verify_rc_sums(rc, sums, bundles_url, bundles_text)
-                .map(|v| v.signer)
-                .map_err(api_verify_error)
-        },
-        |rc, build, bundles_url, bundles_text| {
-            ::api::prerelease::verify_rc_build(rc, build, bundles_url, bundles_text)
-                .map(|v| v.signer)
-                .map_err(api_verify_error)
-        },
+        sums_signer,
+        build_signer,
         super::binary::check,
         |staged_cozy, candidate_version| {
             let _lock = super::local_sidecars::acquire_sidecars_lock(home).map_err(|e| {
@@ -847,6 +839,118 @@ fn sync_cozy_on_boot(
             )
         },
     )
+}
+
+/// The RC's `SHA256SUMS`, signed by its workflow.
+fn signed_sums(
+    base_url: &str,
+    rc_minor: &str,
+    transport: &dyn Transport,
+    verify_sums: impl Fn(&str, &str, &str, &str) -> Result<String, AutoUpdateError>,
+) -> Result<::api::prerelease::ResolvedRcSums, AutoUpdateError> {
+    ::api::prerelease::resolve_rc_sums_with(
+        base_url,
+        rc_minor,
+        |url| transport.get_text(url),
+        verify_sums,
+        |base| {
+            AutoUpdateError::new(
+                "manifest_missing",
+                format!(
+                    "{base}/{} (and {}) returned 404",
+                    ::api::prerelease::RC_SUMS,
+                    ::api::prerelease::RC_SUMS_OLD
+                ),
+            )
+        },
+        |base| {
+            AutoUpdateError::new(
+                "unattested",
+                format!(
+                    "missing Sigstore bundle for RC SHA256SUMS: {base}/{} (and {}) returned 404",
+                    ::api::prerelease::RC_SUMS_BUNDLES,
+                    ::api::prerelease::RC_SUMS_BUNDLES_OLD
+                ),
+            )
+        },
+    )
+}
+
+/// `build` in `dir`, held to its own signature, its sha256 and the version it says it is.
+fn fetch_build(
+    base_url: &str,
+    rc_minor: &str,
+    build: &::api::prerelease::Build,
+    dir: &Path,
+    transport: &dyn Transport,
+    verify_build: impl Fn(&str, &::api::prerelease::Build, &str, &str) -> Result<String, AutoUpdateError>,
+    check_cozy: impl Fn(&Path) -> Result<String, String>,
+) -> Result<PathBuf, AutoUpdateError> {
+    validate_safe_filename(&build.file)?;
+    let build_bundles_url = format!(
+        "{base_url}/{}",
+        ::api::prerelease::rc_build_bundle_asset(&build.file)
+    );
+    let build_bundles_text = transport.get_text(&build_bundles_url)?.ok_or_else(|| {
+        AutoUpdateError::new(
+            "unattested",
+            format!("rolling RC build {} has no Sigstore bundle at {build_bundles_url}", build.file),
+        )
+    })?;
+    let _build_signer = verify_build(rc_minor, build, &build_bundles_url, &build_bundles_text)?;
+
+    let staged = dir.join(super::update::BINARY);
+    let url = format!("{base_url}/{}", build.file);
+    let actual_sha = transport.download_to_file(&url, &staged)?;
+    if actual_sha != build.sha256 {
+        return Err(AutoUpdateError::new(
+            "sha256_mismatch",
+            format!(
+                "cozy {}: downloaded sha256 {actual_sha} does not match SHA256SUMS {}",
+                build.version, build.sha256
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).map_err(|e| {
+            AutoUpdateError::new("io_error", format!("chmod {}: {e}", staged.display()))
+        })?;
+    }
+    let reported = check_cozy(&staged).map_err(|why| {
+        AutoUpdateError::new("binary_incompatible", format!("cozy {}: {why}", build.version))
+    })?;
+    if reported != build.version {
+        return Err(AutoUpdateError::new(
+            "binary_mismatch",
+            format!("downloaded cozy reports {reported}, expected {}", build.version),
+        ));
+    }
+    Ok(staged)
+}
+
+/// The open RC's build `version` for this machine, fetched into `dir` and checked as its own start checks one: what `cozy machine
+/// update` asks for by its version.
+pub(super) fn candidate(version: &str, dir: &Path, runtime: &tokio::runtime::Handle) -> Result<PathBuf, AutoUpdateError> {
+    let rc = rc_minor_from_version(version).ok_or_else(|| AutoUpdateError::new("rc_build_absent", format!("cozy {version} is no RC build")))?;
+    let base = ::api::prerelease::rc("cozy-creator", &rc);
+    let transport = HttpTransport { runtime: runtime.clone() };
+    let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+    let sums = signed_sums(&base, &rc, &transport, sums_signer)?.sums;
+    let build = (::api::prerelease::rc_builds(&sums, "cozy", &platform).into_iter())
+        .find(|build| build.version == version)
+        .ok_or_else(|| AutoUpdateError::new("rc_build_absent", format!("rc-{rc} has no cozy {version} for {platform}")))?;
+    fs::create_dir_all(dir).map_err(|e| AutoUpdateError::new("io_error", format!("cannot create {}: {e}", dir.display())))?;
+    fetch_build(&base, &rc, &build, dir, &transport, build_signer, super::binary::check)
+}
+
+fn sums_signer(rc: &str, sums: &str, bundles_url: &str, bundles: &str) -> Result<String, AutoUpdateError> {
+    ::api::prerelease::verify_rc_sums(rc, sums, bundles_url, bundles).map(|v| v.signer).map_err(api_verify_error)
+}
+
+fn build_signer(rc: &str, build: &::api::prerelease::Build, bundles_url: &str, bundles: &str) -> Result<String, AutoUpdateError> {
+    ::api::prerelease::verify_rc_build(rc, build, bundles_url, bundles).map(|v| v.signer).map_err(api_verify_error)
 }
 
 fn api_verify_error(e: ::api::error::Error) -> AutoUpdateError {
@@ -903,38 +1007,12 @@ where
         return Ok(None);
     }
     let rc_minor = normalize_rc_channel(rc_minor)?;
-    let resolved = ::api::prerelease::resolve_rc_sums_with(
-        base_url,
-        &rc_minor,
-        |url| transport.get_text(url),
-        verify_sums,
-        |base| {
-            AutoUpdateError::new(
-                "manifest_missing",
-                format!(
-                    "{base}/{} (and {}) returned 404",
-                    ::api::prerelease::RC_SUMS,
-                    ::api::prerelease::RC_SUMS_OLD
-                ),
-            )
-        },
-        |base| {
-            AutoUpdateError::new(
-                "unattested",
-                format!(
-                    "missing Sigstore bundle for RC SHA256SUMS: {base}/{} (and {}) returned 404",
-                    ::api::prerelease::RC_SUMS_BUNDLES,
-                    ::api::prerelease::RC_SUMS_BUNDLES_OLD
-                ),
-            )
-        },
-    )?;
+    let resolved = signed_sums(base_url, &rc_minor, transport, verify_sums)?;
     let sums_text = resolved.sums;
     let all_builds = ::api::prerelease::rc_builds(&sums_text, "cozy", platform);
     let Some(build) = all_builds.first().cloned() else {
         return Ok(None);
     };
-    validate_safe_filename(&build.file)?;
     let ordered_versions: Vec<String> = all_builds.iter().map(|b| b.version.clone()).collect();
     let from_old_index = resolved.index == ::api::prerelease::RC_SUMS_OLD;
     if !should_boot_update_cozy(&build.version, current_version, &ordered_versions, from_old_index) {
@@ -956,18 +1034,6 @@ where
         return Ok(None);
     }
 
-    let build_bundles_url = format!(
-        "{base_url}/{}",
-        ::api::prerelease::rc_build_bundle_asset(&build.file)
-    );
-    let build_bundles_text = transport.get_text(&build_bundles_url)?.ok_or_else(|| {
-        AutoUpdateError::new(
-            "unattested",
-            format!("rolling RC build {} has no Sigstore bundle at {build_bundles_url}", build.file),
-        )
-    })?;
-    let _build_signer = verify_build(&rc_minor, &build, &build_bundles_url, &build_bundles_text)?;
-
     let rand_suffix = super::identity::random::<8>()
         .map(|bytes| hex_lower(&bytes))
         .unwrap_or_else(|_| format!("{}", std::process::id()));
@@ -986,34 +1052,7 @@ where
     }
     let _cleanup = StagingCleanup(staging_dir.clone());
 
-    let staged = staging_dir.join(super::update::BINARY);
-    let url = format!("{base_url}/{}", build.file);
-    let actual_sha = transport.download_to_file(&url, &staged)?;
-    if actual_sha != build.sha256 {
-        return Err(AutoUpdateError::new(
-            "sha256_mismatch",
-            format!(
-                "cozy {}: downloaded sha256 {actual_sha} does not match SHA256SUMS {}",
-                build.version, build.sha256
-            ),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).map_err(|e| {
-            AutoUpdateError::new("io_error", format!("chmod {}: {e}", staged.display()))
-        })?;
-    }
-    let reported = check_cozy(&staged).map_err(|why| {
-        AutoUpdateError::new("binary_incompatible", format!("cozy {}: {why}", build.version))
-    })?;
-    if reported != build.version {
-        return Err(AutoUpdateError::new(
-            "binary_mismatch",
-            format!("downloaded cozy reports {reported}, expected {}", build.version),
-        ));
-    }
+    let staged = fetch_build(base_url, &rc_minor, &build, &staging_dir, transport, verify_build, check_cozy)?;
     let staged_kernels = stage_kernels(&staged, &build.version)?;
     updates
         .begin_boot_cozy_swap(

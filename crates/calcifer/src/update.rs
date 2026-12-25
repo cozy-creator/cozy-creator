@@ -285,6 +285,11 @@ impl Machines {
                             .next(format!("cozy machine update {}", m.name)));
                     };
                     named.push(format!("{member} {version} (RC)"));
+                    // It fetches the build itself, over its own line (cr-571).
+                    if m.status.as_ref().is_some_and(|status| crate::rc::fetches(&status.node)) {
+                        payload.insert(member.into(), build.version.into());
+                        continue;
+                    }
                     (crate::rc::held_cozy(&sums.rc, &build, &url).await?, "RC")
                 }
                 Component::Version(version) => {
