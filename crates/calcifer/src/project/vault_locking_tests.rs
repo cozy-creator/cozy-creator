@@ -744,6 +744,30 @@ async fn a_lock_whose_view_had_gone_says_nothing_of_the_machine() {
     assert_eq!((changed.vault.state.as_str(), changed.owed), ("locked", None));
 }
 
+/// A machine free for a run while the run's project was locked doesn't get it. The run is placed once the project is unlocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_without_a_machine_is_placed_once_its_project_is_unlocked() {
+    use super::super::copied_tests::{asked_of, computer, machines_quiet, off, placing};
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = computer(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "unplaced", "one");
+    clocks_off(&vault.root);
+    asked_of(&api, &vault.root, None);
+    let mut ask = VaultAsk { action: "lock".into(), passphrase: None, recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+    tokio::task::block_in_place(|| operate(&api, &vault.root, &mut ask, &mut Progress::quiet())).unwrap();
+    assert_eq!(status(&vault.root).state, "locked");
+    machines_quiet(&api).await;
+
+    let keybag = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap();
+    let secret = keybag.unlock(Credential::Passphrase(SecretString::from(vault.passphrase.clone()))).unwrap();
+    hold(&vault.root, &vault.mount.view, keybag, secret);
+    api.projects.open(&api, &vault.root).unwrap();
+    drop(api.projects.store(&api, &vault.id).await.unwrap());
+    assert!(placing(&api).await);
+    off(&api).await;
+}
+
 /// What a storage change leaves in the open project at `root` if its original can't be removed: that, and its receipt. The original was
 /// unencrypted, or had other keys. No later look removes it either, as with a change that was to keep it.
 pub(in crate::project) fn change_left(root: &FsPath, source_key: Option<String>) -> PathBuf {
@@ -1370,6 +1394,208 @@ async fn adopt_live_never_reaps_live_supervisor_or_out_of_bounds_socket_and_deta
     assert!(detached_mount.end().is_err(), "DetachedMount::end must refuse");
 }
 
+fn rental(name: &str, address: &str, server: &engine::in_process::SealedVaultWorkerServer, key: PathBuf) -> crate::store::MachineRow {
+    crate::store::MachineRow {
+        name: name.into(),
+        kind: api::calcifer::MachineKind::Rental,
+        trust: crate::store::Trust::Own,
+        hub: String::new(),
+        rental_id: Some(format!("r-{name}")),
+        endpoint: Some(crate::store::Endpoint {
+            address: address.into(),
+            addresses: vec![],
+            pin: server.cert_pin(),
+            worker_id: api::ids::Digest::from_bytes(server.cert_pin()).to_string(),
+        }),
+        key,
+        state: api::calcifer::MachineState::Ready,
+        served: true,
+        reason: None,
+        tier: None,
+    }
+}
+
+/// Follows the machine `name` as Calcifer does; back once its stream is there.
+async fn follow(api: &Arc<Api>, name: &str) {
+    api.machines.watch(&api.calcifer.store().machine(name).unwrap().unwrap());
+    for _ in 0..1000 {
+        if api.machines.seen.lock().unwrap().get(name).is_some_and(|seen| seen.frame.is_some()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{name} isn't followed");
+}
+
+/// The way to a machine. Cut, it's there again at once or later, and the machine doesn't notice: its end of each connection stays open.
+struct Way {
+    address: String,
+    state: tokio::sync::watch::Sender<(u32, bool)>,
+}
+
+impl Way {
+    async fn to(machine: &str) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (state, now) = tokio::sync::watch::channel((0, true));
+        let machine = machine.to_owned();
+        tokio::spawn(async move {
+            while let Ok((mut near, _)) = listener.accept().await {
+                let (machine, mut now) = (machine.clone(), now.clone());
+                tokio::spawn(async move {
+                    let Ok(cuts) = now.wait_for(|(_, there)| *there).await.map(|now| now.0) else { return };
+                    let mut far = tokio::net::TcpStream::connect(machine).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => return,
+                        _ = now.wait_for(|now| now.0 != cuts) => drop(near),
+                    }
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        Self { address, state }
+    }
+
+    fn cut(&self, there: bool) {
+        self.state.send_modify(|state| *state = (state.0 + 1, there));
+    }
+
+    fn mended(&self) {
+        self.state.send_modify(|state| state.1 = true);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_locks_a_project_once_this_computer_has_disconnected() {
+    use api::machine::capability::MlDsa65Keypair;
+    use crate::machine_client::{Auth, Error, Machine};
+
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "comes-back", "secret-pass-comes-back");
+    let key_path = temp.path().join("comes-back-key.pem");
+    let key = MlDsa65Keypair::from_seed(&[0x5a; 32]).unwrap();
+    crate::machines::write_key(&key_path, &key).unwrap();
+    let there = tempfile::tempdir().unwrap();
+    let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
+    let way = Way::to(server.address()).await;
+    let row = rental("rental-away", &way.address, &server, key_path);
+    api.calcifer.store().put_machine(&row).unwrap();
+    follow(&api, "rental-away").await;
+
+    // Whether it's open there, asked past Calcifer.
+    let scope = worker_scope_for_project(&vault.root).unwrap().scope_id_for_worker(&server.spki_id()).unwrap();
+    let auth = Auth::Key { key: Arc::new(key), pin: server.cert_pin(), legacy_rental_worker: None };
+    let asked = Machine::new(server.address(), server.cert_pin(), auth).unwrap().with_project_scope_id(&scope);
+    let is_open = async || match asked.held_many(&[]).await {
+        Ok(_) => true,
+        Err(Error::Refused { status: 423, .. }) => false,
+        Err(e) => panic!("{e}"),
+    };
+    let becomes = async |open: bool| {
+        for _ in 0..1000 {
+            if is_open().await == open {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("it's {} there", if open { "closed" } else { "open" });
+    };
+    let file = |name: &str, bytes: &[u8]| {
+        let path = temp.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        (api::ids::Digest::of(bytes), bytes.len() as u64, path)
+    };
+
+    let base = api.calcifer.link("rental-away").unwrap().unwrap();
+    let link = crate::private_io::existing_run_link(&vault.id, &vault.root, "rental-away", &base).await.unwrap();
+    link.runs(u64::MAX, 1).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(is_open().await);
+
+    // Between two renders the connection breaks. What comes next runs: a question, small files in one request, a large one in parts.
+    way.cut(true);
+    becomes(false).await;
+    link.runs(u64::MAX, 1).await.unwrap();
+    way.cut(true);
+    becomes(false).await;
+    let (small, wide) = (file("small", b"a small picture"), file("wide", &[7; 3_000_000]));
+    let held = link.write_many(vec![small.clone(), wide.clone()], false).await.unwrap();
+    assert_eq!(held.iter().map(|held| api::machine::held_bytes(held)).collect::<Vec<_>>(), [small.1, wide.1]);
+    way.cut(true);
+    becomes(false).await;
+    let (digest, length, path) = file("large", &(0..5_000_000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    let options = crate::compute_machine::WriteOptions { lanes: 4, part: 1 << 20, background: false };
+    link.write(&digest, length, &path, vec![], options, |_, _| {}).await.unwrap();
+    assert_eq!(link.held(&digest, length).await.unwrap(), length);
+    assert_eq!(link.held(&small.0, small.1).await.unwrap(), small.1);
+    becomes(true).await;
+
+    // Locked here while it's out of reach.
+    way.cut(false);
+    let mut ask = VaultAsk { action: "lock".into(), passphrase: None, recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+    let changed = tokio::task::block_in_place(|| operate(&api, &vault.root, &mut ask, &mut Progress::quiet())).unwrap();
+    assert_eq!(changed.vault.state, "locked");
+    assert!(is_open().await, "it wasn't told, and doesn't know that the connection is gone");
+    way.mended();
+    becomes(false).await;
+    // And that's what this computer says of the machine.
+    for _ in 0..1000 {
+        if api.machines.picture(&row).unwrap().status.is_some_and(|status| status.locked_projects == 1) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(api.machines.picture(&row).unwrap().status.unwrap().locked_projects, 1);
+    assert!(link.runs(u64::MAX, 1).await.is_err(), "a link made before opens it again");
+    api.machines.close();
+}
+
+/// The first warm run after Calcifer's start adds to what the machine kept ready before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_warm_run_adds_to_the_machines_warm_set() {
+    use api::machine::{capability::MlDsa65Keypair, RunKind, RunSpec, WarmItem, WarmLevel, WarmSet};
+    use crate::{machine_client::{Auth, Machine}, store::RunJournal as _};
+
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let key_path = temp.path().join("warm-key.pem");
+    let key = MlDsa65Keypair::from_seed(&[0x5b; 32]).unwrap();
+    crate::machines::write_key(&key_path, &key).unwrap();
+    let there = tempfile::tempdir().unwrap();
+    let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
+    let store = api.calcifer.maintenance_store();
+    store.put_machine(&rental("rental-warm", server.address(), &server, key_path)).unwrap();
+
+    let item = |entrypoint: &str| WarmItem { entrypoint: entrypoint.into(), level: WarmLevel::Installed, ..Default::default() };
+    let link = api.calcifer.link("rental-warm").unwrap().unwrap();
+    link.held_many(&[]).await.unwrap();
+    let scope = link.status().await.unwrap().vault_scopes.remove(0).scope;
+    server.keep_warm(&scope, &key.verifying_key(), &[item("draw")]).unwrap();
+    // As after a start of the machine, nothing was asked there yet.
+    let auth = Auth::Key { key: Arc::new(key), pin: server.cert_pin(), legacy_rental_worker: None };
+    assert!(Machine::new(server.address(), server.cert_pin(), auth).unwrap().lock_vault_scope(&scope).await.unwrap().locked);
+
+    let warm = |at: u8, entrypoint: &str| {
+        let key = format!("warm-{at}");
+        let spec = RunSpec { kind: RunKind::Warm, set: Some(WarmSet { items: vec![item(entrypoint)] }), ..Default::default() };
+        let new = crate::store::NewRun {
+            project: None, id: api::ids::RunId::mint([at; 12]), kind: api::calcifer::Kind::Warm, target: entrypoint.into(),
+            hub: None, machine: Some("rental-warm".into()), pinned: false, spec, out_dir: temp.path().to_owned(), warnings: vec![],
+            inputs: vec![], wants: None, agreed: None, stays: vec![], batch: String::new(), job: None, task: crate::store::Task::None,
+        };
+        store.submit(&key, &key, new).unwrap().0
+    };
+    // One this computer sent before, and the first since Calcifer's start.
+    let (_, run) = (warm(1, "draw"), warm(2, "paint"));
+    api.calcifer.known_warm(&run, "rental-warm", &link).await.unwrap();
+    let sent = api.calcifer.sent_spec(&run, "rental-warm").await.unwrap();
+    assert_eq!(sent.set.unwrap().items, [item("draw"), item("paint")]);
+    api.machines.close();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lock_fans_out_remote_project_scope_lock_and_clears_ram_scope() {
     use api::machine::capability::MlDsa65Keypair;
@@ -1448,6 +1674,7 @@ async fn lock_fans_out_remote_project_scope_lock_and_clears_ram_scope() {
         })
         .unwrap();
 
+    follow(&api, "rental-live").await;
     // Exercise private_io::existing_run_link -> Link::with_project_scope(Some(scope)) -> auto-unlock!
     let base_link = api.calcifer.link("rental-live").unwrap().expect("live remote link");
     let scoped_link = crate::private_io::existing_run_link(&vault.id, &vault.root, "rental-live", &base_link)
@@ -1478,6 +1705,8 @@ async fn lock_fans_out_remote_project_scope_lock_and_clears_ram_scope() {
         .put_object(&digest.to_string(), bytes::Bytes::from_static(payload))
         .await
         .expect("put_object in unlocked project scope");
+    let there = scope.scope_id_for_worker(&server.spki_id()).unwrap();
+    assert!(machine.with_project_scope_id(&there).get_object(&digest.to_string()).await.is_ok(), "it stays open while it's followed");
 
     // Lock the project locally -> must drop ProjectSecret from RAM AND fan-out lock to `rental-live`!
     let mut lock_ask = VaultAsk {
@@ -1667,6 +1896,7 @@ async fn adopted_session_rehydrates_remote_scope_sync_and_revokes_remote_on_lock
         .scope_id_for_worker(&server.spki_id())
         .expect("derive SPKI-bound scope_id_W");
     let base_link = api.calcifer.link("rental-adopted").unwrap().expect("live remote link");
+    follow(&api, "rental-adopted").await;
 
     // 1. Simulate an older adopted mount without remote-scope.json -> accurate error messages.
     {
@@ -1766,6 +1996,7 @@ async fn adopted_session_rehydrates_remote_scope_sync_and_revokes_remote_on_lock
         .put_object(&digest.to_string(), bytes::Bytes::from_static(payload))
         .await
         .expect("put_object in adopted unlocked project scope");
+    assert!(machine.with_project_scope_id(&expected_scope_id).get_object(&digest.to_string()).await.is_ok());
 
     // 3. Locking the adopted vault deletes `<view>/.vault-calcifer/remote-scope.json` before unmount
     //    AND still sends `POST /v1/vault-scopes/{scope}/lock` to the remote worker!

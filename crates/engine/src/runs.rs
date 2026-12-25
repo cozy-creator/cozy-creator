@@ -136,11 +136,7 @@ pub(crate) fn effective_priority(
     if caps.is_some_and(|c| c.is_interactive()) {
         api::machine::RequestPriority::Interactive
     } else {
-        tracing::warn!(
-            package,
-            entrypoint,
-            "downgrading interactive priority request on non-interactive entrypoint to background (cl-1414 SC-10)"
-        );
+        tracing::warn!("a run asks for interactive priority, but its function isn't an interactive one: it goes to the background (cl-1414 SC-10)");
         api::machine::RequestPriority::Background
     }
 }
@@ -181,6 +177,67 @@ impl Runs {
             .purge_private_project(project_id);
         crate::memo::release_memo_leases(&self.service.engine, leases);
         purged
+    }
+
+    /// Opens `scope` for `actor`, and takes up what it left here.
+    pub(crate) fn open_scope(
+        self: &Arc<Self>, vault: &crate::sealed_vault::SealedVaultManager, scope: &str, key: [u8; 32], actor: &str,
+    ) -> Result<api::machine::VaultScopeResponse, crate::sealed_vault::UnlockError> {
+        let was_locked = vault.is_scope_locked(scope);
+        let resp = vault.unlock_scope(scope, key, actor)?;
+        if was_locked {
+            crate::sealed_vault::within_scope(scope.to_owned(), || {
+                let _ = self.service.engine.reconcile();
+                let _ = crate::objects::restore(&self.service.engine);
+                if let Some(pool) = self.service.pool() {
+                    let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(&self.service.engine, Some(scope));
+                }
+                // One the machine took already isn't put over a set it was sent since.
+                if vault.take_warm_set(scope) {
+                    let _ = self.restore_warm_sets();
+                }
+                let _ = resume(self);
+            });
+        }
+        Ok(resp)
+    }
+
+    /// Locks the projects nobody uses here any more; whether one waits for what still goes on in it.
+    pub(crate) fn lock_unused(&self, lifecycle: &crate::machine::lifecycle::Lifecycle) -> bool {
+        let Some(vault) = self.service.engine.sealed_vault() else { return false };
+        let (unused, mut waits) = vault.unused_scopes();
+        for scope in unused {
+            waits |= !self.lock_if_unused(&scope, lifecycle).unwrap_or_else(|error| {
+                let why = match &error {
+                    crate::sealed_vault::LockError::Io(error) => crate::private_io::kind(error),
+                    other => format!("{other:?}"),
+                };
+                tracing::warn!("a project nobody uses here any more couldn't be locked, and is tried again: {why}");
+                false
+            });
+        }
+        waits
+    }
+
+    /// Whether `scope` is locked now. A lock takes from memory what a run, a memo, a chat or an unfinished upload left of the project.
+    pub(crate) fn lock_if_unused(&self, scope: &str, lifecycle: &crate::machine::lifecycle::Lifecycle) -> Result<bool, crate::sealed_vault::LockError> {
+        let engine = &self.service.engine;
+        let Some(vault) = engine.sealed_vault() else { return Ok(false) };
+        // When its jobs ended goes to the idle ledger before its journal is closed (cl-1423).
+        let epoch = lifecycle.epoch();
+        if let Ok((working, ended_ms)) = crate::sealed_vault::within_optional_scope(None, || engine.jobs(lifecycle.ended_ms())) {
+            lifecycle.observe(crate::machine::lifecycle::Jobs { working, ended_ms }, epoch);
+        }
+        if !vault.lock_if_unused(scope)? {
+            return Ok(false);
+        }
+        self.purge_vault_wasm_memo(scope);
+        self.objects.drop_unfinished(scope);
+        if let Some(Err(error)) = self.service.pool().map(|pool| pool.close_project_namespace(scope)) {
+            tracing::warn!("a locked project's executors: {}", crate::private_io::kind(&error));
+        }
+        engine.notify_activity();
+        Ok(true)
     }
 
     /// Purge all `.wasm` memo entries for sealed vault scope `vault_scope` and release any
@@ -917,10 +974,7 @@ impl Runs {
             match read {
                 Ok(plan) => plans.extend(plan.map(|plan| (function.split_once('/').map(|(distribution, _)| distribution), plan))),
                 Err(error) if function == entrypoint || error.code == crate::published::CANCELED => return Err(error),
-                Err(error) => match crate::private_io::current().is_none() {
-                    true => tracing::warn!("run {id}: {function}'s weights aren't fetched ahead: {}", error.message),
-                    false => tracing::warn!("private run {id}: model prefetch is unavailable"),
-                },
+                Err(error) => crate::private_io::warning(&self.service.engine, id, format_args!("{function}'s weights aren't fetched ahead: {}", error.message)),
             }
         }
         let selected = |slot: &str| {
@@ -1823,7 +1877,7 @@ impl Runs {
             return warm_result(json!({}), models);
         }
         if self.service.engine.files_in_memory() && self.service.engine.memory_root().is_none() {
-            return Err(refused("machine_memory_small", crate::output_capacity::NO_ROOM));
+            return Err(refused("machine_memory_small", api::output_capacity::NO_ROOM));
         }
         // A warm run naming no entrypoint installs its code, then makes its choices present.
         let install_only = spec.warm && spec.entrypoint.is_empty();
@@ -1919,14 +1973,8 @@ impl Runs {
         }
         let admitted = needs::Admitted::of(&interface);
         for fault in admitted.faults() {
-            tracing::warn!(
-                run = id,
-                package = %installation.package,
-                function = %fault.function,
-                slot = %fault.slot,
-                reason = %fault.reason,
-                "package rule fault at admission; treating slot as unruled"
-            );
+            crate::private_io::warning(&self.service.engine, id, format_args!("{}/{}: its rule for {} can't be read, so it is taken as unruled: {}",
+                installation.package, fault.function, fault.slot, fault.reason));
         }
         // What its function's rules say this request needs of its models and of the functions it calls (cl-1103), and what it wants
         // of them by slot: its caller's walk of those rules, or the same walk here.
@@ -1950,16 +1998,13 @@ impl Runs {
             }
         }
         let wants = needs::wants(&interface, &[], &spec.entrypoint, &ruled);
-        // A list item's plan, said: which of its request's fields its rules read, and what they made of them (cl-1123).
+        // A list item's plan, said in numbers (cl-1123).
         if crate::ahead::hidden(caller.sent_as()) {
-            let fields: Vec<&String> = spec.input.as_object().map(|input| input.keys().collect()).unwrap_or_default();
-            let loras: Vec<String> = (spec.models.iter())
-                .flat_map(|choice| choice.adapters.iter().map(move |lora| format!("{} on {}", if lora.source.is_empty() { &lora.model } else { &lora.source }, choice.parameter)))
-                .collect();
-            crate::private_io::info(&self.service.engine, id, format_args!(
-                "its request ({} fields: {fields:?}); its rules hold for {:?}, not for {:?}, give no answer for {:?}; it needs {:?}, what all of {:?} read, extras {:?}, with its LoRAs {loras:?}; planned in {} ms, its code ready in {installed_ms} ms",
-                fields.len(), ruled.needed, ruled.unneeded, ruled.unanswered, wants.needed, wants.either, wants.extras, planning.elapsed().as_millis()
-            ));
+            tracing::info!(run = %id,
+                "its request ({} fields); its rules hold for {} models, not for {}, give no answer for {}; it needs {}, with {} LoRAs; planned in {} ms, its code ready in {installed_ms} ms",
+                spec.input.as_object().map_or(0, |input| input.len()), ruled.needed.len(), ruled.unneeded.len(), ruled.unanswered.len(), wants.needed.len(),
+                spec.models.iter().map(|choice| choice.adapters.len()).sum::<usize>(), planning.elapsed().as_millis()
+            );
         }
         // What a root call reads, for its function's next quote on any machine (cl-967).
         if let (false, true, Some(plan)) = (spec.warm, spec.parent.is_empty(), &plan) {
@@ -3468,9 +3513,7 @@ impl Runs {
             let Some(path) = addressed(&choice.parameter, &installed_package, &callee_interface)
                 .filter(|path| path.starts_with(&prefix))
             else {
-                if spec.local_private.is_none() {
-                    tracing::warn!("{}: a call's model choice {} names no slot of {entrypoint}: ignored", installed_package, choice.parameter);
-                }
+                crate::private_io::warning(&self.service.engine, parent, format_args!("{installed_package}: a call's model choice {} names no slot of {entrypoint}: ignored", choice.parameter));
                 continue;
             };
             let prior = spec.models.iter().position(|prior| prior.parameter == path).map(|at| spec.models.remove(at));
@@ -3607,21 +3650,15 @@ impl Runs {
                             // said it will call it (H3's `prefetch(ref2va_segment)` while a text-only segment renders), and nothing
                             // was wanted for it until its call came. No one waits on it yet.
                             if let Err(refusal) = runs.want_reads(&owner, false, &fetch, &plan.needs(&wants), false) {
-                                if spec.local_private.is_none() { tracing::warn!("prefetch of {entrypoint}: its weights aren't fetched ahead: {}", refusal.message); }
+                                crate::private_io::warning(&runs.service.engine, &owner, format_args!("prefetch of {entrypoint}: its weights aren't fetched ahead: {}", refusal.message));
                             }
                             gpu.prefetch(&runs.service.engine, held, plan, (root_key.clone(), family_key.clone()), owner.clone(), fetch)
                         }
-                        Err(error) => {
-                            if spec.local_private.is_none() { tracing::warn!("prefetch of {entrypoint}: {error}"); }
-                            else { tracing::warn!("private run {owner}: model prefetch is unavailable"); }
-                        },
+                        Err(error) => crate::private_io::warning(&runs.service.engine, &owner, format_args!("prefetch of {entrypoint}: {error}")),
                     }
                 }
                 Ok(_) => (),
-                Err(refusal) => {
-                    if spec.local_private.is_none() { tracing::warn!("prefetch of {entrypoint}: {}: {}", refusal.code, refusal.message); }
-                    else { tracing::warn!("private run {owner}: model prefetch is unavailable"); }
-                }
+                Err(refusal) => crate::private_io::warning(&runs.service.engine, &owner, format_args!("prefetch of {entrypoint}: {}: {}", refusal.code, refusal.message)),
             }
         })));
         if let Err(error) = started {

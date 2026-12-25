@@ -6,8 +6,11 @@ use axum::{body::Bytes, extract::{Path, Query, State}};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::{Project, apply, assets, db, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, stage}, vlm_routes};
-use crate::{api::Api, store::{RunFilter, RunJournal as _}};
+use super::{
+    Project, apply, assets, db, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, stage},
+    vault::locking_tests::{VAULT_TEST_SERIAL, open_test_vault}, vlm_routes,
+};
+use crate::{api::Api, store::{NewRun, RunFilter, RunJournal as _, Task}};
 
 const TOOL: &str = "minimax-h3/generate";
 const WORDS: &str = "Medium shot, eye level. <Performer> turns to the camera on a rainy platform, then walks out of frame.\n\nRain on the roof. No music.";
@@ -36,6 +39,35 @@ fn rewritten(project: &Project) {
     let basis = doc.stand(&lock)[doc.find("shot").unwrap()].basis.clone();
     let entry = format::EnhancedPrompt { prompt: Some(REWRITTEN.into()), active: true, basis: basis.clone(), rewriter: Some("qwen4".into()), ..Default::default() };
     assert!(vlm_routes::persist_enhanced_prompt(&project.folder, "shot", TOOL, basis.as_deref(), entry).unwrap());
+}
+
+/// `cozy run show --full` of an encrypted project's ended run that nothing else has open: it has the words the person typed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_of_a_project_no_one_has_open_shows_the_words_typed() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let api = build_test_api(home.path());
+    let vault = open_test_vault(&api, home.path(), "film", "a passphrase");
+    let id = {
+        let store = api.projects.store(&api, &vault.id).await.unwrap();
+        let (asked, id) = (json!({"asked": {"typed": {"prompt": WORDS}}}), api::ids::RunId::mint([9; 12]));
+        store.submit("shot", "shot", NewRun {
+            project: Some(vault.id.clone()), id: id.clone(), kind: api::calcifer::Kind::Call, target: TOOL.into(), hub: None, machine: None, pinned: false,
+            spec: v1::RunSpec { payload: Some(v1::Json::parse(json!({"prompt": REWRITTEN}).to_string()).unwrap()), ..Default::default() }, out_dir: super::landing(&vault.root),
+            warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![], batch: String::new(), job: Some(asked.to_string().into_bytes()), task: Task::None,
+        }).unwrap();
+        store.request_cancel(id.as_str()).unwrap();
+        id
+    };
+    api.calcifer.release_run(&id);
+    assert!(api.projects.open_now(&vault.id).is_none(), "something still has it open");
+
+    let routes = super::routes(&api).with_state(api.clone());
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/v1/projects/{}/runs/{id}?detail=full", listen.local_addr().unwrap(), vault.id);
+    tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+    let run: Value = reqwest::get(at).await.unwrap().json().await.unwrap();
+    assert_eq!((&run["status"], &run["request"]["prompt"]["typed"]["prompt"]), (&json!("canceled"), &json!(WORDS)), "{run}");
 }
 
 /// A render of `shot` sends its prompt word for word, its mention bound, when its file or the render says to skip the rewrite, whatever
@@ -77,7 +109,7 @@ fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
                 assert_eq!(payload["prompt"]["references"][0]["file"], json!(sha), "{said}: {payload}");
                 let run = api.projects.store(&api, &project.id).await.unwrap().run_by_number(1).unwrap().unwrap();
                 let typed = if words == WORDS { json!({"rewriter": chosen}) } else { json!({"typed": {"prompt": WORDS}, "rewriter": chosen}) };
-                assert_eq!(json!(api.calcifer.prompt(&run.id).unwrap().asked), typed, "{said}");
+                assert_eq!(json!(api.calcifer.prompt(&run).unwrap().asked), typed, "{said}");
             } else {
                 assert!(target.contains("prompt-enhancer/enhance"), "{said}: {target}");
                 assert!(!payload.to_string().contains(REWRITTEN), "{said}: {payload}");

@@ -223,6 +223,14 @@ pub(crate) fn is_non_enhanced_package(package: &str) -> bool {
     )
 }
 
+/// Whether a run of `callable` has its prompt rewritten first, where neither Settings nor the run turn that off. A package Cozy has no
+/// prompt guide for is only rewritten by a rewriter the run names.
+pub(crate) fn rewrites(package: &str, interface: &Interface, callable: &Callable) -> bool {
+    callable.allows_prompt_enhancement()
+        && !is_non_enhanced_package(package)
+        && (::api::builtins::find(package).is_some() || interface.prompt_guide.is_some())
+}
+
 #[derive(Clone)]
 struct RewriteError {
     error: Error,

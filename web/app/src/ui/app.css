@@ -2701,6 +2701,12 @@ button:disabled {
 .row.center {
   align-items: center;
 }
+.as-written {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--small);
+}
 .field.small {
   flex: none;
   height: 22px;

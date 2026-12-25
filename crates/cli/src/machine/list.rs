@@ -387,6 +387,10 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
             if let Some(until) = status.busy_until_ms.filter(|_| m.state != MachineState::Ended) {
                 record = record.field("busy for", format!("about {}, as placement counts its runs", clock((until - now_ms()).max(0))));
             }
+            if status.locked_projects > 0 {
+                let said = format!("{} locked; results waiting in one aren't counted. It opens by itself when you use it", status.locked_projects);
+                record = record.field("projects", said);
+            }
             // The warm set: each member at its level, or what it holds instead and why.
             for item in &status.warm {
                 let held = match item.holds.as_str() {
@@ -1032,6 +1036,7 @@ mod tests {
                 }],
                 ..Default::default()
             },
+            locked_projects: 2,
             ..Default::default()
         };
         let m = Machine {
@@ -1052,6 +1057,7 @@ mod tests {
             rendered.contains("resident gpu 0") && rendered.contains("abcdef012345 (gpu)"),
             "expected resident GPU entry in rendered machine show:\n{rendered}"
         );
+        assert!(rendered.contains("2 locked"), "{rendered}");
     }
 
     #[test]

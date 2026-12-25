@@ -547,26 +547,9 @@ fn run_machine(
         let check_ins = crate::machine::hub::Hub::for_check_ins(&hub)?;
         let leased = state.clone();
         let check_in_lifecycle = lifecycle.clone();
-        let mut vault_changes = keys.subscribe();
-        let keys_for_prune = keys.clone();
-        let vault_for_prune = service.engine.sealed_vault().cloned();
-        runtime.spawn(async move {
-            while vault_changes.changed().await.is_ok() {
-                if let Some(vault) = &vault_for_prune {
-                    let allowed: std::collections::HashSet<String> = keys_for_prune
-                        .admitted()
-                        .into_iter()
-                        .map(|vk| {
-                            crate::runs::actor_id(crate::api::auth::VerifiedActor {
-                                public_key: vk.actor_bytes(),
-                                owner: false, owns_machine: false,
-                            })
-                        })
-                        .collect();
-                    vault.prune_revoked_actors(&allowed);
-                }
-            }
-        });
+        if let Some(vault) = service.engine.sealed_vault() {
+            runtime.spawn(crate::sealed_vault::let_go_with_keys(vault.clone(), keys.clone()));
+        }
         std::thread::Builder::new().name("rental-check-ins".into()).spawn(move || {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(own) => own.block_on(crate::machine::lifecycle::keep_authority(

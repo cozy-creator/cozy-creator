@@ -41,6 +41,7 @@ impl RunOwner {
     pub(crate) fn project_id(&self) -> &str { &self.project.id }
     pub(crate) fn key(&self) -> String { self.project.key() }
     pub(crate) fn root(&self) -> &std::path::Path { &self.project.root }
+    pub(crate) fn in_place(&self) -> bool { self.project.in_place() }
     /// A read of the project for one write into it (cl-1060), waited for behind a lock that has its turn: the lock waits for the
     /// write, and none starts into a view the lock took.
     pub(crate) async fn writing(&self) -> Result<vault::Read, Error> {
