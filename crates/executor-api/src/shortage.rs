@@ -51,7 +51,8 @@ pub struct Shortage {
     /// The number of the GPU, if the run uses several. The engine knows it, a worker doesn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<u32>,
-    /// Other programs hold what the GPU lacked.
+    /// Other programs hold what the GPU lacked. A worker only says that the GPU had less free than Cozy's limit leaves: the engine
+    /// knows who holds the rest (`tell_others`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub others: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +96,12 @@ impl Shortage {
         }
     }
 
+    /// Other programs hold `held` of the GPU. Closing them helps if that covers what was missing. None: the driver doesn't say.
+    pub fn tell_others(&mut self, held: Option<u64>) {
+        let missing = self.asked.unwrap_or(0).saturating_sub(self.free.unwrap_or(0));
+        self.others &= held.is_some_and(|held| held >= missing.max(1));
+    }
+
     /// Whether more room on the GPU would have spared it: some of what the GPU has no room for goes to RAM.
     pub const fn spared_by_gpu_memory(&self) -> bool {
         matches!(self.memory, Memory::Gpu) || matches!(self.at, ShortAt::GpuFull | ShortAt::HostRamTier | ShortAt::Experts)
@@ -125,7 +132,7 @@ impl Shortage {
         ];
         let numbers: Vec<_> = numbers.iter().filter_map(|(bytes, what)| Some(format!("{} {what}", size((*bytes)?)))).collect();
         let numbers = if numbers.is_empty() { String::new() } else { format!(" ({})", numbers.join(", ")) };
-        let others = if self.others { ", as other programs hold much of it" } else { "" };
+        let others = if self.others { ", as other programs hold some of it" } else { "" };
 
         let other = [
             (!(ram && lora)).then_some("a smaller size"),
@@ -152,7 +159,7 @@ impl fmt::Display for Shortage {
             f.write_str(", held by other programs")?;
         }
         let numbers = [
-            (self.asked.map(|bytes| bytes.saturating_add(MIB - 1)), "asked"),
+            (self.asked.map(whole_mib), "asked"),
             (self.free, "free"),
             (self.reserved, "reserved"),
             (self.limit, "limit"),
@@ -170,6 +177,11 @@ impl fmt::Display for Shortage {
 }
 
 const MIB: u64 = 1 << 20;
+
+/// What is needed is told in whole MiB: `bytes`, rounded up.
+pub fn whole_mib(bytes: u64) -> u64 {
+    bytes.checked_next_multiple_of(MIB).unwrap_or(u64::MAX)
+}
 
 fn size(bytes: u64) -> String {
     match bytes as f64 / f64::from(1 << 30) {
@@ -225,8 +237,16 @@ mod tests {
         assert!(Shortage { gpu: Some(1), ..gpu }.in_words().starts_with("GPU 1 ran out of memory (12.00 GiB"));
         assert_eq!(
             Shortage { others: true, at: ShortAt::Lora, ..gpu }.in_words(),
-            "The GPU ran out of memory (12.00 GiB asked for, 300 MiB free), as other programs hold much of it: close them, leave out the LoRA, or use a smaller size or a larger GPU."
+            "The GPU ran out of memory (12.00 GiB asked for, 300 MiB free), as other programs hold some of it: close them, leave out the LoRA, or use a smaller size or a larger GPU."
         );
+
+        // The GPU had 200 MiB too little. Without a word of the driver, or with less than that held by others, closing them isn't named.
+        for (held, named) in [(None, false), (Some(0), false), (Some(100 << 20), false), (Some(200 << 20), true)] {
+            let mut short = Shortage { others: true, asked: Some(800 << 20), free: Some(600 << 20), limit: Some(8 << 30), ..gpu };
+            short.tell_others(held);
+            assert_eq!([short.in_words(), short.to_string()].map(|said| said.contains("other programs")), [named; 2], "{held:?}");
+            assert_eq!(short.in_words().contains("8.00 GiB is Cozy's limit"), !named);
+        }
 
         // Closing programs only helps where the machine itself had no more, and more RAM not where a run has a share of it.
         let ram = Shortage { asked: Some(3 << 30), ..Shortage::of(Memory::Ram, ShortAt::GpuFull) };

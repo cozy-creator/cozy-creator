@@ -5489,6 +5489,7 @@ impl Pool {
             invoke_template,
             slab_lease: None,
             load_only: false,
+            tenants: self.tenants.clone(),
             on_progress: Some(on_progress),
             on_request: Some(on_request),
             on_liveness: Some(on_liveness),
@@ -5560,7 +5561,7 @@ impl Pool {
                 return Err(mapped);
             }
         };
-        // The worker didn't know which of several GPUs it had, nor whether its limit was all of Cozy's RAM.
+        // Of several GPUs, the number that a person knows it by.
         if let (Some(short), Some(outcome)) = (&mut reply.short, &mut reply.outcome) {
             short.gpu = short.gpu.map(|ordinal| self.index(ordinal as usize));
             outcome.message = short.in_words();
@@ -6499,8 +6500,10 @@ impl Pool {
         engine.watch_previews(id, None);
         let mut reply = reply?;
         if let Some(short) = &mut reply.short {
+            let gpu = self.gpu_ids.get(start).filter(|_| degree > 0);
             short.tell_share(host_credit, self.host_budget.total_budget_bytes());
-            crate::private_io::out_of_memory(id, self.gpu_ids.get(start).filter(|_| degree > 0), short);
+            short.tell_others(gpu.and_then(|gpu| self.tenants.others_hold(gpu.as_str())));
+            crate::private_io::out_of_memory(id, gpu, short);
             if let Some(outcome) = &mut reply.outcome {
                 outcome.message = short.in_words();
             }
@@ -6705,6 +6708,7 @@ impl Pool {
                 },
                 slab_lease: None,
                 load_only: true,
+                tenants: self.tenants.clone(),
                 on_progress: None,
                 on_request: None,
                 on_liveness: None,

@@ -16,7 +16,7 @@ pub use cuda_fault::{
     is_sticky_cu_result, is_sticky_cuda_fault,
 };
 mod shortage;
-pub use shortage::{Memory, ShortAt, Shortage};
+pub use shortage::{Memory, ShortAt, Shortage, whole_mib};
 mod staged_inputs;
 pub use staged_inputs::{
     INPUT_NOT_STAGED_CODE, StagedInputError, StagedInputs, parse_sha256_digest,

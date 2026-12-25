@@ -6025,12 +6025,14 @@ impl ExecutorSession {
                             LiveAdmissionRefusal::InfeasibleFloor {
                                 gpu_id,
                                 required_bytes,
-                                available_bytes,
                                 shortfall_bytes,
                                 pinned_bytes,
                                 largest_block_bytes,
                                 min_activation_bytes,
+                                ..
                             } => {
+                                let needs = needs_free_bytes(&self.worker_state, gpu_id, shortfall_bytes);
+                                let [required_bytes, available_bytes, shortfall_bytes] = refused_for(required_bytes, shortfall_bytes);
                                 let short = short_at_admission(required_bytes, available_bytes);
                                 let detail = format!(
                                     "infeasible minimum memory floor on gpu={gpu_id}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B; pinned={pinned_bytes} B, largest_block={largest_block_bytes} B, min_activation={min_activation_bytes} B)"
@@ -6038,7 +6040,7 @@ impl ExecutorSession {
                                 (
                                     runtime_outcome("refused", short.code(), short.in_words(), detail),
                                     Some(short),
-                                    needs_free_bytes(&self.worker_state, gpu_id, shortfall_bytes),
+                                    needs,
                                     json!({
                                         "variant": variant_name,
                                         "block_count": block_count,
@@ -6085,11 +6087,11 @@ impl ExecutorSession {
                 Err(insuff) => {
                     let (variant_name, block_count, peak) = construction_meta(self);
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    let available_bytes = insuff.needed_bytes.saturating_sub(insuff.shortfall_bytes);
-                    let short = short_at_admission(insuff.needed_bytes, available_bytes);
+                    let [required_bytes, available_bytes, shortfall_bytes] = refused_for(insuff.needed_bytes, insuff.shortfall_bytes);
+                    let short = short_at_admission(required_bytes, available_bytes);
                     let detail = format!(
-                        "insufficient VRAM on gpu={}: required {} B > available {} B (shortfall {} B)",
-                        insuff.gpu_id, insuff.needed_bytes, available_bytes, insuff.shortfall_bytes
+                        "insufficient VRAM on gpu={}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B)",
+                        insuff.gpu_id
                     );
                     return finish_frame(
                         &mut sink,
@@ -6111,9 +6113,9 @@ impl ExecutorSession {
                                 "variant": variant_name,
                                 "block_count": block_count,
                                 "gpu_id": insuff.gpu_id,
-                                "required_bytes": insuff.needed_bytes,
+                                "required_bytes": required_bytes,
                                 "available_bytes": available_bytes,
-                                "shortfall_bytes": insuff.shortfall_bytes,
+                                "shortfall_bytes": shortfall_bytes,
                             }),
                             ..Frame::default()
                         },
@@ -7330,6 +7332,12 @@ fn map_varena_reclaim_invoke_err(err: varena::Error) -> InvokeError {
         }
         _ => map_strassen_invoke_err(Error::Kernel(message)),
     }
+}
+
+/// What a refusal says was required, available and missing, in whole MiB.
+fn refused_for(required: u64, shortfall: u64) -> [u64; 3] {
+    let [required, shortfall] = [required, shortfall].map(executor_api::whole_mib);
+    [required, required.saturating_sub(shortfall), shortfall]
 }
 
 fn short_at_admission(asked: u64, free: u64) -> Shortage {
@@ -10163,11 +10171,19 @@ fn device_memory(worker_state: &WorkerState, primary_dev: i32, quiescent: bool) 
     }
 }
 
-/// `Frame::needs_free_bytes` of a request that `gpu_id` had `shortfall_bytes` too little for: at least 64 MiB more than it had.
+/// `Frame::needs_free_bytes` of a request that `gpu_id` had `shortfall_bytes` too little for.
 fn needs_free_bytes(worker_state: &WorkerState, gpu_id: i32, shortfall_bytes: u64) -> Option<u64> {
     let (free, reclaimable, _, poisoned) = device_memory(worker_state, gpu_id, true);
     let limit = worker_state.vram_authority().device(gpu_id).and_then(|on| on.snapshot().software_cap_bytes).unwrap_or(u64::MAX);
-    (!poisoned && free > 0).then(|| free.saturating_add(reclaimable).min(limit).saturating_add(shortfall_bytes.max(64 << 20)))
+    (!poisoned && free > 0).then(|| needs_in_all(free.saturating_add(reclaimable), shortfall_bytes, limit))
+}
+
+/// What a request needs that had `has` and lacked `shortfall`: at least 64 MiB more than it had, in whole MiB. What fits `limit`
+/// isn't rounded past it, as the scheduler ends a run that needs more.
+fn needs_in_all(has: u64, shortfall: u64, limit: u64) -> u64 {
+    let needs = has.min(limit).saturating_add(shortfall.max(64 << 20));
+    let whole = executor_api::whole_mib(needs);
+    if needs <= limit { whole.min(limit) } else { whole }
 }
 
 fn build_residency_report_frame(
@@ -17185,6 +17201,16 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             report(&session),
             [("model-a".to_owned(), ResidencyTier::Gpu, false)]
         );
+    }
+
+    #[test]
+    fn a_need_is_in_whole_mib_and_no_larger_than_the_limit_it_fits() {
+        const MIB: u64 = 1 << 20;
+        let limit = (12 << 30) + 5;
+        assert_eq!(needs_in_all((8 << 30) + 7, 100 * MIB + 9, limit), (8 << 30) + 101 * MIB);
+        assert_eq!([limit - 64 * MIB, limit - 65 * MIB].map(|has| needs_in_all(has, 0, limit)), [limit, 12 << 30]);
+        assert_eq!(needs_in_all(limit - 64 * MIB + 1, 0, limit), (12 << 30) + MIB, "it was too much before it was rounded");
+        assert_eq!(refused_for(300 * MIB, 99 * MIB + 1), [300 * MIB, 200 * MIB, 100 * MIB]);
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]

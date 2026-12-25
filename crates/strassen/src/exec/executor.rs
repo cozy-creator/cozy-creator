@@ -34,6 +34,7 @@ use crate::exec::tensor_store::{
 };
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::{Memory, ShortAt, Shortage};
+use executor_api::whole_mib;
 
 /// Typed execution failure surface.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -43,7 +44,9 @@ pub enum ExecError {
     #[error("schedule verification failed before execution: {0}")]
     CheckFailed(#[from] CheckError),
     #[error(
-        "out of memory at {location}: requested {requested_bytes} B, available {available_bytes} B"
+        "out of memory at {location}: requested {} MiB, available {} MiB",
+        whole_mib(*.requested_bytes) >> 20,
+        *.available_bytes >> 20
     )]
     OutOfMemory {
         location: String,
@@ -1469,7 +1472,9 @@ impl OomStepDownRunner {
                     short,
                 }) => {
                     let reason = format!(
-                        "OOM at {location} (requested {requested_bytes} B > available {available_bytes} B)"
+                        "OOM at {location} (requested {} MiB, available {} MiB)",
+                        whole_mib(requested_bytes) >> 20,
+                        available_bytes >> 20
                     );
                     last_oom = reason.clone();
                     last_short = backend.measured(short);

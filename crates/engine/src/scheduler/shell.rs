@@ -178,6 +178,8 @@ pub(crate) struct GangInvokePayload {
     pub(crate) invoke_template: Invoke,
     pub(crate) slab_lease: Option<SharedSlabLease>,
     pub(crate) load_only: bool,
+    /// Cozy's workers, to tell other programs on a GPU from them.
+    pub(crate) tenants: crate::memory::Tenants,
     pub(crate) on_progress: Option<ProgressFn>,
     pub(crate) on_request: Option<RequestFn>,
     pub(crate) on_liveness: Option<LivenessFn>,
@@ -3355,10 +3357,14 @@ fn run_gang_ranks(
                         .then(|| std::fs::metadata(r.root_path.join("stderr.log")).map_or(0, |m| m.len()))
                         .unwrap_or(0);
                     let mut res = run_single_rank(r, payload, paused_ref, gang_progress_ref, inbox, leases, stderr_end_out);
-                    if let Ok(Frame { short: Some(short), .. }) = &mut res {
+                    if let Ok(Frame { short: Some(short), outcome, .. }) = &mut res {
                         short.gpu = r.ordered_physical_ranks.get(r.rank as usize).copied().filter(|_| r.world_size > 1);
                         short.tell_share(r.host_ram_credit_bytes, r.host_ram_most_bytes);
+                        short.tell_others(payload.tenants.others_hold(r.client.gpu.as_str()));
                         crate::private_io::out_of_memory(&payload.request_id, Some(&r.client.gpu), short);
+                        if let Some(outcome) = outcome {
+                            outcome.message = short.in_words();
+                        }
                     }
                     let failed = match &res {
                         Err(e) => Some(e.to_string()),
@@ -4743,6 +4749,7 @@ mod tests {
             }),
             load_lease_digests: BTreeSet::new(),
             invoke_extra_digests: BTreeSet::new(),
+            tenants: Default::default(),
             load_only: false,
             prepare: PrepareRequest {
                 request_id: String::new(),
@@ -6292,12 +6299,14 @@ mod tests {
         let short = submit_c2_job(&sched, 5, 2, gang.clone(), make_gang_payload("r0-cancel-r1-short", "minimax-h3"), true).expect("a refusal is an answer");
         assert_eq!((short.outcome.as_ref().map(|o| o.terminal.as_str()), short.needs_free_bytes), (Some("refused"), Some(5 * GIB)));
 
-        // So does one that ran out of it in a step, with all it said, before a rank 0 that only ended with it.
+        // So does one that ran out of it in a step, with all it said, before a rank 0 that only ended with it. That other programs
+        // have the memory isn't said, as nobody measured it.
         sp.short_on_next_invoke.lock().unwrap().insert(gpu_id(0), ends("failed", Shortage::of(Memory::Gpu, ShortAt::OtherGpu), None));
-        sp.short_on_next_invoke.lock().unwrap().insert(gpu_id(1), ends("failed", Shortage::of(Memory::Gpu, ShortAt::Step), None));
+        sp.short_on_next_invoke.lock().unwrap().insert(gpu_id(1), ends("failed", Shortage { others: true, ..Shortage::of(Memory::Gpu, ShortAt::Step) }, None));
         let short = submit_c2_job(&sched, 6, 2, gang.clone(), make_gang_payload("r1-short-in-a-step", "minimax-h3"), true).expect("so is a failure");
-        assert_eq!(short.short, Some(Shortage { gpu: Some(1), ..Shortage::of(Memory::Gpu, ShortAt::Step) }));
-        assert_eq!(short.outcome.map(|o| (o.code, o.traceback)), Some(("device_out_of_memory".into(), "what step lacked".into())));
+        let told = Shortage { gpu: Some(1), ..Shortage::of(Memory::Gpu, ShortAt::Step) };
+        assert_eq!(short.short, Some(told));
+        assert_eq!(short.outcome.map(|o| (o.code, o.message, o.traceback)), Some(("device_out_of_memory".into(), told.in_words(), "what step lacked".into())));
 
         // Each rank was given 2 GiB of the 64 GiB of RAM that Cozy has for it. The machine may have had less by then.
         for (id, limit, shared) in [(7, 2 * GIB, true), (8, GIB, false)] {
