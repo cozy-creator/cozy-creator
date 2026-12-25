@@ -1455,6 +1455,10 @@ pub trait RequestHost {
     fn backend_residency_counters(&self) -> (u64, u64, u64, u64, u64) {
         (0, 0, 0, 0, 0)
     }
+    /// How many experts of each mixture layer a language model keeps on the card; `None` for all.
+    fn expert_slots(&self) -> Option<usize> {
+        None
+    }
     #[allow(private_interfaces)]
     fn lookup_recorded_lm_graph(
         &self,
@@ -6837,6 +6841,10 @@ impl RequestHost for SessionRequestHost<'_> {
             return true;
         }
         self.session.target().is_cuda && !self.is_handle_cuda_resident(handle_id)
+    }
+
+    fn expert_slots(&self) -> Option<usize> {
+        self.session.request_spec().expert_slots.filter(|_| self.session.target().is_cuda)
     }
 
     #[allow(private_interfaces)]

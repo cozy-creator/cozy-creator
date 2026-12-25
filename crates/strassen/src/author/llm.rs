@@ -2375,6 +2375,7 @@ pub(crate) struct LmBucketKey {
     copies: bool,
     mrope_4d: bool,
     is_draft: bool,
+    expert_slots: Option<usize>,
 }
 
 /// What an input after the fixed ones binds.
@@ -6341,6 +6342,8 @@ fn record_step<'r>(
     let n = step.ids.len();
     let argmax = direct && step.logits && step.argmax;
     let (weights_revision, adapter_digest) = host.weights_revision();
+    // A draft head keeps all its experts on the card.
+    let expert_slots = host.expert_slots().filter(|_| step.carry.is_none());
     let key = LmBucketKey {
         role: session.role.clone(),
         model_ptr: model.semantic_id(),
@@ -6357,6 +6360,7 @@ fn record_step<'r>(
         copies,
         mrope_4d: step.mrope_4d,
         is_draft: step.carry.is_some(),
+        expert_slots,
     };
     let cacheable = step.media.is_none();
     if cacheable {
@@ -6493,6 +6497,10 @@ fn record_step<'r>(
             })
     });
     let bound = bound.collect::<AuthorResult<_>>()?;
+    let graph = match expert_slots {
+        Some(count) => graph.with_expert_slots(count)?,
+        None => graph,
+    };
     let recorded = Arc::new(RecordedLmGraph {
         graph,
         kept,

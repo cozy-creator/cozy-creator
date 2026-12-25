@@ -129,7 +129,6 @@ pub struct CozytensorsConfigCtx<'a> {
     pub raw_config: &'a Json,
     pub sibling_mmproj_json: Option<&'a Json>,
     pub tokenizer: &'a Tokenizer,
-    pub uses_gguf_keys: bool,
 }
 
 /// Read-only context passed to [`LlmArchSpec::parse_gguf_config`] at checkpoint mount time.
@@ -225,6 +224,11 @@ pub trait LlmArchSpec: Send + Sync + 'static {
     /// Optional HF↔GGUF weight-alias mapper applied when mounting checkpoints into
     /// [`CheckpointWeightStore`] and canonicalizing LLM LoRAs.
     fn weight_key_map(&self) -> Option<LlmWeightKeyMap> {
+        None
+    }
+
+    /// Why a LoRA's delta can't be added to the weight `stem` as this checkpoint holds it, given its slot config.
+    fn refuses_lora(&self, _config_json: &Json, _stem: &str) -> Option<&'static str> {
         None
     }
 
