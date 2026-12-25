@@ -681,7 +681,8 @@ pub(crate) enum DeleteLeaseOutcome {
 
 /// The record layout this machine writes. A newer journal still opens: unknown fields are
 /// ignored and rows it cannot read are skipped, never a refusal of the whole journal.
-pub(crate) const JOURNAL_FORMAT: u32 = 1;
+/// 2: a plan may be kept in memory only (`ahead::Lists::unwritten`).
+pub(crate) const JOURNAL_FORMAT: u32 = 2;
 const FILE: &str = "executions.sqlite3";
 /// The journal's WAL, emptied once a retirement deletes a project's rows (cl-984).
 static WAL: platform::durable::wal::Wal = platform::durable::wal::Wal::new("the machine journal");
@@ -2780,23 +2781,50 @@ impl Journal {
         Ok((held, record.invocation.parent))
     }
 
-    /// The rows an earlier build kept of its lists' items (`ahead`) go, and the journal is rewritten, by the next start if a stop cuts
-    /// that off: `secure_delete` zeroes a deleted cell, not a copy of it a page's rebalancing left in free space.
-    pub(crate) fn forget_lists(&mut self) -> io::Result<()> {
+    /// The rows an earlier build kept of its lists' items (`ahead`) go. So do, once, the plans and what functions read: they're made
+    /// anew, but for a plan that an unfinished run or a warm set names. Of what the Hub answered to a model's name, only what's of a
+    /// checkpoint whose header is `here` stays: for any other the Hub is asked again anyway. Then the journal is rewritten, by the next
+    /// start if a stop cuts that off: `secure_delete` zeroes a deleted cell, not a copy of it a page's rebalancing left in free space.
+    pub(crate) fn forget_lists(&mut self, here: impl Fn(&tensorfs::format::ObjectRef) -> bool) -> io::Result<()> {
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
         let rows: Vec<i64> = {
             let mut statement = tx.prepare("SELECT id FROM executions WHERE substr(request_id,1,length(?1))=?1 OR substr(request_id,1,length(?2))=?2").map_err(db_error)?;
             let rows = statement.query_map(params![crate::ahead::PREPARE, crate::ahead::UPCOMING], |row| row.get(0)).map_err(db_error)?;
             rows.collect::<Result<_, _>>().map_err(db_error)?
         };
-        if !rows.is_empty() {
-            for id in &rows {
-                delete_execution(&tx, *id)?;
+        for id in &rows {
+            delete_execution(&tx, *id)?;
+        }
+        let earlier = tx.execute("UPDATE machine_metadata SET value='2' WHERE key='journal_format' AND value='1'", []).map_err(db_error)? > 0;
+        if earlier {
+            #[derive(serde::Deserialize)]
+            struct Answered {
+                header: tensorfs::format::ObjectRef,
             }
+            let names: Vec<(String, String)> = {
+                let mut statement = tx.prepare("SELECT name,named FROM held_names").map_err(db_error)?;
+                let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(db_error)?;
+                rows.collect::<Result<_, _>>().map_err(db_error)?
+            };
+            for (name, named) in names {
+                if !serde_json::from_str::<Answered>(&named).is_ok_and(|answered| here(&answered.header)) {
+                    tx.execute("DELETE FROM held_names WHERE name=?1", [name]).map_err(db_error)?;
+                }
+            }
+            // A project's name none (`encoded_metadata`).
+            tx.execute_batch("DELETE FROM resolutions WHERE actor NOT LIKE 'local-private:%';
+                DELETE FROM function_reads;
+                DELETE FROM preparations WHERE actor NOT LIKE 'local-private:%' AND id NOT IN (
+                    SELECT json_extract(record,'$.submission.preparation_id') FROM executions WHERE state IN ('queued','starting','running')
+                        AND json_extract(record,'$.submission.preparation_id') IS NOT NULL
+                    UNION SELECT json_extract(record,'$.preparation') FROM warm_sets WHERE json_extract(record,'$.preparation') IS NOT NULL);")
+                .map_err(db_error)?;
+        }
+        if earlier || !rows.is_empty() {
             tx.execute("DELETE FROM machine_metadata WHERE key='secure_delete'", []).map_err(db_error)?;
-            commit(tx)?;
-            tracing::info!("{} list items' rows of an earlier build erased", rows.len());
-        } else { drop(tx) }
+            tracing::info!("{} list items' rows of an earlier build erased{}", rows.len(), if earlier { ", and its plans, which are made anew" } else { "" });
+        }
+        commit(tx)?;
         self.rewrite_owed()
     }
 
@@ -4658,11 +4686,49 @@ mod tests {
         let run = Accepting { id: "a-run", digest: "sha256:2", invocation: Invocation::default(), objects: &[], spec: &[] };
         journal.accept_runs("actor", vec![run]).unwrap();
         assert!(holds(dir.path(), "qz7sunflower"));
-        journal.forget_lists().unwrap();
+        journal.forget_lists(|_| true).unwrap();
         assert!(!holds(dir.path(), "qz7sunflower"));
         assert!(journal.get_public(Some("actor"), "a-run").is_ok());
         drop(journal);
         assert!(!holds(dir.path(), "qz7sunflower"));
+    }
+
+    /// An earlier build's plans go once, but for those a run that isn't over or a warm set still needs. What the Hub answered of a model that's here stays.
+    #[test]
+    fn an_earlier_builds_plans_are_made_anew_once() {
+        use tensorfs::format::ObjectRef;
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path()).unwrap();
+        journal.bind_installation(Installation { actor: "actor".into(), alias: "held".into(), generation: "a".repeat(32), package: "author/package".into(), ..Default::default() }).unwrap();
+        let plan = |journal: &mut Journal, id: &str| {
+            let document = format!("a plan of qz7{id}").into_bytes();
+            journal.bind_preparation(Preparation { actor: "actor".into(), id: id.into(), installation: "held".into(), document }).unwrap();
+            journal.bind_resolution("actor", &format!("hub-{id}"), "author/package", id).unwrap();
+            journal.bind_named(&format!("[\"warnings\",\"hub-{id}\"]"), "qz7warning").unwrap();
+        };
+        for id in ["run", "over", "warm", "guess"] { plan(&mut journal, id); }
+        for id in ["run", "over"] {
+            let run = Accepting { id, digest: "sha256:1", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+            let number = journal.accept_runs("actor", vec![run]).unwrap().remove(0).unwrap().0.id;
+            journal.bind_prepared(&number, Invocation::default(), id, CallMemo::default(), None).unwrap();
+            if id == "over" { journal.cancel_observed(&number, "actor", None).unwrap(); }
+        }
+        journal.replace_warm_set("actor", &[serde_json::json!({ "installation": "held", "preparation": "warm" }).to_string()]).unwrap();
+        for header in ["here", "gone"] {
+            let answer = serde_json::json!({ "lane": format!("qz7{header}"), "header": ObjectRef::of(header.as_bytes()) }).to_string();
+            journal.bind_named(&format!("[\"resolve-v2\",\"{header}\"]"), &answer).unwrap();
+        }
+        journal.record_reads("author/package/draw", &[FunctionRead { checkpoint: "sha256:2".into(), model: "author/qz7model".into(), components: vec![], bytes: 1 }]).unwrap();
+        journal.connection.execute("UPDATE machine_metadata SET value='1' WHERE key='journal_format'", []).unwrap();
+        let plans = |journal: &Journal| journal.preparations_of("actor", "held").unwrap().into_iter().map(|plan| plan.id).collect::<std::collections::BTreeSet<_>>();
+        journal.forget_lists(|header| *header == ObjectRef::of(b"here")).unwrap();
+        assert_eq!(plans(&journal), ["run", "warm"].map(String::from).into());
+        assert_eq!((journal.resolution("actor", "hub-run").unwrap(), journal.function_reads().unwrap()), (None, vec![]));
+        for gone in ["qz7over", "qz7guess", "qz7warning", "qz7model", "qz7gone"] { assert!(!holds(dir.path(), gone), "{gone}"); }
+        for kept in ["qz7warm", "qz7here"] { assert!(holds(dir.path(), kept), "{kept}"); }
+        plan(&mut journal, "guess");
+        journal.forget_lists(|_| true).unwrap();
+        assert_eq!(plans(&journal).len(), 3);
     }
 
     #[test]

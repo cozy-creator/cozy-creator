@@ -378,7 +378,6 @@ impl PendingWaiters {
     }
 }
 
-/// Live in-memory execution record managed by [`RunTable`] for ephemeral child runs.
 /// A list's item: whose it is, by the id its list has for it, and whether its run is over.
 pub(crate) struct Item {
     pub run: RunKey,
@@ -392,9 +391,10 @@ pub(crate) fn turn(seq: u64) -> u64 {
     seq % FIRST_EPHEMERAL_CHILD_ID
 }
 
+/// Live in-memory execution record managed by [`RunTable`] for ephemeral child runs and a list's items.
 pub(crate) struct LiveRun {
     pub record: Execution,
-    /// True for child calls (`!record.invocation.parent.is_empty()`): zero SQLite rows/fsyncs.
+    /// True for child calls (`!record.invocation.parent.is_empty()`) and a list's items: zero SQLite rows/fsyncs.
     pub ephemeral_child: bool,
     pub waiters: Vec<CompletionWaiter>,
     pub progress_watchers: Vec<ProgressCallback>,

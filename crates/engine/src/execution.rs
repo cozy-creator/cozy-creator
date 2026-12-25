@@ -482,7 +482,7 @@ impl Engine {
             }
             platform::durable::sync_dir(root)?;
             let mut journal = Journal::open(root)?;
-            journal.forget_lists()?;
+            journal.forget_lists(|header| store.holds(header))?;
             journal.interrupt_preparations(None, |_| false)?;
             let reader = Journal::open_reader(root)?;
             // What an earlier run owed its WAL (a reader outside Engine held a retirement's pages) goes now, before any reader here.
@@ -1908,6 +1908,21 @@ impl Engine {
                 .put_preparation(scope, resource_actor, project_id, prep.clone());
         }
         Ok(found)
+    }
+
+    /// What planning run `caller` finds under `name`, and when that was read (`Journal::named`).
+    pub(crate) fn named(&self, caller: &str, name: &str) -> io::Result<Option<(String, i64)>> {
+        match self.lists.named(caller, name) {
+            Some(held) => Ok(Some(held)),
+            None => self.read_journal(|j| j.named(name)),
+        }
+    }
+
+    pub(crate) fn keep_named(&self, caller: &str, name: &str, named: String) -> io::Result<()> {
+        match self.lists.unwritten(caller) {
+            true => Ok(self.lists.keep_named(name, named)),
+            false => self.with_journal(|j| j.bind_named(name, &named)),
+        }
     }
 
     pub(crate) fn bind_preparation(

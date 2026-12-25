@@ -1649,6 +1649,7 @@ impl Runs {
         let stop = Some(&stoppable.stop);
         let destination = spec.weights_destination.trim_start_matches("model://");
         let publisher = &self.publisher;
+        let caller = self.service.engine.run_name(id);
         let hub = spec.hub.clone().or_else(|| self.own_hub.clone());
         let hub_access = || {
             hub.as_ref().ok_or_else(|| {
@@ -1667,7 +1668,7 @@ impl Runs {
                 Some(file) => crate::published::ModelSource::Written { file, object: &choice.source },
                 None => crate::published::ModelSource::Named(&choice.source),
             };
-            let import = crate::activity::Import::new(&choice.source, self.service.engine.run_name(id).sent_as());
+            let import = crate::activity::Import::new(&choice.source, caller.sent_as());
             let made = publisher.make_source(source, choice, &spec.providers, &stoppable.stop, &|stage, done, total| {
                 // Said before the model is downloaded, so that who reads it can still stop.
                 if let Some(warning) = stage.strip_prefix("warning: ") {
@@ -1702,13 +1703,13 @@ impl Runs {
             let sha256 = tensorfs::sha256::hex(&header.digest);
             let held = crate::storage::held(publisher.store(), &sha256)
                 .map_err(|_| refused("checkpoint_absent", format!("This machine doesn't have the model sha256:{sha256}. Run what made it on this machine, or choose a model from the Hub.")))?;
-            publisher.held_for(&self.service, hub_access().ok(), &held, self.order(id, spec, 0)).map_err(|(code, message)| refused(code, message))?;
+            publisher.held_for(&self.service, hub_access().ok(), &held, self.order(id, spec, 0), caller.sent_as()).map_err(|(code, message)| refused(code, message))?;
             let row = json!({"parameter": choice.parameter, "checkpoint": format!("sha256:{sha256}")});
             (held, None, row)
         } else if let Some(named) = if destination.is_empty() { None } else { self.held_named(id, choice, &mut own_store)? } {
             // A Hub commit held here is the request's to publish only as the Hub serves it to its account.
             let named = match named.tree.is_some() && !named.model.starts_with("local/") {
-                true => publisher.checkpoint(&self.service, hub_access()?, named, self.order(id, spec, 0)).map_err(|(code, message)| refused(code, message))?,
+                true => publisher.checkpoint(&self.service, hub_access()?, named, self.order(id, spec, 0), caller.sent_as()).map_err(|(code, message)| refused(code, message))?,
                 false => named,
             };
             let header = named.header().map_err(|(code, message)| refused(code, message))?.clone();
@@ -1813,7 +1814,8 @@ impl Runs {
     /// absent bytes for the slot's, cl-1104).
     fn record_reads(&self, id: &str, installation: Option<&Installation>, selected: &[(String, Vec<String>)]) {
         let Ok(record) = self.service.engine.get(id) else { return };
-        if record.invocation.local_private.is_some() {
+        let unwritten = record.submission.as_ref().is_some_and(|sent| self.service.engine.lists.unwritten(&sent.request_id));
+        if record.invocation.local_private.is_some() || unwritten {
             return;
         }
         let sent = crate::journal::function_key(&record.invocation.package, &record.invocation.entrypoint);
@@ -4320,6 +4322,87 @@ mod model_need_tests {
         // One whose work was done as the machine stopped is done again at the next start; a removal, which would find nothing, isn't.
         assert_eq!(prepared(&submit("install", Source::Models, "", false)), crate::journal::State::Queued);
         assert_eq!(prepared(&submit("remove", two(), "", true)), crate::journal::State::Completed);
+    }
+
+    /// The plan of an item kept only while its computer is connected, what the Hub answered for it and what its function reads are
+    /// nowhere in the journal. Any other's are kept for its call.
+    #[test]
+    fn a_connected_items_plan_is_kept_in_memory() {
+        use api::machine as v1;
+        use tensorfs::format::{Model, Tree};
+        let signer = crate::api::auth::VerifiedActor { public_key: [7; 32], owner: true, owns_machine: true };
+        let actor = actor_id(signer);
+        for connected in [false, true] {
+            let (dir, at) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let mut runs = local_package(dir.path(), "_/minimax-h3");
+            // Its Hub holds a model and a LoRA that aren't here.
+            let mut writer = tensorfs::store::StoreWriter::open_exclusive(at.path()).unwrap();
+            writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+            let hub = writer.store().clone();
+            let released = [("base", 1), ("look", 2)].map(|(name, byte)| {
+                let store = runs.publisher.store();
+                let mine = crate::storage::local(store, &format!("local/{name}")).unwrap().unwrap();
+                let read = Header::from_cbor(&store.read(&mine.header).unwrap()).unwrap();
+                let parts: Vec<_> = read.components().iter().map(|part| read.component_v2(&part.name).unwrap()).collect();
+                let weights = hub.put_bytes(&[byte; 2 * 4096]).unwrap();
+                let header = Header::new_v2(vec![weights; parts.len()], None, parts, Default::default()).unwrap();
+                let header = hub.put_bytes(&header.to_cbor().unwrap()).unwrap();
+                let tree = hub.put_tree(&Tree::of("bf16", header, &Default::default()).unwrap()).unwrap();
+                let name = format!("author/{name}");
+                hub.update_ref(&name, |_| {
+                    let mut model = Model::new(&name);
+                    model.set_lane("1.0", "bf16", tree.clone());
+                    model.add_checkpoint(tree.clone());
+                    Some(model)
+                }).unwrap();
+                tree
+            });
+            let source = hub::Source { origin: at.path().to_string_lossy().into_owned(), ca_der: None, capability: None };
+            Arc::get_mut(&mut runs).unwrap().own_hub = Some(source);
+            let engine = runs.service.engine.clone();
+            let slots = ["first", "second"].map(|name| json!({"path": format!("make.models.{name}"), "class": "Model", "components": ["transformer"]}));
+            let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [{"name": "make", "models": slots}]});
+            let (generation, native) = ("b".repeat(32), crate::native_executor::NativeExecutor::Strassen(dir.path().join("cozy-runtime")));
+            crate::published::publish_native_generation(&dir.path().join("gens"), &generation, "acme/two", "0.1.0", &card, "", &native).unwrap();
+            let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
+            engine.bind_installation(Installation {
+                actor: actor.clone(), alias: "two".into(), generation, package: "acme/two".into(), release: "0.1.0".into(), interface, ..Default::default()
+            }).unwrap();
+            // One by its release with a LoRA, the other by its commit.
+            let look = v1::Adapter { model: "author/look".into(), release: "1.0".into(), strength: "1".into(), ..Default::default() };
+            let base = |parameter: &str| v1::ModelChoice { parameter: parameter.into(), model: "author/base".into(), ..Default::default() };
+            let first = v1::ModelChoice { release: "1.0".into(), adapters: vec![look], ..base("first") };
+            let second = v1::ModelChoice { manifest: released[0].id(), manifest_length: released[0].length, ..base("second") };
+            let spec = v1::RunSpec {
+                kind: v1::RunKind::Call,
+                source: Some(v1::Source::Installation("two".into())),
+                entrypoint: "make".into(),
+                payload: Some(v1::Json::parse("{}").unwrap()),
+                models: vec![first, second],
+                ..Default::default()
+            };
+            let lifecycle = crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000).unwrap();
+            let item = v1::Predicted { key: "guess".into(), spec, connected, ..Default::default() };
+            crate::ahead::put(&runs, signer, crate::ahead::PREPARE, vec![item], lifecycle.admit().unwrap()).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let run = loop {
+                match engine.get_public(Some(&actor), "cozy:prepare:guess") {
+                    Ok(run) if run.state.terminal() => break run,
+                    _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+                assert!(std::time::Instant::now() < until);
+            };
+            assert_eq!(run.state, crate::journal::State::Completed, "{:?}", run.failure);
+            let told = [released[0].sha256.as_str(), "author/base", "author/look", "resolve-v2", "commit-v1"];
+            let written = || told.map(|text| crate::journal::holds(dir.path(), text));
+            let journal = rusqlite::Connection::open(engine.root.join("executions.sqlite3")).unwrap();
+            let rows = ["preparations", "resolutions", "held_names", "function_reads"]
+                .map(|table| journal.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |row| row.get::<_, bool>(0)).unwrap());
+            assert_eq!((rows, written()), ([!connected; 4], [!connected; 5]));
+            drop(journal);
+            drop((engine, runs));
+            assert_eq!(written(), [!connected; 5]);
+        }
     }
 
     /// A peer's run that uploads what it makes reads none of the owner's weights, though it names them by a hash made since.

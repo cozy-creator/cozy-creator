@@ -89,6 +89,23 @@ pub(crate) struct Lists {
     /// The items kept only while their caller lists them and follows this machine (`v1::Predicted::connected`), by their run's id: whose
     /// each is, and the space its run is in. Once that's over, its run ends.
     connected: Mutex<HashMap<String, (VerifiedActor, Option<String>)>>,
+    /// What planning these read, by name, and when (`Journal::named`).
+    names: Mutex<HashMap<String, (String, i64)>>,
+}
+
+impl Lists {
+    /// Whether what planning run `id` reads and makes is kept in memory only: an item kept only while its caller is connected.
+    pub(crate) fn unwritten(&self, id: &str) -> bool {
+        hidden(id) && lock(&self.connected).contains_key(id)
+    }
+
+    pub(crate) fn named(&self, id: &str, name: &str) -> Option<(String, i64)> {
+        self.unwritten(id).then(|| lock(&self.names).get(name).cloned()).flatten()
+    }
+
+    pub(crate) fn keep_named(&self, name: &str, named: String) {
+        lock(&self.names).insert(name.to_owned(), (named, crate::machine::lifecycle::now_ms()));
+    }
 }
 
 /// Held by the one list being admitted (`admit`).
@@ -320,9 +337,7 @@ pub(crate) fn put(
         .spawn(move || {
             crate::sealed_vault::within_optional_scope(vault_scope, || {
                 crate::private_io::within(private, || {
-                    admit(&runs, actor, list, put, requests, ids, moved, admission);
-                    // `forget` may have taken the mark of one whose run wasn't accepted yet.
-                    lock(&runs.service.engine.lists.connected).extend(marked);
+                    admit(&runs, actor, list, put, requests, ids, marked, moved, admission);
                     unfollowed(&runs);
                 })
             })
@@ -428,15 +443,23 @@ fn forget(runs: &Runs) {
             kept.insert(named);
         }
     }
-    connected.retain(|id, (actor, _)| kept.contains(&(crate::runs::actor_id(*actor), id.clone())));
+    // One being admitted has its mark before it has a run; its list comes here once it's through.
+    if ADMITTING.try_lock().is_ok() {
+        connected.retain(|id, (actor, _)| kept.contains(&(crate::runs::actor_id(*actor), id.clone())));
+        if connected.is_empty() {
+            lock(&engine.lists.names).clear();
+        }
+    }
 }
 
 /// List put `put`'s items admitted, one put at a time, unless a newer put of its list came since (which admits its own, and drops
 /// what this one would have). Its admission holds the machine's release meanwhile. Those it `moved` in the download line are
 /// lined where they stand now first, whatever came since.
 #[allow(clippy::too_many_arguments)]
-fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests: Vec<v1::RunRequest>, ids: Vec<String>, moved: Vec<String>, admission: crate::machine::lifecycle::Admission) {
+fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests: Vec<v1::RunRequest>, ids: Vec<String>, marked: Vec<(String, (VerifiedActor, Option<String>))>, moved: Vec<String>, admission: crate::machine::lifecycle::Admission) {
     let _one = lock(&ADMITTING);
+    // `forget` may have taken them since.
+    lock(&runs.service.engine.lists.connected).extend(marked);
     moved.iter().for_each(|id| again(runs, actor, id));
     if lock(&PUTS).get(&list) != Some(&put) {
         return;
