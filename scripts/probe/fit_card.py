@@ -20,6 +20,7 @@ print(u.urlopen(u.Request(f"http://{at['address']}/v1/packages/install", json.du
 P
 """)
 subprocess.run(["sudo", "bash", "-c", f"mkdir -p /opt/fit && cp {T}/prepare /opt/fit/prepare && chmod -R a+rX /opt/small /opt/fit"], check=True)
+long = json.loads((here / "long-chat.json").read_text()); long["turns"] = [" ".join(say.split(" ")[:500]) for say in long["turns"]]; (here / "long-chat.json").write_text(json.dumps(long)) # A stand-in reads no more.
 # The summaries alone, as the shared session of 2026-12-25 runs them, on a machine nothing else ran on. A stand-in reads as long a chat only with a limit.
 phases = (here / "phases.txt").read_text(); (here / "phases.txt").write_text(phases.replace("summaries:9b:head", "summaries:9b:head:40GiB").replace("summaries:qwen4:head", "summaries:qwen4:head:40GiB"))
 t = time.time(); o = subprocess.run(["bash", here / "run.sh", "trial", T / "short", "8"], env={**os.environ, "PATH": f"{BIN}:{os.environ['PATH']}", "PHASES": "setup summaries:9b:head:40GiB summaries:qwen4:head:40GiB"}, timeout=900)
