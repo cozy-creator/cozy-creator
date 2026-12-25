@@ -339,7 +339,7 @@ impl Log {
             }
             Err(why) => {
                 (state.doubt, state.behind) = (true, true);
-                tracing::warn!("the disk refused a part of {}: {why}", self.path.display());
+                tracing::warn!("the disk refused a part of a {}: {why}", super::file_name(&self.path));
             }
         }
         flushed
@@ -402,14 +402,14 @@ impl Log {
                     state.high = state.during.to;
                 }
                 tracing::warn!(
-                    "{} is on the disk, written once more from byte {from} to {till}",
-                    self.path.display()
+                    "a {} is on the disk, written once more from byte {from} to {till}",
+                    super::file_name(&self.path)
                 );
                 Ok(())
             }
             Err(why) => {
-                let path = self.path.display();
-                tracing::error!("the disk refused a part of {path}, which can't be saved: {why}");
+                let file = super::file_name(&self.path);
+                tracing::error!("the disk refused a part of a {file}, which can't be saved: {why}");
                 let lasts = why.kind() == io::ErrorKind::InvalidData;
                 state.refused = Some(Refused {
                     why: copy(&why),
