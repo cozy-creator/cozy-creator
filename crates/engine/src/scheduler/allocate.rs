@@ -212,9 +212,11 @@ pub fn pauses(gpus: &[GpuSlot], jobs: &[RunnableJob], ctx: &AllocationContext) -
     for (holder, held, ..) in running.iter().filter(|(_, _, leaves, can)| *leaves || *can) {
         for &level in levels.range((Bound::Excluded(holder.priority), Bound::Unbounded)) {
             let mut host = HostAccounting::new(gpus, ctx);
-            for (other, on, leaves, can) in &running {
-                if other.id != holder.id && (*leaves || !*can || other.priority >= level) {
+            for (other, on, leaves, can) in running.iter().filter(|(other, ..)| other.id != holder.id) {
+                if *leaves || !*can {
                     host.commit_pinned(other, on, &gpu_by_id);
+                } else if other.priority >= level {
+                    host.commit(other, on);
                 }
             }
             for job in jobs.iter().filter(|job| is_waiting(job) && job.priority == level) {
