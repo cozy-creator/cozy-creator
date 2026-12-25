@@ -1743,12 +1743,6 @@ impl InProcessMachine {
     /// Cancels a run (tombstoning an unknown id as canceled).
     pub async fn cancel(&self, id: &str) -> Result<v1::RunState, InProcessError> {
         let (id, actor) = (id.to_owned(), self.actor);
-        if let Some((project, token)) = self.private.clone() {
-            let (live, id) = (self.live()?, id.clone());
-            if let Some(canceled) = blocking(&live.runs, move |runs| runs.cancel_unread(actor, &project, &token, &id)).await? {
-                return Ok(canceled);
-            }
-        }
         self.scoped(move |live| async move {
             run_id(&id)?;
             let (identity, owned) = (live.identity.clone(), id.clone());
@@ -3319,10 +3313,9 @@ mod tests {
         stop(host);
     }
 
-    /// cl-1650: a project's folder is deleted while a package computes in it. The run goes on, a person's cancel still stops it, and as it
-    /// ends the project's records go.
+    /// cl-1650: a project's folder is deleted while a package computes in it. The run goes on, and as it ends the project's records go.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_deleted_projects_run_goes_on_until_a_cancel_stops_it() {
+    async fn a_deleted_projects_run_goes_on_and_takes_its_records_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let host = InProcessMachine::boot_local(local_options(dir.path(), 18)).await.unwrap();
         let (project, token, _) = project(dir.path());
@@ -3357,10 +3350,7 @@ mod tests {
         host.machine().project_gone(&project.project_id).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(goes(), "it goes on");
-        assert!(host.machine().with_private(project.clone(), "b".repeat(64)).cancel("endless").await.is_err());
-        assert!(goes(), "another proof stops nothing");
-        let canceled = machine.cancel("endless").await.unwrap();
-        assert_eq!((canceled.id.as_str(), canceled.state.as_str()), ("endless", "running"));
+        told_to_stop.cancel();
         let until = std::time::Instant::now() + Duration::from_secs(30);
         while !engine.get(&number).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
             assert!(std::time::Instant::now() < until, "its records are still here");

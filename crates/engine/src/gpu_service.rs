@@ -11312,43 +11312,6 @@ mod option_b_pool_tests {
         }
     }
 
-    /// cl-1650: a run waits for the GPU, its project's folder goes, and it's canceled. It leaves the line at once, and is canceled in its
-    /// record once the folder is back.
-    #[cfg(unix)]
-    #[test]
-    fn a_waiting_run_canceled_without_its_folder_leaves_the_line() {
-        let machine = OneGpu::new();
-        let engine = &machine.service.engine;
-        let answers = machine.answers.clone();
-        let answer = answers.lock().unwrap();
-        let first = machine.asks("first", OneGpu::GENERATION);
-        machine.comes_to(&first, State::Running);
-        let storage = machine.project("project");
-        let run = machine.asks_in(&storage, "private").unwrap();
-        let in_line = || machine.service.job(&engine.run_key(&run)).is_some();
-        let comes = |what: &str, done: &dyn Fn() -> bool| {
-            let until = Instant::now() + std::time::Duration::from_secs(10);
-            while !done() {
-                assert!(Instant::now() < until, "{what}");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        };
-        // Then nothing is being written, and its record stays readable without the folder.
-        comes("it isn't said to wait", &|| in_line() && engine.get(&run).unwrap().waiting.is_some());
-        let elsewhere = machine.dir.path().join("elsewhere");
-        fs::rename(&storage.view_root, &elsewhere).unwrap();
-        engine.cancel_unread("u", &storage.project_id, "private").unwrap();
-        comes("it stays in line", &|| !in_line());
-        let passes = engine.activity_epoch();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let passes = engine.activity_epoch() - passes;
-        assert!(passes < 5 && !in_line(), "it was handed on again, or tried over and over: {passes}");
-        fs::rename(&elsewhere, &storage.view_root).unwrap();
-        drop(answer);
-        machine.comes_to(&first, State::Completed);
-        machine.comes_to(&run, State::Canceled);
-    }
-
     #[cfg(unix)]
     fn private_run(machine: &OneGpu) -> (LocalPrivateStorage, String) {
         let storage = machine.project("project");

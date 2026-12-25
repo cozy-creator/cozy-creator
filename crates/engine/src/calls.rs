@@ -711,16 +711,9 @@ impl Calls {
         let Some(service) = self.service.upgrade() else {
             return;
         };
-        if !service.engine.get(id).is_ok_and(|r| r.state == State::Queued) {
-            self.let_go(id);
-        }
-    }
-
-    /// Run `id` computes no more: its children follow and prepare no more, and its access and the models held for it go.
-    pub(crate) fn let_go(&self, id: &str) {
-        let Some(service) = self.service.upgrade() else {
+        if service.engine.get(id).is_ok_and(|r| r.state == State::Queued) {
             return;
-        };
+        }
         let key = service.engine.run_key(id);
         let is_ephemeral = service.engine.is_ephemeral_child(id);
         self.fetches.lock().unwrap().remove(&key);
