@@ -1222,7 +1222,7 @@ pub fn forward<'g>(
     c.validate()?;
 
     let (batch, seq_len, x0) =
-        embed_3d(o, t, "token_embd", c.hidden_size, false, "qwen3_vl::forward")?;
+        embed_3d(o, t, "token_embd", c.hidden_size, c.tie_word_embeddings, false, "qwen3_vl::forward")?;
     let mut x = o.tap_layer("embedding", None, x0);
     let q_dim = c.heads * c.head_dim;
     let kv_dim = c.kv_heads * c.head_dim;
