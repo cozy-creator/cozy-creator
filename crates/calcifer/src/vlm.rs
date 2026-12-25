@@ -307,11 +307,11 @@ pub(crate) struct ChatExecution {
 
 impl ChatExecution {
     /// Of a run on `machine` that ended with `outcome`; empty unless it ran there and succeeded.
-    fn of(machine: String, outcome: &::api::machine::Outcome) -> Self {
+    pub(crate) fn of(machine: String, outcome: &::api::machine::Outcome) -> Self {
         if outcome.status != "succeeded" || outcome.memoized {
             return Self::default();
         }
-        Self { executed_machine: Some(machine), effective_priority: Some(outcome.priority) }
+        Self { executed_machine: Some(machine), effective_priority: outcome.priority }
     }
 }
 
@@ -976,9 +976,9 @@ mod tests {
         use ::api::machine::{Outcome, RequestPriority};
 
         let said = |outcome: Outcome| serde_json::to_value(ChatExecution::of("pod".into(), &outcome)).unwrap();
-        let ran = Outcome { status: "succeeded".into(), priority: RequestPriority::Interactive, ..Default::default() };
+        let ran = Outcome { status: "succeeded".into(), priority: Some(RequestPriority::Interactive), ..Default::default() };
         assert_eq!(said(ran.clone()), json!({"executed_machine": "pod", "effective_priority": "interactive"}));
-        assert_eq!(said(Outcome { priority: Default::default(), ..ran.clone() }), json!({"executed_machine": "pod", "effective_priority": "background"}));
+        assert_eq!(said(Outcome { priority: None, ..ran.clone() }), json!({"executed_machine": "pod"}));
         assert_eq!(said(Outcome { memoized: true, ..ran.clone() }), json!({}));
         assert_eq!(said(Outcome { status: "failed".into(), ..ran }), json!({}));
     }

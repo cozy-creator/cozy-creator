@@ -1353,8 +1353,8 @@ pub struct Outcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_width: Option<u32>,
     /// The priority it was scheduled at, whatever it asked for.
-    #[serde(skip_serializing_if = "RequestPriority::is_default")]
-    pub priority: RequestPriority,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<RequestPriority>,
 }
 
 /// One request field served other than as sent.

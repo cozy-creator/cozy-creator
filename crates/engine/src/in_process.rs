@@ -3546,7 +3546,7 @@ mod tests {
                     break ended;
                 }
             };
-            assert_eq!((ended.reason.unwrap().code.as_str(), ended.priority), ("machine_stopped", ran_at), "{id} went on until its fuel was gone");
+            assert_eq!((ended.reason.unwrap().code.as_str(), ended.priority), ("machine_stopped", Some(ran_at)), "{id} went on until its fuel was gone");
         }
         host.shutdown();
     }
