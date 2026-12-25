@@ -12,7 +12,7 @@ import { downloadable } from "./Media"
 import { isRenderAsked } from "./state"
 import { caretToEnd } from "./MentionText"
 import { NameField } from "./NameField"
-import { makingRun, shownOf, viewedFailedVersion, watched } from "./shown"
+import { isDraftMode, makingRun, shownOf, takeScope, takingOf, viewedFailedVersion, watched } from "./shown"
 import { RunDone, RunFace, useArriving } from "./RunFace"
 import { StateDot, viewState } from "./StateDot"
 import { noHash } from "./text"
@@ -20,7 +20,7 @@ import { useSignal } from "../ui/signal"
 import "./FocusedViewport.css"
 
 /** What's on a focused item rather than its background: full screen, all of it (cl-1080). */
-const OWN = ".character-focus, .focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .chat, .image-controls, .take-details, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .segments, button, input, textarea, select, [contenteditable]"
+const OWN = ".character-main, .focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .chat, .image-controls, .take-details, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .segments, button, input, textarea, select, [contenteditable]"
 const own = (element: Element) => Boolean(element.closest(OWN))
 
 /** A workspace for one item. The Wander camera stays behind it, unchanged. */
@@ -37,7 +37,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   useLayoutEffect(() => {
     if (!entering || !shown) return
     const frame = requestAnimationFrame(() => {
-      const viewer = element.current?.querySelector<HTMLElement>(".focus-viewer")
+      const viewer = element.current?.querySelector<HTMLElement>(".character-sheets, .focus-viewer")
       const room = viewer?.clientWidth && viewer.clientHeight ? viewer : element.current?.querySelector<HTMLElement>(".focus-body")
       const rect = room?.getBoundingClientRect()
       store.ports.enterFocus(rect ? { x: rect.left, y: rect.top, width: rect.width, height: rect.height } : null)
@@ -84,10 +84,11 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
     if (!held) return
     const drop = (event: Event) => {
       const { load, x, y } = (event as LetGo).detail
-      const onAsset = (event.target as Element).closest(".media, .here-under, .image-controls")
+      const onAsset = (event.target as Element).closest(".media, .here-under, .image-controls, .character-main, .character-focus > .focus-references")
       const target = store.get(name)?.asset
-      if (onAsset && target?.kind === "image" && target.tool && load.name) { event.stopPropagation(); store.takeInto(name, [load.name]) }
-      else if (onAsset && target?.kind === "image" && target.tool && load.take) { event.stopPropagation(); store.takePicture(name, load.take) }
+      const acceptsDrop = Boolean(target?.kind === "image" && (target.tool || target.fields?.character))
+      if (onAsset && acceptsDrop && load.name) { event.stopPropagation(); store.takeInto(name, [load.name]) }
+      else if (onAsset && acceptsDrop && load.take && (!target?.fields?.character || Boolean(load.take.from && load.take.number))) { event.stopPropagation(); store.takePicture(name, load.take) }
       // Let go on what's Focus's own, as on the column it came from, it's put back: a drag begun in Focus and ended in it never leaves it
       // (Paul, 11-12). Over its background, Wander behind, it's copied there.
       else if (load.take && own(event.target as Element)) event.stopPropagation()
@@ -110,7 +111,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   const failedTake = viewedFailedVersion(view)
   const version = viewedFile?.number ?? failedTake?.number
   // An Edit is never written as a take: what it shows is its cut, its versions joined from it (cl-957).
-  const writing = Boolean(view.ui.hereWords) && !watched(view) && !view.asset?.timeline
+  const writing = isDraftMode(view) && !watched(view) && !view.asset?.timeline
   const canDownload = Boolean(!writing && !failedTake && viewedFile && downloadable(viewedFile) && store.projectId)
   const downloadFilename = version !== undefined ? `${view.localName}.${version}` : view.localName
   // A render on its way says how between its name and its picture, large, and covers none of it (Paul, 11-12).
@@ -145,24 +146,35 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
             </button>
           )}
           {/* Which take it is, a picture's or a video's: being written, unified `vN · Draft` matching the rail (Owner decision 2026-12-18). */}
-          {!view.asset?.fields?.character && (view.asset?.kind === "image" || view.asset?.kind === "video") && (() => {
-            const activeDraft = writing && draftState.activeDraftId
+          {(view.asset?.kind === "image" || view.asset?.kind === "video") && (() => {
+            const scope = view.asset.fields?.character ? takeScope(view) : null
+            const activeLook = scope?.look
+            const activeDraft = !activeLook && writing && draftState.activeDraftId
               ? draftState.drafts.find((draft) => draft.id === draftState.activeDraftId) ?? null
               : null
-            const hasSucceeded = Boolean(view.asset.prefixes?.some((held) => !held.failure))
-            const labelText = writing
+            const scopedVersions = activeLook ? scope.versions : (view.asset.prefixes ?? [])
+            const hasSucceeded = Boolean(scopedVersions.some((held) => !held.failure))
+            const lookPending = activeLook
+              ? takingOf(view).filter((take) => (take.characterLook ?? "default") === activeLook.id)
+              : []
+            const watch = watched(view)
+            const lookOnItsWay = activeLook
+              ? Boolean(lookPending.length || (onItsWay && !takingOf(view).length) || (onItsWay && watch && watch.number === undefined))
+              : onItsWay
+            const statusText = writing
               ? activeDraft
                 ? `v${activeDraft.number} · Draft`
-                : hasSucceeded || Boolean(view.asset.sha256) || onItsWay
+                : hasSucceeded || (!activeLook && Boolean(view.asset.sha256)) || lookOnItsWay
                   ? "New take"
                   : null
               : failedTake
                 ? `v${failedTake.number} · Failed`
                 : version !== undefined
                   ? `v${version}`
-                  : onItsWay
+                  : lookOnItsWay
                     ? "Rendering"
                     : null
+            const labelText = activeLook ? (statusText ? `${activeLook.name} · ${statusText}` : activeLook.name) : statusText
             return labelText ? (
               <span className={`focus-version-label ${writing ? "writing" : failedTake ? "failed" : ""}`} aria-label="Take">
                 {labelText}
@@ -187,7 +199,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
             Download
           </button>
         )}
-        {!writing && !failedTake && version !== undefined && view.asset && !view.asset.timeline && <CompareButton asset={view.asset} number={version} />}
+        {!writing && !failedTake && version !== undefined && view.asset && !view.asset.timeline && <CompareButton view={view} asset={view.asset} number={version} />}
         <div className="focus-heading-actions" ref={setActionsSlot} />
       </header>
       {!store.chatOf(name) && view.asset?.rendering == null && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} full above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run && !held.failure) && <RunDone view={view} number={spoke.run} />)}

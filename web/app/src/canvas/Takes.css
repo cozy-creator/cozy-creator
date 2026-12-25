@@ -543,3 +543,36 @@
   overflow-wrap: anywhere;
   user-select: text;
 }
+
+/* The disclosure stays in the same grid cell while both viewers and the footer resize. */
+.takes-toggle {
+  display: none;
+}
+.focus-viewport .focus-card > .takes-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  grid-column: -2 / -1;
+  grid-row: 1 / -1;
+  align-self: center;
+  justify-self: start;
+  z-index: 6;
+  padding: 0;
+  width: 20px;
+  height: 44px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  color: var(--mute);
+  cursor: pointer;
+}
+.focus-card > .takes-toggle[aria-expanded=true] { margin-inline-start: -11px; }
+@media (max-width: 760px) {
+  .focus-viewport .focus-card > .takes-toggle { width: 18px; }
+  .focus-card > .takes-toggle[aria-expanded=true] { margin-inline-start: -6px; }
+}
+.focus-card > .takes-toggle:hover { color: var(--ink); }
+.focus-viewport .card.focus-card:has(> .takes-toggle[aria-expanded=false]) {
+  --takes-rail-w: 22px;
+}
+.focus-card > .takes-toggle[aria-expanded=false] + .here-side { display: none; }

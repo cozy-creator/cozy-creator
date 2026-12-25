@@ -264,6 +264,9 @@ pub struct TakeNow {
     /// A chat's: the id of the answer it goes on from. None: it opens a conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// A Character's: the destination Look id (`"default"` or a named Look's id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_look: Option<String>,
 }
 
 /// A chat's question: its words as its box said them, and the files it mentions, by hash, in order.
@@ -814,6 +817,12 @@ pub struct VersionPrefix {
     /// Its main file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main: Option<MainFile>,
+    /// A Character's: the Look id this version belongs to (`"default"` or a named Look's id), for both succeeded and failed takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_look: Option<String>,
+    /// A Character's: the face sheet for this version (including when inherited from an earlier Look/version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<MainFile>,
     /// The shape its render asked for, `16:9`, whatever size its model made: what its box says of it. None: Auto, or no render's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
