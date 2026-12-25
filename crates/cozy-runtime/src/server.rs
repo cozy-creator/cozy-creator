@@ -8827,7 +8827,7 @@ fn validate_spool_dir(spool: &Path) -> io::Result<()> {
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(spool)?;
+            platform::durable::create_dir_below(spool.parent().unwrap_or(spool), spool)?;
         }
         Err(e) => return Err(e),
     }

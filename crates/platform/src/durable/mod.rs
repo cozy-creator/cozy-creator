@@ -247,6 +247,21 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
     sys::sync_dir(dir)
 }
 
+/// Creates the folder `path` and the ones between it and `root`, never `root` itself: once that's gone, `NotFound`.
+pub fn create_dir_below(root: &Path, path: &Path) -> io::Result<()> {
+    let create = || match fs::create_dir(path) {
+        Err(_) if path.is_dir() => Ok(()),
+        created => created,
+    };
+    match create() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match path.parent() {
+            Some(parent) if parent != root && parent.starts_with(root) => create_dir_below(root, parent).and_then(|()| create()),
+            _ => Err(error),
+        },
+        created => created,
+    }
+}
+
 /// A handle on the directory `path`, held to keep naming it (Linux reaches a directory through its
 /// descriptor). Windows opens a directory only with backup semantics.
 pub fn open_dir(path: &Path) -> Result<File> {
@@ -504,6 +519,21 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::MetadataExt::ino(&fs::metadata(&target).unwrap()), made);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_folder_is_made_below_its_root_only_while_that_is_there() {
+        let root = scratch_dir("below").join("root");
+        let folder = root.join("a/b");
+        assert_eq!(create_dir_below(&root, &folder).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!root.exists());
+        fs::create_dir(&root).unwrap();
+        create_dir_below(&root, &folder).unwrap();
+        create_dir_below(&root, &folder).unwrap();
+        fs::write(root.join("file"), b"").unwrap();
+        assert_eq!(create_dir_below(&root, &root.join("file")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(folder.is_dir());
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
     #[test]
