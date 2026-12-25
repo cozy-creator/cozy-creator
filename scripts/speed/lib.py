@@ -150,7 +150,7 @@ class Page:
         if ready: s.ready()
     def ready(s, ms=60000):
         at = s.until("window.__i()?.resources().graphics?.state === 'ready' && window.__i().names().length > 0 && window.__i().idleNow()", ms)
-        if not at: say("!! canvas not ready", s.p.url, s.js("() => document.body.innerText.slice(0, 400)"))
+        if not at: say("!! canvas not ready", s.p.url, s.js("() => document.body.innerText.slice(0, 400)"), s.bad[:5], [(r["u"][:80], r.get("status")) for r in s.reqs if r.get("status", 0) >= 400][:8])
         return at
     def at(s, name, part="body"): return s.js("([n, p]) => window.__i().pointFor(n, p)", [name, part])
     def shot(s, name, w=900):
