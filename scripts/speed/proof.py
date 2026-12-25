@@ -15,7 +15,7 @@ with sync_playwright() as pw:
         if route.request.method != "PUT" or not (HOLDUP["on"] or HOLDUP["fail"]): return route.continue_()
         if HOLDUP["fail"]: return route.fulfill(status=507, content_type="application/json", body=json.dumps(dict(error=dict(kind="capacity", code="disk_full", message="The disk is full"))))
         HELD.append(route)
-    HELD = []; g.p.route("**/v1/files/**", files)
+    HELD = []; g.p.route("**/project-files/**", files)
     def let_go():
         HOLDUP["on"] = False
         for r in HELD:
@@ -90,7 +90,7 @@ with sync_playwright() as pw:
     def pasted():
         g.ctx.grant_permissions(["clipboard-read", "clipboard-write"]); before = ns(); g.js("async (b) => { const bytes = Uint8Array.from(atob(b), (c) => c.charCodeAt(0)); await navigator.clipboard.write([new ClipboardItem({ 'image/png': new Blob([bytes], { type: 'image/png' }) })]) }", base64.b64encode((d/"drop1k.png").read_bytes()).decode()); g.p.mouse.click(*g.spot().values()); g.p.keyboard.press("Control+v"); g.wait(3500); new = set(ns()) - set(before); check("a pasted picture is a card", len(new) == 1, new); g.shot(f"{kind}-9-pasted"); g.p.keyboard.press("Control+z"); g.wait(2500); check("and Undo takes it away", sorted(ns()) == sorted(before), set(ns()) ^ set(before))
     def remembered():
-        dbl("vid"); g.wait(2500); before = ns(); print("video", g.js("() => [...document.querySelectorAll('.focus-viewport video')].map((v) => [v.readyState, v.seeking, v.videoWidth, v.currentTime, v.networkState, v.paused])")); g.p.locator("button[aria-label=Play]").first.click(); g.wait(700); g.p.locator("button[aria-label=Pause]").first.click(); g.wait(600); print("video", g.js("() => [...document.querySelectorAll('.focus-viewport video')].map((v) => [v.readyState, v.seeking, v.videoWidth, v.currentTime, v.networkState, v.paused])")); g.p.keyboard.press("b"); g.wait(4500); new = set(ns()) - set(before); g.shot(f"{kind}-9-remembered"); check("a remembered view is a card, and says so", len(new) == 1 and "Remembered" in text(), new)
+        dbl("vid"); g.wait(2500); before = ns(); print("video", g.js("() => [...document.querySelectorAll('.focus-viewport video')].map((v) => [v.readyState, v.seeking, v.videoWidth, v.currentTime, v.networkState, v.paused])")); g.p.locator("button[aria-label=Play]").first.click(); g.wait(700); g.p.locator("button[aria-label=Pause]").first.click(); g.wait(600); print("video", g.js("() => [...document.querySelectorAll('.focus-viewport video')].map((v) => [v.readyState, v.seeking, v.videoWidth, v.currentTime, v.networkState, v.paused])")); g.p.keyboard.press("b"); g.wait(9000); new = set(ns()) - set(before); g.shot(f"{kind}-9-remembered"); check("a remembered view is a card, and says so", len(new) == 1 and "Remembered" in text(), new)
     def on_timeline():
         g.p.mouse.click(*g.spot().values()); before = ns(); g.p.get_by_text("Video Timeline", exact=True).first.click(); g.wait(2500); g.shot(f"{kind}-9-edit"); new = set(ns()) - set(before)
         if not new: return check("an Edit card was made", False, text()[:300])

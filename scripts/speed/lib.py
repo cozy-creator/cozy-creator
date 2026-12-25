@@ -193,6 +193,10 @@ class Page:
         for kind in ("dragEnter", "dragOver", "dragOver", "drop"): s.cdp.send("Input.dispatchDragEvent", dict(type=kind, x=at["x"], y=at["y"], data=data)); s.wait(40)
     def spot(s, w=190):
         """Bare canvas, with room for a card."""
+        for _ in range(6):
+            if at := s._spot(w): return at
+            s.p.locator("button[aria-label='Zoom out']").first.click(); s.wait(700)
+    def _spot(s, w):
         return s.js("(w) => { const c = window.__i().cards(); for (let y = 200; y < 860; y += 20) for (let x = 420; x < 1450; x += 20) if (!c.some((b) => x + w > b.bounds.x && x - w < b.bounds.x + b.bounds.width && y + w > b.bounds.y && y - 60 < b.bounds.y + b.bounds.height)) return { x, y }; return null }", w)
     def close(s):
         if s.bad: say("console errors:", len(s.bad), s.bad[:4])
