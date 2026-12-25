@@ -839,7 +839,7 @@ impl SpawnerCtx {
         let mut sidecar_dir = self.config.sidecar_dir.clone();
         let healer = self.sidecar_healer.lock().unwrap().clone();
         if let Some(healer) = healer {
-            match healer.ensure_ready().map_err(io::Error::other)? {
+            match healer.ensure_ready() {
                 Some(provisioned) => {
                     crate::machine::local_sidecars::apply_executor_env_refresh(
                         &mut environment,

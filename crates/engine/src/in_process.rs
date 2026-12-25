@@ -469,7 +469,7 @@ impl InProcessHost {
                 dev,
                 false,
             );
-            let sidecars = if !gpus.is_empty() && broken.is_none() {
+            let sidecar_env = if !gpus.is_empty() && broken.is_none() {
                 crate::machine::local_sidecars::ensure_on_boot(
                     &paths,
                     &grant.home,
@@ -483,10 +483,8 @@ impl InProcessHost {
                     &downloads,
                 )
             } else {
-                Ok(None)
+                None
             };
-            let refused = sidecars.as_ref().err().inspect(|why| tracing::error!("{why}")).cloned();
-            let sidecar_env = sidecars.ok().flatten();
 
             {
                 let devices: Vec<String> =
@@ -537,7 +535,6 @@ impl InProcessHost {
                             false,
                             false,
                             downloads,
-                            refused,
                         ) {
                             pool.set_sidecar_healer(Arc::new(healer));
                         }
