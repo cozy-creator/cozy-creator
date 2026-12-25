@@ -129,7 +129,13 @@ pub fn select_llm_component<'a>(
     header
         .components()
         .iter()
-        .find(|c| !c.tensors.is_empty() && cozy_v2_llm_arch_tag(ckpt, &c.name).is_some())
+        .find(|c| {
+            !c.tensors.is_empty()
+                && header.is_v2()
+                && header
+                    .component_arch(&c.name)
+                    .is_some_and(|arch| arch.contains(".lm/"))
+        })
         .or_else(|| {
             header.components().iter().find(|c| {
                 if c.tensors.is_empty() {
