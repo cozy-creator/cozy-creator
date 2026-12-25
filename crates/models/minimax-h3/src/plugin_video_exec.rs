@@ -505,7 +505,10 @@ fn load_pdd8_turbo_into_stack(
     if turbo && meta.adaln_tables.is_none() {
         meta.adaln_tables = load_side_file_adaln_tables(primary_ck, trunk_name, "turbo", cfg)?;
     }
-    if meta.adaln_tables.is_none() {
+    // The trunk's own tables cover the full schedule, not Turbo's: one that has its weights too computes them.
+    if meta.adaln_tables.is_none()
+        && (!turbo || cfg.modulation == MinimaxH3Modulation::AdalnPruned)
+    {
         meta.adaln_tables = load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, cfg)?;
     }
     Ok(meta)
@@ -5321,6 +5324,76 @@ mod tests {
             unpack_h3_broadcast_packet_with_step(&raw_fresh).unwrap();
         assert_eq!(fresh_start, 0);
         assert_eq!(fresh_post, None);
+    }
+
+    #[test]
+    fn a_trunk_with_adaln_weights_and_tables_computes_turbos_modulation_from_the_weights() {
+        use cozy_model_catalog::models::minimax_h3::GenerateInput;
+        use cozy_plugin_spec::ModelInputs as _;
+        use strassen_model::EntrypointPrepareHints;
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor};
+        use tensorfs::store::Store;
+
+        use crate::plugin_video_req::prepare_generate_request;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path().join("store")).unwrap();
+        let checkpoint = |name: &str, config: Value, tensors: &[(&str, &[u64])]| {
+            let config: Config = serde_json::from_value(config).unwrap();
+            let (mut bytes, mut listed) = (Vec::new(), Vec::new());
+            for &(key, shape) in tensors {
+                let length = 4 * shape.iter().product::<u64>();
+                let at = Location { chunk: 0, offset: bytes.len() as u64, length };
+                bytes.resize(bytes.len() + (length as usize).next_multiple_of(4096), 0u8);
+                listed.push(Tensor { key: key.into(), dtype: Dtype::F32, shape: shape.to_vec(), body: Body::Data(at) });
+            }
+            listed.sort_by(|a, b| a.key.cmp(&b.key));
+            let class = ClassRef::new("test", "1", name);
+            let component = Component { name: name.into(), class, config, tensors: listed, ..Default::default() };
+            let chunk = store.put_bytes(&bytes).unwrap();
+            let header = Header::new(vec![chunk], None, vec![component], Metadata::new()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&header.sha256).unwrap())
+        };
+        // One block of width 4, with tables for the first timestep only.
+        let first = crate::pdd::format_f32_hex(1.0).unwrap();
+        let config = serde_json::json!({"num_layers": 1, "hidden_size": 4, "attention_head_dim": 8,
+            "num_attention_heads": 1, "rope_freq_dim": 1, "table_keys": {
+                "final_normalization": [{"index": 0, "timestep": first}],
+                "block_modulation": [{"index": 0, "timestep": first, "modality": "video"}]}});
+        let weights: (&str, &[u64]) = ("transformer_blocks.0.adaln_proj.linear.weight", &[24, 4]);
+        let tables: [(&str, &[u64]); 2] =
+            [("transformer_blocks.0.adaln_proj.table", &[1, 6, 4]), ("norm_out.table", &[1, 2, 4])];
+        let whole = checkpoint("transformer", config.clone(), &[weights, tables[0], tables[1]]);
+        let pruned = checkpoint("transformer", config, &tables);
+        let turbo = checkpoint("fl2va_turbo", serde_json::json!({}), &[
+            ("proj_out.weight", &[8, 2, 4]),
+            ("proj_out.bias", &[8, 2]),
+            ("audio_proj_out.weight", &[8, 2, 4]),
+            ("audio_proj_out.bias", &[8, 2]),
+            ("transformer_blocks.0.attn.to_q.lora_A.weight", &[1, 4]),
+            ("transformer_blocks.0.attn.to_q.lora_B.weight", &[8, 1]),
+        ]);
+
+        for (trunk, with_turbo, uses_tables) in
+            [(&whole, true, false), (&whole, false, true), (&pruned, true, true), (&pruned, false, true)]
+        {
+            let mut slots = WeightSlots::new();
+            slots.insert_checkpoint("primary", Arc::clone(trunk), None);
+            slots.insert_checkpoint("pdd8", Arc::clone(&turbo), None);
+            let input = serde_json::json!({"prompt": {"text": "A tram."}, "turbo": with_turbo});
+            let request = prepare_generate_request(&GenerateInput::from_wire_value(input).unwrap(), (None, None));
+            let hints = EntrypointPrepareHints::typed("generate").with_prepared_state(request.unwrap());
+            let resolved = resolve_h3_request_adapters(&hints, &slots, None).unwrap().unwrap();
+            let bundle = Arc::clone(&resolved.resources[H3_ADAPTER_BUNDLE_RESOURCE_KEY]);
+            let bundle = bundle.downcast::<H3RequestAdapterBundle>().unwrap();
+            assert_eq!(
+                bundle.adaln_tables.is_some(),
+                uses_tables,
+                "pruned: {}, turbo: {with_turbo}",
+                Arc::ptr_eq(trunk, &pruned)
+            );
+        }
     }
 
     #[test]

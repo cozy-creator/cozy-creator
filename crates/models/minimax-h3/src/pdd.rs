@@ -662,28 +662,6 @@ impl AdalnPrunedHostTables {
         })
     }
 
-    pub fn from_weight_store(
-        store: &CheckpointWeightStore,
-        slot: &str,
-        layout: AdalnTableLayout,
-        num_layers: usize,
-        hidden_size: usize,
-    ) -> Result<Self> {
-        let norm_out_table = store
-            .read_f32(slot, "norm_out.table")
-            .map_err(|e| MinimaxH3Error::Runtime(format!("missing {slot}:norm_out.table: {e}")))?;
-        let mut block_tables = Vec::with_capacity(num_layers);
-        for i in 0..num_layers {
-            let key = format!("transformer_blocks.{i}.adaln_proj.table");
-            block_tables.push(
-                store
-                    .read_f32(slot, &key)
-                    .map_err(|e| MinimaxH3Error::Runtime(format!("missing {slot}:{key}: {e}")))?,
-            );
-        }
-        Self::new(layout, hidden_size, norm_out_table, block_tables)
-    }
-
     pub fn lookup_block_row(&self, block_idx: usize, timestep: f32, token_tag: u8) -> Result<&[f32]> {
         let tbl = self.block_tables.get(block_idx).ok_or_else(|| {
             MinimaxH3Error::Config(format!(
