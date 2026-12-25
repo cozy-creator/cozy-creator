@@ -3987,6 +3987,9 @@ mod audit_tests {
     #[test]
     fn an_answer_that_an_earlier_calcifer_left_waits_for_the_disk() {
         use std::os::unix::fs::PermissionsExt as _;
+        if rustix::process::geteuid().is_root() {
+            return eprintln!("skipped: root writes to every folder");
+        }
         let (dir, left) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let folder = init_project(dir.path());
         folder.keep_answer("key", "asked", 200, "application/json", b"{}").unwrap();
