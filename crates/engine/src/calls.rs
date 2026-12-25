@@ -588,10 +588,18 @@ impl Calls {
         })
     }
 
-    pub(crate) fn source_ready(&self, key: &RunKey) -> crate::access::Ready {
+    pub(crate) fn source_ready(&self, key: &RunKey) -> Option<crate::access::Ready> {
         self.runs
             .upgrade()
-            .map_or(crate::access::Ready::Yes, |runs| runs.source_ready(key))
+            .map_or(Some(crate::access::Ready::Yes), |runs| runs.source_ready(key))
+    }
+
+    /// The preparing runs of run `id`'s project, or of none, that nothing here prepares are taken up (`runs::resume_scope`).
+    pub(crate) fn resume_beside(&self, engine: &Engine, id: &str) -> io::Result<()> {
+        let Some(runs) = self.runs.upgrade() else { return Ok(()) };
+        let scope = engine.private_storage(id)?;
+        let project = scope.as_ref().map(|scope| scope.project_id.clone());
+        crate::private_io::within(scope, || crate::runs::resume_scope(&runs, project.as_deref()))
     }
 
     pub(crate) fn tensorfs(&self, id: &str) -> Option<api::machine::TensorFSOptions> {
@@ -1490,7 +1498,9 @@ fn cancel(engine: &Engine, child: &Execution) {
 /// that began, and the overall share shown.
 #[derive(Default)]
 pub(crate) struct Seen {
-    pub completed: u64,
+    completed: u64,
+    /// What the run had counted before this attempt.
+    before: u64,
     steps: (String, u64, Vec<f64>),
     timed: Option<Option<(u64, f64)>>,
     stage: (String, u64),
@@ -1507,6 +1517,13 @@ pub(crate) struct Seen {
 const OVERALL_UNDER: f64 = 0.99;
 
 impl Seen {
+    /// Of an attempt of run `id` that begins now. Its worker counts from 0, and the run's count never goes back: one that was paused
+    /// goes on from what it had.
+    pub(crate) fn beginning(engine: &Engine, id: &str) -> Self {
+        let before = engine.get(id).map_or(0, |record| record.completed_units);
+        Self { completed: before, before, ..Self::default() }
+    }
+
     /// Run `id`'s overall share (Paul 11-09, 2a): its time running over its whole time here
     /// (`estimate::whole_ms`, worked out once under the active VRAM limit regime), never falling
     /// while the prior holds; None without an applicable estimate. When elapsed time or live
@@ -1635,9 +1652,6 @@ const STAGE_CHARS: usize = 1000;
 /// One progress frame of run `id`'s executor: a package log line, or its stage, with its steady
 /// step time (the child call's it relays, when it is one, and that call's download bytes).
 pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str, seen: &mut Seen, frame: &Frame, caller: Option<&Caller>) {
-    if !(frame.request_id.is_empty() || frame.request_id == id) {
-        return;
-    }
     if let Some((level, text)) = frame.log() {
         let _ = engine.append_package_log(id, level, &text);
         return;
@@ -1647,7 +1661,7 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
     }
     // `advance` is the attempt's monotone position in completed units (Runtime
     // `Telemetry`); a zero one is telemetry, not work.
-    seen.completed = seen.completed.max(frame.advance);
+    seen.completed = seen.completed.max(seen.before.saturating_add(frame.advance));
     let mut payload = json!({"stage": frame.stage.chars().take(STAGE_CHARS).collect::<String>(), "step_ms": frame.step_ms.unwrap_or(0.0)});
     // A count of bytes (the Runtime's `loading <component>`) is bytes: a rate and a time left, never steps (cl-921).
     let bytes = frame.unit == BYTES;
@@ -4304,7 +4318,7 @@ mod cl1495_fast_package_calls_tests {
             "locking sealed vault scope must purge all scope blobs"
         );
         assert!(
-            vengine.vault_scope_for_run(&vchild_id).is_none(),
+            crate::sealed_vault::within_scope(scope_id.into(), || vengine.get(&vchild_id)).is_err(),
             "locking sealed vault scope must purge RunTable entries"
         );
     }

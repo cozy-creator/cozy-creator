@@ -1,9 +1,10 @@
 import { characterOf, resolveLook } from "./character/model"
 import type { Tool } from "../api/calcifer"
 import { lookupTool } from "./autoRoute"
-import { isRenderAsked, type CanvasStore, type NodeRecord } from "./CanvasStore"
+import type { CanvasStore } from "./CanvasStore"
+import { isRenderAsked, type NodeRecord } from "./state"
 import { fieldsOf, mainText, shapeNear } from "./controls"
-import { type CropRect, framePixelAspect } from "./cropMath"
+import { type CropRect, framePixelAspect, isOutpaintRect } from "./cropMath"
 import { nameKey } from "./names"
 import { PLATFORM_FIELDS } from "./platformFields"
 import { angleOf, degrees, FPS, framesIn, isEditMention, mentionRoleOf, rangeOf, stripRolePrefix, timecode, type VideoFrameSource } from "./ranges"
@@ -315,6 +316,8 @@ export interface ApplyEditFramePatchInput {
   srcH: number
   targetVersion?: number
   currentValues: Record<string, unknown>
+  /** Fallback `preserve_interior` default when `frame.preserve_interior` is omitted on an outpaint frame. */
+  defaultPreserveInterior?: boolean
 }
 
 /** Save crop geometry and its target together. Only Original fields can specify the edit target. */
@@ -327,9 +330,15 @@ export function buildApplyEditFramePatch({
   srcH,
   targetVersion,
   currentValues,
+  defaultPreserveInterior,
 }: ApplyEditFramePatchInput): Record<string, unknown> {
+  const preserveInterior =
+    isOutpaintRect(frame) && (frame.preserve_interior ?? defaultPreserveInterior ?? !view.ui.hereWords)
+  const editFrame: CropRect = preserveInterior
+    ? { x: frame.x, y: frame.y, w: frame.w, h: frame.h, preserve_interior: true }
+    : { x: frame.x, y: frame.y, w: frame.w, h: frame.h }
   const nextFields: Record<string, unknown> = {
-    edit_frame: { x: frame.x, y: frame.y, w: frame.w, h: frame.h },
+    edit_frame: editFrame,
   }
   const asset = view.asset
   if (!asset) return nextFields

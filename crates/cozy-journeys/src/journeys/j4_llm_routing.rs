@@ -52,7 +52,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         "qwen4/ask strict JSON schema",
         &[
             "run",
-            "qwen4/ask",
+            crate::tools::ASK,
             "--on",
             &machine,
             "prompt=Return JSON describing a rainy cyberpunk street scene with keys subject and mood.",
@@ -181,7 +181,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         "qwen4/caption on generated image",
         &[
             "run",
-            "qwen4/caption",
+            crate::tools::CAPTION,
             "--on",
             &machine,
             "--file",

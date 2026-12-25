@@ -56,6 +56,40 @@ pub const HEADER_PATH: &str = "model.cozytensors";
 /// A commit: `{format, lane, files: {path: object}}`.
 pub const TREE_FORMAT: &str = "cozytensors.tree/1";
 
+/// Loud refusal returned by runtime and model loaders when given an unmigrated `cozytensors/1`
+/// checkpoint (`tfs-324` Phase 3).
+pub const V2_REQUIRED_ERROR: &str = "checkpoint requires cozytensors/2 (run tfs migrate-v2)";
+
+/// Built-in Cozy `cozytensors/2` architecture tags (`cozy.*` namespace; `cozytensors/2` remains
+/// open to any valid third-party `<namespace>/<major>` tag such as `"alice/my_dit/1"`).
+pub const COZY_ARCH_FLUX3_KLEIN_DIT: &str = "cozy.flux_3_klein.dit/1";
+pub const COZY_ARCH_QWEN_IMAGE_2_DIT: &str = "cozy.qwen_image_2.dit/1";
+pub const COZY_ARCH_MINIMAX_H3_DIT: &str = "cozy.minimax_h3.dit/1";
+pub const COZY_ARCH_MINIMAX_H3_IMAGE_DIT: &str = "cozy.minimax_h3_image.dit/1";
+pub const COZY_ARCH_P_H3_IMAGE_DIT: &str = "cozy.p_h3_image.dit/1";
+pub const COZY_ARCH_P_H3_TEXT_CONNECTOR: &str = "cozy.p_h3_image.text_connector/1";
+pub const COZY_ARCH_MINIMAX_H3_VIDEO_VAE: &str = "cozy.minimax_h3.video_vae/1";
+pub const COZY_ARCH_MINIMAX_H3_VAE_ENCODER: &str = "cozy.minimax_h3.vae_encoder/1";
+pub const COZY_ARCH_MINIMAX_H3_AUDIO_VAE: &str = "cozy.minimax_h3.audio_vae/1";
+pub const COZY_ARCH_MINIMAX_H3_LATENT_UPSCALER: &str = "cozy.minimax_h3.latent_upscaler/1";
+pub const COZY_ARCH_AUTOENCODER_KL: &str = "cozy.autoencoder_kl.vae/1";
+pub const COZY_ARCH_BIREFNET: &str = "cozy.birefnet/1";
+pub const COZY_ARCH_RELAYVSR_WAN: &str = "cozy.relayvsr.wan/1";
+pub const COZY_ARCH_RELAYVSR_FLASH: &str = "cozy.relayvsr.flash/1";
+pub const COZY_ARCH_SEEDVR2_DIT: &str = "cozy.seedvr2.dit/1";
+pub const COZY_ARCH_SEEDVR2_VAE: &str = "cozy.seedvr2.vae/1";
+pub const COZY_ARCH_SEEDVR2_CONDITIONING: &str = "cozy.seedvr2.conditioning/1";
+pub const COZY_ARCH_QWEN3_LM: &str = "cozy.qwen3.lm/1";
+pub const COZY_ARCH_QWEN3_VL_LM: &str = "cozy.qwen3_vl.lm/1";
+pub const COZY_ARCH_QWEN3_VL_VISION: &str = "cozy.qwen3_vl.vision/1";
+pub const COZY_ARCH_QWEN3_5_LM: &str = "cozy.qwen3_5.lm/1";
+pub const COZY_ARCH_QWEN4_LM: &str = "cozy.qwen4.lm/1";
+pub const COZY_ARCH_LORA: &str = "cozy.lora/1";
+pub const COZY_ARCH_TOKENIZER: &str = "cozy.tokenizer/1";
+pub const COZY_ARCH_SCHEDULER: &str = "cozy.scheduler/1";
+pub const COZY_ARCH_PROCESSOR: &str = "cozy.processor/1";
+pub const COZY_ARCH_METADATA: &str = "cozy.metadata/1";
+
 /// Whether a tree's file at `path` is a header (spec §3): a `.cozytensors` file, at any depth.
 pub fn is_header(path: &str) -> bool {
     path.rsplit('/')

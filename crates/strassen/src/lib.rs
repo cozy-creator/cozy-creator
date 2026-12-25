@@ -49,7 +49,9 @@ pub use author::{
     DistributedRun, Draft, DraftFn, DraftMode, DraftPolicy, EncodedVideoOutput, ExecReceipt,
     FfnAct, FitMismatch, FitReport, ForwardFn, Function, GateMode, GenerateOptions, Generated,
     Generating, Grammar, Grid, Guidance, Guided, HostMedia, HostTableCtx, HostTableGatherFn,
-    HostTableSpec, HostTensor, InPlaceCursor, Index, Interval, Kv, KvRows, KvView, LeaderPrep,
+    HostTableSpec, HostTensor, InPlaceCursor, Index, Interval, Kv, KvCache, KvCacheConfig,
+    KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvRows, KvScaleGranularity, KvStorageDType,
+    KvTier, KvView, LeaderPrep,
     LlmRuntimeStats, Lm, LmOut, LocalComputeHost, Media,
     MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout, MediaLayoutFn, MediaModel,
     MediaPiece, MediaPositions, MediaPositionsFn, MediaRows, MediaSpan, MediaTransform, MemoryPhase,
@@ -91,8 +93,9 @@ pub mod __private {
 pub use exec::{
     BakedWeightCache, BakedWeightCacheStats, BakedWeightKey, BoundExecOutput, BoundOutputValue,
     CompiledPlan, CudaExecBackend, DenseWeightSpec, ExecInput, ExecOutputBinding, ExecTarget,
-    GraphBuilder, HardwareBudget, LiveBackendConfig, LiveBackendStats, OomStepDownRunner, OpGraph,
-    PinnedDmaConfig, PlanLadder, ResidencyMode, SliceUndoRegion, StateSlot, StateSlotId, TapSink,
+    GraphBuilder, HardwareBudget, KvEncodedTensor, KvExecContext, LiveBackendConfig,
+    LiveBackendStats, OomStepDownRunner, OpGraph, PinnedDmaConfig, PlanLadder, ResidencyMode,
+    SliceUndoRegion, StagingSlotState, StateSlot, StateSlotId, TapSink, TieredKvStore,
     execute_plan_with_bindings,
 };
 pub use toolkit::{
@@ -101,7 +104,7 @@ pub use toolkit::{
 
 pub use crate::engine::{Engine, EngineConfig};
 pub use crate::internal::kernels::{QuantLane, SmArch};
-pub use crate::internal::models::{DenoiseGeometry, DitArchitecture};
+pub use crate::internal::models::DenoiseGeometry;
 pub use crate::author::facade::Tensor;
 pub use crate::internal::tensor::DType;
 pub use crate::shape::Layout;
@@ -143,9 +146,7 @@ pub(crate) use crate::internal::{
 
 /// Model declarations, shape metadata and lightweight diagnostics.
 pub mod models {
-    pub use crate::internal::models::{
-        BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
-    };
+    pub use crate::internal::models::{BlockGroupKind, DenoiseGeometry};
     pub use crate::internal::tensor::{
         LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent,
     };
@@ -160,8 +161,8 @@ pub mod kernels {
 /// Checkpoint component keys and read errors shared by model declarations and loaders.
 pub mod weights {
     pub use crate::internal::weights::{
-        COMPOSED_ADAPTER_GRAPH_ASSET, CheckpointResolver, base_layer_alias_key,
-        canonical_component_tensor_key, describe_checkpoint_read_error, resolve_component_tensor,
+        COMPOSED_ADAPTER_GRAPH_ASSET, base_layer_alias_key, canonical_component_tensor_key,
+        describe_checkpoint_read_error, resolve_component_tensor,
     };
 }
 
@@ -183,7 +184,7 @@ use tensorfs::format::Header;
 
 use crate::kernels::KernelRegistry;
 use crate::raw_graph::recommended_varena_lookahead_depth;
-use crate::raw_weights::CheckpointResolver;
+use crate::raw_weights::ResolvedModelWeights;
 
 /// Number of available CUDA devices detected via the CUDA driver (`0` when built without
 /// `--features cuda` or when no CUDA driver/device is present).
@@ -299,19 +300,22 @@ pub struct InspectPlanReport {
     pub selected_linear_kernel: String,
 }
 
-/// Inspect a parsed `cozytensors/1` [`Header`] using an explicit [`DitArchitecture`]
-/// implementation (weight layout, block sizing, kernel selection, and recommended `varena`
-/// lookahead depth).
-pub fn inspect_header_with_architecture(
+/// Inspect a parsed `cozytensors/2` [`Header`] directly from its pack-time `component_groups`
+/// metadata (weight layout, block sizing, kernel selection, and recommended `varena` lookahead
+/// depth), without `DitArchitecture` or dummy `OpGraph` recording (`tfs-324` Phase 3).
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_v2_header(
     header: &Header,
-    arch_ref: &dyn DitArchitecture,
+    family: &str,
+    variant: &str,
+    component: &str,
     vram_bytes: u64,
     geometry: DenoiseGeometry,
     steps: usize,
     turbo: bool,
     arch: SmArch,
 ) -> Result<InspectPlanReport> {
-    let weights = CheckpointResolver::resolve(header, arch_ref)?;
+    let weights = ResolvedModelWeights::from_v2_header(header, component)?;
     let max_block_bytes = weights
         .blocks
         .iter()
@@ -326,9 +330,9 @@ pub fn inspect_header_with_architecture(
     let linear = registry.select_linear(arch, weights.dominant_lane)?;
 
     Ok(InspectPlanReport {
-        family: arch_ref.family().to_owned(),
-        variant: arch_ref.variant_name(),
-        component: arch_ref.component_name().to_owned(),
+        family: family.to_owned(),
+        variant: variant.to_owned(),
+        component: component.to_owned(),
         target_arch: arch,
         dominant_lane: weights.dominant_lane,
         total_tensors: weights.total_tensors,

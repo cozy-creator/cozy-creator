@@ -148,6 +148,17 @@ describe("While a dropped file is on its way to Calcifer", () => {
     assert.deepEqual(sent.slice(2), ["import ref", "shot: a big cat <ref>", "render shot"])
   })
 
+  it("is called what its name field says when a render is pressed with the field still open", async () => {
+    placer.add([picture("pic.png")], { x: 0, y: 500 })
+    await settled()
+    store.draft("pic", "a lamp")
+    await landed()
+    assert.deepEqual(sent, [])
+    store.run("shot")
+    await settled(150)
+    assert.deepEqual([sent, names()], [["import a_lamp", "render shot"], ["a_lamp", "shot"]])
+  })
+
   it("renders nothing without it when it can't be saved, and no card names it", async () => {
     await drop("shot")
     store.run("shot")

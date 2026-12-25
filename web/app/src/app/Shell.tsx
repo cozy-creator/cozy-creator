@@ -767,7 +767,7 @@ export function Shell() {
         </div>
       )}
       <AnimatePresence>{making && !id && <NewProject key="new-project" />}</AnimatePresence>
-      {!readable && id && !between && (checking || !checked || uncertain ? <main className="gate">{vault.isError && <><p>Couldn't check whether this project is locked.</p><button className="tb" type="button" onClick={() => void vault.refetch()}>Try again</button></>}</main> : location.pathname.endsWith("/project-settings") ? <main className="gate"><p>This project is locked.</p></main> : <ProjectLocked id={id} />)}
+      {!readable && id && !between && (checking || !checked || uncertain ? <main className="gate">{vault.isError && <><p>Couldn't check whether this project is locked.</p><button className="tb" type="button" onClick={() => void vault.refetch()}>Try again</button></>}</main> : location.pathname.endsWith("/project-settings") ? <main className="gate"><p>{vault.data?.state === "locked" ? "This project is locked." : vault.data?.state === "locking" && vault.data.holding !== "left" ? "Locking this project…" : "This project isn't locked yet."}</p></main> : <ProjectLocked id={id} />)}
       <AnimatePresence>
         {handle?.drawer && (
           <m.aside
@@ -784,7 +784,7 @@ export function Shell() {
             transition={DRAWER_TRANSITION}
           >
             {sealed && !heldCanvas
-              ? <DrawerFrame title={own ?? ""}>{revoked && !checking && <p>This project is locked. Unlock it to see this.</p>}</DrawerFrame>
+              ? <DrawerFrame title={own ?? ""}>{revoked && !checking && <p>Unlock this project to see this.</p>}</DrawerFrame>
               : <Fragment key={drawerEpoch}>{outlet}</Fragment>}
           </m.aside>
         )}

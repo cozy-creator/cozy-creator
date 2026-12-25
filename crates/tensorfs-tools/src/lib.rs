@@ -22,6 +22,7 @@ pub mod format;
 pub mod gguf_names;
 #[cfg(feature = "import")]
 pub mod import;
+mod canonical;
 pub mod migrate_v2;
 pub mod quantize;
 pub mod repack;

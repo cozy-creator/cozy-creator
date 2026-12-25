@@ -400,9 +400,6 @@ async fn change(ctx: &Context, path: &str, request: VaultAsk, recovery_out: Opti
     if let Some(unfinished) = &changed.unfinished {
         output::warn(unfinished);
     }
-    if let Some(index) = &changed.index {
-        output::warn(index);
-    }
     // Calcifer keeps a new recovery secret until it was shown here, or saved.
     if ctx.json {
         print_json(&changed, changed.recovery_secret.is_some())?;
@@ -522,6 +519,7 @@ pub(crate) async fn unlock_for_open_at(ctx: &Context, directory: Option<PathBuf>
         return Err(Error::new(Kind::Conflict, "project_locked", "the project did not remain unlocked; try unlocking it again")
             .next("cozy vault unlock"));
     }
+    if let Some(unfinished) = &changed.unfinished { output::warn(unfinished); }
     Ok(())
 }
 
@@ -896,6 +894,7 @@ mod tests {
             idle_timeout_s: 900,
             next: vec![],
             holding: String::new(),
+            held_by: String::new(),
             kept: vec![],
         };
         assert!(super::is_unlockable(&status(true, "locked")));

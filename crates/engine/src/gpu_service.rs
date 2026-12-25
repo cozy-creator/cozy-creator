@@ -140,10 +140,6 @@ pub(crate) struct GpuConfig {
     /// Top-level `dev = true`: unhides dev-only options.
     #[serde(default)]
     pub dev: bool,
-    /// Dev-only flag (`dev = true` + `machine.cuda_graph_replay_audit = true`): sent in Start,
-    /// executors audit CUDA graph replays.
-    #[serde(default)]
-    pub cuda_graph_replay_audit: bool,
     /// Tests only: recorded GPU readings every call reads in place of its GPUs' own (`machine.gpu_samples`, cl-913).
     #[serde(default)]
     pub gpu_samples: Option<PathBuf>,
@@ -155,10 +151,12 @@ pub(crate) struct GpuConfig {
     /// `TMPDIR`/`TEMP`/`TMP` into `ephemeral_root`, and deletes executor logs immediately on exit.
     #[serde(default)]
     pub zero_trace: bool,
-    /// Per-process ephemeral run-data root (`0o700`, `/dev/shm` tmpfs when available) used in
-    /// zero-trace mode for executor roots, `stdout.log`/`stderr.log`, and `tmp/`.
+    /// In zero-trace mode, the folder of `tmp/`, and of the executors' roots and logs where there is no `memory_root`.
     #[serde(default)]
     pub ephemeral_root: Option<PathBuf>,
+    /// The folder in memory (`Engine::memory_root`) of encrypted projects' files and of all executors' roots and logs.
+    #[serde(default)]
+    pub memory_root: Option<PathBuf>,
 }
 impl GpuConfig {
     /// The config, refused when its GPU scope repeats a device.
@@ -199,10 +197,6 @@ pub(crate) struct PlanSlot {
     /// of a call, which may never use it (cl-804); a warm set's `downloaded` holds them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_demand: bool,
-    /// Components the model class declares placeable (`@placeable`): in a group, Engine names
-    /// the GPU that keeps each at Load (`Binding::homes`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub placeable: Vec<String>,
     /// Its LoRAs, when its checkpoint is their adapter view (`run watch`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapted: Option<Adapted>,
@@ -545,7 +539,7 @@ fn declared_components(model: &serde_json::Value) -> Vec<String> {
     let names = |value: &serde_json::Value| -> Vec<String> {
         value.as_array().into_iter().flatten().filter_map(|name| name.as_str().map(str::to_owned)).collect()
     };
-    match model.get("components") {
+    match model.get("components").filter(|declared| declared.is_array()) {
         Some(declared) => names(declared),
         None => {
             let used = model.get("component_use").and_then(serde_json::Value::as_object);
@@ -553,6 +547,32 @@ fn declared_components(model: &serde_json::Value) -> Vec<String> {
             used.into_iter().collect()
         }
     }
+}
+
+/// The parts of `grant`'s model its slot reads: those the run `asked` for (`model:part`), else those the package declares, else all.
+/// A text encoder's slot also takes a model that is only a `model`, as a single file (a GGUF) is imported.
+fn slot_parts(slot: &serde_json::Value, asked: &[String], grant: &ModelGrant) -> io::Result<Vec<String>> {
+    let held = &grant.components;
+    let wanted = if asked.is_empty() { declared_components(slot) } else { asked.to_vec() };
+    let missing: Vec<&str> = wanted.iter().filter(|part| !held.contains(part)).map(String::as_str).collect();
+    if missing.is_empty() && !held.is_empty() {
+        return Ok(held.iter().filter(|part| wanted.is_empty() || wanted.contains(part)).cloned().collect());
+    }
+    if asked.is_empty() && wanted == ["text_encoder"] && held.as_slice() == ["model"] {
+        return Ok(held.clone());
+    }
+    let named = if grant.model.is_empty() { &grant.manifest } else { &grant.model };
+    let release = if grant.release.is_empty() { String::new() } else { format!("@{}", grant.release) };
+    let instead = match held.first().filter(|_| wanted.len() == 1 && !grant.model.is_empty()) {
+        Some(part) => format!(". To use another of its parts, name it, as in {named}{release}:{part}"),
+        None => String::new(),
+    };
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, format!(
+        "{} uses {} that its model {named} does not hold (it holds {}){instead}",
+        grant.slot,
+        if missing.is_empty() { "components".to_owned() } else { missing.join(", ") },
+        if held.is_empty() { "none".to_owned() } else { held.join(", ") },
+    )))
 }
 
 /// A model row of an interface entry that is constructed: not a `Weights[M]` argument.
@@ -621,7 +641,7 @@ pub(crate) struct KeptMember {
 }
 
 /// Why a member stays at `installed`: nothing of it loads on a GPU.
-const UNBOUND: &str = "its function binds no model on a GPU, or the store let its weights go";
+const UNBOUND: &str = "its function binds no model on a GPU, or its weights are gone or from before their conversion";
 /// What a member holds on a machine with no GPU: its code (a function that binds a model is
 /// refused there).
 pub(crate) fn without_gpus(asked: Level) -> (Level, &'static str) {
@@ -866,8 +886,8 @@ impl SpawnerCtx {
     }
 
     fn endpoint(&self) -> io::Result<(PathBuf, PathBuf, File)> {
-        let base = match &self.config.ephemeral_root {
-            Some(ephemeral) => ephemeral.join("executors"),
+        let base = match self.config.memory_root.as_ref().or(self.config.ephemeral_root.as_ref()) {
+            Some(root) => root.join("executors"),
             None => self.root.clone(),
         };
         fs::create_dir_all(&base)?;
@@ -1211,7 +1231,7 @@ fn canonical_digest(value: serde_json::Value) -> io::Result<String> {
 
 fn prepare_request(record: &Execution, plan: &Plan, project_scope: Option<String>) -> PrepareRequest {
     PrepareRequest {
-        request_id: record.id.clone(),
+        request_id: String::new(),
         construction: plan.construction.clone(),
         entrypoint: plan.entrypoint.clone(),
         payload: executor_api::Json(record.invocation.input.clone()),
@@ -1268,6 +1288,10 @@ pub(crate) struct Pool {
     notes: MemoryLog,
     /// Single node-wide host-RAM budget ledger shared across GPU workers.
     host_budget: Arc<crate::scheduler::HostRamBudget>,
+    /// What the folder in memory that encrypted projects' files are kept in had room for as the engine started.
+    files_room: u64,
+    /// The runs that keep files in it (`FilesHold`).
+    files_held: Mutex<BTreeSet<RunKey>>,
     /// Monotonic per-GPU worker incarnation counters (`worker-incarnations.json`).
     worker_incarnations: Arc<Mutex<BTreeMap<String, u64>>>,
     /// Authoritative single-threaded Option B `Engine::NodeScheduler` reactor (`cl-1443`, `cl-1444`).
@@ -1639,6 +1663,17 @@ impl Pool {
         store: Arc<Store>,
         spawner_override: Option<Arc<dyn WorkerSpawner>>,
     ) -> io::Result<Arc<Self>> {
+        Self::with_ram(root, config, store, spawner_override, crate::scheduler::HostRamBudget::default_node_host_budget_bytes())
+    }
+
+    /// `ram`: the bytes of the computer's RAM its workers and the files kept there share.
+    fn with_ram(
+        root: &Path,
+        config: GpuConfig,
+        store: Arc<Store>,
+        spawner_override: Option<Arc<dyn WorkerSpawner>>,
+        ram: u64,
+    ) -> io::Result<Arc<Self>> {
         fs::create_dir_all(root)?;
         let notes = MemoryLog::at(store.root().join("logs"));
         platform::process::raise_fd_limit();
@@ -1723,9 +1758,7 @@ impl Pool {
             platform::gpu::InterconnectClass::PcieFast => api::machine::InterconnectClass::PcieFast,
             platform::gpu::InterconnectClass::PcieSlow => api::machine::InterconnectClass::PcieSlow,
         };
-        let host_budget = Arc::new(crate::scheduler::HostRamBudget::new(
-            crate::scheduler::HostRamBudget::default_node_host_budget_bytes(),
-        ));
+        let host_budget = Arc::new(crate::scheduler::HostRamBudget::new(ram));
         let mut gpu_ids = Vec::with_capacity(devices.len());
         let mut gpu_infos = Vec::with_capacity(devices.len());
         let mut device_entries = Vec::with_capacity(devices.len());
@@ -1806,6 +1839,8 @@ impl Pool {
             config.zero_trace,
             Arc::clone(&worker_leases),
         )?;
+        let files_room = config.memory_root.as_deref().and_then(|root| crate::reclaim::measure(root).ok()).map_or(0, |memory| memory.available);
+        scheduler.files_room(files_room);
 
         let pool = Arc::new_cyclic(|pool: &Weak<Self>| {
             let gpus = devices
@@ -1837,6 +1872,8 @@ impl Pool {
                 root: root.to_path_buf(),
                 serving,
                 host_budget,
+                files_room,
+                files_held: Mutex::default(),
                 worker_incarnations,
                 scheduler,
                 active_permanent_gpus: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1998,6 +2035,28 @@ impl Pool {
             return Some(("deviceless", vec![]));
         }
         self.scheduler.release_host_ram().map(|(_, models)| ("gpu", models))
+    }
+
+    /// Whether files of `bytes` can ever be kept in memory here. At most half of the computer's RAM budget: a job's own share is at
+    /// most the other half (`plan_strassen_host_ram_bytes`).
+    pub(crate) fn fits_in_memory(&self, bytes: u64) -> Result<(), String> {
+        let room = self.files_room.min(self.host_budget.total_budget_bytes() / 2);
+        if room > 0 && bytes <= room { return Ok(()) }
+        Err(format!(
+            "An encrypted project's files are only ever kept in memory here. This machine has room for {} of them, and this run needs up to {}: run it on one with more memory.",
+            crate::reclaim::size(room), crate::reclaim::size(bytes)
+        ))
+    }
+
+    /// The runs that keep files in memory now.
+    pub(crate) fn files_held(&self) -> Vec<RunKey> {
+        self.files_held.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+    }
+
+    /// Counts the files of `run`, which has no GPU, in the computer's RAM. None: they don't fit now.
+    pub(crate) fn hold_files(self: &Arc<Self>, engine: &Arc<Engine>, run: RunKey, bytes: u64) -> Option<FilesHold> {
+        let job = self.host_budget.alloc_job_id();
+        (bytes == 0 || self.scheduler.hold_files(job, bytes)).then(|| FilesHold::new(self, engine, run, job, bytes).started())
     }
 
     fn end_idle_deviceless(&self, which: impl Fn(&StandaloneWorker) -> bool) -> bool {
@@ -2676,9 +2735,8 @@ impl Pool {
             if let Some(parent) = self.root.parent() {
                 own_roots.push(parent);
             }
-            if let Some(ephemeral) = self.config.ephemeral_root.as_deref() {
-                own_roots.push(ephemeral);
-            }
+            own_roots.extend(self.config.ephemeral_root.as_deref());
+            own_roots.extend(self.config.memory_root.as_deref());
             let mut ended = vec![];
             for pid in pids
                 .iter()
@@ -3304,10 +3362,7 @@ impl Pool {
         });
         self.scheduler.submit_job(
             spec,
-            JobMeta {
-                request_id: preparation.map(|p| p.id().to_owned()).unwrap_or_default(),
-                ..Default::default()
-            },
+            JobMeta::default(),
             JobAction::OnDispatch(Box::new(move |res| {
                 let _ = tx.send(res);
             })),
@@ -3367,9 +3422,10 @@ impl Pool {
         }
     }
 
-    /// Whether the store holds the structure of every model `plan` binds.
+    /// Whether the store holds the structure of every model `plan` binds, and none is from before its conversion.
     pub(crate) fn holds(&self, plan: &Plan) -> bool {
-        plan.selections().iter().all(|selected| crate::storage::held(&self.store, &selected.manifest).is_ok())
+        let read = |id: &str| crate::storage::structure(&self.store, id);
+        plan.selections().iter().all(|selected| read(&selected.manifest).is_ok_and(|(_, read)| !crate::published::old(&read)))
     }
     /// Every model `plan` binds, open: the store keeps each until these close (tfs-302). An error when one's structure is gone.
     pub(crate) fn hold(&self, plan: &Plan) -> io::Result<Vec<tensorfs::store::Checkpoint>> {
@@ -4231,59 +4287,8 @@ impl Pool {
             }
             let on_demand = model.get("on_demand").and_then(serde_json::Value::as_bool) == Some(true);
             let bind = || -> io::Result<PlanSlot> {
-                let mut wanted = std::collections::BTreeSet::new();
-                // Explicit caller component selector (`REF:component,…`, e.g.
-                // `prunaai/p-h3-image@0.2.1:prompt_upsampler`) overrides the slot's default
-                // declared component name(s); otherwise use the callable's declared components.
-                if let Some(explicit) = chosen.filter(|c| !c.components.is_empty()) {
-                    for component in &explicit.components {
-                        wanted.insert(component.clone());
-                    }
-                } else if let Some(declared) = model.get("components").and_then(serde_json::Value::as_array) {
-                    for component in declared {
-                        wanted.insert(
-                            component
-                                .as_str()
-                                .ok_or_else(|| invalid("declared component is not a name"))?
-                                .to_string(),
-                        );
-                    }
-                } else if let Some(use_map) = model
-                    .get("component_use")
-                    .and_then(serde_json::Value::as_object)
-                {
-                    for components in use_map.values() {
-                        for component in components
-                            .as_array()
-                            .ok_or_else(|| invalid("declared component use is not an array"))?
-                        {
-                            wanted.insert(
-                                component
-                                    .as_str()
-                                    .ok_or_else(|| invalid("declared component is not a name"))?
-                                    .to_string(),
-                            );
-                        }
-                    }
-                }
-                let components: Vec<_> = grant
-                    .components
-                    .iter()
-                    .filter(|c| wanted.is_empty() || wanted.contains(*c))
-                    .cloned()
-                    .collect();
-                let missing: Vec<&str> = wanted.iter().filter(|c| !components.contains(c)).map(String::as_str).collect();
-                if components.is_empty() || !missing.is_empty() {
-                    let model = if grant.model.is_empty() { grant.manifest.clone() } else { grant.model.clone() };
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "{path} uses {} that its model {model} does not hold (it holds {})",
-                            if missing.is_empty() { "components".to_string() } else { missing.join(", ") },
-                            if grant.components.is_empty() { "none".to_string() } else { grant.components.join(", ") }
-                        ),
-                    ));
-                }
+                let asked = chosen.map(|c| c.components.as_slice()).unwrap_or_default();
+                let components = slot_parts(model, asked, grant)?;
                 let (selected_encoded_bytes, length) = selected_bytes(&self.store, &grant.manifest, &components)?;
                 if chosen
                     .and_then(|c| c.manifest.as_ref())
@@ -4305,19 +4310,12 @@ impl Pool {
                     model: format!("{}@{}", grant.model, grant.release),
                     ..Default::default()
                 };
-                let placeable = model.get("placeable").and_then(serde_json::Value::as_array).into_iter().flatten()
-                    .map(|c| c.as_str().map(str::to_owned).ok_or_else(|| invalid("A model's placeable component entry must be a string name.")))
-                    .collect::<io::Result<Vec<_>>>()?;
-                if placeable.iter().any(|c| !binding.components.contains(c)) {
-                    return Err(invalid(&format!("Model slot '{path}' lists a placeable component that is not in its loaded components.")));
-                }
                 Ok(PlanSlot {
                     binding,
                     lane: grant.lane.clone(),
                     precision: precision(&self.store, &grant.manifest),
                     selected_encoded_bytes,
                     on_demand,
-                    placeable,
                     adapted: grant.adapted.clone(),
                     view: crate::storage::view(&grant.manifest).map(|view| view.recipe.clone()),
                 })
@@ -4749,7 +4747,10 @@ impl Pool {
         let run_id = record.id.clone();
         let run_key = RunKey::new(scope.clone(), &run_id);
         let root_key = RootKey::new(scope.clone(), record.root_seq());
-        let retry_spec = spec.clone();
+        // What it holds of files stays its first job's.
+        let retry_spec = JobSpec { files_bytes: 0, ..spec.clone() };
+        let files = FilesHold::new(self, engine, run_key.clone(), spec.id, spec.files_bytes);
+        let root = record.invocation.parent.is_empty();
         let pool = Arc::clone(self);
         let engine_cb = Arc::clone(engine);
         let queued = Arc::new(Queued(Arc::clone(engine)));
@@ -4760,13 +4761,13 @@ impl Pool {
             run_key: Some(run_key),
             parent_run_key: (!record.invocation.parent.is_empty()).then(|| engine.run_key(&record.invocation.parent)),
             ancestor_run_keys: ancestor_run_keys(engine, record),
-            request_id: run_id.clone(),
         };
         self.scheduler.submit_job(
             spec,
             meta,
             JobAction::OnDispatch(Box::new(move |grant_res| { let _queued = queued; match grant_res {
                 Ok(grant) => {
+                    let files = files.started();
                     let width = grant.width();
                     let pool_run = Arc::clone(&pool);
                     let calls_run = calls_cb.clone();
@@ -4776,7 +4777,7 @@ impl Pool {
                     let claimed = crate::sealed_vault::within_optional_scope(scope.clone(), || {
                         let g = grant_slot.take().unwrap();
                         let res = engine_cb.dispatch_managed(&run_id_claim, width, move |engine, id| {
-                            let _runs = runs; // as in `dispatch_cpu`
+                            let (_files, _runs) = (files, runs); // as in `dispatch_cpu`
                             let plan = match plan.degree != width {
                                 true => plan.at(width)?,
                                 false => plan,
@@ -4807,8 +4808,9 @@ impl Pool {
                         g.finish(false, "claim declined");
                     }
                     if let Err(error) = claimed {
-                        // One the journal couldn't take now is sent again once it can (`Submitted::left`). One it won't take fails the run.
-                        if !crate::journal::unwritten(&error) && crate::sealed_vault::downcast_locked(&error).is_none() {
+                        // One the journal couldn't take now, or whose project's folder is gone, is sent again once it can (`Submitted::left`).
+                        // One it won't take fails the run.
+                        if !crate::journal::unwritten(&error) && crate::sealed_vault::downcast_locked(&error).is_none() && !engine_cb.folder_gone(&run_id, &error) {
                             let _ = crate::sealed_vault::within_optional_scope(scope, || {
                                 let failed = engine_cb.fail_unstarted(&run_id, "scheduler_failed", format!("Couldn't record that this run started: {error}"));
                                 if let Some(calls) = &calls_cb { calls.ended(&run_id); }
@@ -4817,6 +4819,8 @@ impl Pool {
                         }
                     }
                 }
+                // Its machine stops: it stays in line, and the next start prepares it again.
+                Err(_) if root && pool.stopping() => {}
                 Err(reason) => {
                     let _ = crate::sealed_vault::within_optional_scope(scope, || {
                         if engine_cb
@@ -4840,6 +4844,8 @@ impl Pool {
                                 "worker_init_failed"
                             } else if reason.contains("no live GPU") {
                                 "gpu_lost"
+                            } else if reason == crate::output_capacity::NO_ROOM {
+                                "machine_memory_small"
                             } else if reason.contains("insufficient host RAM") {
                                 "insufficient_host_ram"
                             } else if reason.contains("insufficient GPU memory") {
@@ -4875,8 +4881,10 @@ impl Pool {
         held: HeldGeneration,
         mut plan: Plan,
         calls: Option<Arc<crate::calls::Calls>>,
+        files: FilesHold,
     ) -> io::Result<bool> {
-        // A run that goes on past the machine's stop holds what writes its outcome (`Engine::ended`).
+        // A run that goes on past the machine's stop holds what writes its outcome (`Engine::ended`), and any its files' memory
+        // until its folder is gone.
         let runs = calls.as_ref().and_then(|calls| calls.runs());
         if plan.slots.is_empty() {
             if let Some((wasm_path, wasm_sha256)) = held
@@ -4890,7 +4898,7 @@ impl Pool {
                 let wasm_sha256 = wasm_sha256.to_owned();
                 let pool = Arc::clone(self);
                 return engine.dispatch_managed(&record.id, 0, move |engine, id| {
-                    let _runs = runs;
+                    let (_files, _runs) = (files, runs);
                     let result = crate::wasm_exec::execute_in_process(
                         &pool,
                         &engine,
@@ -4913,8 +4921,9 @@ impl Pool {
         plan.bind_native_executor(held.record.native_executor.as_ref())?;
         let pool = Arc::clone(self);
         engine.dispatch_managed(&record.id, 0, move |engine, id| {
-            let _runs = runs;
+            let (_files, _runs) = (files, runs);
             let result = pool.execute_standalone_worker(&engine, &id, held, plan, None, calls.as_ref());
+            engine.drop_scratch(&id);
             let result = result.and_then(|post| post.map_or(Ok(()), |post| post.finish(&engine, &id)));
             let settled = result.as_ref().map_or_else(|error| settle(&pool, &engine, &id, error), |()| Ok(()));
             if let Some(calls) = &calls {
@@ -4941,16 +4950,21 @@ impl Pool {
         let uses_custom_gpu =
             native.is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
         let run_key = engine.run_key(id);
+        let loads = !plan.slots.is_empty();
         let result = if !uses_custom_gpu && grant.has_permanent_workers() {
             self.execute_permanent_gang(engine, id, held, plan, spec, grant, calls)
         } else {
             self.execute_standalone_worker(engine, id, held, plan, Some(grant), calls)
         };
-        self.unstepped(&run_key);
+        let stepped = self.unstepped(&run_key);
         engine.drop_scratch(id);
         if let Some(short) = result.as_ref().err().and_then(|err| err.get_ref()?.downcast_ref::<ShortOfVram>()) {
             let _ = engine.append_log(id, "info", &format!("back in line until a GPU has more memory free: {short}"));
             engine.wait_for_vram(id, short.needs)?;
+            return Ok(None);
+        }
+        // Its machine's stop ended it before it computed anything: the next start runs it.
+        if result.is_err() && self.stopping() && !stepped && began_nothing(engine, id, loads)? && engine.prepare_again(id)? {
             return Ok(None);
         }
         if let Err(ref err) = result {
@@ -5011,7 +5025,6 @@ impl Pool {
                         run_key: Some(RunKey::new(scope, id)),
                         parent_run_key: (!record.invocation.parent.is_empty()).then(|| engine.run_key(&record.invocation.parent)),
                         ancestor_run_keys: ancestor_run_keys(engine, &record),
-                        request_id: id.to_owned(),
                     };
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.scheduler.submit_job(retry_spec, meta, JobAction::OnDispatch(Box::new(move |r| { let _ = tx.send(r); })));
@@ -5139,7 +5152,6 @@ impl Pool {
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
             display_pace: self.display_pace_refs(&gpus),
-            dev: self.config.cuda_graph_replay_audit,
             wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
             wasm_sha256: wasm.map(|(_, s)| s.to_owned()),
         };
@@ -5253,7 +5265,7 @@ impl Pool {
                 &plan.entrypoint,
                 crate::reclaim::measure(disk_measure_path).map_or(0, |disk| disk.free()),
             )?,
-            request_id: id.into(),
+            request_id: String::new(),
             construction: plan.construction.clone(),
             entrypoint: plan.entrypoint.clone(),
             spool: spool.clone(),
@@ -5275,7 +5287,6 @@ impl Pool {
             store: private_store,
             target_devices: vec![0],
             project_scope,
-            job_id: Some(job_id),
             attempt_id: Some(executor_api::AttemptId(u64::from(record.attempt.max(1)))),
             scope_id: Some(self.job_scope_id(engine, &record)),
             worker_incarnation: hello.worker_incarnation,
@@ -5285,8 +5296,7 @@ impl Pool {
             host_ram_credit_bytes: Some(grant.host_ram_credit_bytes),
             nccl_bootstrap: None,
             store_leases: Vec::new(),
-            verify_plan: record.invocation.verify_plan,
-            resume_checkpoint: None,
+            resume_checkpoint: false,
         };
 
         let samples = self.config.gpu_samples.as_deref().and_then(crate::slowed::samples);
@@ -5355,7 +5365,7 @@ impl Pool {
 
         // Build progress, request, and `cl-1435` liveness callbacks for permanent workers.
         let caller = calls.map(|c| Arc::new(c.caller(&record, held, document, &spool)));
-        let seen = Arc::new(Mutex::new(crate::calls::Seen::default()));
+        let seen = Arc::new(Mutex::new(crate::calls::Seen::beginning(engine, id)));
         let on_progress: crate::scheduler::shell::ProgressFn = {
             let engine = Arc::clone(engine);
             let pool = Arc::clone(self);
@@ -5370,9 +5380,7 @@ impl Pool {
                     crate::private_io::within(pr.clone(), || {
                         // A hundred a second, and none says anything of the host's memory.
                         if let (device_executor::Kind::Text, Some(text)) = (frame.kind, &frame.text) {
-                            if frame.request_id.is_empty() || frame.request_id == id {
-                                engine.observe_text(&id, text);
-                            }
+                            engine.observe_text(&id, text);
                             return;
                         }
                         if let Some(h) = &host {
@@ -5381,9 +5389,7 @@ impl Pool {
                         if let (device_executor::Kind::Preview, Some(preview)) =
                             (frame.kind, &frame.preview)
                         {
-                            if frame.request_id.is_empty() || frame.request_id == id {
-                                let _ = engine.observe_preview(&id, preview);
-                            }
+                            let _ = engine.observe_preview(&id, preview);
                             return;
                         }
                         let mut s = seen.lock().unwrap_or_else(|e| e.into_inner());
@@ -5476,7 +5482,6 @@ impl Pool {
             .then(|| fs::metadata(primary_root.join("stderr.log")).map_or(0, |m| m.len()))
             .unwrap_or(0);
         let payload = GangInvokePayload {
-            request_id: id.to_owned(),
             construction: plan.construction.clone(),
             start_template,
             load_template: Some(load_template),
@@ -5699,15 +5704,9 @@ impl Pool {
             _ => {
                 keep_outcome_triage(engine, id, primary_pid, outcome, &stderr_tail(), "");
                 let msg = outcome.message.clone();
-                engine.finish(
-                    id,
-                    Outcome::Failed(Failure::executor(
-                        &outcome.terminal,
-                        &outcome.origin,
-                        &outcome.code,
-                        &plan.named(&outcome.message),
-                    )),
-                )?;
+                let failure = filled_memory(engine, &outcome.message)
+                    .unwrap_or_else(|| Failure::executor(&outcome.terminal, &outcome.origin, &outcome.code, &plan.named(&outcome.message)));
+                engine.finish(id, Outcome::Failed(failure))?;
                 if crate::machine::local_sidecars::is_sidecar_error(&msg) {
                     self.maybe_heal_sidecars_after_error(&msg);
                 }
@@ -5791,15 +5790,16 @@ impl Pool {
                 }
             }
         }
+        let request = grant.as_ref().map_or_else(|| self.host_budget.alloc_job_id(), |g| g.job_id).to_string();
         let cancellation = Mutex::new(None::<Cancellation>);
         let stops = |cancel: Cancellation| {
-            cancel.serve(id);
+            cancel.serve(&request);
             *cancellation.lock().unwrap() = Some(cancel.clone());
-            let (request, calls) = (id.to_owned(), calls.map(Arc::downgrade));
+            let (id, request, calls) = (id.to_owned(), request.clone(), calls.map(Arc::downgrade));
             Arc::new(move || {
                 let canceled = cancel.cancel(&request);
                 if let Some(calls) = calls.as_ref().and_then(Weak::upgrade) {
-                    calls.stop_children(&request);
+                    calls.stop_children(&id);
                 }
                 canceled
             })
@@ -5860,6 +5860,7 @@ impl Pool {
         let res = self.run_standalone_call(
             engine,
             id,
+            &request,
             &held,
             &plan,
             &mut worker,
@@ -6054,6 +6055,7 @@ impl Pool {
         &self,
         engine: &Arc<Engine>,
         id: &str,
+        request: &str,
         held: &HeldGeneration,
         plan: &Plan,
         worker: &mut StandaloneWorker,
@@ -6080,7 +6082,7 @@ impl Pool {
             engine,
             pool: self,
             id,
-            seen: Default::default(),
+            seen: crate::calls::Seen::beginning(engine, id),
             generation: &held.record,
             spool: None,
             caller: None,
@@ -6115,7 +6117,6 @@ impl Pool {
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
             display_pace: self.display_pace(gpus),
-            dev: self.config.cuda_graph_replay_audit,
             wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
             wasm_sha256: wasm.map(|(_, s)| s.to_owned()),
         };
@@ -6283,7 +6284,7 @@ impl Pool {
             .or_else(|| engine.current_vault_scope().filter(|s| !s.is_empty()))
             .or_else(|| record.invocation.project_scope.clone().filter(|s| !s.is_empty()));
         let prepared = worker.executor.command(
-            &Command::PrepareRequest(prepare_request(&record, plan, project_scope.clone())),
+            &Command::PrepareRequest(PrepareRequest { request_id: request.into(), ..prepare_request(&record, plan, project_scope.clone()) }),
             &mut callbacks,
         )?;
         if !prepared.ok {
@@ -6386,8 +6387,8 @@ impl Pool {
         if degree > 0 && !worker.kernels_absent.is_empty() {
             crate::slowed::without_kernels(engine, id, &worker.kernels_absent);
         }
-        let stoppable = worker.executor.stoppable(id);
-        engine.watch_previews(id, worker.executor.previews(id));
+        let stoppable = worker.executor.stoppable(request);
+        engine.watch_previews(id, worker.executor.previews(request));
         if degree > 0 {
             self.invoked(run_key.clone());
         }
@@ -6408,7 +6409,7 @@ impl Pool {
         let invoke_lease_guard = self.worker_leases.acquire_scoped_lease(
             &standalone_owner,
             Some(worker.executor.birth.pid),
-            &format!("invoke-{id}"),
+            &format!("invoke-{request}"),
             &extra_digests,
         )?;
         let mut invoke_store_leases = Vec::new();
@@ -6436,7 +6437,7 @@ impl Pool {
                 &plan.entrypoint,
                 crate::reclaim::measure(disk_measure_path).map_or(0, |disk| disk.free()),
             )?,
-            request_id: id.into(),
+            request_id: request.into(),
             construction: construction.clone(),
             entrypoint: plan.entrypoint.clone(),
             spool: spool.clone(),
@@ -6458,7 +6459,6 @@ impl Pool {
             store,
             target_devices: if degree > 0 { vec![0] } else { Vec::new() },
             project_scope,
-            job_id: Some(self.host_budget.alloc_job_id()),
             attempt_id: Some(executor_api::AttemptId(u64::from(record.attempt.max(1)))),
             scope_id: Some(self.job_scope_id(engine, &record)),
             worker_incarnation: worker.executor.hello.worker_incarnation,
@@ -6468,8 +6468,7 @@ impl Pool {
             host_ram_credit_bytes: Some(host_credit),
             nccl_bootstrap: None,
             store_leases: invoke_store_leases,
-            verify_plan: record.invocation.verify_plan,
-            resume_checkpoint: None,
+            resume_checkpoint: false,
         }));
         worker.executor.set_immediate_kill_on_cancel(uses_custom_gpu);
         let gpu_entries: Vec<String> = gpus.iter().map(|d| d.entry.clone()).collect();
@@ -6557,15 +6556,9 @@ impl Pool {
             }
             _ => {
                 keep_triage(engine, id, &worker.executor, outcome, "");
-                engine.finish(
-                    id,
-                    Outcome::Failed(Failure::executor(
-                        &outcome.terminal,
-                        &outcome.origin,
-                        &outcome.code,
-                        &plan.named(&outcome.message),
-                    )),
-                )?;
+                let failure = filled_memory(engine, &outcome.message)
+                    .unwrap_or_else(|| Failure::executor(&outcome.terminal, &outcome.origin, &outcome.code, &plan.named(&outcome.message)));
+                engine.finish(id, Outcome::Failed(failure))?;
                 Ok(None)
             }
         }
@@ -6612,7 +6605,6 @@ impl Pool {
                 })
                 .collect();
             let payload = GangInvokePayload {
-                request_id: format!("prewarm:{}", plan.id),
                 construction: plan.construction.clone(),
                 start_template: Start {
                     devices: "0".into(),
@@ -6626,7 +6618,6 @@ impl Pool {
                     }),
                     gpu_memory_limit: self.config.gpu_memory_limit,
                     shared: self.config.host.mode == HostMode::Shared,
-                    dev: self.config.cuda_graph_replay_audit,
                     ..Start::default()
                 },
                 load_template: Some(Load {
@@ -6675,7 +6666,6 @@ impl Pool {
                     store: None,
                     target_devices: vec![0],
                     project_scope: None,
-                    job_id: None,
                     attempt_id: None,
                     scope_id: None,
                     worker_incarnation: 0,
@@ -6685,8 +6675,7 @@ impl Pool {
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
-                    verify_plan: false,
-                    resume_checkpoint: None,
+                    resume_checkpoint: false,
                 },
                 slab_lease: None,
                 load_only: true,
@@ -6730,6 +6719,7 @@ impl Pool {
             self.spawn_standalone_worker(engine, held, &plan, start, 1, |_, _| Ok(()))?;
         let res = self.run_standalone_call(
             engine,
+            "",
             "",
             held,
             &plan,
@@ -6819,7 +6809,6 @@ impl Pool {
                         spec,
                         JobMeta {
                             root_key: Some(root),
-                            request_id: owner.clone(),
                             ..Default::default()
                         },
                         JobAction::OnDispatch(Box::new(move |res| {
@@ -7487,6 +7476,22 @@ fn stalled_failure(error: &io::Error) -> Option<Failure> {
     Some(Failure::machine(code, stalled.to_string()))
 }
 
+/// Whether run `id`, which took no step and whose executor is gone, was still starting or, for one that `loads` models, loading
+/// them: it called nothing and published nothing.
+fn began_nothing(engine: &Engine, id: &str, loads: bool) -> io::Result<bool> {
+    let record = engine.get(id)?;
+    let loading = || Ok::<_, io::Error>(loads && record.process.is_some() && engine.children(id)?.is_empty() && engine.history(id, 0)?[0].is_empty());
+    let gone = record.process.as_ref().map_or(Ok(true), Birth::ended)?;
+    Ok(gone && (record.state == State::Starting || loading()?))
+}
+
+/// Why a run ends whose folder in memory filled up, or that found no room there again after a pause, by what was `said`.
+fn filled_memory(engine: &Engine, said: &str) -> Option<Failure> {
+    let no_room = crate::output_capacity::NO_ROOM;
+    (engine.files_in_memory() && (said.contains("No space left on device") || said.contains(no_room)))
+        .then(|| Failure::machine("machine_memory_small", no_room))
+}
+
 /// Every error ends the run once its executor is gone: FAILED with the reason, or CANCELED
 /// when a cancel was journaled. Nothing returns to the queue to fail again.
 fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io::Result<()> {
@@ -7531,6 +7536,8 @@ fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io:
         Outcome::Canceled
     } else if let Some(failure) = stalled_failure(error) {
         Outcome::Failed(failure)
+    } else if let Some(failure) = filled_memory(engine, &error.to_string()).filter(|_| record.state == State::Starting || record.process.is_some()) {
+        Outcome::Failed(failure)
     } else if let Some(refusal) = refused(error) {
         // The executor's own reason, typed: a group's first fault names its GPU. An import's
         // traceback is the run's detail, not its one line.
@@ -7573,6 +7580,36 @@ impl Submitted {
     /// Whether it left the scheduler's queue: claimed, failed, or granted when its claim couldn't be written.
     pub(crate) fn left(&self) -> bool {
         self.queued.strong_count() == 0
+    }
+}
+/// A run's files in memory, counted in the computer's RAM until its folder is gone: a job's by the scheduler, from its start.
+pub(crate) struct FilesHold {
+    pool: Arc<Pool>,
+    engine: Arc<Engine>,
+    run: RunKey,
+    job: JobId,
+    bytes: u64,
+    ram: Option<crate::scheduler::host_budget::HostRamGrant>,
+}
+impl FilesHold {
+    fn new(pool: &Arc<Pool>, engine: &Arc<Engine>, run: RunKey, job: JobId, bytes: u64) -> Self {
+        Self { pool: Arc::clone(pool), engine: Arc::clone(engine), run, job, bytes, ram: None }
+    }
+    fn started(mut self) -> Self {
+        if self.bytes > 0 {
+            self.ram = self.pool.host_budget.try_grant_exact(self.bytes, false); // the shared weights' share is less by them
+            self.pool.files_held.lock().unwrap_or_else(|e| e.into_inner()).insert(self.run.clone());
+        }
+        self
+    }
+}
+impl Drop for FilesHold {
+    fn drop(&mut self) {
+        if self.bytes == 0 { return }
+        self.ram.take();
+        self.pool.scheduler.files_gone(self.job);
+        self.pool.files_held.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.run);
+        self.engine.notify_activity();
     }
 }
 /// Held by a submitted run's dispatch callback; as that ends, the dispatch loop looks at the run again.
@@ -7856,7 +7893,7 @@ fn materialize_tree(
         let relative = Path::new(path);
         let target = root.join(relative);
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+            platform::durable::create_dir_below(root, parent)?;
         }
         copy_held(engine, id, &format!("sha256:{sha}"), length, &target)?;
     }
@@ -8086,15 +8123,6 @@ fn measured<S: Serialize, M: Serialize>(plan: &Plan, reply: &Frame, software: S,
         .collect();
     let mut out = serde_json::json!({"attribution": reply.attribution, "software": software, "execution": reply.execution,
         "observations": kernels, "memory": memory, "residency": reply.residency, "models": plan.models()});
-    if let Some(mismatches) = reply.metrics.as_ref().and_then(|m| m.plan_verification_mismatches) {
-        out["plan_verification_mismatches"] = serde_json::json!(mismatches);
-    }
-    if let Some(checked_steps) = reply.metrics.as_ref().and_then(|m| m.plan_verification_checked_steps) {
-        out["plan_verification_checked_steps"] = serde_json::json!(checked_steps);
-    }
-    if let Some(mode) = reply.metrics.as_ref().and_then(|m| m.plan_verification_mode.as_deref()) {
-        out["plan_verification_mode"] = serde_json::json!(mode);
-    }
     if let Some(planned) = reply.metrics.as_ref().map(|m| &m.planned_kernel_counts).filter(|m| !m.is_empty()) {
         out["planned_kernel_counts"] = serde_json::json!(planned);
     }
@@ -8159,19 +8187,15 @@ impl Services for Callbacks<'_> {
     }
     fn progress(&mut self, frame: &Frame) {
         if let (device_executor::Kind::Text, Some(text)) = (frame.kind, &frame.text) {
-            if frame.request_id.is_empty() || frame.request_id == self.id {
-                self.engine.observe_text(self.id, text);
-            }
+            self.engine.observe_text(self.id, text);
             return;
         }
         if let Some(host) = self.host {
             host.nudge();
         }
         if let (device_executor::Kind::Preview, Some(preview)) = (frame.kind, &frame.preview) {
-            if frame.request_id.is_empty() || frame.request_id == self.id {
-                if let Err(error) = self.engine.observe_preview(self.id, preview) {
-                    tracing::warn!("run {}: its preview: {error}", self.id);
-                }
+            if let Err(error) = self.engine.observe_preview(self.id, preview) {
+                tracing::warn!("run {}: its preview: {error}", self.id);
             }
             return;
         }
@@ -8265,7 +8289,6 @@ mod pool_tests {
                 precision: "bf16".into(),
                 selected_encoded_bytes: 1024,
                 on_demand: false,
-                placeable: vec![],
                 adapted: None,
                 view: None,
             }],
@@ -8647,7 +8670,6 @@ mod option_b_pool_tests {
             precision: String::new(),
             selected_encoded_bytes: 0,
             on_demand: false,
-            placeable: vec![],
             adapted: Some(Adapted {
                 model: "org/base".into(),
                 adapters: vec![Applied { model: "org/lora@1.0".into(), strength: 1.0, components: vec![], layers: 1 }],
@@ -8674,7 +8696,6 @@ mod option_b_pool_tests {
             precision: String::new(),
             selected_encoded_bytes: bytes,
             on_demand,
-            placeable: vec![],
             adapted: None,
             view: None,
         };
@@ -8719,7 +8740,6 @@ mod option_b_pool_tests {
             precision: String::new(),
             selected_encoded_bytes: bytes,
             on_demand,
-            placeable: vec![],
             adapted: None,
             view: None,
         };
@@ -8881,7 +8901,6 @@ mod option_b_pool_tests {
                 precision: "bf16".into(),
                 selected_encoded_bytes: 1024,
                 on_demand: false,
-                placeable: vec![],
                 adapted: None,
                 view: None,
             }],
@@ -9096,7 +9115,6 @@ mod option_b_pool_tests {
                 precision: "bf16".into(),
                 selected_encoded_bytes: 2 * 1024 * 1024 * 1024,
                 on_demand: false,
-                placeable: vec![],
                 adapted: None,
                 view: None,
             }],
@@ -9644,7 +9662,7 @@ mod option_b_pool_tests {
                 id: format!("p-{degree}-{weight_bytes}"), construction: format!("c-{degree}-{weight_bytes}"),
                 executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(),
                 entrypoint: "generate".into(),
-                slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: weight_bytes, on_demand: false, placeable: vec![], adapted: None, view: None }],
+                slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: weight_bytes, on_demand: false, adapted: None, view: None }],
                 sources: vec![], unbound: BTreeMap::new(), degree,
             };
             p.bind_native_executor(Some(exec)).unwrap();
@@ -9812,7 +9830,7 @@ mod option_b_pool_tests {
         use crate::scheduler::shell::{SpawnedWorker, WorkerExitEvidence, WorkerSpawner};
         use std::{collections::VecDeque, os::unix::process::ExitStatusExt, sync::atomic::AtomicU64};
 
-        struct CrashSpawner { inc: AtomicU64, fail_spawns: Mutex<VecDeque<String>>, crash_load: Arc<Mutex<BTreeSet<(u64, String)>>>, root: PathBuf }
+        struct CrashSpawner { inc: AtomicU64, fail_spawns: Mutex<VecDeque<String>>, crash_load: Arc<Mutex<BTreeSet<(u64, String)>>>, asked: Arc<Mutex<Vec<String>>>, root: PathBuf }
         impl WorkerSpawner for CrashSpawner {
             fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> { Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min)) }
             fn spawn_worker(&self, gpu: &PhysicalGpuId, _: u32, inc: u64, _: bool) -> io::Result<Option<SpawnedWorker>> {
@@ -9823,7 +9841,7 @@ mod option_b_pool_tests {
                 fs::create_dir_all(&worker_root)?;
                 let mock_exit = Arc::new(Mutex::new(None::<WorkerExitEvidence>));
                 let (mock_thr, stderr_path) = (Arc::clone(&mock_exit), worker_root.join("stderr.log"));
-                let crash_load = Arc::clone(&self.crash_load);
+                let (crash_load, asked) = (Arc::clone(&self.crash_load), Arc::clone(&self.asked));
                 std::thread::spawn(move || {
                     let mut reader = crate::seam::FrameReader::default();
                     let mut send = |f: &executor_api::Frame| serde_json::to_vec(f).ok().is_some_and(|b| crate::seam::write_body(&mut peer_write, &b).is_ok());
@@ -9842,8 +9860,9 @@ mod option_b_pool_tests {
                                 break;
                             }
                             executor_api::Command::Load(_) => { let _ = send(&executor_api::Frame { reply: "load".into(), ok: true, quiescent: true, ..Default::default() }); }
-                            executor_api::Command::PrepareRequest(p) => { let _ = send(&executor_api::Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: true, quiescent: true, ..Default::default() }); }
+                            executor_api::Command::PrepareRequest(p) => { asked.lock().unwrap().push(p.request_id.clone()); let _ = send(&executor_api::Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: true, quiescent: true, ..Default::default() }); }
                             executor_api::Command::Invoke(inv) => {
+                                asked.lock().unwrap().push(inv.request_id.clone());
                                 let body = br#"{"outputs":{}}"#;
                                 let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
                                 let _ = send(&executor_api::Frame {
@@ -9874,6 +9893,7 @@ mod option_b_pool_tests {
             inc: AtomicU64::new(0),
             fail_spawns: Mutex::new(VecDeque::from(["ETXTBSY: text file busy".to_owned(), "ETXTBSY: text file busy".to_owned()])),
             crash_load: Arc::new(Mutex::new(BTreeSet::new())),
+            asked: Default::default(),
             root: dir.path().join("workers"),
         });
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(Arc::clone(&spawner) as Arc<dyn WorkerSpawner>)).expect("pool");
@@ -9949,6 +9969,11 @@ mod option_b_pool_tests {
         let r_retry_ok = submit("run-retry-h3", "c-h3");
         assert_eq!(r_retry_ok.state, State::Completed, "reused worker Load EOF must retry once on fresh incarnation: {:?}", r_retry_ok.failure);
         assert_eq!(pool.scheduler().gpu_occupancy()[0].worker_incarnation, live_inc + 2);
+        // The retry is a job of its own, prepared and invoked by its own id.
+        let asked = spawner.asked.lock().unwrap();
+        let [warmed, warm, prepared, invoked] = asked.last_chunk().unwrap();
+        assert!(warmed == warm && prepared == invoked && warm != prepared, "{asked:?}");
+        drop(asked);
         pool.stop().expect("stop pool");
     }
 
@@ -10184,7 +10209,7 @@ mod option_b_pool_tests {
             let mut p = Plan {
                 id: format!("p-{construction}"), construction: construction.into(), executor: String::new(), executor_binary: None,
                 installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(),
-                slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, placeable: vec![], adapted: None, view: None }],
+                slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, adapted: None, view: None }],
                 sources: vec![], unbound: BTreeMap::new(), degree: 1,
             };
             p.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
@@ -10329,7 +10354,7 @@ mod option_b_pool_tests {
             let mut p = Plan {
                 id: format!("p-{bytes}"), construction: format!("c-{bytes}"), executor: String::new(), executor_binary: None,
                 installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(),
-                slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, placeable: vec![], adapted: None, view: None }],
+                slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, adapted: None, view: None }],
                 sources: vec![], unbound: BTreeMap::new(), degree: 1,
             };
             p.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
@@ -10359,6 +10384,8 @@ mod option_b_pool_tests {
         short: Arc<Mutex<Vec<(u64, u64)>>>,
         /// What the next run's answer says broke the GPU's context, and the worker isn't used again.
         fault: Arc<Mutex<Option<String>>>,
+        /// What the models it has loaded keep of the computer's RAM.
+        cached: Arc<Mutex<u64>>,
     }
     #[cfg(unix)]
     impl crate::scheduler::shell::WorkerSpawner for MockObsSpawner {
@@ -10370,12 +10397,12 @@ mod option_b_pool_tests {
             let (writer, mut peer_write) = (Arc::new(Mutex::new(engine_stream.try_clone()?)), peer_read.try_clone()?);
             let worker_root = self.root.join(format!("w-{inc}"));
             fs::create_dir_all(&worker_root)?;
-            let (births, fault) = (Arc::clone(&self.births), Arc::clone(&self.fault));
+            let (births, fault, cached) = (Arc::clone(&self.births), Arc::clone(&self.fault), Arc::clone(&self.cached));
             let (loads, released, scopes, ignore, free_map, short, g) = (Arc::clone(&self.loads), Arc::clone(&self.released), Arc::clone(&self.scopes), Arc::clone(&self.ignore_release), Arc::clone(&self.nvml_free), Arc::clone(&self.short), gpu.clone());
             std::thread::spawn(move || {
                 let (mut reader, mut active) = (crate::seam::FrameReader::default(), BTreeMap::<String, Vec<String>>::new());
                 let mut send = |f: &executor_api::Frame| serde_json::to_vec(f).ok().is_some_and(|b| crate::seam::write_body(&mut peer_write, &b).is_ok());
-                let snap = |a: &BTreeMap<String, Vec<String>>| a.keys().map(|c| executor_api::ResidentModel { construction: c.clone(), gpu: ord, tier: executor_api::ResidencyTier::Gpu, ..Default::default() }).collect::<Vec<_>>();
+                let snap = |a: &BTreeMap<String, Vec<String>>| a.keys().map(|c| executor_api::ResidentModel { construction: c.clone(), gpu: ord, tier: executor_api::ResidencyTier::Gpu, holds_ram: *cached.lock().unwrap() > 0, ..Default::default() }).collect::<Vec<_>>();
                 while let Ok(Some(raw)) = reader.read_body(&mut peer_read) {
                     let Ok(cmd) = executor_api::Command::decode(&raw) else { continue };
                     match cmd {
@@ -10388,6 +10415,9 @@ mod option_b_pool_tests {
                         executor_api::Command::Release(rel) => {
                             released.lock().unwrap().push((g.clone(), rel.constructions.clone()));
                             if !ignore.lock().unwrap().contains(&g) { for c in &rel.constructions { active.remove(c); } }
+                            if *cached.lock().unwrap() > 0 {
+                                let _ = send(&executor_api::Frame { event: Some(executor_api::Event::ResidencyReport), gpu_residency: vec![executor_api::GpuResidency { gpu: g.clone(), local_ordinal: ord, worker_incarnation: inc, nvml_free_bytes: 12 * GIB, host_ram_used_bytes: if active.is_empty() { 0 } else { *cached.lock().unwrap() }, resident_models: snap(&active), ..Default::default() }], ..Default::default() });
+                            }
                         }
                         executor_api::Command::Hello => {
                             let leases: Vec<String> = active.values().flatten().cloned().collect();
@@ -10405,7 +10435,7 @@ mod option_b_pool_tests {
                                 continue;
                             }
                             let free = free_map.lock().unwrap().get(&g).copied().unwrap_or(12 * GIB);
-                            let _ = send(&executor_api::Frame { event: Some(executor_api::Event::ResidencyReport), gpu_residency: vec![executor_api::GpuResidency { gpu: g.clone(), local_ordinal: ord, worker_incarnation: inc, nvml_free_bytes: free, varena_reclaimable_bytes: 5 * GIB, resident_models: res.clone(), ..Default::default() }], ..Default::default() });
+                            let _ = send(&executor_api::Frame { event: Some(executor_api::Event::ResidencyReport), gpu_residency: vec![executor_api::GpuResidency { gpu: g.clone(), local_ordinal: ord, worker_incarnation: inc, nvml_free_bytes: free, varena_reclaimable_bytes: 5 * GIB, host_ram_used_bytes: *cached.lock().unwrap(), resident_models: res.clone(), ..Default::default() }], ..Default::default() });
                             if let Some(why) = fault.lock().unwrap().take() {
                                 births.lock().unwrap().remove(&g);
                                 let _ = send(&executor_api::Frame {
@@ -10433,6 +10463,7 @@ mod option_b_pool_tests {
     use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
 
     /// A service with one GPU, whose worker answers whatever it's asked once `answers` is free, and whose journal gives up on a lock at once.
+    /// It has no `Runs`, so a run it's to start keeps no spec: with one it would go back to preparing (`Journal::prepare_again`).
     #[cfg(unix)]
     struct OneGpu {
         dir: tempfile::TempDir,
@@ -10440,14 +10471,58 @@ mod option_b_pool_tests {
         answers: Arc<Mutex<BTreeMap<PhysicalGpuId, u64>>>,
         short: Arc<Mutex<Vec<(u64, u64)>>>,
         fault: Arc<Mutex<Option<String>>>,
+        loads: Arc<Mutex<Vec<(PhysicalGpuId, String)>>>,
+        cached: Arc<Mutex<u64>>,
+        released: Arc<Mutex<Vec<(PhysicalGpuId, Vec<String>)>>>,
         worker: std::process::Child,
     }
     #[cfg(unix)]
     impl OneGpu {
         const GENERATION: &str = "44444444444444444444444444444444";
+        /// Its RAM budget, whatever the computer has that the tests run on.
+        const RAM: u64 = 24 << 30;
         fn new() -> Self { Self::with(std::process::Command::new("sleep").arg("600")) }
         /// `worker` stands in for the worker's process, which takes no part in what it answers.
-        fn with(worker: &mut std::process::Command) -> Self {
+        fn with(worker: &mut std::process::Command) -> Self { Self::open(worker, None) }
+        /// A rental with an encrypted project open, and functions whose files take a share of its RAM budget (percent).
+        /// A run of one without a GPU starts until it's stopped.
+        #[cfg(target_os = "linux")]
+        fn rental(takes: &[(&str, u64)]) -> Self {
+            let functions = takes.iter().map(|&(name, percent)| {
+                let bytes = Self::ram(percent) / 2;
+                let files = bytes.div_ceil(crate::output_capacity::DEFAULT_BYTES);
+                let file = |n| serde_json::json!({"name": format!("file{n}"), "type": {"asset": "file"}, "asset_bound": {"max_bytes": bytes / files}});
+                serde_json::json!({"name": name, "models": [], "result": {"fields": (0..files).map(file).collect::<Vec<_>>()}})
+            });
+            let machine = Self::open(std::process::Command::new("sleep").arg("600"), Some(functions.collect()));
+            machine.service.pool().unwrap().scheduler().files_room(u64::MAX);
+            machine
+        }
+        #[cfg(target_os = "linux")]
+        fn rental_with_calls(takes: &[(&str, u64)]) -> (Self, Arc<crate::calls::Calls>) {
+            let machine = Self::rental(takes);
+            let origin = crate::origin::Machine::new(crate::storage::open(&machine.dir.path().join("models")).unwrap(), None).unwrap();
+            let calls = crate::calls::Calls::configure(&machine.service, origin, None).unwrap();
+            (machine, calls)
+        }
+        #[cfg(target_os = "linux")]
+        fn ram(percent: u64) -> u64 { Self::RAM / 100 * percent }
+        const PROJECT: &str = "project:alpha";
+        #[cfg(target_os = "linux")]
+        fn in_project<R>(&self, f: impl FnOnce() -> R) -> R { crate::sealed_vault::within_scope(Self::PROJECT.into(), f) }
+        /// A run of `function`, or a call of it by `caller`, on `gpus`.
+        #[cfg(target_os = "linux")]
+        fn takes(&self, id: &str, function: &str, gpus: u32, caller: Option<&str>) -> String {
+            let engine = &self.service.engine;
+            let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: function.into(), generation: Self::GENERATION.into(), gpus, degree: gpus, parent: caller.unwrap_or_default().into(), ..Default::default() };
+            let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(id.as_bytes()));
+            let run = match caller {
+                Some(caller) => engine.accept_child("u", id, &digest, invocation, &engine.get(caller).unwrap(), Some(crate::journal::PREPARING)).unwrap().0,
+                None => engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &digest, invocation, objects: &[], spec: &[] }], false).unwrap().remove(0).unwrap().0,
+            };
+            engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap().id
+        }
+        fn open(worker: &mut std::process::Command, rental: Option<Vec<serde_json::Value>>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let store = crate::storage::open(&dir.path().join("store")).unwrap();
             let gpu = PhysicalGpuId::new("GPU-one");
@@ -10455,23 +10530,37 @@ mod option_b_pool_tests {
             cfg.inventory = vec![crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: gpu.0.clone(), driver_version: "570.0".into(), memory_bytes: 16 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() }];
             let worker = worker.spawn().unwrap();
             let birth = Birth::of(worker.id()).unwrap();
-            let spawner = Arc::new(MockObsSpawner { inc: Default::default(), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Arc::new(Mutex::new(BTreeMap::from([(gpu, birth)]))), short: Default::default(), fault: Default::default() });
-            let (answers, short, fault) = (spawner.nvml_free.clone(), spawner.short.clone(), spawner.fault.clone());
-            let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(spawner as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).unwrap();
+            let spawner = Arc::new(MockObsSpawner { cached: Default::default(), inc: Default::default(), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Arc::new(Mutex::new(BTreeMap::from([(gpu, birth)]))), short: Default::default(), fault: Default::default() });
+            let (answers, short, fault, loads, cached, released) = (spawner.nvml_free.clone(), spawner.short.clone(), spawner.fault.clone(), spawner.loads.clone(), spawner.cached.clone(), spawner.released.clone());
             let bin = dir.path().join("stub-runtime");
-            fs::write(&bin, b"stub").unwrap();
+            fs::write(&bin, if rental.is_some() { "#!/bin/sh\n[ \"$2\" != --connect ] || exec sleep 600\nexit 1\n" } else { "stub" }).unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-            let iface = serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": [{"name": "generate", "models": []}]});
+            let zero_trace = rental.is_some();
+            let functions = rental.unwrap_or_else(|| vec![serde_json::json!({"name": "generate", "models": []})]);
+            let iface = serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": functions});
             crate::published::publish_native_generation(&dir.path().join("gens"), Self::GENERATION, "_/demo", "0.30.0", &iface, "sha256:demo", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
-            let service = crate::service::Service::open(&dir.path().join("exec"), &dir.path().join("gens"), 4, store).unwrap();
-            service.engine.with_journal(|j| j.give_up_after(std::time::Duration::from_millis(20))).unwrap();
+            let service = crate::service::Service::open_with_zero_trace(&dir.path().join("exec"), &dir.path().join("gens"), 4, store.clone(), zero_trace, false).unwrap();
+            if zero_trace {
+                service.engine.sealed_vault().unwrap().unlock_scope(Self::PROJECT, [0x77; 32], "u").unwrap();
+                (cfg.zero_trace, cfg.ephemeral_root, cfg.memory_root) = (true, Some(service.engine.run_data_root().to_path_buf()), service.engine.memory_root().map(Path::to_path_buf));
+            } else {
+                service.engine.with_journal(|j| j.give_up_after(std::time::Duration::from_millis(20))).unwrap();
+            }
+            let pool = Pool::with_ram(&dir.path().join("pool"), cfg, store, Some(spawner as Arc<dyn crate::scheduler::shell::WorkerSpawner>), Self::RAM).unwrap();
+            // Its worker's start wakes nobody who waits for something else.
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while pool.scheduler().gpu_occupancy().first().is_none_or(|on| on.out_of_service || on.worker_pid.is_none()) {
+                assert!(Instant::now() < until, "the worker never came up");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            pool.scheduler().short_of_ram();
             service.configure_pool(pool).unwrap();
-            Self { dir, service, answers, short, fault, worker }
+            Self { dir, service, answers, short, fault, loads, cached, released, worker }
         }
         fn asks(&self, id: &str, generation: &str) -> String {
             let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: generation.into(), gpus: 1, degree: 1, ..Default::default() };
             let engine = &self.service.engine;
-            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{}", tensorfs::sha256::hex_digest(id.as_bytes())), invocation, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{}", tensorfs::sha256::hex_digest(id.as_bytes())), invocation, objects: &[], spec: &[] }], false).unwrap().into_iter().next().unwrap().unwrap().0;
             engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap().id
         }
         /// The monitor read the GPU: what is free there, and what other programs hold if the driver tells.
@@ -10498,9 +10587,12 @@ mod option_b_pool_tests {
         }
         /// A run of a project. Its record takes several pages, so writing its end needs new ones.
         fn asks_in(&self, storage: &LocalPrivateStorage, id: &str) -> io::Result<String> {
-            let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: Self::GENERATION.into(), gpus: 1, degree: 1, local_private: Some(storage.clone()), lane: "l".repeat(60_000), ..Default::default() };
+            self.asks_with(storage, id, 1)
+        }
+        fn asks_with(&self, storage: &LocalPrivateStorage, id: &str, gpus: u32) -> io::Result<String> {
+            let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: Self::GENERATION.into(), gpus, degree: gpus, local_private: Some(storage.clone()), lane: "l".repeat(60_000), ..Default::default() };
             let engine = &self.service.engine;
-            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation, objects: &[], spec: b"{}" }], false)?.remove(0)?.0;
+            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation, objects: &[], spec: &[] }], false)?.remove(0)?.0;
             Ok(engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None)?.id)
         }
         /// Another program's connection to the journal.
@@ -10546,6 +10638,198 @@ mod option_b_pool_tests {
         }
     }
 
+    /// cl-1562: a run that was sent before an update came, and can start only while it installs, stays in line until it has ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_sent_before_an_update_starts_after_it() {
+        const GIB: u64 = 1 << 30;
+        let machine = OneGpu::new();
+        let engine = &machine.service.engine;
+        let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), true, true, 900_000).unwrap();
+        let (holding, activity) = (lifecycle.clone(), Arc::downgrade(engine));
+        machine.service.hold_while(move || holding.holding());
+        lifecycle.on_change(move || activity.upgrade().iter().for_each(|engine| engine.notify_activity()));
+        machine.reads(12 * GIB, Some(0));
+        machine.short.lock().unwrap().push((GIB, 5 * GIB));
+        let run = machine.asks("short", OneGpu::GENERATION);
+        machine.waits(&run, "waiting for GPU memory: 1.0 GiB free, needs 5.0 GiB");
+        let attempts = engine.get(&run).unwrap().attempt;
+        let update = lifecycle.hold().unwrap();
+        assert!(engine.started_for_drain().is_empty(), "the update has nothing to wait for");
+        machine.reads(6 * GIB, Some(9 * GIB));
+        // The scheduler gives it the GPU, and it leaves the scheduler's queue.
+        let (key, until) = (engine.run_key(&run), Instant::now() + std::time::Duration::from_secs(10));
+        while machine.service.job(&key).is_some() {
+            assert!(Instant::now() < until, "it's still in the scheduler's queue");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let held = engine.get(&run).unwrap();
+        assert_eq!((held.state, held.attempt), (State::Queued, attempts));
+        machine.waits(&run, "waiting for this machine to finish updating");
+        drop(update);
+        machine.comes_to(&run, State::Completed);
+    }
+
+    /// cl-1585: an encrypted project's files count in the computer's RAM, with a GPU or without. Of two runs that each fit and both
+    /// don't, one waits for the other's end.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_whose_files_do_not_fit_beside_anothers_waits_for_its_end() {
+        const WAITS: &str = "waiting for memory for its files";
+        let machine = OneGpu::rental(&[("most", 60)]);
+        machine.in_project(|| {
+            let answers = machine.answers.lock().unwrap();
+            let first = machine.takes("first", "most", 1, None);
+            machine.comes_to(&first, State::Running);
+            let second = machine.takes("second", "most", 0, None);
+            machine.waits(&second, WAITS);
+            drop(answers);
+            machine.comes_to(&first, State::Completed);
+            machine.comes_to(&second, State::Starting);
+            let third = machine.takes("third", "most", 1, None);
+            machine.waits(&third, WAITS);
+            machine.service.engine.cancel(&second, "u").unwrap();
+            machine.comes_to(&third, State::Completed);
+        });
+        let pool = machine.service.pool().unwrap();
+        assert!(pool.fits_in_memory(1).is_ok() && pool.fits_in_memory(u64::MAX).unwrap_err().contains("more memory"));
+        // What every executor shares: its folder with its logs is in memory, its place for temporary files isn't.
+        let memory = machine.service.engine.memory_root().unwrap();
+        assert!(pool.spawner_ctx.endpoint().unwrap().0.starts_with(memory) && !pool.spawner_ctx.ephemeral_tmp().unwrap().unwrap().starts_with(memory));
+    }
+
+    /// cl-1585: what an idle GPU's worker keeps loaded in the computer's RAM gives way to a run's files.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_idle_workers_loaded_models_make_room_for_a_runs_files() {
+        let machine = OneGpu::rental(&[("none", 0), ("most", 60)]);
+        *machine.cached.lock().unwrap() = OneGpu::ram(70);
+        machine.in_project(|| {
+            let first = machine.takes("first", "none", 1, None);
+            machine.comes_to(&first, State::Completed);
+            assert!(machine.released.lock().unwrap().is_empty());
+            let second = machine.takes("second", "most", 0, None);
+            machine.comes_to(&second, State::Starting);
+            assert_eq!(machine.released.lock().unwrap().len(), 1);
+        });
+    }
+
+    /// cl-1585: two runs each wait for a call, whose files don't fit beside the runs' own. One call ends, so its run does, and the
+    /// other call goes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn of_two_calls_that_fit_only_once_a_run_ends_one_goes() {
+        for gpus in [[0, 1], [1, 0]] {
+            let (machine, calls) = OneGpu::rental_with_calls(&[("caller", 30), ("call", 60)]);
+            let engine = &machine.service.engine;
+            machine.in_project(|| {
+                let runs = ["a", "b"].map(|id| {
+                    let run = machine.takes(id, "caller", 0, None);
+                    machine.comes_to(&run, State::Starting);
+                    run
+                });
+                let made = [0, 1].map(|at| {
+                    let call = machine.takes(&format!("{}/0", ["a", "b"][at]), "call", gpus[at], Some(&runs[at]));
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    assert_eq!(engine.get(&call).unwrap().state, State::Queued, "run b still works");
+                    calls.begin_in_process_wait(engine.run_key(&runs[at]));
+                    call
+                });
+                machine.comes_to(&made[1], State::Failed);
+                assert!(engine.get(&made[1]).unwrap().failure.unwrap().contains("machine_memory_small"));
+                assert_eq!(engine.get(&made[0]).unwrap().state, State::Queued);
+                engine.cancel(&runs[1], "u").unwrap();
+                machine.comes_to(&made[0], if gpus[0] == 1 { State::Completed } else { State::Starting });
+            });
+        }
+    }
+
+    /// cl-1585: another run's files go after a dispatch pass found no room for a call, and before it ends that call for good.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_call_that_fits_at_the_last_moment_goes() {
+        // On the GPU, the call before it goes first, and it still waits.
+        for (gpus, made) in [(0, vec!["call"]), (1, vec!["none", "call"])] {
+            let (machine, calls) = OneGpu::rental_with_calls(&[("none", 0), ("caller", 30), ("call", 60)]);
+            let (engine, pool) = (&machine.service.engine, machine.service.pool().unwrap());
+            machine.in_project(|| {
+                let run = machine.takes("a", "caller", 0, None);
+                machine.comes_to(&run, State::Starting);
+                let others = pool.hold_files(engine, engine.run_key("another"), OneGpu::ram(70)).unwrap();
+                let made: Vec<String> = made.iter().map(|function| machine.takes(&format!("a/{function}"), function, gpus, Some(&run))).collect();
+                calls.begin_in_process_wait(engine.run_key(&run));
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert!(made.iter().all(|call| engine.get(call).unwrap().state == State::Queued));
+                let mut held = pool.files_held.lock().unwrap();
+                engine.notify_activity();
+                std::thread::sleep(std::time::Duration::from_millis(100)); // the pass wants to know what is held
+                pool.scheduler.files_gone(others.job);
+                held.remove(&others.run);
+                drop(held);
+                made.iter().for_each(|call| machine.comes_to(call, if gpus == 1 { State::Completed } else { State::Starting }));
+            });
+        }
+    }
+
+    /// cl-1585: of the calls that don't fit, one ends whose caller holds memory. A plain project's caller holds none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_plain_projects_call_does_not_end_for_an_encrypted_ones_files() {
+        const PLAIN: &str = "scratch:0123456789abcdef0123456789abcdef";
+        let (machine, calls) = OneGpu::rental_with_calls(&[("none", 0), ("all", 100), ("call", 10)]);
+        let engine = &machine.service.engine;
+        fn plain<R>(f: impl FnOnce() -> R) -> R { crate::sealed_vault::within_scope(PLAIN.into(), f) }
+        engine.sealed_vault().unwrap().unlock_scope(PLAIN, [0x78; 32], "u").unwrap();
+        let other = plain(|| {
+            let other = machine.takes("p", "none", 0, None);
+            machine.comes_to(&other, State::Starting);
+            other
+        });
+        let (run, call) = machine.in_project(|| {
+            let run = machine.takes("a", "all", 0, None);
+            machine.comes_to(&run, State::Starting);
+            let call = machine.takes("a/0", "call", 0, Some(&run));
+            calls.begin_in_process_wait(engine.run_key(&run));
+            (run, call)
+        });
+        let others_call = plain(|| {
+            let others_call = machine.takes("p/0", "none", 1, Some(&other));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(engine.get(&others_call).unwrap().state, State::Queued);
+            calls.begin_in_process_wait(engine.run_key(&other));
+            others_call
+        });
+        machine.in_project(|| {
+            machine.comes_to(&call, State::Failed);
+            engine.cancel(&run, "u").unwrap();
+        });
+        plain(|| machine.comes_to(&others_call, State::Completed));
+    }
+
+    /// cl-1585: a run that has begun and whose own job finds no room now, as a paused one's may, ends nothing by itself either.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_whose_own_job_finds_no_room_is_no_run_that_will_end() {
+        let (machine, calls) = OneGpu::rental_with_calls(&[("caller", 30), ("call", 60)]);
+        let (engine, pool) = (&machine.service.engine, machine.service.pool().unwrap());
+        machine.in_project(|| {
+            let runs = ["a", "b"].map(|id| {
+                let run = machine.takes(id, "caller", 0, None);
+                machine.comes_to(&run, State::Starting);
+                run
+            });
+            let again = JobSpec { id: pool.host_budget.alloc_job_id(), files_bytes: OneGpu::ram(60), allowed_widths: vec![1], ..JobSpec::default() };
+            let meta = crate::scheduler::shell::JobMeta { run_key: Some(engine.run_key(&runs[0])), ..Default::default() };
+            pool.scheduler.submit_job(again, meta, crate::scheduler::shell::JobAction::OnDispatch(Box::new(|_| ())));
+            let call = machine.takes("b/0", "call", 0, Some(&runs[1]));
+            calls.begin_in_process_wait(engine.run_key(&runs[1]));
+            machine.comes_to(&call, State::Failed);
+            // Had it been the run itself.
+            let said = format!("paused run could not resume: {}", crate::output_capacity::NO_ROOM);
+            assert_eq!(filled_memory(engine, &said).unwrap().code, "machine_memory_small");
+        });
+    }
+
     /// cr-506: another program takes the memory as a run is about to start. The run waits, says for what, and starts once it's back.
     #[cfg(unix)]
     #[test]
@@ -10553,9 +10837,16 @@ mod option_b_pool_tests {
         const GIB: u64 = 1 << 30;
         let machine = OneGpu::new();
         machine.reads(12 * GIB, Some(0));
-        machine.short.lock().unwrap().push((GIB, 5 * GIB));
+        let short = machine.short.clone();
+        let mut refusals = short.lock().unwrap();
         let run = machine.asks("short", OneGpu::GENERATION);
+        machine.comes_to(&run, State::Running);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        refusals.push((GIB, 5 * GIB));
+        drop(refusals);
         machine.waits(&run, "waiting for GPU memory: 1.0 GiB free, needs 5.0 GiB");
+        let back = machine.service.engine.get(&run).unwrap();
+        assert_eq!((back.started_at_ms, back.executed_ms), (0, 0), "an attempt that computed nothing takes none of its time");
         machine.reads(4 * GIB, Some(11 * GIB));
         machine.waits(&run, "waiting for GPU memory: 4.0 GiB free, needs 5.0 GiB");
         machine.reads(6 * GIB, Some(9 * GIB));
@@ -10584,6 +10875,65 @@ mod option_b_pool_tests {
         machine.reads(6 * GIB, Some(9 * GIB));
         machine.comes_to(&run, State::Completed);
         assert_eq!(engine.get(&run).unwrap().attempt, 2);
+    }
+
+    /// cl-1576: the machine's stop leaves the run behind the one that computes in its line.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_leaves_the_run_behind_in_line() {
+        let machine = OneGpu::new();
+        let engine = machine.service.engine.clone();
+        let answers = machine.answers.clone();
+        let answer = answers.lock().unwrap();
+        let computes = machine.asks("computes", OneGpu::GENERATION);
+        machine.comes_to(&computes, State::Running);
+        let behind = machine.asks("behind", OneGpu::GENERATION);
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        while !engine.owns_key(&engine.run_key(&behind)) && engine.get(&behind).unwrap().waiting.is_none() {
+            assert!(Instant::now() < until, "{:?}", engine.get(&behind).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        machine.service.force_stop().unwrap();
+        drop(answer);
+        let ended = |run: &str| engine.get(run).map(|run| (run.state, run.failure)).unwrap();
+        assert_eq!(ended(&behind), (State::Queued, None));
+        assert_ne!(ended(&computes).0, State::Queued, "it had begun to compute");
+    }
+
+    /// cl-1576: it puts a run whose models are still loading back in line.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_puts_a_run_that_loads_back_in_line() {
+        let mut machine = OneGpu::new();
+        let (pool, held) = (machine.service.pool().unwrap(), machine.service.catalog.resolve(OneGpu::GENERATION).unwrap());
+        // An engine of its own: the service's dispatcher would prepare the run itself.
+        let engine = Engine::open(&machine.dir.path().join("another"), crate::storage::open(&machine.dir.path().join("store")).unwrap()).unwrap();
+        let loads = machine.loads.clone();
+        let loading = loads.lock().unwrap();
+        let invocation = crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 1, ..Default::default() };
+        let run = engine.accept_runs("u", vec![crate::journal::Accepting { id: "loads", digest: "sha256:loads", invocation, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+        let slot = PlanSlot { binding: Binding { application: held.record.application.clone(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: 0, on_demand: false, adapted: None, view: None };
+        let mut plan = Plan { id: "p-loads".into(), construction: "c-loads".into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![slot], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
+        plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
+        let run = engine.bind_prepared(&run.id, run.invocation, &plan.id, Default::default(), None).unwrap();
+        let spec = pool.build_job_spec(&engine, &run, &held, &plan);
+        pool.submit_gpu_run(&engine, &run, held, plan, spec, None).unwrap();
+        let comes_to = |state: State| {
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while engine.get(&run.id).unwrap().state != state {
+                assert!(Instant::now() < until, "{:?}", engine.get(&run.id).unwrap());
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        comes_to(State::Running);
+        pool.stopped.store(true, Ordering::Release);
+        machine.worker.kill().unwrap();
+        machine.worker.wait().unwrap();
+        pool.stop().unwrap();
+        comes_to(State::Queued);
+        let back = engine.get(&run.id).unwrap();
+        assert_eq!((back.waiting_reason.as_deref(), back.started_at_ms, back.failure), (Some(crate::journal::PREPARING), 0, None));
+        drop(loading);
     }
 
     /// cr-506: a run that got less memory than runs usually ask, and ran out of it, runs once more with that.
@@ -10792,7 +11142,7 @@ mod option_b_pool_tests {
         let log = machine.dir.path().join("exec/execution/executions.sqlite3-wal");
         let away = log.with_extension("away");
         let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, ..Default::default() };
-        let accept = |id: &str| engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: invocation.clone(), objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0.id;
+        let accept = |id: &str| engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: invocation.clone(), objects: &[], spec: &[] }], false).unwrap().into_iter().next().unwrap().unwrap().0.id;
         let (bound, stopped) = (accept("bound"), accept("stopped"));
         let stop = engine.run_stop(&stopped);
         fs::rename(&log, &away).unwrap();
@@ -10876,6 +11226,52 @@ mod option_b_pool_tests {
         assert_eq!(engine.get(&run).unwrap().state, State::Running);
         records.full(false);
         machine.comes_to(&run, State::Completed);
+    }
+
+    /// cl-1529: a project's folder goes as its run renders, or while its run waits in line, for a GPU or without one. Other runs get the
+    /// GPU all the same, and nothing is tried over and over. Once the folder is back, and nothing else happens on the machine, the run that
+    /// rendered ends as failed, since its outputs had nowhere to go, and the one that waited goes.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_gone_with_a_run_keeps_no_other_off_the_gpu() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for (renders, gpus) in [(true, 1), (false, 1), (false, 0)] {
+            let case = format!("renders: {renders}, GPUs: {gpus}");
+            let machine = OneGpu::new();
+            let engine = &machine.service.engine;
+            let held = Arc::new(AtomicBool::new(!renders));
+            let holds = held.clone();
+            machine.service.hold_while(move || holds.load(Ordering::Relaxed));
+            let answers = machine.answers.clone();
+            let answer = answers.lock().unwrap();
+            let storage = machine.project("project");
+            let run = machine.asks_with(&storage, "private", gpus).unwrap();
+            if renders { machine.comes_to(&run, State::Running); }
+            let elsewhere = machine.dir.path().join("elsewhere");
+            fs::rename(&storage.view_root, &elsewhere).unwrap();
+            drop(answer);
+            held.store(false, Ordering::Relaxed);
+            let next = machine.asks("next", OneGpu::GENERATION);
+            machine.comes_to(&next, State::Completed);
+            let passes = engine.activity_epoch();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let passes = engine.activity_epoch() - passes;
+            assert!(passes < 5, "{case}: dispatch was woken {passes} times in 300 ms");
+            let waits = crate::private_journal::for_all(|| engine.get(&run)).unwrap();
+            assert_eq!((waits.state == State::Queued, waits.waiting.is_some_and(|why| why.contains("folder"))), (!renders, !renders), "{case}");
+            fs::rename(&elsewhere, &storage.view_root).unwrap();
+            if gpus > 0 {
+                machine.comes_to(&run, if renders { State::Failed } else { State::Completed });
+                let why = engine.get(&run).unwrap().failure.unwrap_or_default();
+                assert_eq!(why.contains("project_folder_gone"), renders, "{case}: {why}");
+                continue;
+            }
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while engine.get(&run).unwrap().state == State::Queued {
+                assert!(Instant::now() < until, "{case}: it still waits");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -10989,6 +11385,30 @@ mod option_b_pool_tests {
             let recorded = || engine.calls(&run).unwrap().len() == 1;
             assert!((0..100).any(|_| recorded() || { std::thread::sleep(std::time::Duration::from_millis(10)); false }));
         }
+    }
+
+    /// cr-592: the worker a paused run goes on with counts from 0, and nothing of it showed until it had counted as much as the first.
+    #[cfg(unix)]
+    #[test]
+    fn a_paused_runs_progress_goes_on_where_it_stopped() {
+        let machine = OneGpu::new();
+        let engine = &machine.service.engine;
+        let answers = machine.answers.clone();
+        let _answer = answers.lock().unwrap();
+        let run = machine.asks("run", OneGpu::GENERATION);
+        machine.comes_to(&run, State::Running);
+        let pool = machine.service.pool().unwrap();
+        let shows = |worker: &mut crate::calls::Seen, stage: &str, advance: u64| {
+            crate::calls::observe(engine, &pool, &run, worker, &Frame { stage: stage.into(), advance, ..Default::default() }, None);
+            let shown = engine.get(&run).unwrap();
+            let progress: serde_json::Value = serde_json::from_str(shown.progress.as_deref().unwrap()).unwrap();
+            (progress["stage"].as_str().unwrap().to_owned(), shown.completed_units)
+        };
+        let mut first = crate::calls::Seen::beginning(engine, &run);
+        assert_eq!(shows(&mut first, "encoding", 3), ("encoding".to_owned(), 3));
+        let mut next = crate::calls::Seen::beginning(engine, &run);
+        assert_eq!(shows(&mut next, "denoising", 0), ("denoising".to_owned(), 3));
+        assert_eq!(shows(&mut next, "decoding", 1), ("decoding".to_owned(), 4));
     }
 
     /// cl-1518: the scheduler's own thread ends a run that it refuses, and waits there for no other run's outcome, whose maker may be waiting
@@ -11191,7 +11611,7 @@ mod option_b_pool_tests {
             crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: g0.0.clone(), driver_version: "570.0".into(), memory_bytes: 16 * GIB, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() },
             crate::machine::receipt::Gpu { device_index: 1, device_name: "G1".into(), device_uuid: g1.0.clone(), driver_version: "570.0".into(), memory_bytes: 16 * GIB, pci_bus_id: "0000:02:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() },
         ];
-        let sp = Arc::new(MockObsSpawner { inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Arc::new(Mutex::new(BTreeMap::from([(g0.clone(), 12 * GIB), (g1.clone(), 12 * GIB)]))), births: Default::default(), short: Default::default(), fault: Default::default() });
+        let sp = Arc::new(MockObsSpawner { cached: Default::default(), inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Arc::new(Mutex::new(BTreeMap::from([(g0.clone(), 12 * GIB), (g1.clone(), 12 * GIB)]))), births: Default::default(), short: Default::default(), fault: Default::default() });
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(Arc::clone(&sp) as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).expect("pool");
         pool.set_store_writer(Arc::clone(&writer));
         let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
@@ -11207,7 +11627,7 @@ mod option_b_pool_tests {
         let run_on = |id: &str, model: &str, sha: &str, bytes: u64, target_gpu: &PhysicalGpuId| {
             let held = catalog.resolve("88888888888888888888888888888888").unwrap();
             let rec = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 1, ..Default::default() }, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
-            let mut plan = Plan { id: format!("p-{model}"), construction: model.into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, placeable: vec![], adapted: None, view: None }], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
+            let mut plan = Plan { id: format!("p-{model}"), construction: model.into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), snapshot: sha.to_owned(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: bytes, on_demand: false, adapted: None, view: None }], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
             plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
             let rec = engine.bind_prepared(&rec.id, rec.invocation.clone(), &plan.id, Default::default(), None).unwrap();
             let mut spec = pool.build_job_spec(&engine, &rec, &held, &plan);
@@ -11273,7 +11693,7 @@ mod option_b_pool_tests {
         let store = crate::storage::open(&dir.path().join("store")).expect("store");
         let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
         cfg.inventory = vec![crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: "GPU-a21-0".into(), driver_version: "570.0".into(), memory_bytes: 32 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() }];
-        let sp = Arc::new(MockObsSpawner { inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Default::default(), short: Default::default(), fault: Default::default() });
+        let sp = Arc::new(MockObsSpawner { cached: Default::default(), inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Default::default(), short: Default::default(), fault: Default::default() });
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(Arc::clone(&sp) as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).expect("pool");
         let engine = Engine::open_with_options(&dir.path().join("exec"), store, false, api::config::EncryptObjects::Ephemeral, false).expect("engine");
         let vault = engine.sealed_vault().expect("sealed vault");
@@ -11309,6 +11729,142 @@ mod option_b_pool_tests {
         pool.stop().expect("stop pool");
     }
 
+    /// A worker that takes two calls at once and keeps what it holds of each by the id it was given, as `cozy-runtime` does.
+    #[cfg(unix)]
+    struct TwoCallsSpawner {
+        inc: std::sync::atomic::AtomicU64,
+        root: PathBuf,
+        /// Lets it answer the calls it has, the last first.
+        answer: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        /// The ids of the calls it was given.
+        given: Arc<Mutex<Vec<String>>>,
+    }
+    #[cfg(unix)]
+    impl crate::scheduler::shell::WorkerSpawner for TwoCallsSpawner {
+        fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> { Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min)) }
+        fn spawn_worker(&self, gpu: &PhysicalGpuId, _: u32, inc: u64, _: bool) -> io::Result<Option<crate::scheduler::shell::SpawnedWorker>> {
+            use executor_api::{Command, Frame, Outcome, ResultRef};
+            let (engine_stream, mut commands) = platform::ipc::pair()?;
+            let (writer, peer) = (Arc::new(Mutex::new(engine_stream.try_clone()?)), Arc::new(Mutex::new(commands.try_clone()?)));
+            fs::create_dir_all(&self.root)?;
+            let send = move |frame: Frame| { let _ = crate::seam::write_body(&mut peer.lock().unwrap(), &serde_json::to_vec(&frame).unwrap()); };
+            let ended = |id: &str, terminal: &str, prompt: &str| {
+                let body = serde_json::to_vec(&serde_json::json!({"text": prompt})).unwrap();
+                let result = (terminal == "succeeded").then(|| ResultRef::from_canonical_bytes(format!("sha256:{}", tensorfs::sha256::hex_digest(&body)), &body));
+                Frame { reply: "invoke".into(), request_id: id.into(), ok: true, quiescent: true, outcome: Some(Outcome { terminal: terminal.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }), result_ref: result, ..Frame::default() }
+            };
+            // The calls that run: each one's id, and the prompt prepared for it.
+            let (calls, given) = (Arc::new(Mutex::new(Vec::<(String, String)>::new())), self.given.clone());
+            if let Some(answer) = self.answer.lock().unwrap().take() {
+                let (calls, send) = (calls.clone(), send.clone());
+                std::thread::spawn(move || while answer.recv().is_ok() {
+                    for (id, prompt) in calls.lock().unwrap().drain(..).rev() { send(ended(&id, "succeeded", &prompt)); }
+                });
+            }
+            std::thread::spawn(move || {
+                let mut reader = crate::seam::FrameReader::default();
+                let (mut prepared, mut preparing) = (BTreeMap::<String, String>::new(), vec![]);
+                while let Ok(Some(raw)) = reader.read_body(&mut commands) {
+                    match Command::decode(&raw).unwrap() {
+                        Command::Start(_) => send(Frame { reply: "start".into(), ok: true, quiescent: true, ..Frame::default() }),
+                        Command::Load(_) => send(Frame { reply: "load".into(), ok: true, quiescent: true, ..Frame::default() }),
+                        Command::PrepareRequest(call) => {
+                            prepared.insert(call.request_id.clone(), call.payload.0["prompt"].as_str().unwrap().to_owned());
+                            preparing.push(call.request_id);
+                            if preparing.len() == 2 {
+                                for id in preparing.drain(..) { send(Frame { reply: "prepare_request".into(), request_id: id, ok: true, quiescent: true, ..Frame::default() }); }
+                            }
+                        }
+                        Command::Invoke(call) => {
+                            given.lock().unwrap().push(call.request_id.clone());
+                            let mut calls = calls.lock().unwrap();
+                            calls.push((call.request_id.clone(), prepared.remove(&call.request_id).unwrap_or_else(|| "nothing prepared".into())));
+                            if calls.len() == 2 {
+                                for (id, prompt) in calls.iter() {
+                                    let text = executor_api::TextFrame { output: "text".into(), delta: prompt.clone(), ..Default::default() };
+                                    send(Frame { event: Some(executor_api::Event::Progress), kind: device_executor::Kind::Text, request_id: id.clone(), text: Some(text), ..Frame::default() });
+                                }
+                            }
+                        }
+                        Command::Cancel(call) => calls.lock().unwrap().retain(|(id, prompt)| {
+                            let runs_on = *id != call.request_id;
+                            if !runs_on { send(ended(id, "canceled", prompt)); }
+                            runs_on
+                        }),
+                        _ => {}
+                    }
+                }
+            });
+            let hello = executor_api::Hello { option_b_worker: 1, concurrent_llm: 1, gpu_uuid: gpu.0.clone(), worker_incarnation: inc, ..Default::default() };
+            Ok(Some(crate::scheduler::shell::SpawnedWorker::new(hello, engine_stream, writer, Some(42_000 + inc as u32), None, self.root.clone(), None, None)))
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn each_call_a_worker_takes_at_once_is_answered_by_its_own_job_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
+        cfg.inventory = vec![crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: "GPU-two-calls".into(), driver_version: "570.0".into(), memory_bytes: 32 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() }];
+        let (answer, answers) = std::sync::mpsc::channel();
+        let spawner = Arc::new(TwoCallsSpawner { inc: Default::default(), root: dir.path().join("w"), answer: Mutex::new(Some(answers)), given: Default::default() });
+        let given = spawner.given.clone();
+        let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(spawner as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).unwrap();
+        let engine = Engine::open_with_options(&dir.path().join("exec"), store, false, api::config::EncryptObjects::Ephemeral, false).unwrap();
+        let callers = ["scratch:a", "scratch:b"];
+        for (caller, key) in callers.iter().zip([[0x11; 32], [0x22; 32]]) { engine.sealed_vault().unwrap().unlock_scope(caller, key, "u").unwrap(); }
+        let bin = dir.path().join("stub-runtime");
+        fs::write(&bin, b"stub").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let (gens, generation) = (dir.path().join("gens"), "88888888888888888888888888888888");
+        let iface = serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": [{"name": "ask", "models": []}]});
+        crate::published::publish_native_generation(&gens, generation, "_/demo", "0.30.0", &iface, "sha256:demo", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
+        let catalog = crate::catalog::Catalog::new(&gens).unwrap();
+        let wait = |what: &str, pred: &dyn Fn() -> bool| {
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while !pred() { assert!(Instant::now() < until, "{what}"); std::thread::sleep(std::time::Duration::from_millis(10)); }
+        };
+        wait("the worker is up", &|| pool.scheduler().gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_pid.is_some()));
+        let asks = |caller: &str, round: &str| crate::sealed_vault::within_scope(caller.into(), || {
+            let held = catalog.resolve(generation).unwrap();
+            let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "ask".into(), generation: generation.into(), gpus: 1, input: serde_json::json!({"prompt": format!("{round} of {caller}")}), ..Default::default() };
+            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id: round, digest: &format!("sha256:{round}"), invocation, objects: &[], spec: b"{}" }], false).unwrap().remove(0).unwrap().0;
+            let mut plan = Plan { id: "p".into(), construction: "llm".into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "ask".into(), slots: vec![], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
+            plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
+            let run = engine.bind_prepared(&run.id, run.invocation, &plan.id, Default::default(), None).unwrap();
+            let spec = JobSpec { concurrency: api::ConcurrencyMode::Multiplexed, ..pool.build_job_spec(&engine, &run, &held, &plan) };
+            pool.submit_gpu_run(&engine, &run, held, plan, spec, None).unwrap();
+            run.id
+        });
+        let of = |caller: &str, id: &str| crate::sealed_vault::within_scope(caller.into(), || engine.get(id).unwrap());
+        let ends = |caller: &str, id: &str, state: State| wait(&format!("{caller}'s run {id} is {:?}, not {state:?}: {:?}", of(caller, id).state, of(caller, id).failure), &|| of(caller, id).state == state);
+        let heard = |caller: &str, id: &str| crate::sealed_vault::within_scope(caller.into(), || engine.texts_after(id, &mut BTreeMap::new()).into_iter().map(|(_, _, text)| text).collect::<String>());
+        let hear_their_own = |ids: &[String; 2], round: &str| for (caller, id) in callers.iter().zip(ids) {
+            wait(&format!("{caller} hears {:?}", heard(caller, id)), &|| heard(caller, id) == format!("{round} of {caller}"));
+        };
+
+        let ids = callers.map(|caller| asks(caller, "first"));
+        hear_their_own(&ids, "first");
+        answer.send(()).unwrap();
+        for (caller, id) in callers.iter().zip(&ids) {
+            ends(caller, id, State::Completed);
+            assert_eq!(of(caller, id).result.unwrap().value["text"], format!("first of {caller}"));
+        }
+
+        let ids = callers.map(|caller| asks(caller, "second"));
+        hear_their_own(&ids, "second");
+        crate::sealed_vault::within_scope(callers[0].into(), || engine.cancel(&ids[0], "u").unwrap());
+        ends(callers[0], &ids[0], State::Canceled);
+        assert_eq!(of(callers[1], &ids[1]).state, State::Running);
+        answer.send(()).unwrap();
+        ends(callers[1], &ids[1], State::Completed);
+        assert_eq!(of(callers[1], &ids[1]).result.unwrap().value["text"], format!("second of {}", callers[1]));
+        let given = given.lock().unwrap();
+        assert_eq!(given.iter().collect::<BTreeSet<_>>().len(), 4, "each call has an id of its own: {given:?}");
+        pool.stop().unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn cr422_live_worker_settle_and_ltx25_pcie_auto_width() {
@@ -11329,7 +11885,7 @@ mod option_b_pool_tests {
             crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: g0.0.clone(), driver_version: "570.0".into(), memory_bytes: 24 * GIB, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() },
             crate::machine::receipt::Gpu { device_index: 1, device_name: "G1".into(), device_uuid: g1.0.clone(), driver_version: "570.0".into(), memory_bytes: 24 * GIB, pci_bus_id: "0000:02:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() },
         ];
-        let sp = Arc::new(MockObsSpawner { inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Arc::new(Mutex::new(BTreeMap::from([(g0.clone(), live_birth.clone())]))), short: Default::default(), fault: Default::default() });
+        let sp = Arc::new(MockObsSpawner { cached: Default::default(), inc: std::sync::atomic::AtomicU64::new(0), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Arc::new(Mutex::new(BTreeMap::from([(g0.clone(), live_birth.clone())]))), short: Default::default(), fault: Default::default() });
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store, Some(Arc::clone(&sp) as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).expect("pool");
         pool.host_budget.set_budget_bytes(128 * GIB);
         let dl = Instant::now() + std::time::Duration::from_secs(4);

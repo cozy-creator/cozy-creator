@@ -7,7 +7,6 @@
 //! next write tries it again ([`Wal::retry`]), later ones at most once a second while it stays owed, and its next start does too.
 use rusqlite::Connection;
 use std::{
-    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         OnceLock,
@@ -99,44 +98,6 @@ fn now() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
-/// The program outside this process that reads `database` from an older snapshot, as the OS says it without opening the
-/// database's files (closing any descriptor of a file drops every POSIX lock this process holds on it, SQLite's own included):
-/// its pid and name. SQLite's unix VFS holds a shared lock on one of the WAL index's read slots (`-shm` bytes 123..128) while a
-/// reader reads. Linux lists every lock in `/proc/locks` by device and inode, which `stat` of the `-shm` names. None elsewhere,
-/// or when only this process holds one (a write of its own was in flight).
-pub fn holder(database: &Path) -> Option<(u32, String)> {
-    holding(database)
-}
-
-#[cfg(target_os = "linux")]
-fn holding(database: &Path) -> Option<(u32, String)> {
-    use std::os::unix::fs::MetadataExt as _;
-    let mut shm = database.as_os_str().to_owned();
-    shm.push("-shm");
-    let shm = std::fs::metadata(shm).ok()?;
-    let dev = shm.dev();
-    // As the kernel prints a device: its major and minor in hex, then the inode.
-    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
-    let file = format!("{major:02x}:{minor:02x}:{}", shm.ino());
-    let own = std::process::id();
-    let locks = std::fs::read_to_string("/proc/locks").ok()?;
-    // `1: POSIX  ADVISORY  READ 1234 08:01:131074 123 123`; a waiter's line has `->` and holds nothing.
-    let pid = locks.lines().filter(|line| !line.contains("->")).find_map(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let [_, "POSIX", _, _, pid, at, start, end] = fields.as_slice() else { return None };
-        let (pid, start) = (pid.parse::<u32>().ok()?, start.parse::<u64>().ok()?);
-        let reaches = *end == "EOF" || end.parse::<u64>().is_ok_and(|end| end >= 123);
-        (*at == file && pid != own && start <= 127 && reaches).then_some(pid)
-    })?;
-    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|name| name.trim().to_owned()).unwrap_or_default();
-    Some((pid, name))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn holding(_: &Path) -> Option<(u32, String)> {
-    None
-}
-
 /// `wal_checkpoint(TRUNCATE)` once, never waiting on the connection's busy timeout: a reader that holds an older snapshot
 /// answers it busy at once.
 fn truncate(connection: &Connection) -> bool {
@@ -186,15 +147,5 @@ mod tests {
         assert!(wal.empty_with(|| true));
         assert!(!wal.is_owed());
         assert!(!wal.retry());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn dev_major_minor_handles_64bit_major() {
-        for (maj, min) in [(8u32, 1u32), (259, 0), (4096, 0), (0x12345, 0x6789a)] {
-            let dev = rustix::fs::makedev(maj, min);
-            assert_eq!(rustix::fs::major(dev), maj);
-            assert_eq!(rustix::fs::minor(dev), min);
-        }
     }
 }

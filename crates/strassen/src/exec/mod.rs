@@ -23,9 +23,11 @@ mod gpu_merge;
 pub mod graph;
 pub mod graphlets;
 pub mod kernels;
+pub mod kv_cache;
 pub mod metric;
 pub mod planner;
 pub mod schedule_opt;
+pub mod signs;
 pub mod tensor_store;
 pub mod ulysses;
 
@@ -82,6 +84,12 @@ pub use kernels::{
     KernelChoice, KernelRow, KernelSource, LayoutMask, PlanError, SmMask, WorkspaceRule,
     resolve_workspaces, select_kernel, select_kernel_from_table, select_kernels_for_graph,
     select_kernels_for_graph_with_table,
+};
+pub use kv_cache::{
+    KvCacheConfig, KvCacheStats, KvEncodedTensor, KvExecContext, KvLayerInfo, KvResidencyPolicy,
+    KvScaleGranularity, KvStorageDType, KvTier, StagingSlotState, TieredKvStore,
+    decode_kv_from_bf16, dequantize_kv_from_fp8_e4m3, encode_kv_to_bf16, quantize_kv_to_fp8_e4m3,
+    quantize_kv_to_fp8_e4m3_with_seq_axis,
 };
 pub use metric::{NumericDiff, checked_diff_f32, checked_exact_bytes, checked_max_abs_diff_f32};
 pub use planner::{

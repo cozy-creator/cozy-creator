@@ -410,6 +410,7 @@ pub enum Approx {
     /// NVIDIA Sol 64×64 dynamic block-sparse INT8 attention (`block_sparse_attention_int8_mma`).
     SolBlockSparse {
         sink_tokens: usize,
+        sink_q_tokens: Option<usize>,
         tau_bits: u32,
     },
 }
@@ -420,6 +421,23 @@ impl Approx {
     pub const fn sol_block_sparse(sink_tokens: usize, tau: f32) -> Self {
         Self::SolBlockSparse {
             sink_tokens,
+            sink_q_tokens: None,
+            tau_bits: tau.to_bits(),
+        }
+    }
+
+    /// Construct [`Approx::SolBlockSparse`] with explicit separate exact sink counts for queries
+    /// (`sink_q_tokens`) and keys (`sink_k_tokens`), used when cached unprotected KV tokens are
+    /// spliced between protected and target tokens (`[P | U_cached | TV]`).
+    #[inline]
+    pub const fn sol_block_sparse_asymmetric(
+        sink_q_tokens: usize,
+        sink_k_tokens: usize,
+        tau: f32,
+    ) -> Self {
+        Self::SolBlockSparse {
+            sink_tokens: sink_k_tokens,
+            sink_q_tokens: Some(sink_q_tokens),
             tau_bits: tau.to_bits(),
         }
     }
@@ -496,9 +514,12 @@ pub struct Attn<'g> {
     pub query_rows: Option<Value<'g>>,
     pub select: Option<Value<'g>>,
     pub approx: Approx,
-    /// Explicit global unpadded sequence length for pre-sharded Ulysses Sequence Parallelism
+    /// Explicit global unpadded query sequence length for pre-sharded Ulysses Sequence Parallelism
     /// (`None` on single-GPU or when inputs are partitioned in-graph via `shard_sequence`).
     pub sequence_parallel_global_seq: Option<usize>,
+    /// Optional explicit global unpadded K/V sequence length when `sequence_parallel_global_seq`
+    /// is set and `seq_q != seq_k` (e.g., cached KV prefix attention via `sdpa_with_kv_prefix`).
+    pub sequence_parallel_global_kv_seq: Option<usize>,
 }
 
 impl<'g> Attn<'g> {
@@ -516,7 +537,20 @@ impl<'g> Attn<'g> {
             select: None,
             approx: Approx::Exact,
             sequence_parallel_global_seq: None,
+            sequence_parallel_global_kv_seq: None,
         }
+    }
+
+    /// Configure explicit pre-sharded Ulysses global sequence lengths for asymmetric `seq_q != seq_k`.
+    #[inline]
+    pub const fn with_sequence_parallel_kv(
+        mut self,
+        global_seq_q: usize,
+        global_seq_kv: usize,
+    ) -> Self {
+        self.sequence_parallel_global_seq = Some(global_seq_q);
+        self.sequence_parallel_global_kv_seq = Some(global_seq_kv);
+        self
     }
 
     #[inline]
@@ -940,8 +974,45 @@ impl<'g> Ops<'g> {
                 kv_seq.host_segments(),
             ),
             None => {
-                if let Some(gseq) = p.sequence_parallel_global_seq {
-                    (Some(gseq), Some(gseq), Vec::new(), Vec::new())
+                if let Some(gseq_q) = p.sequence_parallel_global_seq {
+                    let gseq_kv = if let Some(explicit_kv) = p.sequence_parallel_global_kv_seq {
+                        explicit_kv
+                    } else if k_desc.shape[1] == q_desc.shape[1] {
+                        gseq_q
+                    } else if kv.len() > 1 {
+                        let last_k = self.net.desc(trimmed_ks[trimmed_ks.len() - 1])?;
+                        if last_k.shape[1] == q_desc.shape[1] {
+                            let last_valid = self
+                                .net
+                                .value_partition(trimmed_ks[trimmed_ks.len() - 1])
+                                .filter(|pt| pt.axis == 1)
+                                .map_or(last_k.shape[1], |pt| pt.global_len);
+                            let prefix_valid = sum_kv_valid.saturating_sub(last_valid);
+                            prefix_valid.checked_add(gseq_q).ok_or_else(|| {
+                                AuthorError::InvalidShape {
+                                    op: "attention".into(),
+                                    detail: "sequence-parallel global KV length overflow".into(),
+                                }
+                            })?
+                        } else {
+                            return Err(AuthorError::InvalidOp {
+                                op: "attention".into(),
+                                detail: format!(
+                                    "Attn.sequence_parallel_global_seq={gseq_q} with asymmetric q_len={} != k_len={} requires Attn.sequence_parallel_global_kv_seq",
+                                    q_desc.shape[1], k_desc.shape[1]
+                                ),
+                            });
+                        }
+                    } else {
+                        return Err(AuthorError::InvalidOp {
+                            op: "attention".into(),
+                            detail: format!(
+                                "Attn.sequence_parallel_global_seq={gseq_q} with asymmetric q_len={} != k_len={} requires Attn.sequence_parallel_global_kv_seq",
+                                q_desc.shape[1], k_desc.shape[1]
+                            ),
+                        });
+                    };
+                    (Some(gseq_q), Some(gseq_kv), Vec::new(), Vec::new())
                 } else if q_part.is_some() || any_kv_part || sum_kv_valid != k_desc.shape[1] {
                     (Some(q_valid), Some(sum_kv_valid), Vec::new(), Vec::new())
                 } else {
@@ -1053,9 +1124,26 @@ impl<'g> Ops<'g> {
             bias_input,
         };
         let mask = match (p.causal, p.approx) {
-            (Causal::None, Approx::SolBlockSparse { sink_tokens, tau_bits }) => {
-                AttentionMask::sol_block_sparse(sink_tokens, f32::from_bits(tau_bits))
-            }
+            (
+                Causal::None,
+                Approx::SolBlockSparse {
+                    sink_tokens,
+                    sink_q_tokens: Some(sq_sink),
+                    tau_bits,
+                },
+            ) => AttentionMask::sol_block_sparse_asymmetric(
+                sq_sink,
+                sink_tokens,
+                f32::from_bits(tau_bits),
+            ),
+            (
+                Causal::None,
+                Approx::SolBlockSparse {
+                    sink_tokens,
+                    sink_q_tokens: None,
+                    tau_bits,
+                },
+            ) => AttentionMask::sol_block_sparse(sink_tokens, f32::from_bits(tau_bits)),
             (Causal::None, _) => AttentionMask::Dense,
             (Causal::BottomRight, _) => AttentionMask::Causal,
             (Causal::Block(block_size), _) => AttentionMask::BlockSparse { block_size },
@@ -1087,6 +1175,77 @@ impl<'g> Ops<'g> {
             &extra_inputs,
             Some(attn_extra),
         )
+    }
+
+    /// Scaled dot-product attention over live `(q, k_live, v_live)` optionally prepended with a
+    /// cached `(k_prefix, v_prefix)` pair from [`crate::author::KvCache`] (`cr-577`).
+    ///
+    /// - When `kv_prefix` is `Some((k_cached, v_cached))` with `k_cached.shape[1] > 0`, attends
+    ///   `q` over `concat([k_cached, k_live], axis=1)` and `concat([v_cached, v_live], axis=1)`
+    ///   while preserving exact valid sequence lengths, head counts, causal/Sol-sparse masks, and
+    ///   precision contracts in `p`.
+    /// - **Positional encoding contract:** `k_cached` MUST already be **post-RoPE with absolute
+    ///   token positions** consistent with the RoPE positions applied to `q` and `kv_live.0` (this
+    ///   helper performs pure KV concatenation + SDPA and does not re-apply RoPE).
+    /// - When `kv_prefix` is `None` (e.g. step-0 clean-condition pass or empty LLM cache) or has
+    ///   zero cached tokens, attends directly over `(k_live, v_live)` with zero extra concat ops.
+    pub fn sdpa_with_kv_prefix(
+        &self,
+        q: Value<'g>,
+        kv_prefix: Option<(Value<'g>, Value<'g>)>,
+        kv_live: (Value<'g>, Value<'g>),
+        p: &Attn<'g>,
+    ) -> AuthorResult<Value<'g>> {
+        let Some((k_pref, v_pref)) = kv_prefix else {
+            return self.attention(q, &[kv_live], p);
+        };
+        let kp_desc = self.net.desc(k_pref)?;
+        let vp_desc = self.net.desc(v_pref)?;
+        let kl_desc = self.net.desc(kv_live.0)?;
+        let vl_desc = self.net.desc(kv_live.1)?;
+        if kp_desc.shape.len() != 4 || vp_desc.shape != kp_desc.shape {
+            return Err(AuthorError::InvalidShape {
+                op: "sdpa_with_kv_prefix".into(),
+                detail: format!(
+                    "cached KV prefix expects matching 4D [B, S_prefix, H_kv, D], got k={:?}, v={:?}",
+                    kp_desc.shape, vp_desc.shape
+                ),
+            });
+        }
+        if kl_desc.shape.len() != 4 || vl_desc.shape != kl_desc.shape {
+            return Err(AuthorError::InvalidShape {
+                op: "sdpa_with_kv_prefix".into(),
+                detail: format!(
+                    "live KV expects matching 4D [B, S_live, H_kv, D], got k={:?}, v={:?}",
+                    kl_desc.shape, vl_desc.shape
+                ),
+            });
+        }
+        if kp_desc.shape[0] != kl_desc.shape[0]
+            || kp_desc.shape[2] != kl_desc.shape[2]
+            || kp_desc.shape[3] != kl_desc.shape[3]
+        {
+            return Err(AuthorError::InvalidShape {
+                op: "sdpa_with_kv_prefix".into(),
+                detail: format!(
+                    "cached KV prefix {:?} and live KV {:?} must match on [B, H_kv, D]",
+                    kp_desc.shape, kl_desc.shape
+                ),
+            });
+        }
+        if kp_desc.dtype != kl_desc.dtype || vp_desc.dtype != vl_desc.dtype {
+            return Err(AuthorError::InvalidOp {
+                op: "sdpa_with_kv_prefix".into(),
+                detail: format!(
+                    "cached KV prefix dtypes ({}, {}) must match live KV dtypes ({}, {})",
+                    kp_desc.dtype, vp_desc.dtype, kl_desc.dtype, vl_desc.dtype
+                ),
+            });
+        }
+        if kp_desc.shape[1] == 0 {
+            return self.attention(q, &[kv_live], p);
+        }
+        self.attention(q, &[(k_pref, v_pref), kv_live], p)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1572,9 +1731,10 @@ impl<'g> Ops<'g> {
         weight_shape: &[usize],
         x: Value<'g>,
         eps: f32,
+        zero_centered: bool,
     ) -> AuthorResult<Value<'g>> {
         self.net
-            .rms_norm_with_weight(name, weight_key, weight_shape, x, eps)
+            .rms_norm_with_weight(name, weight_key, weight_shape, x, eps, zero_centered)
     }
     pub fn layer_norm(
         &self,

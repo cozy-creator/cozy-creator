@@ -32,7 +32,7 @@ pub use decode::{
     plan_decode_fusions, sibling_linear_output_consumers_max_use, weight_mirror,
 };
 pub(super) use decode::reads_raw_while_writing;
-pub(crate) use decode::{ggml_weight_encoding_type, weight_dense_dtype};
+pub(crate) use decode::weight_dense_dtype;
 pub(super) use late_reads::late_reads;
 
 /// An int8 or fp8 linear's activation quantization workspace: quantized `[m, k]` (1 B/elem)
@@ -2603,6 +2603,51 @@ mod tests {
         let err_d = verify_schedule(&graph, &bad_f3)
             .expect_err("Pass F3 gate_ws_slice overlapping x_slice must fail");
         assert!(matches!(err_d, CheckError::InvalidScheduleOpt { .. }), "got {err_d:?}");
+    }
+
+    #[test]
+    fn query_and_key_norms_with_a_weight_for_each_head_stay_out_of_the_attention() {
+        use crate::author::net::{MemoryWeightResolver, Net};
+        use crate::exec::graph::AttentionMask;
+        // As many of each as leaves the merge's four outputs apart in memory, which it asks for.
+        const HEADS: usize = 8;
+        const KV_HEADS: usize = 4;
+        const DIM: usize = 64;
+        let half = |rows: usize, heads: usize| TensorDesc::contiguous(vec![1, rows, heads, DIM], DType::Bf16);
+        let one = |dtype: DType| TensorDesc::contiguous(vec![1], dtype);
+        let inputs = [
+            ("q", half(1, HEADS)), ("k", half(1, KV_HEADS)), ("v", half(1, KV_HEADS)), ("k_kept", half(128, KV_HEADS)), ("v_kept", half(128, KV_HEADS)),
+            ("kept", one(DType::I64)), ("asked", one(DType::I64)), ("all", one(DType::I32)), ("pos", one(DType::I32)),
+        ];
+        let one_token = |for_q: usize, for_k: usize| {
+            let mut known = MemoryWeightResolver::new();
+            known.insert_shaped("llm", "q.weight", [for_q], WeightEncoding::Bf16).unwrap();
+            known.insert_shaped("llm", "k.weight", [for_k], WeightEncoding::Bf16).unwrap();
+            let graph = Net::record_multi_with_slot("llm", &inputs, &known, |n, x| {
+                let q = n.rms_norm_with_weight("q", "q.weight", &[for_q], x[0], 1e-6, false)?;
+                let k = n.rms_norm_with_weight("k", "k.weight", &[for_k], x[1], 1e-6, false)?;
+                let (q, k) = (n.rope_pos_sections(q, x[8], DIM, false, 1e4, [0; 4])?, n.rope_pos_sections(k, x[8], DIM, false, 1e4, [0; 4])?);
+                let out = n.kv_attention(
+                    "attn", q, Some(k), Some(x[2]), Some(x[3]), Some(x[4]), Some(x[5]), x[6], Some(x[7]), Some(x[8]), true, HEADS, KV_HEADS, DIM,
+                    AttentionMask::Causal, None, None, None, 0, 0, None,
+                )?;
+                Ok(vec![out])
+            })
+            .unwrap();
+            let plan = compile_cuda_plan(&graph);
+            verify_schedule(&graph, &plan).unwrap();
+            (graph, plan)
+        };
+        let merged = |plan: &crate::exec::planner::CompiledPlan| plan.segment_opts[0].plan.decode_fusions.parallel_qk_attn.len();
+        let (_, shared) = one_token(DIM, DIM);
+        assert_eq!(merged(&shared), 1);
+        for (for_q, for_k) in [(HEADS * DIM, DIM), (DIM, KV_HEADS * DIM)] {
+            let (graph, mut by_head) = one_token(for_q, for_k);
+            assert_eq!(merged(&by_head), 0);
+            by_head.segment_opts = shared.segment_opts.clone();
+            let refused = verify_schedule(&graph, &by_head).unwrap_err().to_string();
+            assert!(refused.contains("parallel QK op kinds or ordering violated"), "{refused}");
+        }
     }
 
     /// Regression test for RTX 4090 uncapped vs 6 GiB cap MiniMax-H3 `SSIM 0.889` parity bug:

@@ -118,14 +118,7 @@ fn planned(layer: Layer, rows: usize, copies: bool) -> (OpGraph, CompiledPlan) {
         let (y, state) =
             n.delta_net_op("net", q, k, v, gate, beta, Some(i[2]), i[3], copies, states)?;
 
-        let w = n.reshape(
-            n.weight_tensor("norm.weight", &[D], DType::Bf16)?,
-            [1, 1, 1, D],
-        )?;
-        let y = n.mul(
-            n.rms_norm("norm", y, 1e-6)?,
-            n.expand(w, &[1, rows, HV, D])?,
-        )?;
+        let y = n.rms_norm_with_weight("norm", "norm.weight", &[D], y, 1e-6, false)?;
         let z = n.reshape(z, [1, rows, HV, D])?;
         let z = match layer {
             Layer::Four => n.silu(z)?,

@@ -47,16 +47,16 @@ impl JournalBackend {
     ) -> io::Result<T> {
         let mut guard = self.journal.as_ref().expect("local journal").lock().unwrap();
         let out = f(&mut guard);
-        drop(guard);
-        if !self.zero_trace && Journal::wal_retry() {
-            if let Some(reader) = &self.reader {
-                reader
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .empty_wal();
-            }
-        }
+        self.empty_owed(&guard);
         out
+    }
+
+    /// Does an emptying that the journal's WAL owes (a reader outside Engine held a retirement's pages), on the status reader's connection,
+    /// which holds that reader off: not if it reads just now, then a later write does it. With the journal `_held`, as in `Engine::empty_wal`.
+    pub(crate) fn empty_owed(&self, _held: &Journal) {
+        if let (false, Some(Ok(reader))) = (self.zero_trace, self.reader.as_ref().map(Mutex::try_lock)) {
+            if Journal::wal_retry() { reader.empty_wal(); }
+        }
     }
 
     pub(crate) fn with_journal_normal_sync<T>(
@@ -646,7 +646,7 @@ impl RunTable {
             (live.record.state == State::Running).then_some(live.record.started_at_ms);
         let out = f(live)?;
         if let Some(since) =
-            running_since.filter(|&s| s > 0 && live.record.state != State::Running)
+            running_since.filter(|&s| s > 0 && live.record.state != State::Running && live.record.started_at_ms > 0)
         {
             let now = crate::machine::lifecycle::now_ms().max(0) as u64;
             live.record.executed_ms += now.saturating_sub(since);

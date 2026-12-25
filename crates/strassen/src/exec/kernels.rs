@@ -512,12 +512,6 @@ const W_BF16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::Bf16);
 const W_F16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F16);
 const W_F32: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F32);
 const W_INT8: EncodingMatch = EncodingMatch::Exact(WeightEncoding::Int8);
-const W_GGML_Q8_0: EncodingMatch = EncodingMatch::Exact(WeightEncoding::GgmlQ8_0);
-const W_GGML_Q5_0: EncodingMatch = EncodingMatch::Exact(WeightEncoding::GgmlQ5_0);
-const W_GGML_Q5_1: EncodingMatch = EncodingMatch::Exact(WeightEncoding::GgmlQ5_1);
-const W_GGML_Q4K: EncodingMatch = EncodingMatch::Exact(WeightEncoding::GgmlQ4K);
-const W_GGML_Q5K: EncodingMatch = EncodingMatch::Exact(WeightEncoding::GgmlQ5K);
-const W_GGML_Q6K: EncodingMatch = EncodingMatch::Exact(WeightEncoding::GgmlQ6K);
 const NO_W: EncodingMatch = EncodingMatch::None;
 const ZERO: WorkspaceRule = WorkspaceRule::Zero;
 const INT8_MOD_LINEAR_EFFECTS: PrecisionEffects = PrecisionEffects {
@@ -526,55 +520,48 @@ const INT8_MOD_LINEAR_EFFECTS: PrecisionEffects = PrecisionEffects {
     accumulation: Accumulation::I32,
     ..EXACT
 };
-const GGML_Q8_0_LINEAR_EFFECTS: PrecisionEffects =
-    quant_linear(OperandQuant::Int8, WeightFidelity::GgmlQ8_0, Accumulation::F32);
-const GGML_Q5_0_LINEAR_EFFECTS: PrecisionEffects =
-    quant_linear(OperandQuant::Int8, WeightFidelity::GgmlQ5_0, Accumulation::F32);
-const GGML_Q5_1_LINEAR_EFFECTS: PrecisionEffects =
-    quant_linear(OperandQuant::Int8, WeightFidelity::GgmlQ5_1, Accumulation::F32);
-const GGML_Q4K_LINEAR_EFFECTS: PrecisionEffects =
-    quant_linear(OperandQuant::Int8, WeightFidelity::GgmlQ4K, Accumulation::F32);
-const GGML_Q5K_LINEAR_EFFECTS: PrecisionEffects =
-    quant_linear(OperandQuant::Int8, WeightFidelity::GgmlQ5K, Accumulation::F32);
-const GGML_Q6K_LINEAR_EFFECTS: PrecisionEffects =
-    quant_linear(OperandQuant::Int8, WeightFidelity::GgmlQ6K, Accumulation::F32);
-const GGML_Q8_0_EXACT_EFFECTS: PrecisionEffects = PrecisionEffects {
-    weight_fidelity: WeightFidelity::GgmlQ8_0,
-    ..EXACT
-};
-const GGML_Q5_0_EXACT_EFFECTS: PrecisionEffects = PrecisionEffects {
-    weight_fidelity: WeightFidelity::GgmlQ5_0,
-    ..EXACT
-};
-const GGML_Q5_1_EXACT_EFFECTS: PrecisionEffects = PrecisionEffects {
-    weight_fidelity: WeightFidelity::GgmlQ5_1,
-    ..EXACT
-};
-const GGML_Q4K_EXACT_EFFECTS: PrecisionEffects = PrecisionEffects {
-    weight_fidelity: WeightFidelity::GgmlQ4K,
-    ..EXACT
-};
-const GGML_Q5K_EXACT_EFFECTS: PrecisionEffects = PrecisionEffects {
-    weight_fidelity: WeightFidelity::GgmlQ5K,
-    ..EXACT
-};
-const GGML_Q6K_EXACT_EFFECTS: PrecisionEffects = PrecisionEffects {
-    weight_fidelity: WeightFidelity::GgmlQ6K,
-    ..EXACT
-};
 
-/// True iff `kernel_id` names one of the native CUDA GGML block-quantized linear kernels.
-#[inline]
+/// The ggml kernels of the CUDA backend are named `cuda_backend::<encoding>_<linear|moe|embedding>`.
+#[rustfmt::skip]
+const fn ggml_linear(kernel_id: &'static str, w: WeightEncoding) -> KernelRow {
+    let effects = quant_linear(OperandQuant::Int8, w.fidelity(), Accumulation::F32);
+    KernelRow { effects, workspace: WorkspaceRule::Prepared { query: "ggml_linear_workspace_bytes" }, priority: 10, ..backend(kernel_id, OpTag::Linear, EncodingMatch::Exact(w)) }
+}
+
+#[rustfmt::skip]
+const fn ggml_moe(kernel_id: &'static str, w: WeightEncoding) -> KernelRow {
+    let effects = quant_linear(OperandQuant::Int8, w.fidelity(), Accumulation::F32);
+    KernelRow { effects, workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, capture_safe: false, ..backend(kernel_id, OpTag::Moe, EncodingMatch::Exact(w)) }
+}
+
+#[rustfmt::skip]
+const fn ggml_embedding(kernel_id: &'static str, w: WeightEncoding) -> KernelRow {
+    let effects = PrecisionEffects { weight_fidelity: w.fidelity(), ..EXACT };
+    KernelRow { activation: DTypeMask::ANY, effects, workspace: WorkspaceRule::Prepared { query: "ggml_embedding_workspace_bytes" }, priority: 10, ..backend(kernel_id, OpTag::Embedding, EncodingMatch::Exact(w)) }
+}
+
+#[rustfmt::skip]
+const fn ggml_cpu(kernel_id: &'static str, op_tag: OpTag, activation: DTypeMask, w: WeightEncoding) -> KernelRow {
+    let effects = PrecisionEffects { weight_fidelity: w.fidelity(), ..EXACT };
+    KernelRow { activation, encoding: EncodingMatch::Exact(w), ..cpu(kernel_id, op_tag, effects) }
+}
+
+/// The encoding and the op of a CUDA ggml kernel, by its name.
+pub(crate) fn ggml_kernel(kernel_id: &str) -> Option<(WeightEncoding, OpTag)> {
+    let (encoding, op) = kernel_id.strip_prefix("cuda_backend::")?.rsplit_once('_')?;
+    let op = match op {
+        "linear" => OpTag::Linear,
+        "moe" => OpTag::Moe,
+        "embedding" => OpTag::Embedding,
+        _ => return None,
+    };
+    let encoding = WeightEncoding::ALL.iter().find(|e| e.is_ggml() && e.as_str() == encoding)?;
+    Some((*encoding, op))
+}
+
+/// Whether `kernel_id` is a CUDA linear over a ggml weight.
 pub(crate) fn is_cuda_ggml_linear_kernel(kernel_id: &str) -> bool {
-    matches!(
-        kernel_id,
-        "cuda_backend::ggml_q8_0_linear"
-            | "cuda_backend::ggml_q5_0_linear"
-            | "cuda_backend::ggml_q5_1_linear"
-            | "cuda_backend::ggml_q4k_linear"
-            | "cuda_backend::ggml_q5k_linear"
-            | "cuda_backend::ggml_q6k_linear"
-    )
+    matches!(ggml_kernel(kernel_id), Some((_, OpTag::Linear)))
 }
 
 /// Every row names a real implementation; see `every_kernel_row_matches_kernels_toml`.
@@ -597,12 +584,14 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { kernel_id: "cublaslt_matmul_fp8", source: KernelSource::CublasLt, op_tag: OpTag::Linear, sm_mask: SmMask::SM89, activation: BF16, encoding: EncodingMatch::Exact(WeightEncoding::Fp8), effects: quant_linear(OperandQuant::Fp8, WeightFidelity::Fp8, Accumulation::F32), workspace: CUBLASLT_WORKSPACE, priority: 20, ..BASE },
     quant_gemm("gemm_nvfp4", SmMask::NVFP4, WeightEncoding::NvFp4, quant_linear(OperandQuant::NvFp4, WeightFidelity::NvFp4, Accumulation::F32), ZERO),
     // Native GGML block-quantized linears (`strassen_ggml_mmvq` for M <= 8 decode, `strassen_ggml_mmq` for M > 8 prefill).
-    KernelRow { activation: DTypeMask::FLOAT, effects: GGML_Q8_0_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_linear_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q8_0_linear", OpTag::Linear, W_GGML_Q8_0) },
-    KernelRow { activation: DTypeMask::FLOAT, effects: GGML_Q5_0_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_linear_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q5_0_linear", OpTag::Linear, W_GGML_Q5_0) },
-    KernelRow { activation: DTypeMask::FLOAT, effects: GGML_Q5_1_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_linear_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q5_1_linear", OpTag::Linear, W_GGML_Q5_1) },
-    KernelRow { activation: DTypeMask::FLOAT, effects: GGML_Q4K_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_linear_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q4k_linear", OpTag::Linear, W_GGML_Q4K) },
-    KernelRow { activation: DTypeMask::FLOAT, effects: GGML_Q5K_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_linear_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q5k_linear", OpTag::Linear, W_GGML_Q5K) },
-    KernelRow { activation: DTypeMask::FLOAT, effects: GGML_Q6K_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_linear_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q6k_linear", OpTag::Linear, W_GGML_Q6K) },
+    ggml_linear("cuda_backend::ggml_q8_0_linear", WeightEncoding::GgmlQ8_0),
+    ggml_linear("cuda_backend::ggml_q4_0_linear", WeightEncoding::GgmlQ4_0),
+    ggml_linear("cuda_backend::ggml_q4_1_linear", WeightEncoding::GgmlQ4_1),
+    ggml_linear("cuda_backend::ggml_q5_0_linear", WeightEncoding::GgmlQ5_0),
+    ggml_linear("cuda_backend::ggml_q5_1_linear", WeightEncoding::GgmlQ5_1),
+    ggml_linear("cuda_backend::ggml_q4k_linear", WeightEncoding::GgmlQ4K),
+    ggml_linear("cuda_backend::ggml_q5k_linear", WeightEncoding::GgmlQ5K),
+    ggml_linear("cuda_backend::ggml_q6k_linear", WeightEncoding::GgmlQ6K),
     // Attention: exact kernels outrank lossy ones; cuDNN workspace comes from its own query.
     // The CUDA backend launches the FA2 kernels at head_dim 128 only (MHA); other head dims <= 256
     // and native GQA (`heads % kv_heads == 0`) route to cuDNN; single-head `head_dim > 256`
@@ -636,12 +625,14 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_layer_norm", OpTag::LayerNorm, EXACT),
     cpu("cpu_ref_group_norm", OpTag::GroupNorm, EXACT),
     cpu("cpu_ref_linear", OpTag::Linear, EXACT),
-    KernelRow { encoding: W_GGML_Q8_0, ..cpu("cpu_ref_ggml_q8_0_linear", OpTag::Linear, GGML_Q8_0_EXACT_EFFECTS) },
-    KernelRow { encoding: W_GGML_Q5_0, ..cpu("cpu_ref_ggml_q5_0_linear", OpTag::Linear, GGML_Q5_0_EXACT_EFFECTS) },
-    KernelRow { encoding: W_GGML_Q5_1, ..cpu("cpu_ref_ggml_q5_1_linear", OpTag::Linear, GGML_Q5_1_EXACT_EFFECTS) },
-    KernelRow { encoding: W_GGML_Q4K, ..cpu("cpu_ref_ggml_q4k_linear", OpTag::Linear, GGML_Q4K_EXACT_EFFECTS) },
-    KernelRow { encoding: W_GGML_Q5K, ..cpu("cpu_ref_ggml_q5k_linear", OpTag::Linear, GGML_Q5K_EXACT_EFFECTS) },
-    KernelRow { encoding: W_GGML_Q6K, ..cpu("cpu_ref_ggml_q6k_linear", OpTag::Linear, GGML_Q6K_EXACT_EFFECTS) },
+    ggml_cpu("cpu_ref_ggml_q8_0_linear", OpTag::Linear, DTypeMask::FLOAT, WeightEncoding::GgmlQ8_0),
+    ggml_cpu("cpu_ref_ggml_q4_0_linear", OpTag::Linear, DTypeMask::FLOAT, WeightEncoding::GgmlQ4_0),
+    ggml_cpu("cpu_ref_ggml_q4_1_linear", OpTag::Linear, DTypeMask::FLOAT, WeightEncoding::GgmlQ4_1),
+    ggml_cpu("cpu_ref_ggml_q5_0_linear", OpTag::Linear, DTypeMask::FLOAT, WeightEncoding::GgmlQ5_0),
+    ggml_cpu("cpu_ref_ggml_q5_1_linear", OpTag::Linear, DTypeMask::FLOAT, WeightEncoding::GgmlQ5_1),
+    ggml_cpu("cpu_ref_ggml_q4k_linear", OpTag::Linear, DTypeMask::FLOAT, WeightEncoding::GgmlQ4K),
+    ggml_cpu("cpu_ref_ggml_q5k_linear", OpTag::Linear, DTypeMask::FLOAT, WeightEncoding::GgmlQ5K),
+    ggml_cpu("cpu_ref_ggml_q6k_linear", OpTag::Linear, DTypeMask::FLOAT, WeightEncoding::GgmlQ6K),
     cpu("cpu_ref_modulate", OpTag::Modulate, EXACT),
     cpu("cpu_ref_modulate_linear", OpTag::ModulateLinear, EXACT),
     cpu("cpu_ref_gate_residual", OpTag::GateResidual, EXACT),
@@ -673,12 +664,14 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::shard_sequence", OpTag::ShardSequence, NO_W) },
     KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::gather_sequence", OpTag::GatherSequence, NO_W) },
     KernelRow { workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, capture_safe: false, ..backend("cuda_backend::moe", OpTag::Moe, EncodingMatch::DenseFloat) },
-    KernelRow { effects: GGML_Q8_0_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, capture_safe: false, ..backend("cuda_backend::ggml_q8_0_moe", OpTag::Moe, W_GGML_Q8_0) },
-    KernelRow { effects: GGML_Q5_0_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, capture_safe: false, ..backend("cuda_backend::ggml_q5_0_moe", OpTag::Moe, W_GGML_Q5_0) },
-    KernelRow { effects: GGML_Q5_1_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, capture_safe: false, ..backend("cuda_backend::ggml_q5_1_moe", OpTag::Moe, W_GGML_Q5_1) },
-    KernelRow { effects: GGML_Q4K_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, capture_safe: false, ..backend("cuda_backend::ggml_q4k_moe", OpTag::Moe, W_GGML_Q4K) },
-    KernelRow { effects: GGML_Q5K_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, capture_safe: false, ..backend("cuda_backend::ggml_q5k_moe", OpTag::Moe, W_GGML_Q5K) },
-    KernelRow { effects: GGML_Q6K_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "moe_workspace_bytes" }, capture_safe: false, ..backend("cuda_backend::ggml_q6k_moe", OpTag::Moe, W_GGML_Q6K) },
+    ggml_moe("cuda_backend::ggml_q8_0_moe", WeightEncoding::GgmlQ8_0),
+    ggml_moe("cuda_backend::ggml_q4_0_moe", WeightEncoding::GgmlQ4_0),
+    ggml_moe("cuda_backend::ggml_q4_1_moe", WeightEncoding::GgmlQ4_1),
+    ggml_moe("cuda_backend::ggml_q5_0_moe", WeightEncoding::GgmlQ5_0),
+    ggml_moe("cuda_backend::ggml_q5_1_moe", WeightEncoding::GgmlQ5_1),
+    ggml_moe("cuda_backend::ggml_q4k_moe", WeightEncoding::GgmlQ4K),
+    ggml_moe("cuda_backend::ggml_q5k_moe", WeightEncoding::GgmlQ5K),
+    ggml_moe("cuda_backend::ggml_q6k_moe", WeightEncoding::GgmlQ6K),
     KernelRow { kernel_id: "cuda_backend::masked_sdpa_dense", source: KernelSource::Backend, op_tag: OpTag::MaskedAttention, activation: DTypeMask::FLOAT, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, effects: EXACT, workspace: WorkspaceRule::Prepared { query: "masked_sdpa_workspace_bytes" }, priority: 30, ..BASE },
     KernelRow { kernel_id: "cuda_backend::masked_sdpa_causal", source: KernelSource::Backend, op_tag: OpTag::MaskedAttention, activation: DTypeMask::FLOAT, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, effects: exact_sparsity(Sparsity::Causal), workspace: WorkspaceRule::Prepared { query: "masked_sdpa_workspace_bytes" }, priority: 30, ..BASE },
     KernelRow { kernel_id: "cuda_backend::masked_sdpa_block", source: KernelSource::Backend, op_tag: OpTag::MaskedAttention, activation: DTypeMask::FLOAT, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, effects: exact_sparsity(Sparsity::BlockSparse), workspace: WorkspaceRule::Prepared { query: "masked_sdpa_workspace_bytes" }, priority: 30, ..BASE },
@@ -748,19 +741,23 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_shard_sequence", OpTag::ShardSequence, EXACT) },
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_gather_sequence", OpTag::GatherSequence, EXACT) },
     cpu("cpu_ref_moe", OpTag::Moe, EXACT),
-    KernelRow { encoding: W_GGML_Q8_0, ..cpu("cpu_ref_ggml_q8_0_moe", OpTag::Moe, GGML_Q8_0_EXACT_EFFECTS) },
-    KernelRow { encoding: W_GGML_Q5_0, ..cpu("cpu_ref_ggml_q5_0_moe", OpTag::Moe, GGML_Q5_0_EXACT_EFFECTS) },
-    KernelRow { encoding: W_GGML_Q5_1, ..cpu("cpu_ref_ggml_q5_1_moe", OpTag::Moe, GGML_Q5_1_EXACT_EFFECTS) },
-    KernelRow { encoding: W_GGML_Q4K, ..cpu("cpu_ref_ggml_q4k_moe", OpTag::Moe, GGML_Q4K_EXACT_EFFECTS) },
-    KernelRow { encoding: W_GGML_Q5K, ..cpu("cpu_ref_ggml_q5k_moe", OpTag::Moe, GGML_Q5K_EXACT_EFFECTS) },
-    KernelRow { encoding: W_GGML_Q6K, ..cpu("cpu_ref_ggml_q6k_moe", OpTag::Moe, GGML_Q6K_EXACT_EFFECTS) },
+    ggml_cpu("cpu_ref_ggml_q8_0_moe", OpTag::Moe, DTypeMask::FLOAT, WeightEncoding::GgmlQ8_0),
+    ggml_cpu("cpu_ref_ggml_q4_0_moe", OpTag::Moe, DTypeMask::FLOAT, WeightEncoding::GgmlQ4_0),
+    ggml_cpu("cpu_ref_ggml_q4_1_moe", OpTag::Moe, DTypeMask::FLOAT, WeightEncoding::GgmlQ4_1),
+    ggml_cpu("cpu_ref_ggml_q5_0_moe", OpTag::Moe, DTypeMask::FLOAT, WeightEncoding::GgmlQ5_0),
+    ggml_cpu("cpu_ref_ggml_q5_1_moe", OpTag::Moe, DTypeMask::FLOAT, WeightEncoding::GgmlQ5_1),
+    ggml_cpu("cpu_ref_ggml_q4k_moe", OpTag::Moe, DTypeMask::FLOAT, WeightEncoding::GgmlQ4K),
+    ggml_cpu("cpu_ref_ggml_q5k_moe", OpTag::Moe, DTypeMask::FLOAT, WeightEncoding::GgmlQ5K),
+    ggml_cpu("cpu_ref_ggml_q6k_moe", OpTag::Moe, DTypeMask::FLOAT, WeightEncoding::GgmlQ6K),
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_embedding", OpTag::Embedding, EXACT) },
-    KernelRow { activation: DTypeMask::ANY, encoding: W_GGML_Q8_0, ..cpu("cpu_ref_ggml_q8_0_embedding", OpTag::Embedding, GGML_Q8_0_EXACT_EFFECTS) },
-    KernelRow { activation: DTypeMask::ANY, encoding: W_GGML_Q5_0, ..cpu("cpu_ref_ggml_q5_0_embedding", OpTag::Embedding, GGML_Q5_0_EXACT_EFFECTS) },
-    KernelRow { activation: DTypeMask::ANY, encoding: W_GGML_Q5_1, ..cpu("cpu_ref_ggml_q5_1_embedding", OpTag::Embedding, GGML_Q5_1_EXACT_EFFECTS) },
-    KernelRow { activation: DTypeMask::ANY, encoding: W_GGML_Q4K, ..cpu("cpu_ref_ggml_q4k_embedding", OpTag::Embedding, GGML_Q4K_EXACT_EFFECTS) },
-    KernelRow { activation: DTypeMask::ANY, encoding: W_GGML_Q5K, ..cpu("cpu_ref_ggml_q5k_embedding", OpTag::Embedding, GGML_Q5K_EXACT_EFFECTS) },
-    KernelRow { activation: DTypeMask::ANY, encoding: W_GGML_Q6K, ..cpu("cpu_ref_ggml_q6k_embedding", OpTag::Embedding, GGML_Q6K_EXACT_EFFECTS) },
+    ggml_cpu("cpu_ref_ggml_q8_0_embedding", OpTag::Embedding, DTypeMask::ANY, WeightEncoding::GgmlQ8_0),
+    ggml_cpu("cpu_ref_ggml_q4_0_embedding", OpTag::Embedding, DTypeMask::ANY, WeightEncoding::GgmlQ4_0),
+    ggml_cpu("cpu_ref_ggml_q4_1_embedding", OpTag::Embedding, DTypeMask::ANY, WeightEncoding::GgmlQ4_1),
+    ggml_cpu("cpu_ref_ggml_q5_0_embedding", OpTag::Embedding, DTypeMask::ANY, WeightEncoding::GgmlQ5_0),
+    ggml_cpu("cpu_ref_ggml_q5_1_embedding", OpTag::Embedding, DTypeMask::ANY, WeightEncoding::GgmlQ5_1),
+    ggml_cpu("cpu_ref_ggml_q4k_embedding", OpTag::Embedding, DTypeMask::ANY, WeightEncoding::GgmlQ4K),
+    ggml_cpu("cpu_ref_ggml_q5k_embedding", OpTag::Embedding, DTypeMask::ANY, WeightEncoding::GgmlQ5K),
+    ggml_cpu("cpu_ref_ggml_q6k_embedding", OpTag::Embedding, DTypeMask::ANY, WeightEncoding::GgmlQ6K),
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_gather_rows", OpTag::GatherRows, EXACT) },
     cpu("cpu_ref_argmax", OpTag::Argmax, EXACT),
     cpu("cpu_ref_rope_pos", OpTag::RopePos, EXACT),
@@ -773,12 +770,14 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_gated_stream_add", OpTag::GatedStreamAdd, EXACT),
     cpu("cpu_ref_qsa_index_blocks", OpTag::QsaIndexBlocks, EXACT),
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::embedding", OpTag::Embedding, EncodingMatch::DenseFloat) },
-    KernelRow { activation: DTypeMask::ANY, effects: GGML_Q8_0_EXACT_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_embedding_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q8_0_embedding", OpTag::Embedding, W_GGML_Q8_0) },
-    KernelRow { activation: DTypeMask::ANY, effects: GGML_Q5_0_EXACT_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_embedding_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q5_0_embedding", OpTag::Embedding, W_GGML_Q5_0) },
-    KernelRow { activation: DTypeMask::ANY, effects: GGML_Q5_1_EXACT_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_embedding_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q5_1_embedding", OpTag::Embedding, W_GGML_Q5_1) },
-    KernelRow { activation: DTypeMask::ANY, effects: GGML_Q4K_EXACT_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_embedding_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q4k_embedding", OpTag::Embedding, W_GGML_Q4K) },
-    KernelRow { activation: DTypeMask::ANY, effects: GGML_Q5K_EXACT_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_embedding_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q5k_embedding", OpTag::Embedding, W_GGML_Q5K) },
-    KernelRow { activation: DTypeMask::ANY, effects: GGML_Q6K_EXACT_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_embedding_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q6k_embedding", OpTag::Embedding, W_GGML_Q6K) },
+    ggml_embedding("cuda_backend::ggml_q8_0_embedding", WeightEncoding::GgmlQ8_0),
+    ggml_embedding("cuda_backend::ggml_q4_0_embedding", WeightEncoding::GgmlQ4_0),
+    ggml_embedding("cuda_backend::ggml_q4_1_embedding", WeightEncoding::GgmlQ4_1),
+    ggml_embedding("cuda_backend::ggml_q5_0_embedding", WeightEncoding::GgmlQ5_0),
+    ggml_embedding("cuda_backend::ggml_q5_1_embedding", WeightEncoding::GgmlQ5_1),
+    ggml_embedding("cuda_backend::ggml_q4k_embedding", WeightEncoding::GgmlQ4K),
+    ggml_embedding("cuda_backend::ggml_q5k_embedding", WeightEncoding::GgmlQ5K),
+    ggml_embedding("cuda_backend::ggml_q6k_embedding", WeightEncoding::GgmlQ6K),
     KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::gather_rows", OpTag::GatherRows, NO_W) },
     KernelRow { workspace: WorkspaceRule::Prepared { query: "argmax_workspace_bytes" }, ..backend("cuda_backend::argmax", OpTag::Argmax, NO_W) },
     backend("cuda_backend::rope_pos", OpTag::RopePos, NO_W),
@@ -1257,6 +1256,27 @@ mod tests {
             out.insert(name, e);
         }
         out
+    }
+
+    /// The loaders take every encoding of `GgmlQuant::ALL`, so each needs its kernels.
+    #[test]
+    fn every_ggml_encoding_that_loads_has_its_kernels() {
+        for &quant in cozytensors::GgmlQuant::ALL {
+            let encoding = WeightEncoding::from(quant);
+            assert_eq!((encoding.ggml(), WeightEncoding::ALL.contains(&encoding)), (Some(quant), true));
+            let mut found: Vec<(&str, OpTag)> =
+                KERNEL_TABLE.iter().filter(|row| row.encoding == EncodingMatch::Exact(encoding)).map(|row| (row.kernel_id, row.op_tag)).collect();
+            for (op, tag) in [("linear", OpTag::Linear), ("moe", OpTag::Moe), ("embedding", OpTag::Embedding)] {
+                let cuda = format!("cuda_backend::{encoding}_{op}");
+                assert_eq!(ggml_kernel(&cuda), Some((encoding, tag)));
+                for name in [cuda, format!("cpu_ref_{encoding}_{op}")] {
+                    let at = found.iter().position(|row| *row == (name.as_str(), tag));
+                    found.remove(at.unwrap_or_else(|| panic!("no row {name}")));
+                }
+            }
+            assert!(found.is_empty(), "{found:?}");
+        }
+        assert_eq!(ggml_kernel("cuda_backend::modulate_linear"), None);
     }
 
     #[test]

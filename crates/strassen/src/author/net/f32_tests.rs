@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::author::{AuthorError, MemoryWeightResolver, Net, decode_f32_slice, encode_f32_slice};
+use crate::exec::planner::op_is_physically_row_stripeable;
 use crate::exec::{
     ExecBackend, HardwareBudget, LiveExecBackend, TensorDesc, WeightEncoding, compile_plan_ladder,
     execute_plan,
@@ -155,6 +156,40 @@ fn dense_f32_rows_execute_per_head_with_and_without_temperature() {
             let p = 1.0 / (1.0 + diff.exp());
             assert!((probabilities[2 * head] - p).abs() < 1e-6);
             assert!((probabilities[2 * head + 1] - (1.0 - p)).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn a_norm_takes_a_weight_for_each_stream() {
+    const W: [f32; 6] = [1., 2., 4., -0.5, 0.25, 8.];
+    let mut weights = MemoryWeightResolver::new();
+    weights.insert_f32("model", "norm.weight", [6]).unwrap();
+    let inputs = [("x", dense(&[2, 3, 2]))];
+    let record = |shape: &[usize]| {
+        Net::record_multi(&inputs, &weights, |n, x| {
+            let plain = n.rms_norm("plain", x[0], 1e-6)?;
+            let shared = |zero_centered| n.rms_norm_with_weight("norm", "norm.weight", shape, x[0], 1e-6, zero_centered);
+            Ok(vec![plain, shared(false)?, shared(true)?])
+        })
+    };
+    assert!(record(&[4]).is_err());
+    let graph = record(&[6]).unwrap();
+    // A tile of rows could begin at another stream than the weight does.
+    assert_eq!(graph.nodes.iter().map(|n| op_is_physically_row_stripeable(&n.op)).collect::<Vec<_>>(), [true, false, false]);
+    let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm89));
+    backend.insert_weight_f32("model", "norm.weight", &W);
+    let budget = HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+    let ladder = compile_plan_ladder(&graph, backend.target(), &budget).unwrap();
+    let x: Vec<f32> = (0..12).map(|i| (i * 7 % 5) as f32 - 1.5).collect();
+    let data = BTreeMap::from([(graph.inputs[0], encode_f32_slice(&x, DType::F32).unwrap())]);
+    let out = execute_plan(&graph, ladder.primary().unwrap(), &mut backend, &data).unwrap();
+    let read = |i: usize| decode_f32_slice(&out.outputs[&graph.outputs[i]], DType::F32).unwrap();
+    let plain = read(0);
+    for (i, own) in [(1, 0.0), (2, 1.0)] {
+        for (at, got) in read(i).into_iter().enumerate() {
+            let expected = plain[at] * (own + W[at % 6]);
+            assert!((got - expected).abs() < 1e-5, "{at}: {got}, not {expected}");
         }
     }
 }

@@ -200,7 +200,8 @@ fn renamed(path: &Path, bytes: &[u8], mode: u32, flush: Flush) -> Result<()> {
 
 /// Writes `file`'s bytes to the disk and waits for those alone, so a name given it after can't
 /// name what isn't there: on Linux not for a journal commit, which waits for every file's.
-/// Elsewhere a flush. `soon` makes the file durable.
+/// Elsewhere, and where the disk is behind FUSE or a network, a flush. `soon` makes the file durable.
+/// After a failure the file goes: another flush can succeed though its bytes aren't on the disk.
 pub fn ordered(file: &File) -> io::Result<()> {
     sys::ordered(file)
 }
@@ -209,6 +210,8 @@ pub fn ordered(file: &File) -> io::Result<()> {
 /// and the one before it is waited for, so at most two of its windows are ever unwritten. ext4
 /// commits its journal with every file's data in it: unpaced, a download leaves gigabytes for any
 /// fsync to wait behind, and its own last flush takes as long. Linux only; elsewhere nothing.
+/// Waiting takes the disk's word for what it waited for: a failure here is the only one there is.
+/// The last flush succeeds, and what is kept of the file looks whole until it leaves memory.
 #[derive(Default)]
 pub struct Paced {
     /// Written, not yet started.
@@ -220,31 +223,48 @@ pub struct Paced {
 impl Paced {
     pub(crate) const WINDOW: u64 = 8 << 20;
 
-    /// `len` bytes were just written to `file` at `offset`.
-    pub fn wrote(&mut self, file: &File, offset: u64, len: u64) {
+    /// `len` bytes were just written to `file` at `offset`. Err: the disk refused some of what
+    /// was written before, and nothing of `file` may be kept.
+    pub fn wrote(&mut self, file: &File, offset: u64, len: u64) -> io::Result<()> {
         let start = match self.open {
             Some((start, end)) if end == offset => start,
             _ => {
-                self.start(file);
+                self.start(file)?;
                 offset
             }
         };
         self.open = Some((start, offset + len));
         if offset + len - start >= Self::WINDOW {
-            self.start(file);
+            self.start(file)?;
         }
+        Ok(())
     }
 
-    fn start(&mut self, file: &File) {
-        let Some(open) = self.open.take() else { return };
+    fn start(&mut self, file: &File) -> io::Result<()> {
+        let Some(open) = self.open.take() else { return Ok(()) };
         let before = self.started.replace(open);
-        sys::pace_range(file, open, before);
+        sys::pace_range(file, open, before)
     }
 }
 
 /// Makes the entries of `dir` (a create, rename or unlink in it) survive a crash.
 pub fn sync_dir(dir: &Path) -> Result<()> {
     sys::sync_dir(dir)
+}
+
+/// Creates the folder `path` and the ones between it and `root`, never `root` itself: once that's gone, `NotFound`.
+pub fn create_dir_below(root: &Path, path: &Path) -> io::Result<()> {
+    let create = || match fs::create_dir(path) {
+        Err(_) if path.is_dir() => Ok(()),
+        created => created,
+    };
+    match create() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match path.parent() {
+            Some(parent) if parent != root && parent.starts_with(root) => create_dir_below(root, parent).and_then(|()| create()),
+            _ => Err(error),
+        },
+        created => created,
+    }
 }
 
 /// A handle on the directory `path`, held to keep naming it (Linux reaches a directory through its
@@ -504,6 +524,21 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::MetadataExt::ino(&fs::metadata(&target).unwrap()), made);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_folder_is_made_below_its_root_only_while_that_is_there() {
+        let root = scratch_dir("below").join("root");
+        let folder = root.join("a/b");
+        assert_eq!(create_dir_below(&root, &folder).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!root.exists());
+        fs::create_dir(&root).unwrap();
+        create_dir_below(&root, &folder).unwrap();
+        create_dir_below(&root, &folder).unwrap();
+        fs::write(root.join("file"), b"").unwrap();
+        assert_eq!(create_dir_below(&root, &root.join("file")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(folder.is_dir());
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
     #[test]

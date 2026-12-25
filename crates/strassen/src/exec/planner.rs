@@ -43,6 +43,7 @@ use crate::exec::schedule_opt::{
     ScheduleAnalysis, ScheduleOptPlan, SegmentOptEntry, full_resident_decode_scratch, late_reads, plan_analyzed_range,
     required_quant_act_scratch_bytes,
 };
+use crate::exec::signs::SignPlan;
 use crate::exec::ulysses::{UlyssesGraphPlan, plan_graph_ulysses};
 
 /// Default byte alignment for activation and workspace slices inside the arena (CUDA 256-byte).
@@ -823,6 +824,9 @@ pub struct CompiledPlan {
     #[serde(default)]
     pub segment_opts: Vec<SegmentOptEntry>,
     pub schedule: Vec<ScheduleOp>,
+    /// Where the graph says that it goes on.
+    #[serde(default)]
+    pub signs: SignPlan,
     #[serde(skip)]
     pub verified: Verified,
 }
@@ -940,7 +944,8 @@ fn checked_mul_u64(a: u64, b: u64, ctx: &str) -> Result<u64, PlanError> {
 /// tiled `TileInputRead -> ComputeNode -> TileOutputWrite` sequence over the leading row dimension.
 pub fn op_is_physically_row_stripeable(op: &OpKind) -> bool {
     match op {
-        OpKind::RmsNorm { .. }
+        // A tile may begin at any row, also in the middle of a group of streams.
+        OpKind::RmsNorm { streams: 1, .. }
         | OpKind::LayerNorm { .. }
         | OpKind::Linear { .. }
         | OpKind::SwiGluLinear { .. }
@@ -2234,6 +2239,7 @@ fn build_compiled_plan(
         ulysses_plan: (!ulysses_plan.is_empty()).then_some(ulysses_plan.clone()),
         quant_act_scratch_bytes,
         segment_opts,
+        signs: SignPlan::of(graph, &schedule),
         schedule,
         verified: Verified::default(),
     })

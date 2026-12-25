@@ -36,6 +36,9 @@ impl std::error::Error for Held {}
 pub(crate) fn held_open(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<Held>())
 }
+pub(crate) fn held_again(error: &io::Error) -> Option<io::Error> {
+    held_open(error).then(|| io::Error::new(error.kind(), Held))
+}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -75,7 +78,7 @@ impl Records {
         CREATE INDEX IF NOT EXISTS artifact_leases_expires ON artifact_leases(expires_at_ms);",
             )
             .map_err(failed)?;
-        connection.pragma_update(None, "synchronous", durable.synchronous()).map_err(failed)?;
+        sealed::flushed_by(&connection, &durable).map_err(failed)?;
         ensure_objects_client_sealed_column(&connection)?;
         crate::private_journal::adopt_files(&mut connection, area)?;
         // From here on a write is one try: the machine's own journal is locked meanwhile, and all its runs wait for that.
@@ -117,13 +120,13 @@ impl Records {
 /// part of is (`together`).
 pub(crate) fn on<T>(scope: &LocalPrivateStorage, work: impl FnOnce(&mut Connection) -> io::Result<T>) -> io::Result<T> {
     let records = crate::private_io::records(scope)?;
-    let (done, commit) = {
+    let (done, commit) = crate::private_io::asking(crate::private_io::Asked::Records, &scope.view_root, || {
         let mut open = records.connection.lock().unwrap_or_else(|e| e.into_inner());
         let connection = open.as_mut().ok_or_else(|| io::Error::other("the project is closed"))?;
         let before = connection.total_changes();
         let done = work(connection);
-        (done, (connection.total_changes() != before).then(|| records.durable.committed()))
-    };
+        Ok((done, (connection.total_changes() != before).then(|| records.durable.committed())))
+    })?;
     let done = done?;
     if let Some(commit) = commit {
         settle(records, commit)?;
@@ -172,6 +175,7 @@ impl Owed {
     pub(crate) fn take_back(self) {
         drop(together(|| {
             for (scope, id) in &self.payloads {
+                crate::private_io::not_written(scope, id);
                 let _ = on(scope, |project| project.execute("DELETE FROM payloads WHERE id=?1", [id]).map_err(failed));
             }
         }));

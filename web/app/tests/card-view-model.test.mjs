@@ -427,7 +427,7 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     assert.equal(vmImported.surface.canOutpaint, false)
   })
 
-  it("6. image_editing exposes editTarget backdrop, savedFramePill (crop vs outpaint), Corner, ToolLine, and 320px footerRoom", () => {
+  it("6. image_editing exposes editTarget backdrop, savedFramePill (crop vs edit frame vs locked outpaint), Corner, ToolLine, and 320px footerRoom", () => {
     const target = makeEditTarget({ width: 1000, height: 1000 })
     const outpaintRect = { x: -0.25, y: 0, w: 1.5, h: 1 }
     const node = makeNode({
@@ -445,7 +445,22 @@ describe("deriveCardViewModel: all CardSurfaceMode variants", () => {
     assert.equal(vm.editMode, true)
     assert.equal(vm.frameAspect, 1.5)
     assert.deepEqual(vm.savedFramePill, {
-      label: "Outpaint frame",
+      label: "Edit frame",
+      dimensions: "1500×1000",
+      canAdjust: true,
+    })
+
+    const lockedNode = makeNode({
+      asset: makeAsset({
+        kind: "image",
+        tool: IMAGE_TOOL.id,
+        fields: { edit_frame: { ...outpaintRect, preserve_interior: true } },
+      }),
+      ui: { here: true, hereWords: true },
+    })
+    const vmLocked = derive(lockedNode, { editTargetImg: target })
+    assert.deepEqual(vmLocked.savedFramePill, {
+      label: "Outpaint · Interior locked",
       dimensions: "1500×1000",
       canAdjust: true,
     })

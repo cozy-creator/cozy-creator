@@ -1,9 +1,8 @@
 //! Both panels are inferred portraits. A matching expression in the sources
 //! guides the edit, but no raw pixels are copied into the published sheet.
 
-use super::{draw, invalid, photos::Views};
+use super::{draw, invalid, photos::Views, stitch_side_by_side};
 use strassen::prelude::*;
-use strassen_media::{RoundingMode, resize_lanczos_rgba8_premultiplied};
 
 const SIDE: usize = 1024;
 
@@ -16,32 +15,12 @@ pub(super) async fn sheet(
     let neutral = portrait(req, views, false, seed).await?;
     req.stage("Generating the smiling portrait");
     let smile = portrait(req, views, true, seed).await?;
-    let mut pixels = vec![0; 2 * SIDE * SIDE * 4];
-    for (index, panel) in [&neutral, &smile].into_iter().enumerate() {
-        req.check_cancelled()?;
-        let image = req.open_image(panel).await?;
-        let (w, h) = (image.width() as usize, image.height() as usize);
-        if w == 0 || w != h {
+    for panel in [&neutral, &smile] {
+        if panel.width() == 0 || panel.width() != panel.height() {
             return Err(invalid("Expected a square generated portrait."));
         }
-        let rgba = image.to_rgba8()?;
-        let rgba = if w == SIDE {
-            rgba
-        } else {
-            resize_lanczos_rgba8_premultiplied(&rgba, w, h, SIDE, SIDE, RoundingMode::TiesToEven)
-                .map_err(invalid)?
-        };
-        for (row, data) in rgba.chunks_exact(SIDE * 4).enumerate() {
-            let start = (2 * row + index) * SIDE * 4;
-            pixels[start..start + data.len()].copy_from_slice(data);
-        }
     }
-    let sheet = req
-        .image_from_host(
-            HostImage::from_rgba8((2 * SIDE) as u32, SIDE as u32, pixels)?,
-            &ImageEncode::rgba_png(),
-        )
-        .await?;
+    let sheet = stitch_side_by_side(req, &neutral, &smile, Some((SIDE, SIDE))).await?;
     Ok((sheet, neutral))
 }
 
@@ -68,8 +47,8 @@ async fn portrait(
         }
     };
     let prompt = format!(
-        "Edit <image1>. Make a single clear studio headshot of this same person. {expression} Preserve the distinctive facial proportions, natural asymmetries, age, skin tone, hair and hairline. Front-facing, eyes toward camera, full head including hair and chin, neck and clothed shoulders. Even light on a plain light gray background. Remove any props and scenery. No other people, panels or text."
+        "Edit <image1>. Make a single clear studio headshot of this same person. {expression} Preserve the distinctive facial proportions, natural asymmetries, age, skin tone, hair and hairline. Remove all head and face accessories completely: no hats, caps, beanies, hoods, helmets, glasses, eyeglasses, sunglasses, headbands, headphones, earpieces, or face coverings or masks — show them bare-headed with unobstructed eyes, eyebrows, hairline, and ears. Front-facing, eyes toward camera, full head including hair and chin, neck and clothed shoulders. Soft even light on a plain solid pure white seamless studio background. Remove any props and scenery. No other people, panels, lettering, or borders."
     );
     let source = photo.as_ref().unwrap_or(&views.head);
-    draw(req, &[source.staged_ref()], &prompt, seed, 1.0, true).await
+    draw(req, &[source.staged_ref()], &prompt, "1:1", seed, 1.0, true).await
 }

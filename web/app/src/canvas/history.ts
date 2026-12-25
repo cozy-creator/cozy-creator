@@ -4,7 +4,7 @@ import { signal } from "../ui/signal"
 
 /** What Undo or Redo takes: an entry of the project's history, or an edit of this page's that may not be one yet. */
 export interface Target {
-  entry?: number
+  entry?: string
   edit?: string
 }
 
@@ -15,7 +15,7 @@ export interface Step<S> {
   before: S
   /** What it showed after, once undone: Redo shows it again. */
   after?: S
-  entry?: number
+  entry?: string
 }
 
 /** What Undo or Redo would take now, as its button says it. */
@@ -45,8 +45,9 @@ export class PageHistory<S> {
   private asked = new Map<string, boolean>()
   /** What this page undid, the last first: Redo takes these, until something new is done. */
   private redos: Target[] = []
-  /** What Calcifer's Redo would take, as last read. */
-  private redo?: number
+  /** What Calcifer's Undo and Redo would take, as last read. */
+  private undo?: string
+  private redo?: string
   private retired = false
   private reading = false
   private again = false
@@ -63,7 +64,7 @@ export class PageHistory<S> {
 
   retire() {
     this.retired = true
-    this.steps = []; this.asked.clear(); this.redos = []; this.redo = undefined; this.again = false
+    this.steps = []; this.asked.clear(); this.redos = []; this.undo = this.redo = undefined; this.again = false
     this.entries.set([])
     this.tell()
   }
@@ -85,6 +86,7 @@ export class PageHistory<S> {
     this.client.history(id, LISTED).then(
       (history) => {
         if (this.retired) return
+        this.undo = history.undo ?? undefined
         this.redo = history.redo ?? undefined
         for (const entry of history.entries) {
           for (const edit of entry.edits ?? []) {
@@ -156,21 +158,18 @@ export class PageHistory<S> {
     return Boolean(entry.undone)
   }
 
-  /** This page's edits the history doesn't list yet, newest first. */
-  private unlisted(): Step<S>[] {
-    const listed = new Set(this.entries.get().flatMap((entry) => entry.edits ?? []))
-    return this.steps.filter((step) => step.entry === undefined && !listed.has(step.edit)).reverse()
-  }
-
-  /** What Undo takes now: this page's newest, while it isn't an entry yet, else the newest entry that stands. Of this page's own, always what
-   *  was done last, though an upload's entry comes after those of what was done since. */
+  /** What Undo takes now: this page's newest, while it isn't an entry yet, else what Calcifer's Undo would. While a step is on its way, the
+   *  entry this page just did again, or the next one that stands. Of this page's own, always what was done last, though an upload's entry comes
+   *  after those of what was done since. */
   nextUndo(): Next | undefined {
     const entries = this.entries.get()
-    const top = entries.find((held) => !this.undone(held))
+    const at = entries.findIndex((held) => held.id === this.undo)
+    const top = entries.find((held, i) => !this.undone(held) && (held.undone || (at >= 0 && i >= at)))
     const own = [...this.steps].reverse().find((step) => !this.isUndone({ edit: step.edit }))
     const entry = own && entries.find((held) => held.edits?.includes(own.edit))
     if (own && !entry) return { target: { edit: own.edit }, words: own.words }
-    const next = top && this.stepOf({ entry: top.id }) ? (entry ?? top) : top
+    const later = entry && top && this.stepOf({ entry: top.id }) && entries.indexOf(top) < entries.indexOf(entry)
+    const next = later ? entry : top
     return next && { target: { entry: next.id }, words: next.words, by: next.by }
   }
 
@@ -209,26 +208,5 @@ export class PageHistory<S> {
   unmark(target: Target) {
     this.asked.delete(keyOf(target))
     this.tell()
-  }
-
-  /** What undoing back to `entry` takes, newest first: this page's not yet listed, and each entry since it that stands, it too. */
-  backTo(entry: number): Target[] {
-    const own = this.unlisted().filter((step) => !this.asked.get(`edit:${step.edit}`)).map((step) => ({ edit: step.edit }))
-    return [...own, ...this.entries.get().filter((held) => held.id >= entry && !this.undone(held)).map((held) => ({ entry: held.id }))]
-  }
-
-  /** What redoing up to `entry` takes, in order: what was undone, the last undone first, down to it, as Calcifer takes them. */
-  forthTo(entry: number): Target[] {
-    const when = (held: HistoryEntry) => (this.asked.get(`#${held.id}`) ? Number.POSITIVE_INFINITY : (held.undone?.at_ms ?? 0))
-    const undone = this.entries.get().filter((held) => this.undone(held)).sort((a, b) => when(b) - when(a) || a.id - b.id)
-    const at = undone.findIndex((held) => held.id === entry)
-    return at < 0 ? [] : undone.slice(0, at + 1).map((held) => ({ entry: held.id }))
-  }
-
-  /** Each entry, newest first, with this page's own ahead of their entries, and whether it's undone as this page shows it. */
-  shown(): { target: Target; words: string; by?: HistoryEntry["by"]; at?: number; undone: boolean; saving?: boolean }[] {
-    const own = this.unlisted().map((step) => ({ target: { edit: step.edit }, words: step.words, undone: Boolean(this.asked.get(`edit:${step.edit}`)), saving: true }))
-    const listed = this.entries.get().map((entry) => ({ target: { entry: entry.id }, words: entry.words, by: entry.by, at: entry.at_ms, undone: this.undone(entry) }))
-    return [...own, ...listed]
   }
 }

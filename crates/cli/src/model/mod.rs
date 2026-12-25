@@ -221,6 +221,10 @@ pub(crate) struct Download {
     /// Source format, such as h3.lora. Usually detected.
     #[arg(long = "source-format", value_name = "FORMAT")]
     format: Option<String>,
+    /// What the source's model is, when it isn't detected: cozy.qwen3.lm/1, or your own, alice/my_dit/1. Of several components,
+    /// name each: --arch vae=alice/my_vae/1.
+    #[arg(long = "arch", value_name = "[COMPONENT=]ARCHITECTURE", value_parser = arch)]
+    archs: Vec<(String, String)>,
     #[command(flatten)]
     placement: crate::run::Placement,
 }
@@ -251,6 +255,10 @@ pub(crate) struct Upload {
     /// Source format, such as h3.lora. Usually detected.
     #[arg(long = "source-format", value_name = "FORMAT")]
     format: Option<String>,
+    /// What the source's model is, when it isn't detected: cozy.qwen3.lm/1, or your own, alice/my_dit/1. Of several components,
+    /// name each: --arch vae=alice/my_vae/1.
+    #[arg(long = "arch", value_name = "[COMPONENT=]ARCHITECTURE", value_parser = arch)]
+    archs: Vec<(String, String)>,
     /// Mirror an author's model (admins). Optionally set its upstream URL.
     #[arg(long, value_name = "URL", num_args = 0..=1, default_missing_value = "")]
     mirror: Option<String>,
@@ -281,6 +289,15 @@ pub(crate) struct Upload {
     package: Option<String>,
     #[command(flatten)]
     placement: crate::run::Placement,
+}
+
+/// `[COMPONENT=]ARCHITECTURE`; none is `*`, every component with weights.
+fn arch(value: &str) -> Result<(String, String), String> {
+    let (component, arch) = value.split_once('=').unwrap_or(("*", value));
+    match component.is_empty() || arch.is_empty() {
+        true => Err("write [COMPONENT=]ARCHITECTURE, such as vae=alice/my_vae/1".into()),
+        false => Ok((component.to_owned(), arch.to_owned())),
+    }
 }
 
 fn quantize_lane(value: &str) -> Result<String, String> {

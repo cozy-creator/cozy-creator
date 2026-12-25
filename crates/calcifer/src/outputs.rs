@@ -102,6 +102,8 @@ enum Failure {
     Lost { code: &'static str, why: String },
     /// Tried again after a pause, or once the machine changes.
     Again(String),
+    /// This computer's disk refused what was written: tried again from the first byte, and the person is told.
+    Unstored(String),
     /// Read whole, and its bytes are not this revision's. Tried again [`WRONG_READS`] times in all:
     /// a link can spoil one read, not every one.
     Wrong(String),
@@ -309,7 +311,7 @@ impl Calcifer {
                 Ok(()) => return Ok(()),
                 Err(Failure::Superseded) => return Err("a newer version of it was saved".into()),
                 Err(Failure::Lost { why: message, .. } | Failure::Refused(message)) => return Err(message),
-                Err(Failure::Again(message) | Failure::Wrong(message)) => message,
+                Err(Failure::Again(message) | Failure::Unstored(message) | Failure::Wrong(message)) => message,
             };
             let Some((wait, said)) = backoff.again(&why, false, None) else { return Err(why) };
             if !private_run(&run) { info!(run = %run.id, output = %item.name, "bringing it here: {said}"); }
@@ -407,6 +409,15 @@ impl Calcifer {
                         // Its run never reads completed with an output that isn't saved (cl-1060), typed by why.
                         let lost = ::api::calcifer::Reason { code: code.into(), message: format!("output {name} wasn't saved: {reason}"), ..Default::default() };
                         if let Ok(events) = self.with_run_store(id.as_str(), |store| store.outputs_not_saved(id.as_str(), &lost)) { self.publish(id, events); }
+                    }
+                    Err(Failure::Unstored(why)) => {
+                        let message = format!("This computer's disk refused output {name}: {why}. Cozy fetches it again until it's saved.");
+                        export_warning(&run, &message);
+                        if !run.warnings.iter().any(|said| said.message == message) {
+                            let said = ::api::calcifer::Warning { code: crate::slow::UNSTORED.into(), message };
+                            if let Ok(events) = self.with_run_store(id.as_str(), |store| store.warned(id.as_str(), &said)) { self.publish(id, events); }
+                        }
+                        again = true;
                     }
                     Err(Failure::Again(message) | Failure::Refused(message) | Failure::Wrong(message)) => {
                         export_warning(&run, format_args!("output {name} revision {rev} waits: {message}"));
@@ -667,7 +678,10 @@ impl Calcifer {
         if !private_run(run) { info!(run = %run.id, output = %item.name, index = item.index, rev = item.rev,
             bytes = item.length, phase = "output_export", state = "begin"); }
         let name = file_name(run.number, &item.name, item.index, &item.media_type);
-        let out_dir = crate::project::vault::resolve_path(&run.out_dir).map_err(|error| Failure::Again(error.into_message()))?;
+        // Its project, whose read each write batch holds (cl-1060): a lock and a write never interleave.
+        let gate = self.row_owner(run).map_err(|_| Failure::Again("the project isn't open right now".into()))?;
+        let resolved = |path: &Path| crate::project::vault::resolve_path(path).map_err(|error| Failure::Again(error.into_message()));
+        let (root, out_dir) = (run.project_root.as_deref().map(resolved).transpose()?, resolved(&run.out_dir)?);
         let dest = out_dir.join(name);
         // Read by the id its machine knows this attempt by: a run sent again (moved, retried) is `<id>~<attempt>` there (cl-1116).
         let target = machine_client::OutputAt {
@@ -679,12 +693,18 @@ impl Calcifer {
         let moved = Arc::new(AtomicU64::new(0));
         let key = (run.id.clone(), item.name.clone(), item.index);
         lock(&self.exports.moving).insert(key.clone(), (moved.clone(), item.length));
-        // Its project, whose read each write batch holds (cl-1060): a lock and a write never interleave.
-        let gate = self.row_owner(run).ok().flatten();
         let work = async {
-            tokio::fs::create_dir_all(&out_dir).await.map_err(|e| {
-                Failure::Again(format!("couldn't create {}: {e}", out_dir.display()))
-            })?;
+            blocking({
+                let (root, out_dir) = (root, out_dir.clone());
+                // A project's folder that has gone meanwhile (moved, deleted) stays gone.
+                move || match root.filter(|root| out_dir.starts_with(root)) {
+                    Some(root) if root == out_dir => Ok(()),
+                    Some(root) => platform::durable::create_dir_below(&root, &out_dir),
+                    None => std::fs::create_dir_all(&out_dir),
+                }
+            })
+            .await
+            .map_err(|e| Failure::Again(format!("couldn't create {}: {e}", out_dir.display())))?;
             let staged = if item.media_type == tree::MEDIA {
                 match fetch_tree(link, &target, item, &dest, &moved, &gate).await {
                     Ok(staged) => staged,
@@ -1363,7 +1383,7 @@ async fn resume_tree_from_vault_objects(
         let (stage, manifest, length) = (stage.clone(), manifest.clone(), item.length);
         move || {
             remove(&stage);
-            std::fs::create_dir_all(&stage)?;
+            std::fs::create_dir(&stage)?;
             let empty = std::fs::File::create(&manifest)?;
             empty.set_len(length)
         }
@@ -1405,10 +1425,10 @@ async fn resume_tree_from_vault_objects(
         let duplicate = read.get(&digest).cloned();
         let preparing = batch(gate).await.map_err(Failure::Again)?;
         let copied = blocking({
-            let file = file.clone();
+            let (file, stage) = (file.clone(), stage.clone());
             move || {
                 if let Some(parent) = file.parent() {
-                    std::fs::create_dir_all(parent)?;
+                    platform::durable::create_dir_below(&stage, parent)?;
                 }
                 if let Some(first) = duplicate {
                     std::fs::copy(&first, &file)?;
@@ -1423,6 +1443,7 @@ async fn resume_tree_from_vault_objects(
         .map_err(unwritable)?;
         drop(preparing);
         if copied {
+            check(&file, length, &digest).await?;
             continue;
         }
         let Some(member_sources) = resolve_vault_object_sources(&area, &digest, length) else {
@@ -1623,14 +1644,17 @@ async fn fetch_file_single_shot(
     let sync_began = Instant::now();
     let std_file = file.into_std().await;
     let sync_batch = batch(gate).await.map_err(Failure::Again)?;
-    blocking(move || {
-        // Keep the vault read lease alive for the full duration of the blocking sync even if
-        // the caller cancels the outer future mid-sync.
-        let _sync_batch = sync_batch;
-        platform::durable::ordered(&std_file)
+    blocking({
+        let part = part.to_owned();
+        move || {
+            // Keep the vault read lease alive for the full duration of the blocking sync even if
+            // the caller cancels the outer future mid-sync.
+            let _sync_batch = sync_batch;
+            Ok(stored(&std_file, &part))
+        }
     })
     .await
-    .map_err(unwritable)?;
+    .map_err(unwritable)??;
     if !private {
         info!(
             run = %target.run,
@@ -1667,7 +1691,7 @@ async fn fetch_tree(
         let (stage, manifest, length) = (stage.clone(), manifest.clone(), item.length);
         move || {
             remove(&stage);
-            std::fs::create_dir_all(&stage)?;
+            std::fs::create_dir(&stage)?;
             let empty = std::fs::File::create(&manifest)?;
             empty.set_len(length)
         }
@@ -1697,10 +1721,10 @@ async fn fetch_tree(
         let duplicate = read.get(&digest).cloned();
         let preparing = batch(gate).await.map_err(Failure::Again)?;
         let copied = blocking({
-            let file = file.clone();
+            let (file, stage) = (file.clone(), stage.clone());
             move || {
                 if let Some(parent) = file.parent() {
-                    std::fs::create_dir_all(parent)?;
+                    platform::durable::create_dir_below(&stage, parent)?;
                 }
                 if let Some(first) = duplicate {
                     std::fs::copy(&first, &file)?;
@@ -1715,6 +1739,7 @@ async fn fetch_tree(
         .map_err(unwritable)?;
         drop(preparing);
         if copied {
+            check(&file, length, &digest).await?;
             continue;
         }
         let member = machine_client::OutputAt {
@@ -1785,6 +1810,22 @@ fn merged(mut stretches: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     merged
 }
 
+/// Puts the bytes of `file`, at `path`, on the disk.
+fn stored(file: &std::fs::File, path: &Path) -> Result<(), Failure> {
+    platform::durable::ordered(file).map_err(|e| unstored(path, e))
+}
+
+/// The disk refused to write or to read `path`. It goes: refused writes read whole until they leave memory, and a place that
+/// can't be read fails each resume.
+fn unstored(path: &Path, error: std::io::Error) -> Failure {
+    // A lock took the project's view away while it was at it: nothing the disk did.
+    if !path.exists() {
+        return Failure::Again(error.to_string());
+    }
+    remove(path);
+    Failure::Unstored(error.to_string())
+}
+
 /// Whether `path` holds exactly `length` bytes with `digest`; they are on the disk if so, before any name is.
 async fn check(path: &Path, length: u64, digest: &str) -> Result<(), Failure> {
     let private = private_path(path);
@@ -1800,10 +1841,12 @@ async fn check(path: &Path, length: u64, digest: &str) -> Result<(), Failure> {
             .open(&path)?;
         let (mut hasher, mut held, mut buffer) = (Sha256::new(), 0u64, vec![0; 1 << 20]);
         loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
+            let read = match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Ok(Err(unstored(&path, e))),
+            };
             hasher.update(&buffer[..read]);
             held += read as u64;
         }
@@ -1815,7 +1858,9 @@ async fn check(path: &Path, length: u64, digest: &str) -> Result<(), Failure> {
             ))));
         }
         let sync_began = Instant::now();
-        platform::durable::ordered(&file)?;
+        if let Err(refused) = stored(&file, &path) {
+            return Ok(Err(refused));
+        }
         if !private { info!(path = %path.display(), phase = "output_check", bytes = held,
             blocking_queue_ms, hash_ms, sync_ms = sync_began.elapsed().as_secs_f64() * 1000.0); }
         Ok(Ok(()))

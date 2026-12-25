@@ -213,17 +213,18 @@ fn clock(unix_ms: u64) -> String {
 pub(crate) fn failed(refusal: Refusal) -> io::Error {
     let failure = match refusal.code {
         Code::CAPACITY_EXHAUSTED => format!("machine_disk_full: This machine's disk is full ({}).", refusal.detail),
+        Code::DISK_FAILED => format!("machine_disk_failed: This machine's disk failed ({}).", refusal.detail),
         Code::CREDENTIAL_REQUIRED => format!("hub_credential_refused: The Hub refused access to a private model ({}).", refusal.detail),
         _ => format!("model_fetch_failed: Couldn't download the model ({refusal})."),
     };
     io::Error::other(failure)
 }
 
-/// A failure as `failed` words it: its code (a full disk, else a failed fetch) and what it says.
+/// A failure as `failed` words it: its code (a full disk, one that failed, else a failed fetch) and what it says.
 pub(crate) fn code_of(failure: &str) -> (&'static str, &str) {
     let words = |code: &str| failure.strip_prefix(code).and_then(|rest| rest.strip_prefix(": "));
-    match words("machine_disk_full") {
-        Some(why) => ("machine_disk_full", why),
+    match ["machine_disk_full", "machine_disk_failed"].into_iter().find_map(|code| Some((code, words(code)?))) {
+        Some(disk) => disk,
         None => ("model_fetch_failed", ["model_fetch_failed", "hub_credential_refused"].into_iter().find_map(words).unwrap_or(failure)),
     }
 }
@@ -845,7 +846,7 @@ impl Fetch {
                 run_seq = self.order,
                 from_band = prev,
                 to_band = target,
-                remaining_bytes = remaining,
+                remaining_mib = remaining >> 20,
                 waited_s = waited.as_secs(),
                 "SRDF download priority promoted"
             );
@@ -1092,7 +1093,7 @@ pub(crate) fn meter(engine: Arc<Engine>, id: String, fetch: &Arc<Fetch>) {
         let root = engine.get(&id).ok().map(|record| record.invocation.root).filter(|root| !root.is_empty() && *root != id);
         // What its run waits on, as this machine lists it (`activity`), by repository, under its root: the run its caller knows. A
         // call's own id named no run there, and its download wasn't shown (cl-1205).
-        let caller = engine.caller_id(root.as_deref().unwrap_or(&id));
+        let caller = engine.run_name(root.as_deref().unwrap_or(&id));
         let tell = |waits: Option<Waits>| {
             if let Some(root) = &root {
                 if let Err(error) = engine.observe_waits(root, waits.clone()) {
@@ -1108,7 +1109,7 @@ pub(crate) fn meter(engine: Arc<Engine>, id: String, fetch: &Arc<Fetch>) {
             waits.retain(|model, _| waited.iter().any(|each| each.model == *model));
             for each in &waited {
                 let wait = waits.entry(each.model.clone()).or_insert_with(|| {
-                    let wait = crate::activity::wait(crate::activity::Kind::Download, &each.model, &caller);
+                    let wait = crate::activity::wait(crate::activity::Kind::Download, &each.model, caller.sent_as());
                     if let Some(live) = &live {
                         live.join(&live.arriving, &each.model, &wait);
                     }
@@ -1144,7 +1145,7 @@ pub(crate) fn meter(engine: Arc<Engine>, id: String, fetch: &Arc<Fetch>) {
             // What the run waited for lands in the transport log, as a pull's does.
             if weights.is_none() && said.is_empty() {
                 if let (Some(Weights { models, total, .. }), true) = (last, live.is_some()) {
-                    let waited = format!("bytes={total} seconds={:.1} run={id}", began.elapsed().as_secs_f64());
+                    let waited = format!("mib={} seconds={:.1} run={id}", total >> 20, began.elapsed().as_secs_f64());
                     storage::transport(&store, "arrived", &models, &waited);
                     // Its time waiting on them is no part of its compute (`journal::Ran`).
                     if let Err(error) = engine.fetched(&id, began_ms, crate::machine::lifecycle::now_ms() as u64) {

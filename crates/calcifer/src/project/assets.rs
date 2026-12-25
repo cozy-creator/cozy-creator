@@ -656,26 +656,16 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             let document = folder.document()?.ok_or_else(|| Error::new(Kind::Validation, "project_crdt", "This project's document is missing."))?;
             let held = written.get(&name).ok_or_else(|| own_lines(&name))?;
             for (path, splices) in &typed.fields {
-                let steps = super::crdt::split_field_path(path);
-                let field = steps.first().copied().unwrap_or(path.as_str());
-                let rest = if steps.len() > 1 { &steps[1..] } else { &[] };
-                let now = held.get(field).and_then(|start| {
-                    rest.iter().try_fold(start, |at, &step| match at {
-                        Value::Array(items) => items.get(step.parse::<usize>().ok()?),
-                        _ => at.get(step),
-                    })
-                });
-                if typed.to.get(path).is_some_and(|to| now.and_then(Value::as_str) == Some(to.as_str())) {
-                    continue;
-                }
-                let words = Value::String(document.typed(&held.id, path, &typed.heads, splices)?);
+                let Some((place, words)) = document.typed(&held.id, path, &typed.heads, splices, typed.to.get(path).map(String::as_str))? else { continue };
+                let (field, rest) = place.split_first().expect("a field");
+                let words = Value::String(words);
                 if rest.is_empty() {
-                    fields.insert(field.to_owned(), words);
+                    fields.insert(field.clone(), words);
                 } else {
                     let mut value = fields.get(field).cloned().or_else(|| held.get(field).cloned()).unwrap_or(Value::Null);
                     let leaf = if field == format::ENHANCED
                         && rest.len() == 2
-                        && matches!(rest[1], "prompt" | "negative_prompt")
+                        && matches!(rest[1].as_str(), "prompt" | "negative_prompt")
                     {
                         if value.is_null() {
                             value = Value::Object(Map::new());
@@ -685,7 +675,7 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
                             entry.as_object_mut().map(|m| m.entry(rest[1].to_owned()).or_insert(Value::Null))
                         })
                     } else {
-                        rest.iter().try_fold(&mut value, |at, &step| match at {
+                        rest.iter().try_fold(&mut value, |at, step| match at {
                             Value::Array(items) => items.get_mut(step.parse::<usize>().ok()?),
                             Value::Object(map) => map.get_mut(step),
                             _ => None,
@@ -695,7 +685,7 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
                         return Err(Error::new(Kind::Conflict, "words_moved", format!("{name} no longer has {path}.")).remedy("Reload the box and try again."));
                     };
                     *leaf = words;
-                    fields.insert(field.to_owned(), value);
+                    fields.insert(field.clone(), value);
                 }
             }
         }

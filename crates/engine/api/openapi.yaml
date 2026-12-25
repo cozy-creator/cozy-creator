@@ -553,18 +553,6 @@ paths:
         '423':
           description: '`vault_locked`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
-  /v1/outputs/unsaved:
-    get:
-      summary: >-
-        Lists non-ephemeral completed run outputs across all accessible unlocked vault scopes not yet marked durably saved (`POST /v1/outputs/saved`).
-      operationId: list_unsaved_outputs
-      responses:
-        '200':
-          description: Unsaved outputs currently held on this machine
-          content: {application/json: {schema: {type: object}}}
-        '423':
-          description: '`vault_locked`'
-          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/vault-scopes/{scope}/unlock:
     parameters:
       - {name: scope, in: path, required: true, description: '`project:<opaque_id>` or `scratch:<opaque_id>`', schema: {type: string}}
@@ -803,7 +791,7 @@ paths:
       operationId: rotate_vault
       requestBody:
         required: true
-        description: 'The new keybag and snapshot, and in `replaces` the `ETag` of the keybag they replace'
+        description: 'The new keybag and snapshot, in `replaces` the `ETag` of the keybag they replace, and in `last_entry` the id of the last entry of the log they replace (`null` if it has none)'
         content: {application/json: {schema: {type: object}}}
       responses:
         '200':
@@ -819,7 +807,7 @@ paths:
           description: '`vault_sync_disabled`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '409':
-          description: '`vault_rotation_conflict`, `vault_rotation_incomplete`, or `vault_keybag_changed` (another computer replaced the keybag it names)'
+          description: '`vault_rotation_conflict` (the log ends with another entry than it names), `vault_rotation_incomplete`, or `vault_keybag_changed` (the keybag it names was replaced)'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/vaults/{vault_id}/log:
     parameters:

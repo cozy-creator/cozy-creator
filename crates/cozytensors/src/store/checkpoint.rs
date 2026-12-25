@@ -1304,13 +1304,13 @@ mod tests {
                 config: Config::new(),
                 tensors: vec![
                     Tensor {
-                        key: "q4.weight".into(), dtype: Dtype::F32, shape: vec![2, 32],
+                        key: "q3.weight".into(), dtype: Dtype::F32, shape: vec![2, 256],
                         body: Body::Encoded {
                             encoding: Encoding {
-                                scheme: "ggml.q4_0".into(),
-                                params: BTreeMap::from([("block_size".into(), FormatValue::Int(32))]),
+                                scheme: "ggml.q3_k".into(),
+                                params: BTreeMap::from([("block_size".into(), FormatValue::Int(256))]),
                             },
-                            parts: vec![Part { role: "blocks".into(), dtype: Dtype::U8, shape: vec![2, 1, 18], chunk: 0, offset: 0, length: 36 }],
+                            parts: vec![Part { role: "blocks".into(), dtype: Dtype::U8, shape: vec![2, 1, 110], chunk: 0, offset: 0, length: 220 }],
                         },
                     },
                     Tensor {
@@ -1334,16 +1334,16 @@ mod tests {
         ).unwrap();
         let hdr_bytes = header.to_cbor().unwrap();
         let hdr_ref = write_blob(&store_root, &hdr_bytes);
-        let tree_ref = write_blob(&store_root, &Tree::of("q4_0", hdr_ref.clone(), &BTreeMap::new()).unwrap().to_json().unwrap());
+        let tree_ref = write_blob(&store_root, &Tree::of("q3_k", hdr_ref.clone(), &BTreeMap::new()).unwrap().to_json().unwrap());
 
         let ro = ReadOnlyStore::open(&store_root).unwrap();
         for err in [ro.checkpoint(&hdr_ref), ro.open_canonical_checkpoint(&hdr_ref), ro.at_checkpoint(&tree_ref), ro.checkpoint_by_digest(&hdr_ref.sha256), ro.checkpoint_by_digest(&tree_ref.sha256), ro.view(&hdr_bytes, &[])] {
-            assert!(err.unwrap_err().to_string().contains("ggml.q4_0"));
+            assert!(err.unwrap_err().to_string().contains("ggml.q3_k"));
         }
         for ck in [ro.checkpoint_unvalidated(&hdr_ref).unwrap(), ro.at_checkpoint_unvalidated(&tree_ref).unwrap(), ro.checkpoint_by_digest_unvalidated(&hdr_ref.sha256).unwrap(), ro.checkpoint_by_digest_unvalidated(&tree_ref.sha256).unwrap(), ro.view_unvalidated(&hdr_bytes, &[]).unwrap()] {
             assert_eq!(ck.read("model", "mx.weight").unwrap().len(), 2 * 32 * 4);
-            assert!(ck.validate_canonical().unwrap_err().to_string().contains("ggml.q4_0"));
-            assert!(ck.validate_canonical().unwrap_err().to_string().contains("ggml.q4_0"));
+            assert!(ck.validate_canonical().unwrap_err().to_string().contains("ggml.q3_k"));
+            assert!(ck.validate_canonical().unwrap_err().to_string().contains("ggml.q3_k"));
         }
     }
 

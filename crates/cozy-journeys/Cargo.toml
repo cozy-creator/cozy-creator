@@ -19,6 +19,7 @@ path = "src/main.rs"
 api.workspace = true
 base64.workspace = true
 clap.workspace = true
+cozy-model-catalog.workspace = true
 futures-util = { workspace = true, features = ["alloc"] }
 getrandom.workspace = true
 hex.workspace = true

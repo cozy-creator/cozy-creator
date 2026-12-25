@@ -15,6 +15,7 @@ use strassen::diffusion::f32_to_bf16_bits;
 use strassen::{DType, NoiseKey, NoiseSpec, QuantLane, Rng};
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
+    crop_edit_frame_overlap_rgba8,
 };
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::image::{composite_rgba8_over_white, f32_chw_to_rgba_u8};
@@ -1065,6 +1066,11 @@ pub struct ImageRefPrepPolicy<'a> {
     pub patch_px: u32,
     pub outpaint_fill: OutpaintFill,
     pub outpaint_blend: OutpaintBlendMode,
+    /// Whether an outpaint `edit_frame` may pad reference 0 with synthetic margin fill
+    /// (`White` / `EdgeSmear`) and produce outpaint preservation/clamping artifacts (`cr-584`).
+    /// Must be `false` on multi-ref edits and prompt-driven interior edits so reference 0 stays
+    /// a clean unpadded crop of the source image without white/smeared slabs.
+    pub allow_outpaint_padding: bool,
     pub allow_pixel_preserve: bool,
     pub stage_vlm_media: bool,
 }
@@ -1103,6 +1109,26 @@ where
 {
     let canvas_dims = (layout.width, layout.height);
     if let Some(ef) = active_primary_edit_frame(idx, layout.upscale, layout.has_edit_target, edit_frame, src_dims, canvas_dims) {
+        if ef.has_outpaint() && !policy.allow_outpaint_padding {
+            // Multi-ref or prompt-driven interior edit with an outpaint `edit_frame` (`cr-584`):
+            // crop cleanly to the source overlap with ZERO white/smeared margin slabs, ZERO
+            // latent clamping, and ZERO pixel paste-back.
+            let (ov_rgba, ov_w, ov_h) = crop_edit_frame_overlap_rgba8(rgba, src_dims.0, src_dims.1, &ef)
+                .map_err(|detail| strassen::prelude::AuthorError::InvalidOp {
+                    op: format!("{}::edit_frame_overlap", policy.op_prefix),
+                    detail,
+                })?;
+            let (vae_rgba, vlm_rgb, width, height) = prep_standard(&ov_rgba, (ov_w, ov_h))?;
+            return Ok(PreparedImageRefRgba {
+                rgba: vae_rgba,
+                vlm_rgb: if policy.stage_vlm_media { vlm_rgb } else { None },
+                width,
+                height,
+                outpaint_mask: None,
+                overlap_tok_rect: None,
+                edit_source: None,
+            });
+        }
         let cond_dims = cond_dims_for_edit(canvas_dims)?;
         let use_pixel_preserve = policy.allow_pixel_preserve
             && (policy.outpaint_blend == OutpaintBlendMode::PixelPaste || cond_dims != canvas_dims);
@@ -1111,7 +1137,9 @@ where
         )?;
         let (ox, oy, ow, oh) = framed.overlap_rect;
         let p = policy.patch_px.max(1);
-        let overlap_tok_rect = framed.outpaint_mask.as_ref().map(|_| (ox / p, oy / p, ow.div_ceil(p), oh.div_ceil(p)));
+        let overlap_tok_rect = (policy.outpaint_blend == OutpaintBlendMode::LatentEarly)
+            .then(|| framed.outpaint_mask.as_ref().map(|_| (ox / p, oy / p, ow.div_ceil(p), oh.div_ceil(p))))
+            .flatten();
         return Ok(PreparedImageRefRgba {
             rgba: framed.vae_rgba, vlm_rgb: policy.stage_vlm_media.then_some(framed.vlm_rgb),
             width: cond_dims.0, height: cond_dims.1, outpaint_mask: framed.outpaint_mask,
