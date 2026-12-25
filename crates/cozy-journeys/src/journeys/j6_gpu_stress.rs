@@ -7,8 +7,8 @@
 //!   VRAM telemetry (`<= cap_bytes`) + non-blank media. No run may end for want of memory.
 //! - **J6b (`M07`, `M08`, `M14`):** Renders a video in the background and, once it counts its denoising
 //!   steps, asks three chats at once (`cozy route`, interactive priority). They must be answered by the same
-//!   machine (`M08`), at that priority and in time. If the video had all of the machine's GPUs, its own
-//!   progress (`cozy run watch --json`) must show that it stopped for them and went on at the next step
+//!   machine (`M08`), at that priority and in time. The video must have all of the machine's GPUs, and its
+//!   own progress (`cozy run watch --json`) must show that it stopped for them and went on at the next step
 //!   (`M07`). It ends as one take with a sound file (`M14`). `M09` is checked by the mutation gate only.
 use std::time::{Duration, Instant};
 
@@ -160,7 +160,7 @@ pub fn validate_run_vram_telemetry(
     if status != "completed" {
         return Err(JourneyError::Assertion(format!(
             "J6a {label} (run {run_ref}) status={status:?} != completed: {}",
-            full.pointer("/error/code").and_then(Value::as_str).unwrap_or("it says no error")
+            full.pointer("/reason/code").and_then(Value::as_str).unwrap_or("it says no reason")
         )));
     }
     if full.pointer("/memo/memoized").and_then(Value::as_bool) == Some(true) {
@@ -298,11 +298,11 @@ pub fn validate_j6a_vram_suite(
 }
 
 /// The chats' machine (`M08`), priority and time, and the video's pause for them (`M07`). A video that
-/// left a GPU free needn't pause.
+/// left a GPU free needn't pause, and so shows nothing.
 pub fn validate_j6b_preemption(obs: &J6bPreemptionObservation) -> Result<(), JourneyError> {
     let wrong = |why: String| Err(JourneyError::Assertion(format!("J6b on `{}`: {why}", obs.target_machine)));
-    if obs.video_gpus == 0 || obs.video_gpus > obs.gpu_count {
-        return wrong(format!("the record of the video {} says it had {} of {} GPUs", obs.video_run, obs.video_gpus, obs.gpu_count));
+    if obs.gpu_count == 0 || obs.video_gpus != obs.gpu_count {
+        return wrong(format!("the video {} had {} of {} GPUs, so no chat needs its pause (M07)", obs.video_run, obs.video_gpus, obs.gpu_count));
     }
     if !obs.video_progress.iter().any(|s| s.at_ms <= 0 && s.steps > 1 && s.step >= 1) {
         return wrong(format!("the video {} had counted no step when the chats were asked", obs.video_run));
@@ -331,9 +331,9 @@ pub fn validate_j6b_preemption(obs: &J6bPreemptionObservation) -> Result<(), Jou
         return wrong(format!("the video stopped after step {} of {} and went on at step {} (M07)", after.step, after.steps, next.step));
     }
     let for_chats = |p: &Pause| p.next.at_ms > 0 && p.after.at_ms <= first_answer_ms as i64;
-    if obs.video_gpus == obs.gpu_count && !pauses.iter().any(for_chats) {
+    if !pauses.iter().any(for_chats) {
         return wrong(format!(
-            "the video had every GPU, and its progress shows no pause that began before the first answer at {first_answer_ms} ms and went on (M07): {:?}",
+            "the video's progress shows no pause that began before the first answer at {first_answer_ms} ms and went on (M07): {:?}",
             obs.video_progress
         ));
     }
@@ -1045,8 +1045,8 @@ mod tests {
             100_415,
         );
         assert!(refused(&waited).contains("shows no pause"));
-        // One that has a GPU of its own needs no pause.
-        validate_j6b_preemption(&J6bPreemptionObservation { gpu_count: 4, ..waited }).unwrap();
+        // Beside a free GPU a chat needs no pause, so that proves none.
+        assert!(refused(&J6bPreemptionObservation { gpu_count: 4, ..recorded(PAUSED, 44_899) }).contains("had 2 of 4 GPUs"));
     }
 
     #[test]

@@ -497,8 +497,10 @@ pub fn eval_m06() -> MutationCaseResult {
             // A run that ended because its memory wasn't enough.
             let mut short_run = baseline_run;
             short_run["status"] = json!("failed");
-            short_run["error"] = json!({ "code": "device_out_of_memory" });
-            let mut_b = validate_run_vram_telemetry(&short_run, "1", "capped_dit.1", CAP_6_GIB).map(|_| ());
+            short_run["reason"] = json!({ "code": "device_out_of_memory", "message": "too little memory", "origin": "runtime" });
+            let mut_b = validate_run_vram_telemetry(&short_run, "1", "capped_dit.1", CAP_6_GIB)
+                .map(|_| ())
+                .or_else(|e| if e.to_string().contains("device_out_of_memory") { Err(e) } else { Ok(()) });
 
             (baseline, vec![("transient_vram_spike_above_cap", mut_a), ("run_out_of_memory", mut_b)])
         },
@@ -528,10 +530,10 @@ pub fn eval_m07() -> MutationCaseResult {
             no_pause.video_progress.retain(|s| s.steps > 0);
             let mut_b = validate_j6b_preemption(&no_pause);
 
-            // Mutation M07c (`cr-497`): the same on a machine whose two GPUs the video had.
-            no_pause.gpu_count = 2;
-            no_pause.video_gpus = 2;
-            let mut_c = validate_j6b_preemption(&no_pause);
+            // Mutation M07c: the video left a GPU free, so no chat needs its pause.
+            let mut beside = baseline_obs.clone();
+            beside.gpu_count = 2;
+            let mut_c = validate_j6b_preemption(&beside);
 
             // Mutation M07d: paused, but it didn't go on where it stopped.
             let mut elsewhere = baseline_obs;
@@ -543,7 +545,7 @@ pub fn eval_m07() -> MutationCaseResult {
                 vec![
                     ("effective_priority_downgraded", mut_a),
                     ("background_job_not_paused", mut_b),
-                    ("saturated_multi_gpu_gang_not_preempted", mut_c),
+                    ("video_left_a_gpu_free", mut_c),
                     ("went_on_at_another_step", mut_d),
                 ],
             )
