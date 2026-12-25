@@ -38,9 +38,9 @@ export function validPlan(input: unknown): input is VideoPlan {
     || s.at + s.out - s.in > p.frames || !/^sha256:[a-f0-9]{64}$/.test(s.sha256))) return false
   const ids = new Set<string>()
   let end = 0
-  for (const span of p.generate) {
+  for (const span of [...p.generate].sort((a, b) => a?.start - b?.start)) {
     if (!span || !frame(span.start) || span.start < end || !frame(span.end) || span.end <= span.start || span.end > p.frames
-      || !span.id || ids.has(span.id) || typeof span.prompt !== "string" || typeof span.cut !== "boolean") return false
+      || typeof span.id !== "string" || !span.id.trim() || ids.has(span.id) || typeof span.prompt !== "string" || typeof span.cut !== "boolean") return false
     ids.add(span.id)
     end = span.end
   }

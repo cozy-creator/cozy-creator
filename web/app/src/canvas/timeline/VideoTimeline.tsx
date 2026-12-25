@@ -36,7 +36,8 @@ export function videoView(view: NodeRecord, plays: boolean) {
   if (!view.ui.timelineOpen && take && saved?.source && saved.source.sha256 !== digestOf(take.file)) return
   const seconds = Number(valueIn(view, "duration_s"))
   const original = initialPlan(take, seconds > 0 && Number.isFinite(seconds) ? seconds : 5)
-  const plan = saved ?? original
+  // The wire format permits any order. Never sort the project snapshot in place.
+  const plan = saved ? { ...saved, generate: [...saved.generate].sort((a, b) => a.start - b.start) } : original
   const direct = Boolean(plays && take && plan.source?.sha256 === original.source?.sha256 &&
     !plan.source?.in && !plan.source?.at && plan.source?.out === original.frames && plan.frames === original.frames)
   return { invalid: false as const, plan, direct, take }
@@ -83,7 +84,7 @@ function Timeline({ view, plan, direct, take }: { view: NodeRecord; plan: VideoP
   const store = useCanvasStore()
   const { client } = useConnection()
   const [preview] = useState(() => new Preview(client, store.projectId))
-  const [selected, select] = useState<string>()
+  const [selected, select] = useState<string | undefined>(() => plan.generate.length === 1 ? plan.generate[0].id : undefined)
   const name = view.localName
   const expanded = !!view.ui.timelineOpen
   const s = plan.source
@@ -291,6 +292,7 @@ function Tracks({ plan, playback, selected, select, expanded, source, commit, ad
   const s = now.source
   const clip = trackPlace(now, source, scale)
   const sourceRange = s && { start: s.at, end: s.at + s.out - s.in }
+  const editRange = now.generate.find((item) => item.id === selected)
   function seek(e: PointerEvent) {
     if (e.button !== 0 || !scale) return
     const at = Math.floor((e.clientX - track.current!.getBoundingClientRect().left) / scale)
@@ -358,11 +360,15 @@ function Tracks({ plan, playback, selected, select, expanded, source, commit, ad
   }
 
   return (
+    <>
+    {expanded && editRange && <output className="plan-length" aria-label="Edit duration">
+      {timecode(editRange.start, fps)} – {timecode(editRange.end, fps)} · {((editRange.end - editRange.start) / fps).toFixed(2)} s
+    </output>}
     <div className="plan-rows">
       <div className="plan-labels"><span>Generate</span><button className="tb" type="button" onClick={() => select()}>Source</button></div>
       <div ref={track} className="tl-track">
         <div className="tl-rail" onPointerDown={seek}>
-          {scale > 0 && <Ruler frames={plan.frames} scale={scale} width={width} fps={fps} from={0} to={width} />}
+          {scale > 0 && fps <= 1000 && <Ruler frames={plan.frames} scale={scale} width={width} fps={fps} from={0} to={width} />}
         </div>
         <div className="plan-row" onPointerDown={seek}>
           {expanded && !now.generate.length && <button type="button" className="plan-new" onPointerDown={(e) => e.stopPropagation()}
@@ -388,6 +394,7 @@ function Tracks({ plan, playback, selected, select, expanded, source, commit, ad
         <Playhead playback={playback} scale={scale} />
       </div>
     </div>
+    </>
   )
 }
 
