@@ -754,53 +754,6 @@ pub fn mount_relayvsr_checkpoints(
     Ok(())
 }
 
-/// Populate deterministic synthetic weights for both `"wan"` and `"flash"` slots into `store` for
-/// offline CPU tests and `sm_120` CUDA plan bind verification.
-pub fn populate_synthetic_relayvsr_weights(
-    store: &CheckpointWeightStore,
-    cfg: &RelayVsrConfig,
-    dtype: DType,
-    seed: u64,
-) -> strassen::Result<()> {
-    cfg.validate()?;
-    let fill_slot = |slot: &str, specs: Vec<(String, Vec<usize>, DType)>, salt: u64| -> strassen::Result<()> {
-        for (idx, (key, shape, dt)) in specs.into_iter().enumerate() {
-            let numel: usize = shape.iter().product();
-            let is_norm = key.contains("norm") && key.ends_with(".weight");
-            let vals: Vec<f32> = (0..numel)
-                .map(|j| {
-                    if is_norm {
-                        1.0
-                    } else {
-                        let mut z = seed
-                            .wrapping_add(salt)
-                            .wrapping_add((idx as u64).wrapping_mul(0x9e37_79b9))
-                            .wrapping_add(j as u64);
-                        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                        let u = ((z >> 40) as f32) / ((1u32 << 24) as f32);
-                        (u - 0.5) * 0.04
-                    }
-                })
-                .collect();
-            let res = match dt {
-                DType::Bf16 => store.insert_bf16(slot, &key, shape, &vals),
-                DType::F32 => store.insert_f32(slot, &key, shape, &vals),
-                DType::Fp16 => store.insert_f16(slot, &key, shape, &vals),
-                other => {
-                    return Err(strassen::Error::Config(format!(
-                        "unsupported synthetic relayvsr dtype {other}"
-                    )));
-                }
-            };
-            res.map_err(|e| strassen::Error::Runtime(e.to_string()))?;
-        }
-        Ok(())
-    };
-    fill_slot(WAN_COMPONENT_NAME, cfg.wan.weight_specs(dtype)?, 0x101)?;
-    fill_slot(FLASH_COMPONENT_NAME, cfg.flash.weight_specs(dtype)?, 0x202)?;
-    Ok(())
-}
-
 fn prepare_upscale(
     input: &UpscaleInput,
     ctx: &TypedPrepareCtx<'_>,

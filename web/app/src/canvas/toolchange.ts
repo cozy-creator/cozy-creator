@@ -4,7 +4,7 @@ import { addOnsOf, type Carried, modelsOf, takenOff, wordOf } from "./checkpoint
 import { CHARACTER_TOOL, fromFields, mainText, OWN, startingFields, TEXT_TOOL } from "./controls"
 import { isEditMention } from "./ranges"
 import { madeHere, toolName } from "./shown"
-import { mentionsIn, rowsIn, textsIn } from "./text"
+import { indefiniteArticle, mentionsIn, rowsIn, textsIn } from "./text"
 import { toolFitsNode } from "./palette"
 
 // What a tool going on, off or swapped does to a box, worked out here so the box shows it at once. Calcifer does the same to the file (`with_tool`). A tool coming
@@ -342,7 +342,7 @@ export function wontGoOn(tool: Tool, asset: Asset, name: string): string | null 
   if (tool.id === TEXT_TOOL.id) return "Text is a box of its own: let it go on open canvas"
   if (toolFitsNode(tool, asset) || readsBox(tool, asset)) return null
   if (tool.makes === asset.kind) return `${toolName(tool)} can't go on ${name}`
-  if (madeHere(tool.id)) return `${toolName(tool)} makes ${KIND_WORDS[tool.makes] ?? tool.makes}. Drop it on ${/^[aeiou]/.test(tool.makes) ? "an" : "a"} ${tool.makes} box or on open canvas`
+  if (madeHere(tool.id)) return `${toolName(tool)} makes ${KIND_WORDS[tool.makes] ?? tool.makes}. Drop it on ${indefiniteArticle(tool.makes)} ${tool.makes} box or on open canvas`
   if (asset.kind === "text" && asset.tool && readsFrom(tool, "text", true)) return `${toolName(tool)} can't read what ${name}'s tool writes yet`
   return `${toolName(tool)} can't use ${KIND_WORDS[asset.kind] ?? asset.kind}, so it can't go on ${name}`
 }

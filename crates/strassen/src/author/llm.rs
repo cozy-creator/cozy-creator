@@ -10379,4 +10379,94 @@ mod template_dialect_tests {
             }
         }
     }
+
+    #[test]
+    fn repeat_penalty_covers_conversation_past_64_while_presence_and_frequency_cover_reply_only() {
+        // Token 0 appears at pos 0, followed by 100 filler tokens (distance 100 > 64).
+        let mut history = Vec::with_capacity(103);
+        history.push(0u32);
+        history.extend(std::iter::repeat_n(2u32, 100));
+        let prompt_len = history.len();
+
+        // Neutral penalties leave logits untouched.
+        let mut neutral = [10.0_f32, 8.5, -2.0];
+        apply_penalties(&mut neutral, &history, prompt_len, &Penalties::default());
+        assert_eq!(neutral, [10.0, 8.5, -2.0]);
+
+        // Presence & frequency ignore prompt-only occurrences (before any reply token is written).
+        let mut reply_only = [10.0_f32, 8.5, -2.0];
+        let pf = Penalties { presence: 3.0, frequency: 2.0, ..Penalties::default() };
+        apply_penalties(&mut reply_only, &history, prompt_len, &pf);
+        assert_eq!(reply_only, [10.0, 8.5, -2.0]);
+
+        // Repeat penalty covers the entire conversation past 64 tokens (positive divided, negative multiplied).
+        let mut rep = [10.0_f32, 8.5, -2.0];
+        let rp = Penalties { repeat: 1.5, ..Penalties::default() };
+        apply_penalties(&mut rep, &history, prompt_len, &rp);
+        assert!((rep[0] - 10.0 / 1.5).abs() < 1e-5 && rep[0] < rep[1]);
+        assert_eq!(rep[1], 8.5);
+        assert!((rep[2] - (-3.0)).abs() < 1e-5);
+
+        // Once the reply itself repeats token 0 twice, presence + frequency penalize only token 0.
+        history.extend([0u32, 0u32]);
+        let mut after_reply = [10.0_f32, 8.5, -2.0];
+        apply_penalties(&mut after_reply, &history, prompt_len, &pf);
+        assert!((after_reply[0] - 3.0).abs() < 1e-5 && after_reply[0] < after_reply[1]);
+        assert_eq!(after_reply[1], 8.5);
+        assert_eq!(after_reply[2], -2.0, "prompt-only filler token must stay unpenalized");
+    }
+
+    #[test]
+    fn multi_token_stop_holdback_and_mid_answer_literal_think_preserve_clean_stream() {
+        // Multi-token stop string "END" split across "E", "N", "D" must hold back partial prefixes
+        // with zero TextDelta or visible_text leakage.
+        let tok = Tokenizer::from_whitespace_vocab(&[
+            "<unk>", "alpha", "E", "N", "D", "Here", "tag:", "<think>", "hello", "</think>",
+        ]);
+        let mut acc = StreamAccumulator::new(0, "", vec!["END".to_owned()], true);
+        let mut out_events = VecDeque::new();
+        assert_eq!(acc.push_token(1, &tok, None), None);
+        acc.drain_new_events(&mut out_events);
+        assert_eq!(out_events.len(), 1);
+        assert_eq!(acc.push_token(2, &tok, None), None);
+        acc.drain_new_events(&mut out_events);
+        assert_eq!(out_events.len(), 1, "partial prefix 'E' must be held back");
+        assert_eq!(acc.push_token(3, &tok, None), None);
+        acc.drain_new_events(&mut out_events);
+        assert_eq!(out_events.len(), 1, "partial prefix 'EN' must be held back");
+        assert_eq!(acc.push_token(4, &tok, None), Some("END".to_owned()));
+        acc.drain_new_events(&mut out_events);
+        assert!(acc.holdback.is_empty());
+        assert_eq!(acc.visible_text, "alpha");
+        let joined: String = out_events
+            .iter()
+            .filter_map(|d| match &d.part {
+                Part::Text(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(joined, "alpha");
+
+        // Mid-answer literal `<think>` (both after visible text and under closed Reasoning::Off
+        // prefix) stays verbatim Part::Text and never opens Part::Thinking.
+        for gen_prefix in ["", "<think>\n\n</think>\n\n"] {
+            let mut acc = StreamAccumulator::new(0, gen_prefix, Vec::new(), true);
+            for id in [5u32, 6, 7, 8, 9] {
+                assert_eq!(acc.push_token(id, &tok, None), None);
+            }
+            assert!(acc.holdback.is_empty());
+            assert!(
+                acc.visible_text.contains("<think>")
+                    && acc.visible_text.contains("hello")
+                    && acc.visible_text.contains("</think>"),
+                "gen_prefix={gen_prefix:?}: got {:?}",
+                acc.visible_text
+            );
+            assert!(
+                acc.parts.iter().all(|p| !matches!(p, Part::Thinking(_))),
+                "gen_prefix={gen_prefix:?}: literal mid-answer <think> must stay Part::Text, got {:?}",
+                acc.parts
+            );
+        }
+    }
 }

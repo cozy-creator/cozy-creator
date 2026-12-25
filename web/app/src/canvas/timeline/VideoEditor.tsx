@@ -11,7 +11,8 @@ import { useCanvasStore, useElement } from "../context"
 import { FocusFrame } from "../FocusFrame"
 import { Thumb } from "../Media"
 import { valuesOf } from "../shown"
-import { clipOf, frameAt, indexAt, isStill, lay, type Layout, moved, named, type Placed, split, timecode, trimmedIn, trimmedOut, wire, xOf } from "./model"
+import { clipOf, frameAt, indexAt, isStill, lay, moved, named, type Placed, split, timecode, trimmedIn, trimmedOut, wire, xOf } from "./model"
+import { Monitor, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport } from "./Player"
 import { Preview } from "./Preview"
 import "./timeline.css"
@@ -19,8 +20,6 @@ import "./timeline.css"
 const NONE: ClipNow[] = []
 /** Room past the last clip, to drop after it. */
 const ROOM_AFTER = 48
-const PICTURE_HEIGHT = 66
-const STRIP_FRAMES = [1, 2, 4, 8, 16, 32]
 /** The clips part this far for what's being dragged in. */
 const GAP = 64
 const MOST_ZOOM = 64
@@ -47,32 +46,6 @@ function follow(event: ReactPointerEvent, moving: (event: PointerEvent) => void,
   window.addEventListener("pointermove", move)
   window.addEventListener("pointerup", up)
   window.addEventListener("pointercancel", up)
-}
-
-/** Its frames side by side, each where it falls in the source: a trim only moves the window on them. */
-function Strip({ place, scale }: { place: Placed; scale: number }) {
-  const { clip } = place
-  const sha256 = clip.sha256
-  if (!sha256) return null
-  const tile = PICTURE_HEIGHT * (clip.width && clip.height ? clip.width / clip.height : 16 / 9)
-  if (isStill(clip)) {
-    return (
-      <div className="tl-tiles">
-        {Array.from({ length: Math.min(32, Math.max(1, Math.ceil(place.w / tile))) }, (_, n) => (
-          <div key={n} className="tl-tile" style={{ width: tile }}>
-            <Thumb sha256={sha256} cardWidth={128} />
-          </div>
-        ))}
-      </div>
-    )
-  }
-  const whole = (clip.holds ?? place.frames) * scale
-  const strip = STRIP_FRAMES.find((frames) => frames >= Math.round(whole / tile)) ?? 32
-  return (
-    <div className="tl-frames" style={{ left: -place.in * scale, width: whole }}>
-      <Thumb sha256={sha256} cardWidth={128} strip={strip} exact />
-    </div>
-  )
 }
 
 /** Its sound, as a waveform of the whole source under the same window as its frames. A still has none. */
@@ -138,44 +111,6 @@ const Clip = memo(function Clip({
   )
 })
 
-/** What's at the playhead, filling the frame center-cropped as the film is, exact once it's been sought. A click plays or pauses it. Until a
- *  video clip's own frame is decoded, its poster stands in at no more than its own size (cl-1080). */
-function Monitor({ preview, layout, empty }: { preview: Preview; layout: Layout; empty: boolean }) {
-  const store = useCanvasStore()
-  const holder = useRef<HTMLDivElement>(null)
-  const still = useRef<HTMLCanvasElement>(null)
-  const showing = useSignal(preview.showing)
-  const live = useSignal(preview.live)
-  const ready = useSignal(preview.ready)
-  const kept = useSignal(preview.kept)
-  const failed = useSignal(preview.failed)
-  useLayoutEffect(() => {
-    preview.attach(holder.current, still.current)
-    return () => preview.attach(null, null)
-  }, [preview])
-  const place = layout.placed[showing ?? -1]
-  const clip = place?.clip
-  const moving = clip && !isStill(clip) && clip.path
-  const drawn = Boolean(kept && (!live || !ready))
-  const videoReady = moving && live && ready
-  const pictureReady = () => {
-    const image = holder.current?.parentElement?.querySelector("img")
-    if (place && clip?.sha256 && image) preview.picture(place.index, clip.sha256, image)
-  }
-  return (
-    <div className="tl-monitor" data-clip={clip ? (clip.name ?? named(clip)) : undefined} data-live={live ? "" : undefined} onClick={() => !empty && preview.toggle()}>
-      {clip?.sha256 && !clip.missing && (isStill(clip) || !(videoReady || drawn)) && store.projectId && (
-        <Thumb sha256={clip.sha256} cardWidth={1024} className={moving ? "tl-stand-in" : undefined} onSize={pictureReady} />
-      )}
-      <canvas ref={still} className={drawn ? "" : "off"} />
-      {/* One for the box, there only while it holds its slot: what plays is whatever it holds now. */}
-      <div ref={holder} className={`tl-video ${videoReady ? "" : "off"}`} />
-      {empty && <p className="tl-empty">Drop videos and images on the timeline</p>}
-      {failed && <p className="tl-empty">{failed}</p>}
-    </div>
-  )
-}
-
 /** Split, there when the playhead is inside a clip. */
 function SplitButton({ preview, clips, fps, onSplit }: { preview: Preview; clips: ClipNow[]; fps: number; onSplit: () => void }) {
   const frame = useSignal(preview.frame)
@@ -185,45 +120,6 @@ function SplitButton({ preview, clips, fps, onSplit }: { preview: Preview; clips
       Split
     </button>
   )
-}
-
-/** Writes the newest edit, one at a time: what's asked while one is going goes next. */
-class Saver {
-  etag: string | undefined
-  private flying = false
-  private next: Record<string, unknown> | null = null
-  private write: (fields: Record<string, unknown>, etag: string | undefined) => Promise<{ etag: string; warnings?: string[] }>
-  private settled: (etag: string | null) => void
-
-  constructor(write: Saver["write"], settled: Saver["settled"]) {
-    this.write = write
-    this.settled = settled
-  }
-
-  save(fields: Record<string, unknown>) {
-    this.next = { ...this.next, ...fields }
-    void this.send()
-  }
-
-  private async send() {
-    if (this.flying || !this.next) return
-    this.flying = true
-    const fields = this.next
-    this.next = null
-    let answered: string | null = null
-    try {
-      const answer = await this.write(fields, this.etag)
-      answered = this.etag = answer.etag
-      for (const warning of answer.warnings ?? []) say(warning)
-    } catch (error) {
-      say("Couldn't save that edit", error)
-      this.etag = undefined
-      this.next = null
-    }
-    this.flying = false
-    if (this.next) void this.send()
-    else this.settled(answered)
-  }
 }
 
 /**
@@ -238,6 +134,14 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   const { client } = useConnection()
   const view = useElement(name)
   const asset = view?.asset
+  const nodeIdRef = useRef(view?.id ?? store.idOf(name))
+  if (view?.id) nodeIdRef.current = view.id
+  const nameRef = useRef(name)
+  nameRef.current = name
+  const resolveName = useCallback(() => {
+    if (nodeIdRef.current) return store.getById(nodeIdRef.current)?.localName
+    return nameRef.current
+  }, [store])
   const viewed = view?.ui.viewed === undefined ? undefined : asset?.prefixes?.find((version) => version.number === view.ui.viewed)?.timeline
   const reading = viewed ?? asset?.timeline
   const fps = reading?.fps ?? 24
@@ -257,26 +161,56 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   const track = useRef<HTMLDivElement>(null)
   const box = useRef<HTMLDivElement>(null)
   // The timeline shows its draft from a gesture's start until a read holds what that wrote.
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   const gesture = useRef(false)
   const awaited = useRef<string | null>(null)
   const armed = useRef<{ index: number; side: "in" | "out" } | null>(null)
-  const [saver] = useState(
-    () =>
-      new Saver(
-        (fields) => store.patchInTurn(name, fields),
-        (etag) => {
-          awaited.current = etag
-          if (!etag && !gesture.current) setDraft(null)
-        },
-      ),
-  )
+  const writing = useRef(false)
+  const pendingWrite = useRef<Record<string, unknown> | null>(null)
+  const flushWrite = useCallback(async () => {
+    if (writing.current || !pendingWrite.current) return
+    writing.current = true
+    const fields = pendingWrite.current
+    pendingWrite.current = null
+    let answered: string | null = null
+    try {
+      const targetName = resolveName()
+      if (!targetName) {
+        pendingWrite.current = null
+        writing.current = false
+        return
+      }
+      const answer = await store.patchInTurn(targetName, fields)
+      answered = answer.etag
+      for (const warning of answer.warnings ?? []) say(warning)
+    } catch (error) {
+      say("Couldn't save that edit", error)
+      pendingWrite.current = null
+    }
+    writing.current = false
+    if (pendingWrite.current) {
+      void flushWrite()
+    } else if (mounted.current) {
+      const currentEtag = nodeIdRef.current ? store.getById(nodeIdRef.current)?.asset?.etag : undefined
+      if (!answered || currentEtag === answered) {
+        awaited.current = null
+        if (!gesture.current) setDraft(null)
+      } else {
+        awaited.current = answered
+      }
+    }
+  }, [resolveName, store])
+
   useEffect(() => {
-    if (draft === null) saver.etag = asset?.etag ?? undefined
-    else if (!gesture.current && awaited.current && asset?.etag === awaited.current) {
+    if (draft !== null && !gesture.current && awaited.current && asset?.etag === awaited.current) {
       awaited.current = null
       setDraft(null)
     }
-  }, [asset, draft, saver])
+  }, [asset?.etag, draft])
 
   // The cut as the project holds it: once that changes and settles, it's joined into the next version. Leaving joins what's waiting at once.
   const fields = asset?.fields
@@ -290,16 +224,18 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     joining.current = setTimeout(() => {
       joining.current = undefined
       // An empty cut has no film to make.
-      if (current.current.length) store.join(name)
+      const targetName = resolveName()
+      if (targetName && current.current.length) store.join(targetName)
     }, JOIN_MS)
-  }, [cut, name, store])
+  }, [cut, resolveName, store])
   useEffect(
     () => () => {
       if (joining.current === undefined) return
       clearTimeout(joining.current)
-      if (current.current.length) store.join(name)
+      const targetName = resolveName()
+      if (targetName && current.current.length) store.join(targetName)
     },
-    [name, store],
+    [resolveName, store],
   )
 
   const total = useMemo(() => lay(clips, fps, 1).frames, [clips, fps])
@@ -347,11 +283,13 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       gesture.current = false
       awaited.current = null
       setDraft(next)
-      saver.save({ timeline: wire(next) })
+      pendingWrite.current = { ...pendingWrite.current, timeline: wire(next) }
+      void flushWrite()
       // What's on the screen is what the edit is now, whichever version it carried on from.
-      store.view(name)
+      const targetName = resolveName()
+      if (targetName) store.view(targetName)
     },
-    [name, saver, store],
+    [flushWrite, resolveName, store],
   )
   const current = useRef(clips)
   current.current = clips
@@ -525,7 +463,8 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   const putIn = useCallback(
     (names: string[], x: number) => {
       setCaret(null)
-      const asked = names.filter((held) => held !== name)
+      const selfName = resolveName()
+      const asked = names.filter((held) => held !== selfName)
       const taken = asked.flatMap((held) => clipOf(store, held, fps) ?? [])
       const refused = asked.filter((held) => !clipOf(store, held, fps))
       if (refused.length) say(`Only videos and images can go on the timeline, so ${refused.join(", ")} ${refused.length === 1 ? "wasn't" : "weren't"} added`)
@@ -534,7 +473,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       commit([...current.current.slice(0, at), ...taken, ...current.current.slice(at)])
       setSelected(at)
     },
-    [commit, fps, name, store, xAt],
+    [commit, fps, resolveName, store, xAt],
   )
 
   const target = useMemo<DropTarget>(() => ({ over: (_, x) => setCaret(indexAt(place.current, xAt(x))), drop: putIn }), [putIn, xAt])
@@ -577,7 +516,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       at = Math.min(at, now.length)
       commit([...now.slice(0, at), clip, ...now.slice(at)])
       at += 1
-    }, name)
+    }, resolveName())
   }
 
   const key = (event: KeyboardEvent) => {

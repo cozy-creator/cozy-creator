@@ -1,11 +1,12 @@
 import { isAutoTool } from "./autoRoute"
+import { BOX_METADATA_FIELDS } from "./platformFields"
 import { madeHere } from "./shown"
 
 /**
  * Box-level metadata fields stored alongside tool inputs on Calcifer's `asset.fields`
  * that belong to the asset as a whole rather than to an individual draft take.
  */
-export const BOX_LEVEL_FIELDS: ReadonlySet<string> = new Set(["node_kind", "description", "character"])
+export const BOX_LEVEL_FIELDS: ReadonlySet<string> = new Set(BOX_METADATA_FIELDS)
 
 /** One independent, non-rendering draft take slot in the Focus takes rail (`cl-1406`). */
 export interface DraftTake {
@@ -102,7 +103,7 @@ export function snapshotDraftFields(
 
 /**
  * Computes the minimal field patch needed to transform `currentValues` into `targetFields`,
- * leaving box-level metadata (`node_kind`, `description`) untouched and setting removed keys to `null`.
+ * leaving box-level metadata (`BOX_LEVEL_FIELDS`) untouched and setting removed keys to `null`.
  */
 export function buildDraftFieldPatch(
   currentValues: Readonly<Record<string, unknown>> | null | undefined,

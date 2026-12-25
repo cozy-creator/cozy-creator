@@ -151,7 +151,14 @@ export function useFocusCameraController({
     if (held) {
       store.snapshotActiveDraft(held.name)
       void store.save(held.name)
-      store.patchUi(held.name, { here: undefined, hereWords: undefined })
+      store.patchUi(held.name, {
+        here: undefined,
+        hereWords: undefined,
+        characterLook: undefined,
+        characterDraft: undefined,
+        characterPreview: undefined,
+        characterSheet: undefined,
+      })
       store.view(held.name)
     }
     store.focusEntering.set(false)
@@ -171,7 +178,14 @@ export function useFocusCameraController({
           if (store.inPlace?.name === cmd.name) {
             store.snapshotActiveDraft(cmd.name)
             void store.save(cmd.name)
-            store.patchUi(cmd.name, { here: undefined, hereWords: undefined })
+            store.patchUi(cmd.name, {
+              here: undefined,
+              hereWords: undefined,
+              characterLook: undefined,
+              characterDraft: undefined,
+              characterPreview: undefined,
+              characterSheet: undefined,
+            })
           }
           return
 
@@ -197,7 +211,7 @@ export function useFocusCameraController({
           const inFlight = activeTakes.length > 0 || Boolean(view.asset.making?.length)
           const hasRendered = Boolean(view.asset.prefixes?.some((version) => !version.failure) || view.asset.sha256)
           const chat = Boolean(store.chatOf(cmd.name))
-          const words = !hasRendered && !inFlight && !chat
+          const words = !hasRendered && !inFlight && !chat && !view.asset.fields?.character
           if (words) {
             store.focusing = cmd.name
             store.ensureDraftForLive(cmd.name)

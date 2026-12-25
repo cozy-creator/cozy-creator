@@ -84,7 +84,7 @@ export function FailedTakePanel({
         {formatted.remedy && <p className="failed-take-remedy">{formatted.remedy}</p>}
 
         <div className="failed-take-actions">
-          {asset.tool && formatted.retryable && (
+          {Boolean(asset.tool || asset.fields?.character) && formatted.retryable && (
             <button type="button" className="tb primary" onClick={() => store.retry(name)}>
               Retry
             </button>
