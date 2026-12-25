@@ -194,6 +194,10 @@ tool?: string | null,
  */
 versions: number,
 /**
+ * The highest number a take of it was given, landed or not: the next one's is past it.
+ */
+last_number: number,
+/**
  * Each one's hash prefix, what a box's `approved` names it by.
  */
 prefixes?: Array<VersionPrefix>,
@@ -3726,7 +3730,11 @@ preparing?: boolean, };
  * until its turn, then sent, with its run once that has a number (cl-945). One that fails is gone: its failure is its asset's, said
  * once as it happens (cl-1070).
  */
-export type TakeNow = { id: string, queued?: boolean, run?: number | null,
+export type TakeNow = { id: string,
+/**
+ * The number it lands with. None: this computer makes it, and numbers it as it lands.
+ */
+number?: number | null, queued?: boolean, run?: number | null,
 /**
  * A chat's: the question it answers.
  */
