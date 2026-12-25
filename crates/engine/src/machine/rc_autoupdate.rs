@@ -21,6 +21,11 @@ use platform::release::{self, StrassenFileKind};
 use sha2::{Digest as _, Sha256};
 
 use super::update::{Paths, StrassenSwapItem, Updates};
+use crate::{
+    err::{Code, Refusal},
+    origin::Machine,
+    stop::Stop,
+};
 
 /// Per-read silence bound for index lookups and binary downloads (category a, design/liveness.md §4 a):
 /// resets on every received byte so slow links never fail whole binary transfers.
@@ -930,12 +935,41 @@ fn fetch_build(
     Ok(staged)
 }
 
+/// An update's downloads: asked again by the one retry rule, ended by the update's cancel.
+struct UpdateTransport<'a> {
+    machine: &'a Machine,
+    stop: &'a Stop,
+}
+
+impl Transport for UpdateTransport<'_> {
+    fn get_text(&self, url: &str) -> Result<Option<String>, AutoUpdateError> {
+        match super::fetch::text(self.machine, self.stop, url.to_owned()) {
+            Ok(text) => Ok(Some(text)),
+            Err(refusal) if refusal.code == Code::REF_NOT_FOUND => Ok(None),
+            Err(refusal) => Err(AutoUpdateError::new("network_error", refusal.to_string())),
+        }
+    }
+
+    fn download_to_file(&self, url: &str, dest: &Path) -> Result<String, AutoUpdateError> {
+        // An earlier build's: this one doesn't go on from it.
+        let _ = fs::remove_file(dest);
+        let (url, dest) = (url.to_owned(), dest.to_owned());
+        let fetched = self.machine.block(self.stop, async move {
+            let failed = |detail| Refusal { code: Code::TRANSFER_FAILED, detail };
+            let (file, sha256) = tensorfs::fetch::get_pinned_into(&url, &dest, &mut |_| {}).await.map_err(failed)?;
+            file.sync_all().map_err(|e| failed(format!("{}: {e}", dest.display())))?;
+            Ok(sha256)
+        });
+        fetched.map_err(|refusal| AutoUpdateError::new("network_error", refusal.to_string()))
+    }
+}
+
 /// The open RC's build `version` for this machine, fetched into `dir` and checked as its own start checks one: what `cozy machine
 /// update` asks for by its version.
-pub(super) fn candidate(version: &str, dir: &Path, runtime: &tokio::runtime::Handle) -> Result<PathBuf, AutoUpdateError> {
+pub(super) fn candidate(version: &str, dir: &Path, machine: &Machine, stop: &Stop) -> Result<PathBuf, AutoUpdateError> {
     let rc = rc_minor_from_version(version).ok_or_else(|| AutoUpdateError::new("rc_build_absent", format!("cozy {version} is no RC build")))?;
     let base = ::api::prerelease::rc("cozy-creator", &rc);
-    let transport = HttpTransport { runtime: runtime.clone() };
+    let transport = UpdateTransport { machine, stop };
     let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
     let sums = signed_sums(&base, &rc, &transport, sums_signer)?.sums;
     let build = (::api::prerelease::rc_builds(&sums, "cozy", &platform).into_iter())

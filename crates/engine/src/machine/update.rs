@@ -181,6 +181,9 @@ pub(crate) struct Request {
     /// bundle.
     #[serde(default)]
     pub strassen: Option<Choice>,
+    /// Its caller chose this software: this machine's next start doesn't replace it with the RC's newest.
+    #[serde(default)]
+    pub by_hand: bool,
     /// What its caller noted of the ask, for its outcome (`Status::notes`).
     #[serde(default)]
     pub notes: Vec<String>,
@@ -256,7 +259,7 @@ struct Binary {
     staged: Option<PathBuf>,
     /// A dev build, not a release.
     dev: bool,
-    /// The caller staged it: this machine's next start doesn't replace it with the RC's build.
+    /// The caller staged or chose it: this machine's next start doesn't replace it with the RC's newest.
     by_hand: bool,
 }
 
@@ -556,9 +559,9 @@ pub(crate) struct Updates {
     machine: Option<Arc<Machine>>,
     /// The running update's stop: its cancel ends the download in flight.
     stop: Mutex<Stop>,
-    /// Cancellation publishes a terminal state before the compiler exits. Keep
-    /// the source workspace exclusively owned until the worker thread leaves.
-    building: std::sync::atomic::AtomicBool,
+    /// An update's thread is at work. A cancel ends the update before its thread has left the files both would write: the next one
+    /// waits for that.
+    working: std::sync::atomic::AtomicBool,
     /// Optional restart callback for in-process hosting (replaces `supervise::leave` so an update
     /// never calls `std::process::exit` inside Calcifer).
     on_restart: std::sync::OnceLock<Arc<dyn Fn(i32) + Send + Sync>>,
@@ -618,7 +621,7 @@ impl Updates {
             lifecycle,
             machine,
             stop: Mutex::default(),
-            building: Default::default(),
+            working: Default::default(),
             on_restart: std::sync::OnceLock::new(),
             on_retire_native: std::sync::OnceLock::new(),
             sidecar_context: std::sync::OnceLock::new(),
@@ -1123,7 +1126,7 @@ impl Updates {
         // Another update runs, or waits to, or the service has not settled boot readiness yet:
         // this one waits behind them and starts once `commit_and_ready` or the active update ends.
         if !state.ready
-            || self.building.load(std::sync::atomic::Ordering::Acquire)
+            || self.working.load(std::sync::atomic::Ordering::Acquire)
             || state.status.as_ref().is_some_and(|s| !s.terminal())
             || queued.iter().any(|q| !q.status.terminal())
         {
@@ -1154,7 +1157,7 @@ impl Updates {
 
     fn next_locked(self: &Arc<Self>, state: &mut UpdateState, exit: fn(i32)) {
         if !state.ready
-            || self.building.load(std::sync::atomic::Ordering::Acquire)
+            || self.working.load(std::sync::atomic::Ordering::Acquire)
             || state.status.as_ref().is_some_and(|s| !s.terminal())
         {
             return;
@@ -1243,8 +1246,7 @@ impl Updates {
         *current = Some(status.clone());
         *self.stop.lock().unwrap() = Stop::default();
         let updates = self.clone();
-        let building = request.source.is_some();
-        self.building.store(building, std::sync::atomic::Ordering::Release);
+        self.working.store(true, std::sync::atomic::Ordering::Release);
         std::thread::Builder::new()
             .name("runtime-update".into())
             .spawn(move || {
@@ -1266,12 +1268,10 @@ impl Updates {
                     }
                 }
                 // Ended without a restart (one that activates never returns here).
-                if building {
-                    updates.building.store(false, std::sync::atomic::Ordering::Release);
-                }
+                updates.working.store(false, std::sync::atomic::Ordering::Release);
                 updates.next(exit);
             })
-            .inspect_err(|_| self.building.store(false, std::sync::atomic::Ordering::Release))
+            .inspect_err(|_| self.working.store(false, std::sync::atomic::Ordering::Release))
             .map_err(server)?;
         crate::activity::status_changed();
         Ok(status)
@@ -1714,7 +1714,8 @@ impl Updates {
             let placed = super::binary::version(&launch.path).ok();
             let release = choice.file.is_empty() && choice.url.is_empty();
             if let Some(version) = placed.filter(|placed| release && *placed == choice.version) {
-                return Ok(Binary { launch: launch.path.clone(), version, staged: None, dev: false, by_hand: false });
+                let dev = ::api::prerelease::dev(&version);
+                return Ok(Binary { launch: launch.path.clone(), version, staged: None, dev, by_hand: request.by_hand });
             }
         }
         self.set(|s| s.enter("preparing"))?;
@@ -1729,8 +1730,8 @@ impl Updates {
         if let Some(named) = named.filter(|named| **named != version) {
             return Err(coded("binary_mismatch", format!("the binary is cozy {version}, not {named}")));
         }
-        let by_hand = choice.version.is_empty();
-        let dev = by_hand || ::api::prerelease::dev(&version);
+        let dev = choice.version.is_empty() || ::api::prerelease::dev(&version);
+        let by_hand = choice.version.is_empty() || request.by_hand;
         Ok(Binary { launch: launch.path.clone(), version, staged: Some(staged), dev, by_hand })
     }
 
@@ -1812,16 +1813,12 @@ impl Updates {
         if choice.version.is_empty() {
             return Err(invalid("an update member names a staged file or a version"));
         }
-        let unconfigured = || invalid("This machine is not configured to download software releases.");
-        if distribution == "cozy" && ::api::prerelease::dev(&choice.version) {
-            let runtime = &self.sidecar_context.get().ok_or_else(unconfigured)?.runtime;
-            return super::rc_autoupdate::candidate(&choice.version, &self.paths.update("downloads"), runtime)
-                .map_err(|e| io::Error::other(Coded { code: e.code, message: e.message }));
-        }
-        let machine = self.machine.as_ref().ok_or_else(unconfigured)?;
+        let machine = self.machine.as_ref().ok_or_else(|| invalid("This machine is not configured to download software releases."))?;
         let stop = self.stop.lock().unwrap().clone();
         let downloads = self.paths.update("downloads");
         match distribution {
+            "cozy" if ::api::prerelease::dev(&choice.version) => super::rc_autoupdate::candidate(&choice.version, &downloads, machine, &stop)
+                .map_err(|e| io::Error::other(Coded { code: e.code, message: e.message })),
             "cozy" => super::release::cozy(&choice.version, &downloads, machine, &stop),
             other => Err(invalid(&format!("`{other}` has no release download: stage its file instead"))),
         }
@@ -2282,6 +2279,7 @@ mod tests {
             binary: None,
             source: None,
             strassen: None,
+            by_hand: false,
             notes: vec![],
         }
     }

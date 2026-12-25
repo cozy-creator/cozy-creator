@@ -237,6 +237,7 @@ impl Machines {
         let platform = m.status.as_ref().map(|s| s.node.platform.clone()).unwrap_or_default();
         let hub_target = if flagless { " (Hub)" } else { "" };
         let (mut payload, mut inputs, mut staged, mut named) = (serde_json::Map::new(), vec![], vec![], vec![]);
+        let mut fetched = false;
         if asked.iter().any(|(_, c)| matches!(c, Component::Source(_))) {
             m.require_remote_build()?;
             if !self.dev {
@@ -288,6 +289,7 @@ impl Machines {
                     // It fetches the build itself, over its own line (cr-571).
                     if m.status.as_ref().is_some_and(|status| crate::rc::fetches(&status.node)) {
                         payload.insert(member.into(), build.version.into());
+                        fetched = true;
                         continue;
                     }
                     (crate::rc::held_cozy(&sums.rc, &build, &url).await?, "RC")
@@ -339,6 +341,10 @@ impl Machines {
             payload.insert("mode".into(), mode.name().into());
         }
         let target = named.join(", ");
+        // Said to the machine as well, whose own start would move it on. A file says it by itself.
+        if fetched && crate::rc::hold_of(key, &target, flagless).is_some_and(|hold| hold.is_some()) {
+            payload.insert("by_hand".into(), true.into());
+        }
         if crate::rc::calcifers(key) && self.held_by_hand(&m.name).is_some() {
             return Err(Error::new(Kind::Conflict, "machine_held", format!("{} was held by hand meanwhile; it stays as it is", m.name)));
         }
