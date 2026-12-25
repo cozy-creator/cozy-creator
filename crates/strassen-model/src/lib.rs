@@ -119,11 +119,8 @@ pub use crate::prepare::{
     plan_image_dit_geometry, resolve_prepared_or, resolved_ref_digests, stage_image_references,
 };
 pub use crate::step_checkpoint::{
-    FlowOutpaintHost, STEP_CHECKPOINT_FORMAT_VERSION, STEP_CHECKPOINT_MAGIC,
-    StepCheckpointReader, StepCheckpointTensorMeta, StepCheckpointWriter, TensorDtypeCheck,
-    checked_grid_area, expect_exact_tensor, expect_flow_outpaint_host, expect_seq_tensor,
-    expect_tensor, expect_tensor_shape_and_float, validate_outpaint_artifacts,
-    validate_ref_grids_tokens,
+    FlowOutpaintHost, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
+    checked_grid_area, expect_flow_outpaint_host, validate_ref_grids_tokens,
 };
 pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,

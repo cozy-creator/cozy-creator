@@ -1303,9 +1303,9 @@ mod tests {
                         out_mask: Option<&[u8]>,
                         src: Option<&SourceImage>| {
             let mut w = StepCheckpointWriter::new(QWEN2_CHECKPOINT_KIND, next_step, total_steps, meta);
-            w.push_host_tensor("latent", lat).unwrap();
-            w.push_host_tensor("prompt_embeds", pe).unwrap();
-            w.push_opt_host_tensor("ref_latents", refs).unwrap();
+            w.push_host_tensor("latent", lat.clone()).unwrap();
+            w.push_host_tensor("prompt_embeds", pe.clone()).unwrap();
+            w.push_opt_host_tensor("ref_latents", refs.cloned()).unwrap();
             w.push_opt_bool_mask("image_pad_mask", pad_mask).unwrap();
             w.push_outpaint_artifacts(out_mask, src).unwrap();
             w.finish().unwrap()
@@ -1569,7 +1569,7 @@ mod tests {
                             )?;
                             assert_eq!(ck.meta.turbo, turbo);
                             let pe_ht = ck.take_host_tensor("prompt_embeds", &[1, 3, ctx_c], TensorDtypeCheck::AnyFloat)?;
-                            let rl_ht = ck.take_opt_host_tensor("ref_latents", &[1, 4, in_c], TensorDtypeCheck::AnyFloat)?;
+                            let rl_ht = ck.take_host_tensor("ref_latents", &[1, 4, in_c], TensorDtypeCheck::AnyFloat)?;
                             let lat_ht = ck.take_host_tensor("latent", &[1, 4, in_c], TensorDtypeCheck::Exact(DType::F32))?;
                             let mask = ck.take_bool_mask("image_pad_mask", 3)?;
                             let ns = ck.next_step;
@@ -1577,10 +1577,7 @@ mod tests {
                             (
                                 ns,
                                 req.import(pe_ht).await?,
-                                match rl_ht {
-                                    Some(r) => Some(req.import(r).await?),
-                                    None => None,
-                                },
+                                Some(req.import(rl_ht).await?),
                                 req.import(lat_ht).await?,
                                 meta.ref_grids,
                                 mask,

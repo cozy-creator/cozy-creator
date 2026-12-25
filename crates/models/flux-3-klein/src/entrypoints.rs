@@ -298,8 +298,9 @@ fn decode_klein_resume_checkpoint(
     let ref_latents = (total_ref_tokens > 0)
         .then(|| ckpt.take_host_tensor("ref_latents", &[total_ref_tokens, cfg.in_channels], TensorDtypeCheck::AnyFloat))
         .transpose()?;
-    let latent_blend = ckpt.take_flow_outpaint_host(img_tokens, cfg.in_channels, !layout.upscale)?;
-    let (outpaint_mask, edit_source) = ckpt.take_outpaint_artifacts(layout.width, layout.height, !layout.upscale)?;
+    let allow_outpaint = !layout.upscale && !layout.references.is_empty() && layout.edit_frame.is_some();
+    let latent_blend = ckpt.take_flow_outpaint_host(img_tokens, cfg.in_channels, allow_outpaint)?;
+    let (outpaint_mask, edit_source) = ckpt.take_outpaint_artifacts(layout.width, layout.height, allow_outpaint)?;
     let next_step = ckpt.next_step;
     let meta = ckpt.finish()?;
     Ok(KleinResumeState { next_step, meta, latent, pos_embeds, neg_embeds, ref_latents, latent_blend, outpaint_mask, edit_source })
@@ -687,13 +688,13 @@ async fn run_klein_entrypoint<'r>(
     let rgba_full = decoded_host_tensor_to_rgba8(
         &rgb_host, vae_cfg.out_channels, layout.width, layout.height, "flux3_klein::decode",
     )?;
-    let rgba_full = if layout.upscale {
-        rgba_full
-    } else {
+    let rgba_full = if !layout.upscale && !layout.references.is_empty() && layout.edit_frame.is_some() {
         preserve_outpaint_rgba8(
             rgba_full, layout.width, layout.height, outpaint_mask.as_deref(),
             raw_edit_source.as_ref(), "flux3_klein::edit_preserve",
         )?
+    } else {
+        rgba_full
     };
     req.set_output_meta("steps", serde_json::json!(layout.steps));
     req.set_output_meta("guidance", serde_json::json!(layout.guidance_scale));
@@ -1678,8 +1679,8 @@ mod tests {
                 has_start_latent: false,
             },
         );
-        w_t2i.push_host_tensor("latent", &latent).unwrap();
-        w_t2i.push_host_tensor("pos_embeds", &pos).unwrap();
+        w_t2i.push_host_tensor("latent", latent.clone()).unwrap();
+        w_t2i.push_host_tensor("pos_embeds", pos.clone()).unwrap();
         let raw_t2i = w_t2i.finish().unwrap();
 
         let t2i_layout = make_layout(42, 1.0, false);
@@ -1721,19 +1722,42 @@ mod tests {
                 has_start_latent: true,
             },
         );
-        w_full.push_host_tensor("latent", &latent).unwrap();
-        w_full.push_host_tensor("pos_embeds", &pos).unwrap();
-        w_full.push_host_tensor("neg_embeds", &neg).unwrap();
-        w_full.push_host_tensor("ref_latents", &refs).unwrap();
+        w_full.push_host_tensor("latent", latent.clone()).unwrap();
+        w_full.push_host_tensor("pos_embeds", pos.clone()).unwrap();
+        w_full.push_host_tensor("neg_embeds", neg.clone()).unwrap();
+        w_full.push_host_tensor("ref_latents", refs.clone()).unwrap();
         w_full
-            .push_flow_outpaint_host(Some(&(z0.clone(), eps0.clone(), kw.clone())))
+            .push_flow_outpaint_host(Some((z0.clone(), eps0.clone(), kw.clone())))
             .unwrap();
         w_full
             .push_outpaint_artifacts(Some(&mask), Some(&edit_src))
             .unwrap();
         let raw_full = w_full.finish().unwrap();
 
-        let cfg_layout = make_layout(99, 4.0, false);
+        let mut cfg_layout = package()
+            .prepare_invocation(
+                "generate",
+                json!({
+                    "prompt": {
+                        "text": "extend <r0> with <r1>",
+                        "references": { "r0": "img0", "r1": "img1" }
+                    },
+                    "width": 64,
+                    "height": 64,
+                    "seed": 99,
+                    "guidance": 4.0,
+                    "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
+                }),
+                &PrepareMeta::default(),
+                None,
+            )
+            .unwrap()
+            .prepared_state::<KleinResolvedLayout>()
+            .unwrap()
+            .as_ref()
+            .clone();
+        cfg_layout.width = 2;
+        cfg_layout.height = 2;
         let dec_full = decode_klein_resume_checkpoint(
             &raw_full, &cfg_layout, &tiny_cfg, 2, 1, true, 2, 20,
         )
@@ -1771,7 +1795,22 @@ mod tests {
             decode_klein_resume_checkpoint(&raw_t2i, &t2i_layout, &tiny_cfg, 2, 1, false, 0, 12)
                 .is_err()
         );
-        let upscale_layout = make_layout(99, 4.0, true);
+        // Plain T2I (no refs/edit_frame), multi-ref without edit_frame, and upscale must all reject outpaint artifacts.
+        let plain_no_edit_layout = make_layout(99, 4.0, false);
+        assert!(
+            decode_klein_resume_checkpoint(&raw_full, &plain_no_edit_layout, &tiny_cfg, 2, 1, true, 2, 20)
+                .is_err(),
+            "plain T2I request must reject outpaint/latent_blend artifacts in checkpoint"
+        );
+        let mut refs_no_edit_frame = cfg_layout.clone();
+        refs_no_edit_frame.edit_frame = None;
+        assert!(
+            decode_klein_resume_checkpoint(&raw_full, &refs_no_edit_frame, &tiny_cfg, 2, 1, true, 2, 20)
+                .is_err(),
+            "multi-ref request without edit_frame must reject outpaint/latent_blend artifacts in checkpoint"
+        );
+        let mut upscale_layout = cfg_layout.clone();
+        upscale_layout.upscale = true;
         assert!(
             decode_klein_resume_checkpoint(&raw_full, &upscale_layout, &tiny_cfg, 2, 1, true, 2, 20)
                 .is_err(),

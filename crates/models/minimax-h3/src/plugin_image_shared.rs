@@ -22,10 +22,11 @@ use strassen_media::edit_preserve::{
 use strassen_model::diffusion::{
     apply_flow_outpaint_velocity, attach_flow_outpaint_tables, prepare_flow_outpaint_from_host,
 };
+use strassen_model::step_checkpoint::expect_tensor;
 use strassen_model::{
     FlowOutpaintHost, ResolvedImageRef, StepCheckpointReader, StepCheckpointWriter,
-    TensorDtypeCheck, checked_grid_area, expect_exact_tensor, expect_flow_outpaint_host,
-    reference_conditioned_seed, validate_ref_grids_tokens,
+    TensorDtypeCheck, checked_grid_area, expect_flow_outpaint_host, reference_conditioned_seed,
+    validate_ref_grids_tokens,
 };
 
 use crate::image_h3::unpatchify_h3_image_rows;
@@ -251,7 +252,7 @@ pub(crate) struct H3ImagePausedState {
 
 fn build_h3_image_checkpoint_writer(
     kind: H3ImageCheckpointKind,
-    paused: &H3ImagePausedState,
+    paused: H3ImagePausedState,
     meta: H3ImageResumeMeta,
     outpaint_mask: Option<&[u8]>,
     edit_source: Option<&SourceImage>,
@@ -262,10 +263,10 @@ fn build_h3_image_checkpoint_writer(
         paused.total_steps,
         meta,
     );
-    w.push_host_tensor("state", &paused.state)?;
-    w.push_host_tensor("refined_text", &paused.refined_text)?;
-    w.push_opt_host_tensor("cond_rows", paused.cond_rows.as_ref())?;
-    w.push_flow_outpaint_host(paused.latent_blend.as_ref())?;
+    w.push_host_tensor("state", paused.state)?;
+    w.push_host_tensor("refined_text", paused.refined_text)?;
+    w.push_opt_host_tensor("cond_rows", paused.cond_rows)?;
+    w.push_flow_outpaint_host(paused.latent_blend)?;
     w.push_outpaint_artifacts(outpaint_mask, edit_source)?;
     Ok(w)
 }
@@ -278,7 +279,7 @@ pub(crate) fn finish_h3_image_paused(
     outpaint_mask: Option<&[u8]>,
     edit_source: Option<&SourceImage>,
 ) -> AuthorResult<Infallible> {
-    build_h3_image_checkpoint_writer(kind, &paused, meta, outpaint_mask, edit_source)?
+    build_h3_image_checkpoint_writer(kind, paused, meta, outpaint_mask, edit_source)?
         .finish_paused(req)
 }
 
@@ -665,10 +666,10 @@ pub(crate) async fn sample_h3_image_dit<'r>(
                     vec![v_elems + audio_rows * audio_dim]
                 }
             };
-            expect_exact_tensor(&state, &expected_state, DType::F32, op, "state")?;
+            expect_tensor(&state, &expected_state, TensorDtypeCheck::Exact(DType::F32), op, "state")?;
             let cond_dev = match (params.cond_len > 0, cond_rows) {
                 (true, Some(ht)) => {
-                    expect_exact_tensor(&ht, &[params.cond_len, patch_dim], DType::F32, op, "cond_rows")?;
+                    expect_tensor(&ht, &[params.cond_len, patch_dim], TensorDtypeCheck::Exact(DType::F32), op, "cond_rows")?;
                     Some(req.import(ht).await?)
                 }
                 (false, None) => None,
@@ -1055,7 +1056,7 @@ mod tests {
 
         let raw_h3 = build_h3_image_checkpoint_writer(
             H3ImageCheckpointKind::MinimaxH3Image,
-            &H3ImagePausedState {
+            H3ImagePausedState {
                 next_step: 2,
                 total_steps: 6,
                 state: state.clone(),
@@ -1116,7 +1117,7 @@ mod tests {
         };
         let raw_ph3 = build_h3_image_checkpoint_writer(
             H3ImageCheckpointKind::PH3Image,
-            &H3ImagePausedState {
+            H3ImagePausedState {
                 next_step: 3,
                 total_steps: 6,
                 state: coupled.clone(),
@@ -1149,7 +1150,7 @@ mod tests {
         let pack_h3 = |meta: H3ImageResumeMeta, txt: &HostTensor| {
             build_h3_image_checkpoint_writer(
                 H3ImageCheckpointKind::MinimaxH3Image,
-                &H3ImagePausedState {
+                H3ImagePausedState {
                     next_step: 2,
                     total_steps: 6,
                     state: state.clone(),
@@ -1346,7 +1347,7 @@ mod tests {
                             )?;
                             let rt_ht = ck.take_host_tensor("refined_text", &[1, h], TensorDtypeCheck::AnyFloat)?;
                             let st_ht = ck.take_host_tensor("state", &[2, p_dim], TensorDtypeCheck::Exact(DType::F32))?;
-                            let cr_ht = ck.take_opt_host_tensor("cond_rows", &[1, p_dim], TensorDtypeCheck::Exact(DType::F32))?;
+                            let cr_ht = Some(ck.take_host_tensor("cond_rows", &[1, p_dim], TensorDtypeCheck::Exact(DType::F32))?);
                             let lb_ht = ck.take_flow_outpaint_host(2, p_dim, true)?;
                             let ns = ck.next_step;
                             let _ = ck.finish()?;
