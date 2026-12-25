@@ -208,6 +208,8 @@ The [Klein package](../crates/cozy-model-catalog/src/packages/flux_3_klein.rs) i
 
 [`RunCtx`](../crates/strassen-model/src/ctx.rs) carries what the host supplies to a run: weights (`WeightSlots`), text encoding (`TextEncoderService`), progress (`RunProgressSink`), VRAM relief (`VramReliever`) and the multi-GPU group (`UlyssesContext`).
 
+A weightless entrypoint can stage an image with `hints.stage_image` during resolved preparation. A successful child hands back image handles and Engine grants. The parent can pass a handle's `staged_ref()` to a sibling by digest, open verified PNG or lossless WebP bytes, or return a typed record with named top-level image fields and ordinary metadata. A path in result JSON never authorizes a read. Inline bytes and mapped slabs remain shared, while spilled files are read on demand.
+
 ### 2.3 `strassen::toolkit` & CUDA graph replay
 
 [`crates/strassen/src/toolkit/`](../crates/strassen/src/toolkit/) holds shared diffusion math and noise:

@@ -5015,7 +5015,11 @@ impl<'r> Request<'r> {
         let cancel_token = h.cancel_token();
         let wait_permit = h.child_wait_permit();
         let dispatcher = h.child_dispatcher();
-        spawn_via_dispatcher(call_index, op, args, &cancel_token, dispatcher, wait_permit)
+        let child = spawn_via_dispatcher(call_index, op, args, &cancel_token, dispatcher, wait_permit);
+        match h.artifact_store() {
+            Ok(store) => child.attach_artifacts(&store),
+            Err(_) => child,
+        }
     }
 }
 
