@@ -203,6 +203,8 @@ struct Ours {
     /// so now.
     keeps: bool,
     kept: bool,
+    /// Of a database: whether this connection took that lock, and wrote nothing to the log since.
+    begins: bool,
     /// Of a database: whether its log's commits are flushed elsewhere (`flushed_by`).
     flushed: bool,
 }
@@ -271,6 +273,7 @@ unsafe extern "C" fn open_file(
                 copies: Copies::Not,
                 keeps: false,
                 kept: false,
+                begins: false,
                 flushed: false,
             });
             (*file).pMethods = &raw const (*ours(file)).methods;
@@ -375,6 +378,7 @@ unsafe extern "C" fn lock(
     // SAFETY: SQLite's own call, on its own method, which is there (`open_file`).
     unsafe {
         if first == WRITES && flags & ffi::SQLITE_SHM_EXCLUSIVE != 0 {
+            (*ours(file)).begins = flags & ffi::SQLITE_SHM_LOCK != 0;
             if flags & ffi::SQLITE_SHM_UNLOCK != 0 && (*ours(file)).keeps {
                 (*ours(file)).kept = true;
                 return ffi::SQLITE_OK;
@@ -629,7 +633,9 @@ unsafe extern "C" fn write(
     unsafe {
         let log = ours(file);
         let shared = (*log).shared.clone().expect("a log");
-        if shared.writes(at as u64, index((*log).database)).is_err() {
+        let database = (*log).database;
+        let begins = std::mem::take(&mut (*ours(database)).begins);
+        if shared.writes(at as u64, index(database), begins).is_err() {
             return ffi::SQLITE_IOERR_WRITE;
         }
         // Not where the last one ended: the log has begun anew, and may have been cut short in between.

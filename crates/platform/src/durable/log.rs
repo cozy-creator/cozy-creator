@@ -211,8 +211,9 @@ impl Log {
         Ok(state.file.clone().expect("opened"))
     }
 
-    /// SQLite is about to write at `at`, and has its lock on writing. An error if the save isn't taken.
-    pub(super) fn writes(&self, at: u64, index: Option<Index>) -> io::Result<()> {
+    /// SQLite is about to write at `at`, and has its lock on writing. An error if the save isn't taken. Only as one `begins` nothing behind
+    /// the last counts: later SQLite may write to what it wrote of it once more.
+    pub(super) fn writes(&self, at: u64, index: Option<Index>, begins: bool) -> io::Result<()> {
         let mut state = held(&self.state);
         self.file(&mut state)?;
         let Some(index) = index.filter(|index| index.pages > 0 && at > 0) else {
@@ -225,7 +226,7 @@ impl Log {
         if index.salts != state.salts {
             state.begin(index.page, index.salts);
         }
-        if at == index.end() {
+        if begins && at == index.end() {
             if !state.wrote(&index) {
                 state.others = at;
             }
