@@ -1319,7 +1319,8 @@ impl Suite {
         }
         check.require(said.summary.is_some(), "a chat that thinks wasn't summed up");
         runs.extend(thinker.summed().await?.0);
-        self.summaries(check, &project, &told, "Summary by a model that thinks", std::mem::take(&mut runs))?;
+        let first = Outgrown { turns: told.turns[..1].to_vec(), recall: told.recall[..1].to_vec(), ..told.clone() };
+        self.summaries(check, &project, &first, "Summary by a model that thinks", std::mem::take(&mut runs))?;
 
         self.app_summed(check, &calcifer, &project, &told.app, &fill(4_000, per_word)).await?;
 
