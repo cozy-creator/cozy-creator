@@ -29,6 +29,7 @@ pub mod native_llm;
 pub mod prepare;
 pub mod step_checkpoint;
 pub mod text_encoder;
+pub mod tiled_vae;
 pub mod weights;
 
 pub use crate::adapters::{
@@ -126,6 +127,13 @@ pub use crate::step_checkpoint::{
 pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,
     TextEncodeRgbImage, TextEncodeVideoClip, TextEncoderService, encode_text_bf16,
+};
+pub use crate::tiled_vae::{
+    DEFAULT_GATHER_EPHEMERA_HEADROOM_BYTES, DEFAULT_RETAIN_EPHEMERA_HEADROOM_BYTES,
+    SliceFinish, SliceFrameLayout, SpatialBlendMode, TILED_VAE_GATHER_CHUNK_BYTES,
+    TemporalWindowPlan, TemporalWindowSlice, TiledVaeOomPolicy, TiledVaePlan,
+    WindowSliceAssembler, decode_spatial_tiled_with_oom_retry, decode_tiled_distributed,
+    feather_1d, probe_and_prepare_vram, should_release_ephemera_for_vram, stitch_host_tiles,
 };
 /// Host resource key carrying the current attempt's spool directory (`PathBuf`) for weightless
 /// composable packages that stage derived inputs (`ChildCall.saved`) for child calls (`cl-1496`).

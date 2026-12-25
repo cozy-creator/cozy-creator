@@ -64,27 +64,6 @@ pub const H3_VIDEO_LATENTS_STD: [f32; 24] = [
     2.281_681_3, 2.612_784_4,
 ];
 
-/// Spatial tiling plan for the MiniMax-H3 ViT decoder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum H3SpatialDecodePlan {
-    /// Valid ONLY when `pix_h <= cfg.tile_size && pix_w <= cfg.tile_size` (`<= 256 × 256`).
-    Untiled,
-    /// Canonical `256 × 256` spatial tiling with linear ramp stitching (`min_overlap = 64`).
-    Tiled { tile_size: usize, min_overlap: usize },
-}
-
-impl H3SpatialDecodePlan {
-    #[inline]
-    pub const fn canonical() -> Self {
-        Self::Tiled { tile_size: TILE_SIZE, min_overlap: MIN_OVERLAP }
-    }
-
-    #[inline]
-    pub const fn is_tiled(self) -> bool {
-        matches!(self, Self::Tiled { .. })
-    }
-}
-
 pub fn split_tiles(length: usize, align: usize) -> Result<AxisTilePlan> {
     split_tiles_with(length, TILE_SIZE, MIN_OVERLAP, align)
 }
