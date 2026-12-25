@@ -40,7 +40,7 @@ use crate::exec::kernels::{
     ExecTarget, KernelChoice, PlanError, resolve_workspaces, select_kernels_for_graph,
 };
 use crate::exec::schedule_opt::{
-    ScheduleAnalysis, ScheduleOptPlan, SegmentOptEntry, full_resident_decode_scratch, plan_analyzed_range,
+    ScheduleAnalysis, ScheduleOptPlan, SegmentOptEntry, full_resident_decode_scratch, late_reads, plan_analyzed_range,
     required_quant_act_scratch_bytes,
 };
 use crate::exec::ulysses::{UlyssesGraphPlan, plan_graph_ulysses};
@@ -166,21 +166,30 @@ pub fn allocate_arena_with_base(
     base_va: u64,
     align_bytes: u64,
 ) -> Result<ArenaLayout, PlanError> {
-    let mut value_byte_lens = BTreeMap::new();
-    for val in &graph.values {
-        let len = val
-            .desc
-            .byte_len()
-            .map_err(|e| PlanError::InvalidGraph(e.to_string()))?;
-        value_byte_lens.insert(val.id, len);
-    }
-    allocate_arena_from_byte_lens(graph, choices, &value_byte_lens, base_va, align_bytes)
+    let lens = value_byte_lens(graph)?;
+    allocate_arena_from_byte_lens(graph, choices, &lens, &late_reads(graph), base_va, align_bytes)
+}
+
+/// The arena as it would be if every value were done with when the graph is done with it: what
+/// tests of merged steps compare with.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn allocate_arena_without_late_reads(graph: &OpGraph, choices: &[KernelChoice]) -> Result<ArenaLayout, PlanError> {
+    allocate_arena_from_byte_lens(graph, choices, &value_byte_lens(graph)?, &[], 0, DEFAULT_TENSOR_ALIGN_BYTES)
+}
+
+fn value_byte_lens(graph: &OpGraph) -> Result<BTreeMap<ValId, u64>, PlanError> {
+    graph
+        .values
+        .iter()
+        .map(|val| Ok((val.id, val.desc.byte_len().map_err(|e| PlanError::InvalidGraph(e.to_string()))?)))
+        .collect()
 }
 
 fn allocate_arena_from_byte_lens(
     graph: &OpGraph,
     choices: &[KernelChoice],
     value_byte_lens: &BTreeMap<ValId, u64>,
+    late_reads: &[(ValId, usize)],
     base_va: u64,
     align_bytes: u64,
 ) -> Result<ArenaLayout, PlanError> {
@@ -255,6 +264,13 @@ fn allocate_arena_from_byte_lens(
                         root_iv.1 = root_iv.1.max(out_end);
                     }
                 }
+            }
+        }
+        // Merged steps read some values later than the graph does; the arena keeps those until then.
+        for &(val, until) in late_reads {
+            let root = resolve_alias_root(val, &alias_of);
+            if let Some(iv) = intervals.get_mut(&root) {
+                iv.1 = iv.1.max(until);
             }
         }
         // Pass 2: Last-use in-place `QkNormRope` aliases (safe iff root and all its Reshape views
@@ -335,74 +351,6 @@ fn allocate_arena_from_byte_lens(
                     if let Some(iv) = intervals.get_mut(&root) {
                         iv.1 = iv.1.max(end);
                     }
-                }
-            }
-        }
-        // Preserve `h` (`[rows, 2*ff]`) liveness through `mlp_out` for Pass A fused SwiGLU
-        // (`Linear(Int8, 2*ff) -> Slice(0..ff) + Slice(ff..2*ff) -> SiluMul -> Linear(Int8, ff)`)
-        // so decreasing-size interval packing never aliases `mlp_out`'s output onto `h`.
-        let mut val_producer_idx: std::collections::BTreeMap<ValId, usize> =
-            std::collections::BTreeMap::new();
-        for (idx, node) in graph.nodes.iter().enumerate() {
-            for &out in &node.outputs {
-                val_producer_idx.insert(out, idx);
-            }
-        }
-        for (idx, node) in graph.nodes.iter().enumerate() {
-            let OpKind::Linear {
-                in_features: ff,
-                weight: w_out,
-                ..
-            } = &node.op
-            else {
-                continue;
-            };
-            let ff = *ff;
-            if ff == 0
-                || !ff.is_multiple_of(256)
-                || ff > 32_768
-                || w_out.encoding != crate::exec::graph::WeightEncoding::Int8
-            {
-                continue;
-            }
-            let Some(&act_val) = node.inputs.first() else {
-                continue;
-            };
-            let Some(&silu_idx) = val_producer_idx.get(&act_val) else {
-                continue;
-            };
-            let silu_node = &graph.nodes[silu_idx];
-            if !matches!(silu_node.op, OpKind::SiluMul) || silu_node.inputs.len() != 2 {
-                continue;
-            }
-            let (Some(&s0_idx), Some(&s1_idx)) = (
-                val_producer_idx.get(&silu_node.inputs[0]),
-                val_producer_idx.get(&silu_node.inputs[1]),
-            ) else {
-                continue;
-            };
-            let (n0, n1) = (&graph.nodes[s0_idx], &graph.nodes[s1_idx]);
-            if let (
-                OpKind::Slice {
-                    axis: 1,
-                    start: 0,
-                    len: l0,
-                },
-                OpKind::Slice {
-                    axis: 1,
-                    start: s1,
-                    len: l1,
-                },
-            ) = (&n0.op, &n1.op)
-                && *l0 == ff
-                && *s1 == ff
-                && *l1 == ff
-                && n0.inputs.first() == n1.inputs.first()
-                && let Some(&h_val) = n0.inputs.first()
-            {
-                let root = resolve_alias_root(h_val, &alias_of);
-                if let Some(iv) = intervals.get_mut(&root) {
-                    iv.1 = iv.1.max(idx);
                 }
             }
         }
@@ -1056,6 +1004,7 @@ fn allocate_tiled_arena(
         graph,
         &tiled_choices,
         &tiled_byte_lens,
+        &late_reads(graph),
         untiled_arena.base_va,
         untiled_arena.align_bytes,
     )?;
