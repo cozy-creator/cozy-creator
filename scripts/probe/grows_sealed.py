@@ -16,6 +16,7 @@ class Own:
 class Sealed(Project):
     """An encrypted one: its log is looked at in the open view."""
     def __init__(s, h, name): super().__init__(h, name); s.real = s.dir; s.seen = s.view(); check(f"{name}: it's open", s.seen is not None)
+        s.page = CHROME.new_page(); s.page.goto(s.cozy("open", "--json").json()["url"]); s.page.wait_for_timeout(3000)
 def note(p, name, size):
     o = subprocess.run([p.h.binary, "apply", "-f", "-"], cwd=p.dir, env=p.h.env(), input=f'{name}:\n  kind: text\n  text: "{name} {"x" * size}"\n', text=True, capture_output=True, timeout=90); return o.returncode, (o.stdout + o.stderr)[-400:]
 def index(p):
@@ -25,6 +26,8 @@ def index(p):
     return struct.unpack_from("<I", b, 16)[0], struct.unpack_from("<I", b, 96)[0]
 def log(p): f = getattr(p, "seen", p.dir) / "project.db-wal"; return f.stat().st_size / 1e6 if f.exists() else 0
 most = {}
+from playwright.sync_api import sync_playwright
+CHROME = sync_playwright().start().chromium.launch()
 for h in HOMES.values(): h.start()
 for how, burst, pause in (("one after the other", 10, 0), ("bursts of three", 3, .3)):
     PS = {side: Sealed(h, f"{side}-{how}".replace(" ", "-")) for side, h in HOMES.items()}; began = time.time(); sizes = {side: [] for side in PS}; took = {side: [] for side in PS}; begun = {side: [] for side in PS}; n = 0
@@ -38,6 +41,7 @@ for how, burst, pause in (("one after the other", 10, 0), ("bursts of three", 3,
         time.sleep(pause)
         for side, p in PS.items(): sizes[side].append(log(p))
         if n % 25 == 0: say(f"{how}, {n * burst} edits:", *[f"{side} log {log(p):.1f} MB, pages and copied {index(p)}, database {(getattr(p, 'seen', p.dir) / 'project.db').stat().st_size / 1e6:.1f} MB;" for side, p in PS.items()])
+    for p in PS.values(): p.page.close()
     for side in PS: most[how, side] = max(sizes[side]); t = sorted(took[side]); say(f"{how}, {side}: an edit takes {t[len(t) // 2]:.1f} ms at the median, {t[len(t) * 9 // 10]:.1f} at the 90th percentile, {t[len(t) * 99 // 100]:.1f} at the 99th, the longest {', '.join(f'{x:.0f}' for x in t[-6:])}")
     for side in PS: b = sorted(begun[side]); say(f"  {side}: the log began anew in {len(b)} edits, which took {b[len(b) // 2] if b else 0:.0f} ms at the median, the longest {', '.join(f'{x:.0f}' for x in b[-5:])}")
     say(f"{how}: {n * burst} edits each; the log at most:", {side: f"{max(s):.1f} MB" for side, s in sizes.items()})
