@@ -2759,7 +2759,7 @@ mod tests {
                 serde_json::to_vec(&marker).unwrap(),
             )
             .unwrap();
-            crate::private_io::admit(&descriptor, &token, &actor_str).unwrap();
+            crate::private_io::register(&descriptor, &token, &actor_str).unwrap();
             descriptor
         };
 

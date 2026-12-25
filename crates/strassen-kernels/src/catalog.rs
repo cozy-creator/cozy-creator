@@ -19,7 +19,7 @@
 //!   neighborhood attention (`shims/comfy_kitchen.cu`).
 //! - Norms, modulation, RoPE, residuals, activations, sampling, and LoRA baking
 //!   (`csrc/custom/{norm,adaln,rope,residual,activation,sampling,qkv_norm_rope_quantize,residual_rms_norm_adaln_quantize,lora_bake}.cu`).
-//! - 1D/2D/3D Conv & VAE ops (`csrc/custom/{conv1d,conv2d,conv3d,conv3d_int8_mma,resample,elementwise,layout,dat2}.cu`).
+//! - 1D/2D/3D Conv & VAE ops (`csrc/custom/{conv1d,conv2d,conv3d,conv3d_int8_mma,resample,elementwise,layout}.cu`).
 
 use std::path::{Path, PathBuf};
 
@@ -1141,7 +1141,7 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
         lanes: &[QuantLane::Int8ConvRot],
         estimated_fatbin_mib: 38,
         estimated_per_sm_mib: 12,
-        notes: "Hopper WGMMA & B200 tcgen05 TMA int8.convrot GEMM with GDC launch overlap (not Sm103)",
+        notes: "Hopper WGMMA & B200 tcgen05 TMA int8.convrot GEMM, launch overlap on Hopper only (not Sm103)",
     },
     KernelDescriptor {
         id: "gemm_fp8_tma",

@@ -421,9 +421,9 @@ __device__ __forceinline__ void apply_multitile_prologue(
     }
 }
 
-// The TMA GEMMs (wgmma, tcgen05, block-scaled mma.sync's fp8) launch as programmatic dependents
+// The TMA GEMMs of sm_90 and sm_120 (wgmma, mma.sync's fp8) launch as programmatic dependents
 // of this kernel: they start their prologue as soon as every block here has begun, and wait
-// for this grid before reading. Before any other kernel the signal does nothing.
+// for this grid before reading. Those of sm_100 (tcgen05) start when it has ended (`launch_product.cuh`).
 
 // Single-pass kernel for K <= 16384 (<= 16 tiles, <= 512 threads -> 128 regs/thread budget, 0B spills).
 // blockDim (32 * tiles, rows): each warp holds one tile of its row in registers across the

@@ -255,6 +255,57 @@ async fn a_project_moved_while_it_runs_is_put_back() {
     off(&api).await;
 }
 
+const KILLED: &str = "COZY_KILLED_CALCIFER_FIXTURE";
+
+/// `a_run_waits_for_a_project_held_as_it_opens`, up to the kill: its machine has had something of the project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_killed_calcifer_fixture() {
+    let Some(at) = std::env::var_os(KILLED).map(PathBuf::from) else { return };
+    let api = computer(&at);
+    working(&api, &platform::durable::canonical(&at.join("film")).unwrap()).await.unwrap();
+    std::process::exit(0);
+}
+
+/// A kill left a run of a project on its machine, and another program is writing to the project's records as the next machine opens them: a
+/// run of the project waits and says why, and goes on once that program is done (cl-1518).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_waits_for_a_project_held_as_it_opens() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "held-opening");
+    let done = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "project::copied_tests::a_killed_calcifer_fixture", "--nocapture"]).env(KILLED, temp.path()).env("HOME", temp.path()).output().unwrap();
+    assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+    let marker: Value = serde_json::from_slice(&std::fs::read(root.join(::api::machine::LOCAL_PRIVATE_MARKER)).unwrap()).unwrap();
+    let left = json!({"local_private": marker["storage"]}).to_string();
+    let runs = temp.path().join("engine/var/lib/cozy/engine/execution/executions.sqlite3");
+    let runs = rusqlite::Connection::open_with_flags(runs, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    runs.execute("INSERT INTO executions(idempotency_key,invocation,record,state,updated_ms) VALUES ('left',?1,'{}','running',0)", [left]).unwrap();
+    let other = rusqlite::Connection::open(root.join(".vault-machine/objects.sqlite3")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let api = computer(temp.path());
+    let open = api.projects.open(&api, &root).unwrap();
+    let id = asked(&api, &root).await;
+    api.calcifer.attach_project(&RunOwner::of(&open, &api.calcifer).store().unwrap()).unwrap();
+    let waits = || crate::lock(&api.calcifer.live).get(&id).and_then(|live| live.waiting.clone());
+    let until = async |there: &dyn Fn() -> bool| {
+        let began = Instant::now();
+        while !there() {
+            assert!(began.elapsed().as_secs() < 30, "{:?}, it waits for {:?}", stands(&api, &root, &id), waits());
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    until(&|| waits().is_some_and(|why| why.contains("objects.sqlite3 is open in another program"))).await;
+    assert_eq!(stands(&api, &root, &id), (crate::store::State::Queued, None));
+    // How the run that was left ends is the engine's to test.
+    runs.execute("DELETE FROM executions WHERE idempotency_key='left'", []).unwrap();
+    other.execute_batch("ROLLBACK").unwrap();
+    until(&|| stands(&api, &root, &id).0 == crate::store::State::Settled).await;
+    // Its machine had it: it names no package.
+    assert_eq!(stands(&api, &root, &id).1.as_deref(), Some("invalid_source"));
+    off(&api).await;
+}
+
 /// Moved while its board renders, it's refused in its new place, and asking for it by its id, code or name doesn't say to open it there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_project_moved_while_it_renders_says_how_to_open_it() {

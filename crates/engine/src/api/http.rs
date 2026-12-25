@@ -171,30 +171,10 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
         Ok::<_, Error>((descriptor, token, actor_id(caller.actor)))
     })();
     let (descriptor, token, actor) = match proof { Ok(value) => value, Err(error) => return Refusal::from(error).into_response() };
-    let selected = async {
-        let checked = descriptor.clone();
-        let fresh = tokio::task::spawn_blocking(move || crate::private_io::admit(&checked, &token, &actor)).await
-            .map_err(|_| Error::internal("private_storage_stopped", "private workspace verification stopped"))?
-            .map_err(|_| Error::forbidden("private_storage_proof", "the private workspace is locked or its proof is invalid"))?;
-        if fresh {
-            let runs = m.runs.clone();
-            let scope = descriptor.clone();
-            let vault_scope = crate::sealed_vault::current_scope();
-            tokio::task::spawn_blocking(move || crate::sealed_vault::within_optional_scope(vault_scope.clone(), || crate::private_io::within(Some(scope.clone()), || {
-                runs.service.engine.reconcile()?;
-                if let Some(pool) = runs.service.pool() {
-                    let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(
-                        &runs.service.engine,
-                        vault_scope.as_deref(),
-                    );
-                }
-                crate::runs::resume_private(&runs, &scope.project_id)
-            }))).await.map_err(|_| Error::internal("private_storage_stopped", "private workspace recovery stopped"))?
-                .map_err(|_| Error::conflict("private_storage_recovery", "private execution recovery requires the unlocked project"))?;
-        }
-        Ok::<_, Error>(descriptor)
-    }.await;
-    let descriptor = match selected { Ok(value) => value, Err(error) => return Refusal::from(error).into_response() };
+    let (runs, project, vault_scope) = (m.runs.clone(), descriptor.clone(), crate::sealed_vault::current_scope());
+    let opened = tokio::task::spawn_blocking(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::runs::open_private(&runs, &project, &token, &actor))).await
+        .unwrap_or_else(|_| Err(Error::internal("private_storage_stopped", "opening the private workspace stopped")));
+    if let Err(error) = opened { return Refusal::from(error).into_response(); }
     if rest == "health" && request.method() == axum::http::Method::GET {
         return Json(v1::ProjectExecutionCapabilities { protected_journal: true, protected_objects_and_scratch: true,
             filesystem_write_confinement: false, quiescent_seal: true }).into_response();
@@ -693,12 +673,7 @@ async fn pair_offer(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -
     let req: v1::PairOfferRequest = if body.is_empty() {
         v1::PairOfferRequest::default()
     } else {
-        serde_json::from_slice(&body).map_err(|e| {
-            Error::validation(
-                "invalid_request",
-                format!("Cannot read pairing offer request: {e}"),
-            )
-        })?
+        read(&body, "the pairing offer")?
     };
     let ttl_secs = crate::machine::pair::validate_offer_request(&req)?;
     let mut opened_remote = false;
@@ -882,8 +857,7 @@ async fn remove_model(State(m): State<Machine>, headers: HeaderMap, body: Bytes)
     if crate::private_io::current().is_some() {
         return Err(Error::forbidden("model_remove_scoped", "a model leaves the machine's store, never a project's").into());
     }
-    let asked: v1::RemoveModel = serde_json::from_slice(&body)
-        .map_err(|e| Error::validation("invalid_request", format!("Cannot read model removal request: {e}")))?;
+    let asked: v1::RemoveModel = read(&body, "the model removal")?;
     let model = asked.model.trim().to_owned();
     if !tensorfs::format::model_name(&model) || model.contains('@') {
         return Err(Error::validation("model_ref_invalid", "Specify a model repository as org/name, without a release or lane").into());
@@ -929,14 +903,18 @@ pub(crate) fn run_id(id: &str) -> Result<(), Error> {
     }
 }
 
+/// A request's body. One that can't be read is refused with the field that doesn't fit, never with what's in it.
+pub(super) fn read<T: serde::de::DeserializeOwned>(body: &[u8], what: &str) -> Result<T, Error> {
+    executor_api::read_json(body).map_err(|why| Error::validation("invalid_request", format!("{what} can't be read: {why}")))
+}
+
 /// `POST /v1/runs`: a machine update (owner-only), the one request a controller of another release sends:
 /// accepted (201), or answered as the one its id names (200).
 async fn update(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
     m.require_owner(&caller, "update_owner_only", "only this machine's owner may update it")?;
-    let request: v1::RunRequest = serde_json::from_slice(&body)
-        .map_err(|e| Error::validation("invalid_request", format!("the run request is not JSON: {e}")))?;
+    let request: v1::RunRequest = read(&body, "the run request")?;
     run_id(&request.id)?;
     if request.spec.kind != v1::RunKind::Update {
         return Err(Error::validation("invalid_kind", format!("work is sent to POST {}", path::RUNS_BATCH)).into());
@@ -954,8 +932,7 @@ async fn submit(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> An
     let caller = m.caller(&headers)?;
     caller.machine()?;
     m.require_scope_unlocked(&headers, &caller)?;
-    let mut batch: v1::RunBatch = serde_json::from_slice(&body)
-        .map_err(|e| Error::validation("invalid_request", format!("the run batch is not JSON: {e}")))?;
+    let mut batch: v1::RunBatch = read(&body, "the run batch")?;
     for request in &batch.runs {
         run_id(&request.id)?;
     }
@@ -990,15 +967,13 @@ async fn submit(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> An
 
 /// `PUT /v1/upcoming` (cl-967): the caller's upcoming jobs here, nearest first, each prepared behind every run (`ahead`).
 async fn upcoming(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
-    let list: v1::Upcoming = serde_json::from_slice(&body)
-        .map_err(|e| Error::validation("invalid_request", format!("the upcoming list is not JSON: {e}")))?;
+    let list: v1::Upcoming = read(&body, "the upcoming list")?;
     listed(m, headers, crate::ahead::UPCOMING, list.jobs).await
 }
 
 /// `PUT /v1/prepare` (cl-967): what the caller expects demand for here, with no job yet, behind every upcoming job (`ahead`).
 async fn prepare(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
-    let list: v1::Prepare = serde_json::from_slice(&body)
-        .map_err(|e| Error::validation("invalid_request", format!("the prepare list is not JSON: {e}")))?;
+    let list: v1::Prepare = read(&body, "the prepare list")?;
     listed(m, headers, crate::ahead::PREPARE, list.items).await
 }
 
@@ -1137,12 +1112,7 @@ async fn mark_outputs_saved(
     let caller = m.caller(&headers)?;
     caller.machine()?;
     m.require_scope_unlocked(&headers, &caller)?;
-    let req: v1::SavedOutputsRequest = serde_json::from_slice(&body).map_err(|e| {
-        Error::validation(
-            "invalid_request",
-            format!("the saved outputs request is not JSON: {e}"),
-        )
-    })?;
+    let req: v1::SavedOutputsRequest = read(&body, "the saved outputs request")?;
     let actor = actor_id(caller.actor);
     let is_owner = caller.actor.owner;
     let marked = m
@@ -1240,12 +1210,7 @@ async fn unlock_vault_scope(
     if let Err(msg) = crate::sealed_vault::validate_scope_id(&scope) {
         return Err(Error::validation("invalid_project_scope", msg).into());
     }
-    let req: v1::VaultUnlockRequest = serde_json::from_slice(&body).map_err(|e| {
-        Error::validation(
-            "invalid_request",
-            format!("the vault unlock request is not JSON: {e}"),
-        )
-    })?;
+    let req: v1::VaultUnlockRequest = read(&body, "the vault unlock request")?;
     let key_vec = zeroize::Zeroizing::new(
         STANDARD
             .decode(req.key_b64.trim())
@@ -1369,12 +1334,7 @@ async fn lease_artifact(State(m): State<Machine>, headers: HeaderMap, body: Byte
     let caller = m.caller(&headers)?;
     caller.machine()?;
     m.require_scope_unlocked(&headers, &caller)?;
-    let req: v1::ArtifactLeaseRequest = serde_json::from_slice(&body).map_err(|e| {
-        Error::validation(
-            "invalid_request",
-            format!("the artifact lease request is not JSON: {e}"),
-        )
-    })?;
+    let req: v1::ArtifactLeaseRequest = read(&body, "the artifact lease request")?;
     let actor = caller.actor;
     let (created, lease) = m.call(move |runs| runs.lease_artifact(actor, &req)).await?;
     let status = if created {
@@ -1919,8 +1879,7 @@ async fn held_objects(State(m): State<Machine>, headers: HeaderMap, body: Bytes)
     let caller = m.caller(&headers)?;
     caller.machine()?;
     m.require_scope_unlocked(&headers, &caller)?;
-    let ask: v1::HeldRequest = serde_json::from_slice(&body)
-        .map_err(|e| Error::validation("invalid_request", format!("the held request is not JSON: {e}")))?;
+    let ask: v1::HeldRequest = read(&body, "the held request")?;
     let (runs, actor) = (m.runs.clone(), actor_id(caller.actor));
     let held = blocking(&runs, move |runs| {
         let held = ask.digests.into_iter().map(|digest| {
@@ -2138,8 +2097,7 @@ async fn put_objects(State(m): State<Machine>, headers: HeaderMap, body: Body) -
                 false => return Err(truncated().into()),
             }
         };
-        let header: v1::ObjectHeader = serde_json::from_slice(&buffer[..at])
-            .map_err(|e| Error::validation("invalid_request", format!("an object's header is not JSON: {e}")))?;
+        let header: v1::ObjectHeader = read(&buffer[..at], "an object's header")?;
         buffer.drain(..=at);
         if header.length > BATCHED_EACH {
             return Err(Error::validation("object_too_large", format!("{} is {} bytes: one this large goes by PUT /v1/objects/{{digest}}", header.digest, header.length)).into());
@@ -2592,6 +2550,29 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::LOCKED);
+    }
+
+    /// Work that can't be read is refused with where it is and what was expected; the words sent come back in no error.
+    #[tokio::test]
+    async fn a_refused_request_quotes_none_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = api::machine::capability::MlDsa65Keypair::from_seed(&[0x53u8; 32]).unwrap();
+        let keys = crate::api::auth::Keys::read(vec![owner.verifying_key()], || Ok(crate::api::auth::HomeKeys { keys: vec![], tiers: Default::default() }), || [(0, None); 2]).unwrap();
+        let worker_id = "worker-unread-1";
+        let (mut app, _runs) = test_router(dir.path(), worker_id, keys, api::config::EncryptObjects::Off);
+        for (body, field) in [(r#"{"runs":"a fox in fresh snow"}"#, "runs: "), (r#"{"runs":[{"id":"1","spec":{"kind":"a fox in fresh snow"}}]}"#, "runs[0].spec")] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/runs/batch")
+                .header(header::AUTHORIZATION, machine_cap(&owner, worker_id))
+                .body(Body::from(body))
+                .unwrap();
+            let answer = send(&mut app, request).await;
+            assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+            let answer = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+            let answer = String::from_utf8(answer.to_vec()).unwrap();
+            assert!(answer.contains("expected") && answer.contains(field) && !answer.contains("fox"), "{answer}");
+        }
     }
 
     /// A paired peer's run may upload what its own run made; `local/` stays its machine owner's to name and to copy.

@@ -152,11 +152,7 @@ impl PackageRef {
     pub(crate) fn parse(text: &str) -> Result<Self, Error> {
         let invalid = || Error::new(Kind::Usage, "package_ref_invalid", format!("Invalid package reference: {text:?}"))
             .remedy("Use [org/]name[@release]").next("cozy package ls");
-        let (package, release) = match Published::parse(text.trim()).map_err(|_| invalid())? {
-            Published { package, function: None, release, .. } => (package, release),
-            Published { owned: Some(owned), release, .. } => (owned, release),
-            _ => return Err(invalid()),
-        };
+        let (package, release) = Published::package(text)?;
         let (org, name) = package.split_once('/').ok_or_else(invalid)?;
         Ok(Self { org: org.into(), name: name.into(), release })
     }
