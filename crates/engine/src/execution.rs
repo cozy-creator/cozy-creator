@@ -1578,6 +1578,13 @@ impl Engine {
         let guard = self.backend.reader.as_ref().expect("local reader").lock().unwrap();
         f(&guard)
     }
+    /// See `Journal::as_it_reads`; `then` has the journal, not its readers' connection.
+    #[cfg(test)]
+    pub(crate) fn as_it_reads(self: &Arc<Self>, table: &'static str, then: impl FnOnce(&mut Journal) -> io::Result<()> + Send + 'static) {
+        let engine = Arc::downgrade(self);
+        let then = move || engine.upgrade().unwrap().with_journal(then).unwrap();
+        self.backend.reader.as_ref().unwrap().lock().unwrap().as_it_reads(table, then);
+    }
     pub(crate) fn bind_installation(
         &self,
         record: crate::journal::Installation,
@@ -1719,7 +1726,7 @@ impl Engine {
         let key = self.run_key(id);
         let progress = self.progress.lock();
         let sequence = self.with_journal_coalesced(|journal| {
-            let Some(product) = decide(&journal.products(id)?)? else {
+            let Some(product) = decide(&journal.products(id, 0)?)? else {
                 return Ok(0);
             };
             journal.append_product(id, progress.get(&key), &product)
@@ -1729,9 +1736,6 @@ impl Engine {
             self.notify_observed();
         }
         Ok(sequence)
-    }
-    pub(crate) fn products(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
-        self.read_journal(|j| j.products(id))
     }
     /// A line the machine writes to the run's log (`{"level", "text"}`).
     pub(crate) fn append_log(&self, id: &str, level: &str, text: &str) -> io::Result<u64> {
@@ -1925,9 +1929,19 @@ impl Engine {
         }
         self.with_journal_coalesced(|j| j.apply_attention(id))
     }
+    /// What is stored of run `id` after sequence `after`: its outputs, its settled calls and its log lines. Who wants those too that
+    /// are yet to be written flushes first (`flush_journal`); a run that has ended has none.
+    pub(crate) fn history(&self, id: &str, after: u64) -> io::Result<[Vec<crate::journal::StoredProduct>; 3]> {
+        let key = self.run_key(id);
+        if self.run_table.is_ephemeral_child(&key) {
+            return Ok([vec![], self.run_table.call_events(&key).unwrap_or_default(), vec![]]);
+        }
+        self.read_journal(|j| Ok([j.products(id, after)?, j.calls(id, after)?, j.logs(id, after)?]))
+    }
+    #[cfg(test)]
     pub(crate) fn logs(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
         self.flush_journal();
-        self.read_journal(|j| j.logs(id))
+        self.history(id, 0).map(|[_, _, logs]| logs)
     }
     /// A settled call of the run (`call` names it), recorded in the run's log once.
     /// Keeps the event in `RunTable` for fast duplicate suppression and flushes to SQLite
@@ -1949,13 +1963,10 @@ impl Engine {
         self.notify_observed();
         Ok(Some(seq))
     }
+    #[cfg(test)]
     pub(crate) fn calls(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
-        let key = self.run_key(id);
-        if self.run_table.is_ephemeral_child(&key) {
-            return Ok(self.run_table.call_events(&key).unwrap_or_default());
-        }
         self.flush_journal();
-        self.read_journal(|j| j.calls(id))
+        self.history(id, 0).map(|[_, calls, _]| calls)
     }
     pub(crate) fn commit_public_terminal(
         &self,
