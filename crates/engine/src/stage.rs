@@ -21,6 +21,7 @@ use std::{
 use tensorfs::{
     format::{Header, ObjectRef},
     precision::is_cpu_resident_tensor,
+    store::Checkpoint,
 };
 
 use crate::storage::{self, Store};
@@ -112,8 +113,8 @@ fn in_cache(path: &PathBuf, length: u64) -> u64 {
     }
 }
 
-/// The chunks of `header` that hold nothing but tables a load leaves in the file, as Qwen4's 14 GB per-layer table is.
-fn tables(header: &Header) -> HashSet<usize> {
+/// The digests of `header`'s chunks that hold nothing but tables a load leaves in the file, as Qwen4's 14 GB per-layer table is.
+fn tables(header: &Header) -> HashSet<String> {
     let chunks = |tables: bool| -> HashSet<usize> {
         let tensors = header.components().iter().flat_map(|c| &c.tensors);
         (tensors.filter(|t| is_cpu_resident_tensor(&t.key) == tables))
@@ -127,36 +128,48 @@ fn tables(header: &Header) -> HashSet<usize> {
         let rest = chunks(false);
         only.retain(|chunk| !rest.contains(chunk));
     }
-    only
+    only.into_iter().map(|chunk| header.chunks[chunk].sha256.clone()).collect()
 }
 
-/// `selected`'s chunks the store holds, in the order a load reads them: the smallest component first, each component's in its order.
-/// Last those no load waits for (`tables`).
+/// A component of a load, or all of them at once if none is named.
+pub(crate) struct Part {
+    pub(crate) component: Vec<String>,
+    pub(crate) bytes: u64,
+    pub(crate) objects: Vec<ObjectRef>,
+    pub(crate) absent: Vec<ObjectRef>,
+    /// Those the store holds.
+    pub(crate) here: Vec<Chunk>,
+}
+
+/// Each of `components` of `checkpoint`.
+pub(crate) fn parts(store: &Store, checkpoint: &Checkpoint, components: &[String]) -> Vec<Part> {
+    let tables = tables(checkpoint.header());
+    let each = match components.is_empty() {
+        true => vec![vec![]],
+        false => components.iter().map(|component| vec![component.clone()]).collect(),
+    };
+    let part = |component: Vec<String>| {
+        let objects = storage::chunks_for_checkpoint(store, checkpoint, &component).objects;
+        let (here, absent): (Vec<_>, Vec<_>) = objects.iter().cloned().partition(|o| store.holds(o));
+        let here = here.into_iter().map(|object| Chunk { table: tables.contains(&object.sha256), object }).collect();
+        Part { component, bytes: objects.iter().map(|o| o.length).sum(), objects, absent, here }
+    };
+    each.into_iter().map(part).collect()
+}
+
+/// `selected`'s chunks the store holds, `in_order`.
 pub(crate) fn ordered(store: &Store, selected: &[(String, Vec<String>)]) -> Vec<Chunk> {
-    let mut last = HashSet::new();
-    let mut components: Vec<(u64, Vec<ObjectRef>)> = (selected.iter())
-        .filter_map(|(header, components)| Some((storage::checkpoint(store, header).ok()?, components)))
-        .inspect(|(checkpoint, _)| {
-            let header = checkpoint.header();
-            last.extend(tables(header).into_iter().map(|chunk| header.chunks[chunk].sha256.clone()));
-        })
-        .flat_map(|(checkpoint, components)| {
-            let each: Vec<Vec<ObjectRef>> = match components.is_empty() {
-                true => vec![storage::chunks_for_checkpoint(store, &checkpoint, &[]).objects],
-                false => components
-                    .iter()
-                    .map(|component| storage::chunks_for_checkpoint(store, &checkpoint, std::slice::from_ref(component)).objects)
-                    .collect(),
-            };
-            each.into_iter().map(|objects| (objects.iter().map(|o| o.length).sum(), objects)).collect::<Vec<_>>()
-        })
-        .collect();
+    let found = selected.iter().filter_map(|(header, components)| Some((storage::checkpoint(store, header).ok()?, components)));
+    in_order(found.flat_map(|(checkpoint, components)| parts(store, &checkpoint, components)).map(|part| (part.bytes, part.here)).collect())
+}
+
+/// The chunks of `components`, each with its bytes, once and in the order a load reads them: the smallest component first, each
+/// component's in its order. Last those no load waits for (`tables`).
+pub(crate) fn in_order(mut components: Vec<(u64, Vec<Chunk>)>) -> Vec<Chunk> {
     components.sort_by_key(|(bytes, _)| *bytes);
     let mut seen = HashSet::new();
-    let mut chunks: Vec<Chunk> = (components.into_iter().flat_map(|(_, objects)| objects))
-        .filter(|object| seen.insert(object.sha256.clone()) && store.holds(object))
-        .map(|object| Chunk { table: last.contains(&object.sha256), object })
-        .collect();
+    let mut chunks: Vec<Chunk> = components.into_iter().flat_map(|(_, chunks)| chunks).collect();
+    chunks.retain(|chunk| seen.insert(chunk.object.sha256.clone()));
     chunks.sort_by_key(|chunk| chunk.table);
     chunks
 }

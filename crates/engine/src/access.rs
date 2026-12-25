@@ -11,6 +11,7 @@ use crate::{
     hub,
     journal::{Account, Waits, Weights},
     origin::{self, priority, Machine, Remote},
+    stage::{self, Chunk},
     stop::Stop,
     storage::{self, Store},
 };
@@ -290,6 +291,8 @@ pub(crate) type Selected = Vec<(String, Vec<String>)>;
 /// extra held back, in words, and a needed checkpoint that isn't all here and comes from no Hub (`unsourced`).
 #[derive(Default)]
 pub(crate) struct Lined {
+    /// Each needed component's bytes, and its chunks on disk.
+    here: Vec<(u64, Vec<Chunk>)>,
     wants: Vec<(u64, Lining)>,
     guessed: Vec<(u64, Lining)>,
     guesses: Vec<Checkpoint>,
@@ -538,7 +541,6 @@ impl Fetch {
         self: &Arc<Self>, needs: &Needs, cold: bool, engine: &Arc<Engine>, room: &dyn Fn(u64) -> Result<(), String>,
         extras: Option<(&dyn Fn(u32) -> u64, u64)>,
     ) -> io::Result<(Account, Vec<String>)> {
-        self.read_ahead(&needs.needed, cold);
         let refuse = |why: String| {
             self.required.lock().unwrap().failure = Some(why.clone());
             engine.notify_activity();
@@ -551,6 +553,7 @@ impl Fetch {
             None => self.lined_sized(&Needs { needed: needs.needed.clone(), extras: vec![] }, &sure, &|_| priority::BEHIND, 0),
         };
         let mut lined = lined.map_err(|error| refuse(error.to_string()))?;
+        self.read_ahead(std::mem::take(&mut lined.here), cold);
         if let Some(unsourced) = lined.unsourced.take() {
             return Err(refuse(unsourced));
         }
@@ -605,20 +608,20 @@ impl Fetch {
         Ok((account, lined.held_back))
     }
 
-    /// The page cache takes `selected`'s chunks on disk (`stage`) while the call's executor forks, imports and opens its GPU: its
+    /// The page cache takes the needs' chunks on disk (`Lined::here`) while the call's executor forks, imports and opens its GPU: its
     /// Start pass and first phase then read memory, not the disk (a cold Qwen-Image text encoder is 8.4 GB). Only into memory nothing
     /// holds (`Budget::cache`): its own load reads right behind it, and a read-ahead that displaced cache would have the kernel reclaim
     /// under those reads. It ends with the call. The tables a load leaves in the file come last, and a call that isn't `cold` goes on
     /// with them: a short first answer ends long before they are read.
-    fn read_ahead(self: &Arc<Self>, selected: &[(String, Vec<String>)], cold: bool) {
-        let mut chunks = crate::stage::ordered(self.store(), selected);
+    fn read_ahead(self: &Arc<Self>, here: Vec<(u64, Vec<Chunk>)>, cold: bool) {
+        let mut chunks = stage::in_order(here);
         chunks.retain(|chunk| cold || chunk.table);
         if chunks.is_empty() {
             return;
         }
         let call = Arc::downgrade(self);
         let live = move || call.upgrade().is_some_and(|call| !call.stop.is_cancelled());
-        crate::stage::start(self.store(), chunks, |_| varena::ledger::host::budget().cache(), live, false, |_| {});
+        stage::start(self.store(), chunks, |_| varena::ledger::host::budget().cache(), live, false, |_| {});
     }
 
     pub(crate) fn ready(&self) -> Ready {
@@ -747,17 +750,15 @@ impl Fetch {
                 } else {
                     components
                 };
+                let mut each = stage::parts(self.store(), &checkpoint, components);
+                each.retain(|part| seen.insert((header.clone(), part.component.clone())));
+                if guessed.is_none() {
+                    lined.here.extend(each.iter_mut().map(|part| (part.bytes, std::mem::take(&mut part.here))));
+                }
                 match self.source(checkpoint.id(), grant_components)? {
                     Some(remote) => {
                         let (model, release) = hub_pull(self.store(), checkpoint.id())?.map_or_else(|| (header.clone(), String::new()), |p| (p.model, p.release));
-                        let each: Vec<Vec<String>> = match components.is_empty() {
-                            true => vec![vec![]],
-                            false => components.iter().map(|component| vec![component.clone()]).collect(),
-                        };
-                        for component in each.into_iter().filter(|component| seen.insert((header.clone(), component.clone()))) {
-                            let objects = storage::chunks_for_checkpoint(self.store(), &checkpoint, &component).objects;
-                            let absent = objects.iter().filter(|o| !self.store().holds(o)).cloned().collect();
-                            let bytes = objects.iter().map(|o| o.length).sum();
+                        for stage::Part { component, bytes, objects, absent, .. } in each {
                             let label = match component.first() {
                                 Some(component) => format!("{model} {component}"),
                                 None => model.clone(),
