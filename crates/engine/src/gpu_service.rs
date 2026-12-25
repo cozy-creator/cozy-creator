@@ -552,7 +552,7 @@ fn declared_components(model: &serde_json::Value) -> Vec<String> {
 }
 
 /// The parts of `grant`'s model its slot reads: those the run `asked` for (`model:part`), else those the package declares, else all.
-/// A model that is only one part called `model`, as a single file is imported, is the one part a slot declares.
+/// A text encoder's slot also takes a model that is only a `model`, as a single file (a GGUF) is imported.
 fn slot_parts(slot: &serde_json::Value, asked: &[String], grant: &ModelGrant) -> io::Result<Vec<String>> {
     let held = &grant.components;
     let wanted = if asked.is_empty() { declared_components(slot) } else { asked.to_vec() };
@@ -560,12 +560,13 @@ fn slot_parts(slot: &serde_json::Value, asked: &[String], grant: &ModelGrant) ->
     if missing.is_empty() && !held.is_empty() {
         return Ok(held.iter().filter(|part| wanted.is_empty() || wanted.contains(part)).cloned().collect());
     }
-    if asked.is_empty() && wanted.len() == 1 && held.as_slice() == ["model"] {
+    if asked.is_empty() && wanted == ["text_encoder"] && held.as_slice() == ["model"] {
         return Ok(held.clone());
     }
     let named = if grant.model.is_empty() { &grant.manifest } else { &grant.model };
+    let release = if grant.release.is_empty() { String::new() } else { format!("@{}", grant.release) };
     let instead = match held.first().filter(|_| wanted.len() == 1 && !grant.model.is_empty()) {
-        Some(part) => format!(". To use another of its parts, name it, as in {named}:{part}"),
+        Some(part) => format!(". To use another of its parts, name it, as in {named}{release}:{part}"),
         None => String::new(),
     };
     Err(io::Error::new(io::ErrorKind::PermissionDenied, format!(
