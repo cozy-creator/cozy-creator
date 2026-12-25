@@ -273,7 +273,7 @@ def outside(p):
         if size % 4096: break
     say(f"  the log after another program's save: {size} bytes, {size % 4096} in its last block")
 EARLY = bool(os.environ.get("EARLY")); OUTSIDE = bool(os.environ.get("OUTSIDE")); CHANGE = bool(os.environ.get("CHANGE"))
-LATER = os.environ.get("LATER"); RC = HOMES["rc"].binary # another build opens in the same home what this one's Calcifer left damaged
+SEED = os.environ.get("SEED"); LATER = os.environ.get("LATER"); RC = HOMES["rc"].binary # another build opens in the same home what this one's Calcifer left damaged
 N3 = int(os.environ.get("REPEATS", 14)); KINDS = os.environ.get("KINDS", "full cut")
 for side in os.environ.get("SIDES", "rc mine").split():
     h = HOMES[side]; h.start()
@@ -297,7 +297,7 @@ for side in os.environ.get("SIDES", "rc mine").split():
         shutil.rmtree(p.dir, ignore_errors=True)
     h.kill(signal.SIGTERM)
     for i in range(N3 if "cut" in KINDS else 0): # edits are saved and a run goes; the disk's filesystem is cut off; it's mounted again
-        h.start(); p = started(side, f"{side}-cut-{i}"); EARLY and p.lock(); subprocess.run(["sync"]); EARLY and p.unlock(); q = h.popen(*(("run", TOOL, "prompt=SAY 4000 3", "--json") if not EARLY else ("--version",)), cwd=p.dir); saved = []; stop = time.time() + (random.uniform(1, 20) if EARLY else random.uniform(0.5, 7)); n = 0; threading.Timer(max(0, stop - time.time()), cut).start()
+        h.start(); p = started(side, f"{side}-cut-{i}"); EARLY and p.lock(); subprocess.run(["sync"]); EARLY and p.unlock(); SEED and random.seed(f"{SEED}-{i}"); q = h.popen(*(("run", TOOL, "prompt=SAY 4000 3", "--json") if not EARLY else ("--version",)), cwd=p.dir); saved = []; stop = time.time() + (random.uniform(1, 20) if EARLY else random.uniform(0.5, 7)); n = 0; threading.Timer(max(0, stop - time.time()), cut).start()
         while time.time() < stop + 0.3:
             if EARLY and n: time.sleep(0.1); continue # one edit, and the files of its log and index new
             c, _ = note(p, f"c{i}x{n}", random.choice((50, 600, 3000))); c == 0 and saved.append(f"c{i}x{n}"); n += 1
