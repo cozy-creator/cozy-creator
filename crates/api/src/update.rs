@@ -430,7 +430,7 @@ fn stage_binary(mut src: File, binary: &Path) -> io::Result<tempfile::TempPath> 
     staged(file)
 }
 
-/// `file`, executable and closed: neither OS runs a file another handle still writes.
+/// `file`, executable, on the disk and closed: neither OS runs a file another handle still writes.
 fn staged(file: tempfile::NamedTempFile) -> io::Result<tempfile::TempPath> {
     #[cfg(unix)]
     {
@@ -438,6 +438,7 @@ fn staged(file: tempfile::NamedTempFile) -> io::Result<tempfile::TempPath> {
         file.as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o755))?;
     }
+    file.as_file().sync_all()?;
     Ok(file.into_temp_path())
 }
 

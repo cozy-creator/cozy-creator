@@ -53,7 +53,7 @@ pub fn replace_program(target: &Path, new: &Path) -> io::Result<()> {
     replace_program_impl(target, new, false, sys::MOVE_ASIDE_ON_REPLACE, rename_over)
 }
 
-/// [`replace_program`] with `new` itself, which is gone afterwards: copied only from another disk.
+/// [`replace_program`] with `new` itself, already flushed (`sync_all`) and gone afterwards: copied only from another disk.
 pub fn place_program(target: &Path, new: &Path) -> io::Result<()> {
     replace_program_impl(target, new, true, sys::MOVE_ASIDE_ON_REPLACE, rename_over)
 }
@@ -83,13 +83,12 @@ fn replace_program_impl(
     let mut moved_aside: Option<PathBuf> = None;
     let placed = (|| {
         drop(temp_file);
-        let moved = moves && rename_over(new, &temp).is_ok();
-        let mut file = OpenOptions::new().write(true).open(&temp)?;
-        if !moved {
+        // A moved one isn't opened again: Windows refuses that while a program that just ran is still let go.
+        if !(moves && rename_over(new, &temp).is_ok()) {
+            let mut file = OpenOptions::new().write(true).open(&temp)?;
             io::copy(&mut File::open(new)?, &mut file)?;
+            file.sync_all()?;
         }
-        file.sync_all()?;
-        drop(file);
         if let Ok(meta) = fs::metadata(target).or_else(|_| fs::metadata(new)) {
             fs::set_permissions(&temp, meta.permissions())?;
         }
