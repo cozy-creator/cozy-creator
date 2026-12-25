@@ -134,6 +134,9 @@ impl IdleReclaimReport {
 }
 
 pub(crate) fn map_author_error(err: AuthorError) -> ModelError {
+    if let Some(full) = err.out_of_memory() {
+        return ModelError::Strassen(strassen::Error::OutOfMemory(full));
+    }
     match err {
         AuthorError::Cancelled
         | AuthorError::Exec(ExecError::Cancelled)
@@ -151,12 +154,7 @@ pub(crate) fn map_author_error(err: AuthorError) -> ModelError {
         AuthorError::ChildCancelled { call_index } => {
             ModelError::Execution(format!("child operation {call_index} cancelled"))
         }
-        AuthorError::Exec(
-            err @ (ExecError::OutOfMemory { .. } | ExecError::LadderExhausted { .. }),
-        ) => ModelError::Strassen(strassen::Error::OutOfMemory(err.to_string())),
-        AuthorError::ResourceExhausted(msg) => {
-            ModelError::Strassen(strassen::Error::OutOfMemory(msg))
-        }
+        AuthorError::ResourceExhausted(msg) => ModelError::Strassen(strassen::Error::GpuHandover(msg)),
         AuthorError::Exec(ExecError::Backend { context, detail }) => {
             ModelError::Strassen(strassen::Error::Kernel(format!("{context}: {detail}")))
         }
