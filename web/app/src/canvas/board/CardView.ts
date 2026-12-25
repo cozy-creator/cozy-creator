@@ -1,8 +1,9 @@
 import { Container, Graphics, Rectangle, Sprite, Texture, TilingSprite } from "pixi.js"
-import { glimpseOf, isRenderAsked, isRenderCanceling, landedOf, placingOf } from "../CanvasStore"
+import { glimpseOf, isRenderAsked, isRenderCanceling } from "../CanvasStore"
 import type { CropRect } from "../cropMath"
 import type { Box } from "../graph"
 import { BODY, FAR, HEAD, nameTopOf, SMALL, SUB_ROW, TITLE, TRASH_TOP, UNDER, UNTOOL, hexOf, shownOf } from "../shown"
+import { onlyHere } from "../pageFiles"
 import { mentionRoleOf } from "../ranges"
 import { chipWords, withMentions } from "../text"
 import { pictureBox, type Presentation, type SceneNode, type ScenePicture } from "./presentation"
@@ -26,8 +27,10 @@ export interface CardEnv {
   media: Media; reduced: boolean
   /** A software renderer, or frames measured slow: decorative animation stands still. */
   software: boolean; invalidate(): void; paintOnly(): void
-  request(picture: ScenePicture, width: number): { source: MediaSource; width: number; local: boolean; standIn?: { source: MediaSource; width: number } } | null
-  onRevealed(name: string, aspect: number | undefined, local: boolean): void
+  request(picture: ScenePicture, width: number): { source: MediaSource; width: number; local: boolean; cut?: CropRect; standIn?: { source: MediaSource; width: number } } | null
+  onRevealed(name: string, aspect: number | undefined): void
+  /** A file this page draws itself can't be drawn from here (any more). */
+  onLost(sha256: string): void
 }
 
 const VIDEO_PREVIEW_DELAY_MS = 250
@@ -227,7 +230,7 @@ export class CardView {
     this.pin(env.zoom, env.titleSize)
     if (state.dropTarget) this.dashed(this.ink, { x: body.x - 4, y: body.y - 4, w: body.w + 8, h: body.h + 8 }, colors.ember, 2 / Math.min(1, env.zoom))
     this.area("body", body)
-    const canResize = Boolean(node.view.asset) && !placingOf(node.view) && !far && !show.entity && !show.collapsed
+    const canResize = Boolean(node.view.asset) && !far && !show.entity && !show.collapsed
     const corner = { x: body.x + body.w - 18, y: body.y + body.h - 18, w: 22, h: 22 }
     if (canResize && (state.hover || node.selected || state.resizing)) {
       const c = corner
@@ -262,9 +265,8 @@ export class CardView {
       this.area("dot", { x: 0, y: cy - dot, w: span + 4, h: dot * 2 })
       left = span + 8
     } else this.area("dot", null)
-    const placing = placingOf(node.view)
-    const hasControl = !far && !naming && Boolean(node.view.asset || landedOf(node.view) || placing)
-    const hasCollapse = hasControl && node.view.asset?.kind === "text" && !placing
+    const hasControl = !far && !naming && Boolean(node.view.asset)
+    const hasCollapse = hasControl && node.view.asset?.kind === "text"
     const hasDetach = hasCollapse && Boolean(show.attachedTo) && (Boolean(state.hover) || node.selected)
     const controlsWidth = (hasControl ? 30 : 0) + (hasCollapse ? 30 : 0) + (hasDetach ? 30 : 0)
     const hasVersion = !far && !naming && show.version ? width(show.version, SMALL) + 10 : 0
@@ -286,17 +288,12 @@ export class CardView {
     this.area("title", title ? { x: left, y, w: Math.max(16, width(this.texts.get("title")!.value, size, true, true)), h: size * 1.25 } : null)
     if (version) label("version", show.version!, w - (control ? controlsWidth : 0) - version, HEAD - 10 - SMALL * 1.25, version, { size: SMALL, color: colors.mute })
     if (!control) return
-    const x = w - 26, top = TRASH_TOP, hot = state.hover === "delete" || state.hover === "cancel"
+    const x = w - 26, top = TRASH_TOP, hot = state.hover === "delete"
     const color = hot ? colors.ink : colors.mute
     if (hot) this.ink.roundRect(x - 2, top, 28, 28, 6).fill({ color: colors.ink, alpha: 0.08 })
-    if (placing) {
-      this.ink.moveTo(x + 7, top + 8).lineTo(x + 19, top + 20).moveTo(x + 19, top + 8).lineTo(x + 7, top + 20).stroke({ width: 1.7, color })
-      this.area("cancel", { x: x - 2, y: top, w: 28, h: 28 })
-    } else {
-      this.ink.moveTo(x + 6, top + 9).lineTo(x + 20, top + 9).moveTo(x + 10, top + 6).lineTo(x + 16, top + 6)
-        .moveTo(x + 8, top + 11).lineTo(x + 9, top + 22).lineTo(x + 17, top + 22).lineTo(x + 18, top + 11).stroke({ width: 1.7, color })
-      this.area("delete", { x: x - 2, y: top, w: 28, h: 28 })
-    }
+    this.ink.moveTo(x + 6, top + 9).lineTo(x + 20, top + 9).moveTo(x + 10, top + 6).lineTo(x + 16, top + 6)
+      .moveTo(x + 8, top + 11).lineTo(x + 9, top + 22).lineTo(x + 17, top + 22).lineTo(x + 18, top + 11).stroke({ width: 1.7, color })
+    this.area("delete", { x: x - 2, y: top, w: 28, h: 28 })
     if (hasCollapse) {
       const cx = x - 30
       const hotCollapse = state.hover === "collapse"
@@ -508,7 +505,7 @@ export class CardView {
     }
     picture.box = box; picture.cover = cover
     picture.aspect = source.kind === "video" && !cover ? source.shape : undefined
-    const wanted = JSON.stringify([request.source, request.width, source.cut])
+    const wanted = JSON.stringify([request.source, request.width, request.cut])
     if (picture.key !== wanted) {
       picture.key = wanted
       picture.local = request.local
@@ -519,7 +516,7 @@ export class CardView {
       // The old picture stays until its replacement has decoded: no flash between versions or sizes.
       held.nextKey = wanted
       held.nextSha = source.sha256 ? hexOf(source.sha256) : undefined
-      held.nextCut = source.cut
+      held.nextCut = request.cut
       held.next = env.media.acquire({ source: request.source, width: request.width }, () => { this.reveal(held, env); env.invalidate() })
       // When zoomed in on a brand-new image, race the fast 512px thumbnail as a progressive stand-in
       // while the full-resolution lossless file decodes in the background.
@@ -553,6 +550,7 @@ export class CardView {
     const texture = picture.handle?.texture
     picture.sprite.visible = Boolean(texture)
     if (!texture) {
+      if (picture.handle?.failed && picture.local && picture.shownSha) env.onLost(picture.shownSha)
       if (picture.main && picture.handle?.failed && this.input) this.syncLatent(env)
       return
     }
@@ -579,7 +577,7 @@ export class CardView {
     picture.sprite.position.set(picture.box.x + (picture.box.w - picture.sprite.width) / 2, picture.box.y + (picture.box.h - picture.sprite.height) / 2)
     if (revealed && picture.main && this.input) {
       this.syncLatent(env)
-      env.onRevealed(this.input.node.name, picture.handle?.aspect, picture.local)
+      env.onRevealed(this.input.node.name, picture.handle?.aspect)
     }
   }
 
@@ -655,7 +653,7 @@ export class CardView {
   private syncVideo(state: CardState, env: CardEnv) {
     const { node, show } = this.input!
     // A preview plays only while the canvas holds still under the pointer: a pan stops it, its poster drawn.
-    const sha = state.hover === "body" && !env.moving && !node.dragging && show.picture?.kind === "video" && show.picture.sha256 && env.band === 0 ? hexOf(show.picture.sha256) : undefined
+    const sha = state.hover === "body" && !env.moving && !node.dragging && show.picture?.kind === "video" && show.picture.sha256 && !onlyHere(show.picture.sha256) && env.band === 0 ? hexOf(show.picture.sha256) : undefined
     if (this.video && this.video.sha !== sha) { this.video.handle.release(); this.video.sprite.destroy(); this.video = undefined }
     if (this.videoPending && this.videoPending.sha !== sha) { clearTimeout(this.videoPending.timer); this.videoPending = undefined }
     if (sha && !this.video && !this.videoPending) {

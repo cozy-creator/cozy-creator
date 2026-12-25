@@ -3,7 +3,7 @@ import { type RefObject, useEffect, useRef } from "react"
 import type { Client } from "../../api/client"
 import { isFormControl, isTextInput } from "../../ui/press"
 import type { Board } from "../board/Board"
-import { type CanvasStore, placingOf } from "../CanvasStore"
+import type { CanvasStore } from "../CanvasStore"
 import { importRaws } from "../character/edit"
 import { copyBoxes, ownCopy } from "../copy"
 import { isFocusedRenameShortcut } from "../focusedRename"
@@ -111,10 +111,6 @@ const SHORTCUTS: readonly ShortcutEntry[] = [
     match: (ctx) => ctx.event.key === "Escape",
     run: (ctx) => {
       ctx.store.menu.set(null)
-      for (const node of ctx.flow.getNodes()) {
-        const placing = placingOf(ctx.store.get(node.data.name))
-        if (node.selected && placing && placing.stage !== "adding") ctx.store.cancel(node.data.name)
-      }
       ctx.flow.replaceNodes(ctx.flow.getNodes().map((node) => (node.selected ? { ...node, selected: false } : node)))
     },
   },

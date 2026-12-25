@@ -504,18 +504,15 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   const dropFiles = (event: DragEvent) => {
     if (!event.dataTransfer.types.includes("Files")) return
     event.preventDefault()
-    event.stopPropagation()
     setCaret(null)
     const files = [...event.dataTransfer.files].filter((file) => /^(video|image)\//.test(file.type))
     if (!files.length) return void say("Only videos and images can go on the timeline")
-    let at = indexAt(place.current, xAt(event.clientX))
-    store.ports.placeFiles(files, (made) => {
-      const clip = clipOf(store, made, fps)
-      if (!clip) return
-      const now = current.current
-      at = Math.min(at, now.length)
-      commit([...now.slice(0, at), clip, ...now.slice(at)])
-      at += 1
+    const at = indexAt(place.current, xAt(event.clientX))
+    store.ports.placeFiles(files, {
+      placed: (names) => {
+        const now = current.current
+        commit([...now.slice(0, at), ...names.flatMap((name) => clipOf(store, name, fps) ?? []), ...now.slice(at)])
+      },
     }, resolveName())
   }
 

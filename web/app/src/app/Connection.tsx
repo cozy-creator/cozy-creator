@@ -282,7 +282,8 @@ class Bridge {
       const at = read?.heads ?? []
       const heads: Record<string, string[]> = Object.fromEntries(at.length ? (read?.found ?? []).map((asset) => [asset.name, at]) : [])
       if (this.privateBlocked.has(id) || (this.privacyEpoch.get(id) ?? 0) !== epoch) return
-      const asked = read?.found ?? []
+      // Gone since it was asked for, renamed or taken off: the answer is from before, and would bring it back as another box.
+      const asked = (read?.found ?? []).filter(({ name }) => !this.gone.get(id)?.has(name) && !this.taken.get(id)?.has(name))
       // One not found went after the stream said it changed: renamed or deleted, as the stream says next. Taken off now, a rename would
       // come as another box, and its Focus and what's typed in it would go.
       const left = gone

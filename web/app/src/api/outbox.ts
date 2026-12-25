@@ -5,6 +5,13 @@ import { isProjectRetired, projectRetired } from "./transport"
 
 /** One thing a person did. The page already shows it; this is its way to Calcifer. */
 export interface Action<T = unknown> {
+  /** The boxes it changes or names, by their ids on their page: it goes after what's queued before it about any of them. */
+  about: readonly string[]
+  /** What it can't be sent without: a file's bytes. Until that's there, only what's about the same boxes waits behind it. Asked again with a
+   *  refusal, which may only mean that it's gone since; nothing to wait for, and it's refused. */
+  until?(refusal?: unknown): Promise<unknown> | undefined
+  /** The edit of the project's history it's part of. */
+  edit?: string
   /** Local project privacy scope; never serialized or sent as authority. */
   project?: string | null
   /** One try. `once` ends it. `action` is made with the action and goes with every try (`Write.action`), so every try is the same ask. */
@@ -15,8 +22,6 @@ export interface Action<T = unknown> {
   refused?(error: unknown): void
   /** A try whose answer never came may have landed, and this try's refusal may only say so: what to take for its answer, or nothing. */
   landed?(error: ApiError): T | undefined
-  /** As long as a run: its turn comes, and what's behind it goes on. */
-  long?: boolean
   /** The page's own view under this key (what's selected, where the canvas is), no change of the person's: it isn't counted as waiting or
    *  kept for closing, and a later one with the key takes its place at the back. */
   view?: string
@@ -45,19 +50,22 @@ export function lost(error: unknown): boolean {
   return (error instanceof ApiError && LOST.has(error.status)) || (error instanceof DOMException && error.name === "AbortError" && !isProjectRetired(error))
 }
 
+/** What a canvas uses of the queue. */
+export type OutboxPort = Pick<Outbox, "add" | "back" | "wait" | "owed" | "edits">
+
 /**
  * Ordered, one at a time, for every project this tab has open: frontend first, then this, then the answer. What can't reach Calcifer waits here,
- * however long, and goes when it can. It lives as long as the tab: leaving with something in it asks the browser's own question.
+ * however long, and goes when it can; only an upload is overtaken, by what isn't about its boxes. It lives as long as the tab: leaving with
+ * something in it asks the browser's own question.
  */
-export type OutboxPort = Pick<Outbox, "add" | "owing" | "back" | "wait" | "owed">
 
 export class Outbox {
   readonly owed = signal<Owed>({ count: 0, slow: false })
   /** Nothing queued, being sent or on its way, the page's own view included: a reload now loses none of it. */
   readonly quiet = signal(true)
   private queue: Action<any>[] = []
-  /** What's on its way outside the queue: a file's bytes. */
-  private outside = 0
+  /** Those of the queue that can't be sent yet (`until`). */
+  private waiting = new Set<Action<any>>()
   private going = false
   private trying?: AbortController
   private wakes = new Set<() => void>()
@@ -69,19 +77,15 @@ export class Outbox {
   /** The existing shared queue, with project ownership attached by its canvas. */
   scoped(project: () => string | null, initial: string | null = null): OutboxPort {
     let owner = initial
-    const current = () => {
-      const now = project()
-      if (now) owner = now
-      if (!now && owner) throw projectRetired()
-      return now
-    }
+    const owned = () => (owner = project() ?? owner)
     return {
       owed: this.owed,
       add: (action) => {
-        try { this.add({ ...action, project: current() }) }
-        catch (error) { action.refused?.(error) }
+        if (owned() && !project()) return void action.refused?.(projectRetired())
+        // The first file on an empty canvas is queued before its project is made.
+        this.add({ ...action, get project() { return owned() } })
       },
-      owing: () => { current(); return this.owing() },
+      edits: () => this.edits(),
       back: () => this.back(),
       wait: (tries, signal) => this.wait(tries, signal),
     }
@@ -101,6 +105,7 @@ export class Outbox {
       action.refused?.(error)
     }
     this.queue = this.queue.filter((action) => !discarded.has(action))
+    for (const action of discarded) this.waiting.delete(action)
     for (const wake of [...this.wakes]) wake()
     this.tell({ slow: false, held: undefined })
   }
@@ -111,10 +116,13 @@ export class Outbox {
     })
   }
 
-  /** Edits not yet sent: queued, in-flight long actions, and files on their way. */
+  /** Changes not saved yet, the page's own view aside. */
   unsent() {
-    const active = [...this.active.keys()].filter((action) => !action.view && !this.queue.includes(action)).length
-    return this.queue.filter((action) => !action.view).length + active + this.outside
+    return this.queue.filter((action) => !action.view).length
+  }
+  /** The edits of the project's history that something here is still part of. */
+  edits(): Set<string> {
+    return new Set(this.queue.flatMap(({ edit }) => edit ?? []))
   }
   /** Once nothing is owed: every edit answered, saved or refused. */
   async saved(): Promise<void> {
@@ -130,21 +138,49 @@ export class Outbox {
     }
     if (action.view) this.queue = this.queue.filter((held) => held.view !== action.view || this.active.has(held))
     this.queue.push(action)
+    this.hold(action, action.until?.())
     this.tell()
     void this.drain()
   }
 
-  /** Something on its way to Calcifer by itself, counted as waiting until it's ended. */
-  owing(): () => void {
-    this.outside += 1
-    this.tell()
-    let ended = false
-    return () => {
-      if (ended) return
-      ended = true
-      this.outside -= 1
-      this.tell(this.queue.length || this.active.size || this.outside ? {} : { slow: false, held: undefined })
-    }
+  /** `action` isn't sent until `ready`. */
+  private hold(action: Action<any>, ready: Promise<unknown> | undefined) {
+    if (!ready) return
+    this.waiting.add(action)
+    ready.then(
+      () => {
+        if (this.waiting.delete(action)) void this.drain()
+      },
+      (error) => {
+        if (!this.waiting.delete(action)) return
+        this.settle(action)
+        action.refused?.(error)
+        void this.drain()
+      },
+    )
+  }
+
+  /** The first that can go: it waits for nothing, and none before it that does is about the same boxes. */
+  private next(): Action<any> | undefined {
+    const held = new Set<string>()
+    return this.queue.find((action) => {
+      const about = action.about.map((box) => `${action.project} ${box}`)
+      const waits = this.waiting.has(action) || about.some((box) => held.has(box))
+      if (waits) for (const box of about) held.add(box)
+      return !waits
+    })
+  }
+
+  /** `action` is answered. */
+  private settle(action: Action<any>) {
+    this.active.delete(action)
+    this.queue = this.queue.filter((held) => held !== action)
+    this.tell(this.queue.length ? {} : { slow: false, held: undefined })
+  }
+
+  private watchSlow() {
+    clearTimeout(this.slowly)
+    this.slowly = this.queue.length ? setTimeout(() => this.tell({ slow: true }), SLOW_MS) : undefined
   }
 
   /** Calcifer answers again: what's waiting goes now, and a try that may never be answered goes again. */
@@ -172,30 +208,19 @@ export class Outbox {
     const now = { ...this.owed.get(), ...change, count: this.unsent() }
     const was = this.owed.get()
     if (now.count !== was.count || now.slow !== was.slow || now.held !== was.held) this.owed.set(now)
-    const quiet = !this.queue.length && !this.active.size && !this.outside
+    const quiet = !this.queue.length
     if (quiet !== this.quiet.get()) this.quiet.set(quiet)
   }
 
   private async drain() {
     if (this.going) return
     this.going = true
-    while (this.queue.length) {
-      const action = this.queue[0]
-      clearTimeout(this.slowly)
-      this.slowly = setTimeout(() => this.tell({ slow: true }), SLOW_MS)
-      if (action.long) {
-        this.queue.shift()
-        void this.attempt(action)
-        this.tell()
-      } else {
-        await this.attempt(action)
-        if (this.queue[0] === action) this.queue.shift()
-        this.tell()
-      }
+    for (let action = this.next(); action; action = this.next()) {
+      this.watchSlow()
+      await this.attempt(action)
     }
     this.going = false
-    clearTimeout(this.slowly)
-    if (!this.outside && !this.active.size) this.tell({ slow: false, held: undefined })
+    this.watchSlow()
   }
 
   private async attempt<T>(action: Action<T>) {
@@ -204,7 +229,7 @@ export class Outbox {
       if (this.cancelled.has(action)) return
       const trying = new AbortController()
       this.active.set(action, trying)
-      if (!action.long) this.trying = trying
+      this.trying = trying
       let answer: T
       try {
         answer = await action.send(trying.signal, id)
@@ -216,15 +241,19 @@ export class Outbox {
           continue
         }
         const was = tries > 1 && error instanceof ApiError ? action.landed?.(error) : undefined
-        this.active.delete(action)
-        this.tell(this.queue.length || this.active.size || this.outside ? {} : { slow: false, held: undefined })
+        const again = was === undefined ? action.until?.(error) : undefined
+        if (again) {
+          this.active.delete(action)
+          return this.hold(action, again)
+        }
+        this.settle(action)
         if (was === undefined) action.refused?.(error)
         else action.done?.(was)
         return
       }
-      this.active.delete(action)
-      this.tell(this.queue.length || this.active.size || this.outside ? {} : { slow: false, held: undefined })
-      if (!this.cancelled.has(action)) action.done?.(answer)
+      if (this.cancelled.has(action)) return
+      this.settle(action)
+      action.done?.(answer)
       return
     }
   }

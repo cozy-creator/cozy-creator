@@ -1,9 +1,10 @@
 import type { CanvasStore } from "../CanvasStore"
 import { nameKey } from "../names"
+import { onlyHere } from "../pageFiles"
 import { angleOf, baseOf, mentionRoleOf, rangeOf } from "../ranges"
 import type { FocusReferenceItem } from "../referenceColumn"
 import { hexOf, selectedOf } from "../shown"
-import { isRenderAsked, landedOf, placingOf } from "../state"
+import { isRenderAsked } from "../state"
 import { isSelf, versionIn, versionOf } from "../versions"
 import type { Character, RawPin } from "./model"
 
@@ -50,7 +51,7 @@ export function rawPin(store: RawStore, name: string, raw: string, expected?: Ra
   const node = store.get(ref.name)
   if (!node || nameKey(node.localName) === nameKey(name) || node.asset?.fields?.character) return
   const { version, media } = pinnedMedia(node, ref.number)
-  if (media?.field !== "image" || version?.failure || version?.main?.absent) return
+  if (media?.field !== "image" || version?.failure || version?.main?.absent || onlyHere(media.sha256)) return
   const sha256 = "sha256:" + hexOf(media.sha256)
   if (expected && (sha256 !== expected.sha256 || (expected.takeId && expected.takeId !== version?.id))) return
   return version?.id ? { sha256, takeId: version.id } : { sha256 }

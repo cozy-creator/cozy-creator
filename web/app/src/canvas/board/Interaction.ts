@@ -3,7 +3,7 @@
 import type { Container, FederatedPointerEvent } from "pixi.js"
 import type { Viewport as PixiViewport } from "pixi-viewport"
 import { takesKeys } from "../../ui/press"
-import { placingOf, type CanvasStore, type ElementNode } from "../CanvasStore"
+import type { CanvasStore, ElementNode } from "../CanvasStore"
 import type { Box } from "../graph"
 import { aspectOf, bodyBox, bodyWidth, NARROWEST, watched, WIDEST } from "../shown"
 import type { Board } from "./Board"
@@ -103,8 +103,7 @@ export function createInteraction(o: InteractionOptions): Interaction {
     showWaited: (id) => { const leads = scene.leadsOf(id); if (leads) store.ports.showWaited(leads.machine, leads.on) },
     cancelNode: (id) => {
       const view = store.get(id), take = view && watched(view)
-      if (placingOf(view)) store.cancel(id)
-      else if (take) store.cancelTake(id, { id: take.id, run: take.run })
+      if (take) store.cancelTake(id, { id: take.id, run: take.run })
       else store.cancelRender(id)
     },
     openName: (id) => store.openName(id),
@@ -254,7 +253,7 @@ export function createInteraction(o: InteractionOptions): Interaction {
     const anchor = anchorNode()
     if (event.key === "Enter") {
       const view = anchor ? store.get(anchor.data.name) : undefined
-      if (anchor && view?.asset && !placingOf(view) && view.ui.draftName === undefined) {
+      if (anchor && view?.asset && view.ui.draftName === undefined) {
         event.preventDefault(); event.stopImmediatePropagation()
         store.ports.openHere(anchor.data.name)
       }

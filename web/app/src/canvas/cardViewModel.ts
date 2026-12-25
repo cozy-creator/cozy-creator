@@ -21,7 +21,8 @@ import {
   watched,
   type Shown,
 } from "./shown"
-import { landedOf, placingOf, type NodeRecord, type Placing } from "./state"
+import { onlyHere, type PageFiles } from "./pageFiles"
+import type { NodeRecord } from "./state"
 import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
 
 /** How wide a picture is asked for while the canvas is drawn in on it. */
@@ -47,13 +48,12 @@ export type InFrameMode = "text_asset" | "in_frame" | "none"
 
 /**
  * Mutually-exclusive primary surface modes for `CardBody`, in strict precedence order:
- * `video_editor` > `placing` > `failed_take` > `crop_edit_target` > `crop_own_image`
+ * `video_editor` > `failed_take` > `crop_edit_target` > `crop_own_image`
  * > `image_editing` > `image_viewing` > `video_editing` > `video_playing`
  * > `text_note` > `text_tool` > `media_card`.
  */
 export type CardSurfaceMode =
   | { readonly kind: "video_editor"; readonly showSettings: boolean }
-  | { readonly kind: "placing"; readonly media: Placing["media"]; readonly stage: Placing["stage"] }
   | {
       readonly kind: "failed_take"
       readonly asset: Asset
@@ -124,8 +124,8 @@ export interface CardViewModel {
   readonly isWatching: boolean
   readonly plays: boolean
   readonly canCrop: boolean
-  /** The take shown is a crop not saved yet: it can be cropped again once it is. */
-  readonly savingCrop: boolean
+  /** The picture shown is only on this page yet: it can be cropped once it's saved. */
+  readonly saving: boolean
   readonly isCropping: boolean
   readonly editMode: boolean
   readonly fitted: boolean
@@ -160,7 +160,6 @@ export interface CardViewModel {
 
 /** Data attribute `data-kind` classifying a focused card's role. */
 export function kindOf(view: NodeRecord): string {
-  if (placingOf(view) || landedOf(view)) return "file"
   const asset = view.asset
   if (!asset) return ""
   if (madeHere(asset.tool)) return asset.kind === "video" ? "edit" : "frame"
@@ -172,7 +171,6 @@ export function kindOf(view: NodeRecord): string {
 export function canResolveEditTarget(view: NodeRecord): boolean {
   return Boolean(
     view.ui.here &&
-      !placingOf(view) &&
       !view.asset?.timeline &&
       view.asset?.kind === "image" &&
       view.ui.hereWords,
@@ -183,7 +181,6 @@ export function canResolveEditTarget(view: NodeRecord): boolean {
 export function canCropOwnImage(view: NodeRecord): boolean {
   if (
     !view.ui.here ||
-    placingOf(view) ||
     view.asset?.timeline ||
     viewedFailedVersion(view) ||
     view.asset?.kind !== "image" ||
@@ -192,16 +189,16 @@ export function canCropOwnImage(view: NodeRecord): boolean {
     return false
   }
   const shown = shownOf(view)
-  return Boolean(shown && !shown.absent && shown.field === "image" && shown.width && shown.height)
+  return Boolean(shown && !shown.absent && !onlyHere(shown.sha256) && shown.field === "image" && shown.width && shown.height)
 }
 
 /** Version number currently inspected by Focus `TakeDetails` and per-take reference lookup. */
-export function resolveInspectedVersion(view: NodeRecord | undefined, cropping: boolean): number | undefined {
-  if (!view || !view.ui.here || placingOf(view) || view.ui.hereWords || view.asset?.timeline) return undefined
+export function resolveInspectedVersion(view: NodeRecord | undefined, cropping: boolean, files?: Pick<PageFiles, "get">): number | undefined {
+  if (!view || !view.ui.here || view.ui.hereWords || view.asset?.timeline) return undefined
   if (cropping && canCropOwnImage(view)) return undefined
   const failedTake = viewedFailedVersion(view)
   const shown = shownOf(view)
-  return failedTake?.number ?? shown?.cut?.of ?? shown?.number
+  return failedTake?.number ?? files?.get(shown?.sha256)?.of?.number ?? shown?.number
 }
 
 /** Compact auto-from label: `<edit:image_1>` / `<plate:image_1>` -> `image_1`. */
@@ -236,17 +233,16 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
   const name = input.name ?? view.localName
   const asset = view.asset
   const here = Boolean(view.ui.here)
-  const placing = placingOf(view)
   const cut = Boolean(asset?.timeline)
   const isEditingWords = Boolean(view.ui.hereWords)
   const isWatching = Boolean(watched(view))
   const shown = shownOf(view)
-  const failedTake = here && !placing && !cut ? viewedFailedVersion(view) : null
+  const failedTake = here && !cut ? viewedFailedVersion(view) : null
   const editTargetImg = canResolveEditTarget(view) ? input.editTargetImg : null
   const canCropOwn = canCropOwnImage(view)
-  const savingCrop = here && Boolean(shown?.cut)
-  const canCrop = canCropOwn || Boolean(editTargetImg) || savingCrop
-  const isCropping = Boolean(input.cropping && canCrop && !savingCrop)
+  const saving = here && shown?.field === "image" && onlyHere(shown.sha256)
+  const canCrop = canCropOwn || Boolean(editTargetImg) || saving
+  const isCropping = Boolean(input.cropping && canCrop && !saving)
   const canOutpaint = Boolean(asset?.tool)
   const savedEditFrame = parseEditFrame(valueIn(view, "edit_frame"))
   const savedFrameActive = Boolean(savedEditFrame && !isIdentityCrop(savedEditFrame))
@@ -292,7 +288,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     !(asset?.kind === "video" && !asset.timeline && !editing)
 
   // Any other video plays on the same transport and track, its segments on it (cl-965).
-  const plays = Boolean(asset?.kind === "video" && !asset.timeline && !editing && !failedTake && !isWatching && !placing)
+  const plays = Boolean(asset?.kind === "video" && !asset.timeline && !editing && !failedTake && !isWatching)
 
   // Its fields show under it, Render first (cl-938).
   const fielded =
@@ -335,7 +331,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
       : null
 
   const showLeadIn = Boolean(here && editing && view.ui.continuing)
-  const showCorner = Boolean(drawn && asset && !placing && editing)
+  const showCorner = Boolean(drawn && asset && editing)
   const inFrameMode: InFrameMode = !here
     ? "none"
     : asset?.kind === "text" && !asset.tool
@@ -347,8 +343,6 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
   let surface: CardSurfaceMode
   if (cut) {
     surface = { kind: "video_editor", showSettings: Boolean(here && asset?.tool) }
-  } else if (placing) {
-    surface = { kind: "placing", media: placing.media, stage: placing.stage }
   } else if (failedTake && asset) {
     surface = {
       kind: "failed_take",
@@ -412,7 +406,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     .filter(Boolean)
     .join(" ")
 
-  const showTakeDetails = Boolean(here && !isCropping && !placing && !isEditingWords && !cut)
+  const showTakeDetails = Boolean(here && !isCropping && !isEditingWords && !cut)
 
   return {
     surface,
@@ -424,7 +418,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     isWatching,
     plays,
     canCrop,
-    savingCrop,
+    saving,
     isCropping,
     editMode: Boolean(editTargetImg),
     fitted: !failedTake && asset?.kind !== "text",
@@ -435,11 +429,11 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     inFrameMode,
     showLeadIn,
     showCorner,
-    showFocusActions: !placing && !cut,
-    showToolLine: Boolean(here && !isCropping && asset?.tool && !placing && (isEditingWords || cut)),
+    showFocusActions: !cut,
+    showToolLine: Boolean(here && !isCropping && asset?.tool && (isEditingWords || cut)),
     showTakeDetails,
     inspectedVersion: showTakeDetails ? (failedTake?.number ?? shown?.number) : undefined,
-    showShapeLine: Boolean(here && !isCropping && asset && asset.kind !== "image" && !isEditingWords && !placing && !looking),
+    showShapeLine: Boolean(here && !isCropping && asset && asset.kind !== "image" && !isEditingWords && !looking),
     refusedMessage: view.ui.refused || undefined,
     showTakesRail: Boolean(here && asset && (asset.kind !== "text" || asset.tool)),
     showStandaloneSlowNotice: Boolean(here && !isCropping && asset && !under && view.ui.slowOpen),

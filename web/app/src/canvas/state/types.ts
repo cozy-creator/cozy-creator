@@ -13,16 +13,6 @@ export type MutationSeq = number
 export const NOT_YET: MutationSeq = Number.POSITIVE_INFINITY
 
 export type MediaKind = "image" | "video" | "audio" | "file"
-export type PlacingStage = "waiting" | "reading" | "sending" | "adding"
-
-/** An import under way: from the drop until the project holds it. */
-export interface Placing {
-  readonly media: MediaKind
-  readonly stage: PlacingStage
-  /** The name with nothing typed. */
-  readonly stem: string
-  readonly abort: AbortController
-}
 
 /** Latest streaming preview revision landed for a run. */
 export interface GlimpseFrame {
@@ -51,12 +41,16 @@ export interface Also {
   readonly returned?: Returned[]
 }
 
+/** What an edit makes of an asset: these fields, or what they are given what else has come to it since. */
+export type RowEdit = Readonly<Partial<Asset>> | ((now: Asset) => Partial<Asset>)
+
 /** One optimistic row-level overlay patch (tool switch, approve/unpin, discardTake, joinVersion, Undo). */
+
 export interface OverlayPatch {
   readonly id: number
-  readonly row: Readonly<Partial<Asset>>
+  readonly row: RowEdit
   readonly seq: MutationSeq
-  /** The take it adds (a crop): the patch stays until the box's row holds that take or was itself read after the answer, not until any later event. */
+  /** The take it adds (a crop, a dropped file): the patch stays until the box's row holds that take or was itself read after the answer, not until any later event. */
   readonly adds?: number
 }
 
@@ -100,12 +94,10 @@ export type NodeOverlay =
   | {
       readonly kind: "creating"
       readonly tempId: NodeId
-      readonly stage: "placing" | "submitting" | "acked"
+      readonly stage: "submitting" | "acked"
       readonly seq: MutationSeq
       readonly initialAsset?: Asset
       readonly ackEtag?: string
-      readonly landedFile?: { readonly sha256: string; readonly field: string }
-      readonly placing?: Placing
       readonly pendingWrite?: PendingWriteState
       readonly pendingRename?: {
         readonly draftName: string
@@ -221,7 +213,6 @@ export interface NodeUiState {
   readonly warned?: boolean
   readonly hot?: boolean
   readonly refused?: string
-  readonly joining?: number
   readonly landing?: boolean
   readonly slid?: number
   readonly attachedHostId?: NodeId
@@ -299,7 +290,7 @@ export function writeStateOf(overlay: NodeOverlay): PendingWriteState | undefine
 
 export function applyOverlayPatches(base: Asset, patches: ReadonlyArray<OverlayPatch>): Asset {
   if (!patches.length) return base
-  return patches.reduce<Asset>((acc, p) => ({ ...acc, ...p.row }), base)
+  return patches.reduce<Asset>((acc, p) => ({ ...acc, ...(typeof p.row === "function" ? p.row(acc) : p.row) }), base)
 }
 
 export function deriveEffectiveAsset(
@@ -320,12 +311,6 @@ export function deriveEffectiveEntity(serverEntity: Entity | undefined, localNam
 }
 
 /** Pure FSM selectors for UI components and layout helpers. */
-export const placingOf = (record: NodeRecord | undefined): Placing | undefined =>
-  record?.overlay.kind === "creating" ? record.overlay.placing : undefined
-
-export const landedOf = (record: NodeRecord | undefined): { readonly sha256: string; readonly field: string } | undefined =>
-  record?.overlay.kind === "creating" ? record.overlay.landedFile : undefined
-
 export const isCreatingUnacked = (record: NodeRecord | undefined): boolean =>
   record?.overlay.kind === "creating" && record.overlay.stage !== "acked"
 

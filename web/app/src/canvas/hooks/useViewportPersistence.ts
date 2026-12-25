@@ -73,6 +73,7 @@ export function useViewportPersistence({
       const id = store.projectId
       if (!id) return
       outbox.add({
+        about: [],
         project: id,
         // Each field of it replaces what's saved: only the latest of a field goes.
         view: `${id} ${Object.keys(patch).sort().join(",")}`,

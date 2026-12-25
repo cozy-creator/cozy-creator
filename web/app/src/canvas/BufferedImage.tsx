@@ -2,7 +2,8 @@ import { useLayoutEffect, useRef, useState } from "react"
 import { type Asking, asking } from "../api/thumbs"
 import { useConnection } from "../app/Connection"
 import { useCanvasStore } from "./context"
-import { type Cut, cutBox } from "./shown"
+import type { CropRect } from "./cropMath"
+import { cutStyle, onlyHere } from "./pageFiles"
 
 /** The take shown and at most four neighbours, each its own file, decoded. */
 const HELD = 5
@@ -10,10 +11,13 @@ const HELD = 5
 interface Source {
   key: string
   sha: string
-  /** Its own file, project-relative; none, the thumbnail Calcifer keeps of it (cl-982). */
+  /** What it's drawn from: a file this page has itself, */
+  here?: string
+  /** or its own file, project-relative; none, the thumbnail Calcifer keeps of `file` (cl-982). */
   path?: string
+  file: string
   /** Only this much of it. */
-  cut?: Cut
+  rect?: CropRect
 }
 
 interface Picture extends Source {
@@ -53,43 +57,43 @@ export interface BufferedImageProps {
   /** The shown take's own file, project-relative: what's drawn, never a copy of it. */
   originalPath?: string
   neighborPaths?: Record<string, string>
-  /** The shown picture is this cut of its file. */
-  cut?: Cut
   onSize(aspect: number, pixels: { width: number; height: number }): void
-  onShown?(): void
 }
 
-const keyOf = (sha: string, path?: string, cut?: Cut) => JSON.stringify([sha, path ?? null, ...(cut ? [cut.rect] : [])])
+const from = (source: Omit<Source, "key">) => source.here ?? source.path ?? source.file
+const keyed = (source: Omit<Source, "key">): Source => ({ ...source, key: JSON.stringify([from(source), source.rect ?? null]) })
 
-/** Only the cut's `rect` of a picture fills its place. */
-export const cutStyle = (cut: Cut) => ({ position: "absolute", maxWidth: "none", objectFit: "fill", ...cutBox(cut.rect) }) as const
-
-function cutTo(image: HTMLImageElement, cut?: Cut) {
-  image.style.cssText = ""
-  if (cut) Object.assign(image.style, cutStyle(cut))
+/** `image` drawn whole, or so that only `rect` of it fills its place. */
+function cutTo(image: HTMLImageElement, rect?: CropRect) {
+  image.removeAttribute("style")
+  if (rect) Object.assign(image.style, cutStyle(rect))
 }
 
 /** A picture in Focus (cl-1184; Paul, 11-17: "displaying full resolution right?"): its own file at its own pixels, never a thumbnail's
  *  copy (its frame draws them as they are past 1:1). Its thumbnail shows at once, until the file is decoded. Its neighbouring takes'
  *  files stay decoded, so a step to one swaps at once. */
-export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, cut, onSize, onShown }: BufferedImageProps) {
+export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, onSize }: BufferedImageProps) {
   const { client, bridge, privateViewEpoch, signedOut } = useConnection()
   const store = useCanvasStore()
   const project = store.projectId
   const host = useRef<HTMLSpanElement>(null)
   const held = useRef<Buffer | null>(null)
-  const callbacks = useRef({ onSize, onShown })
-  callbacks.current = { onSize, onShown }
+  const sized = useRef(onSize)
+  sized.current = onSize
   const [failed, setFailed] = useState(false)
   // Its own picture drawn: until then its frame pulses, faintly (cl-982).
   const [shown, setShown] = useState(false)
-  const sources = [...new Set([...(sha256 ? [sha256] : []), ...neighbors])].slice(0, HELD).map((sha): Source => {
-    const path = sha === sha256 ? originalPath ?? neighborPaths?.[sha] : neighborPaths?.[sha]
-    const cutHere = sha === sha256 ? cut : undefined
-    return { key: keyOf(sha, path, cutHere), sha, path, cut: cutHere }
+  const sources = [...new Set([...(sha256 ? [sha256] : []), ...neighbors])].slice(0, HELD).flatMap((sha): Source[] => {
+    const held = store.files.get(sha)
+    const file = held?.of?.sha256 ?? sha
+    const here = held?.of ? store.files.get(file)?.picture : held?.picture
+    if (!here && onlyHere(file)) return []
+    const path = held?.of?.path ?? (sha === sha256 ? originalPath : undefined) ?? neighborPaths?.[sha]
+    return [keyed({ sha, here: here ?? undefined, path, file, rect: held?.rect })]
   })
-  const selected = sha256 ? sources[0]?.key ?? "" : ""
-  const standIn: Source | null = sha256 && sources[0]?.path ? { key: keyOf(sha256, undefined, cut), sha: sha256, cut } : null
+  const own = sources[0]?.sha === sha256 ? sources[0] : undefined
+  const selected = own?.key ?? ""
+  const standIn = own && (own.here || own.path) && !onlyHere(own.file) ? keyed({ sha: own.sha, file: own.file, rect: own.rect }) : null
   const all = standIn ? [sources[0], standIn, ...sources.slice(1)] : sources
   const wanted = all.map((source) => source.key)
   const windowKey = JSON.stringify(wanted)
@@ -120,20 +124,19 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
     if (!element || buffer.stopped || picture.dead || !picture.ready) return
     // The selected take's own file; until that's drawn, its thumbnail.
     if (picture.key !== buffer.selected && (picture.key !== buffer.standIn || buffer.displayed?.key === buffer.selected)) return
+    element.dataset.displayedSha = picture.sha
     if (buffer.displayed === picture && picture.image.parentElement === element) return
     // Reuse the decoded element itself; changing a React img key or src could paint a blank frame.
     element.replaceChildren(picture.image)
-    element.dataset.displayedSha = picture.sha
-    element.dataset.displayedResolution = picture.path ? "original" : "thumbnail"
+    element.dataset.displayedResolution = picture.here || picture.path ? "original" : "thumbnail"
     element.dataset.displayedWidth = String(picture.image.naturalWidth)
     buffer.displayed = picture
     setFailed(false)
     setShown(true)
     const { naturalWidth: width, naturalHeight: height } = picture.image
-    const { w, h } = picture.cut?.rect ?? { w: 1, h: 1 }
+    const { w, h } = picture.rect ?? { w: 1, h: 1 }
     const size = { width: width * w, height: height * h }
-    if (width && height) callbacks.current.onSize(size.width / size.height, size)
-    callbacks.current.onShown?.()
+    if (width && height) sized.current(size.width / size.height, size)
   }
 
   /** `picture` asked for, at once, from its project's store, as every file is (`asking`): its thumbnail fetched into this page's memory, so
@@ -141,11 +144,11 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
   const load = (buffer: Buffer, picture: Picture) => {
     const id = project
     if (!id || buffer.stopped || picture.dead || picture.ready || picture.running || picture.waiting) return
-    const path = picture.path ? client.file(id, picture.path) : client.thumb(id, picture.sha)
-    if (!picture.asked) {
+    const path = picture.path ? client.file(id, picture.path) : client.thumb(id, picture.file)
+    if (!picture.asked && !picture.here) {
       // Its first ask goes through its asking, as every viewer's does: one another viewer gave up on says so at once.
       picture.waiting = true
-      picture.asked = asking(id, picture.sha, path, () => {
+      picture.asked = asking(id, picture.file, path, () => {
         picture.waiting = false
         queueMicrotask(() => {
           if (!buffer.stopped && !picture.dead && store.active && store.projectId === id && buffer.pictures.get(picture.key) === picture) refresh(buffer)
@@ -159,7 +162,7 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
       picture.asked.start()
       return
     }
-    const asked = picture.asked
+    const asked = picture.asked!
     picture.running = true
     const attempt = ++picture.tries
     const current = () => !buffer.stopped && !picture.dead && store.active && store.projectId === id
@@ -175,7 +178,8 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
       if (!buffer.displayed && attempt === 1) await new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)))
       if (!current()) return
       let src: string
-      if (picture.path) {
+      if (picture.here) src = picture.here
+      else if (picture.path) {
         // Its own file is never a 202: drawn from its URL, as it is, with no copy of its bytes in this page.
         src = await client.transport.src(path)
         if (!current()) {
@@ -205,11 +209,12 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
       picture.running = false
       picture.ready = true
       picture.gone = false
-      asked.shown()
+      picture.asked?.shown()
       reveal(buffer, picture)
       refresh(buffer)
     })().catch((error) => {
       if (!current()) return
+      if (picture.here) return store.lostFile(picture.sha)
       wait(error instanceof DOMException && error.name === "AbortError" ? asked.held : asked.failed)
     })
   }
@@ -232,7 +237,7 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
     const standIn = buffer.pictures.get(buffer.standIn)
     if (selected?.ready) reveal(buffer, selected)
     // A cut picture is its next file's own pixels: no thumbnail stands in for it meanwhile.
-    else if (standIn?.ready && (!buffer.displayed?.cut || standIn.cut)) reveal(buffer, standIn)
+    else if (standIn?.ready && (!buffer.displayed?.rect || standIn.rect)) reveal(buffer, standIn)
     if (selected && !selected.ready && selected.gone) {
       if (buffer.displayed?.sha !== selected.sha) hide(buffer)
       setFailed(true)
@@ -258,13 +263,13 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
       const source = buffer.sources.get(key)
       if (!source) continue
       if (key === buffer.standIn && buffer.pictures.get(buffer.selected)?.ready) continue
-      // The same file decoded here, only cut otherwise: its element is taken over, so it's drawn in this very frame.
+      // The same picture decoded here, only cut otherwise: its element is taken over, so it's drawn in this very frame.
       const same = (key === buffer.selected || key === buffer.standIn)
-        && [...buffer.pictures.values()].find((picture) => picture.ready && picture.sha === source.sha && picture.path === source.path)
+        && [...buffer.pictures.values()].find((picture) => picture.ready && from(picture) === from(source))
       if (same) {
         buffer.pictures.delete(same.key)
-        cutTo(same.image, source.cut)
-        const picture: Picture = { ...same, key, cut: source.cut }
+        cutTo(same.image, source.rect)
+        const picture: Picture = { ...same, ...source }
         buffer.pictures.set(key, picture)
         reveal(buffer, picture)
         continue
@@ -273,7 +278,7 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
       image.alt = ""
       image.draggable = false
       image.decoding = "async"
-      cutTo(image, source.cut)
+      cutTo(image, source.rect)
       const picture: Picture = { ...source, image, ready: false, dead: false, running: false, waiting: false, gone: false, tries: 0 }
       buffer.pictures.set(key, picture)
       buffer.queue.push(picture)
@@ -317,11 +322,13 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
     buffer.standIn = standIn?.key ?? ""
     buffer.wanted = wanted
     buffer.sources = new Map(all.map((source) => [source.key, source]))
+    // Saved, a file goes by its hash, and is drawn as it was.
+    for (const source of all) Object.assign(buffer.pictures.get(source.key) ?? {}, { sha: source.sha })
     setFailed(false)
     // Showing none, as while a take is made or its file is on its way here: the picture before it goes, so it can't be taken for it.
     if (!selected) hide(buffer)
     refresh(buffer)
-  }, [client, store, project, selected, windowKey])
+  }, [client, store, project, selected, windowKey, sha256])
 
   return <>
     <span ref={host} className="buffered-image" data-loading={sha256 && !shown && !failed ? "" : undefined} style={{ position: "absolute", inset: 0, display: "block", pointerEvents: "none" }} />

@@ -1,5 +1,5 @@
 import { AnimatePresence, m } from "framer-motion"
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { type HTMLAttributes, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
 import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { FocusedCard } from "./Card"
@@ -12,6 +12,7 @@ import { downloadable } from "./Media"
 import { isRenderAsked } from "./state"
 import { caretToEnd } from "./MentionText"
 import { NameField } from "./NameField"
+import { onlyHere } from "./pageFiles"
 import { isDraftMode, makingRun, orbitOf, shownOf, takeScope, takingOf, valueIn, viewedFailedVersion, watched } from "./shown"
 import { RunDone, RunFace, useArriving } from "./RunFace"
 import { StateDot, viewState } from "./StateDot"
@@ -23,8 +24,10 @@ import "./FocusedViewport.css"
 const OWN = ".character-main, .focus-viewer[data-full], .media, .failed-take-panel, .tl, .tl-player, .tl-transport, .plan-status-area, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .chat, .image-controls, .take-details, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .segments, button, input, textarea, select, [contenteditable]"
 const own = (element: Element) => Boolean(element.closest(OWN))
 
-/** A workspace for one item. The Wander camera stays behind it, unchanged. */
-export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string; onClose(): void; onCopyVersion(file: CarriedFile, x: number, y: number): void }) {
+type Dropping = Pick<HTMLAttributes<HTMLElement>, "onDragEnter" | "onDragOver" | "onDragLeave" | "onDrop">
+
+/** A workspace for one item. The Wander camera stays behind it, unchanged. Files dropped on it are for the item (`dropping`; `veil`, while they're held over it). */
+export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }: { name: string; dropping: Dropping; veil: boolean; onClose(): void; onCopyVersion(file: CarriedFile, x: number, y: number): void }) {
   const { client } = useConnection()
   const store = useCanvasStore()
   const view = useElement(name)
@@ -109,7 +112,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   if (!view?.asset && !view?.entity) return null
   const viewedFile = shownOf(view)
   const failedTake = viewedFailedVersion(view)
-  const video = view.asset?.kind === "video" && !view.asset.timeline && !failedTake && !(viewedFile && orbitOf(viewedFile))
+  const video = view.asset?.kind === "video" && !view.asset.timeline && !failedTake && !(viewedFile && (orbitOf(viewedFile) || onlyHere(viewedFile.sha256)))
   const version = viewedFile?.number ?? failedTake?.number
   // An Edit is never written as a take: what it shows is its cut, its versions joined from it (cl-957).
   const writing = isDraftMode(view) && !watched(view) && !view.asset?.timeline
@@ -124,11 +127,11 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
     ? `${missingCount} missing ${missingCount === 1 ? "ref" : "refs"}`
     : `${warnings.length} ${warnings.length === 1 ? "warning" : "warnings"}`
   const cancelRename = () => {
-    store.patchUi(name, { draftName: undefined })
+    store.cancelName(name)
     requestAnimationFrame(() => nameButton.current?.focus({ preventScroll: true }))
   }
   return (
-    <section ref={element} className="focus-viewport" aria-label="Focused asset" data-focused-asset={name} data-entering={entering || undefined}
+    <section ref={element} {...dropping} className="focus-viewport" aria-label="Focused asset" data-focused-asset={name} data-entering={entering || undefined}
       onContextMenu={(event) => {
         if ((event.target as Element).closest("input, textarea, [contenteditable]")) return
         event.preventDefault()
@@ -232,6 +235,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
         )}
       </AnimatePresence>
       <div className="focus-body"><FocusedCard name={name} actionsSlot={actionsSlot} /></div>
+      {veil && <div className="dropveil" />}
     </section>
   )
 }

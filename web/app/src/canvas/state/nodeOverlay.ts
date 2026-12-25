@@ -12,7 +12,7 @@ import {
   type NodeOverlay,
   type OverlayPatch,
   type PendingWriteState,
-  type Placing,
+  type RowEdit,
 } from "./types"
 
 export type OverlayEvent =
@@ -21,8 +21,6 @@ export type OverlayEvent =
       readonly tempId: NodeId
       readonly localName: string
       readonly initialAsset?: Asset
-      readonly placing?: Placing
-      readonly landedFile?: { readonly sha256: string; readonly field: string }
     }
   | {
       readonly type: "user_rename"
@@ -49,7 +47,7 @@ export type OverlayEvent =
   | {
       readonly type: "user_overlay_patch"
       readonly patchId: number
-      readonly row: Readonly<Partial<Asset>>
+      readonly row: RowEdit
       readonly adds?: number
       readonly baseRev: string | null
     }
@@ -79,7 +77,6 @@ export type OverlayEvent =
       readonly serverName?: string
       readonly etag?: string
       readonly patchId?: number
-      readonly landedFile?: { readonly sha256: string; readonly field: string }
     }
   | {
       readonly type: "server_snapshot"
@@ -345,11 +342,9 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
       overlay: {
         kind: "creating",
         tempId: event.tempId,
-        stage: event.placing ? "placing" : "submitting",
+        stage: "submitting",
         seq: NOT_YET,
         initialAsset: event.initialAsset,
-        landedFile: event.landedFile,
-        placing: event.placing,
       },
       effects: [],
     }
@@ -437,12 +432,10 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
               effects: [],
             }
           }
-          // Renamed while create is still submitting/placing: track pending rename intent so create ack transitions cleanly to `renaming`.
+          // Renamed while create is still submitting: track pending rename intent so create ack transitions cleanly to `renaming`.
           const prev = overlay.pendingRename
-          const intermediates =
-            prev && prev.draftName !== event.toName
-              ? addToSet(prev.intermediateNames, prev.draftName)
-              : (prev?.intermediateNames ?? EMPTY_SET)
+          // It may still be made as it was called, and a read may say so before the answer does.
+          const intermediates = addToSet(prev?.intermediateNames ?? EMPTY_SET, prev?.draftName ?? event.fromName)
           return {
             overlay: {
               ...overlay,
@@ -468,9 +461,6 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
           }
         }
         case "user_delete":
-          if (overlay.stage === "placing") {
-            return { overlay: { kind: "idle" }, effects: [{ type: "remove_node", id }], dropRecord: true }
-          }
           return {
             overlay: {
               kind: "deleting",
@@ -515,8 +505,6 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
                 stage: "acked",
                 seq: event.ackSeq,
                 ackEtag: event.etag ?? overlay.ackEtag,
-                landedFile: event.landedFile ?? overlay.landedFile,
-                placing: undefined,
               },
               effects,
             }
@@ -544,12 +532,13 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
           return { overlay, effects: [] }
         }
         case "server_snapshot": {
-          // Placing, submitting, or stale read begun at/before create ack: keep creating record intact.
+          // Submitting, or stale read begun at/before create ack: keep creating record intact.
           if (overlay.stage !== "acked" || event.snapshotSeq <= overlay.seq) {
             return { overlay, effects: [] }
           }
           if (!event.present || !event.asset) {
-            if (overlay.landedFile && event.wholeSnapshotSeq <= overlay.seq) return { overlay, effects: [] }
+            // A read of other boxes only says nothing of a file's new one.
+            if (overlay.initialAsset?.sha256 && event.wholeSnapshotSeq <= overlay.seq) return { overlay, effects: [] }
             return { overlay: { kind: "idle" }, effects: [{ type: "remove_node", id }], dropRecord: true }
           }
           const carried = toPendingWrite(overlay)

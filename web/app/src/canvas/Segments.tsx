@@ -61,11 +61,11 @@ export function VideoTransport({ name, view }: { name: string; view: NodeRecord 
       const { png, frame, aspect } = playback.capture(shown?.fps, shown?.frames)
       const filename = `${name}_${take}_${frame == null ? "view" : "f" + frame}.png`
       const ready = png.then(blob => new File([blob], filename, { type: "image/png" }))
-      store.ports.placeFiles({ name: filename, aspect, ready }, saved => {
+      store.ports.placeFiles({ name: filename, aspect, ready }, { saved: (saved) => {
         if (!store.active || store.projectId !== project) return
         const sha256 = store.get(saved)?.asset?.sha256
         say(`Remembered <${saved}>`, undefined, { project, picture: sha256 ? { project, sha256 } : undefined })
-      }, name)
+      } }, name)
     } catch (error) {
       if (store.active) say("Couldn't remember this view", error, { project })
     }

@@ -102,5 +102,5 @@ export function importRaws(store: CanvasStore, view: NodeRecord, files: File[]) 
   const room = 16 - (characterOf(valueIn(view, "character"))?.raws.length ?? 0)
   if (valid.length > room) return say("Use up to 16 photos per Character.")
   // Placer imports each file as a new project node whose first take is the imported file.
-  store.ports.placeFiles(valid, (source) => addPhotos(store, view.id, [`${source}.1`]), view.localName)
+  store.ports.placeFiles(valid, { saved: (name) => addPhotos(store, view.id, [`${name}.1`]) }, view.localName)
 }
