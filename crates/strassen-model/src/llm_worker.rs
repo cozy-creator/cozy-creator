@@ -1531,6 +1531,45 @@ mod tests {
         );
     }
 
+    /// Two chats of which only one fits took turns, and every token copied both their states.
+    #[test]
+    fn the_answer_that_came_first_goes_on_when_not_all_fit() {
+        let start = Instant::now();
+        let came = |second: u64| start + std::time::Duration::from_secs(second);
+        // As turns left them: the first one is last in line.
+        let mut active: VecDeque<_> = [2, 3, 1]
+            .map(|second| {
+                let cancel = Arc::new(AtomicBool::new(false));
+                ActiveTask {
+                    arrived: came(second),
+                    lane: LaneState::new(CancelToken::from_flag(Arc::clone(&cancel))),
+                    cancel,
+                    reply_tx: mpsc::channel().0,
+                    peak_vram_bytes: 0,
+                    llm_stats: LlmRuntimeStats::default(),
+                    pinned_uploaded_start: 0,
+                    pinned_evicted_start: 0,
+                    graph_caps_start: 0,
+                    graph_reps_start: 0,
+                    fut: Box::pin(std::future::pending()),
+                }
+            })
+            .into();
+        let turns = |active: &mut VecDeque<ActiveTask<'_>>, all_fit| {
+            [(); 4].map(|()| {
+                let task = next_task(active, all_fit).unwrap();
+                let second = (task.arrived - start).as_secs();
+                active.push_back(task);
+                second
+            })
+        };
+        assert_eq!(turns(&mut active, true), [2, 3, 1, 2]);
+        assert_eq!(turns(&mut active, false), [1; 4]);
+        active.iter().find(|task| task.arrived == came(3)).unwrap().cancel.store(true, Ordering::Release);
+        assert_eq!(turns(&mut active, false), [3; 4], "a canceled one ends at once");
+        assert!(next_task(&mut VecDeque::new(), false).is_none());
+    }
+
     #[test]
     fn worker_llm_host_interleaves_concurrent_tasks_cancels_one_and_serves_third() {
         let engine = Engine::cpu(SmArch::Sm120);
