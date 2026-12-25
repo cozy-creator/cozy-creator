@@ -1064,6 +1064,10 @@ pub struct InputFieldSpec {
     /// Words that a person writes: two changes of them merge by character, where any other string is one of the two.
     pub prose: bool,
     pub hidden: bool,
+    /// Pure boolean opt-in for LLM invocation-parameter inference (`#[cozy(inferable)]`, emitted
+    /// as `extra.inferable = true` in `cozy.package/1`). Model-specific inference guidance lives
+    /// in the model's `PROMPT_GUIDE.md`, never in Rust attributes (`xs-291`).
+    pub inferable: bool,
     /// Optional canonical JSON schema override for structured wire types (`EditFrame`, `Control`,
     /// `PromptSpec` with `labels`, `Beat`, `Pickup`, `AskPrompt`, etc.).
     pub type_json: Option<&'static str>,
@@ -1089,6 +1093,7 @@ impl InputFieldSpec {
         advanced: false,
         prose: false,
         hidden: false,
+        inferable: false,
         type_json: None,
         extra_json: None,
         choice_options: &[],
@@ -1881,6 +1886,9 @@ impl ModelSpec {
         }
         if f.hidden {
             extra.insert("hidden".into(), Value::Bool(true));
+        }
+        if f.inferable {
+            extra.insert("inferable".into(), Value::Bool(true));
         }
         if !f.doc.is_empty() {
             extra.insert("doc".into(), Value::String(f.doc.to_owned()));

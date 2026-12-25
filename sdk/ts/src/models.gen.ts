@@ -937,6 +937,8 @@ export interface PromptEnhancerEnhanceRequest {
   checkpoint?: string | null;
   /** Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot). */
   loras?: string[];
+  /** Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`). */
+  inferable_params?: JsonValue[];
 }
 
 /** Request payload for `qwen-image-2/generate`: Qwen-Image-2.1, the 40-step base model. */

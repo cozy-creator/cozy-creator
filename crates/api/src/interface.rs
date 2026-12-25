@@ -927,6 +927,11 @@ impl Field {
             .flatten()
             .filter_map(Value::as_str)
     }
+
+    /// Whether this field opts into LLM invocation-parameter inference (`extra.inferable == true`).
+    pub fn is_inferable(&self) -> bool {
+        self.extra.get("inferable").and_then(Value::as_bool) == Some(true)
+    }
 }
 
 impl Struct {

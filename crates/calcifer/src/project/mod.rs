@@ -4054,9 +4054,18 @@ async fn retry(
     };
     // One that ended before its prompt was rewritten has that done now.
     let prompt = api.calcifer.prompt(&row).map_err(|e| Refusal(Error::internal("store_unreadable", e.to_string())))?;
-    let rewriter = prompt.unwritten.map(|unwritten| unwritten.rewriting.mode.to_string());
+    let mut retry_input = asked.input;
+    let rewriter = prompt.unwritten.map(|unwritten| {
+        if unwritten.has_explicit_field("edit_frame.preserve_interior")
+            && let Some(serde_json::Value::Object(ef)) = retry_input.get_mut("edit_frame")
+        {
+            ef.entry("preserve_interior".to_owned())
+                .or_insert(serde_json::Value::Bool(false));
+        }
+        unwritten.rewriting.mode.to_string()
+    });
     // Its input as it was bound: what its words named is in it already.
-    let ask = api::calcifer::RunRequest { target: asked.target, input: Some(asked.input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, rewriter, ..Default::default() };
+    let ask = api::calcifer::RunRequest { target: asked.target, input: Some(retry_input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, rewriter, ..Default::default() };
     vault::project_reply(&api, Some(&id), async {
         let submitted = crate::runs::request_again(&api, &key, ask, prompt.asked).await.map_err(Refusal)?;
         let status = if submitted.replay { StatusCode::OK } else { StatusCode::ACCEPTED };
@@ -7100,6 +7109,7 @@ impl Walk {
             };
             let mut active_enhanced: Option<format::EnhancedPrompt> = None;
             let mut enhance_note: Option<String> = None;
+            let explicit_fields = ::api::param_inference::collect_explicit_fields(&fields);
             if enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
                 && binder::primary_prompt_field(&callable).is_some()
                 && callable.allows_prompt_enhancement()
@@ -7125,10 +7135,26 @@ impl Walk {
                                     && !ep.is_empty()
                                     && ep.basis.as_deref() == standing.basis.as_deref()
                                     && ep.rewriter.as_deref() == Some(effective_mode.as_str())
+                                    && ep.inferred_params.keys().all(|k| {
+                                        !::api::param_inference::is_param_locked(
+                                            &callable,
+                                            k,
+                                            &explicit_fields,
+                                        )
+                                    })
                             })
                     } else {
                         doc.enhanced_in_force(i, stand)
-                            .filter(|ep| ep.rewriter.as_deref() == Some(effective_mode.as_str()))
+                            .filter(|ep| {
+                                ep.rewriter.as_deref() == Some(effective_mode.as_str())
+                                    && ep.inferred_params.keys().all(|k| {
+                                        !::api::param_inference::is_param_locked(
+                                            &callable,
+                                            k,
+                                            &explicit_fields,
+                                        )
+                                    })
+                            })
                     };
                     if let Some(ep) = cached_ep {
                         active_enhanced = Some(ep.clone());
@@ -7160,6 +7186,8 @@ impl Walk {
                                 interface: Some(&iface),
                                 made: enhance_made.as_ref().unwrap_or(&asset.made),
                                 canonical: &canonical,
+                                explicit_inputs: &fields,
+                                explicit_fields: Some(&explicit_fields),
                                 mode: enhancer_mode,
                             };
                             let place = crate::enhance::Place {
@@ -7204,12 +7232,14 @@ impl Walk {
             let (pickup, answered) = if chat.is_some() { (None, pickup) } else { (pickup, None) };
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
+            let inferred_params = std::mem::take(&mut bound.inferred_params);
             let prompt = AskedPrompt {
                 typed: (active_enhanced.as_ref())
                     .and_then(|_| binder::bind(&binder::Call { enhanced: None, ..call }).ok())
                     .map(|typed| crate::enhance::typed_words(&typed.payload, &bound.payload))
                     .unwrap_or_default(),
                 rewriter: chosen_rewriter,
+                inferred_params: inferred_params.clone(),
             };
             // Keep the selected plate alive through upload. The project source itself never
             // enters the list of staged media for this request.
@@ -7381,7 +7411,7 @@ impl Walk {
                 // Asked of an older build, which numbered a take as it was sent (cl-1573).
                 self.folder().update_lock(|lock| number = lock.number(&name, &asset.kind))?;
             }
-            let mut version = Version { id: key.clone(), number, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, ..Default::default() };
+            let mut version = Version { id: key.clone(), number, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
                 version.seed = Some(seed);
             } else if seeded {
