@@ -17,6 +17,7 @@ import { RunDone, RunFace, useArriving } from "./RunFace"
 import { StateDot, viewState } from "./StateDot"
 import { noHash } from "./text"
 import { useSignal } from "../ui/signal"
+import { orbitOf } from "./Orbit"
 import "./FocusedViewport.css"
 
 /** What's on a focused item rather than its background: full screen, all of it (cl-1080). */
@@ -109,6 +110,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   if (!view?.asset && !view?.entity) return null
   const viewedFile = shownOf(view)
   const failedTake = viewedFailedVersion(view)
+  const video = view.asset?.kind === "video" && !view.asset.timeline && !failedTake && !(viewedFile && orbitOf(viewedFile))
   const version = viewedFile?.number ?? failedTake?.number
   // An Edit is never written as a take: what it shows is its cut, its versions joined from it (cl-957).
   const writing = isDraftMode(view) && !watched(view) && !view.asset?.timeline
@@ -188,6 +190,14 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
             </button>
           )}
         </div>
+        {video && (
+          <div className="video-mode canvas-control" role="group" aria-label="Video view">
+            {["Player", "Timeline"].map((label, i) => (
+              <button type="button" key={label} className="tb" aria-pressed={!!view.ui.timelineOpen === !!i}
+                onClick={() => store.patchUi(name, { timelineOpen: !!i })}>{label}</button>
+            ))}
+          </div>
+        )}
         {canDownload && viewedFile && store.projectId && (
           <button
             type="button"
@@ -196,7 +206,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
             onClick={() => client.download(client.file(store.projectId!, viewedFile.path), downloadFilename)}
           >
             <Icon name="download" />
-            Download
+            {video && view.asset?.fields?.video_timeline ? "Download take" : "Download"}
           </button>
         )}
         {!writing && !failedTake && version !== undefined && view.asset && !view.asset.timeline && <CompareButton view={view} asset={view.asset} number={version} />}

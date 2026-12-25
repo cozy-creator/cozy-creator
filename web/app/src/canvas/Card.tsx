@@ -33,6 +33,7 @@ import { type NodeRecord, placingOf } from "./state"
 import { useNodeTake } from "./TakeDetails"
 import { canHaveTakeDetails } from "./takeDetailsData"
 import { VideoEditor } from "./timeline/VideoEditor"
+import { videoView, VideoTimeline } from "./timeline/VideoTimeline"
 
 /** A button on a card does its one thing, and a field takes the click: neither selects it. Only those: a click on the card's panels
  *  (its fields, its takes) goes on up, as a drawer open beside it closes on a click that began outside it (Paul's click-off rule). */
@@ -322,6 +323,8 @@ const CardBody = memo(function CardBody({
     hasRefs: focusRefs.length > 0,
   })
 
+  const timeline = videoView(view, vm.plays)
+
   const applyEditFrame = (frame: CropRect, srcW: number, srcH: number, targetVersion?: number) => {
     const nextFields = buildApplyEditFramePatch({
       name,
@@ -386,7 +389,7 @@ const CardBody = memo(function CardBody({
 
   return (
     <div
-      className={vm.cardClassName}
+      className={timeline ? vm.cardClassName + " planning" : vm.cardClassName}
       data-asset={view.localName}
       data-kind={vm.kind}
       data-attached={view.ui.attachedTo ? "true" : undefined}
@@ -394,7 +397,7 @@ const CardBody = memo(function CardBody({
       onClick={buttonsOnly}
     >
       <FocusReferences refs={focusRefs} />
-      {vm.showFocusActions && (
+      {!timeline && vm.showFocusActions && (
         <FocusActions
           view={view}
           name={name}
@@ -405,10 +408,10 @@ const CardBody = memo(function CardBody({
           actionsSlot={actionsSlot}
         />
       )}
-      {renderCardSurface(vm.surface, surfaceCtx)}
-      <FocusControlsRow name={name} view={view} width={width} vm={vm} />
+      {(!timeline || timeline.invalid || timeline.direct) && renderCardSurface(vm.surface, surfaceCtx)}
+      {timeline ? <VideoTimeline view={view} mode={timeline} /> : <FocusControlsRow name={name} view={view} width={width} vm={vm} />}
       {vm.showTakesRail && <TakesRail view={view} name={name} width={width} />}
-      <FocusFooter name={name} view={view} vm={vm} />
+      {!timeline && <FocusFooter name={name} view={view} vm={vm} />}
     </div>
   )
 })

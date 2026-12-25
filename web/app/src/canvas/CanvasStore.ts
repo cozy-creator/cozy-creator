@@ -3267,6 +3267,7 @@ export class CanvasStore {
                 pickup: also.pickup,
                 takes: [take],
                 character_look: also.characterLook,
+                video_span: also.videoSpan,
                 ...(also.agreed ? { agreed: also.agreed } : {}),
                 question: also.question,
                 returned: also.returned,
@@ -3290,7 +3291,7 @@ export class CanvasStore {
   async renderQuote(name: string, on: string, also: Also = {}): Promise<RunQuote | null> {
     const rec = this.get(name)
     if (!rec || !this.projectId || !(await this.save(rec.localName))) throw new Error(`${name} isn't saved yet`)
-    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { character_look: also.characterLook, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
+    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { character_look: also.characterLook, video_span: also.videoSpan, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
   }
 
   private seedNotifiedFailures(id: NodeId, asset?: Asset) {
