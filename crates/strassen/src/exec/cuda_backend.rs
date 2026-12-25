@@ -681,6 +681,8 @@ pub struct LiveBackendStats {
     pub device_to_device_bytes_last_run: u64,
     /// Bytes transferred host-to-device for graph inputs (and spill restores) during the last run.
     pub host_to_device_input_bytes_last_run: u64,
+    /// The part of it that brought kept tensors back from RAM.
+    pub kept_in_ram_input_bytes_last_run: u64,
     /// Bytes transferred device-to-host for graph outputs during the last run.
     pub device_to_host_output_bytes_last_run: u64,
     /// Total bytes currently held resident in the backend's [`DeviceTensorStore`].
@@ -3885,7 +3887,7 @@ impl LiveExecBackend {
             cap_delta = self.stats.cuda_graphlet_captures.saturating_sub(cap_before),
             rep_delta = self.stats.cuda_graphlet_replays.saturating_sub(rep_before),
             state_in_ram_mib = self.stats.host_ram_tier_bytes >> 20,
-            state_copied_mib = self.stats.host_to_device_input_bytes_last_run >> 20,
+            state_copied_mib = self.stats.kept_in_ram_input_bytes_last_run >> 20,
             "strassen::cuda streaming step breakdown"
         );
         let (host_outputs, device_outputs, ordered_outputs) =
@@ -9965,6 +9967,7 @@ impl ExecBackend for LiveExecBackend {
     fn begin_run_telemetry(&mut self) {
         self.stats.device_to_device_bytes_last_run = 0;
         self.stats.host_to_device_input_bytes_last_run = 0;
+        self.stats.kept_in_ram_input_bytes_last_run = 0;
         self.stats.device_to_host_output_bytes_last_run = 0;
         #[cfg(feature = "cuda")]
         if let Some(state) = self.cuda_state.as_mut() {
@@ -10029,6 +10032,7 @@ impl ExecBackend for LiveExecBackend {
                 });
             }
             self.tensor_store.touch_handle(handle);
+            self.stats.kept_in_ram_input_bytes_last_run += len as u64;
             #[cfg(feature = "cuda")]
             if self.engine.is_cuda() {
                 if len > 0 {
