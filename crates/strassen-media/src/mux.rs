@@ -2294,6 +2294,7 @@ impl Mp4Reader {
         let raw = run_ffmpeg_stdout_bounded_cancellable(cmd, max_stdout, cancel, "ffmpeg video sample")?;
         let label = path.display().to_string();
         let dec = parse_pam_rgb24_stream(&raw, probe.width.min(limit), probe.height.min(limit), &label)?;
+        drop(raw);
         if dec.frame_count == 0 { return Err(MediaError::Runtime(format!("ffmpeg decoded 0 video frames for {label}"))); }
         let mut frames: Vec<RgbImage> = (0..dec.frame_count).map(|i| RgbImage::new(dec.width as usize, dec.height as usize, dec.frame(i).expect("frame").to_vec())).collect::<Result<_>>()?;
         while frames.len() < min_f { frames.push(frames.last().expect("non-empty").clone()); }
