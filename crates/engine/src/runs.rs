@@ -186,6 +186,39 @@ impl Runs {
         purged
     }
 
+    /// Locks the projects nobody uses here any more; whether one waits for what still goes on in it.
+    pub(crate) fn lock_unused(&self, lifecycle: &crate::machine::lifecycle::Lifecycle) -> bool {
+        let Some(vault) = self.service.engine.sealed_vault() else { return false };
+        let (unused, mut waits) = vault.unused_scopes();
+        for scope in unused {
+            waits |= !self.lock_if_unused(&scope, lifecycle).unwrap_or_else(|error| {
+                tracing::warn!("a project nobody uses here any more couldn't be locked, and is tried again: {error:?}");
+                false
+            });
+        }
+        waits
+    }
+
+    /// Whether `scope` is locked now. A lock takes from memory what a run, a memo or a chat left of the project.
+    pub(crate) fn lock_if_unused(&self, scope: &str, lifecycle: &crate::machine::lifecycle::Lifecycle) -> Result<bool, crate::sealed_vault::LockError> {
+        let engine = &self.service.engine;
+        let Some(vault) = engine.sealed_vault() else { return Ok(false) };
+        // When its jobs ended goes to the idle ledger before its journal is closed (cl-1423).
+        let epoch = lifecycle.epoch();
+        if let Ok((working, ended_ms)) = crate::sealed_vault::within_optional_scope(None, || engine.jobs(lifecycle.ended_ms())) {
+            lifecycle.observe(crate::machine::lifecycle::Jobs { working, ended_ms }, epoch);
+        }
+        if !vault.lock_if_unused(scope)? {
+            return Ok(false);
+        }
+        self.purge_vault_wasm_memo(scope);
+        if let Some(Err(error)) = self.service.pool().map(|pool| pool.close_project_namespace(scope)) {
+            tracing::warn!("a locked project's executors: {}", crate::private_io::kind(&error));
+        }
+        engine.notify_activity();
+        Ok(true)
+    }
+
     /// Purge all `.wasm` memo entries for sealed vault scope `vault_scope` and release any
     /// accessible `wasm-memo:*` artifact leases.
     pub(crate) fn purge_vault_wasm_memo(&self, vault_scope: &str) -> usize {
