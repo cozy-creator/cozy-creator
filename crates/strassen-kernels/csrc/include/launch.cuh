@@ -3,7 +3,7 @@
 //
 // The runtime says with `strassen_stream_tail` what stands last on the stream. Only right after a
 // kernel of this library does a launch made here carry `cudaLaunchAttributeProgrammaticStreamSerialization`.
-// (Three launchers of CUTLASS products always set it themselves: `ATTRIBUTE_SET_IN` in the check.)
+// (CUTLASS products have a launch of their own: `launch_product.cuh`.)
 // A kernel launched here
 //   - calls `wait_for_previous_kernel()` before its first global read or write, on every path,
 //   - waits in at least one thread of every launch: the kernel after it waits only for this one, so this one

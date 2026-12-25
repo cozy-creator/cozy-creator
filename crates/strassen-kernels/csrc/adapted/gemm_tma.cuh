@@ -42,6 +42,7 @@ inline CUresult encode_tiled(CUtensorMap* map, CUtensorMapDataType type, cuuint3
 
 #include "gemm_int8.h"
 #include "kernel_attrs.cuh"
+#include "launch_product.cuh"
 
 namespace cozy_int8::COZY_FAMILY {
 
@@ -122,16 +123,15 @@ struct TmaGemm {
         cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
             sizeof(typename CollectiveEpilogue::SharedStorage))>,
         std::conditional_t<kInt8, Schedule, typename Mainloop<Schedule>::type>>::CollectiveOp;
-    using Kernel = cutlass::gemm::kernel::GemmUniversal<Shape<int, int, int, int>,
-                                                        CollectiveMainloop, CollectiveEpilogue>;
+    using Kernel = strassen::Product<cutlass::gemm::kernel::GemmUniversal<
+        Shape<int, int, int, int>, CollectiveMainloop, CollectiveEpilogue>>;
     using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
     inline static strassen::kernels::KernelAttrRegistrar kAttrRegistrar{
         reinterpret_cast<const void*>(&cutlass::device_kernel<Kernel>),
         static_cast<int>(Kernel::SharedStorageSize)};
 
     // The adapter's launch, keeping its error: the shared-memory opt-in configured at module load,
-    // then one `cudaLaunchKernelEx` with the cluster and the programmatic dependency on the
-    // quantize kernel before it (`rotate.cu`).
+    // then one launch with the cluster, early where the kernel allows it (`launch_product.cuh`).
     static cudaError_t run(const void* q, const void* w, const float* xs, const float* ws,
                            const void* bias, void* out, int64_t ldo, int M, int N, int K, int sms,
                            cudaStream_t s) {
@@ -161,15 +161,7 @@ struct TmaGemm {
         if (!Kernel::can_implement(args)) return cudaErrorNotSupported;
         static_assert(sizeof(typename Kernel::Params) <= 4096u,
                       "Kernel::Params exceeds 4 KiB CUDA kernel parameter limit");
-        auto params = Kernel::to_underlying_arguments(args, nullptr);
-        cudaLaunchAttribute attributes[2];
-        attributes[0].id = cudaLaunchAttributeClusterDimension;
-        attributes[0].val.clusterDim = {unsigned(size<0>(Cluster{})), unsigned(size<1>(Cluster{})), 1};
-        attributes[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attributes[1].val.programmaticStreamSerializationAllowed = 1;
-        cudaLaunchConfig_t config{Kernel::get_grid_shape(params), Kernel::get_block_shape(),
-                                  size_t(Kernel::SharedStorageSize), s, attributes, 2};
-        return cudaLaunchKernelEx(&config, cutlass::device_kernel<Kernel>, params);
+        return strassen::launch_product<Kernel>(Kernel::to_underlying_arguments(args, nullptr), s);
     }
 };
 
