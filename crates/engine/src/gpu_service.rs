@@ -11175,6 +11175,9 @@ mod option_b_pool_tests {
         let answer = answers.lock().unwrap();
         let run = machine.asks("ended", OneGpu::GENERATION);
         machine.comes_to(&run, State::Running);
+        // Its start is on disk before the log goes: what can't be flushed is its end.
+        let (disk, started) = machine.service.engine.with_journal(|journal| Ok(journal.committed())).unwrap();
+        disk.wait(started).unwrap();
         let log = machine.dir.path().join("exec/execution/executions.sqlite3-wal");
         let away = log.with_extension("away");
         fs::rename(&log, &away).unwrap();
