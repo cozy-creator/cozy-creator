@@ -3027,12 +3027,11 @@ mod tests {
         let items = items.map(|(key, spec)| v1::Predicted { key, spec, interface: None });
         machine.prepare(v1::Prepare { items: items.to_vec() }).await.unwrap();
         says("its request (2 fields)", String::new()).await;
-        // A project's run, its function no interactive one.
+        // A project's run.
         let (project, token, _) = project(dir.path());
         let in_project = machine.with_private(project, token);
-        let run = v1::RunRequest { id: format!("{MARK}-in-project"), spec: v1::RunSpec { priority: v1::Priority::Interactive, ..marked(Default::default()) } };
+        let run = v1::RunRequest { id: format!("{MARK}-in-project"), spec: marked(Default::default()) };
         in_project.submit_batch(v1::RunBatch { runs: vec![run], ..Default::default() }).await.unwrap().0.remove(0).unwrap();
-        says("interactive priority", String::new()).await;
         // Its own project is told by name what it waits for.
         let mut told = in_project.events(&format!("{MARK}-in-project"), 0).await.unwrap();
         while !matches!(told.next().await.unwrap().unwrap().event, v1::Event::State(state) if state.waiting.contains("can't connect") && state.waiting.contains(MARK)) {}

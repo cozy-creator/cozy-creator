@@ -79,7 +79,7 @@ pub(crate) struct Invocation {
 
 impl Invocation {
     /// What nobody asked for yet gives way to any other run. It's told by its mark, never stored: an engine from before cl-1607 can't
-    /// read the word `batch`, and doesn't start with such a run in its journal.
+    /// read the word `batch`.
     pub(crate) fn priority(&self) -> api::machine::Priority {
         if self.background { api::machine::Priority::Batch } else { self.priority }
     }
