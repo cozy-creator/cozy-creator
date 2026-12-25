@@ -514,34 +514,6 @@ impl GraphletCache {
             .collect()
     }
 
-    /// Return the `arena_va` of any live cached graphlet for `fp` so `prepare_cuda` can swap back
-    /// the exact resident arena without retiring or recapturing graphlets across stage transitions.
-    pub(crate) fn preferred_arena_va(
-        &self,
-        fp: GraphFingerprint,
-        lease_live: impl Fn(GraphSlotLease) -> bool,
-    ) -> Option<u64> {
-        self.entries
-            .range((fp, 0)..=(fp, usize::MAX))
-            .find(|(_, e)| lease_live(e.captured.lease))
-            .map(|(_, e)| e.captured.key.arena_va)
-    }
-
-    /// Evict ONLY cached graphlets bound to `arena_va` and return their leases for destruction,
-    /// preserving all graphlets captured against other resident arenas.
-    pub(crate) fn invalidate_arena_va(&mut self, arena_va: u64) -> Vec<GraphSlotLease> {
-        let mut evicted = Vec::new();
-        self.entries.retain(|_, e| {
-            if e.captured.key.arena_va == arena_va {
-                evicted.push(e.captured.lease);
-                false
-            } else {
-                true
-            }
-        });
-        evicted
-    }
-
     /// Return replayable `slot_idx` only when exact `key` matches and `lease_live` holds.
     pub(crate) fn resolve_live(
         &mut self,
@@ -790,53 +762,6 @@ mod tests {
         let drained = lru.invalidate_all();
         assert_eq!(drained.len(), 2);
         assert!(drained.contains(&g0.lease) && drained.contains(&g2.lease) && lru.len() == 0);
-
-        // Multi-arena graphlet retention: `preferred_arena_va` resolves each fingerprint's bound
-        // arena, and `invalidate_arena_va` evicts ONLY the retired arena's graphlets while
-        // preserving dense+sparse graphlets on the kept arena.
-        let mut t_multi = GraphSlotTable::new(8);
-        let va_dit = 0x1000_0000_u64;
-        let va_vae = 0x2000_0000_u64;
-        let mut mk_for = |fp_cur: GraphFingerprint, seg_idx: usize, arena_va: u64| {
-            let sk = graphlet_slot_key(1, fp_cur, seg_idx);
-            let (lease, _) = t_multi.resolve_with_evictions(sk, &ow, &[], &[]).unwrap();
-            CapturedGraphlet {
-                key: GraphletKey {
-                    fingerprint: fp_cur,
-                    seg_idx,
-                    arena_va,
-                    ..key
-                },
-                lease,
-            }
-        };
-        let d0 = mk_for(fp, 0, va_dit);
-        let d1 = mk_for(fp, 1, va_dit);
-        let v0 = mk_for(fp_b, 0, va_vae);
-        let mut multi = GraphletCache::new(DEFAULT_GRAPHLET_CACHE_CAP);
-        assert!(multi.insert(d0).is_empty() && multi.insert(d1).is_empty() && multi.insert(v0).is_empty());
-        assert_eq!(
-            multi.preferred_arena_va(fp, |l| t_multi.is_lease_live(l)),
-            Some(va_dit)
-        );
-        assert_eq!(
-            multi.preferred_arena_va(fp_b, |l| t_multi.is_lease_live(l)),
-            Some(va_vae)
-        );
-        let retired = multi.invalidate_arena_va(va_vae);
-        assert_eq!(retired, vec![v0.lease]);
-        assert_eq!(
-            multi.preferred_arena_va(fp_b, |l| t_multi.is_lease_live(l)),
-            None
-        );
-        assert_eq!(
-            multi.resolve_live(&d0.key, |l| t_multi.is_lease_live(l)),
-            Some(d0.lease.slot_idx)
-        );
-        assert_eq!(
-            multi.resolve_live(&d1.key, |l| t_multi.is_lease_live(l)),
-            Some(d1.lease.slot_idx)
-        );
     }
 
     #[test]

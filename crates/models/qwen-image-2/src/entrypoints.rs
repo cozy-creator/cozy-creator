@@ -24,7 +24,7 @@ use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, aspect_ratio_mismatches,
 };
 use strassen_media::edit_preserve::SourceImage;
-use strassen_media::resize::RoundingMode;
+use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
 use strassen_model::diffusion::{
     ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, compute_aspect_snapped_size,
     concat_optional_tensors, enter_text_encode_stage, finish_rgba8_webp_output, import_rope_pair,
@@ -569,14 +569,18 @@ async fn run_qwen2_entrypoint<'r>(
     )
     .map_err(|e| AuthorError::InvalidOp { op: "qwen_image_2::vae_postprocess".into(), detail: e.to_string() })?;
     let (out_w, out_h) = (decoded.width, decoded.height);
-    let rgba = if layout.has_edit_target && !layout.upscale {
-        preserve_outpaint_rgba8(
-            decoded.into_rgba8(), out_w, out_h, outpaint_mask.as_deref(),
-            edit_source.as_ref(), "qwen_image_2::edit_preserve",
-        )?
-    } else {
-        decoded.into_rgba8()
-    };
+    let mut rgba = decoded.into_rgba8();
+    if layout.upscale {
+        // The model decodes transparency of its own; an upscale keeps its picture's outline.
+        let picture = req.staged_image(&layout.references[0].artifact_id)?;
+        let picture = req.open_image(&picture).await?;
+        let (width, height) = (picture.width() as usize, picture.height() as usize);
+        keep_outline(&mut rgba, (out_w as usize, out_h as usize), &picture.to_rgba8()?, (width, height))?;
+    } else if layout.has_edit_target {
+        rgba = preserve_outpaint_rgba8(
+            rgba, out_w, out_h, outpaint_mask.as_deref(), edit_source.as_ref(), "qwen_image_2::edit_preserve",
+        )?;
+    }
 
     tracing::info!(
         native_te = has_native_te, resumed = start_step > 0, start_step, turbo = layout.turbo,
@@ -603,6 +607,28 @@ fn qwen2_from_turbo(i: &GenerateTurboInput) -> ImageDitRequestInput {
 fn qwen2_from_image(i: &ImageInput) -> ImageDitRequestInput {
     ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, i.turbo, i.edit_frame.as_ref().map(CatalogEditFrame::to_rect))
 }
+/// Gives `rgba` the alpha of `picture`, resized to it.
+fn keep_outline(rgba: &mut [u8], (out_w, out_h): (usize, usize), picture: &[u8], (w, h): (usize, usize)) -> Result<()> {
+    let alpha: Vec<u8> = picture.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
+    let alpha = resize_lanczos3_plane_u8(&alpha, w, h, out_w, out_h, RoundingMode::TiesToEven)
+        .map_err(|e| AuthorError::InvalidOp { op: "qwen_image_2::keep_outline".into(), detail: e.to_string() })?;
+    for (px, alpha) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
+        px[3] = alpha;
+    }
+    Ok(())
+}
+
+/// What `upscale` asks for, after the card of ausboss's Restore LoRA (se-147). The person's words follow it and never replace it:
+/// asked for nothing, the model redraws freely and can even make an opaque picture transparent (cr-559).
+fn upscale_request(said: &str, has_references: bool) -> String {
+    let picture = if has_references { "<image1>" } else { "the picture" };
+    let request = format!(
+        "Restore {picture} at a higher resolution: remove the blur, noise and JPEG compression artifacts and recover sharp, \
+         clean detail and edges, keeping the same composition, subject, line work and colours."
+    );
+    if said.trim().is_empty() { request } else { format!("{request}\n\n{said}") }
+}
+
 fn qwen2_from_upscale(i: &UpscaleInput) -> ImageDitRequestInput {
     ImageDitRequestInput {
         prompt: i.prompt.clone(), megapixels: Some(i.megapixels), seed: i.seed,
@@ -660,8 +686,9 @@ fn build_qwen2_layout(
         Some(orig) => renumber_promoted_angle_ref_labels(&prompt_text, orig, prompt_ref_count),
         None => prompt_text,
     };
-    let effective_prompt = if upscale_source_prepended && references.len() > 1 {
-        shift_angle_ref_labels(&renumbered, references.len() - 1)
+    let effective_prompt = if upscale_source_prepended {
+        let extra = references.len() - 1;
+        upscale_request(&shift_angle_ref_labels(&renumbered, extra), extra > 0)
     } else {
         renumbered
     };
@@ -927,6 +954,30 @@ mod tests {
         assert!(prep_upscale.turbo);
         assert_eq!(prep_upscale.lora_activations.get("turbo_lora"), Some(&1.0));
         assert_eq!(prep_upscale.lora_activations.get("restore_lora"), Some(&1.0));
+        assert_eq!(
+            prep_upscale.output_meta.prompt,
+            "Restore the picture at a higher resolution: remove the blur, noise and JPEG compression artifacts and recover sharp, \
+             clean detail and edges, keeping the same composition, subject, line work and colours."
+        );
+        assert_eq!(upscale_request("the sign says OPEN", false), format!("{}\n\nthe sign says OPEN", prep_upscale.output_meta.prompt));
+        let prep_said = pkg
+            .prepare_invocation(
+                "upscale",
+                json!({"image": "img0", "prompt": {"text": "the lettering of <image1>", "references": {"image1": "img1"}}}),
+                &meta,
+                None,
+            )
+            .unwrap();
+        assert_eq!(prep_said.output_meta.prompt, upscale_request("the lettering of <image2>", true));
+        assert!(prep_said.output_meta.prompt.starts_with("Restore <image1> at"));
+
+        // An opaque picture stays opaque whatever the model decoded, and a transparent one keeps its outline.
+        let mut made = [[9, 9, 9, 0]; 16].concat();
+        keep_outline(&mut made, (4, 4), &[[1, 2, 3, 255]; 4].concat(), (2, 2)).unwrap();
+        assert_eq!(made, [[9, 9, 9, 255]; 16].concat());
+        let half = [[0, 0, 0, 0], [0, 0, 0, 255], [0, 0, 0, 0], [0, 0, 0, 255]].concat();
+        keep_outline(&mut made, (4, 4), &half, (2, 2)).unwrap();
+        assert!(made.chunks_exact(16).all(|row| row[3] == 0 && row[15] == 255 && row[7] < row[11]));
 
         assert_eq!(
             calculate_qwen2_reference_dimensions(1500, 2000).unwrap(),

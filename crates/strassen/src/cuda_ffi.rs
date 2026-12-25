@@ -300,6 +300,8 @@ const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 /// `CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED`.
 const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
+/// `CU_MEMORYTYPE_HOST` for `CUDA_MEMCPY2D`.
+const CU_MEMORYTYPE_HOST: c_int = 0x01;
 /// `CU_MEMORYTYPE_DEVICE` for `CUDA_MEMCPY2D`.
 const CU_MEMORYTYPE_DEVICE: c_int = 0x02;
 
@@ -2253,6 +2255,53 @@ unsafe impl Send for PinnedHostBuf {}
 unsafe impl Sync for PinnedHostBuf {}
 
 impl PinnedHostBuf {
+    /// Copies into rows of `pitch` bytes from the card: row `i` begins with row `i` of each of `parts`, an address and a
+    /// row's bytes, side by side; what follows stays. Returns when the copies are done.
+    pub(crate) fn copy_rows_from_device(
+        &mut self,
+        rows: usize,
+        pitch: usize,
+        parts: &[(CuDevicePtr, usize)],
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let width: usize = parts.iter().map(|&(_, bytes)| bytes).sum();
+        if rows.checked_mul(pitch) != Some(self.bytes)
+            || width > pitch
+            || parts.iter().any(|&(from, bytes)| from == 0 || bytes == 0)
+            || stream.raw().is_null()
+        {
+            return Err(Error::Kernel("copy_rows_from_device: invalid rows, parts or stream".into()));
+        }
+        let mut at = 0;
+        let copied = parts.iter().try_for_each(|&(from, bytes)| {
+            let desc = CudaMemcpy2d {
+                src_x_in_bytes: 0,
+                src_y: 0,
+                src_memory_type: CU_MEMORYTYPE_DEVICE,
+                src_host: std::ptr::null(),
+                src_device: from,
+                src_array: std::ptr::null_mut(),
+                src_pitch: bytes,
+                dst_x_in_bytes: at,
+                dst_y: 0,
+                dst_memory_type: CU_MEMORYTYPE_HOST,
+                dst_host: self.ptr.cast(),
+                dst_device: 0,
+                dst_array: std::ptr::null_mut(),
+                dst_pitch: pitch,
+                width_in_bytes: bytes,
+                height: rows,
+            };
+            at += bytes;
+            // SAFETY: the destination lies in this buffer by the check above; the caller's parts are live weights of
+            // `rows` rows; the stream is waited for below, whatever happens.
+            check_cu("cuMemcpy2DAsync_v2", unsafe { (self.driver.cu_memcpy_2d_async)(&desc, stream.raw()) })
+        });
+        // SAFETY: the stream was checked above.
+        unsafe { self.driver.stream_synchronize(stream.raw()) }?;
+        copied
+    }
+
     /// Async H2D DMA (`cuMemcpyHtoDAsync_v2`) of ranges of `self`, each `(dst, offset in dst, offset
     /// here, bytes)`, on `stream`, fenced by one `done_event` inside a safe [`PinnedH2DTransfer`]
     /// guard (`cr-429`).

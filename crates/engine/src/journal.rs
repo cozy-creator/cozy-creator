@@ -663,6 +663,8 @@ pub(crate) struct Journal {
     in_memory: bool,
     /// What its runs' histories have yet to take.
     records: std::sync::Arc<crate::run_table::Records>,
+    /// The runs here that ended and whose outcome isn't written yet (`said`), each with its project.
+    unsaid: std::collections::HashMap<String, String>,
 }
 
 /// Result of purging one or more executions (or releasing terminal inputs / expired leases) from the journal.
@@ -730,7 +732,8 @@ pub(crate) fn db_error(error: impl std::fmt::Display + 'static) -> io::Error {
         _ => io::Error::other(error.to_string()),
     }
 }
-/// The journal takes no write now: another program holds it, or its disk is full or failing. The same write may work later.
+/// The journal takes no write now: another program holds it, or its disk is full or failing. The same write may work later, as may one that
+/// another program keeps out of a project's records (`unwritten`).
 #[derive(Debug)]
 pub(crate) struct Unwritten {
     said: String,
@@ -751,6 +754,9 @@ pub(crate) fn unwritten(error: &io::Error) -> bool {
 }
 /// What a run waits for whose write was refused with `error`, if the same write may work later.
 pub(crate) fn waits_for(error: &io::Error) -> Option<&'static str> {
+    if crate::project_objects::held_open(error) {
+        return Some("waiting for another program, which has this project's records open");
+    }
     error.get_ref()?.downcast_ref::<Unwritten>().map(|unwritten| unwritten.why)
 }
 /// The error of a write that did not reach the journal's file.
@@ -1079,6 +1085,7 @@ impl Journal {
             durable: std::sync::Arc::new(durable),
             in_memory: false,
             records: Default::default(),
+            unsaid: Default::default(),
         })
     }
 
@@ -1124,6 +1131,7 @@ impl Journal {
             durable: unflushed(),
             in_memory: true,
             records: Default::default(),
+            unsaid: Default::default(),
         })
     }
 
@@ -1152,6 +1160,7 @@ impl Journal {
             durable: unflushed(),
             in_memory: true,
             records: Default::default(),
+            unsaid: Default::default(),
         })
     }
 
@@ -1508,6 +1517,7 @@ impl Journal {
             durable: unflushed(),
             in_memory: true,
             records: Default::default(),
+            unsaid: Default::default(),
         })
     }
 
@@ -1537,6 +1547,7 @@ impl Journal {
             durable: unflushed(),
             in_memory: true,
             records: Default::default(),
+            unsaid: Default::default(),
         })
     }
 
@@ -1573,7 +1584,7 @@ impl Journal {
         let workspace_id: String = connection
             .query_row("SELECT value FROM machine_metadata WHERE key='workspace_id'", [], |row| row.get(0))
             .map_err(db_error)?;
-        Ok(Self { connection, workspace_id, durable: unflushed(), in_memory: false, records: Default::default() })
+        Ok(Self { connection, workspace_id, durable: unflushed(), in_memory: false, records: Default::default(), unsaid: Default::default() })
     }
 
     /// A locking project leaves nothing here (cl-984): every row of its runs and every row its scope keyed goes, their
@@ -2677,7 +2688,8 @@ impl Journal {
         id: &str,
         events: Vec<u8>,
     ) -> io::Result<Vec<u8>> {
-        if !self.get(id)?.state.terminal() {
+        let record = self.get(id)?;
+        if !record.state.terminal() {
             return Err(db_error(
                 "terminal projection requires durable terminal custody",
             ));
@@ -2691,7 +2703,14 @@ impl Journal {
                 params![id, write_payload(&self.connection, id, "terminal", &events)?],
             )
             .map_err(db_error)?;
+        self.said(&record);
         Ok(events)
+    }
+
+    /// `record` ended, and its outcome is written or can't be now: nothing of it is written any more.
+    pub(crate) fn said(&mut self, record: &Execution) {
+        self.unsaid.remove(&record.id);
+        self.rested(record.invocation.local_private.as_ref());
     }
 
     /// `actor`'s runs accepted as one admission, in one transaction (cl-816): each referencing its
@@ -2699,6 +2718,13 @@ impl Journal {
     /// preparation ends, for a restart to prepare it again. Each answers the run, and whether it
     /// is new; an id that names another spec or an update, or is invalid, is refused alone.
     pub(crate) fn accept_runs(&mut self, actor: &str, runs: Vec<Accepting<'_>>) -> io::Result<Vec<io::Result<(Execution, bool)>>> {
+        let project = runs.first().and_then(|run| run.invocation.local_private.clone());
+        let accepted = self.accept_runs_kept(actor, runs);
+        // Refused, a run leaves its project as it was.
+        self.rested(project.as_ref());
+        accepted
+    }
+    fn accept_runs_kept(&mut self, actor: &str, runs: Vec<Accepting<'_>>) -> io::Result<Vec<io::Result<(Execution, bool)>>> {
         let began = std::time::Instant::now();
         let tx = self
             .connection
@@ -2730,6 +2756,13 @@ impl Journal {
     /// Reserves an absent run as canceled in the same transaction namespace as acceptance.
     /// An accepted run is returned for normal cancellation; its spec/outcome is never replaced.
     pub(crate) fn reserve_run_cancellation(&mut self, actor: &str, id: &str) -> io::Result<Execution> {
+        let reserved = self.reserve_run_canceled(actor, id);
+        if reserved.is_err() {
+            self.rested(crate::private_io::current().as_ref());
+        }
+        reserved
+    }
+    fn reserve_run_canceled(&mut self, actor: &str, id: &str) -> io::Result<Execution> {
         validate_scope(actor, id, id)?;
         let key = format!("run:{}", encoded(&(actor, stored_id(crate::private_io::current().as_ref(), id)))?);
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2752,6 +2785,7 @@ impl Journal {
         tx.execute("UPDATE executions SET record=?1,state='canceled',updated_ms=?2 WHERE id=?3",
             params![encoded_execution(&record)?, timestamp(), record.id]).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
+        self.ended(&record);
         Ok(record)
     }
 
@@ -3346,6 +3380,10 @@ fn insert(
         invocation.root = parent.root_seq().to_string();
         invocation.family = parent.family().unwrap_or_default().into();
     }
+    // Until its project has no unfinished run (`Journal::rested`).
+    if let Some(scope) = &invocation.local_private {
+        crate::private_io::records(scope)?.keep()?;
+    }
     let objects: Vec<_> = invocation
         .inputs
         .iter()
@@ -3768,7 +3806,11 @@ impl Journal {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         let (record, payloads) = crate::project_objects::together(|| Self::transition(&tx, id, progress, change, also));
-        Self::commit_naming(tx, record.and_then(|record| owed.wait().map(|()| record)), payloads)
+        let (record, ended) = Self::commit_naming(tx, record.and_then(|record| owed.wait().map(|()| record)), payloads)?;
+        if ended {
+            self.ended(&record);
+        }
+        Ok(record)
     }
     /// `done`, once `tx` is committed. Its rows name `payloads`, which are on disk before them, and go again if the journal took no row.
     fn commit_naming<T>(tx: rusqlite::Transaction<'_>, done: io::Result<T>, mut payloads: crate::project_objects::Owed) -> io::Result<T> {
@@ -3787,13 +3829,30 @@ impl Journal {
         payloads.take_back();
         Err(error)
     }
+    /// `record` ended just now. A root's outcome is still to be written (`said`).
+    fn ended(&mut self, record: &Execution) {
+        let Some(project) = &record.invocation.local_private else { return };
+        if record.invocation.parent.is_empty() {
+            self.unsaid.insert(record.id.clone(), project.project_id.clone());
+        }
+        self.rested(Some(project));
+    }
+    /// Other programs may write to `project`'s records again (`insert`) if each of its runs here has ended, with its outcome written.
+    fn rested(&self, project: Option<&api::machine::LocalPrivateStorage>) {
+        let Some(project) = project else { return };
+        let unsaid = self.unsaid.values().any(|of| *of == project.project_id);
+        if !unsaid && matches!(self.private_active(&project.project_id), Ok(false)) {
+            crate::private_io::let_go(&project.project_id);
+        }
+    }
+    /// The record as `change` left it, and whether it ended by that.
     fn transition(
         tx: &rusqlite::Transaction<'_>,
         id: &str,
         progress: Option<&ProgressSnapshot>,
         change: impl FnOnce(&mut Execution) -> io::Result<bool>,
         also: impl FnOnce(&rusqlite::Transaction<'_>, &Execution) -> io::Result<()>,
-    ) -> io::Result<Execution> {
+    ) -> io::Result<(Execution, bool)> {
         let record: Option<String> = tx
             .query_row("SELECT record FROM executions WHERE id=?1", [id], |row| {
                 row.get(0)
@@ -3854,7 +3913,8 @@ impl Journal {
             }
             also(tx, &record)?;
         }
-        Ok(record)
+        let ended = !was_terminal && record.state.terminal();
+        Ok((record, ended))
     }
 
     /// Journal one product on a started execution's output log. Its event sequence is the

@@ -6,7 +6,7 @@ use std::time::Instant;
 use super::*;
 use crate::author::{CheckpointWeightStore, compile_plan_for};
 use crate::exec::cuda_backend::cr444_runtime_safety_tests::CUDA_LIVE_TEST_LOCK;
-use crate::exec::expert_slots::HEADER;
+use crate::exec::expert_slots::{HEADER, SlotLayers};
 use crate::exec::expert_slots::tests::{DIM, EXPERTS, TOP_K, budget, graph, mixture, noise};
 
 thread_local! {
@@ -66,7 +66,7 @@ fn slots_give_the_same(engine: &Arc<Engine>, slots: usize) {
     let (mut all, mut some) = (backend(engine, &store, true), backend(engine, &store, true));
     for tokens in [40, 1, 3, 8, 200, 1] {
         let whole = graph(&store, tokens);
-        let part = whole.clone().with_expert_slots(slots).unwrap();
+        let part = whole.clone().with_expert_slots(SlotLayers::every(slots)).unwrap();
         for step in 0..12 {
             let x = input(tokens, &mut seed);
             let (want, got) = (run(&mut all, &whole, &x).unwrap(), run(&mut some, &part, &x).unwrap());
@@ -97,7 +97,7 @@ fn a_step_stopped_before_its_copies_spoils_no_later_one() {
     // A token, and a prompt in its second wave.
     for (tokens, copies) in [(1, 0), (40, SLOTS + 3)] {
         let whole = graph(&store, tokens);
-        let slots = whole.clone().with_expert_slots(SLOTS).unwrap();
+        let slots = whole.clone().with_expert_slots(SlotLayers::every(SLOTS)).unwrap();
         for step in 0..40 {
             let x = input(tokens, &mut seed);
             if step % 4 == 3 {
@@ -116,7 +116,7 @@ fn experts_come_back_after_they_left_the_card() {
     let Some(engine) = gpu("experts_come_back_after_they_left_the_card") else { return };
     let (store, mut seed) = (mixture(), 19);
     let whole = graph(&store, 1);
-    let slots = whole.clone().with_expert_slots(SLOTS).unwrap();
+    let slots = whole.clone().with_expert_slots(SlotLayers::every(SLOTS)).unwrap();
     let (mut all, mut some) = (backend(&engine, &store, true), backend(&engine, &store, true));
     for step in 0..24 {
         if step % 6 == 5 {
@@ -135,8 +135,8 @@ fn another_number_of_slots_takes_another_room() {
     let Some(engine) = gpu("another_number_of_slots_takes_another_room") else { return };
     let (store, mut seed) = (mixture(), 23);
     let whole = graph(&store, 4);
-    let few = whole.clone().with_expert_slots(4).unwrap();
-    let more = whole.clone().with_expert_slots(8).unwrap();
+    let few = whole.clone().with_expert_slots(SlotLayers::every(4)).unwrap();
+    let more = whole.clone().with_expert_slots(SlotLayers::every(8)).unwrap();
     let (mut all, mut some) = (backend(&engine, &store, true), backend(&engine, &store, true));
     for round in 0..3 {
         for _ in 0..6 {
@@ -158,7 +158,7 @@ fn a_step_with_too_few_slots_fails() {
     let Some(engine) = gpu("a_step_with_too_few_slots_fails") else { return };
     let (store, mut seed) = (mixture(), 29);
     let whole = graph(&store, 4);
-    let slots = whole.clone().with_expert_slots(SLOTS).unwrap();
+    let slots = whole.clone().with_expert_slots(SlotLayers::every(SLOTS)).unwrap();
     for capture in [false, true] {
         let (mut all, mut some) = (backend(&engine, &store, capture), backend(&engine, &store, capture));
         for step in 0..12 {
@@ -181,7 +181,7 @@ fn the_experts_in_ram_are_counted_until_the_model_goes() {
     let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(engine) = gpu("the_experts_in_ram_are_counted_until_the_model_goes") else { return };
     let (store, mut seed) = (mixture(), 13);
-    let slots = graph(&store, 1).with_expert_slots(SLOTS).unwrap();
+    let slots = graph(&store, 1).with_expert_slots(SlotLayers::every(SLOTS)).unwrap();
     let experts = {
         let (_, (room, ..)) = slots.expert_rooms().into_iter().next().unwrap();
         room.stride as usize * EXPERTS
@@ -196,11 +196,34 @@ fn the_experts_in_ram_are_counted_until_the_model_goes() {
         run(&mut be, &slots, &input(1, &mut seed)).unwrap();
     }
     assert_eq!(counted(), held);
+    // Another number of slots finds them there; all on the card needs none.
+    for count in [SLOTS / 2, SLOTS] {
+        let other = graph(&store, 1).with_expert_slots(SlotLayers::every(count)).unwrap();
+        run(&mut be, &other, &input(1, &mut seed)).unwrap();
+        assert_eq!(counted(), held, "{count} slots");
+    }
+    run(&mut be, &graph(&store, 1), &input(1, &mut seed)).unwrap();
+    assert!(counted() <= held - experts && be.expert_copies().unwrap().is_empty());
+    run(&mut be, &slots, &input(1, &mut seed)).unwrap();
+    assert_eq!((counted(), be.stats().pinned_weights_evicted_total), (held, 0));
     be.reclaim_idle_storage(usize::MAX);
     assert!(counted() + experts <= held, "given back when the weights leave the card");
     run(&mut be, &slots, &input(1, &mut seed)).unwrap();
     drop(be);
     assert_eq!(counted(), before);
+}
+
+/// Fails if the pages of weights that left still count: each step would push out more of them.
+#[test]
+fn weights_that_left_the_card_are_not_counted() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(engine) = gpu("weights_that_left_the_card_are_not_counted") else { return };
+    let (store, mut seed) = (mixture(), 41);
+    let mut be = backend(&engine, &store, true);
+    run(&mut be, &graph(&store, 1), &input(1, &mut seed)).unwrap();
+    let before = be.uncounted_bytes();
+    assert!(be.evict_pinned_to_free_bytes(u64::MAX) > 0);
+    assert!(be.uncounted_bytes() <= before);
 }
 
 /// Fails if the readers' threads don't know the call's flag.
@@ -215,6 +238,60 @@ fn reading_the_experts_stops_with_the_call() {
     };
     assert_eq!(read(true), Err(ExecError::Cancelled));
     assert_eq!(read(false), Ok(()));
+}
+
+/// Fails if the copy leaves a part out, puts it in another place, or takes the experts from the file again.
+#[test]
+fn experts_on_the_card_are_copied_when_they_get_slots() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(engine) = gpu("experts_on_the_card_are_copied_when_they_get_slots") else { return };
+    let (store, mut seed) = (mixture(), 31);
+    let whole = graph(&store, 4);
+    let slots = whole.clone().with_expert_slots(SlotLayers::every(SLOTS)).unwrap();
+    let (mut all, mut some) = (backend(&engine, &store, true), backend(&engine, &store, true));
+    run(&mut some, &whole, &input(4, &mut seed)).unwrap();
+    assert!(!some.keeps_experts_in_ram());
+    let (_, (room, ..)) = slots.expert_rooms().into_iter().next().unwrap();
+    let experts = room.stride as usize * EXPERTS;
+    let counted = || varena::global_pinned_host_budget().used_bytes();
+    let before = counted();
+    some.keep_experts(slots.expert_weights());
+    assert_eq!(counted(), before + experts);
+    assert!(some.has_experts_in_ram(&whole.expert_layers()[0]));
+    let (weights, ..) = slots.expert_weights().next().unwrap();
+    let copied = &some.cuda_state.as_ref().unwrap().experts_in_ram[&weights.up_proj.scoped_cache_key()];
+    let cuda = engine.cuda_inner().unwrap();
+    let read = read(cuda, room, weights, EXPERTS, |w| load_weight_for_dma_ref(&some.host_weights, Some(&*store), w)).unwrap();
+    assert!(copied.buf.as_slice() == read.buf.as_slice(), "as read from the file");
+    drop(read);
+    for step in 0..24 {
+        let x = input(4, &mut seed);
+        assert_eq!(run(&mut all, &whole, &x).unwrap(), run(&mut some, &slots, &x).unwrap(), "step {step}");
+    }
+    assert!(some.keeps_experts_in_ram());
+}
+
+/// Fails if the lack is only noticed when a step loads its weights as if it had what it asked for.
+#[test]
+fn experts_that_ram_has_no_room_for_are_not_taken_off_the_card() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(engine) = gpu("experts_that_ram_has_no_room_for_are_not_taken_off_the_card") else { return };
+    let (store, mut seed) = (mixture(), 37);
+    let whole = graph(&store, 1);
+    let slots = whole.clone().with_expert_slots(SlotLayers::every(SLOTS)).unwrap();
+    let mut be = backend(&engine, &store, true);
+    let x = input(1, &mut seed);
+    let want = run(&mut be, &whole, &x).unwrap();
+    let budget = varena::global_pinned_host_budget();
+    let limit = budget.limit_bytes();
+    budget.set_limit_bytes(budget.used_bytes() + (1 << 20));
+    let found = be.has_ram_for_experts(&whole.expert_layers());
+    let refused = run(&mut be, &slots, &x);
+    let again = run(&mut be, &whole, &x);
+    budget.set_limit_bytes(limit);
+    assert!(!found && !be.has_experts_in_ram(&whole.expert_layers()[0]));
+    assert!(matches!(refused, Err(ExecError::OutOfPinnedRam { .. })), "{refused:?}");
+    assert_eq!(again.unwrap(), want);
 }
 
 #[test]

@@ -18,6 +18,8 @@ use api::{
     target::{PackageTarget, Published, display_package},
 };
 
+use tokio::sync::watch;
+
 use crate::api::Api;
 
 /// A target resolved.
@@ -381,16 +383,15 @@ pub(crate) fn only_function(interface: &Interface) -> Option<&str> {
 
 /// A published target for a run `on` its machine (none: what this computer knows, for a read that
 /// runs nothing): for `x/y`, root package x's function y when the Hub holds root package x, else
-/// account x's package y (one read when it is the root's; an older Hub answers the root's absent). A
+/// account x's package y (one read when it is the root's; an older Hub answers the root's absent). If
+/// x is a package of Cozy's own, only that one. A
 /// machine holding account x's package y and not root package x asks the Hub nothing.
 pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<&On>, wake: bool) -> Result<Resolved, Error> {
-    let Published { package, function, release, mut owned } = Published::parse(text.trim())?;
-    // A removed model's name stays its own: `sdxl/image` is refused, also when account sdxl's package `image` is meant.
-    if let Some(refused) = super::removed_model(display_package(text.trim())) {
-        if function.as_deref() != Some(api::interface::RECIPES) {
-            return Err(refused);
-        }
-        owned = None;
+    let Published { package, function, release, owned } = Published::parse(text.trim())?;
+    if function.as_deref() != Some(api::interface::RECIPES)
+        && let Some(refused) = super::removed_model(display_package(text.trim()))
+    {
+        return Err(refused);
     }
     // Prefer locally installed `.wasm` packages under `~/.cozy/packages/<sha256>/` (works 100% offline).
     let local_wasm = api
@@ -418,10 +419,7 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
             });
         }
     }
-    let builtin = api::builtins::find(&package);
-    if let Some(builtin) = builtin
-        && (owned.is_none() || function.as_deref().is_none_or(|named| builtin.spec.entrypoint(named).is_some()))
-    {
+    if let Some(builtin) = api::builtins::find(&package) {
         return Ok(Resolved::builtin(builtin, function, release));
     }
     let held = match on {
@@ -433,23 +431,18 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
         let Found { card, from, moved, cozy } = release_of(api, hub, owned, None, held.as_ref()).await?;
         return Ok(Resolved::Release { package: owned.clone(), function: None, card, release, from, moved, cozy, wasm: None });
     }
-    // `a/b` where the built-in a has no function b: account a's package b, else a refusal that lists a's functions.
-    let root = match builtin {
-        Some(_) => Err(Error::not_found("package_not_found", String::new())),
-        None => crate::stages::stage("release card", release_of(api, hub, &package, release.as_deref(), held.as_ref())).await,
-    };
+    let root = crate::stages::stage("release card", release_of(api, hub, &package, release.as_deref(), held.as_ref())).await;
     let (package, function, Found { card, from, moved, cozy }) = match (root, owned) {
         (Ok(found), _) => (package, function, found),
         (Err(e), Some(owned)) if matches!(e.kind, Kind::NotFound | Kind::Usage) => {
-            match (release_of(api, hub, &owned, release.as_deref(), held.as_ref()).await, builtin) {
-                (Ok(found), _) => (owned, None, found),
-                (Err(e), Some(builtin)) if !e.transient() => return Ok(Resolved::builtin(builtin, function, release)),
-                (Err(e), _) if e.kind == Kind::NotFound => {
+            match release_of(api, hub, &owned, release.as_deref(), held.as_ref()).await {
+                Ok(found) => (owned, None, found),
+                Err(e) if e.kind == Kind::NotFound => {
                     let first = display_package(&package);
                     return Err(Error::new(Kind::NotFound, "package_not_found", format!("The Hub has no package {first} or {owned}."))
                         .next(format!("cozy package ls {first}")));
                 }
-                (Err(e), _) => return Err(e),
+                Err(e) => return Err(e),
             }
         }
         (Err(e), _) => return Err(e),
@@ -555,8 +548,8 @@ struct Unversioned {
 }
 
 /// An unversioned run's releases on the machine that holds `held`: the Hub's finals, or with none its prereleases, never a
-/// yanked one (`api::release::candidates`, cl-1109), read at most a minute ago, for `choose` to pick from; installed there if it
-/// holds another, and the run says so ("minimax-h3 0.12.0, newer than the 0.11.1 on rabou"). Unversioned means newest, so a fix
+/// yanked one (`api::release::candidates`, cl-1109), read at most a minute ago unless the Hub is slow or away (`Releases::fresh`), for
+/// `choose` to pick from; installed there if it holds another, and the run says so ("minimax-h3 0.12.0, newer than the 0.11.1 on rabou"). Unversioned means newest, so a fix
 /// reaches machines that already hold a release (se-128, cl-952). With the Hub unanswering, what the machine holds runs (`Ok`), else the
 /// newest this computer holds (`hub::held`).
 async fn unversioned(api: &Arc<Api>, hub: &str, package: &str, held: &Held) -> Result<Result<String, Unversioned>, Error> {
@@ -604,72 +597,89 @@ fn canonical(hub: &str) -> String {
 /// a yank made elsewhere reaches the next run after that read.
 #[derive(Default)]
 pub(crate) struct Releases {
-    entries: Mutex<HashMap<(String, String), (Instant, Arc<cards::Releases>)>>,
+    entries: Mutex<HashMap<(String, String), Kept>>,
+}
+
+/// A package's releases as last read.
+#[derive(Clone)]
+struct Kept {
+    read: Arc<cards::Releases>,
+    /// When its Hub was last asked, whatever came of it.
+    at: Instant,
+    /// Closed once that read is over.
+    going: watch::Receiver<()>,
 }
 
 /// A read this old is read again, behind the run that found it.
 const RECENT: Duration = Duration::from_secs(600);
-/// How old a read of a package's releases an unversioned run takes: newer releases reach it within this.
+/// How old a read an unversioned run takes without asking again.
 const FRESH: Duration = Duration::from_secs(60);
-/// Soft refresh preference when cached releases already exist (never refuses a cold read; cl-1375).
-const CACHED_REFRESH_PREFERENCE: Duration = Duration::from_secs(5);
+/// How long a run waits for a newer read than the one kept. A cold read has no such limit (cl-1375).
+const CACHED_REFRESH_PREFERENCE: Duration = Duration::from_secs(1);
+
+/// `package`'s releases at its Hub.
+async fn asked(api: &Api, hub: &str, package: &str) -> Result<Arc<cards::Releases>, Error> {
+    let reader = api.machines.hubs.reader(hub)?;
+    // A Hub that takes the request and never answers is the client's to end (`hub_slow`, after 30 s of nothing).
+    Ok(Arc::new(cards::releases(&reader, package).await.inspect_err(|e| tracing::warn!("{package}'s releases at {hub}: {e}"))?))
+}
+
 impl Releases {
     /// `package`'s releases at its Hub now, and kept.
     pub(crate) async fn now(&self, api: &Api, hub: &str, package: &str) -> Result<Arc<cards::Releases>, Error> {
-        let reader = api.machines.hubs.reader(hub)?;
-        // A Hub that takes the request and never answers is the client's to end (`hub_slow`, after 30 s of nothing).
-        let read = Arc::new(cards::releases(&reader, package).await.inspect_err(|e| tracing::warn!("{package}'s releases at {hub}: {e}"))?);
-        let mut kept = self.entries.lock().expect("releases lock");
-        kept.insert((canonical(hub), package.to_owned()), (Instant::now(), read.clone()));
+        let read = asked(api, hub, package).await?;
+        let kept = Kept { read: read.clone(), at: Instant::now(), going: watch::channel(()).1 };
+        self.entries.lock().expect("releases lock").insert((canonical(hub), package.to_owned()), kept);
         Ok(read)
+    }
+
+    /// What's kept, its Hub asked again behind the caller if that was `age` ago and no read is under way. None if never read.
+    fn held(&self, api: &Arc<Api>, hub: &str, package: &str, age: Duration) -> Option<Kept> {
+        let key = (canonical(hub), package.to_owned());
+        let mut entries = self.entries.lock().expect("releases lock");
+        let kept = entries.get_mut(&key)?;
+        if kept.at.elapsed() >= age && kept.going.has_changed().is_err() {
+            let (done, going) = watch::channel(());
+            (kept.at, kept.going) = (Instant::now(), going.clone());
+            let (api, hub) = (api.clone(), hub.to_owned());
+            tokio::spawn(async move {
+                let read = asked(&api, &hub, &key.1).await;
+                // One forgotten meanwhile isn't put back.
+                if let Some(kept) = api.releases.entries.lock().expect("releases lock").get_mut(&key).filter(|kept| kept.going.same_channel(&going)) {
+                    kept.at = Instant::now();
+                    if let Ok(read) = read {
+                        kept.read = read;
+                    }
+                }
+                drop(done);
+            });
+        }
+        Some(kept.clone())
     }
 
     /// As last read, then read again behind the caller if that was long ago; never read, read now.
     async fn kept(&self, api: &Arc<Api>, hub: &str, package: &str) -> Result<Arc<cards::Releases>, Error> {
-        let key = (canonical(hub), package.to_owned());
-        let held = {
-            let mut kept = self.entries.lock().expect("releases lock");
-            kept.get_mut(&key).map(|(at, read)| {
-                let stale = at.elapsed() >= RECENT;
-                if stale {
-                    // One run reads it again; the rest go on.
-                    *at = Instant::now();
-                }
-                (stale, read.clone())
-            })
-        };
-        match held {
-            Some((stale, read)) => {
-                if stale {
-                    let api = api.clone();
-                    let (hub, package) = (hub.to_owned(), package.to_owned());
-                    tokio::spawn(async move {
-                        if let Err(e) = api.releases.now(&api, &hub, &package).await {
-                            tracing::debug!("{package}'s releases: {e}");
-                        }
-                    });
-                }
-                Ok(read)
-            }
+        match self.held(api, hub, package, RECENT) {
+            Some(kept) => Ok(kept.read),
             // Cl-1375: when no cached releases exist, wait for the Hub's answer (bounded by the Hub
             // client's 30 s per-read silence bound) instead of refusing `hub_slow` at 5 s.
             None => self.now(api, hub, package).await,
         }
     }
 
-    /// As read at most [`FRESH`] ago; else read now (falling back to cached releases if slow;
-    /// when nothing is cached, wait for the Hub's answer without a 5 s refusal, cl-1375).
+    /// As asked for at most [`FRESH`] ago; else asked for again. Every run waits for a read under way until [`CACHED_REFRESH_PREFERENCE`]
+    /// after it began, then takes what's kept, and the answer is there for the next. Never read, the Hub's answer is waited for (cl-1375).
     async fn fresh(&self, api: &Arc<Api>, hub: &str, package: &str) -> Result<Arc<cards::Releases>, Error> {
-        let key = (canonical(hub), package.to_owned());
-        let kept = self.entries.lock().expect("releases lock").get(&key).map(|(at, read)| (at.elapsed() < FRESH, read.clone()));
-        if let Some((true, read)) = &kept {
-            return Ok(read.clone());
+        if let Some(mut kept) = self.held(api, hub, package, FRESH) {
+            let left = CACHED_REFRESH_PREFERENCE.saturating_sub(kept.at.elapsed());
+            if tokio::time::timeout(left, kept.going.changed()).await.is_err() {
+                return Ok(kept.read);
+            }
         }
-        match kept {
-            Some((_, cached)) => match tokio::time::timeout(CACHED_REFRESH_PREFERENCE, self.now(api, hub, package)).await {
-                Ok(Ok(read)) => Ok(read),
-                _ => Ok(cached),
-            },
+        // What came of it, if it's still wanted.
+        let read = self.entries.lock().expect("releases lock").get(&(canonical(hub), package.to_owned())).map(|kept| kept.read.clone());
+        match read {
+            Some(read) => Ok(read),
             None => self.now(api, hub, package).await,
         }
     }
@@ -895,5 +905,84 @@ mod wasm_target_tests {
             "third-party contract header must keep org/package/function: {:?}",
             third_party_fn.contract
         );
+    }
+}
+
+#[cfg(test)]
+mod releases_tests {
+    use super::*;
+    use axum::{Json, Router, extract::Path, routing::get};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    /// With a Hub that always takes 1.5 s, the first run of a package waits for it, a later one at most a second and those after it not at
+    /// all; each answer still arrives. With a fast one, runs side by side all get its answer. A release asked for by its version is the
+    /// Hub's, whatever the kept list says.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_hub_holds_up_one_run() {
+        let (reads, takes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicU64::new(1500)));
+        let (counted, taken) = (reads.clone(), takes.clone());
+        let package = move || async move {
+            let release = format!("{}.0.0", counted.fetch_add(1, Ordering::Relaxed) + 1);
+            tokio::time::sleep(Duration::from_millis(taken.load(Ordering::Relaxed))).await;
+            Json(serde_json::json!({"package": {"org": "acme", "name": "tool"}, "releases": [{"release": release}]}))
+        };
+        let release = |Path((_, _, release)): Path<(String, String, String)>| async move {
+            Json(serde_json::json!({
+                "release": {"release": release, "digest": "sha256:aa", "created_at": "2026-12-24T00:00:00Z"},
+                "summary": "A tool",
+                "manifest": {"format": "cozy.package/1", "package": "acme/tool", "release": release, "functions": [{
+                    "name": "run",
+                    "request": {"fields": [{"name": "prompt", "type": "str"}]},
+                    "result": {"fields": [{"name": "image", "type": {"asset": "image"}}]}
+                }]},
+                "files": [],
+                "benchmark_rows": []
+            }))
+        };
+        let routes = Router::new().route("/v1/packages/{org}/{name}", get(package)).route("/v1/packages/{org}/{name}/releases/{release}", get(release));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let machines = crate::machines::Machines::start_with_resume(calcifer.clone(), home, dir.path(), &api::config::Config::default(), false);
+        let api = crate::api::Api::new(calcifer, machines, "slow-hub-test");
+        let newest = async || {
+            let asked = Instant::now();
+            let read = api.releases.fresh(&api, &hub, "acme/tool").await.unwrap();
+            (read.newest.clone().unwrap(), asked.elapsed())
+        };
+
+        let (first, waited) = newest().await;
+        assert!(first == "1.0.0" && waited >= Duration::from_millis(1500), "{first} after {waited:?}");
+        let aged = |by| api.releases.entries.lock().unwrap().values_mut().for_each(|kept| kept.at -= by);
+        for (kept, next) in [("1.0.0", "2.0.0"), ("2.0.0", "3.0.0")] {
+            aged(FRESH);
+            let asked = [newest().await, newest().await, newest().await];
+            println!("{asked:?}");
+            assert!(asked.iter().all(|(release, _)| release == kept), "{asked:?}");
+            assert!(asked[0].1 < Duration::from_millis(1300) && asked[1].1 + asked[2].1 < Duration::from_millis(200), "{asked:?}");
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            assert_eq!(newest().await.0, next);
+        }
+
+        takes.store(100, Ordering::Relaxed);
+        aged(FRESH);
+        let ((one, _), (other, _)) = tokio::join!(newest(), newest());
+        assert_eq!((one.as_str(), other.as_str()), ("4.0.0", "4.0.0"));
+        // Also when a read that waits for nothing began it.
+        aged(RECENT);
+        assert_eq!(api.releases.kept(&api, &hub, "acme/tool").await.unwrap().newest.as_deref(), Some("4.0.0"));
+        assert_eq!(newest().await.0, "5.0.0");
+        // What was forgotten while it was read isn't put back.
+        aged(RECENT);
+        api.releases.kept(&api, &hub, "acme/tool").await.unwrap();
+        api.releases.forget(&hub, "acme/tool");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(api.releases.entries.lock().unwrap().is_empty());
+        assert_eq!(release_of(&api, &hub, "acme/tool", Some("9.9.9"), None).await.unwrap().card.release, "9.9.9");
+        assert_eq!(reads.load(Ordering::Relaxed), 6);
     }
 }

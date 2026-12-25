@@ -4,7 +4,6 @@
 //! so local work executes in the same persistent Rust process as Calcifer while remote/rental
 //! machines continue speaking pinned-TLS HTTP/2.
 use std::{
-    collections::HashSet,
     io::{self, Read as _},
     net::IpAddr,
     path::{Path, PathBuf},
@@ -104,8 +103,6 @@ pub type InProcessStream<T> = Pin<Box<dyn Stream<Item = Result<T, InProcessError
 struct LiveHost {
     identity: Arc<MachineIdentity>,
     runs: Arc<Runs>,
-    /// The projects this engine has seen open: the runs one before it left preparing there are taken up once.
-    projects: Mutex<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -765,7 +762,7 @@ impl InProcessHost {
         };
 
         let (tasks, webrtc) = boot_guard.take();
-        let live = Arc::new(LiveHost { identity, runs, projects: Mutex::default() });
+        let live = Arc::new(LiveHost { identity, runs });
         let host = Arc::new(Self {
             live: Mutex::new(Some(live)),
             actor_public_key,
@@ -1191,7 +1188,7 @@ impl InProcessMachine {
         let identity_uri = format!("in-process://{}", identity.authority.worker_id);
         Self {
             identity_uri,
-            target: MachineRef::Owned(Arc::new(LiveHost { identity, runs, projects: Mutex::default() })),
+            target: MachineRef::Owned(Arc::new(LiveHost { identity, runs })),
             actor: VerifiedActor { public_key: actor_public_key, owner: true, owns_machine: true },
             private: None,
         }
@@ -1236,39 +1233,14 @@ impl InProcessMachine {
             )
             .into());
         }
-        let checked = descriptor.clone();
-        let token = token.clone();
+        let (runs, project, token) = (live.runs.clone(), descriptor.clone(), token.clone());
         let actor = actor_id(self.actor);
-        let fresh = tokio::task::spawn_blocking(move || {
-            crate::private_io::admit(&checked, &token, &actor)
+        let vault_scope = crate::sealed_vault::current_scope();
+        tokio::task::spawn_blocking(move || {
+            crate::sealed_vault::within_optional_scope(vault_scope, || crate::runs::open_private(&runs, &project, &token, &actor))
         })
         .await
-        .map_err(|_| Error::internal("private_storage_stopped", "private workspace verification stopped"))?
-        .map_err(|_| Error::forbidden("private_storage_proof", "the private workspace is locked or its proof is invalid"))?;
-        // A project an earlier engine in this process opened is not fresh, and is new to this one.
-        let first = live.projects.lock().unwrap_or_else(|e| e.into_inner()).insert(descriptor.project_id.clone());
-        if fresh || first {
-            let runs = live.runs.clone();
-            let scope = descriptor.clone();
-            let vault_scope = crate::sealed_vault::current_scope();
-            tokio::task::spawn_blocking(move || {
-                crate::sealed_vault::within_optional_scope(vault_scope.clone(), || {
-                    crate::private_io::within(Some(scope.clone()), || {
-                        runs.service.engine.reconcile()?;
-                        if let Some(pool) = runs.service.pool() {
-                            let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(
-                                &runs.service.engine,
-                                vault_scope.as_deref(),
-                            );
-                        }
-                        crate::runs::resume_private(&runs, &scope.project_id)
-                    })
-                })
-            })
-            .await
-            .map_err(|_| Error::internal("private_storage_stopped", "private workspace recovery stopped"))?
-            .map_err(|_| Error::conflict("private_storage_recovery", "private execution recovery requires the unlocked project"))?;
-        }
+        .map_err(|_| Error::internal("private_storage_stopped", "opening the private workspace stopped"))??;
         Ok(Some(descriptor.clone()))
     }
 
@@ -2884,6 +2856,23 @@ mod tests {
         InProcessMachine::boot_local(options()).await.unwrap().shutdown();
     }
 
+    /// A plain project in `dir`, its token, and another program that has its records open.
+    fn project(dir: &Path) -> (v1::LocalPrivateStorage, String, impl Fn() -> rusqlite::Connection) {
+        let view = dir.join("project");
+        std::fs::create_dir(&view).unwrap();
+        let view_root = platform::durable::canonical(&view).unwrap();
+        let records = view_root.join(".vault-machine/objects.sqlite3");
+        let project = v1::LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root, ordinary: true };
+        let token = "a".repeat(64);
+        let marker = v1::LocalPrivateMarker { format_version: 1, storage: project.clone(), token: token.clone() };
+        std::fs::write(view.join(v1::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        (project, token, move || {
+            let other = rusqlite::Connection::open(&records).unwrap();
+            other.busy_timeout(Duration::ZERO).unwrap();
+            other
+        })
+    }
+
     /// On a thread of its own: a stop that never ends fails its test instead of hanging it. A call to a Hub gives up after 30 s.
     fn stop(host: Arc<InProcessHost>) {
         let (stopped, stop) = std::sync::mpsc::channel();
@@ -2967,17 +2956,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let options = || local_options(dir.path(), 16);
-        let view = dir.path().join("project");
-        std::fs::create_dir(&view).unwrap();
-        let project = v1::LocalPrivateStorage {
-            project_id: crate::uuid::simple().to_string(),
-            generation: 1,
-            view_root: platform::durable::canonical(&view).unwrap(),
-            ordinary: true,
-        };
-        let token = "a".repeat(64);
-        let marker = v1::LocalPrivateMarker { format_version: 1, storage: project.clone(), token: token.clone() };
-        std::fs::write(view.join(v1::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        let (project, token, other) = project(dir.path());
         let access = || Some(v1::HubAccess { origin: origin.clone(), ..Default::default() });
         let call = |package: &str| v1::RunSpec {
             kind: v1::RunKind::Call,
@@ -3061,6 +3040,10 @@ mod tests {
         let _ = all_asked([&preparing[..], &["/provider/weights.safetensors"]].concat());
         stop(host);
         while asked.try_recv().is_ok() {}
+        // Its run goes on at the next start, so no other program writes to the project until then.
+        let other = other();
+        let writes = || other.execute_batch("BEGIN IMMEDIATE; COMMIT").is_ok();
+        assert!(!writes());
 
         let next = InProcessMachine::boot_local(options()).await.expect("the next start");
         let machine = next.machine();
@@ -3075,6 +3058,9 @@ mod tests {
         heads.extend(asked.try_iter());
         assert_eq!(preparing.map(|name| heads.iter().filter(|head| head.contains(name)).count()), [1; 4], "{heads:?}");
         assert!(!heads.iter().any(|head| head.contains("author/canceled")), "{heads:?}");
+        assert!(!writes());
+        in_project.cancel("in-project").await.unwrap();
+        assert!(writes());
         stop(next);
     }
 
@@ -3196,9 +3182,14 @@ mod tests {
         let leaf = host.live().unwrap().identity.cert_der.to_vec();
         let _connection = crate::machine::probe::connect(port, &leaf).await.expect("the listener answers");
 
-        // One that runs, and one the stop meets while it compiles.
-        let slow_to_compile = "(drop (i32.const 1))".repeat(200_000);
+        // One that runs, and one the stop meets while it compiles, in a project. Each on its own: a computer with few cores runs one at a time.
+        let slow_to_compile = "(i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (i32.const 1)))".repeat(100_000);
+        let (project, token, other) = project(dir.path());
+        let mut held = None;
+        let mut host = host;
         for (id, ahead) in [("running", ""), ("compiling", &*slow_to_compile)] {
+            drop(held.take());
+            let machine = host.machine().with_private(project.clone(), token.clone());
             let (sha, wasm, card_digest, card) = stage_pkg(&format!("acme/{id}"), build_pkg(&format!("{ahead} (loop $s (br $s))")));
             let (wasm_path, card_path) = (dir.path().join(format!("{id}.wasm")), dir.path().join(format!("{id}.card.json")));
             std::fs::write(&wasm_path, &wasm).unwrap();
@@ -3214,26 +3205,41 @@ mod tests {
             machine.submit_batch(v1::RunBatch { runs: vec![v1::RunRequest { id: id.into(), spec }], ..Default::default() }).await.unwrap();
             let mut events = machine.events(id, 0).await.unwrap();
             while !matches!(events.next().await.unwrap().unwrap().event, v1::Event::State(run) if run.state == "running") {}
-        }
+            drop(events);
+            let compiled = |host: &InProcessHost| host.live().unwrap().runs.service.pool().unwrap().wasm_packages().cached_count();
+            while id == "running" && compiled(&host) < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
 
-        // Its own thread: a stop that never ends fails this test instead of hanging it.
-        let (stopped, stop) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            host.shutdown();
-            let _ = stopped.send(());
-        });
-        assert!(stop.recv_timeout(Duration::from_secs(60)).is_ok(), "the stop still waits for the store");
-        let next = InProcessMachine::boot_local(opts()).await.unwrap();
-        for id in ["running", "compiling"] {
-            let mut events = next.machine().events(id, 0).await.unwrap();
+            // Another program writes to the project's records as soon as it may, and goes on with that: the outcome is there (cl-1518).
+            let other = other();
+            assert!(other.execute_batch("BEGIN IMMEDIATE").is_err());
+            let writes = std::thread::spawn(move || {
+                let until = std::time::Instant::now() + Duration::from_secs(60);
+                while other.execute_batch("BEGIN IMMEDIATE").is_err() {
+                    assert!(std::time::Instant::now() < until, "the project's records are still held");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                other
+            });
+            // Its own thread: a stop that never ends fails this test instead of hanging it.
+            let (stopped, stop) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                host.shutdown();
+                let _ = stopped.send(());
+            });
+            assert!(stop.recv_timeout(Duration::from_secs(60)).is_ok(), "the stop still waits for the store");
+            held = Some(writes.join().unwrap());
+            host = InProcessMachine::boot_local(opts()).await.unwrap();
+            let mut events = host.machine().with_private(project.clone(), token.clone()).events(id, 0).await.unwrap();
             let ended = loop {
-                if let v1::Event::Outcome(ended) = events.next().await.unwrap().unwrap().event {
+                if let v1::Event::Outcome(ended) = events.next().await.expect("its outcome is written").unwrap().event {
                     break ended;
                 }
             };
             assert_eq!(ended.reason.unwrap().code, "machine_stopped", "{id} went on until its fuel was gone");
         }
-        next.shutdown();
+        host.shutdown();
     }
 
     #[tokio::test]

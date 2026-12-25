@@ -20,7 +20,7 @@ use api::{
 use sha2::{Digest as _, Sha256};
 use tracing::{info, warn};
 
-use crate::{machines::Machines, store::RunJournal};
+use crate::{machines::Machines, store::RunJournal, update::Before};
 
 /// How long a read of the RC's prereleases stands.
 const FRESH: Duration = Duration::from_secs(60);
@@ -382,11 +382,11 @@ impl Machines {
     /// Unlike [`Self::follow_rc`] for pods already on the RC (`cl-1201`), this initial bootstrap
     /// move is not skipped when work is queued for the pod and is not yielded when work arrives
     /// (`BOOT_MOVE`). Always fails open on unreachable RC metadata, fetch failure, or a prior
-    /// failed/canceled attempt on this `boot_id`.
-    pub(crate) async fn bootstrap_rc(self: &Arc<Self>, name: &str, frame: &v1::StatusFrame) -> Option<Run> {
-        let row = self.follows(name)?;
+    /// failed/canceled attempt on this `boot_id`, and the run says so.
+    pub(crate) async fn bootstrap_rc(self: &Arc<Self>, name: &str, frame: &v1::StatusFrame) -> Before {
+        let Some(row) = self.follows(name) else { return Before::Nothing };
         if self.held_by_hand(name).is_some() || on_rc(&frame.node.version) {
-            return None;
+            return Before::Nothing;
         }
         let rental = row.rental_id.as_deref().unwrap_or(name);
         let key = format!("{BOOT_MOVE}{rental}-{}", frame.boot_id);
@@ -414,29 +414,31 @@ impl Machines {
         let as_is = |why: String| {
             // Re-check before failing open so a concurrent caller that hit a transient error or
             // conflict never bypasses an active bootstrap/update run created by a sibling caller.
-            if let Some(run) = active_update() {
-                return Some(run);
+            match active_update() {
+                Some(run) => Before::Update(run),
+                None => {
+                    warn!(machine = name, "work goes to it as it is, on cozy {}: {why}", frame.node.version);
+                    Before::as_it_is(name, &frame.node.version, &why)
+                }
             }
-            warn!(machine = name, "work goes to it as it is, on cozy {}: {why}", frame.node.version);
-            None
         };
         match self.store().keyed(&key) {
             Ok(Some(existing)) => {
                 let run = match self.calcifer.record(&existing) {
                     Ok(run) => run,
-                    Err(e) => return as_is(format!("reading its initial RC bootstrap update failed: {e}")),
+                    Err(e) => return as_is(format!("reading its update failed: {e}")),
                 };
                 return match run.status {
-                    Status::Completed => None,
+                    Status::Completed => Before::Nothing,
                     Status::Failed | Status::Canceled => {
                         let why = run.reason.as_ref().map_or_else(|| "it did not finish".to_owned(), |reason| reason.message.clone());
-                        as_is(format!("its initial RC bootstrap update failed: {why}"))
+                        as_is(format!("its update failed: {why}"))
                     }
-                    Status::Queued | Status::InProgress | Status::Unknown => Some(run),
+                    Status::Queued | Status::InProgress | Status::Unknown => Before::Update(run),
                 };
             }
             Ok(None) => {}
-            Err(e) => return as_is(format!("reading its initial RC bootstrap state failed: {e}")),
+            Err(e) => return as_is(format!("reading its update failed: {e}")),
         }
         // If another non-yieldable update is already active on this machine (or a yieldable `rc-`
         // move already transitioned past `Queued`), wait for it instead of stacking a second one.
@@ -446,7 +448,7 @@ impl Machines {
             if !(yieldable && self.calcifer.yield_moves(name)) {
                 if let Ok(run) = self.calcifer.record(&existing) {
                     if matches!(run.status, Status::Queued | Status::InProgress) {
-                        return Some(run);
+                        return Before::Update(run);
                     }
                 }
             }
@@ -457,7 +459,7 @@ impl Machines {
             Err(e) => return as_is(format!("checking whether work is running on it failed: {e}")),
         };
         if working || self.others_on(frame) > 0 {
-            return None;
+            return Before::as_it_is(name, &frame.node.version, "it has other work, so its update waits");
         }
         let sums = match self.rc.now().await {
             Ok(sums) => sums,
@@ -465,24 +467,28 @@ impl Machines {
         };
         let behind = sums.behind(&frame.node.platform, frame.node.version.as_str(), false);
         if behind.is_empty() {
-            return None;
+            let why = format!("the open RC {} has no build for {}", sums.rc, frame.node.platform);
+            return Before::as_it_is(name, &frame.node.version, &why);
         }
         if let Err(e) = rc_cozy(&sums, frame).await {
-            return as_is(format!("to the open RC {}: {}", sums.rc, e.message));
+            return as_is(format!("the open RC {} couldn't be fetched: {}", sums.rc, e.message));
         }
         if self.held_by_hand(name).is_some() {
-            return None;
+            return Before::Nothing;
         }
         match self.update(&key, name, MachineUpdate::default()).await {
             Ok((updating, fresh)) => {
-                let run = updating.run?;
+                let Some(run) = updating.run else { return Before::Nothing };
                 self.rc.1.lock().expect("rc lock").insert(name.to_owned(), frame.idle_deadline_unix_ms);
                 if fresh {
                     info!(machine = name, run = run.number, "bootstrapping to the open RC {}: {}", sums.rc, updating.target);
                 }
-                matches!(run.status, Status::Queued | Status::InProgress).then_some(run)
+                match run.status {
+                    Status::Queued | Status::InProgress => Before::Update(run),
+                    _ => Before::Nothing,
+                }
             }
-            Err(e) => as_is(format!("to the open RC {}: {}", sums.rc, e.message)),
+            Err(e) => as_is(format!("its update was refused: {}", e.message)),
         }
     }
 
@@ -493,7 +499,7 @@ impl Machines {
         let row = self.follows(name)?;
         let frame = self.frame(name).filter(|frame| frame.node.phase == v1::NodePhase::Ready && frame.update.is_none())?;
         if !on_rc(&frame.node.version) {
-            return self.bootstrap_rc(name, &frame).await;
+            return self.bootstrap_rc(name, &frame).await.update();
         }
         let idle = || {
             self.calcifer.busy(name).is_ok_and(|busy| busy == 0)
@@ -773,7 +779,7 @@ mod tests {
         }
     }
 
-    async fn queue_job(calcifer: &Arc<crate::Calcifer>, key: &str, machine: &str) {
+    async fn queue_job(calcifer: &Arc<crate::Calcifer>, key: &str, machine: &str) -> api::ids::RunId {
         let submit = api::calcifer::SubmitRun {
             project: None,
             agreed: None,
@@ -789,7 +795,7 @@ mod tests {
             out: None,
             warnings: vec![],
         };
-        calcifer.submit(key, submit, crate::store::Task::None).await.unwrap();
+        calcifer.submit(key, submit, crate::store::Task::None).await.unwrap().run.id
     }
 
     #[test]
@@ -819,6 +825,7 @@ mod tests {
             .current(name)
             .await
             .expect("current() must succeed")
+            .update()
             .expect("fresh non-RC rental must return bootstrap RC update run");
         assert_eq!(update.status, Status::Queued);
         assert!(
@@ -841,7 +848,7 @@ mod tests {
         assert!(!calcifer.yields(&row, name), "update driver must not self-yield bootstrap RC move");
 
         // Repeated `current()` calls return the exact same in-flight bootstrap run (idempotent).
-        let again = machines.current(name).await.unwrap().unwrap();
+        let again = machines.current(name).await.unwrap().update().unwrap();
         assert_eq!(again.id, update.id);
 
         // `rc_moving()` also observes `BOOT_MOVE` and must NEVER yield it when queued.
@@ -861,8 +868,8 @@ mod tests {
         machines.record_test_frame(conc_name, ready_frame(&open(), "boot-c1", "linux/x86_64"));
         queue_job(&calcifer, "job-conc-1", conc_name).await;
         let (r1, r2) = tokio::join!(machines.current(conc_name), machines.current(conc_name));
-        let u1 = r1.expect("first concurrent current() ok").expect("first gets bootstrap run");
-        let u2 = r2.expect("second concurrent current() ok").expect("second gets bootstrap run");
+        let u1 = r1.expect("first concurrent current() ok").update().expect("first gets bootstrap run");
+        let u2 = r2.expect("second concurrent current() ok").update().expect("second gets bootstrap run");
         assert_eq!(u1.id, u2.id, "concurrent bootstrap callers must converge on the same update run");
 
         // Manual `hold_for` supersedes a queued `boot-rc-` update and stops auto-bootstrapping.
@@ -871,7 +878,7 @@ mod tests {
         assert_eq!(superseded_row.state, crate::store::State::Settled);
         assert_eq!(superseded_row.status, Some(Status::Canceled));
         assert_eq!(machines.held_by_hand(conc_name).as_deref(), Some("engine 0.29.0 (dev)"));
-        assert!(machines.current(conc_name).await.unwrap().is_none());
+        assert!(machines.current(conc_name).await.unwrap().update().is_none());
 
         // An already-sent `rc-` update is awaited by `bootstrap_rc` instead of stacking a `boot-rc-` behind it.
         let sent_name = "pod-sent-rc";
@@ -881,7 +888,7 @@ mod tests {
         let (updating, _) = machines.update(&sent_rc_key, sent_name, MachineUpdate::default()).await.unwrap();
         let sent_run = updating.run.unwrap();
         assert!(machines.store().mark_sent(sent_run.id.as_str(), sent_name).unwrap());
-        let waited = machines.current(sent_name).await.unwrap().expect("must wait on already-sent rc move");
+        let waited = machines.current(sent_name).await.unwrap().update().expect("must wait on already-sent rc move");
         assert_eq!(waited.id, sent_run.id);
 
         calcifer.close();
@@ -900,10 +907,10 @@ mod tests {
         let (calcifer, machines, _rc_version) = test_machines(&root, "dev", true).await;
         let name = "pod-failopen";
         insert_rental(&machines, name, "rent-fail-1", &root);
-        machines.record_test_frame(name, ready_frame(&open(), "boot-1", "linux/x86_64"));
+        machines.record_test_frame(name, ready_frame("0.29.0", "boot-1", "linux/x86_64"));
 
         // First boot starts bootstrap update.
-        let update = machines.current(name).await.unwrap().expect("boot-1 bootstrap");
+        let update = machines.current(name).await.unwrap().update().expect("boot-1 bootstrap");
         // Simulate failure of that bootstrap attempt on `boot-1`.
         machines
             .store()
@@ -916,12 +923,14 @@ mod tests {
                 },
             )
             .unwrap();
-        // Subsequent `current()` on the same `boot_id` must fail open (return `Ok(None)`, never deadlock).
-        assert!(machines.current(name).await.unwrap().is_none());
+        // Subsequent `current()` on the same `boot_id` must fail open (never deadlock), and has the run say why.
+        let Before::AsItIs(said) = machines.current(name).await.unwrap() else { panic!("work goes to it without a word") };
+        assert!(said.starts_with(&format!("{name} runs Cozy 0.29.0, and this computer ")), "{said}");
+        assert!(said.ends_with(&format!(": its update failed: simulated failure. If the run fails, update it with `cozy machine update {name}`.")), "{said}");
 
         // A new `boot_id` retries cleanly.
         machines.record_test_frame(name, ready_frame(&open(), "boot-2", "linux/x86_64"));
-        let retry = machines.current(name).await.unwrap().expect("boot-2 retries bootstrap");
+        let retry = machines.current(name).await.unwrap().update().expect("boot-2 retries bootstrap");
         assert_ne!(retry.id, update.id);
 
         // A manually held rental is never auto-bootstrapped.
@@ -929,20 +938,41 @@ mod tests {
         insert_rental(&machines, held_name, "rent-held-1", &root);
         machines.record_test_frame(held_name, ready_frame(&open(), "boot-1", "linux/x86_64"));
         machines.set_hold(held_name, Some("engine 0.29.0 (dev)"));
-        assert!(machines.current(held_name).await.unwrap().is_none());
+        assert!(matches!(machines.current(held_name).await.unwrap(), Before::Nothing));
 
         // Missing platform build in `Sums` fails open cleanly.
         let arm_name = "pod-arm";
         insert_rental(&machines, arm_name, "rent-arm-1", &root);
-        machines.record_test_frame(arm_name, ready_frame(&open(), "boot-1", "linux/aarch64"));
-        assert!(machines.current(arm_name).await.unwrap().is_none());
+        machines.record_test_frame(arm_name, ready_frame("0.29.0", "boot-1", "linux/aarch64"));
+        assert!(matches!(machines.current(arm_name).await.unwrap(), Before::AsItIs(said) if said.contains("has no build for linux/aarch64")));
+        // A job sent there says so in its own log, before the machine is dialed (nothing answers here).
+        let endpoint = crate::store::Endpoint { worker_id: "w".into(), address: "127.0.0.1:9".into(), addresses: vec![], pin: [0; 32] };
+        let row = machines.store().machine(arm_name).unwrap().unwrap();
+        machines.store().put_machine(&crate::store::MachineRow { endpoint: Some(endpoint), key: machines.owner_key().unwrap(), ..row }).unwrap();
+        let job = queue_job(&calcifer, "job-told", arm_name).await;
+        let warned = || {
+            let said = |event| matches!(event, api::calcifer::Event::Log { level, text, .. } if level == "warning" && text.contains("has no build for linux/aarch64"));
+            machines.store().events_after(job.as_str(), 0).unwrap().into_iter().any(said)
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !warned() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the job says that its machine is on an older cozy");
+        // On this computer's own minor there's nothing to say, nor on a newer one.
+        for (version, boot) in [(open().as_str(), "boot-2"), ("99.0.0", "boot-3")] {
+            machines.record_test_frame(arm_name, ready_frame(version, boot, "linux/aarch64"));
+            assert!(matches!(machines.current(arm_name).await.unwrap(), Before::Nothing), "{version}");
+        }
 
         // Non-dev homes (`dev = false`) never bootstrap rentals onto the RC.
         let (stable_calcifer, stable_machines, _) = test_machines(&root, "stable", false).await;
         let stable_name = "pod-stable";
         insert_rental(&stable_machines, stable_name, "rent-stable-1", &root);
         stable_machines.record_test_frame(stable_name, ready_frame(&open(), "boot-1", "linux/x86_64"));
-        assert!(stable_machines.current(stable_name).await.unwrap().is_none());
+        assert!(stable_machines.current(stable_name).await.unwrap().update().is_none());
 
         calcifer.close();
         stable_calcifer.close();
@@ -979,7 +1009,7 @@ mod tests {
         // When work arrives (`current()`), `rc_moving()` yields the queued `rc-...` move (`cl-1201`)
         // so work proceeds immediately without waiting.
         assert!(
-            machines.current(name).await.unwrap().is_none(),
+            machines.current(name).await.unwrap().update().is_none(),
             "queued rc move on an already-on-RC pod must yield to incoming work"
         );
         let row = machines.store().run(rc_move.id.as_str()).unwrap().unwrap();
