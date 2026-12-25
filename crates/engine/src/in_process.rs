@@ -2856,6 +2856,23 @@ mod tests {
         InProcessMachine::boot_local(options()).await.unwrap().shutdown();
     }
 
+    /// A plain project in `dir`, its token, and another program that has its records open.
+    fn project(dir: &Path) -> (v1::LocalPrivateStorage, String, impl Fn() -> rusqlite::Connection) {
+        let view = dir.join("project");
+        std::fs::create_dir(&view).unwrap();
+        let view_root = platform::durable::canonical(&view).unwrap();
+        let records = view_root.join(".vault-machine/objects.sqlite3");
+        let project = v1::LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root, ordinary: true };
+        let token = "a".repeat(64);
+        let marker = v1::LocalPrivateMarker { format_version: 1, storage: project.clone(), token: token.clone() };
+        std::fs::write(view.join(v1::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        (project, token, move || {
+            let other = rusqlite::Connection::open(&records).unwrap();
+            other.busy_timeout(Duration::ZERO).unwrap();
+            other
+        })
+    }
+
     /// On a thread of its own: a stop that never ends fails its test instead of hanging it. A call to a Hub gives up after 30 s.
     fn stop(host: Arc<InProcessHost>) {
         let (stopped, stop) = std::sync::mpsc::channel();
@@ -2939,17 +2956,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let options = || local_options(dir.path(), 16);
-        let view = dir.path().join("project");
-        std::fs::create_dir(&view).unwrap();
-        let project = v1::LocalPrivateStorage {
-            project_id: crate::uuid::simple().to_string(),
-            generation: 1,
-            view_root: platform::durable::canonical(&view).unwrap(),
-            ordinary: true,
-        };
-        let token = "a".repeat(64);
-        let marker = v1::LocalPrivateMarker { format_version: 1, storage: project.clone(), token: token.clone() };
-        std::fs::write(view.join(v1::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        let (project, token, other) = project(dir.path());
         let access = || Some(v1::HubAccess { origin: origin.clone(), ..Default::default() });
         let call = |package: &str| v1::RunSpec {
             kind: v1::RunKind::Call,
@@ -3033,6 +3040,10 @@ mod tests {
         let _ = all_asked([&preparing[..], &["/provider/weights.safetensors"]].concat());
         stop(host);
         while asked.try_recv().is_ok() {}
+        // Its run goes on at the next start, so no other program writes to the project until then.
+        let other = other();
+        let writes = || other.execute_batch("BEGIN IMMEDIATE; COMMIT").is_ok();
+        assert!(!writes());
 
         let next = InProcessMachine::boot_local(options()).await.expect("the next start");
         let machine = next.machine();
@@ -3047,6 +3058,9 @@ mod tests {
         heads.extend(asked.try_iter());
         assert_eq!(preparing.map(|name| heads.iter().filter(|head| head.contains(name)).count()), [1; 4], "{heads:?}");
         assert!(!heads.iter().any(|head| head.contains("author/canceled")), "{heads:?}");
+        assert!(!writes());
+        in_project.cancel("in-project").await.unwrap();
+        assert!(writes());
         stop(next);
     }
 
@@ -3168,11 +3182,14 @@ mod tests {
         let leaf = host.live().unwrap().identity.cert_der.to_vec();
         let _connection = crate::machine::probe::connect(port, &leaf).await.expect("the listener answers");
 
-        // One that runs, and one the stop meets while it compiles. Each on its own: a computer with few cores runs one at a time.
-        let slow_to_compile = "(drop (i32.const 1))".repeat(200_000);
+        // One that runs, and one the stop meets while it compiles, in a project. Each on its own: a computer with few cores runs one at a time.
+        let slow_to_compile = "(i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (i32.const 1)))".repeat(100_000);
+        let (project, token, other) = project(dir.path());
+        let mut held = None;
         let mut host = host;
         for (id, ahead) in [("running", ""), ("compiling", &*slow_to_compile)] {
-            let machine = host.machine();
+            drop(held.take());
+            let machine = host.machine().with_private(project.clone(), token.clone());
             let (sha, wasm, card_digest, card) = stage_pkg(&format!("acme/{id}"), build_pkg(&format!("{ahead} (loop $s (br $s))")));
             let (wasm_path, card_path) = (dir.path().join(format!("{id}.wasm")), dir.path().join(format!("{id}.card.json")));
             std::fs::write(&wasm_path, &wasm).unwrap();
@@ -3188,11 +3205,23 @@ mod tests {
             machine.submit_batch(v1::RunBatch { runs: vec![v1::RunRequest { id: id.into(), spec }], ..Default::default() }).await.unwrap();
             let mut events = machine.events(id, 0).await.unwrap();
             while !matches!(events.next().await.unwrap().unwrap().event, v1::Event::State(run) if run.state == "running") {}
+            drop(events);
             let compiled = |host: &InProcessHost| host.live().unwrap().runs.service.pool().unwrap().wasm_packages().cached_count();
             while id == "running" && compiled(&host) < 2 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
 
+            // Another program writes to the project's records as soon as it may, and goes on with that: the outcome is there (cl-1518).
+            let other = other();
+            assert!(other.execute_batch("BEGIN IMMEDIATE").is_err());
+            let writes = std::thread::spawn(move || {
+                let until = std::time::Instant::now() + Duration::from_secs(60);
+                while other.execute_batch("BEGIN IMMEDIATE").is_err() {
+                    assert!(std::time::Instant::now() < until, "the project's records are still held");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                other
+            });
             // Its own thread: a stop that never ends fails this test instead of hanging it.
             let (stopped, stop) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -3200,10 +3229,11 @@ mod tests {
                 let _ = stopped.send(());
             });
             assert!(stop.recv_timeout(Duration::from_secs(60)).is_ok(), "the stop still waits for the store");
+            held = Some(writes.join().unwrap());
             host = InProcessMachine::boot_local(opts()).await.unwrap();
-            let mut events = host.machine().events(id, 0).await.unwrap();
+            let mut events = host.machine().with_private(project.clone(), token.clone()).events(id, 0).await.unwrap();
             let ended = loop {
-                if let v1::Event::Outcome(ended) = events.next().await.unwrap().unwrap().event {
+                if let v1::Event::Outcome(ended) = events.next().await.expect("its outcome is written").unwrap().event {
                     break ended;
                 }
             };

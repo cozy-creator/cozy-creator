@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex, Weak},
 };
 
-use crate::{project_objects::Records, storage::Store};
+use crate::{execution::Engine, project_objects::Records, storage::Store};
 use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
 use sha2::{Digest, Sha256};
 
@@ -18,8 +18,8 @@ pub(crate) const AREA: &str = ".vault-machine";
 
 struct Verified {
     descriptor: LocalPrivateStorage,
-    /// Whether `admit` has opened it. Locked while it does.
-    open: Mutex<bool>,
+    /// The engines `admit` has opened it for: one that stops and the next may be in one process. Locked while it does.
+    open: Mutex<Vec<Weak<Engine>>>,
     actor: String,
     token_hash: [u8; 32],
     store: Mutex<Option<Arc<Store>>>,
@@ -231,7 +231,7 @@ pub(crate) fn register(
         descriptor.project_id.clone(),
         Arc::new(Verified {
             descriptor: descriptor.clone(),
-            open: Mutex::new(false),
+            open: Mutex::default(),
             actor: actor.to_owned(),
             token_hash,
             store: Mutex::new(None),
@@ -307,9 +307,10 @@ pub(crate) fn records(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Record
 /// `register`, with the project's records open once it returns, here where no lock of the machine's journal is held: an earlier
 /// build's files move into them now (`private_journal::adopt_files`). If they can't be opened, the run that needs them says why.
 ///
-/// If it has runs here that are `unfinished`, no other program writes to its records before they go on (`Records::keep`). While one
-/// does the project isn't open, and the next request opens it.
-pub(crate) fn admit(descriptor: &LocalPrivateStorage, token: &str, actor: &str, unfinished: impl Fn() -> io::Result<bool>) -> io::Result<bool> {
+/// If it has unfinished runs here, no other program writes to its records before they go on (`Records::keep`). While one does the
+/// project isn't open, and the next request opens it. Answers whether that is new to `engine`, which then takes up those runs.
+pub(crate) fn admit(engine: &Arc<Engine>, descriptor: &LocalPrivateStorage, token: &str, actor: &str) -> io::Result<bool> {
+    let unfinished = || engine.read_journal(|journal| journal.private_active(&descriptor.project_id));
     loop {
         register(descriptor, token, actor)?;
         let now = || VERIFIED.lock().unwrap().get(&descriptor.project_id).cloned();
@@ -319,10 +320,10 @@ pub(crate) fn admit(descriptor: &LocalPrivateStorage, token: &str, actor: &str, 
         if !now().is_some_and(|now| Arc::ptr_eq(&now, &scope)) {
             continue;
         }
-        let fresh = !*open;
+        let fresh = !open.iter().any(|by| by.as_ptr() == Arc::as_ptr(engine));
         let keep = |records: Arc<Records>| {
-            if fresh && unfinished()? {
-                records.keep()?;
+            if fresh {
+                if unfinished()? { records.keep()?; }
                 // Its last run may have ended, and let go, just before there was anything to let go.
                 if !unfinished()? { records.let_go(); }
             }
@@ -335,7 +336,10 @@ pub(crate) fn admit(descriptor: &LocalPrivateStorage, token: &str, actor: &str, 
             }
             tracing::warn!("a project's records couldn't be opened: {error}");
         }
-        *open = true;
+        if fresh {
+            open.retain(|by| by.strong_count() > 0);
+            open.push(Arc::downgrade(engine));
+        }
         return Ok(fresh);
     }
 }

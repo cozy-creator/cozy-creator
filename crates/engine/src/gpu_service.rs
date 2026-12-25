@@ -4771,11 +4771,13 @@ impl Pool {
                     let width = grant.width();
                     let pool_run = Arc::clone(&pool);
                     let calls_run = calls_cb.clone();
+                    let runs = calls_cb.as_ref().and_then(|calls| calls.runs());
                     let run_id_claim = run_id.clone();
                     let mut grant_slot = Some(grant);
                     let claimed = crate::sealed_vault::within_optional_scope(scope.clone(), || {
                         let g = grant_slot.take().unwrap();
                         let res = engine_cb.dispatch_managed(&run_id_claim, width, move |engine, id| {
+                            let _runs = runs; // as in `dispatch_cpu`
                             let plan = match plan.degree != width {
                                 true => plan.at(width)?,
                                 false => plan,
@@ -4875,6 +4877,8 @@ impl Pool {
         mut plan: Plan,
         calls: Option<Arc<crate::calls::Calls>>,
     ) -> io::Result<bool> {
+        // A run that goes on past the machine's stop holds what writes its outcome (`Engine::ended`).
+        let runs = calls.as_ref().and_then(|calls| calls.runs());
         if plan.slots.is_empty() {
             if let Some((wasm_path, wasm_sha256)) = held
                 .record
@@ -4887,6 +4891,7 @@ impl Pool {
                 let wasm_sha256 = wasm_sha256.to_owned();
                 let pool = Arc::clone(self);
                 return engine.dispatch_managed(&record.id, 0, move |engine, id| {
+                    let _runs = runs;
                     let result = crate::wasm_exec::execute_in_process(
                         &pool,
                         &engine,
@@ -4909,6 +4914,7 @@ impl Pool {
         plan.bind_native_executor(held.record.native_executor.as_ref())?;
         let pool = Arc::clone(self);
         engine.dispatch_managed(&record.id, 0, move |engine, id| {
+            let _runs = runs;
             let result = pool.execute_standalone_worker(&engine, &id, held, plan, None, calls.as_ref());
             let result = result.and_then(|post| post.map_or(Ok(()), |post| post.finish(&engine, &id)));
             let settled = result.as_ref().map_or_else(|error| settle(&pool, &engine, &id, error), |()| Ok(()));

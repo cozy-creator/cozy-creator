@@ -329,8 +329,7 @@ pub(crate) fn resume(runs: &Arc<crate::runs::Runs>) -> std::io::Result<()> {
 /// records and it has such runs (`private_io::admit`).
 pub(crate) fn open_private(runs: &Arc<Runs>, project: &v1::LocalPrivateStorage, token: &str, actor: &str) -> Result<(), Error> {
     let engine = &runs.service.engine;
-    let unfinished = || engine.read_journal(|journal| journal.private_active(&project.project_id));
-    let fresh = crate::private_io::admit(project, token, actor, unfinished)
+    let fresh = crate::private_io::admit(engine, project, token, actor)
         .map_err(|error| match crate::project_objects::held_open(&error) {
             true => crate::objects::Refused::from(error).into(),
             false => Error::forbidden("private_storage_proof", "the private workspace is locked or its proof is invalid"),
