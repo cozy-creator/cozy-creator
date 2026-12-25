@@ -28,10 +28,12 @@ for side in SIDES:
             subprocess.run(["sync"]); seen = len(lost()); q = subprocess.Popen([TFS[side], "--store", str(bad), "--json", *ask], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True); spool = None
             while q.poll() is None:
                 spool = max(walk(bad, lambda f: f.name == "spool"), key=lambda f: f.stat().st_size, default=None)
-                if spool and spool.stat().st_size >= (120 + 90 * n) << 20: break
+                try:
+                    if spool and spool.stat().st_size >= ((40 + 40 * n) if "int8" in case else (120 + 90 * n)) << 20: break
+                except FileNotFoundError: pass
                 time.sleep(0.005)
             if q.poll() is None: # all that the kernel still has to write is refused, and then leaves memory, as it does with a model larger than that
-                os.kill(q.pid, signal.SIGSTOP); size = spool.stat().st_size; disk.set(disk.free(1024)); subprocess.run(["sync"]); disk.set([]); told = lost()[seen:]; drop(); os.kill(q.pid, signal.SIGCONT)
+                os.kill(q.pid, signal.SIGSTOP); size = spool.stat().st_size if spool.exists() else 0; disk.set(disk.free(1024)); subprocess.run(["sync"]); disk.set([]); told = lost()[seen:]; drop(); os.kill(q.pid, signal.SIGCONT)
             else: size, told = 0, []
             out, err = q.communicate(timeout=600); o = subprocess.CompletedProcess(ask, q.returncode, out, err); got = head(o) if q.returncode == 0 else None
             v = tfs(side, bad, "verify", ask[-1]) if got else None; end = f"exit {q.returncode}" + (", the right checkpoint" if got and got == want else ", ANOTHER CHECKPOINT, and `tfs verify` " + ("finds nothing wrong" if v.returncode == 0 else "finds it") if got else "")
