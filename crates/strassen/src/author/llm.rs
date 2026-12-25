@@ -1681,8 +1681,8 @@ pub struct Tokens {
     system_prefix_len: usize,
     /// The functions it offers the model.
     calls: Option<Arc<Calls>>,
-    /// It goes on from an earlier answer.
-    goes_on: bool,
+    /// How many of them are turns before the newest question or results: what a summary could stand for.
+    older: usize,
 }
 
 impl Tokens {
@@ -1705,7 +1705,7 @@ impl Tokens {
             effective_prompt: String::new(),
             system_prefix_len: 0,
             calls: None,
-            goes_on: false,
+            older: 0,
         }
     }
 
@@ -1740,7 +1740,7 @@ impl Tokens {
             effective_prompt,
             system_prefix_len,
             calls: None,
-            goes_on: false,
+            older: 0,
         }
     }
 
@@ -3290,6 +3290,9 @@ pub struct PromptBuilder<'t> {
     mrope_w: Vec<i32>,
     next_pos: i32,
     turn_boundaries: Vec<usize>,
+    /// Whether the turn being written is the model's, and where the last such one ended.
+    answering: bool,
+    answered: usize,
     media_spans: Vec<MediaSpan>,
     media_layouts: Vec<MediaLayout>,
     unencoded: String,
@@ -3324,6 +3327,8 @@ impl<'t> PromptBuilder<'t> {
             mrope_w: Vec::new(),
             next_pos: 0,
             turn_boundaries: Vec::new(),
+            answering: false,
+            answered: 0,
             media_spans: Vec::new(),
             media_layouts: Vec::new(),
             unencoded: String::new(),
@@ -3418,6 +3423,9 @@ impl<'t> PromptBuilder<'t> {
     /// Open a ChatML turn without trailing newline (`<|im_start|>{role}`) at a turn boundary.
     pub fn open_bare(&mut self, role: &str) {
         self.mark_turn_boundary();
+        if std::mem::replace(&mut self.answering, role == "assistant") {
+            self.answered = self.ids.len();
+        }
         self.control("<|im_start|>");
         self.text(role);
     }
@@ -3544,6 +3552,7 @@ impl<'t> PromptBuilder<'t> {
         };
         let mrope_positions = (!self.media_spans.is_empty())
             .then(|| pack_mrope_planes(&self.mrope_t, &self.mrope_h, &self.mrope_w));
+        let older = self.answered.saturating_sub(self.system_prefix_len);
         let toks = Tokens::from_parts(
             self.ids,
             self.media_spans,
@@ -3559,7 +3568,7 @@ impl<'t> PromptBuilder<'t> {
         )
         .with_media_mrope(self.media_layouts, mrope_positions, self.next_pos);
         toks.validate_vocab(self.tok.vocab_size())?;
-        Ok(Tokens { calls: calls.map(Arc::new), ..toks })
+        Ok(Tokens { calls: calls.map(Arc::new), older, ..toks })
     }
 }
 
@@ -3689,8 +3698,7 @@ pub fn render_chat_template(
         Some(d) => (d.render)(chat, form, &mut out)?,
         None => render_generic_chatml(chat, form, &mut out)?,
     }
-    let goes_on = chat.turns.iter().any(|turn| matches!(turn, Turn::Assistant(_)));
-    Ok(Tokens { goes_on, ..out.finish(role, calls)? })
+    out.finish(role, calls)
 }
 
 fn media_to_info(media: &Media) -> MediaInfo {
@@ -4051,7 +4059,7 @@ fn ended_partway(
         return err;
     }
     let why = match stop {
-        StopReason::Capacity { .. } => return AuthorError::ContextLengthExceeded { prompt: said + 1, limit: said },
+        StopReason::Capacity { .. } => return AuthorError::ContextLengthExceeded { prompt: said + 1, limit: said, on_card: false },
         StopReason::MaxTokens if written < MAX_ANSWER_TOKENS as usize && limit.is_none_or(|limit| said < limit) => {
             "it ended partway; more `max_tokens` may finish it".to_owned()
         }
@@ -7722,7 +7730,7 @@ pub(crate) fn start_generate<'s, 'r>(
         if let Some(limit) = max_ctx
             && prompt.len() + usize::from(opts.max_tokens > 0) > limit
         {
-            return Err(AuthorError::ContextLengthExceeded { prompt: prompt.len(), limit });
+            return Err(AuthorError::ContextLengthExceeded { prompt: prompt.len(), limit, on_card: false });
         }
         // Upfront speculative draft capability validation BEFORE mutating `session` (Codex P4.3/P4.4):
         // refuse missing draft heads cleanly without touching any prior session state!
@@ -8077,13 +8085,16 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     self.session.history = self.prompt.clone();
                     self.session.pending_token = None;
 
-                    // A conversation longer than the card has room for can be made shorter by who sends it. A
-                    // first question can't, and is read with the weights streamed.
-                    if self.prompt.goes_on
-                        && let Some(limit) = room_of(host, self.session, model, self.prompt.len())?
-                        && self.prompt.len() + usize::from(self.opts.max_tokens > 0) > limit
+                    // A conversation longer than the card has room for is refused if a summary of its older turns
+                    // would make it fit, with a third of the room for that and the answer. One it couldn't help, as
+                    // a first question, is read with the weights streamed.
+                    let (prompt, older) = (self.prompt.len(), self.prompt.older);
+                    if older > 0
+                        && let Some(limit) = room_of(host, self.session, model, prompt)?
+                        && prompt + usize::from(self.opts.max_tokens > 0) > limit
+                        && prompt - older <= limit / 3 * 2
                     {
-                        return Err(AuthorError::ContextLengthExceeded { prompt: self.prompt.len(), limit });
+                        return Err(AuthorError::ContextLengthExceeded { prompt, limit, on_card: true });
                     }
 
                     // 2. Read the rest of the prompt. State that can be resumed only where it was
@@ -9944,8 +9955,8 @@ mod mtp_auto_tests {
         assert_eq!(most_tokens(&[takes(40_960)], 30e9 as u64, 40_960), 40_960);
     }
 
-    /// Longer than its card has room for, a conversation is refused before anything of it is read, and the one before it goes on. A first
-    /// question is read.
+    /// Longer than its card has room for, a conversation is refused before anything of it is read, and the one before it goes on. One that
+    /// no summary makes fit is read: a first question, or one whose newest messages take most of the room.
     #[test]
     fn a_conversation_too_long_for_its_card_is_refused() {
         let store = make_weights(peaked_head(5, 4.0), peaked_head(5, 4.0));
@@ -9960,16 +9971,20 @@ mod mtp_auto_tests {
         let opts = GenerateOptions { max_tokens: 1, draft: DraftPolicy::Off, ..GenerateOptions::default() };
         with_request(&mut host, |req| {
             let mut s = req.session("m");
-            let mut ask = |tokens: usize, goes_on: bool| {
-                let prompt = Tokens { goes_on, ..Tokens::from_ids(&vec![2; tokens]) };
+            let mut ask = |tokens: usize, older: usize| {
+                let prompt = Tokens { older, ..Tokens::from_ids(&vec![2; tokens]) };
                 block_on(req.generate(&mut s, &prompt, &TINY_MTP_LM, &opts))
             };
-            let first = ask(PROMPT_PIECE, true).unwrap();
-            let refused = ask(PROMPT_PIECE + 404, true).unwrap_err();
-            assert!(matches!(refused, AuthorError::ContextLengthExceeded { prompt: 4500, limit: PROMPT_PIECE }), "{refused}");
-            let again = ask(PROMPT_PIECE, true).unwrap();
+            let first = ask(PROMPT_PIECE, PROMPT_PIECE).unwrap();
+            for older in [PROMPT_PIECE + 404, 1_770] {
+                let refused = ask(PROMPT_PIECE + 404, older).unwrap_err();
+                assert!(matches!(refused, AuthorError::ContextLengthExceeded { prompt: 4500, limit: PROMPT_PIECE, on_card: true }), "{refused}");
+            }
+            let again = ask(PROMPT_PIECE, PROMPT_PIECE).unwrap();
             assert_eq!((again.tokens, again.usage.cached > 0), (first.tokens, true));
-            assert_eq!(ask(PROMPT_PIECE + 404, false).unwrap().tokens.len(), 1);
+            for older in [0, 1_769] {
+                assert_eq!(ask(PROMPT_PIECE + 404, older).unwrap().tokens.len(), 1);
+            }
         });
     }
 
@@ -10036,7 +10051,7 @@ mod mtp_auto_tests {
         assert!(of_all.to_string().ends_with("it reached its `max_tokens` (32768)"), "{of_all}");
         let no_room = run(None, 260, never, most(16)).unwrap_err();
         assert!(
-            matches!(no_room, AuthorError::ContextLengthExceeded { prompt: 261, limit: 260 }),
+            matches!(no_room, AuthorError::ContextLengthExceeded { prompt: 261, limit: 260, on_card: false }),
             "{no_room}"
         );
         let stop = Bounded::new(vec![",".to_owned()]).unwrap();
@@ -10548,6 +10563,9 @@ mod template_dialect_tests {
              <|im_start|>assistant\n"
         );
         assert_eq!(rendered.generation_prefix(), "");
+        // Its first question and the answer.
+        let (first, last) = (rendered.turn_boundaries()[0], rendered.turn_boundaries()[2]);
+        assert_eq!((first, rendered.older), (rendered.system_prefix_len(), last - first));
 
         // StreamAccumulator sees a closed compact think prefix so it will not open a thinking block.
         let acc = StreamAccumulator::new(0, "<think></think>", Vec::new(), false);
