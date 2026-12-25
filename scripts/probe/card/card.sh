@@ -1,6 +1,6 @@
 #!/bin/bash
 # card.sh <phase> <minutes>, as root in /opt/fit on the rental (run.sh starts it): models, outgrown:<model>[:<arm>:<GPU memory limit>],
-# plain:<model>:<arm>.
+# plain:<model>:<arm>, summaries:<model>[:<arm>], which needs no phase before it but setup.
 set -uo pipefail
 minutes=$2; IFS=: read -r what model arm limit <<< "$1"; arm=${arm:-head}; O=/home/fit/out; name=${1//:/-}
 fit() { su - fit -c "unset XDG_RUNTIME_DIR; export PATH=/opt/fit/$arm/bin:\$PATH; cd ~/w 2>/dev/null; $1" < /dev/null; }
@@ -19,20 +19,25 @@ logs() { find /home/fit/.cozy /tmp/cozy-journeys -name '*.log*' -size +0 2>/dev/
 }
 pkill -u fit -x cozy-journeys; rm -rf /tmp/cozy-journeys
 nvidia-smi --query-gpu=timestamp,memory.used,utilization.gpu --format=csv,noheader,nounits -l 1 > "$O/$name.gpu.csv" & G=$!
+# Without it nothing runs: 3 says so.
+opens() {
+    fit "cd; [ -d w ] || timeout 120 cozy new ~/w --unencrypted --no-open; cd ~/w && timeout 120 cozy open --json" || { kill $G; echo "Calcifer doesn't start"; logs; exit 3; }
+    [ ! -x prepare ] || fit /opt/fit/prepare
+    echo '{"messages": [{"role": "user", "text": "Say hello in one word."}], "thinking": false, "max_tokens": 16}' > "$O/hello.json"
+}
+# Its first answer installs a model.
+hello() { fit "time timeout ${minutes}m cozy run $1 --on local --input ~/out/hello.json"; }
 date -u +"%T $1"
 case $what in
 models)
-    # Without it nothing runs: 3 says so.
-    fit "cd; [ -d w ] || timeout 120 cozy new ~/w --unencrypted --no-open; cd ~/w && timeout 120 cozy open --json" || { kill $G; echo "Calcifer doesn't start"; logs; exit 3; }
-    [ ! -x prepare ] || fit /opt/fit/prepare
-    # Its first answer installs a model.
-    echo '{"messages": [{"role": "user", "text": "Say hello in one word."}], "thinking": false, "max_tokens": 16}' > "$O/hello.json"
-    asked=""; while read -r _ function; do fit "time timeout ${minutes}m cozy run $function --on local --input ~/out/hello.json" & asked="$asked $!"; done < models.txt
+    opens; asked=""; while read -r _ function; do hello "$function" & asked="$asked $!"; done < models.txt
     rc=0; for one in $asked; do wait "$one" || rc=$?; done; df -h / | tail -1;;
 outgrown)
     asks 13;;
 plain) # A chat that isn't summed up, on both builds: the same program asks.
     asks 1,2,3,5;;
+summaries) # One long chat that is summed up when asked, and what the model still knows.
+    opens; hello "$(of 2)"; date -u +"%T it's installed"; timeout -k 10 "${minutes}m" python3 -I summaries.py /home/fit /home/fit/w "$(of 2)" "$O/$name"; rc=$?;;
 esac
 kill $G; date -u +"%T ended"
 echo "Most memory in use: $(cut -d, -f2 "$O/$name.gpu.csv" | sort -n | tail -1) MiB"

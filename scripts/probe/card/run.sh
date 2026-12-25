@@ -38,7 +38,7 @@ fi
 su - fit -c 'mkdir -p ~/.cozy ~/out; printf "dev = true\n[machine]\nroot = \"/home/fit/.cozy/machine\"\n" > ~/.cozy/config.toml'
 { sha256sum $F/*/bin/* $F/*/lib/cozy/strassen/libstrassen_kernels_sm120.so; for arm in head base; do echo "$arm $($F/$arm/bin/cozy --version)"; done; nvidia-smi --query-gpu=name,driver_version,memory.total,power.limit --format=csv,noheader; nproc; free -g | sed -n 2p; df -h / | tail -1; } | tee /home/fit/out/machine.txt
 S
-    } > "$t"; on bash -s < "$t"; rm -f "$t"; for f in card.sh chats.py models.txt; do on "cat > /opt/fit/$f" < $f; done
+    } > "$t"; on bash -s < "$t"; rm -f "$t"; for f in card.sh chats.py summaries.py long-chat.json models.txt; do on "cat > /opt/fit/$f" < $f; done
 }
 # It runs on the machine by itself, so that a broken line here doesn't stop it.
 phase() {

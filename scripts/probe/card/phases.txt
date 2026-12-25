@@ -4,3 +4,5 @@ outgrown:9b:head:12GiB 6 3
 outgrown:qwen4:head:26GiB 10 4
 plain:9b:head 2 2
 plain:9b:base 2 2
+summaries:9b:head 3 2
+summaries:qwen4:head 5 2
