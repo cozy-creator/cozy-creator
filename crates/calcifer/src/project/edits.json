@@ -1,9 +1,9 @@
 {
   "edits": [
-    {"from":"a fox on a pier","to":"a red fox on a pier","edits":[{"at":2,"delete":0,"insert":"red "}]},
+    {"from":"a fox on a pier","to":"a red fox on a pier","edits":[{"at":1,"delete":1,"insert":" red "}]},
     {"from":"a fox on a pier","to":"at dusk, a fox on a pier, in rain","edits":[{"at":15,"delete":0,"insert":", in rain"},{"at":0,"delete":0,"insert":"at dusk, "}]},
-    {"from":"a red fox on a long pier","to":"a blue fox on a short pier","edits":[{"at":15,"delete":4,"insert":"short"},{"at":2,"delete":3,"insert":"blue"}]},
-    {"from":"fox on a pier","to":"cat in a boat","edits":[{"at":9,"delete":4,"insert":"boat"},{"at":0,"delete":6,"insert":"cat in"}]},
+    {"from":"a red fox on a long pier","to":"a blue fox on a short pier","edits":[{"at":14,"delete":6,"insert":" short "},{"at":1,"delete":5,"insert":" blue "}]},
+    {"from":"fox on a pier","to":"cat in a boat","edits":[{"at":8,"delete":5,"insert":" boat"},{"at":0,"delete":7,"insert":"cat in "}]},
     {"from":"two cats play on the old pier at dusk","to":"an owl sits in the green forest by night","edits":[{"at":0,"delete":37,"insert":"an owl sits in the green forest by night"}]},
     {"from":"a fox","to":"a foxes","edits":[{"at":5,"delete":0,"insert":"es"}]},
     {"from":"the snow flake falls","to":"the snowflake falls","edits":[{"at":8,"delete":1,"insert":""}]},
@@ -15,7 +15,7 @@
     {"from":"ha ha ha","to":"ha ha ha ha","edits":[{"at":8,"delete":0,"insert":" ha"}]},
     {"from":"一只狐狸在码头","to":"黄昏，一只红狐狸在码头上","edits":[{"at":7,"delete":0,"insert":"上"},{"at":2,"delete":0,"insert":"红"},{"at":0,"delete":0,"insert":"黄昏，"}]},
     {"from":"ไก่ป่า","to":"ไก่ดำป่า","edits":[{"at":3,"delete":0,"insert":"ดำ"}]},
-    {"from":"여우가 달린다","to":"붉은 여우가 빨리 달린다","edits":[{"at":4,"delete":0,"insert":"빨리 "},{"at":0,"delete":0,"insert":"붉은 "}]},
+    {"from":"여우가 달린다","to":"붉은 여우가 빨리 달린다","edits":[{"at":3,"delete":1,"insert":" 빨리 "},{"at":0,"delete":0,"insert":"붉은 "}]},
     {"from":"👩‍🚀 waves","to":"at dusk 👩‍🚀 waves back","edits":[{"at":9,"delete":0,"insert":" back"},{"at":0,"delete":0,"insert":"at dusk "}]},
     {"from":"𝒜 über Ⅷ","to":"x 𝒜 über Ⅷ y","edits":[{"at":8,"delete":0,"insert":" y"},{"at":0,"delete":0,"insert":"x "}]}
   ],
@@ -24,6 +24,9 @@
     {"from":"a red fox","one":"a red fox, in rain","other":"at dusk, a red fox","merged":"at dusk, a red fox, in rain"},
     {"from":"a fox on a pier at night","one":"a fox runs on the pier at night","other":"at dusk, a fox on a pier","merged":"at dusk, a fox runs on the pier"},
     {"from":"fox on a pier","one":"cat in a boat","other":"fox on a pier at night","merged":"cat in a boat at night"},
+    {"from":"a fox on a pier","one":"a fox on a long pier","other":"a fox on a","merged":"a fox on a long "},
+    {"from":"a fox on a pier","one":"a cat on a pier","other":"on a pier","merged":" cat on a pier"},
+    {"from":"a fox on a pier","one":"a fox on a boat","other":"a fox","merged":"a fox boat"},
     {"from":"一只狐狸","one":"黄昏，一只狐狸","other":"一只红狐狸在码头","merged":"黄昏，一只红狐狸在码头"}
   ]
 }

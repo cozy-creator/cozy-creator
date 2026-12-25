@@ -96,16 +96,28 @@ fn shared(was: &[&str], is: &[&str]) -> Vec<(usize, usize)> {
 }
 
 /// The one replacement that turns `from` into `to`, in characters. It cuts a word only where that's all the change is: `fox` to `foxes`.
+/// Other words it puts in bring the space on each side with them: they'd run into the next word if another took out one beside them, space
+/// and all.
 fn differing(from: &str, to: &str) -> Splice {
-    let trimmed = |cut: fn(&char) -> bool| {
-        let same = |(a, b): &(char, char)| a == b && cut(a);
-        let start = from.chars().zip(to.chars()).take_while(same).count();
-        let (delete, put) = (from.chars().count() - start, to.chars().count() - start);
-        let end = from.chars().rev().zip(to.chars().rev()).take(delete.min(put)).take_while(same).count();
-        Splice { at: start as u32, delete: (delete - end) as u32, insert: to.chars().skip(start).take(put - end).collect() }
+    let (was, is): (Vec<char>, Vec<char>) = (from.chars().collect(), to.chars().collect());
+    let same = |cut: fn(&char) -> bool| {
+        let same = |(a, b): &(&char, &char)| a == b && cut(a);
+        let start = was.iter().zip(&is).take_while(same).count();
+        (start, was[start..].iter().rev().zip(is[start..].iter().rev()).take_while(same).count())
     };
-    let small = trimmed(|_| true);
-    if small.delete > 0 && !small.insert.is_empty() && words(from).len() > 1 { trimmed(|letter| !letter.is_alphanumeric()) } else { small }
+    let (mut start, mut end) = same(|_| true);
+    if start + end < was.len().min(is.len()) && words(from).len() > 1 {
+        (start, end) = same(|letter| !letter.is_alphanumeric());
+    }
+    if let [first, .., last] | [first @ last] = &is[start..is.len() - end] {
+        let beside = |put: &char, held: Option<&char>, like: fn(char) -> bool| put.is_alphanumeric() && held.is_some_and(|held| like(*held));
+        let (before, after) = (start.checked_sub(1).map(|at| &was[at]), was.get(was.len() - end));
+        if !beside(first, before, char::is_alphanumeric) && !beside(last, after, char::is_alphanumeric) {
+            start -= usize::from(beside(first, before, char::is_whitespace));
+            end -= usize::from(beside(last, after, char::is_whitespace));
+        }
+    }
+    Splice { at: start as u32, delete: (was.len() - start - end) as u32, insert: is[start..is.len() - end].iter().collect() }
 }
 
 #[cfg(test)]
