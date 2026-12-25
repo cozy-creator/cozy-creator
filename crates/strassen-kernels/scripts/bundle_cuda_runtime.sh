@@ -23,7 +23,6 @@ case "$platform" in
         nvrtc=(libnvrtc.so.13 libnvrtc-builtins.so.13.2)
         cudnn=(libcudnn.so.9 libcudnn_ops.so.9 libcudnn_graph.so.9 libcudnn_cnn.so.9
             libcudnn_engines_precompiled.so.9 libcudnn_engines_runtime_compiled.so.9 libcudnn_heuristic.so.9)
-        command -v patchelf >/dev/null || { echo "error: patchelf is required" >&2; exit 1; }
         ;;
     windows-x86_64)
         cudart=(cudart64_13.dll)
@@ -94,9 +93,8 @@ fetch nvrtc "${nvrtc[@]}"
 fetch cudnn "${cudnn[@]}"
 
 if [[ "$platform" == linux-* ]]; then
-    # NVIDIA's files look for each other in their own folder already, except libnvrtc for its builtins. The others stay as
-    # they are: patchelf 0.18 misaligns libcudart and the builtins, and glibc before 2.35 then refuses them (cr-538).
-    patchelf --set-rpath '$ORIGIN' "$stage/libnvrtc.so.13"
+    # The files stay as NVIDIA made them: its licence allows passing them on only unmodified, and patchelf 0.18 misaligned
+    # two of them (cr-538).
     "${crate_dir}/scripts/check_linux_floor.sh" "$stage"/*
 
     # Every bundled ELF resolves its CUDA siblings from the bundle and links nothing forbidden.

@@ -413,6 +413,7 @@ fn run_machine(
             runtime.handle(),
             rental,
             allow_unpinned_kernels,
+            !working && !sealed_boot,
         )
     } else {
         None

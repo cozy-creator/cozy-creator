@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fails when a library can't load on the oldest Linux that scripts/patch-installers.sh names: glibc 2.28 with gcc 8's
-# libstdc++, as in RHEL 8 (cr-538). It may ask for no newer symbols, and its segments must be aligned, which glibc
+# libstdc++ and libgcc, as in RHEL 8 (cr-538). It may ask for no newer symbols, and its segments must be aligned, which glibc
 # has only stopped asking for in 2.35.
 #
 # Usage: crates/strassen-kernels/scripts/check_linux_floor.sh <library>...
@@ -13,6 +13,7 @@ for lib in "$@"; do
             GLIBC_*) has=GLIBC_2.28 ;;
             GLIBCXX_*) has=GLIBCXX_3.4.25 ;;
             CXXABI_*) has=CXXABI_1.3.11 ;;
+            GCC_*) has=GCC_7.0.0 ;;
             *) continue ;;
         esac
         [[ "$(printf '%s\n' "$need" "$has" | LC_ALL=C sort -V | tail -1)" != "$has" ]] || continue

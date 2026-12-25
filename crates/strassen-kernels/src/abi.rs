@@ -3038,11 +3038,12 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             assert!(cudnn_src.contains(pat), "cudnn_fe.cpp missing driver-only marker {pat}");
         }
 
-        // 4. Trampoline sibling discovery: resolve Linux `/proc/self/fd/` & preload Windows NVRTC.
+        // 4. Trampoline sibling discovery: resolve Linux `/proc/self/fd/` & preload NVRTC, whose files stay unmodified.
         let trampoline_src = std::fs::read_to_string(manifest_dir.join("csrc/shims/cudnn_dlopen_trampoline.cpp"))
             .expect("failed to read csrc/shims/cudnn_dlopen_trampoline.cpp");
         assert!(trampoline_src.contains("readlink(") && trampoline_src.contains("/proc/self/fd/"));
         assert!(trampoline_src.contains("nvrtc-builtins64_*.dll") && trampoline_src.contains("nvrtc64_*.dll"));
+        assert!(trampoline_src.contains("/libnvrtc-builtins.so.*"));
 
         // 5. Bundle guards (`P1.7`): the `cuda-runtime` pin ships cuDNN's precompiled and
         //    runtime-compiled engines plus CUDA NVRTC, while per-SM sidecars stay free of NVRTC.

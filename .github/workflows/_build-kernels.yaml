@@ -901,8 +901,6 @@ jobs:
           HASH12: ${{ needs.plan.outputs.hash12 }}
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends patchelf
           rm -rf dist
           mkdir -p dist
           local_name="cuda-runtime.tar.gz"
