@@ -275,6 +275,13 @@ fn experts_on_the_card_are_copied_when_they_get_slots() {
         some.keep_experts(whole.expert_weights());
         assert_eq!((counted(), some.expert_copies().unwrap().len()), (before + left, 0));
     }
+    // Nor once the model is idle and another needs some of its room.
+    run(&mut some, &slots, &input(4, &mut seed)).unwrap();
+    some.experts_streamed = true;
+    run(&mut some, &whole, &input(4, &mut seed)).unwrap();
+    assert!(some.keeps_experts_in_ram());
+    some.reclaim_idle_storage(1);
+    assert!(!some.keeps_experts_in_ram());
 }
 
 /// Fails if the lack is only noticed when a step loads its weights as if it had what it asked for.
