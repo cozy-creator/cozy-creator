@@ -21,15 +21,18 @@ case "$platform" in
         cudart=(libcudart.so.13)
         cublas=(libcublas.so.13 libcublasLt.so.13)
         nvrtc=(libnvrtc.so.13 libnvrtc-builtins.so.13.2)
+        # every part cuDNN opens on its own; only libcudnn_adv and libcudnn_ext are left out, whose functions no kernel calls
         cudnn=(libcudnn.so.9 libcudnn_ops.so.9 libcudnn_graph.so.9 libcudnn_cnn.so.9
-            libcudnn_engines_precompiled.so.9 libcudnn_engines_runtime_compiled.so.9 libcudnn_heuristic.so.9)
+            libcudnn_engines_precompiled.so.9 libcudnn_engines_runtime_compiled.so.9
+            libcudnn_engines_tensor_ir.so.9 libcudnn_heuristic.so.9)
         ;;
     windows-x86_64)
         cudart=(cudart64_13.dll)
         cublas=(cublas64_13.dll cublasLt64_13.dll)
         nvrtc=(nvrtc64_130_0.dll nvrtc-builtins64_132.dll)
         cudnn=(cudnn64_9.dll cudnn_ops64_9.dll cudnn_graph64_9.dll cudnn_cnn64_9.dll
-            cudnn_engines_precompiled64_9.dll cudnn_engines_runtime_compiled64_9.dll cudnn_heuristic64_9.dll)
+            cudnn_engines_precompiled64_9.dll cudnn_engines_runtime_compiled64_9.dll
+            cudnn_engines_tensor_ir64_9.dll cudnn_heuristic64_9.dll)
         ;;
     *)
         echo "error: unsupported platform '$platform'" >&2
@@ -50,11 +53,12 @@ stage="$work/stage"
 mkdir -p "$stage"
 
 # fetch <component> <library>...: download the pinned archive, verify its SHA-256, and stage the
-# named libraries (symlinks resolved).
+# named libraries. On Linux each is linked under its full version too, which cuDNN asks for first when it opens its parts:
+# without that name here, the loader takes a cuDNN installed on the system beside ours, and the process crashes (cr-538).
 fetch() {
     local component="$1"
     shift
-    local url sha pkg dir lib src
+    local url sha pkg dir lib src full
     local patterns=()
     url="$(pin "${component}_url")"
     sha="$(pin "${component}_sha256")"
@@ -83,6 +87,11 @@ fetch() {
         [[ -n "$src" ]] || { echo "error: $lib missing from $url" >&2; exit 1; }
         cp -L "$src" "$stage/$lib"
         chmod 0755 "$stage/$lib"
+        if [[ "$platform" == linux-* ]]; then
+            full="$(basename "$(readlink -f "$src")")"
+            [[ "$full" == "$lib".* ]] || { echo "error: $lib has no full version in $url" >&2; exit 1; }
+            ln -s "$lib" "$stage/$full"
+        fi
     done
     install -m 0644 "$(find "$dir" -name LICENSE -print -quit)" "$stage/LICENSE-${component}.txt"
     rm -rf "$pkg" "$dir"

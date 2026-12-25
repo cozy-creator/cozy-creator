@@ -3054,6 +3054,8 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             "cudnn_engines_precompiled64_9.dll",
             "libcudnn_engines_runtime_compiled.so.9",
             "cudnn_engines_runtime_compiled64_9.dll",
+            "libcudnn_engines_tensor_ir.so.9",
+            "cudnn_engines_tensor_ir64_9.dll",
             "libnvrtc.so.13",
             "libnvrtc-builtins.so.13.2",
             "nvrtc64_130_0.dll",
