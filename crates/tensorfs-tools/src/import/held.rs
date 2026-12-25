@@ -185,16 +185,22 @@ impl Held<'_> {
     }
 }
 
-/// The architectures a package's slot loads, by component. One it doesn't name can be anything.
+/// The architectures a package's slot loads, by component; `*`: it takes any component that is one of these. One it doesn't name can be anything.
 pub type Archs = BTreeMap<String, Vec<String>>;
 
 /// Why a model with these `parts` (each one with weights, and its architecture) isn't one that `archs` load, when that's certain: what an
-/// import didn't recognize, or an earlier format doesn't say, may be one of them.
-pub fn cant_load<'a>(archs: &Archs, mut parts: impl Iterator<Item = (&'a str, &'a str)>) -> Option<String> {
-    let (part, _) = parts.find(|(part, arch)| {
-        *arch != COZY_ARCH_UNRECOGNIZED && archs.get(*part).is_some_and(|loaded| !loaded.iter().any(|loaded| loaded == arch))
-    })?;
-    Some(format!("its {part} is of a kind that this version of Cozy can't run here."))
+/// import didn't recognize may be one of them.
+pub fn cant_load<'a>(archs: &Archs, parts: impl Iterator<Item = (&'a str, &'a str)>) -> Option<String> {
+    let parts: Vec<_> = parts.collect();
+    let may_run = |loaded: &[String], arch: &str| arch == COZY_ARCH_UNRECOGNIZED || loaded.iter().any(|loaded| loaded == arch);
+    let named = parts.iter().find(|(part, arch)| archs.get(*part).is_some_and(|loaded| !may_run(loaded, arch)));
+    let none_runs = || archs.get("*").is_some_and(|loaded| !parts.iter().any(|(_, arch)| may_run(loaded, arch)));
+    match (named, parts.as_slice()) {
+        (Some((part, _)), _) => Some(format!("its {part} is of a kind that this version of Cozy can't run here.")),
+        (None, [(part, _)]) if none_runs() => Some(format!("its {part} is of a kind that this version of Cozy can't run here.")),
+        (None, [_, ..]) if none_runs() => Some("none of its parts is of a kind that this version of Cozy can run here.".into()),
+        _ => None,
+    }
 }
 
 /// Refuses a model of an architecture that `archs` rule out, or some of whose parts are in encodings no kernel computes with.

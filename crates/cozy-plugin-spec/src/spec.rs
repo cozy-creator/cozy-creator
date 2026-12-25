@@ -492,8 +492,9 @@ pub struct SlotSpec {
     pub min_bits: Option<u8>,
     /// Optional encoded-leaves policy (`"accept"`, `"refuse"`).
     pub encoded_leaves: Option<&'static str>,
-    /// Optional: the architectures its loader runs, by component (`&[("model", &["cozy.qwen3.lm/1"])]`). A model of another one is refused
-    /// before its weights are downloaded; a component not named here can be anything.
+    /// Optional: the architectures its loader runs, by component (`&[("model", &["cozy.qwen3.lm/1"])]`), or under `*` when it takes any
+    /// component that is one of them. A model of another one is refused before its weights are downloaded; a component not named here can
+    /// be anything.
     pub archs: &'static [(&'static str, &'static [&'static str])],
     /// Optional placeable component list (`["text_encoder"]`).
     pub placeable: &'static [&'static str],

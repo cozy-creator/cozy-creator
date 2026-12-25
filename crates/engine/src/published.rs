@@ -2334,7 +2334,11 @@ impl Loads {
     /// `chosen`: the only components its model is to give, if any are named. A slot that says nothing readable rules nothing out.
     fn of(slot: &Value, chosen: &[String]) -> Self {
         let mut archs: tensorfs_tools::import::Archs = serde_json::from_value(slot["archs"].clone()).unwrap_or_default();
-        archs.retain(|component, _| chosen.is_empty() || chosen.contains(component));
+        if let ([part], Some(any)) = (chosen, archs.get("*").cloned()) {
+            archs.remove("*");
+            archs.insert(part.clone(), any);
+        }
+        archs.retain(|component, _| component == "*" || chosen.is_empty() || chosen.contains(component));
         Self { archs, default: slot["default"].as_str().unwrap_or_default().to_owned() }
     }
 

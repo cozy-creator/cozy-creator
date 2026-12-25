@@ -21,7 +21,7 @@ const SLOTS: &[SlotSpec] = &[SlotSpec {
     phase: Some("decode"),
     min_bits: Some(4),
     encoded_leaves: Some("accept"),
-    archs: &[("model", LANGUAGE_MODELS)],
+    archs: &[("*", LANGUAGE_MODELS)],
     ..SlotSpec::EMPTY
 }];
 

@@ -1134,7 +1134,8 @@ mod tests {
         for spec in chats {
             let slots = spec.entrypoints.iter().filter_map(|entrypoint| entrypoint.slots).flatten().chain(spec.slots);
             for slot in slots.filter(|slot| !slot.weights) {
-                assert_eq!(slot.archs, [("model", &loaded[..])], "{} {}", spec.id, slot.name);
+                let part = if slot.components.is_empty() { "*" } else { "model" };
+                assert_eq!(slot.archs, [(part, &loaded[..])], "{} {}", spec.id, slot.name);
             }
         }
     }
