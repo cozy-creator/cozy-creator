@@ -1,6 +1,7 @@
 //! Calcifer's own state beside its runs, as tables of `state.db` (cl-818): the project folders it opened, your tool
 //! list, Render here and independent asks. Project activity belongs to project.db. Each change is one
 //! transaction; nothing is rewritten whole.
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use api::calcifer::tool::ToolList;
@@ -268,7 +269,14 @@ impl Store {
         self.read(|conn| {
             let mut statement = conn.prepare(&format!("{KNOWN} ORDER BY used_at_ms DESC, id"))?;
             Ok(statement.query_map([], known)?.collect::<rusqlite::Result<Vec<_>>>()?)
-        }).map(|entries| entries.into_iter().map(|entry| self.settled(self.named(entry))).collect())
+        }).map(|entries| {
+            let mut entries: Vec<_> = entries.into_iter().map(|entry| self.settled(self.named(entry))).collect();
+            // A stand-in whose folder has another row was read before `settled` took it out.
+            let stands_in = |entry: &KnownProject| entry.id.starts_with(crate::project::LOCKED);
+            let mut here: HashSet<PathBuf> = entries.iter().filter(|entry| !stands_in(entry)).map(|entry| entry.path.clone()).collect();
+            entries.retain(|entry| !stands_in(entry) || here.insert(entry.path.clone()));
+            entries
+        })
     }
 
     /// `entry` by its folder's real path, kept so: a folder above it that moved, a link left in its place, has the index name the
@@ -390,6 +398,8 @@ impl Store {
     pub(crate) fn project_moved(&self, from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (folder(from), folder(to));
         self.write(|tx| {
+            // An encrypted project's stand-in says only where it is, which the row there says already. Any other row goes through `erase`.
+            tx.execute("DELETE FROM projects WHERE path = ?1 AND ?1 <> ?2 AND id GLOB 'locked-*' AND EXISTS (SELECT 1 FROM projects WHERE path = ?2)", params![from, to])?;
             tx.execute("UPDATE projects SET path = ?2 WHERE path = ?1", params![from, to])?;
             Ok(())
         })

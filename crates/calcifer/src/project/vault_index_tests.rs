@@ -139,3 +139,49 @@ async fn a_closed_project_is_known_by_its_folder_alone() {
         assert!(now.id.starts_with(crate::project::LOCKED) && now.code.is_empty() && now.key.is_empty(), "{action}: {now:?}");
     }
 }
+
+/// A project that moved with the folder above it, a link left in its place, has one row in the index and is found by its name: one opened
+/// where it is now, and one that moved while it closed. A plain project's row stays, whatever else is at its path.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_project_has_one_row() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    for opened in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = platform::durable::canonical(temp.path()).unwrap();
+        let (was, now) = (base.join("was"), base.join("now/q w z r t"));
+        fs::create_dir(&was).unwrap();
+        let api = make_api(&base);
+        let vault = open_test_vault(&api, &was, "q w z r t", "a passphrase of some length");
+        let store = api.calcifer.store();
+        let moved = || { fs::rename(&was, base.join("now")).unwrap(); std::os::unix::fs::symlink(base.join("now"), &was).unwrap(); };
+        let rows = || store.known_projects().unwrap().into_iter().map(|known| known.path).collect::<Vec<_>>();
+        let session = SESSIONS.lock().unwrap().remove(&vault.root).unwrap();
+        let view = ROOTS.lock().unwrap().iter().find(|(_, root)| **root == vault.root).unwrap().0.clone();
+        if opened {
+            store.project_locked(&vault.id, &vault.root).unwrap();
+            moved();
+            SESSIONS.lock().unwrap().insert(now.clone(), session);
+            ROOTS.lock().unwrap().insert(view.clone(), now.clone());
+            crate::project::identify(&api, &view).unwrap();
+        } else {
+            moved();
+            assert_eq!(rows(), [now.clone()]);
+            store.project_locked(&vault.id, &vault.root).unwrap();
+        }
+        for _ in 0..2 { assert_eq!(rows(), [now.clone()], "opened: {opened}"); }
+        assert_eq!(store.project_roots().unwrap().len(), 1, "opened: {opened}");
+        assert_eq!(crate::project::named(&api, "q w z r t").unwrap(), now, "opened: {opened}");
+        SESSIONS.lock().unwrap().remove(&now);
+        ROOTS.lock().unwrap().remove(&view);
+
+        let plain = ["clip one", "clip two"].map(|name| base.join(name));
+        for folder in &plain {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join(db::DB), b"").unwrap();
+            store.project_opened(&fresh(), "clip", folder, None, None).unwrap();
+        }
+        store.project_moved(&plain[0], &plain[1]).unwrap();
+        assert_eq!(rows().iter().filter(|path| **path == plain[1]).count(), 2);
+    }
+}

@@ -794,7 +794,7 @@ fn as_named(entry: crate::state::KnownProject) -> crate::state::KnownProject {
 }
 
 /// What the index's row of a locked encrypted project is keyed by (`Store::project_locked`).
-const LOCKED: &str = "locked-";
+pub(crate) const LOCKED: &str = "locked-";
 
 /// The project the index knows by `text`, its id, public code or its name (in any case). A locked one by its keybag's (`as_named`).
 fn known(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
