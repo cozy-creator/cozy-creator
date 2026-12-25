@@ -58,40 +58,15 @@
   font: 600 var(--body) / 1.4 var(--sans);
   color: var(--mute);
 }
-.character-sheet > button {
-  display: block;
-  min-width: 0;
-  min-height: 0;
-  padding: 0;
-  background: transparent;
-  overflow: hidden;
+.character-sheet > .focus-viewer {
+  grid-row: 2;
   border-radius: var(--round2);
-  cursor: zoom-in;
 }
-.character-sheet img {
+.character-sheet .buffered-image img {
   display: block;
   width: 100%;
   height: 100%;
   object-fit: contain;
-}
-.character-sheets:has([aria-pressed=true]) {
-  display: block;
-}
-.character-sheets:has([aria-pressed=true]) .character-sheet {
-  display: block;
-}
-.character-sheets:has([aria-pressed=true]) .character-sheet:has([aria-pressed=false]) {
-  display: none;
-}
-.character-sheet > button[aria-pressed=true] {
-  min-width: 100%;
-  width: max-content;
-  cursor: zoom-out;
-}
-.character-sheet > button[aria-pressed=true] img {
-  margin-inline: auto;
-  width: auto;
-  height: auto;
 }
 .character-draft {
   grid-row: 2 / -1;

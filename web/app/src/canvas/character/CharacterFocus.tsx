@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react"
+import { useRef, useState } from "react"
 import { Icon } from "../../ui/Icon"
 import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
@@ -7,6 +7,9 @@ import { Status } from "../card/FocusFooter"
 import { useCanvasStore } from "../context"
 import { FocusReferences } from "../FocusReferences"
 import { Thumb } from "../Media"
+import { BufferedImage } from "../BufferedImage"
+import { FocusFrame } from "../FocusFrame"
+import { useAssetVersions } from "../useAssetVersions"
 import { nameKey } from "../names"
 import type { FocusReferenceItem } from "../referenceColumn"
 import { newTakeId, takingOf, valueIn } from "../shown"
@@ -53,22 +56,21 @@ function References({ name, view, character }: Props & { character: Character })
   )
 }
 
-function Sheet({ label, sha }: { label: string; sha: string }) {
-  const [zoomed, setZoomed] = useState(false)
-  const button = useRef<HTMLButtonElement>(null)
-  useLayoutEffect(() => {
-    const el = button.current
-    const viewport = el?.closest(".character-sheets")
-    if (!zoomed || !el || !viewport) return
-    viewport.scrollLeft = (el.clientWidth - viewport.clientWidth) / 2
-    viewport.scrollTop = (el.clientHeight - viewport.clientHeight) / 2
-  }, [zoomed])
+function Sheet({ label, sha, path, active, activate }: {
+  label: string
+  sha: string
+  path?: string
+  active: boolean
+  activate(): void
+}) {
+  const [pixels, setPixels] = useState<{ width: number; height: number }>()
   return (
-    <section className="character-sheet">
+    <section className="character-sheet canvas-control" data-looked-at="" aria-label={label}
+      onPointerDownCapture={activate} onFocusCapture={activate} onWheelCapture={activate}>
       <h3>{label}</h3>
-      <button ref={button} type="button" aria-label={`Zoom ${label}`} aria-pressed={zoomed} onClick={() => setZoomed(!zoomed)}>
-        <Thumb key={sha} exact sha256={sha} cardWidth={2048} />
-      </button>
+      <FocusFrame aspect={pixels ? pixels.width / pixels.height : 1} pixels={pixels} active={active}>
+        <BufferedImage sha256={sha} originalPath={path} neighbors={[]} onSize={(_, size) => setPixels(size)} />
+      </FocusFrame>
     </section>
   )
 }
@@ -84,6 +86,11 @@ function Focus({ name, view, character }: Props & { character: Character }) {
   const hasSource = source?.takes.some((t) => t.id === (look.fromTakeId ?? source.approved))
   const selected = look.takes.find((t) => t.id === look.approved)
   const take = look.takes.find((t) => t.id === viewed[look.id]) ?? selected ?? look.takes.at(-1)
+  const [sheet, setSheet] = useState<"face" | "body">("body")
+  const { data } = useAssetVersions(name, view, take?.body, Boolean(take))
+  // A Look can inherit its face from an earlier take. Match each file independently.
+  const originals = [...Object.values(view.asset?.files ?? {}), ...(data?.versions.flatMap(v => Object.values(v.files)) ?? [])]
+  const path = (sha: string) => originals.find(file => file.sha256 === sha && !file.absent)?.path
   const current = take && selected === take
   const caption = (current && look.description !== undefined ? look.description : take?.description) ?? ""
   const invalidCaption = /[<>\[\]]/.test(caption)
@@ -182,9 +189,9 @@ function Focus({ name, view, character }: Props & { character: Character }) {
 
         {take && !draft ? (
           <>
-            <div className="character-sheets" key={take.id}>
-              <Sheet label="Character sheet" sha={take.body} />
-              <Sheet label="Facial expression sheet" sha={take.face} />
+            <div className="character-sheets">
+              <Sheet key={"body-" + take.body} label="Character sheet" sha={take.body} path={path(take.body)} active={sheet === "body"} activate={() => setSheet("body")} />
+              <Sheet key={"face-" + take.face} label="Facial expression sheet" sha={take.face} path={path(take.face)} active={sheet === "face"} activate={() => setSheet("face")} />
             </div>
             <div className="character-caption">
               <label htmlFor="look-description">Description</label>
