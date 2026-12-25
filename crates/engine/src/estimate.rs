@@ -286,7 +286,9 @@ fn roots_in_scope(service: &Service, scope: Option<String>) -> io::Result<Vec<Ro
             bytes_left,
             drive_left: (u128::from(bytes_left) * u128::from(drive.min(left)) / u128::from(left.max(1))) as u64,
             client: crate::clients::name(&actor),
-            priority: invocation.priority(),
+            // As stored, not `priority()`: a Calcifer from before cl-1607 can't read a status with `batch` in it. The two differ only
+            // for a model's download made ahead, which never holds a GPU.
+            priority: invocation.priority,
             ..stepped(record, private)
         };
         roots.push(Root {

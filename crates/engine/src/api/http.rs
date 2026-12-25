@@ -2477,7 +2477,9 @@ mod tests {
         let warm = v1::WarmItem { entrypoint: "draw".into(), level: v1::WarmLevel::Installed, ..Default::default() };
         crate::sealed_vault::within_scope(SCOPE.into(), || {
             crate::in_process::keep_warm(&runs, &actor, std::slice::from_ref(&warm)).unwrap();
-            let accepting = crate::journal::Accepting { id: "run-1", digest: "run-1", invocation: Default::default(), objects: &[], spec: b"{}" };
+            // A model's download, made ahead.
+            let invocation = crate::journal::Invocation { prepares: true, background: true, ..Default::default() };
+            let accepting = crate::journal::Accepting { id: "run-1", digest: "run-1", invocation, objects: &[], spec: b"{}" };
             runs.service.engine.accept_runs(&actor, vec![accepting], false).unwrap().remove(0).unwrap();
         });
         let mut followed = app.clone();
@@ -2491,6 +2493,7 @@ mod tests {
                 said.push_str(std::str::from_utf8(&stream.next().await.unwrap().unwrap()).unwrap());
             }
             let data = said.lines().find_map(|line| line.strip_prefix("data:")).unwrap();
+            assert!(!data.contains(r#""batch""#), "a Calcifer from before cl-1607 can't read the word: {data}");
             let frame: v1::StatusFrame = serde_json::from_str(data).unwrap();
             let warm: Vec<_> = frame.warm.into_iter().map(|item| (item.entrypoint, item.level)).collect();
             (stream, frame.queue.unwrap().len(), warm)
