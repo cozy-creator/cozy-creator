@@ -5,12 +5,17 @@ h = Home(); kind = os.environ["KIND"]; proj = W/"projects"/("plainp" if kind == 
 FAILS = []
 def check(what, ok, *more):
     print("CHECK", "ok  " if ok else "FAIL", kind, what, *more, flush=True)
-    if not ok: FAILS.append(what)
+    if not ok: FAILS.append(what); pending("then")
+PAGES_REQS = []
+def pending(when):
+    """The requests without an answer, and the slow ones of the last minutes: what the page is waiting for."""
+    now = time.time()
+    for g in PAGES_REQS: print("WAITING", when, [(r["m"], r["u"].split("?")[0][-44:], round(now - r["at"] / 1000, 1), "answered" if r.get("status") else "") for r in g.reqs if "ms" not in r and r["at"] / 1000 > now - 400][-14:], "SLOW", [(r["m"], r["u"].split("?")[0][-44:], round(r["ms"] / 1000, 1), round(now - r["at"] / 1000)) for r in g.reqs if r.get("ms", 0) > 2500 and r["at"] / 1000 > now - 200][-14:], flush=True)
 def fresh(f, n): out = W/f"{kind}-{n}-{f}"; out.write_bytes((d/f).read_bytes() + (kind + n).encode()); return out
 URLS = "(() => { const make = URL.createObjectURL, end = URL.revokeObjectURL; window.__urls = new Set(); URL.createObjectURL = (b) => { const u = make.call(URL, b); window.__urls.add(u); return u }; URL.revokeObjectURL = (u) => { window.__urls.delete(u); return end.call(URL, u) } })()"
 HOLDS = "(() => { const send = window.fetch; window.fetch = async (what, how = {}) => { const url = String(what.url ?? what), method = how.method ?? what.method ?? 'GET', signal = how.signal ?? what.signal; if (window.__held && !['GET', 'HEAD'].includes(method) && /project-files\\/|assets\\/[^/]+\\/crop/.test(url)) await Promise.race([window.__held.promise, new Promise((_, no) => signal?.addEventListener('abort', () => no(signal.reason)))]); const answer = await send(what, how); if (window.__late && url.split('?')[0].endsWith(window.__late.of)) { window.__late.came++; await window.__late.promise } return answer } })()"
 with sync_playwright() as pw:
-    g = Page(pw, h, profile=profile); g.p.add_init_script(URLS); g.p.add_init_script(HOLDS); g.p.on("dialog", lambda x: (print("DIALOG", x.type, flush=True), x.accept()))
+    g = Page(pw, h, profile=profile); PAGES_REQS.append(g); g.p.add_init_script(URLS); g.p.add_init_script(HOLDS); g.p.on("dialog", lambda x: (print("DIALOG", x.type, flush=True), x.accept()))
     PUTS = "**/project-files/**"; WAY = {"full": False}
     def hold():
         """The uploads don't go out until let_go(). The page's own requests are held, inside it: a route would slow or lose a big file's pieces."""
@@ -48,6 +53,7 @@ with sync_playwright() as pw:
         try: f()
         except Exception as e: check(f.__name__ + " ran", False, type(e).__name__, str(e)[:500]); g.shot(f"{kind}-broke-{f.__name__}")
         let_go(); esc(); g.wait(500)
+        pending(f.__name__)
 
     def on_canvas():
         hold(); at = g.spot(); n = len(g.reqs); g.drop(at, fresh("drop4k.png", "a")); g.wait(900); g.shot(f"{kind}-1-dropped")
@@ -110,7 +116,7 @@ with sync_playwright() as pw:
         h.cozy("apply", "-f", "-", cwd=proj, stdin=json.dumps({name: {"kind": "image", "flux.3-klein/image": {"prompt": said}} if isinstance(said, str) else said for name, said in cards.items()})); check("made by the command line, they're on the page", soon(lambda: all(name in ns() for name in cards)), list(cards)); g.p.keyboard.press("Escape"); g.p.keyboard.press("f"); g.wait(1500)
         for _ in range(6):
             if all(260 < x and 60 < y and x + w < 1580 and y + tall < 900 for x, y, w, tall in map(bounds, cards)): break
-            g.p.mouse.move(900, 500); g.p.keyboard.down("Control"); g.p.mouse.wheel(0, 200); g.p.keyboard.up("Control"); g.wait(900)
+            b = bounds(next(iter(cards))); g.p.mouse.move(900, 500); g.p.mouse.wheel(b[0] + b[2] / 2 - 900, b[1] + b[3] / 2 - 480); g.wait(900)
     def said(name): return ((asset(name) or {}).get("fields") or {}).get("prompt", "")
     def types(name, words):
         """In the card's words, those of its next take where it's being rendered."""
