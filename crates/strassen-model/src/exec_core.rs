@@ -27,7 +27,7 @@ use strassen::Engine;
 use strassen::adapter::{LoraAdapter, LoraSet};
 use strassen::author::facade::SessionRequestHost;
 use strassen::author::{
-    AdapterOverlay, ArtifactStore, AuthorError, AuthorSession, CheckpointWeightStore, ComputeHost,
+    AdapterOverlay, ArtifactStore, AuthorError, AuthorResult, AuthorSession, CheckpointWeightStore, ComputeHost,
     HostTensor, OperationId, RequestSpec, WeightInvalidationSummary, WeightResolver, WeightSlot,
 };
 use strassen::engine::{ProcessGroup, WarmCacheReclaimGuard};
@@ -35,6 +35,7 @@ use strassen::exec::{
     BakedWeightCache, BakedWeightCacheStats, ExecError, HardwareBudget, LiveBackendConfig,
     LiveBackendStats, LiveExecBackend, PinnedDmaConfig, compute_lora_set_digest,
 };
+use strassen::author::{StagedVideo, UnpackedVideo};
 use strassen::prelude::{DType, HostImage, RationalFps, TensorDesc, VideoSpec};
 use strassen::tokenizer::Tokenizer;
 use strassen_media::image::{decode_image_file_rgba, probe_file};
@@ -138,11 +139,11 @@ pub(crate) fn map_author_error(err: AuthorError) -> ModelError {
         | AuthorError::Exec(ExecError::Cancelled)
         | AuthorError::Strassen(strassen::Error::Cancelled) => ModelError::Cancelled,
         AuthorError::Paused {
-            checkpoint_path,
+            state,
             next_step,
             total_steps,
         } => ModelError::Paused {
-            checkpoint_path,
+            state,
             next_step,
             total_steps,
         },
@@ -171,6 +172,46 @@ pub(crate) fn map_author_error(err: AuthorError) -> ModelError {
     }
 }
 
+/// A call's input video, unpacked with its real `ffprobe` FPS and per-frame times when it's asked for.
+#[derive(Debug)]
+struct InputVideo {
+    staged: StagedVideoRegistration,
+    default_vision_fps: f64,
+    cancel: Arc<AtomicBool>,
+}
+
+impl StagedVideo for InputVideo {
+    fn unpack(&self) -> AuthorResult<UnpackedVideo> {
+        let vid = &self.staged;
+        let failed = |detail: String| AuthorError::InvalidOp { op: format!("decode staged video `{}`", vid.artifact_id), detail };
+        let source_fps = Mp4Reader::probe(&vid.path)
+            .ok()
+            .filter(|p| p.fps_num > 0 && p.fps_den > 0)
+            .map(|p| RationalFps::new(p.fps_num, p.fps_den))
+            .unwrap_or_else(|| RationalFps::new((self.default_vision_fps * 1000.0).round().max(1.0) as u32, 1000));
+        let (frames, frame_times_secs) = Mp4Reader::sample_video_frames_rgb8(
+            &vid.path,
+            vid.fps,
+            vid.min_frames,
+            vid.max_frames,
+            vid.max_edge,
+            vid.video_end,
+            Some(&self.cancel),
+        )
+        .map_err(|e| match self.cancel.load(Ordering::Acquire) {
+            true => AuthorError::Cancelled,
+            false => failed(format!("{}: {e}", vid.path.display())),
+        })?;
+        let first = frames.first().ok_or_else(|| failed("it has no frames".into()))?;
+        let spec = VideoSpec::mp4(first.width as u32, first.height as u32, source_fps);
+        let frames = frames
+            .into_iter()
+            .map(|f| HostTensor::from_raw(TensorDesc::contiguous(vec![f.height, f.width, 3], DType::U8), f.data))
+            .collect::<AuthorResult<_>>()?;
+        Ok(UnpackedVideo { spec, frames, frame_times_secs })
+    }
+}
+
 /// How many staged pictures are decoded side by side, and their pixels in all: each pixel takes up to 8 bytes meanwhile.
 const PICTURES_AT_ONCE: usize = 4;
 const PIXELS_AT_ONCE: u64 = 50_000_000;
@@ -187,9 +228,8 @@ fn side_by_side(images: &[&StagedMediaRegistration]) -> usize {
     fit.count().max(1)
 }
 
-/// Stage declared images as RGBA8 (with optional premultiplied-alpha Lanczos3 max-edge resize)
-/// and videos (with real `ffprobe` source FPS + per-frame `frame_times`) into the caller-owned
-/// artifact store.
+/// Stage declared images as RGBA8 (with optional premultiplied-alpha Lanczos3 max-edge resize) into the
+/// caller-owned artifact store, and videos as [`InputVideo`]s.
 pub(crate) fn stage_entrypoint_media_into_store(
     artifacts: &Arc<Mutex<ArtifactStore>>,
     images: &[StagedMediaRegistration],
@@ -197,7 +237,7 @@ pub(crate) fn stage_entrypoint_media_into_store(
     image_max_edge: Option<u32>,
     videos: &[StagedVideoRegistration],
     default_vision_fps: f64,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<()> {
     let images: Vec<_> = images
         .iter()
@@ -233,54 +273,10 @@ pub(crate) fn stage_entrypoint_media_into_store(
                 .map_err(map_author_error)?;
         }
     }
-    for vid in videos {
-        let source_fps = Mp4Reader::probe(&vid.path)
-            .ok()
-            .filter(|p| p.fps_num > 0 && p.fps_den > 0)
-            .map(|p| RationalFps::new(p.fps_num, p.fps_den))
-            .unwrap_or_else(|| {
-                let fps_num = ((default_vision_fps * 1000.0).round().max(1.0)) as u32;
-                RationalFps::new(fps_num, 1000)
-            });
-        let (frames, frame_times) = Mp4Reader::sample_video_frames_rgb8(
-            &vid.path,
-            vid.fps,
-            vid.min_frames,
-            vid.max_frames,
-            vid.max_edge,
-            vid.video_end,
-            Some(cancel),
-        )
-        .map_err(|e| {
-            ModelError::Execution(format!(
-                "decode staged video `{}` ({}): {e}",
-                vid.artifact_id,
-                vid.path.display()
-            ))
-        })?;
-        let first = frames.first().ok_or_else(|| {
-            ModelError::Execution(format!(
-                "staged video `{}` decoded 0 frames",
-                vid.artifact_id
-            ))
-        })?;
-        let (w, h) = (first.width as u32, first.height as u32);
-        let host_frames: Vec<HostTensor> = frames
-            .into_iter()
-            .map(|f| {
-                HostTensor::from_raw(
-                    TensorDesc::contiguous(vec![f.height, f.width, 3], DType::U8),
-                    f.data,
-                )
-                .map_err(map_author_error)
-            })
-            .collect::<Result<_>>()?;
-        let spec = VideoSpec::mp4(w, h, source_fps);
-        artifacts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .register_staged_video_with_id(&vid.artifact_id, &spec, host_frames, &frame_times, None)
-            .map_err(map_author_error)?;
+    let mut store = artifacts.lock().unwrap_or_else(|e| e.into_inner());
+    for staged in videos {
+        let video = InputVideo { staged: staged.clone(), default_vision_fps, cancel: Arc::clone(cancel) };
+        store.stage_video(&staged.artifact_id, Arc::new(video)).map_err(map_author_error)?;
     }
     Ok(())
 }

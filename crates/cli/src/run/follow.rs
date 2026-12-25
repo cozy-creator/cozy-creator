@@ -576,6 +576,9 @@ fn fields_after(ctx: &Context, run: &Run, wrote: Option<&str>) -> output::Record
         }
         if let Some(machine) = run.machine.as_deref().filter(|_| run.status == Status::Failed) {
             record = record.field("full log", format!("cozy machine logs {machine} -n 0"));
+            if let Some(number) = run.machine_number {
+                record = record.field("its run there", number.to_string());
+            }
         }
     }
     for item in for_people(run) {

@@ -5,7 +5,6 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use cozy_model_catalog::models::relayvsr::{
     SPEC as RELAYVSR_SPEC, UpscaleInput, UpscaleInputFields,
@@ -14,7 +13,6 @@ use cozy_plugin_spec::{ModelInputs as _, StagedMedia};
 use serde_json::{Value, json};
 use strassen::DenoiseGeometry;
 use strassen::adapter::ModelWorkload;
-use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen_media::aspect::{
     CanvasOrientation, ResolutionTier, fit_video_canvas, parse_reduced_aspect_ratio,
@@ -23,19 +21,17 @@ use strassen_media::async_mux::ThreadedMp4Muxer;
 use strassen_media::mux::Mp4Reader;
 use strassen_model::entrypoint_pkg::{
     EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount, SlotMountKind,
-    TypedEntrypointPackage, WarmSessionKeySpec,
+    TypedEntrypointPackage, slot_config_extractor,
 };
 use strassen_model::{
     BoundaryWirePolicy, ModelError, Result as ModelResult, TypedPrepareCtx, WeightSlots,
-    align_checkpoint_tensors_on_store, decode_staged_video_rgb8, emit_mp4_video,
-    resolve_prepared_or, resolve_work_dir,
+    decode_staged_video_rgb8, emit_mp4_video, resolve_prepared_or, resolve_work_dir,
 };
-use tensorfs::format::Dtype as CozyDtype;
-use tensorfs::store::Checkpoint;
+use tensorfs::format::{COZY_ARCH_RELAYVSR_FLASH, COZY_ARCH_RELAYVSR_WAN};
 
 use crate::config::{
     FLASH_COMPONENT_NAME, FRAME_STRIDE, FlashVsrConfig, RelayVsrConfig, WAN_COMPONENT_NAME,
-    WanVsrConfig, looks_like_flash_vsr_component, looks_like_wan_vsr_component,
+    WanVsrConfig,
 };
 use crate::pipeline::{
     MAX_WINDOW_SIZE, MIN_WINDOW_SIZE, UpscaleOptions, upscale_rgb_frames_streaming,
@@ -82,7 +78,7 @@ impl RelayVsrResolvedRequest {
             _ => base_win as u32,
         };
         if let Some(p) = self.probed {
-            let scale = FlashVsrConfig::canonical().upscale_factor.max(1);
+            let scale = FlashVsrConfig::default().upscale_factor.max(1);
             let pad = |d: u32| (d as usize).max(1).div_ceil(FRAME_STRIDE) * FRAME_STRIDE;
             return DenoiseGeometry::video(
                 u32::try_from(pad(p.width).saturating_mul(scale)).unwrap_or(u32::MAX),
@@ -187,7 +183,10 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
         resolve_input_to_request(&rebuilt)
     })?;
 
-    let cfg: RelayVsrConfig = req.config(WAN_COMPONENT_NAME)?;
+    let cfg = RelayVsrConfig {
+        wan: req.config(WAN_COMPONENT_NAME)?,
+        flash: req.config(FLASH_COMPONENT_NAME)?,
+    };
     cfg.validate().map_err(AuthorError::Strassen)?;
 
     req.stage("decoding");
@@ -218,7 +217,7 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
         (canvas.0 as u32, canvas.1 as u32)
     };
 
-    let (work_dir, _tmp_dir) = resolve_work_dir(req)?;
+    let work_dir = resolve_work_dir(req)?;
     let mp4_path = work_dir.join("relayvsr_out.mp4");
     let n_frames = decoded.frames.len();
     let taps_enabled = req.tap_enabled();
@@ -303,122 +302,8 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
 }
 
 // ============================================================================
-// Pure-Rust Typed Preparation, Weight Mounting & Declarative `TypedEntrypointPackage`
+// Pure-Rust Typed Preparation & Declarative `TypedEntrypointPackage`
 // ============================================================================
-
-/// Locate the FlashVSR component across the primary checkpoint and optional companion checkpoints.
-pub fn resolve_relayvsr_flash_component(
-    primary_checkpoint: &Arc<Checkpoint>,
-    flash_vsr_checkpoint: Option<&Arc<Checkpoint>>,
-    extra_checkpoints: &[Arc<Checkpoint>],
-) -> ModelResult<(Arc<Checkpoint>, String)> {
-    let find_flash = |ck: &Arc<Checkpoint>| -> Option<String> {
-        if let Some(c) = ck.header().component(FLASH_COMPONENT_NAME)
-            && looks_like_flash_vsr_component(c)
-        {
-            return Some(c.name.clone());
-        }
-        ck.header()
-            .components()
-            .iter()
-            .find(|c| looks_like_flash_vsr_component(c))
-            .map(|c| c.name.clone())
-    };
-    if let Some(fck) = flash_vsr_checkpoint {
-        let name = find_flash(fck).ok_or_else(|| {
-            ModelError::Weights(
-                "relayvsr flash binding does not contain a valid `flash` (FlashVSR) component"
-                    .into(),
-            )
-        })?;
-        return Ok((Arc::clone(fck), name));
-    }
-    if let Some(name) = find_flash(primary_checkpoint) {
-        return Ok((Arc::clone(primary_checkpoint), name));
-    }
-    for ck in extra_checkpoints {
-        if let Some(name) = find_flash(ck) {
-            return Ok((Arc::clone(ck), name));
-        }
-    }
-    Err(ModelError::Weights(
-        "relayvsr is missing required companion `flash` (FlashVSR) component in Load.models".into(),
-    ))
-}
-
-/// Mount both `wan` (834-tensor `WanVSR`) and `flash` (200-tensor `FlashVSR`) checkpoint
-/// components onto `store`, aligning any non-BF16 dense float tensors (`F32`/`F16`) to `BF16`
-/// once at mount time while preserving quantized (`int8.convrot`) weights untouched.
-pub fn mount_relayvsr_checkpoints(
-    store: &CheckpointWeightStore,
-    slots: &WeightSlots,
-    slot_configs: &mut BTreeMap<String, Value>,
-) -> ModelResult<()> {
-    let primary = slots
-        .checkpoint("model")
-        .or_else(|| slots.checkpoint("transformer"))
-        .or_else(|| slots.checkpoint("primary"))
-        .ok_or_else(|| {
-            ModelError::Weights("relayvsr requires a bound `model` checkpoint".into())
-        })?;
-    let wan_comp_name = primary
-        .header()
-        .component(WAN_COMPONENT_NAME)
-        .filter(|c| looks_like_wan_vsr_component(c))
-        .or_else(|| {
-            primary
-                .header()
-                .components()
-                .iter()
-                .find(|c| looks_like_wan_vsr_component(c))
-        })
-        .map(|c| c.name.clone())
-        .ok_or_else(|| {
-            ModelError::Weights("relayvsr checkpoint missing `wan` (WanVSR) component".into())
-        })?;
-    let wan_comp = primary
-        .component(&wan_comp_name)
-        .map_err(|e| ModelError::Weights(e.to_string()))?;
-    let wan_cfg = WanVsrConfig::from_component(wan_comp)?;
-
-    let all_ckpts = slots.all_checkpoints();
-    let (flash_ck, flash_comp_name) =
-        resolve_relayvsr_flash_component(primary, slots.checkpoint(FLASH_COMPONENT_NAME), &all_ckpts)?;
-    let flash_comp = flash_ck
-        .component(&flash_comp_name)
-        .map_err(|e| ModelError::Weights(e.to_string()))?;
-    let flash_cfg = FlashVsrConfig::from_component(flash_comp)?;
-
-    let cfg = RelayVsrConfig {
-        wan: wan_cfg,
-        flash: flash_cfg,
-    };
-    cfg.validate()?;
-
-    store
-        .mount_checkpoint(WAN_COMPONENT_NAME, Arc::clone(primary), &wan_comp_name)
-        .map_err(|e| ModelError::Weights(format!("mount relayvsr wan: {e}")))?;
-    align_checkpoint_tensors_on_store(store, WAN_COMPONENT_NAME, primary, &wan_comp_name, |meta| {
-        matches!(meta.dtype, CozyDtype::F32 | CozyDtype::F16).then_some(CozyDtype::BF16)
-    })?;
-
-    store
-        .mount_checkpoint(FLASH_COMPONENT_NAME, Arc::clone(&flash_ck), &flash_comp_name)
-        .map_err(|e| ModelError::Weights(format!("mount relayvsr flash: {e}")))?;
-    align_checkpoint_tensors_on_store(
-        store,
-        FLASH_COMPONENT_NAME,
-        &flash_ck,
-        &flash_comp_name,
-        |meta| matches!(meta.dtype, CozyDtype::F32 | CozyDtype::F16).then_some(CozyDtype::BF16),
-    )?;
-
-    let cfg_json = serde_json::to_value(&cfg)
-        .map_err(|e| ModelError::Weights(format!("serialize RelayVsrConfig: {e}")))?;
-    slot_configs.insert(WAN_COMPONENT_NAME.to_owned(), cfg_json.clone());
-    slot_configs.insert(FLASH_COMPONENT_NAME.to_owned(), cfg_json);
-    Ok(())
-}
 
 fn prepare_upscale(
     input: &UpscaleInput,
@@ -462,43 +347,46 @@ fn prepare_upscale(
     Ok(hints)
 }
 
-fn relayvsr_mount_plan(weights: &WeightSlots) -> ModelResult<EntrypointMountPlan> {
-    let primary = weights
-        .checkpoint("model")
-        .or_else(|| weights.checkpoint("transformer"))
-        .or_else(|| weights.checkpoint("primary"))
-        .ok_or_else(|| {
-            ModelError::Weights("relayvsr requires a bound `model` checkpoint".into())
-        })?;
-    let mut warm_key = WarmSessionKeySpec::new().with_primary_sha(primary.id().sha256.clone());
-    let all_ckpts = weights.all_checkpoints();
-    if let Ok((flash_ck, flash_comp_name)) =
-        resolve_relayvsr_flash_component(primary, weights.checkpoint(FLASH_COMPONENT_NAME), &all_ckpts)
-    {
-        warm_key = warm_key.with_flag(
-            FLASH_COMPONENT_NAME,
-            format!("{}:{flash_comp_name}", flash_ck.id().sha256),
-        );
-    }
-    let warm_key = Some(warm_key);
-    Ok(EntrypointMountPlan {
+fn relayvsr_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
+    EntrypointMountPlan {
         default_slot: WAN_COMPONENT_NAME.into(),
-        slots: vec![EntrypointSlotMount {
-            slot_name: WAN_COMPONENT_NAME.into(),
-            weight_slot: "model".into(),
-            fallback_weight_slots: vec!["primary".into(), "transformer".into()],
-            required: true,
-            kind: SlotMountKind::Custom {
-                mount: Arc::new(|_engine, store, slots, slot_configs, _resources| {
-                    mount_relayvsr_checkpoints(store, slots, slot_configs)
-                }),
+        slots: vec![
+            EntrypointSlotMount {
+                slot_name: WAN_COMPONENT_NAME.into(),
+                weight_slot: "model".into(),
+                fallback_weight_slots: vec!["primary".into(), "transformer".into()],
+                required: true,
+                kind: SlotMountKind::CheckpointComponent {
+                    preferred_components: vec![WAN_COMPONENT_NAME.into()],
+                    expected_arch: Some(COZY_ARCH_RELAYVSR_WAN),
+                    allow_fallback_component: false,
+                    align_dense_float_to: Some(|_| DType::Bf16),
+                    key_filter: None,
+                    validate_config_json: None,
+                    extract_slot_config: Some(slot_config_extractor(WanVsrConfig::from_config)),
+                },
             },
-        }],
+            EntrypointSlotMount {
+                slot_name: FLASH_COMPONENT_NAME.into(),
+                weight_slot: FLASH_COMPONENT_NAME.into(),
+                fallback_weight_slots: vec!["model".into(), "primary".into(), "transformer".into()],
+                required: true,
+                kind: SlotMountKind::CheckpointComponent {
+                    preferred_components: vec![FLASH_COMPONENT_NAME.into()],
+                    expected_arch: Some(COZY_ARCH_RELAYVSR_FLASH),
+                    allow_fallback_component: false,
+                    align_dense_float_to: Some(|_| DType::Bf16),
+                    key_filter: None,
+                    validate_config_json: None,
+                    extract_slot_config: Some(slot_config_extractor(FlashVsrConfig::from_config)),
+                },
+            },
+        ],
         declared_roles: vec![WAN_COMPONENT_NAME.into(), FLASH_COMPONENT_NAME.into()],
-        warm_key,
         primary_quant_slot: Some(("model".into(), Some(WAN_COMPONENT_NAME.into()))),
         ..EntrypointMountPlan::default()
-    })
+    }
+    .with_warm_key_from_slots(weights)
 }
 
 /// Declarative typed [`TypedEntrypointPackage`] registering RelayVSR's `#[entrypoint]` (`upscale`)
@@ -509,5 +397,5 @@ pub fn package() -> TypedEntrypointPackage {
         .with_workload(ModelWorkload::VideoDit)
         .with_wire_policy(BoundaryWirePolicy::strict())
         .with_resolve_alias(|_, ep, _| ep.trim().is_empty().then_some("upscale"))
-        .with_mount_plan(|weights, _| relayvsr_mount_plan(weights))
+        .with_mount_plan(|weights, _| Ok(relayvsr_mount_plan(weights)))
 }

@@ -75,6 +75,9 @@ use crate::exec::schedule_opt::{
 use crate::exec::schedule_opt::{
     collect_zero_copy_reshape_aliases, sibling_linear_output_consumers_max_use,
 };
+#[cfg(feature = "cuda")]
+use crate::exec::signs::Signs;
+use crate::exec::signs::WORK_PER_SIGN;
 use crate::exec::tensor_store::{
     BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, StateSlot,
     StateSlotId,
@@ -111,6 +114,8 @@ use crate::exec::ggml_types::{
     GGML_BLOCK_Q8_1_BYTES, GGML_MMID_TILE_SPEC_BYTES, GGML_MMVQ_MAX_BATCH_SIZE, GGML_QK8_1,
     GgmlGluOp, GgmlRopeMode, GgmlType,
 };
+#[cfg(feature = "cuda")]
+use crate::exec::kernels::{ggml_kernel, is_cuda_ggml_linear_kernel};
 
 pub(crate) mod attention;
 #[cfg(feature = "cuda")]
@@ -428,6 +433,7 @@ fn keep_merged_copies(
     cuda: &CudaEngineInner,
     dma_ring: &mut PinnedDmaRing,
     work: Option<MergeWork>,
+    signs: &Signs,
 ) -> Result<Option<MergeWork>, ExecError> {
     // Holding this plan's copies keeps the cache from dropping one to store another.
     let mut held = Vec::new();
@@ -477,6 +483,7 @@ fn keep_merged_copies(
             };
             let loaded = load_weight_for_dma_ref(host_weights, Some(source), w)?;
             dma_ring.load(|ring| loaded.queue(cuda, ring, None, staging, 0))?;
+            signs.give();
             if readbacks.is_empty()
                 && let Some((earlier, copy)) = copying.pop_front()
             {
@@ -1473,6 +1480,10 @@ pub struct LiveExecBackend {
     /// Handle IDs of active `ExecInput::DeviceDirect` inputs for the current graph step so
     /// `enforce_persistent_host_ram_tier` never evicts an in-place mutated state buffer mid-step.
     active_direct_input_ids: BTreeSet<u64>,
+    /// The ends of blocks of the graph that runs behind which there is a sign (`exec::signs`).
+    signs_after: Vec<NodeId>,
+    /// What was computed since the last one.
+    work_since_sign: u64,
     /// Retain non-required pinned weights & high-water arena across multi-stage plans on the same
     /// session (e.g. `forward_prefix` -> `forward_step` -> `vae_decode`) whenever VRAM budget fits.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -1542,6 +1553,8 @@ impl LiveExecBackend {
             check_followed_graphs: false,
             inject_node_left_as_it_was: false,
             active_direct_input_ids: BTreeSet::new(),
+            signs_after: Vec::new(),
+            work_since_sign: 0,
             retain_pinned_within_budget: false,
             running: BTreeSet::new(),
             engine,
@@ -1684,6 +1697,13 @@ impl LiveExecBackend {
     #[inline]
     pub fn tensor_store(&self) -> &DeviceTensorStore {
         &self.tensor_store
+    }
+
+    #[inline]
+    pub(crate) fn tensor_store_and_engine_mut(
+        &mut self,
+    ) -> (&mut DeviceTensorStore, &Arc<Engine>) {
+        (&mut self.tensor_store, &self.engine)
     }
 
     #[inline]
@@ -2767,6 +2787,7 @@ impl LiveExecBackend {
                 ExecInput::Host(_) | ExecInput::Device(_) => None,
             })
             .collect();
+        self.signs_after.clone_from(&plan.signs.after);
         let done = self.dispatch_bound_plan(
             graph,
             plan,
@@ -2783,7 +2804,28 @@ impl LiveExecBackend {
             Ok(done)
         });
         self.active_direct_input_ids.clear();
+        self.work_since_sign = plan.signs.since(self.work_since_sign);
+        if done.is_ok() && self.work_since_sign >= WORK_PER_SIGN {
+            self.work_since_sign = 0;
+            #[cfg(feature = "cuda")]
+            let _stream = self.engine.cuda_inner().ok().map(|cuda| cuda.lock_exec_stream());
+            if let Err(e) = self.give_sign() {
+                tracing::warn!(error = %e, "no sign behind this run");
+            }
+        }
         done
+    }
+
+    /// Says that the work goes on: on a card once that has got here, on the CPU at once, as what came before is done.
+    fn give_sign(&self) -> Result<(), ExecError> {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err("sign", 0, e))?;
+            let given = self.engine.signs().give_behind(cuda.compute_stream());
+            return given.map_err(|e| map_strassen_err("sign", 0, e));
+        }
+        self.engine.signs().give();
+        Ok(())
     }
 
     fn dispatch_bound_plan(
@@ -5316,6 +5358,7 @@ impl LiveExecBackend {
                 eps,
                 weight,
                 zero_centered,
+                ..
             } = &node.op
             else {
                 unreachable!();
@@ -5931,6 +5974,7 @@ impl LiveExecBackend {
             eps,
             weight,
             zero_centered,
+            ..
         } = &node.op
         else {
             unreachable!();
@@ -9690,10 +9734,11 @@ impl ExecBackend for LiveExecBackend {
                 self.stats.total_device_allocations.saturating_add(1);
         }
 
-        if matches!(
-            node.op,
-            OpKind::BlockEnter(_) | OpKind::BlockExit(_) | OpKind::WeightH2D { .. }
-        ) {
+        if matches!(node.op, OpKind::BlockExit(_)) {
+            // The CPU takes long enough for each of them to be worth one.
+            return if !self.engine.is_cuda() || self.signs_after.contains(&node.id) { self.give_sign() } else { Ok(()) };
+        }
+        if matches!(node.op, OpKind::BlockEnter(_) | OpKind::WeightH2D { .. }) {
             return Ok(());
         }
         self.cost_tracker.mark_compute_start();
@@ -12066,17 +12111,17 @@ impl LiveExecBackend {
                         && cuda.ops().has_cast_dtype()
                 }
                 "gemm_nvfp4" => cuda.ops().has_nvfp4(),
-                k if is_cuda_ggml_kernel(k) => cuda.ops().has_ggml(),
+                k if ggml_kernel(k).is_some() => cuda.ops().has_ggml(),
                 "cuda_backend::argmax" => cuda.has_nan_safe_argmax_f32(),
                 _ => {
                     let mixed_rms_norm = graph.node(*node_id).is_some_and(|n| {
                         if let OpKind::RmsNorm {
-                            weight: Some(w), ..
+                            weight: Some(w), streams, ..
                         } = &n.op
                             && let Some(in_desc) =
                                 n.inputs.first().and_then(|&v| graph.value_desc(v))
                         {
-                            weight_dtype(w).ok() != Some(in_desc.dtype)
+                            *streams > 1 || weight_dtype(w).ok() != Some(in_desc.dtype)
                         } else {
                             false
                         }
@@ -12742,7 +12787,7 @@ impl LiveExecBackend {
                 let adapters = src.adapters_for_ref(&required_pinned[key]);
                 std::cmp::Reverse(adapters.ok().flatten().map_or(0, |a| a.work_size().0))
             });
-            match keep_merged_copies(plan, host_weights, src, cuda, &mut dma_ring, merge_work) {
+            match keep_merged_copies(plan, host_weights, src, cuda, &mut dma_ring, merge_work, self.engine.signs()) {
                 Ok(work) => state.merge_work = work,
                 Err(e) => {
                     state.dma_ring = Some(dma_ring);
@@ -12756,6 +12801,7 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err(what, bytes as u64, e))
         };
         let upload_t0 = Instant::now();
+        let signs = self.engine.signs();
         let mut loaded: Vec<(WeightKey, (PinnedWeightBuf, u64))> = Vec::new();
         let queue_slabs = |dma_ring: &mut PinnedDmaRing| -> Result<(), ExecError> {
             for (members, is_ggml) in &slab_groups {
@@ -12788,6 +12834,7 @@ impl LiveExecBackend {
                         });
                     }
                     loaded.queue(cuda, dma_ring, None, &slab, off)?;
+                    signs.give();
                     uploaded_bytes = uploaded_bytes.saturating_add(len as u64);
                     offsets.push((key.clone(), off as u64, *expected_bytes));
                     off = off.saturating_add(len);
@@ -12849,6 +12896,7 @@ impl LiveExecBackend {
                         let mut gdn_a_log = None;
                         if !data.is_empty() {
                             data.queue(cuda, dma_ring, None, &buf, 0)?;
+                            signs.give();
                             // Pin a lossless BF16 mirror of small F32 RMSNorm weights when EVERY
                             // element is bit-exact BF16 either directly (`raw_exact`, e.g. Qwen3
                             // GGUF) or as zero-centered `1.0_f32 + bf16(v - 1.0_f32)` (`zc_exact`,
@@ -13047,6 +13095,7 @@ impl LiveExecBackend {
                     Some(all) => Arc::clone(all),
                     None => Arc::new(experts::read(cuda, slots, weights, experts, load)?),
                 };
+                signs.give();
                 // They stay in RAM if there is no room for the slots.
                 in_ram.insert(layer.clone(), Arc::clone(&all));
                 loaded.push((key, experts::make_room(cuda, slots, all)?));
@@ -13337,6 +13386,7 @@ impl LiveExecBackend {
                 eps,
                 weight,
                 zero_centered,
+                streams,
             } => {
                 let in_desc = input_descs[0];
                 let dim = *in_desc.shape.last().ok_or_else(|| ExecError::Backend {
@@ -13352,10 +13402,40 @@ impl LiveExecBackend {
                     Some(w) => Some(resolve_cuda_weight_ptr(state, w, weight_slot)?),
                     None => None,
                 };
-                if let (Some(&x_f32), Some(&out_f32)) = (
-                    state.f32_val_ptrs.get(&input_slices[0].0),
-                    state.f32_val_ptrs.get(&output_slices[0].0),
-                ) {
+                // Takes a weight of another dtype than the rows', and one with a part for each stream.
+                let norm_by_streams = |x_ptr, out_ptr, x_dt: DType, w: &WeightRef| {
+                    if rows == 0 {
+                        return Ok(());
+                    }
+                    let refused = |detail: String| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("CUDA RmsNorm {detail}"),
+                    };
+                    let ggml = |dt: DType| GgmlType::from_dtype(dt).ok_or_else(|| refused(format!("unsupported dtype {dt}")));
+                    let (x_ty, w_ty) = (ggml(x_dt)?.as_raw(), ggml(weight_dtype(w)?)?.as_raw());
+                    let tokens = i32::try_from(rows as usize / streams).map_err(|_| refused(format!("rows={rows} exceeds i32")))?;
+                    let (streams, dim) = (*streams as i32, dim as i32);
+                    match w_ptr {
+                        // ggml's own norm takes all streams at once, with F32 weights.
+                        Some(w) if streams > 1 && w_ty == GgmlType::F32.as_raw() && !*zero_centered => {
+                            cuda.ops().ggml_rms_norm(x_ptr, x_ty, Some((w, streams)), out_ptr, [tokens, streams, dim], eps.to_f32(), stream)
+                        }
+                        _ => cuda.ops().ggml_grouped_rms_norm_q8_1(
+                            x_ptr, x_ty, w_ptr, w_ty, eps.to_f32(), *zero_centered, tokens, streams, dim, 0, None, Some(out_ptr), x_ty, stream,
+                        ),
+                    }
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+                };
+                let in_f32 = state.f32_val_ptrs.get(&input_slices[0].0).copied().zip(state.f32_val_ptrs.get(&output_slices[0].0).copied());
+                if let Some(w) = weight
+                    && *streams > 1
+                {
+                    return match in_f32 {
+                        Some((x, out)) => norm_by_streams(x, out, DType::F32, w),
+                        None => norm_by_streams(in_ptr(0)?, ptr_of(&output_slices[0].1)?, in_desc.dtype, w),
+                    };
+                }
+                if let Some((x_f32, out_f32)) = in_f32 {
                     let f32_w_ptr = match weight {
                         Some(w) if weight_dtype(w).ok() != Some(DType::F32) => state
                             .pinned
@@ -13476,43 +13556,7 @@ impl LiveExecBackend {
                                 .map_err(|e| map_strassen_err(&node.name, 0, e));
                         }
                     }
-                    let w_dt = weight_dtype(w)?;
-                    let x_ty = GgmlType::from_dtype(in_desc.dtype).ok_or_else(|| {
-                        ExecError::Backend {
-                            context: node.name.clone(),
-                            detail: format!(
-                                "CUDA mixed-dtype RmsNorm unsupported act dtype {}",
-                                in_desc.dtype
-                            ),
-                        }
-                    })?;
-                    let w_ty = GgmlType::from_dtype(w_dt).ok_or_else(|| ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: format!("CUDA mixed-dtype RmsNorm unsupported weight dtype {w_dt}"),
-                    })?;
-                    let rows_i32 = i32::try_from(rows).map_err(|_| ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: format!("CUDA mixed-dtype RmsNorm rows={rows} exceeds i32"),
-                    })?;
-                    return cuda
-                        .ops()
-                        .ggml_grouped_rms_norm_q8_1(
-                            x_ptr,
-                            x_ty.as_raw(),
-                            w_ptr,
-                            w_ty.as_raw(),
-                            eps.to_f32(),
-                            *zero_centered,
-                            rows_i32,
-                            1,
-                            dim as i32,
-                            0,
-                            None,
-                            Some(out_ptr),
-                            x_ty.as_raw(),
-                            stream,
-                        )
-                        .map_err(|e| map_strassen_err(&node.name, 0, e));
+                    return norm_by_streams(x_ptr, out_ptr, in_desc.dtype, w);
                 }
                 match in_desc.dtype {
                     DType::Bf16 => {
@@ -14903,13 +14947,23 @@ impl LiveExecBackend {
                                         .into(),
                                 )
                             })?;
-                            let (sink_tokens, tau) = match params.mask {
+                            let (sink_tokens, explicit_sink_q, tau) = match params.mask {
                                 AttentionMask::SolBlockSparse {
-                                    sink_tokens, tau, ..
-                                } => (sink_tokens, tau.to_f32()),
-                                _ => (0, 1.0_f32),
+                                    sink_tokens,
+                                    sink_q_tokens,
+                                    tau,
+                                    ..
+                                } => (sink_tokens, sink_q_tokens, tau.to_f32()),
+                                _ => (0, None, 1.0_f32),
                             };
-                            let prefix = (sink_tokens.min(sq as usize).min(sk as usize)) as i32;
+                            let (sink_q_u, sink_k_u) = sol_effective_sink_tokens(
+                                sink_tokens,
+                                explicit_sink_q,
+                                sq as usize,
+                                sk as usize,
+                            );
+                            let sink_q = sink_q_u as i32;
+                            let sink_k = sink_k_u as i32;
                             cuda.ops()
                                 .attn_fwd(
                                     q_p,
@@ -14928,8 +14982,8 @@ impl LiveExecBackend {
                                     head_dim,
                                     crate::kernels::abi::StrassenAttnDesc::MODE_SOL_INT8,
                                     0,
-                                    prefix,
-                                    prefix,
+                                    sink_q,
+                                    sink_k,
                                     qs,
                                     kvs,
                                     kvs,
@@ -14941,7 +14995,7 @@ impl LiveExecBackend {
                                 .or_else(|_| {
                                     cuda.ops().attn_sol_bf16(
                                         q_p, k_p, v_p, o_p, None, wp, wl, b, h, sq, sk, head_dim,
-                                        qs, kvs, kvs, qs, scale, tau, prefix, prefix, None, None,
+                                        qs, kvs, kvs, qs, scale, tau, sink_q, sink_k, None, None,
                                         stream,
                                     )
                                 })
@@ -18556,18 +18610,10 @@ impl LiveExecBackend {
                     WeightEncoding::F32 => GgmlType::F32,
                     WeightEncoding::F16 => GgmlType::F16,
                     WeightEncoding::Bf16 => GgmlType::Bf16,
-                    WeightEncoding::GgmlQ8_0 => GgmlType::Q8_0,
-                    WeightEncoding::GgmlQ5_0 => GgmlType::Q5_0,
-                    WeightEncoding::GgmlQ5_1 => GgmlType::Q5_1,
-                    WeightEncoding::GgmlQ4K => GgmlType::Q4K,
-                    WeightEncoding::GgmlQ5K => GgmlType::Q5K,
-                    WeightEncoding::GgmlQ6K => GgmlType::Q6K,
-                    other => {
-                        return Err(ExecError::Backend {
-                            context: node.name.clone(),
-                            detail: format!("CUDA Embedding unsupported weight encoding {other}"),
-                        });
-                    }
+                    other => GgmlType::of(other).ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("CUDA Embedding unsupported weight encoding {other}"),
+                    })?,
                 };
                 let dst_ty =
                     GgmlType::from_dtype(out_desc.dtype).ok_or_else(|| ExecError::Backend {
@@ -22531,51 +22577,8 @@ struct GgmlLinearWsLayout {
 }
 
 #[cfg(feature = "cuda")]
-fn is_cuda_ggml_linear_kernel(kernel_id: &str) -> bool {
-    matches!(
-        kernel_id,
-        "cuda_backend::ggml_q8_0_linear"
-            | "cuda_backend::ggml_q5_0_linear"
-            | "cuda_backend::ggml_q5_1_linear"
-            | "cuda_backend::ggml_q4k_linear"
-            | "cuda_backend::ggml_q5k_linear"
-            | "cuda_backend::ggml_q6k_linear"
-    )
-}
-
-#[cfg(feature = "cuda")]
-fn is_cuda_ggml_kernel(kernel_id: &str) -> bool {
-    is_cuda_ggml_linear_kernel(kernel_id)
-        || matches!(
-            kernel_id,
-            "cuda_backend::ggml_q8_0_embedding"
-                | "cuda_backend::ggml_q5_0_embedding"
-                | "cuda_backend::ggml_q5_1_embedding"
-                | "cuda_backend::ggml_q4k_embedding"
-                | "cuda_backend::ggml_q5k_embedding"
-                | "cuda_backend::ggml_q6k_embedding"
-                | "cuda_backend::ggml_q8_0_moe"
-                | "cuda_backend::ggml_q5_0_moe"
-                | "cuda_backend::ggml_q5_1_moe"
-                | "cuda_backend::ggml_q4k_moe"
-                | "cuda_backend::ggml_q5k_moe"
-                | "cuda_backend::ggml_q6k_moe"
-        )
-}
-
-#[cfg(feature = "cuda")]
 fn ggml_weight_type(encoding: WeightEncoding) -> Result<GgmlType, Error> {
-    match encoding {
-        WeightEncoding::GgmlQ8_0 => Ok(GgmlType::Q8_0),
-        WeightEncoding::GgmlQ5_0 => Ok(GgmlType::Q5_0),
-        WeightEncoding::GgmlQ5_1 => Ok(GgmlType::Q5_1),
-        WeightEncoding::GgmlQ4K => Ok(GgmlType::Q4K),
-        WeightEncoding::GgmlQ5K => Ok(GgmlType::Q5K),
-        WeightEncoding::GgmlQ6K => Ok(GgmlType::Q6K),
-        other => Err(Error::Unsupported(format!(
-            "expected GGML Q8_0/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K weight encoding, got {other}"
-        ))),
-    }
+    GgmlType::of(encoding).ok_or_else(|| Error::Unsupported(format!("expected a ggml weight encoding, got {encoding}")))
 }
 
 #[cfg(feature = "cuda")]
@@ -22966,23 +22969,13 @@ pub(crate) fn dequantize_ggml_row_f32_pub(
     dequantize_ggml_row_f32(enc, src, cols, out)
 }
 
-/// Exact row byte size for canonical GGML block-quantized encodings
-/// (`Q8_0`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`).
+/// Exact row byte size for canonical GGML block-quantized encodings.
 fn ggml_cpu_row_bytes(enc: WeightEncoding, cols: usize) -> Result<usize, ExecError> {
-    let (block, bytes_per_block) = match enc {
-        WeightEncoding::GgmlQ8_0 => (32usize, 34usize),
-        WeightEncoding::GgmlQ5_0 => (32usize, 22usize),
-        WeightEncoding::GgmlQ5_1 => (32usize, 24usize),
-        WeightEncoding::GgmlQ4K => (256usize, 144usize),
-        WeightEncoding::GgmlQ5K => (256usize, 176usize),
-        WeightEncoding::GgmlQ6K => (256usize, 210usize),
-        other => {
-            return Err(ExecError::Backend {
-                context: "ggml_cpu_row_bytes".to_owned(),
-                detail: format!("not a GGML encoding: {other}"),
-            });
-        }
-    };
+    let quant = enc.ggml().ok_or_else(|| ExecError::Backend {
+        context: "ggml_cpu_row_bytes".to_owned(),
+        detail: format!("not a GGML encoding: {enc}"),
+    })?;
+    let (block, bytes_per_block) = (quant.block_size() as usize, quant.struct_bytes() as usize);
     if cols == 0 || !cols.is_multiple_of(block) {
         return Err(ExecError::Backend {
             context: "ggml_cpu_row_bytes".to_owned(),
@@ -22997,7 +22990,7 @@ fn ggml_cpu_row_bytes(enc: WeightEncoding, cols: usize) -> Result<usize, ExecErr
         })
 }
 
-/// Exact `llama.cpp` `dequantize_row_{q8_0,q5_0,q5_1,q4_K,q5_K,q6_K}` CPU reference mirror.
+/// One row of a ggml weight as `llama.cpp` reads it.
 fn dequantize_ggml_row_f32(
     enc: WeightEncoding,
     src: &[u8],
@@ -23015,142 +23008,10 @@ fn dequantize_ggml_row_f32(
             ),
         });
     }
-    match enc {
-        WeightEncoding::GgmlQ8_0 => {
-            for (b, blk) in src.chunks_exact(34).enumerate() {
-                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let dst = &mut out[b * 32..b * 32 + 32];
-                for (j, &q) in blk[2..34].iter().enumerate() {
-                    dst[j] = (q as i8) as f32 * d;
-                }
-            }
-            Ok(())
-        }
-        WeightEncoding::GgmlQ5_0 => {
-            for (b, blk) in src.chunks_exact(22).enumerate() {
-                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
-                let qs = &blk[6..22];
-                let dst = &mut out[b * 32..b * 32 + 32];
-                for (j, &q) in qs.iter().enumerate() {
-                    let lo = ((q & 15) as u32) | (((qh >> j) << 4) & 0x10);
-                    let hi = ((q >> 4) as u32) | ((qh >> (j + 12)) & 0x10);
-                    dst[j] = (lo as i32 - 16) as f32 * d;
-                    dst[j + 16] = (hi as i32 - 16) as f32 * d;
-                }
-            }
-            Ok(())
-        }
-        WeightEncoding::GgmlQ5_1 => {
-            for (b, blk) in src.chunks_exact(24).enumerate() {
-                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let m = f16_bits_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
-                let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
-                let qs = &blk[8..24];
-                let dst = &mut out[b * 32..b * 32 + 32];
-                for (j, &q) in qs.iter().enumerate() {
-                    let lo = ((q & 15) as u32) | (((qh >> j) << 4) & 0x10);
-                    let hi = ((q >> 4) as u32) | ((qh >> (j + 12)) & 0x10);
-                    dst[j] = (lo as f32) * d + m;
-                    dst[j + 16] = (hi as f32) * d + m;
-                }
-            }
-            Ok(())
-        }
-        WeightEncoding::GgmlQ4K => {
-            for (b, blk) in src.chunks_exact(144).enumerate() {
-                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let dmin = f16_bits_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
-                let scales = &blk[4..16];
-                let qs = &blk[16..144];
-                let base = b * 256;
-                for a in 0..8 {
-                    let (sc, m) = if a < 4 {
-                        ((scales[a] & 63) as f32, (scales[a + 4] & 63) as f32)
-                    } else {
-                        (
-                            ((scales[a + 4] & 15) | ((scales[a - 4] >> 6) << 4)) as f32,
-                            ((scales[a + 4] >> 4) | ((scales[a] >> 6) << 4)) as f32,
-                        )
-                    };
-                    let dl = d * sc;
-                    let ml = dmin * m;
-                    let q = &qs[32 * (a / 2)..32 * (a / 2) + 32];
-                    let dst = &mut out[base + a * 32..base + a * 32 + 32];
-                    if a % 2 == 0 {
-                        for l in 0..32 {
-                            dst[l] = dl * ((q[l] & 15) as f32) - ml;
-                        }
-                    } else {
-                        for l in 0..32 {
-                            dst[l] = dl * ((q[l] >> 4) as f32) - ml;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
-        WeightEncoding::GgmlQ5K => {
-            for (b, blk) in src.chunks_exact(176).enumerate() {
-                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let dmin = f16_bits_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
-                let scales = &blk[4..16];
-                let qh = &blk[16..48];
-                let qs = &blk[48..176];
-                let base = b * 256;
-                for a in 0..8 {
-                    let (sc, m) = if a < 4 {
-                        ((scales[a] & 63) as f32, (scales[a + 4] & 63) as f32)
-                    } else {
-                        (
-                            ((scales[a + 4] & 15) | ((scales[a - 4] >> 6) << 4)) as f32,
-                            ((scales[a + 4] >> 4) | ((scales[a] >> 6) << 4)) as f32,
-                        )
-                    };
-                    let dl = d * sc;
-                    let ml = dmin * m;
-                    let q = &qs[32 * (a / 2)..32 * (a / 2) + 32];
-                    let dst = &mut out[base + a * 32..base + a * 32 + 32];
-                    for l in 0..32 {
-                        let low = if a % 2 == 0 { q[l] & 15 } else { q[l] >> 4 };
-                        let high = ((qh[l] >> a) & 1) << 4;
-                        dst[l] = dl * ((low + high) as f32) - ml;
-                    }
-                }
-            }
-            Ok(())
-        }
-        WeightEncoding::GgmlQ6K => {
-            for (b, blk) in src.chunks_exact(210).enumerate() {
-                let ql_all = &blk[0..128];
-                let qh_all = &blk[128..192];
-                let d = f16_bits_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
-                let base = b * 256;
-                for h in 0..2 {
-                    let ql = &ql_all[64 * h..];
-                    let qh = &qh_all[32 * h..];
-                    let sc = &blk[192 + 8 * h..];
-                    for l in 0..32 {
-                        for j in 0..4 {
-                            let low = if j < 2 {
-                                ql[l + 32 * j] & 15
-                            } else {
-                                ql[l + 32 * (j - 2)] >> 4
-                            };
-                            let q = (low | (((qh[l] >> (2 * j)) & 3) << 4)) as i32 - 32;
-                            out[base + 128 * h + 32 * j + l] =
-                                d * (sc[l / 16 + 2 * j] as i8 as f32) * (q as f32);
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
-        other => Err(ExecError::Backend {
-            context: "dequantize_ggml_row_f32".to_owned(),
-            detail: format!("unsupported GGML encoding {other}"),
-        }),
+    if let Some(quant) = enc.ggml() {
+        quant.dequantize(src, out);
     }
+    Ok(())
 }
 
 /// `gemm_int8_mma`, `gemm_fp8_tma`, `cublaslt_matmul_fp8`, or `gemm_nvfp4` over a weight packed per
@@ -23450,6 +23311,7 @@ impl LiveExecBackend {
                 eps,
                 weight,
                 zero_centered,
+                streams,
             } => {
                 let in_desc = input_descs[0];
                 let out_desc = output_descs[0];
@@ -23492,7 +23354,7 @@ impl LiveExecBackend {
                             read_elem_f32(&self.cpu_arena, in_off, row_base + c, in_desc.dtype)?;
                         let scale = match &w_pair {
                             Some((wb, wdt)) => {
-                                let raw = read_elem_f32(wb, 0, c, *wdt)?;
+                                let raw = read_elem_f32(wb, 0, (r % streams) * dim + c, *wdt)?;
                                 if *zero_centered { 1.0_f32 + raw } else { raw }
                             }
                             None => 1.0_f32,
@@ -31971,6 +31833,79 @@ mod cr444_runtime_safety_tests {
         }
     }
 
+    /// On the card, a norm with a weight for each stream is off by one rounding at most, at any length, and in BF16 less
+    /// than the three operations it stands for.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_norm_with_a_weight_for_each_stream_rounds_once_on_the_card() {
+        use crate::author::{decode_f32_slice, encode_f32_slice};
+
+        const STREAMS: usize = 4;
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] a_norm_with_a_weight_for_each_stream_rounds_once_on_the_card: no CUDA GPU");
+            return;
+        };
+        let budget = HardwareBudget {
+            usable_vram_bytes: 4 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        // The last is longer than a grid of 65,535.
+        for (tokens, dim) in [(1, 2_048), (8, 2_048), (512, 2_048), (4_096, 2_048), (70_000, 64)] {
+            let mut seed = 1_u32;
+            let mut next = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / 8_388_608.0 - 1.0
+            };
+            // As in a language model: a few values are far larger than the rest.
+            let x: Vec<f32> = (0..tokens * STREAMS * dim)
+                .map(|i| bf16_bits_to_f32(f32_to_bf16_bits(next() * if i % 509 == 0 { 300.0 } else { 1.0 })))
+                .collect();
+            let weight: Vec<f32> = (0..STREAMS * dim).map(|_| bf16_bits_to_f32(f32_to_bf16_bits(1.0 + 0.9 * next()))).collect();
+            let exact: Vec<f64> = x
+                .chunks_exact(dim)
+                .enumerate()
+                .flat_map(|(row, x)| {
+                    let mean = x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / dim as f64;
+                    let scale = 1.0 / (mean + f64::from(1e-6_f32)).sqrt();
+                    let weight = &weight[row % STREAMS * dim..][..dim];
+                    x.iter().zip(weight).map(move |(&x, &w)| f64::from(x) * scale * f64::from(w)).collect::<Vec<_>>()
+                })
+                .collect();
+            let store = Arc::new(CheckpointWeightStore::new());
+            store.insert_f32("model", "norm.weight", [STREAMS * dim], &weight).unwrap();
+            for (dtype, most) in [(DType::Bf16, 1.01 / 256.0), (DType::F32, 1e-6)] {
+                let furthest = |one: bool| {
+                    let shape = [tokens, STREAMS, dim];
+                    let graph = Net::record(&[("x", TensorDesc::contiguous(shape, dtype))], store.as_ref(), |net, x| {
+                        if one {
+                            return net.rms_norm_with_weight("norm", "norm.weight", &[STREAMS * dim], x[0], 1e-6, false);
+                        }
+                        let weight = net.weight_tensor("norm.weight", &[STREAMS * dim], dtype)?;
+                        let weight = net.expand(net.reshape(weight, [1, STREAMS, dim])?, &shape)?;
+                        net.mul(net.rms_norm("norm", x[0], 1e-6)?, weight)
+                    })
+                    .unwrap();
+                    let mut gpu = LiveExecBackend::new(Arc::clone(&engine));
+                    gpu.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+                    let plan = compile_plan_for(&graph, &gpu, &budget).unwrap().plans.remove(0);
+                    let inputs = BTreeMap::from([(graph.inputs[0], encode_f32_slice(&x, dtype).unwrap())]);
+                    let got = execute_plan(&graph, &plan, &mut gpu, &inputs).unwrap();
+                    let got = decode_f32_slice(&got.outputs[&graph.outputs[0]], dtype).unwrap();
+                    assert_eq!(got.len(), exact.len());
+                    let off = got.iter().zip(&exact).map(|(&got, &exact)| (f64::from(got) - exact).abs() / exact.abs().max(1e-30));
+                    off.fold(0.0, f64::max)
+                };
+                let (one, three) = (furthest(true), furthest(false));
+                eprintln!("{tokens} tokens of {STREAMS} x {dim}, {dtype}: off by at most {one:.2e}, as three operations {three:.2e}");
+                assert!(one <= most && (dtype == DType::F32 || one <= three));
+            }
+        }
+    }
+
     /// Numerical parity of true block-skipping `strassen_qsa_sparse_attention` across
     /// `D in {64, 128, 256}`, `kv_dtype in {BF16, FP16}`, `q/out in {F32, BF16, FP16}`,
     /// `GQA in {1, 4, 8, 16}`, `seq_k in {2050, 2051, 2052, 2053, 8192}`, `seq_q in {1, 4, 512}`,
@@ -33244,4 +33179,106 @@ mod qwen4_primitives_tests {
         assert_eq!(compute_growth_arena_bytes(1234 * MIB, 40 * GIB, false), 1234 * MIB);
         assert_eq!(compute_growth_arena_bytes(32 * MIB, 40 * GIB, true), 32 * MIB);
     }
+
+    #[test]
+    fn sol_asymmetric_sink_and_diagonal_alignment_match_kv_prefix_geometry() {
+        // 1. Symmetric case (`sq == sk`): identical sink_q == sink_k and `abs(qi - j) <= 1`.
+        assert_eq!(sol_asymmetric_sink_tokens(256, 1024, 1024), (256, 256));
+        assert_eq!(sol_asymmetric_sink_tokens(2048, 1024, 1024), (1024, 1024));
+        assert_eq!(sol_diagonal_key_block_range(0, 1024, 1024, 64), (0, 1));
+        assert_eq!(sol_diagonal_key_block_range(5, 1024, 1024, 64), (4, 6));
+        assert_eq!(sol_diagonal_key_block_range(15, 1024, 1024, 64), (14, 15));
+
+        // 2. Asymmetric KV-prefix (`kv_prefix_len = 512`, `sq = 256`, `sk = 768`):
+        //    - sink_tokens < kv_prefix_len: all sink tokens live in K_prefix -> Q_live gets 0!
+        assert_eq!(sol_asymmetric_sink_tokens(128, 256, 768), (0, 128));
+        //    - sink_tokens == kv_prefix_len: exact boundary -> K gets 512, Q_live gets 0!
+        assert_eq!(sol_asymmetric_sink_tokens(512, 256, 768), (0, 512));
+        //    - sink_tokens > kv_prefix_len: excess spills into Q_live, clamped to sq!
+        assert_eq!(sol_asymmetric_sink_tokens(640, 256, 768), (128, 640));
+        assert_eq!(sol_asymmetric_sink_tokens(1000, 256, 768), (256, 768));
+
+        //    - Aligned prefix (`kv_prefix_len = 512 = 8 * 64`):
+        //      qi = 0 covers keys [512..575] (block 8) -> protects [7, 9], NOT [0, 1]!
+        assert_eq!(sol_diagonal_key_block_range(0, 256, 768, 64), (7, 9));
+        //      qi = 3 covers keys [704..767] (block 11, last block) -> protects [10, 11]!
+        assert_eq!(sol_diagonal_key_block_range(3, 256, 768, 64), (10, 11));
+
+        // 3. Non-64-aligned prefix (`kv_prefix_len = 100`, `sq = 256`, `sk = 356`, num_k_blk = 6):
+        //    qi = 0 covers keys [100..163] -> spans key blocks 1 and 2 -> protects [0, 3].
+        assert_eq!(sol_diagonal_key_block_range(0, 256, 356, 64), (0, 3));
+        //    qi = 1 covers keys [164..227] -> spans key blocks 2 and 3 -> protects [1, 4].
+        assert_eq!(sol_diagonal_key_block_range(1, 256, 356, 64), (1, 4));
+        // 4. Explicit `sink_q_tokens` override for `[P | U_cached | TV]` layout (`P=128`, `U=512`, `TV=256`):
+        //    `sq = 384`, `sk = 896` -> `sink_q = 128`, `sink_k = 128`, while `TV` query block `qi = 2`
+        //    (`q_local = 128..191`) maps to `q_key_offset + 128 = 512 + 128 = 640` (exact `TV` key start)!
+        assert_eq!(sol_effective_sink_tokens(128, Some(128), 384, 896), (128, 128));
+        assert_eq!(sol_effective_sink_tokens(128, Some(500), 384, 896), (384, 128));
+        assert_eq!(sol_diagonal_key_block_range(2, 384, 896, 64), (9, 11));
+    }
+}
+
+/// Resolve effective `(sink_q_tokens, sink_k_tokens)` for `AttentionMask::SolBlockSparse`,
+/// honoring an explicit `sink_q_tokens` override (for `[P | U_cached | TV]` layouts where protected
+/// tokens sit at both `Q[0..P]` and `K[0..P]`) or falling back to [`sol_asymmetric_sink_tokens`].
+#[inline]
+pub(crate) const fn sol_effective_sink_tokens(
+    sink_tokens: usize,
+    explicit_sink_q: Option<usize>,
+    seq_q: usize,
+    seq_k: usize,
+) -> (usize, usize) {
+    match explicit_sink_q {
+        Some(sq_sink) => (
+            if sq_sink < seq_q { sq_sink } else { seq_q },
+            if sink_tokens < seq_k { sink_tokens } else { seq_k },
+        ),
+        None => sol_asymmetric_sink_tokens(sink_tokens, seq_q, seq_k),
+    }
+}
+
+/// Compute asymmetric Sol `(sink_q_tokens, sink_k_tokens)` for query length `seq_q` attending
+/// over `[K_prefix, K_live]` of total length `seq_k` (`cr-577` B7).
+///
+/// Leading `kv_prefix_len = seq_k.saturating_sub(seq_q)` tokens reside exclusively in `K_prefix`,
+/// so `sink_k_tokens = sink_tokens.min(seq_k)` while `sink_q_tokens` receives only the remainder
+/// extending into `Q_live`: `sink_tokens.saturating_sub(kv_prefix_len).min(seq_q)`.
+#[inline]
+pub(crate) const fn sol_asymmetric_sink_tokens(
+    sink_tokens: usize,
+    seq_q: usize,
+    seq_k: usize,
+) -> (usize, usize) {
+    let kv_prefix_len = seq_k.saturating_sub(seq_q);
+    let sink_k = if sink_tokens < seq_k { sink_tokens } else { seq_k };
+    let rem_q = sink_tokens.saturating_sub(kv_prefix_len);
+    let sink_q = if rem_q < seq_q { rem_q } else { seq_q };
+    (sink_q, sink_k)
+}
+
+/// Inclusive key-block range `[lo, hi]` protected by the Sol diagonal locality band for query
+/// block `qi` (block size `block_size`, typically `64`) when `Q_live` begins at global key offset
+/// `kv_prefix_len = seq_k.saturating_sub(seq_q)` (matches `block_sparse_select.cu`).
+#[cfg(test)]
+#[inline]
+pub(crate) const fn sol_diagonal_key_block_range(
+    qi: usize,
+    seq_q: usize,
+    seq_k: usize,
+    block_size: usize,
+) -> (usize, usize) {
+    let q_key_offset = seq_k.saturating_sub(seq_q);
+    let k_lo = (q_key_offset + qi * block_size) / block_size;
+    let k_hi = (q_key_offset + (qi + 1) * block_size - 1) / block_size;
+    let num_k_blk = seq_k.div_ceil(block_size);
+    let lo = k_lo.saturating_sub(1);
+    let hi_unclamped = k_hi.saturating_add(1);
+    let hi = if num_k_blk == 0 {
+        0
+    } else if hi_unclamped >= num_k_blk {
+        num_k_blk - 1
+    } else {
+        hi_unclamped
+    };
+    (lo, hi)
 }

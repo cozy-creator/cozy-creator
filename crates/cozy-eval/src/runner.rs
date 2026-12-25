@@ -77,10 +77,6 @@ pub struct RunnerConfig {
     pub overwrite: bool,
     /// Build payloads and CLI invocations without executing `cozy run`.
     pub dry_run: bool,
-    /// Enable strict live StepVerifier qualification mode (`--verify-plan`) and fail whenever
-    /// `plan_verification_mismatches > 0`, `plan_verification_checked_steps == 0`, or verification
-    /// telemetry is absent.
-    pub verify_plan: bool,
     /// Extra `--model slot=ref` overrides applied to every executed target.
     pub extra_model_overrides: BTreeMap<String, String>,
     /// Extra `--lora <spec>` overrides applied to every executed target.
@@ -101,7 +97,6 @@ impl Default for RunnerConfig {
             timeout_secs: 600,
             overwrite: false,
             dry_run: false,
-            verify_plan: false,
             extra_model_overrides: BTreeMap::new(),
             extra_lora_overrides: Vec::new(),
         }
@@ -161,10 +156,6 @@ pub struct RunRecord {
     pub stdout_tail: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stderr_tail: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_verification_mismatches: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_verification_checked_steps: Option<u64>,
 }
 
 /// Aggregate run log written to `<results_dir>/run_log.json`.
@@ -924,10 +915,6 @@ pub fn run_one(
             &cfg.extra_model_overrides,
             &cfg.extra_lora_overrides,
         );
-        if cfg.verify_plan {
-            cmd.push("--verify-plan".to_owned());
-            cmd.push("--json".to_owned());
-        }
         return Ok(RunRecord {
             model: target.label.clone(),
             target: target.model.target.clone(),
@@ -947,13 +934,11 @@ pub fn run_one(
             request: Some(payload),
             stdout_tail: String::new(),
             stderr_tail: String::new(),
-            plan_verification_mismatches: None,
-            plan_verification_checked_steps: None,
         });
     }
 
     let key = render_key(target, item, cfg, &payload)?;
-    if !cfg.overwrite && !cfg.verify_plan && out_media.is_file()
+    if !cfg.overwrite && out_media.is_file()
         && let Some(mut previous) = crate::render_cache::load::<RunRecord>(&meta_path, &out_media, &key, false)?
         && previous.status == RunStatus::Ok
         && if is_video { is_valid_video_file(&out_media) } else { is_valid_image_file(&out_media) }
@@ -984,10 +969,6 @@ pub fn run_one(
         &cfg.extra_model_overrides,
         &cfg.extra_lora_overrides,
     );
-    if cfg.verify_plan {
-        cmd.push("--verify-plan".to_owned());
-        cmd.push("--json".to_owned());
-    }
 
     let t0 = Instant::now();
     let (exit_code, stdout, mut stderr, timed_out) =
@@ -996,27 +977,11 @@ pub fn run_one(
 
     let mut status = RunStatus::Ok;
     let mut output_size = None;
-    let mut plan_verification_mismatches = None;
-    let mut plan_verification_checked_steps = None;
     if timed_out {
         status = RunStatus::Timeout;
     } else if exit_code != Some(0) {
         status = RunStatus::Failed;
     } else {
-        if cfg.verify_plan {
-            match inspect_plan_verification(&resolved_bin, &cfg.project_dir, &stdout) {
-                Ok((mismatches, checked_steps)) => {
-                    plan_verification_mismatches = Some(mismatches);
-                    plan_verification_checked_steps = Some(checked_steps);
-                }
-                Err((raw_mismatches, raw_checked_steps, why)) => {
-                    plan_verification_mismatches = raw_mismatches;
-                    plan_verification_checked_steps = raw_checked_steps;
-                    status = RunStatus::Failed;
-                    stderr.push_str(&format!("\n{why}\n"));
-                }
-            }
-        }
         if status == RunStatus::Ok {
             if is_video {
                 if let Some(exported) = find_exported_video(tmp_export.path()) {
@@ -1062,8 +1027,6 @@ pub fn run_one(
         request: Some(payload),
         stdout_tail: tail_string(&stdout, 2000),
         stderr_tail: tail_string(&stderr, 2000),
-        plan_verification_mismatches,
-        plan_verification_checked_steps,
     };
     crate::render_cache::save(&meta_path, &out_media, &key, &record, status == RunStatus::Ok)?;
     Ok(record)
@@ -1132,56 +1095,8 @@ pub fn run_suite(
     Ok(log)
 }
 
-/// Validate `--verify-plan` telemetry from `cozy run show <id> --full --json`.
-/// Requires both `plan_verification_mismatches` and `plan_verification_checked_steps`,
-/// enforcing `plan_verification_checked_steps >= 1` and `plan_verification_mismatches == 0`.
-pub(crate) fn validate_plan_verification_measurements(show: &Value, run_id: &str) -> std::result::Result<(u64, u64), String> {
-    let mismatches = show.pointer("/measurements/plan_verification_mismatches").and_then(Value::as_u64)
-        .ok_or_else(|| format!("--verify-plan requested for run {run_id}, but run measurements omitted plan_verification_mismatches"))?;
-    let checked_steps = show.pointer("/measurements/plan_verification_checked_steps").and_then(Value::as_u64)
-        .ok_or_else(|| format!("--verify-plan requested for run {run_id}, but run measurements omitted plan_verification_checked_steps"))?;
-    if checked_steps == 0 {
-        return Err(format!("--verify-plan failed for run {run_id}: plan_verification_checked_steps=0 (no steps verified; plan_verification_mismatches={mismatches})"));
-    }
-    if mismatches > 0 {
-        return Err(format!("--verify-plan failed for run {run_id}: plan_verification_mismatches={mismatches} (plan_verification_checked_steps={checked_steps})"));
-    }
-    Ok((mismatches, checked_steps))
-}
-
-fn inspect_plan_verification(cozy_bin: &str, project_dir: &Path, stdout: &str) -> std::result::Result<(u64, u64), (Option<u64>, Option<u64>, String)> {
-    let run_id = stdout.lines().rev().find_map(|line| {
-        let ev: Value = serde_json::from_str(line).ok()?;
-        (ev.get("type").and_then(Value::as_str) == Some("run.completed"))
-            .then(|| ev.pointer("/run/id").and_then(Value::as_str).map(str::to_owned)).flatten()
-    }).ok_or_else(|| (None, None, "--verify-plan failed: cozy run --json did not emit run.completed with run.id".to_owned()))?;
-    let out = Command::new(cozy_bin).current_dir(project_dir).args(["run", "show", &run_id, "--full", "--json"]).output()
-        .map_err(|e| (None, None, format!("--verify-plan failed: failed to run `cozy run show {run_id}`: {e}")))?;
-    if !out.status.success() {
-        return Err((None, None, format!("--verify-plan failed: `cozy run show {run_id}` exited {:?}", out.status.code())));
-    }
-    let show: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| (None, None, format!("--verify-plan failed: invalid JSON from `cozy run show {run_id}`: {e}")))?;
-    let raw_mismatches = show.pointer("/measurements/plan_verification_mismatches").and_then(Value::as_u64);
-    let raw_checked = show.pointer("/measurements/plan_verification_checked_steps").and_then(Value::as_u64);
-    validate_plan_verification_measurements(&show, &run_id).map_err(|why| (raw_mismatches, raw_checked, why))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn validate_plan_verification_measurements_enforces_checked_steps_and_zero_mismatches() {
-        let ok = json!({ "measurements": { "plan_verification_mismatches": 0, "plan_verification_checked_steps": 4 } });
-        assert_eq!(validate_plan_verification_measurements(&ok, "run-ok").expect("positive control"), (0, 4));
-        let zero = json!({ "measurements": { "plan_verification_mismatches": 0, "plan_verification_checked_steps": 0 } });
-        assert!(validate_plan_verification_measurements(&zero, "run-zero").unwrap_err().contains("plan_verification_checked_steps=0"));
-        let missing_checked = json!({ "measurements": { "plan_verification_mismatches": 0 } });
-        assert!(validate_plan_verification_measurements(&missing_checked, "run-mc").unwrap_err().contains("plan_verification_checked_steps"));
-        let missing_mm = json!({ "measurements": { "plan_verification_checked_steps": 4 } });
-        assert!(validate_plan_verification_measurements(&missing_mm, "run-mm0").unwrap_err().contains("plan_verification_mismatches"));
-        let nonzero = json!({ "measurements": { "plan_verification_mismatches": 1, "plan_verification_checked_steps": 4 } });
-        assert!(validate_plan_verification_measurements(&nonzero, "run-mm1").unwrap_err().contains("plan_verification_mismatches=1"));
-    }
 }

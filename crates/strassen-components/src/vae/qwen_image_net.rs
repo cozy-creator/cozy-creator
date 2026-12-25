@@ -5,8 +5,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use strassen::exec::{ExecError, PlanError};
 use strassen::prelude::*;
@@ -296,105 +294,65 @@ impl QwenImage21VaeConfig {
         Ok(())
     }
 
-    /// Infer [`QwenImage21VaeConfig`] from a `tensorfs::format::Component` (`component = "vae"`).
-    pub fn from_component(component: &Component) -> Result<Self> {
-        let json: serde_json::Value = component
-            .config_as()
-            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-
-        let mut is_residual = false;
-        let mut conv_weights_2d = true;
-        let mut in_channels = None;
-        let mut out_channels = None;
-        let mut z_dim = None;
-        let mut base_dim = None;
-        let mut decoder_base_dim = None;
-        let mut enc_down_ch: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut enc_down_temp: BTreeMap<usize, bool> = BTreeMap::new();
-        let mut enc_max_resnet: Option<usize> = None;
-
-        for t in &component.tensors {
-            match (t.key.as_str(), t.shape.as_slice()) {
-                ("encoder.conv_in.weight", &[bd, ic, ..]) => {
-                    base_dim = Some(bd as usize);
-                    in_channels = Some(ic as usize);
-                    conv_weights_2d = t.shape.len() == 4;
-                }
-                ("decoder.conv_in.weight", &[_, z, ..]) => {
-                    z_dim = Some(z as usize);
-                    conv_weights_2d = t.shape.len() == 4;
-                }
-                ("decoder.conv_out.weight", &[oc, dbd, ..]) => {
-                    out_channels = Some(oc as usize);
-                    decoder_base_dim = Some(dbd as usize);
-                }
-                _ => {}
-            }
-            if t.key.starts_with("encoder.down_blocks.") && t.key.contains(".resnets.") {
-                is_residual = true;
-                if let Some(rest) = t.key.strip_prefix("encoder.down_blocks.")
-                    && let Some((st_s, tail)) = rest.split_once(".resnets.")
-                    && let Ok(st) = st_s.parse::<usize>()
-                    && let Some((r_s, leaf)) = tail.split_once('.')
-                    && let Ok(r) = r_s.parse::<usize>()
-                    && leaf == "conv1.weight"
-                    && !t.shape.is_empty()
-                {
-                    if r == 0 {
-                        enc_down_ch.insert(st, t.shape[0] as usize);
-                    }
-                    if st == 0 {
-                        enc_max_resnet = Some(enc_max_resnet.map_or(r, |m| m.max(r)));
-                    }
-                }
-            }
-            if let Some(rest) = t.key.strip_prefix("encoder.down_blocks.")
-                && let Some((st_s, tail)) = rest.split_once('.')
-                && let Ok(st) = st_s.parse::<usize>()
-                && tail == "downsampler.time_conv.weight"
-            {
-                enc_down_temp.insert(st, true);
-            }
-        }
-
-        let is_21_class = component.class.name == "AutoencoderKLQwenImage21" || is_residual;
+    /// Parse [`QwenImage21VaeConfig`] directly from a `cozytensors/2` `"vae"` component's typed
+    /// `config` map (zero tensor-shape or key-prefix heuristics, `tfs-324` Phase 3).
+    pub fn from_config(component: &Component) -> Result<Self> {
+        let json: serde_json::Value = component.config_as().map_err(|e| {
+            Error::Config(format!(
+                "invalid QwenImage21VaeConfig JSON in component {:?}: {e}",
+                component.name
+            ))
+        })?;
+        let class_name = json
+            .get("_class_name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(component.class.name.as_str());
+        let is_21_class = class_name == "AutoencoderKLQwenImage21"
+            || json.get("is_residual").and_then(serde_json::Value::as_bool) == Some(true)
+            || json.get("z_dim").and_then(serde_json::Value::as_u64) == Some(64)
+            || json.get("in_channels").and_then(serde_json::Value::as_u64) == Some(4);
         let mut cfg = if is_21_class {
             Self::qwen_image_21()
         } else {
             Self::qwen_image_rgb()
         };
-        cfg.is_residual = is_residual;
-        cfg.conv_weights_2d = conv_weights_2d;
 
+        if let Some(v) = json.get("is_residual").and_then(serde_json::Value::as_bool) {
+            cfg.is_residual = v;
+        }
+        if let Some(v) = json
+            .get("conv_weights_2d")
+            .and_then(serde_json::Value::as_bool)
+        {
+            cfg.conv_weights_2d = v;
+        }
         if let Some(v) = json.get("in_channels").and_then(serde_json::Value::as_u64) {
             cfg.in_channels = v as usize;
-        } else if let Some(v) = in_channels {
-            cfg.in_channels = v;
         }
         if let Some(v) = json.get("out_channels").and_then(serde_json::Value::as_u64) {
             cfg.out_channels = v as usize;
-        } else if let Some(v) = out_channels {
-            cfg.out_channels = v;
         }
-        if let Some(v) = json.get("z_dim").and_then(serde_json::Value::as_u64) {
+        if let Some(v) = json
+            .get("z_dim")
+            .or_else(|| json.get("latent_channels"))
+            .and_then(serde_json::Value::as_u64)
+        {
             cfg.z_dim = v as usize;
-        } else if let Some(v) = z_dim {
-            cfg.z_dim = v;
         }
         if let Some(v) = json.get("base_dim").and_then(serde_json::Value::as_u64) {
             cfg.base_dim = v as usize;
-        } else if let Some(v) = base_dim {
-            cfg.base_dim = v;
         }
-        if let Some(v) = json.get("decoder_base_dim").and_then(serde_json::Value::as_u64) {
+        if let Some(v) = json
+            .get("decoder_base_dim")
+            .and_then(serde_json::Value::as_u64)
+        {
             cfg.decoder_base_dim = v as usize;
-        } else if let Some(v) = decoder_base_dim {
-            cfg.decoder_base_dim = v;
         }
-        if let Some(v) = json.get("num_res_blocks").and_then(serde_json::Value::as_u64) {
+        if let Some(v) = json
+            .get("num_res_blocks")
+            .and_then(serde_json::Value::as_u64)
+        {
             cfg.num_res_blocks = v as usize;
-        } else if let Some(m) = enc_max_resnet {
-            cfg.num_res_blocks = m + 1;
         }
         if let Some(arr) = json.get("dim_mult").and_then(serde_json::Value::as_array) {
             let mults: Vec<usize> = arr
@@ -402,11 +360,6 @@ impl QwenImage21VaeConfig {
                 .filter_map(|v| v.as_u64().map(|x| x as usize))
                 .collect();
             if mults.len() == arr.len() && !mults.is_empty() {
-                cfg.dim_mult = mults;
-            }
-        } else if !enc_down_ch.is_empty() && cfg.base_dim > 0 {
-            let mults: Vec<usize> = enc_down_ch.values().map(|&c| c / cfg.base_dim).collect();
-            if !mults.is_empty() && !mults.contains(&0) {
                 cfg.dim_mult = mults;
             }
         }
@@ -418,11 +371,6 @@ impl QwenImage21VaeConfig {
             if flags.len() == arr.len() {
                 cfg.temperal_downsample = flags;
             }
-        } else if is_residual {
-            let n_down = cfg.dim_mult.len().saturating_sub(1);
-            cfg.temperal_downsample = (0..n_down)
-                .map(|i| enc_down_temp.get(&i).copied().unwrap_or(false))
-                .collect();
         }
         if let Some(arr) = json.get("latents_mean").and_then(serde_json::Value::as_array) {
             let vals: Vec<f32> = arr
@@ -447,6 +395,9 @@ impl QwenImage21VaeConfig {
         }
         if cfg.latents_std.len() != cfg.z_dim {
             cfg.latents_std = vec![1.0; cfg.z_dim];
+        }
+        if let Some(v) = json.get("norm_eps").and_then(serde_json::Value::as_f64) {
+            cfg.norm_eps = v as f32;
         }
         cfg.patch_size = json
             .get("patch_size")
@@ -601,6 +552,12 @@ pub fn mount_qwen_image_vae_bf16(
     ck: std::sync::Arc<tensorfs::store::Checkpoint>,
     component: &str,
 ) -> AuthorResult<()> {
+    if !ck.header().is_v2() {
+        return Err(AuthorError::InvalidOp {
+            op: "mount_qwen_image_vae_bf16".into(),
+            detail: tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+        });
+    }
     store.mount_checkpoint(slot, std::sync::Arc::clone(&ck), component)?;
     let comp = ck
         .component(component)
@@ -1166,9 +1123,9 @@ fn rms_norm_c<'g>(
     let nhwc = ops.permute(x, &[0, 2, 3, 1])?;
     let key = format!("{name}.gamma");
     let normed = if images {
-        ops.rms_norm_with_weight(name, &key, &[c, 1, 1], nhwc, eps)?
+        ops.rms_norm_with_weight(name, &key, &[c, 1, 1], nhwc, eps, false)?
     } else {
-        ops.rms_norm_with_weight(name, &key, &[c, 1, 1, 1], nhwc, eps)?
+        ops.rms_norm_with_weight(name, &key, &[c, 1, 1, 1], nhwc, eps, false)?
     };
     ops.permute(normed, &[0, 3, 1, 2])
 }

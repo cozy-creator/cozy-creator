@@ -48,11 +48,6 @@ on:
         type: string
         required: false
         default: "4.00"
-      verify_graph:
-        description: "Require CUDA graph parity verification telemetry on GPU runs (fails closed if build/machine does not emit it)"
-        type: boolean
-        required: false
-        default: false
       run_eval:
         description: "Run real cozy-eval run + score suite on the same GPU pod"
         type: boolean
@@ -928,7 +923,6 @@ jobs:
           JOURNEYS_BIN: ${{ steps.bin.outputs.journeys_bin }}
           EVAL_BIN: ${{ steps.bin.outputs.eval_bin }}
           JOURNEY_FILTER: ${{ inputs.journeys || '' }}
-          VERIFY_GRAPH: ${{ inputs.verify_graph }}
           RUN_EVAL: ${{ inputs.run_eval }}
           MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct || '10.0' }}
           BOOTSTRAP_NEW_SKU: ${{ inputs.bootstrap_new_sku }}
@@ -963,9 +957,6 @@ jobs:
           fi
           if [ -n "$JOURNEY_FILTER" ]; then
             args+=(--journey "$JOURNEY_FILTER")
-          fi
-          if [ "$VERIFY_GRAPH" = "true" ]; then
-            args+=(--verify-graph)
           fi
           "$JOURNEYS_BIN" "${args[@]}"
 

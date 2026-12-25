@@ -43,7 +43,7 @@ pub(crate) struct VaultStore {
 }
 
 fn keybag_changed() -> Error {
-    Error::conflict("vault_keybag_changed", "Another computer changed this backup's keys meanwhile. Sync again.")
+    Error::conflict("vault_keybag_changed", "This backup's keys changed meanwhile. Sync again.")
 }
 
 /// What a keybag is known by, quoted as an `ETag` is.
@@ -357,18 +357,26 @@ impl VaultStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
-        let (active, next_seq) = tx
+        let active: i64 = tx
             .query_row(
-                "SELECT generation, next_seq FROM vaults WHERE vault_id = ?1",
+                "SELECT generation FROM vaults WHERE vault_id = ?1",
                 [vault_id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?
-            .unwrap_or((0, 1));
+            .unwrap_or(0);
         if let Some(request) = rotation {
-            if active == 0 || active >= gen_i64 || i64_to_u64(next_seq - 1) != request.expected_seq
-            {
+            // By its id: another log can have as many entries.
+            let last_entry: Option<String> = tx
+                .query_row(
+                    "SELECT envelope_id FROM log_envelopes WHERE vault_id = ?1 ORDER BY seq DESC LIMIT 1",
+                    [vault_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if active == 0 || active >= gen_i64 || last_entry != request.last_entry {
                 return Err(Error::conflict(
                     "vault_rotation_conflict",
                     "The backup changed before rotation. Resolve pending changes before rotating.",
@@ -1306,7 +1314,7 @@ mod tests {
         let rotation = VaultRotation {
             keybag: String::from_utf8(keybag_json(2, "g2")).unwrap(),
             replaces: keybag_tag(&keybag_json(1, "g1")),
-            expected_seq: 1,
+            last_entry: Some(hex_id(0x10)),
             snapshot: VaultLogEnvelope {
                 kind: "snapshot".into(),
                 ..test_envelope(0x20, 2, &[2u8; 24])
@@ -1379,7 +1387,7 @@ mod tests {
             )
             .unwrap();
         let mut rotation = VaultRotation {
-            expected_seq: 0,
+            last_entry: None,
             keybag: String::from_utf8(keybag_json(2, "new")).unwrap(),
             replaces: keybag_tag(&keybag_json(1, "another")),
             snapshot: VaultLogEnvelope {
@@ -1395,8 +1403,11 @@ mod tests {
             store.rotate(&id, &rotation).unwrap_err().code,
             "vault_rotation_conflict"
         );
+        // As many entries, and another last one.
+        rotation.last_entry = Some(hex_id(0x11));
+        assert_eq!(store.rotate(&id, &rotation).unwrap_err().code, "vault_rotation_conflict");
         assert_eq!(store.get_keybag(&id).unwrap(), legacy);
-        rotation.expected_seq = 1;
+        rotation.last_entry = Some(hex_id(0x10));
         assert_eq!(store.rotate(&id, &rotation).unwrap_err().code, "vault_keybag_changed");
         assert_eq!(store.get_keybag(&id).unwrap(), legacy);
         rotation.replaces = keybag_tag(&legacy);

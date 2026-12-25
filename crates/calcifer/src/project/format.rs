@@ -51,7 +51,7 @@ pub(super) const REWRITER: &str = "rewriter";
 /// Primary positive prompt field names recognized by `Doc` without a loaded tool schema.
 pub(super) const PRIMARY_PROMPT_FIELDS: [&str; 1] = [PROMPT];
 /// Negative prompt field name recognized by `Doc` and `Binder`.
-const NEGATIVE_PROMPT_FIELD: &str = "negative_prompt";
+pub(super) const NEGATIVE_PROMPT_FIELD: &str = "negative_prompt";
 
 /// Per-model Enhanced draft stored under `enhanced[model_key]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

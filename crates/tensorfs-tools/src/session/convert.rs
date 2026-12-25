@@ -29,6 +29,8 @@ pub struct Convert<'a> {
     pub converter: Option<&'a str>,
     /// The source's Diffusers weights variant (`fp16`), when a folder has several.
     pub source_variant: Option<&'a str>,
+    /// Components' architectures by name (`*`: every one with weights), in place of what they are detected as.
+    pub archs: std::collections::BTreeMap<String, String>,
     pub progress: Option<&'a ConvertProgress<'a>>,
 }
 
@@ -170,6 +172,7 @@ pub async fn convert_to_cozytensors(
     let (sources, store) = (sources.to_owned(), client.store().clone());
     let converter = options.converter.map(str::to_owned);
     let source_variant = options.source_variant.map(str::to_owned);
+    let archs = options.archs.clone();
     let worker_control = control.clone();
     blocking(control, options.progress, move |events| {
         let report = |stage: &str, held, total| {
@@ -194,6 +197,8 @@ pub async fn convert_to_cozytensors(
             converter: converter.as_deref(),
             source_variant: source_variant.as_deref(),
             trained_on: None,
+            to_run: false,
+            archs: &archs,
             access: &access,
             tmp: &tmp,
             progress: &report,

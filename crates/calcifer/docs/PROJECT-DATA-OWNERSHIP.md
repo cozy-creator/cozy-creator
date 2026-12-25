@@ -14,9 +14,10 @@ bookkeeping (uploads, uses, run objects, held memos) are the project's, in `.vau
 
 Paul, 2026-11-15: once an encrypted project is locked "there is no traces of it on the computer elsewhere, in any way. There are
 no temp files leftover, no records of the prompts or the runs, etc." At lock, Engine retires every machine journal row of the
-project's runs and every row its scope keyed, and Calcifer's index keeps only an opaque handle and the folder, so a list can offer
-Unlock. The list names it by the id and code in its own plaintext keybag (cl-1171), and the handle never leaves Calcifer; unlocking
-registers it again from its own project.db. The `J1` encrypted-vault journey's lock scans prove it (`crates/cozy-journeys`).
+project's runs and every row its scope keyed. Calcifer's index holds only an opaque handle and the folder of an encrypted project,
+unlocked or locked, so a list can offer Unlock (cl-1598). While Calcifer has it open, its id, code and keys are in Calcifer's
+memory, read from its own project.db and keybag. Locked, the list names it by the id and code in its own plaintext keybag (cl-1171); the handle
+never leaves Calcifer. The `J1` encrypted-vault journey searches the disk for it, unlocked and locked (`crates/cozy-journeys`).
 
 
 All project data that Cozy stores automatically belongs in the project's directory. For an encrypted project, durable contents belong inside its encrypted filesystem. This includes run identities and history, inputs, outputs, logs and errors, retry records, derived caches, source, execution scratch, browser project preferences and private execution bookkeeping. An encrypted outside journal or a hash-only outside execution index is still a violation.

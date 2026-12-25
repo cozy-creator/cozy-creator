@@ -206,7 +206,7 @@ impl CompiledPackageCache {
     ) -> io::Result<usize> {
         let mut swept = 0usize;
         let pin_candidates =
-            engine.read_journal(|j| j.list_artifact_leases_by_prefix("wasm-pin:"))?;
+            engine.artifact_leases_by_prefix("wasm-pin:")?;
         if !pin_candidates.is_empty() {
             let active_keys: HashSet<RunKey> = self
                 .active_runs
@@ -247,7 +247,7 @@ impl CompiledPackageCache {
             }
         }
         let memo_candidates =
-            engine.read_journal(|j| j.list_artifact_leases_by_prefix("wasm-memo:"))?;
+            engine.artifact_leases_by_prefix("wasm-memo:")?;
         if !memo_candidates.is_empty() {
             let live_memo = self
                 .memo_store
@@ -2928,17 +2928,17 @@ mod tests {
 
         let swept = cache.sweep_stale_leases(engine).unwrap();
         assert_eq!(swept, 1, "only stale prior-boot wasm-pin lease should be swept");
-        assert!(engine.read_journal(|j| j.get_artifact_lease(&stale_id)).unwrap().is_none());
-        assert!(engine.read_journal(|j| j.get_artifact_lease(&active_id)).unwrap().is_some());
-        assert!(engine.read_journal(|j| j.get_artifact_lease(&client_id)).unwrap().is_some());
+        assert!(engine.artifact_lease(&stale_id).unwrap().is_none());
+        assert!(engine.artifact_lease(&active_id).unwrap().is_some());
+        assert!(engine.artifact_lease(&client_id).unwrap().is_some());
 
         // Once the active run finishes and unregisters, its dangling lease (for a nonexistent run)
         // is also cleanly swept on the next pass while client leases remain intact.
         cache.unregister_active(active_token);
         let swept2 = cache.sweep_stale_leases(engine).unwrap();
         assert_eq!(swept2, 1);
-        assert!(engine.read_journal(|j| j.get_artifact_lease(&active_id)).unwrap().is_none());
-        assert!(engine.read_journal(|j| j.get_artifact_lease(&client_id)).unwrap().is_some());
+        assert!(engine.artifact_lease(&active_id).unwrap().is_none());
+        assert!(engine.artifact_lease(&client_id).unwrap().is_some());
 
         let _ = service.stop();
     }
@@ -3207,12 +3207,12 @@ mod tests {
             // lease stays alive and keeps the memo blob pinned in Objects.
             let pin_leases = service
                 .engine
-                .read_journal(|j| j.list_artifact_leases_by_prefix("wasm-pin:"))
+                .artifact_leases_by_prefix("wasm-pin:")
                 .unwrap();
             assert!(pin_leases.is_empty(), "per-run wasm-pin leases must be released on exit");
             let memo_leases = service
                 .engine
-                .read_journal(|j| j.list_artifact_leases_by_prefix("wasm-memo:"))
+                .artifact_leases_by_prefix("wasm-memo:")
                 .unwrap();
             assert_eq!(
                 memo_leases.len(),
@@ -3245,7 +3245,7 @@ mod tests {
             assert!(
                 service
                     .engine
-                    .read_journal(|j| j.get_artifact_lease(&original_lease_id))
+                    .artifact_lease(&original_lease_id)
                     .unwrap()
                     .is_some(),
                 "live wasm-memo lease must survive periodic sweep"
@@ -3305,7 +3305,7 @@ mod tests {
             assert!(
                 service
                     .engine
-                    .read_journal(|j| j.get_artifact_lease(&original_lease_id))
+                    .artifact_lease(&original_lease_id)
                     .unwrap()
                     .is_none(),
                 "overwritten wasm-memo lease must be released immediately"
@@ -3313,7 +3313,7 @@ mod tests {
             assert!(
                 service
                     .engine
-                    .read_journal(|j| j.get_artifact_lease(&new_lease_id))
+                    .artifact_lease(&new_lease_id)
                     .unwrap()
                     .is_some(),
                 "replacement wasm-memo lease must remain active"
@@ -3325,7 +3325,7 @@ mod tests {
             assert!(
                 service
                     .engine
-                    .read_journal(|j| j.get_artifact_lease(&new_lease_id))
+                    .artifact_lease(&new_lease_id)
                     .unwrap()
                     .is_none(),
                 "purge_vault_wasm_memo must release vault wasm-memo:* leases"

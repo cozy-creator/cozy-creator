@@ -85,6 +85,7 @@ pub(crate) struct FieldArgs {
     pub(crate) flatten: Option<Span>,
     pub(crate) omissible: bool,
     pub(crate) advanced: bool,
+    pub(crate) prose: bool,
     pub(crate) hidden: bool,
     pub(crate) type_json: Option<Expr>,
     pub(crate) extra_json: Option<Expr>,
@@ -351,6 +352,7 @@ pub(crate) fn parse_field_args(attrs: &[Attribute]) -> syn::Result<FieldArgs> {
         flatten: None,
         omissible: false,
         advanced: false,
+        prose: false,
         hidden: false,
         type_json: None,
         extra_json: None,
@@ -507,6 +509,9 @@ pub(crate) fn parse_field_args(attrs: &[Attribute]) -> syn::Result<FieldArgs> {
                     }
                     "omissible" => {
                         out.omissible = true;
+                    }
+                    "prose" => {
+                        out.prose = true;
                     }
                     "advanced" => {
                         out.advanced = true;

@@ -198,7 +198,7 @@ const TRANSPORT_ROTATE: u64 = 4 << 20;
 pub(crate) fn transport(store: &Store, kind: &str, subject: &str, detail: &str) {
     let dir = store.root().join("logs");
     let path = dir.join("transport.log");
-    let _ = std::fs::create_dir_all(&dir);
+    let _ = platform::durable::create_dir_below(store.root(), &dir);
     if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > TRANSPORT_ROTATE) {
         let _ = std::fs::rename(&path, dir.join("transport.log.1"));
     }

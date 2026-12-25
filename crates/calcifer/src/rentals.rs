@@ -1264,6 +1264,13 @@ impl Machines {
         }
     }
 
+    /// Whether its Hub says that this account has no such rental.
+    pub(crate) async fn not_this_accounts(&self, name: &str) -> bool {
+        let Ok(Some(row)) = self.store().machine(name) else { return false };
+        let Some(id) = row.rental_id.as_deref() else { return false };
+        self.hubs.read(&row.hub, id).await.is_err_and(|e| e.kind == Kind::NotFound)
+    }
+
     /// Asks a rental's Hub about it after it did not answer, and acts on the word: an ended
     /// rental ends here, and one serving at a new address is recorded there and followed. None:
     /// not a rental, or its Hub did not answer.
@@ -1375,16 +1382,20 @@ impl Machines {
 
     /// Clears cached `signed_out` state for `hub`, notifies subscribers, and refreshes Hub
     /// listings in the background after a new ML-DSA-65 device key is saved.
-    pub(crate) fn account_signed_in(self: &Arc<Self>, hub: &config::Origin) {
+    pub(crate) async fn account_signed_in(self: &Arc<Self>, hub: &config::Origin) {
         self.hubs.mark_signed_in(hub.as_str());
+        self.device_key_changed(hub).await;
         self.calcifer.machine_changed();
         self.refresh_hubs();
     }
 
-    /// Marks `hub` signed out in memory and notifies subscribers after erasing its local key.
-    pub(crate) fn account_signed_out(self: &Arc<Self>, hub: &config::Origin) {
+    /// Marks `hub` signed out in memory and notifies subscribers after erasing its local key. Answers the rentals where an open project
+    /// couldn't be locked.
+    pub(crate) async fn account_signed_out(self: &Arc<Self>, hub: &config::Origin) -> Vec<String> {
         self.hubs.mark_signed_out(hub.as_str());
+        let unlocked = self.device_key_changed(hub).await;
         self.calcifer.machine_changed();
+        unlocked
     }
 
     async fn list_hub(self: &Arc<Self>, origin: &str) {
@@ -2444,8 +2455,9 @@ fn prune_orphan_rental_files(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn rental_ssh_key_enforces_dev_mode_auto_attaches_default_pub_and_honors_explicit_override() {
@@ -2921,5 +2933,262 @@ mod tests {
         write_mldsa("dk_mldsa_2");
         assert!(hubs.reconcile_disk_keys(), "new ML-DSA-65 key id must clear signed_out");
         assert!(hubs.listing().2.is_empty());
+    }
+
+    type Calls = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    /// A rental another computer ordered, `ryuk`: a machine behind real TLS that takes calls signed with the keys its `lease` names, and
+    /// its Hub.
+    pub(crate) struct Elsewhere {
+        pub(crate) hub: config::Origin,
+        pub(crate) pin: [u8; 32],
+        pub(crate) lease: Arc<Mutex<Vec<String>>>,
+        /// Each signed call the machine got, with its signer (none for one it refused), and each key the Hub revoked.
+        pub(crate) calls: Calls,
+        /// Whether the Hub has it as this account's.
+        pub(crate) ours: Arc<AtomicBool>,
+        /// The machine takes calls and answers none, as it never answers an unlock.
+        pub(crate) silent: Arc<AtomicBool>,
+        serving: [tokio::task::AbortHandle; 2],
+    }
+
+    impl Drop for Elsewhere {
+        fn drop(&mut self) {
+            self.serving.iter().for_each(|task| task.abort());
+        }
+    }
+
+    impl Elsewhere {
+        pub(crate) async fn new() -> Self {
+            use ::api::machine::{NodePhase, StatusFrame, capability::{MlDsa65VerifyingKey, verify}};
+            use axum::{Json, Router, http::{HeaderMap, Method, StatusCode, Uri}, response::{IntoResponse as _, Sse, sse::Event}, routing::{delete, get}};
+            use futures_util::StreamExt as _;
+
+            let (lease, calls) = (Arc::<Mutex<Vec<String>>>::default(), Calls::default());
+            let (ours, silent) = (Arc::new(AtomicBool::new(true)), Arc::<AtomicBool>::default());
+            let pin = Arc::new(std::sync::OnceLock::<[u8; 32]>::new());
+            let refuse = |status: StatusCode, kind: &str, code: &str, why: String| {
+                (status, Json(serde_json::json!({"error": {"kind": kind, "code": code, "message": why}}))).into_response()
+            };
+            let machine = Router::new().fallback({
+                let (lease, calls, pin, silent) = (lease.clone(), calls.clone(), pin.clone(), silent.clone());
+                move |method: Method, uri: Uri, headers: HeaderMap| async move {
+                    let token = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Cozy-Cap ")).unwrap_or("");
+                    let keys: Vec<_> = lock(&lease).iter().map(|key| MlDsa65VerifyingKey::from_bytes(&URL_SAFE_NO_PAD.decode(key).unwrap()).unwrap()).collect();
+                    let name = ::api::ids::Digest::from_bytes(*pin.get().unwrap()).to_string();
+                    let signed = verify(token, &name, &keys, crate::store::now_ms() / 1000, "");
+                    let path = uri.path().to_owned();
+                    // A call that carries no signature asks which machine this is.
+                    if !token.is_empty() {
+                        let signer = signed.as_ref().ok().map(|(_, key)| URL_SAFE_NO_PAD.encode(key.as_bytes()));
+                        lock(&calls).push((format!("{method} {path}"), signer));
+                    }
+                    if silent.load(Ordering::Acquire) {
+                        return std::future::pending().await;
+                    }
+                    if let Err(why) = signed {
+                        return refuse(StatusCode::UNAUTHORIZED, "credential", "capability_invalid", why.to_string());
+                    }
+                    if path.ends_with("/unlock") {
+                        return std::future::pending().await;
+                    }
+                    if method == Method::GET && path == "/v1/runs" {
+                        return refuse(StatusCode::LOCKED, "conflict", "vault_locked", "it isn't open here".into());
+                    }
+                    if method == Method::POST && path.ends_with("/lock") {
+                        return Json(serde_json::json!({"scope": "", "locked": true})).into_response();
+                    }
+                    if method == Method::POST && path == "/v1/runs" {
+                        return refuse(StatusCode::CONFLICT, "conflict", "not_taken", "it takes no runs".into());
+                    }
+                    if path.starts_with("/v1/runs") {
+                        return refuse(StatusCode::NOT_FOUND, "not_found", "run_not_found", "no such run".into());
+                    }
+                    let mut frame = StatusFrame::default();
+                    frame.node.phase = NodePhase::Ready;
+                    frame.node.capabilities = vec![::api::node_status::node_cap::FINGERPRINT_AUTH_V1.into()];
+                    if headers.get("accept").is_some_and(|accept| accept == "text/event-stream") {
+                        let first = Event::default().event("status").json_data(frame).unwrap();
+                        let open = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(first)]).chain(futures_util::stream::pending());
+                        return Sse::new(open).into_response();
+                    }
+                    Json(frame).into_response()
+                }
+            });
+            let (address, cert, answering) = crate::machine_client::tests::spawn_tls_router(machine).await;
+            pin.set(pin_of(&cert).unwrap()).unwrap();
+
+            let listed = serde_json::json!({
+                "rental_id": "rental-1", "name": "rental-0a0b0c0d", "machine_name": "ryuk", "state": "ready",
+                "worker_id": "worker-1", "worker_address": address, "cert_pem": cert,
+            });
+            let app = Router::new()
+                .route("/v1/rentals", get({
+                    let (ours, listed) = (ours.clone(), listed.clone());
+                    move || async move { Json(serde_json::json!({"rentals": if ours.load(Ordering::Acquire) { vec![listed] } else { vec![] }})) }
+                }))
+                .route("/v1/rentals/{id}", get({
+                    let ours = ours.clone();
+                    move || async move {
+                        match ours.load(Ordering::Acquire) {
+                            true => Json(listed).into_response(),
+                            false => refuse(StatusCode::NOT_FOUND, "not_found", "rental.not_found", "the rental is not visible to this caller".into()),
+                        }
+                    }
+                }))
+                .route("/v1/auth/v1/me/sign-in-keys/{id}", delete({
+                    let (lease, calls) = (lease.clone(), calls.clone());
+                    move || async move {
+                        lock(&lease).clear();
+                        lock(&calls).push(("revoked".into(), None));
+                        StatusCode::NO_CONTENT
+                    }
+                }));
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let hub = config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+            // What a run's access is made of, in the test's own form.
+            let at = hub.to_string();
+            let app = app
+                .route("/v1/accounts/current", get(|| async { Json(serde_json::json!({"name": "a", "user_id": "u", "orgs": []})) }))
+                .route("/v1/execution-environment", get({
+                    let at = at.clone();
+                    move || async move { Json(serde_json::json!({"environment": {"TENSORHUB_ORIGIN": at, "TENSORHUB_PUBLIC_ORIGIN": at}})) }
+                }))
+                .route("/.well-known/oauth-protected-resource", get(move || async move {
+                    Json(serde_json::json!({"resource": at, "authorization_servers": [], "authorization_details_types_supported": []}))
+                }));
+            let listing = tokio::spawn(async move { axum::serve(listen, app).await.unwrap() }).abort_handle();
+            Self { hub, pin: *pin.get().unwrap(), lease, calls, ours, silent, serving: [answering, listing] }
+        }
+
+        /// Signs the computer at `home` in with a new key, which the lease names only once told to.
+        pub(crate) fn sign_in(&self, home: &Home) -> String {
+            crate::runs::tests::signed_in(home, &self.hub);
+            ::api::hub::DeviceKey::load(&self.hub.device_key(home)).unwrap().public_key()
+        }
+
+        pub(crate) fn admit(&self, key: &str) {
+            *lock(&self.lease) = vec![key.to_owned()];
+        }
+
+        pub(crate) async fn soon(&self, what: &str, done: impl Fn() -> bool) {
+            let done = async { while !done() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(30), done).await.unwrap_or_else(|_| {
+                let calls: Vec<_> = lock(&self.calls).iter().map(|(call, signer)| (call.clone(), signer.as_ref().map(|key| key[..8].to_owned()))).collect();
+                panic!("{what}: {calls:?}")
+            });
+        }
+
+        fn computer(&self, dir: &std::path::Path) -> (Arc<crate::Calcifer>, Arc<Machines>, Home) {
+            let home = Home::under(dir);
+            home.open().unwrap();
+            let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+            let cfg = config::Config { hub_url: self.hub.clone(), ..Default::default() };
+            (calcifer.clone(), Machines::start_with_resume(calcifer, home.clone(), dir, &cfg, false), home)
+        }
+    }
+
+    /// A rental another client of the account ordered answers this computer's device key, which the Hub's lease names on it, and no
+    /// device the lease doesn't name (another account's). Signed out, nothing goes to it any more, over a connection held since either;
+    /// signed in again, all is signed with the new key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rental_ordered_on_another_computer_answers_this_ones_device_key_cl1630() {
+        use futures_util::StreamExt as _;
+
+        let rental = Elsewhere::new().await;
+        let (hub, calls) = (&rental.hub, &rental.calls);
+        let dir = tempfile::tempdir().unwrap();
+        let (calcifer, machines, home) = rental.computer(dir.path());
+        rental.admit(&rental.sign_in(&home));
+        machines.list_hub(hub.as_str()).await;
+
+        let row = calcifer.maintenance_store().machine("ryuk").unwrap().expect("the Hub's rental isn't listed here");
+        assert!(!machines.ordered_here(&row));
+        let link = calcifer.link("ryuk").unwrap().unwrap();
+        assert_eq!(link.status().await.unwrap().node.phase, ::api::machine::NodePhase::Ready);
+
+        // Signed out of a key the Hub still names, as one from a file is (`cozy login --key`): the machine would still take it.
+        let mut open = link.watch().await.unwrap();
+        assert!(open.next().await.unwrap().is_ok());
+        // Calcifer follows it too, with a call of its own: answered by now, so none is on its way as the calls are counted.
+        rental.soon("Calcifer doesn't follow it", || machines.live_frame("ryuk").is_some()).await;
+        std::fs::remove_file(hub.device_key(&home)).unwrap();
+        assert!(machines.account_signed_out(hub).await.is_empty());
+        let ends = async { while open.next().await.is_some() {} };
+        tokio::time::timeout(Duration::from_secs(30), ends).await.expect("its status stream stays open");
+        assert!(link.status().await.is_err(), "a connection held since before still commands it");
+        assert!(calcifer.link("ryuk").err().unwrap().contains("isn't signed in"));
+        lock(calls).clear();
+        tokio::time::sleep(Duration::from_secs(2)).await; // Calcifer asks an unreachable machine again after 0.5 and 1 s
+        assert!(lock(calls).is_empty(), "calls went to it, signed out");
+
+        // Signed in again, Calcifer opens its status stream by itself.
+        let key = rental.sign_in(&home);
+        rental.admit(&key);
+        machines.account_signed_in(hub).await;
+        rental.soon("it isn't followed again", || !lock(calls).is_empty()).await;
+        let link = calcifer.link("ryuk").unwrap().unwrap();
+        assert!(link.status().await.is_ok());
+        assert!(lock(calls).iter().all(|(_, signer)| signer.as_ref() == Some(&key)), "a call wasn't signed with the new key");
+
+        // The machine's lease names another account's devices only.
+        let other = MlDsa65Keypair::generate().unwrap();
+        rental.admit(&URL_SAFE_NO_PAD.encode(other.public_key()));
+        assert!(link.status().await.is_err(), "a device the lease doesn't name was let in");
+
+        // The key that belongs to the machine or none: an unreadable one is refused, though another key of this computer reads.
+        let own = home.rental_key("rental-0a0b0c0d");
+        write_key(&own, &other).unwrap();
+        std::fs::write(hub.device_key(&home), b"{").unwrap();
+        assert_eq!(crate::machines::row_signer(&row).err().unwrap().code, "key_unreadable");
+        rental.sign_in(&home);
+        std::fs::write(&own, b"{").unwrap();
+        let ordered = MachineRow { key: own, ..row };
+        assert_eq!(crate::machines::row_signer(&ordered).err().unwrap().code, "key_unreadable");
+
+        machines.close();
+        calcifer.close();
+    }
+
+    /// A rental asks its Hub for the account's keys every few seconds, so it refuses a new one at first: a run waits until it takes it, and
+    /// goes there as the run it was. One for a rental that isn't this account's fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_waits_until_a_rental_knows_this_computers_new_key() {
+        let rental = Elsewhere::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (calcifer, machines, home) = rental.computer(dir.path());
+        let first = rental.sign_in(&home);
+        rental.admit(&first);
+        machines.list_hub(rental.hub.as_str()).await;
+        assert!(calcifer.link("ryuk").unwrap().unwrap().status().await.is_ok());
+
+        let sent = || lock(&rental.calls).iter().filter(|(call, _)| call == "POST /v1/runs").map(|(_, signer)| signer.clone()).collect::<Vec<_>>();
+        let record = |key: &str| calcifer.record(&calcifer.maintenance_store().keyed(key).unwrap().unwrap()).unwrap();
+        let limit = || ::api::calcifer::MachineUpdate { gpu_memory_limit: Some(0), ..Default::default() };
+
+        let key = rental.sign_in(&home);
+        machines.account_signed_in(&rental.hub).await;
+        machines.update("waits", "ryuk", limit()).await.unwrap();
+        let waits = |key: &str| record(key).waiting.is_some_and(|why| why.contains("doesn't know this computer's key yet"));
+        rental.soon("the run doesn't say what it waits for", || waits("waits")).await;
+        assert_eq!(record("waits").reason, None);
+        assert!(!sent().iter().any(Option::is_some), "it was taken with a key the lease doesn't name");
+        rental.admit(&key);
+        rental.soon("the run wasn't sent with the new key", || sent().contains(&Some(key.clone()))).await;
+        rental.soon("the machine's answer wasn't recorded", || record("waits").reason.is_some_and(|reason| reason.code == "not_taken")).await;
+
+        // Signed in to another account, whose Hub knows no such rental.
+        rental.sign_in(&home);
+        machines.account_signed_in(&rental.hub).await;
+        machines.update("fails", "ryuk", limit()).await.unwrap();
+        rental.soon("the second run wasn't refused", || waits("fails")).await;
+        rental.ours.store(false, Ordering::Release);
+        rental.soon("the run of another account's rental still waits", || record("fails").reason.is_some()).await;
+        let reason = record("fails").reason.unwrap();
+        assert_eq!(reason.code, "machine_unauthorized");
+        assert!(!reason.message.contains("Pair again"), "{}", reason.message);
+
+        machines.close();
+        calcifer.close();
     }
 }

@@ -46,9 +46,14 @@ impl Durable {
         Self::for_path(db, kept)
     }
 
+    /// Whether commits are flushed here (`wait`).
+    pub fn flushes(&self) -> bool {
+        self.wal_enabled.load(Ordering::Acquire)
+    }
+
     /// The `PRAGMA synchronous` its database's own connection takes.
     pub fn synchronous(&self) -> &'static str {
-        if self.wal_enabled.load(Ordering::Acquire) { "NORMAL" } else { "OFF" }
+        if self.flushes() { "NORMAL" } else { "OFF" }
     }
 
     /// Updates whether WAL group-commit flushing is enabled and resets parent-directory sync state

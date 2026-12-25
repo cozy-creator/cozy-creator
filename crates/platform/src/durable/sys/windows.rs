@@ -52,7 +52,12 @@ pub(in crate::durable) fn ordered(file: &File) -> io::Result<()> {
     file.sync_data()
 }
 
-pub(in crate::durable) fn pace_range(_file: &File, _open: (u64, u64), _before: Option<(u64, u64)>) {
+pub(in crate::durable) fn pace_range(
+    _file: &File,
+    _open: (u64, u64),
+    _before: Option<(u64, u64)>,
+) -> io::Result<()> {
+    Ok(())
 }
 
 pub(in crate::durable) fn sync_dir(_dir: &Path) -> Result<()> {

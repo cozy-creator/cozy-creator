@@ -1,3 +1,4 @@
+import type { RunAsked } from "../../api/calcifer"
 import type { RequestFieldType, RequestField } from "../../types"
 
 export type Widget =
@@ -46,6 +47,24 @@ export function wordsOf(value: unknown): string | null {
   if (typeof value !== "object" || value === null) return ""
   const { text = "", references, ...more } = value as { text?: unknown; references?: unknown[] }
   return typeof text === "string" && !references?.length && !Object.keys(more).length ? text : null
+}
+
+/** The words `value` holds, whatever else it holds. */
+export const textOf = (value: unknown): string => {
+  const text = typeof value === "object" && value !== null ? (value as { text?: unknown }).text : value
+  return typeof text === "string" ? text : ""
+}
+
+/** What a run was asked, with the words the person typed where a rewriter's were sent. */
+export function typedInput(asked: RunAsked): Record<string, unknown> {
+  const input: Record<string, unknown> = { ...asked.input }
+  for (const [field, words] of Object.entries(asked.prompt?.typed ?? {})) {
+    const sent = input[field]
+    if (typeof sent === "object" && sent !== null) input[field] = { ...sent, text: words }
+    else if (words) input[field] = words
+    else delete input[field]
+  }
+  return input
 }
 
 /** Whatever a field holds, in words: `required`, or its default. */

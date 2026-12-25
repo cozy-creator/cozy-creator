@@ -124,26 +124,22 @@ pub(crate) fn samples(path: &Path) -> Option<Vec<Sample>> {
 
 /// `text` on run `id`'s root, as the warning `code` its controller keeps among the run's warnings: once a run.
 fn warn(engine: &Engine, id: &str, code: &'static str, text: &str) {
-    let vault_scope = crate::sealed_vault::current_scope()
-        .or_else(|| engine.vault_scope_for_run(id));
-    crate::sealed_vault::within_optional_scope(vault_scope, || {
-        let workspace = engine.workspace_id();
-        let root = match engine.get(id) {
-            Ok(record) if !record.invocation.root.is_empty() => record.invocation.root,
-            _ => id.to_owned(),
-        };
-        {
-            let mut warned = WARNED.lock().unwrap();
-            if warned.len() > 10_000 {
-                warned.clear();
-            }
-            if !warned.insert((workspace, root.clone(), code)) {
-                return;
-            }
+    let workspace = engine.workspace_id();
+    let root = match engine.get(id) {
+        Ok(record) if !record.invocation.root.is_empty() => record.invocation.root,
+        _ => id.to_owned(),
+    };
+    {
+        let mut warned = WARNED.lock().unwrap();
+        if warned.len() > 10_000 {
+            warned.clear();
         }
-        tracing::warn!("run {root}: {text}");
-        if let Err(error) = engine.append_coded_warning(&root, code, text) {
-            crate::private_io::failed(&engine, &root, "a warning of it was not said", &error);
+        if !warned.insert((workspace, root.clone(), code)) {
+            return;
         }
-    });
+    }
+    tracing::warn!("run {root}: {text}");
+    if let Err(error) = engine.append_coded_warning(&root, code, text) {
+        crate::private_io::failed(engine, &root, "a warning of it was not said", &error);
+    }
 }
