@@ -786,8 +786,9 @@ impl Calcifer {
         self.waiting_named(ids,|id| match project {Some(project)=>self.project_store(project).and_then(|store|store.run(id)),None=>self.maintenance_store().run(id)})
     }
     fn waiting_named(&self,ids:&[String],run:impl Fn(&str)->store::Result<Option<RunRow>>)->Option<String> {
-        let name=|id:&String| run(store::calcifer_id(id)).ok().flatten().map(|row|self.named(&row)).unwrap_or_else(||"other work".into());
-        match ids {[]=>None,[one]=>Some(format!("waiting for {} to end",name(one))),many=>Some(format!("waiting for {} to end",many.iter().map(name).collect::<Vec<_>>().join(", ")))}
+        let known:Vec<String>=ids.iter().filter_map(|id|run(store::calcifer_id(id)).ok().flatten().map(|row|self.named(&row))).collect();
+        let others=(known.len()<ids.len()).then(||"other work".into());
+        (!ids.is_empty()).then(||format!("waiting for {} to end",known.into_iter().chain(others).collect::<Vec<_>>().join(", ")))
     }
 
     pub(crate) fn maintenance_store(&self) -> &Store { &self.store }
@@ -4669,6 +4670,18 @@ fn digest_of(submit: &SubmitRun) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a machine names no run of is one "other work", however many they are.
+    #[tokio::test]
+    async fn runs_a_machine_does_not_name_are_other_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        let waits = |ids: &[&str]| calcifer.machine_waiting_for(&ids.iter().map(|id| id.to_string()).collect::<Vec<_>>());
+        assert_eq!(waits(&[]), None);
+        for ids in [&["sealed:1"][..], &["sealed:1", "sealed:2"]] {
+            assert_eq!(waits(ids).as_deref(), Some("waiting for other work to end"));
+        }
+    }
 
     /// A machine that says one output both whole and as a list is wrong, and a canceled run of it still keeps its words.
     #[test]
