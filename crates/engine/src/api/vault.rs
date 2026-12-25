@@ -239,7 +239,7 @@ async fn post_log(
     let envelope: v1::VaultLogEnvelope = serde_json::from_slice(&body).map_err(|err| {
         Error::validation(
             "invalid_request",
-            format!("invalid log envelope JSON: {err}"),
+            format!("invalid log envelope JSON: {}", executor_api::misread(&err)),
         )
     })?;
     let answer = run_blocking(move || store.append_log(&vault_id, &envelope)).await?;
@@ -280,7 +280,7 @@ async fn blobs_held(
 ) -> Answer {
     let (store, _) = api.authorize(&headers)?;
     let req: v1::VaultBlobsHeldRequest = serde_json::from_slice(&body).map_err(|err| {
-        Error::validation("invalid_request", format!("invalid blobs/held JSON: {err}"))
+        Error::validation("invalid_request", format!("invalid blobs/held JSON: {}", executor_api::misread(&err)))
     })?;
     let held = run_blocking(move || store.blobs_held(&vault_id, &req.blob_ids)).await?;
     Ok((StatusCode::OK, Json(v1::VaultBlobsHeldAnswer { held })).into_response())

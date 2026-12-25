@@ -696,7 +696,7 @@ async fn pair_offer(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -
         serde_json::from_slice(&body).map_err(|e| {
             Error::validation(
                 "invalid_request",
-                format!("Cannot read pairing offer request: {e}"),
+                format!("Cannot read pairing offer request: {}", executor_api::misread(&e)),
             )
         })?
     };
@@ -883,7 +883,7 @@ async fn remove_model(State(m): State<Machine>, headers: HeaderMap, body: Bytes)
         return Err(Error::forbidden("model_remove_scoped", "a model leaves the machine's store, never a project's").into());
     }
     let asked: v1::RemoveModel = serde_json::from_slice(&body)
-        .map_err(|e| Error::validation("invalid_request", format!("Cannot read model removal request: {e}")))?;
+        .map_err(|e| Error::validation("invalid_request", format!("Cannot read model removal request: {}", executor_api::misread(&e))))?;
     let model = asked.model.trim().to_owned();
     if !tensorfs::format::model_name(&model) || model.contains('@') {
         return Err(Error::validation("model_ref_invalid", "Specify a model repository as org/name, without a release or lane").into());
@@ -936,7 +936,7 @@ async fn update(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> An
     caller.machine()?;
     m.require_owner(&caller, "update_owner_only", "only this machine's owner may update it")?;
     let request: v1::RunRequest = serde_json::from_slice(&body)
-        .map_err(|e| Error::validation("invalid_request", format!("the run request is not JSON: {e}")))?;
+        .map_err(|e| Error::validation("invalid_request", format!("the run request is not JSON: {}", executor_api::misread(&e))))?;
     run_id(&request.id)?;
     if request.spec.kind != v1::RunKind::Update {
         return Err(Error::validation("invalid_kind", format!("work is sent to POST {}", path::RUNS_BATCH)).into());
@@ -955,7 +955,7 @@ async fn submit(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> An
     caller.machine()?;
     m.require_scope_unlocked(&headers, &caller)?;
     let mut batch: v1::RunBatch = serde_json::from_slice(&body)
-        .map_err(|e| Error::validation("invalid_request", format!("the run batch is not JSON: {e}")))?;
+        .map_err(|e| Error::validation("invalid_request", format!("the run batch is not JSON: {}", executor_api::misread(&e))))?;
     for request in &batch.runs {
         run_id(&request.id)?;
     }
@@ -995,14 +995,14 @@ async fn submit(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> An
 /// `PUT /v1/upcoming` (cl-967): the caller's upcoming jobs here, nearest first, each prepared behind every run (`ahead`).
 async fn upcoming(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
     let list: v1::Upcoming = serde_json::from_slice(&body)
-        .map_err(|e| Error::validation("invalid_request", format!("the upcoming list is not JSON: {e}")))?;
+        .map_err(|e| Error::validation("invalid_request", format!("the upcoming list is not JSON: {}", executor_api::misread(&e))))?;
     listed(m, headers, crate::ahead::UPCOMING, list.jobs).await
 }
 
 /// `PUT /v1/prepare` (cl-967): what the caller expects demand for here, with no job yet, behind every upcoming job (`ahead`).
 async fn prepare(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
     let list: v1::Prepare = serde_json::from_slice(&body)
-        .map_err(|e| Error::validation("invalid_request", format!("the prepare list is not JSON: {e}")))?;
+        .map_err(|e| Error::validation("invalid_request", format!("the prepare list is not JSON: {}", executor_api::misread(&e))))?;
     listed(m, headers, crate::ahead::PREPARE, list.items).await
 }
 
@@ -1144,7 +1144,7 @@ async fn mark_outputs_saved(
     let req: v1::SavedOutputsRequest = serde_json::from_slice(&body).map_err(|e| {
         Error::validation(
             "invalid_request",
-            format!("the saved outputs request is not JSON: {e}"),
+            format!("the saved outputs request is not JSON: {}", executor_api::misread(&e)),
         )
     })?;
     let actor = actor_id(caller.actor);
@@ -1247,7 +1247,7 @@ async fn unlock_vault_scope(
     let req: v1::VaultUnlockRequest = serde_json::from_slice(&body).map_err(|e| {
         Error::validation(
             "invalid_request",
-            format!("the vault unlock request is not JSON: {e}"),
+            format!("the vault unlock request is not JSON: {}", executor_api::misread(&e)),
         )
     })?;
     let key_vec = zeroize::Zeroizing::new(
@@ -1376,7 +1376,7 @@ async fn lease_artifact(State(m): State<Machine>, headers: HeaderMap, body: Byte
     let req: v1::ArtifactLeaseRequest = serde_json::from_slice(&body).map_err(|e| {
         Error::validation(
             "invalid_request",
-            format!("the artifact lease request is not JSON: {e}"),
+            format!("the artifact lease request is not JSON: {}", executor_api::misread(&e)),
         )
     })?;
     let actor = caller.actor;
@@ -1924,7 +1924,7 @@ async fn held_objects(State(m): State<Machine>, headers: HeaderMap, body: Bytes)
     caller.machine()?;
     m.require_scope_unlocked(&headers, &caller)?;
     let ask: v1::HeldRequest = serde_json::from_slice(&body)
-        .map_err(|e| Error::validation("invalid_request", format!("the held request is not JSON: {e}")))?;
+        .map_err(|e| Error::validation("invalid_request", format!("the held request is not JSON: {}", executor_api::misread(&e))))?;
     let (runs, actor) = (m.runs.clone(), actor_id(caller.actor));
     let held = blocking(&runs, move |runs| {
         let held = ask.digests.into_iter().map(|digest| {
@@ -2143,7 +2143,7 @@ async fn put_objects(State(m): State<Machine>, headers: HeaderMap, body: Body) -
             }
         };
         let header: v1::ObjectHeader = serde_json::from_slice(&buffer[..at])
-            .map_err(|e| Error::validation("invalid_request", format!("an object's header is not JSON: {e}")))?;
+            .map_err(|e| Error::validation("invalid_request", format!("an object's header is not JSON: {}", executor_api::misread(&e))))?;
         buffer.drain(..=at);
         if header.length > BATCHED_EACH {
             return Err(Error::validation("object_too_large", format!("{} is {} bytes: one this large goes by PUT /v1/objects/{{digest}}", header.digest, header.length)).into());
@@ -2596,6 +2596,29 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::LOCKED);
+    }
+
+    /// Work that can't be read is refused with where it is and what was expected; the words sent come back in no error.
+    #[tokio::test]
+    async fn a_refused_request_quotes_none_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = api::machine::capability::MlDsa65Keypair::from_seed(&[0x53u8; 32]).unwrap();
+        let keys = crate::api::auth::Keys::read(vec![owner.verifying_key()], || Ok(crate::api::auth::HomeKeys { keys: vec![], tiers: Default::default() }), || [(0, None); 2]).unwrap();
+        let worker_id = "worker-unread-1";
+        let (mut app, _runs) = test_router(dir.path(), worker_id, keys, api::config::EncryptObjects::Off);
+        for body in [r#"{"runs":"a fox in fresh snow"}"#, r#"{"runs":[{"id":"1","spec":{"kind":"a fox in fresh snow"}}]}"#] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/runs/batch")
+                .header(header::AUTHORIZATION, machine_cap(&owner, worker_id))
+                .body(Body::from(body))
+                .unwrap();
+            let answer = send(&mut app, request).await;
+            assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+            let answer = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+            let answer = String::from_utf8(answer.to_vec()).unwrap();
+            assert!(answer.contains("expected") && !answer.contains("fox"), "{answer}");
+        }
     }
 
     /// A paired peer's run may upload what its own run made; `local/` stays its machine owner's to name and to copy.
