@@ -149,6 +149,11 @@ impl Home {
             .join(format!("v{}", version.trim_start_matches('v')))
     }
 
+    /// NVIDIA's libraries, one copy for every version of Cozy here: each package in a folder named by its digest (cr-583).
+    pub fn cuda_runtimes(&self) -> PathBuf {
+        self.sidecars().join("cuda-runtime")
+    }
+
     pub fn config(&self) -> PathBuf {
         self.root.join("config.toml")
     }
