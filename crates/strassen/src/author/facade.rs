@@ -1297,7 +1297,7 @@ pub enum MemoryPhase {
     PreDenoise { rows: usize, ffn_dim: usize },
     /// Release finished ephemeral activation arenas while preserving warm pinned weights.
     ReleaseEphemera,
-    /// Preparing for (or retrying after typed OOM in) tiled VAE decode, or [`Request::room_for_whole`], with desired headroom.
+    /// Preparing for (or retrying after typed OOM in) tiled VAE decode, or [`Request::room_beside`], with desired headroom.
     PreDecode {
         min_free_bytes: u64,
         aggressive: bool,
@@ -1313,6 +1313,17 @@ pub struct MemorySnapshot {
     pub free_vram_bytes: u64,
     /// Planner-recommended FFN row stripes (`>= 1`; computed for [`MemoryPhase::PreDenoise`], else `1`).
     pub ffn_row_stripes: usize,
+}
+
+/// The bytes there's room for beside a computation that has all its weights on the card ([`Request::room_beside`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoomBeside {
+    /// By the card's capacity: the same each time, and 0 if the computation alone is too large.
+    pub on_card: u64,
+    /// Of `on_card`, what is free now.
+    pub now: u64,
+    /// By the most that this machine pins of its RAM: the same each time.
+    pub in_ram: u64,
 }
 
 pub trait RequestHost {
@@ -1344,9 +1355,9 @@ pub trait RequestHost {
         UlyssesRankConfig::single()
     }
     fn weight_resolver(&self) -> &dyn WeightResolver;
-    /// [`Request::room_for_whole`]. A host that knows no card has room for everything.
-    fn room_for_whole(&mut self, _graph: &OpGraph, _more: u64) -> AuthorResult<bool> {
-        Ok(true)
+    /// [`Request::room_beside`]. A host that knows no card has room for everything.
+    fn room_beside(&mut self, _graph: &OpGraph, _wanted: u64) -> AuthorResult<RoomBeside> {
+        Ok(RoomBeside { on_card: u64::MAX, now: u64::MAX, in_ram: u64::MAX })
     }
     fn run_graph_handles(
         &mut self,
@@ -3177,15 +3188,15 @@ impl<'r> Request<'r> {
         Pending::ready(res)
     }
 
-    /// Whether the card has room for `f`'s computation with all its weights, and for `more` bytes beside it. If so, models that nobody uses at
-    /// the moment leave for it, once. Nothing runs, and what is free at the moment doesn't change the answer.
-    pub fn room_for_whole<F>(&mut self, inputs: &[(&str, TensorDesc)], more: u64, f: F) -> AuthorResult<bool>
+    /// The room there is beside `f`'s computation with all its weights on the card. If the card could have `wanted` bytes as well, models
+    /// that nobody uses at the moment leave for them, once. Nothing runs.
+    pub fn room_beside<F>(&mut self, inputs: &[(&str, TensorDesc)], wanted: u64, f: F) -> AuthorResult<RoomBeside>
     where
         F: for<'g> FnOnce(&Ops<'g>, &[Value<'g>]) -> AuthorResult<Value<'g>>,
     {
         let mut host = self.host.borrow_mut();
         let graph = Ops::record_with_slot(host.default_weight_slot(), inputs, host.weight_resolver(), f)?;
-        host.room_for_whole(&graph, more)
+        host.room_beside(&graph, wanted)
     }
 
     /// Create a request-scoped 3-tier KV cache (`VRAM` → pinned `HostRamTier` → ephemeral
@@ -7318,16 +7329,16 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(Some(results))
     }
 
-    fn room_for_whole(&mut self, graph: &OpGraph, more: u64) -> AuthorResult<bool> {
+    fn room_beside(&mut self, graph: &OpGraph, wanted: u64) -> AuthorResult<RoomBeside> {
         let (whole, missing) = self.session.whole_bytes(graph)?;
-        if whole.saturating_add(more) > self.session.request_spec().hw_budget.effective_cap_bytes() {
-            return Ok(false);
+        let on_card = self.session.request_spec().hw_budget.effective_cap_bytes().saturating_sub(whole);
+        let needed = missing.saturating_add(wanted);
+        if on_card >= wanted && self.speculative_vram_headroom_bytes().is_none_or(|free| free < needed) {
+            self.memory_phase(MemoryPhase::PreDecode { min_free_bytes: needed, aggressive: false });
         }
-        let missing = missing.saturating_add(more);
-        if self.speculative_vram_headroom_bytes().is_none_or(|free| free < missing) {
-            self.memory_phase(MemoryPhase::PreDecode { min_free_bytes: missing, aggressive: false });
-        }
-        Ok(true)
+        let now = self.speculative_vram_headroom_bytes().map_or(on_card, |free| free.saturating_sub(missing).min(on_card));
+        let in_ram = self.session.backend().tensor_store().host_ram_budget().limit_bytes() as u64;
+        Ok(RoomBeside { on_card, now, in_ram })
     }
 
     fn run_graph_handles(
@@ -8625,7 +8636,7 @@ mod step_sync_tests {
     fn room_is_made_once_and_only_where_all_of_it_fits() {
         let resolver = MemoryWeightResolver::new();
         // On a card of 1 GiB.
-        let ask = |free: u64, more: u64| {
+        let ask = |free: u64, wanted: u64| {
             let mut asked = Vec::new();
             let mut session = test_session();
             let mut host = SessionRequestHost::new(&mut session)
@@ -8633,14 +8644,16 @@ mod step_sync_tests {
                 .with_speculative_vram_headroom_bytes(Some(free))
                 .with_relieve_vram_cb(|bytes, hard| asked.push((bytes, hard)));
             let x = TensorDesc::contiguous([512, 512], DType::F32);
-            let fits = with_request(&mut host, |req| req.room_for_whole(&[("x", x)], more, |ops, v| ops.add(v[0], v[0])));
+            let room = with_request(&mut host, |req| req.room_beside(&[("x", x)], wanted, |ops, v| ops.add(v[0], v[0])));
             drop(host);
-            (fits.unwrap(), asked)
+            (room.unwrap(), asked)
         };
-        assert_eq!(ask(1 << 30, 512 << 20), (true, vec![]));
-        let (fits, asked) = ask(100 << 20, 512 << 20);
-        assert!(fits && matches!(asked[..], [(bytes, false)] if bytes > 512 << 20), "{asked:?}");
-        assert_eq!(ask(1 << 30, 1 << 30), (false, vec![]), "what is free now doesn't count");
+        let (free, asked) = ask(1 << 30, 512 << 20);
+        assert!(free.on_card > 512 << 20 && free.now == free.on_card && asked.is_empty(), "{free:?}, {asked:?}");
+        let (full, asked) = ask(100 << 20, 512 << 20);
+        assert_eq!((full.on_card, full.in_ram), (free.on_card, free.in_ram), "what is free now doesn't count");
+        assert!(full.now < 100 << 20 && matches!(asked[..], [(bytes, false)] if bytes > 512 << 20), "{full:?}, {asked:?}");
+        assert_eq!(ask(100 << 20, 1 << 30), (full, vec![]), "nothing leaves for what the card can't have");
     }
 
     #[test]
@@ -8660,7 +8673,7 @@ mod step_sync_tests {
             for key in ["steps", "decoder"] {
                 let ask = |req: &mut Request<'_>| {
                     let x = TensorDesc::contiguous([1, 64], DType::F32);
-                    assert!(req.room_for_whole(&[("x", x)], 0, |ops, v| ops.linear("steps", v[0], 64)).unwrap());
+                    assert!(req.room_beside(&[("x", x)], 0, |ops, v| ops.linear("steps", v[0], 64)).unwrap().on_card > 0);
                 };
                 ask(req);
                 let x = block_on(req.import(HostTensor::from_f32(&[1.0; 64], [1, 64]).unwrap())).unwrap();

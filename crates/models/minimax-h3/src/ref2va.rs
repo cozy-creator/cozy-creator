@@ -34,6 +34,8 @@ pub const H3_QWEN_VIDEO_SAMPLE_FPS: f64 = 2.0;
 pub const H3_QWEN_TEMPORAL_PATCH_SIZE: usize = 2;
 /// Minimum unprotected conditioning video tokens before engaging 3-tier [`strassen::KvCache`].
 pub const H3_DEFAULT_KV_MIN_COND_TOKENS: usize = 1024;
+/// With less memory than this for the card, a clip has no cache: a block's K and V alone would crowd out its step.
+pub const H3_DEFAULT_KV_MIN_VRAM_BYTES: u64 = (8 << 30) + (512 << 20);
 
 /// Modular conditioning-video optimization configuration for MiniMax-H3 (`cr-577` / `cr-578`).
 ///
@@ -43,11 +45,11 @@ pub const H3_DEFAULT_KV_MIN_COND_TOKENS: usize = 1024;
 pub struct H3CondOptConfig {
     /// Post-VAE PCRG static-patch pruning config (`None` disables pruning cleanly).
     pub pcrg: Option<PcrgPruneConfig>,
-    /// Keep K and V of the unprotected conditioning video tokens, on a card with room for them beside the model.
+    /// Keep K and V of the unprotected conditioning video tokens, where there's room for them beside the model.
     pub kv_cache_enabled: bool,
     /// Storage precision inside `strassen::KvCache` (default: `KvStorageDType::Fp8E4m3`).
     pub kv_storage_dtype: KvStorageDType,
-    /// Every profile has the whole cache on the card or none: beside a model that keeps its blocks there, RAM or files are to come back (cr-595).
+    /// Where the cache lies. `Auto`: on the card if there's room for all of it now, otherwise in RAM. That doesn't change the video.
     pub kv_policy: KvResidencyPolicy,
     /// Optional global step index at which to run a full bidirectional refresh pass and overwrite
     /// cached K/V (e.g. `Some(4)` at the dense→sparse transition); `None` captures once on
@@ -55,6 +57,8 @@ pub struct H3CondOptConfig {
     pub kv_refresh_step: Option<usize>,
     /// Minimum unprotected conditioning video token count before engaging `KvCache`.
     pub kv_min_cond_tokens: usize,
+    /// The least memory that Cozy may use on the card for a cache (default: [`H3_DEFAULT_KV_MIN_VRAM_BYTES`]).
+    pub kv_min_vram_bytes: u64,
 }
 
 impl Default for H3CondOptConfig {
@@ -70,9 +74,10 @@ impl Default for H3CondOptConfig {
             }),
             kv_cache_enabled: true,
             kv_storage_dtype: KvStorageDType::Fp8E4m3,
-            kv_policy: KvResidencyPolicy::ForceVram,
+            kv_policy: KvResidencyPolicy::Auto,
             kv_refresh_step: None,
             kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
+            kv_min_vram_bytes: H3_DEFAULT_KV_MIN_VRAM_BYTES,
         }
     }
 }
@@ -84,9 +89,10 @@ impl H3CondOptConfig {
             pcrg: None,
             kv_cache_enabled: false,
             kv_storage_dtype: KvStorageDType::Fp8E4m3,
-            kv_policy: KvResidencyPolicy::ForceVram,
+            kv_policy: KvResidencyPolicy::Auto,
             kv_refresh_step: None,
             kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
+            kv_min_vram_bytes: H3_DEFAULT_KV_MIN_VRAM_BYTES,
         }
     }
 
@@ -111,9 +117,10 @@ impl H3CondOptConfig {
                 }),
                 kv_cache_enabled: true,
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
-                kv_policy: KvResidencyPolicy::ForceVram,
+                kv_policy: KvResidencyPolicy::Auto,
                 kv_refresh_step: (sol_dense_steps > 0).then_some(sol_dense_steps),
                 kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
+                kv_min_vram_bytes: H3_DEFAULT_KV_MIN_VRAM_BYTES,
             },
             _ => Self::default(),
         }
@@ -1712,14 +1719,6 @@ pub fn build_ref2va_qwen_presentation(
 mod tests {
     use super::*;
     use crate::MinimaxH3Config;
-
-    #[test]
-    fn every_profile_has_its_cache_on_the_card() {
-        use InferenceProfile::{Aggressive, Exact, Fast, Quality};
-        for profile in [Exact, Quality, Fast, Aggressive] {
-            assert_eq!(H3CondOptConfig::for_profile(profile, 1).kv_policy, KvResidencyPolicy::ForceVram, "{profile:?}");
-        }
-    }
 
     #[test]
     fn clip_canvas_size_uses_downscale_only_768p_cap_with_aspect_clamp() {
