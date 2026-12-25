@@ -225,19 +225,9 @@ pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, Enh
                     Value::Number(n) if n.as_u64().is_some() => ep.timing_ms = n.as_u64(),
                     _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.timing_ms must be an integer or null."))),
                 },
-                "chosen" => match v {
-                    Value::Null => {}
-                    held => ep.chosen = serde_json::from_value(held.clone()).map_err(|_| invalid(ENHANCED, format!("enhanced.{model_key}.chosen must hold a value for each setting.")))?,
-                },
-                // Fields earlier builds stored: pre-#5100 `beats`, and `manual` on a rewrite edited by hand (cl-1476).
-                // Ignore and drop them on read so existing projects open cleanly instead of failing `Doc::of`.
-                "beats" | "manual" => {}
-                other => {
-                    return Err(invalid(
-                        ENHANCED,
-                        format!("enhanced.{model_key} has unknown field `{other}`."),
-                    ));
-                }
+                "chosen" => ep.chosen = serde_json::from_value(v.clone()).unwrap_or_default(),
+                // What another build stored: `beats` and `manual` once, or a newer one's. It's dropped, and the project opens.
+                _ => {}
             }
         }
         // A shown draft emptied by hand stays shown: the box shows it, and Original's words go.
@@ -2464,7 +2454,6 @@ mod tests {
         // Invalid `enhanced` shapes are rejected loudly.
         assert!(enhanced_map(Some(&json!("not-an-object"))).is_err());
         assert!(enhanced_map(Some(&json!({"sdxl/image": {"prompt": 42}}))).is_err());
-        assert!(enhanced_map(Some(&json!({"sdxl/image": {"bogus": "x"}}))).is_err());
     }
 
     /// Else a box whose rewrite an earlier build saved gets another one, and with it another video for the same seed (xs-291).
@@ -2483,28 +2472,20 @@ mod tests {
     }
 
     #[test]
-    fn legacy_enhanced_beats_is_ignored_and_dropped_while_unknown_keys_fail() {
-        let legacy = enhanced_map(Some(&json!({
+    fn what_another_build_stored_in_a_rewrite_is_dropped_and_the_project_opens() {
+        let held = enhanced_map(Some(&json!({
             "minimax-h3/generate": {
-                "prompt": "Enhanced summary",
-                "beats": ["Beat 1 enhanced", "Beat 2 enhanced"],
-                "active": true
+                "prompt": "Enhanced summary", "active": true, "beats": ["Beat 1"], "inferred_params": {"duration_s": 15}, "of_a_newer_build": [1],
+                "chosen": {"duration_s": {"value": 15, "said": "15 second"}},
             },
-            "minimax-h3/edit": {
-                "beats": ["Only legacy beats"]
-            }
+            "minimax-h3/edit": {"beats": ["Only legacy beats"]},
+            "qwen-image-2/image": {"prompt": "A lake", "chosen": "another shape"},
         })))
-        .expect("legacy enhanced.<key>.beats must not block project load");
-        assert_eq!(
-            legacy.get("minimax-h3/generate").and_then(|e| e.prompt.as_deref()),
-            Some("Enhanced summary")
-        );
-        assert!(legacy.get("minimax-h3/generate").is_some_and(|e| e.active));
-        assert!(
-            !legacy.contains_key("minimax-h3/edit"),
-            "beats-only inactive entry should drop cleanly once beats is ignored"
-        );
-        assert!(enhanced_map(Some(&json!({"sdxl/image": {"bogus": "x"}}))).is_err());
+        .unwrap();
+        let kept = &held["minimax-h3/generate"];
+        assert_eq!(kept.to_value(), json!({"prompt": "Enhanced summary", "active": true, "chosen": {"duration_s": {"value": 15, "said": "15 second"}}}));
+        assert!(!held.contains_key("minimax-h3/edit"));
+        assert!(held["qwen-image-2/image"].chosen.is_empty());
     }
 
     #[test]

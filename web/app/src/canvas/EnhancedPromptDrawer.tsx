@@ -4,7 +4,7 @@ import { AsWritten, useRewriterSetting } from "../panels/common"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
 import type { NodeRecord } from "./CanvasStore"
-import { chosenOf, promptSaved, type Setting, settingsOf, settingWords } from "./chosen"
+import { chosenOf, grouped, promptSaved, type Setting, settingsOf, settingWords } from "./chosen"
 import { useCanvasStore } from "./context"
 
 const IDLE_ENHANCE_MS = 1800
@@ -232,19 +232,23 @@ function ReadSettings({ settings, reading, set }: { settings: Setting[]; reading
       {groups.map(({ label, held }) => (
         <span key={label} className="enhanced-drawer-read">
           <span className="muted">{label}</span>
-          {held.map(({ field, value, by: who, said }) => (
-            <button
-              key={field.field}
-              type="button"
-              className="tb canvas-control"
-              aria-label={who === "person" ? `${field.label}: back to Auto` : `${field.label}: set by hand`}
-              title={who === "person" ? "Back to Auto" : `${said ? `“${said}”. ` : ""}Click to set it by hand`}
-              onClick={() => set(field.field, who === "person" ? null : value)}
-            >
-              {settingWords(field, value)}
-              {who === "person" && <Icon name="close" />}
-            </button>
-          ))}
+          {grouped(held).map(({ words, said, held: turned }) => {
+            const byHand = turned[0].by === "person"
+            const label = turned.map(({ field }) => field.label).join(", ")
+            return (
+              <button
+                key={label}
+                type="button"
+                className="tb canvas-control"
+                aria-label={byHand ? `${label}: back to Auto` : `${label}: set by hand`}
+                title={byHand ? "Back to Auto" : `${said ? `“${said}”. ` : ""}Click to set it by hand`}
+                onClick={() => turned.forEach(({ field, value }) => set(field.field, byHand ? null : value))}
+              >
+                {words}
+                {byHand && <Icon name="close" />}
+              </button>
+            )
+          })}
         </span>
       ))}
       {reading === "now" && <span className="muted" role="status">Reading your words…</span>}

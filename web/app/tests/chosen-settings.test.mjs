@@ -44,7 +44,7 @@ registerHooks({
   },
 })
 
-const { chosenOf, promptSaved, settingsOf, settingWords } = await import("../src/canvas/chosen.ts")
+const { chosenOf, grouped, promptSaved, settingsOf, settingWords } = await import("../src/canvas/chosen.ts")
 const { extractTakeDetails } = await import("../src/canvas/takeDetailsData.ts")
 const { EMPTY_SET, QUIET_RENDER, asNodeId } = await import("../src/canvas/state/types.ts")
 
@@ -54,13 +54,14 @@ const H3 = {
     { field: "prompt", type: "prompt", label: "Prompt" },
     { field: "duration_s", type: "number", label: "Duration s", min: 5, max: 15, unit: "s", auto: true, inferable: true, usual: 5 },
     { field: "aspect_ratio", type: "shape", label: "Aspect ratio", auto: true, inferable: true },
-    { field: "audio", type: "choice", label: "Audio", options: ["generate", "original", "mute"], words: { generate: "Generate", mute: "Mute" }, auto: true, inferable: true, usual: "generate" },
+    { field: "hear_source_audio", type: "toggle", label: "Hear source audio", auto: true, inferable: true, usual: false },
+    { field: "generate_audio", type: "toggle", label: "Generate audio", auto: true, inferable: true, usual: true },
     { field: "turbo", type: "toggle", label: "Turbo", default: true },
   ],
 }
 const tools = new Map([[H3.id, H3]])
 const PROMPT = "A silent 15 second shot of a lighthouse"
-const REWRITE = { basis: "b1", active: true, prompt: "[Shot 1] …", chosen: { duration_s: { value: 15, said: "15 second" }, audio: { value: "mute", said: "silent" }, aspect_ratio: { value: "16:9" } } }
+const REWRITE = { basis: "b1", active: true, prompt: "[Shot 1] …", chosen: { duration_s: { value: 15, said: "15 second" }, hear_source_audio: { value: false, said: "silent" }, generate_audio: { value: false, said: "silent" }, aspect_ratio: { value: "16:9" } } }
 
 const box = (fields, { basis = "b1", overlay = { kind: "idle" } } = {}) => ({
   id: asNodeId("shot"), localName: "shot", servedName: "shot",
@@ -71,13 +72,15 @@ const said = (view) => settingsOf(view, tools).map(({ field, value, by }) => `${
 
 describe("cl-1690: what a box says it will send", () => {
   it("shows everything the rewriter read, and what it chose by itself", () => {
-    assert.deepEqual(said(box({})), ["15 s (words)", "16:9 (rewriter)", "Audio: Mute (words)"])
+    assert.deepEqual(said(box({})), ["15 s (words)", "16:9 (rewriter)", "Hear source audio: off (words)", "Generate audio: off (words)"])
+    const read = grouped(settingsOf(box({}), tools).filter(({ by }) => by === "words"))
+    assert.deepEqual(read.map(({ words, held }) => [words, held.length]), [["15 s", 1], ["silent", 2]])
   })
   it("leaves what a person set, a default picked on purpose too", () => {
-    assert.deepEqual(said(box({ duration_s: 5, audio: "generate" })), ["5 s (person)", "16:9 (rewriter)", "Audio: Generate (person)"])
+    assert.deepEqual(said(box({ duration_s: 5, generate_audio: true })), ["5 s (person)", "16:9 (rewriter)", "Hear source audio: off (words)", "Generate audio: on (person)"])
   })
   it("doesn't show an older reading for other words, or none at all as if nothing was found", () => {
-    const usual = ["5 s (default)", "Audio: Generate (default)"]
+    const usual = ["5 s (default)", "Hear source audio: off (default)", "Generate audio: on (default)"]
     assert.deepEqual(said(box({}, { basis: "b2" })), usual)
     assert.equal(chosenOf(box({}, { basis: "b2" })), undefined)
     const typing = box({}, { overlay: { kind: "writing", fieldDrafts: { prompt: `${PROMPT}, at night` } } })
@@ -85,7 +88,7 @@ describe("cl-1690: what a box says it will send", () => {
     assert.deepEqual(said(typing), usual)
   })
   it("a take shows what was sent and who chose it", () => {
-    const take = { number: 1, state: "done", origin: "generated", tool: H3.id, fields: { prompt: PROMPT }, settings: { duration_s: { value: 15, by: "words" }, audio: { value: "generate", by: "default" }, aspect_ratio: { value: "1:1", by: "person" } } }
-    assert.deepEqual(extractTakeDetails(take, tools).settings.map(({ words, by }) => [words, by]), [["15 s", "from the prompt"], ["Audio: Generate", "usual"], ["1:1", null]])
+    const take = { number: 1, state: "done", origin: "generated", tool: H3.id, fields: { prompt: PROMPT }, settings: { duration_s: { value: 15, by: "words" }, generate_audio: { value: true, by: "default" }, aspect_ratio: { value: "1:1", by: "person" } } }
+    assert.deepEqual(extractTakeDetails(take, tools).settings.map(({ words, by }) => [words, by]), [["15 s", "from the prompt"], ["Generate audio: on", "usual"], ["1:1", null]])
   })
 })

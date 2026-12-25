@@ -11,6 +11,18 @@ export function settingWords(field: ToolField, value: unknown): string {
   return `${field.label}: ${typeof value === "boolean" ? (value ? "on" : "off") : optionWord(field, value)}`
 }
 
+/** `settings` as a line of them: what one phrase of the person turned, such as both of H3's sound switches, is one, in their words. */
+export function grouped(settings: Setting[]): { words: string; said?: string; held: Setting[] }[] {
+  const line: { words: string; said?: string; held: Setting[] }[] = []
+  for (const setting of settings) {
+    const turned = typeof setting.value === "boolean" && setting.said ? setting.said : undefined
+    const same = turned && line.find((one) => one.words === turned)
+    if (same) same.held.push(setting)
+    else line.push({ words: turned ?? settingWords(setting.field, setting.value), said: setting.said, held: [setting] })
+  }
+  return line
+}
+
 /** A setting that the rewriter may choose, as a render would send it now, and who says so: `said` are the person's words it was read from. */
 export interface Setting {
   field: ToolField
