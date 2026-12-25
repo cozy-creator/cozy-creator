@@ -959,6 +959,17 @@ fn qwen2_from_turbo(i: &GenerateTurboInput) -> ImageDitRequestInput {
 fn qwen2_from_image(i: &ImageInput) -> ImageDitRequestInput {
     ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, i.turbo, i.edit_frame.as_ref().map(CatalogEditFrame::to_rect))
 }
+/// What `upscale` asks for, after the card of ausboss's Restore LoRA (se-147). The person's words follow it and never replace it:
+/// asked for nothing, the model redraws freely and can even make an opaque picture transparent (cr-559).
+fn upscale_request(said: &str, has_references: bool) -> String {
+    let picture = if has_references { "<image1>" } else { "the picture" };
+    let request = format!(
+        "Restore {picture} at a higher resolution: remove the blur, noise and JPEG compression artifacts and recover sharp, \
+         clean detail and edges, keeping the same composition, subject, line work and colours."
+    );
+    if said.trim().is_empty() { request } else { format!("{request}\n\n{said}") }
+}
+
 fn qwen2_from_upscale(i: &UpscaleInput) -> ImageDitRequestInput {
     ImageDitRequestInput {
         prompt: i.prompt.clone(), megapixels: Some(i.megapixels), seed: i.seed,
@@ -1016,8 +1027,9 @@ fn build_qwen2_layout(
         Some(orig) => renumber_promoted_angle_ref_labels(&prompt_text, orig, prompt_ref_count),
         None => prompt_text,
     };
-    let effective_prompt = if upscale_source_prepended && references.len() > 1 {
-        shift_angle_ref_labels(&renumbered, references.len() - 1)
+    let effective_prompt = if upscale_source_prepended {
+        let extra = references.len() - 1;
+        upscale_request(&shift_angle_ref_labels(&renumbered, extra), extra > 0)
     } else {
         renumbered
     };
@@ -1283,6 +1295,22 @@ mod tests {
         assert!(prep_upscale.turbo);
         assert_eq!(prep_upscale.lora_activations.get("turbo_lora"), Some(&1.0));
         assert_eq!(prep_upscale.lora_activations.get("restore_lora"), Some(&1.0));
+        assert_eq!(
+            prep_upscale.output_meta.prompt,
+            "Restore the picture at a higher resolution: remove the blur, noise and JPEG compression artifacts and recover sharp, \
+             clean detail and edges, keeping the same composition, subject, line work and colours."
+        );
+        assert_eq!(upscale_request("the sign says OPEN", false), format!("{}\n\nthe sign says OPEN", prep_upscale.output_meta.prompt));
+        let prep_said = pkg
+            .prepare_invocation(
+                "upscale",
+                json!({"image": "img0", "prompt": {"text": "the lettering of <image1>", "references": {"image1": "img1"}}}),
+                &meta,
+                None,
+            )
+            .unwrap();
+        assert_eq!(prep_said.output_meta.prompt, upscale_request("the lettering of <image2>", true));
+        assert!(prep_said.output_meta.prompt.starts_with("Restore <image1> at"));
 
         assert_eq!(
             calculate_qwen2_reference_dimensions(1500, 2000).unwrap(),
