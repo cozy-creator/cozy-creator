@@ -3257,14 +3257,14 @@ mod tests {
         Event::JobPaused { job_id: JobId(id), checkpoint_path: Some("/spool/h3.bin".into()), next_step: 2, total_steps: 20 }
     }
 
-    /// A job that needs both cards is sent before the render has spread, and a picture after it: the render ends first, then the job
-    /// has both.
+    /// A job that needs both cards is sent before the render has spread, and after it a picture whose model no card holds: the render
+    /// ends first, then the job has both.
     #[test]
     fn a_job_that_needs_both_cards_gets_them_after_the_render() {
         let mut c = boot(2, PairwiseTopology::NvSwitchFull, 48, 128);
         assert!(gpu_0_becomes_idle(&mut c, 10, 1));
         assert_eq!(dispatched(&c.apply(Tick(4_500), Event::SubmitJob(job(5, Priority::Normal, "wan", vec![2])))), vec![]);
-        assert_eq!(dispatched(&c.apply(Tick(4_600), Event::SubmitJob(job(6, Priority::Normal, "img", vec![1])))), vec![]);
+        assert_eq!(dispatched(&c.apply(Tick(4_600), Event::SubmitJob(job(6, Priority::Normal, "flux2", vec![1])))), vec![]);
         let both = c.apply(Tick(6_100), paused(2));
         let _ = finish_comm(&mut c, 6_200, &both);
         assert_eq!(c.running[&JobId(2)].gang_gpus.len(), 2);
