@@ -44,8 +44,9 @@ pub use crate::exec::graph::{FfnAct, GateMode, Moe, MoeKeys, NormKind, Router, R
 pub use callbacks::{NoopCallbacks, RunCallbacks};
 pub use child::{
     CancelToken, Child, ChildByteGrant, ChildCompleter, ChildDispatcher, ChildEvent, ChildEvents,
-    ChildFuture, ChildRawOutcome, ChildWaitPermit, Children, NextChildEvent, NextCompleted,
-    Operation, PendingChild, PermitReleaseGuard, SharedChildWaitPermit, spawn_via_dispatcher,
+    ChildFuture, ChildGrantBytes, ChildRawOutcome, ChildWaitPermit, Children, NextChildEvent,
+    NextCompleted, Operation, PendingChild, PermitReleaseGuard, SharedChildWaitPermit,
+    spawn_via_dispatcher,
 };
 pub use contract::{
     ContractBuilder, ContractWeight, FitMismatch, FitReport, WEIGHT_CONTRACT_SCHEMA_VERSION,

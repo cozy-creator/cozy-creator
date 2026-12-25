@@ -946,6 +946,7 @@ name = "cozy-wasm-host"
 version = "0.30.0-dev"
 dependencies = [
  "api",
+ "base64",
  "executor-api",
  "hex",
  "platform",
