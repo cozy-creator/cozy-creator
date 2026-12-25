@@ -547,8 +547,7 @@ steady() {
 rm -f "$install_dir/.cozy-previous"
 ln "$installed" "$install_dir/.cozy-previous" 2> /dev/null || cp -p "$installed" "$install_dir/.cozy-previous"
 mv -f "$staged" "$installed"
-restart
-if ! { ready && steady; }; then
+if ! { restart && ready && steady; }; then
     say "the new build didn't stay up (journalctl --user -u cozy-calcifer): back to the one before it"
     [[ -z $taken ]] || printf '%s\n' "${taken:0:8}" > "$refused"
     # Renamed into place, as the new one was: anything running the installed binary keeps its inode (a copy over it is refused).
