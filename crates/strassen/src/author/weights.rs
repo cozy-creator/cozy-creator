@@ -2022,8 +2022,10 @@ impl WeightResolver for CheckpointWeightStore {
             return Err(table.refused(format!("has {} rows, not row {row}", table.rows)));
         }
         let mut out = vec![0u8; rows.len() * cols * dtype.byte_size()];
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let threads = (rows.len() / ROWS_A_THREAD).clamp(1, cores.min(MAX_THREADS));
+        let threads = match rows.len() / ROWS_A_THREAD {
+            0 | 1 => 1,
+            shares => shares.min(MAX_THREADS).min(std::thread::available_parallelism().map_or(1, |n| n.get())),
+        };
         if threads == 1 {
             table.read(rows, scale, dtype, &mut out)?;
             return Ok(out);
