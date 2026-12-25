@@ -749,6 +749,45 @@ impl Document {
         }
     }
 
+    /// The files (`sha256:…`) that only takes gone for good had, once `chunks` are merged in. A copy's log and other computers may still
+    /// name them.
+    pub(super) fn purged_files(&self, chunks: &[Vec<u8>]) -> Result<BTreeSet<String>, Error> {
+        let mut merged = self.clone();
+        merged.merge_incremental(chunks)?;
+        let (mut purged, mut used) = (BTreeSet::new(), String::new());
+        for (key, group) in merged.projection.iter().filter(|(key, _)| key.as_str() != "history") {
+            let records = match group {
+                Group::Records(records) => records,
+                Group::Value(value) => {
+                    used.push_str(&value.to_string());
+                    continue;
+                }
+            };
+            for record in records.values() {
+                if present(record) {
+                    let own = record.as_object().into_iter().flatten().filter(|(field, _)| key != "assets" || *field != "versions");
+                    own.for_each(|(_, value)| used.push_str(&value.to_string()));
+                }
+                for version in object(record, "versions").filter(|_| key == "assets").into_iter().flat_map(Map::values) {
+                    match version["purged"].as_bool() {
+                        Some(true) => {
+                            purged.extend(object(version, "file_exts").into_iter().flat_map(Map::keys).cloned());
+                            purged.extend(object(version, "files").into_iter().flat_map(Map::values).filter_map(Value::as_str).map(str::to_owned));
+                        }
+                        _ => used.push_str(&version.to_string()),
+                    }
+                }
+            }
+        }
+        // By their hash's prefix, as a box's `approved` has no more of it.
+        let wide = super::folder::PREFIX;
+        let prefixes: BTreeSet<&str> = purged.iter().map(|file| super::folder::prefix_of(file)).collect();
+        let hex = used.split(|c: char| !c.is_ascii_hexdigit()).flat_map(|run| (wide..=run.len()).map(|end| &run[end - wide..end]));
+        let named: BTreeSet<&str> = hex.filter(|at| prefixes.contains(at)).collect();
+        purged.retain(|file| !named.contains(super::folder::prefix_of(file)));
+        Ok(purged)
+    }
+
     pub(super) fn identity(&self) -> Option<(String, String)> {
         let identity = root_value(&self.projection, "identity")?;
         Some((

@@ -65,7 +65,7 @@ pub(crate) struct Kept {
 }
 
 /// How many hex characters of its hash a box's `approved` names a file by.
-const PREFIX: usize = 12;
+pub(super) const PREFIX: usize = 12;
 
 /// Each kind of file a project keeps by what it is: its extension, its media type, and the field that names one.
 const MEDIA: [(&str, &str, &str); 41] = [
