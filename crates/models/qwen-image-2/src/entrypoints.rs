@@ -470,9 +470,11 @@ async fn denoise<'r>(
 ) -> Result<Qwen2DenoiseOutcome<'r>> {
     let refs = ref_latents;
     if !by_block {
-        let start = latent.clone();
+        let (start, began) = (latent.clone(), std::time::Instant::now());
         match denoise_whole(req, cfg, joint, prompt_embeds, refs, start, sigmas, sampler, start_step, pdd_steps).await {
-            Err(err) if err.lacks_room_on_card() => tracing::info!("the picture is made block by block: {err}"),
+            Err(err) if err.lacks_room_on_card() => {
+                tracing::info!(tried_ms = began.elapsed().as_millis() as u64, "the picture is made block by block: {err}")
+            }
             done => return done,
         }
     }
@@ -516,7 +518,7 @@ async fn denoise_whole<'r>(
             },
         )
         .await?;
-    let mut kv_cache = req.create_kv_cache(KvCacheConfig::new(cfg.num_layers))?;
+    let mut kv_cache = req.create_kv_cache(KvCacheConfig::new(cfg.num_layers).with_disk_spill(false))?;
     for (idx, [k, v]) in made.as_chunks::<2>().0.iter().enumerate() {
         kv_cache.write_layer(idx, k, v)?;
     }
