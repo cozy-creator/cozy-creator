@@ -347,7 +347,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "orbit",
     function: "orbit",
     title: "Orbit",
-    summary: "The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions.",
+    summary: "Turn the camera clockwise around the frozen subject of one reference image. H3 and ORB360 create a full 360° loop that ends where it began.",
     runtime: "strassen",
     output: "video",
     internal: false,
@@ -815,7 +815,7 @@ export interface MinimaxH3ImageQuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `orbit/orbit`: The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions. */
+/** Request payload for `orbit/orbit`: Turn the camera clockwise around the frozen subject of one reference image. H3 and ORB360 create a full 360° loop that ends where it began. */
 export interface OrbitOrbitRequest {
   prompt?: ModelPromptInput;
   aspect_ratio?: string | null;

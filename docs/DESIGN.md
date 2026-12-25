@@ -236,7 +236,7 @@ A model's `forward()` is recorded into an `OpGraph`, and everything after that w
 | `_/birefnet` | `birefnet` | Foreground matting |
 | `_/flux.3-klein` | `flux-3-klein` | Rectified-flow image, turbo and full, with LoRAs |
 | `_/qwen-image-2` | `qwen-image-2` | Qwen-VL conditioned image generation and multi-reference edit |
-| `_/minimax-h3`, companion `_/orbit` | `minimax-h3` | Joint video and stereo audio, upscale, 360° orbit |
+| `_/minimax-h3`, companion `_/orbit` | `minimax-h3` | Joint video and stereo audio, upscale, 360° orbit around one source picture |
 | `_/minimax-h3-image` | `minimax-h3` | Still images from H3 |
 | `_/p-h3-image` | `minimax-h3` | P-H3 image generation and adapter stack |
 | `_/upscale-models` | `upscale-dat2` | Tiled 4× image upscaling that keeps RGBA |
