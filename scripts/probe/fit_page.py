@@ -4,9 +4,11 @@ from fit_lib import *
 
 class Page:
     """The chat box, open in Focus in a real browser."""
-    def __init__(s, pw, p):
+    def __init__(s, pw, p, profile=None):
+        """`profile`: a folder on the disk, as a person's browser has one."""
         s.p, s.bad, s.shots = p, [], 0
-        s.b = pw.chromium.launch(**CHROME); s.page = page = s.b.new_page(viewport=dict(width=1400, height=1000))
+        if profile: s.b = pw.chromium.launch_persistent_context(str(profile), viewport=dict(width=1400, height=1000), **CHROME); s.page = page = s.b.pages[0]
+        else: s.b = pw.chromium.launch(**CHROME); s.page = page = s.b.new_page(viewport=dict(width=1400, height=1000))
         note = lambda kind, what: s.bad.append((kind, what[:400]))
         page.on("console", lambda m: m.type == "error" and note("console", f"{m.text} {(m.location or {}).get('url', '')}"))
         page.on("pageerror", lambda e: note("page", str(e))); page.on("response", lambda r: r.status >= 500 and note("5xx", f"{r.status} {r.request.method} {r.url}"))
@@ -152,9 +154,10 @@ def picture():
     return base64.b64encode(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 160, 120, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"".join(map(row, range(120))))) + chunk(b"IEND", b"")).decode()
 PICTURE = picture(); MUCH = f"{ASK} Here is much more of the log. " + (LOG * 20).strip()
 
-for plain in (True, False):
-    p = Project(h, "plain" if plain else "encrypted", plain)
-    if plain: installed(p)
-    chatted(p)
-    with sync_playwright() as pw: talk(pw, p)
-finish()
+if __name__ == "__main__":
+    for plain in (True, False):
+        p = Project(h, "plain" if plain else "encrypted", plain)
+        if plain: installed(p)
+        chatted(p)
+        with sync_playwright() as pw: talk(pw, p)
+    finish()
