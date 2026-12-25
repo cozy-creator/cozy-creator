@@ -4490,7 +4490,7 @@ mod model_need_tests {
         let runs = local_package(dir.path(), "_/minimax-h3");
         let chosen = stored::ModelChoice { source: format!("{origin}/toy.gguf?token=secret"), ..local_choice("text_encoder", "", &[]) };
         let refused = || prepare(&runs, asked_of("generate", json!({}), &with_encoder(chosen.clone()), (true, ""))).map_err(|refused| (refused.code, refused.message)).unwrap_err();
-        let says = format!("{origin}/toy.gguf can't run: its model is stored as Q3_K, which this version of Cozy can't compute with. Take the model in another precision; of GGUF files, Q8_0, Q6_K, Q5_K and Q4_K run");
+        let says = format!("{origin}/toy.gguf can't run: its model is stored as Q3_K, which this version of Cozy can't compute with. Take the model in another precision; of GGUF files, Q8_0, Q6_K, Q5_K, Q4_K, Q4_0 and Q4_1 run");
         let made = || runs.publisher.store().refs().unwrap().iter().filter(|model| model.name.starts_with("local/source-")).count();
         assert_eq!(refused(), ("model_encoding_unsupported", says.clone()));
         assert_eq!(made(), 0);
