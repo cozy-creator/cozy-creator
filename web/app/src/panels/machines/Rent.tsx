@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Fragment, useEffect, useRef, useState } from "react"
-import { Link, useNavigate, useSearchParams } from "react-router-dom"
+import { Link, useNavigate } from "react-router-dom"
 import { rentalSkusQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useReloadHold } from "../../app/reload"
@@ -12,6 +12,7 @@ import { useSignal } from "../../ui/signal"
 import { Failure, Section } from "../common"
 import { usd } from "../format"
 import { dismiss, isHubUnavailable, order, place, quote, type RefusalKind } from "./order"
+import { counted, GpuCount } from "./quote"
 import { stableName } from "./words"
 
 function refusalActionLabel(reason: RefusalKind): string {
@@ -46,31 +47,19 @@ function saveKey(key: string) {
 }
 
 /** Its price is what we charge for its GPUs an hour. Nothing about its disk or traffic is a renter's. */
-function Sku({ sku, disabled, chosen, onPick }: { sku: RentalSku; disabled: boolean; chosen?: number; onPick: (sku: RentalSku, gpus: number) => void }) {
-  const [gpus, setGpus] = useState(chosen ?? sku.widths[0]?.accelerator_count ?? 1)
-  const row = useRef<HTMLLIElement>(null)
-  useEffect(() => {
-    if (chosen !== undefined) row.current?.scrollIntoView({ block: "nearest" })
-  }, [chosen])
+function Sku({ sku, disabled, onPick }: { sku: RentalSku; disabled: boolean; onPick: (sku: RentalSku, gpus: number) => void }) {
+  const [gpus, setGpus] = useState(sku.widths[0]?.accelerator_count ?? 1)
   const width = sku.widths.find((candidate) => candidate.accelerator_count === gpus) ?? sku.widths[0]
   if (!width) return null
   const cpu = !sku.vram_gb
   return (
-    <li ref={row} className={`sku ${chosen !== undefined ? "chosen" : ""}`} aria-current={chosen !== undefined || undefined}>
+    <li className="sku">
       <b>{sku.name}</b>
       <small>
         {cpu ? `${width.vcpu_count ?? "?"} vCPU, no GPU` : `${sku.accelerator_model} · ${sku.vram_gb}GB`}
       </small>
       <span className="sp" />
-      {sku.widths.length > 1 && (
-        <select className="field" aria-label={`GPUs for ${sku.name}`} value={gpus} onChange={(event) => setGpus(Number(event.target.value))}>
-          {sku.widths.map((choice) => (
-            <option key={choice.accelerator_count} value={choice.accelerator_count}>
-              {choice.accelerator_count}×
-            </option>
-          ))}
-        </select>
-      )}
+      <GpuCount sku={sku} gpus={gpus} onChange={setGpus} />
       <span className="price">{usd(width.price_usd_micros_per_hour)}/h</span>
       <button type="button" className="tb" disabled={disabled} onClick={() => onPick(sku, gpus)}>
         Rent
@@ -181,21 +170,11 @@ export function Rent({ signedIn }: { signedIn: boolean }) {
   const asking = now.state === "placing" || now.state === "uncertain" || now.state === "quoting"
   const key = sshKey.trim()
   const badKey = key.includes("PRIVATE KEY") || /[\r\n]/.test(key)
-  // A render asked for this one: it's chosen, and signed in its price is asked, which rents nothing.
-  const [search] = useSearchParams()
-  const wanted = search.get("rent")
-  const wantedGpus = Number(search.get("gpus")) || 1
-  const chosen = skus?.find((sku) => sku.name === wanted)
 
   const pick = (sku: RentalSku, gpus: number) => {
     saveKey(badKey ? "" : key)
-    // As the CLI: one GPU, or none on the CPU product, is what naming no count asks for.
-    void quote(client, { sku: sku.name, gpus: gpus > 1 ? gpus : undefined, ssh_key: key && !badKey ? key : undefined })
+    void quote(client, { sku: sku.name, gpus: counted(gpus), ssh_key: key && !badKey ? key : undefined })
   }
-  // biome-ignore lint/correctness/useExhaustiveDependencies: once for each one a render asks for
-  useEffect(() => {
-    if (chosen && signedIn && !asking) pick(chosen, wantedGpus)
-  }, [chosen?.name, wantedGpus, signedIn])
 
   if (!signedIn) {
     return (
@@ -227,7 +206,7 @@ export function Rent({ signedIn }: { signedIn: boolean }) {
       <ul className="rows">
         {skus?.map((sku) => (
           <Fragment key={sku.name}>
-            <Sku sku={sku} disabled={asking} chosen={sku === chosen ? wantedGpus : undefined} onPick={pick} />
+            <Sku sku={sku} disabled={asking} onPick={pick} />
             {now.state !== "idle" && now.order.sku === sku.name && (
               <li className="order-row">
                 <Order />

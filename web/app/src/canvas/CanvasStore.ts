@@ -21,7 +21,6 @@ import type {
   MainFile,
   NoGpu,
   NoRoom,
-  RentFor,
   Returned,
   Run,
   RunQuote,
@@ -280,7 +279,7 @@ export interface CanvasPorts {
   forget: (names: string[]) => void
   forgotten: (names: string[]) => void
   askMachine: () => void
-  rent: (pick?: RentFor | null) => void
+  rent: () => void
   showWaited: (machine: string, on: string) => void
   leaveHere: () => void
   openHere: (name: string) => void
@@ -3275,6 +3274,7 @@ export class CanvasStore {
                 takes: [take],
                 character_look: also.characterLook,
                 video_span: also.videoSpan,
+                gpus: also.gpus,
                 ...(also.agreed ? { agreed: also.agreed } : {}),
                 question: also.question,
                 returned: also.returned,
@@ -3295,10 +3295,10 @@ export class CanvasStore {
     })
   }
 
-  async renderQuote(name: string, on: string, also: Also = {}): Promise<RunQuote | null> {
+  async renderQuote(name: string, { on, gpus }: { on: string; gpus?: number }, also: Also = {}): Promise<RunQuote | null> {
     const rec = this.get(name)
     if (!rec || !this.projectId || !(await this.save(rec.localName))) throw new Error(`${name} isn't saved yet`)
-    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { character_look: also.characterLook, video_span: also.videoSpan, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
+    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { gpus, character_look: also.characterLook, video_span: also.videoSpan, question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
   }
 
   private seedNotifiedFailures(id: NodeId, asset?: Asset) {

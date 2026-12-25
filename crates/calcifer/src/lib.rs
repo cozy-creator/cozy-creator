@@ -2277,57 +2277,15 @@ impl Calcifer {
         live.clock = Some(clock);
     }
 
-    /// What its clock learns past this computer's runs (cl-921): with none like it on this machine or its GPU, another card's, scaled by
-    /// the Hub's per-SKU speeds; and how long its results take to come here once it ends, at its machine's export rate.
-    async fn fill_clock(&self, run: &RunRow, machine: &str) {
+    /// How long its results take to come here once it ends, at its machine's export rate, on its clock (cl-921).
+    fn time_results(&self, run: &RunRow, machine: &str) {
         if run.kind != ::api::calcifer::Kind::Call {
             return;
         }
-        let needs = lock(&self.live).get(&run.id).and_then(|live| live.clock.as_ref()).is_some_and(eta::Clock::needs_prior);
-        let card = match needs {
-            true => self.card_prior(run, machine).await,
-            false => None,
-        };
-        let result_ms = self.result_ms(run, machine);
-        let mut live = lock(&self.live);
-        let Some(clock) = live.get_mut(&run.id).and_then(|live| live.clock.as_mut()) else { return };
-        if let Some(prior) = card {
-            clock.prior_if_none(prior);
-        }
-        if let Some(ms) = result_ms {
+        let Some(ms) = self.result_ms(run, machine) else { return };
+        if let Some(clock) = lock(&self.live).get_mut(&run.id).and_then(|live| live.clock.as_mut()) {
             clock.result(ms);
         }
-    }
-
-    /// A run of `run`'s target on `machine` as runs like it took on the card they ran on most, each phase that card's Hub speed over this
-    /// one's (cl-897's speeds, cl-913's bar's third tier). None: the Hub has no speed for this card, or for any card it ran on.
-    async fn card_prior(&self, run: &RunRow, machine: &str) -> Option<eta::Prior> {
-        // Hub per-SKU speeds and uncapped histories on other cards do not apply to a VRAM-capped GPU (`cl-1452`).
-        if self.memory_limit_of(machine) > 0 {
-            return None;
-        }
-        let card = project::fit::card(&self.gpu_of(machine));
-        let machines = self.machines()?;
-        let hub = run.hub.as_ref()?.to_string();
-        let (path, release) = run.target.split_once('@')?;
-        let (package, function) = path.rsplit_once('/')?;
-        let speeds = tokio::time::timeout(toolbox::HUB_LATE, project::fit::speeds(&machines.hubs, &hub, package, release, function)).await.ok()?;
-        let to = *speeds.get(&card).filter(|speed| **speed > 0.0)?;
-        let input: serde_json::Map<String, serde_json::Value> =
-            run.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default();
-        let steps = input.get("steps").and_then(serde_json::Value::as_u64);
-        let history = self.history_for(&run.target, 0);
-        let mut cards: Vec<&str> = history.iter().map(|took| took.gpu.as_str()).filter(|gpu| !gpu.is_empty()).collect();
-        cards.sort_unstable();
-        cards.dedup();
-        (cards.into_iter())
-            .filter_map(|other| {
-                let speed = *speeds.get(&project::fit::card(other))?;
-                let prior = eta::Prior::of(&history, "", other, megapixels(&input))?;
-                Some((prior.runs, prior.with_steps(steps).scaled(speed / to)))
-            })
-            .max_by_key(|(runs, _)| *runs)
-            .map(|(_, prior)| prior)
     }
 
     /// How long a run of `target`'s results take to come here from `machine`: the newest like runs' results' bytes (their median) at
@@ -2403,7 +2361,7 @@ impl Calcifer {
 
     /// What a run of `target` of `size` takes on one GPU of `gpu` (as its driver or a Hub names it), by what's known here without asking
     /// anyone: this computer's runs of it on that card, scaled to `size` as a machine's own are (`api::estimate::time`), else its
-    /// release's benchmarks (cl-1024: of that card, else another's scaled by the Hub's speeds); and what that stands on. None: nothing.
+    /// release's benchmarks (cl-1024: of that card, else another's scaled to it); and what that stands on. None: nothing.
     pub(crate) fn typical_ms(&self, target: &str, gpu: &str, size: &v1::JobSize) -> Option<(f64, v1::Basis)> {
         let references = self.machines().map(|machines| crate::placement::references(&machines.hubs, &[target.to_owned()])).unwrap_or_default();
         let shape = references.shape(target, gpu, Default::default(), vec![]);
@@ -3217,17 +3175,9 @@ impl Calcifer {
             None => link.events(&sent, 0).await?,
         };
         self.clock(run, machine);
-        // What the Hub says of other cards comes while it's followed, never ahead of its events; so does its bar (`slow`).
-        // Cancel `fill_clock` / `set_bar` immediately once `follow` ends so slow Hub calls never stall settlement.
-        let enrich = async {
-            let _ = tokio::join!(self.fill_clock(run, machine), self.set_bar(run, machine));
-            std::future::pending::<()>().await;
-        };
-        tokio::select! {
-            biased;
-            followed = self.follow(run, machine, stream, link, wake, canceled, state_now) => followed,
-            () = enrich => unreachable!(),
-        }
+        self.time_results(run, machine);
+        self.set_bar(run, machine);
+        self.follow(run, machine, stream, link, wake, canceled, state_now).await
     }
 
     /// Sends `run`, and every other run of its batch its machine hasn't accepted (`Store::batched`), under the machine's send lock

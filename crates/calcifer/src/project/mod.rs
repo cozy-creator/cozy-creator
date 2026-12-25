@@ -117,7 +117,6 @@ use crate::{
     api::{Api, Refusal, parse},
     placement::{self, Offer},
     plan,
-    rentals::Placing,
 };
 use folder::{Ask, Coming, Failed, Files, Folder, Lock, Pending, Take, Target, Tried, Version};
 use format::{ALL, Doc, Standing, State as Stand, Tool};
@@ -3310,28 +3309,28 @@ async fn runs(
     Ok((StatusCode::ACCEPTED, Json(render(&api, &id, asked).await?)))
 }
 
-/// `POST /v1/projects/{id}/render-quotes` (cl-1066): what a render of `Runs` on `new[:sku]` would rent, one rental for every job it would
-/// send, and its price, as `cozy run --on new`'s is quoted; `null` for one that sends nothing to a machine. Nothing is rented, kept or sent.
+/// `POST /v1/projects/{id}/render-quotes` (cl-1066): what a render of `Runs` on `new:<sku>` would rent, one rental for every job it would
+/// send, and its price, as `cozy run --on new:<sku>`'s is quoted; `null` for one that sends nothing to a machine. Nothing is rented, kept or sent.
 async fn render_quotes(
     State(api): State<Arc<Api>>,
     Path(id): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<Option<RunQuote>>, Refusal> {
     let asked: Runs = parse(&body?)?;
+    let gpus = asked.gpus;
     let plan = planned(&api, &id, asked, &Terms::default()).await?;
     let [On::New(sku)] = plan.ask.target.on.as_slice() else { return Ok(Json(None)) };
-    let jobs = plan.jobs(&api).await.map_err(Refusal)?;
-    if jobs.is_empty() {
+    if !plan.needs_machine(&api).await.map_err(Refusal)? {
         return Ok(Json(None));
     }
     let hub = &plan.ask.target.hub;
     api.machines.hubs.client(hub).map_err(Refusal)?;
-    Ok(Json(Some(api.machines.rental_quote(hub, sku.as_deref(), &jobs).await.map_err(Refusal)?)))
+    Ok(Json(Some(api.machines.rental_quote(hub, sku, gpus).await.map_err(Refusal)?)))
 }
 
 /// `asked` of project `id`: what `POST /v1/projects/{id}/runs` and a retry of a box's run (`retry`, cl-1085) add to its walk. On
-/// `new[:sku]` at the price its asker agreed (`render_quotes`), the one rental for all it sends is kept with its ask as its quote placed
-/// it, and its walk orders it once the ask is committed (cl-1066): nothing is bought for a render that never begins.
+/// `new:<sku>` at the price its asker agreed (`render_quotes`), the one rental for all it sends is kept with its ask, and its walk
+/// orders it once the ask is committed (cl-1066): nothing is bought for a render that never begins.
 async fn render(api: &Arc<Api>, id: &str, asked: Runs) -> Result<Asked, Refusal> {
     render_scoped(api, id, asked, Terms::default()).await
 }
@@ -3353,11 +3352,10 @@ struct Terms<'a> {
 
 async fn render_scoped(api: &Arc<Api>, id: &str, asked: Runs, how: Terms<'_>) -> Result<Asked, Refusal> {
     Box::pin(async move {
-        let (agreed, names) = (asked.agreed, asked.names.join(" "));
+        let (agreed, gpus, names) = (asked.agreed, asked.gpus, asked.names.join(" "));
         let mut plan = planned(api, id, asked, &how).await?;
         if let [On::New(sku)] = plan.ask.target.on.clone().as_slice() {
-            let jobs = plan.jobs(api).await.map_err(Refusal)?;
-            if jobs.is_empty() {
+            if !plan.needs_machine(api).await.map_err(Refusal)? {
                 // What sends nothing to a machine rents nothing, and is asked of no machine that could.
                 plan.goes(vec![On::Machine("local".into())]);
             } else {
@@ -3365,9 +3363,10 @@ async fn render_scoped(api: &Arc<Api>, id: &str, asked: Runs, how: Terms<'_>) ->
                     let said = "A render that rents a machine needs the price you agreed to.";
                     return Err(Refusal(Error::new(Kind::Usage, "quote_unagreed", said).next(format!("cozy render {names} --on {}", On::New(sku.clone())))));
                 };
-                let order = api.machines.render_order(&plan.ask.target.hub, sku.as_deref(), &jobs, agreed).await.map_err(Refusal)?;
+                let order = api.machines.render_order(&plan.ask.target.hub, sku, gpus, agreed).await;
                 let card = order.sku.replace(['-', '_'], " ").to_uppercase();
-                let message = format!("Renting {card} for this render: it renders there once it's up.");
+                let count = order.gpus.filter(|gpus| *gpus > 1).map(|gpus| format!("{gpus}× ")).unwrap_or_default();
+                let message = format!("Renting {count}{card} for this render: it renders there once it's up.");
                 plan.lines.push(Said { level: NoteLevel::Info, message, names: vec![] });
                 plan.ask.order = Some(order);
             }
@@ -3399,51 +3398,28 @@ struct Plan {
 }
 
 impl Plan {
-    /// What it sends to a machine, as its walk would plan it now (`Graph::add`, beside what the project's renders have going): each job
-    /// as a rental is placed for it, once each (cl-1066). What Calcifer makes itself (a cut) needs none.
-    async fn jobs(&self, api: &Arc<Api>) -> Result<Vec<Placing>, Error> {
+    /// Whether it sends anything to a machine, as its walk would plan it now (`Graph::add`, beside what the project's renders have
+    /// going): what Calcifer makes itself (a cut) needs none. Refused when this build can't run something it sends.
+    async fn needs_machine(&self, api: &Arc<Api>) -> Result<bool, Error> {
         let mut graph = self.project.walker.lock().expect("walker lock").graph.clone();
         let mut reading = AskedText::new(self.doc.clone());
         let made = graph.add(&self.ask.id, &mut Now { reading: &mut reading, lock: &self.lock }, &asked_of(&self.ask));
+        let withs: BTreeSet<String> = (made.into_iter().map(|id| &graph.jobs[id]))
+            .filter(|job| !matches!(job.kind, JobKind::Free))
+            .map(|job| self.doc.target(job.node))
+            .collect();
         let host = Host::new(api);
-        let mut jobs = vec![];
-        for job in made.into_iter().map(|id| &graph.jobs[id]).filter(|job| !matches!(job.kind, JobKind::Free)) {
-            let with = self.doc.target(job.node);
-            if api::calcifer::tool::is_auto(&with) {
-                if let Some(placing) = auto_placing(&host, &self.ask.target.hub, &self.doc.assets[job.node].kind, &self.project.folder.dir).await
-                    && !jobs.contains(&placing)
-                {
-                    jobs.push(placing);
-                }
-                continue;
-            }
-            if let Some(placing) = host.placing(&self.ask.target.hub, &with, &self.project.folder.dir).await?
-                && !jobs.contains(&placing)
-            {
-                jobs.push(placing);
-            }
+        let mut needs = false;
+        for with in withs {
+            needs |= api::calcifer::tool::is_auto(&with) || host.needs_machine(&self.ask.target.hub, &with, &self.project.folder.dir).await?;
         }
-        Ok(jobs)
+        Ok(needs)
     }
 
     /// It goes `on` these machines.
     fn goes(&mut self, on: Vec<On>) {
         self.ask.takes.iter_mut().for_each(|take| take.target.on.clone_from(&on));
         self.ask.target.on = on;
-    }
-}
-
-/// Representative placement for a `cozy/auto` box during `render-quotes` / `--on new`
-/// (before Qwen4-35B chooses the concrete tool at render time).
-async fn auto_placing(host: &Host, hub: &str, kind: &str, folder: &FsPath) -> Option<Placing> {
-    let default_target = match kind {
-        "video" => "minimax-h3/generate",
-        "audio" => return Some(Placing::default()),
-        _ => "flux.3-klein/image",
-    };
-    match host.placing(hub, default_target, folder).await {
-        Ok(Some(placing)) => Some(placing),
-        _ => Some(Placing::default()),
     }
 }
 
@@ -3536,6 +3512,7 @@ fn build_auto_effective_fields(
 async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Result<Plan, Refusal> {
     let (api, id) = (api.clone(), id.to_owned());
     api::calcifer::machine_set(&asked.on).map_err(Refusal)?;
+    crate::runs::validate_provisioning_gpus(asked.on.first().unwrap_or(&On::Any), asked.gpus, false).map_err(Refusal)?;
     format::rewriter_choice(asked.rewriter.as_deref().map(Value::from).as_ref()).map_err(Refusal)?;
     if asked.approve && asked.n > 1 {
         let said = format!("--approve approves one new version, but -n {} makes {}.", asked.n, asked.n);
@@ -3899,7 +3876,7 @@ async fn retry(
         if video_span.is_some() {
             return Err(Refusal(Error::new(Kind::Validation, "video_span", "Review the current timeline and render the interval again. The saved span may have moved.")));
         }
-        let asked = Runs { character_look, video_span: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
+        let asked = Runs { character_look, video_span: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds: vec![], takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -5002,7 +4979,7 @@ impl Walk {
         on
     }
 
-    /// The machine render `ask` on `new[:sku]` goes to (cl-1066): its one rental, ordered under the ask's key as its first job is sent and
+    /// The machine render `ask` on `new:<sku>` goes to (cl-1066): its one rental, ordered under the ask's key as its first job is sent and
     /// waited on (a slow Hub reads as ordering), the ask and its takes moved there once its Hub takes it. The order is the ask's: once the
     /// ask has ended it buys nothing more, and a cancel that leaves it nothing to make stops it (`stop_jobs`). None: `take` was canceled
     /// meanwhile, so nothing is sent. An ask on `new` with no price agreed rents nothing.
@@ -6014,15 +5991,14 @@ impl Walk {
     }
 
     /// Of `on`, where job `job` goes, as the last plan placed it (`pick`).
-    #[allow(clippy::too_many_arguments)]
-    async fn chosen(&self, job: &str, on: &[On], hub: &str, package: &Package, renderer: &Renderer, asset_name: &str, made: &Map<String, Value>) -> Result<(On, Option<Offer>), Error> {
+    async fn chosen(&self, job: &str, on: &[On], package: &Package, renderer: &Renderer, asset_name: &str) -> Result<(On, Option<Offer>), Error> {
         let (placed, quotable) = {
             let walker = self.project.walker.lock().expect("walker lock");
             (walker.placed.get(job).cloned(), walker.quotables.get(job).cloned())
         };
         let planned = placed.as_ref().map(|placed| placed.soonest.clone()).filter(|offer| on.contains(&offer.machine));
         let offers: Vec<Offer> = placed.map(|placed| placed.offers).unwrap_or_default().into_iter().filter(|offer| on.contains(&offer.machine)).collect();
-        let (chosen, offer, said) = pick(&self.host.api(), on, &offers, planned.as_ref(), quotable.as_ref(), hub, Some(package), &renderer.function, made).await?;
+        let (chosen, offer, said) = pick(&self.host.api(), on, &offers, planned.as_ref(), quotable.as_ref(), Some(package), &renderer.function).await?;
         if let Some(message) = said {
             self.say(Told::Warning { message, name: Some(asset_name.to_owned()) });
         }
@@ -6974,7 +6950,7 @@ impl Walk {
                                         on: target.on.clone(),
                                         hub: target.hub.clone(),
                                         agreed: None,
-                                        rent_for_jobs: Vec::new(),
+                                        gpus: None,
                                         speculative: false,
                                         force: false,
                                         hard_fail: false,
@@ -7407,7 +7383,7 @@ impl Walk {
         }
         // Where it finishes soonest, as its machines quoted, which has its weights coming; a machine holding a file it reads, else.
         let job = pending.job_of(key).to_owned();
-        let (soonest, mut offer) = self.chosen(&job, &on, &hub, package, &renderer, &name, made).await.map_err(named)?;
+        let (soonest, mut offer) = self.chosen(&job, &on, package, &renderer, &name).await.map_err(named)?;
         let placed = match holder {
             Some(holder) if holder != soonest => {
                 let placed = self.project.walker.lock().expect("walker lock").placed.get(&job).cloned();
@@ -8431,33 +8407,30 @@ fn find(doc: &Doc, name: &str) -> Result<usize, Error> {
 }
 
 /// Of `on`, where a job goes (cl-816): the soonest finish its machines quoted (`offers`), a rental before this computer on a tie, and not
-/// this computer when it would run `function` poorly (`fit`) and no quote of its own runs says it ends it first (Paul, 11-05: a rented
-/// GPU is for using), nor when its GPU draws the screen, which a render makes lag (cl-897). With no quote that fits, the first of `on`
+/// this computer when it has no GPU for `function` (`fit`) and no quote of its own runs says it ends it first (Paul, 11-05: a rented GPU
+/// is for using), nor when its GPU draws the screen, which a render makes lag (cl-897). With no quote that fits, the first of `on`
 /// that can take it, else where a job naming none goes, as that quotes `job`, said (`placement::takes`).
-#[allow(clippy::too_many_arguments)]
-async fn pick(api: &Arc<Api>, on: &[On], offers: &[Offer], planned: Option<&Offer>, job: Option<&placement::Job>, hub: &str, package: Option<&Package>, function: &str, made: &Map<String, Value>) -> Result<(On, Option<Offer>, Option<String>), Error> {
+async fn pick(api: &Arc<Api>, on: &[On], offers: &[Offer], planned: Option<&Offer>, job: Option<&placement::Job>, package: Option<&Package>, function: &str) -> Result<(On, Option<Offer>, Option<String>), Error> {
     let now = now_ms();
     let Some(soonest) = planned.filter(|offer| offer.fits).or_else(|| placement::soonest(offers, now)) else {
         let (taken, said) = placement::takes(api, on, offers, job).await?;
         return Ok((taken, None, said));
     };
-    let chosen = well_placed(api, offers, soonest, hub, package, function, made, now);
+    let chosen = well_placed(api, offers, soonest, package, function, now);
     Ok((chosen.machine.clone(), Some(chosen), None))
 }
 
-/// `soonest` of `offers`, unless it's this computer and would run `function` poorly or draw the screen meanwhile (`pick`): then the
+/// `soonest` of `offers`, unless it's this computer and it has no GPU for `function` or draws the screen meanwhile (`pick`): then the
 /// soonest elsewhere, if any. Tiny fast jobs (<= 5 s compute, fitting comfortably in local VRAM) are exempt from `draws_screen` when
 /// every remote offer finishes > 15 s later.
-#[allow(clippy::too_many_arguments)]
-fn well_placed(api: &Arc<Api>, offers: &[Offer], soonest: &Offer, hub: &str, package: Option<&Package>, function: &str, made: &Map<String, Value>, now: i64) -> Offer {
+fn well_placed(api: &Arc<Api>, offers: &[Offer], soonest: &Offer, package: Option<&Package>, function: &str, now: i64) -> Offer {
     if !soonest.machine.is_local() {
         return soonest.clone();
     }
     let others: Vec<Offer> = offers.iter().filter(|offer| !offer.machine.is_local()).cloned().collect();
     let best_remote = placement::soonest(&others, now);
-    let poorly_for_vram = soonest.basis != v1::Basis::Measured
-        && package.is_some_and(|package| fit::poorly_now(api, hub, package, function, made));
-    match should_prefer_remote_over_local(soonest, best_remote, fit::draws_screen(api), poorly_for_vram) {
+    let no_gpu = soonest.basis != v1::Basis::Measured && package.is_some_and(|package| fit::no_gpu_for(api, package, function));
+    match should_prefer_remote_over_local(soonest, best_remote, fit::draws_screen(api), no_gpu) {
         true => best_remote.unwrap_or(soonest).clone(),
         false => soonest.clone(),
     }
@@ -8470,10 +8443,10 @@ fn should_prefer_remote_over_local(
     local: &Offer,
     best_remote: Option<&Offer>,
     draws_screen: bool,
-    poorly_for_vram: bool,
+    no_gpu: bool,
 ) -> bool {
     let Some(remote) = best_remote else { return false };
-    if poorly_for_vram {
+    if no_gpu {
         return true;
     }
     if !draws_screen {
@@ -8566,7 +8539,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
     let offers = offers.into_iter().next().unwrap_or_default();
     let now = now_ms();
     match placement::soonest(&offers, now) {
-        Some(soonest) => Ok(well_placed(api, &offers, soonest, &hub, read.as_ref(), function, &made, now)),
+        Some(soonest) => Ok(well_placed(api, &offers, soonest, read.as_ref(), function, now)),
         // None of its machines can run it (cl-1175, cl-1279): why, with the rental.
         None if !offers.is_empty() && offers.iter().all(Offer::unable) => Err(Unplaced::Waits(placement::unable(&offers).map(|held| placement::unable_line(held, "run")).unwrap_or_default())),
         None => {
@@ -8606,7 +8579,7 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package
         .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, gpu, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
-    let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), hub, Some(read), function, &made).await;
+    let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), Some(read), function).await;
     (chosen.map(|(chosen, _, fell_back)| (chosen, fell_back)), offers, said)
 }
 
@@ -8950,7 +8923,7 @@ mod audit_tests {
         assert!(should_prefer_remote_over_local(&local_tiny, Some(&remote_soon), true, false));
         // Long render on display-driving local still goes to remote.
         assert!(should_prefer_remote_over_local(&local_long, Some(&remote_busy), true, false));
-        // Heavy model (`poorly_for_vram`) ALWAYS prefers remote.
+        // With no GPU here, always elsewhere.
         assert!(should_prefer_remote_over_local(&local_tiny, Some(&remote_busy), false, true));
     }
 }

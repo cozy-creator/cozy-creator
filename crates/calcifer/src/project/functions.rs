@@ -362,6 +362,7 @@ pub(crate) struct Started {
 #[derive(Default)]
 pub(super) struct Goes {
     pub on: Vec<On>,
+    pub gpus: Option<u32>,
     pub agreed: Option<Agreed>,
     /// Answered as a render action is, with its own takes alone.
     pub receipt: bool,
@@ -425,7 +426,7 @@ impl Doing {
                 let jobs = ask.takes.iter().map(|take| (take.key.clone(), take.asset.clone())).collect();
                 (kept.came)(Came::Started(Started { ask: ask.id.clone(), jobs, said: said.clone() }))
             };
-            let runs = api::calcifer::project::Runs { agreed: goes.agreed, ..super::chat_work::runs(names, n, goes.on) };
+            let runs = api::calcifer::project::Runs { gpus: goes.gpus, agreed: goes.agreed, ..super::chat_work::runs(names, n, goes.on) };
             let how = Terms { receipt: goes.receipt, whole: true, with: Some(&with), says: kept.asked, ..Terms::default() };
             return render_scoped(api, &project.id, runs, how).await.map(drop).map_err(|Refusal(why)| why);
         }
