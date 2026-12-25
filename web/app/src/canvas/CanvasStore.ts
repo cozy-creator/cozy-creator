@@ -5051,7 +5051,7 @@ export class CanvasStore {
     const rest: string[] = []
     for (const name of merging) {
       const rec = this.get(name)
-      const file = rec?.asset && rec.asset.kind === kind && !rec.asset.timeline ? shownOf(rec) : undefined
+      const file = rec?.asset && rec.asset.kind === kind && !rec.asset.timeline && !rec.asset.fields?.character ? shownOf(rec) : undefined
       if (file && this.joinVersion(target, { ...file, path: file.path || "" }, file.sha256, name, edit)) merged.push(name)
       else rest.push(name)
     }
