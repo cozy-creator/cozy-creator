@@ -728,6 +728,8 @@ impl Calcifer {
             let _batch = batch(&gate).await.map_err(Failure::Again)?;
             // It waits on its project's turn and the store's commit: off the async workers, which answer the page.
             tokio::task::block_in_place(|| self.land(run, item, &staged, &dest, measured.as_ref()))?;
+            // What a copy cut off earlier left, when this one was linked.
+            remove(&suffixed(&dest, ".part"));
             remove(&suffixed(&dest, HELD));
             // A rename between two names of one file leaves both.
             remove(&suffixed(&dest, LINKED));

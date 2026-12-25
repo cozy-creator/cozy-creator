@@ -64,7 +64,7 @@ cookies, and nothing of Calcifer's is kept in the browser: a tab outlives a rest
 kernel's word for its socket's account (`other_user` otherwise). A passphrase or recovery secret leaves the CLI or the page only after
 `GET /v1/status`'s `os_user` names their own account (the page's: the one it opened on); otherwise `secret_other_account`, and nothing
 is sent. Calcifer runs with umask 077: what it makes is its
-account's alone.
+account's alone. A result linked from the engine's store has that file's mode (0444), in a project folder that's shut to others.
 
 ## Conventions
 
