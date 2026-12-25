@@ -1471,6 +1471,9 @@ pub struct LiveExecBackend {
     cost_tracker: RunCostTracker,
     /// Optional one-shot mid-run OOM injection for deterministic step-down verification.
     pub inject_oom_once_at_node: Option<NodeId>,
+    /// Plans that need more lack memory in the next so many tries, and nothing says how much.
+    #[cfg(test)]
+    pub(crate) inject_oom_above: Option<(u64, u32)>,
     /// Optional one-shot unplanned-allocation injection (negative control).
     pub inject_unplanned_alloc_at_node: Option<NodeId>,
     /// Compares a captured graph that followed its inputs with a new capture, node by node.
@@ -1552,6 +1555,8 @@ impl LiveExecBackend {
             allocations_at_ready: 0,
             cost_tracker: RunCostTracker::default(),
             inject_oom_once_at_node: None,
+            #[cfg(test)]
+            inject_oom_above: None,
             inject_unplanned_alloc_at_node: None,
             check_followed_graphs: false,
             inject_node_left_as_it_was: false,
@@ -9045,6 +9050,18 @@ impl ExecBackend for LiveExecBackend {
             return Err(err);
         }
         self.check_cuda_required("prepare")?;
+        #[cfg(test)]
+        if let Some((bytes, tries @ 1..)) = &mut self.inject_oom_above
+            && plan.peak_total_vram_bytes > *bytes
+        {
+            *tries -= 1;
+            return Err(ExecError::OutOfMemory {
+                location: "prepare".to_owned(),
+                requested_bytes: 1,
+                available_bytes: 0,
+                short: Shortage::of(Memory::Gpu, crate::ShortAt::Prepare),
+            });
+        }
         #[cfg(feature = "cuda")]
         self.keep_experts(graph.expert_weights());
         if plan.target != ExecTarget::CpuRef && !self.engine.is_cuda() {
