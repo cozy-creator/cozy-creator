@@ -31,7 +31,7 @@ class Home:
     def __init__(s, name, binary):
         s.dir = T / name; s.binary = binary
         for d in ("run", "cache", "config"): (s.dir / d).mkdir(parents=True, exist_ok=True)
-        s.port = random.randint(20000, 40000)
+        s.port = random.randint(20000, 32000)
     def env(s):
         e = {k: v for k, v in os.environ.items() if k != "COZY_HOME"}
         e.update(HOME=str(s.dir), XDG_RUNTIME_DIR=str(s.dir/"run"), XDG_CACHE_HOME=str(s.dir/"cache"), XDG_CONFIG_HOME=str(s.dir/"config"))
