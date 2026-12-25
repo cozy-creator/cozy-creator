@@ -9695,6 +9695,16 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn release_idle_tensors(&mut self, peak: u64, shortfall: u64, in_use: &BTreeSet<u64>) -> u64 {
+        // On a card without a limit of its own, what the driver took for graphs lowers it.
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_mut().filter(|state| state.captured_plans.len() > 0) {
+            retire_graphs(&self.engine, state, true);
+            self.stats.captured_graph_count = 0;
+            if let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal()) {
+                pool.refresh_device_ceiling();
+            }
+            return 1;
+        }
         if self.memory_limit().is_some_and(|limit| peak > limit) {
             return 0;
         }

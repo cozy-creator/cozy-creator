@@ -461,9 +461,10 @@ pub trait ExecBackend {
         self.drain_and_release_ephemeral();
     }
 
-    /// Moves the longest idle tensors, none of them `in_use`, to host memory until they cover
-    /// `shortfall` (0: not known, so at most the plan's `peak`); the bytes moved. A plan whose `peak`
-    /// is past the hard limit gains nothing by it, so then none move.
+    /// Drops the kept graphs, which a step down would drop too, and if there are none moves the
+    /// longest idle tensors, none of them `in_use`, to host memory until they cover `shortfall` (0: not
+    /// known, so at most the plan's `peak`). More than 0 if anything left, so that the same plan is
+    /// tried again. One whose `peak` is past the hard limit gains nothing by moving tensors.
     fn release_idle_tensors(&mut self, _peak: u64, _shortfall: u64, _in_use: &BTreeSet<u64>) -> u64 {
         0
     }
