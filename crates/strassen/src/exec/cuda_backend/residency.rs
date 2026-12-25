@@ -259,32 +259,6 @@ impl CapturedGraphCache {
             .is_some_and(|e| lease_live(e.lease))
     }
 
-    /// Return the bound `arena_va` of a live captured plan for `fingerprint`, if any.
-    #[cfg(feature = "cuda")]
-    pub(super) fn preferred_arena_va(
-        &self,
-        fingerprint: GraphFingerprint,
-        lease_live: impl Fn(GraphSlotLease) -> bool,
-    ) -> Option<u64> {
-        let entry = self.entries.get(&fingerprint)?;
-        lease_live(entry.lease).then_some(entry.arena_va)
-    }
-
-    /// Retire ONLY captured whole-plan graphs bound to `arena_va`.
-    #[cfg(feature = "cuda")]
-    pub(super) fn retire_arena_va(&mut self, arena_va: u64) -> Vec<GraphSlotLease> {
-        let mut retired = Vec::new();
-        self.entries.retain(|_, e| {
-            if e.arena_va == arena_va {
-                retired.push(e.lease);
-                false
-            } else {
-                true
-            }
-        });
-        retired
-    }
-
     /// The slot of the graph captured for this. Its [`Places`] may be others.
     pub(super) fn replayable_slot(
         &mut self,
