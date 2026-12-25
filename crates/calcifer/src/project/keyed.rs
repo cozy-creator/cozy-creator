@@ -22,7 +22,7 @@ use tracing::warn;
 use rusqlite::OptionalExtension as _;
 
 use crate::{
-    api::{Api, Refusal},
+    api::{Api, Refusal, Refused},
     store::Answer,
 };
 
@@ -162,7 +162,10 @@ async fn keyed(api: Arc<Api>, key: String, request: Request, next: Next) -> Resp
             match folder.keyed(&key) {
                 Err(error) => Refusal(error).into_response(),
                 Ok(Some(kept)) if kept.digest != digest => conflict(&key),
-                Ok(Some(kept)) => replay(kept.answer),
+                Ok(Some(kept)) => match folder.settled() {
+                    Ok(()) => replay(kept.answer),
+                    Err(error) => Refusal(error).into_response(),
+                },
                 Ok(None) => {
                     let request = Request::from_parts(parts, Body::from(bytes));
                     let claim = Claim { key: Some((key.clone(), digest.clone())), ..Claim::default() };
@@ -224,6 +227,10 @@ fn conflict(key: &str) -> Response {
 
 /// A project write's answer, kept on its key's row: when it succeeded, or when its effect committed under the key whatever it answered.
 async fn keep_here(folder: &super::Folder, key: &str, digest: String, response: Response) -> Response {
+    // Its effect may have committed, and only its flush failed: what its act said stands, and is answered once that is on the disk.
+    if response.extensions().get::<Refused>().is_some_and(|refused| refused.0 == super::folder::DISK_FAILED) {
+        return response;
+    }
     let recorded = match folder.keyed(key) {
         Ok(recorded) => recorded,
         Err(error) => return Refusal(error).into_response(),
