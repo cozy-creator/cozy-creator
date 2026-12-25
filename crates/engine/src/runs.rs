@@ -4650,7 +4650,6 @@ mod model_need_tests {
             ("_/qwen4", "ask"),
             ("_/qwen4", "caption"),
             ("_/qwen3.5", "ask"),
-            ("_/qwen3.6", "ask"),
         ] {
             assert_eq!(
                 effective_priority(RequestPriority::Interactive, pkg, ep, None),

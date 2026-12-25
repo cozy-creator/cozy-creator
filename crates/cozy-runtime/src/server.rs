@@ -16153,24 +16153,24 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     #[test]
     fn non_vmm_utility_families_cannot_demote_to_host_ram_and_evict_to_cold() {
         let reg = PluginRegistry::default_builtin();
-        for fam in ["bi-ref-net", "upscale-dat2", "face-identity"] {
-            let (_, caps) = resolve_construction_spec_and_caps(&reg, "", fam, None);
+        let caps_of = |fam: &str| {
+            let (spec, caps) = resolve_construction_spec_and_caps(&reg, "", fam, None);
+            // An unknown family gets defaults, which would pass most checks below.
+            assert!(spec.is_some(), "`{fam}` is not in the catalog");
+            caps
+        };
+        for fam in ["bi-ref-net", "upscale-dat2"] {
             assert!(
-                !caps.supports_host_ram_demotion,
+                !caps_of(fam).supports_host_ram_demotion,
                 "non-VMM utility family `{fam}` must evict to Cold instead of stranding HostRam"
             );
         }
-        for fam in ["flux2", "fibo-2", "krea2", "ideogram-4-6", "flux3-klein"] {
-            let (_, caps) = resolve_construction_spec_and_caps(&reg, "", fam, None);
-            assert!(caps.supports_host_ram_demotion);
+        for fam in ["flux3-klein", "qwen-image-2", "minimax-h3", "llm"] {
+            assert!(caps_of(fam).supports_host_ram_demotion, "{fam}");
         }
         // Declarative Metal backend capability check (replaces hardcoded Metal family allowlist).
-        for fam in ["flux2", "sdxl", "llm"] {
-            let (_, caps) = resolve_construction_spec_and_caps(&reg, "", fam, None);
-            assert!(caps.supports_backend(AcceleratorBackend::Metal));
-        }
-        let (_, qwen2_caps) = resolve_construction_spec_and_caps(&reg, "", "qwen-image-2", None);
-        assert!(!qwen2_caps.supports_backend(AcceleratorBackend::Metal));
+        assert!(caps_of("llm").supports_backend(AcceleratorBackend::Metal));
+        assert!(!caps_of("qwen-image-2").supports_backend(AcceleratorBackend::Metal));
     }
 
     #[test]
@@ -16368,9 +16368,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             ("minimax-h3-image", "generate"),
             ("flux3-klein", "generate"),
             ("qwen-image-2", "generate"),
-            ("ltx25", "generate"),
-            ("kandinsky-6", "generate"),
-            ("kandinsky-6", "upscale"),
         ] {
             let label = format!("{fam}/{ep}");
             let res = resolve_and_validate_invoke_devices(
