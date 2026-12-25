@@ -245,6 +245,7 @@ async fn keep_here(folder: &super::Folder, key: &str, digest: String, response: 
         };
     }
     let committed = recorded.is_some();
+    let said = recorded.and_then(|kept| kept.answer);
     if !response.status().is_success() && !committed {
         return response;
     }
@@ -255,6 +256,8 @@ async fn keep_here(folder: &super::Folder, key: &str, digest: String, response: 
     };
     let content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
     match bytes.len() <= MOST {
+        // Its act said just this: it's on its row already, and writing it again would flush the project a second time.
+        true if said.is_some_and(|(status, kind, body)| status == parts.status.as_u16() && kind == content_type && body[..] == bytes[..]) => {}
         true => {
             if let Err(e) = folder.keep_answer(key, &digest, parts.status.as_u16(), &content_type, &bytes) {
                 warn!("keeping what Idempotency-Key {key} answered: {}", e.message);

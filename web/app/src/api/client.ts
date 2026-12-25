@@ -802,15 +802,9 @@ export class Client {
     id: string,
     name: string,
     body: CropAssetRequest,
-    signal?: AbortSignal,
+    write: Write = {},
   ): Promise<CropAssetResponse> {
-    return this.write(
-      "POST",
-      `${project(id)}/assets/${encodeURIComponent(name)}/crop`,
-      body,
-      undefined,
-      { once: signal },
-    )
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/crop`, body, undefined, write)
   }
 
   /** The project's history, newest first. */

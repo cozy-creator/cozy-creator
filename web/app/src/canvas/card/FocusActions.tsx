@@ -9,6 +9,7 @@ export function FocusActions({
   view,
   name,
   canCrop,
+  savingCrop,
   cropping,
   editMode,
   onToggleCrop,
@@ -17,6 +18,7 @@ export function FocusActions({
   view: NodeRecord
   name: string
   canCrop?: boolean
+  savingCrop?: boolean
   cropping?: boolean
   editMode?: boolean
   onToggleCrop?: () => void
@@ -58,8 +60,11 @@ export function FocusActions({
                   : "Crop image"
           }
           aria-pressed={Boolean(cropping)}
+          disabled={savingCrop}
           title={
-            cropping
+            savingCrop
+              ? "Saving the crop…"
+              : cropping
               ? "Exit frame editor (Esc)"
               : editMode
                 ? "Crop, outpaint, or reposition original image"

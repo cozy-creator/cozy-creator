@@ -2,6 +2,7 @@ import type { Asset, ErrorBody, MainFile, Tool, VersionPrefix } from "../api/cal
 import { characterOf } from "./character/model"
 import { COLLAPSED_BODY_HEIGHT } from "./attach"
 import { isAutoTool, namesItsPackage, toolName } from "./autoRoute"
+import type { CropRect } from "./cropMath"
 import type { Box } from "./graph"
 import {
   draftsOf,
@@ -34,12 +35,21 @@ export function orbitOf(shown: { metadata?: Record<string, unknown> } | null | u
   return { degrees, direction: held.direction === "ccw" ? "ccw" : "cw", loops: held.loops !== false }
 }
 
+/** A crop on its way to being saved: what's inside `rect` of take `of`'s own file at `path`, drawn from the pixels the page has. The take
+ *  that carries it says `absent`, as it has no file of its own yet. */
+export interface Cut {
+  readonly of: number
+  readonly path: string
+  readonly rect: CropRect
+}
+
 /** The file a card shows, and where it came from. */
 export interface Shown extends MainFile {
   /** The version it is, when it's one. */
   number?: number
   /** The run that made it, for a file only its machine has. */
   run?: number
+  cut?: Cut
 }
 
 /** Whether a version prefix records a failed run rather than a landed output. */

@@ -172,13 +172,13 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
 
   // Drawn: only the take shown once its file is here; never another in its place (cl-942).
   const nearImage = isImage ? (shown ?? shownOf({ ...view, render: clearWatchOverlay(view.render) })) : null
-  const drawnImage = isImage && shown && !shown.absent ? shown : null
+  const drawnImage = isImage && shown && (!shown.absent || shown.cut) ? shown : null
   // A dropped picture shows its own bytes for as long as it shows that file.
   const ownPreviewUrl =
     preview && (!preview.sha256 || !nearImage || hexOf(nearImage.sha256) === preview.sha256) ? preview.url : undefined
   const field = shown?.field ?? placing?.media ?? asset?.kind
   const here = shown && !shown.absent ? shown : null
-  const isAbsentStored = Boolean(shown?.absent && arriving === undefined)
+  const isAbsentStored = Boolean(shown?.absent && !shown.cut && arriving === undefined)
 
   const source = sourceOf(view, shown)
   const making = asset?.standing === "making"

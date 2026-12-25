@@ -142,6 +142,7 @@ const MEDIA_RENDERERS: MediaRendererMap = {
       <BufferedImage
         sha256={state.drawn?.sha256 ?? null}
         originalPath={state.drawn?.path}
+        cut={state.drawn?.cut}
         neighborPaths={state.neighborPaths}
         neighbors={state.neighbors}
         onSize={ctx.setAspect}

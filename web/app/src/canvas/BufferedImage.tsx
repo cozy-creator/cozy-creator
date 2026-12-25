@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react"
 import { type Asking, asking } from "../api/thumbs"
 import { useConnection } from "../app/Connection"
 import { useCanvasStore } from "./context"
+import type { Cut } from "./shown"
 
 /** The take shown and at most four neighbours, each its own file, decoded. */
 const HELD = 5
@@ -11,6 +12,8 @@ interface Source {
   sha: string
   /** Its own file, project-relative; none, the thumbnail Calcifer keeps of it (cl-982). */
   path?: string
+  /** Only this much of it. */
+  cut?: Cut
 }
 
 interface Picture extends Source {
@@ -50,16 +53,24 @@ export interface BufferedImageProps {
   /** The shown take's own file, project-relative: what's drawn, never a copy of it. */
   originalPath?: string
   neighborPaths?: Record<string, string>
+  /** The shown picture is this cut of its file. */
+  cut?: Cut
   onSize(aspect: number, pixels: { width: number; height: number }): void
   onShown?(): void
 }
 
-const keyOf = (sha: string, path?: string) => JSON.stringify([sha, path ?? null])
+const keyOf = (sha: string, path?: string, cut?: Cut) => JSON.stringify([sha, path ?? null, ...(cut ? [cut.rect] : [])])
+
+/** `image` drawn whole, or so that only the cut's `rect` of it fills its place. */
+function cutTo(image: HTMLImageElement, cut?: Cut) {
+  const rect = cut?.rect
+  image.style.cssText = !rect ? "" : `position:absolute;max-width:none;object-fit:fill;width:${100 / rect.w}%;height:${100 / rect.h}%;left:${(-100 * rect.x) / rect.w}%;top:${(-100 * rect.y) / rect.h}%`
+}
 
 /** A picture in Focus (cl-1184; Paul, 11-17: "displaying full resolution right?"): its own file at its own pixels, never a thumbnail's
  *  copy (its frame draws them as they are past 1:1). Its thumbnail shows at once, until the file is decoded. Its neighbouring takes'
  *  files stay decoded, so a step to one swaps at once. */
-export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, onSize, onShown }: BufferedImageProps) {
+export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, cut, onSize, onShown }: BufferedImageProps) {
   const { client, bridge, privateViewEpoch, signedOut } = useConnection()
   const store = useCanvasStore()
   const project = store.projectId
@@ -72,10 +83,11 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
   const [shown, setShown] = useState(false)
   const sources = [...new Set([...(sha256 ? [sha256] : []), ...neighbors])].slice(0, HELD).map((sha): Source => {
     const path = sha === sha256 ? originalPath ?? neighborPaths?.[sha] : neighborPaths?.[sha]
-    return { key: keyOf(sha, path), sha, path }
+    const cutHere = sha === sha256 ? cut : undefined
+    return { key: keyOf(sha, path, cutHere), sha, path, cut: cutHere }
   })
   const selected = sha256 ? sources[0]?.key ?? "" : ""
-  const standIn: Source | null = sha256 && sources[0]?.path ? { key: keyOf(sha256), sha: sha256 } : null
+  const standIn: Source | null = sha256 && sources[0]?.path ? { key: keyOf(sha256, undefined, cut), sha: sha256, cut } : null
   const all = standIn ? [sources[0], standIn, ...sources.slice(1)] : sources
   const wanted = all.map((source) => source.key)
   const windowKey = JSON.stringify(wanted)
@@ -116,7 +128,9 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
     setFailed(false)
     setShown(true)
     const { naturalWidth: width, naturalHeight: height } = picture.image
-    if (width && height) callbacks.current.onSize(width / height, { width, height })
+    const { w, h } = picture.cut?.rect ?? { w: 1, h: 1 }
+    const size = { width: width * w, height: height * h }
+    if (width && height) callbacks.current.onSize(size.width / size.height, size)
     callbacks.current.onShown?.()
   }
 
@@ -215,7 +229,8 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
     const selected = buffer.pictures.get(buffer.selected)
     const standIn = buffer.pictures.get(buffer.standIn)
     if (selected?.ready) reveal(buffer, selected)
-    else if (standIn?.ready) reveal(buffer, standIn)
+    // A cut picture is its next file's own pixels: no thumbnail stands in for it meanwhile.
+    else if (standIn?.ready && (!buffer.displayed?.cut || standIn.cut)) reveal(buffer, standIn)
     if (selected && !selected.ready && selected.gone) {
       if (buffer.displayed?.sha !== selected.sha) hide(buffer)
       setFailed(true)
@@ -238,12 +253,25 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
         if (!held.ready && !held.running && !buffer.queue.includes(held)) buffer.queue.push(held)
         continue
       }
+      const source = buffer.sources.get(key)
+      if (!source) continue
+      if (key === buffer.standIn && buffer.pictures.get(buffer.selected)?.ready) continue
+      // The same file decoded here, only cut otherwise: its element is taken over, so it's drawn in this very frame.
+      const same = (key === buffer.selected || key === buffer.standIn)
+        && [...buffer.pictures.values()].find((picture) => picture.ready && picture.sha === source.sha && picture.path === source.path)
+      if (same) {
+        buffer.pictures.delete(same.key)
+        cutTo(same.image, source.cut)
+        const picture: Picture = { ...same, key, cut: source.cut }
+        buffer.pictures.set(key, picture)
+        reveal(buffer, picture)
+        continue
+      }
       const image = new Image()
       image.alt = ""
       image.draggable = false
       image.decoding = "async"
-      const source = buffer.sources.get(key)
-      if (!source) continue
+      cutTo(image, source.cut)
       const picture: Picture = { ...source, image, ready: false, dead: false, running: false, waiting: false, gone: false, tries: 0 }
       buffer.pictures.set(key, picture)
       buffer.queue.push(picture)

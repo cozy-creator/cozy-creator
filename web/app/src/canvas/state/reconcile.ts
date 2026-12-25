@@ -22,6 +22,7 @@ export interface ProjectSnapshot {
   readonly entityLinked: ReadonlyMap<string, Standing | "failed">
   readonly began: MutationSeq
   readonly wholeBegan: MutationSeq
+  readonly beganOf?: Readonly<Record<string, MutationSeq>>
 }
 
 export interface ReconcileResult {
@@ -212,7 +213,8 @@ export function reconcileSnapshot(
       present: Boolean(incoming),
       asset: incoming,
       prevAssetEtag: record.serverAsset?.etag ?? null,
-      snapshotSeq: snapshot.began,
+      // When this very row was read: a later read of others says nothing of an edit this one doesn't hold yet.
+      snapshotSeq: incoming ? (snapshot.beganOf?.[incoming.name] ?? snapshot.wholeBegan) : snapshot.began,
       wholeSnapshotSeq: snapshot.wholeBegan,
       oldNamePresent: record.overlay.kind === "renaming" && snapshot.presentNames.has(record.overlay.fromServerName),
       oldNameReusedByOther:
