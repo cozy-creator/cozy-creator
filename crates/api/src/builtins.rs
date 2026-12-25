@@ -180,6 +180,11 @@ const fn project_spec(spec: &'static ModelSpec) -> BuiltinPackage {
 }
 
 impl BuiltinPackage {
+    /// The family of its checkpoints as the Hub and their headers spell it (`flux-3-klein`).
+    pub fn checkpoint_family(&self) -> Option<&'static str> {
+        self.model_family.map(cozy_model_catalog::shared::canonical_tensorfs_family)
+    }
+
     /// Whether this build can run this specific built-in package natively.
     ///
     /// Matches the exact packages compiled and registered in `cozy-runtime`'s

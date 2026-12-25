@@ -2390,6 +2390,8 @@ pub struct Session<'r> {
     /// The target's values as they were before its last step and after each of its tokens.
     copies: BTreeMap<StateKey, Tensor<'r>>,
     pub(crate) diagnostic_draft_rounds: VecDeque<Vec<u32>>,
+    /// [`PROMPT_PIECE`].
+    piece: usize,
     pub(crate) recorded_buckets: HashMap<LmBucketKey, Arc<RecordedLmGraph>>,
     pub(crate) rng_branch: u64,
     _brand: Brand<'r>,
@@ -2416,6 +2418,7 @@ impl<'r> Session<'r> {
             state: ModelState::default(),
             copies: BTreeMap::new(),
             diagnostic_draft_rounds: VecDeque::new(),
+            piece: PROMPT_PIECE,
             recorded_buckets: HashMap::new(),
             rng_branch: 0,
             _brand: PhantomData,
@@ -2515,6 +2518,7 @@ impl<'r> Session<'r> {
             state: self.state.clone(),
             copies: BTreeMap::new(),
             diagnostic_draft_rounds: VecDeque::new(),
+            piece: self.piece,
             recorded_buckets: HashMap::new(),
             rng_branch: self.rng_branch,
             _brand: PhantomData,
@@ -4596,8 +4600,9 @@ pub(crate) fn config_json_digest(val: &serde_json::Value) -> [u8; 32] {
 
 #[inline]
 pub(crate) fn kv_bucket_capacity(needed: usize) -> usize {
-    const CELL_BUCKET: usize = 256;
-    needed.max(1).next_multiple_of(CELL_BUCKET)
+    // Every room is a plan of its own, and growing copies all rows: a long text grows in larger steps.
+    let step = if needed <= PROMPT_PIECE { 256 } else { 2048 };
+    needed.max(1).next_multiple_of(step)
 }
 
 fn import_i32_vec(
@@ -6250,6 +6255,11 @@ type Wrap<'w, 'r> = dyn Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r> + 'w;
 /// The longest step that is captured as a CUDA graph, and that may leave copies of its state.
 const SHORT_STEP: usize = 8;
 
+/// How many tokens of a prompt a step reads at most, but for a longer picture or video. What a step
+/// computes has a row for each of them, so any prompt takes the memory of one piece beside its state.
+/// A multiple of what a sparse attention pools, and of the steps its room grows in.
+const PROMPT_PIECE: usize = 4096;
+
 /// Tokens to read, and what to return for them.
 #[derive(Clone, Copy, Default)]
 struct Step<'a, 'r> {
@@ -6259,6 +6269,10 @@ struct Step<'a, 'r> {
     mrope_4d: bool,
     /// How many tokens were read before these.
     cursor: usize,
+    /// How many tokens to make room for, where more follow.
+    room: usize,
+    /// How many tokens the next step reads, where that is known.
+    next: Option<usize>,
     /// The rows to return logits for: the last one if empty.
     out_rows: &'a [i32],
     logits: bool,
@@ -6346,6 +6360,26 @@ fn ready_state<'r>(
     }
     host.record_llm_stat(if copied { LlmStatEvent::CowKvWrite } else { LlmStatEvent::InPlaceKvWrite });
     Ok(fresh)
+}
+
+/// The graph of a step that reads `rows` tokens of a prompt with room for `room` tokens, as a card runs it.
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(private_interfaces)]
+pub fn recorded_step(
+    host: &mut (dyn RequestHost + '_),
+    role: &str,
+    model: &'static Lm,
+    rows: usize,
+    room: usize,
+) -> AuthorResult<OpGraph> {
+    let step = Step {
+        ids: &vec![0; rows],
+        positions: &vec![0; rows],
+        out_rows: &[(rows - 1) as i32],
+        logits: true,
+        ..Step::default()
+    };
+    Ok(record_step(host, &mut Session::new(role, 0, 0), model, &step, room, true, false)?.graph.clone())
 }
 
 /// The graph of a step of this shape with room for `cap` tokens, recorded once. `direct` is for
@@ -6516,7 +6550,16 @@ fn record_step<'r>(
                 detail: format!("nothing to bind input {name:?} to"),
             })
     });
-    let bound = bound.collect::<AuthorResult<_>>()?;
+    let bound = bound.collect::<AuthorResult<Vec<_>>>()?;
+    let stays = |bound: &Bound| match *bound {
+        // A value that is replaced at every step has no place of its own to be read from.
+        Bound::Kept(i) => direct && kept[i].left != Left::Whole,
+        Bound::Copies(_) => true,
+        Bound::HostTable(_) | Bound::Window(_) => false,
+    };
+    let stay = graph.inputs[descs.len()..].iter().zip(&bound).filter(|(_, bound)| stays(bound));
+    let stay = stay.map(|(&input, _)| input).collect();
+    let graph = graph.with_in_place(stay);
     let graph = match expert_slots {
         Some(count) => graph.with_expert_slots(count)?,
         None => graph,
@@ -6558,7 +6601,8 @@ fn run_step<'r>(
     let last = [(n - 1) as i32];
     let out_rows = if step.out_rows.is_empty() { &last } else { step.out_rows };
     let step = &Step { out_rows, ..*step };
-    let cap = session.state_read_by(head)?.cap.max(kv_bucket_capacity(step.cursor + n));
+    let room = kv_bucket_capacity(step.room.max(step.cursor + n));
+    let cap = session.state_read_by(head)?.cap.max(room);
 
     // Kernels write in place only what is on the card.
     let on_card = |host: &mut (dyn RequestHost + '_), t: &Tensor<'r>| {
@@ -6686,16 +6730,14 @@ fn keep_step<'r>(
         inputs.extend(em.deepstack.values().map(|(h, _)| FastGraphInput::Device(*h)));
     }
     let mut looked_up = looked_up.iter();
-    for bound in &recorded.bound {
+    let named = &graph.inputs[inputs.len()..];
+    for (bound, input) in recorded.bound.iter().zip(named) {
         inputs.push(match *bound {
             Bound::Kept(i) => {
-                let k = &recorded.kept[i];
-                let handle = state.kept[&k.key].1.handle_id();
-                // A value that is replaced at every step has no place of its own to be read from.
-                if direct && k.left != Left::Whole {
-                    FastGraphInput::DeviceDirect(handle)
-                } else {
-                    FastGraphInput::Device(handle)
+                let handle = state.kept[&recorded.kept[i].key].1.handle_id();
+                match graph.in_place.contains(input) {
+                    true => FastGraphInput::DeviceDirect(handle),
+                    false => FastGraphInput::Device(handle),
                 }
             }
             Bound::Copies(i) => {
@@ -6724,7 +6766,7 @@ fn keep_step<'r>(
     }
     let (bytes, outs) = match replayed {
         Some(bytes) => (bytes, Vec::new()),
-        None => host.run_lm_graph(graph, &inputs, step.logits, n <= SHORT_STEP)?,
+        None => host.run_lm_graph(graph, &inputs, step.logits, n <= SHORT_STEP, step.next)?,
     };
     let mut outs = outs.into_iter().map(|rec| wrap(rec, None)).collect::<VecDeque<_>>();
     let hidden = if recorded.has_hidden { outs.pop_front() } else { None };
@@ -6759,6 +6801,20 @@ fn keep_step<'r>(
     host.maybe_inject_speculative_repair_fault("step_halfway")?;
     state.kept.extend(whole);
     Ok(StepOut { logits, argmax, hidden, undo: None })
+}
+
+/// Where the step that reads a prompt from `start` on ends, on the way to `end`: at the next multiple
+/// of `piece`, so that prompts of any length share their steps' shapes, and never inside a picture.
+fn piece_end(prompt: &Tokens, start: usize, end: usize, piece: usize) -> usize {
+    if end - start <= piece {
+        return end;
+    }
+    let cut = (start / piece + 1) * piece;
+    match prompt.media_spans().iter().find(|s| s.start < cut && cut < s.start + s.len) {
+        Some(picture) if picture.start > start => picture.start,
+        Some(picture) => picture.start + picture.len,
+        None => cut,
+    }
 }
 
 /// Reads the session's own text up to `end`, pictures included, and returns what `want` asks for.
@@ -6871,6 +6927,8 @@ fn head_reads<'r>(
             positions: &step.positions_of(skip..stay),
             mrope_4d: step.mrope_4d,
             cursor: step.cursor + skip,
+            room: step.room,
+            next: step.next,
             media: step.media,
             carry: Some(&carry),
             ..Step::default()
@@ -7638,16 +7696,31 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     if drafting {
                         host.maybe_inject_speculative_repair_fault("draft_rows_oom")?;
                     }
-                    let mut last = StepOut::default();
-                    for end in checkpoint_ends.iter().copied().chain([full_n]) {
+                    // Where each step ends, and how far its state needs room.
+                    let (mut steps, mut at) = (Vec::new(), cached_len);
+                    for room in checkpoint_ends.iter().copied().chain([full_n]) {
+                        while at < room {
+                            at = piece_end(&self.prompt, at, room, self.session.piece);
+                            steps.push((at, room));
+                        }
+                    }
+                    let mut next_logits = None;
+                    let mut steps = steps.into_iter().peekable();
+                    while let Some((end, room)) = steps.next() {
+                        let next = steps.peek().map(|&(next, _)| next - end);
+                        if host.is_cancelled() {
+                            return Err(AuthorError::Cancelled);
+                        }
                         // Without logits a model returns a text encoder's output, not the head's rows.
                         let want = Step {
+                            room,
+                            next,
                             logits: drafting || end == full_n,
                             hidden: drafting,
                             ..Step::default()
                         };
                         let mut undrafted = None;
-                        last = read_text(
+                        let read = read_text(
                             host,
                             self.session,
                             model,
@@ -7691,12 +7764,13 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             auto_controller = None;
                             self.session.state.head = None;
                         }
-                        if end < full_n {
+                        next_logits = read.logits;
+                        if end == room && end < full_n {
                             // Hold the boundary privately through suffix execution and validation.
                             staged_prefixes.push(self.session.shared_state());
                         }
                     }
-                    let next_logits = last.logits.ok_or_else(|| AuthorError::InvalidOp {
+                    let next_logits = next_logits.ok_or_else(|| AuthorError::InvalidOp {
                         op: "Request::generate".into(),
                         detail: "prefill produced no logits".into(),
                     })?;

@@ -455,6 +455,16 @@ fn child_choices(
     }).collect()
 }
 
+/// A native child in another package must not inherit an unrelated parent
+/// slot just because both export the same function and parameter names.
+fn external_choices(
+    models: &[stored::ModelChoice], package: &str, interface: &Value, function: &str,
+) -> Vec<stored::ModelChoice> {
+    let scope = format!("{package}/");
+    let targeted: Vec<_> = models.iter().filter(|c| c.parameter.starts_with(&scope)).cloned().collect();
+    child_choices(&targeted, package, interface, function)
+}
+
 /// The root's own go to `Publisher::grants` as sent. For a same-package child, bare choices
 /// belong to the root, except where native promotion explicitly maps a slot to that child.
 fn predicted_choices(
@@ -3029,6 +3039,23 @@ impl Runs {
             caller_pkg.clone()
         };
 
+        let compiled_caller = api::builtins::find(&caller_pkg)
+            .filter(|_| requested_pkg != caller_pkg);
+        if let Some(builtin) = compiled_caller {
+            let invocation = &parent_exec.invocation;
+            if installed_parent.generation != invocation.generation
+                || builtin.package != invocation.package
+                || builtin.application != invocation.module
+                || !crate::calls::declared_children(builtin, Some(&invocation.entrypoint))
+                    .contains(&(requested_pkg.as_str(), entrypoint))
+            {
+                return Err(refused("child_undeclared", format!(
+                    "{requested_pkg}/{entrypoint} is not a declared public child of {caller}/{}",
+                    invocation.entrypoint
+                )));
+            }
+        }
+
         // Enforce declared manifest `calls` allowlist/policy whenever the parent entrypoint
         // declares a `calls` array (explicit `"calls": []` permits 0 child calls; omit `"calls"`
         // for unrestricted actor-installed / built-in calls, `P2-1`).
@@ -3086,6 +3113,18 @@ impl Runs {
                 .as_deref()
                 .is_none_or(|rel| rel == installed_parent.release);
 
+        // An installation with the same name must not shadow a compiled dependency.
+        let installed = if same_package || compiled_caller.is_some() {
+            None
+        } else {
+            self.resolve_actor_installed_callee(
+                actor,
+                &requested_pkg,
+                entrypoint,
+                target.installation.as_deref(),
+                pinned_release.as_deref(),
+            )?
+        };
         let (installed_package, callee_interface, child_source, child_application) = if same_package {
             let view = self.callee_view(installed_parent, &target.application)?;
             (
@@ -3094,13 +3133,7 @@ impl Runs {
                 Source::Installation(context.installation.clone()),
                 target.application.clone(),
             )
-        } else if let Some(found) = self.resolve_actor_installed_callee(
-            actor,
-            &requested_pkg,
-            entrypoint,
-            target.installation.as_deref(),
-            pinned_release.as_deref(),
-        )? {
+        } else if let Some(found) = installed {
             let iface: Value = serde_json::from_slice(&found.interface).map_err(|_| {
                 refused(
                     "package_interface_invalid",
@@ -3127,7 +3160,7 @@ impl Runs {
             public_root(entry)?;
             let src = Source::Release {
                 package: builtin.package.to_owned(),
-                release: pinned_release.unwrap_or_default(),
+                release: if compiled_caller.is_some() { builtin.release.to_owned() } else { pinned_release.unwrap_or_default() },
                 digest: pinned_digest.unwrap_or_default(),
                 card: String::new(),
             };
@@ -3169,7 +3202,11 @@ impl Runs {
             entrypoint: entrypoint.into(),
             input,
             inputs,
-            models: child_choices(&context.models, &installed_package, &callee_interface, entrypoint),
+            models: if compiled_caller.is_some() {
+                external_choices(&context.models, &installed_package, &callee_interface, entrypoint)
+            } else {
+                child_choices(&context.models, &installed_package, &callee_interface, entrypoint)
+            },
             attention_kernel: context.attention_kernel,
             attention_capture: context.attention_capture,
             verify_plan: context.verify_plan,
@@ -4101,6 +4138,13 @@ mod model_need_tests {
         let predict = |models: &[stored::ModelChoice]| predicted_choices(&installation, "parent", "child", models).unwrap();
         assert!(predict(&models).is_empty());
         assert_eq!(child_choices(&models, "org/other", &interface, "child"), [choice("child.models.model", "external")]);
+        let mut inherited = models.clone();
+        inherited.push(choice("child.models.model", "same-slot-in-parent"));
+        assert_eq!(
+            external_choices(&inherited, "org/other", &interface, "child"),
+            [choice("child.models.model", "external")],
+        );
+        assert!(external_choices(&inherited, "org/else", &interface, "child").is_empty());
         models.push(choice("org/main/child.models.model", "override"));
         assert_eq!(predict(&models), [choice("child.models.model", "override")]);
     }
