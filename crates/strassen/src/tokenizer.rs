@@ -1024,35 +1024,37 @@ impl Tokenizer {
                 (TokenizerKind::ByteLevelBpe, norm, pre_tok, decoder, None)
             }
         } else {
-            let Some(words) = GgufWords::named(meta.pre.as_deref()) else {
+            let Some(words) = GgufWords::named(pre_str) else {
                 return Err(Error::Unsupported(format!(
                     "this GGUF's tokenizer is of a kind this version of Cozy doesn't know ({pre_str:?}), so the model would read \
                      a text wrongly. Take the model from the repository the GGUF was made from, which has its tokenizer.json"
                 )));
             };
-            // Each rule cuts what the one before it left. Unicode's composed form (NFC) is what the models' own tokenizer.json
-            // asks for; llama.cpp leaves it out.
-            let (cuts, composed, whole): (&[&str], bool, bool) = match words {
-                GgufWords::Default => (&[r"[\p{P}$+<=>^~|]+", GPT2_BYTE_LEVEL_REGEX, r"\p{N}+", "[0-9][0-9][0-9]"], false, false),
-                GgufWords::Gpt2 => (&[GPT2_BYTE_LEVEL_REGEX], false, false),
-                GgufWords::Llama3 => (&[LLAMA3_PRE_REGEX], false, true),
-                GgufWords::Qwen2 => (&[QWEN2_PRE_REGEX], true, false),
-                GgufWords::Qwen35 => (&[QWEN35_PRE_REGEX], true, false),
-                GgufWords::Qwen4 => (&[QWEN35_PRE_REGEX], false, true),
-                GgufWords::Tekken => (&[MISTRAL3_TEKKEN_PRE_REGEX], false, true),
+            // As the models' own tokenizer.json has it: the rule, whether a text is put into Unicode's composed form first
+            // (llama.cpp never does), and whether a word that is a token is taken whole.
+            let (pat, composed, whole) = match words {
+                GgufWords::Gpt2 => (GPT2_BYTE_LEVEL_REGEX, false, false),
+                GgufWords::Llama3 => (LLAMA3_PRE_REGEX, false, true),
+                GgufWords::Qwen2 => (QWEN2_PRE_REGEX, true, false),
+                GgufWords::Qwen35 => (QWEN35_PRE_REGEX, true, false),
+                GgufWords::Qwen4 => (QWEN35_PRE_REGEX, false, true),
+                GgufWords::Tekken => (MISTRAL3_TEKKEN_PRE_REGEX, false, true),
             };
             whole_words = whole;
+            let re = TokenizerRegex::compile(pat)?;
             let norm = composed.then_some(NormalizerStep::Nfc);
-            let mut steps = Vec::with_capacity(cuts.len() + 1);
-            for cut in cuts {
-                steps.push(PreTokenizerStep::Split {
-                    pattern: SplitPattern::Regex(TokenizerRegex::compile(cut)?),
+            let pre_tok = PreTokenizerStep::Sequence(vec![
+                PreTokenizerStep::Split {
+                    pattern: SplitPattern::Regex(re),
                     behavior: SplitBehavior::Isolated,
                     invert: false,
-                });
-            }
-            steps.push(PreTokenizerStep::ByteLevel { add_prefix_space: false, use_regex: false, gpt2_regex: None });
-            let pre_tok = PreTokenizerStep::Sequence(steps);
+                },
+                PreTokenizerStep::ByteLevel {
+                    add_prefix_space: false,
+                    use_regex: false,
+                    gpt2_regex: None,
+                },
+            ]);
             (
                 TokenizerKind::ByteLevelBpe,
                 norm,
@@ -4358,21 +4360,16 @@ mod tests {
         let bytes = build_gpt2_byte_tables().0;
         let spelled = |text: &str| text.bytes().map(|b| bytes[b as usize]).collect::<String>();
         let mut tokens: Vec<String> = bytes.iter().map(char::to_string).collect();
-        tokens.extend([spelled("加拿大"), spelled(" +")]);
-        let (canada, plus) = (256, 257);
+        tokens.push(spelled("加拿大"));
+        let canada = 256;
         let gguf = |pre: Option<&str>| Tokenizer::from_gguf_metadata(&GgufTokenizerMetadata {
-            model: "gpt2".into(), pre: pre.map(str::to_owned), tokens: tokens.clone(), merges: vec![format!("{} +", spelled(" "))],
-            ..GgufTokenizerMetadata::default()
+            model: "gpt2".into(), pre: pre.map(str::to_owned), tokens: tokens.clone(), ..GgufTokenizerMetadata::default()
         });
         for whole in ["qwen4", "llama-bpe", "tekken"] {
             assert_eq!(gguf(Some(whole)).unwrap().encode("加拿大"), [canada], "{whole}");
         }
         for merged in [Some("qwen2"), Some("qwen35"), Some("gpt-2"), Some("default"), None] {
             assert_eq!(gguf(merged).unwrap().encode("加拿大").len(), 9, "{merged:?}");
-        }
-        assert_eq!(gguf(Some("gpt-2")).unwrap().encode(" +"), [plus]);
-        for apart in [Some("default"), None] {
-            assert_eq!(gguf(apart).unwrap().encode(" +"), [32, 43], "{apart:?}");
         }
         let refused = gguf(Some("glm4")).unwrap_err().to_string();
         assert!(refused.contains("doesn't know (\"glm4\")"), "{refused}");

@@ -507,11 +507,24 @@ impl Meta {
         serde_json::to_vec(self).expect("the record serializes")
     }
 
-    /// Its tokenizer's kind, if this version doesn't know how one of it cuts a text.
-    pub(crate) fn unknown_tokenizer(&self) -> Option<&str> {
+    /// What to say of its own tokenizer, where no other is there: that this version doesn't know its kind, or that the file
+    /// doesn't say of which it is.
+    pub(crate) fn tokenizer_doubt(&self) -> Option<String> {
         let text = |key: &str| self.kv.iter().find(|(name, ..)| name == key).and_then(|(.., value)| value.as_str());
-        let kind = text("tokenizer.ggml.pre").filter(|kind| GgufWords::named(Some(kind)).is_none());
-        kind.filter(|_| text("tokenizer.ggml.model") == Some("gpt2"))
+        text("tokenizer.ggml.model").filter(|model| *model == "gpt2")?;
+        let kind = text("tokenizer.ggml.pre").unwrap_or_default();
+        let source = "take the model from the repository the file was made from, which has its tokenizer.json";
+        match GgufWords::named(kind) {
+            None => Some(format!(
+                "this version of Cozy doesn't know its kind of tokenizer ({kind:?}), so it can't run it as a language model. \
+                 To run it as one, {source}"
+            )),
+            Some(_) if matches!(kind, "" | "default") => Some(format!(
+                "the file doesn't say how its tokenizer cuts a text into words. As a language model it may answer worse than it \
+                 should. If it does, {source}"
+            )),
+            Some(_) => None,
+        }
     }
 
     /// With each tensor under the key it is stored by (`kept`: by its planned one), and no place for one whose bytes changed.

@@ -309,7 +309,6 @@ pub fn is_gguf_record(asset: &str) -> bool {
 /// By which rule a GGUF's own tokenizer cuts a text into words. The file only names it (`tokenizer.ggml.pre`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GgufWords {
-    Default,
     Gpt2,
     Llama3,
     Qwen2,
@@ -319,12 +318,12 @@ pub enum GgufWords {
 }
 
 impl GgufWords {
-    /// The rule llama.cpp takes for `name` (b13710, `src/llama-vocab.cpp`), where no name is its `default`. None: one this
-    /// version doesn't know, as llama.cpp refuses one that it doesn't.
-    pub fn named(name: Option<&str>) -> Option<Self> {
-        Some(match name.unwrap_or_default() {
-            "" | "default" => Self::Default,
-            "gpt-2" | "gpt2" => Self::Gpt2,
+    /// The rule llama.cpp takes for `name` (b13710, `src/llama-vocab.cpp`). None: one this version doesn't know, as llama.cpp
+    /// refuses one that it doesn't. Only for a file that names none, or `default`, it's another than llama.cpp's: GPT-2's is
+    /// nearer to what such a model was trained with (cr-593).
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "" | "default" | "gpt-2" | "gpt2" => Self::Gpt2,
             "llama-bpe" | "llama3" | "llama-v3" => Self::Llama3,
             "qwen2" | "deepseek-r1-qwen" => Self::Qwen2,
             "qwen35" => Self::Qwen35,

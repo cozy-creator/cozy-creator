@@ -1045,12 +1045,8 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
             filled.extend((!added.is_empty()).then_some((pin, added)));
         }
         let another = files.keys().any(|path| matches!(name(path), "tokenizer.json" | "merges.txt"));
-        if let Some(kind) = plan.meta.unknown_tokenizer().filter(|_| !another) {
-            progress(&format!(
-                "warning: this version of Cozy doesn't know the kind of tokenizer in {file:?} ({kind:?}), so it can't run the file \
-                 as a language model. To run it as one, take the model from the repository the file was made from, which has its \
-                 tokenizer.json"
-            ), 0, 0);
+        if let Some(doubt) = plan.meta.tokenizer_doubt().filter(|_| !another) {
+            progress(&format!("warning: {file}: {doubt}"), 0, 0);
         }
         records.push((component.clone(), record, plan.meta));
         ggufs_planned.push((p.file, component, plan.tensors));
@@ -1646,12 +1642,13 @@ mod tests {
             }, &mut Collected::default()).unwrap();
             let said = said.into_inner().unwrap();
             let at = |what: &str| said.iter().position(|line| line.contains(what));
-            (at("doesn't know the kind of tokenizer in \"model.gguf\" (\"glm4\")"), at("converting"))
+            [at("doesn't know its kind of tokenizer (\"glm4\")"), at("doesn't say how its tokenizer cuts a text"), at("converting")]
         };
-        let (warned, converting) = said("unknown", "glm4", &[]);
-        assert!(warned.is_some() && warned < converting, "{warned:?} {converting:?}");
-        assert_eq!(said("its-own", "glm4", &["tokenizer.json"]).0, None);
-        assert_eq!(said("known", "qwen2", &[]).0, None);
+        let [unknown, unsaid, converting] = said("unknown", "glm4", &[]);
+        assert!(unknown.is_some() && unknown < converting && unsaid.is_none(), "{unknown:?} {converting:?}");
+        assert!(matches!(said("unsaid", "default", &[]), [None, Some(_), _]));
+        assert!(matches!(said("its-own", "glm4", &["tokenizer.json"]), [None, None, _]));
+        assert!(matches!(said("known", "qwen2", &[]), [None, None, _]));
     }
 
     /// The file is 15 GB, and its server gives no more than the first MiB.
