@@ -99,8 +99,7 @@ impl Default for Lists {
 }
 
 impl Lists {
-    /// A list item's request in the journal: only this start of the machine can tell it by its digest, and none of these rows outlives it
-    /// (`Journal::forget_lists`).
+    /// A list item's digest in the journal. It is the same within one start: the next one erases these rows (`Journal::forget_lists`).
     pub(crate) fn digest(&self, request: &str) -> String {
         format!("sha256:{}", tensorfs::sha256::hex_digest(format!("{}\0{request}", self.salt).as_bytes()))
     }
@@ -257,7 +256,7 @@ pub(crate) fn admits_none() -> std::sync::MutexGuard<'static, ()> {
     lock(&ADMITTING)
 }
 
-/// Whether anything of list item `id`'s request is still in memory.
+/// Whether list item `id`'s request is held here.
 #[cfg(test)]
 pub(crate) fn remembers(id: &str) -> bool {
     lock(&PREDICTED).contains_key(id) || lock(&IDENTIFIED).contains_key(id)
@@ -336,7 +335,7 @@ pub(crate) fn put(
             crate::sealed_vault::within_optional_scope(vault_scope, || {
                 crate::private_io::within(private, || {
                     admit(&runs, actor, list, put, requests, ids, moved, admission);
-                    // One that lost its caller before its run was accepted was forgotten too early (`forget`).
+                    // `forget` may have taken the mark of one whose run wasn't accepted yet.
                     lock(&runs.service.engine.lists.connected).extend(marked);
                     unfollowed(&runs);
                 })
@@ -415,10 +414,13 @@ fn forget(runs: &Runs) {
     let mut named: Vec<String> = lock(&LISTED).values().flatten().cloned().collect();
     named.extend(lock(&HANDED).iter().flat_map(|handed| handed.dropped.clone()));
     let over: Vec<_> = lock(&runs.service.engine.lists.connected).iter().filter(|(id, _)| !named.contains(id)).map(|(id, of)| (id.clone(), of.clone())).collect();
+    let engine = &runs.service.engine;
+    let preparing = |actor, id: &str| engine.get_public(Some(&crate::runs::actor_id(actor)), id).is_ok_and(|run| engine.is_preparing(&run.id));
     for (id, (actor, vault_scope)) in over {
         let done = crate::sealed_vault::within_optional_scope(vault_scope, || match runs.live_ids(actor)?.contains(&id) {
-            // `ended` comes back for it.
+            // `ended` comes back for it, and for one whose thread still ends.
             true => runs.cancel(actor, &id).map(|_| false),
+            false if preparing(actor, &id) => Ok(false),
             false => runs.purge_artifacts(actor, &id).map(|()| true),
         });
         match done {

@@ -648,8 +648,14 @@ pub(crate) fn without_gpus(asked: Level) -> (Level, &'static str) {
     (Level::Installed, if asked > Level::Installed { UNBOUND } else { "" })
 }
 
-/// A caller's warm set, and the vault scope it was sent in: a locked project's goes (`Pool::forget_warm_sets`).
-type WarmSet = (Option<String>, Vec<Arc<Member>>);
+/// A caller's warm set.
+struct WarmSet {
+    /// The vault scope it is of: a locked project's goes (`Pool::forget_warm_sets`).
+    scope: Option<String>,
+    /// Sent since the machine started, not restored (`Pool::restore_members`).
+    sent: bool,
+    members: Vec<Arc<Member>>,
+}
 
 /// One member of a caller's warm set, as the pool keeps it.
 pub(crate) struct Member {
@@ -3008,13 +3014,25 @@ impl Pool {
         let mut sets = self.members.lock().unwrap();
         match members.is_empty() {
             true => drop(sets.remove(actor)),
-            false => drop(sets.insert(actor.into(), (crate::sealed_vault::current_scope(), members))),
+            false => drop(sets.insert(actor.into(), WarmSet { scope: crate::sealed_vault::current_scope(), sent: true, members })),
         }
+    }
+    /// `actor`'s warm set as the current scope kept it. Another scope's stays if it was sent since the start or is a project's. Whether
+    /// this one is in place.
+    pub(crate) fn restore_members(&self, actor: &str, members: Vec<Arc<Member>>) -> bool {
+        let scope = crate::sealed_vault::current_scope();
+        let mut sets = self.members.lock().unwrap();
+        let stays = |set: &WarmSet| set.scope != scope && (set.sent || set.scope.as_deref().is_some_and(crate::sealed_vault::is_project));
+        if members.is_empty() || sets.get(actor).is_some_and(stays) {
+            return members.is_empty();
+        }
+        sets.insert(actor.into(), WarmSet { scope, sent: false, members });
+        true
     }
     /// `actor`'s warm set without the members of removed `generations`.
     pub(crate) fn drop_members(&self, actor: &str, generations: &std::collections::BTreeSet<String>) {
         let mut sets = self.members.lock().unwrap();
-        let Some((_, members)) = sets.get_mut(actor) else { return };
+        let Some(WarmSet { members, .. }) = sets.get_mut(actor) else { return };
         members.retain(|member| !generations.contains(&member.held.record.identity));
         if members.is_empty() {
             sets.remove(actor);
@@ -3033,7 +3051,7 @@ impl Pool {
             .lock()
             .unwrap()
             .values()
-            .flat_map(|(_, members)| members)
+            .flat_map(|set| &set.members)
             .filter(|member| member.level >= Level::Host)
             .filter_map(|member| member.plan.as_ref().map(|plan| plan.construction.clone()))
             .collect();
@@ -3045,7 +3063,7 @@ impl Pool {
     /// A warm set keeps something in memory here (a member at `imported` or above that binds a
     /// model), so this computer's machine stays up for it instead of exiting idle.
     pub(crate) fn keeps_warm(&self) -> bool {
-        self.members.lock().unwrap().values().flat_map(|(_, members)| members).any(|member| member.level >= Level::Imported && member.plan.is_some())
+        self.members.lock().unwrap().values().flat_map(|set| &set.members).any(|member| member.level >= Level::Imported && member.plan.is_some())
     }
     /// The limit of each GPU of `lane` that drove a display at the pool's start, in its order:
     /// its total less what the display keeps free ([`DISPLAY_MARGIN`]); empty when none does (a
@@ -3415,7 +3433,7 @@ impl Pool {
     }
     fn warm_set(&self, actor: &str) -> Vec<Arc<Member>> {
         let sets = self.members.lock().unwrap();
-        sets.get(actor).map(|(_, members)| members.clone()).unwrap_or_default()
+        sets.get(actor).map(|set| set.members.clone()).unwrap_or_default()
     }
     fn holding(&self, member: &Member) -> Level {
         let executor = member.plan.as_ref().and_then(|plan| self.level(&plan.construction));
@@ -7171,11 +7189,11 @@ impl Pool {
         self.close_project_namespace(&scope.project_id)
     }
 
-    /// Project `id` is locked: a warm set of it goes; whether there was one. What that loaded stays until its memory is needed.
+    /// Project `id` is locked: a warm set of it goes; whether there was one. Its models stay loaded until their memory is needed.
     pub(crate) fn forget_warm_sets(&self, id: &str) -> bool {
         let mut sets = self.members.lock().unwrap();
         let before = sets.len();
-        sets.retain(|_, (project, _)| project.as_deref() != Some(id));
+        sets.retain(|_, set| set.scope.as_deref() != Some(id));
         sets.len() < before
     }
 
@@ -11577,8 +11595,46 @@ mod option_b_pool_tests {
         // An opening that a lock overtakes leaves it to the next one.
         runs.take_up_warm_set(&vault, OneGpu::PROJECT);
         assert_eq!(sets().0.len(), 0);
-        runs.open_scope(&vault, OneGpu::PROJECT, [0x77; 32], "u").unwrap();
+        let opens = |scope: &str| drop(runs.open_scope(&vault, scope, [0x77; 32], "u").unwrap());
+        opens(OneGpu::PROJECT);
         assert_eq!(sets().0[0].payload, Some(payload));
+
+        // The same caller's set of another project, or one sent since, stays as it's opened again. Its own comes back once that's gone.
+        let locks = |scope: &str| {
+            vault.let_go(|of, _| of == scope);
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while !vault.is_scope_locked(scope) {
+                assert!(Instant::now() < until, "{scope} isn't locked");
+                runs.lock_unused(&lifecycle);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let of = || pool.members.lock().unwrap().get("u").and_then(|set| set.scope.clone());
+        let another = || vec![Member::new(service.catalog.resolve(OneGpu::GENERATION).unwrap(), None, Level::Installed, None, None)];
+        let (project, ordinary) = ("project:beta", "scratch:55555555555555555555555555555555");
+        for (other, sent) in [(project, true), (project, false), (ordinary, true)] {
+            locks(OneGpu::PROJECT);
+            opens(other);
+            crate::sealed_vault::within_scope(other.into(), || match sent {
+                true => pool.set_members("u", another()),
+                false => assert!(pool.restore_members("u", another())),
+            });
+            opens(OneGpu::PROJECT);
+            assert_eq!(of().as_deref(), Some(other), "sent: {sent}");
+            match other == project {
+                true => locks(other),
+                false => pool.set_members("u", vec![]),
+            }
+            assert_eq!(of(), None);
+            locks(OneGpu::PROJECT);
+            opens(OneGpu::PROJECT);
+            assert_eq!(of().as_deref(), Some(OneGpu::PROJECT));
+        }
+        // An ordinary one that was itself restored makes way.
+        locks(OneGpu::PROJECT);
+        assert!(crate::sealed_vault::within_scope(ordinary.into(), || pool.restore_members("u", another())));
+        opens(OneGpu::PROJECT);
+        assert_eq!(of().as_deref(), Some(OneGpu::PROJECT));
     }
 
     /// cl-1564: a run's end waits for what the run was told before it, also when there's room for the end alone.

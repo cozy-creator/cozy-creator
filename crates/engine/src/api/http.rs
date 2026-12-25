@@ -2458,7 +2458,7 @@ mod tests {
         assert_eq!(asked(&mut app, &first).await, StatusCode::OK);
         assert!(locked().await);
 
-        // Opened over a connection with no stream: it's open as long as that lasts, also before its first request.
+        // Opened over a connection with no stream: it's open as long as that lasts.
         let opens = |over: &Arc<crate::sealed_vault::Openers>| {
             let body = serde_json::to_vec(&v1::VaultUnlockRequest { key_b64: STANDARD.encode(KEY) }).unwrap();
             let request = Request::post(format!("/v1/vault-scopes/{SCOPE}/unlock")).header(header::AUTHORIZATION, &first).extension(over.clone());
@@ -2544,7 +2544,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let worker = "worker-connected-items";
         let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x56; 32]).unwrap();
-        let actor = actor_id(VerifiedActor { public_key: key.verifying_key().actor_bytes(), owner: true, owns_machine: true });
+        let signer = VerifiedActor { public_key: key.verifying_key().actor_bytes(), owner: true, owns_machine: true };
+        let actor = actor_id(signer);
         let keys = crate::api::auth::Keys::fixed(vec![key.verifying_key()]);
         let (mut app, runs) = test_router(dir.path(), worker, keys, api::config::EncryptObjects::Ephemeral);
         let auth = machine_cap(&key, worker);
@@ -2613,7 +2614,7 @@ mod tests {
         let (first, second) = (follows().await, follows().await);
         lists(&[&connected, &kept]).await;
         states(["going", "going"]).await;
-        // Its record tells nothing of its request.
+        // Its record has the list's digest.
         let tensorfs = Some(v1::TensorFSOptions { endpoint: "https://hub.invalid".into(), ..Default::default() });
         let request = crate::runs::identity(v1::RunSpec { kind: v1::RunKind::Warm, tensorfs, ..connected.spec.clone() }).unwrap();
         assert_eq!(record(&ids[0]).unwrap().submission.unwrap().invocation_digest, runs.service.engine.lists.digest(&request));
@@ -2631,6 +2632,22 @@ mod tests {
         states(["going", "going"]).await;
         lists(&[&kept]).await;
         assert!(!crate::ahead::remembers(&ids[0]), "its list dropped it");
+        states(["gone", "going"]).await;
+        // One that is over goes once its thread has ended.
+        lists(&[&connected, &kept]).await;
+        states(["going", "going"]).await;
+        let engine = &runs.service.engine;
+        let number = record(&ids[0]).unwrap().id;
+        crate::sealed_vault::within_scope(SCOPE.into(), || runs.cancel(signer, &ids[0])).unwrap();
+        while crate::sealed_vault::within_scope(SCOPE.into(), || engine.is_preparing(&number)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let ending = crate::sealed_vault::within_scope(SCOPE.into(), || engine.stoppable(&number));
+        lists(&[&kept]).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        states(["over", "going"]).await;
+        drop(ending);
+        crate::ahead::ended(&runs, &ids[0]);
         states(["gone", "going"]).await;
         lists(&[]).await;
         states(["gone", "over"]).await;

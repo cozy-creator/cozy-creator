@@ -1528,6 +1528,62 @@ async fn a_machine_locks_a_project_once_this_computer_has_disconnected() {
     api.machines.close();
 }
 
+/// A list that didn't reach its machine goes there with the machine's next Status, an empty one too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_that_failed_is_sent_again() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let key_path = temp.path().join("lists-key.pem");
+    let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x5b; 32]).unwrap();
+    crate::machines::write_key(&key_path, &key).unwrap();
+    let there = tempfile::tempdir().unwrap();
+    let server = engine::in_process::SealedVaultWorkerServer::start(there.path(), vec![key.verifying_key()]).await.unwrap();
+    let row = rental("rental-lists", server.address(), &server, key_path);
+    api.calcifer.store().put_machine(&row).unwrap();
+    follow(&api, &row.name).await;
+
+    let lists = &api.machines.lists;
+    let guesses = |guesses: Vec<crate::prefetch::Guess>| lists.guess(&api.machines, "a project's folder", guesses);
+    let listed = async |count: usize| {
+        for _ in 0..500 {
+            if api.machines.frame(&row.name).unwrap().ahead.len() == count { return; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("it lists {:?}, not {count}", api.machines.frame(&row.name).unwrap().ahead);
+    };
+    guesses(vec![crate::prefetch::Guess {
+        project: std::sync::Weak::new(),
+        asset: "box".into(),
+        machine: row.name.clone(),
+        hub: "https://hub.invalid".into(),
+        item: api::machine::Predicted {
+            spec: api::machine::RunSpec {
+                source: Some(api::machine::Source::Release(api::machine::Release { package: "author/package".into(), ..Default::default() })),
+                entrypoint: "draw".into(),
+                ..Default::default()
+            },
+            connected: true,
+            ..Default::default()
+        },
+        function: "author/package/draw".into(),
+        placed: Default::default(),
+        draft: 0,
+        touched: std::time::Instant::now(),
+        files: vec![],
+    }]);
+    listed(1).await;
+
+    api.calcifer.store().put_machine(&crate::store::MachineRow { endpoint: None, ..row.clone() }).unwrap();
+    guesses(vec![]);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    api.calcifer.store().put_machine(&row).unwrap();
+    listed(1).await;
+    lists.seen(&api.machines, &row.name);
+    listed(0).await;
+    api.machines.close();
+}
+
 /// The first warm run after Calcifer's start adds to what the machine kept ready before it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_warm_run_adds_to_the_machines_warm_set() {

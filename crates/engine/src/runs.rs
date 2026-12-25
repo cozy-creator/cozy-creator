@@ -199,17 +199,18 @@ impl Runs {
         Ok(resp)
     }
 
-    /// Restores the warm set `scope` left here, unless the machine still has it or was sent another in its place. If that fails, or a
-    /// lock comes meanwhile, the next opening restores it.
+    /// Restores the warm set `scope` left here, unless the machine still has it. If another is in its place, a lock comes meanwhile, or
+    /// it fails, the next opening tries again.
     pub(crate) fn take_up_warm_set(&self, vault: &crate::sealed_vault::SealedVaultManager, scope: &str) {
         if !vault.take_warm_set(scope) {
             return;
         }
         let restored = crate::sealed_vault::within_scope(scope.to_owned(), || self.restore_warm_sets());
-        if restored.is_err() || vault.is_scope_locked(scope) {
-            if let Some(pool) = self.service.pool() {
-                pool.forget_warm_sets(scope);
-            }
+        let locked = vault.is_scope_locked(scope);
+        if let (true, Some(pool)) = (locked, self.service.pool()) {
+            pool.forget_warm_sets(scope);
+        }
+        if locked || !restored.unwrap_or(false) {
             vault.lost_warm_set(scope);
         }
     }
@@ -233,7 +234,7 @@ impl Runs {
         waits
     }
 
-    /// Whether `scope` is locked now. A lock takes from memory what a run, a memo, a chat, a warm set or an unfinished upload left of the project.
+    /// Whether `scope` is locked now. A lock drops what a run, a memo, a chat, a warm set or an unfinished upload left of the project.
     pub(crate) fn lock_if_unused(&self, scope: &str, lifecycle: &crate::machine::lifecycle::Lifecycle) -> Result<bool, crate::sealed_vault::LockError> {
         let engine = &self.service.engine;
         let Some(vault) = engine.sealed_vault() else { return Ok(false) };
@@ -1291,7 +1292,9 @@ impl Runs {
                 }
             };
             // A list's item that ended wants nothing more: what its list dropped for it ends too (`ahead::put`).
-            crate::ahead::ended(&this, this.service.engine.run_name(&run).sent_as());
+            let name = this.service.engine.run_name(&run);
+            drop(stoppable);
+            crate::ahead::ended(&this, name.sent_as());
             if let Err(error) = ended {
                 crate::private_io::warning(&this.service.engine, &run, format_args!("preparation: {error}"));
             }
@@ -2522,13 +2525,14 @@ impl Runs {
 
     /// Each caller's warm set as the journal keeps it, built again (`member`) and brought up in
     /// the background: a restarted machine re-warms without its controller. A member whose
-    /// installation is gone leaves the set.
-    pub(crate) fn restore_warm_sets(&self) -> io::Result<()> {
+    /// installation is gone leaves the set. Whether each is in place (`Pool::restore_members`).
+    pub(crate) fn restore_warm_sets(&self) -> io::Result<bool> {
         let Some(gpu) = self.service.gpu() else {
-            return Ok(());
+            return Ok(true);
         };
         let kept = self.service.engine.read_journal(|journal| journal.warm_sets())?;
         let actors: std::collections::BTreeSet<&String> = kept.iter().map(|(actor, _)| actor).collect();
+        let mut whole = true;
         for actor in actors {
             let all = kept.iter().filter(|(of, _)| of == actor);
             let (records, members): (Vec<String>, Vec<Arc<Member>>) = all
@@ -2538,9 +2542,10 @@ impl Runs {
             if records.len() < all.count() {
                 self.service.engine.with_journal(|journal| journal.replace_warm_set(actor, &records))?;
             }
-            gpu.set_members(actor, members);
+            whole &= gpu.restore_members(actor, members);
         }
-        self.service.rewarm(&gpu)
+        self.service.rewarm(&gpu)?;
+        Ok(whole)
     }
 
     /// One kept member, with its plan as it was bound while the store still holds its weights. That plan only loads ahead: a run

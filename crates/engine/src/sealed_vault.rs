@@ -185,7 +185,7 @@ pub(crate) fn validate_scope_id(scope: &str) -> Result<(), &'static str> {
 }
 
 /// Whether `scope` is an encrypted project's; `scratch:` holds what belongs to none.
-fn is_project(scope: &str) -> bool {
+pub(crate) fn is_project(scope: &str) -> bool {
     scope.starts_with("project:")
 }
 
@@ -1410,8 +1410,7 @@ impl Drop for Connected {
     }
 }
 
-/// The keys that opened something over one connection: each is connected for as long as it lasts, so what a computer opened stays open
-/// until its first request, and is locked if that never comes.
+/// The keys that opened something over one connection: each is connected for as long as it lasts.
 #[derive(Default)]
 pub(crate) struct Openers(Mutex<HashMap<String, Connected>>);
 

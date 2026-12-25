@@ -1543,6 +1543,7 @@ impl Machines {
         for name in self.lock_scopes(resolved, timeout).await {
             if let Some((_, _, task)) = lock(&self.watching).remove(&name) {
                 task.abort();
+                self.lists.unfollowed(&name);
             }
             if let Ok(Some(row)) = self.store().machine(&name) {
                 self.watch(&row);
@@ -2163,6 +2164,7 @@ impl Machines {
             last.insert(row.name.as_str(), self.calcifer.cut_link(&row.name));
             if let Some((_, _, task)) = lock(&self.watching).remove(&row.name) {
                 task.abort();
+                self.lists.unfollowed(&row.name);
             }
         }
         // Read after the cut.

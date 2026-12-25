@@ -180,8 +180,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// A prepare item's identity: the request it predicts, the same however many boxes or jobs ask it, its access and priority aside. A draft edited is
-/// another item (cl-1123), so its machine ends what only the old one wanted. It becomes part of the item's key, which machines keep and
-/// logs name: only this Calcifer can tell the request by it.
+/// another item (cl-1123), so its machine ends what only the old one wanted. The same within one start of Calcifer.
 fn identity(item: &v1::Predicted) -> String {
     static STARTED: LazyLock<[u8; 32]> = LazyLock::new(|| {
         let mut bytes = [0; 32];
@@ -514,7 +513,8 @@ impl Lists {
         if !qwen4_changed && (sent == Some(started(&frame)) || (sent.is_none() && !concerned)) {
             return;
         }
-        lock(&self.sent).remove(machine);
+        // One owed goes to it whatever concerns it now.
+        if sent.is_none_or(|boot| !boot.is_empty()) { lock(&self.sent).remove(machine); }
         self.send(machines);
     }
 
@@ -644,8 +644,8 @@ impl Lists {
             machines.clone().spawn(async move {
                 if let Err(why) = put(&machines, &name, hubs, upcoming, prepare).await {
                     warn!(machine = name, "its upcoming jobs: {why}");
-                    // Sent again at the next change.
-                    lock(&machines.lists.sent).remove(&name);
+                    // Owed: both go again at the next change, or at its next Status (`seen`).
+                    if let Some(sent) = lock(&machines.lists.sent).get_mut(&name) { sent.boot.clear(); }
                 }
             });
         }
