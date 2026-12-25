@@ -93,15 +93,17 @@ impl Stretch {
         if self.nodes.len() != other.nodes.len() {
             return Some(format!("{} nodes and {}", self.nodes.len(), other.nodes.len()));
         }
-        let mut pairs = self.nodes.iter().zip(&other.nodes).enumerate();
-        pairs
-            .find(|(_, (a, b))| (&a.launch, &a.after) != (&b.launch, &b.after))
-            .map(|(at, (a, b))| {
-                format!(
-                    "node {at}: {:?} after {:?} and {:?} after {:?}",
-                    a.launch, a.after, b.launch, b.after
-                )
-            })
+        let pairs = self.nodes.iter().zip(&other.nodes).enumerate();
+        let mut others = pairs.filter(|(_, (a, b))| (&a.launch, &a.after) != (&b.launch, &b.after));
+        let (at, (a, b)) = others.next()?;
+        Some(format!(
+            "node {at}, one of {}: {:?} after {:?} and {:?} after {:?}",
+            1 + others.count(),
+            a.launch,
+            a.after,
+            b.launch,
+            b.after
+        ))
     }
 }
 
@@ -292,7 +294,7 @@ mod tests {
         };
         assert_eq!(set(None), None);
         for &at in &changed {
-            assert!(set(Some(at)).unwrap().starts_with(&format!("node {at}:")));
+            assert!(set(Some(at)).unwrap().starts_with(&format!("node {at}, one of 1:")));
         }
     }
 }

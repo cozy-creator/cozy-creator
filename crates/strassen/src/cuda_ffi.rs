@@ -3981,6 +3981,11 @@ const CUBLASLT_MATMUL_DESC_TRANSA: c_int = 3;
 const CUBLASLT_MATMUL_DESC_TRANSB: c_int = 4;
 const CUBLASLT_MATMUL_DESC_EPILOGUE: c_int = 7;
 const CUBLASLT_MATMUL_DESC_BIAS_POINTER: c_int = 8;
+
+/// `alpha` and `beta` of every product. What cuBLASLt launches holds their addresses beside their
+/// values, so they stay in one place: the same product then launches the same bytes.
+static ONE_ZERO_F32: [f32; 2] = [1.0, 0.0];
+static ONE_ZERO_I32: [i32; 2] = [1, 0];
 const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: c_int = 17;
 const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: c_int = 18;
 const CUBLASLT_EPILOGUE_BIAS: c_uint = 4;
@@ -4666,10 +4671,7 @@ impl CublasLt {
         } else {
             std::ptr::null_mut()
         };
-        let alpha_f32: f32 = 1.0;
-        let beta_f32: f32 = 0.0;
-        let alpha_ptr: *const c_void = (&alpha_f32 as *const f32).cast();
-        let beta_ptr: *const c_void = (&beta_f32 as *const f32).cast();
+        let [alpha_ptr, beta_ptr] = ONE_ZERO_F32.each_ref().map(|v| std::ptr::from_ref(v).cast());
         let bias_ptr_val = bias as *const c_void;
 
         // Serialize `BIAS_POINTER` update + `cublasLtMatmul` per cached shape descriptor so
@@ -4757,8 +4759,6 @@ impl CublasLt {
             CublasComputeType::F32,
             CublasDataType::F32,
             false,
-            1.0,
-            0.0,
             x,
             k,
             b,
@@ -4936,8 +4936,6 @@ impl CublasLt {
             CublasComputeType::F32,
             CublasDataType::F32,
             false,
-            1.0,
-            0.0,
             x,
             k,
             b,
@@ -4975,8 +4973,6 @@ impl CublasLt {
             CublasComputeType::F32,
             CublasDataType::F32,
             false,
-            1.0,
-            0.0,
             x,
             k,
             b,
@@ -5065,8 +5061,6 @@ impl CublasLt {
             compute_type,
             scale_type,
             true,
-            1.0,
-            0.0,
             x,
             x_stride,
             w,
@@ -5092,8 +5086,6 @@ impl CublasLt {
         compute_type: CublasComputeType,
         scale_type: CublasDataType,
         trans_w: bool,
-        alpha: f32,
-        beta: f32,
         x: CuDevicePtr,
         x_stride: usize,
         w: CuDevicePtr,
@@ -5126,19 +5118,9 @@ impl CublasLt {
         } else {
             std::ptr::null_mut()
         };
-        let alpha_f32: f32 = alpha;
-        let beta_f32: f32 = beta;
-        let alpha_i32: i32 = 1;
-        let beta_i32: i32 = 0;
-        let (alpha_ptr, beta_ptr): (*const c_void, *const c_void) = match compute_type {
-            CublasComputeType::F32 => (
-                (&alpha_f32 as *const f32).cast(),
-                (&beta_f32 as *const f32).cast(),
-            ),
-            CublasComputeType::I32 => (
-                (&alpha_i32 as *const i32).cast(),
-                (&beta_i32 as *const i32).cast(),
-            ),
+        let [alpha_ptr, beta_ptr]: [*const c_void; 2] = match compute_type {
+            CublasComputeType::F32 => ONE_ZERO_F32.each_ref().map(|v| std::ptr::from_ref(v).cast()),
+            CublasComputeType::I32 => ONE_ZERO_I32.each_ref().map(|v| std::ptr::from_ref(v).cast()),
         };
 
         if a_scale_ptr == Some(0) || b_scale_ptr == Some(0) {
