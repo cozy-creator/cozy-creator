@@ -938,16 +938,20 @@ fn starts_with_base_audio_header(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use cozy_model_catalog::models::minimax_h3::GenerateInput;
+    use cozy_model_catalog::models::minimax_h3::{EditInput, GenerateInput};
     use cozy_plugin_spec::ModelInputs as _;
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::plugin_video_req::{MinimaxH3PreparedRequest, prepare_generate_request};
+    use crate::plugin_video_req::{MinimaxH3PreparedRequest, prepare_edit_request, prepare_generate_request};
 
     fn told(request: Value) -> String {
-        let input = GenerateInput::from_wire_value(request).expect("parse GenerateInput");
-        match prepare_generate_request(&input, (None, None)).expect("prepare generate") {
+        let prepared = if request.get("plate").is_some() {
+            prepare_edit_request(&EditInput::from_wire_value(request).expect("parse EditInput"), (None, None))
+        } else {
+            prepare_generate_request(&GenerateInput::from_wire_value(request).expect("parse GenerateInput"), (None, None))
+        };
+        match prepared.expect("prepare") {
             MinimaxH3PreparedRequest::Standard(req) => req.effective_prompt,
             _ => panic!("expected a standard request"),
         }

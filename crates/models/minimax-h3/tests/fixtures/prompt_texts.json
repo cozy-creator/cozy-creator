@@ -384,5 +384,189 @@
       "non_diegetic_music:",
       "N/A"
     ]
+  },
+  {
+    "name": "a sound",
+    "request": {
+      "prompt": {
+        "text": "<hero> sings along to <song>.",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img",
+            "description": "Tall, in a red coat."
+          },
+          {
+            "key": "song",
+            "type": "audio",
+            "file": "song_file",
+            "description": "A slow waltz on a piano."
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "",
+      "<Audio 1> is the supplied audio reference for <song>. A slow waltz on a piano.",
+      "",
+      "",
+      "summary:",
+      "[reference generation + audio reference]",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "<hero> sings along to <song>.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a video",
+    "request": {
+      "prompt": {
+        "text": "<hero> dances like <dance>.",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img",
+            "description": "Tall, in a red coat."
+          },
+          {
+            "key": "dance",
+            "type": "video",
+            "file": "dance_file",
+            "description": "Slow steps in a circle."
+          }
+        ]
+      }
+    },
+    "told": [
+      "subject_definitions:",
+      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "",
+      "<dance> is the video reference in <Video 1>. Slow steps in a circle.",
+      "",
+      "",
+      "summary:",
+      "[reference generation]",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "<hero> dances like <dance>.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a plate and a picture",
+    "request": {
+      "plate": "plate_file",
+      "edit": "character_swap",
+      "duration_s": 5,
+      "prompt": {
+        "text": "<hero> takes the dancer's place.",
+        "references": [
+          {
+            "key": "hero",
+            "type": "image",
+            "file": "hero_img",
+            "description": "Tall, in a red coat."
+          }
+        ]
+      }
+    },
+    "told": [
+      "body_swap:",
+      "",
+      "subject_definitions:",
+      "<hero> is the character shown in <Picture 1>. Tall, in a red coat.",
+      "",
+      "",
+      "summary:",
+      "[video editing + reference generation]",
+      "",
+      "retention_analysis:",
+      "<hero>: fully_preserved - keep the look shown in the reference.",
+      "",
+      "detailed_description:",
+      "<hero> takes the dancer's place.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a plate alone",
+    "request": {
+      "plate": "plate_file",
+      "edit": "vfx_edit",
+      "duration_s": 5,
+      "prompt": {
+        "text": "The street floods."
+      }
+    },
+    "told": [
+      "vfx_edit:",
+      "",
+      "subject_definitions:",
+      "<Plate opening> is the world state shown in <Picture 1>: how the set is arranged and where everything in it stands.",
+      "",
+      "summary:",
+      "[video editing + reference generation]",
+      "",
+      "retention_analysis:",
+      "<Plate opening>: attribute_transfer - use the layout of the set in <Picture 1> as a starting point, not its exact frame, framing or moment.",
+      "",
+      "detailed_description:",
+      "The street floods.",
+      "",
+      "non_diegetic_music:",
+      "N/A"
+    ]
+  },
+  {
+    "name": "a first and a last frame",
+    "request": {
+      "prompt": {
+        "text": "[Shot 1] A lit street at night. [Shot 2] The same street by day."
+      },
+      "first_frame": "first_img",
+      "last_frame": "last_img",
+      "duration_s": 6
+    },
+    "told": [
+      "How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; Picture 2 (from Shot 2) aligns with the 6.00-second mark of the target video.",
+      "",
+      "integrated_multimodal_description: [Shot 1] A lit street at night. [Shot 2] The same street by day.",
+      "",
+      "non_diegetic_music: N/A"
+    ]
+  },
+  {
+    "name": "a last frame alone",
+    "request": {
+      "prompt": {
+        "text": "[Shot 1] A lit street at night. [Shot 2] The same street by day."
+      },
+      "last_frame": "last_img",
+      "duration_s": 6
+    },
+    "told": [
+      "How the reference pictures align with the target video — <Picture 1> (from [Shot 2]) aligns with the 6.00-second mark of the target video.",
+      "",
+      "integrated_multimodal_description: [Shot 1] A lit street at night. [Shot 2] The same street by day.",
+      "",
+      "non_diegetic_music: N/A"
+    ]
   }
 ]
