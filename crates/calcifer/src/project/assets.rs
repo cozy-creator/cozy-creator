@@ -670,12 +670,7 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             *now = edited;
             Ok(())
         })?;
-        let before = written.get(&name).ok_or_else(|| own_lines(&name))?;
-        // A field set to what it is already: that one is meant, whatever a merge kept beside it.
-        let (again, etag) = folder.reading_boxes(|written| {
-            written.get(&name).map(|held| (asked.fields.keys().filter(|field| before.get(field) == held.get(field)).collect::<Vec<_>>(), held.etag()))
-        })?.ok_or_else(|| own_lines(&name))?;
-        folder.settle(&before.id, again)?;
+        let etag = folder.reading_boxes(|written| written.get(&name).map(Boxed::etag))?.ok_or_else(|| own_lines(&name))?;
         Ok(AssetPatched { name: name.clone(), etag, was, warnings, fields: Default::default(), heads: vec![] })
     })
 }

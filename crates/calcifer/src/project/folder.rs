@@ -2049,7 +2049,7 @@ impl Folder {
             extra.key = Some(key);
         }
         extra.answer = said;
-        if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.settled.is_empty() && extra.key.is_none() && extra.answer.is_none() {
+        if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.key.is_none() && extra.answer.is_none() {
             return Ok(answer);
         }
         // A document decoded in it, or by its history since, at the heads it began from: the commit needn't decode it again.
@@ -2722,14 +2722,6 @@ impl Folder {
             extra.asked.clear();
             extra.asked_cleared = true;
         });
-    }
-
-    /// Someone means `fields` of the box `id` as they stand: what a merge kept of another computer's goes.
-    pub(crate) fn settle(&self, id: &str, fields: Vec<&String>) -> Result<(), Error> {
-        if fields.is_empty() || self.crdt_conflicts()?.is_empty() {
-            return Ok(());
-        }
-        self.extra(|extra| extra.settled.extend(fields.into_iter().map(|field| (id.to_owned(), field.clone()))))
     }
 
     fn extra(&self, change: impl FnOnce(&mut Extra)) -> Result<(), Error> {

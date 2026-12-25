@@ -33,11 +33,10 @@ pub(super) struct Document {
     heads: Arc<Vec<ChangeHash>>,
 }
 
-/// What a merge kept of the values it didn't take: where, what stands, and what the others say, if that isn't in it.
+/// A single value that a merge took, and what the others were: where, what stands, and those that say something else.
 #[derive(Clone, Debug)]
 struct Beside {
     path: String,
-    words: bool,
     stands: String,
     others: BTreeSet<String>,
 }
@@ -212,19 +211,15 @@ fn conflict_at(doc: &AutoCommit, object: &ObjId, property: Prop, path: &str, chi
         Ok(value) => value.to_string(),
         Err(error) => error.message.clone(),
     };
-    // What a text began as is still in it, however it went on.
-    let words = matches!(stands.0, AmValue::Object(ObjType::Text));
-    let began = words.then(|| doc.text_at(&stands.1, &[doc.hash_for_opid(&stands.1)?]).ok()).flatten();
-    let stands = said(&stands);
-    let others = values.iter().map(said).filter(|other| *other != stands && began.as_ref() != Some(other)).collect();
-    found.push(Beside { path: at.clone(), words, stands, others });
+    // A change puts the others of a single value aside. Those of a text, a list or a map stay whatever becomes of it, so they'd be told of for good.
+    if matches!(stands.0, AmValue::Scalar(_)) {
+        let stands = said(&stands);
+        let others = values.iter().map(said).filter(|other| *other != stands).collect();
+        found.push(Beside { path: at.clone(), stands, others });
+    }
     for (value, child) in values {
         if matches!(value, AmValue::Object(_)) { conflicts_under(doc, &child, &at, found); }
     }
-}
-
-fn box_of(doc: &AutoCommit, id: &str) -> Option<ObjId> {
-    Some(doc.get(doc.get(ROOT, "boxes").ok()??.1, id).ok()??.1)
 }
 
 pub(super) fn head_set(heads: &str) -> Result<BTreeSet<ChangeHash>, Error> {
@@ -656,24 +651,6 @@ impl Document {
         self.update_projection(projection)
     }
 
-    /// Each of `fields`, by its box, as it stands, with nothing another computer had kept beside it.
-    pub(super) fn settle(&mut self, fields: &[(String, String)]) -> Result<(), Error> {
-        for (id, field) in fields {
-            let value = root_records(&self.projection, "boxes").and_then(|boxes| boxes.get(id)?.get("fields")?.get(field)).cloned();
-            let held = box_of(&self.doc, id).and_then(|held| self.doc.get(held, "fields").ok()?);
-            let (Some(value), Some((_, held))) = (value, held) else { continue };
-            if self.doc.get_all(&held, field.as_str()).map_err(invalid)?.len() < 2 {
-                continue;
-            }
-            self.doc.delete(&held, field.as_str()).map_err(invalid)?;
-            put_node(&mut self.doc, &held, Prop::Map(field.clone()), None, &value, false)?;
-            self.doc.commit();
-            self.heads = Arc::new(self.doc.get_heads());
-            self.beside = Arc::default();
-        }
-        Ok(())
-    }
-
     fn update_projection(&mut self, projection: Projection) -> Result<(), Error> {
         let known_empty = self.beside.get().is_some_and(Vec::is_empty);
         reconcile_projection(&mut self.doc, &self.projection, &projection)?;
@@ -757,24 +734,19 @@ impl Document {
         beside.iter().filter_map(|held| self.told(held)).filter(|said| told.insert(said.clone())).collect()
     }
 
-    /// Nothing where the others say the same, of a box that is gone, or of what no person set: a project's name is its folder's on each computer.
-    fn told(&self, beside: &Beside) -> Option<String> {
-        let Beside { path, words, stands, others } = beside;
+    /// Only what a person set, and can set again: a box's field or name, or the project's. Not of a box that is gone.
+    fn told(&self, Beside { path, stands, others }: &Beside) -> Option<String> {
         if others.is_empty() {
             return None;
         }
-        let was = others.iter().map(String::as_str).collect::<Vec<_>>().join(if *words { "\n\n" } else { " and " });
-        let of = |space: &str, id: &str| root_records(&self.projection, space)?.get(id).filter(|held| present(held)).cloned();
-        Some(match path.split('/').collect::<Vec<_>>()[..] {
-            ["identity" | "history", ..] | ["boxes", _, "order"] => return None,
-            ["boxes", id, "name"] => format!("More than one computer renamed {} before they synced. Another called it {was}.", text(&*of("boxes", id)?, "name")),
-            ["boxes", id, "fields", ref field @ ..] if *words => format!("More than one computer wrote `{}` of {} before they synced. One text is in use. Another was: {was}", field.join("."), text(&*of("boxes", id)?, "name")),
-            ["boxes", id, "fields", ref field @ ..] => format!("More than one computer set `{}` of {} before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.", field.join("."), text(&*of("boxes", id)?, "name")),
-            ["boxes", id, ..] => format!("More than one computer changed {} before they synced. Cozy uses one of the values.", text(&*of("boxes", id)?, "name")),
-            ["canvas", id, ..] => format!("More than one computer moved {} on the board before they synced. It's where one of them put it.", text(&of("canvas", id)?["record"], "name")),
-            ["head", ref key @ ..] => format!("More than one computer set this project's `{}` before they synced. It's {stands} now, and was {was} on another.", key.join(".")),
-            _ => format!("More than one computer changed {path} before they synced. Cozy uses one of the values."),
-        })
+        let was = others.iter().map(String::as_str).collect::<Vec<_>>().join(" and ");
+        let name = |id: &str| root_records(&self.projection, "boxes")?.get(id).filter(|held| present(held)).map(|held| text(held, "name"));
+        match path.split('/').collect::<Vec<_>>()[..] {
+            ["boxes", id, "name"] => Some(format!("More than one computer renamed {} before they synced. Another called it {was}.", name(id)?)),
+            ["boxes", id, "fields", field] => Some(format!("More than one computer set `{field}` of {} before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.", name(id)?)),
+            ["head", key] => Some(format!("More than one computer set this project's `{key}` before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.")),
+            _ => None,
+        }
     }
 
     pub(super) fn identity(&self) -> Option<(String, String)> {

@@ -1183,9 +1183,18 @@ async fn a_field_two_computers_set_is_there_once() {
     for a_first in [true, false] {
         let f = Fixture::new().await;
         edit(&f.a, |_, written| written.boxes[0].set("tool", json!("qwen-image-2/image")));
+        import(&f.a, MEDIA);
         f.replicas().await;
         let c = f.home.path().join("C");
         f.clone_to(&c).await;
+        for (dir, own) in [(&f.a, "x/a"), (&c, "x/c")] {
+            edit(dir, |_, written| {
+                written.stamp_vocab();
+                written.boxes[0].set("seed", json!(3));
+                written.boxes[0].set("lora", json!([own]));
+                written.boxes[0].set("enhanced", json!({"qwen-image-2/image": {"prompt": own}}));
+            });
+        }
         let (a, b) = (calcifer(&f, "calcifer-a", &f.a).await, calcifer(&f, "calcifer-b", &f.b).await);
         let http = reqwest::Client::new();
         let set = async |at: &str, fields: serde_json::Value| {
@@ -1198,7 +1207,6 @@ async fn a_field_two_computers_set_is_there_once() {
             let said = http.patch(format!("{at}/canvas")).json(&json!({"cards": {"one": {"x": x, "y": x}}})).send().await.unwrap();
             assert!(said.status().is_success(), "{}", said.text().await.unwrap());
         }
-        edit(&c, |_, written| { written.stamp_vocab(); written.boxes[0].set("seed", json!(3)); });
         let (first, second) = if a_first { (&a, &b) } else { (&b, &a) };
         for (project, dir, _) in [first, second, first] {
             f.sync_open(dir, project).await.unwrap();
@@ -1215,42 +1223,41 @@ async fn a_field_two_computers_set_is_there_once() {
         let held = alike(&[&a.1, &b.1]);
         let times = |key: &str| held.written.boxes[0].fields.iter().chain(&held.written.head).filter(|(is, _)| is == key).count();
         assert_eq!(["seed", "megapixels", "description", "request_vocab"].map(times), [1; 4], "{:?}", held.written);
-        // Told of what differed, the words that lost among it, and not of what both set alike.
-        let [words, seed, moved] = &held.conflicts[..] else { panic!("{:?}", held.conflicts) };
+        // Told of the single value that differed.
         let (is, was) = if held.written.boxes[0].get("seed") == Some(&json!(1)) { (1, 2) } else { (2, 1) };
-        assert!(seed.contains(&format!("`seed` of one before they synced. It's {is} now, and was {was} on another")), "{seed}");
-        let lost = if held.written.boxes[0].get("negative_prompt") == Some(&json!("no fog")) { "no rain" } else { "no fog" };
-        assert!(words.contains("`negative_prompt` of one") && words.ends_with(lost), "{words}");
-        assert!(moved.contains("moved one on the board"), "{moved}");
-
-        // Nothing is told of a box while it's gone, and nothing of what both wrote alike, also when it's written on.
-        for (method, path, told) in [("DELETE", "assets/one", 0), ("POST", "history/undo", 3)] {
+        assert_eq!(held.conflicts[..], [format!("More than one computer set `seed` of one before they synced. It's {is} now, and was {was} on another. This goes once it's changed.")]);
+        for (method, path, told) in [("DELETE", "assets/one", 0), ("POST", "history/undo", 1)] {
             let said = http.request(method.parse().unwrap(), format!("{}/{path}", b.2)).send().await.unwrap();
             assert!(said.status().is_success(), "{method} {path}: {}", said.text().await.unwrap());
             assert_eq!(names::opened(&b.1).conflicts.len(), told, "{method} {path}: {:?}", names::opened(&b.1).conflicts);
         }
-        set(&b.2, json!({"description": "a cat asleep"})).await;
 
+        // One sends a text as it stands while the other writes on in it, and each sets another field.
         names::settled(&f, &[&c, &a.1, &b.1]).await;
+        let words = names::opened(&a.1).written.boxes[0].get("negative_prompt").cloned().unwrap();
+        let on = format!("{}, no people", words.as_str().unwrap());
+        set(&b.2, json!({"negative_prompt": on, "aspect_ratio": "4:3"})).await;
+        set(&a.2, json!({"negative_prompt": words, "turbo": true})).await;
+        names::settled(&f, &[&a.1, &b.1, &c]).await;
         let merged = alike(&[&a.1, &b.1, &c]);
-        assert_eq!(merged.conflicts.len(), 3, "{:?}", merged.conflicts);
-        if a_first {
-            // Set again as they stand, which is to say: keep them.
-            let value = |field: &str| merged.written.boxes[0].get(field).cloned().unwrap();
-            set(&a.2, json!({"seed": value("seed"), "negative_prompt": value("negative_prompt")})).await;
-            names::settled(&f, &[&a.1, &b.1, &c]).await;
-            let is = alike(&[&a.1, &b.1, &c]);
-            assert_eq!((&is.written, &is.conflicts[..]), (&merged.written, &held.conflicts[2..]));
-        }
+        assert_eq!(["negative_prompt", "aspect_ratio", "turbo"].map(|field| merged.written.boxes[0].get(field).cloned().unwrap()), [json!(on), json!("4:3"), json!(true)]);
+        assert!(matches!(&merged.conflicts[..], [seed] if seed.contains("`seed` of one")), "{:?}", merged.conflicts);
+
         // An edit on top of it, undone and done again.
         set(&b.2, json!({"seed": 7})).await;
         let edited = names::opened(&b.1);
+        assert!(edited.conflicts.is_empty(), "{:?}", edited.conflicts);
         for (way, held) in [("undo", &merged), ("redo", &edited)] {
             let said = http.post(format!("{}/history/{way}", b.2)).send().await.unwrap();
             assert!(said.status().is_success(), "{way}: {}", said.text().await.unwrap());
             names::settled(&f, &[&b.1, &a.1, &c]).await;
             assert_eq!(alike(&[&b.1, &a.1, &c]).written.boxes, held.written.boxes, "{way}");
         }
+        for at in [&a.2, &b.2] {
+            assert!(http.delete(format!("{at}/assets/one")).send().await.unwrap().status().is_success());
+        }
+        names::settled(&f, &[&a.1, &b.1, &c]).await;
+        assert_eq!(alike(&[&a.1, &b.1, &c]).conflicts[..], [] as [String; 0]);
     }
 }
 
