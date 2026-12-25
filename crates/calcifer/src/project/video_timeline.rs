@@ -80,3 +80,160 @@ pub(super) fn check(
     }
     Ok(())
 }
+
+use super::{format, written::Written};
+use api::calcifer::project::Runs;
+use serde_json::json;
+use std::path::PathBuf;
+use strassen_media::timeline::{Kind, Plan, Prepared};
+
+/// A single approved interval. Never publish a composite containing unrendered draft spans.
+fn one(draft: &Timeline, id: &str) -> Result<(Plan, usize), Error> {
+    let [span] = draft.generate.as_slice() else {
+        return Err(bad(
+            "Select one edit on the source video. Multiple generated intervals need a multi-shot render.",
+        ));
+    };
+    if id != span.id || span.prompt.trim().is_empty() {
+        return Err(bad("Select the current interval and describe the edit."));
+    }
+    let plan = draft.plan().map_err(bad)?;
+    let index = plan
+        .windows
+        .iter()
+        .position(|w| w.kind == Kind::Edit)
+        .ok_or_else(|| bad("The selected interval must lie entirely on source footage."))?;
+    if !(120..=360).contains(&(span.end - span.start)) {
+        return Err(bad(
+            "Select between 5 and 15 seconds of source footage for H3 Edit.",
+        ));
+    }
+    Ok((plan, index))
+}
+
+/// Only the frozen request becomes an edit. The original box, model, prompt and approval stay put.
+pub(super) fn snapshot(
+    written: &mut Written,
+    lock: &Lock,
+    asked: &Runs,
+    id: &str,
+) -> Result<(), Error> {
+    let [name] = asked.names.as_slice() else {
+        return Err(bad("Choose one video for an interval edit."));
+    };
+    if asked.n != 1
+        || asked.pickup.is_some()
+        || asked.seeds.len() > 1
+        || asked.character_look.is_some()
+        || asked.question.is_some()
+        || !asked.returned.is_empty()
+    {
+        return Err(bad("Render one video interval without a pickup or chat."));
+    }
+    let held = written.get_mut(name)?;
+    let value = held
+        .get(VIDEO_TIMELINE)
+        .ok_or_else(|| bad("Save a video timeline first."))?
+        .clone();
+    let draft = parse(&value)?.ok_or_else(|| bad("Choose a saved video timeline."))?;
+    let _ = one(&draft, id)?;
+    check_source(lock, &draft)?;
+    let source = draft
+        .source
+        .as_ref()
+        .ok_or_else(|| bad("An edit needs a source video."))?;
+    let span = &draft.generate[0];
+    let mut fields = vec![
+        (format::NODE_KIND.into(), json!("video")),
+        ("tool".into(), json!("_/minimax-h3/edit")),
+        ("plate".into(), json!(source.sha256)),
+        ("prompt".into(), json!(span.prompt)),
+        ("edit".into(), json!("vfx_edit")),
+        (VIDEO_TIMELINE.into(), value),
+    ];
+    // Carry through compatible H3 options only. Never transplant an unrelated model's fields.
+    if held.get("tool").and_then(Value::as_str).is_some_and(|t| {
+        matches!(
+            t.trim_start_matches("_/"),
+            "minimax-h3/generate" | "minimax-h3/edit"
+        )
+    }) {
+        for key in ["edit", "quality", "seed", "turbo"] {
+            if let Some(v) = held.get(key) {
+                fields.retain(|(k, _)| k != key);
+                fields.push((key.to_owned(), v.clone()));
+            }
+        }
+    }
+    held.fields = fields;
+    Ok(())
+}
+
+fn prepared(
+    folder: &Folder,
+    value: &Value,
+    id: &str,
+) -> Result<(Prepared, usize, usize, String), Error> {
+    let draft = parse(value)?.ok_or_else(|| bad("Missing frozen timeline."))?;
+    let (plan, index) = one(&draft, id)?;
+    let src = draft.source.ok_or_else(|| bad("No pinned video."))?;
+    let file = folder
+        .reading_lock(|lock| lock.files.get(&src.sha256).map(|f| f.path.clone()))?
+        .and_then(|s| folder.path(&s))
+        .ok_or_else(|| bad("The selected source is not available locally."))?;
+    if folder::hash(&file)? != src.sha256 {
+        return Err(bad("Source bytes changed. Select the intended take again."));
+    }
+    let run = plan.prepare(Some(&file)).map_err(bad)?;
+    Ok((run, index, plan.windows.len(), src.sha256))
+}
+
+/// Use the project's existing scope so private footage never escapes to system scratch space.
+fn scratch(folder: &Folder) -> Result<tempfile::TempDir, Error> {
+    let scope = crate::private_io::of_path(&folder.dir)?;
+    let root = crate::private_io::cache(scope.as_ref(), std::env::temp_dir(), "timeline")?;
+    tempfile::Builder::new()
+        .prefix("video-")
+        .tempdir_in(root)
+        .map_err(bad)
+}
+
+pub(super) struct Plate {
+    pub file: PathBuf,
+    pub digest: String,
+    pub warnings: Vec<String>,
+    _dir: tempfile::TempDir,
+}
+
+pub(super) fn clip(folder: &Folder, value: &Value, id: &str, plate: &str) -> Result<Plate, Error> {
+    let (run, index, _, expected) = prepared(folder, value, id)?;
+    if expected != plate {
+        return Err(bad("The edit source conflicts with the pinned video."));
+    }
+    let dir = scratch(folder)?;
+    let file = dir.path().join("plate.mp4");
+    run.materialize(index, &file).map_err(bad)?;
+    Ok(Plate {
+        digest: folder::hash(&file)?,
+        file,
+        warnings: run.warnings,
+        _dir: dir,
+    })
+}
+
+/// This runs off the async worker after the generated interval has landed. Only the
+/// assembled movie is a take. Temporary context and model padding stay out of it.
+pub(super) fn finish(
+    folder: &Folder,
+    value: &Value,
+    id: &str,
+    edit: PathBuf,
+) -> Result<String, Error> {
+    let (run, index, count, _) = prepared(folder, value, id)?;
+    let mut results = vec![None; count];
+    results[index] = Some(edit);
+    let dir = scratch(folder)?;
+    let movie = dir.path().join("movie.mp4");
+    run.assemble(&results, &movie).map_err(bad)?;
+    folder.keep(&movie)
+}

@@ -3478,10 +3478,14 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
     let mut written = project.folder.written().map_err(Refusal)?;
     let (stood, snapshot) = written.snapshot();
     let question = asked.question.as_deref().or((!asked.returned.is_empty() || how.goes_on.is_some()).then_some(""));
-    if asked.video_span.is_some() {
-        return Err(Refusal(Error::new(Kind::Validation, "video_span", "This build cannot yet execute a timeline interval.")));
-    }
     let (digest, snapshot, asks) = match (question, asked.character_look.as_deref()) {
+        (None, None) if asked.video_span.is_some() => {
+            let span = asked.video_span.as_deref().unwrap_or_default();
+            video_timeline::snapshot(&mut written, &project.folder.lock().map_err(Refusal)?, &asked, span).map_err(Refusal)?;
+            let (digest, snapshot) = written.snapshot();
+            (digest, snapshot, None)
+        }
+        _ if asked.video_span.is_some() => return Err(Refusal(Error::new(Kind::Usage, "video_span", "An interval edit cannot also be a Character or chat request."))),
         (Some(_), Some(_)) => return Err(Refusal(Error::new(Kind::Usage, "character_look", "A Character render cannot continue a chat."))),
         (Some(question), None) => {
             if question.trim().is_empty() && asked.returned.is_empty() && how.goes_on.is_none() {
@@ -3620,7 +3624,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             video_span: asked.video_span.clone(),
             seed: asked.seeds.get(idx as usize).copied(),
             rewriter: asked.rewriter.clone(),
-            no_enhance: asked.no_enhance || asked.character_look.is_some(),
+            no_enhance: asked.no_enhance || asked.character_look.is_some() || asked.video_span.is_some(),
             verify_plan: asked.verify_plan,
             ..Take::default()
         };
@@ -3645,7 +3649,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
     };
     let mut ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes, order: None };
     actions::answers(&mut ask, &doc, vec![]);
-    Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, stood, ask, resent, join: asked.join, lines: lines.into_inner() })
+    Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, stood, ask, resent, join: asked.join && asked.video_span.is_none(), lines: lines.into_inner() })
 }
 
 /// `question` as the words of the one chat box in `names`, in `written`, a render's own copy of the project (`Runs::question`): what it
@@ -3802,6 +3806,10 @@ async fn retry(
         // One that went on by itself is asked as it was.
         let goes_on = turn.filter(|turn| turn.after.is_some() && turn.returned.is_empty() && !turn.asks()).map(|turn| turn.again);
         let character_look = version.and_then(|v| v.fields.as_ref()?.get("character_look")?.as_str()).map(str::to_owned);
+        let video_span = version.and_then(|v| v.fields.as_ref()?.get("video_span")?.as_str()).map(str::to_owned);
+        if video_span.is_some() {
+            return Err(Refusal(Error::new(Kind::Validation, "video_span", "Review the current timeline and render the interval again. The saved span may have moved.")));
+        }
         let asked = Runs { character_look, video_span: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
@@ -6898,13 +6906,33 @@ impl Walk {
                     }
                 }
             }
-            let inputs = doc.key_with_enhanced(i, &standing.reads, active_enhanced.as_ref());
+            let interval = next.take.as_ref().and_then(|take| take.video_span.as_deref());
+            let mut inputs = doc.key_with_enhanced(i, &standing.reads, active_enhanced.as_ref());
+            if let Some(span) = interval {
+                inputs = format::digest(&json!([inputs, span, asset.video_timeline]));
+            }
             let chat = chat::prompt_of(&callable.request);
             let picks_up = pickup.is_some();
             // A chat goes on from an answer by its words, no frame of it.
             let (pickup, answered) = if chat.is_some() { (None, pickup) } else { (pickup, None) };
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
+            // Keep the selected plate alive through upload. The project source itself never
+            // enters the list of staged media for this request.
+            let _plate = if let Some(span) = interval {
+                let timeline = asset.video_timeline.as_ref().ok_or_else(|| cannot(&name, "Missing saved interval.".into()))?;
+                let expected = bound.payload.get("plate").and_then(Value::as_str)
+                    .ok_or_else(|| cannot(&name, "Missing source plate.".into()))?;
+                let access = vault::admit_work(&self.project).await?;
+                let plate = tokio::task::block_in_place(|| {
+                    let _read = access.here();
+                    video_timeline::clip(self.folder(), timeline, span, expected)
+                })?;
+                bound.payload.insert("plate".into(), json!(plate.digest));
+                self.clips.lock().expect("clips lock").insert(plate.digest.clone(), plate.file.clone());
+                bound.warnings.extend(plate.warnings.iter().cloned());
+                Some(plate)
+            } else { None };
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
             let turn = match chat {
@@ -7029,6 +7057,10 @@ impl Walk {
                 None => (None, None),
             };
             let mut version_fields = doc.authoring_fields(i);
+            if let Some(span) = interval {
+                version_fields.insert("video_span".into(), json!(span));
+                version_fields.insert(format::VIDEO_TIMELINE.into(), json!(asset.video_timeline));
+            }
             if let Some(look) = next.take.as_ref().and_then(|take| take.character_look.as_deref()) {
                 // For Retry. This belongs to the project's version, never the model request.
                 version_fields.insert("character_look".into(), json!(look));
@@ -7486,7 +7518,11 @@ impl Walk {
         };
         let landed = async {
             let Some(run) = self.host.sent(&key)? else { return Ok(None) };
-            let ended = self.host.ended(&run.id).await?;
+            let interval = self.folder().walk_now()?.pending.get(&key)
+                .and_then(|pending| pending.take.as_ref()).is_some_and(|take| take.video_span.is_some());
+            // A generated interval is intermediate footage. Only the locally assembled
+            // movie may become a take or be used by a downstream request.
+            let ended = if interval { self.host.wait(&run.id).await? } else { self.host.ended(&run.id).await? };
             // Listed now, on any machine: until its bytes are here (`arrived_owed`) its take is pending, its file absent and unsized, never
             // done (Paul, 11-12). What reads it goes now, on its machine, and the walk isn't over until the bytes are here.
             Ok(Some((run.id, self.land_owed(&key, &ended).await?)))
@@ -7664,7 +7700,22 @@ impl Walk {
         // Every file the run saved, by its output's name (a list's items as `<name>-<n>`).
         let (mut saved, mut stayed, mut coming, mut away) = (Files::new(), Files::new(), false, vec![]);
         let mut metadata = folder::Metadata::new();
-        for output in &run.output {
+        let interval = pending.take.as_ref().and_then(|t| t.video_span.as_deref());
+        if let Some(span) = interval {
+            if pending.stopped || run.cancel_requested {
+                return Err(Error::new(Kind::Validation, "video_span", "The interval render was canceled before assembly."));
+            }
+            let draft = version.fields.as_ref().and_then(|fields| fields.get(format::VIDEO_TIMELINE))
+                .ok_or_else(|| Error::new(Kind::Validation, "video_span", "Missing frozen source timeline."))?;
+            let video = run.output.iter().find(|file| file.name == "video" && file.index <= 1)
+                .and_then(|file| file.path.as_ref()).filter(|file| file.is_file())
+                .ok_or_else(|| Error::new(Kind::Unavailable, "video_span", "The generated interval was not delivered locally."))?;
+            let _access = vault::admit_work_blocking(&self.project)?.here();
+            let digest = video_timeline::finish(folder, draft, span, video.clone())?;
+            version.seams = None;
+            saved.insert("video".to_owned(), digest);
+        }
+        for output in run.output.iter().filter(|_| interval.is_none()) {
             // The first of a list goes by its name, so a reader that takes one takes it.
             let file = match output.index {
                 0 | 1 => output.name.clone(),
