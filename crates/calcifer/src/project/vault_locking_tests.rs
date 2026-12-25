@@ -780,10 +780,15 @@ async fn a_project_with_an_unencrypted_copy_in_its_folder_is_not_locked() {
         let now = status(root);
         assert!(held(root).is_none() && now.state == "storage_update_required" && now.kept.iter().any(|line| line.contains(left.to_str().unwrap())), "{now:?}");
     }
+    // Removed by hand, its files' names go too.
     fs::remove_dir_all(&left).unwrap();
+    let named = Conversion { source_files: vec![("film.txt".into(), [0; 32])], ..conversion(root).unwrap().unwrap() };
+    save_conversion(&named).unwrap();
+    assert_eq!(status(root).state, "storage_update_required");
+    recover_conversion(root).unwrap();
+    assert!(!receipt_path(root).exists() && !named.staged.exists());
     assert_eq!((status(root).state.as_str(), lock().unwrap().as_str()), ("locked", "locked"));
     // The one from before a change of its keys is encrypted.
-    fs::remove_dir(root.join(".cozy-vault-stage-left")).unwrap();
     let left = change_left(root, Some("key-before".into()));
     assert_eq!((status(root).state.as_str(), lock().unwrap().as_str()), ("locked", "locked"));
     assert!(status(root).kept.iter().any(|line| line.contains(left.to_str().unwrap())));
@@ -791,8 +796,97 @@ async fn a_project_with_an_unencrypted_copy_in_its_folder_is_not_locked() {
     assert_eq!(status(root).state, "storage_update_required");
 }
 
-/// The views a test has on the mount table.
+/// Files copied with a project's folder while it was open can be read there, and so can an unencrypted part of a storage change. A lock
+/// takes them in while the project is open. Closed, it can't without the keys: it leaves them, says what they are and where, and doesn't
+/// succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_with_readable_files_copied_into_its_folder_is_not_locked() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "copied-in", "secret-passphrase-copied");
+    clocks_off(&vault.root);
+    let root = &vault.root;
+    let lock = || {
+        let mut ask = VaultAsk { action: "lock".into(), passphrase: None, recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+        tokio::task::block_in_place(|| operate(&api, root, &mut ask, &mut Progress::quiet()).and_then(|changed| once_locked(root, changed))).map(|changed| changed.vault.state)
+    };
+    let copied = |at: &FsPath| {
+        let clip = at.join(RUNTIME_DIR).join("copied/view/clip.txt");
+        fs::create_dir_all(clip.parent().unwrap()).unwrap();
+        fs::write(at.join(RUNTIME_DIR).join("owner"), RUNTIME_MARKER).unwrap();
+        fs::write(&clip, "a clip").unwrap();
+        clip
+    };
+    let named = |at: &FsPath, clip: &FsPath| {
+        let (refused, at) = (lock().unwrap_err(), at.to_str().unwrap());
+        assert!(refused.code == "project_storage_pending" && refused.message.contains(at), "{refused:?}");
+        let now = status(root);
+        assert!(now.state == "storage_update_required" && now.kept.iter().any(|line| line.contains(at)) && clip.is_file(), "{now:?}");
+        assert!(view(root).unwrap_err().message.contains("not everything in its folder is encrypted"));
+    };
+    let (clip, part, view_of_it) = (copied(root), root.join(".cozy-project-source-part"), work_view(root).unwrap());
+    let note = part.join("note.txt");
+    fs::create_dir(&part).unwrap();
+    fs::write(&note, "a note").unwrap();
+    // One with a link in it can't go in.
+    let linked = root.join(".cozy-project-source-linked");
+    fs::create_dir(&linked).unwrap();
+    fs::write(linked.join("clip.txt"), "another clip").unwrap();
+    platform::durable::symlink(&view_of_it.join(db::DB), &linked.join("link")).unwrap();
+    // Open already, opening it again leaves them where they are.
+    drop(tokio::task::block_in_place(|| api.projects.open(&api, root)).unwrap());
+    assert!(clip.is_file() && note.is_file());
+    let now = status(root);
+    assert!(now.state == "unlocked" && now.kept.iter().filter(|line| line.contains("Lock the project and Cozy takes it in")).count() == 3, "{now:?}");
+    let first = lock().unwrap_err();
+    let beside: Vec<_> = fs::read_dir(root.parent().unwrap()).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.to_string_lossy().contains("-unencrypted-copy")).collect();
+    assert!(beside.len() == 1 && beside[0].join("clip.txt").is_file(), "{beside:?}");
+    let left = beside[0].to_str().unwrap();
+    for refused in [first, lock().unwrap_err()] {
+        assert!(refused.code == "project_storage_pending" && refused.message.contains("is locked, but") && refused.message.contains(left), "{refused:?}");
+    }
+    let now = status(root);
+    assert!(now.state == "locked" && now.kept.iter().any(|line| line.contains(left)), "{now:?}");
+    let elsewhere = root.with_file_name("elsewhere");
+    fs::rename(left, &elsewhere).unwrap();
+    assert_eq!(lock().unwrap(), "locked");
+    fs::rename(&elsewhere, left).unwrap();
+    // Known by this project's id, nobody has made it one of its own.
+    api.calcifer.store().project_opened(&vault.id, "copied-in", &beside[0], None, None).unwrap();
+    assert!(lock().is_err());
+    // Opened as a project of its own, it's no leftover any more.
+    api.calcifer.store().project_opened("another", "film", &beside[0], None, None).unwrap();
+    assert_eq!(lock().unwrap(), "locked");
+    let now = status(root).kept;
+    assert_eq!(now.iter().filter(|line| line.contains(left)).collect::<Vec<_>>(), [&format!("{left} is an unencrypted project with files of this one.")]);
+    assert!(copies_left_by_deleting(root).iter().all(|line| !line.contains(left)));
+    let taken: BTreeSet<_> = fs::read_dir(view_of_it.join(TAKEN_IN)).unwrap().flat_map(|copy| fs::read_dir(copy.unwrap().path()).unwrap()).map(|file| fs::read_to_string(file.unwrap().path()).unwrap()).collect();
+    assert_eq!(taken, ["a clip", "a note"].map(String::from).into());
+    assert!(!clip.exists() && !note.exists());
+
+    let clip = copied(root);
+    for _ in 0..2 { named(clip.parent().unwrap(), &clip); }
+    fs::remove_dir_all(root.join(RUNTIME_DIR)).unwrap();
+    let is_locked = || assert_eq!((status(root).state.as_str(), lock().unwrap().as_str()), ("locked", "locked"));
+    is_locked();
+    fs::create_dir_all(&part).unwrap();
+    is_locked();
+    let clip = part.join("clip.txt");
+    fs::write(&clip, "a clip").unwrap();
+    named(&part, &clip);
+    // One from a change of its keys is encrypted, but not what was open in it.
+    fs::remove_file(clip).unwrap();
+    fs::create_dir(part.join(BACKING)).unwrap();
+    fs::write(part.join(BACKING).join("sealed"), "sealed").unwrap();
+    is_locked();
+    let clip = copied(&part);
+    named(&part, &clip);
+}
+
+/// The views a test has on the mount table, and those it lets end.
 pub(super) static ON_TABLE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+pub(super) static ENDS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 /// A view that Calcifer couldn't take over as it started is still served: the project isn't locked, and no second view of it opens.
 #[cfg(unix)]
@@ -822,10 +916,23 @@ async fn a_project_with_a_view_nobody_took_over_is_not_locked() {
     // This one can't be ended here, so the lock doesn't say that it is.
     ask("lock", None).unwrap_err();
     assert_eq!(left(), expected);
-    // What served it has ended.
+    // Once it can, its end is announced as what the project is then.
+    let copy = change_left(root, None);
+    let mut heard = crate::events::heard();
+    for state in ["storage_update_required", "locked"] {
+        ON_TABLE.lock().unwrap().insert(at.clone());
+        ENDS.lock().unwrap().insert(at.clone());
+        assert_eq!(left(), expected);
+        ask("lock", None).unwrap();
+        let id = project_id(root).unwrap();
+        let said = std::iter::from_fn(|| heard.try_recv().ok()).filter_map(|event| match event { api::calcifer::StreamEvent::ProjectVault { id: of, state } if of == id => Some(state), _ => None }).collect::<Vec<_>>();
+        assert_eq!((said, status(root).state.as_str()), (vec![state.to_owned()], state));
+        let _ = fs::remove_dir_all(&copy);
+        // The lock removed the view's folder, as nothing serves it.
+        fs::create_dir_all(&at).unwrap();
+    }
+    ENDS.lock().unwrap().remove(&at);
     drop(served);
-    assert_eq!(status(root).state, "locked");
-    ON_TABLE.lock().unwrap().remove(&at);
 }
 
 /// A lock past its deadline too: its session goes before its view does.
