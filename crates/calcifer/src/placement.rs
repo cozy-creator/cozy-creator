@@ -153,7 +153,8 @@ pub(crate) fn verify_maintenance_machine(machine: &str) -> Placed {
 /// 2. Encrypted-project rule: if `work.project` is encrypted, `Trust::Peer` machines are
 ///    never eligible (whatever their tier — `vault_peer` holds ciphertext only, never plaintext).
 ///    Fails closed (returns an error) if `work.project` cannot be resolved.
-/// 3. Named (`work.named`) or project-pinned (`project::machines_of`) machines: if a peer is
+/// 3. Named (`work.named`) or project-pinned (`project::machines_of`) machines, the pinned ones without those that are gone
+///    (`Machines::gone`): if a peer is
 ///    named or pinned for an encrypted project, it is skipped with one warning; if nothing remains,
 ///    falls back to the user's own machines (or refuses, naming a new rental, when none can run).
 /// 4. Fallback (`work.fallback`): never includes a peer it didn't name (`cl-1066`).
