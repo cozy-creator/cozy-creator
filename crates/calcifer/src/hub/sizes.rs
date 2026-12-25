@@ -74,7 +74,12 @@ pub(crate) async fn sized(api: &Api, hub: &str, call: &Call<'_>) -> Result<Sized
             }
         }
     }
-    let slots: Vec<&Slot> = callable.models.iter().chain(interface.call_slots(callable)).filter(|slot| waits(slot)).collect();
+    let mut slots: Vec<&Slot> = callable.models.iter().filter(|slot| waits(slot)).collect();
+    for called in &callable.calls {
+        // Another package's rules aren't here: each model it may load counts.
+        let ours = interface.callables.iter().any(|own| own.name == called.function);
+        slots.extend(called.models.iter().filter(|slot| !ours || waits(slot)));
+    }
     // The one a run's lane names, as Engine picks it: the first it constructs up front.
     let main = slots.iter().position(|slot| !slot.weights && !slot.on_demand).unwrap_or(0);
     let mut reads: Vec<Read> = vec![];

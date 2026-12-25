@@ -1721,8 +1721,6 @@ async fn hold_staged_prompt_images(
     .await;
 }
 
-/// Converts bound `RunSpec.models` choices into the `{"models": {<slot>: <ref>}}` shape expected
-/// by `EnhancerService` for official upsampler slot overrides (`model.expander=...`).
 /// The models a run names, by parameter, as its sizes are read.
 fn chosen_models(models: &[v1::ModelChoice]) -> sizes::Models {
     let written = |choice: &v1::ModelChoice| match choice {
@@ -1736,6 +1734,8 @@ fn chosen_models(models: &[v1::ModelChoice]) -> sizes::Models {
         .collect()
 }
 
+/// Converts bound `RunSpec.models` choices into the `{"models": {<slot>: <ref>}}` shape expected
+/// by `EnhancerService` for official upsampler slot overrides (`model.expander=...`).
 fn direct_run_made_models(
     models: &[v1::ModelChoice],
 ) -> serde_json::Map<String, serde_json::Value> {

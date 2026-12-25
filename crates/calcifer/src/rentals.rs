@@ -20,7 +20,6 @@ use api::{
     config,
     error::{Error, Kind, STOPPING},
     ids::RunId,
-    machine as v1,
 };
 use api::machine::capability::MlDsa65Keypair;
 use ::api::hub::{Client, types};
@@ -2672,6 +2671,8 @@ fn prune_orphan_rental_files(
 
 #[cfg(test)]
 mod tests {
+    use api::machine as v1;
+
     use super::*;
 
     #[test]
