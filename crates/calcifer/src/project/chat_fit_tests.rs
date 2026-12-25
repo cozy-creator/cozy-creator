@@ -57,6 +57,8 @@ impl Heard {
 struct Model {
     /// The most it reads, by function.
     limits: Mutex<BTreeMap<&'static str, u64>>,
+    /// The most its card has room for, which it finds out with more than 1,000.
+    card: Mutex<Option<u64>>,
     sums: Mutex<Sums>,
     /// It takes its time over a question that says HOLD.
     holds: Mutex<bool>,
@@ -84,7 +86,7 @@ fn facts<'a>(said: impl Iterator<Item = &'a str>) -> String {
 
 impl Model {
     fn new(limit: u64) -> Arc<Self> {
-        Arc::new(Self { limits: Mutex::new([(SMALL, limit), (LARGE, limit)].into()), sums: Mutex::default(), holds: Mutex::new(true), heard: Mutex::default() })
+        Arc::new(Self { limits: Mutex::new([(SMALL, limit), (LARGE, limit)].into()), card: Mutex::default(), sums: Mutex::default(), holds: Mutex::new(true), heard: Mutex::default() })
     }
 
     fn reads(&self, function: &'static str, limit: u64) {
@@ -113,9 +115,11 @@ impl Model {
         if (summary && sums == Sums::Later) || (asked.contains("HOLD") && *self.holds.lock().unwrap()) {
             return None;
         }
-        let limit = *self.limits.lock().unwrap().iter().find(|(function, _)| target.contains(*function)).unwrap().1;
+        let own = *self.limits.lock().unwrap().iter().find(|(function, _)| target.contains(*function)).unwrap().1;
         let read: u64 = said().map(tokens).sum();
-        let refused = read >= limit;
+        let newest: u64 = all.rsplit(|message| message["role"] == "assistant").next().unwrap().iter().map(|message| tokens(words(&message["text"]))).sum();
+        let limit = self.card.lock().unwrap().filter(|_| read > 1_000).map_or(own, |card| card.min(own));
+        let refused = read >= own || (read >= limit && newest <= limit / 3 * 2);
         let (text, finish) = match (summary, sums) {
             (true, Sums::Empty) => (String::new(), "stop"),
             (true, Sums::Cut) => ("The person said".into(), "length"),
@@ -465,6 +469,26 @@ fn a_question_refused_as_too_long_is_asked_again() {
     });
 }
 
+/// The card has room for less than its model reads. A paste longer than that is read all the same: in a chat too short to know, and in one
+/// that does. What comes after it goes on from a summary.
+#[test]
+fn a_paste_too_long_for_the_card_is_read() {
+    deep(async {
+        let chat = Chat::new(SMALL, 40_000).await;
+        *chat.model.card.lock().unwrap() = Some(8_192);
+        let paste = |said: &str| format!("{said} {}", "word ".repeat(9_000).trim_end());
+        chat.asks("Hello").await;
+        chat.asks(&paste("My boat is called FACT-marigold and is moored at FACT-berth-14.")).await;
+        chat.asks(&long("RECALL")).await;
+        chat.asks(&paste("RECALL")).await;
+        let shown = chat.shown("chat").await;
+        assert!(shown.iter().all(|(_, _, _, _, failure)| failure.is_none()));
+        assert_eq!(shown.iter().map(|(_, _, answer, summary, _)| (answer == FACTS, summary.is_some())).collect::<Vec<_>>(), [(false, false), (false, false), (true, true), (true, false)]);
+        assert!(chat.model.heard().iter().all(|heard| !heard.refused));
+        chat.down().await;
+    });
+}
+
 /// No summary comes. The person sees why, and none is tried again before the chat is noticeably longer. While a question may still fit, it
 /// goes with all of the conversation. Once its model has refused it, it fails, says why, and is there to be asked again, which tries again.
 #[test]
@@ -503,7 +527,8 @@ fn a_chat_goes_on_without_a_summary_while_it_can() {
     });
 }
 
-/// Stop reaches a summary: the one made ahead, which isn't made again before it's needed, and the one a question waits for, with that.
+/// Stop reaches a summary: the one made ahead, which isn't made again before it's needed, and the one a question waits for, with that. The
+/// same question asked again at once doesn't wait for the one its machine is still to stop.
 #[test]
 fn stop_reaches_a_summary() {
     deep(async {
@@ -521,12 +546,16 @@ fn stop_reaches_a_summary() {
         chat.sends("chat", &long("RECALL"), Some(7), 1).await;
         chat.till("the question's own", |chat| chat.summing().is_some()).await;
         assert_eq!((chat.summing().unwrap().answer.as_str(), chat.keyed_now("compact-")), ("", 2));
+        let begun = chat.runs().await.remove(0).id;
+        assert!(follow_tests::begin(&chat.api.calcifer, &begun));
         chat.post("cancel", json!({"names": ["chat"]})).await;
-        chat.till("the end of both", ended).await;
-        drop(store);
+        chat.till("the question's end", Chat::idle).await;
+        let stopping = store.run(begun.as_str()).unwrap().unwrap();
+        assert!(stopping.cancel_requested && stopping.state == Sent::Accepted, "{:?}", stopping.state);
         chat.model.sums(Sums::Well);
         chat.asks_after(Some(7), &long("RECALL")).await;
-        assert_eq!(chat.shown("chat").await.pop().unwrap().2, FACTS);
+        assert_eq!((chat.shown("chat").await.pop().unwrap().2.as_str(), chat.keyed_now("compact-")), (FACTS, 3));
+        drop(store);
         chat.down().await;
     });
 }
