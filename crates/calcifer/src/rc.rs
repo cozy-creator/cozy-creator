@@ -57,6 +57,8 @@ pub(crate) fn open() -> String {
 pub(crate) struct Sums {
     pub rc: String,
     creator: String,
+    /// It's the list before this one, there while CI replaces it.
+    old: bool,
 }
 
 impl Sums {
@@ -70,18 +72,15 @@ impl Sums {
         Some((build, url))
     }
 
-    /// Each member of the RC a machine on `platform` running `cozy_version` doesn't run, with the
-    /// RC's version of it. `local`'s cozy is the one installed here, never the RC's build of it.
+    /// Each member of the RC that a machine on `platform` running `cozy_version` moves onto, with the RC's version of it:
+    /// never an older one than it runs, but for the release of the RC's own version. `local`'s cozy is the one installed here, never the RC's build of it.
     pub(crate) fn behind(&self, platform: &str, cozy_version: &str, local: bool) -> Vec<(&'static str, String)> {
         if local {
             return vec![];
         }
-        let Some((build, _)) = self.build("engine", platform) else {
-            return vec![];
-        };
-        (build.version != cozy_version)
-            .then(|| vec![("engine", build.version)])
-            .unwrap_or_default()
+        let builds = prerelease::rc_builds(&self.creator, "cozy", platform);
+        let moves = prerelease::moves_onto_rc(&builds, cozy_version, self.old);
+        builds.into_iter().take(usize::from(moves)).map(|build| ("engine", build.version)).collect()
     }
 
     /// The RC's builds for `platform`, in words: `cozy 5e6f7a8b`; `local`'s, empty.
@@ -113,8 +112,8 @@ impl Read {
         }
         let rc = open();
         let base = prerelease::rc("cozy-creator", &rc);
-        let creator = verified_rc_sums(&base, &rc).await?;
-        let sums = Arc::new(Sums { rc, creator });
+        let (creator, old) = verified_rc_sums(&base, &rc).await?;
+        let sums = Arc::new(Sums { rc, creator, old });
         *read = Some((Instant::now(), sums.clone()));
         *self.last.lock().expect("rc lock") = Some(sums.clone());
         Ok(sums)
@@ -166,8 +165,8 @@ fn client(read_silence: Duration) -> Result<reqwest::Client, Error> {
 /// Fetches a rolling RC prerelease's `SHA256SUMS` (falling back to `SHA256SUMS.old` while
 /// `rc-dev.yaml` swaps the index) and verifies its Sigstore attestation bundle
 /// (`SHA256SUMS.sigstore.jsonl`, falling back to `.old`) signed by `rc-dev.yaml` on
-/// `refs/heads/rc/<rc>` (xs-248, CL-9). One with neither index yet names nothing.
-async fn verified_rc_sums(base: &str, rc: &str) -> Result<String, Error> {
+/// `refs/heads/rc/<rc>` (xs-248, CL-9). One with neither index yet names nothing. Says whether it's the old index.
+async fn verified_rc_sums(base: &str, rc: &str) -> Result<(String, bool), Error> {
     let resolved = prerelease::fetch_verified_rc_sums(base, rc, |url| async move {
         let failed =
             |e: reqwest::Error| Error::new(Kind::Unavailable, "rc_unreadable", format!("{url}: {e}"));
@@ -188,7 +187,7 @@ async fn verified_rc_sums(base: &str, rc: &str) -> Result<String, Error> {
         Ok(Some(body))
     })
     .await?;
-    Ok(resolved.map_or_else(String::new, |r| r.sums))
+    Ok(resolved.map(|read| (read.sums, read.index == prerelease::RC_SUMS_OLD)).unwrap_or_default())
 }
 
 /// The RC's `cozy` for a machine, held here to stage with its update: fetched once, one fetch at a time,
@@ -463,9 +462,12 @@ impl Machines {
             Err(e) => return as_is(format!("the open RC's builds couldn't be read: {}", e.message)),
         };
         let behind = sums.behind(&frame.node.platform, frame.node.version.as_str(), false);
-        if behind.is_empty() {
+        if sums.build("engine", &frame.node.platform).is_none() {
             let why = format!("the open RC {} has no build for {}", sums.rc, frame.node.platform);
             return Before::as_it_is(name, &frame.node.version, &why);
+        }
+        if behind.is_empty() {
+            return Before::Nothing;
         }
         if let Err(e) = rc_cozy(&sums, &frame.node.platform).await {
             return as_is(format!("the open RC {} couldn't be fetched: {}", sums.rc, e.message));
@@ -628,7 +630,7 @@ impl Machines {
         let follow = |state: &str, detail: String| Some(RcFollow { rc: open(), state: state.into(), detail });
         if let Some(target) = self.held_by_hand(name) {
             let runs = self.unheld(name, Some(frame)).map_or_else(String::new, |runs| format!(", but it runs {runs}"));
-            return follow("held", format!("held by hand on {target}{runs}; `cozy machine update {name}` moves it to the RC again"));
+            return follow("held", format!("held by hand on {target}{runs}; `cozy machine update {name}` lets it follow the RC again"));
         }
         let Some(sums) = self.rc.last() else {
             return follow("none", "its builds haven't been read yet".into());
@@ -638,7 +640,9 @@ impl Machines {
             return follow("none", format!("rc-{} holds no build for {}", sums.rc, frame.node.platform));
         }
         let behind = sums.behind(&frame.node.platform, frame.node.version.as_str(), local);
+        let newest = sums.build("engine", &frame.node.platform).is_some_and(|(build, _)| build.version == frame.node.version.as_str());
         match behind.is_empty() {
+            true if !local && !newest => follow("current", format!("runs a newer build than {said}")),
             true => follow("current", said),
             false if !on_rc(&frame.node.version) => follow("behind", format!("moves to {said} before work")),
             false => follow("behind", format!("moves to {said} once it has no work")),
@@ -655,6 +659,7 @@ mod tests {
         Sums {
             rc: "0.29.0".into(),
             creator: format!("{sha}  cozy-0.29.0-dev+gdeadbeef-linux-x86_64\n"),
+            old: false,
         }
     }
 
@@ -666,6 +671,11 @@ mod tests {
 
         let current = sums.behind("linux/x86_64", "0.29.0-dev+gdeadbeef", false);
         assert!(current.is_empty());
+
+        // A machine that's newer stays (cl-1616).
+        for newer in ["0.30.0-rc.2+g00000000", "0.30.0"] {
+            assert!(sums.behind("linux/x86_64", newer, false).is_empty());
+        }
 
         assert_eq!(sums.said("linux/x86_64", false), "cozy deadbeef");
         assert!(sums.build("runtime", "linux/x86_64").is_none());
@@ -737,6 +747,7 @@ mod tests {
             .seed_for_test(Sums {
                 rc: rc_minor,
                 creator: format!("{sha}  cozy-{rc_version}-linux-x86_64\n"),
+                old: false,
             })
             .await;
 

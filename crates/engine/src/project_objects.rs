@@ -100,7 +100,7 @@ impl Records {
     }
     pub(crate) fn let_go(&self) {
         if let Some(Err(error)) = self.connection.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(sealed::let_go) {
-            tracing::warn!("other programs still can't write to a project's records: {error}");
+            tracing::warn!("other programs still can't write to a project's records: {}", crate::private_io::kind(&failed(error)));
         }
     }
 

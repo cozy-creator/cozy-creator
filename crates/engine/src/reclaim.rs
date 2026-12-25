@@ -380,6 +380,35 @@ fn kernel_entries(caches: &KernelCaches) -> Vec<(PathBuf, PathBuf)> {
     entries
 }
 
+/// What the current scope's runs left in their folders.
+fn sweep_runs(engine: &Engine, reconciling: bool, open: &HashSet<FileId>, swept: &mut Swept) {
+    let Ok(root) = engine.run_root() else { return };
+    let Ok(filesystem) = FileId::at(&root).map(|id| id.dev) else { return };
+    let entries = |dir| fs::read_dir(root.join(dir)).into_iter().flatten().flatten();
+    // Spools of settled or unknown runs are leftovers of a crash; blocked while Reconciling (tfs-316).
+    for entry in entries("staging").filter(|_| !reconciling) {
+        let id = entry.file_name().to_string_lossy().into_owned();
+        let settled = match engine.get(&id) {
+            Ok(record) => record.state.terminal(),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        };
+        let bytes = releasable(&entry.path(), filesystem, open).unwrap_or(0);
+        if settled && remove(&entry.path()) {
+            swept.add(Kind::Staging, 1, bytes);
+        }
+    }
+    // Result copies, once what they were kept for has them; until then they are durable outputs.
+    for entry in entries("results") {
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if engine.result_copies_spent(&id).unwrap_or(false) {
+            let bytes = releasable(&entry.path(), filesystem, open).unwrap_or(0);
+            if remove(&entry.path()) {
+                swept.add(Kind::Result, 1, bytes);
+            }
+        }
+    }
+}
+
 /// The uv cache's unpacked wheels (`archive-v0/<id>`) no environment links, each removed once its
 /// last link went since the previous pass (an environment or PyTorch base dropped takes what only
 /// it used), else past the TTL since it was last linked or let go (its newest ctime), or on a low
@@ -395,42 +424,17 @@ pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
     let mut swept = Swept::default();
     let engine = caches.engine;
     let root = &engine.root;
-    let run_root = engine.run_data_root();
-    let filesystem = FileId::at(root).or_else(|_| FileId::at(run_root))?.dev;
-    let run_filesystem = FileId::at(run_root).map_or(filesystem, |id| id.dev);
+    let filesystem = FileId::at(root).or_else(|_| FileId::at(engine.run_data_root()))?.dev;
     let open = open_files();
     // Lock-free atomic read of StoreWriter's reconciling gate (`tfs-316`): `reclaim::sweep` can
     // be invoked reentrantly from `Store::on_short` -> `Service::reclaim_for` and MUST never
     // acquire the outer `Mutex<StoreWriter>`.
     let reconciling = caches.engine.store.is_reconciling();
-    // Spools of settled or unknown runs are leftovers of a crash; blocked while Reconciling (tfs-316).
-    if let Ok(staging) = if reconciling { Err(io::Error::other("reconciling")) } else { fs::read_dir(run_root.join("staging")) } {
-        for entry in staging.flatten() {
-            let id = entry.file_name().to_string_lossy().into_owned();
-            let settled = match engine.get(&id) {
-                Ok(record) => record.state.terminal(),
-                Err(error) => error.kind() == io::ErrorKind::NotFound,
-            };
-            let bytes = releasable(&entry.path(), run_filesystem, &open).unwrap_or(0);
-            if settled && remove(&entry.path()) {
-                swept.add(Kind::Staging, 1, bytes);
-            }
-        }
+    for scope in engine.dispatch_scopes() {
+        crate::sealed_vault::within_scope_opt(scope.as_deref(), || sweep_runs(engine, reconciling, &open, &mut swept));
     }
     let mut entries = vec![];
     let mut add = |kind, path: PathBuf, used, guard| entries.push(Entry { kind, path, used, hold: None, guard });
-    // Result copies, once what they were kept for has them; until then they are durable outputs.
-    if let Ok(results) = fs::read_dir(run_root.join("results")) {
-        for entry in results.flatten() {
-            let id = entry.file_name().to_string_lossy().into_owned();
-            if engine.result_copies_spent(&id).unwrap_or(false) {
-                let bytes = releasable(&entry.path(), run_filesystem, &open).unwrap_or(0);
-                if remove(&entry.path()) {
-                    swept.add(Kind::Result, 1, bytes);
-                }
-            }
-        }
-    }
     // Logs no unfinished run names (machine logs, rotated copies): diagnostics.
     if let Ok(logs) = fs::read_dir(root.join("logs")) {
         for entry in logs.flatten() {
