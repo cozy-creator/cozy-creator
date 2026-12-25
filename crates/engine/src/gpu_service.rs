@@ -2450,13 +2450,14 @@ impl Pool {
     }
 
     /// A killed executor found stuck in the kernel takes the GPUs whose memory it holds out of
-    /// service until it exits (cl-935).
+    /// service until it exits (cl-935), and a run that waits for its exit ends (`Engine::write_ends`).
     pub(crate) fn watch_stuck(self: &Arc<Self>) {
         let pool = Arc::downgrade(self);
         let lose = move |stuck: &platform::contain::Stuck| {
             let (pool, stuck, pid) = (pool.clone(), stuck.clone(), stuck.pid);
             let lose = std::thread::Builder::new().name(format!("lost-{pid}")).spawn(move || {
                 if let Some(pool) = pool.upgrade() {
+                    if let Some(engine) = pool.engine.get().and_then(Weak::upgrade) { engine.notify_activity(); }
                     pool.lose(stuck);
                 }
             });
@@ -10382,13 +10383,15 @@ mod option_b_pool_tests {
     #[cfg(unix)]
     impl OneGpu {
         const GENERATION: &str = "44444444444444444444444444444444";
-        fn new() -> Self {
+        fn new() -> Self { Self::with(std::process::Command::new("sleep").arg("600")) }
+        /// `worker` stands in for the worker's process, which takes no part in what it answers.
+        fn with(worker: &mut std::process::Command) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let store = crate::storage::open(&dir.path().join("store")).unwrap();
             let gpu = PhysicalGpuId::new("GPU-one");
             let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({"devices": "0"})).unwrap();
             cfg.inventory = vec![crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: gpu.0.clone(), driver_version: "570.0".into(), memory_bytes: 16 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() }];
-            let worker = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+            let worker = worker.spawn().unwrap();
             let birth = Birth::of(worker.id()).unwrap();
             let spawner = Arc::new(MockObsSpawner { inc: Default::default(), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Arc::new(Mutex::new(BTreeMap::from([(gpu, birth)]))), fault: Default::default() });
             let (answers, fault) = (spawner.nvml_free.clone(), spawner.fault.clone());
@@ -10498,6 +10501,23 @@ mod option_b_pool_tests {
         machine.ends_with_its_worker(&call, State::Failed);
         assert_eq!(told.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), State::Failed);
         assert!(engine.get(&call).unwrap().failure.unwrap().contains("the attention kernel broke the GPU"));
+    }
+
+    /// cl-1596: and one whose killed worker is found stuck in the kernel, though it never goes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "takes a minute; run it alone with --ignored after `cargo build -p platform --example stuck-process`"]
+    fn a_run_that_broke_the_gpu_ends_though_its_worker_is_stuck() {
+        let stuck = std::env::current_exe().unwrap().ancestors().nth(2).unwrap().join("examples/stuck-process");
+        let mut machine = OneGpu::with(&mut std::process::Command::new(stuck));
+        *machine.fault.lock().unwrap() = Some("the attention kernel broke the GPU".into());
+        let run = machine.asks("faulted", OneGpu::GENERATION);
+        // As the scheduler waits for a worker it killed.
+        let worker = platform::process::Exact::open(&Birth::of(machine.worker.id()).unwrap()).unwrap().unwrap();
+        assert!(crate::process::reap(&worker, None, true).err().unwrap().to_string().contains("stuck in the kernel"));
+        machine.comes_to(&run, State::Failed);
+        assert!(machine.service.engine.get(&run).unwrap().failure.unwrap().contains("the attention kernel broke the GPU"));
+        assert!(machine.worker.try_wait().unwrap().is_none(), "it ended though its worker is still there");
     }
 
     /// cl-1474: a run granted the GPU while the journal takes no write is sent again once it does.

@@ -28,6 +28,11 @@ zip = { workspace = true, optional = true }
 name = "process-tree"
 path = "examples/process-tree.rs"
 
+[[example]]
+name = "stuck-process"
+path = "examples/stuck-process.rs"
+required-features = ["seams-core"]
+
 [features]
 default = ["seams"]
 # Core OS seams without GPU/NVML/CUDA loading dependencies.

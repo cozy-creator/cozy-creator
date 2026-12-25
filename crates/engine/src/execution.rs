@@ -4152,11 +4152,12 @@ impl Engine {
             }
             let written = record.and_then(|record| match record.state {
                 State::Queued => self.write_preparation_end(&key.id, outcome).map(|_| true),
-                _ if all_ended(&processes) => self.finish(&key.id, outcome).map(|_| {
+                // One stuck in the kernel runs nothing again (`settle`).
+                _ if all_ended(&processes) || platform::contain::all_stuck(&processes) => self.finish(&key.id, outcome).map(|_| {
                     self.prune_if_parent_terminal(&key.id);
                     true
                 }),
-                // Their exit wakes dispatch (`watch_process`).
+                // Their exit wakes dispatch (`watch_process`), and so does one found stuck (`Pool::watch_stuck`).
                 _ if record.pending_completion.is_some() => Ok(false),
                 _ => self.defer_completion(&key.id, outcome, processes).map(|()| true),
             });
