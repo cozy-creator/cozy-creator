@@ -168,8 +168,6 @@ crates/engine/src/journal.rs | Journal::accept_runs | elapsed_cmp | 100ms | n | 
 crates/engine/src/journal.rs | Journal::open_reader | busy_timeout | 5s | a | per-statement SQLite busy_timeout for journal reader
 crates/engine/src/journal.rs | Journal::at_once | busy_timeout | ZERO | a | disable SQLite busy_timeout while a run's record is written, or asked whether it could be, without waiting
 crates/engine/src/journal.rs | Journal::at_once#2 | busy_timeout | wait | a | restore SQLite busy_timeout afterwards
-crates/engine/src/machine/local_sidecars.rs | HttpTransport::client | connect_timeout | CONNECT_TIMEOUT | a | per-call sidecar download TCP/TLS connect bound
-crates/engine/src/machine/local_sidecars.rs | HttpTransport::client | read_timeout | read_silence | a | per-call sidecar download read silence bound (resets on every byte)
 crates/engine/src/machine/local_sidecars.rs | SidecarHealer::ensure_ready_inner | elapsed_cmp | dyn | e | retry backoff window after failed sidecar download
 crates/engine/src/machine/provider.rs | ProviderSelf::ask | tokio::timeout | CALL_BUDGET | a | single-call provider metadata API bound
 crates/engine/src/machine/rc_autoupdate.rs | HttpTransport::client | read_timeout | read_silence | a | per-call RC binary download read silence bound (resets on every byte)
