@@ -4139,6 +4139,21 @@ impl Journal {
             id,
         )
     }
+    /// Does `then` once, as this connection comes to read `table`.
+    #[cfg(test)]
+    pub(crate) fn as_it_reads(&mut self, table: &'static str, then: impl FnOnce() + Send + 'static) {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let mut then = Some(then);
+        let hook = move |asked: AuthContext<'_>| {
+            if matches!(asked.action, AuthAction::Read { table_name, .. } if table_name == table) {
+                if let Some(then) = then.take() {
+                    then();
+                }
+            }
+            Authorization::Allow
+        };
+        self.connection.authorizer(Some(hook)).unwrap();
+    }
     fn stored(&self, query: &str, id: &str) -> io::Result<Vec<StoredProduct>> {
         let mut statement = self.connection.prepare(query).map_err(db_error)?;
         let kind = if query.contains("run_calls") { "call" } else if query.contains("run_logs") { "log" } else { "product" };

@@ -2000,6 +2000,47 @@ pub(super) mod lease_tests {
         exec
     }
 
+    /// A run starts, makes an output and says a line while a page of its history is being read, between its outputs and its lines.
+    #[test]
+    fn what_a_run_writes_while_its_history_is_read_reaches_its_follower() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, pool) = test_runs_and_pool(dir.path());
+        let engine = &runs.service.engine;
+        let actor = VerifiedActor { public_key: [0x33u8; 32], owner: true, owns_machine: true };
+        let run = accept_claimed(&runs, &actor_id(actor), "req-image", 1, "", 0).id;
+        engine.with_journal(|journal| journal.register_process(&run, platform::process::Birth::own()?)).unwrap();
+        let image = stored::RunProduct {
+            output: "image".into(),
+            op: stored::RunProductOp::Set as i32,
+            content: Some(stored::Ref { digest: vec![7; 32], length: 3 }),
+            media_type: "image/png".into(),
+            ..Default::default()
+        };
+        let written = run.clone();
+        engine.as_it_reads("run_logs", move |journal| {
+            journal.running(&written, None)?;
+            journal.append_product(&written, None, &crate::products::encode(&image))?;
+            journal.append_log(&written, None, 0, br#"{"level":"info","text":"returned"}"#).map(drop)
+        });
+
+        let (mut log, mut told) = (Log::default(), vec![]);
+        while !told.iter().any(|event| matches!(event, v1::Event::Log(line) if line.text == "returned")) {
+            told.extend(runs.read(actor, "req-image", &mut log).unwrap().into_iter().map(|event| event.event));
+        }
+        let place = |what: &dyn Fn(&v1::Event) -> bool| told.iter().position(what);
+        let running = place(&|event| matches!(event, v1::Event::State(state) if state.state == "running"));
+        let output = place(&|event| matches!(event, v1::Event::Product(product) if product.output == "image"));
+        assert!(running.is_some() && running < output, "{told:?}");
+        // How it ended names every output, also to a follower who never got it.
+        let mut without = Log { after: log.after, ..Default::default() };
+        engine.finish(&run, empty_completed()).unwrap();
+        for log in [&mut log, &mut without] {
+            let ended = runs.read(actor, "req-image", log).unwrap();
+            assert!(matches!(&ended.last().unwrap().event, v1::Event::Outcome(outcome) if outcome.outputs.len() == 1), "{ended:?}");
+        }
+        pool.stop().unwrap();
+    }
+
     #[test]
     fn record_gpu_grant_roundtrips_through_runs_read_and_updates_root_width() {
         let dir = tempfile::tempdir().unwrap();
