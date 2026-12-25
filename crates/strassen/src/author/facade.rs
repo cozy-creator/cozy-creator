@@ -2799,14 +2799,14 @@ impl<'r> Request<'r> {
     }
 
     /// Execute lockstep or speculative native LLM generation over `s` using `model` and `opts`,
-    /// returning an incremental [`Generating<'s, 'r>`] stream handle that borrows `s` (NOT `req`)
+    /// returning an incremental [`Generating<'s, 'r>`] stream handle that borrows its arguments (NOT `req`)
     /// and yields committed [`TextDelta`]s as tokens are generated (`f0fb08ccc` §4).
     pub fn generate<'s>(
         &mut self,
         s: &'s mut Session<'r>,
-        prompt: &Tokens,
+        prompt: &'s Tokens,
         model: &'static Lm,
-        opts: &GenerateOptions,
+        opts: &'s GenerateOptions,
     ) -> Generating<'s, 'r> {
         if s.request_nonce != self.request_nonce || s.request_id != self.request_id {
             return Generating::ready(
@@ -6046,7 +6046,7 @@ impl<'a> SessionRequestHost<'a> {
     }
 
     /// Inject a one-shot speculative failure at `stage` (`"recurrent_rollback"`, `"draft_repair"`,
-    /// ...; out of memory when it ends in `_oom`) to prove atomic rollback before publication/callbacks (`cr-445` / P4.3).
+    /// ...; any of them out of memory with `_oom` after it) to prove atomic rollback before publication/callbacks (`cr-445` / P4.3).
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn with_speculative_repair_fault(self, stage: &'static str) -> Self {
@@ -6859,11 +6859,11 @@ impl RequestHost for SessionRequestHost<'_> {
 
     #[cfg(any(test, feature = "test-hooks"))]
     fn maybe_inject_speculative_repair_fault(&mut self, stage: &str) -> AuthorResult<()> {
+        let armed = |fault: &mut &str| *fault == stage || fault.strip_suffix("_oom") == Some(stage);
         if let Ok(mut guard) = self.speculative_repair_fault.lock()
-            && guard.is_some_and(|target| target == stage)
+            && let Some(fault) = guard.take_if(armed)
         {
-            *guard = None;
-            if stage.ends_with("_oom") {
+            if fault.ends_with("_oom") {
                 return Err(AuthorError::ResourceExhausted(format!(
                     "injected refusal at stage '{stage}'"
                 )));

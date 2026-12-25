@@ -21222,8 +21222,7 @@ fn launch_cuda_moe_packed_ggml(
                 .map_err(|e| map_strassen_err(node_name, 0, e))
         };
 
-        let fused_mmvq = tokens == 1
-            && act == FfnAct::SwiGlu
+        let fused_mmvq = act == FfnAct::SwiGlu
             && gate_info.is_some_and(|(_, gwt)| gwt == up_wt);
         // As many tokens at once as there are sure to be slots for.
         let at_once = slots.as_ref().map_or(tokens, |s| s.count() / top_k).min(tokens);

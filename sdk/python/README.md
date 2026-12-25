@@ -64,5 +64,5 @@ client.workflows.download_output(final_state.id, "hero_shot", dest="hero_shot.pn
 ## Running Tests
 
 ```bash
-pytest sdk/python/tests
+PYTHONPATH=sdk/python/src python3 -m unittest discover sdk/python/tests
 ```
