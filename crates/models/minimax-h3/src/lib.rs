@@ -1657,8 +1657,20 @@ mod tests {
         expected_three_img.extend([H3_VIDEO_TAG; 3]);
         expected_three_img.extend([H3_TEXT_TAG; 2]);
         assert_eq!(three_img_tags, expected_three_img);
+        let mut three_img_segs = Vec::new();
+        crate::plugin_image_shared::push_text_tag_segments(
+            &mut three_img_segs,
+            &three_img_tags,
+            three_img_tags.len(),
+            H3_TEXT_TAG,
+        )
+        .unwrap();
+        let runs: Vec<_> = three_img_segs
+            .into_iter()
+            .map(|s| (s.start..s.start + s.len, s.tag))
+            .collect();
         assert_eq!(
-            crate::image_h3::h3_image_text_tag_runs(&three_img_tags, three_img_tags.len()).unwrap(),
+            runs,
             vec![
                 (0..3, H3_TEXT_TAG),
                 (3..7, H3_VIDEO_TAG),
