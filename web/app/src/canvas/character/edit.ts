@@ -1,6 +1,6 @@
 import { say } from "../../ui/notes"
 import type { CanvasStore, NodeRecord } from "../CanvasStore"
-import { valueIn } from "../shown"
+import { shownOf, valueIn } from "../shown"
 import { characterOf, type Character, type Look } from "./model"
 import { rawPin } from "./references"
 
@@ -28,18 +28,33 @@ export function editLook(id: string, change: (look: Look) => Look): Change {
   }
 }
 
-export function addRaw(store: CanvasStore, id: NodeRecord["id"], ref: string) {
-  const name = store.getById(id)?.localName
-  if (!name) return
-  const pin = rawPin(store, name, ref)
-  if (!pin) return void say("Reference unavailable. Choose a saved take.")
+/** Pin the displayed take of each dropped photo in one undoable edit. A take
+ * dragged from Focus or just placed from disk already has an explicit number. */
+export function addPhotos(store: CanvasStore, id: NodeRecord["id"], sources: string[]) {
+  const target = store.getById(id)
+  if (!target) return
   void update(store, id, (c) => {
-    if (c.raws.includes(ref) || c.rawPins.some((p) => p.sha256 === pin.sha256)) return c
-    if (c.raws.length >= 16) {
-      say("Use up to 16 photos per Character.")
-      return c
+    const raws = [...c.raws]
+    const rawPins = [...c.rawPins]
+    for (const source of sources) {
+      const mention = store.mentionOf(source, target.localName)
+      const node = mention && store.get(mention.name)
+      const number = mention?.number ?? (node && shownOf(node)?.number)
+      const raw = node && number && `<${node.localName}.${number}>`
+      const pin = raw && !node.asset?.fields?.character && rawPin(store, target.localName, raw)
+      if (!raw || !pin) {
+        say("Choose a saved photo of one person.")
+        return c
+      }
+      if (raws.includes(raw) || rawPins.some((p) => p.sha256 === pin.sha256)) continue
+      if (raws.length >= 16) {
+        say("Use up to 16 photos per Character.")
+        return c
+      }
+      raws.push(raw)
+      rawPins.push(pin)
     }
-    return { ...c, raws: [...c.raws, ref], rawPins: [...c.rawPins, pin] }
+    return raws.length === c.raws.length ? c : { ...c, raws, rawPins }
   })
 }
 
@@ -59,5 +74,5 @@ export function importRaws(store: CanvasStore, view: NodeRecord, files: File[]) 
   const room = 16 - (characterOf(valueIn(view, "character"))?.raws.length ?? 0)
   if (valid.length > room) return say("Use up to 16 photos per Character.")
   // Placer imports each file as a new project node whose first take is the imported file.
-  store.ports.placeFiles(valid, (source) => addRaw(store, view.id, `<${source}.1>`), view.localName)
+  store.ports.placeFiles(valid, (source) => addPhotos(store, view.id, [`${source}.1`]), view.localName)
 }

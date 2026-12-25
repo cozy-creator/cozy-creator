@@ -884,4 +884,6 @@ Use `<FirstFrame:Opening>` and `<LastFrame:Closing>` for tools that declare thos
 
 ### Character references
 
+Drop a photo card onto a Character in Wander to pin the visible take without moving or merging the card. Drop photos from disk onto the Character in either view, or choose Add photos in Focus. Repeated references to the same image are stored once.
+
 A Character mention resolves one approved Look. The take ID, face and body sheet digests and effective description form its input signature. The raw photos, other Looks and previews do not travel with it. Repeated mentions in one prompt reuse the pair. The project binds the sheets in order, promotes any edit plate and preserves the group. The H3 catalog supplies the subject definitions and checks the same picture, video, audio and total limits as the model. A rewrite that no longer identifies the two sheets together falls back to the authored text.

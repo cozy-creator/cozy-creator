@@ -70,6 +70,7 @@ import {
   stripRolePrefix,
 } from "./ranges"
 import { orbitOf } from "./Orbit"
+import { addPhotos } from "./character/edit"
 import { characterOf, resolveLook } from "./character/model"
 import { asName, freeName, nameKey } from "./names"
 import {
@@ -3751,6 +3752,13 @@ export class CanvasStore {
     const asset = rec?.asset
     if (!rec || !asset || asset.timeline || madeHere(asset.tool)) return false
     const key = rec.localName
+    if (asset.fields?.character) {
+      const source = file.from && this.get(file.from)
+      const media = source && file.number && versionIn(source.asset, file.number)?.main
+      if (media && media.sha256 === file.sha256) addPhotos(this, rec.id, [`${file.from}.${file.number}`])
+      else this.note("Choose a saved photo.")
+      return true
+    }
     if (!asset.tool && asset.kind !== file.field) {
       this.note(`${key} is ${an(asset.kind)} ${asset.kind} box, so it can't take ${an(file.field)} ${file.field}`)
       return true
@@ -5008,7 +5016,7 @@ export class CanvasStore {
 
   private targetFor(name: string): DropTarget | null {
     const rec = this.get(name)
-    if (rec?.asset?.kind === "image" && rec.asset.tool) {
+    if (rec?.asset?.kind === "image" && (rec.asset.tool || rec.asset.fields?.character)) {
       this.setHot(name)
       return { over: () => {}, drop: (names) => this.takeInto(name, names) }
     }
@@ -5057,6 +5065,7 @@ export class CanvasStore {
     const asset = rec?.asset
     const given = [...new Set(names)].filter((name) => name !== target)
     if (!rec || !asset || !given.length) return
+    if (asset.fields?.character) return addPhotos(this, rec.id, given)
     const tags = given.map((name) => `<${name}>`)
     const asText = (held: unknown) => [typeof held === "string" ? held.trimEnd() : "", ...tags].filter(Boolean).join(" ")
     const fields = fieldsOf(asset, this.tools.get())
