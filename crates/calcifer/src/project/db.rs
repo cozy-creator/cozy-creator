@@ -1297,9 +1297,11 @@ pub(super) fn create_with_key(path:&Path,stored:&Stored,ops:&[OpRow],asked:&[(St
     Ok(conn)
 }
 
-/// The database `create_with_key` made at `path`, closed: all in its one file, and that on the disk.
+/// The database `create_with_key` made at `path`, closed: all in its one file, and that on the disk. It may get another name now, so
+/// no log stays under this one.
 pub(super) fn whole(conn: Connection, path: &Path) -> Result<(), Error> {
     let occupied: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).map_err(|e| sql(path, e))?;
+    conn.file_control(None::<&str>, rusqlite::FileControl::PersistWal(&mut 0)).map_err(|e| sql(path, e))?;
     conn.close().map_err(|(_, e)| sql(path, e))?;
     if occupied != 0 {
         return Err(Error::new(Kind::Unavailable, "project_db", format!("{} is held by another program.", path.display())));
