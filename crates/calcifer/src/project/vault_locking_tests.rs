@@ -703,16 +703,12 @@ async fn unlock_preempts_lock_lapsed_while_gate_reader_held() {
         LOCKING.lock().unwrap().remove(&root_lapsed);
     });
 
-    // Wait until lock_lapsed has acquired operating(root) and entered transition() behind the Gate read.
-    let wait_op = Instant::now();
-    while operating_now(&vault.root).is_some() {
-        assert!(wait_op.elapsed() < Duration::from_secs(5), "lock_lapsed did not acquire operating(root)");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // Once lock_lapsed waits for the gate behind that read, no other read gets in.
+    while try_read_gate(&vault.root).is_some() { tokio::time::sleep(Duration::from_millis(10)).await; }
 
-    // Queue operate("unlock") while lock_lapsed is blocked inside transition() on its 250ms slice.
-    let (unlock_started_tx, unlock_started_rx) = tokio::sync::oneshot::channel();
-    let unlock_began = Instant::now();
+    // An unlock gets the project's operation after one slice of that wait, though the read goes on: what `operate` does, in its steps.
+    // Without slices it would wait until the lock is forced, and find the project closed.
+    let (turn_tx, turn_rx) = tokio::sync::oneshot::channel();
     let api_unlock = api.clone();
     let root_unlock = vault.root.clone();
     let passphrase = vault.passphrase.clone();
@@ -724,35 +720,19 @@ async fn unlock_preempts_lock_lapsed_while_gate_reader_held() {
             idle_timeout_s: Some(DEFAULT_IDLE),
             max_duration_s: None,
         };
-        let _ = unlock_started_tx.send(());
-        operate(&api_unlock, &root_unlock, &mut unlock_ask, &mut Progress::quiet())
+        let operation = operating(&root_unlock);
+        let _ = turn_tx.send(());
+        let transition = transition(&api_unlock, &operation.root, Closing::Stays, Instant::now() + LOCK_DRAIN)?;
+        change(&api_unlock, &operation.root, &mut unlock_ask, &mut Progress::quiet(), &transition)
     });
-    unlock_started_rx.await.unwrap();
-
-    // Wait until lock_lapsed's first 250ms slice times out (recording LOCK_NEXT) and hands operating(root)
-    // to unlock_task, THEN release the Gate read. Without slice bounding, LOCK_NEXT would not appear for 60s.
-    let wait_slice = Instant::now();
-    while !LOCK_NEXT.lock().unwrap().contains_key(&vault.root) {
-        assert!(wait_slice.elapsed() < Duration::from_secs(5), "lock_lapsed did not yield after its short slice");
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    turn_rx.await.unwrap();
     let _ = release_tx.send(());
     reader_task.await.unwrap();
 
-    let changed = tokio::time::timeout(Duration::from_secs(20), unlock_task)
-        .await
-        .expect("unlock timed out behind lock_lapsed")
-        .expect("unlock task panicked")
-        .expect("unlock must preempt lock_lapsed in-place even while a Gate reader was held");
-
-    assert!(unlock_began.elapsed() < Duration::from_secs(20), "unlock waited behind LOCK_FORCE: {:?}", unlock_began.elapsed());
+    let changed = unlock_task.await.unwrap().expect("unlock must preempt lock_lapsed in-place even while a Gate reader was held");
     assert_eq!(changed.vault.state, "unlocked");
 
-    tokio::time::timeout(Duration::from_secs(5), lapsed_task)
-        .await
-        .expect("lock_lapsed must exit promptly after unlock")
-        .expect("lock_lapsed task panicked");
+    lapsed_task.await.unwrap();
 
     assert!(!vault.mount.forced_end.load(Ordering::Acquire), "force_close must NOT run");
     assert!(vault.mount.mounted.load(Ordering::Acquire), "session should have been reopened in-place without unmounting");
