@@ -4478,8 +4478,11 @@ impl Failure {
             message: why.into(),
         }
     }
+    /// As a run's record keeps it, for a person to read.
     pub(crate) fn encode(&self) -> String {
-        serde_json::to_string(self).expect("failure fields are JSON strings and integers")
+        let gone = || Self::machine("project_folder_gone", "This run's project folder couldn't be reached, so the run didn't finish. Check the drive it's on, then run it again.");
+        let gone = self.message.contains(crate::private_io::DENIED).then(gone);
+        serde_json::to_string(gone.as_ref().unwrap_or(self)).expect("failure fields are JSON strings and integers")
     }
     pub(crate) fn decode(text: &str) -> io::Result<Self> {
         serde_json::from_str(text).map_err(db_error)

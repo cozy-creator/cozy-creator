@@ -137,11 +137,11 @@ thread_local! {
     static HTTP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn denied() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "the local private workspace is locked or not authorized",
-    )
+/// What an error says, or one that wraps it, if a project's folder can't be reached or isn't open here; a run's reason, in a person's
+/// words (`Failure::encode`).
+pub(crate) const DENIED: &str = "the local private workspace is locked or not authorized";
+pub(crate) fn denied() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, DENIED)
 }
 
 /// How many have asked for each of a project's in its folder since that last answered anybody.

@@ -10611,13 +10611,7 @@ mod option_b_pool_tests {
             let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: Self::GENERATION.into(), gpus, degree: gpus, local_private: Some(storage.clone()), lane: "l".repeat(60_000), ..Default::default() };
             let engine = &self.service.engine;
             let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation, objects: &[], spec: &[] }], false)?.remove(0)?.0;
-            // Refused while the journal's log is being emptied, and asked again, as `Service::bind_prepared` does.
-            loop {
-                match engine.bind_prepared(&run.id, run.invocation.clone(), "", Default::default(), None) {
-                    Err(error) if crate::journal::unwritten(&error) => std::thread::sleep(std::time::Duration::from_millis(10)),
-                    bound => return Ok(bound?.id),
-                }
-            }
+            Ok(engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None)?.id)
         }
         /// Another program's connection to the journal.
         fn journal(&self) -> rusqlite::Connection {
@@ -11284,7 +11278,12 @@ mod option_b_pool_tests {
             let waits = crate::private_journal::for_all(|| engine.get(&run)).unwrap();
             assert_eq!((waits.state == State::Queued, waits.waiting.is_some_and(|why| why.contains("folder"))), (!renders, !renders), "{case}");
             fs::rename(&elsewhere, &storage.view_root).unwrap();
-            if gpus > 0 { machine.comes_to(&run, if renders { State::Failed } else { State::Completed }); continue; }
+            if gpus > 0 {
+                machine.comes_to(&run, if renders { State::Failed } else { State::Completed });
+                let why = engine.get(&run).unwrap().failure.unwrap_or_default();
+                assert_eq!(why.contains("project_folder_gone"), renders, "{case}: {why}");
+                continue;
+            }
             let until = Instant::now() + std::time::Duration::from_secs(10);
             while engine.get(&run).unwrap().state == State::Queued {
                 assert!(Instant::now() < until, "{case}: it still waits");

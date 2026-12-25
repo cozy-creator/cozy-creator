@@ -3865,7 +3865,7 @@ impl Engine {
     /// Whether a write of run `id` was refused with `error` because its project's folder was gone, which may come back: then the project
     /// is `away`. The folder isn't asked, as it may be back already.
     pub(crate) fn folder_gone(&self, id: &str, error: &io::Error) -> bool {
-        if error.kind() != io::ErrorKind::PermissionDenied { return false; }
+        if !error.to_string().contains(crate::private_io::DENIED) { return false; }
         let Ok(Some(project)) = self.read_journal(|j| j.private_descriptor(id)) else { return false };
         let mut new = false;
         self.away.lock().unwrap().entry(project.project_id).or_insert_with(|| { new = true; false });
@@ -5569,7 +5569,8 @@ pub(crate) mod tests {
         let (_dir, engine, project, was, _) = a_project_to_move();
         let run = goes_in(&engine, "run", &project_open(&project, &was, 1));
         let ended = Outcome::Failed(crate::journal::Failure::executor("failed", "author", "test", "it ended"));
-        let gone = io::Error::new(io::ErrorKind::PermissionDenied, "its folder was gone");
+        let gone = crate::private_io::denied();
+        assert!(!engine.folder_gone(&run, &io::Error::new(io::ErrorKind::PermissionDenied, "refused for another reason")));
         assert!(engine.keep_end(&engine.run_key(&run), ended, vec![], Err::<(), _>(gone)).is_err());
         engine.owned.lock().clear();
         engine.look_for_folders();
