@@ -2198,7 +2198,10 @@ impl Folder {
         super::history::committed(self, entry);
         let saved = match commit {
             Some(commit) => self.flush_turn(turn, commit),
-            None => Ok(drop(turn)),
+            None => {
+                drop(turn);
+                Ok(())
+            }
         };
         // It's committed and everyone sees it, on the disk or not.
         let now = seq.unwrap_or(act.base.seq);

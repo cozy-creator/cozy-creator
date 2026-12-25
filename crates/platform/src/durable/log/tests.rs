@@ -448,3 +448,28 @@ fn a_log_is_written_anew_without_what_was_taken_back() {
     assert_ne!(log(), was);
     assert_eq!(all(&there), 6);
 }
+
+/// A step that wrote nothing waits with the number of the save before it. If the flush of that one failed, it isn't on the disk for it
+/// either, until it was written again.
+#[test]
+fn a_step_that_wrote_nothing_waits_for_the_repair() {
+    let project = Project::new();
+    put(&project.writer, 6).unwrap();
+    let commit = project.durable.committed();
+    project.refuses(&[ALL; 6]);
+    for _ in 0..3 {
+        let left = disk().as_ref().unwrap().refuses.len();
+        assert!(project.durable.wait(commit).is_err());
+        assert!(
+            disk().as_ref().unwrap().refuses.len() < left,
+            "the disk was asked"
+        );
+        assert_eq!(project.cut(), 5);
+    }
+    project.refuses(&[]);
+    let flushes = project.durable.sync_count();
+    project.durable.wait(commit).unwrap();
+    assert_eq!(project.cut(), 6);
+    project.durable.wait(commit).unwrap();
+    assert_eq!(project.durable.sync_count(), flushes + 1);
+}
