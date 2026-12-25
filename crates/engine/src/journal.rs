@@ -1681,6 +1681,16 @@ impl Journal {
         bound.extend(self.generations("SELECT json_extract(record,'$.generation') FROM installations")?);
         Ok(bound)
     }
+    /// The current project has a copy of `generation` of its own. Whether that holds for everyone who installed it.
+    pub(crate) fn has_its_own(&mut self, actor: &str, generation: &str) -> io::Result<bool> {
+        let marked = "UPDATE installations SET record=json_set(record,'$.in_project',1) WHERE actor=?1 AND json_extract(record,'$.generation')=?2";
+        self.connection.execute(marked, params![metadata_actor(actor), generation]).map_err(db_error)?;
+        Ok(!self.shared_generations()?.contains(generation))
+    }
+    /// Every generation someone installed who has no copy of their own.
+    pub(crate) fn shared_generations(&self) -> io::Result<std::collections::HashSet<String>> {
+        self.generations("SELECT json_extract(record,'$.generation') FROM installations WHERE json_extract(record,'$.in_project') IS NULL")
+    }
     /// Every generation an unfinished run names.
     pub(crate) fn running_generations(&self) -> io::Result<std::collections::HashSet<String>> {
         self.generations(
@@ -1719,6 +1729,10 @@ impl Journal {
         validate_scope(&record.actor, &record.alias, &record.generation)?;
         let scope = crate::private_io::current().filter(|_| record.package.starts_with("local/"));
         let actor = if scope.is_some() { metadata_actor(&record.actor) } else { record.actor.clone() };
+        let mut index = serde_json::json!({"generation": record.generation});
+        if scope.as_ref().is_some_and(|project| !project.ordinary) {
+            index["in_project"] = 1.into();
+        }
         let prior: Option<String> = self
             .connection
             .query_row("SELECT record FROM installations WHERE actor=?1 AND alias=?2", params![actor, record.alias], |row| row.get(0))
@@ -1752,7 +1766,7 @@ impl Journal {
                 &record,
                 scope.as_ref(),
                 &format!("installation:{}:{}", record.actor, record.alias),
-                serde_json::json!({"generation": record.generation}),
+                index,
             )?;
             let scoped_actor = metadata_actor(&record.actor);
             let tx = self.connection.transaction().map_err(db_error)?;
@@ -1774,7 +1788,7 @@ impl Journal {
             commit(tx)?;
             return Ok(record);
         }
-        let body = encoded_metadata(&record, scope.as_ref(), &format!("installation:{}:{}", record.actor, record.alias), serde_json::json!({"generation": record.generation}))?;
+        let body = encoded_metadata(&record, scope.as_ref(), &format!("installation:{}:{}", record.actor, record.alias), index)?;
         recorded(|| self.connection.execute("INSERT INTO installations(actor,alias,record) VALUES(?1,?2,?3)", params![actor, record.alias, body]))?;
         Ok(record)
     }

@@ -403,6 +403,11 @@ pub(crate) fn root(descriptor: &LocalPrivateStorage) -> io::Result<PathBuf> {
     area(&resolve(descriptor)?)
 }
 
+/// Where the current scope's encrypted project keeps its own packages. None: outside one. An unencrypted project's are with all others.
+pub(crate) fn packages() -> io::Result<Option<PathBuf>> {
+    current().filter(|project| !project.ordinary).map(|project| Ok(root(&project)?.join("generations"))).transpose()
+}
+
 /// Whatever makes a folder in it uses `create_dir_below`: a view that has gone meanwhile stays gone.
 fn area(verified: &LocalPrivateStorage) -> io::Result<PathBuf> {
     let area = verified.view_root.join(AREA);

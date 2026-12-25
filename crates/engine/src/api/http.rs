@@ -292,6 +292,7 @@ async fn close_private(State(m): State<Machine>, headers: HeaderMap) -> Answer {
         runs.service.engine.assert_private_idle(&descriptor.project_id).map_err(|_| Error::conflict("private_storage_busy", "private execution or output finalization is still active"))?;
         if let Some(pool) = runs.service.pool() { pool.close_private_namespace(&descriptor).map_err(|_| Error::conflict("private_storage_busy", "a private executor is still exiting"))?; }
         runs.purge_private_wasm_memo(&descriptor.project_id);
+        runs.service.let_go_in(&descriptor.project_id);
         runs.service.engine.close_private_storage(&descriptor.project_id).map_err(|_| Error::conflict("private_storage_busy", "private output custody is still active"))?;
         crate::private_io::close(&descriptor, &actor).map_err(|_| Error::conflict("private_storage_busy", "private input/output handles are still in use"))
     }).await?;

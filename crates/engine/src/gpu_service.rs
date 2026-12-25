@@ -4899,7 +4899,13 @@ impl Pool {
                 let wasm_path = wasm_path.to_path_buf();
                 let wasm_sha256 = wasm_sha256.to_owned();
                 let pool = Arc::clone(self);
-                return engine.dispatch_managed(&record.id, 0, |engine, id| engine.staging(id).map(crate::execution::Spool), move |engine, id, spool| {
+                let (packages, module, sha256) = (Arc::clone(self.wasm_packages()), wasm_path.clone(), wasm_sha256.clone());
+                let takes = move |engine: &Arc<Engine>, id: &str| {
+                    // A project's own module is in its folder: kept compiled from here on. One that can't be is said as it runs.
+                    let _ = packages.get_or_compile(&module, &sha256, Default::default());
+                    engine.staging(id).map(crate::execution::Spool)
+                };
+                return engine.dispatch_managed(&record.id, 0, takes, move |engine, id, spool| {
                     let (_files, _runs) = (files, runs);
                     let result = spool.and_then(|spool| {
                         crate::wasm_exec::execute_in_process(&pool, &engine, &id, held, &wasm_path, &wasm_sha256, calls.as_ref(), spool)
@@ -5162,7 +5168,7 @@ impl Pool {
             .map(|s| s.actor.clone())
             .unwrap_or_default();
         let installed_for_actor = engine.installations(&actor).unwrap_or_default();
-        let interface_path = self.shared_interface_file(held)?;
+        let interface_path = held.interface_file()?;
         let wasm = held
             .record
             .native_executor
@@ -6103,7 +6109,7 @@ impl Pool {
             host: self.host.as_deref(),
             reported_busy_without_progress: false,
         };
-        let interface_path = self.shared_interface_file(held)?;
+        let interface_path = held.interface_file()?;
         let wasm = held
             .record
             .native_executor
@@ -6568,7 +6574,7 @@ impl Pool {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "prewarm yielded"));
         }
         if grant.has_permanent_workers() {
-            let interface_path = self.shared_interface_file(held)?;
+            let interface_path = held.interface_file()?;
             let store_root = self.store.root().to_string_lossy().into_owned();
             let rank_identities = grant.rank_identities();
             let manifests: Vec<String> = plan.selections().into_iter().map(|s| s.manifest).collect();
@@ -6867,18 +6873,6 @@ impl Pool {
             pace.work_ms
         );
         Some(pace)
-    }
-
-    fn shared_interface_file(&self, held: &HeldGeneration) -> io::Result<PathBuf> {
-        let dir = self.root.join("interfaces");
-        fs::create_dir_all(&dir)?;
-        let key = format!("{}\0{}", held.record.identity, held.record.application);
-        let tag = &tensorfs::sha256::hex_digest(key.as_bytes())[..16];
-        let path = dir.join(format!("package-interface-{tag}.json"));
-        if !path.exists() {
-            fs::write(&path, serde_json::to_vec(&held.record.interface)?)?;
-        }
-        Ok(path)
     }
 
     #[cfg(test)]
