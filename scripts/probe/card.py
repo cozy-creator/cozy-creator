@@ -189,15 +189,16 @@ def large(b):
         (d / "cozy.toml").write_text('[package]\nname = "journeys/big"\nversion = "0.1.0"\nsummary = "Answers with seven files of 32 MB"\n\n[[functions]]\nname = "big"\naccelerator = false\n[functions.request]\nfields = [{ name = "input", type = "str", wire = "required" }]\n[functions.result]\nfields = [' + ", ".join('{ name = "f%d", type = { asset = "video" } }' % i for i in range(7)) + "]\n")
         must(cozy("package", "build", d, "--json"), "cozy package build"); shutil.copy(d / "manifest.json", d / "interface.json")
     def one(n, into):
-        t = time.time(); q = subprocess.Popen([COZY, "run", f"{d}/module.wasm/big", f"input={n}", "--json"], cwd=p.dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True); late = threading.Timer(120, q.kill); late.start(); rid, end, at, files = None, {}, None, []
+        t = time.time(); q = subprocess.Popen([COZY, "run", f"{d}/module.wasm/big", f"input={n}", "--json"], cwd=p.dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True); late = threading.Timer(120, q.kill); late.start(); rid, end, at, files, kinds = None, {}, None, [], {}
         for l in q.stdout:
             try: v = json.loads(l); r = v.get("run")
             except (ValueError, AttributeError): continue
+            now = round(time.time() - t, 2); kinds.setdefault(str(v.get("type")), [now, now, 0])[1:] = [now, kinds.get(str(v.get("type")), [0, 0, 0])[2] + 1]
             if not at and str(v.get("type")).endswith("output_item.done"): files.append(time.time())
             if isinstance(r, dict):
                 rid = rid or r.get("id")
                 if r.get("status") in ("completed", "failed", "canceled") and not at: end, at = r, time.time()
-        q.wait(); late.cancel(); into.append({"n": n, "run": rid, "status": end.get("status"), "reason": end.get("reason"), "asked": t, "at": at or time.time(), "took_s": round((at or time.time()) - t, 2), "files_told": len(files), "last_file_to_end_s": round((at or time.time()) - files[-1], 2) if files else None, "stderr": q.stderr.read()[-300:]})
+        q.wait(); late.cancel(); into.append({"n": n, "run": rid, "status": end.get("status"), "reason": end.get("reason"), "asked": t, "at": at or time.time(), "took_s": round((at or time.time()) - t, 2), "files_told": len(files), "events_first_last_count": kinds, "last_file_to_end_s": round((at or time.time()) - files[-1], 2) if files else None, "stderr": q.stderr.read()[-300:]})
     def whole(v):
         """Its seven files as they come out of the project are those it made."""
         to = OUT / "files"; shutil.rmtree(to, ignore_errors=True); o = cozy("run", "show", v["run"], "-o", to, "--json", cwd=p.dir); at = v["n"] << 32; size = 1 << 22
@@ -208,7 +209,7 @@ def large(b):
         while any(x.is_alive() for x in both): r = p.run(short(), 60, bound=60); beside.append((r["status"], r["first"] and round(r["first"], 2), r["tail"] and round(r["tail"], 2)))
         [x.join() for x in both]; runs += two; gaps.append(round(abs(two[0]["at"] - two[1]["at"]), 2)); [keep("large", build=b, how="two at once", **x) for x in two]
     idle = [p.run(short(), 60, bound=60) for _ in range(3)]
-    v = {"build": b, "alone_s": alone[0]["took_s"], "two_at_once_s": [x["took_s"] for x in runs], "last_file_to_end_s": {"alone": alone[0]["last_file_to_end_s"], "two": [x["last_file_to_end_s"] for x in runs]}, "files_told": [x["files_told"] for x in alone + runs], "between_their_ends_s": gaps, "statuses": [x["status"] for x in runs], "files_whole": [whole(x) for x in alone + runs], "short_answers_beside": "status, s to the first word, s from the last word to the end", "beside": beside, "with_nothing_beside": [(r["status"], r["first"] and round(r["first"], 2), r["tail"] and round(r["tail"], 2)) for r in idle]}; LARGE.append(v); keep("large", **v); say(v)
+    v = {"build": b, "alone_s": alone[0]["took_s"], "two_at_once_s": [x["took_s"] for x in runs], "last_file_to_end_s": {"alone": alone[0]["last_file_to_end_s"], "two": [x["last_file_to_end_s"] for x in runs]}, "files_told": [x["files_told"] for x in alone + runs], "between_their_ends_s": gaps, "statuses": [x["status"] for x in runs], "files_whole": [whole(x) for x in alone + runs], "short_answers_beside": "status, s to the first word, s from the last word to the end", "beside": beside, "with_nothing_beside": [(r["status"], r["first"] and round(r["first"], 2), r["tail"] and round(r["tail"], 2)) for r in idle]}; LARGE.append(v); keep("large", **v); say(v); say("what a reader was told, and when:", runs[-1]["events_first_last_count"])
     check(f"{b}: two runs with large outputs that end together complete, their files whole", all(x["status"] == "completed" for x in alone + runs) and all(x is True for x in v["files_whole"]), (v, [x["reason"] or x["stderr"] for x in runs]))
     check(f"{b}: the answers beside them complete", all(x[0] == "completed" for x in beside), beside)
 def table(rows, head): return "\n".join(["| " + " | ".join(head) + " |", "|" + "---|" * len(head), *("| " + " | ".join(map(str, r)) + " |" for r in rows)])
