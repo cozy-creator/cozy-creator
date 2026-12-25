@@ -32,6 +32,7 @@ Website: https://developer.nvidia.com/cuda-toolkit, https://developer.nvidia.com
 On a computer with an NVIDIA card, Cozy downloads these libraries and the CUDA Runtime
 library, unmodified, into its folder of kernel libraries. NVIDIA's licenses lie beside
 them as LICENSE-cudart.txt, LICENSE-cublas.txt, LICENSE-nvrtc.txt and LICENSE-cudnn.txt.
+These libraries are under NVIDIA's licenses, not under Cozy's.
 
 --------------------------------------------------------------------------------
 cudnn-frontend
@@ -45,24 +46,6 @@ The kernel libraries contain its C++ headers and nlohmann/json, Copyright (c) 20
 Niels Lohmann, under the MIT license, whose text stands under ggml.
 
 --------------------------------------------------------------------------------
-PyTorch
---------------------------------------------------------------------------------
-Copyright (c) 2016-present, Meta Platforms, Inc. and PyTorch contributors
-License: BSD-3-Clause
-Website: https://pytorch.org/
-
-PyTorch is used as a runtime dependency for tensor operations.
-
---------------------------------------------------------------------------------
-nanobind
---------------------------------------------------------------------------------
-Copyright (c) 2022 Wenzel Jakob <wenzel.jakob@epfl.ch>
-License: BSD-3-Clause
-Website: https://github.com/wjakob/nanobind
-
-nanobind is used at build time to create Python bindings for C++/CUDA code.
-
---------------------------------------------------------------------------------
 FlashAttention
 --------------------------------------------------------------------------------
 Copyright (c) 2022, the respective contributors, as shown by the AUTHORS file.
@@ -70,21 +53,6 @@ License: BSD-3-Clause
 Website: https://github.com/Dao-AILab/flash-attention
 
 The fixed-cache decode kernel uses FlashAttention 2.7.4.
-
---------------------------------------------------------------------------------
-PyTorch AO (torchao)
---------------------------------------------------------------------------------
-Copyright (c) Meta Platforms, Inc. and affiliates.
-License: BSD-3-Clause
-Website: https://github.com/pytorch/ao
-
-Portions of the following files are derived from PyTorch AO:
-
-- comfy_kitchen/backends/eager/quantization.py
-  Source: https://github.com/pytorch/ao/blob/main/torchao/prototype/mx_formats/nvfp4_tensor.py
-
-- comfy_kitchen/float_utils.py (_f32_to_floatx_unpacked, _floatx_unpacked_to_f32)
-  Source: https://github.com/pytorch/ao/blob/main/torchao/prototype/mx_formats/custom_cast.py
 
 BSD 3-Clause License:
 
@@ -139,6 +107,16 @@ Website: https://github.com/nunchux-ai/nunchaku
 csrc/gemm/svdq.cu adapts Nunchaku's W4A4 GEMM (src/kernels/zgemm/gemm_w4a4.cuh and
 gemm_base.cuh at 302e0e9): its tile shape, register pipeline, fragment layouts and
 block-scaled MMA call. The changes are stated in that file's header.
+
+--------------------------------------------------------------------------------
+vLLM
+--------------------------------------------------------------------------------
+Copyright contributors to the vLLM project
+License: Apache-2.0
+Website: https://github.com/vllm-project/vllm
+
+csrc/adapted/gemm_fp8_tma.cu, gemm_int8_tma.cu and gemm_int8_mma.cu adapt the tile shapes and
+their dispatch by row count from vLLM's scaled_mm kernels. The changes are stated in those files.
 
 --------------------------------------------------------------------------------
 SGLang

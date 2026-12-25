@@ -309,7 +309,7 @@ at your option.
 Third-party attributions and upstream kernel/helper notices are preserved in
 [`crates/strassen-kernels/NOTICE`](crates/strassen-kernels/NOTICE),
 [`crates/project-mount/helper/NOTICE.md`](crates/project-mount/helper/NOTICE.md), and
-[`web/app/public/assets/NOTICES.txt`](web/app/public/assets/NOTICES.txt).
+[`web/app/NOTICES.txt`](web/app/NOTICES.txt).
 
 ### Contribution
 

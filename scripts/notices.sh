@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Puts the licenses and notices of everything Cozy ships into the page web/build.sh built: `cozy licenses` prints that file, Calcifer
 # serves it as /assets/NOTICES.txt, and dist packs it. Every build of cozy that goes to somebody runs this after web/build.sh.
+# A license that isn't in scripts/notices/about.toml and a missing text both fail it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=web/app/dist/assets/NOTICES.txt
@@ -19,7 +20,33 @@ printf '%s  %s\n' "$sha256" "$dir/about.tar.gz" | sha256sum --check --strict --q
 tar -xzf "$dir/about.tar.gz" -C "$dir" --strip-components=1
 
 cargo fetch --locked
-"$dir/cargo-about" generate --frozen --fail -m crates/cozy/Cargo.toml -c scripts/notices/about.toml -o "$dir/crates.txt" scripts/notices/crates.hbs
+sed "s|@here@|$PWD/scripts/notices|" scripts/notices/about.toml > "$dir/about.toml"
+"$dir/cargo-about" generate --frozen --fail -m crates/cozy/Cargo.toml -c "$dir/about.toml" -o "$dir/crates.txt" scripts/notices/crates.hbs
+
+# For a license file it doesn't recognise, cargo-about prints the license's blank form without a word.
+awk '/^  [A-Za-z][A-Za-z0-9_-]* [0-9]/ { if (!listing) crates = ""; crates = crates " " $1; listing = 1; next }
+     { listing = 0 }
+     /<(year|owner|copyright holders?)>/ { print "scripts/notices.sh: a blank form for" crates ": " $0 > "/dev/stderr"; blank = 1 }
+     END { exit blank }' "$dir/crates.txt"
+
+# Vite leaves an entry empty when the package has no license file; ours for those lie in scripts/notices. The page's own package
+# has its text in web/app/NOTICES.txt.
+awk -v accepted="$(sed -n '/^accepted/,/^]/s/^ *"\(.*\)",$/(\1)/p' scripts/notices/about.toml | tr '\n' ' ')" '
+     function close_entry(  file, line, found) {
+       if (name == "" || text || name ~ /^@cozy-creator\//) return
+       file = "scripts/notices/" name ".txt"
+       while ((getline line < file) > 0) { print line; found = 1 }
+       print ""
+       if (!found) { print "scripts/notices.sh: no license text for " name > "/dev/stderr"; bad = 1 }
+     }
+     /^## [^ ]+ - [^ ]+ \(.+\)$/ {
+       close_entry(); name = $2; text = 0
+       if (!index(accepted, substr($0, index($0, "(")))) { print "scripts/notices.sh: a license not in about.toml: " $0 > "/dev/stderr"; bad = 1 }
+       print; next
+     }
+     NF { text = 1 }
+     { print }
+     END { close_entry(); exit bad }' web/app/dist/.vite/license.md > "$dir/packages.md"
 
 # What some crates add to their license.
 grep -oE '^  [A-Za-z][A-Za-z0-9_-]* [0-9][^ ]*' "$dir/crates.txt" | sort -u | while read -r name version; do
@@ -33,8 +60,8 @@ kernels=crates/strassen-kernels helper=crates/project-mount/helper
 {
   echo "The licenses and notices of the software and fonts in Cozy, in what Cozy downloads from its own releases, and in the page."
   echo "Cozy itself is licensed under MIT or Apache-2.0, at your option: https://github.com/cozy-creator/cozy-creator"
-  part "The page: fonts, paper and sky" web/app/public/assets/NOTICES.txt
-  part "The page: JavaScript packages" web/app/dist/.vite/license.md
+  part "The page: fonts, paper and sky" web/app/NOTICES.txt
+  part "The page: JavaScript packages" "$dir/packages.md"
   part "GPU kernels and NVIDIA's libraries" "$kernels/NOTICE"
   part "GPU kernels: CUTLASS" "$kernels/LICENSE-cutlass"
   part "GPU kernels: Apache License 2.0" "$kernels/LICENSE"
