@@ -576,8 +576,9 @@ impl PromptCase {
 }
 
 /// Load a prompt suite from JSON (accepts a JSON array of [`PromptCase`], `{ "cases": [...] }`,
-/// or `{ "items": [...] }`), or a public dataset's manifest ([`BenchmarkSuite`], whose items each name their track). Relative `ref_paths` and `expected_outputs` are resolved against the
-/// suite file's parent directory.
+/// or `{ "items": [...] }`), or a public dataset's manifest ([`BenchmarkSuite`], whose items each name
+/// their track). Relative `ref_paths` and `expected_outputs` are resolved against the suite file's
+/// parent directory.
 pub fn load_prompt_suite(path: &Path) -> Result<Vec<PromptCase>> {
     load_prompt_suite_inner(path, true)
 }

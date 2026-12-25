@@ -27,7 +27,8 @@ const DEFAULT_FALLBACK_GPU: &str = "h100-sxm5-80gb";
 
 #[derive(Debug, Args)]
 struct BenchSuiteArgs {
-    /// TensorHub benchmark dataset (`<org>/<name>[@<rev>]`) containing `suite.json` and reference assets.
+    /// TensorHub dataset (`<org>/<name>[@<rev>]`): one with the bench's own `suite.json`, or a public one with a `manifest.json`, as `cozy-eval run`
+    /// takes, e.g. `djghosh13/geneval@1.0.0`. `bench run` renders every item of it on every track, so name the tracks: fal.ai charges for each.
     #[arg(long, default_value = DEFAULT_BENCH_DATASET, value_name = "ORG/NAME[@REV]")]
     dataset: String,
     /// Optional local JSON prompt suite override (`PromptCase[]` or `{ "cases": [...] }`), bypassing `--dataset`.
