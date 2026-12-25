@@ -22,6 +22,7 @@ import type {
   Job,
   JsonValue,
   MainFile,
+  ModelDetail,
   NoGpu,
   NoRoom,
   Returned,
@@ -299,6 +300,8 @@ export interface CanvasPorts {
   placeFiles: (files: File[] | PendingImage, dropper: Dropper, near?: string) => void
   hereRenamed: (name: string) => void
   machines: () => string[]
+  /** A model's card: asked once, however many want it. */
+  modelDetail?: (name: string) => Promise<ModelDetail>
   onFirstRead?: (held: boolean) => void
   onPlaced?: () => void
 }
@@ -2799,11 +2802,11 @@ export class CanvasStore {
   }
 
   modelDetail(name: string) {
-    return this.client.model(name)
+    return this.ports.modelDetail?.(name) ?? this.client.model(name)
   }
 
-  putOn(name: string, fields: Record<string, unknown>) {
-    void this.setFields(name, fields)
+  putOn(name: string, fields: Record<string, unknown>, edit?: string) {
+    void this.setFields(name, fields, edit)
     this.reshape(name)
   }
 

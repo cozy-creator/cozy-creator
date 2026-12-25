@@ -12,7 +12,7 @@ import { lookupTool } from "./autoRoute"
 import { matchesVisibleWhen } from "./fieldOptions"
 import { mentionRoleOf } from "./ranges"
 import { valuesOf } from "./shown"
-import { added, appended, promptOf } from "./triggers"
+import { added, appended, lorasOn, promptOf } from "./triggers"
 import "./ModelPicker.css"
 
 type Entry = Record<string, unknown>
@@ -312,7 +312,7 @@ const covers = (key: string, slot: PickerSlot) => key !== slot.slot && (slot.slo
 export const chooseModel = (store: ReturnType<typeof useCanvasStore>, name: string, slot: PickerSlot, ref: string) => changeSlot(store, name, slot, (held) => ({ ...held, ref }))
 
 /** A slot holds one model (Paul, 11-12): writing it drops any model another key holds for the same slot; LoRAs stay. */
-function changeSlot(store: ReturnType<typeof useCanvasStore>, name: string, slot: PickerSlot, change: (held: Entry) => Entry, also: Entry = {}) {
+function changeSlot(store: ReturnType<typeof useCanvasStore>, name: string, slot: PickerSlot, change: (held: Entry) => Entry, edit?: string) {
   const models = { ...entryOf(store.valueOf(name, "models")) }
   const kept = (entry: Entry) => Object.fromEntries(Object.entries(entry).filter(([, value]) => value !== undefined && value !== null && !(Array.isArray(value) && !value.length)))
   const next = kept(change(entryOf(models[slot.slot])))
@@ -323,7 +323,7 @@ function changeSlot(store: ReturnType<typeof useCanvasStore>, name: string, slot
     if (Object.keys(kept(rest)).length) models[key] = kept(rest)
     else delete models[key]
   }
-  store.putOn(name, { models: Object.keys(models).length ? models : null, ...also })
+  store.putOn(name, { models: Object.keys(models).length ? models : null }, edit)
 }
 
 /** Box `name`'s prompt with the `triggers` it doesn't say yet after it, each whole (cl-968, cl-971), as fields to write; none when it says them. */
@@ -333,6 +333,20 @@ export function withTriggers(store: ReturnType<typeof useCanvasStore>, name: str
   const said = field ? store.valueOf(name, field) : undefined
   const text = field && appended(typeof said === "string" ? said : "", triggers)
   return field && text ? { [field]: text } : {}
+}
+
+/** LoRA `model` put on box `name` at once, by `put`; its first trigger goes after the box's prompt once its card is read, in the same step (cl-968, cl-1287). */
+export function addLora(store: ReturnType<typeof useCanvasStore>, name: string, model: string, put: (edit: string) => void) {
+  const id = store.idOf(name)
+  const edit = store.newStep(`Added a LoRA to ${name}`, [name])
+  put(edit)
+  void store.modelDetail(model).then((detail) => {
+    const now = (id && store.nameOfId(id)) ?? name
+    // Taken off meanwhile, by Undo or by hand: it brings nothing.
+    if (!store.active || !lorasOn(store, now).includes(identityOf(model))) return
+    const words = withTriggers(store, now, added(detail.triggers ?? []))
+    if (Object.keys(words).length) store.putOn(now, words, edit)
+  }, () => {})
 }
 
 function Slot({ name, slot, incompatibleModels, showNsfw, legacy }: { name: string; slot: PickerSlot; incompatibleModels: ReadonlySet<string>; showNsfw: boolean; legacy: unknown[] }) {
@@ -391,13 +405,10 @@ function Slot({ name, slot, incompatibleModels, showNsfw, legacy }: { name: stri
     : availableLoras.length ? null : adapters.length || legacy.length ? "No more compatible LoRAs found." : "No compatible LoRAs found."
   const clearBase = () => changeSlot(store, name, slot, ({ ref: _, ...rest }) => rest)
   // Without a strength it runs at its recommended one, which Calcifer reads from its card.
-  // Added, its first trigger goes after the box's prompt, in the same step (cl-968, cl-1287).
-  const addLora = async (model: PickerModel) => {
-    const adapter = { ref: model.model }
-    const on = (held: Entry) => adaptersOf(held.lora).some((value) => identityOf(String(entryOf(value).ref ?? "")) === identityOf(model.model))
-    if (on(entryOf(entryOf(store.valueOf(name, "models"))[slot.slot]))) return
-    const triggers = await client.model(model.model).then((detail) => detail.triggers ?? [], () => [])
-    changeSlot(store, name, slot, (held) => on(held) ? held : ({ ...held, lora: [...adaptersOf(held.lora), adapter] }), withTriggers(store, name, added(triggers)))
+  const add = (model: PickerModel) => {
+    const held = adaptersOf(entryOf(entryOf(store.valueOf(name, "models"))[slot.slot]).lora)
+    if (held.some((value) => identityOf(String(entryOf(value).ref ?? "")) === identityOf(model.model))) return
+    addLora(store, name, model.model, (edit) => changeSlot(store, name, slot, (now) => ({ ...now, lora: [...adaptersOf(now.lora), { ref: model.model }] }), edit))
   }
   return <section className="model-picker-slot" data-model-slot={slot.slot}>
     <div className="model-picker-tabs" role="group" aria-label={`Choices for ${slot.slot}`}>
@@ -431,7 +442,7 @@ function Slot({ name, slot, incompatibleModels, showNsfw, legacy }: { name: stri
             const description = descriptionOf(model)
             return (
               <li key={model.model}>
-                <button type="button" className="model-picker-lora-option" onClick={() => void addLora(model)}>
+                <button type="button" className="model-picker-lora-option" onClick={() => add(model)}>
                   <span>
                     <span>{modelChoiceLabel(model.model)}</span>
                     {description && (
