@@ -295,9 +295,6 @@ mod tests {
     const PROBE_SPEC: ModelSpec = ModelSpec {
         id: "_/boundary-probe",
         aliases: &[],
-        release: "0.30.0",
-        revision: 1,
-        updated_at: "2026-12-22",
         title: "Boundary Probe",
         summary: "Proves single-parse + in-place staged resolution + req.prepared",
         runtime: RuntimeKind::Strassen,

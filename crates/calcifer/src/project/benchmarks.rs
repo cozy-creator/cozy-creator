@@ -46,7 +46,7 @@ pub(super) async fn benchmarks(State(api): State<Arc<Api>>, Path(id): Path<Strin
         let warm = crate::reports::warm(row, &measured).unwrap_or(false);
         groups.entry(key).or_insert_with(|| (request, vec![])).1.push((outcome.execution_ms, warm));
     }
-    let cozy = crate::update::this_release().to_owned();
+    let cozy = ::api::RELEASE.to_owned();
     let benchmarks = (groups.into_iter())
         .filter_map(|((function, gpu, gpus, _), (request, runs))| {
             let warm: Vec<u64> = runs.iter().filter(|(_, warm)| *warm).map(|(ms, _)| *ms).collect();

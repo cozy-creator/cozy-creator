@@ -52,5 +52,4 @@ pub use session::{
 /// change an older build would misread bumps it (`tensorfs.store/1`: trees and D10 headers).
 pub const STORE_FORMAT: u32 = 1;
 
-/// This TensorFS's version (PEP 440; build.rs).
-pub const VERSION: &str = env!("TENSORFS_VERSION");
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

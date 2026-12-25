@@ -42,10 +42,6 @@ pub(crate) struct Package {
     pub is_wasm: bool,
     /// True when the published Hub release card ships a `.wasm` module artifact.
     pub has_wasm_artifact: bool,
-    /// Built-in manifest eligible to override stale Hub slot defaults, when resolved unpinned from Hub.
-    pub builtin_override: Option<&'static api::builtins::BuiltinPackage>,
-    /// Set strictly when resolved via built-in Strassen fallback (no Hub package exists yet).
-    pub builtin_card: Option<&'static api::builtins::BuiltinPackage>,
     document: Value,
     admitted: Arc<::needs::Admitted>,
 }
@@ -71,16 +67,13 @@ impl Package {
         package: String,
         function: Option<String>,
         card: &::api::hub::cards::Card,
-        explicit_release: Option<&str>,
         is_wasm: bool,
-        builtin_card: Option<&'static api::builtins::BuiltinPackage>,
     ) -> Self {
         let document = card.interface_document().clone();
         let admitted = admit_document(&package, &card.release, &document);
         let (digest, summary) = (card.digest().unwrap_or_default().to_owned(), card.summary().to_owned());
         let has_wasm_artifact = card.has_wasm_artifact();
-        let builtin_override = crate::runs::builtin_override_for_card(&package, card, explicit_release, is_wasm);
-        Self { name: package, release: card.release.clone(), moved: None, named: function, digest, summary, is_wasm, has_wasm_artifact, builtin_override, builtin_card, document, admitted }
+        Self { name: package, release: card.release.clone(), moved: None, named: function, digest, summary, is_wasm, has_wasm_artifact, document, admitted }
     }
 
     /// Its interface, as its card or its source says.
@@ -128,11 +121,7 @@ impl Package {
 
     /// The typed inputs of `function`.
     pub(crate) fn callable(&self, function: &str) -> Option<api::interface::Callable> {
-        let mut callable = self.interface().callables.into_iter().find(|callable| callable.name == function)?;
-        if let Some(builtin) = self.builtin_override {
-            crate::runs::merge_builtin_callable_fields(builtin, &mut callable);
-        }
-        Some(callable)
+        self.interface().callables.into_iter().find(|callable| callable.name == function)
     }
 
     pub(crate) fn interface(&self) -> Interface {
@@ -148,10 +137,7 @@ impl Package {
             .map(|tool| tool.reserved)
             .unwrap_or_default();
         if tags.is_empty()
-            && let Some(builtin) = self
-                .builtin_override
-                .or(self.builtin_card)
-                .or_else(|| api::builtins::find(&self.name))
+            && let Some(builtin) = api::builtins::find(&self.name)
         {
             tags = builtin
                 .interface()
@@ -171,7 +157,7 @@ impl Package {
     /// `function` of it.
     pub(crate) fn function(&self, function: &str) -> Result<Renderer, Error> {
         let renderer = Renderer::read(&self.name, function, self.release.clone(), &self.document)?;
-        Ok(Renderer { digest: self.digest.clone(), builtin_override: self.builtin_override, builtin_card: self.builtin_card, ..renderer })
+        Ok(Renderer { digest: self.digest.clone(), ..renderer })
     }
 }
 
@@ -189,10 +175,6 @@ pub(crate) struct Renderer {
     pub calls: Vec<Call>,
     /// Its release's digest, as its card says; empty: none.
     pub digest: String,
-    /// Built-in manifest eligible to override stale Hub slot defaults, when resolved unpinned from Hub.
-    pub builtin_override: Option<&'static api::builtins::BuiltinPackage>,
-    /// Set strictly when resolved via built-in Strassen fallback (no Hub package exists yet).
-    pub builtin_card: Option<&'static api::builtins::BuiltinPackage>,
 }
 
 impl Renderer {
@@ -224,8 +206,6 @@ impl Renderer {
             slots: entry.models,
             calls: entry.calls,
             digest: String::new(),
-            builtin_override: None,
-            builtin_card: None,
         })
     }
 
@@ -289,8 +269,8 @@ impl Host {
         if api::target::written_as_path(with) {
             return Err(target::retired_python_local_code());
         }
-        let first = on.first().cloned().unwrap_or_else(|| On::Machine("local".into()));
-        self.published(hub, with, Some(&first)).await
+        let local = [On::Machine("local".into())];
+        self.published(hub, with, if on.is_empty() { &local } else { on }).await
     }
 
     /// The package `with` names as a quote, an estimate, a guess or a read of a box's call reads it: nothing done on any machine for it
@@ -314,7 +294,7 @@ impl Host {
             if api::target::written_as_path(with) {
                 return Err(target::retired_python_local_code());
             }
-            let package = self.published(hub, with, None).await?;
+            let package = self.published(hub, with, &[]).await?;
             let Some(renderer) = package.maker()? else { return Ok(false) };
             let named = format!("{}/{}", renderer.package, renderer.function);
             crate::runs::check_native_servable(
@@ -334,19 +314,23 @@ impl Host {
         let found = crate::runs::target::describe(&self.api, &hub, with, None, Some(folder), &crate::runs::default_on(&self.api)).await?;
         let admitted = admit_document(&found.package, &found.release, &found.interface);
         let has_wasm_artifact = found.interface.get("module").is_some_and(Value::is_object);
-        Ok(Package { name: found.package, release: found.release, moved: None, named: found.function, digest: String::new(), summary: found.summary, is_wasm: false, has_wasm_artifact, builtin_override: None, builtin_card: None, document: found.interface, admitted })
+        Ok(Package { name: found.package, release: found.release, moved: None, named: found.function, digest: String::new(), summary: found.summary, is_wasm: false, has_wasm_artifact, document: found.interface, admitted })
     }
 
-    /// A published package, by `[org/]package[@release]`, for a call `on` the machine it goes to, which moves to a Runtime that runs it
+    /// A published package, by `[org/]package[@release]`, for a call on one of `machines`, which moves to a Runtime that runs it
     /// first, as cozy updates itself for a release only a newer cozy runs; none: as this computer knows it, for a read that runs nothing.
-    pub(crate) async fn published(&self, hub: &str, with: &str, on: Option<&On>) -> Result<Package, Error> {
+    pub(crate) async fn published(&self, hub: &str, with: &str, machines: &[On]) -> Result<Package, Error> {
+        let on = machines.first();
         let at = (hub.to_owned(), with.to_owned(), on.map(On::to_string).unwrap_or_default());
         if let Some(found) = self.packages.lock().expect("packages lock").get(&at) {
             return Ok(found.clone());
         }
         // As `cozy run` resolves it.
         let hub = crate::runs::hub(&self.api, hub);
-        let Resolved::Release { package, function, card, release, moved, cozy, wasm, builtin_card, .. } = crate::stages::stage("release", target::published(&self.api, &hub, with, on, true)).await?;
+        let resolved = crate::stages::stage("release", target::published(&self.api, &hub, with, on, true)).await?;
+        // Which of several it runs on isn't known yet.
+        let moved = resolved.moved(&self.api, if let [one] = machines { one } else { &On::Any });
+        let Resolved::Release { package, function, card, cozy, wasm, .. } = resolved;
         // cozy updates itself first for a release only a newer cozy's line runs (cl-978): the render waits behind it, and Calcifer
         // restarts on the new cozy, whose walk takes it up again.
         if let Some(wanted) = &cozy {
@@ -363,7 +347,7 @@ impl Host {
             // Its walk ends with this Calcifer, which restarts on the updated cozy; the next takes the render up where it stands.
             return std::future::pending().await;
         }
-        let found = Package::of_card(package, function, &card, release.as_deref(), wasm.is_some(), builtin_card);
+        let found = Package::of_card(package, function, &card, wasm.is_some());
         self.packages.lock().expect("packages lock").insert(at, found.clone());
         Ok(Package { moved, ..found })
     }
@@ -376,8 +360,8 @@ impl Host {
             return Ok(found.clone());
         }
         let hub = crate::runs::hub(&self.api, hub);
-        let Resolved::Release { package, function, card, release, wasm, builtin_card, .. } = crate::stages::stage("release", target::published(&self.api, &hub, with, Some(on), false)).await?;
-        let found = Package::of_card(package, function, &card, release.as_deref(), wasm.is_some(), builtin_card);
+        let Resolved::Release { package, function, card, wasm, .. } = crate::stages::stage("release", target::published(&self.api, &hub, with, Some(on), false)).await?;
+        let found = Package::of_card(package, function, &card, wasm.is_some());
         self.packages.lock().expect("packages lock").insert(at, found.clone());
         Ok(found)
     }

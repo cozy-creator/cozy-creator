@@ -49,9 +49,6 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/relayvsr",
     aliases: &["_/relay-vsr"],
-    release: "0.4.1",
-    revision: 1,
-    updated_at: "2026-12-17T00:00:00Z",
     title: "RelayVSR",
     summary: "RelayVSR streaming 4x video upscaling",
     runtime: RuntimeKind::Strassen,

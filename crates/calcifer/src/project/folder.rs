@@ -3104,6 +3104,16 @@ impl Folder {
         })
     }
 
+    /// `staged`, a whole file of `sha256` made in `files/` itself: renamed into its place, so an encrypted folder, which has no hard
+    /// links, needn't write it twice. Err: why not.
+    pub(crate) fn take_staged(&self, staged: tempfile::NamedTempFile, sha256: String) -> Result<Kept, String> {
+        let staged = staged.into_temp_path();
+        let mut head = Vec::new();
+        std::fs::File::open(&staged).and_then(|file| file.take(8192).read_to_end(&mut head)).map_err(|e| e.to_string())?;
+        let (kind, field) = media(infer::get(&head))?;
+        self.recorded(file_named(&sha256, kind.extension()), sha256, field, |part| std::fs::rename(&staged, part))
+    }
+
     /// The `http(s)` URL `source`, streamed directly into a `.part` file under `files/` with incremental SHA-256,
     /// its type read from its bytes, and recorded in the lock.
     /// Err: why not. A client's own file comes held (`PUT /v1/files`), never by its path.
@@ -3127,22 +3137,11 @@ impl Folder {
             unsaved: Mutex::default(),
         };
         tokio::task::spawn_blocking(move || {
-            let (temp, sha256, head) = match fetched.rehash {
-                false => (fetched.temp, fetched.sha256, fetched.head),
-                true => {
-                    let mut head = Vec::new();
-                    let mut file = std::fs::File::open(fetched.temp.path()).map_err(|e| e.to_string())?;
-                    file.by_ref().take(8192).read_to_end(&mut head).map_err(|e| e.to_string())?;
-                    let sha256 = hash(fetched.temp.path()).map_err(|e| e.into_message())?;
-                    (fetched.temp, sha256, head)
-                }
+            let sha256 = match fetched.rehash {
+                false => fetched.sha256,
+                true => hash(fetched.temp.path()).map_err(|e| e.into_message())?,
             };
-            let (kind, field) = media(infer::get(&head))?;
-            let path = file_named(&sha256, kind.extension());
-            let staged = temp.into_temp_path();
-            folder.recorded(path, sha256, field, |part| {
-                std::fs::rename(&staged, part).or_else(|_| std::fs::copy(&staged, part).map(drop))
-            })
+            folder.take_staged(fetched.temp, sha256)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -3363,14 +3362,14 @@ impl Folder {
         self.record_measured(&measured)
     }
 
-    /// The sizes `kept` read from their headers as they came, on their rows not measured yet: in the act that lists them, so the first read of
+    /// What's known of `kept` as they came, their size from their header or all there is to measure, on their rows not measured yet: in the act that lists them, so the first read of
     /// a picture has its shape and its box is drawn at it, not at a guess it grows from once ffprobe measures it.
     pub(crate) fn keep_shapes<'a>(&self, kept: impl IntoIterator<Item = &'a Kept>) -> Result<(), Error> {
         let shapes: BTreeMap<String, File> = self.reading_bare_lock(|lock| {
             (kept.into_iter())
-                .filter(|kept| kept.file.shape_only && kept.file.width > 0)
+                .filter(|kept| kept.file.width > 0)
                 .filter(|kept| lock.files.get(&kept.file.sha256).is_some_and(|row| row.width == 0))
-                .map(|kept| (kept.file.sha256.clone(), File { width: kept.file.width, height: kept.file.height, shape_only: true, ..Default::default() }))
+                .map(|kept| (kept.file.sha256.clone(), File { width: kept.file.width, height: kept.file.height, alpha: kept.file.alpha, shape_only: kept.file.shape_only, ..Default::default() }))
                 .collect()
         })?;
         match shapes.is_empty() {
@@ -3613,17 +3612,15 @@ pub(crate) struct SweepPlan {
 struct Fetched {
     temp: tempfile::NamedTempFile,
     sha256: String,
-    head: Vec<u8>,
     rehash: bool,
 }
 
 /// Streams `url` directly into `temp`, public addresses only at every hop, up to `URL_MOST`,
-/// computing incremental SHA-256 and capturing the first 8 KiB for media detection.
+/// computing incremental SHA-256.
 async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile) -> Result<Fetched, String> {
     use std::io::{Seek as _, SeekFrom, Write as _};
     let mut written: u64 = 0;
     let mut hasher = Sha256::new();
-    let mut head = Vec::with_capacity(8192);
     let mut rehash = false;
     let mut sink = |at: u64, frame: &[u8]| {
         if at.saturating_add(frame.len() as u64) > URL_MOST as u64 {
@@ -3652,10 +3649,6 @@ async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile) -> Resu
         }
         if !rehash {
             hasher.update(frame);
-            if head.len() < 8192 {
-                let take = (8192 - head.len()).min(frame.len());
-                head.extend_from_slice(&frame[..take]);
-            }
         }
         written = at + frame.len() as u64;
         Ok(())
@@ -3670,7 +3663,7 @@ async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile) -> Resu
         }
         Ok(()) => {
             let sha256 = if rehash { String::new() } else { format!("sha256:{}", hex::encode(hasher.finalize())) };
-            Ok(Fetched { temp, sha256, head, rehash })
+            Ok(Fetched { temp, sha256, rehash })
         }
     }
 }
