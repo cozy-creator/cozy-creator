@@ -60,27 +60,51 @@ pub(super) fn snapshot(
     Ok(())
 }
 
-/// A stale page may have edited a draft before another tab's take landed. The project owns the
-/// takes; preserve them and their selection when the patch didn't see them. Explicit selection
-/// of an existing take is allowed. Changes to the Look's description leave the take immutable.
-fn preserve_takes(old: &Value, value: &mut Value) -> Result<(), Error> {
-    let Some(looks) = value.get_mut("looks").and_then(Value::as_array_mut) else { return Err(invalid("A Character needs a default Look.")) };
-    for look in looks.iter_mut() {
+/// Generated takes belong to the project. A client can select a known take, never substitute
+/// a different face or body under an existing id. A write from an older tab may omit later takes.
+fn preserve_takes(old: Option<&Value>, value: &mut Value) -> Result<(), Error> {
+    let raws = value["raws"].as_array().ok_or_else(|| invalid("A Character needs a list of photos."))?;
+    let pins = value["rawPins"].as_array().map_or(&[][..], Vec::as_slice);
+    if raws.len() != pins.len() || pins.iter().any(|p| !p["sha256"].as_str().is_some_and(folder::valid_sha256)) {
+        return Err(invalid("Each source needs its saved photo digest."));
+    }
+    let looks = value.get_mut("looks").and_then(Value::as_array_mut).ok_or_else(|| invalid("A Character needs a default Look."))?;
+    if !looks.first().is_some_and(|l| l["id"] == "default") {
+        return Err(invalid("The default Look must be first."));
+    }
+    let previous = old.and_then(|v| v["looks"].as_array()).map_or(&[][..], Vec::as_slice);
+    let mut ids = std::collections::BTreeSet::new();
+    for look in looks {
         let id = look["id"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| invalid("Give the Look an id."))?;
-        let Some(was) = old["looks"].as_array().and_then(|items| items.iter().find(|v| v["id"] == id)) else {
-            if look["takes"].as_array().is_some_and(|v| !v.is_empty()) {
+        if !ids.insert(id.to_owned()) {
+            return Err(invalid("Each Look needs a unique id."));
+        }
+        let sent = look["takes"].as_array().ok_or_else(|| invalid("A Look needs a list of takes."))?;
+        let Some(was) = previous.iter().find(|v| v["id"] == id) else {
+            if !sent.is_empty() || !look["approved"].is_null() {
                 return Err(invalid("A new Look starts without generated takes."));
             }
             continue;
         };
+        if let Some(chosen) = look.get("approved").filter(|v| !v.is_null()) {
+            named(&was["takes"], chosen.as_str().unwrap_or_default())?;
+        }
         if was["takes"] != look["takes"] {
+            if !was["takes"].as_array().is_some_and(|takes| takes.starts_with(sent)) {
+                return Err(invalid("Select one of this Look's existing takes. Generated sheets are read-only."));
+            }
             look["takes"] = was["takes"].clone();
             if let Some(selected) = was.get("approved") {
                 look["approved"] = selected.clone();
             }
         }
+        if was["approved"] != look["approved"] && was["description"] == look["description"]
+            && let Some(fields) = look.as_object_mut()
+        {
+            fields.remove("description");
+        }
     }
-    if old["looks"].as_array().into_iter().flatten().any(|was| !looks.iter().any(|l| l["id"] == was["id"])) {
+    if previous.iter().any(|look| !ids.contains(look["id"].as_str().unwrap_or_default())) {
         return Err(invalid("A saved Look is missing. Reload this Character before editing it."));
     }
     Ok(())
@@ -128,8 +152,8 @@ pub(super) fn guard(held: &super::written::Boxed, patch: &mut Map<String, Value>
         || patch.get(format::NODE_KIND).or_else(|| held.get(format::NODE_KIND)).and_then(Value::as_str) != Some("image") {
         return Err(invalid("A Character is an image box without a tool."));
     }
-    if let (Some(old), Some(value)) = (held.get("character"), patch.get_mut("character")) {
-        preserve_takes(old, value)?;
+    if let Some(value) = patch.get_mut("character") {
+        preserve_takes(held.get("character"), value)?;
     }
     Ok(())
 }
