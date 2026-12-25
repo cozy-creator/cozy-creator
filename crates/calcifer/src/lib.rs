@@ -2601,7 +2601,18 @@ impl Calcifer {
                 let said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
                 (unwritten.payload(run, &made.prompt), "info", said)
             }
-            Ok(EnhanceOutcome::Skipped { note }) => (None, "warning", note),
+            // Refused because its machine takes no new runs: the run leaves it too, with its prompt still to be rewritten.
+            Ok(EnhanceOutcome::Skipped { note }) => {
+                let leaves = match api.machines.gone(machine) {
+                    None => Box::pin(api.machines.reach(machine)).await.err().map(|e| format!("{machine} didn't answer ({})", e.message.trim_end_matches('.'))),
+                    gone => gone,
+                };
+                if let Some(why) = leaves {
+                    self.requeue(id, &why, true);
+                    return Ok(true);
+                }
+                (None, "warning", note)
+            }
             Ok(EnhanceOutcome::Off) => (None, "info", "Prompt used as written.".into()),
             // Only Calcifer's stop.
             Err(_) => {
