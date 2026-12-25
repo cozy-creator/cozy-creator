@@ -117,7 +117,7 @@ A run's or machine's outcome carries the same typed reason.
 `"type"` (snake_case), with no `event:` field. A browser reads a stream from `fetch`'s body, as `EventSource` can't send
 `Authorization`. A
 resumable stream gives each durable event an `id:` and resumes after `Last-Event-ID` or `?starting_after=`
-(the same cursor). A comment keeps the connection alive every 15 s. A stream ends when what it follows has
+(the same cursor). Durable events come in the order of their numbers, each at most once, so the last `id:` covers all before it. A number can be missing: a newer state of the same thing took its place. A comment keeps the connection alive every 15 s. A stream ends when what it follows has
 ended, or when Calcifer stops; a client reconnects from its last `id:`.
 
 **Files.** A file a resource serves answers `GET` and `HEAD` with `Content-Length`, `Content-Type`,
