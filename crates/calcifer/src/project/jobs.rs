@@ -271,7 +271,8 @@ impl Jobs {
                 held.ended.push(job);
             }
             Told::Failed { error, name: Some(name), run } => {
-                let canceled = run.and_then(|run| held.live.iter().find(|live| live.job.run == Some(run))).is_some_and(|live| live.settled && live.job.why.as_deref() == Some(CANCELED));
+                let canceled = error.code == super::CANCELED
+                    || run.and_then(|run| held.live.iter().find(|live| live.job.run == Some(run))).is_some_and(|live| live.settled && live.job.why.as_deref() == Some(CANCELED));
                 let job = held.take(None, &name, None, run).unwrap_or_default();
                 let state = if canceled { JobState::Canceled } else { JobState::Failed };
                 let job = Job { id: job.id, asset: name, state, noun: job.noun, number: job.number, shot: job.shot, run: job.run, machine: job.machine, took_ms: job.took_ms, error: Some(error), ..Job::default() };

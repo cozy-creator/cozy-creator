@@ -156,13 +156,11 @@ pub(super) fn snapshot(
     ];
     // Carry through compatible H3 options only. Never transplant an unrelated model's fields.
     if held.get("tool").and_then(Value::as_str).is_some_and(|t| {
-        matches!(
-            t.trim_start_matches("_/"),
-            "minimax-h3/generate" | "minimax-h3/edit"
-        )
+        let tool = t.trim().split('@').next().unwrap_or(t).trim().trim_start_matches("_/");
+        matches!(tool, "minimax-h3/generate" | "minimax-h3/edit")
     }) {
         for key in ["edit", "quality", "seed", "turbo"] {
-            if let Some(v) = held.get(key) {
+            if let Some(v) = held.get(key).filter(|v| !v.is_null()) {
                 fields.retain(|(k, _)| k != key);
                 fields.push((key.to_owned(), v.clone()));
             }
@@ -182,9 +180,12 @@ fn prepared(
     let src = draft.source.ok_or_else(|| bad("No pinned video."))?;
     let file = folder
         .reading_lock(|lock| lock.files.get(&src.sha256).map(|f| f.path.clone()))?
+        .filter(|s| folder.file_exists(s))
         .and_then(|s| folder.path(&s))
         .ok_or_else(|| bad("The selected source is not available locally."))?;
-    if folder::hash(&file)? != src.sha256 {
+    let digest = folder::hash_regular(&file)
+        .map_err(|_| bad("The selected source is not available locally."))?;
+    if digest != src.sha256 {
         return Err(bad("Source bytes changed. Select the intended take again."));
     }
     let run = plan.prepare(Some(&file)).map_err(bad)?;

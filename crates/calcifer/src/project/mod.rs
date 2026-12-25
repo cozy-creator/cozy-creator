@@ -3575,7 +3575,8 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         let rewriter = doc.assets[i].rewriter.as_deref().unwrap_or_else(|| default_rewriter.as_str());
         // By themselves too: while one it reads has nothing, `stand` says nothing of the others.
         let files: Vec<_> = doc.upstream[i].iter().map(|&read| (&doc.assets[read].description, &stand[read].files)).collect();
-        hex::encode(Sha256::digest(json!([doc.key_with_enhanced(i, &stand[i].reads, None), rewriter, files]).to_string()))
+        let interval = asked.video_span.as_deref().map(|span| (span, &doc.assets[i].video_timeline));
+        hex::encode(Sha256::digest(json!([doc.key_with_enhanced(i, &stand[i].reads, None), rewriter, files, interval]).to_string()))
     };
     for i in named {
         let asset = &doc.assets[i];
@@ -3704,7 +3705,7 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
         let (mut walk, mut board) = (project.folder.walk_now().map_err(Refusal)?, project.jobs.board());
         // A take told to stop answers nobody, whoever told it.
         for (key, pending) in std::mem::take(&mut walk.pending) {
-            if pending.run > 0 && store.run_by_number(pending.run)?.is_none_or(|run| run.cancel_requested) {
+            if pending.stopped || (pending.run > 0 && store.run_by_number(pending.run)?.is_none_or(|run| run.cancel_requested)) {
                 board.jobs.retain(|job| job.id != pending.job_of(&key));
             } else {
                 walk.pending.insert(key, pending);
@@ -8225,7 +8226,7 @@ impl Walk {
                 && let Some(key) = key
                 && self.folder().walk_now()?.pending.get(key).is_none_or(|pending| pending.stopped)
             {
-                return Ok(false);
+                return Err(Error::new(Kind::Validation, CANCELED, "The interval render was canceled during assembly."));
             }
             let mut character_look = None;
             self.folder().update_lock(|lock| {
