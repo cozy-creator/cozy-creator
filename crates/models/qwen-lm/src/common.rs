@@ -202,12 +202,14 @@ pub(crate) fn parse_max_position_embeddings(text: &JsonObj, root: &JsonObj) -> O
 }
 
 pub(crate) fn parse_mtp_draft_flag(text: &JsonObj, root: &JsonObj) -> bool {
-    opt_bool(text, "has_mtp_draft").unwrap_or_else(|| {
-        opt_usize(text, "mtp_num_hidden_layers")
-            .or_else(|| opt_usize(root, "mtp_num_hidden_layers"))
-            .unwrap_or(0)
-            > 0
-    })
+    opt_bool(text, "has_mtp_draft")
+        .or_else(|| opt_bool(root, "has_mtp_draft"))
+        .unwrap_or_else(|| {
+            opt_usize(text, "mtp_num_hidden_layers")
+                .or_else(|| opt_usize(root, "mtp_num_hidden_layers"))
+                .unwrap_or(0)
+                > 0
+        })
 }
 
 // ============================================================================
