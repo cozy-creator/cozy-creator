@@ -940,7 +940,8 @@ fn checked_mul_u64(a: u64, b: u64, ctx: &str) -> Result<u64, PlanError> {
 /// tiled `TileInputRead -> ComputeNode -> TileOutputWrite` sequence over the leading row dimension.
 pub fn op_is_physically_row_stripeable(op: &OpKind) -> bool {
     match op {
-        OpKind::RmsNorm { .. }
+        // A tile may begin at any row, also in the middle of a group of streams.
+        OpKind::RmsNorm { streams: 1, .. }
         | OpKind::LayerNorm { .. }
         | OpKind::Linear { .. }
         | OpKind::SwiGluLinear { .. }
