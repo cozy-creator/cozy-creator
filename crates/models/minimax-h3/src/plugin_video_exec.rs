@@ -1963,7 +1963,6 @@ async fn stream_decode_and_mux_h3_mp4<'r, S>(
     .await?;
     finish_h3_mp4_writer(
         mp4_writer.take().expect("mp4_writer initialized"),
-        audio.is_some(),
         expected_frames,
         true,
     )
@@ -1988,13 +1987,12 @@ fn extract_h3_audio_window_at_frame(
 
 fn finish_h3_mp4_writer(
     writer: Mp4StreamWriter,
-    expect_audio: bool,
     expected_frames: usize,
     verify: bool,
 ) -> AuthorResult<Mp4WriteSummary> {
     let summary = writer.finish().map_err(|e| invalid_op("Mp4StreamWriter::finish", e))?;
     if verify {
-        verify_mp4_mux_summary(&summary, expected_frames, expect_audio, "check_mux")?;
+        verify_mp4_mux_summary(&summary, expected_frames, "check_mux")?;
     }
     Ok(summary)
 }
@@ -2010,7 +2008,7 @@ fn mux_rgb8_mp4_bytes(
     let sound = audio.map(|(l, r)| (l.as_slice(), r.as_slice()));
     let mut writer = Mp4StreamWriter::start(cfg, sound).map_err(|e| invalid_op("Mp4StreamWriter::start", e))?;
     writer.push_rgb8_chunk(frames_rgb, frame_count).map_err(|e| invalid_op("Mp4StreamWriter::push_rgb8_chunk", e))?;
-    let _ = finish_h3_mp4_writer(writer, audio.is_some(), frame_count, verify)?;
+    let _ = finish_h3_mp4_writer(writer, frame_count, verify)?;
     fs::read(&out_path).map_err(|e| invalid_op("read_mp4", e))
 }
 

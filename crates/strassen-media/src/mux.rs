@@ -1167,11 +1167,6 @@ impl Mp4StreamWriterConfig {
         self
     }
 
-    pub fn with_audio(mut self, audio: Mp4AudioConfig) -> Self {
-        self.audio = audio;
-        self
-    }
-
     fn validate(&self) -> Result<()> {
         if self.width == 0
             || self.height == 0
@@ -1262,12 +1257,12 @@ pub struct Mp4StreamWriter {
     stderr_thread: Option<JoinHandle<Vec<u8>>>,
     /// Holds the sound while `ffmpeg` reads it.
     sound_dir: Option<TempDirGuard>,
-    finished: bool,
 }
 
 #[cfg(feature = "ffmpeg")]
 impl Mp4StreamWriter {
     /// Start an MP4 of `sound`, its left and right side whole (`[-1.0, 1.0]`), and the pictures pushed after this.
+    /// The output's folder has to be there: one that has gone meanwhile stays gone.
     pub fn start(config: Mp4StreamWriterConfig, sound: Option<(&[f32], &[f32])>) -> Result<Self> {
         config.validate()?;
         if let Some((left, right)) = sound
@@ -1291,7 +1286,9 @@ impl Mp4StreamWriter {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
+        if !parent.is_dir() {
+            return Err(std::io::Error::new(ErrorKind::NotFound, format!("{} isn't a folder", parent.display())).into());
+        }
 
         let sound_dir = sound.map(|sound| -> Result<_> {
             let dir = TempDirGuard::create_private(parent, "mux")?;
@@ -1405,7 +1402,6 @@ impl Mp4StreamWriter {
             stdin_thread: Some(stdin_thread),
             stderr_thread,
             sound_dir,
-            finished: false,
         })
     }
 
@@ -1429,9 +1425,6 @@ impl Mp4StreamWriter {
     }
 
     fn validate_rgb8_chunk(&self, byte_len: usize, frame_count: usize) -> Result<()> {
-        if self.finished {
-            return Err(MediaError::Runtime("Mp4StreamWriter already finished".into()));
-        }
         let expected = self
             .frame_bytes
             .checked_mul(frame_count)
@@ -1450,14 +1443,7 @@ impl Mp4StreamWriter {
             return Err(MediaError::Runtime("ffmpeg stdin closed".into()));
         };
         if tx.send(rgb8).is_err() {
-            drop(self.video_tx.take());
-            if let Some(h) = self.stdin_thread.take() {
-                match h.join() {
-                    Ok(Err(err)) => return Err(err.into()),
-                    Ok(Ok(())) => {}
-                    Err(_) => return Err(MediaError::Runtime("ffmpeg stdin writer thread panicked".into())),
-                }
-            }
+            self.end()?;
             return Err(MediaError::Runtime("ffmpeg stdin closed".into()));
         }
         self.frames_written += frame_count;
@@ -1466,7 +1452,18 @@ impl Mp4StreamWriter {
 
     /// Finalize the MP4 container once the last picture is encoded.
     pub fn finish(mut self) -> Result<Mp4WriteSummary> {
-        self.finished = true;
+        self.end()?;
+        drop(self.sound_dir.take());
+        Ok(Mp4WriteSummary {
+            output_path: self.config.output_path.clone(),
+            frames_written: self.frames_written,
+            audio_samples_written: self.audio_samples.unwrap_or(0),
+            has_audio: self.audio_samples.is_some(),
+        })
+    }
+
+    /// Waits until ffmpeg has ended; if it failed, the error is what ffmpeg said.
+    fn end(&mut self) -> Result<()> {
         drop(self.video_tx.take());
         let mut deferred_broken_pipe: Option<std::io::Error> = None;
         if let Some(h) = self.stdin_thread.take() {
@@ -1498,16 +1495,7 @@ impl Mp4StreamWriter {
                 )));
             }
         }
-        if let Some(err) = deferred_broken_pipe {
-            return Err(err.into());
-        }
-        drop(self.sound_dir.take());
-        Ok(Mp4WriteSummary {
-            output_path: self.config.output_path.clone(),
-            frames_written: self.frames_written,
-            audio_samples_written: self.audio_samples.unwrap_or(0),
-            has_audio: self.audio_samples.is_some(),
-        })
+        deferred_broken_pipe.map_or(Ok(()), |err| Err(err.into()))
     }
 }
 
@@ -2580,6 +2568,18 @@ mod tests {
 
     #[cfg(feature = "ffmpeg")]
     #[test]
+    fn a_writer_does_not_bring_back_a_folder_that_has_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gone, sound) = (dir.path().join("gone"), vec![0.1f32; 100]);
+        for sound in [None, Some((&sound[..], &sound[..]))] {
+            let started = Mp4StreamWriter::start(Mp4StreamWriterConfig::new(gone.join("run/clip.mp4"), 64, 64), sound);
+            assert!(matches!(started, Err(MediaError::Io(e)) if e.kind() == ErrorKind::NotFound));
+            assert!(!gone.exists());
+        }
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
     fn live_ffmpeg_bt709_mux_probe_read_and_security_guards() {
         if !ffmpeg_available() || !ffprobe_available() {
             return;
@@ -2657,12 +2657,19 @@ mod tests {
         assert_eq!(aw.finish().unwrap().frames_written, 14);
         assert_eq!(Mp4Reader::probe(&async_path).unwrap().frame_count, Some(14));
 
-        let mut dw = Mp4StreamWriter::start(Mp4StreamWriterConfig::all_intra(dir.path().join("early_drop.mp4"), w, h).with_preset("ultrafast"), None).unwrap();
+        let sound_left = || std::fs::read_dir(dir.path()).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains("cozy_media_mux"));
+        let mut dw = Mp4StreamWriter::start(Mp4StreamWriterConfig::all_intra(dir.path().join("early_drop.mp4"), w, h).with_preset("ultrafast"), Some((&audio, &audio))).unwrap();
         dw.push_rgb8_chunk_owned(vec![64u8; 4 * frame_bytes], 4).unwrap();
+        assert!(sound_left());
         drop(dw);
+        assert!(!sound_left(), "a dropped writer takes its sound along");
 
-        let mut bw = Mp4StreamWriter::start(Mp4StreamWriterConfig::all_intra(dir.path().join("bad_preset.mp4"), w, h).with_preset("nonexistent_preset_ev025"), None).unwrap();
-        assert!(bw.push_rgb8_chunk_owned(vec![32u8; 2 * frame_bytes], 2).and_then(|()| bw.finish().map(|_| ())).is_err());
+        // Until ffmpeg is gone and a push fails: that one says why, not only that the pipe broke.
+        let mut bw = Mp4StreamWriter::start(Mp4StreamWriterConfig::all_intra(dir.path().join("bad_preset.mp4"), w, h).with_preset("nonexistent_preset_ev025"), Some((&audio, &audio))).unwrap();
+        let said = (0..100_000).find_map(|_| bw.push_rgb8_chunk_owned(vec![32u8; 2 * frame_bytes], 2).err()).expect("ffmpeg refuses the preset").to_string();
+        assert!(said.contains("preset"), "{said}");
+        drop(bw);
+        assert!(!sound_left(), "a failed one too");
 
         // 5. Hardened video frame sampling: scale, even temporal_patch=2 alignment, timestamps, cancel.
         let (sampled, ts) = Mp4Reader::sample_video_frames_rgb8(&orbit_path, Some(10.0), Some(2), Some(6), Some(32), Some(0.5), None).unwrap();
