@@ -1377,7 +1377,7 @@ pub enum OpTag {
     PleGateValue,
     GatedStreamSum,
     GatedStreamAdd,
-    QsaIndexBlocks,
+    QsaIndexMask,
     TimestepEmbedding,
     Tap,
     Conv1d,
@@ -1448,7 +1448,7 @@ impl OpTag {
         Self::PleGateValue,
         Self::GatedStreamSum,
         Self::GatedStreamAdd,
-        Self::QsaIndexBlocks,
+        Self::QsaIndexMask,
         Self::TimestepEmbedding,
         Self::Tap,
         Self::Conv1d,
@@ -1519,7 +1519,7 @@ impl OpTag {
             Self::PleGateValue => "ple_gate_value",
             Self::GatedStreamSum => "gated_stream_sum",
             Self::GatedStreamAdd => "gated_stream_add",
-            Self::QsaIndexBlocks => "qsa_index_blocks",
+            Self::QsaIndexMask => "qsa_index_mask",
             Self::TimestepEmbedding => "timestep_embedding",
             Self::Tap => "tap",
             Self::Conv1d => "conv1d",
@@ -1890,11 +1890,11 @@ pub enum OpKind {
         scatter_into_prefix: bool,
         #[serde(default)]
         has_scatter_pos: bool,
-        /// Block granularity (`kpool`) for compact `[seq_q, top_k_blocks + 2]` `I32` block-index
-        /// selection appended as the final input (`0` = dense attention, `> 0` = QSA sparse).
+        /// Optional additive attention mask bias `[seq_q, mask_stride]` appended as final input
+        /// (e.g. Qwen4 QSA sparse mask `0.0 / -inf`).
         #[serde(default)]
-        select_block_size: usize,
-        /// When `select_block_size > 0` and `mask == Causal`, key counts `<= mask_dense_up_to`
+        has_mask_bias: bool,
+        /// When `has_mask_bias` is true and `mask == Causal`, key counts `<= mask_dense_up_to`
         /// are guaranteed dense-causal so prefill may use fast cuDNN causal SDPA directly.
         #[serde(default)]
         mask_dense_up_to: usize,
@@ -1932,9 +1932,8 @@ pub enum OpKind {
     GatedStreamAdd {
         scale: CanonicalF32,
     },
-    /// Qwen4Exp QSA sparse lightning-indexer cache update + compact `[seq_q, top_k_blocks + 2]`
-    /// `I32` block-index builder (sorted ascending pool IDs + `[n_valid, query_pos]`).
-    QsaIndexBlocks {
+    /// Qwen4Exp QSA sparse lightning-indexer cache update + top-k additive mask builder.
+    QsaIndexMask {
         n_idx_heads: usize,
         idx_dim: usize,
         kpool: usize,
@@ -2069,7 +2068,7 @@ impl OpKind {
             Self::PleGateValue => OpTag::PleGateValue,
             Self::GatedStreamSum { .. } => OpTag::GatedStreamSum,
             Self::GatedStreamAdd { .. } => OpTag::GatedStreamAdd,
-            Self::QsaIndexBlocks { .. } => OpTag::QsaIndexBlocks,
+            Self::QsaIndexMask { .. } => OpTag::QsaIndexMask,
             Self::TimestepEmbedding { .. } => OpTag::TimestepEmbedding,
             Self::Tap { .. } => OpTag::Tap,
             Self::Conv1d { .. } => OpTag::Conv1d,
@@ -2102,7 +2101,7 @@ impl OpKind {
             Self::KaiserSincResample1d { filter, .. } => Some(filter),
             Self::ScaleSoftmaxRows { scales } => scales.as_ref(),
             Self::GdnDecayGate { a_log, .. } => Some(a_log),
-            Self::QsaIndexBlocks { k_norm_weight, .. } => Some(k_norm_weight),
+            Self::QsaIndexMask { k_norm_weight, .. } => Some(k_norm_weight),
             Self::QkNormRope { q_weight, .. } => Some(q_weight),
             Self::Moe {
                 expert_weights,
@@ -2243,7 +2242,7 @@ impl OpKind {
                 out.push(a_log);
                 out.push(dt_bias);
             }
-            Self::QsaIndexBlocks { k_norm_weight, .. } => {
+            Self::QsaIndexMask { k_norm_weight, .. } => {
                 out.push(k_norm_weight);
             }
             Self::WeightH2D { weight, .. }
@@ -2398,7 +2397,7 @@ impl OpKind {
             | Self::PleGateValue
             | Self::GatedStreamSum { .. }
             | Self::GatedStreamAdd { .. }
-            | Self::QsaIndexBlocks { .. }
+            | Self::QsaIndexMask { .. }
             | Self::Conv1d { .. }
             | Self::ConvTranspose1d { .. }
             | Self::Snake1d { .. }
@@ -3232,7 +3231,7 @@ impl CanonicalHasher {
                 has_kv_len,
                 scatter_into_prefix,
                 has_scatter_pos,
-                select_block_size,
+                has_mask_bias,
                 mask_dense_up_to,
             } => {
                 self.write_usize(*heads);
@@ -3278,9 +3277,8 @@ impl CanonicalHasher {
                 if *has_scatter_pos {
                     self.write_u8(1);
                 }
-                if *select_block_size > 0 {
-                    self.write_u8(3);
-                    self.write_usize(*select_block_size);
+                if *has_mask_bias {
+                    self.write_u8(2);
                     self.write_usize(*mask_dense_up_to);
                 }
             }
@@ -3316,7 +3314,7 @@ impl CanonicalHasher {
             OpKind::GatedStreamSum { scale } | OpKind::GatedStreamAdd { scale } => {
                 self.write_u32(scale.to_bits());
             }
-            OpKind::QsaIndexBlocks {
+            OpKind::QsaIndexMask {
                 n_idx_heads,
                 idx_dim,
                 kpool,
@@ -3511,7 +3509,8 @@ impl OpGraph {
     /// This graph for runs that have fewer rows along the axes of `inputs` than were recorded. It
     /// stays as it is if an operation needs them all.
     pub fn with_growing(mut self, inputs: BTreeMap<ValId, usize>) -> Self {
-        let grows = |v: &ValId| inputs.contains_key(v);
+        let masks: BTreeSet<ValId> = self.row_masks().map(|(mask, _)| mask).collect();
+        let grows = |v: &ValId| inputs.contains_key(v) || masks.contains(v);
         let reads_the_rows_there_are = |op: &OpKind| {
             matches!(
                 op,
@@ -3521,7 +3520,7 @@ impl OpGraph {
                     has_kv_len: true,
                     scatter_into_prefix: true,
                     ..
-                } | OpKind::QsaIndexBlocks { in_place_cache: true, has_scatter_pos: true, .. }
+                } | OpKind::QsaIndexMask { in_place_cache: true, has_scatter_pos: true, .. }
             )
         };
         let fits = !self.outputs.iter().any(grows)
@@ -3536,6 +3535,16 @@ impl OpGraph {
             self.fingerprint = self.compute_fingerprint();
         }
         self
+    }
+
+    /// The masks over kept rows, each with the input that has these rows.
+    fn row_masks(&self) -> impl Iterator<Item = (ValId, ValId)> {
+        self.nodes.iter().filter_map(|n| match n.op {
+            OpKind::QsaIndexMask { in_place_cache: true, .. } => {
+                Some((*n.outputs.first()?, *n.inputs.get(5)?))
+            }
+            _ => None,
+        })
     }
 
     /// The shape of input `val` in a run that binds `bound` to it.
@@ -3553,10 +3562,21 @@ impl OpGraph {
         if self.growing.is_empty() {
             return BTreeMap::new();
         }
-        self.growing
+        let mut live: BTreeMap<ValId, TensorDesc> = self
+            .growing
             .keys()
             .filter_map(|&v| Some((v, self.bound_desc(v, bound(v)?)?.clone())))
-            .collect()
+            .collect();
+        for (mask, rows) in self.row_masks().filter(|(_, rows)| self.growing.contains_key(rows)) {
+            if let (Some(rows), Some(desc)) = (live.get(&rows), self.value_desc(mask)) {
+                let (rows, mut desc) = (rows.shape[0], desc.clone());
+                if let Some(last) = desc.shape.last_mut() {
+                    *last = rows;
+                }
+                live.insert(mask, desc);
+            }
+        }
+        live
     }
 
     /// Returns `true` when any attention node opts into Ulysses sequence parallelism.

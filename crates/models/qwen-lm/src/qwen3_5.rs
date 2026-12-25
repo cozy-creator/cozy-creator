@@ -536,20 +536,19 @@ fn gated_full_attn<'g>(
     kv: &mut Kv<'g>,
     c: &Qwen35Config,
 ) -> AuthorResult<Value<'g>> {
-    gated_full_attn_with_select(b, kv_layer, n, p, kv, c, None, 0, 0)
+    gated_full_attn_with_bias(b, kv_layer, n, p, kv, c, None, 0)
 }
 
-/// Shared output-gated full attention with optional compact QSA sparse block selection.
+/// Shared output-gated full attention with optional additive sparse mask bias (Qwen4Exp QSA).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gated_full_attn_with_select<'g>(
+pub(crate) fn gated_full_attn_with_bias<'g>(
     b: &Ops<'g>,
     kv_layer: usize,
     n: Value<'g>,
     p: &Pos<'g>,
     kv: &mut Kv<'g>,
     c: &Qwen35Config,
-    select_blocks: Option<Value<'g>>,
-    select_block_size: usize,
+    mask_bias: Option<Value<'g>>,
     mask_dense_up_to: usize,
 ) -> AuthorResult<Value<'g>> {
     let n_shape = b.shape(n)?;
@@ -609,8 +608,8 @@ pub(crate) fn gated_full_attn_with_select<'g>(
     attn.scale = Some(1.0_f32 / (c.head_dim as f32).sqrt());
     attn.causal = Causal::BottomRight;
     attn.segments = Some((causal_seq, causal_seq));
-    if let Some(blocks) = select_blocks {
-        attn.select = Some(blocks);
+    if let Some(mb) = mask_bias {
+        attn.bias = Some(Bias::Key(mb));
     }
 
     let y = kv.attend_with_dense_threshold(
@@ -620,7 +619,6 @@ pub(crate) fn gated_full_attn_with_select<'g>(
         q,
         Some((k, v)),
         &attn,
-        select_block_size,
         mask_dense_up_to,
     )?;
     let gated_y = b.mul(y, b.sigmoid(gate)?)?;

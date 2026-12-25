@@ -918,7 +918,6 @@ fn decode_scratch<'a>(
                 has_kv_len: true,
                 scatter_into_prefix: true,
                 has_scatter_pos,
-                select_block_size,
                 ..
             } => {
                 if let Some(q_desc) = node.inputs.first().and_then(|&v| graph.value_desc(v))
@@ -930,15 +929,12 @@ fn decode_scratch<'a>(
                     && matches!(*head_dim, 64 | 128 | 256)
                     && matches!(q_desc.dtype, DType::Bf16 | DType::Fp16)
                     && kp_desc.shape.len() == 4
-                    && (*select_block_size > 0 || kp_desc.shape[1].is_multiple_of(128))
+                    && kp_desc.shape[1].is_multiple_of(128)
                 {
                     max_f32_attn =
                         max_f32_attn.max(((2 * (*heads) * (*head_dim)) as u64).saturating_mul(4));
-                    if *select_block_size == 0 {
-                        let mask =
-                            ((q_desc.shape[1] * kp_desc.shape[1] * 2) as u64).next_multiple_of(256);
-                        max_kv_meta = max_kv_meta.max(mask.saturating_add(512));
-                    }
+                    let mask = ((q_desc.shape[1] * kp_desc.shape[1] * 2) as u64).next_multiple_of(256);
+                    max_kv_meta = max_kv_meta.max(mask.saturating_add(512));
                 }
             }
             _ => {}
@@ -2832,6 +2828,7 @@ pub(super) fn plan_analyzed_fusions(
                 has_new_kv: true,
                 has_kv_len: true,
                 scatter_into_prefix: true,
+                has_mask_bias: false,
                 ..
             } = &n_attn.op
             else {
@@ -4700,7 +4697,7 @@ pub(super) fn plan_analyzed_fusions(
                 has_new_kv: true,
                 has_kv_len: true,
                 scatter_into_prefix: true,
-                select_block_size: 0,
+                has_mask_bias: false,
                 ..
             } = &n_attn.op
             else {

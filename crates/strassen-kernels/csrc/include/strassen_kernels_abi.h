@@ -101,7 +101,7 @@ STRASSEN_EXPORT const StrassenKernelManifest* strassen_kernel_manifest(void);
 #endif
 
 /* ============================================================================
- * C-ABI parameter structs (13 structs)
+ * C-ABI parameter structs (12 structs)
  * ============================================================================ */
 
 STRASSEN_NAMESPACE_BEGIN(cozy_int8)
@@ -460,36 +460,8 @@ typedef struct StrassenGgmlTopkMoeDesc {
     float scale_val STRASSEN_DEFAULT(1.0f);
 } StrassenGgmlTopkMoeDesc;
 
-STRASSEN_STRUCT(name = "StrassenQsaSparseAttnDesc", default = true)
-typedef struct StrassenQsaSparseAttnDesc {
-    STRASSEN_CONST(int32_t, DTYPE_F32, 0)
-    STRASSEN_CONST(int32_t, DTYPE_BF16, 1)
-    STRASSEN_CONST(int32_t, DTYPE_F16, 2)
-    const void* q STRASSEN_DEFAULT(nullptr);
-    const void* k STRASSEN_DEFAULT(nullptr);
-    const void* v STRASSEN_DEFAULT(nullptr);
-    const int32_t* block_indices STRASSEN_DEFAULT(nullptr);
-    void* out STRASSEN_DEFAULT(nullptr);
-    void* workspace STRASSEN_DEFAULT(nullptr);
-    size_t workspace_bytes STRASSEN_DEFAULT(0);
-    float scale STRASSEN_DEFAULT(0.0f);
-    int32_t q_dtype STRASSEN_DEFAULT(DTYPE_F32);
-    int32_t kv_dtype STRASSEN_DEFAULT(DTYPE_BF16);
-    int32_t out_dtype STRASSEN_DEFAULT(DTYPE_F32);
-    int32_t batch STRASSEN_DEFAULT(1);
-    int32_t seq_q STRASSEN_DEFAULT(1);
-    int32_t phys_seq_q STRASSEN_DEFAULT(1);
-    int32_t kv_cap STRASSEN_DEFAULT(0);
-    int32_t n_head_q STRASSEN_DEFAULT(1);
-    int32_t n_head_kv STRASSEN_DEFAULT(1);
-    int32_t head_dim STRASSEN_DEFAULT(256);
-    int32_t kpool STRASSEN_DEFAULT(4);
-    int32_t top_k_blocks STRASSEN_DEFAULT(512);
-    int32_t split_k STRASSEN_DEFAULT(1);
-} StrassenQsaSparseAttnDesc;
-
 /* ============================================================================
- * C-ABI kernel prototypes (252 slots)
+ * C-ABI kernel prototypes (251 slots)
  * ============================================================================ */
 
 #ifdef __cplusplus
@@ -1138,11 +1110,8 @@ STRASSEN_EXPORT CuResult strassen_ggml_qsa_scatter_and_pool_norm(const float* k_
 STRASSEN_KERNEL(fn_type = "FnStrassenGgmlQsaScatterPooled", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "ieee", sm = "all", os = "all", domain = "f32,i32", required_symbol = true)
 STRASSEN_EXPORT CuResult strassen_ggml_qsa_scatter_pooled(const float* new_pool_scratch, const int32_t* new_pool_ids, float* pooled_keys, int32_t m, int32_t idx_dim, int32_t max_pools, cudaStream_t stream);
 
-STRASSEN_KERNEL(fn_type = "FnStrassenGgmlQsaPackTopkBlocks", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "ieee", sm = "all", os = "all", domain = "f32,i32", max_spill_bytes = 0, required_symbol = true)
-STRASSEN_EXPORT CuResult strassen_ggml_qsa_pack_topk_blocks(const int32_t* top_k_ids, const float* scores, const int32_t* d_pos, int32_t* blocks_out, int32_t m, int32_t n_pools, int32_t top_k_blocks, int32_t top_k_stride, int32_t kpool, cudaStream_t stream);
-
-STRASSEN_KERNEL(fn_type = "FnStrassenQsaSparseAttention", unit = "custom/qsa_sparse_attention.cu", group = "attention", precision = "ieee", sm = "all", os = "all", domain = "bf16,f16,f32,i32", head_dims = "64,128,256", max_spill_bytes = 0, required_symbol = true)
-STRASSEN_EXPORT CuResult strassen_qsa_sparse_attention(const StrassenQsaSparseAttnDesc* desc, cudaStream_t stream);
+STRASSEN_KERNEL(fn_type = "FnStrassenGgmlQsaBuildMaskFromTopk", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "ieee", sm = "all", os = "all", domain = "f32,f16,bf16,i32", required_symbol = true)
+STRASSEN_EXPORT CuResult strassen_ggml_qsa_build_mask_from_topk(const int32_t* top_k_ids, const float* scores, const int32_t* d_pos, void* mask_out, int32_t mask_dtype, int32_t m, int32_t n_pools, int32_t n_top_pool, int32_t top_k_stride, int32_t kpool, int32_t kv_len, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenGgmlQuantizeMmqQ81", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "fast_math", sm = "all", os = "all", domain = "f32,bf16,q8_1", required_symbol = true)
 STRASSEN_EXPORT CuResult strassen_ggml_quantize_mmq_q8_1(const void* x, int32_t x_type, const int32_t* ids, void* vy, int32_t weight_type, int64_t ne00, int64_t s01, int64_t s02, int64_t s03, int64_t ne0_padded, int64_t ne1, int64_t ne2, int64_t ne3, int32_t scatter_dedup, int32_t n_expert_used, cudaStream_t stream);
@@ -1396,7 +1365,6 @@ STRASSEN_BUNDLE_FIELD(ple_gather_conv_f32, strassen_ple_gather_conv_f32, false)
 STRASSEN_BUNDLE_FIELD(ple_gate_value_f32, strassen_ple_gate_value_f32, false)
 STRASSEN_BUNDLE_FIELD(dilated_causal_conv1d_silu_f32, strassen_dilated_causal_conv1d_silu_f32, false)
 STRASSEN_BUNDLE_FIELD(argmax_f32, strassen_argmax_f32, false)
-STRASSEN_BUNDLE_FIELD(qsa_sparse_attention, strassen_qsa_sparse_attention, false)
 STRASSEN_BUNDLE_END()
 
 STRASSEN_BUNDLE(name = "StrassenCudnnBundle", all_optional = false)
@@ -1531,7 +1499,7 @@ STRASSEN_BUNDLE_FIELD(mmq, strassen_ggml_mmq, true)
 STRASSEN_BUNDLE_FIELD(mmq_workspace_bytes, strassen_ggml_mmq_workspace_bytes, true)
 STRASSEN_BUNDLE_FIELD(mmvq, strassen_ggml_mmvq, true)
 STRASSEN_BUNDLE_FIELD(mul_mat_vec_f, strassen_ggml_mul_mat_vec_f, true)
-STRASSEN_BUNDLE_FIELD(qsa_pack_topk_blocks, strassen_ggml_qsa_pack_topk_blocks, true)
+STRASSEN_BUNDLE_FIELD(qsa_build_mask_from_topk, strassen_ggml_qsa_build_mask_from_topk, true)
 STRASSEN_BUNDLE_FIELD(qsa_scatter_and_pool_norm, strassen_ggml_qsa_scatter_and_pool_norm, true)
 STRASSEN_BUNDLE_FIELD(qsa_scatter_pooled, strassen_ggml_qsa_scatter_pooled, true)
 STRASSEN_BUNDLE_FIELD(quantize_mmq_q8_1, strassen_ggml_quantize_mmq_q8_1, true)

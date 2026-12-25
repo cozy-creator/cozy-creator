@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 use crate::author::facade::{LlmLogitFilter, SessionRequestHost, with_request};
 use crate::author::media::ArtifactStore;
+use crate::author::ops::Bias;
 use crate::author::pending::block_on;
 use crate::author::pipeline::{OperationId, RequestSpec};
 use crate::author::session::AuthorSession;
@@ -128,9 +129,9 @@ fn block<'g>(
     let x = o.add(x, before)?;
 
     let cursor = kv.step_cursor();
-    let blocks = if cursor.stateless {
-        o.qsa_index_blocks(
-            "qsa_blocks",
+    let mask = if cursor.stateless {
+        o.qsa_index_mask(
+            "qsa_mask",
             o.reshape(x, [1, n, 1, D])?,
             x,
             p.ids(),
@@ -151,6 +152,7 @@ fn block<'g>(
             1e-6,
             false,
             false,
+            DType::Fp16,
         )?
         .0
     } else {
@@ -158,8 +160,8 @@ fn block<'g>(
         let rows_desc = |r| TensorDesc::contiguous(vec![r, D], DType::F32);
         let kc_in = kv.declare_in_place_rows(0, "qsa_keys", 1, rows_desc(cursor.kv_cap))?;
         let pk_in = kv.declare_in_place_rows(0, "qsa_pools", POOL, rows_desc(max_pools))?;
-        let (blocks, updated) = o.qsa_index_blocks(
-            "qsa_blocks",
+        let (mask, updated) = o.qsa_index_mask(
+            "qsa_mask",
             o.reshape(x, [1, n, 1, D])?,
             x,
             p.ids(),
@@ -180,12 +182,13 @@ fn block<'g>(
             1e-6,
             false,
             cursor.scatter_into_prefix,
+            DType::Fp16,
         )?;
         if let Some((keys, pools)) = updated.filter(|_| !cursor.scatter_into_prefix) {
             kv.commit_in_place_rows(o, 0, "qsa_keys", keys)?;
             kv.commit_in_place_rows(o, 0, "qsa_pools", pools)?;
         }
-        blocks
+        mask
     };
     // Two query heads, of which one asks for the opposite, share each of two heads of keys and values.
     let (minus, other) = (o.scale(x, -1.0)?, o.scale(x, -0.7)?);
@@ -196,7 +199,7 @@ fn block<'g>(
     let (q, kv_rows) = (heads(&[x, minus, x, minus])?, heads(&[x, other])?);
     let attn = Attn {
         causal: Causal::BottomRight,
-        select: Some(blocks),
+        bias: Some(Bias::Key(mask)),
         ..Attn::new(4, 2, D)
     };
     let y = kv.attend_with_dense_threshold(
@@ -206,7 +209,6 @@ fn block<'g>(
         q,
         Some((kv_rows, kv_rows)),
         &attn,
-        POOL,
         2 * POOL - 1,
     )?;
     let said = o.reshape(o.cast(y, DType::F32)?, [n, 4 * D])?;
@@ -1368,7 +1370,9 @@ fn a_chat_that_grows_keeps_its_plan() {
         for (input, desc) in &bound {
             assert_eq!(live.remove(input).as_ref(), Some(desc));
         }
-        assert!(live.is_empty(), "compact QsaIndexBlocks output has fixed [seq_q, top_k + 2] shape");
+        let mask: Vec<_> = live.into_values().map(|desc| desc.shape).collect();
+        assert_eq!(mask.len(), 1);
+        assert_eq!(mask[0][..], [1, 512]);
     });
 }
 

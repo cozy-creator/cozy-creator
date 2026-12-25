@@ -34,7 +34,6 @@ pub use crate::kernels::abi::{
     StrassenCudnnSdpaDesc, StrassenGgmlBundle, StrassenGgmlFattnVecDesc, StrassenGgmlGdnDesc,
     StrassenGgmlMmqDesc, StrassenGgmlMmvqDesc, StrassenGgmlRopeDesc, StrassenGgmlSsmConvDesc,
     StrassenGgmlSsmConvStateDesc, StrassenGgmlTopkMoeDesc, StrassenLoraBakeDelta,
-    StrassenQsaSparseAttnDesc,
 };
 use crate::kernels::abi::{
     StrassenConvVaeBundle, StrassenCudnnBundle, StrassenElementwiseBundle,
@@ -148,85 +147,6 @@ impl LoraBakeDeltaArgs {
             seed: self.seed,
         }
     }
-}
-
-/// Safe launch descriptor for `StrassenKernelOps::qsa_sparse_attention` (`strassen_qsa_sparse_attention`).
-#[derive(Debug, Clone, Copy)]
-pub struct QsaSparseAttnLaunch {
-    pub q: CuDevicePtr,
-    pub k: CuDevicePtr,
-    pub v: CuDevicePtr,
-    pub block_indices: CuDevicePtr,
-    pub out: CuDevicePtr,
-    pub workspace: Option<CuDevicePtr>,
-    pub workspace_bytes: usize,
-    pub scale: f32,
-    pub q_dtype: i32,
-    pub kv_dtype: i32,
-    pub out_dtype: i32,
-    pub batch: i32,
-    pub seq_q: i32,
-    pub phys_seq_q: i32,
-    pub kv_cap: i32,
-    pub n_head_q: i32,
-    pub n_head_kv: i32,
-    pub head_dim: i32,
-    pub kpool: i32,
-    pub top_k_blocks: i32,
-    pub split_k: i32,
-}
-
-impl QsaSparseAttnLaunch {
-    fn to_abi(&self) -> StrassenQsaSparseAttnDesc {
-        StrassenQsaSparseAttnDesc {
-            q: self.q as *const c_void,
-            k: self.k as *const c_void,
-            v: self.v as *const c_void,
-            block_indices: self.block_indices as *const i32,
-            out: self.out as *mut c_void,
-            workspace: self
-                .workspace
-                .map_or(std::ptr::null_mut(), |p| p as *mut c_void),
-            workspace_bytes: self.workspace_bytes,
-            scale: self.scale,
-            q_dtype: self.q_dtype,
-            kv_dtype: self.kv_dtype,
-            out_dtype: self.out_dtype,
-            batch: self.batch,
-            seq_q: self.seq_q,
-            phys_seq_q: self.phys_seq_q,
-            kv_cap: self.kv_cap,
-            n_head_q: self.n_head_q,
-            n_head_kv: self.n_head_kv,
-            head_dim: self.head_dim,
-            kpool: self.kpool,
-            top_k_blocks: self.top_k_blocks,
-            split_k: self.split_k,
-        }
-    }
-}
-
-/// Required Split-K workspace bytes for `strassen_qsa_sparse_attention` (`0` when `split_k <= 1`).
-pub fn qsa_sparse_attn_workspace_bytes(
-    batch: usize,
-    seq_q: usize,
-    n_head_q: usize,
-    head_dim: usize,
-    split_k: usize,
-) -> usize {
-    if split_k <= 1 {
-        return 0;
-    }
-    let parts = batch
-        .saturating_mul(seq_q)
-        .saturating_mul(n_head_q)
-        .saturating_mul(split_k);
-    let o_bytes = parts
-        .saturating_mul(head_dim)
-        .saturating_mul(4)
-        .next_multiple_of(256);
-    let m_bytes = parts.saturating_mul(8).next_multiple_of(256);
-    o_bytes.saturating_add(m_bytes)
 }
 
 /// Type-safe wrapper around a live `CUstream` owned by a [`CudaBlockGraphRuntime`].
@@ -9443,25 +9363,6 @@ impl StrassenKernelOps {
         check_cu("strassen_ple_gate_value_f32", unsafe { func(key as _, query as _, value as _, gated_out as _, n_tokens, hc, d, stream.raw()) })
     }
 
-    /// Launch true block-skipping GQA-grouped QSA sparse FlashAttention (`strassen_qsa_sparse_attention`).
-    pub fn qsa_sparse_attention(
-        &self,
-        params: &QsaSparseAttnLaunch,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let func = self.ew().qsa_sparse_attention.ok_or_else(|| {
-            Error::Kernel(
-                "loaded sidecar is missing strassen_qsa_sparse_attention; rebuild sidecar".into(),
-            )
-        })?;
-        let desc = params.to_abi();
-        // SAFETY: `desc` points to caller-validated device buffers (`q`, `k`, `v`, `block_indices`,
-        // `out`, and optional Split-K `workspace`) matching `StrassenQsaSparseAttnDesc`.
-        check_cu("strassen_qsa_sparse_attention", unsafe {
-            func(&desc, stream.raw())
-        })
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn dilated_causal_conv1d_silu_f32(&self, x: CuDevicePtr, conv_w: CuDevicePtr, conv_w_dtype: i32, hist_in: Option<CuDevicePtr>, out: CuDevicePtr, hist_out: Option<CuDevicePtr>, n_tokens: i32, channels: i32, kernel_size: i32, dilation: i32, stream: StreamHandle) -> Result<()> {
         let func = self.ew().dilated_causal_conv1d_silu_f32.ok_or_else(|| Error::Kernel("sidecar missing strassen_dilated_causal_conv1d_silu_f32".into()))?;
@@ -13432,35 +13333,10 @@ impl StrassenKernelOps {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn ggml_qsa_pack_topk_blocks(
-        &self,
-        top_k_ids: CuDevicePtr,
-        scores: CuDevicePtr,
-        d_pos: CuDevicePtr,
-        blocks_out: CuDevicePtr,
-        m: i32,
-        n_pools: i32,
-        top_k_blocks: i32,
-        top_k_stride: i32,
-        kpool: i32,
-        stream: StreamHandle,
-    ) -> Result<()> {
+    pub fn ggml_qsa_build_mask_from_topk(&self, top_k_ids: CuDevicePtr, scores: CuDevicePtr, d_pos: CuDevicePtr, mask_out: CuDevicePtr, mask_dtype: i32, m: i32, n_pools: i32, n_top_pool: i32, top_k_stride: i32, kpool: i32, kv_len: i32, stream: StreamHandle) -> Result<()> {
         let g = self.require_ggml()?;
-        // SAFETY: Caller supplies valid I32/F32 inputs and `[m, top_k_blocks + 2]` I32 `blocks_out` device buffer.
-        check_cu("strassen_ggml_qsa_pack_topk_blocks", unsafe {
-            (g.qsa_pack_topk_blocks)(
-                top_k_ids as _,
-                scores as _,
-                d_pos as _,
-                blocks_out as _,
-                m,
-                n_pools,
-                top_k_blocks,
-                top_k_stride,
-                kpool,
-                stream.raw(),
-            )
-        })
+        // SAFETY: Caller supplies valid I32/F32 inputs and typed `mask_out` `[m, kv_len]` device buffer.
+        check_cu("strassen_ggml_qsa_build_mask_from_topk", unsafe { (g.qsa_build_mask_from_topk)(top_k_ids as _, scores as _, d_pos as _, mask_out as _, mask_dtype, m, n_pools, n_top_pool, top_k_stride, kpool, kv_len, stream.raw()) })
     }
 
     /// Query required varena workspace bytes and split-K `parallel_blocks` for `fattn-vec`.
