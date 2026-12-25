@@ -10,19 +10,23 @@ pub(in crate::project) struct Selected<'a> {
     pub look: &'a str,
     pub take: &'a str,
     pub face: String,
-    pub body: String,
+    pub body: Option<String>,
     pub description: String,
 }
 
 impl Selected<'_> {
     pub(super) fn files(&self) -> Files {
-        Files::from([
-            ("image".into(), self.face.clone()),
-            ("body".into(), self.body.clone()),
-        ])
+        let mut files = Files::from([("image".into(), self.face.clone())]);
+        if let Some(body) = &self.body {
+            files.insert("body".into(), body.clone());
+        }
+        files
     }
 
     pub(super) fn signature(&self, asset: &Asset) -> Value {
+        if self.body.is_none() {
+            return json!({"character":asset.id,"look":self.look,"take":self.take,"face":self.face,"scope":"face"});
+        }
         json!({
             "character": asset.id, "look": self.look, "take": self.take,
             "face": self.face, "body": self.body, "description": self.description
@@ -103,11 +107,8 @@ impl Asset {
         mention: &graph::Mention<'_>,
         lock: &Lock,
     ) -> Result<Selected<'_>, &'static str> {
-        if !mention.role.is_reference() || mention.version.is_some() || mention.span.is_some() {
-            return Err("a Character needs a plain reference or a named Look");
-        }
-        let selected = self.select_look(mention.part)?;
-        for hash in [&selected.face, &selected.body] {
+        let selected = self.select_look(Some(*mention))?;
+        for hash in std::iter::once(&selected.face).chain(selected.body.iter()) {
             if !lock
                 .files
                 .get(hash)
@@ -121,8 +122,13 @@ impl Asset {
 
     pub(in crate::project) fn select_look(
         &self,
-        selector: Option<&str>,
+        mention: Option<graph::Mention<'_>>,
     ) -> Result<Selected<'_>, &'static str> {
+        let face_only = mention.is_some_and(|m| m.role.is_face());
+        if mention.is_some_and(|m| (!m.role.is_reference() && !face_only) || m.version.is_some() || m.span.is_some()) {
+            return Err("use a Character or Character.Look, optionally prefixed with Face:");
+        }
+        let selector = mention.and_then(|m| m.part);
         let data = self.character().ok_or("this box is not a Character")?;
         let looks =
             Vec::<Look<'_>>::deserialize(&data["looks"]).map_err(|_| "invalid Character Looks")?;
@@ -169,15 +175,17 @@ impl Asset {
         if matches.next().is_some() {
             return Err("the approved take ID is ambiguous");
         }
-        if take.face == take.body {
-            return Err("a Character needs separate face and body sheets");
-        }
-        Ok(Selected {
-            look: look.id,
-            take: id,
-            face: image(take.face)?,
-            body: image(take.body)?,
-            description: description(look.description.or(take.description))?,
-        })
+        let face = image(take.face)?;
+        // No dependency on the turnaround or wardrobe text for a face-only mention.
+        let (body, description) = if face_only {
+            (None, String::new())
+        } else {
+            let body = image(take.body)?;
+            if face == body {
+                return Err("a Character needs separate face and body sheets");
+            }
+            (Some(body), description(look.description.or(take.description))?)
+        };
+        Ok(Selected { look: look.id, take: id, face, body, description })
     }
 }

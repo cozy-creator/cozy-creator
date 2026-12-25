@@ -42,6 +42,9 @@ use libloading::Library;
 
 use crate::{Error, Result};
 
+mod graph_nodes;
+pub(crate) use graph_nodes::GraphReader;
+
 /// CUDA device ordinal handle (`CUdevice`).
 pub type CuDevice = c_int;
 /// Opaque CUDA context handle (`CUcontext`).
@@ -388,6 +391,7 @@ pub struct CudaDriver {
     cu_graph_instantiate_with_params: Option<FnCuGraphInstantiateWithParams>,
     cu_graph_get_nodes: Option<FnCuGraphGetNodes>,
     cu_graph_node_get_type: Option<FnCuGraphNodeGetType>,
+    graph_nodes: Option<graph_nodes::GraphNodeFns>,
     cu_graph_launch: FnCuGraphLaunch,
     cu_graph_exec_destroy: FnCuGraphExecDestroy,
     cu_graph_destroy: FnCuGraphDestroy,
@@ -597,6 +601,7 @@ impl CudaDriver {
             ),
             cu_graph_get_nodes: opt_sym!(b"cuGraphGetNodes\0", FnCuGraphGetNodes),
             cu_graph_node_get_type: opt_sym!(b"cuGraphNodeGetType\0", FnCuGraphNodeGetType),
+            graph_nodes: graph_nodes::GraphNodeFns::load(&lib),
             cu_graph_launch: sym!(b"cuGraphLaunch\0", FnCuGraphLaunch),
             cu_graph_exec_destroy: sym!(b"cuGraphExecDestroy\0", FnCuGraphExecDestroy),
             cu_graph_destroy: sym!(b"cuGraphDestroy\0", FnCuGraphDestroy),
@@ -2048,6 +2053,17 @@ impl DeviceBuf {
         bytes: usize,
         stream: u64,
     ) -> Result<Self> {
+        Self::alloc_to_grow(driver, device, bytes, bytes, stream)
+    }
+
+    /// `bytes` with addresses for `reserve_bytes`, for [`Self::grow`].
+    pub(crate) fn alloc_to_grow(
+        driver: Arc<CudaDriver>,
+        device: CuDevice,
+        bytes: usize,
+        reserve_bytes: usize,
+        stream: u64,
+    ) -> Result<Self> {
         if bytes == 0 {
             return Ok(Self {
                 driver,
@@ -2059,7 +2075,7 @@ impl DeviceBuf {
         }
         let mgr = varena::GpuMemoryManager::open(device).map_err(varena_bridge::map_varena_err)?;
         let ptr = mgr
-            .alloc_persistent(bytes, stream)
+            .alloc_persistent_to_grow(bytes, reserve_bytes, stream)
             .map_err(varena_bridge::map_varena_err)?;
         Ok(Self {
             driver,
@@ -2068,6 +2084,21 @@ impl DeviceBuf {
             ptr,
             bytes,
         })
+    }
+
+    /// Makes this hold `bytes` at the same address, and says whether it could. What was in it
+    /// stays, the rest is uninitialized.
+    pub(crate) fn grow(&mut self, bytes: usize) -> Result<bool> {
+        let mgr =
+            varena::GpuMemoryManager::open(self.device).map_err(varena_bridge::map_varena_err)?;
+        let grown = self.ptr != 0
+            && mgr
+                .grow_persistent(self.ptr, bytes, self.stream)
+                .map_err(varena_bridge::map_varena_err)?;
+        if grown {
+            self.bytes = self.bytes.max(bytes);
+        }
+        Ok(grown)
     }
 
     /// Raw 64-bit CUDA device virtual address (`CUdeviceptr`).
@@ -3732,12 +3763,15 @@ pub(crate) struct CapturedBlockGraph {
     graph: CuGraph,
 }
 
+// SAFETY: it owns `graph` alone, and CUDA graphs aren't tied to a thread.
+unsafe impl Send for CapturedBlockGraph {}
+
 impl CapturedBlockGraph {
     /// Instantiate this captured `CUgraph`, routing `CUDA_ERROR_OUT_OF_MEMORY` through
     /// `varena::acquire_with_reclaim` (trimming the CUDA graph mempool and evicting idle working
     /// slabs / stable-VA Belady weight blocks without touching cuDNN scratch) before retrying.
     pub(crate) fn instantiate_with_reclaim(
-        self,
+        &self,
     ) -> std::result::Result<CuGraphExec, (Error, bool)> {
         const GRAPH_INSTANTIATE_RECLAIM_HINT: usize = 64 * 1024 * 1024;
         // SAFETY: `self.graph` is a validated non-null captured `CUgraph` owned by `self`.
@@ -4051,6 +4085,11 @@ const CUBLASLT_MATMUL_DESC_TRANSA: c_int = 3;
 const CUBLASLT_MATMUL_DESC_TRANSB: c_int = 4;
 const CUBLASLT_MATMUL_DESC_EPILOGUE: c_int = 7;
 const CUBLASLT_MATMUL_DESC_BIAS_POINTER: c_int = 8;
+
+/// `alpha` and `beta` of every product. What cuBLASLt launches holds their addresses beside their
+/// values, so they stay in one place: the same product then launches the same bytes.
+static ONE_ZERO_F32: [f32; 2] = [1.0, 0.0];
+static ONE_ZERO_I32: [i32; 2] = [1, 0];
 const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: c_int = 17;
 const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: c_int = 18;
 const CUBLASLT_EPILOGUE_BIAS: c_uint = 4;
@@ -4736,10 +4775,7 @@ impl CublasLt {
         } else {
             std::ptr::null_mut()
         };
-        let alpha_f32: f32 = 1.0;
-        let beta_f32: f32 = 0.0;
-        let alpha_ptr: *const c_void = (&alpha_f32 as *const f32).cast();
-        let beta_ptr: *const c_void = (&beta_f32 as *const f32).cast();
+        let [alpha_ptr, beta_ptr] = ONE_ZERO_F32.each_ref().map(|v| std::ptr::from_ref(v).cast());
         let bias_ptr_val = bias as *const c_void;
 
         // Serialize `BIAS_POINTER` update + `cublasLtMatmul` per cached shape descriptor so
@@ -4827,8 +4863,6 @@ impl CublasLt {
             CublasComputeType::F32,
             CublasDataType::F32,
             false,
-            1.0,
-            0.0,
             x,
             k,
             b,
@@ -5006,8 +5040,6 @@ impl CublasLt {
             CublasComputeType::F32,
             CublasDataType::F32,
             false,
-            1.0,
-            0.0,
             x,
             k,
             b,
@@ -5045,8 +5077,6 @@ impl CublasLt {
             CublasComputeType::F32,
             CublasDataType::F32,
             false,
-            1.0,
-            0.0,
             x,
             k,
             b,
@@ -5135,8 +5165,6 @@ impl CublasLt {
             compute_type,
             scale_type,
             true,
-            1.0,
-            0.0,
             x,
             x_stride,
             w,
@@ -5162,8 +5190,6 @@ impl CublasLt {
         compute_type: CublasComputeType,
         scale_type: CublasDataType,
         trans_w: bool,
-        alpha: f32,
-        beta: f32,
         x: CuDevicePtr,
         x_stride: usize,
         w: CuDevicePtr,
@@ -5196,19 +5222,9 @@ impl CublasLt {
         } else {
             std::ptr::null_mut()
         };
-        let alpha_f32: f32 = alpha;
-        let beta_f32: f32 = beta;
-        let alpha_i32: i32 = 1;
-        let beta_i32: i32 = 0;
-        let (alpha_ptr, beta_ptr): (*const c_void, *const c_void) = match compute_type {
-            CublasComputeType::F32 => (
-                (&alpha_f32 as *const f32).cast(),
-                (&beta_f32 as *const f32).cast(),
-            ),
-            CublasComputeType::I32 => (
-                (&alpha_i32 as *const i32).cast(),
-                (&beta_i32 as *const i32).cast(),
-            ),
+        let [alpha_ptr, beta_ptr]: [*const c_void; 2] = match compute_type {
+            CublasComputeType::F32 => ONE_ZERO_F32.each_ref().map(|v| std::ptr::from_ref(v).cast()),
+            CublasComputeType::I32 => ONE_ZERO_I32.each_ref().map(|v| std::ptr::from_ref(v).cast()),
         };
 
         if a_scale_ptr == Some(0) || b_scale_ptr == Some(0) {

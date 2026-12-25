@@ -238,6 +238,16 @@ impl TensorDesc {
             })
     }
 
+    /// Whether this is `whole` with fewer rows along `axis`, or as many, and nothing before that
+    /// axis: then its bytes are the first ones of `whole`.
+    pub fn is_start_of(&self, whole: &TensorDesc, axis: usize) -> bool {
+        (self.dtype, self.layout, self.shape.len())
+            == (whole.dtype, whole.layout, whole.shape.len())
+            && self.shape.iter().zip(&whole.shape).enumerate().all(|(i, (&n, &of))| {
+                n == of && (i >= axis || n == 1) || i == axis && n < of
+            })
+    }
+
     /// Leading row count (product of all dimensions except the last, or `1` for rank <= 1).
     pub fn leading_rows(&self) -> Result<u64, GraphError> {
         if self.shape.len() <= 1 {
@@ -3465,6 +3475,10 @@ pub struct OpGraph {
     /// A plan gives them no room.
     #[serde(default)]
     pub in_place: BTreeSet<ValId>,
+    /// Those a run may bind with fewer rows than they have here, and the axis of the rows: the plan
+    /// stays, the kernels work on the rows there are.
+    #[serde(default)]
+    pub growing: BTreeMap<ValId, usize>,
     pub outputs: Vec<ValId>,
     pub states: Vec<StateDecl>,
     pub nodes: Vec<OpNode>,
@@ -3502,6 +3516,79 @@ impl OpGraph {
         self.in_place = inputs;
         self.fingerprint = self.compute_fingerprint();
         self
+    }
+
+    /// This graph for runs that have fewer rows along the axes of `inputs` than were recorded. It
+    /// stays as it is if an operation needs them all.
+    pub fn with_growing(mut self, inputs: BTreeMap<ValId, usize>) -> Self {
+        let masks: BTreeSet<ValId> = self.row_masks().map(|(mask, _)| mask).collect();
+        let grows = |v: &ValId| inputs.contains_key(v) || masks.contains(v);
+        let reads_the_rows_there_are = |op: &OpKind| {
+            matches!(
+                op,
+                OpKind::KvAttention {
+                    has_prefix: true,
+                    has_new_kv: true,
+                    has_kv_len: true,
+                    scatter_into_prefix: true,
+                    ..
+                } | OpKind::QsaIndexMask { in_place_cache: true, has_scatter_pos: true, .. }
+            )
+        };
+        let fits = !self.outputs.iter().any(grows)
+            && (self.nodes.iter())
+                .all(|n| reads_the_rows_there_are(&n.op) || !n.inputs.iter().any(grows))
+            && inputs.iter().all(|(&v, &axis)| {
+                let one = |desc: &TensorDesc| desc.shape.iter().take(axis).all(|&n| n == 1);
+                self.in_place.contains(&v) && self.value_desc(v).is_some_and(one)
+            });
+        if fits {
+            self.growing = inputs;
+            self.fingerprint = self.compute_fingerprint();
+        }
+        self
+    }
+
+    /// The masks over kept rows, each with the input that has these rows.
+    fn row_masks(&self) -> impl Iterator<Item = (ValId, ValId)> {
+        self.nodes.iter().filter_map(|n| match n.op {
+            OpKind::QsaIndexMask { in_place_cache: true, .. } => {
+                Some((*n.outputs.first()?, *n.inputs.get(5)?))
+            }
+            _ => None,
+        })
+    }
+
+    /// The shape of input `val` in a run that binds `bound` to it.
+    pub fn bound_desc<'a>(&'a self, val: ValId, bound: &'a TensorDesc) -> Option<&'a TensorDesc> {
+        let whole = self.value_desc(val)?;
+        let fewer = self.growing.get(&val).is_some_and(|&axis| bound.is_start_of(whole, axis));
+        Some(if fewer { bound } else { whole })
+    }
+
+    /// The shapes that may differ from the recorded ones in a run that binds inputs of `bound`.
+    pub fn live_descs<'a>(
+        &'a self,
+        bound: impl Fn(ValId) -> Option<&'a TensorDesc>,
+    ) -> BTreeMap<ValId, TensorDesc> {
+        if self.growing.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut live: BTreeMap<ValId, TensorDesc> = self
+            .growing
+            .keys()
+            .filter_map(|&v| Some((v, self.bound_desc(v, bound(v)?)?.clone())))
+            .collect();
+        for (mask, rows) in self.row_masks().filter(|(_, rows)| self.growing.contains_key(rows)) {
+            if let (Some(rows), Some(desc)) = (live.get(&rows), self.value_desc(mask)) {
+                let (rows, mut desc) = (rows.shape[0], desc.clone());
+                if let Some(last) = desc.shape.last_mut() {
+                    *last = rows;
+                }
+                live.insert(mask, desc);
+            }
+        }
+        live
     }
 
     /// Returns `true` when any attention node opts into Ulysses sequence parallelism.
@@ -3619,6 +3706,11 @@ impl OpGraph {
         h.write_usize(self.in_place.len());
         for &inp in &self.in_place {
             h.write_u32(inp.0);
+        }
+        h.write_usize(self.growing.len());
+        for (&inp, &axis) in &self.growing {
+            h.write_u32(inp.0);
+            h.write_usize(axis);
         }
 
         h.write_usize(self.outputs.len());
@@ -4344,6 +4436,7 @@ impl GraphBuilder {
             values: self.values,
             inputs: self.inputs,
             in_place: BTreeSet::new(),
+            growing: BTreeMap::new(),
             outputs: self.outputs,
             states: self.states,
             nodes: self.nodes,
