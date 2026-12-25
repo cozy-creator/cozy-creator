@@ -4932,6 +4932,7 @@ mod tests {
             width: 1,
             fetched: None,
             needs: None,
+            needs_vram: None,
             size: None,
             executor: None,
             result: None,

@@ -90,6 +90,12 @@ impl Machine {
         let residency = GpuResidency { gpu: gpu(n), worker_incarnation, nvml_free_bytes: self.free(n), varena_reclaimable_bytes: self.cached[n], varena_pinned_bytes: self.pinned[n], quiescent: true, ..Default::default() };
         self.apply(Event::ResidencyReport { gpu: gpu(n), worker_incarnation, residency })
     }
+    /// A worker tells what is free in the middle of a job too, as after a load.
+    fn reports_at_work(&mut self, n: usize, nvml_free_bytes: u64) -> Vec<Command> {
+        let worker_incarnation = self.c.gpus[&gpu(n)].incarnation;
+        let residency = GpuResidency { gpu: gpu(n), worker_incarnation, nvml_free_bytes, varena_pinned_bytes: self.pinned[n], ..Default::default() };
+        self.apply(Event::ResidencyReport { gpu: gpu(n), worker_incarnation, residency })
+    }
     fn ends(&mut self, id: u64) -> Vec<Command> { self.apply(Event::JobFinished { job_id: JobId(id), ok: true, detail: String::new() }) }
     /// Job 1 runs on GPU 0, keeps `keeps` bytes there and waits for a job it calls.
     fn parks(&mut self, keeps: u64) {
@@ -212,6 +218,26 @@ fn a_job_is_refused_what_its_parked_parent_keeps() {
     assert!(!sent(&cmds, 2) && why(&cmds, 2).is_none(), "{cmds:?}");
     m.other[1] = 0;
     assert!(sent(&m.second(), 2));
+}
+
+/// What a job at work on the parent's GPU holds comes back as that ends.
+#[test]
+fn a_job_waits_for_the_one_at_work_beside_its_parked_parent() {
+    for needs in [None, Some(9 * GIB)] {
+        // Another program held most of the GPU as that job was sent there, and is gone.
+        for other in [0, 20 * GIB] {
+            let mut m = Machine::new(&[24 * GIB], &[0]);
+            m.parks(GIB);
+            m.other[0] = other;
+            assert!(sent(&m.submit(called(2, 1)), 2));
+            m.other[0] = 0;
+            m.reports_at_work(0, 300 * MIB);
+            let cmds = m.submit(JobSpec { needs_vram_bytes: needs, ..called(3, 1) });
+            assert!(!sent(&cmds, 3) && why(&cmds, 3).is_none(), "needs {needs:?}: {cmds:?}");
+            m.reports(0);
+            assert!(sent(&m.ends(2), 3), "needs {needs:?}");
+        }
+    }
 }
 
 /// A render that can pause, and an interactive job that comes meanwhile.
@@ -432,6 +458,11 @@ impl World {
                 self.m.at += 5000;
                 let gpu = self.jobs[&job_id].1[0].clone();
                 self.m.apply(Event::JobProgress { job_id, gpu, phase: StagePhase::Denoise, step_ms: Some(1000), remaining_ms: Some(60_000) })
+            }
+            (13, Some(id)) => {
+                let on = rng.one_of(&self.jobs[&id].1.iter().map(index).collect::<Vec<_>>());
+                let left = rng.below(self.m.free(on) / MIB + 1) * MIB;
+                self.m.reports_at_work(on, left)
             }
             (10, _) if rng.below(3) == 0 => {
                 let ids: Vec<JobId> = self.jobs.keys().copied().filter(|id| !self.parked.contains_key(id)).collect();

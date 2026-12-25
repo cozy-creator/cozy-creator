@@ -1613,10 +1613,10 @@ impl Core {
         have.iter().map(|(_, has)| *has).filter(|has| group(*has)).max().unwrap_or(0)
     }
 
-    /// The most `gpu` can have free for a job, were every other program gone; all of it while nobody can tell. On one that is
-    /// `kept`, what is free: its parked parent keeps the rest until the job ends.
+    /// The most `gpu` can have free for a job, were every other program gone; all of it while nobody can tell. On an idle one that
+    /// is `kept`, what is free: its parked parent keeps the rest until the job ends.
     fn can_have(&self, gpu: &PhysicalGpuId, r: &GpuRecord, kept: &BTreeSet<PhysicalGpuId>) -> u64 {
-        if kept.contains(gpu) { return self.parked_gpu_free_vram(gpu) }
+        if kept.contains(gpu) && !matches!(r.state, GpuState::Busy { .. }) { return self.parked_gpu_free_vram(gpu) }
         let idle = matches!(r.state, GpuState::Healthy { .. } | GpuState::DrainingForGang { .. }) && !self.has_suspended_parent_on_gpu(gpu);
         let all = if r.total_vram > 0 { r.total_vram } else { u64::MAX };
         r.others.filter(|_| idle).map_or(all, |others| r.avail_vram().saturating_add(r.pinned).saturating_add(others).min(all))
