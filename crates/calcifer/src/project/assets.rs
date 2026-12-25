@@ -289,7 +289,7 @@ pub(super) async fn copy(
                     }
                 }
                 for turn in versions.iter_mut().filter_map(|version| version.turn.as_mut()) {
-                    for named in turn.after.iter_mut().chain(turn.summed.as_mut().and_then(|summed| summed.from.as_mut())) {
+                    for named in turn.after.iter_mut().chain(turn.summed.iter_mut().chain(&mut turn.ahead).filter_map(|summed| summed.from.as_mut())) {
                         if let Some(id) = ids.get(named) {
                             named.clone_from(id);
                         }
