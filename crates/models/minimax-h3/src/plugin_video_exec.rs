@@ -53,10 +53,10 @@ use crate::audio_vae::{
     normalize_and_pack_stereo_audio_latents, unpack_and_denormalize_stereo_audio_latents,
 };
 use crate::checkpoints::{
-    H3ReferenceMemo, H3ReferenceMemoKey, LoadedRegenerate2kOverlay,
+    H3ReferenceMemo, H3ReferenceMemoKey, LoadedUpscale2kOverlay,
     extract_pdd8_component_safetensors, h3_trunk_need_set,
     load_base_adaln_tables_from_checkpoint, load_orb360_lora_from_checkpoint,
-    load_regenerate_2k_overlay_from_checkpoint, load_side_file_adaln_tables,
+    load_side_file_adaln_tables, load_upscale_2k_overlay_from_checkpoint,
     minimax_h3_active_variant_name, mount_h3_dit_on_store, mount_h3_vae_on_store,
     parse_pdd8_adaln_tables_from_safetensors, resolve_effective_trunk,
 };
@@ -77,26 +77,26 @@ use crate::plugin::{
 use crate::plugin_video_req::{
     H3_DEFAULT_REF_IMAGE_SHORT_EDGE, H3GuideWindow, H3ReferenceInput, MediaSource,
     MinimaxH3PreparedRequest, MinimaxH3Request, MinimaxH3UpscaleRequest, OrbitRequest,
-    build_orbit_h3_request, h3_regenerate_sparse_schedule, h3_regular_sparse_schedule,
-    h3_turbo_sparse_schedule, prepare_orbit_plan,
+    build_orbit_h3_request, h3_regular_sparse_schedule, h3_turbo_sparse_schedule,
+    h3_upscale_sparse_schedule, prepare_orbit_plan,
 };
+use crate::prompt_format as h3_prompt;
 use crate::ref2va::{
     AnchorLatentInput, DeterministicNormalRng, GaussianRng, GuideLatentInput, H3_MAX_CANVAS_RATIO,
     H3_QWEN_TEMPORAL_PATCH_SIZE, H3_QWEN_VIDEO_SAMPLE_FPS, H3_REFERENCE_IMAGE_SHORT_EDGE,
     H3CondOptConfig, Ref2VaPackedPlan, RefKind, RefLayoutEntry, VisualConditionLatent,
     clip_canvas_size, pack_ref2va_noised_latents, within_ratio,
 };
-use crate::regenerate::{
-    H3_LATENT_UPSCALER_MAX_SCALE, H3_VIDEO_LATENT_MEAN, H3_VIDEO_LATENT_STD, LatentResizer3DConfig,
-    Regenerate2kPlan, RegenerateResolution, blend_temporal_windows, forward_latent_resizer_3d,
-    mount_latent_resizer_3d,
-};
 use crate::runner::{
     H3AdalnSource, H3DenoiseOutcome, H3DenoiseOutput, H3TextCondInput, PrecomputedAdalnTables,
     canonical_f32_bits, denoise_h3_ref2va_on_request, denoise_h3_ref2va_resumable_on_request,
     detect_outlier_key_blocks, load_h3_block_norm_weights_from_store,
 };
-use crate::story as h3_story;
+use crate::upscale::{
+    H3_LATENT_UPSCALER_MAX_SCALE, H3_VIDEO_LATENT_MEAN, H3_VIDEO_LATENT_STD, LatentResizer3DConfig,
+    Upscale2kPlan, UpscaleResolution, blend_temporal_windows, forward_latent_resizer_3d,
+    mount_latent_resizer_3d,
+};
 use crate::video_io::{
     load_safetensors_5d_latents_f32, readback_tensor_bf16_bytes, verify_mp4_mux_summary,
 };
@@ -151,7 +151,7 @@ pub struct MinimaxH3Checkpoints {
     pub video_vae: Option<Arc<Checkpoint>>,
     pub audio_vae: Option<Arc<Checkpoint>>,
     pub pdd8_checkpoint: Option<Arc<Checkpoint>>,
-    pub regenerate_lora: Option<Arc<Checkpoint>>,
+    pub upscale_lora: Option<Arc<Checkpoint>>,
     pub latent_upscaler: Option<Arc<Checkpoint>>,
 }
 
@@ -219,7 +219,7 @@ pub fn select_minimax_h3_checkpoints_from_weights(
         base_audio_vae
     };
 
-    let regenerate_lora = weights
+    let upscale_lora = weights
         .checkpoint("regenerate_lora")
         .or_else(|| weights.checkpoint("fl2va_regenerate"))
         .or_else(|| weights.checkpoint_by_leaf("regenerate_lora"))
@@ -235,7 +235,7 @@ pub fn select_minimax_h3_checkpoints_from_weights(
         video_vae,
         audio_vae,
         pdd8_checkpoint: pdd8,
-        regenerate_lora,
+        upscale_lora,
         latent_upscaler,
     }
 }
@@ -865,7 +865,7 @@ pub(crate) fn resolve_h3_request_adapters(
                 ));
             };
             let reg_sha = checkpoints
-                .regenerate_lora
+                .upscale_lora
                 .as_ref()
                 .map_or("none", |c| c.id().sha256.as_str());
             let fingerprint = vec![format!(
@@ -879,8 +879,8 @@ pub(crate) fn resolve_h3_request_adapters(
             }
 
             let cfg = load_h3_trunk_config(primary_ck, trunk_name, false)?;
-            let mut prebuilt_overlay = if let Some(ref reg_ck) = checkpoints.regenerate_lora {
-                let fallback_plan = Regenerate2kPlan::build(
+            let mut prebuilt_overlay = if let Some(ref reg_ck) = checkpoints.upscale_lora {
+                let fallback_plan = Upscale2kPlan::build(
                     2,
                     (H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH),
                     up_req.resolution,
@@ -888,7 +888,7 @@ pub(crate) fn resolve_h3_request_adapters(
                     up_req.preset,
                 )
                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-                Some(load_regenerate_2k_overlay_from_checkpoint(
+                Some(load_upscale_2k_overlay_from_checkpoint(
                     reg_ck,
                     &cfg,
                     &fallback_plan.adaln_layout,
@@ -905,7 +905,7 @@ pub(crate) fn resolve_h3_request_adapters(
                 if let Some(ref mut ov) = prebuilt_overlay {
                     ov.adaln_tables = Some(base_tables);
                 } else {
-                    prebuilt_overlay = Some(LoadedRegenerate2kOverlay {
+                    prebuilt_overlay = Some(LoadedUpscale2kOverlay {
                         adapter_name: String::new(),
                         lora_set: None,
                         adaln_tables: Some(base_tables),
@@ -1223,7 +1223,7 @@ fn unpack_h3_step_checkpoint(
 
 #[derive(Serialize, Deserialize)]
 struct H3UpscalePlanMeta {
-    plan: Regenerate2kPlan,
+    plan: Upscale2kPlan,
     token_tags: Vec<u8>,
     latent_frames: usize,
     target_lat_h: usize,
@@ -2058,7 +2058,7 @@ pub struct MinimaxH3ExecOutput {
     pub adapter_names: Vec<String>,
     pub peak_vram_bytes: u64,
     pub warnings: Vec<String>,
-    pub upscale_resolution: Option<RegenerateResolution>,
+    pub upscale_resolution: Option<UpscaleResolution>,
     pub upscale_strength: Option<f64>,
     /// When `Some`, replaces the standard `duration_s`/`audio_sample_rate` entries in `video_meta`.
     pub override_video_meta: Option<BTreeMap<String, Value>>,
@@ -3733,12 +3733,12 @@ pub fn emit_minimax_h3_video_on_request(
 // Open-H3-Regenerate-2K (`minimax-h3/upscale`) Live Execution
 // ============================================================================
 
-fn target_short_edge_for_resolution(res: RegenerateResolution) -> u32 {
+fn target_short_edge_for_resolution(res: UpscaleResolution) -> u32 {
     match res {
-        RegenerateResolution::R768p => 0,
-        RegenerateResolution::R1080p => 1080,
-        RegenerateResolution::R1440p => 1440,
-        RegenerateResolution::R2160p => 2160,
+        UpscaleResolution::R768p => 0,
+        UpscaleResolution::R1080p => 1080,
+        UpscaleResolution::R1440p => 1440,
+        UpscaleResolution::R2160p => 2160,
     }
 }
 
@@ -3746,7 +3746,7 @@ fn target_short_edge_for_resolution(res: RegenerateResolution) -> u32 {
 pub fn resolve_upscale_draft_hw(
     in_h: u32,
     in_w: u32,
-    resolution: RegenerateResolution,
+    resolution: UpscaleResolution,
 ) -> (u32, u32) {
     if (720..=784).contains(&in_h) && (1280..=1376).contains(&in_w) {
         return (H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH);
@@ -3757,7 +3757,7 @@ pub fn resolve_upscale_draft_hw(
     let grid = H3_CANVAS_MULTIPLE;
     let max_area = f64::from(H3_DEFAULT_HEIGHT) * f64::from(H3_DEFAULT_WIDTH);
     let area = (f64::from(in_h.max(1)) * f64::from(in_w.max(1))).max(1.0);
-    if resolution == RegenerateResolution::R768p {
+    if resolution == UpscaleResolution::R768p {
         if in_h >= grid
             && in_w >= grid
             && in_h.is_multiple_of(grid)
@@ -4004,7 +4004,7 @@ async fn prepare_h3_upscale_on_request<'r>(
         }));
     }
 
-    if meta.latent_resizer.is_none() && up_req.resolution != RegenerateResolution::R768p {
+    if meta.latent_resizer.is_none() && up_req.resolution != UpscaleResolution::R768p {
         return Err(AuthorError::MissingWeight { slot: LATENT_UPSCALER_SLOT.into(), key: "upscaler".into() });
     }
 
@@ -4035,8 +4035,8 @@ async fn prepare_h3_upscale_on_request<'r>(
         encode_upscale_draft_video_on_request(req, meta, &src, draft_hw).await?
     };
 
-    let plan = Regenerate2kPlan::build(lat_shape[2], draft_hw, up_req.resolution, up_req.strength, up_req.preset)
-        .map_err(|e| invalid_op("Regenerate2kPlan::build", e))?;
+    let plan = Upscale2kPlan::build(lat_shape[2], draft_hw, up_req.resolution, up_req.strength, up_req.preset)
+        .map_err(|e| invalid_op("Upscale2kPlan::build", e))?;
     let total_upscale_passes = plan.upscale_passes_latent_hw.len();
     if total_upscale_passes > 0 {
         req.stage("upscaling_latents");
@@ -4053,13 +4053,13 @@ async fn prepare_h3_upscale_on_request<'r>(
 
     let [_, _, latent_frames, target_lat_h, target_lat_w] = lat_shape;
     req.stage("encoding prompt");
-    let encoder_prompt = h3_story::encoder_prompt(true, &effective_prompt);
+    let encoder_prompt = h3_prompt::encoder_prompt(true, &effective_prompt);
     let (hs_dev, token_tags) = encode_h3_qwen3vl_on_request(req, &encoder_prompt, &[], cfg.text_dim as usize).await?;
 
     let low_rows = patchify_video_latents(&lat_vals, v_channels, latent_frames, target_lat_h, target_lat_w)
         .map_err(|e| invalid_op("patchify_video_latents", e))?;
     let mut rng = DeterministicNormalRng::new(seed);
-    let noise_rows = rng.draw_normal("regenerate_video_noise", &[low_rows.len()]);
+    let noise_rows = rng.draw_normal("upscale_video_noise", &[low_rows.len()]);
     let start = plan.start_sigma as f32;
     let video_rows: Vec<f32> = low_rows.iter().zip(&noise_rows).map(|(&lo, &eps)| (1.0 - start) * lo + start * eps).collect();
 
@@ -4150,7 +4150,7 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
     }
 
     let refined_rows = if plan.windows.len() == 1 {
-        let schedule = H3DualSchedule::regenerate_2k(&plan).map_err(|e| invalid_op("H3DualSchedule::regenerate_2k", e))?;
+        let schedule = H3DualSchedule::upscale_2k(&plan).map_err(|e| invalid_op("H3DualSchedule::upscale_2k", e))?;
         run_upscale_denoise_pass(
             req, meta, adapters, &token_tags, (comp_w, comp_h), win_pix_frames,
             &schedule, video_rows, silent_audio_rows, &hs_dev, attn_policy, is_leader,
@@ -4160,8 +4160,8 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
         let mut cur_rows = video_rows;
         for step_idx in 0..total_steps {
             req.check_cancelled()?;
-            let step_sched = H3DualSchedule::regenerate_2k_step(&plan, step_idx)
-                .map_err(|e| invalid_op("H3DualSchedule::regenerate_2k_step", e))?;
+            let step_sched = H3DualSchedule::upscale_2k_step(&plan, step_idx)
+                .map_err(|e| invalid_op("H3DualSchedule::upscale_2k_step", e))?;
             let mut win_outputs = Vec::with_capacity(plan.windows.len());
             for win in &plan.windows {
                 let (lo, hi) = (win.start_frame * frame_stride, (win.start_frame + win.num_frames) * frame_stride);
@@ -4209,7 +4209,7 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
         return Ok(MinimaxH3ExecOutput::follower_completed(0));
     }
 
-    let video_rows = refined_rows.ok_or_else(|| invalid_op("regenerate_2k", "Regenerate-2K rank 0 denoise returned None"))?;
+    let video_rows = refined_rows.ok_or_else(|| invalid_op("upscale_2k", "H3 2K upscale rank 0 denoise returned None"))?;
     let local = leader_local.ok_or_else(|| invalid_op("execute_minimax_h3_upscale", "missing rank-0 local state"))?;
     if let Some((bad_idx, bad_val)) = video_rows.iter().copied().enumerate().find(|&(_, v)| !v.is_finite()) {
         return Err(invalid_op("upscale_finite_check", format!("non-finite refined video latent ({bad_val}) at {bad_idx}")));
@@ -4286,7 +4286,7 @@ pub async fn execute_minimax_h3_upscale_on_request<'r>(
         .map(|a| (*a).clone())
         .unwrap_or_default();
     let attn_policy = req.attention_policy(AttentionPolicyRequest::Sparse {
-        schedule: h3_regenerate_sparse_schedule,
+        schedule: h3_upscale_sparse_schedule,
         override_backend: up_req.attention_backend,
     })?;
     let run_res = req
