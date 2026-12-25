@@ -11508,8 +11508,11 @@ mod option_b_pool_tests {
         locks(&before, &runs);
 
         let machine = OneGpu::rental(&[("most", 0)]);
-        let copied = std::process::Command::new("cp").arg("-R").arg(before.dir.path().join("exec/vault-scopes/.")).arg(machine.dir.path().join("exec/vault-scopes")).status().unwrap();
-        assert!(copied.success());
+        let scopes = |machine: &OneGpu| machine.service.engine.sealed_vault().unwrap().vault_root().to_path_buf();
+        let names = |machine: &OneGpu| fs::read_dir(scopes(machine)).unwrap().map(|entry| entry.unwrap().file_name()).collect::<BTreeSet<_>>();
+        let left: Vec<_> = names(&before).difference(&names(&machine)).cloned().collect();
+        assert_eq!(left.len(), 1);
+        assert!(std::process::Command::new("cp").arg("-R").arg(scopes(&before).join(&left[0])).arg(scopes(&machine)).status().unwrap().success());
         let (runs, pool) = (runs_of(&machine), machine.service.pool().unwrap());
         opens(&machine, &runs);
         assert_eq!(levels(&machine), [Level::Imported]);
