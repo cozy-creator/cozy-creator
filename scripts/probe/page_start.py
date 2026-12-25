@@ -14,7 +14,7 @@ fields = [
   {{ name = "more", type = {{ map = {{ key = "str", value = "any" }} }}, default = {{ depth = 2 }}, wire = "optional" }},
 ]
 [functions.result]
-fields = [{{ name = "prompt", type = "any" }}]
+fields = [{{ name = "words", type = "str" }}, {{ name = "prompt", type = "any" }}]
 
 '''
 (t / "cozy.toml").write_text('[package]\nname = "journeys/takes"\nversion = "0.1.0"\nsummary = "Answers its request"\n\n' + fn("takes", '["image"]') + fn("needs", '{ kinds = ["image"], min = 1 }'))
@@ -69,8 +69,8 @@ def signed_out(g, p, home):
     opener = f.get_by_role("button", name="Render on a new rental"); notice = f.get_by_role("group", name="Render on a new rental"); g.click(opener); notice.wait_for(); g.page.wait_for_timeout(1000); g.shot("offers-to-sign-in"); link = notice.get_by_role("link", name="Sign in")
     check(f"{where}: a box's new rental offers to sign in, and no list of cards", link.count() == 1 and notice.get_by_label("New rental").count() == 0 and "Sign in to rent a GPU." in notice.inner_text(), notice.inner_text()); g.clean(where)
     g.click(link); g.page.wait_for_url(re.compile("/account")); g.page.wait_for_timeout(800); g.shot("account"); check(f"{where}: the button opens the account's page", "/account" in g.page.url, g.page.url); g.back()
-    applied(p, 'chat:\n  kind: text\n  journeys/asks/chat:\n    prompt: ""\n    tools: {functions: [render]}\n', home); g.page.reload(); g.ready(); g.focus("chat"); chat = f.locator(".chat"); g.click(chat.get_by_role("textbox", name="Message")); g.page.keyboard.type("Render shot_1", delay=5); g.page.keyboard.press("Enter")
-    asks = chat.get_by_role("group", name="It asks you"); asks.wait_for(timeout=90000); g.page.wait_for_timeout(800); g.shot("chat"); check(f"{where}: a chat that asks to render offers to sign in", asks.get_by_role("link", name="Sign in").count() == 1 and asks.get_by_label("New rental").count() == 0, asks.inner_text())
+    applied(p, 'chat:\n  kind: text\n  journeys/asks/chat:\n    prompt: ""\n    tools: {functions: [render]}\n', home); g.renders_here(True); g.focus("chat"); chat = f.locator(".chat"); g.click(chat.get_by_role("textbox", name="Message")); g.page.keyboard.type("Render shot_1", delay=5); g.page.keyboard.press("Enter")
+    asks = chat.get_by_role("group", name="It asks you"); asks.wait_for(timeout=90000); g.renders_here(False); g.focus("chat"); asks.wait_for(); g.page.wait_for_timeout(800); g.shot("chat"); check(f"{where}: a chat that asks to render offers to sign in", asks.get_by_role("link", name="Sign in").count() == 1 and asks.get_by_label("New rental").count() == 0, asks.inner_text())
     code, said = typed(home, "login", "scratch@example.test", words="123456"); check(f"{where}: then the account signs in, in a terminal", code == 0, said)
     pick = asks.get_by_label("New rental"); pick.wait_for(timeout=30000); g.shot("chat-signed-in"); check("signed in meanwhile: the open chat has the cards for rent, with no reload", asks.get_by_role("link", name="Sign in").count() == 0); rents(g, "signed in meanwhile", asks, "chat"); check("nothing is ordered", not ordered(), ordered())
     g.back() if g.page.locator("a.iconb[aria-label=Close]").count() else g.page.goto(g.url); g.ready()
