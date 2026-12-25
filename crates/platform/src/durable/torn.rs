@@ -145,10 +145,14 @@ pub(super) fn is_left(path: &Path) -> bool {
 /// behind the first page that isn't whole: then it stays as it is.
 pub(super) fn anew(_: &Alone, path: &Path) -> io::Result<Option<u64>> {
     let at = beside(path, "-wal");
+    let file = File::open(&at)?;
+    let mut bytes = vec![0; file.metadata()?.len() as usize];
+    let mut blocks = bytes.chunks_mut(BLOCK).enumerate();
     // What can't be read is for `mend`.
-    let Ok(bytes) = fs::read(&at) else {
+    if blocks.any(|(block, bytes)| read(&file, bytes, block * BLOCK).is_err()) {
         return Ok(None);
-    };
+    }
+    drop(file);
     let log = Log {
         bytes,
         torn: vec![],

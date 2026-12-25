@@ -332,7 +332,7 @@ fn what_is_gone_from_memory_is_not_written_again() {
     let was = project.files();
     for n in 7..=9 {
         assert!(put(&project.writer, n).is_err());
-        assert!(copy_all(&open(&project.path), "PASSIVE").is_err());
+        assert!(copy_all(&project.writer, "PASSIVE").is_err());
     }
     assert!(project.durable.refused().is_some());
     assert!(project.files() == was);
