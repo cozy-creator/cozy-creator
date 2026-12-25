@@ -2687,6 +2687,12 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
             .replace('_', "-")
     };
     let pkg_short = normalize_pkg_short(package);
+    let parent_family = interface
+        .get("family")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| api::builtins::find(package).map(|b| b.spec.family));
     let mut external_packages: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
 
     let callee_priority = |parent_name: &str, callee_fn: &str| -> u8 {
@@ -2744,7 +2750,10 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
         let Some(parent_name) = api::interface::name(entry).map(str::to_owned) else {
             continue;
         };
-        if api::interface::internal(entry) || parent_name == api::interface::RECIPES {
+        if api::interface::internal(entry)
+            || parent_name == api::interface::RECIPES
+            || entry.get("ephemeral").and_then(Value::as_bool) == Some(true)
+        {
             continue;
         }
         let existing_models = api::interface::models(entry).to_vec();
@@ -2803,11 +2812,22 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                 } else {
                     if !external_packages.contains_key(&target_pkg_short) {
                         if let Some(builtin) = api::builtins::find(call_pkg) {
-                            let iface = builtin.interface_value();
-                            let map: BTreeMap<String, Value> = api::interface::entrypoints(&iface)
-                                .filter_map(|e| Some((api::interface::name(e)?.to_owned(), e.clone())))
-                                .collect();
-                            external_packages.insert(target_pkg_short.clone(), map);
+                            // Only promote cross-package built-in GPU slots when the callee shares
+                            // the parent's model family (e.g. `orbit` -> `minimax-h3`, both
+                            // `family: "minimax-h3"`). Weightless cross-family orchestrators (e.g.
+                            // `_/prompt-enhancer` calling `_/qwen4/ask`) run deviceless on CPU and
+                            // invoke their children via `Engine::calls`.
+                            let same_family = parent_family
+                                .is_some_and(|pf| pf.eq_ignore_ascii_case(builtin.spec.family));
+                            if same_family {
+                                let iface = builtin.interface_value();
+                                let map: BTreeMap<String, Value> = api::interface::entrypoints(&iface)
+                                    .filter_map(|e| Some((api::interface::name(e)?.to_owned(), e.clone())))
+                                    .collect();
+                                external_packages.insert(target_pkg_short.clone(), map);
+                            } else {
+                                external_packages.insert(target_pkg_short.clone(), BTreeMap::new());
+                            }
                         } else {
                             external_packages.insert(target_pkg_short.clone(), BTreeMap::new());
                         }
@@ -4857,6 +4877,26 @@ mod tests {
         assert!(
             !outer_slots.iter().any(|s| s["path"] == "outer.models.unused"),
             "transitive needs:\"false\" slot must be skipped: {outer_slots:?}"
+        );
+
+        // Weightless cross-family orchestrator `_/prompt-enhancer/enhance` MUST stay deviceless
+        // (`accelerator: false`, `models: []`) so it holds 0 GPU lease while calling `_/qwen4/ask`.
+        let pe_builtin =
+            api::builtins::find("_/prompt-enhancer").expect("prompt-enhancer builtin present");
+        let pe_promoted = promote_native_parent_entrypoint_models(
+            "_/prompt-enhancer",
+            &pe_builtin.interface_value(),
+        );
+        let pe_ep = api::interface::entrypoint(&pe_promoted, "enhance")
+            .expect("enhance entrypoint present");
+        assert!(
+            api::interface::cpu(pe_ep),
+            "prompt-enhancer/enhance must stay accelerator:false (0 GPU lease)"
+        );
+        assert!(
+            api::interface::models(pe_ep).is_empty(),
+            "prompt-enhancer/enhance must not promote child LLM slots onto itself: {:?}",
+            api::interface::models(pe_ep)
         );
     }
 

@@ -373,13 +373,13 @@ pub fn set_send_performance_data(home: &Home, send: bool) -> Result<Option<bool>
 /// Persist the global prompt enhancement mode (`calcifer.prompt_enhancer`).
 pub fn set_prompt_enhancer(
     home: &Home,
-    mode: crate::canonical_prompt::EnhancerMode,
+    mode: &crate::canonical_prompt::EnhancerMode,
 ) -> Result<(), Error> {
     let _ = set_calcifer(
         home,
         "prompt_enhancer",
         Some(toml_edit::value(mode.as_str())),
-        |config| config.calcifer.prompt_enhancer,
+        |config| config.calcifer.prompt_enhancer.clone(),
     )?;
     Ok(())
 }
@@ -965,7 +965,7 @@ fn format_config_value(config: &Config, key: &str) -> String {
         "civitai_token" => if config.civitai_token.is_some() { "set".into() } else { "unset".into() },
         "calcifer.port" => config.calcifer.port.map_or_else(|| DEFAULT_CALCIFER_PORT.to_string(), |p| p.to_string()),
         "calcifer.send_performance_data" => config.calcifer.send_performance_data.unwrap_or(true).to_string(),
-        "calcifer.prompt_enhancer" => config.calcifer.prompt_enhancer.unwrap_or_default().as_str().to_owned(),
+        "calcifer.prompt_enhancer" => config.calcifer.prompt_enhancer.as_ref().map_or("qwen4", |m| m.as_str()).to_owned(),
         "calcifer.use_ssh" => config.calcifer.use_ssh.to_string(),
         "calcifer.development_web" => config.calcifer.development_web.map_or_else(String::new, |a| a.to_string()),
         "calcifer.diagnostics" => config.calcifer.diagnostics.to_string(),

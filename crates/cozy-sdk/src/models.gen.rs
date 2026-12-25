@@ -40,6 +40,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "p-h3-image/generate",
     "p-h3-image/quantize",
     "p-h3-image/upscale",
+    "prompt-enhancer/enhance",
     "qwen-image-2/generate",
     "qwen-image-2/generate_turbo",
     "qwen-image-2/image",
@@ -114,6 +115,11 @@ pub mod targets {
         pub const GENERATE: &str = "p-h3-image/generate";
         pub const QUANTIZE: &str = "p-h3-image/quantize";
         pub const UPSCALE: &str = "p-h3-image/upscale";
+    }
+    /// Canonical endpoint targets for `_/prompt-enhancer`.
+    pub mod prompt_enhancer {
+        pub const PACKAGE: &str = "prompt-enhancer";
+        pub const ENHANCE: &str = "prompt-enhancer/enhance";
     }
     /// Canonical endpoint targets for `_/qwen-image-2`.
     pub mod qwen_image_2 {
@@ -796,6 +802,64 @@ pub struct PH3ImageUpscaleRequest {
 
 impl ModelRequest for PH3ImageUpscaleRequest {
     const TARGET: &'static str = "p-h3-image/upscale";
+}
+
+/// Structured field payload for `PromptEnhancerEnhanceMediaItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptEnhancerEnhanceMediaItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Request payload for `prompt-enhancer/enhance`: Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptEnhancerEnhanceRequest {
+    /// Raw or compiled prompt text (preserving target-model reference labels such as `<Picture 1>`, `<image1>`, `image 1`).
+    pub prompt: String,
+    /// Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description? }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<Vec<PromptEnhancerEnhanceMediaItem>>,
+    /// Optional attached reference images staged for VLM inspection (in slot order; omitted when digests are supplied only via `media[].asset`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<MediaInput>>,
+    /// Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<String>,
+    /// Enhancer mode: `"qwen4"` (default) or `"official"` (uses the target model's declared official upsampler).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Target generative model (`"minimax-h3-image/generate"`, `"flux.3-klein/image"`, `"qwen-image-2/image"`, etc.) used to resolve `PROMPT_GUIDE.md` or official rewriter config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_model: Option<String>,
+    /// Optional target aspect ratio (e.g. `"16:9"`, `"1:1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    /// Optional negative prompt authored by the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative_prompt: Option<String>,
+    /// Optional video-plate edit mode when editing a video plate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_mode: Option<String>,
+    /// Optional model checkpoint override for the underlying rewriter (`mode == "qwen4"` or `"official"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<String>,
+    /// Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loras: Option<Vec<String>>,
+}
+
+impl ModelRequest for PromptEnhancerEnhanceRequest {
+    const TARGET: &'static str = "prompt-enhancer/enhance";
 }
 
 /// Structured field payload for `QwenImage2GenerateEditFrame`.
@@ -1682,6 +1746,11 @@ impl<'a> CozyModels<'a> {
         PH3ImageModels { ctx: self.ctx }
     }
 
+    /// Typed entrypoints for `_/prompt-enhancer`.
+    pub fn prompt_enhancer(&self) -> PromptEnhancerModels<'a> {
+        PromptEnhancerModels { ctx: self.ctx }
+    }
+
     /// Typed entrypoints for `_/qwen-image-2`.
     pub fn qwen_image_2(&self) -> QwenImage2Models<'a> {
         QwenImage2Models { ctx: self.ctx }
@@ -1979,6 +2048,24 @@ impl<'a> PH3ImageModels<'a> {
 
     /// Build a [`CallSpec`] for `p-h3-image/upscale` (for `CozyCtx::join_all` or memoized calls).
     pub fn upscale_spec(&self, req: &PH3ImageUpscaleRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+}
+
+/// Typed endpoint helpers for `_/prompt-enhancer`.
+#[derive(Clone, Copy)]
+pub struct PromptEnhancerModels<'a> {
+    ctx: &'a CozyCtx,
+}
+
+impl<'a> PromptEnhancerModels<'a> {
+    /// Invoke `prompt-enhancer/enhance`.
+    pub async fn enhance(&self, req: PromptEnhancerEnhanceRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `prompt-enhancer/enhance` (for `CozyCtx::join_all` or memoized calls).
+    pub fn enhance_spec(&self, req: &PromptEnhancerEnhanceRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
 }

@@ -3450,6 +3450,10 @@ agreed?: Agreed | null,
  */
 stays?: boolean,
 /**
+ * Prompt enhancer choice (`"auto"`, `"native"`, `"official"`, `"qwen4"`, `"off"`, or `<org>/<pkg>/<fn>`; Owner decision 2026-12-24).
+ */
+rewriter?: string | null,
+/**
  * Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
 no_enhance?: boolean,

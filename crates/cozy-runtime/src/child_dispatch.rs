@@ -23,6 +23,9 @@ pub const DEFAULT_IPC_MAX_IN_FLIGHT_CHILDREN: usize = 64;
 /// Explicit internal envelope marker distinguishing pre-wrapped serving envelopes from arbitrary
 /// typed operation inputs that happen to contain a `"payload"` field (`review-5400-author` S9).
 pub const SERVING_ENVELOPE_MARKER: &str = "__cozy_serving_envelope__";
+/// Optional saved-file list carried inside a [`SERVING_ENVELOPE_MARKER`] envelope and lifted onto
+/// `executor_api::ChildCall.saved` so weightless parents can pass derived files to child calls.
+pub const SERVING_SAVED_KEY: &str = "__cozy_saved__";
 
 /// Parsed engine acknowledgment of `Request::GpuRelease` (`cr-444` Spec #5 / `review-5400-author` S4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,6 +411,20 @@ impl IpcChildDispatcher {
         self
     }
 
+    /// Clone this dispatcher sharing the same IPC sink/demux/sequence/in-flight counters,
+    /// without any GPU wait-permit hook.
+    pub fn without_wait_permit(&self) -> Self {
+        Self {
+            sink: Arc::clone(&self.sink),
+            demux: Arc::clone(&self.demux),
+            request_seq: Arc::clone(&self.request_seq),
+            next_call_index: Arc::clone(&self.next_call_index),
+            max_in_flight: self.max_in_flight,
+            in_flight: Arc::clone(&self.in_flight),
+            wait_permit: None,
+        }
+    }
+
     fn try_reserve_slot(&self) -> AuthorResult<InFlightGuard> {
         let mut cur = self.in_flight.load(Ordering::Acquire);
         loop {
@@ -464,9 +481,10 @@ fn send_cancel_once(
     }));
 }
 
-fn wrap_serving_payload(payload_json: &str) -> AuthorResult<String> {
+fn wrap_serving_payload(payload_json: &str) -> AuthorResult<(String, Vec<Value>)> {
     let parsed: Value = serde_json::from_str(payload_json)
         .map_err(|e| AuthorError::ChildSerialization(e.to_string()))?;
+    let mut saved = Vec::new();
     let env = match parsed {
         Value::Object(mut m)
             if m.get(SERVING_ENVELOPE_MARKER)
@@ -474,12 +492,17 @@ fn wrap_serving_payload(payload_json: &str) -> AuthorResult<String> {
                 .unwrap_or(false) =>
         {
             m.remove(SERVING_ENVELOPE_MARKER);
+            if let Some(Value::Array(items)) = m.remove(SERVING_SAVED_KEY) {
+                saved = items;
+            }
             Value::Object(m)
         }
         Value::Object(_) => json!({ "payload": parsed, "models": {} }),
         other => json!({ "payload": { "input": other }, "models": {} }),
     };
-    serde_json::to_string(&env).map_err(|e| AuthorError::ChildSerialization(e.to_string()))
+    let encoded =
+        serde_json::to_string(&env).map_err(|e| AuthorError::ChildSerialization(e.to_string()))?;
+    Ok((encoded, saved))
 }
 
 struct SharedSlabSlice(Arc<SharedSlabRo>);
@@ -741,7 +764,7 @@ impl IpcChildDispatcher {
             return Err(cancel_err_for(call_index, &child_cancel));
         }
         let slot_guard = self.try_reserve_slot()?;
-        let serving_payload = wrap_serving_payload(&payload_json)?;
+        let (serving_payload, saved) = wrap_serving_payload(&payload_json)?;
         let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
         let first_rx = self
             .demux
@@ -758,6 +781,9 @@ impl IpcChildDispatcher {
             "progress_label": format!("{op_module}:{op_export}")
         });
         if let Some(obj) = frame.as_object_mut() {
+            if !saved.is_empty() {
+                obj.insert("saved".into(), Value::Array(saved));
+            }
             if typed {
                 obj.insert("typed".into(), json!(true));
             }
@@ -957,6 +983,53 @@ impl ChildDispatcher for IpcChildDispatcher {
     }
 }
 
+/// Delegating [`ChildDispatcher`] wrapper for weightless (`degree == 0`, 0 GPU lease) packages:
+/// forwards all child submission and call-index operations to the inner dispatcher while
+/// suppressing [`ChildDispatcher::wait_permit`] so `spawn_via_dispatcher` never falls back to
+/// `IpcGpuReleasePermit` or emits spurious `gpu-0` `ResidencyReport` / `gpu_release` IPC calls.
+pub(crate) struct WeightlessChildDispatcher(pub(crate) Arc<dyn ChildDispatcher>);
+
+impl ChildDispatcher for WeightlessChildDispatcher {
+    fn submit(
+        &self,
+        call_index: u64,
+        op_module: &str,
+        op_export: &str,
+        payload_json: String,
+        child_cancel: CancelToken,
+    ) -> AuthorResult<PendingChild> {
+        self.0
+            .submit(call_index, op_module, op_export, payload_json, child_cancel)
+    }
+
+    fn submit_checked(
+        &self,
+        call_index: u64,
+        op_module: &str,
+        op_export: &str,
+        schema_hash: u64,
+        payload_json: String,
+        child_cancel: CancelToken,
+    ) -> AuthorResult<PendingChild> {
+        self.0.submit_checked(
+            call_index,
+            op_module,
+            op_export,
+            schema_hash,
+            payload_json,
+            child_cancel,
+        )
+    }
+
+    fn wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> {
+        None
+    }
+
+    fn next_call_index(&self) -> Option<u64> {
+        self.0.next_call_index()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1098,20 +1171,24 @@ mod tests {
         // An ordinary typed Operation input containing a "payload" object AND sibling fields MUST
         // be wrapped rather than mistaken for a pre-wrapped serving envelope!
         let input = r#"{"payload":{"x":1},"seed":42,"steps":8}"#;
-        let wrapped = wrap_serving_payload(input).unwrap();
+        let (wrapped, saved0) = wrap_serving_payload(input).unwrap();
+        assert!(saved0.is_empty());
         let v: Value = serde_json::from_str(&wrapped).unwrap();
         assert_eq!(v["payload"]["seed"], 42);
         assert_eq!(v["payload"]["steps"], 8);
         assert_eq!(v["payload"]["payload"]["x"], 1);
 
-        // Explicit internal marker unwraps once cleanly.
+        // Explicit internal marker unwraps once cleanly and lifts optional __cozy_saved__.
         let pre = format!(
-            r#"{{"{SERVING_ENVELOPE_MARKER}":true,"payload":{{"a":2}},"models":{{}}}}"#
+            r#"{{"{SERVING_ENVELOPE_MARKER}":true,"payload":{{"a":2}},"models":{{}},"{SERVING_SAVED_KEY}":[{{"asset_ref":"sha256:aa","digest":"sha256:aa","media_type":"image/png"}}]}}"#
         );
-        let unwrapped = wrap_serving_payload(&pre).unwrap();
+        let (unwrapped, saved1) = wrap_serving_payload(&pre).unwrap();
         let v2: Value = serde_json::from_str(&unwrapped).unwrap();
         assert_eq!(v2["payload"]["a"], 2);
         assert!(v2.get(SERVING_ENVELOPE_MARKER).is_none());
+        assert!(v2.get(SERVING_SAVED_KEY).is_none());
+        assert_eq!(saved1.len(), 1);
+        assert_eq!(saved1[0]["digest"], "sha256:aa");
     }
 
     #[test]
@@ -1254,7 +1331,8 @@ mod tests {
 
         // Outgoing child call payload serializes `content_digest` as 64 lowercase hex chars!
         let raw_payload = serde_json::to_string(&json!({ "image": img })).unwrap();
-        let wrapped = wrap_serving_payload(&raw_payload).unwrap();
+        let (wrapped, saved) = wrap_serving_payload(&raw_payload).unwrap();
+        assert!(saved.is_empty());
         let wire: Value = serde_json::from_str(&wrapped).unwrap();
         assert_eq!(wire["payload"]["image"]["artifact_id"], "img-7-abababababababab");
         assert_eq!(wire["payload"]["image"]["media_type"], "image/png");
@@ -1703,5 +1781,37 @@ mod tests {
             fb_rx.try_recv().is_ok(),
             "dead waiter must be pruned so subsequent frame does not hit dead channel"
         );
+    }
+
+    #[test]
+    fn without_wait_permit_strips_gpu_release_permit_while_sharing_sequence_counters() {
+        let demux = Arc::new(AnswerDemux::new(None));
+        let seq = Arc::new(AtomicU64::new(1));
+        let sink = MockSink::new(Arc::clone(&demux), |_| None);
+        let permit = Arc::new(IpcGpuReleasePermit::new(
+            Arc::clone(&sink) as Arc<dyn FrameSink>,
+            Arc::clone(&demux),
+            Arc::clone(&seq),
+        ));
+        let with_permit = IpcChildDispatcher::new(
+            Arc::clone(&sink) as Arc<dyn FrameSink>,
+            Arc::clone(&demux),
+            Arc::clone(&seq),
+        )
+        .with_wait_permit(permit);
+        assert!(with_permit.wait_permit().is_some());
+
+        let weightless = with_permit.without_wait_permit();
+        assert!(
+            weightless.wait_permit().is_none(),
+            "weightless dispatcher must not expose IpcGpuReleasePermit"
+        );
+        let wrapped = WeightlessChildDispatcher(Arc::new(with_permit));
+        assert!(
+            wrapped.wait_permit().is_none(),
+            "WeightlessChildDispatcher must suppress inner wait_permit"
+        );
+        assert_eq!(wrapped.next_call_index(), Some(0));
+        assert_eq!(weightless.next_call_index(), Some(1));
     }
 }

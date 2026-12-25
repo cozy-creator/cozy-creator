@@ -769,6 +769,7 @@ pub(super) async fn enhance_asset(
                 on: asked.on,
                 hub,
                 agreed: None,
+                rent_for_jobs: Vec::new(),
                 speculative: asked.speculative,
                 force: asked.force,
                 hard_fail: false,
@@ -780,7 +781,7 @@ pub(super) async fn enhance_asset(
 
     match outcome {
         EnhanceOutcome::Off => Ok(Json(json!({ "status": "off" }))),
-        EnhanceOutcome::Skipped { note } => Ok(Json(json!({
+        EnhanceOutcome::Skipped { note, .. } => Ok(Json(json!({
             "status": "skipped",
             "model_key": model_key,
             "note": note,
@@ -888,7 +889,7 @@ mod tests {
                 doc: &doc, own: Some(3), lock: &lock, stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None,
             };
             let sent = compile_project_prompt(&call).unwrap().unwrap();
-            let key = sent.cache_key(EDIT, EnhancerMode::Qwen4, "same");
+            let key = sent.cache_key(EDIT, &EnhancerMode::Qwen4, "same");
             (stand[3].basis.clone().unwrap(), key, serde_json::to_value(&sent).unwrap())
         };
         let guided = |plate: &str, mode: &str| ask(json!({"prompt": ASKED, "plate": plate, "edit": mode}));
@@ -905,7 +906,9 @@ mod tests {
         assert_eq!(trimmed.2["edit_mode"], "motion_transfer");
         assert_eq!(trimmed.2["media"][0], json!({"slot": 1, "role": "edit", "kind": "video", "label": "", "asset": format!("{clip} frames 48-120")}));
 
-        let in_words = |mode: &str| ask(json!({"prompt": format!("<plate:Turn> {ASKED}"), "edit": mode}));
+        let in_words = |mode: &str| ask(json!({"prompt": format!("<Edit:Turn> {ASKED}"), "edit": mode}));
+        let legacy = ask(json!({"prompt": format!("<plate:Turn> {ASKED}"), "edit": "motion_transfer"}));
+        assert_eq!(in_words("motion_transfer").2, legacy.2);
         let all = [
             ("whole", first),
             ("another clip", guided("<Walk>", "motion_transfer")),

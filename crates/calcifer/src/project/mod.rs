@@ -3555,7 +3555,8 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         !seen.is_disjoint(&asked_of)
     };
     let asked_as = |i: usize| {
-        let rewriter = doc.assets[i].rewriter.as_deref().unwrap_or_else(|| api.machines.prompt_enhancer().as_str());
+        let default_rewriter = api.machines.prompt_enhancer();
+        let rewriter = doc.assets[i].rewriter.as_deref().unwrap_or_else(|| default_rewriter.as_str());
         // By themselves too: while one it reads has nothing, `stand` says nothing of the others.
         let files: Vec<_> = doc.upstream[i].iter().map(|&read| (&doc.assets[read].description, &stand[read].files)).collect();
         hex::encode(Sha256::digest(json!([doc.key_with_enhanced(i, &stand[i].reads, None), rewriter, files]).to_string()))
@@ -6814,6 +6815,7 @@ impl Walk {
             if enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
                 && binder::primary_prompt_field(&callable).is_some()
                 && callable.allows_prompt_enhancement()
+                && !crate::enhance::is_non_enhanced_package(&package.name)
             {
                 let iface = package.interface();
                 let eligible = ::api::builtins::find(&package.name).is_some()
@@ -6862,6 +6864,7 @@ impl Walk {
                                         on: target.on.clone(),
                                         hub: target.hub.clone(),
                                         agreed: None,
+                                        rent_for_jobs: Vec::new(),
                                         speculative: false,
                                         force: false,
                                         hard_fail: false,
@@ -6881,7 +6884,7 @@ impl Walk {
                                     );
                                     active_enhanced = Some(ep);
                                 }
-                                Ok(crate::enhance::EnhanceOutcome::Skipped { note }) => {
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, .. }) => {
                                     enhance_note = Some(note);
                                 }
                                 Ok(crate::enhance::EnhanceOutcome::Off) | Err(_) => {}

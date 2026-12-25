@@ -57,6 +57,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/orbit",
     "_/minimax-h3-image",
     "_/p-h3-image",
+    "_/prompt-enhancer",
     "_/relayvsr",
     "_/seedvr2",
 ];
@@ -746,7 +747,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 13);
+        assert_eq!(BUILTINS.len(), 14);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -815,8 +816,15 @@ mod tests {
             );
             let tools = builtin.tools();
             if builtin.spec.slots.is_empty() && builtin.spec.canvas.is_none() {
-                // Workflow entrypoints are callable without pretending to be a single model tool.
+                // Workflow / composable enhancer entrypoints are callable without pretending to be a single model tool.
                 assert!(interface.callables.iter().any(|c| !c.internal && !c.calls.is_empty()));
+                if builtin.package == "_/prompt-enhancer" {
+                    assert!(
+                        tools.is_empty(),
+                        "{} is a composable enhancer and must not expose a canvas tool",
+                        builtin.package
+                    );
+                }
             } else {
                 assert!(!tools.is_empty(), "{} must expose at least one canvas tool", builtin.package);
             }
@@ -1333,11 +1341,12 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 13);
+        assert_eq!(actual_servable.len(), 14);
 
         for target in [
             "_/birefnet",
             "birefnet/remove_background",
+            "_/character",
             "_/relayvsr",
             "relayvsr/upscale",
             "relay-vsr/upscale",
@@ -1358,6 +1367,8 @@ mod tests {
             "minimax-h3-image/generate",
             "_/p-h3-image",
             "p-h3-image/generate",
+            "_/prompt-enhancer",
+            "prompt-enhancer/enhance",
             "_/qwen3.5",
             "qwen3.5/ask",
             "_/qwen3",

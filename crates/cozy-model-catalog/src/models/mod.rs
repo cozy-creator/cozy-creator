@@ -24,6 +24,7 @@ packages! {
     minimax_h3_image,
     orbit,
     p_h3_image,
+    prompt_enhancer,
     qwen_image_2,
     relayvsr,
     seedvr2,
