@@ -1036,6 +1036,11 @@ fn unflushed() -> std::sync::Arc<platform::durable::Durable> {
     std::sync::Arc::new(platform::durable::Durable::for_path(std::path::PathBuf::new(), false))
 }
 
+/// A connection to the journal's file in `root`, which waits a moment for another's lock.
+fn connect(root: &Path) -> io::Result<Connection> {
+    platform::durable::sealed::open(&root.join(FILE), rusqlite::OpenFlags::default(), std::time::Duration::from_secs(5)).map_err(db_error)
+}
+
 impl Journal {
     /// What its writes so far wait on to be on disk (`Durable::wait`).
     pub(crate) fn committed(&self) -> (std::sync::Arc<platform::durable::Durable>, u64) {
@@ -1044,7 +1049,7 @@ impl Journal {
 
     pub(crate) fn open(root: &Path) -> io::Result<Self> {
         fs::create_dir_all(root)?;
-        let connection = Connection::open(root.join(FILE)).map_err(db_error)?;
+        let connection = connect(root)?;
         // It holds runs' Hub capabilities (`run_specs`); its WAL and index take this mode too.
         platform::durable::set_mode(&root.join(FILE), 0o600)?;
         connection
@@ -1054,7 +1059,7 @@ impl Journal {
         reopened(&connection)?;
         platform::durable::sync_dir(root)?;
         let durable = platform::durable::Durable::on_disk(root.join(FILE));
-        connection.pragma_update(None, "synchronous", durable.synchronous()).map_err(db_error)?;
+        platform::durable::sealed::flushed_by(&connection, &durable).map_err(db_error)?;
         Ok(Self {
             connection,
             workspace_id,
@@ -1555,8 +1560,7 @@ impl Journal {
     /// writer's (`Engine::with_journal`); one misplaced here waits on the writer's lock like any second writer, as SQLite allows
     /// (cl-1225). Opened after `open`, which made the schema.
     pub(crate) fn open_reader(root: &Path) -> io::Result<Self> {
-        let connection = Connection::open(root.join(FILE)).map_err(db_error)?;
-        connection.busy_timeout(std::time::Duration::from_secs(5)).map_err(db_error)?;
+        let connection = connect(root)?;
         let workspace_id: String = connection
             .query_row("SELECT value FROM machine_metadata WHERE key='workspace_id'", [], |row| row.get(0))
             .map_err(db_error)?;

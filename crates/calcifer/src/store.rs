@@ -264,6 +264,12 @@ fn as_text(bytes: Vec<u8>) -> Result<String> {
 pub(crate) fn register_owner(conn:&Connection, root:Option<PathBuf>)->rusqlite::Result<()> {
     conn.create_scalar_function("cozy_project_root",0,rusqlite::functions::FunctionFlags::SQLITE_UTF8,move |_| Ok(root.as_ref().map(|root|vault::logical(root).to_string_lossy().into_owned())))
 }
+/// A connection to state.db at `path`.
+fn connect(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = platform::durable::sealed::open(path, rusqlite::OpenFlags::default(), std::time::Duration::from_secs(5))?;
+    register_owner(&conn, None)?;
+    Ok(conn)
+}
 fn stored_output_path(conn:&Connection,path:&Path)->Result<String> {
     let root=conn.query_row("SELECT cozy_project_root()",[],|row|row.get::<_,Option<String>>(0))?;
     let path=vault::logical(path);
@@ -644,8 +650,7 @@ struct Readers {
 impl Readers {
     fn open(path: &Path) -> Result<Self> {
         let conns = (0..READERS).map(|_| {
-            let reader = Connection::open(path)?;
-            register_owner(&reader, None)?;
+            let reader = connect(path)?;
             reader.pragma_update(None, "query_only", "ON")?;
             reader.pragma_update(None, "temp_store", "MEMORY")?;
             Ok(reader)
@@ -738,9 +743,8 @@ fn checkpoint_beside(writer: &mut Connection, path: &Path) -> rusqlite::Result<(
         if pages >= CHECKPOINT_PAGES && !going.swap(true, Ordering::AcqRel) {
             let (path, beside) = (path.clone(), going.clone());
             let started = std::thread::Builder::new().name("state-checkpoint".into()).spawn(move || {
-                let done = Connection::open(&path).and_then(|conn| {
+                let done = connect(&path).and_then(|conn| {
                     conn.pragma_update(None, "synchronous", "FULL")?;
-                    register_owner(&conn, None)?;
                     conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
                 });
                 if let Err(e) = done {
@@ -2133,8 +2137,7 @@ impl Store {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         }
-        let mut writer = Connection::open(path)?;
-        register_owner(&writer,None)?;
+        let mut writer = connect(path)?;
         let mode: String = writer.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
         let wal = mode.eq_ignore_ascii_case("wal");
         // In WAL mode a commit doesn't sync: `write` flushes for it (`Durable`).
@@ -2180,7 +2183,11 @@ impl Store {
         let said = |part: &'static str, since: std::time::Instant| tracing::info!(target: "cozy.service_health", step = part, ms = since.elapsed().as_millis() as u64, "started");
         said("store_schema", began);
         let rest = std::time::Instant::now();
-        writer.pragma_update(None,"synchronous",if wal {"NORMAL"} else {"FULL"})?;
+        let durable = Durable::for_path(path.to_path_buf(), wal);
+        match wal {
+            true => platform::durable::sealed::flushed_by(&writer, &durable)?,
+            false => writer.pragma_update(None, "synchronous", "FULL")?,
+        }
         private(path);
         let readers = Readers::open(path)?;
         said("store_readers", rest);
@@ -2190,7 +2197,7 @@ impl Store {
         Ok(Self {
             writer: Mutex::new(writer),
             readers,
-            durable: Durable::for_path(path.to_path_buf(), wal),
+            durable,
             path: path.to_path_buf(),
         })
     }
