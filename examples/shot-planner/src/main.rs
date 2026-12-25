@@ -29,6 +29,15 @@ struct Role {
     name: String,
 }
 
+// Match Calcifer's project::graph::name_key without linking the server.
+fn name_key(name: &str) -> String {
+    name.replace(['_', '-'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 fn roles(specs: &[String]) -> Result<Vec<Role>, String> {
     if !(1..=4).contains(&specs.len()) {
         return Err("Provide one to four source performers.".into());
@@ -50,19 +59,26 @@ fn roles(specs: &[String]) -> Result<Vec<Role>, String> {
         let (actor, look) = name
             .split_once('.')
             .map_or((name, None), |(a, b)| (a, Some(b)));
+        let actor_key = name_key(actor);
         if cue.is_empty()
             || cue.len() > 256
             || cue.contains(['<', '>'])
             || !token(actor)
-            || look.is_some_and(|l| !token(l) || !l.chars().any(char::is_alphabetic))
+            || matches!(actor_key.as_str(), "" | "self")
+            || look.is_some_and(|l| {
+                !token(l)
+                    || !l.chars().any(char::is_alphabetic)
+                    || matches!(
+                        name_key(l).as_str(),
+                        "cleaned" | "image" | "video" | "audio" | "file"
+                    )
+            })
         {
             return Err(
                 "Use plain source cues and valid Character or Character.Look names.".into(),
             );
         }
-        if !cues.insert(cue.to_lowercase())
-            || !actors.insert(actor.to_lowercase().replace('-', "_"))
-        {
+        if !cues.insert(cue.to_lowercase()) || !actors.insert(actor_key) {
             return Err("Each source cue and replacement Character must be distinct.".into());
         }
         out.push(Role {
@@ -209,10 +225,12 @@ fn decision(cast: &[Role], report: Value) -> Result<Value, String> {
 }
 
 fn run(args: Args) -> Result<Value, String> {
-    if args.on.trim().is_empty()
-        || args.on.trim() != args.on
-        || args.on.contains([',', ':'])
-        || matches!(args.on.to_ascii_lowercase().as_str(), "any" | "new")
+    // The CLI folds machine names before submission. Verify the same spelling on return.
+    let on = args.on.to_ascii_lowercase();
+    if on.trim().is_empty()
+        || on.trim() != on
+        || on.contains([',', ':'])
+        || matches!(on.as_str(), "any" | "new")
     {
         return Err("Pass one existing machine with --on.".into());
     }
@@ -225,7 +243,7 @@ fn run(args: Args) -> Result<Value, String> {
             "start_s":shot.start_s,"end_s":shot.end_s,"sample_count":shot.stills.len()});
         if !args.cuts_only {
             let (job, report) =
-                inspect_shot(&args.on, shot, &cast).map_err(|e| format!("Shot {}: {e}", i + 1))?;
+                inspect_shot(&on, shot, &cast).map_err(|e| format!("Shot {}: {e}", i + 1))?;
             entry["run"] = json!(job);
             entry["casting"] = decision(&cast, report)?;
         }
@@ -253,6 +271,10 @@ mod tests {
             "person in red=Jay.Winter".into(),
         ])
         .unwrap();
+        assert!(roles(&["blue=Jay-One".into(), "red=jay__one.Winter".into()]).is_err());
+        for invalid in ["blue=-_", "blue=Self", "blue=Jay.Video"] {
+            assert!(roles(&[invalid.into()]).is_err());
+        }
         let (_, schema) = question(&cast);
         assert_eq!(schema["required"], json!(["source_1", "source_2"]));
         let yes = json!({"status":"seen","cue":"single red shirt","action":"waves"});
