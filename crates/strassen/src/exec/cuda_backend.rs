@@ -29575,7 +29575,13 @@ mod cr444_runtime_safety_tests {
         be.config_mut().oom_limit_bytes = Some(plan.peak_total_vram_bytes + 64);
         let idle = be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[0; 64]).unwrap();
         let result = crate::exec::OomStepDownRunner::new().run_bound(&g, &ladder, &mut be, &ins, &dev_out);
-        assert!(matches!(result, Err(ExecError::LadderExhausted { .. })));
+        let exhausted = result.expect_err("no plan fits");
+        assert!(matches!(exhausted, ExecError::LadderExhausted { .. }));
+        assert!(exhausted.to_string().contains("the smallest plan needs"), "{exhausted}");
+        be.inject_oom_above = Some((0, u32::MAX, Memory::Ram));
+        let lacked_ram = crate::exec::OomStepDownRunner::new().run_bound(&g, &ladder, &mut be, &ins, &dev_out).expect_err("no RAM");
+        assert!(!lacked_ram.to_string().contains("the smallest plan needs"), "{lacked_ram}");
+        be.inject_oom_above = None;
         assert!(!be.tensor_store.is_in_host_ram_tier(&idle).unwrap());
         be.release_tensor(&idle).unwrap();
 
