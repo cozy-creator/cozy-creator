@@ -1662,7 +1662,7 @@ fn sync_jobs(project: &Project, run: impl Fn(u64) -> Option<Run>) -> Result<(), 
             let held = placed.filter(|_| waits.is_empty()).and_then(|placed| Some((placed.soonest.waits_for(now)?, placed.soonest.machine.to_string())));
             // Held for a machine that can run it (cl-1175, cl-1279): what its machines lack, said as its box says it.
             let unable = walker.unable.get(&job.key).filter(|_| waits.is_empty());
-            let held = held.or_else(|| unable.map(|offer| (placement::unable_line(offer, "render"), offer.machine.to_string())));
+            let held = held.or_else(|| unable.map(|held| (held.line(), held.offer.machine.to_string())));
             let row = Job {
                 id: job.key.clone(),
                 asset: job.asset.clone(),
@@ -1739,7 +1739,7 @@ struct Walker {
     waiting: HashSet<String>,
     /// Jobs none of whose machines can run them, by key, with the offer that says why (`placement::unable`): no room on its disk for
     /// their weights (cl-1175), or no GPU (cl-1279). They wait for one that can or a rental, nothing of them sent or downloaded.
-    unable: HashMap<String, Offer>,
+    unable: HashMap<String, HeldBack>,
     /// What the walk log last said of each machine not answering, by name: said again only when it changes.
     silent: HashMap<String, String>,
     /// The runs whose version's files were on their way that have arrived, by number: each arrives once, by whichever looks first.
@@ -1767,7 +1767,35 @@ struct Walker {
     renamed: HashMap<String, String>,
 }
 
+/// What sends a waiting take of `name` to other machines (cl-1676).
+fn elsewhere(name: &str) -> String { format!("To send {name} elsewhere, render it again the same way with --on <machine>.") }
+
+/// A job none of the machines it may go to can run.
+struct HeldBack {
+    offer: Offer,
+    on: Vec<On>,
+    /// Whether it was said. One that waits for what it reads has it on its box only, until its turn.
+    said: bool,
+}
+
+impl HeldBack {
+    fn line(&self) -> String { placement::unable_line(&self.offer, "render") }
+}
+
 impl Walker {
+    /// What holds back take `key`: it, or what it waits for, if none of its machines can run that, and why (cl-1676).
+    fn held_back(&self, key: &str) -> Vec<(&walker::Job, String)> {
+        let (jobs, open) = (&self.graph.jobs, |id: &usize| !matches!(self.graph.jobs[*id].state, walker::State::Ended(_)));
+        let mut ids: Vec<usize> = self.graph.id(key).into_iter().filter(open).collect();
+        let mut at = 0;
+        while let Some(&id) = ids.get(at) {
+            let more: Vec<usize> = jobs[id].needs.iter().copied().filter(|need| open(need) && !ids.contains(need)).collect();
+            ids.extend(more);
+            at += 1;
+        }
+        ids.into_iter().filter_map(|id| Some((&jobs[id], self.unable.get(&jobs[id].key)?.line()))).collect()
+    }
+
     /// A new version of `name`: what stands by it is worked out again, under what it's called now too.
     fn moved(&mut self, name: &str) {
         for name in [Some(name), self.renamed.get(&name_key(name)).map(String::as_str)].into_iter().flatten() {
@@ -2778,6 +2806,10 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
     let queued = questions(project, walk);
     let mut takes: HashMap<String, Vec<TakeNow>> = HashMap::new();
     let mut listed = HashSet::new();
+    let held = |id: &str| {
+        let lines = project.walker.lock().expect("walker lock").held_back(id).into_iter().map(|(job, line)| format!("{}: {line}", job.asset)).collect::<Vec<_>>();
+        Some(lines.join(" ")).filter(|why| !why.is_empty())
+    };
     let numbers: HashMap<&str, u32> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| (take.key.as_str(), take.number)).collect();
     let mut list = |asset: &str, id: &str| {
         if listed.insert(id.to_owned()) {
@@ -2799,13 +2831,16 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
                 asked: asked.map(chat::shown),
                 after,
                 character_look,
+                why: held(id),
             });
         }
     };
     {
-        let walker = project.walker.lock().expect("walker lock");
-        let graph = &walker.graph;
-        graph.open_jobs().into_iter().for_each(|id| list(&graph.jobs[id].asset, &graph.jobs[id].key));
+        let open: Vec<(String, String)> = {
+            let walker = project.walker.lock().expect("walker lock");
+            walker.graph.open_jobs().into_iter().map(|id| &walker.graph.jobs[id]).map(|job| (job.asset.clone(), job.key.clone())).collect()
+        };
+        open.iter().for_each(|(asset, key)| list(asset, key));
     }
     walk.walk.asks.iter().flat_map(|ask| &ask.takes).for_each(|take| list(&take.asset, &take.key));
     walk.pending.iter().for_each(|(key, pending)| list(&pending.asset, pending.job_of(key)));
@@ -3932,6 +3967,7 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
     // same-name job on a later board must never be silently adopted.
     project.require_view().map_err(Refusal)?;
     let mut takes = vec![];
+    let stuck = |key: &str| !project.walker.lock().expect("walker lock").held_back(key).is_empty();
     if receipt || join {
         let (mut walk, mut board) = (project.folder.walk_now().map_err(Refusal)?, project.jobs.board());
         // A take told to stop answers nobody, whoever told it.
@@ -3943,15 +3979,17 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
             }
         }
         takes = match receipt {
-            true => actions::bind(&mut ask, &doc, &lock, &board, &walk, &mut lines).map_err(Refusal)?,
-            false => actions::join(&mut ask, &doc, &lock, &board, &walk, &mut lines),
+            true => actions::bind(&mut ask, &doc, &lock, &board, &walk, &stuck, &mut lines).map_err(Refusal)?,
+            false => actions::join(&mut ask, &doc, &lock, &board, &walk, &stuck, &mut lines),
         };
     }
+    let joins: Vec<String> = takes.iter().filter(|id| !ask.takes.iter().any(|take| take.key == **id)).cloned().collect();
     takes.extend(ask.takes.iter().map(|take| take.key.clone()).filter(|id| !takes.contains(id)).collect::<Vec<_>>());
     let (added, ids) = (ask.takes.len() as u32, receipt.then_some(takes.as_slice()));
     // One transaction: its snapshot, the ask, and its key, so a retry however late runs nothing twice. What the project has lost is set aside,
     // and what's asked again fails no more.
     let lost = std::cell::Cell::new(false);
+    let moved = std::cell::RefCell::new(BTreeMap::new());
     let begun = ((!joined || added > 0) && !resent).then(|| ask.id.clone());
     // Whether a box a take is of, reads or picks up from has lost its name since, to another or none: a sync or a rename may have come.
     let renamed = |now: &written::Written| {
@@ -3984,6 +4022,8 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
                     take.number = lock.number(&take.asset, &doc.assets[i].kind);
                 }
             }
+            moved.replace(actions::moves(&mut lock.walk, &joins, &ask.target));
+            if !moved.borrow().is_empty() { project.jobs.say_anew(); }
             if begun.is_some() {
                 lock.walk.asks.push(ask);
             }
@@ -4001,6 +4041,13 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
         actions::scope(&mut board, ids);
         let path = project.folder.dir.clone();
         let next = vec!["cozy status".into()];
+        // What stays where it was asked to go says again why it waits, and how to send it elsewhere (cl-1676).
+        let walker = project.walker.lock().expect("walker lock");
+        for (job, line) in joins.iter().flat_map(|key| walker.held_back(key)).filter(|(job, _)| moved.borrow().get(&job.ask).is_none_or(|stay: &BTreeSet<String>| stay.contains(&job.key))) {
+            let message = format!("{}: {line} {}", job.asset, elsewhere(&job.asset));
+            if !lines.iter().any(|said| said.message == message) { lines.push(Said { level: NoteLevel::Warning, message, names: vec![job.asset.clone()] }); }
+        }
+        drop(walker);
         let said = lines.clone();
         let asked = Asked { id: id.clone(), ask: begun.clone(), path, joined, added, takes: takes.clone(), queued: vec![], said, next, board };
         how.says.map_or_else(|| keyed::answering(StatusCode::ACCEPTED, &asked), |says| says(&asked));
@@ -4104,7 +4151,7 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
     let row = |id: usize| {
         let job = &graph.jobs[id];
         let run = runs.get(job.key.as_str()).copied();
-        let held = walker.unable.get(&job.key);
+        let held = walker.unable.get(&job.key).map(|held| &held.offer);
         let no_room = held.filter(|offer| offer.short_bytes > 0).map(|short| NoRoom { line: placement::no_room_line(short, "render"), short: crate::bytes(short.short_bytes as f64) });
         let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: placement::unable_line(offer, "render") });
         Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine }
@@ -5639,7 +5686,7 @@ impl Walk {
             }
             let Some(ask) = walk.walk.asks.iter().find(|ask| ask.id == job.ask) else { continue };
             let Some(reading) = readings.get(&ask.digest) else { continue };
-            let target = ask.takes.iter().find(|take| take.key == job.key).map_or(&ask.target, |take| &take.target);
+            let target = ask.goes(&job.key);
             let asset = &reading.doc.assets[job.node];
             let machine = match target.on.as_slice() {
                 [only] if !target.any => Some(only.clone()),
@@ -5888,7 +5935,7 @@ impl Walk {
                         return None;
                     }
                     let ask = walk.walk.asks.iter().find(|ask| ask.id == job.ask)?;
-                    let target = ask.takes.iter().find(|take| take.key == job.key).map_or(&ask.target, |take| &take.target);
+                    let target = ask.goes(&job.key);
                     let reading = walker.readings.get(&ask.digest)?;
                     let asset = reading.doc.assets.get(job.node)?;
                     let (with, made) = (reading.doc.target(job.node), asset.made.clone());
@@ -6014,6 +6061,11 @@ impl Walk {
         let mut walker = self.project.walker.lock().expect("walker lock");
         for ((at, job), placement) in jobs.iter().zip(placed) {
             let unsent = &unsent[*at];
+            // It may go elsewhere now: what held it back is no longer so (cl-1676).
+            if walker.unable.get(&unsent.key).is_some_and(|held| held.on != job.on) {
+                walker.unable.remove(&unsent.key);
+                rooms = true;
+            }
             // Where a waiting job is fetched ahead, said when that changes.
             let ahead = |walker: &mut Walker, on: &On, planned: bool| {
                 if walker.foreseen.insert(unsent.key.clone(), Some(on.clone())).flatten().as_ref() != Some(on) {
@@ -6031,27 +6083,24 @@ impl Walk {
                     Some(first) => ahead(&mut walker, first, false),
                     None => drop(walker.foreseen.remove(&unsent.key)),
                 }
-                // One waiting for its inputs that none of its machines can run says so on its box, and nothing of it goes ahead.
-                if let (false, None, Some(held)) = (unsent.ready, job.on.iter().find(able), placement::unable(&placement.offers)) {
-                    rooms |= walker.unable.insert(unsent.key.clone(), held.clone()).is_none_or(|was| placement::unable_line(&was, "render") != placement::unable_line(held, "render"));
-                    continue;
-                }
                 // None of its machines can run it: no room for its weights (cl-1175, Paul 11-17: "stop them from trying to download
                 // models they cannot fit"), or no GPU where nothing measured says it runs without one (cl-1279). It waits here, nothing
-                // of it sent, until one can, or a rental comes; said once.
-                if let (true, Some(held)) = (unsent.ready, placement::unable(&placement.offers)) {
-                    walker.waiting.remove(&unsent.key);
-                    let line = placement::unable_line(held, "render");
-                    match walker.unable.insert(unsent.key.clone(), held.clone()) {
-                        None => {
+                // of it sent, until one can, or a rental comes; said once, at its turn. Until then it's on its box.
+                if let Some(offer) = placement::unable(&placement.offers).filter(|_| unsent.ready || !job.on.iter().any(|on| able(&on))) {
+                    let was = walker.unable.remove(&unsent.key);
+                    let said_already = was.as_ref().is_some_and(|was| was.said);
+                    let held = HeldBack { offer: offer.clone(), on: job.on.clone(), said: unsent.ready || said_already };
+                    rooms |= was.is_none_or(|was| was.line() != held.line());
+                    if unsent.ready {
+                        walker.waiting.remove(&unsent.key);
+                        if !said_already {
                             if named {
                                 info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(&placement.offers));
                             }
-                            roomless.push(Told::Warning { message: format!("{}: {line}", unsent.asset), name: Some(unsent.asset.clone()) });
-                            rooms = true;
+                            roomless.push(Told::Warning { message: format!("{}: {}", unsent.asset, held.line()), name: Some(unsent.asset.clone()) });
                         }
-                        Some(was) => rooms |= placement::unable_line(&was, "render") != line,
                     }
+                    walker.unable.insert(unsent.key.clone(), held);
                     continue;
                 }
                 if unsent.ready {
@@ -6086,7 +6135,7 @@ impl Walk {
                 continue;
             };
             walker.waiting.remove(&unsent.key);
-            let was_held = walker.unable.remove(&unsent.key);
+            let was_held = walker.unable.remove(&unsent.key).map(|held| held.offer);
             rooms |= was_held.is_some();
             let fits = placement.offers.iter().filter(|offer| offer.fits).map(|offer| offer.machine.to_string()).collect();
             walker.starts.insert(unsent.key.clone(), (chosen.start_at_ms, fits));
@@ -6343,7 +6392,7 @@ impl Walk {
         self.measure()?;
         let lock = Arc::new(self.folder().lock()?);
         let mut asks: HashMap<String, Arc<Ask>> = HashMap::new();
-        let mut acts = vec![];
+        let (mut acts, mut waits) = (vec![], vec![]);
         {
             let mut walker = self.project.walker.lock().expect("walker lock");
             let Walker { graph, readings, names, placed, .. } = &mut *walker;
@@ -6379,7 +6428,7 @@ impl Walk {
                 // With several machines it stays here while its planned machine has no GPU for it, or is still on its way (a rental
                 // booting, whose boot counts as its preparation: no wait past it), so nothing commits early to the wrong queue or to a
                 // machine that may never serve; it is placed again as their Status moves, or once that machine serves or ends.
-                if ask.target.on.len() > 1 && !matches!(kind, JobKind::Free) && placed.get(&key).is_some_and(|placed| placed.soonest.ready_at_ms.is_some() || placed.soonest.waits_ms(now_ms()) != Some(0)) {
+                if ask.goes(&key).on.len() > 1 && !matches!(kind, JobKind::Free) && placed.get(&key).is_some_and(|placed| placed.soonest.ready_at_ms.is_some() || placed.soonest.waits_ms(now_ms()) != Some(0)) {
                     acts.push(Act::Held { id });
                     continue;
                 }
@@ -6390,7 +6439,7 @@ impl Walk {
                     reading.done[node].clone()
                 };
                 match turn {
-                    Turn::Wait => {}
+                    Turn::Wait => waits.push((key, asset)),
                     Turn::Unread { read } => {
                         let standing = row_of(reading);
                         let doc = reading.doc.clone();
@@ -6432,7 +6481,7 @@ impl Walk {
         }
         // What can start now goes without a job whose quote is being read: that one goes once it's in, with what's ready then (owner,
         // cl-973). One whose quote couldn't be had after every attempt fails now.
-        {
+        let told: Vec<Told> = {
             let walker = self.project.walker.lock().expect("walker lock");
             for act in &mut acts {
                 if let Act::Send { id, key, .. } = act
@@ -6462,7 +6511,13 @@ impl Walk {
                     };
                 }
             }
-        }
+            // What none of its machines can run was said before this one was asked for (cl-1676).
+            waits.iter().flat_map(|(key, asset)| walker.held_back(key).into_iter().filter(move |(job, _)| job.key != *key).map(move |(job, line)| Told::Warning {
+                message: format!("{asset} waits for {}: {line} {}", job.asset, elsewhere(&job.asset)),
+                name: Some(asset.clone()),
+            })).collect()
+        };
+        told.into_iter().for_each(|told| self.say(told));
         // Only what moved counts: a job held for a machine that isn't free yet waits for the next wake, not for another turn now, which
         // would come round again at once, forever, with nothing it sent ever followed.
         let moved = acts.iter().any(|act| !matches!(act, Act::Held { .. } | Act::Quoting { .. }));
@@ -6507,7 +6562,7 @@ impl Walk {
                 let error = Error::new(Kind::NotFound, "file_missing", message);
                 self.keep_question(&ask, &key, &asset, inputs.as_deref(), &error)?;
                 self.settled(&ask.id, &asset, &key)?;
-                match self.sending(&ask.id, &ask.target.on).is_empty() {
+                match self.sending(&ask.id, &ask.goes(&key).on).is_empty() {
                     true => self.not_sent(&asset),
                     false => self.failed_of(&asset, &kind, inputs, None, error, first),
                 }
@@ -6520,7 +6575,7 @@ impl Walk {
                 }
                 self.keep_question(&ask, &key, &asset, inputs.as_deref(), &error)?;
                 self.settled(&ask.id, &asset, &key)?;
-                match self.sending(&ask.id, &ask.target.on).is_empty() {
+                match self.sending(&ask.id, &ask.goes(&key).on).is_empty() {
                     true => self.not_sent(&asset),
                     false => self.failed_of(&asset, &kind, inputs, None, error, first),
                 }
@@ -6624,7 +6679,7 @@ impl Walk {
                     }
                     Err(error) => {
                         self.keep_question(&ask, &key, &name, inputs.as_deref(), &error)?;
-                        self.send_failed(&ask, &name, &error)?;
+                        self.send_failed(ask.goes(&key), &name, &error)?;
                         self.failed_of(&name, &kind, inputs, None, error, first);
                         ended(id, End::Failed, &name);
                     }
@@ -6732,14 +6787,14 @@ impl Walk {
     }
 
     /// `name` could not be sent: when that is its machines' doing, not its own, it counts as what they failed.
-    fn send_failed(&self, ask: &Ask, name: &str, error: &Error) -> Result<(), Error> {
+    fn send_failed(&self, target: &Target, name: &str, error: &Error) -> Result<(), Error> {
         self.missed.lock().expect("missed lock").names.insert(name.to_owned());
         if error.kind != Kind::Unavailable {
             return Ok(());
         }
         let code = error.cause.as_deref().unwrap_or(&error.code);
         let why = error.message.strip_prefix(name).unwrap_or(&error.message);
-        for on in &ask.target.on {
+        for on in &target.on {
             if let On::Machine(machine) = on {
                 self.fault(machine, code, why)?;
             }
