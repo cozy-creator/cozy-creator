@@ -1668,6 +1668,8 @@ impl Mp4StreamWriter {
 #[cfg(feature = "ffmpeg")]
 struct AudioSourceProbe {
     has_audio: bool,
+    /// How long after the file's start its picture does.
+    picture_from_s: f64,
     /// When its picture starts on the file's own clock, which an MPEG file doesn't start at 0; its
     /// sound's start, if it has no picture.
     picture_at_s: f64,
@@ -1683,6 +1685,15 @@ impl AudioSourceProbe {
         } else {
             "aformat=channel_layouts=stereo"
         }
+    }
+
+    /// The filters that place the sound against its picture, from `start_s` of that on: silent until a
+    /// track that starts later. They count on the file's own clock (`-copyts`), since FFmpeg counts an
+    /// MPEG file from the first stream in use, which is the sound, wherever the picture starts.
+    fn placed(&self, start_s: f64, end_s: Option<f64>) -> String {
+        let end = end_s.map_or(String::new(), |end| format!(":end={end:.6}"));
+        // Cut before it's filled with silence: FFmpeg makes a whole pause at once, 3 GB for one of 90 minutes.
+        format!("asetpts=PTS-{:.9}/TB,atrim=start=0{end},aresample=async=1:first_pts=0", self.picture_at_s + start_s)
     }
 }
 
@@ -1730,6 +1741,7 @@ fn probe_audio_source(path: &Path) -> Result<AudioSourceProbe> {
     else {
         return Ok(AudioSourceProbe {
             has_audio: false,
+            picture_from_s: 0.0,
             picture_at_s: 0.0,
             audio_channels: None,
         });
@@ -1740,12 +1752,14 @@ fn probe_audio_source(path: &Path) -> Result<AudioSourceProbe> {
     });
     let starts = |of: &serde_json::Value| of["start_time"].as_str()?.parse::<f64>().ok();
     let picture_at_s = video.and_then(starts).or_else(|| starts(audio)).unwrap_or(0.0);
+    let picture_from_s = starts(&json["format"]).map_or(0.0, |file| (picture_at_s - file).max(0.0));
     let audio_channels = audio["channels"]
         .as_u64()
         .and_then(|c| u16::try_from(c).ok())
         .filter(|&c| c > 0);
     Ok(AudioSourceProbe {
         has_audio: true,
+        picture_from_s,
         picture_at_s,
         audio_channels,
     })
@@ -1789,13 +1803,7 @@ pub fn mux_video_with_source_audio(
         return Ok(false);
     }
     let clean_start = if start_s.is_finite() && start_s > 0.0 { start_s } else { 0.0 };
-
-    // On the file's own clock (`-copyts`): FFmpeg counts an MPEG file from the first stream in use,
-    // which is the sound here, wherever its picture starts.
-    let from = probe.picture_at_s + clean_start;
-    let end = if duration_s.is_finite() && duration_s > 0.0 { format!(":end={duration_s:.6}") } else { String::new() };
-    // Cut before it's filled with silence: FFmpeg makes a whole pause at once, 3 GB for one of 90 minutes.
-    let placed = format!("asetpts=PTS-{from:.6}/TB,atrim=start=0{end},aresample=async=1:first_pts=0");
+    let placed = probe.placed(clean_start, Some(duration_s).filter(|s| s.is_finite() && *s > 0.0));
     // Mixed as floats: FFmpeg turns a mix of whole numbers down, 5.1.4 by 10 dB.
     let stereo = format!("{placed},{},aformat=sample_fmts=fltp", probe.to_stereo());
     let mux = |filters: &str, codec: &[&str]| -> Result<bool> {
@@ -2477,8 +2485,9 @@ impl Mp4Reader {
         Ok((frames, ts))
     }
 
-    /// Decode the audio track as planar stereo F32 PCM resampled to `sample_rate` Hz
-    /// (returns empty vectors if the file has no audio track).
+    /// Decode the audio track of a video or a sound file as planar stereo F32 PCM resampled to
+    /// `sample_rate` Hz, from `start_secs` of its picture on, where `mux_video_with_source_audio` puts it
+    /// too. Empty vectors if the file has no audio track.
     pub fn read_audio_stereo_f32(
         path: &Path,
         sample_rate: u32,
@@ -2500,18 +2509,21 @@ impl Mp4Reader {
         }
         let file_arg = ffmpeg_file_arg(path)?;
         let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-loglevel", "error", "-protocol_whitelist", "file,pipe"]);
-        if let Some(ss) = start_secs {
-            cmd.args(["-ss", &format!("{ss:.9}")]);
+        cmd.args(["-loglevel", "error", "-copyts", "-protocol_whitelist", "file,pipe"]);
+        let start = start_secs.unwrap_or(0.0);
+        if probe.picture_from_s + start > 0.0 {
+            cmd.args(["-ss", &format!("{:.9}", probe.picture_from_s + start)]);
         }
         cmd.arg("-i").arg(&file_arg);
         if let Some(dur) = duration_secs {
             cmd.args(["-t", &format!("{dur:.9}")]);
         }
+        // `-t` cuts to the sample.
+        let placed = probe.placed(start, duration_secs.map(|dur| dur + 1.0));
         cmd.args([
             "-vn",
             "-af",
-            probe.to_stereo(),
+            &format!("{placed},{}", probe.to_stereo()),
             "-ar",
             &sample_rate.to_string(),
             "-f",

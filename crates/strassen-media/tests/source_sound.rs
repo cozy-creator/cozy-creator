@@ -1,11 +1,13 @@
-//! `mux_video_with_source_audio` on clips FFmpeg makes here.
+//! A source's sound, put under a video and read for a model, on clips FFmpeg makes here.
 #![cfg(feature = "ffmpeg")]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use strassen_media::{Mp4Reader, mux_video_with_source_audio};
+use strassen_media::fit::FrameFit;
+use strassen_media::video::{decode_video_file_packed_rgb8_with_audio, decode_video_file_resampled_rgb8};
+use strassen_media::{MediaError, Mp4Reader, mux_video_with_source_audio};
 
 /// The sources' sound, never the same twice, so where it is can be measured.
 const SOUND: &str = "0.4*sin(2*PI*(180*t+31*t*t))"; // `sound_at`
@@ -47,10 +49,21 @@ fn video(dir: &Path, seconds: f64) -> PathBuf {
     out
 }
 
-/// The left channel, and how far it is from `sound_at(t + from)` around second `t`: 0 is the same, 1 is
-/// silence. An encoder's lead-in or a clock in milliseconds may move it by up to 15 ms.
-fn heard(path: &Path, from: f64, t: f64) -> (Vec<f32>, f64) {
-    let left = Mp4Reader::read_audio_stereo_f32(path, 48_000, None, None).unwrap().left;
+/// `made` again, its sound starting `sound_late_s` after its picture, or before it. FFmpeg reads the clocks
+/// of these kinds in different ways. An `.mpg` has a codec of its own.
+fn shifted(made: &Path, kind: &str, sound_late_s: f64) -> PathBuf {
+    let (source, clip) = (made.with_file_name(format!("source.{kind}")), made.to_str().unwrap());
+    let (picture_by, sound_by) = (f64::max(-sound_late_s, 0.0).to_string(), f64::max(sound_late_s, 0.0).to_string());
+    let codecs: &[&str] = if kind == "mpg" { &["-fps_mode", "passthrough", "-c:v", "mpeg2video", "-q:v", "3", "-c:a", "mp2", "-b:a", "384k"] } else { &["-c", "copy"] };
+    ffmpeg(&[&["-itsoffset", &picture_by, "-i", clip, "-itsoffset", &sound_by, "-i", clip, "-map", "0:v", "-map", "1:a"], codecs].concat(), &source);
+    let picture_from_s = Mp4Reader::probe(&source).unwrap().picture_from_s;
+    assert!((picture_from_s - f64::max(-sound_late_s, 0.0)).abs() < 0.05, "{kind}, {sound_late_s}: {picture_from_s}");
+    source
+}
+
+/// How far `left` is from `sound_at(t + from)` around second `t`: 0 is the same, 1 is silence. An encoder's
+/// lead-in or a clock in milliseconds may move it by up to 15 ms.
+fn apart(left: &[f32], from: f64, t: f64) -> f64 {
     let at = (t * 48_000.0) as usize;
     let off = |late_s: f64| -> f64 {
         let (mut apart, mut whole) = (0.0, 0.0);
@@ -61,7 +74,13 @@ fn heard(path: &Path, from: f64, t: f64) -> (Vec<f32>, f64) {
         }
         (apart / whole).sqrt()
     };
-    let off = (-150..=150).map(|tenths| off(f64::from(tenths) / 10_000.0)).fold(f64::INFINITY, f64::min);
+    (-150..=150).map(|tenths| off(f64::from(tenths) / 10_000.0)).fold(f64::INFINITY, f64::min)
+}
+
+/// The left channel of `path`, and how far `apart` it is.
+fn heard(path: &Path, from: f64, t: f64) -> (Vec<f32>, f64) {
+    let left = Mp4Reader::read_audio_stereo_f32(path, 48_000, None, None).unwrap().left;
+    let off = apart(&left, from, t);
     (left, off)
 }
 
@@ -76,25 +95,72 @@ fn the_sources_sound_stays_where_it_was_against_the_picture() {
     let (made, out) = (clip(dir.path(), "made.mp4", 6.0, 6.0, "FL+FR"), dir.path().join("out.mp4"));
     let video = video(dir.path(), 3.0);
     let picture = Mp4Reader::read_video_frames_rgb8(&video, 0, None).unwrap();
-    // FFmpeg reads the clocks of these files in different ways. An `.mpg` has a codec of its own.
     for kind in ["mp4", "mkv", "ts", "mpg"] {
         for (sound_late_s, start_s) in [(0.0, 0.0), (1.0, 0.0), (1.0, 0.5), (1.0, 2.0), (-0.4, 0.0), (-0.4, 2.0)] {
             let name = format!("{kind}, sound {sound_late_s} s late, from {start_s} s");
-            let (source, clip) = (dir.path().join(format!("source.{kind}")), made.to_str().unwrap());
-            let (picture_by, sound_by) = (f64::max(-sound_late_s, 0.0).to_string(), f64::max(sound_late_s, 0.0).to_string());
-            let codecs: &[&str] = if kind == "mpg" { &["-fps_mode", "passthrough", "-c:v", "mpeg2video", "-q:v", "3", "-c:a", "mp2", "-b:a", "384k"] } else { &["-c", "copy"] };
-            ffmpeg(&[&["-itsoffset", &picture_by, "-i", clip, "-itsoffset", &sound_by, "-i", clip, "-map", "0:v", "-map", "1:a"], codecs].concat(), &source);
-            let picture_from_s = Mp4Reader::probe(&source).unwrap().picture_from_s;
-            assert!((picture_from_s - f64::max(-sound_late_s, 0.0)).abs() < 0.05, "{name}: {picture_from_s}");
-
+            let source = shifted(&made, kind, sound_late_s);
             assert!(mux_video_with_source_audio(&video, &source, &out, start_s, 3.0, false, &BTreeMap::new()).unwrap(), "{name}");
             let from = start_s - sound_late_s;
             let (left, off) = heard(&out, from, 1.5);
             assert!(off < 0.25, "{name}: {off} off");
+            // A model hears it where the video has it, within the millisecond that an `.mkv`'s clock ticks in.
+            let hears = Mp4Reader::read_audio_stereo_f32(&source, 48_000, Some(start_s), Some(3.0)).unwrap().left;
+            let differ = |shift: usize| -> f32 {
+                let pairs = (60_000..130_000).step_by(7).map(|i| (left[i], hears[i + shift - 48]));
+                let (apart, whole) = pairs.fold((0.0f32, 0.0f32), |(apart, whole), (a, b)| (apart + (a - b).powi(2), whole + b * b));
+                (apart / whole).sqrt()
+            };
+            let least = (0..=96).map(differ).fold(f32::INFINITY, f32::min);
+            assert!(least < 0.05, "{name}: {least} off what a model hears");
             let silent = ((-from - 0.05).max(0.0) * 48_000.0) as usize;
             assert!(left[..silent].iter().all(|v| v.abs() < 0.01), "{name}: something before the sound");
             assert!((left.len() as f64 / 48_000.0 - 3.0).abs() < 0.05, "{name}: {} samples", left.len());
             assert_eq!(Mp4Reader::read_video_frames_rgb8(&out, 0, None).unwrap(), picture, "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_model_hears_the_sound_where_it_is_against_the_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = clip(dir.path(), "made.mp4", 6.0, 6.0, "FL+FR");
+    for kind in ["mp4", "mkv", "ts", "mpg"] {
+        for sound_late_s in [0.0, 1.0, -0.4] {
+            let source = shifted(&made, kind, sound_late_s);
+            for from_s in [0.0, 2.0] {
+                let name = format!("{kind}, sound {sound_late_s} s late, from {from_s} s");
+                let seen = decode_video_file_resampled_rgb8(&source, 24, from_s, 72, Some(48_000), FrameFit::Stretch, |w, h| Ok::<_, MediaError>((w, h))).unwrap();
+                let left = seen.audio_stereo.unwrap().0;
+                assert_eq!((seen.num_frames, left.len()), (72, 144_000), "{name}");
+                let off = apart(&left, from_s - sound_late_s, 1.5);
+                assert!(off < 0.25, "{name}: {off} off");
+            }
+            let whole = decode_video_file_packed_rgb8_with_audio(&source, Some(48_000)).unwrap();
+            let off = apart(&whole.audio.unwrap().left, -sound_late_s, 1.5);
+            assert!(off < 0.25, "{kind}, sound {sound_late_s} s late, whole: {off} off");
+        }
+    }
+}
+
+/// Models were tuned on what FFmpeg gives: a clip whose sound starts with its picture is read as ever.
+#[test]
+fn an_ordinary_clips_sound_is_what_ffmpeg_gives_to_the_bit() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, channels) in [("two.mp4", "FL+FR"), ("two.mov", "FL+FR"), ("one.mp4", "FC")] {
+        let source = clip(dir.path(), name, 4.0, 4.0, channels);
+        let stereo = if channels == "FC" { "pan=stereo|c0=c0|c1=c0" } else { "aformat=channel_layouts=stereo" };
+        for rate in [48_000, 32_000] {
+            for start_s in [None, Some(1.2345)] {
+                let raw = dir.path().join("plain.f32");
+                let seek = start_s.map(|s: f64| s.to_string());
+                let mut args: Vec<&str> = seek.iter().flat_map(|s| ["-ss", s]).collect();
+                let hz = rate.to_string();
+                args.extend(["-i", source.to_str().unwrap(), "-t", "2.1", "-vn", "-af", stereo, "-ar", &hz, "-f", "f32le"]);
+                ffmpeg(&args, &raw);
+                let read = Mp4Reader::read_audio_stereo_f32(&source, rate, start_s, Some(2.1)).unwrap();
+                let read: Vec<u8> = read.left.iter().zip(&read.right).flat_map(|(l, r)| [l.to_le_bytes(), r.to_le_bytes()]).flatten().collect();
+                assert!(read == std::fs::read(&raw).unwrap(), "{name} at {rate} Hz from {start_s:?}");
+            }
         }
     }
 }
@@ -131,13 +197,16 @@ fn a_sound_file_goes_under_the_video_from_its_start() {
     let (video, made, out) = (video(dir.path(), 3.0), clip(dir.path(), "made.mp4", 6.0, 6.0, "FL+FR"), dir.path().join("out.mp4"));
     let cover = dir.path().join("cover.jpg");
     ffmpeg(&["-i", made.to_str().unwrap(), "-frames:v", "1"], &cover);
-    // The first has a cover, which FFmpeg counts as a picture.
-    for (name, args) in [("a.m4a", &["-i", cover.to_str().unwrap(), "-map", "0:a", "-map", "1:v", "-c", "copy", "-disposition:v", "attached_pic"][..]), ("a.mp3", &["-vn", "-b:a", "192k"]), ("a.wav", &["-vn"])] {
+    // Two have a cover, which FFmpeg counts as a picture.
+    let covered = |codec| ["-i", cover.to_str().unwrap(), "-map", "0:a", "-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic", "-c:a", codec];
+    for (name, args) in [("a.m4a", &covered("copy")[..]), ("a.mp3", &covered("libmp3lame")[..]), ("a.wav", &["-vn"][..])] {
         let source = dir.path().join(name);
         ffmpeg(&[&["-i", made.to_str().unwrap()], args].concat(), &source);
         assert!(mux_video_with_source_audio(&video, &source, &out, 0.0, 3.0, false, &BTreeMap::new()).unwrap(), "{name}");
         let (left, off) = heard(&out, 0.0, 1.5);
         assert!((left.len() as f64 / 48_000.0 - 3.0).abs() < 0.05 && off < 0.25, "{name}: {} samples, {off} off", left.len());
+        let hears = Mp4Reader::read_audio_stereo_f32(&source, 48_000, None, Some(3.0)).unwrap().left;
+        assert!(apart(&hears, 0.0, 1.5) < 0.25 && hears[..960].iter().any(|v| v.abs() > 0.1), "{name}: not from its start");
     }
 }
 
