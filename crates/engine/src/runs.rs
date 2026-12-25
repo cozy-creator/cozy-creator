@@ -33,7 +33,7 @@ mod model_folder;
 mod read;
 mod sent;
 pub(crate) use read::{actor_id, Log, OutputSnapshot};
-pub(crate) use sent::{choices, identity, identity_value, open_private, resume};
+pub(crate) use sent::{choices, identity, identity_value, open_private, resume, resume_scope};
 
 pub(crate) enum Source {
     /// A published release by name (th-245); empty: the Hub's newest. `digest`: the release digest its caller pinned (a project's
@@ -3759,11 +3759,10 @@ impl Runs {
         Ok((checkpoint, hold))
     }
 
-    /// Observe required-input readiness without consuming the existing fetch owner.
-    pub(crate) fn source_ready(&self, key: &RunKey) -> crate::access::Ready {
+    /// Observe required-input readiness without consuming the existing fetch owner. None: this engine didn't prepare the run.
+    pub(crate) fn source_ready(&self, key: &RunKey) -> Option<crate::access::Ready> {
         self.contexts.lock().unwrap().get(key)
-            .and_then(|context| context.ahead.as_ref())
-            .map_or(crate::access::Ready::Yes, |fetch| fetch.ready())
+            .map(|context| context.ahead.as_ref().map_or(crate::access::Ready::Yes, |fetch| fetch.ready()))
     }
 
     /// The fetches a run's preparation started, for its call to end once its executor asks.

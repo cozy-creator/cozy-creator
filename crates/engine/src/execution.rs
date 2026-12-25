@@ -2173,6 +2173,16 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether run `id`, which computed nothing, prepares again (`Journal::prepare_again`). Asked of every run sent, so no
+    /// flush is waited for: what a power loss undoes is asked again.
+    pub(crate) fn prepare_again(&self, id: &str) -> io::Result<bool> {
+        let again = self.with_journal_coalesced(|j| j.prepare_again(id))?;
+        if again {
+            self.notify_activity();
+        }
+        Ok(again)
+    }
+
     /// A preparing run a restart interrupted waits, `needs_access`, for its sender to send it again
     /// with the access that stayed off this machine's disk.
     pub(crate) fn park(&self, id: &str) -> io::Result<()> {

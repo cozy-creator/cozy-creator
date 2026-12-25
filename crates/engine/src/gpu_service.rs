@@ -4750,6 +4750,7 @@ impl Pool {
         let run_key = RunKey::new(scope.clone(), &run_id);
         let root_key = RootKey::new(scope.clone(), record.root_seq());
         let retry_spec = spec.clone();
+        let root = record.invocation.parent.is_empty();
         let pool = Arc::clone(self);
         let engine_cb = Arc::clone(engine);
         let queued = Arc::new(Queued(Arc::clone(engine)));
@@ -4817,6 +4818,8 @@ impl Pool {
                         }
                     }
                 }
+                // Its machine stops: it stays in line, and the next start prepares it again.
+                Err(_) if root && pool.stopping() => {}
                 Err(reason) => {
                     let _ = crate::sealed_vault::within_optional_scope(scope, || {
                         if engine_cb
@@ -4941,16 +4944,21 @@ impl Pool {
         let uses_custom_gpu =
             native.is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
         let run_key = engine.run_key(id);
+        let loads = !plan.slots.is_empty();
         let result = if !uses_custom_gpu && grant.has_permanent_workers() {
             self.execute_permanent_gang(engine, id, held, plan, spec, grant, calls)
         } else {
             self.execute_standalone_worker(engine, id, held, plan, Some(grant), calls)
         };
-        self.unstepped(&run_key);
+        let stepped = self.unstepped(&run_key);
         engine.drop_scratch(id);
         if let Some(short) = result.as_ref().err().and_then(|err| err.get_ref()?.downcast_ref::<ShortOfVram>()) {
             let _ = engine.append_log(id, "info", &format!("back in line until a GPU has more memory free: {short}"));
             engine.wait_for_vram(id, short.needs)?;
+            return Ok(None);
+        }
+        // Its machine's stop ended it before it computed anything: the next start runs it.
+        if result.is_err() && self.stopping() && !stepped && began_nothing(engine, id, loads)? && engine.prepare_again(id)? {
             return Ok(None);
         }
         if let Err(ref err) = result {
@@ -7485,6 +7493,15 @@ fn stalled_failure(error: &io::Error) -> Option<Failure> {
         "run_stalled"
     };
     Some(Failure::machine(code, stalled.to_string()))
+}
+
+/// Whether run `id`, which took no step and whose executor is gone, was still starting or, for one that `loads` models, loading
+/// them: it called nothing and published nothing.
+fn began_nothing(engine: &Engine, id: &str, loads: bool) -> io::Result<bool> {
+    let record = engine.get(id)?;
+    let loading = || Ok::<_, io::Error>(loads && record.process.is_some() && engine.children(id)?.is_empty() && engine.products(id)?.is_empty());
+    let gone = record.process.as_ref().map_or(Ok(true), Birth::ended)?;
+    Ok(gone && (record.state == State::Starting || loading()?))
 }
 
 /// Every error ends the run once its executor is gone: FAILED with the reason, or CANCELED
@@ -10433,6 +10450,7 @@ mod option_b_pool_tests {
     use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
 
     /// A service with one GPU, whose worker answers whatever it's asked once `answers` is free, and whose journal gives up on a lock at once.
+    /// It has no `Runs`, so a run it's to start keeps no spec: with one it would go back to preparing (`Journal::prepare_again`).
     #[cfg(unix)]
     struct OneGpu {
         dir: tempfile::TempDir,
@@ -10471,7 +10489,7 @@ mod option_b_pool_tests {
         fn asks(&self, id: &str, generation: &str) -> String {
             let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: generation.into(), gpus: 1, degree: 1, ..Default::default() };
             let engine = &self.service.engine;
-            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{}", tensorfs::sha256::hex_digest(id.as_bytes())), invocation, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{}", tensorfs::sha256::hex_digest(id.as_bytes())), invocation, objects: &[], spec: &[] }], false).unwrap().into_iter().next().unwrap().unwrap().0;
             engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap().id
         }
         /// The monitor read the GPU: what is free there, and what other programs hold if the driver tells.
@@ -10500,7 +10518,7 @@ mod option_b_pool_tests {
         fn asks_in(&self, storage: &LocalPrivateStorage, id: &str) -> io::Result<String> {
             let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: Self::GENERATION.into(), gpus: 1, degree: 1, local_private: Some(storage.clone()), lane: "l".repeat(60_000), ..Default::default() };
             let engine = &self.service.engine;
-            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation, objects: &[], spec: b"{}" }], false)?.remove(0)?.0;
+            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation, objects: &[], spec: &[] }], false)?.remove(0)?.0;
             Ok(engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None)?.id)
         }
         /// Another program's connection to the journal.
@@ -10792,7 +10810,7 @@ mod option_b_pool_tests {
         let log = machine.dir.path().join("exec/execution/executions.sqlite3-wal");
         let away = log.with_extension("away");
         let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, ..Default::default() };
-        let accept = |id: &str| engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: invocation.clone(), objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0.id;
+        let accept = |id: &str| engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: invocation.clone(), objects: &[], spec: &[] }], false).unwrap().into_iter().next().unwrap().unwrap().0.id;
         let (bound, stopped) = (accept("bound"), accept("stopped"));
         let stop = engine.run_stop(&stopped);
         fs::rename(&log, &away).unwrap();

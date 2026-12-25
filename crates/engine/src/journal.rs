@@ -2952,6 +2952,29 @@ impl Journal {
         rows.collect::<Result<_, _>>().map_err(db_error)
     }
 
+    /// A run that computed nothing prepares again, as what it was bound to and its models' fetch ended with the engine that had them:
+    /// whether it does. It needs its kept spec, which a child has none of, and no cancel.
+    pub(crate) fn prepare_again(&mut self, id: &str) -> io::Result<bool> {
+        let kept: bool = (self.connection)
+            .query_row("SELECT EXISTS(SELECT 1 FROM run_specs WHERE execution=?1)", [id], |row| row.get(0))
+            .map_err(db_error)?;
+        let mut again = false;
+        if !kept {
+            return Ok(again);
+        }
+        self.update(id, |record| {
+            again = !record.state.terminal() && !unprepared(record) && record.cancel_actor.is_none() && record.pending_completion.is_none();
+            if again {
+                (record.process, record.executor, record.progress) = (None, None, None);
+                (record.starting_at_ms, record.started_at_ms) = (0, 0);
+                record.state = State::Queued;
+                record.waiting_reason = Some(PREPARING.into());
+            }
+            Ok(again)
+        })?;
+        Ok(again)
+    }
+
     /// A preparing run waits for its access, kept with its spec.
     pub(crate) fn park(&mut self, id: &str) -> io::Result<Execution> {
         self.update(id, |record| {
@@ -3301,7 +3324,7 @@ pub(crate) const PREPARING: &str = "preparing";
 /// with the access that stays off disk.
 pub(crate) const NEEDS_ACCESS: &str = "needs_access";
 
-/// Not yet prepared: its spec is kept.
+/// Not yet prepared.
 fn unprepared(record: &Execution) -> bool {
     record.state == State::Queued && matches!(record.waiting_reason.as_deref(), Some(PREPARING | NEEDS_ACCESS))
 }
@@ -3864,7 +3887,6 @@ impl Journal {
             ));
         }
         let was_terminal = record.state.terminal();
-        let was_unprepared = unprepared(&record);
         let running_since = (record.state == State::Running).then_some(record.started_at_ms);
         let changed = change(&mut record)?;
         if let Some(since) = running_since.filter(|&s| s > 0 && record.state != State::Running) {
@@ -3897,7 +3919,7 @@ impl Journal {
                 params![encoded_execution(&record)?, record.state.name(), timestamp(), id],
             )
             .map_err(db_error)?;
-            if was_unprepared && !unprepared(&record) {
+            if !was_terminal && record.state.terminal() {
                 tx.execute("DELETE FROM run_specs WHERE execution=?1", [id]).map_err(db_error)?;
             }
             // Its time is for later quotes: one that can't be kept never fails the run.

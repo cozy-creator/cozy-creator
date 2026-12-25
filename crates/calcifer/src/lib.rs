@@ -3184,11 +3184,11 @@ impl Calcifer {
                             None => return Ok(()),
                         }
                     }
-                    // A restart while it prepared kept it without its access, which stays off the
+                    // A restart before it began kept it without its access, which stays off the
                     // machine's disk: the same spec sent again brings it, and it prepares on.
                     Ok((state, events)) if state.state == "needs_access" => {
                         // Said in the run's own log: Calcifer's diagnostics hold no run ids.
-                        let said = format!("{machine} restarted while it was preparing this run, so Cozy sent the run's access again");
+                        let said = format!("{machine} restarted before this run began, so Cozy sent the run's access again");
                         if let Ok(noted) = self.with_run_store(run.id.as_str(), |store| store.note(run.id.as_str(), "info", &said)) {
                             self.publish(&run.id, noted);
                         }
@@ -3599,6 +3599,8 @@ impl Calcifer {
                     }
                     continue;
                 }
+                // Its machine restarted and lost its access: attached again, it's sent with it (`step`).
+                Frame::State(state) if state.state == "needs_access" => return self.record_batch(id, &mut batch),
                 Frame::State(state) => {
                     state_now.clone_from(&state.state);
                     let gpus_changed = {
