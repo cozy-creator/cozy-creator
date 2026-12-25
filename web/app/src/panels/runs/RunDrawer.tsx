@@ -154,6 +154,10 @@ function NumberedRun() {
           <p className="muted" key={adjustment.field}>
             {adjustment.field} ({adjustment.requested}) wasn't used. {adjustment.reason}
           </p>
+        ) : adjustment.kind === "warn" ? (
+          <p className="warn" key={`${adjustment.field}:${adjustment.reason}`}>
+            {adjustment.field}: {adjustment.reason}
+          </p>
         ) : (
           <p className="warn" key={adjustment.field}>
             {adjustment.field} changed from {adjustment.requested} to {adjustment.applied}. {adjustment.reason}

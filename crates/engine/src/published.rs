@@ -180,7 +180,7 @@ pub(crate) fn installs_of(engine: &Arc<crate::execution::Engine>, run: &str) -> 
     (!run.is_empty()).then(|| {
         Box::new(move |install: Option<(&str, &str)>| {
             if let Err(error) = engine.observe_install(&run, install) {
-                tracing::warn!("run {run}: the install it waits on was not shown: {error}");
+                crate::private_io::failed(&engine, &run, "the install it waits on was not shown", &error);
             }
         }) as Installs
     })
@@ -371,7 +371,7 @@ pub(crate) struct Publisher {
     machine: Arc<Machine>,
     store: Arc<Store>,
     /// One maker per source: a second asker waits, then finds it held (runs 5393/5394).
-    making: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    making: crate::one_per::OnePer<String>,
     /// The run preparing each native generation identity, which a second run waits for.
     building: Mutex<HashMap<String, String>>,
     /// The held names being read again at their Hub (`resolve`), keyed per scope so distinct
@@ -454,7 +454,7 @@ impl Publisher {
         Arc::new(Self {
             store: machine.store().clone(),
             machine,
-            making: Mutex::new(HashMap::new()),
+            making: Default::default(),
             building: Mutex::new(HashMap::new()),
             refreshing: Arc::default(),
         })
@@ -490,7 +490,7 @@ impl Publisher {
             waiting: (!run.is_empty()).then(|| {
                 Box::new(move |reason| {
                     if let Err(error) = engine.waiting(&run, reason) {
-                        tracing::warn!("run {run}: its waiting reason was not shown: {error}");
+                        crate::private_io::failed(&engine, &run, "its waiting reason was not shown", &error);
                     }
                 }) as Box<dyn Fn(Option<String>) + Send + Sync>
             }),
@@ -633,16 +633,7 @@ impl Publisher {
         let mut sorted = profiles.to_vec();
         sorted.sort();
         let key = json!([source, sorted, trained_on]).to_string();
-        let gate = self.making.lock().unwrap().entry(key.clone()).or_default().clone();
-        let made = {
-            let _one = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            make_source(&self.store, (source, written), profiles, trained_on, providers, stop, progress)
-        };
-        let mut making = self.making.lock().unwrap();
-        if Arc::strong_count(&gate) == 2 {
-            making.remove(&key);
-        }
-        made
+        self.making.at(&key, || make_source(&self.store, (source, written), profiles, trained_on, providers, stop, progress))
     }
 
     /// `named` from its Hub into the store, its ref recording the pull: its tree and header (now: a
@@ -1303,7 +1294,7 @@ impl Publisher {
                 Err(error) => {
                     tracing::warn!(
                         package = %request.package,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "treating unreadable cached installation as cache miss"
                     );
                     return Ok(None);
@@ -1357,7 +1348,7 @@ impl Publisher {
                 tracing::warn!(
                     package = %request.package,
                     preparation = %id,
-                    %error,
+                    error = crate::private_io::kind(&error),
                     "treating unreadable cached preparation as cache miss"
                 );
                 return Ok(None);
@@ -1371,7 +1362,7 @@ impl Publisher {
                 tracing::warn!(
                     package = %request.package,
                     preparation = %id,
-                    %error,
+                    error = crate::private_io::kind(&error),
                     "treating unreadable cached model plan as cache miss"
                 );
                 return Ok(None);
@@ -1428,7 +1419,7 @@ impl Publisher {
                 Err(error) => {
                     tracing::warn!(
                         package = %request.package,
-                        %error,
+                        error = crate::private_io::kind(&error),
                         "treating unreadable cached installation as cache miss"
                     );
                     None

@@ -3807,7 +3807,7 @@ export class CanvasStore {
           ? versionIn(source.asset, file.number)
           : source.asset?.prefixes?.find((held) => !held.failure && held.main?.sha256 === file.sha256)
         : undefined
-      if (version?.main && version.main.sha256 === file.sha256) addPhotos(this, rec.id, [`${file.from}.${version.number}`])
+      if (source && version?.main && version.main.sha256 === file.sha256) addPhotos(this, rec.id, [`${source.localName}.${version.number}`])
       else this.note("Choose a saved photo.")
       return true
     }

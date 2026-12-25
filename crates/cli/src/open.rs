@@ -54,7 +54,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     if project.is_none() {
         output::say(ctx, OUTSIDE);
     }
-    match window::open(&url).await {
+    match window::open(&ctx.home, &url).await {
         Ok(browser) => open_record(&url, Some(&browser)).print(ctx),
         Err(why) => {
             // Never a normal window: the point is that nothing of the project lands in the browser's history or cache.
@@ -74,8 +74,8 @@ fn open_record(url: &str, browser: Option<&str>) -> output::Record {
 }
 
 /// Opens `url` in a private window of the user's browser, returning the browser name on success.
-pub(crate) async fn open_browser(url: &str) -> Result<String, String> {
-    window::open(url).await
+pub(crate) async fn open_browser(ctx: &Context, url: &str) -> Result<String, String> {
+    window::open(&ctx.home, url).await
 }
 
 /// Direct URL to a project on this Calcifer (`/p/<code>`).

@@ -298,7 +298,7 @@ impl Plan {
     /// The plan a journaled preparation binds.
     pub(crate) fn of(preparation: &Preparation) -> io::Result<Self> {
         let mut plan: Plan =
-            serde_json::from_slice(&preparation.document).map_err(io::Error::other)?;
+            executor_api::read_json(&preparation.document).map_err(io::Error::other)?;
         if plan.id != preparation.id || plan.installation != preparation.installation {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1642,7 +1642,6 @@ impl Pool {
         fs::create_dir_all(root)?;
         let notes = MemoryLog::at(store.root().join("logs"));
         platform::process::raise_fd_limit();
-        crate::process::keep_cores();
         let envelope = config.envelope();
         let incarnation = crate::uuid::simple();
         crate::launch_identity::remove_stale_jit(root, &incarnation);
@@ -4771,11 +4770,13 @@ impl Pool {
                     let width = grant.width();
                     let pool_run = Arc::clone(&pool);
                     let calls_run = calls_cb.clone();
+                    let runs = calls_cb.as_ref().and_then(|calls| calls.runs());
                     let run_id_claim = run_id.clone();
                     let mut grant_slot = Some(grant);
                     let claimed = crate::sealed_vault::within_optional_scope(scope.clone(), || {
                         let g = grant_slot.take().unwrap();
                         let res = engine_cb.dispatch_managed(&run_id_claim, width, move |engine, id| {
+                            let _runs = runs; // as in `dispatch_cpu`
                             let plan = match plan.degree != width {
                                 true => plan.at(width)?,
                                 false => plan,
@@ -4875,6 +4876,8 @@ impl Pool {
         mut plan: Plan,
         calls: Option<Arc<crate::calls::Calls>>,
     ) -> io::Result<bool> {
+        // A run that goes on past the machine's stop holds what writes its outcome (`Engine::ended`).
+        let runs = calls.as_ref().and_then(|calls| calls.runs());
         if plan.slots.is_empty() {
             if let Some((wasm_path, wasm_sha256)) = held
                 .record
@@ -4887,6 +4890,7 @@ impl Pool {
                 let wasm_sha256 = wasm_sha256.to_owned();
                 let pool = Arc::clone(self);
                 return engine.dispatch_managed(&record.id, 0, move |engine, id| {
+                    let _runs = runs;
                     let result = crate::wasm_exec::execute_in_process(
                         &pool,
                         &engine,
@@ -4909,6 +4913,7 @@ impl Pool {
         plan.bind_native_executor(held.record.native_executor.as_ref())?;
         let pool = Arc::clone(self);
         engine.dispatch_managed(&record.id, 0, move |engine, id| {
+            let _runs = runs;
             let result = pool.execute_standalone_worker(&engine, &id, held, plan, None, calls.as_ref());
             let result = result.and_then(|post| post.map_or(Ok(()), |post| post.finish(&engine, &id)));
             let settled = result.as_ref().map_or_else(|error| settle(&pool, &engine, &id, error), |()| Ok(()));
@@ -7196,14 +7201,15 @@ impl Pool {
         let said: Vec<serde_json::Value> = unreported
             .extract_if(.., |(device, _)| lane.contains(device))
             .map(|(_, fault)| {
-                serde_json::json!({
-                    "field": "gpu",
-                    "kind": "warn",
-                    "requested": "",
-                    "applied": "",
-                    "reason": fault,
-                    "source": "driver",
-                })
+                executor_api::Adjustment {
+                    field: "gpu".into(),
+                    kind: executor_api::AdjustmentKind::Warn,
+                    requested: String::new(),
+                    applied: String::new(),
+                    reason: fault,
+                    source: "driver".into(),
+                }
+                .into()
             })
             .collect();
         match &mut post.reply.adjustments {
@@ -7395,9 +7401,6 @@ fn with_end(
     #[cfg(not(unix))]
     let oom = false;
     let crash = signal.and_then(|signal| crashed(signal, stderr));
-    if crash.is_some() {
-        crate::process::kept_core(&ended.status);
-    }
     let why = match (oom, &crash, daemon_fault) {
         (true, _, _) => host_out_of_memory(),
         (false, Some(crash), Some(cause)) => format!("{crash} (shared daemon fault: {cause})"),
@@ -10426,6 +10429,9 @@ mod option_b_pool_tests {
         }
     }
 
+    #[cfg(unix)]
+    use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
+
     /// A service with one GPU, whose worker answers whatever it's asked once `answers` is free, and whose journal gives up on a lock at once.
     #[cfg(unix)]
     struct OneGpu {
@@ -10465,7 +10471,7 @@ mod option_b_pool_tests {
         fn asks(&self, id: &str, generation: &str) -> String {
             let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: generation.into(), gpus: 1, degree: 1, ..Default::default() };
             let engine = &self.service.engine;
-            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{}", tensorfs::sha256::hex_digest(id.as_bytes())), invocation, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
             engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap().id
         }
         /// The monitor read the GPU: what is free there, and what other programs hold if the driver tells.
@@ -10479,6 +10485,23 @@ mod option_b_pool_tests {
                 assert!(Instant::now() < until, "{:?} {:?} {:?}", now.state, now.waiting, now.failure);
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+        }
+        /// A plain project, open on this machine.
+        fn project(&self, name: &str) -> LocalPrivateStorage {
+            let view = self.dir.path().join(name);
+            fs::create_dir(&view).unwrap();
+            let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: platform::durable::canonical(&view).unwrap(), ordinary: true };
+            let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "a".repeat(64) };
+            fs::write(view.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+            assert!(crate::private_io::register(&storage, &marker.token, "u").unwrap());
+            storage
+        }
+        /// A run of a project. Its record takes several pages, so writing its end needs new ones.
+        fn asks_in(&self, storage: &LocalPrivateStorage, id: &str) -> io::Result<String> {
+            let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: Self::GENERATION.into(), gpus: 1, degree: 1, local_private: Some(storage.clone()), lane: "l".repeat(60_000), ..Default::default() };
+            let engine = &self.service.engine;
+            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation, objects: &[], spec: b"{}" }], false)?.remove(0)?.0;
+            Ok(engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None)?.id)
         }
         /// Another program's connection to the journal.
         fn journal(&self) -> rusqlite::Connection {
@@ -10834,21 +10857,12 @@ mod option_b_pool_tests {
     #[cfg(unix)]
     #[test]
     fn a_run_whose_project_is_full_holds_up_no_other() {
-        use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
         let machine = OneGpu::new();
-        let view = machine.dir.path().join("project");
-        fs::create_dir(&view).unwrap();
-        let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: platform::durable::canonical(&view).unwrap(), ordinary: true };
-        let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "a".repeat(64) };
-        fs::write(view.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
-        assert!(crate::private_io::register(&storage, &marker.token, "u").unwrap());
+        let storage = machine.project("project");
         let engine = &machine.service.engine;
         let answers = machine.answers.clone();
         let answer = answers.lock().unwrap();
-        // Its record takes several pages, so writing its end needs new ones.
-        let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, local_private: Some(storage.clone()), lane: "l".repeat(60_000), ..Default::default() };
-        let run = engine.accept_runs("u", vec![crate::journal::Accepting { id: "private", digest: "sha256:private", invocation, objects: &[], spec: b"{}" }], false).unwrap().remove(0).unwrap().0;
-        let run = engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap().id;
+        let run = machine.asks_in(&storage, "private").unwrap();
         machine.comes_to(&run, State::Running);
         let records = crate::private_io::records(&storage).unwrap();
         records.full(true);
@@ -10865,25 +10879,9 @@ mod option_b_pool_tests {
     }
 
     #[cfg(unix)]
-    fn private_project(machine: &OneGpu) -> api::machine::LocalPrivateStorage {
-        use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
-        let view = machine.dir.path().join("project");
-        fs::create_dir(&view).unwrap();
-        let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: platform::durable::canonical(&view).unwrap(), ordinary: true };
-        let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "a".repeat(64) };
-        fs::write(view.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
-        assert!(crate::private_io::register(&storage, &marker.token, "u").unwrap());
-        storage
-    }
-
-    /// A run of a project, on the GPU until `answers` is free.
-    #[cfg(unix)]
-    fn private_run(machine: &OneGpu) -> (api::machine::LocalPrivateStorage, String) {
-        let storage = private_project(machine);
-        let engine = &machine.service.engine;
-        let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, local_private: Some(storage.clone()), ..Default::default() };
-        let run = engine.accept_runs("u", vec![crate::journal::Accepting { id: "private", digest: "sha256:private", invocation, objects: &[], spec: b"{}" }], false).unwrap().remove(0).unwrap().0;
-        let run = engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap().id;
+    fn private_run(machine: &OneGpu) -> (LocalPrivateStorage, String) {
+        let storage = machine.project("project");
+        let run = machine.asks_in(&storage, "private").unwrap();
         machine.comes_to(&run, State::Running);
         (storage, run)
     }
@@ -10891,7 +10889,8 @@ mod option_b_pool_tests {
     #[cfg(unix)]
     fn texts(machine: &OneGpu, run: &str) -> Vec<String> {
         let logs = machine.service.engine.logs(run).unwrap();
-        logs.iter().map(|line| serde_json::from_slice::<serde_json::Value>(&line.product).unwrap()["text"].as_str().unwrap_or_default().to_owned()).collect()
+        // The phases of its executor are lines too, without a text, and come when they come.
+        logs.iter().filter_map(|line| Some(serde_json::from_slice::<serde_json::Value>(&line.product).unwrap()["text"].as_str()?.to_owned())).collect()
     }
 
     /// cl-1564: what can't be written of one run is no other's failure, and is written once it can be.
@@ -10940,8 +10939,7 @@ mod option_b_pool_tests {
         }
         records.full(false);
         let said = texts(&machine, &run);
-        assert_eq!(said.len(), 513);
-        assert!(said[512].contains("were dropped"), "{}", said[512]);
+        assert!(said.last().unwrap().contains("were dropped"), "{said:?}");
         let lines: Vec<usize> = said.iter().filter_map(|line| line.parse().ok()).collect();
         assert!(lines.len() > 500 && lines.iter().copied().eq(0..lines.len()), "{lines:?}");
     }
@@ -10953,7 +10951,7 @@ mod option_b_pool_tests {
         let machine = OneGpu::new();
         machine.service.hold_while(|| true);
         let engine = &machine.service.engine;
-        let storage = private_project(&machine);
+        let storage = machine.project("project");
         let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, local_private: Some(storage.clone()), ..Default::default() };
         let accept = |id: &str| engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: "sha256:private", invocation: invocation.clone(), objects: &[], spec: b"{}" }], false);
         let run = accept("private").unwrap().remove(0).unwrap().0;
@@ -10970,20 +10968,61 @@ mod option_b_pool_tests {
         assert!(kept() > before);
     }
 
-    /// cl-1564: a call of a run is recorded though another program holds the journal as it's asked for.
+    /// cl-1564, cl-1518: a call of a run is recorded though another program holds the journal, or its project's records, as it's asked for.
     #[cfg(unix)]
     #[test]
     fn a_call_is_recorded_though_the_journal_is_held() {
         let machine = OneGpu::new();
         machine.service.hold_while(|| true);
         let engine = &machine.service.engine;
-        let run = machine.asks("run", OneGpu::GENERATION);
-        let other = machine.journal();
-        other.execute_batch("BEGIN IMMEDIATE").unwrap();
-        engine.append_call(&run, "child", b"{}").unwrap().unwrap();
-        engine.flush_journal();
-        other.execute_batch("ROLLBACK").unwrap();
-        assert_eq!(engine.calls(&run).unwrap().len(), 1);
+        let project = machine.project("project");
+        let (run, private) = (machine.asks("run", OneGpu::GENERATION), machine.asks_in(&project, "private").unwrap());
+        // As where the project couldn't be kept from other programs.
+        crate::private_io::let_go(&project.project_id);
+        let records = rusqlite::Connection::open(project.view_root.join(".vault-machine/objects.sqlite3")).unwrap();
+        for (run, other) in [(run, machine.journal()), (private, records)] {
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            engine.append_call(&run, "child", b"{}").unwrap().unwrap();
+            engine.flush_journal();
+            other.execute_batch("ROLLBACK").unwrap();
+            // Engine's own emptying of a WAL refuses a write for a moment too.
+            let recorded = || engine.calls(&run).unwrap().len() == 1;
+            assert!((0..100).any(|_| recorded() || { std::thread::sleep(std::time::Duration::from_millis(10)); false }));
+        }
+    }
+
+    /// cl-1518: the scheduler's own thread ends a run that it refuses, and waits there for no other run's outcome, whose maker may be waiting
+    /// for the scheduler.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_run_waits_for_no_other_runs_outcome() {
+        let machine = OneGpu::new();
+        let service = &machine.service;
+        let origin = crate::origin::Machine::new(crate::storage::open(&machine.dir.path().join("models")).unwrap(), None).unwrap();
+        let runs = Arc::new(crate::runs::Runs {
+            objects: Arc::new(crate::objects::Objects::new(service.engine.clone())), publisher: crate::published::Publisher::new(origin), service: service.clone(),
+            own_hub: None, contexts: Default::default(), projection: Default::default(), wasm_memo: Default::default(), need_fetches: Default::default(),
+        });
+        let makes = Arc::downgrade(&runs);
+        service.engine.on_settled(Box::new(move |record| if let Some(runs) = makes.upgrade() { runs.settled(record) }));
+        let answer = machine.answers.lock().unwrap();
+        let running = machine.asks("running", OneGpu::GENERATION);
+        machine.comes_to(&running, State::Running);
+        let refused = machine.asks("refused", OneGpu::GENERATION);
+        let job = loop {
+            if let Some(job) = service.job(&service.engine.run_key(&refused)) { break job }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        runs.projection.at(&service.engine.run_key(&running), || {
+            let pool = service.pool().unwrap();
+            pool.scheduler().plan_failed(job, "no live GPU can serve width 1");
+            let (answers, answered) = std::sync::mpsc::channel();
+            std::thread::spawn(move || answers.send(pool.scheduler().release_constructions_outcome(1, &[], "test")));
+            assert!(answered.recv_timeout(std::time::Duration::from_secs(20)).is_ok(), "the scheduler waits for another run's outcome");
+        });
+        machine.comes_to(&refused, State::Failed);
+        assert!(service.engine.public_terminal(&refused).unwrap().is_some());
+        drop(answer);
     }
 
     /// cl-1564: a run's end waits for what the run was told before it, also when there's room for the end alone.
@@ -11057,6 +11096,53 @@ mod option_b_pool_tests {
             engine.with_journal(|journal| journal.full(false)).unwrap();
             assert_eq!(bound.join().unwrap().unwrap().state, State::Completed);
         });
+    }
+
+    /// cl-1518: other programs read a project's records at any time, and write to them only while it has no unfinished run. So none comes
+    /// between a run and its records, and one that writes as a run is sent holds up no other project's.
+    #[cfg(unix)]
+    #[test]
+    fn no_other_program_writes_to_a_project_with_an_unfinished_run() {
+        let machine = OneGpu::new();
+        let (one, two) = (machine.project("one"), machine.project("two"));
+        crate::private_io::records(&one).unwrap();
+        let other = || {
+            let other = rusqlite::Connection::open(one.view_root.join(".vault-machine/objects.sqlite3")).unwrap();
+            other.busy_timeout(std::time::Duration::ZERO).unwrap();
+            other
+        };
+        let (reader, writer) = (other(), other());
+        reader.execute_batch("BEGIN").unwrap();
+        reader.query_row("SELECT COUNT(*) FROM payloads", [], |row| row.get::<_, i64>(0)).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let refused = crate::objects::Refused::from(machine.asks_in(&one, "late").unwrap_err());
+        assert_eq!(refused.code, "file_held");
+        assert!(refused.message.contains("objects.sqlite3 is open in another program"), "{}", refused.message);
+        let run = machine.asks_in(&two, "two").unwrap();
+        machine.comes_to(&run, State::Completed);
+        writer.execute_batch("ROLLBACK").unwrap();
+
+        let writes = || writer.execute_batch("BEGIN IMMEDIATE; COMMIT");
+        let engine = &machine.service.engine;
+        let answers = machine.answers.clone();
+        let answer = answers.lock().unwrap();
+        let running = machine.asks_in(&one, "late").unwrap();
+        machine.comes_to(&running, State::Running);
+        writes().unwrap_err();
+        let (waits, stopped) = (machine.asks_in(&one, "waits").unwrap(), machine.asks_in(&one, "stopped").unwrap());
+        assert_eq!(engine.cancel(&stopped, "u").unwrap().state, State::Canceled);
+        engine.cancel(&running, "u").unwrap();
+        writes().unwrap_err();
+        drop(answer);
+        machine.comes_to(&waits, State::Completed);
+        assert!(engine.get(&running).unwrap().state.terminal());
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        while writes().is_err() {
+            assert!(Instant::now() < until, "its last run ended, and it's still held");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let run = machine.asks_in(&one, "after").unwrap();
+        machine.comes_to(&run, State::Completed);
     }
 
     /// cl-1474: a run on a CPU executor that lives on ends without waiting for that process to exit.

@@ -325,7 +325,29 @@ pub(crate) fn resume(runs: &Arc<crate::runs::Runs>) -> std::io::Result<()> {
     resume_scope(runs, None)
 }
 
-pub(crate) fn resume_private(runs: &Arc<Runs>, project: &str) -> std::io::Result<()> {
+/// Opens `project` here for `actor`, and its interrupted runs go on. Refused as `file_held` while another program writes to its
+/// records and it has such runs (`private_io::admit`).
+pub(crate) fn open_private(runs: &Arc<Runs>, project: &v1::LocalPrivateStorage, token: &str, actor: &str) -> Result<(), Error> {
+    let engine = &runs.service.engine;
+    let fresh = crate::private_io::admit(engine, project, token, actor)
+        .map_err(|error| match crate::project_objects::held_open(&error) {
+            true => crate::objects::Refused::from(error).into(),
+            false => Error::forbidden("private_storage_proof", "the private workspace is locked or its proof is invalid"),
+        })?;
+    if !fresh {
+        return Ok(());
+    }
+    let resumed = crate::private_io::within(Some(project.clone()), || {
+        engine.reconcile()?;
+        if let Some(pool) = runs.service.pool() {
+            let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(engine, crate::sealed_vault::current_scope().as_deref());
+        }
+        resume_private(runs, &project.project_id)
+    });
+    resumed.map_err(|_| Error::conflict("private_storage_recovery", "private execution recovery requires the unlocked project"))
+}
+
+fn resume_private(runs: &Arc<Runs>, project: &str) -> std::io::Result<()> {
     runs.service.engine.interrupt_preparations(project)?;
     runs.service.engine.mark_reconcile_needed();
     resume_scope(runs, Some(project))
@@ -334,7 +356,7 @@ pub(crate) fn resume_private(runs: &Arc<Runs>, project: &str) -> std::io::Result
 fn resume_scope(runs: &Arc<Runs>, project: Option<&str>) -> std::io::Result<()> {
     for (run, actor, kept) in runs.service.engine.interrupted_for(project)? {
         let spec = serde_json::from_slice::<Kept>(&kept)
-            .map_err(|e| refused("preparation_interrupted", format!("its kept spec is unreadable: {e}")));
+            .map_err(|e| refused("preparation_interrupted", format!("its kept spec is unreadable: {}", executor_api::misread(&e))));
         if spec.as_ref().is_ok_and(|kept| kept.access) {
             runs.service.engine.park(&run)?;
             tracing::info!(run = %runs.service.engine.caller_id(&run), number = %run, "kept across the restart, needs_access: its sender sends its access again");
@@ -407,8 +429,8 @@ impl Runs {
         let private = self.service.engine.private_storage(&run);
         let (mut spec, private) = match (spec, private) {
             (Ok(spec), Ok(private)) => (spec, private),
-            (Err(error), _) => return tracing::warn!(run = %run, "its item isn't planned again: {}", error.message),
-            (_, Err(error)) => return tracing::warn!(run = %run, "its item isn't planned again: {error}"),
+            (Err(error), _) => return crate::private_io::warning(&self.service.engine, &run, format_args!("its item isn't planned again: {}", error.message)),
+            (_, Err(error)) => return crate::private_io::failed(&self.service.engine, &run, "its item isn't planned again", &error),
         };
         spec.local_private.clone_from(&private);
         let this = self.clone();
@@ -420,7 +442,7 @@ impl Runs {
             let _serving = capability.map(|capability| capability.serves(&run, &this.service.engine));
             let stoppable = this.service.engine.stoppable(&run);
             if let Err(refused) = this.prepare(&signer, &run, spec, &stoppable) {
-                tracing::warn!(run = %run, "its item wasn't planned again: {}", refused.message);
+                crate::private_io::warning(&this.service.engine, &run, format_args!("its item wasn't planned again: {}", refused.message));
             }
         })));
         if let Err(error) = started {
@@ -480,33 +502,181 @@ impl Runs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{journal::{Accepting, Invocation, State}, runs::read::lease_tests::test_runs_and_pool};
+    use crate::{journal::{Accepting, Invocation, Outcome, State}, runs::read::lease_tests::test_runs_and_pool};
     use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
+
+    fn project(dir: &std::path::Path, name: &str) -> LocalPrivateStorage {
+        let view = dir.join(name);
+        std::fs::create_dir(&view).unwrap();
+        let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: platform::durable::canonical(&view).unwrap(), ordinary: true };
+        let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "a".repeat(64) };
+        std::fs::write(view.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        storage
+    }
+    fn accept(runs: &Runs, id: &str, parent: &str, project: Option<&LocalPrivateStorage>) -> String {
+        let invocation = Invocation { parent: parent.into(), local_private: project.cloned(), ..Default::default() };
+        // A child keeps no spec.
+        let spec: &[u8] = if parent.is_empty() { b"{}" } else { b"" };
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let run = Accepting { id, digest: &digest, invocation, objects: &[], spec };
+        runs.service.engine.accept_runs("actor", vec![run], true).unwrap().remove(0).unwrap().0.id
+    }
+
+    /// An engine ends with unfinished runs of two projects. Another program writes to the records of one as the next engine is asked for
+    /// something of it: that project opens, and its run goes on, once that is over, and the other at once (cl-1518).
+    #[test]
+    fn a_project_with_an_unfinished_run_opens_once_no_other_program_writes_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, other) = (project(dir.path(), "one"), project(dir.path(), "other"));
+        let token = "a".repeat(64);
+        let (runs, pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        let ids = [&one, &other].map(|project| {
+            open_private(&runs, project, &token, "actor").unwrap();
+            accept(&runs, "interrupted", "", Some(project))
+        });
+        drop((runs, pool));
+        for project in [&one, &other] {
+            crate::private_io::close(project, "actor").unwrap();
+        }
+
+        let writer = rusqlite::Connection::open(one.view_root.join(".vault-machine/objects.sqlite3")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        let state = |id: &str| runs.service.engine.get(id).unwrap().state;
+        // Each of those that ask at the same time is told which file it is, none that the project is open.
+        for _ in 0..20 {
+            let asked = std::sync::Barrier::new(4);
+            let ask = || { asked.wait(); open_private(&runs, &one, &token, "actor").map_err(|error| error.code.to_string()) };
+            let answers = std::thread::scope(|threads| [(); 4].map(|()| threads.spawn(&ask)).map(|asking| asking.join().unwrap()));
+            assert!(answers.iter().all(|answer| answer.as_ref().is_err_and(|code| *code == "file_held")), "{answers:?}");
+        }
+        open_private(&runs, &other, &token, "actor").unwrap();
+        // Taken up, it ends: nothing it was sent with says what to run.
+        assert_eq!(state(&ids[1]), State::Failed);
+        writer.execute_batch("ROLLBACK").unwrap();
+        open_private(&runs, &one, &token, "actor").unwrap();
+        assert_eq!(state(&ids[0]), State::Failed);
+    }
+
+    /// Each way a run of a project can end: no other program writes there before the run's outcome is written (cl-1518).
+    #[test]
+    fn a_runs_outcome_is_written_before_another_program_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = project(dir.path(), "one");
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        open_private(&runs, &one, &"a".repeat(64), "actor").unwrap();
+        let other = Arc::new(std::sync::Mutex::new(rusqlite::Connection::open(one.view_root.join(".vault-machine/objects.sqlite3")).unwrap()));
+        other.lock().unwrap().busy_timeout(std::time::Duration::ZERO).unwrap();
+        let writes = move || other.lock().unwrap().execute_batch("BEGIN IMMEDIATE; COMMIT").is_ok();
+        let engine = &runs.service.engine;
+        let failed = || Outcome::Failed(crate::journal::Failure::machine("failed", "it ended"));
+        // A second run, which ends as the first one's outcome is written.
+        let second = Arc::new(std::sync::Mutex::new(None::<String>));
+        engine.on_settled(Box::new({
+            let (runs, writes, second) = (Arc::downgrade(&runs), writes.clone(), second.clone());
+            move |record| {
+                let runs = runs.upgrade().unwrap();
+                assert!(!writes(), "run {} ended, and its outcome isn't written", record.id);
+                let ends = second.lock().unwrap().take();
+                if let Some(id) = ends {
+                    runs.service.engine.end_preparation(&id, failed()).unwrap();
+                    assert!(!writes(), "another run's outcome was written, not that of {}", record.id);
+                }
+                runs.settled(record);
+            }
+        }));
+        let running = |id: &str| {
+            let run = engine.get(&accept(&runs, id, "", Some(&one))).unwrap();
+            engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap();
+            assert!(engine.with_journal(|journal| journal.claim(&run.id, 1)).unwrap());
+            run.id
+        };
+        let ends: [(&str, &dyn Fn() -> String); 9] = [
+            ("finished", &|| engine.finish(&running("finished"), failed()).unwrap().id),
+            ("left by its executor", &|| { let run = running("left"); engine.reconcile().unwrap(); engine.cancel(&run, "actor").unwrap().id }),
+            ("not prepared", &|| engine.end_preparation(&accept(&runs, "unprepared", "", Some(&one)), failed()).unwrap().id),
+            ("not started", &|| engine.fail_unstarted(&accept(&runs, "unstarted", "", Some(&one)), "gpu_lost", "it's gone").unwrap().id),
+            ("stopped before it's sent again", &|| {
+                let run = running("again");
+                engine.with_journal(|journal| journal.cancel_observed(&run, "actor", None)).unwrap();
+                assert!(!engine.redeliver(&run).unwrap());
+                run
+            }),
+            ("stopped as a worker has no memory for it", &|| {
+                let run = running("too large");
+                engine.with_journal(|journal| journal.cancel_observed(&run, "actor", None)).unwrap();
+                engine.wait_for_vram(&run, 1).unwrap();
+                run
+            }),
+            ("answered from a memo", &|| {
+                let run = engine.get(&accept(&runs, "memo", "", Some(&one))).unwrap();
+                let answer = crate::journal::ResultRecord { value: serde_json::json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
+                engine.bind_prepared(&run.id, run.invocation, "", Default::default(), Some(answer)).unwrap().id
+            }),
+            ("canceled", &|| engine.cancel(&accept(&runs, "canceled", "", Some(&one)), "actor").unwrap().id),
+            ("canceled before it came", &|| engine.cancel_run("actor", "never came").unwrap().id),
+        ];
+        for (how, end) in ends {
+            let end = || crate::private_io::within(Some(one.clone()), || { let id = end(); (engine.public_terminal(&id).unwrap().is_some(), writes()) });
+            assert_eq!(end(), (true, true), "{how}: its outcome is written, and then others may write");
+        }
+        *second.lock().unwrap() = Some(accept(&runs, "second", "", Some(&one)));
+        engine.cancel(&accept(&runs, "first", "", Some(&one)), "actor").unwrap();
+        assert!(second.lock().unwrap().is_none() && writes());
+
+        // A thread of its own writes a run's lines, and has written them by then.
+        let run = running("says something last");
+        engine.append_log(&run, "info", "the last line").unwrap();
+        engine.finish(&run, failed()).unwrap();
+        let other = rusqlite::Connection::open(one.view_root.join(".vault-machine/objects.sqlite3")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let lines = crate::private_io::within(Some(one.clone()), || engine.logs(&run)).unwrap();
+        assert!(lines.iter().any(|line| String::from_utf8_lossy(&line.product).contains("the last line")));
+    }
+
+    /// An engine is killed between a run's end and its outcome, and then another program writes to the project: the run's reader is told
+    /// which file is open, and reads the outcome once that is over (cl-1518).
+    #[tokio::test]
+    async fn an_outcome_waits_for_a_program_that_writes_to_its_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = project(dir.path(), "one");
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        open_private(&runs, &one, &"a".repeat(64), "actor").unwrap();
+        let run = accept(&runs, "run", "", Some(&one));
+        runs.service.engine.end_preparation(&run, Outcome::Failed(crate::journal::Failure::machine("failed", "it ended"))).unwrap();
+        let other = rusqlite::Connection::open(one.view_root.join(".vault-machine/objects.sqlite3")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let last = || async {
+            let actor = VerifiedActor { public_key: [7; 32], owner: true, owns_machine: true };
+            let follow = crate::api::machine_runs::follow(runs.clone(), actor, "run".into(), 0, None);
+            let mut events = crate::private_io::request_optional(Some(one.clone()), follow).await.unwrap();
+            let mut last = None;
+            while let Some(event) = events.recv().await {
+                last = Some(event.unwrap().event);
+            }
+            last.unwrap()
+        };
+        let v1::Event::State(state) = last().await else { panic!("its outcome was written beside another program's write") };
+        let reason = state.reason.unwrap();
+        assert_eq!((state.state.as_str(), reason.code.as_str()), ("failed", "file_held"));
+        assert!(reason.message.contains("objects.sqlite3 is open in another program"), "{}", reason.message);
+        other.execute_batch("ROLLBACK").unwrap();
+        assert!(matches!(last().await, v1::Event::Outcome(_)));
+    }
 
     /// An engine is killed as child runs prepare, in no project and in two. A project's records can't be read until it opens, which
     /// is after the next engine starts, and a record may be unreadable for good.
     #[test]
     fn child_runs_a_restart_interrupted_end_when_they_can_be_read() {
         let dir = tempfile::tempdir().unwrap();
-        let project = |name: &str| {
-            let view = dir.path().join(name);
-            std::fs::create_dir(&view).unwrap();
-            let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: platform::durable::canonical(&view).unwrap(), ordinary: true };
-            let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "a".repeat(64) };
-            std::fs::write(view.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
-            storage
-        };
         let open = |project: &LocalPrivateStorage| assert!(crate::private_io::register(project, &"a".repeat(64), "actor").unwrap());
-        let accept = |runs: &Runs, id: &str, parent: &str, project: Option<&LocalPrivateStorage>| {
-            let invocation = Invocation { parent: parent.into(), local_private: project.cloned(), ..Default::default() };
-            // A child keeps no spec.
-            let spec: &[u8] = if parent.is_empty() { b"{}" } else { b"" };
-            let run = Accepting { id, digest: "sha256:a", invocation, objects: &[], spec };
-            runs.service.engine.accept_runs("actor", vec![run], true).unwrap().remove(0).unwrap().0.id
-        };
         let state = |runs: &Runs, id: &str| runs.service.engine.get(id).unwrap().state;
 
-        let (one, other) = (project("one"), project("other"));
+        let (one, other) = (project(dir.path(), "one"), project(dir.path(), "other"));
         open(&one);
         open(&other);
         let (runs, pool) = test_runs_and_pool(dir.path());

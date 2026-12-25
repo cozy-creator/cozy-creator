@@ -21,6 +21,7 @@ base64.workspace = true
 bytes.workspace = true
 platform = { workspace = true, features = ["fetch", "allocator", "sqlite"] }
 api = { workspace = true, features = ["hub", "tools", "update"] }
+executor-api.workspace = true
 needs.workspace = true
 strassen-media.workspace = true
 futures-util = { workspace = true, features = ["alloc"] }

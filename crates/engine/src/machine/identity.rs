@@ -1,7 +1,7 @@
 //! The machine lifetime: its boot id and TLS leaf, persisted with the root so a restarted
 //! service is the same machine.
 use platform::{
-    lock::{Kind, LockFile},
+    lock::LockFile,
     process::{Birth, State},
 };
 use super::grant::Layout;
@@ -31,7 +31,7 @@ static ROOT: std::sync::Mutex<Option<fs::File>> = std::sync::Mutex::new(None);
 pub(crate) fn hold(layout: &Layout, stuck: &[super::stuck::Stuck]) -> io::Result<()> {
     fs::create_dir_all(&layout.state)?;
     let lock = LockFile::new(layout.state.join("agent.lock"));
-    let held = match lock.try_lock(Kind::Exclusive)? {
+    let held = match lock.claim()? {
         Some(held) => held,
         None => match waited(&lock, layout, stuck)? {
             Some(held) => held,
@@ -95,7 +95,7 @@ fn waited(lock: &LockFile, layout: &Layout, stuck: &[super::stuck::Stuck]) -> io
             }
         }
     }
-    if let Some(held) = lock.try_lock(Kind::Exclusive)? {
+    if let Some(held) = lock.claim()? {
         return Ok(Some(held));
     }
     let by = match &holder {

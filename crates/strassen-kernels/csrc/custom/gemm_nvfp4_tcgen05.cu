@@ -117,6 +117,7 @@ inline CUresult encode_tiled(
 #include <cstring>
 
 #include "kernel_attrs.cuh"
+#include "launch_product.cuh"
 
 #if defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
 
@@ -497,11 +498,11 @@ struct Sm100Nvfp4Gemm {
             static_cast<int>(sizeof(typename CollectiveEpilogue::SharedStorage))>,
         cutlass::gemm::KernelTmaWarpSpecialized1SmNvf4Sm100>::CollectiveOp;
 
-    using Kernel = cutlass::gemm::kernel::GemmUniversal<
+    using Kernel = strassen::Product<cutlass::gemm::kernel::GemmUniversal<
         cute::Shape<int, int, int, int>,
         CollectiveMainloop,
         CollectiveEpilogue,
-        void>;
+        void>>;
     using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
     using Sm1xxBlkScaledConfig = typename Kernel::CollectiveMainloop::Sm1xxBlkScaledConfig;
 
@@ -698,20 +699,7 @@ struct Sm100Nvfp4Gemm {
             return cudaErrorInvalidConfiguration;
         }
 
-        cudaLaunchAttribute attributes[2];
-        attributes[0].id = cudaLaunchAttributeClusterDimension;
-        attributes[0].val.clusterDim = {
-            unsigned(size<0>(ClusterShape{})), unsigned(size<1>(ClusterShape{})), 1};
-        attributes[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attributes[1].val.programmaticStreamSerializationAllowed = 1;
-        cudaLaunchConfig_t config{
-            Kernel::get_grid_shape(params),
-            Kernel::get_block_shape(),
-            size_t(Kernel::SharedStorageSize),
-            stream,
-            attributes,
-            2};
-        return cudaLaunchKernelEx(&config, cutlass::device_kernel<Kernel>, params);
+        return strassen::launch_product<Kernel>(params, stream);
 #endif
     }
 };

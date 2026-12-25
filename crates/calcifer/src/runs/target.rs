@@ -383,16 +383,15 @@ pub(crate) fn only_function(interface: &Interface) -> Option<&str> {
 
 /// A published target for a run `on` its machine (none: what this computer knows, for a read that
 /// runs nothing): for `x/y`, root package x's function y when the Hub holds root package x, else
-/// account x's package y (one read when it is the root's; an older Hub answers the root's absent). A
+/// account x's package y (one read when it is the root's; an older Hub answers the root's absent). If
+/// x is a package of Cozy's own, only that one. A
 /// machine holding account x's package y and not root package x asks the Hub nothing.
 pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<&On>, wake: bool) -> Result<Resolved, Error> {
-    let Published { package, function, release, mut owned } = Published::parse(text.trim())?;
-    // A removed model's name stays its own: `sdxl/image` is refused, also when account sdxl's package `image` is meant.
-    if let Some(refused) = super::removed_model(display_package(text.trim())) {
-        if function.as_deref() != Some(api::interface::RECIPES) {
-            return Err(refused);
-        }
-        owned = None;
+    let Published { package, function, release, owned } = Published::parse(text.trim())?;
+    if function.as_deref() != Some(api::interface::RECIPES)
+        && let Some(refused) = super::removed_model(display_package(text.trim()))
+    {
+        return Err(refused);
     }
     // Prefer locally installed `.wasm` packages under `~/.cozy/packages/<sha256>/` (works 100% offline).
     let local_wasm = api
@@ -420,10 +419,7 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
             });
         }
     }
-    let builtin = api::builtins::find(&package);
-    if let Some(builtin) = builtin
-        && (owned.is_none() || function.as_deref().is_none_or(|named| builtin.spec.entrypoint(named).is_some()))
-    {
+    if let Some(builtin) = api::builtins::find(&package) {
         return Ok(Resolved::builtin(builtin, function, release));
     }
     let held = match on {
@@ -435,23 +431,18 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
         let Found { card, from, moved, cozy } = release_of(api, hub, owned, None, held.as_ref()).await?;
         return Ok(Resolved::Release { package: owned.clone(), function: None, card, release, from, moved, cozy, wasm: None });
     }
-    // `a/b` where the built-in a has no function b: account a's package b, else a refusal that lists a's functions.
-    let root = match builtin {
-        Some(_) => Err(Error::not_found("package_not_found", String::new())),
-        None => crate::stages::stage("release card", release_of(api, hub, &package, release.as_deref(), held.as_ref())).await,
-    };
+    let root = crate::stages::stage("release card", release_of(api, hub, &package, release.as_deref(), held.as_ref())).await;
     let (package, function, Found { card, from, moved, cozy }) = match (root, owned) {
         (Ok(found), _) => (package, function, found),
         (Err(e), Some(owned)) if matches!(e.kind, Kind::NotFound | Kind::Usage) => {
-            match (release_of(api, hub, &owned, release.as_deref(), held.as_ref()).await, builtin) {
-                (Ok(found), _) => (owned, None, found),
-                (Err(e), Some(builtin)) if !e.transient() => return Ok(Resolved::builtin(builtin, function, release)),
-                (Err(e), _) if e.kind == Kind::NotFound => {
+            match release_of(api, hub, &owned, release.as_deref(), held.as_ref()).await {
+                Ok(found) => (owned, None, found),
+                Err(e) if e.kind == Kind::NotFound => {
                     let first = display_package(&package);
                     return Err(Error::new(Kind::NotFound, "package_not_found", format!("The Hub has no package {first} or {owned}."))
                         .next(format!("cozy package ls {first}")));
                 }
-                (Err(e), _) => return Err(e),
+                Err(e) => return Err(e),
             }
         }
         (Err(e), _) => return Err(e),
@@ -693,9 +684,10 @@ impl Releases {
         }
     }
 
-    /// Yanked, un-yanked or published here: the next run reads it, not one read later.
+    /// Yanked, un-yanked, published or deleted here: the next run reads it, not one read later.
     pub(crate) fn forget(&self, hub: &str, package: &str) {
-        let key = (canonical(hub), package.to_owned());
+        // As runs and the Hub spell it: a manifest may have it in capitals.
+        let key = (canonical(hub), package.to_ascii_lowercase());
         self.entries.lock().expect("releases lock").remove(&key);
     }
 }
@@ -988,7 +980,7 @@ mod releases_tests {
         // What was forgotten while it was read isn't put back.
         aged(RECENT);
         api.releases.kept(&api, &hub, "acme/tool").await.unwrap();
-        api.releases.forget(&hub, "acme/tool");
+        api.releases.forget(&hub, "Acme/Tool");
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(api.releases.entries.lock().unwrap().is_empty());
         assert_eq!(release_of(&api, &hub, "acme/tool", Some("9.9.9"), None).await.unwrap().card.release, "9.9.9");

@@ -5171,12 +5171,7 @@ impl Walk {
                 card: card_digest,
             }));
         }
-        Ok(v1::Source::Release(v1::Release {
-            package: renderer.package.clone(),
-            release: renderer.release.clone(),
-            digest: self.pinned(hub, renderer)?,
-            card: String::new(),
-        }))
+        Ok(v1::Source::Release(v1::Release::of(&renderer.package, &renderer.release, &self.pinned(hub, renderer)?)))
     }
 
     /// What has landed, measured: a cut and a function read those sizes, and a film is judged by its frames.
@@ -5537,7 +5532,7 @@ impl Walk {
         let Wanted { machine, hub, with, kind, made, ask, asset } = wanted;
         let package = self.host.package(hub, with, &self.folder().dir, std::slice::from_ref(machine), key, None).await?;
         let Some(renderer) = package.first_making(kind) else { return Ok(None) };
-        let source = v1::Source::Release(v1::Release { package: renderer.package.clone(), release: renderer.release.clone(), digest: self.pinned(hub, &renderer)?, ..Default::default() });
+        let source = v1::Source::Release(v1::Release::of(&renderer.package, &renderer.release, &self.pinned(hub, &renderer)?));
         let asking = Asking::asked(self.folder(), ask);
         let request = asking.as_ref().and_then(|asking| asking.request(asset, &package, &renderer.function));
         let mut spec = predicted(&renderer, made, request, self.project.draft_seed(asset), source)?;
@@ -7691,13 +7686,15 @@ impl Walk {
     /// no version, with its reason, and is never run again this walk. What it listed, if its files are on their way.
     fn land(&self, key: &str, run: &Run) -> Result<Option<Coming>, Error> {
         let folder = self.folder();
-        let Some(pending) = folder.walk_now()?.pending.remove(key) else { return Ok(None) };
+        let Some(mut pending) = folder.walk_now()?.pending.remove(key) else { return Ok(None) };
         let name = pending.asset.clone();
         // Nothing lands under a name that's gone: a later asset of that name would inherit it.
         if self.gone(&name) {
             self.deleted(pending.job_of(key), &name);
             return Ok(None);
         }
+        // As its run names it: a built-in in the version its machine ran (cl-1615).
+        pending.version.tool.iter_mut().for_each(|tool| tool.clone_from(&run.target));
         // A chat's answer that ends partway stays as far as it got, so the chat can go on from it: stopped, or failed with its reason beside it.
         let partway = pending.version.turn.as_ref().and(pending.words.as_deref()).zip(run.result.as_ref()).and_then(|(field, result)| api::calcifer::tool::text_in(result, field));
         let stopped = run.status == RunStatus::Canceled && partway.is_some();
@@ -8501,7 +8498,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
         Some(v1::Source::Release(release)) => {
             // Read as a quote reads it: nothing started, moved or updated on the first of `set` (cl-1115).
             let first = set.first().cloned().unwrap_or_else(|| On::Machine("local".into()));
-            let read = Host::new(api).read_published(&hub, &format!("{}@{}", release.package, release.release), &first).await.ok();
+            let read = Host::new(api).read_published(&hub, &release.name(), &first).await.ok();
             // What its request waits for, by its function's needs rules on its payload (cl-1103).
             let models = match &read {
                 Some(read) => fit::checkpoints(api, &hub, read, function, &made, Some(&payload)).await,
@@ -8510,7 +8507,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
             let gpu = read.as_ref().and_then(|read| api::interface::Interface::parse(read.document()).ok()).is_some_and(|interface| {
                 interface.callables.iter().find(|callable| callable.name == function).is_some_and(|callable| interface.needs_gpu(callable))
             });
-            (read, format!("{}/{function}@{}", release.package, release.release), models, gpu)
+            (read, release.function(function), models, gpu)
         }
         _ => (None, row.target.clone(), vec![], false),
     };
