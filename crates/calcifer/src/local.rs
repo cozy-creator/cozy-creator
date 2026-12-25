@@ -771,6 +771,7 @@ mod tests {
             agreed: None,
             stays: vec![],
             placed: false,
+            prompt: Default::default(),
             on: api::calcifer::On::Machine("local".into()),
             hub: String::new(),
             kind: api::calcifer::Kind::Call,

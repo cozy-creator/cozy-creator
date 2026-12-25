@@ -83,6 +83,8 @@ impl RunProgressSink for NoopProgressSink {
 pub struct RecordingProgressSink {
     pub stages: Vec<String>,
     pub progress_events: Vec<(usize, usize, Option<f64>)>,
+    /// Those of `progress_events` a run can pause after.
+    pub steps: Vec<(usize, usize)>,
     pub previews: Vec<PreviewFrame>,
     pub text_deltas: Vec<(String, u32, String)>,
 }
@@ -94,6 +96,11 @@ impl RunProgressSink for RecordingProgressSink {
 
     fn on_progress(&mut self, step: usize, total: usize, sigma: Option<f64>) {
         self.progress_events.push((step, total, sigma));
+    }
+
+    fn on_step(&mut self, step: usize, total: usize) {
+        self.steps.push((step, total));
+        self.on_progress(step, total, None);
     }
 
     fn on_preview(&mut self, frame: PreviewFrame) {

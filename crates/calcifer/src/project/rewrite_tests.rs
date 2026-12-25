@@ -40,6 +40,7 @@ fn rewritten(project: &Project) {
 
 /// A render of `shot` sends its prompt word for word, its mention bound, when its file or the render says to skip the rewrite, whatever
 /// rewrite is saved. Else it sends the saved one, or asks the rewriter first, also when one is posted that doesn't say what it was written from.
+/// Its run keeps the words as written, and whether they were to be rewritten.
 #[test]
 fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
     deep(async {
@@ -56,6 +57,7 @@ fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
             let root = tempfile::tempdir().unwrap();
             let (api, project, sha) = stage(root.path()).await;
             let said = format!("{rewriter} {posted:?} {saved} {ask}");
+            let chosen = if ask["no_enhance"] == true { "off" } else { rewriter };
             applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": rewriter})).await;
             if let Some(fields) = posted {
                 let body = Bytes::from(json!({"fields": fields}).to_string());
@@ -73,6 +75,9 @@ fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
                 assert_eq!(payload["prompt"]["text"], json!(words), "{said}");
                 assert_eq!(payload["prompt"]["references"][0]["key"], json!("Performer"), "{said}: {payload}");
                 assert_eq!(payload["prompt"]["references"][0]["file"], json!(sha), "{said}: {payload}");
+                let run = api.projects.store(&api, &project.id).await.unwrap().run_by_number(1).unwrap().unwrap();
+                let typed = if words == WORDS { json!({"rewriter": chosen}) } else { json!({"typed": {"prompt": WORDS}, "rewriter": chosen}) };
+                assert_eq!(json!(api.calcifer.prompt(&run.id).unwrap().asked), typed, "{said}");
             } else {
                 assert!(target.contains("prompt-enhancer/enhance"), "{said}: {target}");
                 assert!(!payload.to_string().contains(REWRITTEN), "{said}: {payload}");

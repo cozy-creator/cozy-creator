@@ -3,6 +3,8 @@
 //! is on disk before a durable journal commit names it. A routine commit (`Engine::with_journal_coalesced`) flushes neither: a
 //! power loss may keep its row and lose its payload, which then reads as not found.
 use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -77,16 +79,142 @@ pub(crate) fn read(context: &str, value: &[u8], required: bool) -> io::Result<Ve
     if !required && !value.starts_with(PREFIX) {
         return Ok(value.to_vec());
     }
-    let reference = named(context, value)?;
-    crate::project_objects::on(&reference.storage, |project| payload(project, &reference))?
-        .ok_or_else(lost)
+    newest(context, value).and_then(|(body, named)| named.then_some(body).ok_or_else(lost))
+}
+
+/// What a read of the machine journal has got from projects' folders so far, by the payloads' names, and what it lacks.
+#[derive(Default)]
+struct Reading {
+    got: HashMap<String, io::Result<(Vec<u8>, bool)>>,
+    lacks: Vec<(Reference, String)>,
+}
+thread_local! {
+    static READING: RefCell<Option<Reading>> = const { RefCell::new(None) };
+    static FOR_ALL: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Debug)]
+struct Lacks;
+impl std::fmt::Display for Lacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this needs the project's folder, which isn't asked here")
+    }
+}
+impl std::error::Error for Lacks {}
+/// Whether `error` only says that a payload isn't here yet (`reading`), or that this thread asks no folder (`for_all`).
+pub(crate) fn lacks(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|error| error.is::<Lacks>())
+}
+
+/// Whether this thread may wait for a project's folder now, which may never answer: not while it has the journal's readers'
+/// connection, and not while it works for everybody.
+pub(crate) fn may_ask() -> io::Result<()> {
+    if !FOR_ALL.get() && READING.with_borrow(Option::is_none) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    panic!("a project's folder is asked by a thread that others wait for");
+    #[cfg(not(test))]
+    Err(io::Error::new(io::ErrorKind::WouldBlock, Lacks))
+}
+
+/// `work` for everybody, such as Status: what it would need a project's folder for is left out.
+pub(crate) fn for_all<T>(work: impl FnOnce() -> T) -> T {
+    struct Outer(bool);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            FOR_ALL.set(self.0);
+        }
+    }
+    let _outer = Outer(FOR_ALL.replace(true));
+    work()
+}
+
+/// What was read of each row, unless one lacks something: then the first pass has asked for all that they lack (`reading`).
+pub(crate) fn all<T>(rows: impl Iterator<Item = io::Result<T>>) -> io::Result<Vec<T>> {
+    let (mut read, mut lacking) = (vec![], None);
+    for row in rows {
+        match row {
+            Err(error) if lacks(&error) => lacking = Some(error),
+            row => read.push(row?),
+        }
+    }
+    lacking.map_or(Ok(read), Err)
+}
+
+/// `read`, which has the journal's readers' connection. The payloads it lacks are fetched once it has let go of it, and then it
+/// reads again: a folder that doesn't answer holds up this reader alone.
+pub(crate) fn reading<T>(read: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    struct Outer(Option<Reading>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            READING.set(self.0.take());
+        }
+    }
+    let mut got = HashMap::new();
+    loop {
+        let outer = Outer(READING.replace(Some(Reading { got, lacks: vec![] })));
+        let done = read();
+        let now = READING.take().unwrap_or_default();
+        drop(outer);
+        if now.lacks.is_empty() {
+            return done;
+        }
+        got = now.got;
+        for (reference, context) in now.lacks {
+            let found = fetch(&context, &reference);
+            got.insert(reference.file, found);
+        }
+    }
 }
 
 /// The payload `value` names, or, when a power loss took it, the newest kept under the same context; whether it is the one named.
 pub(crate) fn newest(context: &str, value: &[u8]) -> io::Result<(Vec<u8>, bool)> {
     let reference = named(context, value)?;
+    if let Some((body, named)) = crate::private_io::unfinished(&reference.storage, context, &reference.file)? {
+        return Ok((body.to_vec(), named));
+    }
+    let lacks = || Err(io::Error::new(io::ErrorKind::WouldBlock, Lacks));
+    if FOR_ALL.get() {
+        return lacks();
+    }
+    let got = READING.with_borrow(|reading| {
+        reading.as_ref().map(|reading| reading.got.get(&reference.file).map(|got| got.as_ref().map(Clone::clone).map_err(crate::journal::again)))
+    });
+    match got {
+        None => fetch(context, &reference),
+        Some(Some(got)) => got,
+        Some(None) => {
+            READING.with_borrow_mut(|reading| reading.as_mut().map(|reading| reading.lacks.push((reference, context.to_owned()))));
+            lacks()
+        }
+    }
+}
+
+/// Reads the unfinished runs' records of a project as it opens, in the thread that opens it: from then on `newest` has them. Answers
+/// how each was sent.
+pub(crate) fn keep_unfinished(runs: Vec<(String, Vec<u8>)>) -> Vec<crate::journal::SubmissionContext> {
+    let mut sent = vec![];
+    for (context, value) in runs {
+        // One that can't be read is that run's own trouble, as it is without this.
+        let Ok(reference) = named(&context, &value) else { continue };
+        let Ok((body, named)) = fetch(&context, &reference) else { continue };
+        sent.extend(serde_json::from_slice::<crate::journal::Execution>(&body).ok().and_then(|run| run.submission));
+        crate::private_io::keep_unfinished(&reference.storage, &context, &reference.file, (body.into(), named));
+    }
+    sent
+}
+
+/// `body`, just written as `value`, is an unfinished run's record.
+pub(crate) fn wrote_unfinished(context: &str, value: &[u8], body: &[u8]) {
+    if let Ok(reference) = named(context, value) {
+        crate::private_io::keep_unfinished(&reference.storage, context, &reference.file, (body.into(), true));
+    }
+}
+
+fn fetch(context: &str, reference: &Reference) -> io::Result<(Vec<u8>, bool)> {
     crate::project_objects::on(&reference.storage, |project| {
-        if let Some(body) = payload(project, &reference)? {
+        if let Some(body) = payload(project, reference)? {
             return Ok((body, true));
         }
         project

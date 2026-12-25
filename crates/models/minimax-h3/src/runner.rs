@@ -2146,7 +2146,7 @@ async fn denoise_h3_ref2va_with_kv_cache<'r>(
         drop((cur, adaln_dev, norm_out_dev));
 
         if report_steps {
-            req.progress(s_idx + 1, num_steps, "denoising");
+            req.sampled(s_idx + 1, num_steps, "denoising", resumable);
         }
         if resumable
             && matches!(
@@ -3646,7 +3646,8 @@ mod tests {
     }
 
     fn build_tiny_dit_host(cfg: &MinimaxH3Config) -> HostAuthorSession {
-        let engine = Engine::cpu(SmArch::Sm120);
+        // A 24 GB card's memory: with a CPU engine's usual 6 GiB the loop with the cache isn't taken.
+        let engine = Engine::cpu_with_vram_budget(SmArch::Sm120, 24 << 30);
         let store = Arc::new(CheckpointWeightStore::new());
         let h = cfg.hidden_size as usize;
         let t_dim = cfg.text_dim as usize;
@@ -3864,9 +3865,9 @@ mod tests {
             let nw = fold.then_some(norm_weights.as_slice());
             let mut env = harness.env().with_work_dir(&work_dir_path);
             let arg = (&cfg, plan_ref, &schedule, text_b, adaln_ref, &attn_policy, &outliers, nw, opt);
-            host.run_request_with(&mut env, 1, &arg, |r, (c, p, s, tb, ad, ap, ol, nw_opt, co)| {
+            let out = host.run_request_with(&mut env, 1, &arg, |r, (c, p, s, tb, ad, ap, ol, nw_opt, co)| {
                 Box::pin(async move {
-                    let out = denoise_h3_ref2va_on_request(
+                    let out = denoise_h3_ref2va_resumable_on_request(
                         r,
                         c,
                         p,
@@ -3878,13 +3879,19 @@ mod tests {
                         ol,
                         *nw_opt,
                         co,
-                        false,
+                        true,
+                        0,
+                        true,
                     )
                     .await?;
-                    Ok(out.expect("rank 0 output"))
+                    let H3DenoiseOutcome::Completed(out) = out else { panic!("rank 0 output") };
+                    Ok(out)
                 })
             })
-            .unwrap()
+            .unwrap();
+            // With the cache or without, the scheduler hears of each step a run can pause after.
+            assert_eq!(std::mem::take(&mut harness.sink.steps), [(1, 2), (2, 2)]);
+            out
         };
 
         let max_diff = |a: &[f32], b: &[f32]| -> f32 {
@@ -4007,7 +4014,7 @@ mod tests {
             );
             let reuse_vs_base_err = max_diff(&baseline.target_video_f32, &tier0_bf16.target_video_f32);
             assert!(
-                reuse_vs_base_err < 5e-2,
+                reuse_vs_base_err > 0.0 && reuse_vs_base_err < 5e-2,
                 "fold={fold}: step-1 KV reuse drifted excessively from full baseline ({reuse_vs_base_err})"
             );
         }

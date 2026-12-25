@@ -196,9 +196,8 @@ pub(crate) struct Job {
     pub(crate) observer: Option<Observer>,
     /// Its run's stop: a cancel ends its downloads and installs.
     pub(crate) stop: Option<Stop>,
-    /// Its run as its caller names it, and how that run is told what it waits for
-    /// (`Engine::waiting`).
-    pub(crate) caller: String,
+    /// Its run, and how that run is told what it waits for (`Engine::waiting`).
+    pub(crate) caller: crate::execution::RunName,
     pub(crate) waiting: Option<Box<dyn Fn(Option<String>) + Send + Sync>>,
     /// How far its run's own readers read run `id` (a caller's id): what it waits behind names no other project's run (cl-1217).
     pub(crate) reads: Option<Reads>,
@@ -209,9 +208,6 @@ pub(crate) struct Job {
     pub(crate) within: Mutex<Option<crate::activity::Waiting>>,
     /// Its run's place in this machine's install and download lines (`origin::priority`).
     pub(crate) order: u64,
-    /// While it builds an environment as a caller's guess: what a run's install cancels to take the install line from it
-    /// (`line::Turn::outranked`).
-    pub(crate) yields: Mutex<Option<Stop>>,
     /// The checkpoints its resolutions landed, open until its preparation's plan holds them (`Prepared::held`).
     pub(crate) held: Mutex<Vec<tensorfs::store::Checkpoint>>,
 }
@@ -219,23 +215,6 @@ impl Job {
     /// What ends its waits: its run's stop, or `machine`'s for what is read ahead of a call, which has none.
     fn ends<'a>(&'a self, machine: &'a Machine) -> &'a Stop {
         self.stop.as_ref().unwrap_or(machine.ended())
-    }
-
-    /// What ends a step of its build: its run's stop, or a run's install taking the line from a guess (`yields`), as one, with the
-    /// wakes that tell it while they're held.
-    pub(crate) fn stops(&self) -> Option<(Stop, Vec<crate::stop::OnCancel>)> {
-        let Some(outranked) = self.yields.lock().unwrap().clone() else { return self.stop.clone().map(|stop| (stop, vec![])) };
-        let either = Stop::default();
-        let wakes: Vec<crate::stop::OnCancel> = (self.stop.iter().chain([&outranked]))
-            .map(|stop| {
-                let either = either.clone();
-                stop.on_cancel(move || either.cancel())
-            })
-            .collect();
-        if self.stop.as_ref().is_some_and(Stop::is_cancelled) || outranked.is_cancelled() {
-            either.cancel();
-        }
-        Some((either, wakes))
     }
 
     fn set(&self, stage: String, moved: u64, total: u64) {
@@ -250,14 +229,14 @@ impl Job {
     /// Its stages move the machine's `kind` of `subject` for its run until what this answers drops. One another job moves keeps
     /// that job's stage until this one's moves it.
     pub(crate) fn within(&self, kind: crate::activity::Kind, subject: &str) -> Within<'_> {
-        let wait = crate::activity::wait(kind, subject, &self.caller);
+        let wait = crate::activity::wait(kind, subject, self.caller.sent_as());
         wait.joins(&self.stage.lock().unwrap());
         Within(self, self.within.lock().unwrap().replace(wait))
     }
     /// Its run waits on the machine's install of `package`, which another job builds, until what this answers drops (cl-1218): it is
     /// one of the jobs that install lists, once however many wait, and its run says it waits on it, with no stage of its own.
     pub(crate) fn awaits(&self, package: &str) -> Awaited<'_> {
-        let wait = crate::activity::wait(crate::activity::Kind::Install, package, &self.caller);
+        let wait = crate::activity::wait(crate::activity::Kind::Install, package, self.caller.sent_as());
         if let Some(tell) = &self.installs {
             tell(Some((wait.shown(), package)));
         }
@@ -485,7 +464,7 @@ impl Publisher {
             observer: observe,
             stop: stop.cloned(),
             order: request.order,
-            caller: service.engine.caller_id(&run),
+            caller: service.engine.run_name(&run),
             installs: installs_of(&service.engine, &run),
             waiting: (!run.is_empty()).then(|| {
                 Box::new(move |reason| {
@@ -526,7 +505,7 @@ impl Publisher {
                 format!("{path} names a source and a catalog checkpoint"),
             ));
         }
-        let import = crate::activity::Import::new(&choice.source, &job.caller);
+        let import = crate::activity::Import::new(&choice.source, job.caller.sent_as());
         let made = self.make(ModelSource::Named(&choice.source), choice, providers, true, job.ends(&self.machine), &|stage, moved, total| {
             import.moved(stage, moved, total);
             job.set(format!("{stage} for {path}"), moved, total)
@@ -901,7 +880,7 @@ impl Publisher {
                         if waited.recv_timeout(SAY_AHEAD) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                             return;
                         }
-                        if let Some(ahead) = crate::activity::ahead_of(&job.caller, |id| job.reads(id)) {
+                        if let Some(ahead) = crate::activity::ahead_of(job.caller.sent_as(), |id| job.reads(id)) {
                             job.waiting(Some(format!("waiting for {ahead}, then {said}")));
                             let _ = waited.recv();
                             job.waiting(None);
@@ -1867,9 +1846,6 @@ impl Publisher {
         let lock = File::create(locks.join(format!("{identity}.lock"))).map_err(io_failure)?;
         if lock.try_lock().is_err() {
             let holder = self.building.lock().unwrap().get(identity).cloned();
-            let _raised = holder
-                .as_deref()
-                .and_then(|holder| crate::line::INSTALLS.raise(holder, job.order));
             job.waiting(Some(match crate::others::Others::of(holder.as_deref(), |id| job.reads(id)).said("and") {
                 Some(run) => format!("waiting for {run} to prepare {package} {release}"),
                 None => format!("waiting for another render to prepare {package} {release}"),
@@ -1877,7 +1853,7 @@ impl Publisher {
             let _awaited = job.awaits(package);
             lock.lock().map_err(io_failure)?;
         }
-        self.building.lock().unwrap().insert(identity.into(), job.caller.clone());
+        self.building.lock().unwrap().insert(identity.into(), job.caller.sent_as().to_owned());
         let _building = Building(&self.building, identity.into());
         publish_native_generation(generations, identity, package, release, interface, source_digest, native)
     }
@@ -2014,7 +1990,7 @@ impl Publisher {
             return Ok(None);
         }
         let gpu = service.pool().ok_or(("capability_unavailable", "This machine is not configured to run models.".to_string()))?;
-        let job = Job { observer: observe, stop: stop.cloned(), order: request.order, caller: service.engine.caller_id(&request.run), ..Default::default() };
+        let job = Job { observer: observe, stop: stop.cloned(), order: request.order, caller: service.engine.run_name(&request.run), ..Default::default() };
         let Granted { grants, unbound, choices, .. } = self.grants(service, &gpu, installation, request, &job)?;
         let native_executor = installation_native_executor(service, installation);
         let multi_gpu_group = plan_supports_multi_gpu_group(
@@ -2135,15 +2111,15 @@ impl Publisher {
             // One Hub call (xs-210): a grant resolves it and lists its tree and header, unless its answer is held.
             let granted_remote = Mutex::new(None);
             let ask = |named: &Named, hardware: &Hardware| self.granted(source, named, hardware, true, job.stop.as_ref(), &granted_remote);
-            let named = self.resolve_by(service, source, named, &hardware, job.order, crate::ahead::hidden(&job.caller), &ask)?;
+            let named = self.resolve_by(service, source, named, &hardware, job.order, crate::ahead::hidden(job.caller.sent_as()), &ask)?;
             let granted_remote = granted_remote.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if crate::ahead::hidden(&job.caller) {
-                tracing::info!("{}: {path}: the Hub granted its reads in {} ms, resolved {} in {} ms", job.caller, granted.as_millis(), named.model, (began.elapsed() - granted).as_millis());
+            if crate::ahead::hidden(job.caller.sent_as()) {
+                tracing::info!("run {}: {path}: the Hub granted its reads in {} ms, resolved {} in {} ms", job.caller, granted.as_millis(), named.model, (began.elapsed() - granted).as_millis());
             }
             let warnings = named.reasons.iter().map(|why| format!("{}: {why}", named.model)).collect();
             if let Some(free) = free_vram {
                 let why = named.reasons.join("; ");
-                tracing::info!("{}: {path}: {} runs in {} with {:.1} GB free. {why}", job.caller, named.model, named.lane, free as f64 / 1e9);
+                tracing::info!("run {}: {path}: {} runs in {} with {:.1} GB free. {why}", job.caller, named.model, named.lane, free as f64 / 1e9);
             }
             let grant = ModelGrant {
                 package: installation.package.clone(),
@@ -2168,8 +2144,8 @@ impl Publisher {
             if let Some((named, granted)) = named {
                 let began = std::time::Instant::now();
                 self.structure(request.hub("a Hub model")?, &named, granted, job)?;
-                if crate::ahead::hidden(&job.caller) {
-                    tracing::info!("{}: {}: its structure landed in {} ms", job.caller, grant.slot, began.elapsed().as_millis());
+                if crate::ahead::hidden(job.caller.sent_as()) {
+                    tracing::info!("run {}: {}: its structure landed in {} ms", job.caller, grant.slot, began.elapsed().as_millis());
                 }
             }
             let (_, read) = storage::structure(&self.store, &grant.manifest)
@@ -2187,7 +2163,7 @@ impl Publisher {
             }
             if let Some(choice) = find_slot_choice(slot, &choices, |c| !c.adapters.is_empty()) {
                 // An adapter resolves for the run's hardware: `--lane` is the main model's.
-                let resolve = |source: &hub::Source, named| self.resolve(service, source, named, &hardware, job.order, crate::ahead::hidden(&job.caller));
+                let resolve = |source: &hub::Source, named| self.resolve(service, source, named, &hardware, job.order, crate::ahead::hidden(job.caller.sent_as()));
                 // It adapts a component this call runs (`components=`; none declared: any).
                 let runs = find_slot_choice(slot, &choices, |c| !c.components.is_empty())
                     .map(|c| c.components.clone())
@@ -3440,7 +3416,7 @@ fn apply_adapters(
             named.header()?.id()
         } else {
             // A provider-source LoRA (civitai://, hf://) is made here, normalized at ingest.
-            let import = crate::activity::Import::new(&adapter.source, &job.caller);
+            let import = crate::activity::Import::new(&adapter.source, job.caller.sent_as());
             let asked = stored::ModelChoice { profiles: adapter.profiles.clone(), ..Default::default() };
             let made = publisher.make(ModelSource::Named(&adapter.source), &asked, providers, false, job.ends(&publisher.machine), &|stage, moved, total| {
                 import.moved(stage, moved, total);
