@@ -119,9 +119,8 @@ fn read(
     (unsafe { attribute(&mut value, attr, device) } == 0).then_some(value != 0)
 }
 
-/// Probe cuDNN 9 presence and version (`cudnnGetVersion()`) without initializing CUDA,
-/// checking `search_dirs` (Cozy sidecar directories) first, then the OS loader and standard
-/// system library directories. Returns `Some((major, minor, patch))` for cuDNN >= 9.0.0.
+/// The version (`cudnnGetVersion()`) of the first cuDNN 9 in `search_dirs`, Cozy's own folders, without initializing CUDA.
+/// Returns `Some((major, minor, patch))` for cuDNN >= 9.0.0.
 pub fn probe_cudnn_version(search_dirs: &[&std::path::Path]) -> Option<(usize, usize, usize)> {
     type GetVersion = unsafe extern "C" fn() -> usize;
     #[cfg(windows)]
@@ -129,48 +128,23 @@ pub fn probe_cudnn_version(search_dirs: &[&std::path::Path]) -> Option<(usize, u
     #[cfg(not(windows))]
     let lib_name = "libcudnn.so.9";
 
-    let mut candidates: Vec<std::path::PathBuf> =
-        search_dirs.iter().map(|d| d.join(lib_name)).collect();
-    candidates.push(std::path::PathBuf::from(lib_name));
-    #[cfg(windows)]
-    if let Some(cuda) = std::env::var_os("CUDA_PATH")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-    {
-        candidates.push(cuda.join("bin").join("x64").join(lib_name));
-        candidates.push(cuda.join("bin").join(lib_name));
-    }
-    #[cfg(not(windows))]
-    for dir in [
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib/aarch64-linux-gnu",
-        "/usr/local/cuda/lib64",
-    ] {
-        candidates.push(std::path::Path::new(dir).join(lib_name));
-    }
-
-    for path in &candidates {
+    for path in search_dirs.iter().map(|dir| dir.join(lib_name)) {
         let lib = {
             #[cfg(windows)]
             {
-                if path.is_absolute() {
-                    // SAFETY: Read-only probe of cuDNN 9 DLL with sibling DLL resolution.
-                    unsafe {
-                        libloading::os::windows::Library::load_with_flags(
-                            path,
-                            libloading::os::windows::LOAD_WITH_ALTERED_SEARCH_PATH,
-                        )
-                        .map(Library::from)
-                    }
-                } else {
-                    // SAFETY: Read-only probe of cuDNN 9 DLL by bare name.
-                    unsafe { Library::new(path) }
+                // SAFETY: Read-only probe of cuDNN 9 DLL with sibling DLL resolution.
+                unsafe {
+                    libloading::os::windows::Library::load_with_flags(
+                        &path,
+                        libloading::os::windows::LOAD_WITH_ALTERED_SEARCH_PATH,
+                    )
+                    .map(Library::from)
                 }
             }
             #[cfg(not(windows))]
             {
                 // SAFETY: Read-only probe of cuDNN 9 shared library for `cudnnGetVersion()`.
-                unsafe { Library::new(path) }
+                unsafe { Library::new(&path) }
             }
         };
         let Ok(lib) = lib else {
