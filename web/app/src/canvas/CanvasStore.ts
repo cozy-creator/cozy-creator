@@ -3397,15 +3397,14 @@ export class CanvasStore {
     }
   }
 
-  /** Stops chat `name` working on the project from its answer `turn`, and whatever it has asked its model since. */
+  /** Stops a chat working on the project from its answer `turn`, and whatever it has asked its model since. */
   async stopWork(turn: string) {
+    const project = this.projectId
     this.outbox.giveUp(CANCELED, turn)
-    if (!this.projectId) return
-    try {
-      await this.client.cancelTakes(this.projectId, [turn])
-    } catch (error) {
-      this.note("Couldn't stop it", error)
-    }
+    if (!project) return
+    // After what's being sent, or a yes on its way would go on past this.
+    await new Promise<unknown>((done, refused) => this.outbox.add({ atOnce: true, send: (once) => this.client.cancelTakes(project, [turn], once), done, refused }))
+      .catch((error) => this.note("Couldn't stop it", error))
   }
 
   /** The question `take` asked wasn't sent, as a file isn't there: it's back where it was written, before what was written since. */

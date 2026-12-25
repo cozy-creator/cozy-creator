@@ -55,7 +55,7 @@ const main = { output: "image", field: "image", path: "files/a.png", sha256: "aa
 const hero = { name: "hero", standing: "current", kind: "image", noun: "version", versions: 1, last_number: 1, prefixes: [{ number: 1, prefix: "aa", main }], version: 1, approved: 1, pinned: true, status: "", fields: { node_kind: "image" }, etag: "of hero", ...main }
 
 describe("While a dropped file is on its way to Calcifer", () => {
-  let id, sent, drafts, uploads, refusal, called, machines, answered, outbox, store, placer, assets
+  let id, sent, drafts, uploads, refusal, called, machines, answered, worked, outbox, store, placer, assets
   const read = (list) => {
     const began = nextProjectOrder()
     store.applyState({ id, assets: (assets = list), entities: [], began, wholeBegan: began, heads: [`h${began}`] })
@@ -70,6 +70,7 @@ describe("While a dropped file is on its way to Calcifer", () => {
     called = (name) => name
     machines = ["m"]
     answered = Promise.resolve()
+    worked = undefined
     const etags = new Map()
     const held = new Map(list.map(({ name, fields }) => [name, fields]))
     const client = {
@@ -93,7 +94,7 @@ describe("While a dropped file is on its way to Calcifer", () => {
       },
       newAsset: async (_, __, { name, fields }) => (sent.push(`new ${name}: ${fields.prompt ?? ""}`), { name, etag: `e${++made}` }),
       render: async (_, names, __, ___, { question, pickup }) => (sent.push(`render ${names}${question === undefined ? "" : `: ${question}`}${pickup ? ` from ${pickup.take}` : ""}`), {}),
-      chatWork: async (_, name, { say, answer }) => (sent.push(`${name}: ${say} ${answer}`), []),
+      chatWork: async (_, name, { say, answer }) => (await worked?.promise, sent.push(`${name}: ${say} ${answer}`), []),
       refuseWork: async (_, name, { answer }) => (sent.push(`${name}: refuse ${answer}`), []),
       cancelRun: async ({ run }) => (sent.push(`cancel run ${run}`), {}),
       cancelTakes: async (_, takes) => (sent.push(`cancel ${takes}`), {}),
@@ -335,6 +336,19 @@ describe("While a dropped file is on its way to Calcifer", () => {
       await store.sayToChat("talk", { say: "refuse", answer: "a2", call: "c2" })
       await landed()
       assert.deepEqual(sent, ["cancel a1", "talk: refuse a2", "import ref"])
+    })
+
+    it("and Stop goes after a yes that's on its way already", async () => {
+      open({ ...card("talk", ""), kind: "text", tool: chat.id, fields: { prompt: "", node_kind: "text" } })
+      worked = Promise.withResolvers()
+      const yes = store.sayToChat("talk", { say: "agree", answer: "a1", asked: asks, on: [] })
+      await settled()
+      const stopped = store.stopWork("a1")
+      await settled()
+      assert.deepEqual(sent, [])
+      worked.resolve()
+      await Promise.all([yes, stopped])
+      assert.deepEqual(sent, ["talk: agree a1", "cancel a1"])
     })
   })
 
