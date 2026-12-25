@@ -551,7 +551,7 @@ pub fn build_ph3_image_packed_layout_with_compressed_refs(
     target_latent_h: u32,
     target_latent_w: u32,
 ) -> Result<PH3ImagePackedLayout> {
-    let core = crate::image_h3::build_h3_packed_image_layout_with_compressed_refs(
+    let core = build_h3_packed_image_layout_with_compressed_refs(
         "p-h3-image",
         text_tags,
         H3_AUDIO_TAG,
