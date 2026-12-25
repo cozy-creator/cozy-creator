@@ -2451,9 +2451,11 @@ impl ExecutorSession {
     }
 
     fn on_load(&mut self, load: executor_api::Load) -> Frame {
+        tracing::info!("STAGE load begin");
         let construction = load.construction.clone();
         let store_leases = load.store_leases.clone();
         let frame = self.on_load_inner(load);
+        tracing::info!("STAGE load end");
         if frame.ok {
             self.worker_state
                 .record_construction_leases(&construction, &store_leases);
@@ -4809,6 +4811,10 @@ impl ExecutorSession {
     }
 
     fn on_release(&mut self, constructions: &[String]) {
+        struct End;
+        impl Drop for End { fn drop(&mut self) { tracing::info!("STAGE release end"); } }
+        let _end = End;
+        tracing::info!("STAGE release begin");
         if !constructions.is_empty() {
             self.worker_state.clear_all_nccl_workspaces();
         }
@@ -4876,6 +4882,10 @@ impl ExecutorSession {
     }
 
     fn on_map(&mut self, map: executor_api::Map) -> Frame {
+        struct End;
+        impl Drop for End { fn drop(&mut self) { tracing::info!("STAGE map end"); } }
+        let _end = End;
+        tracing::info!("STAGE map begin");
         if let Some(frame) = self.poisoned_command_refusal("map", map.request_id.clone()) {
             return frame;
         }
@@ -5046,6 +5056,7 @@ impl ExecutorSession {
         invoke: executor_api::Invoke,
         writer: &mut W,
     ) -> io::Result<Frame> {
+        tracing::info!("STAGE invoke begin");
         let request_id = invoke.request_id.clone();
         let construction = invoke.construction.clone();
         let entrypoint = invoke.entrypoint.clone();

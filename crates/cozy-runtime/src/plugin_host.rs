@@ -2133,6 +2133,7 @@ impl PluginHost {
                         }
                         outcome.warnings.into_iter().for_each(|w| run_ctx.warn(w));
                         let st = &outcome.llm_stats;
+                        tracing::info!(prefill_tokens = st.last_prefill_tokens as u64, prefill_ms = st.last_prefill_us as f64 / 1000.0, ttft_ms = st.last_ttft_us as f64 / 1000.0, wrote = st.last_decode_steps as u64, decode_ms = st.last_decode_us as f64 / 1000.0, uploaded = outcome.pinned_uploaded_bytes_delta as u64, evicted = outcome.pinned_weights_evicted_delta as u64, resident = outcome.resident_pinned_bytes as u64, peak = outcome.peak_vram_bytes as u64, "STAGE written");
                         meta.extra_doc_fields.insert(
                             "timing".into(),
                             serde_json::json!({
@@ -2187,6 +2188,7 @@ impl PluginHost {
                     let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
                 },
                 || -> Result<WarmEntrypointSession> {
+                    tracing::info!("STAGE session begin");
                     let engine = build_plugin_engine(
                         load_ctx.device,
                         load_ctx.sidecar_path,
@@ -2196,8 +2198,10 @@ impl PluginHost {
                     let mut host =
                         HostAuthorSession::open_for_session(engine, &load_weights, store)
                             .map_err(model_error_to_strassen)?;
+                    tracing::info!("STAGE session opened");
                     host.mount_plan(&load_weights, &mount_plan)
                         .map_err(model_error_to_strassen)?;
+                    tracing::info!("STAGE session mounted");
                     Ok(WarmEntrypointSession::new(host))
                 },
             )?;
@@ -2233,6 +2237,7 @@ impl PluginHost {
 
             if let Some(resolve_custom) = pkg.resolve_request_adapters() {
                 let t_swap = Instant::now();
+                tracing::info!("STAGE adapters begin");
                 if let Some((resolved, caller)) = crate::lora_slots::request_adapters(
                     spec.title,
                     resolve_custom,
@@ -2242,10 +2247,12 @@ impl PluginHost {
                     lease.host.store().as_ref(),
                     (&lease.active_adapters, lease.custom_adapter_fingerprint.as_deref()),
                 )? {
+                    tracing::info!("STAGE adapters resolved");
                     lease
                         .host
                         .sync_loras(&resolved.loras)
                         .map_err(model_error_to_strassen)?;
+                    tracing::info!("STAGE adapters set");
                     let inv = lease.host.last_weight_invalidation();
                     lease.active_adapters = caller;
                     lease.custom_adapter_fingerprint = Some(resolved.fingerprint);

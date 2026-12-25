@@ -9182,7 +9182,10 @@ impl ExecBackend for LiveExecBackend {
 
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            return self.prepare_cuda(graph, plan, &required_pinned, &slot_max_bytes);
+            let t = std::time::Instant::now();
+            let done = self.prepare_cuda(graph, plan, &required_pinned, &slot_max_bytes);
+            if t.elapsed().as_millis() > 50 { tracing::info!(ms = t.elapsed().as_millis() as u64, uploaded = self.stats.pinned_bytes_uploaded_last_run, "STAGE prepared"); }
+            return done;
         }
 
         // CPU execution path mirrors CUDA: hold exactly this plan's arena and pinned weights.
