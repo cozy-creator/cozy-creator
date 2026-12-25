@@ -443,7 +443,7 @@ pub(crate) async fn create(State(api): State<Arc<Api>>, Path(project): Path<Stri
             let (run, tail) = compacting::submitted(&api, &key, &call.asking(&question.turns)?).await.map_err(Refusal)?;
             let id = run.id.to_string();
             if question.turns[0].summary.is_some() {
-                compacting::keep(&api, &project, &id, &Window::of(&question.own, &question.turns), &id, true).await.map_err(Refusal)?;
+                compacting::keep_going(&api, &project, &id, &Window::of(&question.own, &question.turns), &run.id).await.map_err(Refusal)?;
             }
             let managed = asked.compacts_at().map(|at| Arc::new(Conversation { id, call, key, question, at }));
             Answering::new(&api, &asked, run, tail, managed)
@@ -937,7 +937,7 @@ impl Conversation {
             let (own, key) = (self.question.own.clone(), format!("{}-next", self.key));
             let window = Window::of(&own, &turns);
             let (run, tail) = compacting::submitted(&api, &key, &self.call.asking(&turns).map_err(|refusal| refusal.0)?).await?;
-            compacting::keep(&api, self.call.project(), &self.id, &window, run.id.as_str(), true).await?;
+            compacting::keep_going(&api, self.call.project(), &self.id, &window, &run.id).await?;
             let question = Question { system: self.question.system.clone(), own, turns, compacts: false };
             Ok((window.written(), Self { id: self.id.clone(), call: self.call.clone(), key, question, at: self.at }, run, tail))
         };

@@ -1401,11 +1401,16 @@ pub(crate) mod follow_tests {
         true
     }
 
-    /// The machine run `id` waits for takes it, and ends it with `outcome`. False: it was canceled first.
-    pub(crate) async fn answer(calcifer: &Calcifer, id: &RunId, outcome: v1::Outcome) -> bool {
+    /// The machine run `id` waits for takes it. False: it was canceled first.
+    pub(crate) fn begin(calcifer: &Calcifer, id: &RunId) -> bool {
         let store = calcifer.run_store(id.as_str()).unwrap();
         let machine = store.run(id.as_str()).unwrap().unwrap().machine.unwrap();
-        let taken = take(&store, id, &machine);
+        take(&store, id, &machine)
+    }
+
+    /// The same, and ends it with `outcome`.
+    pub(crate) async fn answer(calcifer: &Calcifer, id: &RunId, outcome: v1::Outcome) -> bool {
+        let taken = begin(calcifer, id);
         if taken {
             tell(calcifer, id, vec![v1::Event::Outcome(outcome)]).await;
         }
