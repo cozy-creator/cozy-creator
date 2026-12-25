@@ -148,6 +148,8 @@ pub(crate) struct Seen {
     vouch_skip_logged: Option<tokio::time::Instant>,
     /// Connected, it didn't answer its frame (xs-199): asked again in the background, and meanwhile no job is placed on it.
     unanswered: Option<Unanswered>,
+    /// When it was last said to be unreachable.
+    failed: Option<tokio::time::Instant>,
 }
 
 /// A machine connected that didn't answer its frame: the attempts so far, and whether every one went unanswered.
@@ -156,6 +158,10 @@ struct Unanswered {
     attempt: u32,
     dropped: bool,
 }
+
+/// How long a failed connection speaks for the next one: a little more than `follow_status` leaves between two (10 s, and 5 for the
+/// connection), so a switched-off machine is asked by that alone, and one it is stuck on is asked again.
+const CUT_OFF: Duration = Duration::from_secs(20);
 
 /// How many times a machine that doesn't answer its frame is asked, backing off between (1, 2, 4, 8 s), before no job waits for it.
 const STATUS_ATTEMPTS: u32 = 5;
@@ -2430,7 +2436,7 @@ impl Machines {
 
     /// Its frame as it answers now, each ask at most the machine client's bound (xs-199). One connected that doesn't answer is said not
     /// to (its reason on the board) and asked again in the background (`unanswered`); meanwhile this answers at once, never waiting on it.
-    /// Nor on one no connection reaches, which `follow_status` keeps trying: switched off, it cost every quote 5 s (cr-571).
+    /// Nor on one no connection reached a moment ago: switched off, it cost every quote 5 s (cr-571).
     pub(crate) async fn status_read(self: &Arc<Self>, name: &str, link: &Link) -> Result<v1::StatusFrame, String> {
         if let Some(why) = self.not_answering(name).map(|(why, _)| why).or_else(|| self.cut_off(name)) {
             return Err(why);
@@ -2451,13 +2457,12 @@ impl Machines {
         }
     }
 
-    /// Why no connection to `name` could be made, while `follow_status` tries again (at most 10 s after the last try). Never `local`:
-    /// asking it costs nothing, and it may have just started.
+    /// Why no connection to `name` could be made, if one was tried in the last `CUT_OFF`. Never `local`: asking it costs nothing, and
+    /// it may have just started.
     fn cut_off(&self, name: &str) -> Option<String> {
-        if name == "local" || !lock(&self.watching).get(name).is_some_and(|(_, _, task)| !task.is_finished()) {
-            return None;
-        }
-        lock(&self.seen).get(name).filter(|seen| !seen.streaming).and_then(|seen| seen.unreachable.clone())
+        let seen = lock(&self.seen);
+        let seen = seen.get(name).filter(|seen| name != "local" && !seen.streaming)?;
+        seen.unreachable.clone().filter(|_| seen.failed.is_some_and(|at| at.elapsed() < CUT_OFF))
     }
 
     /// Why `name` isn't answering its frame, and whether it answered none of its attempts (no job waits for it); none while it answers.
@@ -2552,6 +2557,7 @@ impl Machines {
             let mut seen = lock(&self.seen);
             let seen = seen.entry(name.to_owned()).or_default();
             seen.since.get_or_insert_with(crate::store::now_ms);
+            seen.failed = Some(tokio::time::Instant::now());
             seen.unreachable = Some(reason);
         }
         self.calcifer.machine_changed();
@@ -4146,7 +4152,7 @@ mod tests {
         while lock(&machines.seen).get("box").is_none_or(|seen| seen.unreachable.is_none()) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let _silent = std::net::TcpListener::bind(&address).unwrap();
+        let silent = std::net::TcpListener::bind(&address).unwrap();
 
         let on = [On::Machine("box".into())];
         let mut waited = vec![];
@@ -4156,6 +4162,14 @@ mod tests {
             waited.push(asked.elapsed());
         }
         assert!(waited.iter().all(|waited| *waited < Duration::from_secs(1)), "quotes waited for a machine that's off: {waited:?}");
+
+        // That is known for a while only: with nothing following it, a later quote asks it again.
+        lock(&machines.watching).remove("box").unwrap().2.abort();
+        drop(silent);
+        let old = tokio::time::Instant::now() - CUT_OFF;
+        lock(&machines.seen).get_mut("box").unwrap().failed = Some(old);
+        assert!(crate::placement::pictures(&api, &on, false, 0).await[0].is_err());
+        assert!(lock(&machines.seen)["box"].failed > Some(old), "it wasn't asked again");
 
         machines.observe("box", frame_with_runs(v1::NodePhase::Ready, &[]));
         assert!(crate::placement::pictures(&api, &on, false, 0).await[0].is_ok(), "it answers, so it's a candidate again");
