@@ -90,6 +90,10 @@ export function EnhancedPromptDrawer({
   const waits = !off && readsUnmade(view.asset)
   const outdated = !rewrite && Object.values(enhancedMap).some((held) => held.prompt)
 
+  const settings = settingsOf(view, tools)
+  // What's set by hand isn't asked of the rewriter, and its words have to fit it.
+  const byHand = JSON.stringify(settings.filter(({ by }) => by === "person").map(({ field, value }) => [field.field, value]))
+
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState<string | null>(null)
@@ -110,7 +114,7 @@ export function EnhancedPromptDrawer({
       const projectId = store.projectId
       const trimmed = prompt.trim()
       if (!projectId || !tool || !trimmed || enhancerMode === "off" || waits) return
-      const reqKey = `${projectId}|${name}|${models}|${enhancerMode}|${trimmed}`
+      const reqKey = `${projectId}|${name}|${models}|${enhancerMode}|${byHand}|${trimmed}`
       if (!opts.force && reqKey === lastRequestedRef.current) return
       lastRequestedRef.current = reqKey
 
@@ -143,7 +147,7 @@ export function EnhancedPromptDrawer({
         }
       }
     },
-    [store, name, tool, models, prompt, enhancerMode, waits, client],
+    [store, name, tool, models, byHand, prompt, enhancerMode, waits, client],
   )
 
   // Speculative pre-enhance after ~1.8s idle pause (cancelled cleanly on further typing).
@@ -159,7 +163,7 @@ export function EnhancedPromptDrawer({
       void triggerEnhance({ speculative: true, force: false })
     }, IDLE_ENHANCE_MS)
     return () => window.clearTimeout(timer)
-  }, [prompt, enhancerMode, waits, models, store.projectId, tool, triggerEnhance])
+  }, [prompt, enhancerMode, waits, models, byHand, store.projectId, tool, triggerEnhance])
 
   // Speculative pre-enhance immediately on prompt box exit (blur).
   useEffect(() => {
@@ -169,7 +173,6 @@ export function EnhancedPromptDrawer({
     void triggerEnhance({ speculative: true, force: false })
   }, [blurTick, enhancerMode, prompt, triggerEnhance])
 
-  const settings = settingsOf(view, tools)
   const reads = !off && !waits && Boolean(tool && prompt.trim()) && settings.length > 0
   const read = Boolean(rewrite && chosenOf(view) && promptSaved(view, tools))
   const reading = !reads || read ? undefined : note && !busy ? "failed" : "now"

@@ -7127,14 +7127,12 @@ impl Walk {
                                 ep.active
                                     && !ep.is_empty()
                                     && ep.basis.as_deref() == standing.basis.as_deref()
-                                    && ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ::api::param_inference::still_fits(&callable, ep.chosen.keys(), &explicit_fields)
+                                    && ep.rewriter.as_deref() == Some(effective_mode.as_str()) && ep.fits(&fields)
                             })
                     } else {
                         doc.enhanced_in_force(i, stand)
                             .filter(|ep| {
-                                ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ::api::param_inference::still_fits(&callable, ep.chosen.keys(), &explicit_fields)
+                                ep.rewriter.as_deref() == Some(effective_mode.as_str()) && ep.fits(&fields)
                             })
                     };
                     if let Some(ep) = cached_ep {

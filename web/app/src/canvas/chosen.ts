@@ -46,7 +46,11 @@ export function promptSaved(view: NodeRecord, tools: Map<string, Tool>): boolean
 export function chosenOf(view: NodeRecord): Rewrite["chosen"] | undefined {
   const basis = view.asset?.basis
   const held = basis ? Object.values((valueIn(view, "enhanced") ?? {}) as Record<string, Rewrite>).find((rewrite) => rewrite.basis === basis) : undefined
-  return held && (held.chosen ?? {})
+  if (!held) return undefined
+  // Set by hand to something else since: its words were written for the other, and a render asks for new ones.
+  const set = (name: string) => valueIn(view, name)
+  const chosen = held.chosen ?? {}
+  return Object.entries(chosen).every(([name, { value }]) => empty(set(name)) || set(name) === value) ? chosen : undefined
 }
 
 export function settingsOf(view: NodeRecord, tools: Map<string, Tool>): Setting[] {

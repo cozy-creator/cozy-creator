@@ -90,6 +90,13 @@ impl EnhancedPrompt {
         self.prompt_non_empty().is_none() && self.negative_non_empty().is_none()
     }
 
+    /// Whether its words still go with `fields`: nobody has since set another value for what it chose. Words for a silent shot don't fit
+    /// one with sound.
+    pub(crate) fn fits(&self, fields: &Map<String, Value>) -> bool {
+        let same = |set: &Value, chosen: &Value| set == chosen || set.as_f64().zip(chosen.as_f64()).is_some_and(|(set, chosen)| set == chosen);
+        self.chosen.iter().all(|(name, chosen)| fields.get(name).is_none_or(|set| set.is_null() || same(set, &chosen.value)))
+    }
+
     pub(crate) fn to_value(&self) -> Value {
         let mut map = Map::new();
         if let Some(prompt) = self.prompt_non_empty() {
@@ -1043,12 +1050,13 @@ impl Doc {
     /// The Enhanced draft a render of asset `i` sends (text boxes inlined): the one its box shows, written from its Original and
     /// references as they stand now. Else Original's words go.
     pub(crate) fn enhanced_in_force(&self, i: usize, stand: &[Standing]) -> Option<&EnhancedPrompt> {
-        stand.get(i).filter(|now| now.enhanced).and_then(|_| self.assets[i].shown_enhanced_effective())
+        let asset = &self.assets[i];
+        stand.get(i).filter(|now| now.enhanced).and_then(|_| asset.shown_enhanced_effective()).filter(|rewrite| rewrite.fits(&asset.inputs))
     }
 
     /// Asset `i` has a rewrite of another Original or other references, which a render doesn't send.
     pub(crate) fn enhanced_stale(&self, i: usize, stand: &[Standing]) -> bool {
-        !self.assets[i].skips_rewrite() && self.assets[i].shown_enhanced().is_some() && !stand.get(i).is_some_and(|now| now.enhanced)
+        !self.assets[i].skips_rewrite() && self.assets[i].shown_enhanced().is_some() && self.enhanced_in_force(i, stand).is_none()
     }
 
     /// What an Enhanced draft of asset `i` is written from: its Original prompt,
@@ -2473,6 +2481,16 @@ mod tests {
         };
         assert_eq!(basis(vec![("duration_s", json!(8)), ("hear_source_audio", json!(true)), ("generate_audio", json!(false))]), basis(vec![]));
         assert_ne!(basis(vec![("aspect_ratio", json!("1:1"))]), basis(vec![]));
+    }
+
+    #[test]
+    fn a_rewrite_goes_on_until_another_value_is_set_for_what_it_chose() {
+        let chosen = |value: Value| ::api::param_inference::Chosen { value, said: "…".into() };
+        let rewrite = EnhancedPrompt { chosen: BTreeMap::from([("duration_s".into(), chosen(json!(15))), ("generate_audio".into(), chosen(json!(false)))]), ..Default::default() };
+        let fits = |fields: Value| rewrite.fits(fields.as_object().unwrap());
+        assert!(fits(json!({"prompt": "…", "duration_s": null, "seed": 7})));
+        assert!(fits(json!({"duration_s": 15.0, "generate_audio": false})), "taken by hand as it was read");
+        assert!(!fits(json!({"duration_s": 8})) && !fits(json!({"generate_audio": true})));
     }
 
     #[test]

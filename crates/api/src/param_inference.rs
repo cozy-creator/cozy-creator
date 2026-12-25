@@ -359,14 +359,6 @@ pub fn is_param_locked(
     false
 }
 
-/// Whether a rewrite that chose `names` may still be sent: each is a rewriter's to choose, and nobody has set it since. Else its words
-/// may fit settings that don't go out.
-pub fn still_fits<'a>(callable: &Callable, names: impl IntoIterator<Item = &'a String>, explicit_fields: &BTreeSet<String>) -> bool {
-    names.into_iter().all(|name| {
-        callable.field(name).is_some_and(Field::is_inferable) && !is_param_locked(callable, name, explicit_fields)
-    })
-}
-
 /// Collect all declared `extra.inferable` parameters on `callable` that are NOT present in
 /// `explicit_fields`.
 ///

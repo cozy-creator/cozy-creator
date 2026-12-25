@@ -686,7 +686,6 @@ pub(super) async fn enhance_asset(
         if !asked.force
             && let Some(existing) = doc.enhanced_in_force(i, &stand)
             && existing.rewriter.as_deref() == Some(effective_mode.as_str())
-            && ::api::param_inference::still_fits(callable, existing.chosen.keys(), &explicit_fields)
         {
             let mut reply = json!({
                 "status": "cached",

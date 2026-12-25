@@ -77,7 +77,10 @@ describe("cl-1690: what a box says it will send", () => {
     assert.deepEqual(read.map(({ words, held }) => [words, held.length]), [["15 s", 1], ["silent", 2]])
   })
   it("leaves what a person set, a default picked on purpose too", () => {
-    assert.deepEqual(said(box({ duration_s: 5, generate_audio: true })), ["5 s (person)", "16:9 (rewriter)", "Hear source audio: off (words)", "Generate audio: on (person)"])
+    assert.deepEqual(said(box({ duration_s: 15, generate_audio: false })), ["15 s (person)", "16:9 (rewriter)", "Hear source audio: off (words)", "Generate audio: off (person)"])
+  })
+  it("a rewrite for a silent shot says nothing once sound is set by hand", () => {
+    assert.deepEqual(said(box({ generate_audio: true })), ["5 s (default)", "Hear source audio: off (default)", "Generate audio: on (person)"])
   })
   it("doesn't show an older reading for other words, or none at all as if nothing was found", () => {
     const usual = ["5 s (default)", "Hear source audio: off (default)", "Generate audio: on (default)"]
