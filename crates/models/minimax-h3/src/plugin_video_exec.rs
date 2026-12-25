@@ -1838,17 +1838,28 @@ async fn decode_h3_video_tiled_on_request<'r, S>(
 ) -> AuthorResult<usize> {
     let (rank0_plan, rank0_oom, z_denorm_owned, rank0_shape, mp4) = match rank0 {
         Some((z_host_f32, latent_shape, mp4_cfg, mp4_writer_slot)) => {
-            let z_denorm = denormalize_h3_video_latents_f32(&meta.video_dec_cfg, z_host_f32)
-                .map_err(|e| e.into_author_error("h3_vit_video_denorm"))?;
-            let (plan, oom) =
-                prepare_h3_video_tiled_plan(req, &meta.video_dec_cfg, latent_shape)?;
-            (
-                Some(plan),
-                Some(oom),
-                Some(z_denorm),
-                Some(latent_shape),
-                Some((mp4_cfg, mp4_writer_slot)),
-            )
+            let prep = (|| {
+                let z_denorm = denormalize_h3_video_latents_f32(&meta.video_dec_cfg, z_host_f32)
+                    .map_err(|e| e.into_author_error("h3_vit_video_denorm"))?;
+                let (plan, oom) =
+                    prepare_h3_video_tiled_plan(req, &meta.video_dec_cfg, latent_shape)?;
+                Ok::<_, AuthorError>((plan, oom, z_denorm))
+            })();
+            match prep {
+                Ok((plan, oom, z_denorm)) => (
+                    Some(plan),
+                    Some(oom),
+                    Some(z_denorm),
+                    Some(latent_shape),
+                    Some((mp4_cfg, mp4_writer_slot)),
+                ),
+                Err(err) => {
+                    if req.distributed().rank().is_distributed() {
+                        let _ = req.distributed().all_true(false);
+                    }
+                    return Err(err);
+                }
+            }
         }
         None => (None, None, None, None, None),
     };

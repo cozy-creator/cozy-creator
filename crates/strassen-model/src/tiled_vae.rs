@@ -24,7 +24,7 @@ use strassen_media::tiling::{
 };
 
 /// Upper bound on per-transfer staging bytes during multi-GPU temporal P2P gather (`64 MiB`).
-pub const TILED_VAE_GATHER_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+const TILED_VAE_GATHER_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 /// Default headroom (`2 GiB`) above working-set estimate required to skip pre-decode `ReleaseEphemera`.
 pub const DEFAULT_RETAIN_EPHEMERA_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Default free VRAM threshold (`1 GiB`) below which `ReleaseEphemera` runs before P2P gather.
@@ -48,7 +48,7 @@ fn is_cancelled_error(err: &AuthorError) -> bool {
 /// Returns `true` when free VRAM is below `required_bytes + headroom_bytes` (including `0` under
 /// an active VRAM cap), signalling that `MemoryPhase::ReleaseEphemera` should run.
 #[inline]
-pub const fn should_release_ephemera_for_vram(
+const fn should_release_ephemera_for_vram(
     free_vram: u64,
     required_bytes: u64,
     headroom_bytes: u64,
@@ -82,6 +82,11 @@ pub struct TiledVaeOomPolicy {
     pub allow_tile_halving: bool,
     pub min_tile_px: usize,
     pub max_retries: usize,
+    /// Local-only hint (`#[serde(skip)]`) set when the caller already ran
+    /// [`probe_and_prepare_vram`] on this rank before entering Layer 1 / Layer 2. Omitted on wire
+    /// broadcast so followers always run their own initial probe once.
+    #[serde(skip)]
+    pub vram_already_prepared: bool,
 }
 
 impl Default for TiledVaeOomPolicy {
@@ -95,6 +100,7 @@ impl Default for TiledVaeOomPolicy {
             allow_tile_halving: false,
             min_tile_px: 0,
             max_retries: 1,
+            vram_already_prepared: false,
         }
     }
 }
@@ -171,14 +177,18 @@ impl TiledVaePlan {
         Ok((grid.num_tiles() > 1).then_some(grid))
     }
 
-    /// Compute the next smaller plan on a typed VRAM OOM: halves `tile_batch_size` toward
-    /// `policy.min_tile_batch` first, then halves `tile_size_px` snapped down to `spatial_ratio`
-    /// if `policy.allow_tile_halving` is enabled. Returns `None` at the floor.
+    /// Compute the next smaller plan on a typed VRAM OOM: clamps `tile_batch_size` to the actual
+    /// executed balanced batch for the current tile grid before halving toward
+    /// `policy.min_tile_batch` (preventing no-op halvings when `tile_batch_size > num_tiles`),
+    /// then halves `tile_size_px` snapped down to `spatial_ratio` if `policy.allow_tile_halving`
+    /// is enabled. Returns `None` at the floor.
     pub fn step_down_on_oom(&self, policy: &TiledVaeOomPolicy) -> Option<Self> {
-        let (cur_batch, min_batch) = (self.tile_batch_size.max(1), policy.min_tile_batch.max(1));
-        if cur_batch > min_batch {
-            let next_batch = (cur_batch / 2).max(min_batch);
-            if next_batch < cur_batch {
+        let num_tiles = self.spatial_grid().ok().flatten().map_or(1, |g| g.num_tiles());
+        let min_batch = policy.min_tile_batch.max(1);
+        let eff_cur = Self::balanced_tile_batch(num_tiles, self.tile_batch_size);
+        if eff_cur > min_batch {
+            let next_batch = (eff_cur / 2).max(min_batch);
+            if next_batch < eff_cur {
                 return Some(Self { tile_batch_size: next_batch, ..self.clone() });
             }
         }
@@ -553,39 +563,34 @@ where
 
 /// Layer 1: Single-clip / single-rank 2D spatial tiled decode with VRAM probe, `MemoryPhase`
 /// relief, and automatic OOM batch-halving / tile-halving retry.
-pub async fn decode_spatial_tiled_with_oom_retry<'r, F>(
+#[allow(clippy::too_many_arguments)]
+pub async fn decode_spatial_tiled_with_oom_retry<'r, S, F>(
     req: &mut Request<'r>,
     plan: &TiledVaePlan,
     oom: &TiledVaeOomPolicy,
     z_f32: &[f32],
     shape: &[usize],
-    mut on_reset: impl FnMut() -> AuthorResult<()>,
+    state: &mut S,
+    mut on_reset: impl FnMut(&mut S) -> AuthorResult<()>,
     mut decode_tile_batch: F,
 ) -> AuthorResult<(Vec<f32>, Vec<usize>)>
 where
-    F: AsyncFnMut(&mut Request<'r>, &[f32], &[usize]) -> AuthorResult<HostTensor>,
+    F: AsyncFnMut(&mut Request<'r>, &mut S, &[f32], &[usize]) -> AuthorResult<HostTensor>,
 {
     req.check_cancelled()?;
     if (shape.len() != 4 && shape.len() != 5) || z_f32.len() != shape.iter().copied().product::<usize>() {
         return Err(tiled_err("decode_spatial_tiled", format!("invalid latent shape {shape:?} for len {}", z_f32.len())));
     }
-    let _ = probe_and_prepare_vram(req, oom);
-    let (mut cur_plan, mut relieved, mut attempt, mut unit) = (plan.clone(), false, 0usize, ());
+    if !oom.vram_already_prepared {
+        let _ = probe_and_prepare_vram(req, oom);
+    }
+    let (mut cur_plan, mut relieved, mut attempt) = (plan.clone(), false, 0usize);
     loop {
         req.check_cancelled()?;
         if attempt > 0 {
-            on_reset()?;
+            on_reset(state)?;
         }
-        match decode_spatial_clip_f32(
-            req,
-            &cur_plan,
-            z_f32,
-            shape,
-            &mut unit,
-            &mut async |r, _, t, sh| decode_tile_batch(r, t, sh).await,
-        )
-        .await
-        {
+        match decode_spatial_clip_f32(req, &cur_plan, z_f32, shape, state, &mut decode_tile_batch).await {
             Ok(out) => return Ok(out),
             Err(err) if is_cancelled_error(&err) => return Err(err),
             Err(err) if err.is_oom() && attempt < oom.max_retries => {
@@ -613,23 +618,24 @@ where
 
 /// Contiguous slice of temporal decode windows `[window_start, window_end)` owned by `rank`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TemporalWindowSlice {
-    pub rank: usize,
-    pub window_start: usize,
-    pub window_end: usize,
+struct TemporalWindowSlice {
+    rank: usize,
+    window_start: usize,
+    window_end: usize,
 }
 
 impl TemporalWindowSlice {
     #[inline]
-    pub const fn all(num_windows: usize) -> Self {
+    const fn all(num_windows: usize) -> Self {
         Self { rank: 0, window_start: 0, window_end: num_windows }
     }
+    #[cfg(test)]
     #[inline]
-    pub const fn len(&self) -> usize {
+    const fn len(&self) -> usize {
         self.window_end.saturating_sub(self.window_start)
     }
     #[inline]
-    pub const fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.window_start >= self.window_end
     }
 }
@@ -638,14 +644,14 @@ impl TemporalWindowSlice {
 /// When `num_windows > world_size` with a remainder, rank 0 receives `base` windows so it finishes
 /// first and streams immediately into `on_frames`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TemporalWindowPlan {
-    pub num_windows: usize,
-    pub world_size: usize,
-    pub slices: Vec<TemporalWindowSlice>,
+struct TemporalWindowPlan {
+    num_windows: usize,
+    world_size: usize,
+    slices: Vec<TemporalWindowSlice>,
 }
 
 impl TemporalWindowPlan {
-    pub fn build(num_windows: usize, world_size: usize) -> Self {
+    fn build(num_windows: usize, world_size: usize) -> Self {
         let w = world_size.max(1);
         let (base, rem) = (num_windows / w, num_windows % w);
         let (mut slices, mut cursor) = (Vec::with_capacity(w), 0usize);
@@ -665,12 +671,12 @@ impl TemporalWindowPlan {
     }
 
     #[inline]
-    pub fn active_ranks(&self) -> usize {
+    fn active_ranks(&self) -> usize {
         self.num_windows.min(self.world_size)
     }
 
     #[inline]
-    pub fn slice_for_rank(&self, rank: usize) -> TemporalWindowSlice {
+    fn slice_for_rank(&self, rank: usize) -> TemporalWindowSlice {
         self.slices.get(rank).copied().unwrap_or(TemporalWindowSlice {
             rank,
             window_start: self.num_windows,
@@ -681,13 +687,13 @@ impl TemporalWindowPlan {
 
 /// Exact deterministic frame and byte layout produced by one rank's [`TemporalWindowSlice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SliceFrameLayout {
-    pub head_f32_frames: usize,
-    pub rgb8_frames: usize,
-    pub tail_f32_frames: usize,
-    pub head_f32_bytes: usize,
-    pub rgb8_bytes: usize,
-    pub tail_f32_bytes: usize,
+struct SliceFrameLayout {
+    head_f32_frames: usize,
+    rgb8_frames: usize,
+    tail_f32_frames: usize,
+    head_f32_bytes: usize,
+    rgb8_bytes: usize,
+    tail_f32_bytes: usize,
 }
 
 #[inline]
@@ -703,7 +709,7 @@ fn window_frame_geometry(plan: &CausalTemporalDecodePlan) -> (usize, usize, bool
 }
 
 impl SliceFrameLayout {
-    pub fn compute(
+    fn compute(
         plan: &CausalTemporalDecodePlan,
         pix_h: usize,
         pix_w: usize,
@@ -769,14 +775,14 @@ fn emit_ncthw_f32_to_rgb8(
 }
 
 /// Completed boundary tensors and tail chunks returned by [`WindowSliceAssembler::finish`].
-pub struct SliceFinish {
-    pub head_f32: Option<(Vec<f32>, Vec<usize>)>,
-    pub tail_chunks: Vec<Rgb8FrameChunk>,
-    pub tail_f32: Option<(Vec<f32>, Vec<usize>)>,
+struct SliceFinish {
+    head_f32: Option<(Vec<f32>, Vec<usize>)>,
+    tail_chunks: Vec<Rgb8FrameChunk>,
+    tail_f32: Option<(Vec<f32>, Vec<usize>)>,
 }
 
 /// Stateful per-rank streaming assembler for [`CausalTemporalDecodePlan`] windows.
-pub struct WindowSliceAssembler {
+struct WindowSliceAssembler {
     plan: CausalTemporalDecodePlan,
     slice: TemporalWindowSlice,
     pixel_mean: [f32; 3],
@@ -789,12 +795,12 @@ pub struct WindowSliceAssembler {
 }
 
 impl WindowSliceAssembler {
-    pub fn new(plan: CausalTemporalDecodePlan, slice: TemporalWindowSlice, pixel_mean: [f32; 3], pixel_std: [f32; 3]) -> Self {
+    fn new(plan: CausalTemporalDecodePlan, slice: TemporalWindowSlice, pixel_mean: [f32; 3], pixel_std: [f32; 3]) -> Self {
         let (trimmed0_len, _, has_ov) = window_frame_geometry(&plan);
         Self { plan, slice, pixel_mean, pixel_std, next_win: slice.window_start, trimmed0_len, has_ov, prev_ov: None, head_f32: None }
     }
 
-    pub fn push_clip(&mut self, clip: Vec<f32>, clip_sh: Vec<usize>) -> AuthorResult<Vec<Rgb8FrameChunk>> {
+    fn push_clip(&mut self, clip: Vec<f32>, clip_sh: Vec<usize>) -> AuthorResult<Vec<Rgb8FrameChunk>> {
         if self.next_win >= self.slice.window_end {
             return Err(tiled_err("assembler", format!("rank {} extra clip past {}", self.slice.rank, self.slice.window_end)));
         }
@@ -844,7 +850,7 @@ impl WindowSliceAssembler {
         Ok(chunks)
     }
 
-    pub fn finish(mut self) -> AuthorResult<SliceFinish> {
+    fn finish(mut self) -> AuthorResult<SliceFinish> {
         if self.next_win != self.slice.window_end {
             return Err(tiled_err("assembler", format!("rank {} finished at {} != {}", self.slice.rank, self.next_win, self.slice.window_end)));
         }
@@ -1194,16 +1200,53 @@ where
     let rank_cfg = req.distributed().rank();
     let (is_dist, is_leader, world_size) = (rank_cfg.is_distributed(), rank_cfg.rank == 0, rank_cfg.world_size.max(1));
 
-    let rank0_wants_dist = if is_leader {
-        let plan = rank0_plan.as_ref().ok_or_else(|| tiled_err("decode_tiled_distributed", "rank 0 missing rank0_plan"))?;
-        let (z_f32, shape) = rank0_z_denorm_f32.ok_or_else(|| tiled_err("decode_tiled_distributed", "rank 0 missing rank0_z_denorm_f32"))?;
-        if plan.temporal.is_none() || plan.out_channels != 3 || z_f32.len() != shape.iter().copied().product::<usize>() {
-            return Err(tiled_err("decode_tiled_distributed", "invalid rank0 temporal plan, channels, or latent len"));
-        }
-        local_vae_ready && shape[0] == 1 && plan.temporal.as_ref().is_some_and(|t| t.windows.len() >= 2)
+    // Validate ALL rank-0 inputs and pre-build the broadcast wire tensor BEFORE entering the
+    // `all_true` collective so any rank-0 validation or dtype-cast error broadcasts `false` to
+    // unblock followers cleanly instead of deadlocking NCCL.
+    let rank0_prep = if is_leader {
+        (|| {
+            let plan = rank0_plan.ok_or_else(|| tiled_err("decode_tiled_distributed", "rank 0 missing rank0_plan"))?;
+            let (z_f32, shape) = rank0_z_denorm_f32.ok_or_else(|| tiled_err("decode_tiled_distributed", "rank 0 missing rank0_z_denorm_f32"))?;
+            let expected_len = shape
+                .iter()
+                .copied()
+                .try_fold(1usize, usize::checked_mul)
+                .ok_or_else(|| tiled_err("decode_tiled_distributed", format!("latent shape {shape:?} overflow")))?;
+            if plan.temporal.is_none()
+                || plan.out_channels != 3
+                || plan.pix_h == 0
+                || plan.pix_w == 0
+                || shape[0] != 1
+                || z_f32.len() != expected_len
+                || !plan.pixel_mean.iter().chain(&plan.pixel_std).all(|v| v.is_finite())
+            {
+                return Err(tiled_err(
+                    "decode_tiled_distributed",
+                    "invalid rank0 temporal plan, out_channels, batch, latent len, or non-finite pixel stats",
+                ));
+            }
+            let _ = plan.spatial_grid()?;
+            let wants_dist = local_vae_ready && plan.temporal.as_ref().is_some_and(|t| t.windows.len() >= 2);
+            let wire_tensor = if is_dist && wants_dist {
+                Some(HostTensor::from_f32_as(z_f32, shape.to_vec(), wire_dtype)?)
+            } else {
+                None
+            };
+            Ok(Some((plan, rank0_oom.unwrap_or_default(), shape, wants_dist, wire_tensor)))
+        })()
     } else {
-        false
+        Ok(None)
     };
+    let rank0_prep = match rank0_prep {
+        Ok(p) => p,
+        Err(err) => {
+            if is_dist {
+                let _ = req.distributed().all_true(false);
+            }
+            return Err(err);
+        }
+    };
+    let rank0_wants_dist = rank0_prep.as_ref().is_some_and(|p| p.3);
 
     let distributed_active = is_dist
         && req.distributed().all_true(if is_leader { rank0_wants_dist } else { local_vae_ready })?;
@@ -1216,10 +1259,9 @@ where
 
     let (initial_plan, oom, z_shape, z_denorm_owned) = if distributed_active {
         if is_leader {
-            let (plan, oom) = (rank0_plan.expect("validated"), rank0_oom.unwrap_or_default());
-            let (z_f32, shape) = rank0_z_denorm_f32.expect("validated");
+            let (plan, oom, shape, _, wire_tensor) = rank0_prep.expect("validated leader");
             let wire = DistributedPlan::new(DistributedTiledVaeMeta { plan, oom })
-                .with_tensor(HostTensor::from_f32_as(z_f32, shape.to_vec(), wire_dtype)?);
+                .with_tensor(wire_tensor.expect("pre-built when is_dist && wants_dist"));
             let sent = req.distributed().broadcast_plan(Some(wire))?;
             (sent.meta.plan, sent.meta.oom, shape, None)
         } else {
@@ -1233,8 +1275,8 @@ where
             (recv.meta.plan, recv.meta.oom, shape, Some(z_ht.to_f32()?))
         }
     } else {
-        let (_, shape) = rank0_z_denorm_f32.expect("validated");
-        (rank0_plan.expect("validated"), rank0_oom.unwrap_or_default(), shape, None)
+        let (plan, oom, shape, _, _) = rank0_prep.expect("validated leader");
+        (plan, oom, shape, None)
     };
 
     let temporal = initial_plan.temporal.clone().ok_or_else(|| tiled_err("decode_tiled_distributed", "missing temporal plan"))?;
@@ -1245,7 +1287,9 @@ where
         if !is_leader {
             req.stage("decoding");
         }
-        let _ = probe_and_prepare_vram(req, &oom);
+        if !oom.vram_already_prepared {
+            let _ = probe_and_prepare_vram(req, &oom);
+        }
     }
 
     let z_slice: &[f32] = match (&z_denorm_owned, rank0_z_denorm_f32) {
@@ -1470,6 +1514,7 @@ mod tests {
         bcast_seq: usize,
         gather_seq: usize,
         reliefs: Arc<AtomicUsize>,
+        inspects: Arc<AtomicUsize>,
     }
 
     impl RequestHost for TestGangHost<'_> {
@@ -1492,8 +1537,10 @@ mod tests {
         fn pause_checkpoint_path(&self) -> Option<PathBuf> { self.inner.pause_checkpoint_path() }
         fn work_dir(&self) -> Option<PathBuf> { self.inner.work_dir() }
         fn memory_phase(&mut self, phase: MemoryPhase) -> MemorySnapshot {
-            if matches!(phase, MemoryPhase::PreDecode { aggressive: true, .. }) {
-                self.reliefs.fetch_add(1, Ordering::SeqCst);
+            match phase {
+                MemoryPhase::Inspect => { self.inspects.fetch_add(1, Ordering::SeqCst); }
+                MemoryPhase::PreDecode { aggressive: true, .. } => { self.reliefs.fetch_add(1, Ordering::SeqCst); }
+                _ => {}
             }
             self.inner.memory_phase(phase)
         }
@@ -1516,12 +1563,13 @@ mod tests {
         }
     }
 
-    fn run_gang<R: Send>(world_size: usize, f: impl Fn(usize, &mut Request<'_>) -> R + Sync) -> (Vec<R>, Arc<TestGangBus>, Vec<Arc<AtomicUsize>>) {
+    fn run_gang<R: Send>(world_size: usize, f: impl Fn(usize, &mut Request<'_>) -> R + Sync) -> (Vec<R>, Arc<TestGangBus>, Vec<Arc<AtomicUsize>>, Vec<Arc<AtomicUsize>>) {
         let bus = TestGangBus::new(world_size);
         let reliefs: Vec<_> = (0..world_size).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let inspects: Vec<_> = (0..world_size).map(|_| Arc::new(AtomicUsize::new(0))).collect();
         let results = std::thread::scope(|s| {
             let handles: Vec<_> = (0..world_size).map(|rank| {
-                let (bus, relief, f) = (Arc::clone(&bus), Arc::clone(&reliefs[rank]), &f);
+                let (bus, relief, inspect, f) = (Arc::clone(&bus), Arc::clone(&reliefs[rank]), Arc::clone(&inspects[rank]), &f);
                 s.spawn(move || {
                     let resolver = MemoryWeightResolver::new();
                     let spec = RequestSpec::new(100 + rank as u64, OperationId::new("test", "tiled_vae"), HardwareBudget {
@@ -1531,14 +1579,14 @@ mod tests {
                     let mut host = TestGangHost {
                         inner: SessionRequestHost::new(&mut session).with_resolver(&resolver),
                         rank_cfg: UlyssesRankConfig { rank, world_size },
-                        bus, bcast_seq: 0, gather_seq: 0, reliefs: relief,
+                        bus, bcast_seq: 0, gather_seq: 0, reliefs: relief, inspects: inspect,
                     };
                     with_request(&mut host, |req| f(rank, req))
                 })
             }).collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        (results, bus, reliefs)
+        (results, bus, reliefs, inspects)
     }
 
     fn synthetic_decode_5d(tiles_f32: &[f32], sh: &[usize], sr: usize, tr: usize) -> HostTensor {
@@ -1617,13 +1665,16 @@ mod tests {
 
     #[test]
     fn step_down_on_oom_ladders_batch_spatial_halving_and_vram_gating() {
-        let base = TiledVaePlan {
-            pix_h: 1024, pix_w: 1024, out_channels: 3, spatial_ratio: 8, tile_size_px: Some(512),
-            min_overlap_px: 64, blend_mode: SpatialBlendMode::FeatherAccum, tile_batch_size: 4,
+        // 2x2 grid (num_tiles = 4) with oversized tile_batch_size = 16: must clamp to eff_cur = 4
+        // and step straight 16 -> 2 -> 1 without burning retries on no-op 8 or 4 halvings.
+        let base_2x2 = TiledVaePlan {
+            pix_h: 960, pix_w: 960, out_channels: 3, spatial_ratio: 8, tile_size_px: Some(512),
+            min_overlap_px: 64, blend_mode: SpatialBlendMode::FeatherAccum, tile_batch_size: 16,
             temporal: None, pixel_mean: [0.5; 3], pixel_std: [0.5; 3],
         };
+        assert_eq!(base_2x2.spatial_grid().unwrap().unwrap().num_tiles(), 4);
         let fixed = TiledVaeOomPolicy { min_tile_batch: 1, allow_tile_halving: false, min_tile_px: 128, max_retries: 3, ..Default::default() };
-        let p1 = base.step_down_on_oom(&fixed).unwrap();
+        let p1 = base_2x2.step_down_on_oom(&fixed).unwrap();
         let p2 = p1.step_down_on_oom(&fixed).unwrap();
         assert_eq!((p1.tile_batch_size, p2.tile_batch_size, p2.tile_size_px), (2, 1, Some(512)));
         assert!(p2.step_down_on_oom(&fixed).is_none());
@@ -1633,7 +1684,11 @@ mod tests {
         let t2 = t1.step_down_on_oom(&halving).unwrap();
         assert_eq!((t1.tile_size_px, t2.tile_size_px, t2.min_overlap_px), (Some(256), Some(128), 64));
         assert!(t2.step_down_on_oom(&halving).is_none());
-        assert_eq!(TiledVaePlan { tile_size_px: None, tile_batch_size: 1, ..base }.step_down_on_oom(&halving).unwrap().tile_size_px, Some(512));
+
+        // Untiled (num_tiles = 1) with tile_batch_size = 8 must skip batch halvings and halve tile_size_px directly.
+        let untiled_hi_batch = TiledVaePlan { pix_h: 1024, pix_w: 1024, tile_size_px: None, tile_batch_size: 8, ..base_2x2 };
+        assert_eq!(untiled_hi_batch.step_down_on_oom(&halving).unwrap().tile_size_px, Some(512));
+        assert!(untiled_hi_batch.step_down_on_oom(&fixed).is_none());
 
         let gib = 1024 * 1024 * 1024_u64;
         assert!(should_release_ephemera_for_vram(0, 2 * gib, DEFAULT_RETAIN_EPHEMERA_HEADROOM_BYTES));
@@ -1653,13 +1708,14 @@ mod tests {
         let oom = TiledVaeOomPolicy { min_tile_batch: 1, allow_tile_halving: true, min_tile_px: 8, max_retries: 3, ..Default::default() };
         let z = vec![0.25_f32; 3 * 16 * 16];
 
-        let (res, _, reliefs) = run_gang(1, |_, req| {
-            let (mut seen_h, mut resets) = (Vec::new(), 0usize);
+        let (res, _, reliefs, _) = run_gang(1, |_, req| {
+            let mut st = (Vec::<usize>::new(), 0usize);
             let (out, out_sh) = block_on(decode_spatial_tiled_with_oom_retry(
                 req, &plan, &oom, &z, &[1, 3, 16, 16],
-                || { resets += 1; Ok(()) },
-                async |_, tiles, sh| {
-                    seen_h.push(sh[2] * 2);
+                &mut st,
+                |s| { s.1 += 1; Ok(()) },
+                async |_, s, tiles, sh| {
+                    s.0.push(sh[2] * 2);
                     if sh[2] > 8 {
                         return Err(AuthorError::Exec(ExecError::OutOfMemory { location: "l1_oom".into(), requested_bytes: 512 << 20, available_bytes: 128 << 20 }));
                     }
@@ -1669,20 +1725,21 @@ mod tests {
                     HostTensor::from_f32(&out, [sh[0], 3, oh, ow])
                 },
             ))?;
-            Ok::<_, AuthorError>((out, out_sh, seen_h, resets))
+            Ok::<_, AuthorError>((out, out_sh, st.0, st.1))
         });
         let (out, out_sh, seen_h, resets) = res.into_iter().next().unwrap().unwrap();
         assert_eq!((out_sh, resets, reliefs[0].load(Ordering::SeqCst), seen_h[0]), (vec![1, 3, 32, 32], 1, 1, 32));
         assert!(seen_h[1..].iter().all(|&h| h == 16) && out.iter().all(|&v| (v - 0.25).abs() < 1e-5));
 
-        let (cres, _, creliefs) = run_gang(1, |_, req| {
-            let (mut attempts, mut resets) = (0usize, 0usize);
+        let (cres, _, creliefs, _) = run_gang(1, |_, req| {
+            let mut st = (0usize, 0usize);
             let r = block_on(decode_spatial_tiled_with_oom_retry(
                 req, &plan, &oom, &z, &[1, 3, 16, 16],
-                || { resets += 1; Ok(()) },
-                async |_, _, _| { attempts += 1; Err(AuthorError::Cancelled) },
+                &mut st,
+                |s| { s.1 += 1; Ok(()) },
+                async |_, s, _, _| { s.0 += 1; Err(AuthorError::Cancelled) },
             ));
-            (r, attempts, resets)
+            (r, st.0, st.1)
         });
         let (cr, attempts, resets) = cres.into_iter().next().unwrap();
         assert!(matches!(cr, Err(AuthorError::Cancelled)));
@@ -1700,9 +1757,9 @@ mod tests {
             min_overlap_px: 4, blend_mode: SpatialBlendMode::EndpointRamp, tile_batch_size: 4,
             temporal: Some(temporal.clone()), pixel_mean: [0.485, 0.456, 0.406], pixel_std: [0.229, 0.224, 0.225],
         };
-        let oom = TiledVaeOomPolicy { min_tile_batch: 1, max_retries: 2, gather_ephemera_headroom_bytes: 0, ..Default::default() };
+        let oom = TiledVaeOomPolicy { min_tile_batch: 1, max_retries: 2, gather_ephemera_headroom_bytes: 0, vram_already_prepared: true, ..Default::default() };
 
-        let (ref_res, ref_bus, _) = run_gang(1, |_, req| {
+        let (ref_res, ref_bus, _, ref_inspects) = run_gang(1, |_, req| {
             let mut rgb = Vec::new();
             let f = block_on(decode_tiled_distributed(
                 req, Some(plan.clone()), Some(oom), true, DType::Bf16, Some((&z_ref, latent_shape)),
@@ -1711,13 +1768,13 @@ mod tests {
             ))?;
             Ok::<_, AuthorError>((f, rgb))
         });
-        assert_eq!(ref_bus.p2p_sends.load(Ordering::SeqCst), 0);
+        assert_eq!((ref_bus.p2p_sends.load(Ordering::SeqCst), ref_inspects[0].load(Ordering::SeqCst)), (0, 0));
         let (ref_frames, ref_rgb) = ref_res.into_iter().next().unwrap().unwrap();
         assert_eq!((ref_frames, ref_rgb.len()), (temporal.output_frames, temporal.output_frames * 20 * 28 * 3));
 
         for &w in &[2usize, 4usize] {
             let (oom_once, r0_resets) = (AtomicUsize::new(0), AtomicUsize::new(0));
-            let (res, bus, reliefs) = run_gang(w, |rank, req| {
+            let (res, bus, reliefs, inspects) = run_gang(w, |rank, req| {
                 let mut st = (Vec::<u8>::new(), Vec::<usize>::new());
                 let f = block_on(decode_tiled_distributed(
                     req, (rank == 0).then(|| plan.clone()), (rank == 0).then_some(oom), true, DType::Bf16,
@@ -1735,13 +1792,16 @@ mod tests {
                 Ok::<_, AuthorError>((f, st.0, st.1))
             });
             assert!(bus.p2p_sends.load(Ordering::SeqCst) > 0);
+            // Rank 0 skipped duplicate initial probe (`vram_already_prepared: true`), while active
+            // followers deserialized `vram_already_prepared == false` and ran their own probe once.
+            assert_eq!((inspects[0].load(Ordering::SeqCst), inspects[1].load(Ordering::SeqCst)), (0, 1));
             let (f0, rgb0, batches0) = res[0].as_ref().unwrap();
             assert_eq!((*f0, rgb0), (ref_frames, &ref_rgb));
             assert!(res[1..].iter().all(|r| r.as_ref().unwrap().0 == 0));
             if w == 4 {
                 assert_eq!(r0_resets.load(Ordering::SeqCst), 1);
                 assert!(reliefs.iter().all(|c| c.load(Ordering::SeqCst) == 1));
-                assert_eq!((batches0.first().copied(), batches0.last().copied()), (Some(3), Some(2)));
+                assert_eq!((batches0.first().copied(), batches0.last().copied()), (Some(3), Some(1)));
             }
         }
     }
@@ -1759,7 +1819,7 @@ mod tests {
         let oom = TiledVaeOomPolicy { gather_ephemera_headroom_bytes: 0, ..Default::default() };
 
         let follower_calls = AtomicUsize::new(0);
-        let (res, bus, _) = run_gang(2, |rank, req| {
+        let (res, bus, _, _) = run_gang(2, |rank, req| {
             block_on(decode_tiled_distributed(
                 req, (rank == 0).then(|| plan.clone()), (rank == 0).then_some(oom), rank == 0, DType::Bf16,
                 (rank == 0).then_some((&z, shape)), &mut (), |_| Ok(()), |_, _| Ok(()),
@@ -1771,7 +1831,7 @@ mod tests {
         });
         assert_eq!((res[0].as_ref().unwrap(), res[1].as_ref().unwrap(), follower_calls.load(Ordering::SeqCst), bus.p2p_sends.load(Ordering::SeqCst)), (&temporal.output_frames, &0, 0, 0));
 
-        let (err_res, _, _) = run_gang(2, |rank, req| {
+        let (err_res, _, _, _) = run_gang(2, |rank, req| {
             block_on(decode_tiled_distributed(
                 req, (rank == 0).then(|| plan.clone()), (rank == 0).then_some(oom), true, DType::Bf16,
                 (rank == 0).then_some((&z, shape)), &mut (), |_| Ok(()), |_, _| Ok(()),
@@ -1783,5 +1843,96 @@ mod tests {
         });
         assert!(matches!(err_res[0], Err(AuthorError::InvalidOp { .. })));
         assert!(matches!(err_res[1], Err(AuthorError::MissingWeight { .. })));
+    }
+
+    #[test]
+    fn distributed_rank0_upfront_validation_reset_failure_and_cancel_never_hang() {
+        let temporal = CausalTemporalDecodePlan::with_params(12, 17, 4, 3).unwrap();
+        let shape = [1usize, 3, 12, 4, 4];
+        let z = vec![0.1_f32; shape.iter().product()];
+        let base_plan = TiledVaePlan {
+            pix_h: 8, pix_w: 8, out_channels: 3, spatial_ratio: 2, tile_size_px: None, min_overlap_px: 0,
+            blend_mode: SpatialBlendMode::EndpointRamp, tile_batch_size: 1, temporal: Some(temporal),
+            pixel_mean: [0.5; 3], pixel_std: [0.5; 3],
+        };
+        let oom = TiledVaeOomPolicy { max_retries: 2, gather_ephemera_headroom_bytes: 0, ..Default::default() };
+
+        // 1. W = 1 upfront batch != 1 fails fast before any GPU decode call.
+        let b2_shape = [2usize, 3, 12, 4, 4];
+        let z_b2 = vec![0.1_f32; b2_shape.iter().product()];
+        let decode_calls = AtomicUsize::new(0);
+        let (w1_res, _, _, _) = run_gang(1, |_, req| {
+            block_on(decode_tiled_distributed(
+                req, Some(base_plan.clone()), Some(oom), true, DType::Bf16, Some((&z_b2, b2_shape)),
+                &mut (), |_| Ok(()), |_, _| Ok(()),
+                async |_, _, tiles, sh| { decode_calls.fetch_add(1, Ordering::SeqCst); Ok(synthetic_decode_5d(tiles, sh, 2, 4)) },
+            ))
+        });
+        assert!(matches!(w1_res[0], Err(AuthorError::InvalidOp { .. })));
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 0);
+
+        // 2. W = 2 rank-0 upfront validation errors (non-finite stats, batch != 1, missing plan,
+        //    and unsupported wire_dtype cast) all signal `all_true(false)` so followers exit Ok(0).
+        let bad_cases: Vec<(Option<TiledVaePlan>, DType, &[f32], [usize; 5])> = vec![
+            (Some(TiledVaePlan { pixel_mean: [f32::NAN, 0.5, 0.5], ..base_plan.clone() }), DType::Bf16, &z, shape),
+            (Some(base_plan.clone()), DType::Bf16, &z_b2, b2_shape),
+            (None, DType::Bf16, &z, shape),
+            (Some(base_plan.clone()), DType::I32, &z, shape),
+        ];
+        for (bad_plan, wire_dt, bad_z, bad_sh) in bad_cases {
+            let (res, bus, _, _) = run_gang(2, |rank, req| {
+                block_on(decode_tiled_distributed(
+                    req, if rank == 0 { bad_plan.clone() } else { None }, (rank == 0).then_some(oom), true, wire_dt,
+                    (rank == 0).then_some((bad_z, bad_sh)), &mut (), |_| Ok(()), |_, _| Ok(()),
+                    async |_, _, _, _| -> AuthorResult<HostTensor> {
+                        panic!("decode_tile_batch must not run on upfront error")
+                    },
+                ))
+            });
+            assert!(matches!(res[0], Err(AuthorError::InvalidOp { .. })));
+            assert_eq!(res[1].as_ref().unwrap(), &0);
+            assert_eq!(bus.p2p_sends.load(Ordering::SeqCst), 0);
+        }
+
+        // 3. W = 2 rank-0 `on_reset` failure during collective OOM retry unblocks follower cleanly.
+        let oom_once = AtomicUsize::new(0);
+        let (reset_err, _, _, _) = run_gang(2, |rank, req| {
+            block_on(decode_tiled_distributed(
+                req, (rank == 0).then(|| base_plan.clone()), (rank == 0).then_some(oom), true, DType::Bf16,
+                (rank == 0).then_some((&z, shape)), &mut (),
+                |_| {
+                    if rank == 0 {
+                        Err(AuthorError::InvalidOp { op: "mp4_restart".into(), detail: "disk full".into() })
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, _| Ok(()),
+                async |_, _, tiles, sh| {
+                    if rank == 1 && oom_once.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Err(AuthorError::Exec(ExecError::OutOfMemory { location: "r1_oom".into(), requested_bytes: 512 << 20, available_bytes: 64 << 20 }));
+                    }
+                    Ok(synthetic_decode_5d(tiles, sh, 2, 4))
+                },
+            ))
+        });
+        assert!(matches!(reset_err[0], Err(AuthorError::InvalidOp { ref op, .. }) if op == "mp4_restart"));
+        assert!(matches!(reset_err[1], Err(AuthorError::Cancelled)));
+
+        // 4. Layer-2 cancellation (`AuthorError::Cancelled`) propagates immediately with 0 retries/reliefs.
+        let (cancel_resets, cancel_attempts) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (cancel_res, cancel_bus, cancel_reliefs, _) = run_gang(2, |rank, req| {
+            block_on(decode_tiled_distributed(
+                req, (rank == 0).then(|| base_plan.clone()), (rank == 0).then_some(oom), true, DType::Bf16,
+                (rank == 0).then_some((&z, shape)), &mut (),
+                |_| { cancel_resets.fetch_add(1, Ordering::SeqCst); Ok(()) },
+                |_, _| Ok(()),
+                async |_, _, _, _| { cancel_attempts.fetch_add(1, Ordering::SeqCst); Err(AuthorError::Cancelled) },
+            ))
+        });
+        assert!(matches!(cancel_res[0], Err(AuthorError::Cancelled)));
+        assert!(matches!(cancel_res[1], Err(AuthorError::Cancelled)));
+        assert_eq!((cancel_attempts.load(Ordering::SeqCst), cancel_resets.load(Ordering::SeqCst), cancel_bus.p2p_sends.load(Ordering::SeqCst)), (2, 0, 0));
+        assert!(cancel_reliefs.iter().all(|c| c.load(Ordering::SeqCst) == 0));
     }
 }

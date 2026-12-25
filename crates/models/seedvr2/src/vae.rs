@@ -793,8 +793,9 @@ pub async fn vae_decode_video<'r>(
         &oom,
         &z_ncthw,
         &[1, c_lat, t_lat, h_lat, w_lat],
-        || Ok(()),
-        async |req, tile_z, tile_sh| {
+        &mut (),
+        |_| Ok(()),
+        async |req, _, tile_z, tile_sh| {
             let (th_lat, tw_lat) = (tile_sh[3], tile_sh[4]);
             let (ph, pw) = (th_lat * vs, tw_lat * vs);
             let mut tile_rgb = vec![0.0_f32; 3 * t_out * ph * pw];

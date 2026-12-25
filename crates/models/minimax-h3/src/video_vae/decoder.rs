@@ -757,6 +757,13 @@ pub fn denormalize_h3_video_latents_f32(
     Ok(z_denorm)
 }
 
+/// Size the OOM retry budget to cover the entire tile-batch halving ladder down to `1`
+/// (e.g., `60 -> 30 -> 15 -> 7 -> 3 -> 1` requires 5 halvings -> `max_retries = 6`).
+#[inline]
+fn h3_oom_max_retries(tile_batch_size: usize) -> usize {
+    (tile_batch_size.max(1).next_power_of_two().trailing_zeros() as usize).max(2)
+}
+
 /// Build a canonical MiniMax-H3 video [`TiledVaePlan`] and [`TiledVaeOomPolicy`], probing VRAM
 /// with `#5663` warm-graphlet retention to size `tile_batch_size` for the active GPU.
 pub fn prepare_h3_video_tiled_plan(
@@ -772,7 +779,7 @@ pub fn prepare_h3_video_tiled_plan(
     let full_batch_needed_bytes =
         estimate_h3_video_decode_working_set_bytes(cfg, pix_h, pix_w, u64::MAX);
     let min_tiled_bytes = estimate_h3_video_decode_working_set_bytes(cfg, pix_h, pix_w, 0);
-    let oom = TiledVaeOomPolicy {
+    let mut oom = TiledVaeOomPolicy {
         full_batch_working_set_bytes: full_batch_needed_bytes,
         min_free_vram_bytes: min_tiled_bytes,
         retain_ephemera_headroom_bytes: DEFAULT_RETAIN_EPHEMERA_HEADROOM_BYTES,
@@ -781,6 +788,7 @@ pub fn prepare_h3_video_tiled_plan(
         allow_tile_halving: false,
         min_tile_px: cfg.tile_size,
         max_retries: 2,
+        vram_already_prepared: false,
     };
     let free_vram = probe_and_prepare_vram(req, &oom);
     let tile_size_px = (pix_h > cfg.tile_size || pix_w > cfg.tile_size).then_some(cfg.tile_size);
@@ -801,6 +809,8 @@ pub fn prepare_h3_video_tiled_plan(
         * max_tw.div_ceil(ratio).max(1)
         + cfg.num_suffix_tokens();
     let tile_batch_size = resolve_h3_vae_tile_batch_size(cfg, seq_len, num_tiles, free_vram);
+    oom.max_retries = h3_oom_max_retries(tile_batch_size);
+    oom.vram_already_prepared = true;
     let needed_bytes = estimate_h3_video_decode_working_set_bytes(cfg, pix_h, pix_w, free_vram);
     tracing::info!(
         pix_h,
@@ -840,6 +850,7 @@ pub async fn decode_h3_vit_image_rgb8(
     act_dtype: DType,
     use_tiling: bool,
     free_vram_bytes: u64,
+    min_free_vram_bytes: u64,
 ) -> Result<Rgb8FrameChunk> {
     if shape.len() < 4 || shape[0] != 1 {
         return Err(MinimaxH3Error::Geometry(
@@ -887,6 +898,7 @@ pub async fn decode_h3_vit_image_rgb8(
     };
     let seq_len =
         frames * max_th.div_ceil(ratio).max(1) * max_tw.div_ceil(ratio).max(1) + cfg.num_suffix_tokens();
+    let tile_batch_size = resolve_h3_vae_tile_batch_size(cfg, seq_len, num_tiles, free_vram_bytes);
     let plan = TiledVaePlan {
         pix_h,
         pix_w,
@@ -895,16 +907,18 @@ pub async fn decode_h3_vit_image_rgb8(
         tile_size_px,
         min_overlap_px: cfg.min_overlap,
         blend_mode: SpatialBlendMode::EndpointRamp,
-        tile_batch_size: resolve_h3_vae_tile_batch_size(cfg, seq_len, num_tiles, free_vram_bytes),
+        tile_batch_size,
         temporal: None,
         pixel_mean: PIXEL_MEAN,
         pixel_std: PIXEL_STD,
     };
     let oom = TiledVaeOomPolicy {
+        min_free_vram_bytes,
         min_tile_batch: 1,
         allow_tile_halving: false,
         min_tile_px: cfg.tile_size,
-        max_retries: 2,
+        max_retries: h3_oom_max_retries(tile_batch_size),
+        vram_already_prepared: true,
         ..Default::default()
     };
     let (pix, pix_sh) = decode_spatial_tiled_with_oom_retry(
@@ -913,10 +927,13 @@ pub async fn decode_h3_vit_image_rgb8(
         &oom,
         &z_denorm,
         shape,
-        || Ok(()),
-        async |req, tiles, sh| {
-            tile_ctx
-                .decode_tile_chunk(req, slot, cfg, tiles, sh, act_dtype)
+        &mut tile_ctx,
+        |ctx| {
+            ctx.clear();
+            Ok(())
+        },
+        async |req, ctx, tiles, sh| {
+            ctx.decode_tile_chunk(req, slot, cfg, tiles, sh, act_dtype)
                 .await
         },
     )
