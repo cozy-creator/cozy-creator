@@ -2548,10 +2548,10 @@ mod tests {
         parent.release_tensor(&live).unwrap();
         assert_eq!(parent.encoder_parent().live_tensor_bytes(), 0);
 
-        // Locked-parent OOM retry: inject one-shot OOM on child's single-tier graph while parent
-        // holds reclaimable arena. `execute_bound_with_parent` must drain `parent` and retry once.
+        // Locked-parent OOM retry: the child's single plan fails twice, before and after its own idle storage has left,
+        // while parent holds reclaimable arena. `execute_bound_with_parent` must drain `parent` and retry once.
         child.test_same_cuda_device_override = Some(true);
-        child.backend_mut().inject_oom_once_at_node = Some(crate::exec::graph::NodeId(0));
+        child.backend_mut().inject_oom_above = Some((0, 2));
         let out_vals: Vec<f32> = {
             let mut parent_cap = parent.encoder_parent();
             let mut h = SessionRequestHost::new(&mut child)
@@ -2568,7 +2568,7 @@ mod tests {
         assert!(!parent.has_reclaimable_storage());
 
         // Negative control: once parent has no reclaimable storage, OOM fails without retrying.
-        child.backend_mut().inject_oom_once_at_node = Some(crate::exec::graph::NodeId(0));
+        child.backend_mut().inject_oom_above = Some((0, 2));
         let second_res: AuthorResult<Vec<f32>> = {
             let mut parent_cap = parent.encoder_parent();
             let mut h = SessionRequestHost::new(&mut child)
