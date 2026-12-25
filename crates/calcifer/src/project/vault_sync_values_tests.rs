@@ -39,6 +39,9 @@ async fn one_field_that_two_computers_change() {
         ("removed_and_other_changed", "lora", loras(&[("x/one", 1.0), ("x/two", 1.0)]), loras(&[("x/two", 1.0)]), loras(&[("x/one", 1.0), ("x/two", 0.5)]), vec![loras(&[("x/two", 0.5)])]),
         ("one_of_two_equal", "lora", loras(&[("x/a", 1.0), ("x/a", 1.0), ("x/b", 1.0)]), loras(&[("x/a", 1.0), ("x/b", 1.0)]), loras(&[("x/a", 1.0), ("x/a", 1.0), ("x/b", 1.0), ("x/c", 1.0)]), vec![loras(&[("x/a", 1.0), ("x/b", 1.0), ("x/c", 1.0)])]),
         ("words_removed", "sources", json!(["<one>", "<two>", "<three>"]), json!(["<two>", "<three>"]), json!(["<one>", "<three>"]), vec![json!(["<three>"])]),
+        ("mention_renamed_by_both", "sources", json!(["<hero>", "<two>"]), json!(["<hero_2>", "<two>"]), json!(["<hero_2>", "<two>"]), vec![json!(["<hero_2>", "<two>"])]),
+        ("mention_renamed_by_each", "sources", json!(["<hero>", "<two>"]), json!(["<hero_2>", "<two>"]), json!(["<lead>", "<two>"]), vec![json!(["<hero_2>", "<two>"]), json!(["<lead>", "<two>"])]),
+        ("strength", "lora", loras(&[("x/one", 1.0)]), loras(&[("x/one", 0.5)]), loras(&[("x/one", 0.7)]), vec![loras(&[("x/one", 0.5)]), loras(&[("x/one", 0.7)])]),
         ("rows", "shots", shots(&["a fox runs", "it rains", "the end"]), shots(&["it rains", "the end"]), shots(&["a fox runs", "it rains hard", "the end"]), vec![shots(&["it rains hard", "the end"])]),
         ("one_row", "shots", shots(&["a fox runs", "it rains"]), shots(&["a red fox runs", "it rains"]), shots(&["a fox runs home", "it rains"]), vec![shots(&["a red fox runs home", "it rains"])]),
         ("prose", "prompt", json!("a red fox in the snow"), json!("a red fox in the deep snow"), json!("an old red fox in the snow"), vec![json!("an old red fox in the deep snow")]),
@@ -59,6 +62,12 @@ async fn one_field_that_two_computers_change() {
             let [a, b, c] = [&f.a, &f.b, &c].map(|dir| field(dir, name, of));
             if a != b || a != c || !wanted.contains(&a) {
                 wrong.push(format!("{name}, B first {b_first}: {a} | {b} | {c}"));
+            }
+        }
+        for dir in [&f.a, &f.b, &c] {
+            let told = names::opened(dir).conflicts.iter().filter(|told| told.starts_with("More than one computer set `strength` in `lora` of strength before they synced.")).count();
+            if told != 1 {
+                wrong.push(format!("B first {b_first}: {:?}", names::opened(dir).conflicts));
             }
         }
     }
@@ -105,5 +114,50 @@ async fn a_choice_that_an_earlier_build_changes_too() {
             f.sync(dir).await;
         }
         assert_eq!([field(&f.a, "ratio", "aspect_ratio"), field(&f.b, "ratio", "aspect_ratio")], [json!("9:16"), json!("9:16")]);
+    }
+}
+
+/// What a tool marks as prose merges by character, a built-in's or an installed package's; its other words are one of the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_words_that_a_tool_marks() {
+    let f = Fixture::new().await;
+    let packages = Arc::new(crate::packages_store::PackagesStore::new(f.home.path().join("packages")));
+    let words = |name: &str, extra: Value| json!({"name": name, "type": "str", "wire": "optional", "default": "", "extra": extra});
+    packages.install(crate::packages_store::InstallInput {
+        package: "acme/tale".into(),
+        version: "0.1.0".into(),
+        summary: "Tale".into(),
+        wasm_bytes: b"\0asm\x01\0\0\0".to_vec(),
+        expected_sha256: None,
+        interface_doc: json!({
+            "format": "cozy.package/1", "package": "acme/tale", "release": "0.1.0",
+            "functions": [{
+                "name": "tell", "tool": {"label": "Tell", "named": "tale"}, "description": "Tells a tale", "module": "tale", "export": "tell",
+                "request": {"fields": [words("story", json!({"prose": true})), words("voice", json!({}))]},
+                "result": {"fields": [{"name": "image", "type": {"asset": "image"}}]},
+            }],
+        }),
+        wit_version: None,
+        signature: None,
+        origin: Some("local".into()),
+    }).unwrap();
+    let rows = [("qwen3.5/write", "system", true), ("acme/tale/tell", "story", true), ("acme/tale/tell", "voice", false)];
+    let write = |dir: &FsPath, words: &str| {
+        let folder = folder::Folder::at(dir);
+        folder.knows(&packages);
+        folder.act(|| folder.edit(|written| rows.iter().try_for_each(|(tool, field, _)| {
+            let fields = serde_json::Map::from_iter([((*field).to_owned(), json!(words))]);
+            if written.get(field).is_some() { written.set(field, &fields).map(drop) } else { written.added(field, tool, &fields).map(drop) }
+        }))).unwrap();
+    };
+    write(&f.a, "say it in French");
+    f.replicas().await;
+    write(&f.a, "say it all in French");
+    write(&f.b, "say it in French, briefly");
+    for dir in [&f.a, &f.b, &f.a] { f.sync(dir).await; }
+    for (_, name, prose) in rows {
+        let [a, b] = [&f.a, &f.b].map(|dir| field(dir, name, name));
+        assert_eq!(a, b, "{name}");
+        assert!(if prose { a == "say it all in French, briefly" } else { a == "say it all in French" || a == "say it in French, briefly" }, "{name}: {a}");
     }
 }

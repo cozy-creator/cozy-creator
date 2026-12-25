@@ -25,6 +25,7 @@ import { shouldShowRenderButton } from "./takeOrder"
 import { isEditPlate, mentionsIn, type Row, rowsIn } from "./text"
 import { UNSUPPORTED, UnsupportedNote } from "./Unsupported"
 import { WhenOff, whenOff } from "./When"
+import { sameItems } from "./words"
 import "./FocusParameters.css"
 
 /** Where a field's value is, and how it's changed: what's typed waits for a pause, what's set is written at once, and unset takes its key away. */
@@ -610,9 +611,19 @@ function Members({ name, group, bound, view, place, label, focus = false }: { na
   )
 }
 
+/** A key for each of `rows` that stays with it as others come, go or move, so that whoever types in one goes on in it. */
+function useRowKeys(rows: Row[]): number[] {
+  const held = useRef<{ rows: Row[]; keys: number[] }>({ rows, keys: rows.map((_, i) => i) })
+  const { rows: was, keys } = held.current
+  let next = Math.max(-1, ...keys)
+  held.current = { rows, keys: sameItems(was, rows).map((at) => keys[at] ?? ++next) }
+  return held.current.keys
+}
+
 /** Rows, each its members, with + and × down to its least and up to its most, dragged by the grip to reorder. A file holding fewer shows them, to write in, and holds them once one's touched. */
 function ListGroup({ name, field, bound, view, place, focus }: Drawn) {
   const rows = fullRows(field, rowsIn(bound.value))
+  const keys = useRowKeys(rows)
   const sections = useContext(Sections)
   const accordion = Boolean(sections) || (view.asset?.kind === "video" && view.ui.hereWords && timedList(field))
   const timing = field.members?.find((member) => member.total)
@@ -720,7 +731,7 @@ function ListGroup({ name, field, bound, view, place, focus }: Drawn) {
         const duration = timing ? value[timing.field] ?? timing.default : undefined
         const rawPreview = previewMember && typeof value[previewMember.field] === "string" ? (value[previewMember.field] as string) : ""
         const preview = rawPreview.replace(/\s+/g, " ").trim()
-        return <div className={`beat ${accordion ? "beat-accordion" : ""} ${kept[i] ? "beat-kept" : rows.length > least ? "can-go" : ""} ${moving?.from === i ? "moving" : ""} ${moving && moving.to === i && moving.from !== i ? "landing" : ""}`} data-beat-index={i} data-beat-kept={kept[i] || undefined} key={i}>
+        return <div className={`beat ${accordion ? "beat-accordion" : ""} ${kept[i] ? "beat-kept" : rows.length > least ? "can-go" : ""} ${moving?.from === i ? "moving" : ""} ${moving && moving.to === i && moving.from !== i ? "landing" : ""}`} data-beat-index={i} data-beat-kept={kept[i] || undefined} key={keys[i]}>
           {accordion ? <>
             <div className="beat-heading">{handle}<button type="button" className="beat-toggle" aria-label={`${called} ${i + 1}${statusWord ? `, ${statusWord.toLowerCase()}` : ""}`} aria-expanded={open} aria-controls={`${panelId}-${i}`} onClick={() => setExpanded(open ? null : i)}><span className="beat-title"><b>{called} {i + 1}</b>{!open && preview && <span className="beat-preview" title={preview}>· “{preview}”</span>}</span>{statusWord && <span className="beat-status">{statusWord}</span>}{duration != null && <span>{String(duration)} {timing?.unit ?? ""}</span>}<Icon name="forward" /></button>{remove}</div>
             <div className="beat-panel" id={`${panelId}-${i}`} data-open={open || undefined} aria-hidden={!open} inert={!open}>{body}</div>

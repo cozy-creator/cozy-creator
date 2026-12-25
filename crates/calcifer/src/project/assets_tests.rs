@@ -565,6 +565,46 @@ fn patched_typed_splices_dot_containing_enhanced_model_key() {
     assert_eq!(enhanced["flux.3-klein/image"]["negative_prompt"], json!("blurry, watermark"));
 }
 
+/// Words typed on an older project end in the row they were typed in, wherever it is now, beside what another wrote in it, and a second try
+/// of the same edit adds nothing. If the row is gone, that's said, and nothing is written.
+#[test]
+fn typed_words_follow_their_row() {
+    let row = |prompt: &str| json!({"prompt": prompt, "duration": 4});
+    let typed = |rows: Value, seen: Value| {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(db::DB);
+        db::create(&db_path, &db::Stored::default(), &[], &[]).unwrap();
+        db::set_identity(&mut db::open(&db_path).unwrap(), &db_path, "test-row", "Test", None).unwrap();
+        let folder = folder::Folder::at(dir.path());
+        let shots = |rows: Value| Map::from_iter([("shots".to_owned(), rows)]);
+        folder.act(|| folder.edit(|written| written.added("shot", "a/b", &shots(json!([row("a fox"), row("it rains"), row("the end")]))).map(drop))).unwrap();
+        let heads = folder.reading_document(|_, heads| heads).unwrap();
+        folder.act(|| folder.edit(|written| written.set("shot", &shots(rows.clone())).map(drop))).unwrap();
+        let ready = PatchReady { validated_tool: None, incoming: None, start: None, words: Words::default() };
+        let path = "shots.1.prompt".to_owned();
+        let asked = AssetPatch {
+            fields: Map::new(),
+            tool: None,
+            typed: Some(api::calcifer::project::Typed {
+                heads,
+                fields: BTreeMap::from([(path.clone(), vec![api::calcifer::project::Splice { at: 8, delete: 0, insert: " hard".into() }])]),
+                to: BTreeMap::from([(path, "it rains hard".to_owned())]),
+            }),
+        };
+        for _ in 0..2 {
+            let refused = patched(&folder, "shot", &asked, &ready).map(drop).map_err(|error| error.code.to_string()).err();
+            assert_eq!(refused.as_deref(), seen.is_null().then_some("words_moved"));
+            let held = folder.written().unwrap().get("shot").unwrap().get("shots").cloned().unwrap();
+            assert_eq!(held, if seen.is_null() { rows.clone() } else { seen.clone() });
+        }
+    };
+    typed(json!([row("a fox"), row("new"), row("it rains"), row("the end")]), json!([row("a fox"), row("new"), row("it rains hard"), row("the end")]));
+    typed(json!([row("it rains"), row("the end")]), json!([row("it rains hard"), row("the end")]));
+    typed(json!([row("new"), row("a fox"), row("it rains"), row("the end")]), json!([row("new"), row("a fox"), row("it rains hard"), row("the end")]));
+    typed(json!([row("a fox"), row("the end")]), Value::Null);
+}
+
+
 fn sha_of(seed: char) -> String {
     format!("sha256:{}", std::iter::repeat_n(seed, 64).collect::<String>())
 }
