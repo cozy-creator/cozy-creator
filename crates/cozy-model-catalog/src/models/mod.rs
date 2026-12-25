@@ -15,32 +15,17 @@ macro_rules! packages {
 }
 
 packages! {
-    anima,
     birefnet,
-    face_identity,
-    fibo_2,
-    flux_2,
     #[path = "../packages/flux_3_klein.rs"]
     flux_3_klein,
-    hidream_o1,
-    hunyuan_image_3,
-    hy_nomas,
-    ideogram_4_6,
-    kandinsky_6,
-    krea_2,
-    ltx_2_5,
     minimax_h3,
     minimax_h3_image,
-    moss_image,
     orbit,
     p_h3_image,
     qwen_image_2,
     relayvsr,
-    rmbg_3,
-    sdxl,
     upscale_models,
     qwen3,
     qwen3_5,
-    qwen3_6,
     qwen4,
 }

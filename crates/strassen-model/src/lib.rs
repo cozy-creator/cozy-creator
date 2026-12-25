@@ -5,9 +5,9 @@
 //! - Depends ONLY on `cozy-plugin-spec`, `strassen`, `strassen-media`, `varena`, `serde`,
 //!   `serde_json`, and `thiserror` — **ZERO `cozy-runtime`, `strassen-components`, or
 //!   model-crate dependency!**
-//! - Exposes declarative [`EntrypointPackage`], [`HostAuthorSession`], [`RunCtx`],
-//!   [`TextEncoderService`], and [`WeightSlots`]. Legacy `ModelPlugin` and `ModelSession` are
-//!   hard-cut deleted.
+//! - Exposes declarative [`EntrypointPackage`], [`HostAuthorSession`], [`InvocationEnv`],
+//!   [`ExecOutcome`], [`TextEncoderService`], and [`WeightSlots`]. Legacy `ModelPlugin`,
+//!   `ModelSession`, and `RunCtx` are hard-cut deleted.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -19,13 +19,13 @@ pub mod ctx;
 pub mod diffusion;
 pub mod entrypoint_pkg;
 pub mod error;
+pub mod exec_core;
 pub mod geometry;
 pub mod llm_arch;
 pub mod llm_entrypoint;
 pub mod llm_worker;
 pub mod media;
 pub mod native_llm;
-pub mod pdd;
 pub mod prepare;
 pub mod text_encoder;
 pub mod weights;
@@ -45,9 +45,11 @@ pub use crate::author_host::{
 };
 pub use crate::ctx::{
     BinaryPacketReader, BinaryPacketWriter, BoundReferenceRecord, EmittedImage, EmittedSidecar,
-    EmittedVideo, InvokeMeta, LocalRunHarness, LoraLoader, NoopProgressSink, PreviewFrame,
-    RecordingProgressSink, RunArtifactMeta, RunCtx, RunProgressSink, UlyssesContext, VramReliever,
+    EmittedVideo, ExecOutcome, InvocationEnv, InvokeMeta, LocalRunHarness, NoopProgressSink,
+    PreviewFrame, RecordingProgressSink, RunArtifactMeta, RunProgressSink, UlyssesContext,
+    VramReliever,
 };
+pub use crate::exec_core::{ExecHostCore, IdleReclaimReport, ResidencyAtomics};
 pub use crate::diffusion::{
     FlowOutpaintDevice, ImageRefPrepPolicy, OUTPAINT_LATENT_CLAMP_FRACTION,
     PreparedImageRefRgba, PreparedImageReferences, STAGE_DECODING, STAGE_DENOISING,
@@ -108,11 +110,6 @@ pub use crate::media::{
     MultimodalRefLimits, parse_positive_canvas_pair, parse_quality_profile, parse_sha256_bytes,
     resolve_attention_policy_with_override, resolve_sparse_attention_policy_with_override,
     staged_media_digest, validate_time_range,
-};
-pub use crate::pdd::{
-    AdalnPrunedHostTables, AdalnTableLayout, PDD_AUDIO_HEAD_PREFIX, PDD_VIDEO_HEAD_PREFIX,
-    PddBlockSchedule, PddOutputHeadBank, PddOutputHeads, format_f32_hex, parse_f32_hex,
-    pdd_head_plan,
 };
 pub use crate::prepare::{
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitRequestInput, ImageDitResolvedLayout,
@@ -217,10 +214,8 @@ mod tests {
         prompting: PromptingSpec {
             dialect: "plain",
             edit_first: false,
-            native_rewriter: None,
-            supports_negative: false,
+            ..PromptingSpec::NONE
         },
-        prompting_profiles: &[],
         prompt_guide: None,
         recipes: &[],
         retired_fields: &[],
@@ -290,11 +285,11 @@ mod tests {
             )
             .unwrap();
 
-        let (raw_out, _peak) = {
-            let mut ctx = harness.ctx().unwrap();
+        let outcome = {
+            let mut env = harness.env();
             let out = host
                 .run_entrypoint(
-                    &mut ctx,
+                    &mut env,
                     &registry,
                     "_/dummy-standalone",
                     "generate",
@@ -303,12 +298,12 @@ mod tests {
                     Default::default(),
                 )
                 .expect("standalone entrypoint package must execute cleanly");
-            assert_eq!(ctx.emitted_images().len(), 1);
-            assert_eq!(ctx.emitted_images()[0].artifact.width, 4);
-            assert_eq!(ctx.run_meta().extra_doc_fields["seed"], json!(7));
+            assert_eq!(out.emitted_images.len(), 1);
+            assert_eq!(out.emitted_images[0].artifact.width, 4);
+            assert_eq!(out.meta.extra_doc_fields["seed"], json!(7));
             out
         };
-        assert_eq!(raw_out["width"], json!(4));
+        assert_eq!(outcome.value["width"], json!(4));
         // S3: RAII ArtifactCleanupGuard removed all request-scoped artifacts on completion!
         assert!(
             host.artifact_store().lock().unwrap().snapshot_ids().is_empty(),
@@ -377,10 +372,10 @@ mod tests {
         );
 
         let mut harness = LocalRunHarness::new().with_ulysses(ulysses);
-        let ctx = harness.ctx().unwrap();
-        assert!(ctx.is_ulysses_follower());
-        assert_eq!((ctx.ulysses_world_size(), ctx.ulysses_rank()), (2, 1));
-        assert!(ctx.process_group().is_some());
+        let env = harness.env();
+        assert!(env.is_ulysses_follower());
+        assert_eq!((env.ulysses_world_size(), env.ulysses_rank()), (2, 1));
+        assert!(env.process_group().is_some());
 
         let f32s = [0.0f32, -0.0f32, 1.5f32, f32::MIN_POSITIVE];
         let f64s = [f64::INFINITY, -f64::INFINITY, std::f64::consts::PI];
@@ -463,8 +458,8 @@ mod tests {
         let sampler_run = sampler.clone();
 
         let (out_v, out_a) = {
-            let mut ctx = harness.ctx().unwrap();
-            host.run_request(&mut ctx, 8, move |req| {
+            let mut env = harness.env();
+            host.run_request(&mut env, 8, move |req| {
                 Box::pin(async move {
                     let v0 = req
                         .import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [2, 2])?)
@@ -543,8 +538,8 @@ mod tests {
         .with_progress_stage(None);
         let mut harness2 = LocalRunHarness::new();
         let (fv, fa) = {
-            let mut ctx = harness2.ctx().unwrap();
-            host.run_request(&mut ctx, 4, move |req| {
+            let mut env = harness2.env();
+            host.run_request(&mut env, 4, move |req| {
                 Box::pin(async move {
                     let v0 = req.import(HostTensor::from_f32(&[2.0, -3.0], [1, 2])?).await?;
                     let a0 = req.import(HostTensor::from_f32(&[7.5, -9.25], [1, 2])?).await?;

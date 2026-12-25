@@ -14,12 +14,15 @@
 pub const PREPARED_STATE_RESOURCE_KEY: &str = "__cozy_prepared_state__";
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(test, feature = "test-hooks"))]
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use cozytensors::sha256::Sha256;
@@ -1246,6 +1249,62 @@ pub enum SampleOutcome<'r, T> {
     },
 }
 
+/// Per-request / per-lane state swapped atomically in O(1) via [`RequestHost::swap_lane`]
+/// when a cooperative worker interleaves concurrent requests on one [`SessionRequestHost`].
+pub struct LaneState {
+    pub request_id: Option<u64>,
+    pub cancel_token: CancelToken,
+    pub authority_scope: Option<String>,
+    pub active_stream_item: usize,
+    pub artifacts: Arc<Mutex<ArtifactStore>>,
+    pub text_delta_tx: Option<std::sync::mpsc::Sender<TextDelta>>,
+    pub output_meta: BTreeMap<String, serde_json::Value>,
+    pub video_meta: BTreeMap<String, serde_json::Value>,
+    pub model_override: Option<String>,
+    pub warnings: Vec<serde_json::Value>,
+    pub sidecars: Vec<SidecarArtifactSpec>,
+    pub slot_config_overrides: BTreeMap<String, serde_json::Value>,
+    pub host_resource_overrides: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
+    pub llm_stats: LlmRuntimeStats,
+}
+
+impl LaneState {
+    /// Construct a fresh lane state bound to `cancel_token`.
+    pub fn new(cancel_token: CancelToken) -> Self {
+        Self {
+            request_id: None,
+            cancel_token,
+            authority_scope: None,
+            active_stream_item: 0,
+            artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
+            text_delta_tx: None,
+            output_meta: BTreeMap::new(),
+            video_meta: BTreeMap::new(),
+            model_override: None,
+            warnings: Vec::new(),
+            sidecars: Vec::new(),
+            slot_config_overrides: BTreeMap::new(),
+            host_resource_overrides: BTreeMap::new(),
+            llm_stats: LlmRuntimeStats::default(),
+        }
+    }
+
+    /// Normalize an optional authority / project scope by trimming whitespace and collapsing
+    /// empty strings to `None`.
+    pub fn normalize_authority_scope(scope: Option<String>) -> Option<String> {
+        scope.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+    }
+}
+
+impl Default for LaneState {
+    fn default() -> Self {
+        Self::new(CancelToken::new())
+    }
+}
+
 /// Host runtime seam backing [`Request<'r>`] (NEVER exported in `strassen::prelude`).
 /// Declarative workload query passed to [`Request::attention_policy`] so the host resolves the
 /// exact validated [`crate::adapter::AttentionPolicy`] from its hardware `SmArch`, active
@@ -1384,41 +1443,10 @@ pub trait RequestHost {
         0
     }
     fn set_active_stream_item(&mut self, _item: usize) {}
-    fn set_lane_cancel_token(&mut self, _token: CancelToken) {}
-    fn set_lane_authority_scope(&mut self, _scope: Option<String>) {}
-    fn set_lane_request_id(&mut self, _request_id: Option<u64>) {}
-    /// Exchange the active namespace for all artifact lookups, including nested
-    /// encoder calls. The cooperative worker swaps it back after each poll.
-    fn swap_lane_artifacts(&mut self, other: &mut Arc<Mutex<ArtifactStore>>);
-    fn swap_lane_text_delta_tx(
-        &mut self,
-        _tx: Option<std::sync::mpsc::Sender<TextDelta>>,
-    ) -> Option<std::sync::mpsc::Sender<TextDelta>> {
-        None
-    }
-    fn swap_lane_output_meta(
-        &mut self,
-        meta: BTreeMap<String, serde_json::Value>,
-    ) -> BTreeMap<String, serde_json::Value> {
-        meta
-    }
-    fn swap_lane_slot_config(
-        &mut self,
-        _role: &str,
-        cfg: Option<serde_json::Value>,
-    ) -> Option<serde_json::Value> {
-        cfg
-    }
-    fn swap_lane_host_resource(
-        &mut self,
-        _key: &str,
-        res: Option<Arc<dyn Any + Send + Sync>>,
-    ) -> Option<Arc<dyn Any + Send + Sync>> {
-        res
-    }
-    fn take_lane_llm_stats(&mut self) -> LlmRuntimeStats {
-        LlmRuntimeStats::default()
-    }
+    /// Atomically swap all per-lane state (`request_id`, `cancel_token`, `authority_scope`,
+    /// `active_stream_item`, `artifacts`, `text_delta_tx`, `output_meta`, per-lane slot-config
+    /// and host-resource overrides, and `llm_stats`) in O(1) without cloning.
+    fn swap_lane(&mut self, lane: &mut LaneState);
     fn forget_llm_prefix_scope(&mut self, _project: &str) -> usize {
         0
     }
@@ -1426,6 +1454,10 @@ pub trait RequestHost {
     /// cuda_graph_captures, cuda_graph_replays)` from the underlying execution backend.
     fn backend_residency_counters(&self) -> (u64, u64, u64, u64, u64) {
         (0, 0, 0, 0, 0)
+    }
+    /// How many experts of each mixture layer a language model keeps on the card; `None` for all.
+    fn expert_slots(&self) -> Option<usize> {
+        None
     }
     #[allow(private_interfaces)]
     fn lookup_recorded_lm_graph(
@@ -1628,7 +1660,7 @@ pub trait RequestHost {
         })
     }
 
-    fn slot_configs_map(&self) -> Option<&BTreeMap<String, serde_json::Value>> {
+    fn slot_configs_map(&self) -> Option<Cow<'_, BTreeMap<String, serde_json::Value>>> {
         None
     }
 
@@ -3249,12 +3281,13 @@ impl<'r> Request<'r> {
         let auto_i64 = RefCell::new(BTreeMap::<ValId, i64>::new());
         let graph = {
             let h = self.host.borrow();
+            let slot_configs = h.slot_configs_map();
             Ops::record_multi_with_context(
                 h.default_weight_slot(),
                 h.ulysses_rank(),
                 &descs,
                 h.weight_resolver(),
-                h.slot_configs_map(),
+                slot_configs.as_deref(),
                 |ops, vals| {
                     let mut ctx = BindContext::new(
                         vals,
@@ -3962,12 +3995,13 @@ impl<'r> Request<'r> {
         let auto_i64 = RefCell::new(BTreeMap::<ValId, i64>::new());
         let graph = {
             let h = self.host.borrow();
+            let slot_configs = h.slot_configs_map();
             Ops::record_multi_with_context(
                 h.default_weight_slot(),
                 h.ulysses_rank(),
                 &descs,
                 h.weight_resolver(),
-                h.slot_configs_map(),
+                slot_configs.as_deref(),
                 |ops, vals| {
                     let mut ctx = BindContext::new(
                         vals,
@@ -4328,7 +4362,6 @@ impl<'r> Request<'r> {
 
         let latent_desc = initial.desc.clone();
         let f32_desc = TensorDesc::new(latent_desc.shape.clone(), DType::F32, latent_desc.layout);
-        let scalar_f32_desc = TensorDesc::contiguous(Vec::new(), DType::F32);
 
         let cond_bound = self.collect_bound_inputs("Request::sample", cond)?;
         let cond_descs: Vec<TensorDesc> = cond_bound.iter().map(Self::bound_input_desc).collect();
@@ -4354,564 +4387,26 @@ impl<'r> Request<'r> {
                 }
             }
         }
-        let state_count = init_state_tensors.len();
-        let mut state_slot_ids = Vec::with_capacity(state_count);
-        for t in &init_state_tensors {
-            let state_res = self.host.borrow_mut().create_state(t.handle_id);
-            match state_res {
-                Ok((sid, _, _)) => state_slot_ids.push(sid),
-                Err(e) => {
-                    let mut h = self.host.borrow_mut();
-                    for sid in state_slot_ids {
-                        h.drop_state(sid);
-                    }
-                    drop(h);
-                    self.release_ephemeral(&cond_ephemeral);
-                    return Err(e);
-                }
-            }
-        }
-        let mut cur_state_tensors = init_state_tensors;
-        let mut state_version: u64 = 0;
 
-        // Cache scalar F32/I64 and pre-uploaded per-step tensor rows across the sampling loop so
-        // every distinct scalar / tensor row uploads at most ONCE and all are freed on loop exit.
-        let mut scalar_cache: HashMap<u32, u64> = HashMap::new();
-        let mut i64_cache: HashMap<i64, u64> = HashMap::new();
-        let mut tensor_table_cache: HashMap<(String, usize), u64> = HashMap::new();
-        let vram_budget = self.host.borrow_mut().memory_phase(MemoryPhase::Inspect).vram_budget_bytes;
-        let preupload_tensor_tables = vram_budget == 0 || vram_budget > 10 * 1024 * 1024 * 1024;
-
-        let steps: Vec<StepInfo> = sampler.steps().collect();
-        // Pre-upload all step scalars ONCE before step 0 so resident steps perform 0 B H2D.
-        let mut pre_sigma_h = Vec::with_capacity(steps.len());
-        let mut pre_sigma_next_h = Vec::with_capacity(steps.len());
-        let mut pre_dt_h = Vec::with_capacity(steps.len());
-        let mut pre_ts_h = Vec::with_capacity(steps.len());
-        let pre_res: AuthorResult<()> = (|| {
-            for s in &steps {
-                pre_sigma_h.push(cached_scalar_f32(&self.host, &mut scalar_cache, s.sigma())?);
-                pre_sigma_next_h.push(cached_scalar_f32(
-                    &self.host,
-                    &mut scalar_cache,
-                    s.sigma_next(),
-                )?);
-                pre_dt_h.push(cached_scalar_f32(&self.host, &mut scalar_cache, s.dt())?);
-                pre_ts_h.push(cached_scalar_f32(
-                    &self.host,
-                    &mut scalar_cache,
-                    s.timestep(),
-                )?);
-            }
-            Ok(())
-        })();
-
-        let mut recorded_cases: Vec<SampleRecordedCase> = Vec::new();
-        let mut apg_seen_guided = has_apg_mom
-            && steps[..start_step]
-                .iter()
-                .any(|s| guidance_spec.as_ref().is_some_and(|(_, interval)| interval.contains(s)));
-        let mut paused_at: Option<(usize, usize)> = None;
-
-        let mut loop_res: AuthorResult<()> = pre_res;
-        if loop_res.is_ok() {
-            loop_res = (|| -> AuthorResult<()> {
-                for (step_pos, step_info) in steps.iter().enumerate().skip(start_step) {
-                    self.check_cancelled()?;
-
-                    let is_guided = guidance_spec
-                        .as_ref()
-                        .is_some_and(|(_, interval)| interval.contains(step_info));
-                    let is_terminal = sampler.is_step_terminal(step_info);
-                    let apg_first = has_apg_mom && is_guided && !apg_seen_guided;
-
-                    // Reuse cached recorded graph if a previous case matches every read host fact!
-                    let case_idx = if let Some(idx) = recorded_cases
-                        .iter()
-                        .position(|c| c.matches(step_info, is_guided, is_terminal, apg_first))
-                    {
-                        idx
-                    } else {
-                        // Build fixed input descriptors:
-                        // [x, hist_0..hist_k, apg_mom?, sigma, sigma_next, dt, timestep, cond...]
-                        let mut names = Vec::with_capacity(state_count + 4 + cond_descs.len());
-                        let mut descs = Vec::with_capacity(state_count + 4 + cond_descs.len());
-                        names.push("x".to_owned());
-                        for hi in 0..hist_len {
-                            names.push(format!("hist_{hi}"));
-                        }
-                        if has_apg_mom {
-                            names.push("apg_mom".to_owned());
-                        }
-                        names.push("sigma".to_owned());
-                        names.push("sigma_next".to_owned());
-                        names.push("dt".to_owned());
-                        names.push("timestep".to_owned());
-                        for ci in 0..cond_descs.len() {
-                            names.push(format!("cond_{ci}"));
-                        }
-
-                        descs.push((names[0].as_str(), latent_desc.clone()));
-                        for hi in 0..hist_len {
-                            descs.push((names[1 + hi].as_str(), f32_desc.clone()));
-                        }
-                        if has_apg_mom {
-                            descs.push((names[1 + hist_len].as_str(), f32_desc.clone()));
-                        }
-                        let base_step = state_count;
-                        for k in 0..4 {
-                            descs.push((names[base_step + k].as_str(), scalar_f32_desc.clone()));
-                        }
-                        let base_cond = base_step + 4;
-                        for (ci, cd) in cond_descs.iter().enumerate() {
-                            descs.push((names[base_cond + ci].as_str(), cd.clone()));
-                        }
-
-                        let mut captured_facts = StepFactReads::default();
-                        let mut captured_auto_i64 = BTreeMap::<ValId, i64>::new();
-                        let guidance_for_rec = guidance_spec.as_ref().map(|(g, _)| *g);
-                        let graph = {
-                            let h = self.host.borrow();
-                            Ops::record_multi_with_context(
-                                h.default_weight_slot(),
-                                h.ulysses_rank(),
-                                &descs,
-                                h.weight_resolver(),
-                                h.slot_configs_map(),
-                                |ops, vals| {
-                                    let x_val = vals[0];
-                                    let hist_vals = &vals[1..1 + hist_len];
-                                    let apg_in_val = has_apg_mom.then(|| vals[1 + hist_len]);
-                                    let st = Step::for_sample_recording(
-                                        step_info.clone(),
-                                        vals[base_step],
-                                        vals[base_step + 1],
-                                        vals[base_step + 2],
-                                        vals[base_step + 3],
-                                        is_guided,
-                                        is_terminal,
-                                        ops.input_recorder(),
-                                    );
-
-                                    // APG momentum chains across multi-stage evaluations (e.g. Heun).
-                                    let apg_cell =
-                                        RefCell::new(if apg_first { None } else { apg_in_val });
-                                    let (next_x, next_hist) = sampler.integrate_op(
-                                        ops,
-                                        &st,
-                                        x_val,
-                                        hist_vals,
-                                        |stage_st, cur_x| {
-                                            let mut stage_ctx = BindContext::new(
-                                                &vals[base_cond..],
-                                                Some(ops.input_recorder()),
-                                                None,
-                                            );
-                                            let stage_cond = cond.bind_values(&mut stage_ctx);
-                                            let raw_pred =
-                                                predict(ops, cur_x, stage_st, stage_cond)?;
-                                            let preds = C::into_preds(raw_pred);
-                                            let pred_val = match guidance_for_rec {
-                                                Some(g) => {
-                                                    let prev_m = *apg_cell.borrow();
-                                                    let (guided_v, next_m) =
-                                                        g.apply_op(ops, stage_st, preds, prev_m)?;
-                                                    *apg_cell.borrow_mut() = next_m;
-                                                    guided_v
-                                                }
-                                                None => {
-                                                    if preds.uncond.is_some() {
-                                                        return Err(AuthorError::InvalidOp {
-                                                            op: "Request::sample".into(),
-                                                            detail: "unguided conditioning returned an uncond prediction".into(),
-                                                        });
-                                                    }
-                                                    preds.cond
-                                                }
-                                            };
-                                            Ok(Prediction::from_kind(sampler.predicts(), pred_val))
-                                        },
-                                    )?;
-
-                                    if next_hist.len() != hist_len {
-                                        return Err(AuthorError::InvalidOp {
-                                            op: "Request::sample".into(),
-                                            detail: format!(
-                                                "sampler returned {} history tensors, expected {hist_len}",
-                                                next_hist.len()
-                                            ),
-                                        });
-                                    }
-
-                                    captured_facts = st.facts_snapshot();
-                                    captured_auto_i64 = ops.input_recorder().auto_i64_inputs();
-                                    let mut outs = Vec::with_capacity(state_count);
-                                    outs.push(next_x);
-                                    outs.extend(next_hist);
-                                    if let Some(fallback_m) = apg_in_val {
-                                        let final_m = apg_cell.into_inner().unwrap_or(fallback_m);
-                                        outs.push(final_m);
-                                    }
-                                    Ok(outs)
-                                },
-                            )?
-                        };
-
-                        // Validate output descriptors match state slots.
-                        if graph.outputs.len() != state_count {
-                            return Err(AuthorError::InvalidOp {
-                                op: "Request::sample".into(),
-                                detail: format!(
-                                    "sample graph produced {} outputs, expected {state_count}",
-                                    graph.outputs.len()
-                                ),
-                            });
-                        }
-                        let out0_desc = graph.value_desc(graph.outputs[0]).ok_or_else(|| {
-                            AuthorError::InvalidOp {
-                                op: "Request::sample".into(),
-                                detail: "missing next latent descriptor".into(),
-                            }
-                        })?;
-                        if *out0_desc != latent_desc {
-                            return Err(AuthorError::InvalidShape {
-                                op: "Request::sample".into(),
-                                detail: format!(
-                                    "sample output {out0_desc:?} != latent {latent_desc:?}"
-                                ),
-                            });
-                        }
-
-                        let matched_index = captured_facts.read_index.then_some(step_info.index());
-                        let matched_regime =
-                            captured_facts.read_regime.then_some(step_info.regime());
-                        let matched_stream_active = (captured_facts.read_stream_active_mask != 0)
-                            .then_some(
-                                step_info.stream_active_mask()
-                                    & captured_facts.read_stream_active_mask,
-                            );
-                        let matched_guided = captured_facts.read_guided.then_some(is_guided);
-                        let matched_terminal = captured_facts.read_terminal.then_some(is_terminal);
-                        let matched_zero_init = captured_facts
-                            .read_zero_init
-                            .map(|zi| step_info.index() < (zi as usize));
-                        let matched_apg_first = has_apg_mom.then_some(apg_first);
-
-                        let case = SampleRecordedCase {
-                            graph,
-                            facts: captured_facts,
-                            auto_i64_inputs: captured_auto_i64,
-                            matched_index,
-                            matched_regime,
-                            matched_stream_active,
-                            matched_guided,
-                            matched_terminal,
-                            matched_zero_init,
-                            matched_apg_first,
-                        };
-
-                        // Pre-upload any newly discovered auto_i64 and dynamic table/tensor rows
-                        // ONLY for remaining steps that actually match this recorded case (e.g.
-                        // non-terminal Heun must not resolve `__s1__inv_noise_sigma` on the
-                        // terminal `sigma_next == 0` step).
-                        for &val in case.auto_i64_inputs.values() {
-                            let _ = cached_scalar_i64(&self.host, &mut i64_cache, val)?;
-                        }
-                        let mut sim_apg_seen = apg_seen_guided;
-                        let mut matching_steps: Vec<&StepInfo> = Vec::new();
-                        for s in &steps[step_pos..] {
-                            let s_guided = guidance_spec
-                                .as_ref()
-                                .is_some_and(|(_, interval)| interval.contains(s));
-                            let s_terminal = sampler.is_step_terminal(s);
-                            let s_apg_first = has_apg_mom && s_guided && !sim_apg_seen;
-                            if has_apg_mom && s_guided {
-                                sim_apg_seen = true;
-                            }
-                            if case.matches(s, s_guided, s_terminal, s_apg_first) {
-                                matching_steps.push(s);
-                            }
-                        }
-                        for dyn_in in &case.facts.dynamic_inputs {
-                            match dyn_in {
-                                DynamicStepInput::Table { name, .. } => {
-                                    for s in &matching_steps {
-                                        let val = resolve_sample_table(
-                                            sampler,
-                                            guidance_spec.as_ref().map(|(g, _)| *g),
-                                            name,
-                                            s.index(),
-                                        )?;
-                                        let _ =
-                                            cached_scalar_f32(&self.host, &mut scalar_cache, val)?;
-                                    }
-                                }
-                                DynamicStepInput::Tensor { name, .. } => {
-                                    if preupload_tensor_tables {
-                                        for s in &matching_steps {
-                                            let key = (name.clone(), s.index());
-                                            if !tensor_table_cache.contains_key(&key) {
-                                                let ht = sampler
-                                                    .resolve_tensor_table(name, s.index())?
-                                                    .clone();
-                                                let (hid, _, _) = self
-                                                    .host
-                                                    .borrow_mut()
-                                                    .import_host_tensor(ht)?;
-                                                tensor_table_cache.insert(key, hid);
-                                            }
-                                        }
-                                    }
-                                }
-                                DynamicStepInput::Noise(_) => {}
-                            }
-                        }
-
-                        recorded_cases.push(case);
-                        recorded_cases.len() - 1
-                    };
-
-                    let case = &recorded_cases[case_idx];
-                    let base_dynamic = state_count + 4 + cond_handles.len();
-                    let mut in_handles = Vec::with_capacity(case.graph.inputs.len());
-                    {
-                        let h = self.host.borrow();
-                        for &sid in &state_slot_ids {
-                            in_handles.push(h.state_handle(sid, state_version)?);
-                        }
-                    }
-                    in_handles.push(pre_sigma_h[step_pos]);
-                    in_handles.push(pre_sigma_next_h[step_pos]);
-                    in_handles.push(pre_dt_h[step_pos]);
-                    in_handles.push(pre_ts_h[step_pos]);
-                    in_handles.extend_from_slice(&cond_handles);
-
-                    let dyn_by_val: HashMap<ValId, &DynamicStepInput> = case
-                        .facts
-                        .dynamic_inputs
-                        .iter()
-                        .map(|d| (d.val_id(), d))
-                        .collect();
-                    let mut step_noise_handles = Vec::new();
-                    for &vid in &case.graph.inputs[base_dynamic..] {
-                        if let Some(&auto_v) = case.auto_i64_inputs.get(&vid) {
-                            in_handles.push(cached_scalar_i64(
-                                &self.host,
-                                &mut i64_cache,
-                                auto_v,
-                            )?);
-                            continue;
-                        }
-                        let Some(&dyn_in) = dyn_by_val.get(&vid) else {
-                            let mut h = self.host.borrow_mut();
-                            for &nh in &step_noise_handles {
-                                h.release_handle(nh);
-                            }
-                            return Err(AuthorError::InvalidOp {
-                                op: "Request::sample".into(),
-                                detail: format!("unmatched dynamic sample graph input {vid:?}"),
-                            });
-                        };
-                        match dyn_in {
-                            DynamicStepInput::Table { name, .. } => {
-                                let val = resolve_sample_table(
-                                    sampler,
-                                    guidance_spec.as_ref().map(|(g, _)| *g),
-                                    name,
-                                    step_info.index(),
-                                )?;
-                                in_handles.push(cached_scalar_f32(
-                                    &self.host,
-                                    &mut scalar_cache,
-                                    val,
-                                )?);
-                            }
-                            DynamicStepInput::Tensor { name, .. } => {
-                                let key = (name.clone(), step_info.index());
-                                let hid = if let Some(&existing) = tensor_table_cache.get(&key) {
-                                    existing
-                                } else {
-                                    let ht = sampler
-                                        .resolve_tensor_table(name, step_info.index())?
-                                        .clone();
-                                    let (new_hid, _, _) =
-                                        self.host.borrow_mut().import_host_tensor(ht)?;
-                                    if preupload_tensor_tables {
-                                        tensor_table_cache.insert(key, new_hid);
-                                    } else {
-                                        step_noise_handles.push(new_hid);
-                                    }
-                                    new_hid
-                                };
-                                in_handles.push(hid);
-                            }
-                            DynamicStepInput::Noise(req) => {
-                                let noise_stream = sampler.noise_stream().ok_or_else(|| {
-                                    let mut h = self.host.borrow_mut();
-                                    for &nh in &step_noise_handles {
-                                        h.release_handle(nh);
-                                    }
-                                    AuthorError::InvalidOp {
-                                        op: "Request::sample".into(),
-                                        detail: "Step::noise requires Sampler::with_noise(NoiseStream); refusing implicit seed 0".into(),
-                                    }
-                                })?;
-                                let spec = noise_stream.step_spec(
-                                    req.slot,
-                                    step_info.schedule_index(),
-                                    req.stage,
-                                    &req.shape,
-                                    req.dtype,
-                                );
-                                let noise_res = self.host.borrow_mut().create_noise(&spec);
-                                match noise_res {
-                                    Ok((nhid, _, _)) => {
-                                        step_noise_handles.push(nhid);
-                                        in_handles.push(nhid);
-                                    }
-                                    Err(e) => {
-                                        let mut h = self.host.borrow_mut();
-                                        for nh in step_noise_handles {
-                                            h.release_handle(nh);
-                                        }
-                                        return Err(e);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    let run_res = self
-                        .host
-                        .borrow_mut()
-                        .run_graph_handles(&case.graph, &in_handles);
-                    let outs = match run_res {
-                        Ok(outs) => {
-                            // Synchronize device compute completion per denoising step BEFORE
-                            // releasing step ephemerals or emitting `on_progress` so resident
-                            // CUDA Graph replays cannot queue all remaining steps in 0.0s host
-                            // time and trip `busy_without_progress_timeout` (or delay cancel).
-                            if let Err(err) = self.host.borrow_mut().sync_compute() {
-                                let mut h = self.host.borrow_mut();
-                                for nh in step_noise_handles {
-                                    h.release_handle(nh);
-                                }
-                                let tentative_ids: Vec<u64> = outs.iter().map(|r| r.0).collect();
-                                h.abort_state_group(&state_slot_ids, &tentative_ids);
-                                return Err(err);
-                            }
-                            let mut h = self.host.borrow_mut();
-                            for nh in step_noise_handles {
-                                h.release_handle(nh);
-                            }
-                            outs
-                        }
-                        Err(err) => {
-                            let mut h = self.host.borrow_mut();
-                            for nh in step_noise_handles {
-                                h.release_handle(nh);
-                            }
-                            h.abort_state_group(&state_slot_ids, &[]);
-                            return Err(err);
-                        }
-                    };
-
-                    let tentative_ids: Vec<u64> = outs.iter().map(|r| r.0).collect();
-                    let updates: Vec<(u64, u64, u64)> = state_slot_ids
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &sid)| (sid, state_version, outs[i].0))
-                        .collect();
-                    let commit_res = self.host.borrow_mut().commit_state_group(&updates, None);
-                    let new_versions = match commit_res {
-                        Ok(vs) => vs,
-                        Err(err) => {
-                            self.host
-                                .borrow_mut()
-                                .abort_state_group(&state_slot_ids, &tentative_ids);
-                            return Err(err);
-                        }
-                    };
-
-                    // Replace current handles and immediately reclaim superseded step tensors!
-                    let next_state_tensors: Vec<Tensor<'r>> = outs
-                        .into_iter()
-                        .map(|rec| self.wrap_tensor(rec, None))
-                        .collect();
-                    cur_state_tensors = next_state_tensors;
-                    state_version = new_versions[0];
-                    if has_apg_mom && is_guided {
-                        apg_seen_guided = true;
-                    }
-                    self.host.borrow_mut().reclaim_dropped_handles();
-                    // P2-9 (`AUDIT.md` / `HANDOFF.md`): report completed intervals `1..=total`
-                    // AFTER commit, then honor cooperative step yield gate between steps.
-                    let global_step = sampler.global_step_index(step_pos);
-                    let global_total = sampler.global_total_steps();
-                    if let Some(stage) = sampler.progress_stage() {
-                        self.host.borrow_mut().on_progress(
-                            global_step.saturating_add(1),
-                            global_total,
-                            stage,
-                        );
-                    }
-                    if resumable
-                        && self.check_yield_at_step(global_step, global_total)?
-                            == YieldCheck::YieldNow
-                    {
-                        paused_at = Some((global_step.saturating_add(1), global_total));
-                        break;
-                    }
-                    let _ = self
-                        .host
-                        .borrow_mut()
-                        .maybe_yield_step(global_step, global_total)?;
-                }
-                Ok(())
-            })();
-        }
-
-        // Retire temporary writer slots, cached scalars/tensor rows, conditioning ephemerals,
-        // and history/APG tensors while keeping the committed state tensor(s) alive!
-        {
-            let mut h = self.host.borrow_mut();
-            for sid in state_slot_ids {
-                h.drop_state(sid);
-            }
-            for (_, hid) in scalar_cache {
-                h.release_handle(hid);
-            }
-            for (_, hid) in i64_cache {
-                h.release_handle(hid);
-            }
-            for (_, hid) in tensor_table_cache {
-                h.release_handle(hid);
-            }
-        }
-        self.release_ephemeral(&cond_ephemeral);
-
-        if let Err(err) = loop_res {
-            drop(cur_state_tensors);
-            self.host.borrow_mut().reclaim_dropped_handles();
-            return Err(err);
-        }
-        if let Some((next_step, total_steps)) = paused_at {
-            self.host.borrow_mut().reclaim_dropped_handles();
-            return Ok(SampleOutcome::Paused {
-                state_tensors: cur_state_tensors,
-                next_step,
-                total_steps,
-            });
-        }
-
-        let final_latent = cur_state_tensors.into_iter().next();
-        self.host.borrow_mut().reclaim_dropped_handles();
-
-        let final_latent = final_latent.ok_or_else(|| AuthorError::InvalidOp {
-            op: "Request::sample".into(),
-            detail: "missing final denoised latent".into(),
-        })?;
-        Ok(SampleOutcome::Completed(final_latent))
+        let mode = SingleStreamSampleMode {
+            sampler,
+            cond,
+            predict,
+            guidance_spec,
+            hist_len,
+            has_apg_mom,
+            latent_desc,
+            f32_desc,
+        };
+        self.run_sample_loop(
+            &mode,
+            init_state_tensors,
+            start_step,
+            resumable,
+            cond_descs,
+            cond_handles,
+            cond_ephemeral,
+        )
     }
 
     /// Execute a coupled multi-stream denoising loop strictly on device (`cr-475`).
@@ -5008,8 +4503,7 @@ impl<'r> Request<'r> {
             self.check_tensor("Request::sample_streams", t)?;
         }
         let base = sampler.base();
-        let total = sampler.num_steps();
-        if total == 0 {
+        if sampler.num_steps() == 0 {
             return Err(AuthorError::InvalidOp {
                 op: "Request::sample_streams".into(),
                 detail: "multi-stream sampler has 0 steps".into(),
@@ -5025,16 +4519,44 @@ impl<'r> Request<'r> {
             });
         }
 
-        let state_count = streams.len();
         let stream_descs: Vec<TensorDesc> = streams.iter().map(|t| t.desc.clone()).collect();
-        let scalar_f32_desc = TensorDesc::contiguous(Vec::new(), DType::F32);
-
         let cond_bound = self.collect_bound_inputs("Request::sample_streams", cond)?;
         let cond_descs: Vec<TensorDesc> = cond_bound.iter().map(Self::bound_input_desc).collect();
         let (cond_handles, cond_ephemeral) = self.materialize_bound_handles(&cond_bound)?;
 
+        let mode = MultiStreamSampleMode {
+            sampler,
+            cond,
+            predict,
+            stream_descs,
+        };
+        self.run_sample_loop(
+            &mode,
+            streams,
+            0,
+            resumable,
+            cond_descs,
+            cond_handles,
+            cond_ephemeral,
+        )
+    }
+
+    /// Unified device-resident sampling loop backing both [`Request::sample`] and
+    /// [`Request::sample_streams`] (plus their resumable `cr-497` variants).
+    #[allow(clippy::too_many_arguments)]
+    fn run_sample_loop<M: SampleMode<'r>>(
+        &mut self,
+        mode: &M,
+        init_state_tensors: Vec<Tensor<'r>>,
+        start_step: usize,
+        resumable: bool,
+        cond_descs: Vec<TensorDesc>,
+        cond_handles: Vec<u64>,
+        cond_ephemeral: Vec<u64>,
+    ) -> AuthorResult<SampleOutcome<'r, M::Output>> {
+        let state_count = init_state_tensors.len();
         let mut state_slot_ids = Vec::with_capacity(state_count);
-        for t in &streams {
+        for t in &init_state_tensors {
             let state_res = self.host.borrow_mut().create_state(t.handle_id);
             match state_res {
                 Ok((sid, _, _)) => state_slot_ids.push(sid),
@@ -5049,7 +4571,7 @@ impl<'r> Request<'r> {
                 }
             }
         }
-        let mut cur_state_tensors = streams;
+        let mut cur_state_tensors = init_state_tensors;
         let mut state_version: u64 = 0;
 
         let mut scalar_cache: HashMap<u32, u64> = HashMap::new();
@@ -5058,17 +4580,17 @@ impl<'r> Request<'r> {
         let vram_budget = self.host.borrow_mut().memory_phase(MemoryPhase::Inspect).vram_budget_bytes;
         let preupload_tensor_tables = vram_budget == 0 || vram_budget > 10 * 1024 * 1024 * 1024;
 
-        let steps: Vec<StepInfo> = base
-            .steps()
-            .enumerate()
-            .map(|(i, s)| s.with_stream_active_mask(sampler.stream_active_mask(i)))
-            .collect();
+        let base = mode.base_sampler();
+        let guidance_spec = mode.guidance_spec();
+        let has_apg_mom = mode.has_apg_mom();
+        let steps = mode.build_steps();
 
+        // Pre-upload all step scalars ONCE before step 0 so resident steps perform 0 B H2D.
         let mut pre_sigma_h = Vec::with_capacity(steps.len());
         let mut pre_sigma_next_h = Vec::with_capacity(steps.len());
         let mut pre_dt_h = Vec::with_capacity(steps.len());
         let mut pre_ts_h = Vec::with_capacity(steps.len());
-        let mut pre_stream_dt_h: Vec<Vec<u64>> = Vec::with_capacity(steps.len());
+        let mut pre_extra_h: Vec<Vec<u64>> = Vec::with_capacity(steps.len());
         let pre_res: AuthorResult<()> = (|| {
             for (step_pos, s) in steps.iter().enumerate() {
                 pre_sigma_h.push(cached_scalar_f32(&self.host, &mut scalar_cache, s.sigma())?);
@@ -5083,147 +4605,81 @@ impl<'r> Request<'r> {
                     &mut scalar_cache,
                     s.timestep(),
                 )?);
-                let mut per_stream = Vec::with_capacity(state_count);
-                for sched in sampler.stream_schedules() {
-                    let dt_k = sched.dt_at(step_pos)?;
-                    per_stream.push(cached_scalar_f32(&self.host, &mut scalar_cache, dt_k)?);
-                }
-                pre_stream_dt_h.push(per_stream);
+                pre_extra_h.push(mode.preupload_extra_step_scalars(
+                    &self.host,
+                    &mut scalar_cache,
+                    step_pos,
+                )?);
             }
             Ok(())
         })();
 
         let mut recorded_cases: Vec<SampleRecordedCase> = Vec::new();
+        let mut apg_seen_guided = has_apg_mom
+            && steps[..start_step]
+                .iter()
+                .any(|s| guidance_spec.as_ref().is_some_and(|(_, interval)| interval.contains(s)));
         let mut paused_at: Option<(usize, usize)> = None;
+
         let mut loop_res: AuthorResult<()> = pre_res;
         if loop_res.is_ok() {
             loop_res = (|| -> AuthorResult<()> {
-                for (step_pos, step_info) in steps.iter().enumerate() {
+                let extra_scalars_len = mode.extra_step_scalars_len();
+                let scalar_f32_desc = TensorDesc::contiguous(Vec::new(), DType::F32);
+                for (step_pos, step_info) in steps.iter().enumerate().skip(start_step) {
                     self.check_cancelled()?;
+
+                    let is_guided = guidance_spec
+                        .as_ref()
+                        .is_some_and(|(_, interval)| interval.contains(step_info));
                     let is_terminal = base.is_step_terminal(step_info);
+                    let apg_first = has_apg_mom && is_guided && !apg_seen_guided;
 
                     let case_idx = if let Some(idx) = recorded_cases
                         .iter()
-                        .position(|c| c.matches(step_info, false, is_terminal, false))
+                        .position(|c| c.matches(step_info, is_guided, is_terminal, apg_first))
                     {
                         idx
                     } else {
-                        // Fixed input layout:
-                        // [x_0..x_{M-1}, sigma, sigma_next, dt, timestep, stream_dt_0..stream_dt_{M-1}, cond...]
-                        let total_fixed = state_count + 4 + state_count + cond_descs.len();
-                        let mut names = Vec::with_capacity(total_fixed);
-                        let mut descs = Vec::with_capacity(total_fixed);
-                        for k in 0..state_count {
-                            names.push(format!("x_{k}"));
-                        }
-                        names.push("sigma".to_owned());
-                        names.push("sigma_next".to_owned());
-                        names.push("dt".to_owned());
-                        names.push("timestep".to_owned());
-                        for k in 0..state_count {
-                            names.push(format!("stream_dt_{k}"));
-                        }
-                        for ci in 0..cond_descs.len() {
-                            names.push(format!("cond_{ci}"));
-                        }
-
-                        for k in 0..state_count {
-                            descs.push((names[k].as_str(), stream_descs[k].clone()));
-                        }
-                        let base_step = state_count;
-                        for k in 0..4 {
-                            descs.push((names[base_step + k].as_str(), scalar_f32_desc.clone()));
-                        }
-                        let base_stream_dt = base_step + 4;
-                        for k in 0..state_count {
-                            descs.push((
-                                names[base_stream_dt + k].as_str(),
-                                scalar_f32_desc.clone(),
-                            ));
-                        }
-                        let base_cond = base_stream_dt + state_count;
-                        for (ci, cd) in cond_descs.iter().enumerate() {
-                            descs.push((names[base_cond + ci].as_str(), cd.clone()));
-                        }
+                        let fixed = mode.fixed_input_descs(
+                            state_count,
+                            &scalar_f32_desc,
+                            &cond_descs,
+                        );
+                        let descs: Vec<(&str, TensorDesc)> = fixed
+                            .iter()
+                            .map(|(n, d)| (n.as_str(), d.clone()))
+                            .collect();
 
                         let mut captured_facts = StepFactReads::default();
                         let mut captured_auto_i64 = BTreeMap::<ValId, i64>::new();
                         let graph = {
                             let h = self.host.borrow();
+                            let slot_configs = h.slot_configs_map();
                             Ops::record_multi_with_context(
                                 h.default_weight_slot(),
                                 h.ulysses_rank(),
                                 &descs,
                                 h.weight_resolver(),
-                                h.slot_configs_map(),
+                                slot_configs.as_deref(),
                                 |ops, vals| {
-                                    let cur_xs = &vals[0..state_count];
-                                    let dt_vals = &vals[base_stream_dt..base_stream_dt + state_count];
-                                    let st = Step::for_sample_recording(
-                                        step_info.clone(),
-                                        vals[base_step],
-                                        vals[base_step + 1],
-                                        vals[base_step + 2],
-                                        vals[base_step + 3],
-                                        false,
+                                    let (outs, facts, auto_i64) = mode.record_step_body(
+                                        ops,
+                                        vals,
+                                        step_info,
+                                        is_guided,
                                         is_terminal,
-                                        ops.input_recorder(),
-                                    );
-                                    let mut cond_ctx = BindContext::new(
-                                        &vals[base_cond..],
-                                        Some(ops.input_recorder()),
-                                        None,
-                                    );
-                                    let cond_vals = cond.bind_values(&mut cond_ctx);
-                                    let preds = predict(ops, cur_xs, &st, cond_vals)?;
-                                    if preds.len() != state_count {
-                                        return Err(AuthorError::InvalidOp {
-                                            op: "Request::sample_streams".into(),
-                                            detail: format!(
-                                                "predict returned {} stream predictions, expected {state_count}",
-                                                preds.len()
-                                            ),
-                                        });
-                                    }
-                                    let mut outs = Vec::with_capacity(state_count);
-                                    for k in 0..state_count {
-                                        outs.push(apply_stream_euler_update_op(
-                                            ops, cur_xs[k], preds[k], dt_vals[k],
-                                        )?);
-                                    }
-                                    captured_facts = st.facts_snapshot();
-                                    captured_auto_i64 = ops.input_recorder().auto_i64_inputs();
+                                        apg_first,
+                                        state_count,
+                                    )?;
+                                    captured_facts = facts;
+                                    captured_auto_i64 = auto_i64;
                                     Ok(outs)
                                 },
                             )?
                         };
 
-                        if graph.outputs.len() != state_count {
-                            return Err(AuthorError::InvalidOp {
-                                op: "Request::sample_streams".into(),
-                                detail: format!(
-                                    "sample_streams graph produced {} outputs, expected {state_count}",
-                                    graph.outputs.len()
-                                ),
-                            });
-                        }
-                        for (k, &out_vid) in graph.outputs.iter().enumerate() {
-                            let out_desc = graph.value_desc(out_vid).ok_or_else(|| {
-                                AuthorError::InvalidOp {
-                                    op: "Request::sample_streams".into(),
-                                    detail: format!("missing output descriptor for stream {k}"),
-                                }
-                            })?;
-                            if *out_desc != stream_descs[k] {
-                                return Err(AuthorError::InvalidShape {
-                                    op: "Request::sample_streams".into(),
-                                    detail: format!(
-                                        "stream {k} output {out_desc:?} != initial {:?}",
-                                        stream_descs[k]
-                                    ),
-                                });
-                            }
-                        }
+                        mode.validate_outputs(&graph, state_count)?;
 
                         let matched_index = captured_facts.read_index.then_some(step_info.index());
                         let matched_regime =
@@ -5233,11 +4689,12 @@ impl<'r> Request<'r> {
                                 step_info.stream_active_mask()
                                     & captured_facts.read_stream_active_mask,
                             );
-                        let matched_guided = captured_facts.read_guided.then_some(false);
+                        let matched_guided = captured_facts.read_guided.then_some(is_guided);
                         let matched_terminal = captured_facts.read_terminal.then_some(is_terminal);
                         let matched_zero_init = captured_facts
                             .read_zero_init
                             .map(|zi| step_info.index() < (zi as usize));
+                        let matched_apg_first = has_apg_mom.then_some(apg_first);
 
                         let case = SampleRecordedCase {
                             graph,
@@ -5249,22 +4706,39 @@ impl<'r> Request<'r> {
                             matched_guided,
                             matched_terminal,
                             matched_zero_init,
-                            matched_apg_first: None,
+                            matched_apg_first,
                         };
 
+                        // Pre-upload any newly discovered auto_i64 and dynamic table/tensor rows
+                        // ONLY for remaining steps that actually match this recorded case.
                         for &val in case.auto_i64_inputs.values() {
                             let _ = cached_scalar_i64(&self.host, &mut i64_cache, val)?;
                         }
-                        let matching_steps: Vec<&StepInfo> = steps[step_pos..]
-                            .iter()
-                            .filter(|s| case.matches(s, false, base.is_step_terminal(s), false))
-                            .collect();
+                        let mut sim_apg_seen = apg_seen_guided;
+                        let mut matching_steps: Vec<&StepInfo> = Vec::new();
+                        for s in &steps[step_pos..] {
+                            let s_guided = guidance_spec
+                                .as_ref()
+                                .is_some_and(|(_, interval)| interval.contains(s));
+                            let s_terminal = base.is_step_terminal(s);
+                            let s_apg_first = has_apg_mom && s_guided && !sim_apg_seen;
+                            if has_apg_mom && s_guided {
+                                sim_apg_seen = true;
+                            }
+                            if case.matches(s, s_guided, s_terminal, s_apg_first) {
+                                matching_steps.push(s);
+                            }
+                        }
                         for dyn_in in &case.facts.dynamic_inputs {
                             match dyn_in {
                                 DynamicStepInput::Table { name, .. } => {
                                     for s in &matching_steps {
-                                        let val =
-                                            resolve_sample_table(base, None, name, s.index())?;
+                                        let val = resolve_sample_table(
+                                            base,
+                                            guidance_spec.as_ref().map(|(g, _)| *g),
+                                            name,
+                                            s.index(),
+                                        )?;
                                         let _ =
                                             cached_scalar_f32(&self.host, &mut scalar_cache, val)?;
                                     }
@@ -5295,7 +4769,7 @@ impl<'r> Request<'r> {
                     };
 
                     let case = &recorded_cases[case_idx];
-                    let base_dynamic = state_count + 4 + state_count + cond_handles.len();
+                    let base_dynamic = state_count + 4 + extra_scalars_len + cond_handles.len();
                     let mut in_handles = Vec::with_capacity(case.graph.inputs.len());
                     {
                         let h = self.host.borrow();
@@ -5307,7 +4781,7 @@ impl<'r> Request<'r> {
                     in_handles.push(pre_sigma_next_h[step_pos]);
                     in_handles.push(pre_dt_h[step_pos]);
                     in_handles.push(pre_ts_h[step_pos]);
-                    in_handles.extend_from_slice(&pre_stream_dt_h[step_pos]);
+                    in_handles.extend_from_slice(&pre_extra_h[step_pos]);
                     in_handles.extend_from_slice(&cond_handles);
 
                     let dyn_by_val: HashMap<ValId, &DynamicStepInput> = case
@@ -5329,16 +4803,18 @@ impl<'r> Request<'r> {
                             }
                             let Some(&dyn_in) = dyn_by_val.get(&vid) else {
                                 return Err(AuthorError::InvalidOp {
-                                    op: "Request::sample_streams".into(),
-                                    detail: format!(
-                                        "unmatched dynamic sample_streams input {vid:?}"
-                                    ),
+                                    op: mode.op_name().into(),
+                                    detail: format!("unmatched dynamic sample graph input {vid:?}"),
                                 });
                             };
                             match dyn_in {
                                 DynamicStepInput::Table { name, .. } => {
-                                    let val =
-                                        resolve_sample_table(base, None, name, step_info.index())?;
+                                    let val = resolve_sample_table(
+                                        base,
+                                        guidance_spec.as_ref().map(|(g, _)| *g),
+                                        name,
+                                        step_info.index(),
+                                    )?;
                                     in_handles.push(cached_scalar_f32(
                                         &self.host,
                                         &mut scalar_cache,
@@ -5368,7 +4844,7 @@ impl<'r> Request<'r> {
                                 DynamicStepInput::Noise(req) => {
                                     let noise_stream = base.noise_stream().ok_or_else(|| {
                                         AuthorError::InvalidOp {
-                                            op: "Request::sample_streams".into(),
+                                            op: mode.op_name().into(),
                                             detail: "Step::noise requires with_noise(NoiseStream); refusing implicit seed 0".into(),
                                         }
                                     })?;
@@ -5453,6 +4929,9 @@ impl<'r> Request<'r> {
                         .map(|rec| self.wrap_tensor(rec, None))
                         .collect();
                     state_version = new_versions[0];
+                    if has_apg_mom && is_guided {
+                        apg_seen_guided = true;
+                    }
                     self.host.borrow_mut().reclaim_dropped_handles();
 
                     let global_step = base.global_step_index(step_pos);
@@ -5480,6 +4959,8 @@ impl<'r> Request<'r> {
             })();
         }
 
+        // Retire temporary writer slots, cached scalars/tensor rows, and conditioning ephemerals
+        // while keeping the committed state tensor(s) alive.
         {
             let mut h = self.host.borrow_mut();
             for sid in state_slot_ids {
@@ -5502,17 +4983,18 @@ impl<'r> Request<'r> {
             self.host.borrow_mut().reclaim_dropped_handles();
             return Err(err);
         }
-        self.host.borrow_mut().reclaim_dropped_handles();
-
         if let Some((next_step, total_steps)) = paused_at {
-            Ok(SampleOutcome::Paused {
+            self.host.borrow_mut().reclaim_dropped_handles();
+            return Ok(SampleOutcome::Paused {
                 state_tensors: cur_state_tensors,
                 next_step,
                 total_steps,
-            })
-        } else {
-            Ok(SampleOutcome::Completed(cur_state_tensors))
+            });
         }
+
+        let completed = mode.finish_completed(cur_state_tensors)?;
+        self.host.borrow_mut().reclaim_dropped_handles();
+        Ok(SampleOutcome::Completed(completed))
     }
 
     /// Eagerly submit a typed child operation onto the host [`ChildDispatcher`] (`cr-434` §8).
@@ -5533,6 +5015,400 @@ impl<'r> Request<'r> {
         let wait_permit = h.child_wait_permit();
         let dispatcher = h.child_dispatcher();
         spawn_via_dispatcher(call_index, op, args, &cancel_token, dispatcher, wait_permit)
+    }
+}
+
+trait SampleMode<'r> {
+    type Output;
+
+    fn op_name(&self) -> &'static str;
+    fn base_sampler(&self) -> &Sampler;
+    fn guidance_spec(&self) -> Option<(Guidance, Interval)>;
+    fn has_apg_mom(&self) -> bool;
+    fn build_steps(&self) -> Vec<StepInfo>;
+    fn extra_step_scalars_len(&self) -> usize;
+    fn preupload_extra_step_scalars(
+        &self,
+        host: &SharedHost<'_>,
+        scalar_cache: &mut HashMap<u32, u64>,
+        step_pos: usize,
+    ) -> AuthorResult<Vec<u64>>;
+    fn fixed_input_descs(
+        &self,
+        state_count: usize,
+        scalar_f32_desc: &TensorDesc,
+        cond_descs: &[TensorDesc],
+    ) -> Vec<(String, TensorDesc)>;
+    #[allow(clippy::too_many_arguments)]
+    fn record_step_body<'g>(
+        &self,
+        ops: &Ops<'g>,
+        vals: &[Value<'g>],
+        step_info: &StepInfo,
+        is_guided: bool,
+        is_terminal: bool,
+        apg_first: bool,
+        state_count: usize,
+    ) -> AuthorResult<(Vec<Value<'g>>, StepFactReads, BTreeMap<ValId, i64>)>;
+    fn validate_outputs(&self, graph: &OpGraph, state_count: usize) -> AuthorResult<()>;
+    fn finish_completed(&self, cur_state_tensors: Vec<Tensor<'r>>) -> AuthorResult<Self::Output>;
+}
+
+struct SingleStreamSampleMode<'m, C, F> {
+    sampler: &'m Sampler,
+    cond: &'m C,
+    predict: F,
+    guidance_spec: Option<(Guidance, Interval)>,
+    hist_len: usize,
+    has_apg_mom: bool,
+    latent_desc: TensorDesc,
+    f32_desc: TensorDesc,
+}
+
+impl<'r, 'm, C, F> SampleMode<'r> for SingleStreamSampleMode<'m, C, F>
+where
+    C: Conditioning<'r>,
+    F: for<'g> Fn(&Ops<'g>, Value<'g>, &Step<'g>, C::Values<'g>) -> AuthorResult<C::Pred<'g>>,
+{
+    type Output = Tensor<'r>;
+
+    fn op_name(&self) -> &'static str {
+        "Request::sample"
+    }
+
+    fn base_sampler(&self) -> &Sampler {
+        self.sampler
+    }
+
+    fn guidance_spec(&self) -> Option<(Guidance, Interval)> {
+        self.guidance_spec.clone()
+    }
+
+    fn has_apg_mom(&self) -> bool {
+        self.has_apg_mom
+    }
+
+    fn build_steps(&self) -> Vec<StepInfo> {
+        self.sampler.steps().collect()
+    }
+
+    fn extra_step_scalars_len(&self) -> usize {
+        0
+    }
+
+    fn preupload_extra_step_scalars(
+        &self,
+        _host: &SharedHost<'_>,
+        _scalar_cache: &mut HashMap<u32, u64>,
+        _step_pos: usize,
+    ) -> AuthorResult<Vec<u64>> {
+        Ok(Vec::new())
+    }
+
+    fn fixed_input_descs(
+        &self,
+        state_count: usize,
+        scalar_f32_desc: &TensorDesc,
+        cond_descs: &[TensorDesc],
+    ) -> Vec<(String, TensorDesc)> {
+        let mut out = Vec::with_capacity(state_count + 4 + cond_descs.len());
+        out.push(("x".to_owned(), self.latent_desc.clone()));
+        for hi in 0..self.hist_len {
+            out.push((format!("hist_{hi}"), self.f32_desc.clone()));
+        }
+        if self.has_apg_mom {
+            out.push(("apg_mom".to_owned(), self.f32_desc.clone()));
+        }
+        for name in ["sigma", "sigma_next", "dt", "timestep"] {
+            out.push((name.to_owned(), scalar_f32_desc.clone()));
+        }
+        for (ci, cd) in cond_descs.iter().enumerate() {
+            out.push((format!("cond_{ci}"), cd.clone()));
+        }
+        out
+    }
+
+    fn record_step_body<'g>(
+        &self,
+        ops: &Ops<'g>,
+        vals: &[Value<'g>],
+        step_info: &StepInfo,
+        is_guided: bool,
+        is_terminal: bool,
+        apg_first: bool,
+        state_count: usize,
+    ) -> AuthorResult<(Vec<Value<'g>>, StepFactReads, BTreeMap<ValId, i64>)> {
+        let base_step = state_count;
+        let base_cond = base_step + 4;
+        let x_val = vals[0];
+        let hist_vals = &vals[1..1 + self.hist_len];
+        let apg_in_val = self.has_apg_mom.then(|| vals[1 + self.hist_len]);
+        let st = Step::for_sample_recording(
+            step_info.clone(),
+            vals[base_step],
+            vals[base_step + 1],
+            vals[base_step + 2],
+            vals[base_step + 3],
+            is_guided,
+            is_terminal,
+            ops.input_recorder(),
+        );
+        let guidance_for_rec = self.guidance_spec.as_ref().map(|(g, _)| *g);
+        // APG momentum chains across multi-stage evaluations (e.g. Heun).
+        let apg_cell = RefCell::new(if apg_first { None } else { apg_in_val });
+        let (next_x, next_hist) = self.sampler.integrate_op(
+            ops,
+            &st,
+            x_val,
+            hist_vals,
+            |stage_st, cur_x| {
+                let mut stage_ctx = BindContext::new(
+                    &vals[base_cond..],
+                    Some(ops.input_recorder()),
+                    None,
+                );
+                let stage_cond = self.cond.bind_values(&mut stage_ctx);
+                let raw_pred = (self.predict)(ops, cur_x, stage_st, stage_cond)?;
+                let preds = C::into_preds(raw_pred);
+                let pred_val = match guidance_for_rec {
+                    Some(g) => {
+                        let prev_m = *apg_cell.borrow();
+                        let (guided_v, next_m) = g.apply_op(ops, stage_st, preds, prev_m)?;
+                        *apg_cell.borrow_mut() = next_m;
+                        guided_v
+                    }
+                    None => {
+                        if preds.uncond.is_some() {
+                            return Err(AuthorError::InvalidOp {
+                                op: "Request::sample".into(),
+                                detail: "unguided conditioning returned an uncond prediction"
+                                    .into(),
+                            });
+                        }
+                        preds.cond
+                    }
+                };
+                Ok(Prediction::from_kind(self.sampler.predicts(), pred_val))
+            },
+        )?;
+        if next_hist.len() != self.hist_len {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::sample".into(),
+                detail: format!(
+                    "sampler returned {} history tensors, expected {}",
+                    next_hist.len(),
+                    self.hist_len
+                ),
+            });
+        }
+        let facts = st.facts_snapshot();
+        let auto_i64 = ops.input_recorder().auto_i64_inputs();
+        let mut outs = Vec::with_capacity(state_count);
+        outs.push(next_x);
+        outs.extend(next_hist);
+        if let Some(fallback_m) = apg_in_val {
+            let final_m = apg_cell.into_inner().unwrap_or(fallback_m);
+            outs.push(final_m);
+        }
+        Ok((outs, facts, auto_i64))
+    }
+
+    fn validate_outputs(&self, graph: &OpGraph, state_count: usize) -> AuthorResult<()> {
+        if graph.outputs.len() != state_count {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::sample".into(),
+                detail: format!(
+                    "sample graph produced {} outputs, expected {state_count}",
+                    graph.outputs.len()
+                ),
+            });
+        }
+        let out0_desc = graph.value_desc(graph.outputs[0]).ok_or_else(|| AuthorError::InvalidOp {
+            op: "Request::sample".into(),
+            detail: "missing next latent descriptor".into(),
+        })?;
+        if *out0_desc != self.latent_desc {
+            return Err(AuthorError::InvalidShape {
+                op: "Request::sample".into(),
+                detail: format!("sample output {out0_desc:?} != latent {:?}", self.latent_desc),
+            });
+        }
+        Ok(())
+    }
+
+    fn finish_completed(&self, cur_state_tensors: Vec<Tensor<'r>>) -> AuthorResult<Self::Output> {
+        cur_state_tensors
+            .into_iter()
+            .next()
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "Request::sample".into(),
+                detail: "missing final denoised latent".into(),
+            })
+    }
+}
+
+struct MultiStreamSampleMode<'m, C, F> {
+    sampler: &'m MultiStreamSampler,
+    cond: &'m C,
+    predict: F,
+    stream_descs: Vec<TensorDesc>,
+}
+
+impl<'r, 'm, C, F> SampleMode<'r> for MultiStreamSampleMode<'m, C, F>
+where
+    C: Bindings<'r>,
+    F: for<'g> Fn(
+        &Ops<'g>,
+        &[Value<'g>],
+        &Step<'g>,
+        C::Values<'g>,
+    ) -> AuthorResult<Vec<Option<Value<'g>>>>,
+{
+    type Output = Vec<Tensor<'r>>;
+
+    fn op_name(&self) -> &'static str {
+        "Request::sample_streams"
+    }
+
+    fn base_sampler(&self) -> &Sampler {
+        self.sampler.base()
+    }
+
+    fn guidance_spec(&self) -> Option<(Guidance, Interval)> {
+        None
+    }
+
+    fn has_apg_mom(&self) -> bool {
+        false
+    }
+
+    fn build_steps(&self) -> Vec<StepInfo> {
+        self.sampler
+            .base()
+            .steps()
+            .enumerate()
+            .map(|(i, s)| s.with_stream_active_mask(self.sampler.stream_active_mask(i)))
+            .collect()
+    }
+
+    fn extra_step_scalars_len(&self) -> usize {
+        self.stream_descs.len()
+    }
+
+    fn preupload_extra_step_scalars(
+        &self,
+        host: &SharedHost<'_>,
+        scalar_cache: &mut HashMap<u32, u64>,
+        step_pos: usize,
+    ) -> AuthorResult<Vec<u64>> {
+        let mut per_stream = Vec::with_capacity(self.stream_descs.len());
+        for sched in self.sampler.stream_schedules() {
+            let dt_k = sched.dt_at(step_pos)?;
+            per_stream.push(cached_scalar_f32(host, scalar_cache, dt_k)?);
+        }
+        Ok(per_stream)
+    }
+
+    fn fixed_input_descs(
+        &self,
+        state_count: usize,
+        scalar_f32_desc: &TensorDesc,
+        cond_descs: &[TensorDesc],
+    ) -> Vec<(String, TensorDesc)> {
+        let mut out = Vec::with_capacity(state_count + 4 + state_count + cond_descs.len());
+        for (k, sd) in self.stream_descs.iter().enumerate() {
+            out.push((format!("x_{k}"), sd.clone()));
+        }
+        for name in ["sigma", "sigma_next", "dt", "timestep"] {
+            out.push((name.to_owned(), scalar_f32_desc.clone()));
+        }
+        for k in 0..state_count {
+            out.push((format!("stream_dt_{k}"), scalar_f32_desc.clone()));
+        }
+        for (ci, cd) in cond_descs.iter().enumerate() {
+            out.push((format!("cond_{ci}"), cd.clone()));
+        }
+        out
+    }
+
+    fn record_step_body<'g>(
+        &self,
+        ops: &Ops<'g>,
+        vals: &[Value<'g>],
+        step_info: &StepInfo,
+        _is_guided: bool,
+        is_terminal: bool,
+        _apg_first: bool,
+        state_count: usize,
+    ) -> AuthorResult<(Vec<Value<'g>>, StepFactReads, BTreeMap<ValId, i64>)> {
+        let base_step = state_count;
+        let base_stream_dt = base_step + 4;
+        let base_cond = base_stream_dt + state_count;
+        let cur_xs = &vals[0..state_count];
+        let dt_vals = &vals[base_stream_dt..base_stream_dt + state_count];
+        let st = Step::for_sample_recording(
+            step_info.clone(),
+            vals[base_step],
+            vals[base_step + 1],
+            vals[base_step + 2],
+            vals[base_step + 3],
+            false,
+            is_terminal,
+            ops.input_recorder(),
+        );
+        let mut cond_ctx = BindContext::new(&vals[base_cond..], Some(ops.input_recorder()), None);
+        let cond_vals = self.cond.bind_values(&mut cond_ctx);
+        let preds = (self.predict)(ops, cur_xs, &st, cond_vals)?;
+        if preds.len() != state_count {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::sample_streams".into(),
+                detail: format!(
+                    "predict returned {} stream predictions, expected {state_count}",
+                    preds.len()
+                ),
+            });
+        }
+        let mut outs = Vec::with_capacity(state_count);
+        for k in 0..state_count {
+            outs.push(apply_stream_euler_update_op(
+                ops, cur_xs[k], preds[k], dt_vals[k],
+            )?);
+        }
+        let facts = st.facts_snapshot();
+        let auto_i64 = ops.input_recorder().auto_i64_inputs();
+        Ok((outs, facts, auto_i64))
+    }
+
+    fn validate_outputs(&self, graph: &OpGraph, state_count: usize) -> AuthorResult<()> {
+        if graph.outputs.len() != state_count {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::sample_streams".into(),
+                detail: format!(
+                    "sample_streams graph produced {} outputs, expected {state_count}",
+                    graph.outputs.len()
+                ),
+            });
+        }
+        for (k, &out_vid) in graph.outputs.iter().enumerate() {
+            let out_desc = graph.value_desc(out_vid).ok_or_else(|| AuthorError::InvalidOp {
+                op: "Request::sample_streams".into(),
+                detail: format!("missing output descriptor for stream {k}"),
+            })?;
+            if *out_desc != self.stream_descs[k] {
+                return Err(AuthorError::InvalidShape {
+                    op: "Request::sample_streams".into(),
+                    detail: format!(
+                        "stream {k} output {out_desc:?} != initial {:?}",
+                        self.stream_descs[k]
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_completed(&self, cur_state_tensors: Vec<Tensor<'r>>) -> AuthorResult<Self::Output> {
+        Ok(cur_state_tensors)
     }
 }
 
@@ -5777,13 +5653,12 @@ pub struct SessionRequestHost<'a> {
     resolver: Option<&'a dyn WeightResolver>,
     empty_resolver: MemoryWeightResolver,
     default_slot: String,
-    cancel_token: CancelToken,
+    lane: LaneState,
     child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
     yield_gate: Option<Arc<StepYieldGate>>,
     resume_checkpoint: Option<Arc<[u8]>>,
     pause_checkpoint_path: Option<PathBuf>,
-    artifacts: Arc<Mutex<ArtifactStore>>,
     text_roles: BTreeMap<String, TextRoleSlot<'a>>,
     slot_configs: BTreeMap<String, serde_json::Value>,
     tokenizers: BTreeMap<String, Tokenizer>,
@@ -5798,31 +5673,40 @@ pub struct SessionRequestHost<'a> {
     run_io_history: Vec<(u64, u64)>,
     last_graph_output_backings: Vec<(u64, DeviceTensorId)>,
     transfer_totals: RequestTransferTotals,
-    llm_stats: LlmRuntimeStats,
+    #[cfg(any(test, feature = "test-hooks"))]
     capture_prefill_logits: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
     last_prefill_logits: Option<Vec<f32>>,
+    #[cfg(any(test, feature = "test-hooks"))]
     prefill_logits_history: Vec<Vec<f32>>,
+    #[cfg(any(test, feature = "test-hooks"))]
     capture_draft_proposals: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
     draft_proposals_log: Vec<(usize, Vec<u32>, Option<Vec<f32>>)>,
+    #[cfg(any(test, feature = "test-hooks"))]
     speculative_vram_headroom_override: Option<u64>,
+    #[cfg(any(test, feature = "test-hooks"))]
     simulate_kv_host_spilled: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
     speculative_repair_fault: Arc<Mutex<Option<&'static str>>>,
+    #[cfg(any(test, feature = "test-hooks"))]
     fail_commit_slot: Arc<Mutex<Option<usize>>>,
+    #[cfg(any(test, feature = "test-hooks"))]
     fail_in_place_write: Arc<Mutex<Option<(usize, bool)>>>,
+    #[cfg(any(test, feature = "test-hooks"))]
     in_place_write_calls: usize,
+    #[cfg(any(test, feature = "test-hooks"))]
     fail_restore_undo: Arc<Mutex<Option<usize>>>,
+    #[cfg(any(test, feature = "test-hooks"))]
     restore_undo_calls: Arc<AtomicUsize>,
     #[cfg(test)]
     sync_compute_calls: Arc<AtomicUsize>,
+    #[cfg(any(test, feature = "test-hooks"))]
     cancel_reusable_snapshot_after_readback: Option<usize>,
     stage_cb: Option<StageFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
     text_delta_cb: Option<TextDeltaFn<'a>>,
-    text_delta_tx: Option<std::sync::mpsc::Sender<TextDelta>>,
-    authority_scope: Option<String>,
-    active_stream_item: usize,
-    request_id_override: Option<u64>,
     logit_filter: Option<Box<dyn LlmLogitFilter + 'a>>,
     tap_sink: Option<TapSink>,
     tap_f32_cb: Option<TapF32Fn<'a>>,
@@ -5833,11 +5717,6 @@ pub struct SessionRequestHost<'a> {
     host_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
     relieve_vram_cb: Option<RelieveVramFn<'a>>,
     release_ephemera_cb: Option<ReleaseEphemeraFn<'a>>,
-    output_meta: BTreeMap<String, serde_json::Value>,
-    video_meta: BTreeMap<String, serde_json::Value>,
-    model_override: Option<String>,
-    warnings: Vec<serde_json::Value>,
-    sidecars: Vec<SidecarArtifactSpec>,
 }
 
 impl<'a> SessionRequestHost<'a> {
@@ -5849,13 +5728,12 @@ impl<'a> SessionRequestHost<'a> {
             resolver: None,
             empty_resolver: MemoryWeightResolver::new(),
             default_slot: WeightSlot::DEFAULT.to_owned(),
-            cancel_token,
+            lane: LaneState::new(cancel_token),
             child_dispatcher: None,
             wait_permit: None,
             yield_gate: None,
             resume_checkpoint: None,
             pause_checkpoint_path: None,
-            artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
             text_roles: BTreeMap::new(),
             slot_configs: BTreeMap::new(),
             tokenizers: BTreeMap::new(),
@@ -5870,31 +5748,40 @@ impl<'a> SessionRequestHost<'a> {
             run_io_history: Vec::new(),
             last_graph_output_backings: Vec::new(),
             transfer_totals: RequestTransferTotals::default(),
-            llm_stats: LlmRuntimeStats::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
             capture_prefill_logits: false,
+            #[cfg(any(test, feature = "test-hooks"))]
             last_prefill_logits: None,
+            #[cfg(any(test, feature = "test-hooks"))]
             prefill_logits_history: Vec::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
             capture_draft_proposals: false,
+            #[cfg(any(test, feature = "test-hooks"))]
             draft_proposals_log: Vec::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
             speculative_vram_headroom_override: None,
+            #[cfg(any(test, feature = "test-hooks"))]
             simulate_kv_host_spilled: false,
+            #[cfg(any(test, feature = "test-hooks"))]
             speculative_repair_fault: Arc::new(Mutex::new(None)),
+            #[cfg(any(test, feature = "test-hooks"))]
             fail_commit_slot: Arc::new(Mutex::new(None)),
+            #[cfg(any(test, feature = "test-hooks"))]
             fail_in_place_write: Arc::new(Mutex::new(None)),
+            #[cfg(any(test, feature = "test-hooks"))]
             in_place_write_calls: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
             fail_restore_undo: Arc::new(Mutex::new(None)),
+            #[cfg(any(test, feature = "test-hooks"))]
             restore_undo_calls: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             sync_compute_calls: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-hooks"))]
             cancel_reusable_snapshot_after_readback: None,
             stage_cb: None,
             progress_cb: None,
             preview_sink: None,
             text_delta_cb: None,
-            text_delta_tx: None,
-            authority_scope: None,
-            active_stream_item: 0,
-            request_id_override: None,
             logit_filter: None,
             tap_sink: None,
             tap_f32_cb: None,
@@ -5905,11 +5792,6 @@ impl<'a> SessionRequestHost<'a> {
             host_resources: BTreeMap::new(),
             relieve_vram_cb: None,
             release_ephemera_cb: None,
-            output_meta: BTreeMap::new(),
-            video_meta: BTreeMap::new(),
-            model_override: None,
-            warnings: Vec::new(),
-            sidecars: Vec::new(),
         }
     }
 
@@ -5924,7 +5806,7 @@ impl<'a> SessionRequestHost<'a> {
     }
 
     pub fn with_artifact_store(mut self, store: Arc<Mutex<ArtifactStore>>) -> Self {
-        self.artifacts = store;
+        self.lane.artifacts = store;
         self
     }
 
@@ -6036,30 +5918,35 @@ impl<'a> SessionRequestHost<'a> {
     }
 
     /// Opt into capturing the F32 prefill next-token logits produced by `Request::generate` for
-    /// offline parity/qualification dumps (disabled by default; host telemetry only).
+    /// offline parity/qualification dumps (disabled by default; `test-hooks` feature only).
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn with_capture_prefill_logits(mut self, capture: bool) -> Self {
         self.capture_prefill_logits = capture;
         self
     }
 
-    /// Toggle prefill next-token logits capture on an existing host (host telemetry only).
+    /// Toggle prefill next-token logits capture on an existing host (`test-hooks` feature only).
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_capture_prefill_logits(&mut self, capture: bool) {
         self.capture_prefill_logits = capture;
     }
 
     /// Inspect the most recently captured prefill next-token logits (`[vocab_size]` F32).
+    #[cfg(any(test, feature = "test-hooks"))]
     #[inline]
     pub fn last_prefill_logits(&self) -> Option<&[f32]> {
         self.last_prefill_logits.as_deref()
     }
 
     /// Inspect all captured prefill / incremental teacher-forced next-token logits in order.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[inline]
     pub fn prefill_logits_history(&self) -> &[Vec<f32>] {
         &self.prefill_logits_history
     }
 
     /// Clear any previously captured prefill next-token logits.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn clear_last_prefill_logits(&mut self) {
         self.last_prefill_logits = None;
         self.prefill_logits_history.clear();
@@ -6097,7 +5984,7 @@ impl<'a> SessionRequestHost<'a> {
     /// Override the `varena::PinnedHostBudget` enforced on streaming video writes/reads in this
     /// host's [`ArtifactStore`] (`review-5400-delta` A13).
     pub fn with_host_budget(self, budget: Arc<varena::PinnedHostBudget>) -> Self {
-        if let Ok(mut store) = self.artifacts.lock() {
+        if let Ok(mut store) = self.lane.artifacts.lock() {
             store.set_host_budget(budget);
         }
         self
@@ -6105,7 +5992,7 @@ impl<'a> SessionRequestHost<'a> {
 
     /// Override the streaming video chunk flush threshold (bytes) on this host's [`ArtifactStore`].
     pub fn with_video_chunk_bytes(self, chunk_bytes: usize) -> Self {
-        if let Ok(mut store) = self.artifacts.lock() {
+        if let Ok(mut store) = self.lane.artifacts.lock() {
             store.set_video_chunk_bytes(chunk_bytes);
         }
         self
@@ -6120,28 +6007,28 @@ impl<'a> SessionRequestHost<'a> {
     /// Inspect structured output metadata recorded by the entrypoint via [`Request::set_output_meta`].
     #[inline]
     pub fn output_meta(&self) -> &BTreeMap<String, serde_json::Value> {
-        &self.output_meta
+        &self.lane.output_meta
     }
 
     /// Take structured output metadata recorded by the entrypoint via [`Request::set_output_meta`].
     pub fn take_output_meta(&mut self) -> BTreeMap<String, serde_json::Value> {
-        std::mem::take(&mut self.output_meta)
+        std::mem::take(&mut self.lane.output_meta)
     }
 
     pub fn take_video_meta(&mut self) -> BTreeMap<String, serde_json::Value> {
-        std::mem::take(&mut self.video_meta)
+        std::mem::take(&mut self.lane.video_meta)
     }
 
     pub fn take_model_override(&mut self) -> Option<String> {
-        self.model_override.take()
+        self.lane.model_override.take()
     }
 
     pub fn take_warnings(&mut self) -> Vec<serde_json::Value> {
-        std::mem::take(&mut self.warnings)
+        std::mem::take(&mut self.lane.warnings)
     }
 
     pub fn take_sidecars(&mut self) -> Vec<SidecarArtifactSpec> {
-        std::mem::take(&mut self.sidecars)
+        std::mem::take(&mut self.lane.sidecars)
     }
 
     pub fn with_inference_profile(mut self, profile: crate::adapter::InferenceProfile) -> Self {
@@ -6254,17 +6141,14 @@ impl<'a> SessionRequestHost<'a> {
 
     /// Attach an explicit project / authority scope isolating cross-request reusable LLM KV prefixes.
     pub fn with_authority_scope(mut self, scope: Option<String>) -> Self {
-        self.authority_scope = scope.and_then(|s| {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        });
+        self.lane.authority_scope = LaneState::normalize_authority_scope(scope);
         self
     }
 
     /// Attach a non-blocking channel sink receiving every committed [`TextDelta`] during
     /// `Request::generate` (`Stream::Parts`).
     pub fn with_text_delta_tx(mut self, tx: std::sync::mpsc::Sender<TextDelta>) -> Self {
-        self.text_delta_tx = Some(tx);
+        self.lane.text_delta_tx = Some(tx);
         self
     }
 
@@ -6286,24 +6170,28 @@ impl<'a> SessionRequestHost<'a> {
 
     /// Enable recording of speculative draft proposal rounds & first-proposal logits for direct
     /// shifted-target oracle conformance verification (`cr-445` / P4.4).
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn with_capture_draft_proposals(mut self) -> Self {
         self.capture_draft_proposals = true;
         self
     }
 
     /// Inspect recorded `(round_index, proposals, first_proposal_logits)` entries.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[inline]
     pub fn draft_proposals_log(&self) -> &[(usize, Vec<u32>, Option<Vec<f32>>)] {
         &self.draft_proposals_log
     }
 
     /// Clear recorded draft proposals log.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn clear_draft_proposals_log(&mut self) {
         self.draft_proposals_log.clear();
     }
 
     /// Inject a one-shot speculative failure at `stage` (`"recurrent_rollback"`, `"draft_repair"`,
     /// ...; out of memory when it ends in `_oom`) to prove atomic rollback before publication/callbacks (`cr-445` / P4.3).
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn with_speculative_repair_fault(self, stage: &'static str) -> Self {
         if let Ok(mut guard) = self.speculative_repair_fault.lock() {
@@ -6313,6 +6201,7 @@ impl<'a> SessionRequestHost<'a> {
     }
 
     /// Shared handle for arming a one-shot speculative repair fault while `Request` borrows host.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn speculative_repair_fault_injector(&self) -> Arc<Mutex<Option<&'static str>>> {
         Arc::clone(&self.speculative_repair_fault)
@@ -6320,6 +6209,7 @@ impl<'a> SessionRequestHost<'a> {
 
     /// Override reported device VRAM headroom (bytes) for speculative `DraftPolicy::Auto`
     /// gating in deterministic CPU tests.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn with_speculative_vram_headroom_bytes(mut self, bytes: Option<u64>) -> Self {
         self.speculative_vram_headroom_override = bytes;
@@ -6328,6 +6218,7 @@ impl<'a> SessionRequestHost<'a> {
 
     /// Simulate host-spilled KV/recurrent handles on CPU hosts for deterministic
     /// `DraftPolicy::Auto` gating tests.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn with_simulated_kv_host_spill(mut self, spilled: bool) -> Self {
         self.simulate_kv_host_spilled = spilled;
@@ -6337,11 +6228,12 @@ impl<'a> SessionRequestHost<'a> {
     /// Access the host-owned [`ArtifactStore`].
     #[inline]
     pub fn artifact_store(&self) -> &Arc<Mutex<ArtifactStore>> {
-        &self.artifacts
+        &self.lane.artifacts
     }
 
     /// Inject a one-shot commit failure on member `slot_index` of the next coupled
     /// `commit_state_group` call to prove atomic rollback of earlier slots (`cr-444` Spec #3).
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn fail_next_commit_on_slot(&mut self, slot_index: usize) {
         if let Ok(mut slot) = self.fail_commit_slot.lock() {
@@ -6351,6 +6243,7 @@ impl<'a> SessionRequestHost<'a> {
 
     /// Return a shared handle that arms a one-shot commit failure on member `slot_index` even
     /// while a branded `Request<'r>` borrows this host (for rollback & undo-region tests).
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn fail_commit_injector(&self) -> Arc<Mutex<Option<usize>>> {
         Arc::clone(&self.fail_commit_slot)
@@ -6359,6 +6252,7 @@ impl<'a> SessionRequestHost<'a> {
     /// Return a shared handle that arms a one-shot fault on the `call_idx`-th
     /// `in_place_write_slice` call (`return_err == false` simulates a host decline `Ok(None)`;
     /// `return_err == true` returns `Err(AuthorError::InvalidOp)`).
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn fail_in_place_write_injector(&self) -> Arc<Mutex<Option<(usize, bool)>>> {
         Arc::clone(&self.fail_in_place_write)
@@ -6366,6 +6260,7 @@ impl<'a> SessionRequestHost<'a> {
 
     /// Return a shared handle that injects an error on the `undo_idx`-th `restore_undo_region`
     /// call (0-based across the host's lifetime) alongside the counter of attempted restores.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn fail_restore_undo_injector(&self) -> (Arc<Mutex<Option<usize>>>, Arc<AtomicUsize>) {
         (
@@ -6376,6 +6271,7 @@ impl<'a> SessionRequestHost<'a> {
 
     /// Deterministically cancel this host's `CancelToken` immediately after reading back unique
     /// output `readback_index` during `snapshot_reusable` (host test hook for cancellation proofs).
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn with_cancel_reusable_snapshot_after_readback(mut self, readback_index: usize) -> Self {
         self.cancel_reusable_snapshot_after_readback = Some(readback_index);
@@ -6435,13 +6331,13 @@ impl<'a> SessionRequestHost<'a> {
     /// bucket grows, and `.reusable()` prefix cache hits/misses — host telemetry only).
     #[inline]
     pub fn llm_stats(&self) -> LlmRuntimeStats {
-        self.llm_stats
+        self.lane.llm_stats
     }
 
     /// Reset native LLM execution counters (conformance/measurement helper).
     #[inline]
     pub fn clear_llm_stats(&mut self) {
-        self.llm_stats = LlmRuntimeStats::default();
+        self.lane.llm_stats = LlmRuntimeStats::default();
     }
 
     /// Unique non-marker kernel IDs executed on the underlying [`AuthorSession`].
@@ -6484,7 +6380,7 @@ impl<'a> SessionRequestHost<'a> {
     /// Preflight every handle before the first optional transfer. Handle equality includes
     /// store, generation, descriptor and visible length, unlike a bare device address.
     fn snapshot_reusable(&mut self, key: ReusableResultKey, hids: &[u64]) -> Option<()> {
-        if self.cancel_token.is_cancelled() {
+        if self.lane.cancel_token.is_cancelled() {
             return None;
         }
         let mut seen = HashMap::new();
@@ -6521,8 +6417,8 @@ impl<'a> SessionRequestHost<'a> {
         totals.memo_admitted_bytes = totals.memo_admitted_bytes.saturating_add(bytes as u64);
         let charge = Arc::new(reservation);
         let mut unique_outputs = Vec::with_capacity(unique.len());
-        for (idx, dev) in unique.into_iter().enumerate() {
-            if self.cancel_token.is_cancelled() {
+        for (_idx, dev) in unique.into_iter().enumerate() {
+            if self.lane.cancel_token.is_cancelled() {
                 return None;
             }
             let payload = self.session.readback_tensor(dev).ok()?;
@@ -6534,11 +6430,12 @@ impl<'a> SessionRequestHost<'a> {
                 return None;
             }
             unique_outputs.push((dev.desc().clone(), Arc::new(payload)));
-            if self.cancel_reusable_snapshot_after_readback == Some(idx) {
-                self.cancel_token.cancel();
+            #[cfg(any(test, feature = "test-hooks"))]
+            if self.cancel_reusable_snapshot_after_readback == Some(_idx) {
+                self.lane.cancel_token.cancel();
             }
         }
-        if !self.cancel_token.is_cancelled() {
+        if !self.lane.cancel_token.is_cancelled() {
             self.session.insert_reusable_result(
                 key,
                 ReusableCachedOutputs {
@@ -6602,82 +6499,29 @@ impl Drop for SessionRequestHost<'_> {
 
 impl RequestHost for SessionRequestHost<'_> {
     fn request_id(&self) -> u64 {
-        self.request_id_override
+        self.lane
+            .request_id
             .unwrap_or_else(|| self.session.request_spec().request_id)
     }
 
     fn authority_scope(&self) -> Option<&str> {
-        self.authority_scope.as_deref()
+        self.lane
+            .authority_scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     fn active_stream_item(&self) -> usize {
-        self.active_stream_item
+        self.lane.active_stream_item
     }
 
     fn set_active_stream_item(&mut self, item: usize) {
-        self.active_stream_item = item;
+        self.lane.active_stream_item = item;
     }
 
-    fn set_lane_cancel_token(&mut self, token: CancelToken) {
-        self.cancel_token = token;
-    }
-
-    fn set_lane_authority_scope(&mut self, scope: Option<String>) {
-        self.authority_scope = scope.and_then(|s| {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        });
-    }
-
-    fn set_lane_request_id(&mut self, request_id: Option<u64>) {
-        self.request_id_override = request_id;
-    }
-
-    fn swap_lane_artifacts(&mut self, other: &mut Arc<Mutex<ArtifactStore>>) {
-        std::mem::swap(&mut self.artifacts, other);
-    }
-
-    fn swap_lane_text_delta_tx(
-        &mut self,
-        tx: Option<std::sync::mpsc::Sender<TextDelta>>,
-    ) -> Option<std::sync::mpsc::Sender<TextDelta>> {
-        std::mem::replace(&mut self.text_delta_tx, tx)
-    }
-
-    fn swap_lane_output_meta(
-        &mut self,
-        meta: BTreeMap<String, serde_json::Value>,
-    ) -> BTreeMap<String, serde_json::Value> {
-        std::mem::replace(&mut self.output_meta, meta)
-    }
-
-    fn swap_lane_slot_config(
-        &mut self,
-        role: &str,
-        cfg: Option<serde_json::Value>,
-    ) -> Option<serde_json::Value> {
-        match cfg {
-            Some(v) => {
-                self.declared_roles.insert(role.to_owned());
-                self.slot_configs.insert(role.to_owned(), v)
-            }
-            None => self.slot_configs.remove(role),
-        }
-    }
-
-    fn swap_lane_host_resource(
-        &mut self,
-        key: &str,
-        res: Option<Arc<dyn Any + Send + Sync>>,
-    ) -> Option<Arc<dyn Any + Send + Sync>> {
-        match res {
-            Some(v) => self.host_resources.insert(key.to_owned(), v),
-            None => self.host_resources.remove(key),
-        }
-    }
-
-    fn take_lane_llm_stats(&mut self) -> LlmRuntimeStats {
-        std::mem::take(&mut self.llm_stats)
+    fn swap_lane(&mut self, lane: &mut LaneState) {
+        std::mem::swap(&mut self.lane, lane);
     }
 
     fn forget_llm_prefix_scope(&mut self, project: &str) -> usize {
@@ -6706,11 +6550,11 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancel_token.is_cancelled()
+        self.lane.cancel_token.is_cancelled()
     }
 
     fn cancel_token(&self) -> CancelToken {
-        self.cancel_token.clone()
+        self.lane.cancel_token.clone()
     }
 
     fn next_child_id(&mut self) -> u64 {
@@ -6802,7 +6646,7 @@ impl RequestHost for SessionRequestHost<'_> {
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default();
         for (key, hids) in pending {
-            if !hids.is_empty() && key.authority_scope == self.authority_scope {
+            if !hids.is_empty() && key.authority_scope.as_deref() == self.authority_scope() {
                 let _ = self.snapshot_reusable(key, &hids);
             }
         }
@@ -6965,6 +6809,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn speculative_vram_headroom_bytes(&self) -> Option<u64> {
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Some(ov) = self.speculative_vram_headroom_override {
             return Some(ov);
         }
@@ -6991,10 +6836,15 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn is_handle_host_spilled(&self, handle_id: u64) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
         if self.simulate_kv_host_spilled {
             return true;
         }
         self.session.target().is_cuda && !self.is_handle_cuda_resident(handle_id)
+    }
+
+    fn expert_slots(&self) -> Option<usize> {
+        self.session.request_spec().expert_slots.filter(|_| self.session.target().is_cuda)
     }
 
     #[allow(private_interfaces)]
@@ -7122,7 +6972,7 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(out)
     }
     fn emit_text_delta(&mut self, delta: &TextDelta) {
-        if let Some(tx) = self.text_delta_tx.as_ref() {
+        if let Some(tx) = self.lane.text_delta_tx.as_ref() {
             let _ = tx.send(delta.clone());
         }
         if let Some(cb) = self.text_delta_cb.as_mut() {
@@ -7148,6 +6998,7 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     fn maybe_inject_speculative_repair_fault(&mut self, stage: &str) -> AuthorResult<()> {
         if let Ok(mut guard) = self.speculative_repair_fault.lock()
             && guard.is_some_and(|target| target == stage)
@@ -7166,6 +7017,7 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     fn record_draft_proposal(
         &mut self,
         round: usize,
@@ -7178,6 +7030,7 @@ impl RequestHost for SessionRequestHost<'_> {
         }
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     fn should_capture_draft_proposals(&self) -> bool {
         self.capture_draft_proposals
     }
@@ -7331,16 +7184,19 @@ impl RequestHost for SessionRequestHost<'_> {
                     detail: format!("duplicate state id {state_id} in coupled commit"),
                 });
             }
-            let injected = self
-                .fail_commit_slot
-                .lock()
-                .ok()
-                .and_then(|mut g| if *g == Some(i) { g.take() } else { None });
-            if injected.is_some() {
-                return Err(AuthorError::InvalidOp {
-                    op: "commit_state_group".into(),
-                    detail: format!("injected commit failure on coupled state slot index {i}"),
-                });
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                let injected = self
+                    .fail_commit_slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| if *g == Some(i) { g.take() } else { None });
+                if injected.is_some() {
+                    return Err(AuthorError::InvalidOp {
+                        op: "commit_state_group".into(),
+                        detail: format!("injected commit failure on coupled state slot index {i}"),
+                    });
+                }
             }
             let next_dev = self
                 .lookup_device("commit_state_group", next_handle)?
@@ -7456,27 +7312,30 @@ impl RequestHost for SessionRequestHost<'_> {
                 detail: format!("unknown state {state_id}"),
             })?
             .slot_id;
-        let call_idx = self.in_place_write_calls;
-        self.in_place_write_calls = self.in_place_write_calls.saturating_add(1);
-        let injected = self
-            .fail_in_place_write
-            .lock()
-            .ok()
-            .and_then(|mut g| match *g {
-                Some((target_idx, return_err)) if target_idx == call_idx => {
-                    g.take();
-                    Some(return_err)
-                }
-                _ => None,
-            });
-        if let Some(return_err) = injected {
-            if return_err {
-                return Err(AuthorError::InvalidOp {
-                    op: "in_place_write_slice".into(),
-                    detail: format!("injected in-place write failure on slot call {call_idx}"),
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let call_idx = self.in_place_write_calls;
+            self.in_place_write_calls = self.in_place_write_calls.saturating_add(1);
+            let injected = self
+                .fail_in_place_write
+                .lock()
+                .ok()
+                .and_then(|mut g| match *g {
+                    Some((target_idx, return_err)) if target_idx == call_idx => {
+                        g.take();
+                        Some(return_err)
+                    }
+                    _ => None,
                 });
+            if let Some(return_err) = injected {
+                if return_err {
+                    return Err(AuthorError::InvalidOp {
+                        op: "in_place_write_slice".into(),
+                        detail: format!("injected in-place write failure on slot call {call_idx}"),
+                    });
+                }
+                return Ok(None);
             }
-            return Ok(None);
         }
         // Max unaliased refs in DeviceTensorStore = 2 (1 for `self.handles`, 1 for `StateSlot`).
         let result = self.session
@@ -7487,19 +7346,17 @@ impl RequestHost for SessionRequestHost<'_> {
             &result,
             Err(AuthorError::Exec(crate::exec::ExecError::ValueLost { .. }))
         ) {
-            self.cancel_token.cancel();
+            self.lane.cancel_token.cancel();
         }
         result
     }
 
     fn restore_undo_region(&mut self, undo: SliceUndoRegion) -> AuthorResult<()> {
         self.ensure_device_ready()?;
-        let attempt_idx = self.restore_undo_calls.fetch_add(1, Ordering::AcqRel);
-        let fail_injected = self
-            .fail_restore_undo
-            .lock()
-            .ok()
-            .is_some_and(|mut g| {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let attempt_idx = self.restore_undo_calls.fetch_add(1, Ordering::AcqRel);
+            let fail_injected = self.fail_restore_undo.lock().ok().is_some_and(|mut g| {
                 if *g == Some(attempt_idx) {
                     g.take();
                     true
@@ -7507,16 +7364,17 @@ impl RequestHost for SessionRequestHost<'_> {
                     false
                 }
             });
-        if fail_injected {
-            self.cancel_token.cancel();
-            return Err(AuthorError::InvalidOp {
-                op: "restore_undo_region".into(),
-                detail: format!("injected undo restore failure on undo attempt {attempt_idx}"),
-            });
+            if fail_injected {
+                self.lane.cancel_token.cancel();
+                return Err(AuthorError::InvalidOp {
+                    op: "restore_undo_region".into(),
+                    detail: format!("injected undo restore failure on undo attempt {attempt_idx}"),
+                });
+            }
         }
         self.session
             .restore_undo_region(undo)
-            .inspect_err(|_| self.cancel_token.cancel())
+            .inspect_err(|_| self.lane.cancel_token.cancel())
     }
 
     fn write_slice_unpublished(
@@ -7570,7 +7428,7 @@ impl RequestHost for SessionRequestHost<'_> {
             .ok_or_else(|| AuthorError::UnknownSlot {
                 slot: role.to_owned(),
             })?;
-        let artifacts = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
+        let artifacts = self.lane.artifacts.lock().unwrap_or_else(|e| e.into_inner());
         encoder.as_role().encode_scoped(
             role,
             spec,
@@ -7592,7 +7450,7 @@ impl RequestHost for SessionRequestHost<'_> {
             .ok_or_else(|| AuthorError::UnknownSlot {
                 slot: role.to_owned(),
             })?;
-        let artifacts = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
+        let artifacts = self.lane.artifacts.lock().unwrap_or_else(|e| e.into_inner());
         encoder.as_role().encode_batch_scoped(
             role,
             specs,
@@ -7602,16 +7460,26 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn slot_config_json(&self, role: &str) -> AuthorResult<serde_json::Value> {
-        self.slot_configs
+        self.lane
+            .slot_config_overrides
             .get(role)
+            .or_else(|| self.slot_configs.get(role))
             .cloned()
             .ok_or_else(|| AuthorError::UnknownSlot {
                 slot: role.to_owned(),
             })
     }
 
-    fn slot_configs_map(&self) -> Option<&BTreeMap<String, serde_json::Value>> {
-        Some(&self.slot_configs)
+    fn slot_configs_map(&self) -> Option<Cow<'_, BTreeMap<String, serde_json::Value>>> {
+        if self.lane.slot_config_overrides.is_empty() {
+            Some(Cow::Borrowed(&self.slot_configs))
+        } else {
+            let mut merged = self.slot_configs.clone();
+            for (k, v) in &self.lane.slot_config_overrides {
+                merged.insert(k.clone(), v.clone());
+            }
+            Some(Cow::Owned(merged))
+        }
     }
 
     fn has_text_encoder_role(&self, role: &str) -> bool {
@@ -7680,30 +7548,28 @@ impl RequestHost for SessionRequestHost<'_> {
 
     #[allow(private_interfaces)]
     fn record_llm_stat(&mut self, event: LlmStatEvent) {
+        let stats = &mut self.lane.llm_stats;
         match event {
             LlmStatEvent::GraphRecorded => {
-                self.llm_stats.graph_recordings = self.llm_stats.graph_recordings.saturating_add(1);
+                stats.graph_recordings = stats.graph_recordings.saturating_add(1);
             }
             LlmStatEvent::GraphReused => {
-                self.llm_stats.graph_reuses = self.llm_stats.graph_reuses.saturating_add(1);
+                stats.graph_reuses = stats.graph_reuses.saturating_add(1);
             }
             LlmStatEvent::InPlaceKvWrite => {
-                self.llm_stats.in_place_kv_writes =
-                    self.llm_stats.in_place_kv_writes.saturating_add(1);
+                stats.in_place_kv_writes = stats.in_place_kv_writes.saturating_add(1);
             }
             LlmStatEvent::CowKvWrite => {
-                self.llm_stats.cow_kv_writes = self.llm_stats.cow_kv_writes.saturating_add(1);
+                stats.cow_kv_writes = stats.cow_kv_writes.saturating_add(1);
             }
             LlmStatEvent::KvGrow => {
-                self.llm_stats.kv_grows = self.llm_stats.kv_grows.saturating_add(1);
+                stats.kv_grows = stats.kv_grows.saturating_add(1);
             }
             LlmStatEvent::PrefixCacheHit => {
-                self.llm_stats.prefix_cache_hits =
-                    self.llm_stats.prefix_cache_hits.saturating_add(1);
+                stats.prefix_cache_hits = stats.prefix_cache_hits.saturating_add(1);
             }
             LlmStatEvent::PrefixCacheMiss => {
-                self.llm_stats.prefix_cache_misses =
-                    self.llm_stats.prefix_cache_misses.saturating_add(1);
+                stats.prefix_cache_misses = stats.prefix_cache_misses.saturating_add(1);
             }
             LlmStatEvent::Timing {
                 prefill_us,
@@ -7713,20 +7579,22 @@ impl RequestHost for SessionRequestHost<'_> {
                 prefill_tokens,
                 decode_steps,
             } => {
-                self.llm_stats.last_prefill_us = prefill_us;
-                self.llm_stats.last_ttft_us = ttft_us;
-                self.llm_stats.last_first_visible_text_us = first_visible_text_us;
-                self.llm_stats.last_decode_us = decode_us;
-                self.llm_stats.last_prefill_tokens = prefill_tokens;
-                self.llm_stats.last_decode_steps = decode_steps;
+                stats.last_prefill_us = prefill_us;
+                stats.last_ttft_us = ttft_us;
+                stats.last_first_visible_text_us = first_visible_text_us;
+                stats.last_decode_us = decode_us;
+                stats.last_prefill_tokens = prefill_tokens;
+                stats.last_decode_steps = decode_steps;
             }
         }
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     fn should_capture_prefill_logits(&self) -> bool {
         self.capture_prefill_logits
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     fn record_prefill_logits(&mut self, logits: Vec<f32>) {
         self.prefill_logits_history.push(logits.clone());
         self.last_prefill_logits = Some(logits);
@@ -7744,6 +7612,7 @@ impl RequestHost for SessionRequestHost<'_> {
     fn has_role(&self, role: &str) -> bool {
         self.declared_roles.contains(role)
             || self.text_roles.contains_key(role)
+            || self.lane.slot_config_overrides.contains_key(role)
             || self.slot_configs.contains_key(role)
             || self.tokenizers.contains_key(role)
     }
@@ -7758,7 +7627,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn artifact_store(&self) -> AuthorResult<Arc<Mutex<ArtifactStore>>> {
-        Ok(Arc::clone(&self.artifacts))
+        Ok(Arc::clone(&self.lane.artifacts))
     }
 
     fn on_stage(&mut self, stage: &str) {
@@ -7783,7 +7652,7 @@ impl RequestHost for SessionRequestHost<'_> {
         let Some(gate) = self.yield_gate.as_ref().cloned() else {
             return Ok(false);
         };
-        let cancel_flag = self.cancel_token.local_flag();
+        let cancel_flag = self.lane.cancel_token.local_flag();
         let yielded = gate.maybe_yield_at_step_boundary_with(
             step_idx,
             Some(cancel_flag.as_ref()),
@@ -7849,7 +7718,7 @@ impl RequestHost for SessionRequestHost<'_> {
                 detail: "preview is not available on this host".into(),
             });
         };
-        let store = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
+        let store = self.lane.artifacts.lock().unwrap_or_else(|e| e.into_inner());
         sink(artifact, &store)
     }
 
@@ -7879,11 +7748,11 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn set_output_meta(&mut self, key: &str, value: serde_json::Value) {
-        self.output_meta.insert(key.to_owned(), value);
+        self.lane.output_meta.insert(key.to_owned(), value);
     }
 
     fn push_warning(&mut self, warning: serde_json::Value) {
-        self.warnings.push(warning);
+        self.lane.warnings.push(warning);
     }
 
     fn record_encoded_video_meta(
@@ -7893,12 +7762,12 @@ impl RequestHost for SessionRequestHost<'_> {
         model_override: Option<String>,
         sidecars: Vec<SidecarArtifactSpec>,
     ) {
-        self.video_meta.extend(video_meta);
-        self.output_meta.extend(output_meta);
+        self.lane.video_meta.extend(video_meta);
+        self.lane.output_meta.extend(output_meta);
         if let Some(model) = model_override {
-            self.model_override = Some(model);
+            self.lane.model_override = Some(model);
         }
-        self.sidecars.extend(sidecars);
+        self.lane.sidecars.extend(sidecars);
     }
 
     fn resolve_attention_policy(
@@ -7993,7 +7862,11 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn host_resource_any(&self, key: &str) -> Option<Arc<dyn Any + Send + Sync>> {
-        self.host_resources.get(key).cloned()
+        self.lane
+            .host_resource_overrides
+            .get(key)
+            .or_else(|| self.host_resources.get(key))
+            .cloned()
     }
 
     fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {

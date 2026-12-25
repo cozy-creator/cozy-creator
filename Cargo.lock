@@ -3111,6 +3111,7 @@ dependencies = [
  "strassen-model",
  "tempfile",
  "tensorfs",
+ "tensorfs-tools",
  "tracing",
  "varena",
 ]
@@ -4093,6 +4094,7 @@ dependencies = [
  "cozy-plugin-spec",
  "cozytensors",
  "libloading 0.9.0",
+ "platform",
  "serde",
  "serde_json",
  "strassen-kernels",

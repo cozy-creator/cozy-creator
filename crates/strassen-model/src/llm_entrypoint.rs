@@ -1510,7 +1510,6 @@ mod tests {
         parallel_degrees: &[1],
         canvas: None,
         prompting: PromptingSpec::NONE,
-        prompting_profiles: &[],
         prompt_guide: None,
         recipes: &[],
         retired_fields: &[cozy_plugin_spec::RetiredFieldSpec {

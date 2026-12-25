@@ -30,8 +30,8 @@ fn run_single_and_tiled(
 ) -> (Vec<f32>, Vec<f32>) {
     let plan = dat2_tile_plan(h, w, tile, overlap, cfg.scale).expect("build DAT2 tile plan");
     let mut harness = LocalRunHarness::new().with_engine(engine);
-    let mut ctx = harness.ctx().expect("harness ctx");
-    host.run_request(&mut ctx, 1, |req| {
+    let mut env = harness.env();
+    host.run_request(&mut env, 1, |req| {
         let cfg_c = cfg.clone();
         let plan_c = plan.clone();
         let x_c = x_vals.to_vec();

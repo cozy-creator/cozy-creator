@@ -12,8 +12,8 @@ pub use crate::custom_kernels::{
     WasmTrustTier,
 };
 pub use crate::package_manifest::{
-    LabelRule, ModuleArtifact, PackageKind, PackageManifest, PromptDialectProfile, PromptOutput,
-    PromptProfileSet, PromptSpec, RewriterSampling,
+    LabelRule, ModuleArtifact, PackageKind, PackageManifest, PromptProfile, PromptProfileSet,
+    PromptSpec,
 };
 
 /// The member that lists the entrypoints/functions, for a reader that rewrites the document.

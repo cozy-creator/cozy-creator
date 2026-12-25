@@ -5,6 +5,7 @@
 
 use serde_json::{Map, Value as Json};
 use strassen::prelude::*;
+use strassen_model::native_llm::GGUF_VALUES;
 
 pub(crate) type JsonObj = Map<String, Json>;
 
@@ -97,6 +98,11 @@ pub(crate) fn opt_usize(obj: &JsonObj, key: &str) -> Option<usize> {
 
 pub(crate) fn opt_u32(obj: &JsonObj, key: &str) -> Option<u32> {
     obj.get(key).and_then(Json::as_u64).map(|v| v as u32)
+}
+
+/// Whether a config says its weights hold the values llama.cpp's converter wrote; if it says nothing, Hugging Face's.
+pub(crate) fn says_gguf_values(root: &JsonObj) -> bool {
+    opt_bool(root, GGUF_VALUES).unwrap_or(false)
 }
 
 pub(crate) fn opt_bool(obj: &JsonObj, key: &str) -> Option<bool> {
