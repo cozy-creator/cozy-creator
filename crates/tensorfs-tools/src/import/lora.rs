@@ -283,8 +283,8 @@ pub(crate) fn normalize(
         if !magnitudes.is_empty() {
             config.insert("use_dora".into(), Json::Bool(true));
         }
-        let given = source.as_ref().is_some_and(|s| s.contains_key("lora_alpha"));
-        if let (false, Some(alpha)) = (given, commonest(&stated)) {
+        // Beside a config of the source's, a module without an α has none here either.
+        if let (None, Some(alpha)) = (&source, commonest(&stated)) {
             config.insert("lora_alpha".into(), number(alpha));
         }
         let stated = source.is_some();
