@@ -2462,8 +2462,9 @@ impl Pool {
     }
 
     /// The GPUs `stuck` holds memory on go out of service: those the driver charges it on, else
-    /// (a container, whose pids aren't the driver's) its executor's lane. Back once it exits.
-    fn lose(self: &Arc<Self>, stuck: platform::contain::Stuck) {
+    /// (a container, whose pids aren't the driver's) its executor's lane. Back once it exits, which may be never: the pool, whose
+    /// store a stop waits for, isn't held until then.
+    fn lose(self: Arc<Self>, stuck: platform::contain::Stuck) {
         let pid = stuck.pid;
         let tenant = self.tenants.lock().unwrap().get(&pid).map(|t| (t.start..t.start + t.width.max(1), t.exact.try_clone()));
         let readings: Vec<Option<platform::gpu::Reading>> = self.devices.iter()
@@ -2499,6 +2500,8 @@ impl Pool {
             Some(exact) => Some(exact),
             None => Birth::of(pid).ok().and_then(|birth| Exact::open(&birth).ok().flatten()),
         };
+        let pool = Arc::downgrade(&self);
+        drop(self);
         match exact {
             Some(exact) if exact.wait().is_ok() => (),
             // Unwatchable: looked for once a second.
@@ -2506,7 +2509,9 @@ impl Pool {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             },
         }
-        self.found(pid);
+        if let Some(pool) = pool.upgrade() {
+            pool.found(pid);
+        }
     }
 
     /// `pid` exited: the GPUs no other stuck process holds are back in service.
@@ -7052,6 +7057,10 @@ impl Pool {
         Ok(())
     }
 
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
     pub(crate) fn stop(&self) -> io::Result<()> {
         self.stopped.store(true, Ordering::Release);
         self.wasm_packages.cancel_all();
@@ -9087,6 +9096,38 @@ mod option_b_pool_tests {
             model_bytes + ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES,
             "isolated custom-GPU-kernel worker must account for +400 MiB context overhead"
         );
+    }
+
+    /// A stop waits for whoever has the store, and a process stuck in the kernel may never exit.
+    #[test]
+    fn a_stuck_process_keeps_its_gpu_and_not_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
+        cfg.inventory = vec![crate::machine::receipt::Gpu { device_index: 0, device_name: "Mock GPU 0".into(), device_uuid: "GPU-stuck-0".into(), driver_version: "570.0".into(), memory_bytes: 24 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() }];
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).unwrap();
+        let mut process = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = process.id();
+        let exact = Exact::open(&Birth::of(pid).unwrap()).unwrap().unwrap();
+        pool.tenants.lock().unwrap().insert(pid, Tenant { plan: "p".into(), start: 0, width: 1, exact });
+        let stuck = platform::contain::Stuck { pid, command: "sleep".into(), wchan: String::new(), since_unix_ms: 0, resident_bytes: 0 };
+        let waiting = std::thread::spawn({ let pool = pool.clone(); move || pool.lose(stuck) });
+        while pool.lost().is_empty() && !waiting.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(pool.lost().contains_key(&pid));
+        pool.stop().unwrap();
+        let release = store.owner_release();
+        drop((pool, store));
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        while !release.is_released() && Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let (released, still_stuck) = (release.is_released(), !waiting.is_finished());
+        process.kill().unwrap();
+        process.wait().unwrap();
+        waiting.join().unwrap();
+        assert!(released && still_stuck, "released: {released}, still stuck: {still_stuck}");
     }
 
     #[test]
