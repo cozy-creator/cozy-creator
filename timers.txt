@@ -32,6 +32,7 @@ crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::probe_
 crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::status | timeout | STATUS_WAIT | a | single-call machine status probe bound
 crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::status#2 | timeout | STATUS_WAIT | a | single-call machine status probe bound
 crates/calcifer/src/machine_client.rs | Machine::ensure_spki_id | timeout | STATUS_WAIT | a | single-call TLS SPKI identity pre-probe bound
+crates/calcifer/src/machines.rs | Machines::cut_off | elapsed_cmp | CUT_OFF | n | freshness of the last failed connection: a quote believes it that long instead of trying again
 crates/calcifer/src/machines.rs | Machines::follow_status | instant_deadline | hub_pause | n | next Hub refresh wake target
 crates/calcifer/src/machines.rs | Machines::follow_status | tokio::sleep_until | hub_at | n | sleep until next Hub refresh cadence
 crates/calcifer/src/machines.rs | Machines::leave_peer | tokio::timeout | 3s | e | best-effort peer departure notification grace
