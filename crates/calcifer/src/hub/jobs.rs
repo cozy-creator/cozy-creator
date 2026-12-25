@@ -91,15 +91,7 @@ async fn plan_scoped(api: &Arc<Api>, key: &str, hub: &Origin, ask: &RunRequest) 
     };
     let on = if let Some(named) = ask.project.as_deref() {
         let _store = api.projects.store(api, named).await.map_err(Refusal)?;
-        crate::placement::candidates(
-            api,
-            &crate::placement::Work::named(Some(named), std::slice::from_ref(&on)),
-        )
-        .map_err(Refusal)?
-        .machines
-        .into_iter()
-        .next()
-        .ok_or_else(|| Refusal(Error::new(Kind::Unavailable, "project_execution_unavailable", "None of this project's machines can take this right now.")))?
+        placed(api, named, &ask.target, &on).map_err(Refusal)?
     } else { on };
     let agreed = ask.agreed;
     // Calcifer's pick is refused as a named machine is, where this OS runs no models itself.
@@ -117,6 +109,17 @@ async fn plan_scoped(api: &Arc<Api>, key: &str, hub: &Origin, ask: &RunRequest) 
         job::COZY_UPDATE => Ok(Planned::Here { target: ask.target.clone(), work: Work::Cozy(input(ask)?) }),
         other => unreachable!("{other} is no job"),
     }
+}
+
+/// The machine that takes job `target` of `project`, asked for `on`.
+pub(crate) fn placed(api: &Api, project: &str, target: &str, on: &On) -> Result<On, Error> {
+    let candidates = crate::placement::candidates(api, &crate::placement::Work::named(Some(project), std::slice::from_ref(on)))?;
+    let on = candidates.machines.into_iter().next()
+        .ok_or_else(|| Error::new(Kind::Unavailable, "project_execution_unavailable", "None of this project's machines can take this right now."))?;
+    if candidates.encrypted && target == job::MODEL_QUANTIZE && !on.is_local() {
+        return Err(Error::new(Kind::Forbidden, "encrypted_project_weights", api::interface::WEIGHTS_STAY));
+    }
+    Ok(on)
 }
 
 /// The project a model upload's `run:KEY-N` source is a run of. Its weights output is in that project's store (cl-984), so

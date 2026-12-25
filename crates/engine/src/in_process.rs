@@ -2450,7 +2450,7 @@ impl Drop for SealedVaultWorkerServer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         api::auth::{Authority, Keys},
@@ -3292,7 +3292,7 @@ mod tests {
     }
 
     /// A package whose one function runs `body`.
-    fn build_pkg(body: &str) -> Vec<u8> {
+    pub(crate) fn build_pkg(body: &str) -> Vec<u8> {
         wat::parse_str(format!(
             r#"(component
               (import "cozy:package/host@0.3.0" (instance $host
@@ -3314,7 +3314,7 @@ mod tests {
     }
 
     /// The module's digest, the module, its card's digest and the card.
-    fn stage_pkg(pkg_name: &str, wasm: Vec<u8>) -> (String, Vec<u8>, String, Vec<u8>) {
+    pub(crate) fn stage_pkg(pkg_name: &str, wasm: Vec<u8>) -> (String, Vec<u8>, String, Vec<u8>) {
         let sha = tensorfs::sha256::hex_digest(&wasm);
         let iface = serde_json::json!({
             "format": "cozy.package/1",

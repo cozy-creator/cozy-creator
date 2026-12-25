@@ -3629,6 +3629,46 @@ mod tests {
         );
     }
 
+    /// cl-1585: a machine that isn't an encrypted project's own computer makes no weights for it.
+    #[test]
+    fn no_other_machine_makes_weights_for_an_encrypted_project() {
+        use crate::{in_process::tests::{build_pkg, stage_pkg}, sealed_vault::within_scope};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let key = api::machine::capability::MlDsa65Keypair::from_seed(&[0x51; 32]).unwrap();
+        let actor = VerifiedActor { public_key: key.verifying_key().actor_bytes(), owner: true, owns_machine: true };
+        let (_app, runs) = test_router(dir.path(), "worker-weights-1", crate::api::auth::Keys::fixed(vec![key.verifying_key()]), api::config::EncryptObjects::Ephemeral);
+        let (engine, id) = (&runs.service.engine, crate::runs::actor_id(actor));
+        let (sha, wasm, _, card) = stage_pkg("local/recipe", build_pkg("(unreachable)"));
+        let mut card: serde_json::Value = serde_json::from_slice(&card).unwrap();
+        card["interface"]["functions"][0]["weights_outputs"] = serde_json::json!([{ "output_id": "int8", "max_bytes": 1000 }]);
+        let card = serde_json::to_vec(&card).unwrap();
+        let card_digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&card));
+        for (scope, refused) in [("project:alpha", true), ("scratch:0123456789abcdef0123456789abcdef", false)] {
+            engine.sealed_vault().unwrap().unlock_scope(scope, [7; 32], &id).unwrap();
+            within_scope(scope.into(), || {
+                for (digest, bytes) in [(&sha, &wasm), (&card_digest, &card)] {
+                    runs.objects.carried(&id, digest, bytes).unwrap();
+                }
+                let release = v1::Release { package: "local/recipe".into(), release: "local".into(), card: card_digest.clone(), ..Default::default() };
+                let spec = v1::RunSpec { kind: v1::RunKind::Call, source: Some(v1::Source::Release(release)), entrypoint: "run".into(), payload: Some(v1::Json::parse("{}").unwrap()), ..Default::default() };
+                runs.accept(actor, vec![v1::RunRequest { id: "quantize".into(), spec }]).unwrap().remove(0).unwrap();
+            });
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let run = loop {
+                let run = within_scope(scope.into(), || engine.get("1").unwrap());
+                if run.state.terminal() || !run.invocation.generation.is_empty() {
+                    break run;
+                }
+                assert!(std::time::Instant::now() < until, "{scope}: still {:?}, {:?}", run.state, run.waiting);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert_eq!(run.failure.as_deref().unwrap_or_default().contains("encrypted_project_weights"), refused, "{scope}: {:?}", run.failure);
+            assert_eq!(run.state.terminal(), refused, "{scope}: {:?}", run.failure);
+        }
+    }
+
     #[tokio::test]
     async fn per_project_vault_firewall_blocks_other_projects_and_allows_second_client_with_project_secret() {
         let dir = tempfile::tempdir().unwrap();

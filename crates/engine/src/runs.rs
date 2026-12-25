@@ -1944,6 +1944,9 @@ impl Runs {
                 format!("{} has no function called {:?}.", installation.package, spec.entrypoint),
             ));
         }
+        if crate::sealed_vault::in_project() && declared.is_some_and(|entry| api::interface::weights_outputs(entry).next().is_some()) {
+            return Err(refused("encrypted_project_weights", api::interface::WEIGHTS_STAY));
+        }
         let generation = self.service.catalog.resolve(&installation.generation)?;
         if !spec.warm {
             if let Some(entry) = declared {

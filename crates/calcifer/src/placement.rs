@@ -1351,5 +1351,18 @@ pub(crate) mod tests {
         assert!(verify_project_machine(calcifer.store(), "enc-id", &enc_dir, "peer-vault").is_err());
         assert!(verify_project_machine(calcifer.store(), "enc-id", &enc_dir, "local").is_ok());
         assert!(verify_project_machine(calcifer.store(), "plain-id", &plain_dir, "peer-compute").is_ok());
+
+        // 4. A quantization of an encrypted project runs on this computer only, not on a machine of the user's own or a new rental.
+        let own = On::Machine("own".into());
+        calcifer
+            .put_machine(&crate::store::MachineRow { name: "own".into(), kind: api::calcifer::MachineKind::Rental, trust: crate::store::Trust::Own, ..calcifer.store().machine("peer-compute").unwrap().unwrap() })
+            .unwrap();
+        let quantize = |project: &str, on: &On| crate::hub::jobs::placed(&api, project, api::calcifer::hub::job::MODEL_QUANTIZE, on);
+        for on in [&own, &On::New("rtx-4090".into())] {
+            assert_eq!(quantize(&enc_str, on).unwrap_err().code, "encrypted_project_weights");
+            assert_eq!(quantize(&plain_str, on).unwrap(), *on);
+            assert_eq!(crate::hub::jobs::placed(&api, &enc_str, api::calcifer::hub::job::MODEL_DOWNLOAD, on).unwrap(), *on);
+        }
+        assert!(quantize(&enc_str, &On::Machine("local".into())).unwrap().is_local());
     }
 }

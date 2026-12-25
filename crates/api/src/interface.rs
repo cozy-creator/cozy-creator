@@ -612,6 +612,9 @@ pub fn weights_outputs(entry: &Value) -> impl Iterator<Item = (&str, Option<u64>
         .filter_map(|row| Some((row["output_id"].as_str()?, row["max_bytes"].as_u64())))
 }
 
+/// Why no other machine makes weights for an encrypted project (`encrypted_project_weights`): it keeps them with all its models.
+pub const WEIGHTS_STAY: &str = "An encrypted project's own code makes new weights only on this computer, because any other machine keeps weights unencrypted. Run it here (`--on local`), or from a project that isn't encrypted.";
+
 // A package's interface as the Hub's release card carries it, parsed once into typed records. A callable this
 // build cannot read is unavailable alone, with why; the rest of the package still runs. Members it does not
 // know are ignored, so newer Runtimes' cards load.
