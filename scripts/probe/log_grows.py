@@ -24,15 +24,16 @@ def log(p): f = p.dir / "project.db-wal"; return f.stat().st_size / 1e6 if f.exi
 most = {}
 for h in HOMES.values(): h.start()
 for how, burst, pause in (("bursts of ten", 10, .7), ("bursts of three", 3, .3), ("one after the other", 10, 0)):
-    PS = {side: Own(h, f"{side}-{how}".replace(" ", "-")) for side, h in HOMES.items()}; began = time.time(); sizes = {side: [] for side in PS}; n = 0
+    PS = {side: Own(h, f"{side}-{how}".replace(" ", "-")) for side, h in HOMES.items()}; began = time.time(); sizes = {side: [] for side in PS}; took = {side: [] for side in PS}; n = 0
     while time.time() - began < 100:
         n += 1
         for side, p in PS.items():
-            for i in range(burst): code, why = note(p, f"note{n}x{i}", 300); assert code == 0, why
+            for i in range(burst):
+                t = time.time(); code, why = note(p, f"note{n}x{i}", 300); took[side].append((time.time() - t) * 1e3); assert code == 0, why
         time.sleep(pause)
         for side, p in PS.items(): sizes[side].append(log(p))
         if n % 25 == 0: say(f"{how}, {n * burst} edits:", *[f"{side} log {log(p):.1f} MB, pages and copied {index(p)}, database {(p.dir / 'project.db').stat().st_size / 1e6:.1f} MB;" for side, p in PS.items()])
-    for side in PS: most[how, side] = max(sizes[side])
+    for side in PS: most[how, side] = max(sizes[side]); t = sorted(took[side]); say(f"{how}, {side}: an edit takes {t[len(t) // 2]:.1f} ms at the median, {t[len(t) * 9 // 10]:.1f} at the 90th percentile, {t[len(t) * 99 // 100]:.1f} at the 99th, the longest {', '.join(f'{x:.0f}' for x in t[-6:])}")
     say(f"{how}: {n * burst} edits each; the log at most:", {side: f"{max(s):.1f} MB" for side, s in sizes.items()})
 say("at most, MB:", {f"{how}, {side}": round(size, 1) for (how, side), size in most.items()})
 for h in HOMES.values(): h.kill(signal.SIGTERM)
