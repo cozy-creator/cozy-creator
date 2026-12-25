@@ -736,7 +736,7 @@ async fn load_bound_auto_plan(
         return Err(crate::api::conflict(key));
     }
     let plan: crate::router::AutoRoutePlan = serde_json::from_slice(&answer.body)
-        .map_err(|e| Error::internal("auto_plan_decode", e.to_string()))?;
+        .map_err(|e| Error::internal("auto_plan_decode", crate::project::unparsed(&e)))?;
     Ok(Some(plan))
 }
 

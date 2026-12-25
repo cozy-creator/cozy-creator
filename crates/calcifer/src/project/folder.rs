@@ -19,6 +19,7 @@ use api::{
     calcifer::project::Unheld,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 use tensorfs::err::{Code, Refusal};
@@ -714,7 +715,7 @@ pub(crate) struct WalkFile {
     pub walk: Owed,
     /// What of it couldn't be read, as it was saved (`db::WALK_UNREAD`): its runs go on, and what they land is kept.
     #[serde(skip)]
-    pub unread: Vec<serde_json::Value>,
+    pub unread: Vec<Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -770,12 +771,38 @@ pub(crate) fn sent_here(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> 
 }
 
 impl WalkFile {
-    /// The walk `text` holds; one that can't be read is none, with all of `text` kept.
+    /// The walk `text` holds. One that can't all be read is read piece by piece, and what's left is kept (`unread`): all of `text`, if no
+    /// piece can be.
     pub(super) fn read(text: String) -> Self {
         serde_json::from_str(&text).unwrap_or_else(|error| {
-            warn!("a project's saved walk couldn't be read, so it's kept aside: {error}");
-            Self { unread: vec![text.into()], ..Self::default() }
+            warn!("a project's saved walk couldn't all be read, so what couldn't is kept aside: {}", super::unparsed(&error));
+            Self::pieces(&text).unwrap_or_else(|| Self { unread: vec![text.into()], ..Self::default() })
         })
+    }
+
+    fn pieces(text: &str) -> Option<Self> {
+        let mut saved: Value = serde_json::from_str(text).ok()?;
+        let mut unread = vec![];
+        apart::<BTreeMap<String, Pending>, Pending>(&mut saved, "/pending", &mut unread);
+        // One on its way is followed into its box by what of it can be read.
+        let going: Vec<_> = unread.iter().filter_map(|piece| Some((piece["at"].as_str()?.strip_prefix("/pending/")?.to_owned(), mended(&piece["was"])?))).collect();
+        apart::<Vec<Ask>, Ask>(&mut saved, "/walk/asks", &mut unread);
+        apart::<BTreeMap<String, String>, String>(&mut saved, "/walk/asked", &mut unread);
+        apart::<Vec<(String, String)>, (String, String)>(&mut saved, "/walk/renames", &mut unread);
+        apart::<BTreeMap<String, u32>, u32>(&mut saved, "/walk/numbered", &mut unread);
+        apart::<BTreeMap<u64, Option<Coming>>, Option<Coming>>(&mut saved, "/walk/runs", &mut unread);
+        apart::<Vec<RunFile>, RunFile>(&mut saved, "/walk/landing", &mut unread);
+        apart::<BTreeMap<String, super::chat_work::Work>, super::chat_work::Work>(&mut saved, "/walk/works", &mut unread);
+        let mut walk: Self = serde_json::from_value(saved).ok()?;
+        walk.pending.extend(going);
+        // A render whose take is on its way stays, with nothing more to send: what asks for that take joins it there.
+        for was in unread.iter().filter(|piece| piece["at"] == "/walk/asks").map(|piece| &piece["was"]) {
+            if walk.pending.values().any(|pending| was["id"] == pending.ask.as_str()) {
+                walk.walk.asks.extend(Ask::deserialize(json!({"id": was["id"], "digest": was["digest"], "target": was["target"]})));
+            }
+        }
+        walk.unread = unread;
+        Some(walk)
     }
 
     /// Of `here` while there's any of it.
@@ -808,10 +835,65 @@ impl WalkFile {
     }
 }
 
+/// Moves into `unread`, with where it was, each entry of the map or list at `at` that's no `T`, then all of it if it's still no `C`.
+fn apart<C: Default + Serialize + serde::de::DeserializeOwned, T: serde::de::DeserializeOwned>(saved: &mut Value, at: &str, unread: &mut Vec<Value>) {
+    let Some(held) = saved.pointer_mut(at) else { return };
+    match held {
+        Value::Object(map) => {
+            let wrong: Vec<String> = map.iter().filter(|(_, was)| T::deserialize(*was).is_err()).map(|(key, _)| key.clone()).collect();
+            unread.extend(wrong.iter().map(|key| json!({"at": format!("{at}/{key}"), "was": map.remove(key)})));
+        }
+        Value::Array(list) => {
+            let (right, wrong): (Vec<_>, Vec<_>) = list.drain(..).partition(|was| T::deserialize(was).is_ok());
+            *list = right;
+            unread.extend(wrong.into_iter().map(|was| json!({"at": at, "was": was})));
+        }
+        _ => {}
+    }
+    if C::deserialize(&*held).is_err() {
+        unread.push(json!({"at": at, "was": std::mem::replace(held, json!(C::default()))}));
+    }
+}
+
+/// What the pieces `unread` were of, by the names the boxes had as it was saved.
+fn pieces_said(unread: &[Value]) -> String {
+    let of = |at: &str, names: fn(&Value) -> Vec<&Value>| {
+        let pieces = unread.iter().filter(|piece| piece["at"].as_str().is_some_and(|was| was.starts_with(at)));
+        pieces.flat_map(|piece| names(&piece["was"])).filter_map(Value::as_str).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")
+    };
+    let queued = of("/walk/asks", |ask| ask["takes"].as_array().into_iter().flatten().map(|take| &take["asset"]).collect());
+    let going = of("/pending/", |pending| vec![&pending["asset"]]);
+    let asked = of("/walk/works/", |work| vec![&work["name"]]);
+    let said = [("No longer queued", queued), ("Already rendering, and still finishes", going), ("A chat stopped, and any question it asked is gone", asked)];
+    let said: String = said.iter().filter(|(_, names)| !names.is_empty()).map(|(what, names)| format!(" {what}: {names}.")).collect();
+    if said.is_empty() { said } else { said + " Those are the names they had then." }
+}
+
+/// As much as can be read of `was`, a take on its way. None: not even its box.
+fn mended(was: &Value) -> Option<Pending> {
+    let mut read = json!({"asset": was["asset"], "version": {}, "target": Target::default()});
+    for at in ["", "/version"] {
+        for (key, value) in was.pointer(at).and_then(Value::as_object).into_iter().flatten() {
+            let mut more = read.clone();
+            more.pointer_mut(at)?[key] = value.clone();
+            if Pending::deserialize(&more).is_ok() {
+                read = more;
+            }
+        }
+    }
+    Pending::deserialize(&read).ok()
+}
+
 impl Pending {
     /// The job it is of, under the key `key` it is sent with.
     pub(crate) fn job_of<'a>(&'a self, key: &'a str) -> &'a str {
         if self.job.is_empty() { key } else { &self.job }
+    }
+
+    /// The part of its film it makes anew: what it was asked, else as its version holds it.
+    pub(crate) fn interval(&self) -> Option<&str> {
+        let made = || self.version.fields.as_ref()?.get("video_span")?.as_str();
+        self.take.as_ref().map_or_else(made, |take| take.video_span.as_deref())
     }
 
     /// Approved when it lands (`--approve`).
@@ -2304,7 +2386,7 @@ impl Folder {
             for job in jobs.iter_mut() {
                 let Some(value) = db::meta(conn, &format!("render-job:{}", job.id)).filter(|s| !s.is_empty()) else { continue };
                 let saved: api::calcifer::project::Job = serde_json::from_str(&value)
-                    .map_err(|e| Error::new(Kind::Unavailable, "render_outcome_invalid", e.to_string()))?;
+                    .map_err(|e| Error::new(Kind::Unavailable, "render_outcome_invalid", super::unparsed(&e)))?;
                 if saved.id == job.id {
                     *job = saved;
                 }
@@ -2648,7 +2730,8 @@ impl Folder {
 
     /// What the project says of what's kept unread of its walk, until its person dismisses it: how much its takes left in no box too.
     pub(super) fn unread_said(&self, lock: &Lock) -> Result<Option<super::ProjectWarning>, Error> {
-        if self.reading_walk(|walk| walk.unread.is_empty())? {
+        let unread = self.reading_walk(|walk| walk.unread.clone())?;
+        if unread.is_empty() {
             return Ok(None);
         }
         let boxed = lock.named(|_| true);
@@ -2660,17 +2743,23 @@ impl Folder {
             1 => format!(" (1 file so far, {bytes})"),
             many => format!(" ({many} files so far, {bytes})"),
         };
-        let said = format!("Cozy couldn't read its record of what was rendering here. Renders that had started still finish: what they make is under Runs in the menu (`cozy run ls`), not in its box{there}. The queue is gone, and so is any question a chat was asking. Render again what you still need.");
+        let said = match unread.iter().any(Value::is_string) {
+            true => format!("Cozy couldn't read its record of what was rendering here. Renders that had started still finish: what they make is under Runs in the menu (`cozy run ls`), not in its box{there}. The queue is gone, and so is any question a chat was asking. Render again what you still need."),
+            false => {
+                let loose = if there.is_empty() { String::new() } else { format!(" What some renders made is under Runs in the menu (`cozy run ls`), not in its box{there}.") };
+                format!("Cozy couldn't read part of its record of what was rendering here, and goes on with the rest.{}{loose} Render again what you still need.", pieces_said(&unread))
+            }
+        };
         Ok(Some(super::ProjectWarning { id: Some(UNREAD.into()), ..super::ProjectWarning::of_project(said) }))
     }
 
-    /// Its person has seen that some of the walk couldn't be read: what was kept of that goes, and no file.
-    pub(crate) fn dismiss_unread(&self) -> Result<(), Error> {
+    /// Its person has seen that some of the walk couldn't be read: `seen` of it goes, and no file.
+    pub(crate) fn dismiss_unread(&self, seen: &[Value]) -> Result<(), Error> {
         self.act(|| {
             let mut idle = false;
             self.update_walk(|walk| {
-                walk.unread.clear();
-                idle = walk.is_empty();
+                walk.unread.retain(|piece| !seen.contains(piece));
+                idle = walk.is_empty() && walk.unread.is_empty();
             })?;
             if idle {
                 self.drop_snapshots();
