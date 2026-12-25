@@ -903,6 +903,37 @@ mod tests {
     }
 
     #[test]
+    fn an_update_asked_before_the_last_one_is_not_done_after_it() {
+        run_isolated_fixture("rc::tests::an_update_asked_before_the_last_one_is_not_done_after_it_fixture");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_asked_before_the_last_one_is_not_done_after_it_fixture() {
+        let Some(root) = std::env::var_os(RC_TEST_ROOT_ENV).map(std::path::PathBuf::from) else {
+            return;
+        };
+        let (calcifer, machines, _) = test_machines(&root, "dev", true).await;
+        let name = "pod-by-hand";
+        insert_rental(&machines, name, "rent-hand-1", &root);
+        machines.record_test_frame(name, ready_frame("0.29.0", "boot-1", "linux/x86_64"));
+        let to = |version: &str| MachineUpdate { engine: Some(api::calcifer::Component::Version(version.into())), ..Default::default() };
+
+        let earlier = Instant::now();
+        // One that's refused doesn't stand in the way of an earlier one.
+        assert!(machines.update("refused", name, to("no version")).await.is_err());
+        machines.update_independent(earlier, "first", name, to("0.29.1")).await.unwrap();
+        machines.update("last", name, to("0.29.2")).await.unwrap();
+        for ask in [to("0.29.3"), MachineUpdate::default()] {
+            assert_eq!(machines.update_independent(earlier, "given-up", name, ask).await.unwrap_err().code, "update_superseded");
+        }
+        assert_eq!(machines.held_by_hand(name).as_deref(), Some("engine 0.29.2"));
+        // A setting has nothing to do with the software.
+        let limit = MachineUpdate { gpu_memory_limit: Some(0), ..Default::default() };
+        machines.update_independent(earlier, "limit", name, limit).await.unwrap();
+        calcifer.close();
+    }
+
+    #[test]
     fn fresh_non_rc_rental_bootstrap_fails_open_and_respects_hold_and_non_dev() {
         run_isolated_fixture("rc::tests::fresh_non_rc_rental_bootstrap_fails_open_and_respects_hold_and_non_dev_fixture");
     }
