@@ -569,7 +569,7 @@ impl Publisher {
             true => why.to_string(),
             false => format!("it is stored as {}, which this version of Cozy can't compute with", foreign.join(", ")),
         };
-        Err(("model_encoding_unsupported", format!("{named} can't run: {why}. {}", instead(published.as_ref()))))
+        Err(("model_encoding_unsupported", format!("{named} can't run: {why}. {}", instead(published.as_ref(), lane))))
     }
 
     /// The component names a held checkpoint's header declares.
@@ -2363,13 +2363,14 @@ fn gpu_bytes(store: &Store, id: &str) -> Option<u64> {
     Some(crate::precision::Profile::of(&header).gpu_bytes)
 }
 
-/// What to run instead of a lane that can't, of the release it is `published` in.
-fn instead(published: Option<&api::hub::types::ModelRelease>) -> String {
+/// What to run instead of the lane `refused`, of the release it is `published` in.
+fn instead(published: Option<&api::hub::types::ModelRelease>, refused: &str) -> String {
     let Some(published) = published else {
         return "Take the model in another precision; of GGUF files, Q8_0, Q6_K, Q5_K and Q4_K run".into();
     };
     let computes = |kind: &String| !matches!(Dtype::parse(kind), Dtype::Other(_)) || tensorfs::ExecLayout::computes(kind);
-    let lanes: Vec<&str> = published.lanes.iter().filter(|(_, lane)| lane.kinds.iter().all(computes)).map(|(name, _)| name.as_str()).collect();
+    let others = published.lanes.iter().filter(|(name, lane)| *name != refused && lane.kinds.iter().all(computes));
+    let lanes: Vec<&str> = others.map(|(name, _)| name.as_str()).collect();
     match lanes.is_empty() {
         true => "No other lane of this release runs either".into(),
         false => format!("The lanes of this release that run: {}", lanes.join(", ")),
@@ -5114,8 +5115,10 @@ mod tests {
         let published = |lanes: Value| -> api::hub::types::ModelRelease { serde_json::from_value(json!({"version": "1.0", "lanes": lanes})).unwrap() };
         let lane = |kinds: &[&str]| json!({"header": {"sha256": "0".repeat(64), "length": 1}, "kinds": kinds});
         let some = published(json!({"bf16": lane(&["BF16", "F32"]), "q3_k": lane(&["F32", "ggml.q3_k"]), "q8_0": lane(&["F32", "ggml.q8_0"])}));
-        assert_eq!(instead(Some(&some)), "The lanes of this release that run: bf16, q8_0");
-        assert_eq!(instead(Some(&published(json!({"q3_k": lane(&["ggml.q3_k"])})))), "No other lane of this release runs either");
+        assert_eq!(instead(Some(&some), "q3_k"), "The lanes of this release that run: bf16, q8_0");
+        // Refused for its parameters, which the card doesn't show.
+        assert_eq!(instead(Some(&some), "q8_0"), "The lanes of this release that run: bf16");
+        assert_eq!(instead(Some(&published(json!({"q3_k": lane(&["ggml.q3_k"])}))), "q3_k"), "No other lane of this release runs either");
     }
 
     #[test]
