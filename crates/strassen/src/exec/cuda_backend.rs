@@ -1944,7 +1944,8 @@ impl LiveExecBackend {
         false
     }
 
-    /// Moves the longest idle tensors, up to `bytes` of them, to host memory, counting them in `total`. `in_use` stay.
+    /// Moves saved chats and then the longest idle tensors, up to `bytes` of them, to host memory, counting them in
+    /// `total`. `in_use` stay.
     fn move_idle_tensors(
         &mut self,
         bytes: u64,
@@ -2087,6 +2088,16 @@ impl LiveExecBackend {
 
     pub fn release_tensor(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
         let remaining = self.tensor_store.release_tensor(handle)?;
+        self.sync_tensor_store_stats();
+        Ok(remaining)
+    }
+
+    pub(crate) fn retain_saved(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
+        self.tensor_store.retain_saved(handle)
+    }
+
+    pub(crate) fn release_saved(&mut self, handle: &DeviceTensorId) -> Result<usize, ExecError> {
+        let remaining = self.tensor_store.release_saved(handle)?;
         self.sync_tensor_store_stats();
         Ok(remaining)
     }
@@ -3354,7 +3365,8 @@ impl LiveExecBackend {
                             })?;
                             self.copy_device_input(slice, desc, handle)?;
                         }
-                        ExecInput::DeviceDirect(_) => {}
+                        // A chat that is answering is not idle.
+                        ExecInput::DeviceDirect(handle) => self.tensor_store.touch_handle(handle),
                     }
                 }
                 {

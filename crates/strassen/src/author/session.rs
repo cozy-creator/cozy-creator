@@ -1385,10 +1385,10 @@ impl AuthorSession {
         Ok(changed)
     }
 
-    /// Experts leave the card before any of these tensors of the running request.
+    /// Experts leave the card before any of these tensors of the running request, but not before a saved chat's.
     pub(crate) fn experts_make_way_for(&mut self, tensors: impl Iterator<Item = u64>) {
-        let fit = &self.expert_fit;
-        self.backend.running = tensors.filter(|_| fit.resident).collect();
+        let (fit, store) = (&self.expert_fit, self.backend.tensor_store());
+        self.backend.running = tensors.filter(|&id| fit.resident && !store.is_saved(id)).collect();
         #[cfg(feature = "cuda")]
         {
             self.backend.experts_streamed = !fit.resident && !fit.layers.is_empty();
@@ -1452,17 +1452,24 @@ impl AuthorSession {
         let budget = self.backend.engine().vram_budget_bytes();
         let max_bytes = if budget > 0 { budget / 2 } else { u64::MAX };
         let evicted = self.llm_prefix_cache.insert(entry, max_bytes);
-        for dev in evicted {
-            let _ = self.backend.release_tensor(&dev);
+        self.release_saved(&evicted);
+    }
+
+    /// For what a [`CachedPrefixEntry`] keeps, before it's stored.
+    pub(crate) fn retain_saved(&mut self, handle: &DeviceTensorId) -> AuthorResult<usize> {
+        Ok(self.backend.retain_saved(handle)?)
+    }
+
+    pub(crate) fn release_saved(&mut self, handles: &[DeviceTensorId]) {
+        for handle in handles {
+            let _ = self.backend.release_saved(handle);
         }
     }
 
     fn clear_llm_prefix_cache_reporting(&mut self) -> bool {
         let had_entries = !self.llm_prefix_cache.is_empty();
         let evicted = self.llm_prefix_cache.drain_all();
-        for dev in evicted {
-            let _ = self.backend.release_tensor(&dev);
-        }
+        self.release_saved(&evicted);
         had_entries
     }
 
@@ -1481,9 +1488,7 @@ impl AuthorSession {
         };
         drop(evicted_reusable);
         let (removed, evicted) = self.llm_prefix_cache.forget_scope(project);
-        for dev in evicted {
-            let _ = self.backend.release_tensor(&dev);
-        }
+        self.release_saved(&evicted);
         removed
     }
 
