@@ -1,7 +1,8 @@
 #!/bin/bash
-# card.sh <phase> <minutes>, as root in /opt/fit on the rental (run.sh starts it): models, outgrown:<model>, plain:<model>:<arm>.
+# card.sh <phase> <minutes>, as root in /opt/fit on the rental (run.sh starts it): models, outgrown:<model>[:<arm>:<GPU memory limit>],
+# plain:<model>:<arm>.
 set -uo pipefail
-minutes=$2; IFS=: read -r what model arm <<< "$1"; arm=${arm:-head}; O=/home/fit/out; name=${1//:/-}
+minutes=$2; IFS=: read -r what model arm limit <<< "$1"; arm=${arm:-head}; O=/home/fit/out; name=${1//:/-}
 fit() { su - fit -c "unset XDG_RUNTIME_DIR; export PATH=/opt/fit/$arm/bin:\$PATH; cd ~/w 2>/dev/null; $1" < /dev/null; }
 of() { awk -v model="$model" -v at="$1" '$1 == model {print $at}' models.txt; }
 # Out of time, its project comes home instead of its report.
@@ -10,8 +11,11 @@ asks() {
     [ "$rc" != 124 ] || { mkdir -p "$O/$name-left" && cp -r /tmp/cozy-journeys/* "$O/$name-left/"; }
 }
 logs() { find /home/fit/.cozy /tmp/cozy-journeys -name '*.log*' -size +0 2>/dev/null | while read -r at; do echo "--- $at"; tail -c 30000 "$at"; done > "$O/$name.logs.txt"; }
-# Nothing of the arm before stays: one Calcifer, one machine, one build.
-[ "$(cat arm 2>/dev/null)" = "$arm" ] || { pkill -u fit; sleep 2; pkill -9 -u fit; echo "$arm" > arm; }
+# Nothing of the arm before stays: one Calcifer, one machine, one build, and as much of the GPU's memory as it says.
+[ "$(cat arm 2>/dev/null)" = "$arm $limit" ] || {
+    pkill -u fit; sleep 2; pkill -9 -u fit; echo "$arm $limit" > arm
+    sed -i -e '/^gpu_memory_limit/d' -e "s/^\[machine\]$/&${limit:+\ngpu_memory_limit = \"$limit\"}/" /home/fit/.cozy/config.toml
+}
 pkill -u fit -x cozy-journeys; rm -rf /tmp/cozy-journeys
 nvidia-smi --query-gpu=timestamp,memory.used,utilization.gpu --format=csv,noheader,nounits -l 1 > "$O/$name.gpu.csv" & G=$!
 date -u +"%T $1"

@@ -1,10 +1,13 @@
-"""Throwaway (cl-1543): a .wasm function with a `prompt` or `messages` answers as a small model does: it reads 4,096 words, refuses more, says how long its conversation is, and knows only what it was sent. It keeps what it's told after "Remember: ", and the sentences with one of MARKS. Everything past the package's own code is as it ships."""
+"""Throwaway (cl-1543): a .wasm function with a `prompt` or `messages` answers as a small model does: it reads 4,096 words, refuses more, says how long its conversation is, and knows only what it was sent. With a GPU memory limit in its computer's config it reads 16,384, and its card has room for 10,240, which it finds out past 4,096. It keeps what it's told after "Remember: ", and the sentences with one of MARKS. Everything past the package's own code is as it ships."""
 p = "crates/engine/src/wasm_exec.rs"; s = open(p).read()
 def sub(a, b):
     global s; assert s.count(a) == 1, (a, s.count(a)); s = s.replace(a, b)
 sub("    let shared_for_timeout = Arc::clone(&shared);\n    let ctx = PackageInvokeContext {\n", "    let asked_json = request_json.clone();\n    let shared_for_timeout = Arc::clone(&shared);\n    let ctx = PackageInvokeContext {\n")
 sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_res = package.invoke(ctx, sink, backend);
-        const LIMIT: usize = 4096;
+        let small_card = std::env::var("HOME").ok().and_then(|home| std::fs::read_to_string(format!("{home}/.cozy/config.toml")).ok()).is_some_and(|config| config.contains("gpu_memory_limit"));
+        let (own, card) = if small_card { (16_384, 10_240) } else { (4_096, 4_096) };
+        let limit_of = |read: usize| if read > 4_096 { card } else { own };
+        let mut refused = false;
         let told: Value = serde_json::from_str(&asked_json).unwrap_or_default();
         let mut said = String::new();
         let mut read = 0;
@@ -23,6 +26,10 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
             let mut asked = words_of(&told["prompt"]);
             if asked.trim().is_empty() { asked = given.pop().unwrap_or_default(); }
             read = count(&asked) + count(&words_of(&told["system"])) + given.iter().map(|text| count(text)).sum::<usize>();
+            let turns = told["messages"].as_array().cloned().unwrap_or_default();
+            let last = turns.iter().rposition(|one| one["role"] == "assistant");
+            let newest = turns.iter().skip(last.map_or(0, |at| at + 1)).map(|one| count(&words_of(&one["text"]))).sum::<usize>() + count(&words_of(&told["prompt"]));
+            refused = read >= own || (last.is_some() && read >= limit_of(read) && newest <= card / 3 * 2);
             let all = given.join("\\n");
             let mut kept: Vec<&str> = vec![];
             for part in all.split("Remember: ").skip(1).chain(asked.split("Remember: ").skip(1)) {
@@ -54,7 +61,7 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
             } else {
                 ("On this page the crew takes in sail before dusk, the mate writes down the depth, and the cook complains about the biscuits again. ".repeat(7).trim_end().to_owned(), 1)
             };
-            if read < LIMIT {
+            if !refused {
                 for (i, word) in answer.split_inclusive(' ').enumerate() {
                     if shared.cancel_signal.is_cancelled() { break; }
                     engine.observe_text(id, &executor_api::TextFrame { output: "text".into(), delta: word.into(), part_kind: "text".into(), sequence: i as u64 + 1, byte_offset: said.len() as u64, ..Default::default() });
@@ -69,8 +76,8 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
 sub('''    match exec_res {
         Ok(res) => {
 ''', '''    match exec_res {
-        Ok(_) if read >= LIMIT && said.is_empty() => {
-            let message = format!("the conversation is {read} tokens and this model reads at most {LIMIT}");
+        Ok(_) if refused => {
+            let message = format!("the conversation is {read} tokens and this model reads at most {}{}", limit_of(read), if read < own { " on this GPU" } else { "" });
             engine.finish(id, Outcome::Failed(Failure::executor("failed", "request", "context_length_exceeded", &message)))?;
             Ok(())
         }
@@ -81,7 +88,7 @@ sub('''                Err(_) => json!({ "text": res.response_json }),
 ''', '''                Err(_) => json!({ "text": res.response_json }),
             };
             let value = if read == 0 { value } else {
-                let mut told = json!({ "text": said, "finish_reason": "stop", "context": { "tokens": read, "limit": LIMIT }, "usage": { "prompt_tokens": read - said.split_whitespace().count(), "completion_tokens": said.split_whitespace().count(), "cached_tokens": 0, "drafted_tokens": 0 } });
+                let mut told = json!({ "text": said, "finish_reason": "stop", "context": { "tokens": read, "limit": limit_of(read) }, "usage": { "prompt_tokens": read - said.split_whitespace().count(), "completion_tokens": said.split_whitespace().count(), "cached_tokens": 0, "drafted_tokens": 0 } });
                 if said.starts_with("No room for more") { told["finish_reason"] = json!("capacity"); told["capacity_resource"] = json!("kv_cache"); }
                 told
             };
