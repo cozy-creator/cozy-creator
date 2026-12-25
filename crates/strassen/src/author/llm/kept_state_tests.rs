@@ -1,8 +1,8 @@
-//! Two models and their draft heads. Both keep K/V, sparse-attention keys and pools, and rows only
-//! this file knows of. Of what the last token left, one keeps an average of its own, put back and read
-//! again when tokens are taken back; the other a `history` and a `delta_net`, whose kernels leave a
-//! copy after each token on a GPU. Whatever an answer goes through, what a model keeps must be what
-//! reading the same tokens once would leave.
+//! Three models and their draft heads. All keep K/V, sparse-attention keys and pools, and two of them
+//! rows only this file knows of. Of what the last token left, one keeps an average of its own, put back
+//! and read again when tokens are taken back; the others a `history` and a `delta_net`, whose kernels
+//! leave a copy after each token on a GPU. Whatever an answer goes through, what a model keeps must be
+//! what reading the same tokens once would leave.
 
 use std::cell::RefCell;
 
@@ -111,16 +111,20 @@ fn block<'g>(
     p: &Pos<'g>,
     kv: &mut Kv<'g>,
     last: Last,
+    own_rows: bool,
 ) -> AuthorResult<Value<'g>> {
     AT_NEW_SHAPE.with_borrow_mut(|run| run());
     let x = o.cast(x, DType::F32)?;
     let n = o.shape(x)?.iter().product::<usize>() / D;
     let x = o.reshape(x, [n, D])?;
 
-    let seen = kv.rows(o, 0, "seen", x)?;
-    let lagged = o.slice_at(o.pad(seen.all, &[(3, 0), (0, 0)])?, 0, seen.start, n)?;
-    let last = last(o, x, kv)?;
-    let x = o.add(x, o.add(o.scale(lagged, 0.4)?, o.scale(last, 0.3)?)?)?;
+    let mut before = o.scale(last(o, x, kv)?, 0.3)?;
+    if own_rows {
+        let seen = kv.rows(o, 0, "seen", x)?;
+        let lagged = o.slice_at(o.pad(seen.all, &[(3, 0), (0, 0)])?, 0, seen.start, n)?;
+        before = o.add(o.scale(lagged, 0.4)?, before)?;
+    }
+    let x = o.add(x, before)?;
 
     let cursor = kv.step_cursor();
     let mask = if cursor.stateless {
@@ -225,13 +229,13 @@ fn out<'g>(o: &Ops<'g>, h: Value<'g>, p: &Pos<'g>, head: &str) -> AuthorResult<L
     })
 }
 
-/// A model whose last tokens leave what `$last` keeps.
+/// A model whose last tokens leave what `$last` keeps, and with `$own_rows` each one a row more.
 macro_rules! model {
-    ($last:expr) => {
+    ($last:expr, $own_rows:expr) => {
         Lm {
             forward: |o, t, p, kv| {
                 let x = t.embed(o, "token_embd", 1.0)?;
-                out(o, block(o, x, p, kv, $last)?, p, "lm_head")
+                out(o, block(o, x, p, kv, $last, $own_rows)?, p, "lm_head")
             },
             media: Some(MediaModel {
                 layout: picture_layout,
@@ -242,7 +246,7 @@ macro_rules! model {
                 run: |o, t, target, p, kv| {
                     let e = t.embed(o, "token_embd", 1.0)?;
                     let x = o.add(e, o.scale(o.reshape(target, o.shape(e)?)?, 0.1)?)?;
-                    out(o, block(o, x, p, kv, $last)?, p, "draft_head")
+                    out(o, block(o, x, p, kv, $last, $own_rows)?, p, "draft_head")
                 },
                 mode: DraftMode::ShiftedOwnKv,
             }),
@@ -251,8 +255,10 @@ macro_rules! model {
     };
 }
 
-static AVERAGE: Lm = model!(average);
-static COPIED: Lm = model!(copied);
+static AVERAGE: Lm = model!(average, true);
+static COPIED: Lm = model!(copied, true);
+/// Reads no rows itself, so on a GPU its steps are captured.
+static NO_ROWS: Lm = model!(copied, false);
 
 /// Much more than all other weights and activations here, in values and in bytes.
 const HEAVY: usize = 8 << 20;
@@ -270,14 +276,14 @@ fn weighed<'g>(o: &Ops<'g>, x: Value<'g>, weight: &str) -> AuthorResult<Value<'g
 static BOTH_HEAVY: Lm = Lm {
     forward: |o, t, p, kv| {
         let x = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy")?;
-        out(o, block(o, x, p, kv, average)?, p, "lm_head")
+        out(o, block(o, x, p, kv, average, true)?, p, "lm_head")
     },
     media: None,
     draft: Some(Draft {
         run: |o, t, target, p, kv| {
             let e = weighed(o, t.embed(o, "token_embd", 1.0)?, "heavy_head")?;
             let x = o.add(e, o.scale(o.reshape(target, o.shape(e)?)?, 0.1)?)?;
-            out(o, block(o, x, p, kv, average)?, p, "draft_head")
+            out(o, block(o, x, p, kv, average, true)?, p, "draft_head")
         },
         mode: DraftMode::ShiftedOwnKv,
     }),
@@ -395,7 +401,9 @@ fn session_with(engine: Arc<Engine>, store: &Arc<CheckpointWeightStore>) -> Auth
     let spec = RequestSpec::new(1, OperationId::new("test", "kept_state"), BUDGET);
     let mut session = AuthorSession::new(engine, spec);
     session.rebind_weights(Arc::clone(store));
-    session.backend_mut().set_retain_pinned_within_budget(true); // as the app does
+    // Both as the app does.
+    session.backend_mut().set_retain_pinned_within_budget(true);
+    session.backend_mut().config_mut().enable_cuda_graphs = session.backend().engine().is_cuda();
     session
 }
 
@@ -413,7 +421,7 @@ fn host_of<'s>(
         .with_speculative_vram_headroom_bytes(Some(4 << 30))
 }
 
-/// Runs `check` with both models on every engine.
+/// Runs `check` with each model on every engine.
 fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
     let (store, names) = weights();
     let each = |engine: Arc<Engine>, model| {
@@ -421,8 +429,9 @@ fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
         check(&mut host_of(&mut session, &store, &names), model);
     };
     for engine in engines() {
-        each(Arc::clone(&engine), &AVERAGE);
-        each(engine, &COPIED);
+        for model in [&AVERAGE, &COPIED, &NO_ROWS] {
+            each(Arc::clone(&engine), model);
+        }
     }
 }
 
@@ -1037,7 +1046,7 @@ fn an_answer_about_a_picture_is_drafted() {
                 assert!(got.usage.drafted > 0);
                 assert_as_if_read_once(model, req, &s, "about a picture");
                 let head = &s.state.head.as_ref().unwrap().state.kept;
-                let rows = block_on(req.readback(&head[&(0, "seen")].1)).unwrap();
+                let rows = block_on(req.readback(&head[&(0, "qsa_keys")].1)).unwrap();
                 rows.to_f32().unwrap()
             })
         });
