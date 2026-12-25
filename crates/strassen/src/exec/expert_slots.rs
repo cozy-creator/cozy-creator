@@ -551,8 +551,9 @@ pub(crate) mod tests {
         let peak = |g: &OpGraph| {
             let plan = compile_plan_ladder_prepared(g, ExecTarget::Sm120, &budget(), |_, _| Ok(1 << 20))
                 .unwrap()
-                .plans
-                .remove(0);
+                .primary()
+                .unwrap()
+                .clone();
             verify_schedule(g, &plan).unwrap();
             plan.peak_total_vram_bytes
         };

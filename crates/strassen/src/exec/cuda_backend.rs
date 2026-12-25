@@ -8584,14 +8584,16 @@ mod reservation_tests {
         };
         let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
         let mut plan = ladder
-            .plans
+            .plans()
+            .unwrap()
             .into_iter()
             .find(|p| {
                 p.schedule
                     .iter()
                     .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }))
             })
-            .expect("a streamed tier");
+            .expect("a streamed tier")
+            .clone();
         assert!(arena_reservation(&plan).unwrap() as u64 >= plan.arena.total_arena_bytes);
         assert!(!ring_slot_reservations(&plan).unwrap().is_empty());
 
@@ -8650,8 +8652,9 @@ mod reservation_tests {
         };
         let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
         let streamed = ladder
-            .plans
-            .iter()
+            .plans()
+            .unwrap()
+            .into_iter()
             .find(|p| {
                 p.schedule
                     .iter()
@@ -9846,6 +9849,10 @@ impl ExecBackend for LiveExecBackend {
 
     fn drain_ephemeral_keep_pinned(&mut self) {
         self.drain_ephemeral_internal(false, usize::MAX);
+    }
+
+    fn room_beside(&self, in_use: &BTreeSet<u64>) -> Option<u64> {
+        Some(self.memory_limit()?.saturating_sub(self.tensor_store.bytes_of(in_use)))
     }
 
     fn release_idle(
@@ -29321,8 +29328,11 @@ mod cr444_runtime_safety_tests {
     use crate::exec::check::{CheckError, verify_schedule};
     use crate::SmArch;
     use crate::author::{CheckpointWeightStore, MemoryWeightResolver, Net, compile_plan_for};
+    use crate::exec::executor::{Fit, OomStepDownRunner};
     use crate::exec::graph::{GraphBuilder, PrecisionReq};
-    use crate::exec::planner::compile_plan_ladder;
+    use crate::exec::planner::{
+        PlanSearchPolicy, compile_plan_ladder, compile_plan_ladder_prepared_with_policy,
+    };
 
     struct LegacyUnverifiedSource;
     impl WeightByteSource for LegacyUnverifiedSource {
@@ -29365,8 +29375,9 @@ mod cr444_runtime_safety_tests {
         .unwrap();
         let plan = compile_plan_ladder(&gf, ExecTarget::CpuRef, &budget)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         let mut gf_int8 = gf.clone();
         gf_int8.pinned_weights[0].encoding = WeightEncoding::Int8;
         let prep_err = backend
@@ -29400,7 +29411,7 @@ mod cr444_runtime_safety_tests {
         )[0];
         gb.mark_output(y);
         let g = gb.finish().unwrap();
-        let mut ladder = compile_plan_ladder(
+        let ladder = compile_plan_ladder_prepared_with_policy(
             &g,
             ExecTarget::CpuRef,
             &HardwareBudget {
@@ -29410,10 +29421,11 @@ mod cr444_runtime_safety_tests {
                 steps: 1,
                 block_compute_ms_hint: 1.0,
             },
+            PlanSearchPolicy { allow_activation_striped: false, ..Default::default() },
+            |_, _| Ok(0),
         )
         .unwrap();
-        ladder.plans.truncate(1);
-        let plan = ladder.plans[0].clone();
+        let plan = ladder.primary().unwrap().clone();
         let surviving = CompiledPlan::surviving_output_bytes(&g, [y]);
         assert!(surviving >= 256);
         let tight_cfg = LiveBackendConfig {
@@ -29473,8 +29485,9 @@ mod cr444_runtime_safety_tests {
         )
         .unwrap();
         let tiled = ladder_t
-            .plans
-            .iter()
+            .plans()
+            .unwrap()
+            .into_iter()
             .find(|p| matches!(p.residency_mode, ResidencyMode::ActivationStriped { .. }))
             .expect("ActivationStriped rung");
 
@@ -29673,7 +29686,7 @@ mod cr444_runtime_safety_tests {
         };
         let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
         let release = |be: &mut LiveExecBackend, peak, lacked| {
-            be.release_idle(&g, &ladder.plans[0], peak, lacked, &in_use, false)
+            be.release_idle(&g, ladder.primary().unwrap(), peak, lacked, &in_use, false)
         };
         assert_eq!(release(&mut be, 257, (1, 0)), 0);
         assert_eq!(release(&mut be, 65, (256, 255)), 64);
@@ -29683,6 +29696,64 @@ mod cr444_runtime_safety_tests {
         // An error that names no size.
         assert_eq!(release(&mut be, 65, (0, 0)), 64);
         assert!(be.tensor_store.is_in_host_ram_tier(&warm).unwrap());
+    }
+
+    /// `cr-575`: the plan of a step was chosen for the whole grant, failed by what the step's own tensors take,
+    /// and went on with a fifth of the blocks less.
+    #[test]
+    fn a_step_keeps_every_block_that_fits_beside_its_tensors() {
+        const BLOCK: u64 = 2 << 20;
+        let (blocks, dim) = (12usize, 1024usize);
+        let mut weights = MemoryWeightResolver::new();
+        for i in 0..blocks {
+            weights.insert_bf16("model", format!("blocks.{i}.proj.weight"), vec![dim, dim]).unwrap();
+        }
+        let desc = TensorDesc::contiguous(vec![1, 1, dim], DType::Bf16);
+        let g = Net::record(&[("x", desc.clone())], &weights, |net, xs| {
+            (0..blocks).try_fold(xs[0], |h, i| net.block(i, "blocks", |b| b.linear("proj", h, dim)))
+        })
+        .unwrap();
+        let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        for i in 0..blocks {
+            be.insert_weight_bf16("model", format!("blocks.{i}.proj.weight"), &vec![0.01; dim * dim]);
+        }
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_for(&g, &be, &budget).unwrap();
+        let state = be.import_tensor(desc, &[0; 2048]).unwrap();
+        let ins = BTreeMap::from([(g.inputs[0], ExecInput::Device(state.clone()))]);
+        let whole = ladder.peak(0);
+        let mut run = |limit: u64, last: Option<Fit>, fail: Option<NodeId>| {
+            be.config_mut().oom_limit_bytes = Some(limit);
+            be.inject_oom_once_at_node = fail;
+            let runner = OomStepDownRunner::new().after(last);
+            let (_, receipt) = runner.run_bound(&g, &ladder, &mut be, &ins, &BTreeMap::new()).unwrap();
+            let kept = ladder.plan(receipt.fit.rung).unwrap().resident_blocks(&g).count();
+            (kept, receipt.step_downs, receipt.fit)
+        };
+
+        let tensor = state.byte_len();
+        assert_eq!(run(whole + tensor, None, None).0, blocks);
+        // Two of the blocks take turns in the slots, so the plan that keeps three less needs one block less.
+        let (kept, step_downs, fit) = run(whole, None, None);
+        assert_eq!((kept, step_downs), (blocks - 3, 0));
+        assert_eq!(run(whole - BLOCK, None, None).0, blocks - 4);
+
+        // One block more isn't worth another plan, two are.
+        let four_less = run(whole - 4 * BLOCK, None, None).2;
+        assert_eq!(run(whole - 3 * BLOCK, Some(four_less), None).2, four_less);
+        assert_eq!(run(whole - 2 * BLOCK, Some(four_less), None).2.rung, four_less.rung - 2);
+
+        // What lacked without a word of how much costs one block, and isn't tried again.
+        let (kept, step_downs, lacked) = run(whole, None, Some(g.blocks[1].enter_node));
+        assert_eq!((kept, step_downs), (blocks - 4, 1));
+        assert_eq!(lacked.rung, fit.rung + 1);
+        assert_eq!(run(whole, Some(lacked), None), (blocks - 4, 0, lacked));
     }
 
     /// `cr-491`: a step's in-place state left the GPU to make room for that same step, on the path
@@ -29710,7 +29781,7 @@ mod cr444_runtime_safety_tests {
             steps: 1,
             block_compute_ms_hint: 1.0,
         };
-        let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap().plans.remove(0);
+        let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap().primary().unwrap().clone();
 
         // Room for the plan and one of the two tensors.
         let mut be = LiveExecBackend::with_config(
@@ -29824,8 +29895,9 @@ mod cr444_runtime_safety_tests {
             },
         )
         .unwrap()
-        .plans
-        .remove(0);
+        .primary()
+        .unwrap()
+        .clone();
 
         // Cap GPU memory tightly to `plan.peak_total_vram_bytes + 64` so 2 resident 64B tensors
         // (128B) + plan VRAM exceed the cap while plan VRAM + 0 surviving fits.
@@ -29982,12 +30054,14 @@ mod cr444_runtime_safety_tests {
 
         let p_pad = compile_plan_ladder(&g_pad, ExecTarget::CpuRef, &budget)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         let p_ref = compile_plan_ladder(&g_ref, ExecTarget::CpuRef, &budget)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
 
         let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
         let (qb, kb, vb) = (to_bytes(&q_pad), to_bytes(&k_pad), to_bytes(&v_pad));
@@ -30101,8 +30175,9 @@ mod cr444_runtime_safety_tests {
             let g = gb.finish().unwrap();
             let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
                 .unwrap()
-                .plans
-                .remove(0);
+                .primary()
+                .unwrap()
+                .clone();
             let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
             let feed_map: BTreeMap<ValId, Vec<u8>> = feed.into_iter().collect();
             from_bytes(&execute_plan(&g, &plan, &mut be, &feed_map).unwrap().outputs[&out])
@@ -30332,8 +30407,9 @@ mod cr444_runtime_safety_tests {
         };
         let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         let kernels: Vec<&str> = plan
             .arena
             .kernel_choices
@@ -30420,8 +30496,9 @@ mod cr444_runtime_safety_tests {
         .unwrap();
         let p4 = compile_plan_ladder(&g4, ExecTarget::CpuRef, &budget)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         assert_eq!(p4.arena.kernel_choices[0].kernel_id, "cpu_ref_ggml_q4k_linear");
         let mut be4 = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
         be4.bind_weight_source(q4_store);
@@ -30470,8 +30547,9 @@ mod cr444_runtime_safety_tests {
         .unwrap();
         let p_f32 = compile_plan_ladder(&g_f32, ExecTarget::CpuRef, &budget)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
         let run_f32 = |be: &mut LiveExecBackend, vals: [f32; 6]| -> i32 {
             let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -30539,8 +30617,9 @@ mod cr444_runtime_safety_tests {
         .unwrap();
         let p_bf16 = compile_plan_ladder(&g_bf16, ExecTarget::CpuRef, &budget)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         let bf16_vals = [-2.0_f32, 4.0, 4.0, 1.0, -5.0];
         let bf16_bytes: Vec<u8> = bf16_vals
             .iter()
@@ -30597,7 +30676,7 @@ mod cr444_runtime_safety_tests {
                     ..LiveBackendConfig::default()
                 },
             );
-            let p = compile_plan_for(&g, &be, &budget).unwrap().plans.remove(0);
+            let p = compile_plan_for(&g, &be, &budget).unwrap().primary().unwrap().clone();
             let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
             let out = be.execute_plan_with_graph_capture(
                 &g,
@@ -30724,7 +30803,7 @@ mod cr444_runtime_safety_tests {
             },
         );
         warm_be.bind_weight_source(Arc::clone(&store_v1) as Arc<dyn WeightByteSource>);
-        let plan = compile_plan_for(&g, &warm_be, &budget).unwrap().plans.remove(0);
+        let plan = compile_plan_for(&g, &warm_be, &budget).unwrap().primary().unwrap().clone();
         let out_v1 = warm_be
             .execute_plan_with_graph_capture(&g, &plan, &inputs)
             .unwrap();
@@ -30883,12 +30962,14 @@ mod cr444_runtime_safety_tests {
         be.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
         let plan_qkv = compile_plan_for(&g_qkv, &be, &large_budget)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         let plan_q_other = compile_plan_for(&g_q_other, &be, &small_budget)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         let _ = be
             .execute_plan_with_graph_capture(&g_qkv, &plan_qkv, &inputs_qkv)
             .unwrap();
@@ -31037,8 +31118,9 @@ mod cr444_runtime_safety_tests {
             |_, _| Ok(0),
         )
         .unwrap()
-        .plans
-        .remove(0);
+        .primary()
+        .unwrap()
+        .clone();
         let seg = &plan_sliced.segment_opts[0];
         let base = &seg.plan;
 
@@ -31164,8 +31246,9 @@ mod cr444_runtime_safety_tests {
             |_, _| Ok(0),
         )
         .unwrap()
-        .plans
-        .remove(0);
+        .primary()
+        .unwrap()
+        .clone();
         let seg_r = &plan_reshape.segment_opts[0];
         let base_r = &seg_r.plan;
         let (go_r, cons_r, lu_r) = build_use_maps(&g_reshape, &plan_reshape);
@@ -31298,8 +31381,9 @@ mod cr444_runtime_safety_tests {
         cpu_be.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
         let cpu_plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         let cpu_out = execute_plan(&g, &cpu_plan, &mut cpu_be, &inputs).unwrap();
         let ref_bytes = &cpu_out.outputs[&g.outputs[0]];
 
@@ -31314,8 +31398,9 @@ mod cr444_runtime_safety_tests {
         cuda_be.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
         let cuda_plan = compile_plan_for(&g, &cuda_be, &budget)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         // Confirm Planner Pass D actually removed contiguous Slice ops on the live CUDA plan.
         let seg = &cuda_plan.segment_opts[0];
         let removed_slices = (seg.start_op..seg.end_op)
@@ -31474,8 +31559,9 @@ mod cr444_runtime_safety_tests {
             .expect("valid swiglu graph");
             let plan = compile_plan_for(&graph, &be, &budget)
                 .expect("plan compiles")
-                .plans
-                .remove(0);
+                .primary()
+                .unwrap()
+                .clone();
 
             let mut x_f32 = vec![0.0_f32; m * K];
             let mut x_bytes = Vec::with_capacity(m * K * 2);
@@ -31657,7 +31743,7 @@ mod cr444_runtime_safety_tests {
 
         // Reference: single-chunk prefill of all `TOTAL_M = 16` rows.
         let ref_graph = record_block(TOTAL_M);
-        let ref_plan = compile_plan_for(&ref_graph, &be, &budget).unwrap().plans.remove(0);
+        let ref_plan = compile_plan_for(&ref_graph, &be, &budget).unwrap().primary().unwrap().clone();
         let ref_out = be
             .execute_plan_with_graph_capture(&ref_graph, &ref_plan, &BTreeMap::from([(ref_graph.inputs[0], full_x.clone())]))
             .expect("single-chunk prefill must succeed");
@@ -31668,14 +31754,14 @@ mod cr444_runtime_safety_tests {
         for suffix_m in 2usize..=8 {
             let prefix_m = TOTAL_M - suffix_m;
             let pre_graph = record_block(prefix_m);
-            let pre_plan = compile_plan_for(&pre_graph, &be, &budget).unwrap().plans.remove(0);
+            let pre_plan = compile_plan_for(&pre_graph, &be, &budget).unwrap().primary().unwrap().clone();
             let pre_bytes = full_x[..prefix_m * D * 2].to_vec();
             let _ = be
                 .execute_plan_with_graph_capture(&pre_graph, &pre_plan, &BTreeMap::from([(pre_graph.inputs[0], pre_bytes)]))
                 .unwrap_or_else(|e| panic!("prefix chunk M={prefix_m} failed: {e}"));
 
             let suf_graph = record_block(suffix_m);
-            let suf_plan = compile_plan_for(&suf_graph, &be, &budget).unwrap().plans.remove(0);
+            let suf_plan = compile_plan_for(&suf_graph, &be, &budget).unwrap().primary().unwrap().clone();
             let suf_bytes = full_x[prefix_m * D * 2..].to_vec();
             let suf_out = be
                 .execute_plan_with_graph_capture(&suf_graph, &suf_plan, &BTreeMap::from([(suf_graph.inputs[0], suf_bytes)]))
@@ -31952,8 +32038,9 @@ mod cr444_runtime_safety_tests {
             cpu.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
             let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
                 .unwrap()
-                .plans
-                .remove(0);
+                .primary()
+                .unwrap()
+                .clone();
             let want = execute_plan(&g, &plan, &mut cpu, &inputs)
                 .unwrap()
                 .outputs
@@ -31986,7 +32073,7 @@ mod cr444_runtime_safety_tests {
                 },
             );
             gpu.bind_weight_source(store as Arc<dyn WeightByteSource>);
-            let plan = compile_plan_for(&g, &gpu, &budget).unwrap().plans.remove(0);
+            let plan = compile_plan_for(&g, &gpu, &budget).unwrap().primary().unwrap().clone();
             for run in ["captured", "replayed"] {
                 let got = gpu
                     .execute_plan_with_graph_capture(&g, &plan, &inputs)
@@ -32674,7 +32761,7 @@ mod cr444_runtime_safety_tests {
                 },
             );
             gpu_eager.bind_weight_source(store as Arc<dyn WeightByteSource>);
-            let plan = compile_plan_for(&g, &gpu_graph, &budget).unwrap().plans.remove(0);
+            let plan = compile_plan_for(&g, &gpu_graph, &budget).unwrap().primary().unwrap().clone();
 
             let iq_b = encode_typed(&det_f32(101 + seq_q, seq_q * idx_heads * idx_dim, 0.5), DType::F32).0;
             let ik_b = encode_typed(&det_f32(102 + seq_q, seq_q * idx_dim, 0.5), DType::F32).0;
@@ -32958,8 +33045,9 @@ mod qwen4_primitives_tests {
         };
         let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         assert_eq!(plan.arena.kernel_choices[0].kernel_id, "cpu_ref_ggml_q4k_moe");
 
         let x_vals: Vec<f32> = (0..tokens * d)
@@ -33052,8 +33140,9 @@ mod qwen4_primitives_tests {
         };
         let plan_ple = compile_plan_ladder(&g_ple, ExecTarget::CpuRef, &budget)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
         let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
         be.bind_weight_source(store.clone() as Arc<dyn WeightByteSource>);
@@ -33133,8 +33222,9 @@ mod qwen4_primitives_tests {
         .unwrap();
         let plan_qsa = compile_plan_ladder(&g_qsa, ExecTarget::CpuRef, &budget)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         // Pool 0 keys point along [-1, 0, 0, 0]; pool 1 keys point along [+1, 0, 0, 0]; queries point [+1, 0, 0, 0].
         let mut iq_v = vec![0.0_f32; seq_q * n_ih * idx_dim];
         for t in 0..seq_q {
@@ -33218,8 +33308,9 @@ mod qwen4_primitives_tests {
         .unwrap();
         let plan_attn = compile_plan_ladder(&g_attn, ExecTarget::CpuRef, &budget)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         let q_a = vec![1.0_f32; seq_q * heads * hd];
         let k_a = vec![1.0_f32; seq_q * kv_heads * hd];
         // Put 1000.0 in pool 0 (tokens 0, 1) and 2.0 in pool 1 + tail (tokens 2, 3, 4).

@@ -40,7 +40,7 @@ fn backend(engine: &Arc<Engine>, store: &Arc<CheckpointWeightStore>, capture: bo
 }
 
 fn run(be: &mut LiveExecBackend, g: &OpGraph, x: &[f32]) -> Result<Vec<f32>, ExecError> {
-    let plan = compile_plan_for(g, be, &budget()).unwrap().plans.remove(0);
+    let plan = compile_plan_for(g, be, &budget()).unwrap().primary().unwrap().clone();
     let x = x.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = be.execute_plan_with_graph_capture(g, &plan, &BTreeMap::from([(g.inputs[0], x)]))?;
     let bytes = &out.outputs[&g.outputs[0]];

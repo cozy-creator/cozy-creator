@@ -55,7 +55,7 @@ use strassen::exec::{
     BakedWeightCache, BakedWeightKey, CompiledPlan, DenseWeightSpec, ExecBackend, ExecError,
     ExecInput, ExecOutputBinding, ExecTarget, LiveBackendConfig, LiveExecBackend,
     MAX_PINNED_DMA_STAGE_BYTES, NumericDiff, OomStepDownRunner, PinnedDmaConfig, PlanError,
-    ResidencyMode, ScheduleOp, SmMask, StepDownOutcome, UlyssesRankConfig, VmmHandleRole,
+    ResidencyMode, ScheduleOp, SmMask, UlyssesRankConfig, VmmHandleRole,
     WeightAdapters, WeightByteSource, bake_fp8_rowwise_weight_bytes, bake_int8_convrot_weight_bytes,
     bake_nvfp4_weight_bytes, bake_weight_bytes, bind_cuda_plan, checked_diff_f32,
     checked_exact_bytes, checked_max_abs_diff_f32, compile_plan_ladder_prepared,
@@ -1087,7 +1087,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
             .compile_plan(&graph, &backend, &default_budget(256 << 20))
             .map_err(|e| format!("bf16 plan: {e}"))?
             .primary()
-            .ok_or("bf16 empty plan")?
+            .map_err(|e| e.to_string())?
             .clone();
         tracker.enter_ready();
         let chosen = plan
@@ -1241,7 +1241,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
             let plan = compile_plan_for(&graph, &backend, &default_budget(256 << 20))
                 .map_err(|e| format!("int8.convrot plan: {e}"))?
                 .primary()
-                .ok_or("int8.convrot empty plan")?
+                .map_err(|e| e.to_string())?
                 .clone();
             let chosen = plan
                 .schedule
@@ -1493,7 +1493,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
         )
         .map_err(|e| format!("fp8 on sm_89 must plan onto cublaslt_matmul_fp8: {e}"))?
         .primary()
-        .ok_or("fp8 sm_89 empty plan")?
+        .map_err(|e| e.to_string())?
         .clone();
         let sm89_chosen = sm89_plan
             .schedule
@@ -1531,7 +1531,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
             let plan = compile_plan_for(&graph, &backend, &default_budget(256 << 20))
                 .map_err(|e| format!("fp8 plan: {e}"))?
                 .primary()
-                .ok_or("fp8 empty plan")?
+                .map_err(|e| e.to_string())?
                 .clone();
             let chosen = plan
                 .schedule
@@ -1817,7 +1817,7 @@ fn case_1_lanes(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, Stri
             let plan = compile_plan_for(&graph, &backend, &default_budget(256 << 20))
                 .map_err(|e| format!("nvfp4 plan: {e}"))?
                 .primary()
-                .ok_or("nvfp4 empty plan")?
+                .map_err(|e| e.to_string())?
                 .clone();
             let chosen = plan
                 .schedule
@@ -2097,7 +2097,7 @@ fn case_2_capture_replay(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseRece
         .compile_plan(&graph, &backend, &default_budget(256 << 20))
         .map_err(|e| e.to_string())?
         .primary()
-        .ok_or("empty plan ladder")?
+        .map_err(|e| e.to_string())?
         .clone();
     tracker.enter_ready();
 
@@ -2309,7 +2309,7 @@ fn case_3_precision(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, 
         .compile_plan(&graph, &backend, &default_budget(128 << 20))
         .map_err(|e| e.to_string())?
         .primary()
-        .ok_or("empty precision plan")?
+        .map_err(|e| e.to_string())?
         .clone();
     tracker.enter_ready();
     if is_cuda {
@@ -2477,7 +2477,7 @@ fn case_3_precision(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, 
     )
     .map_err(|e| e.to_string())?
     .primary()
-    .ok_or("empty cyclic plan")?
+    .map_err(|e| e.to_string())?
     .clone();
     let bind_cyclic_err = bind_cuda_plan(&g_cyclic, &cyclic_plan);
     if !matches!(bind_cyclic_err, Err(ExecError::KernelRefused { .. })) {
@@ -2629,7 +2629,7 @@ fn case_4_ops(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String
         .compile_plan(&g_gqa, &backend, &budget)
         .map_err(|e| e.to_string())?
         .primary()
-        .ok_or("empty GQA plan")?
+        .map_err(|e| e.to_string())?
         .clone();
     kernels.extend(collect_kernels(&[&plan_gqa]));
     max_plan_vram = max_plan_vram.max(plan_gqa.peak_total_vram_bytes);
@@ -2717,7 +2717,7 @@ fn case_4_ops(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String
         .compile_plan(&g_sh, &backend, &budget)
         .map_err(|e| e.to_string())?
         .primary()
-        .ok_or("empty single-head SDPA plan")?
+        .map_err(|e| e.to_string())?
         .clone();
     let sh_kernels = collect_kernels(&[&plan_sh]);
     if is_cuda
@@ -2792,7 +2792,7 @@ fn case_4_ops(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String
     let plan_conv = compile_plan_for(&g_conv, &backend, &budget)
         .map_err(|e| e.to_string())?
         .primary()
-        .ok_or("empty conv2d plan")?
+        .map_err(|e| e.to_string())?
         .clone();
     kernels.extend(collect_kernels(&[&plan_conv]));
     max_plan_vram = max_plan_vram.max(plan_conv.peak_total_vram_bytes);
@@ -2828,7 +2828,7 @@ fn case_4_ops(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String
     let plan_qg = compile_plan_for(&g_qg, &backend, &budget)
         .map_err(|e| e.to_string())?
         .primary()
-        .ok_or("empty quick_gelu plan")?
+        .map_err(|e| e.to_string())?
         .clone();
     kernels.extend(collect_kernels(&[&plan_qg]));
     let qg_in = [0.8125_f32, -0.8125, 0.0, 2.0];
@@ -2872,7 +2872,7 @@ fn case_4_ops(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseReceipt, String
     let plan_cl = compile_plan_for(&g_cl, &backend, &budget)
         .map_err(|e| e.to_string())?
         .primary()
-        .ok_or("empty clamp plan")?
+        .map_err(|e| e.to_string())?
         .clone();
     kernels.extend(collect_kernels(&[&plan_cl]));
     let tiny = 1.0_f32 / 512.0;
@@ -3615,13 +3615,13 @@ fn case_6_plan_scoped_residency_and_memory(
         .compile_plan(&g_a, &backend, &budget)
         .map_err(|e| e.to_string())?
         .primary()
-        .ok_or("empty plan A")?
+        .map_err(|e| e.to_string())?
         .clone();
     let plan_b = tracker
         .compile_plan(&g_b, &backend, &budget)
         .map_err(|e| e.to_string())?
         .primary()
-        .ok_or("empty plan B")?
+        .map_err(|e| e.to_string())?
         .clone();
     tracker.enter_ready();
     kernels.extend(collect_kernels(&[&plan_a, &plan_b]));
@@ -3755,7 +3755,7 @@ fn case_6_plan_scoped_residency_and_memory(
     let plan_surv = compile_plan_for(&g_surv, &be_surv, &default_budget(64 << 20))
         .map_err(|e| e.to_string())?
         .primary()
-        .ok_or("empty surviving-output plan")?
+        .map_err(|e| e.to_string())?
         .clone();
     let surviving_bytes = CompiledPlan::surviving_output_bytes(&g_surv, [g_surv.outputs[0]]);
     let peak_with_surv = plan_surv.peak_vram_with_surviving_outputs(&g_surv, [g_surv.outputs[0]]);
@@ -3891,9 +3891,9 @@ fn case_6_plan_scoped_residency_and_memory(
     };
 
     // ------------------------------------------------------------------------
-    // 6d. Forced execution OOM steps down cleanly to lower-VRAM tier + exact parity
+    // 6d. Too little room for tier 0 begins at a lower-VRAM tier + exact parity
     // ------------------------------------------------------------------------
-    let (step_down_tier, step_downs, drain_count_oom) = {
+    let small_limit_tier = {
         let mut r_oom = MemoryWeightResolver::new();
         for i in 0..6 {
             r_oom
@@ -3923,9 +3923,10 @@ fn case_6_plan_scoped_residency_and_memory(
         let ladder_oom = compile_plan_for(&g_oom, &be_oom, &default_budget(64 << 20))
             .map_err(|e| e.to_string())?;
         let lower_idx = ladder_oom
-            .plans
-            .iter()
-            .position(|p| p.peak_total_vram_bytes < ladder_oom.plans[0].peak_total_vram_bytes)
+            .plans()
+            .unwrap()
+            .into_iter()
+            .position(|p| p.peak_total_vram_bytes < ladder_oom.primary().unwrap().peak_total_vram_bytes)
             .ok_or("expected multi-tier ladder with strictly lower-VRAM fallback rung")?;
         let x_oom = encode_f32_slice(&det_f32(4 * 1024, 649, 0.25), DType::Bf16)
             .map_err(|e| e.to_string())?;
@@ -3937,32 +3938,22 @@ fn case_6_plan_scoped_residency_and_memory(
         let ref_oom = decode_f32_slice(&out_tier0.outputs[&g_oom.outputs[0]], DType::Bf16)
             .map_err(|e| e.to_string())?;
 
-        // Force OOM on tier 0 -> MUST step down to `lower_idx` and match tier 0 output!
+        // Too little room for tier 0 -> MUST begin at `lower_idx` and match tier 0 output!
         be_oom.config_mut().oom_limit_bytes =
-            Some(ladder_oom.plans[lower_idx].peak_total_vram_bytes);
+            Some(ladder_oom.plans().unwrap()[lower_idx].peak_total_vram_bytes);
         let (out_sd, rec_sd) = OomStepDownRunner::run(&g_oom, &ladder_oom, &mut be_oom, &in_oom)
             .map_err(|e| format!("oom step-down failed: {e}"))?;
         let got_sd = decode_f32_slice(&out_sd.outputs[&g_oom.outputs[0]], DType::Bf16)
             .map_err(|e| e.to_string())?;
         let d_sd = checked_diff_f32(&got_sd, &ref_oom)?;
-        if rec_sd.winning_tier_index < lower_idx
-            || rec_sd.step_downs == 0
-            || !matches!(
-                rec_sd.attempts[0].outcome,
-                StepDownOutcome::OutOfMemory { .. }
-            )
-            || d_sd.max_abs_diff > 1e-4
+        if rec_sd.winning_tier_index != lower_idx || rec_sd.step_downs != 0 || d_sd.max_abs_diff > 1e-4
         {
             return Err(format!(
-                "OOM step-down invariant failed: winning_tier={} step_downs={} diff={}",
+                "a smaller plan where tier 0 has no room failed: winning_tier={} step_downs={} diff={}",
                 rec_sd.winning_tier_index, rec_sd.step_downs, d_sd.max_abs_diff
             ));
         }
-        (
-            rec_sd.winning_tier_index,
-            rec_sd.step_downs,
-            be_oom.stats().drain_count,
-        )
+        rec_sd.winning_tier_index
     };
 
     // ------------------------------------------------------------------------
@@ -4080,9 +4071,7 @@ fn case_6_plan_scoped_residency_and_memory(
             "surviving_output_peak_bytes": peak_with_surv,
             "declined_capture_winning_tier": declined_tier,
             "declined_capture_fallbacks": declined_fallbacks,
-            "forced_oom_winning_tier": step_down_tier,
-            "forced_oom_step_downs": step_downs,
-            "forced_oom_drain_count": drain_count_oom,
+            "small_limit_winning_tier": small_limit_tier,
             "post_cancel_warm_reuse_diff": cancel_reuse_diff,
         }),
         peak_vram_plan_bytes: max_plan_vram.max(peak_with_surv),
@@ -4208,10 +4197,11 @@ fn case_7_streaming_graphlets(engine: &Arc<Engine>, is_cuda: bool) -> Result<Cas
         .map_err(|e| e.to_string())?;
     tracker.enter_ready();
     let plan = ladder
-        .plans
-        .iter()
+        .plans()
+        .unwrap()
+        .into_iter()
         .find(|p| matches!(p.residency_mode, ResidencyMode::PartialResidentPin { .. }))
-        .or_else(|| ladder.primary())
+        .or_else(|| ladder.primary().ok())
         .ok_or("empty streaming plan")?
         .clone();
     if !matches!(
@@ -4422,7 +4412,7 @@ fn runs_after_failed_merges(engine: &Arc<Engine>) -> Result<usize, String> {
         Ok(compile_plan_for(graph, backend, budget)
             .map_err(|e| e.to_string())?
             .primary()
-            .ok_or("empty plan")?
+            .map_err(|e| e.to_string())?
             .clone())
     };
     let (blocks, dim, rank) = (6usize, 1024usize, 4usize);
@@ -4687,7 +4677,7 @@ fn case_8_adapters_cold_streamed(
         let plan = compile_plan_for(&g, &be, &default_budget(64 << 20))
             .map_err(|e| e.to_string())?
             .primary()
-            .ok_or("empty iso plan")?
+            .map_err(|e| e.to_string())?
             .clone();
         let mut one_hot = vec![0.0_f32; d_iso];
         one_hot[0] = 1.0;
@@ -4804,7 +4794,7 @@ fn case_8_adapters_cold_streamed(
         .compile_plan(&g_cold, &be_cold, &default_budget(10 << 20))
         .map_err(|e| e.to_string())?
         .primary()
-        .ok_or("empty cold streamed LoRA plan")?
+        .map_err(|e| e.to_string())?
         .clone();
     tracker.enter_ready();
     if !matches!(
@@ -4883,7 +4873,7 @@ fn case_8_adapters_cold_streamed(
             .compile_plan(&g_cold, &be_small, &default_budget(10 << 20))
             .map_err(|e| e.to_string())?
             .primary()
-            .ok_or("empty plan")?
+            .map_err(|e| e.to_string())?
             .clone();
         let streamed: BTreeSet<_> = plan
             .schedule
@@ -5263,10 +5253,11 @@ fn case_9_gather_and_moe(engine: &Arc<Engine>, is_cuda: bool) -> Result<CaseRece
         .map_err(|e| format!("moe plan: {e}"))?;
     tracker.enter_ready();
     let plan_moe = ladder_moe
-        .plans
-        .iter()
+        .plans()
+        .unwrap()
+        .into_iter()
         .find(|p| p.resident_blocks(&g_moe).next().is_none())
-        .or_else(|| ladder_moe.primary())
+        .or_else(|| ladder_moe.primary().ok())
         .ok_or("empty moe plan")?
         .clone();
     if plan_moe.resident_blocks(&g_moe).next().is_some() {
@@ -5557,10 +5548,11 @@ fn case_10_pinned_dma_and_fence(
         .map_err(|e| format!("dma plan: {e}"))?;
     tracker.enter_ready();
     let plan = ladder
-        .plans
-        .iter()
+        .plans()
+        .unwrap()
+        .into_iter()
         .find(|p| p.resident_blocks(&graph).next().is_none())
-        .or_else(|| ladder.primary())
+        .or_else(|| ladder.primary().ok())
         .ok_or("empty DMA plan")?
         .clone();
     let h2d_ops: Vec<_> = plan
@@ -6061,7 +6053,7 @@ fn case_11_children_and_ipc(is_cuda: bool) -> Result<CaseReceipt, String> {
             .compile_plan(&graph, &backend, &default_budget(64 << 20))
             .map_err(|e| format!("teardown round {round} plan: {e}"))?
             .primary()
-            .ok_or("empty teardown plan")?
+            .map_err(|e| e.to_string())?
             .clone();
         tracker.enter_ready();
         last_plan_vram = plan.peak_total_vram_bytes;
@@ -6171,7 +6163,7 @@ fn case_11_children_and_ipc(is_cuda: bool) -> Result<CaseReceipt, String> {
                         let plan = compile_plan_for(&graph, &backend, &default_budget(64 << 20))
                             .map_err(|e| e.to_string())?
                             .primary()
-                            .ok_or("empty child plan")?
+                            .map_err(|e| e.to_string())?
                             .clone();
                         let x_bytes =
                             encode_f32_slice(&[x_val; 16], DType::F32).map_err(|e| e.to_string())?;
@@ -6480,12 +6472,12 @@ fn verify_topology_mismatch_both_directions(
     let p_dist = compile_plan_for(&g_dist, dist_be, &budget)
         .map_err(|e| format!("topology plan dist: {e}"))?
         .primary()
-        .ok_or("empty dist plan")?
+        .map_err(|e| e.to_string())?
         .clone();
     let p_single = compile_plan_for(&g_single, single_be, &budget)
         .map_err(|e| format!("topology plan single: {e}"))?
         .primary()
-        .ok_or("empty single plan")?
+        .map_err(|e| e.to_string())?
         .clone();
 
     let dummy = vec![0u8; padded_in_seq * heads * head_dim * 2];
@@ -6637,7 +6629,7 @@ fn case_12_ulysses_two_rank(
             let p1 = compile_plan_for(&g1, &be0, &default_budget(256 << 20))
                 .map_err(|e| format!("1-rank ulysses plan: {e}"))?
                 .primary()
-                .ok_or("empty 1-rank plan")?
+                .map_err(|e| e.to_string())?
                 .clone();
             let qv_b = encode_f32_slice(&q_valid, DType::Bf16).map_err(|e| e.to_string())?;
             let kv_b = encode_f32_slice(&k_valid, DType::Bf16).map_err(|e| e.to_string())?;
@@ -6761,7 +6753,7 @@ fn case_12_ulysses_two_rank(
                             .compile_plan(&g2, &be, &default_budget(256 << 20))
                             .map_err(|e| format!("rank {rank} plan: {e}"))?
                             .primary()
-                            .ok_or("empty 2-rank plan")?
+                            .map_err(|e| e.to_string())?
                             .clone();
                         tracker.enter_ready();
                         let kernels = collect_kernels(&[&p2]);
@@ -9266,7 +9258,7 @@ fn case_16_fp8_nvfp4_lora(
                 let plan = compile_plan_for(&g, &backend, &default_budget(128 << 20))
                     .map_err(|e| format!("{enc_name} opposing plan: {e}"))?
                     .primary()
-                    .ok_or("empty opposing plan")?
+                    .map_err(|e| e.to_string())?
                     .clone();
                 let out = backend
                     .execute_plan_with_graph_capture(
@@ -9349,7 +9341,7 @@ fn case_16_fp8_nvfp4_lora(
         let probe_plan = compile_plan_for(&g_ec, &probe_be, &default_budget(256 << 20))
             .map_err(|e| format!("exact-cap probe plan: {e}"))?
             .primary()
-            .ok_or("empty exact-cap probe plan")?
+            .map_err(|e| e.to_string())?
             .clone();
         let exact_cap = probe_plan.peak_total_vram_bytes;
         drop(probe_be);
@@ -9375,7 +9367,7 @@ fn case_16_fp8_nvfp4_lora(
             let plan = compile_plan_for(&g_ec, &be, &exact_budget)
                 .map_err(|e| format!("exact-cap plan (graphs={enable_graphs}): {e}"))?
                 .primary()
-                .ok_or("empty exact-cap plan")?
+                .map_err(|e| e.to_string())?
                 .clone();
             let out1 = be
                 .execute_plan_with_graph_capture(
@@ -9526,7 +9518,7 @@ fn case_16_fp8_nvfp4_lora(
         let full_st = compile_plan_for(&g_st, &be_st, &default_budget(256 << 20))
             .map_err(|e| format!("streamed full probe: {e}"))?
             .primary()
-            .ok_or("empty full probe")?
+            .map_err(|e| e.to_string())?
             .clone();
         // Force streaming residency by capping strictly below FullResident peak!
         let tight_stream_cap = full_st.peak_total_vram_bytes.saturating_sub(128 << 10);
@@ -9540,7 +9532,7 @@ fn case_16_fp8_nvfp4_lora(
         let stream_plan = compile_plan_for(&g_st, &be_st, &stream_budget)
             .map_err(|e| format!("streamed tight plan: {e}"))?
             .primary()
-            .ok_or("empty streamed plan")?
+            .map_err(|e| e.to_string())?
             .clone();
         if stream_plan.residency_mode == ResidencyMode::FullResident {
             return Err(format!(

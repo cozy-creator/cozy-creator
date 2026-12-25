@@ -40,6 +40,8 @@ use crate::{Memory, ShortAt, Shortage};
 pub enum ExecError {
     #[error("request canceled during execution")]
     Cancelled,
+    #[error(transparent)]
+    Plan(PlanError),
     #[error("schedule verification failed before execution: {0}")]
     CheckFailed(#[from] CheckError),
     #[error(
@@ -128,7 +130,17 @@ impl ExecError {
             Self::OutOfMemory { short, .. } | Self::OutOfPinnedRam { short, .. } | Self::LadderExhausted { short, .. } => {
                 Some(crate::OutOfMemory { short: *short, detail: self.to_string() })
             }
+            Self::Plan(err) => err.out_of_memory(),
             _ => None,
+        }
+    }
+}
+
+impl From<PlanError> for ExecError {
+    fn from(error: PlanError) -> Self {
+        match error {
+            PlanError::Cancelled => Self::Cancelled,
+            error => Self::Plan(error),
         }
     }
 }
@@ -526,6 +538,11 @@ pub trait ExecBackend {
     /// shared immutable weights). Defaults to [`Self::drain_and_release_ephemeral`].
     fn drain_ephemeral_keep_pinned(&mut self) {
         self.drain_and_release_ephemeral();
+    }
+
+    /// How much a plan and its outputs may take beside the tensors `in_use`; the others can leave. `None`: no limit.
+    fn room_beside(&self, _in_use: &BTreeSet<u64>) -> Option<u64> {
+        None
     }
 
     /// Makes room for what `plan` lacked and for the weights it still has to load; more than 0 if anything left, so that
@@ -1187,13 +1204,21 @@ pub struct StepDownReceipt {
     pub winning_mode: ResidencyMode,
     pub step_downs: usize,
     pub attempts: Vec<StepDownAttempt>,
+    pub fit: Fit,
 }
 
-/// Hybrid optimistic lookahead + OOM-catch step-down executor.
-///
-/// Runs tier 0 (fastest feasible residency plan) first; if `ExecError::OutOfMemory` occurs at
-/// preparation or at a step/block boundary, cleanly drains ephemeral buffers and steps down to
-/// progressively tighter residency tiers until execution succeeds or the ladder is exhausted.
+/// How a graph's last run fitted, so that its next one doesn't fail the same way first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fit {
+    /// Which of the ladder's plans ran.
+    pub rung: usize,
+    /// How much less there was than [`ExecBackend::room_beside`] says.
+    pub lacked_bytes: u64,
+}
+
+/// Runs the ladder's largest plan that fits beside the tensors the step uses. If memory lacks nevertheless, at
+/// preparation or between blocks, it drains the ephemeral buffers and tries the largest plan that does without
+/// what lacked.
 ///
 /// `allow_graph_capture` defaults to `false` (eager execution) for legacy [`Self::run`] (`L1`)
 /// so offloaded models never unexpectedly capture whole-plan graphs or streaming graphlets unless
@@ -1202,8 +1227,9 @@ pub struct StepDownReceipt {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OomStepDownRunner {
     pub allow_graph_capture: bool,
-    /// Only the first plan runs, and if it lacks memory the model's weights stay: the caller has something to give up
-    /// before them.
+    pub last: Option<Fit>,
+    /// Only the ladder's first plan runs, and if it lacks memory the model's weights stay: the caller has something to
+    /// give up before them.
     pub first_plan_only: bool,
 }
 
@@ -1213,8 +1239,16 @@ impl OomStepDownRunner {
     pub const fn new() -> Self {
         Self {
             allow_graph_capture: false,
+            last: None,
             first_plan_only: false,
         }
+    }
+
+    /// With how this graph's last run fitted.
+    #[inline]
+    pub const fn after(mut self, last: Option<Fit>) -> Self {
+        self.last = last;
+        self
     }
 
     /// Explicitly opt into (or out of) whole-plan / streaming CUDA Graph capture on this runner.
@@ -1237,17 +1271,7 @@ impl OomStepDownRunner {
         backend: &mut B,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
-        Self::new().run_host_from_tier(graph, ladder, 0, backend, inputs)
-    }
-
-    pub fn run_from_tier<B: ExecBackend>(
-        graph: &OpGraph,
-        ladder: &PlanLadder,
-        start_tier: usize,
-        backend: &mut B,
-        inputs: &BTreeMap<ValId, Vec<u8>>,
-    ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
-        Self::new().run_host_from_tier(graph, ladder, start_tier, backend, inputs)
+        Self::new().run_host(graph, ladder, backend, inputs)
     }
 
     /// Execute `ladder` with host-only inputs and an explicit `allow_graph_capture` opt-in (`L1`).
@@ -1260,7 +1284,7 @@ impl OomStepDownRunner {
     ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
         Self::new()
             .with_graph_capture(allow_graph_capture)
-            .run_host_from_tier(graph, ladder, 0, backend, inputs)
+            .run_host(graph, ladder, backend, inputs)
     }
 
     /// Execute `ladder` with host-only inputs honoring `self.allow_graph_capture`.
@@ -1271,31 +1295,12 @@ impl OomStepDownRunner {
         backend: &mut B,
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
-        self.run_host_from_tier(graph, ladder, 0, backend, inputs)
-    }
-
-    pub fn run_host_from_tier<B: ExecBackend>(
-        &self,
-        graph: &OpGraph,
-        ladder: &PlanLadder,
-        start_tier: usize,
-        backend: &mut B,
-        inputs: &BTreeMap<ValId, Vec<u8>>,
-    ) -> Result<(ExecOutput, StepDownReceipt), ExecError> {
         let bound_inputs: BTreeMap<ValId, ExecInput<'_>> = inputs
             .iter()
             .map(|(&val, bytes)| (val, ExecInput::Host(bytes.as_slice())))
             .collect();
-        let (out, receipt) = self.run_inner(
-            graph,
-            ladder,
-            start_tier,
-            backend,
-            &bound_inputs,
-            &BTreeMap::new(),
-            false,
-            self.allow_graph_capture,
-        )?;
+        let (out, receipt) =
+            self.run_inner(graph, ladder, backend, &bound_inputs, &BTreeMap::new(), false)?;
         Ok((
             ExecOutput {
                 outputs: out.host_outputs,
@@ -1320,22 +1325,7 @@ impl OomStepDownRunner {
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
         Self::new()
             .with_graph_capture(true)
-            .run_bound_from_tier(graph, ladder, 0, backend, inputs, output_bindings)
-    }
-
-    /// Execute `ladder` starting from `start_tier` so subsequent denoising steps remember a
-    /// previously discovered lower-VRAM tier instead of OOM-thrashing Tier 0 on every step.
-    pub fn run_with_bindings_from_tier<B: ExecBackend>(
-        graph: &OpGraph,
-        ladder: &PlanLadder,
-        start_tier: usize,
-        backend: &mut B,
-        inputs: &BTreeMap<ValId, ExecInput<'_>>,
-        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
-    ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
-        Self::new()
-            .with_graph_capture(true)
-            .run_bound_from_tier(graph, ladder, start_tier, backend, inputs, output_bindings)
+            .run_bound(graph, ladder, backend, inputs, output_bindings)
     }
 
     /// Execute `ladder` with mixed host/device bindings honoring `self.allow_graph_capture`.
@@ -1347,28 +1337,28 @@ impl OomStepDownRunner {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
-        self.run_bound_from_tier(graph, ladder, 0, backend, inputs, output_bindings)
+        self.run_inner(graph, ladder, backend, inputs, output_bindings, true)
     }
 
-    pub fn run_bound_from_tier<B: ExecBackend>(
+    /// Which of the ladder's plans a run would try first.
+    pub(crate) fn first_rung<B: ExecBackend>(
         &self,
         graph: &OpGraph,
         ladder: &PlanLadder,
-        start_tier: usize,
-        backend: &mut B,
+        backend: &B,
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
-    ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
-        self.run_inner(
-            graph,
-            ladder,
-            start_tier,
-            backend,
-            inputs,
-            output_bindings,
-            true,
-            self.allow_graph_capture,
-        )
+    ) -> usize {
+        let room = backend.room_beside(&tensors_of(inputs)).unwrap_or(u64::MAX);
+        self.start(ladder, room.saturating_sub(surviving_bytes(graph, output_bindings)))
+    }
+
+    fn start(&self, ladder: &PlanLadder, room: u64) -> usize {
+        if self.first_plan_only {
+            return 0;
+        }
+        let lacked = self.last.map_or(0, |last| last.lacked_bytes);
+        ladder.start(room.saturating_sub(lacked), self.last.map(|last| last.rung))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1376,22 +1366,23 @@ impl OomStepDownRunner {
         &self,
         graph: &OpGraph,
         ladder: &PlanLadder,
-        start_tier: usize,
         backend: &mut B,
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         build_ordered: bool,
-        allow_graph_capture: bool,
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
-        let mut attempts = Vec::with_capacity(ladder.plans.len());
-        let mut last_oom = String::from("empty plan ladder");
-        let mut last_short = Shortage::of(Memory::Gpu, ShortAt::Prepare);
-        let last_tier = ladder.plans.len().saturating_sub(1);
-        let first_tier = start_tier.min(last_tier);
+        let in_use = tensors_of(inputs);
+        let surviving = surviving_bytes(graph, output_bindings);
+        let room = backend.room_beside(&in_use).unwrap_or(u64::MAX).saturating_sub(surviving);
+        let mut lacked_bytes = self.last.map_or(0, |last| last.lacked_bytes);
+        let first = self.start(ladder, room);
+        let mut rung = first;
+        let mut attempts = Vec::new();
         // Whether all weights have left already.
         let mut emptied = false;
 
-        for (tier_index, plan) in ladder.plans.iter().enumerate().skip(first_tier) {
+        loop {
+            let plan = ladder.plan(rung)?;
             let attempt = |backend: &mut B| {
                 let done = backend.execute_bound_plan(
                     graph,
@@ -1399,22 +1390,12 @@ impl OomStepDownRunner {
                     inputs,
                     output_bindings,
                     build_ordered,
-                    allow_graph_capture,
+                    self.allow_graph_capture,
                 );
                 done.map_err(|err| err.at(ShortAt::Step))
             };
             let release = |backend: &mut B, lacked: (u64, u64)| {
-                let in_use = inputs
-                    .values()
-                    .filter_map(|input| match input {
-                        ExecInput::Host(_) => None,
-                        ExecInput::Device(handle) | ExecInput::DeviceDirect(handle) => Some(handle.id()),
-                    })
-                    .collect();
-                let outputs = output_bindings.iter().filter_map(|(id, binding)| {
-                    matches!(binding, ExecOutputBinding::Device).then_some(*id)
-                });
-                let peak = plan.peak_vram_with_surviving_outputs(graph, outputs);
+                let peak = plan.peak_total_vram_bytes.saturating_add(surviving);
                 let freed = backend.release_idle(graph, plan, peak, lacked, &in_use, self.first_plan_only);
                 if freed > 0 {
                     backend.drain_ephemeral_keep_pinned();
@@ -1422,19 +1403,23 @@ impl OomStepDownRunner {
                 freed
             };
             let mut outcome = attempt_releasing(backend, attempt, release);
-            // A lower tier begins with the weights that are there: most of them are its own too. All of them
-            // leave only if it lacks memory as well, or if there is no lower one.
+            // A smaller plan begins with the weights that are there: most of them are its own too. All of them
+            // leave only if it lacks memory as well, or if there is no smaller one.
             let out_of_memory = matches!(outcome, Err(ExecError::OutOfMemory { .. }));
-            let last_try = tier_index == last_tier && !self.first_plan_only;
-            if out_of_memory && !emptied && (tier_index > first_tier || last_try) {
+            let last_try = rung == ladder.last() && !self.first_plan_only;
+            if out_of_memory && !emptied && (rung > first || last_try) {
                 backend.drain_and_release_ephemeral();
                 emptied = true;
                 outcome = attempt_releasing(backend, attempt, release);
             }
-            match outcome {
+            let (location, requested_bytes, available_bytes, short) = match outcome {
                 Ok(output) => {
+                    let step_downs = attempts.len();
+                    if step_downs > 0 {
+                        lacked_bytes = room.saturating_sub(plan.peak_total_vram_bytes);
+                    }
                     attempts.push(StepDownAttempt {
-                        tier_index,
+                        tier_index: rung,
                         residency_mode: plan.residency_mode,
                         peak_total_vram_bytes: plan.peak_total_vram_bytes,
                         outcome: StepDownOutcome::Succeeded,
@@ -1442,52 +1427,71 @@ impl OomStepDownRunner {
                     return Ok((
                         output,
                         StepDownReceipt {
-                            winning_tier_index: tier_index,
+                            winning_tier_index: rung,
                             winning_mode: plan.residency_mode,
-                            step_downs: tier_index,
+                            step_downs,
                             attempts,
+                            fit: Fit { rung, lacked_bytes },
                         },
                     ));
                 }
-                Err(ExecError::OutOfMemory {
-                    location,
-                    requested_bytes,
-                    available_bytes,
-                    short,
-                }) => {
-                    let reason = format!(
-                        "OOM at {location} (requested {requested_bytes} B > available {available_bytes} B)"
-                    );
-                    last_oom = reason.clone();
-                    last_short = backend.measured(short);
-                    attempts.push(StepDownAttempt {
-                        tier_index,
-                        residency_mode: plan.residency_mode,
-                        peak_total_vram_bytes: plan.peak_total_vram_bytes,
-                        outcome: StepDownOutcome::OutOfMemory { reason },
-                    });
-                    if emptied {
-                        backend.drain_and_release_ephemeral();
-                    } else {
-                        backend.drain_ephemeral_keep_pinned();
-                    }
-                    if self.first_plan_only {
-                        break;
-                    }
+                Err(ExecError::OutOfMemory { location, requested_bytes, available_bytes, short }) => {
+                    (location, requested_bytes, available_bytes, short)
                 }
                 Err(non_oom) => {
                     backend.drain_ephemeral_keep_pinned();
                     return Err(non_oom);
                 }
+            };
+            let reason =
+                format!("OOM at {location} (requested {requested_bytes} B > available {available_bytes} B)");
+            attempts.push(StepDownAttempt {
+                tier_index: rung,
+                residency_mode: plan.residency_mode,
+                peak_total_vram_bytes: plan.peak_total_vram_bytes,
+                outcome: StepDownOutcome::OutOfMemory { reason: reason.clone() },
+            });
+            let shortfall = requested_bytes.saturating_sub(available_bytes).max(1);
+            let next = match available_bytes {
+                // What lacked isn't known: each further try goes further down.
+                0 => ladder.last().min(rung + attempts.len()),
+                _ => ladder.largest_within(plan.peak_total_vram_bytes.saturating_sub(shortfall)),
+            };
+            let ends = self.first_plan_only || next <= rung;
+            let short = backend.measured(short);
+            if emptied || ends && !self.first_plan_only {
+                backend.drain_and_release_ephemeral();
+            } else {
+                backend.drain_ephemeral_keep_pinned();
             }
+            if ends {
+                return Err(ExecError::LadderExhausted { attempted: attempts.len(), last_error: reason, short });
+            }
+            tracing::info!(
+                graph = %graph.fingerprint,
+                from = ?plan.residency_mode,
+                from_mib = plan.peak_total_vram_bytes >> 20,
+                to_mib = ladder.peak(next) >> 20,
+                "a step takes a smaller plan: {reason}"
+            );
+            rung = next;
         }
-
-        Err(ExecError::LadderExhausted {
-            attempted: attempts.len(),
-            last_error: last_oom,
-            short: last_short,
-        })
     }
+}
+
+fn tensors_of(inputs: &BTreeMap<ValId, ExecInput<'_>>) -> BTreeSet<u64> {
+    let handles = inputs.values().filter_map(|input| match input {
+        ExecInput::Host(_) => None,
+        ExecInput::Device(handle) | ExecInput::DeviceDirect(handle) => Some(handle.id()),
+    });
+    handles.collect()
+}
+
+fn surviving_bytes(graph: &OpGraph, bindings: &BTreeMap<ValId, ExecOutputBinding>) -> u64 {
+    let on_device = |(id, binding): (&ValId, &ExecOutputBinding)| {
+        matches!(binding, ExecOutputBinding::Device).then_some(*id)
+    };
+    CompiledPlan::surviving_output_bytes(graph, bindings.iter().filter_map(on_device))
 }
 
 /// Attempts again each time `release` frees something of what the attempt lacked: an error names the
@@ -3549,17 +3553,17 @@ mod tests {
             block_compute_ms_hint: 5.0,
         };
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
-        assert_eq!(ladder.plans[0].residency_mode, ResidencyMode::FullResident);
+        assert_eq!(ladder.primary().unwrap().residency_mode, ResidencyMode::FullResident);
         assert!(
             matches!(
-                ladder.plans[1].residency_mode,
+                ladder.plans().unwrap()[1].residency_mode,
                 ResidencyMode::PartialResidentPin { .. }
             ),
             "tier 1 should be PartialResidentPin step-down rung, got {:?}",
-            ladder.plans[1].residency_mode
+            ladder.plans().unwrap()[1].residency_mode
         );
         assert!(
-            ladder.plans[1].peak_total_vram_bytes < ladder.plans[0].peak_total_vram_bytes,
+            ladder.plans().unwrap()[1].peak_total_vram_bytes < ladder.primary().unwrap().peak_total_vram_bytes,
             "step-down tier must strictly reduce VRAM footprint"
         );
 
@@ -3574,7 +3578,7 @@ mod tests {
 
         // Case A: prepare-time OOM on FullResident -> steps down to PartialResidentPin.
         let mut be_a = make_backend();
-        be_a.fault_injector.oom_limit_bytes = Some(ladder.plans[1].peak_total_vram_bytes);
+        be_a.fault_injector.oom_limit_bytes = Some(ladder.plans().unwrap()[1].peak_total_vram_bytes);
         let (out_a, receipt_a) =
             OomStepDownRunner::run(&graph, &ladder, &mut be_a, &inputs).expect("step-down A");
         assert_eq!(receipt_a.step_downs, 1);
@@ -3583,7 +3587,7 @@ mod tests {
             receipt_a.attempts[0].outcome,
             StepDownOutcome::OutOfMemory { .. }
         ));
-        assert_eq!(receipt_a.winning_mode, ladder.plans[1].residency_mode);
+        assert_eq!(receipt_a.winning_mode, ladder.plans().unwrap()[1].residency_mode);
         assert_eq!(be_a.drain_count, 1);
         assert_eq!(out_a.allocations_during_run, 0);
         assert_eq!(out_a.outputs[&cur], ref_bytes);
@@ -3596,7 +3600,7 @@ mod tests {
         let (out_b, receipt_b) =
             OomStepDownRunner::run(&graph, &ladder, &mut be_b, &inputs).expect("step-down B");
         assert_eq!(receipt_b.step_downs, 1);
-        assert_eq!(receipt_b.winning_mode, ladder.plans[1].residency_mode);
+        assert_eq!(receipt_b.winning_mode, ladder.plans().unwrap()[1].residency_mode);
         assert_eq!(be_b.drain_count, 1);
         assert_eq!(out_b.allocations_during_run, 0);
         assert_eq!(out_b.outputs[&cur], ref_bytes);
@@ -3604,8 +3608,9 @@ mod tests {
         // Case C: tight OOM limit forces step-down past PartialResidentPin all the way to
         // FullDoubleBuffered -> still succeeds bit-identically!
         let db_plan = ladder
-            .plans
-            .iter()
+            .plans()
+            .unwrap()
+            .into_iter()
             .find(|p| matches!(p.residency_mode, ResidencyMode::FullDoubleBuffered { .. }))
             .expect("has FullDoubleBuffered tier");
         let mut be_c = make_backend();
@@ -3625,7 +3630,7 @@ mod tests {
         gb.mark_output(sum);
         let graph = gb.finish().unwrap();
         let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
-        assert_eq!(ladder.plans.len(), 1);
+        assert_eq!(ladder.plans().unwrap().len(), 1);
         let mut be_d = CpuRefBackend::new();
         be_d.fault_injector.inject_oom_once_at_node = Some(graph.nodes[0].id);
         let inputs = BTreeMap::from([(x, vec![0; 16])]);
@@ -3869,7 +3874,7 @@ mod tests {
             block_compute_ms_hint: 5.0,
         };
         let direct_ladder = plan_residency_ladder(&graph, &arena, &direct_budget).unwrap();
-        assert_eq!(direct_ladder.graph_fingerprint, graph.fingerprint);
+        assert_eq!(direct_ladder.primary().unwrap().graph_fingerprint, graph.fingerprint);
     }
 
     /// Codex Counterexample #1 (`design/strassen-model-cutover.md`):
@@ -3937,7 +3942,7 @@ mod tests {
         );
         assert_eq!(primary_22.peak_total_vram_bytes, arena_vmm + 22 * MIB);
         verify_schedule(&graph, primary_22).expect("PartialResidentPin(k=2) schedule must verify");
-        for pair in ladder_22.plans.windows(2) {
+        for pair in ladder_22.plans().unwrap().windows(2) {
             assert!(
                 pair[0].peak_total_vram_bytes > pair[1].peak_total_vram_bytes,
                 "PlanLadder must be strictly decreasing: {} vs {}",
@@ -3958,21 +3963,23 @@ mod tests {
         };
         let ladder_32 = plan_residency_ladder(&graph, &arena, &budget_32m_weights)
             .expect("32 MiB weight window must plan FullResident");
-        assert_eq!(ladder_32.plans[0].residency_mode, ResidencyMode::FullResident);
-        assert_eq!(ladder_32.plans[0].peak_total_vram_bytes, arena_vmm + 24 * MIB);
+        assert_eq!(ladder_32.primary().unwrap().residency_mode, ResidencyMode::FullResident);
+        assert_eq!(ladder_32.primary().unwrap().peak_total_vram_bytes, arena_vmm + 24 * MIB);
         assert!(
             !ladder_32
-                .plans
-                .iter()
+                .plans()
+                .unwrap()
+                .into_iter()
                 .any(|p| matches!(p.residency_mode, ResidencyMode::FullDoubleBuffered { .. })),
             "32 MiB FullDoubleBuffered must NEVER be emitted below 24 MiB FullResident: {:?}",
             ladder_32
-                .plans
-                .iter()
+                .plans()
+                .unwrap()
+                .into_iter()
                 .map(|p| (p.residency_mode, p.peak_total_vram_bytes))
                 .collect::<Vec<_>>()
         );
-        for pair in ladder_32.plans.windows(2) {
+        for pair in ladder_32.plans().unwrap().windows(2) {
             assert!(
                 pair[0].peak_total_vram_bytes > pair[1].peak_total_vram_bytes,
                 "PlanLadder at 32 MiB must be strictly decreasing: {} vs {}",
@@ -3980,7 +3987,7 @@ mod tests {
                 pair[1].peak_total_vram_bytes
             );
         }
-        for plan in &ladder_32.plans {
+        for plan in ladder_32.plans().unwrap() {
             verify_schedule(&graph, plan).expect("every rung in ladder must verify");
         }
     }
@@ -4207,18 +4214,19 @@ mod tests {
         )
         .unwrap();
         let tiled_tier = big_untiled
-            .plans
-            .iter()
+            .plans()
+            .unwrap()
+            .into_iter()
             .find(|p| matches!(p.residency_mode, ResidencyMode::ActivationStriped { stripes: 4 }))
             .expect("multi-op > 8 MiB arena must offer a 4-stripe physically-tiled rung");
-        assert!(tiled_tier.arena.total_arena_bytes < big_untiled.plans[0].arena.total_arena_bytes);
+        assert!(tiled_tier.arena.total_arena_bytes < big_untiled.primary().unwrap().arena.total_arena_bytes);
         let b_vals: Vec<f32> = (0..(big_rows * big_dim))
             .map(|i| (((i * 13 + 7) % 61) as f32 - 30.0) * 0.05)
             .collect();
         let in3 = BTreeMap::from([(bx, f32_to_bytes(&b_vals))]);
         let mut be3_u = CpuRefBackend::new();
         let mut be3_t = CpuRefBackend::new();
-        let out3_u = execute_plan(&g3, &big_untiled.plans[0], &mut be3_u, &in3).unwrap();
+        let out3_u = execute_plan(&g3, &big_untiled.primary().unwrap(), &mut be3_u, &in3).unwrap();
         let out3_t = execute_plan(&g3, tiled_tier, &mut be3_t, &in3).unwrap();
         assert_eq!(out3_t.outputs[&b4], out3_u.outputs[&b4]);
         assert!(be3_t.allocated_arena_bytes() < be3_u.allocated_arena_bytes());
@@ -4826,7 +4834,7 @@ mod tests {
         let compile_primary = |g: &OpGraph, b: &HardwareBudget, calls: &mut usize| {
             *calls += 1;
             compile_plan_ladder(g, ExecTarget::CpuRef, b)
-                .map(|mut l| l.plans.remove(0))
+                .map(|l| l.primary().unwrap().clone())
         };
 
         let (p_dense_1, hit1) = cache

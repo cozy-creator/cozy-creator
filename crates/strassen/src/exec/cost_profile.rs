@@ -707,12 +707,14 @@ mod tests {
 
         let fp_p = compile_plan_ladder(&g, ExecTarget::CpuRef, &fb)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         let sp_p = compile_plan_ladder(&g, ExecTarget::CpuRef, &sb)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         let want = PartialResidentPin {
             resident_blocks: 1,
             ring_slots: 2,

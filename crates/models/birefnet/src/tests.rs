@@ -1027,11 +1027,7 @@ fn birefnet_full_graph_binds_cuda_plans_on_sm89_and_sm120() {
             let ladder =
                 compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(4 << 20))
                     .unwrap_or_else(|e| panic!("compile_plan_ladder ({label}, {target}): {e}"));
-            assert!(
-                !ladder.plans.is_empty(),
-                "expected at least one compiled plan for {label} on {target}"
-            );
-            for plan in &ladder.plans {
+            for plan in ladder.plans().unwrap() {
                 bind_cuda_plan(&graph, plan).unwrap_or_else(|e| {
                     panic!(
                         "bind_cuda_plan failed for {label} on {target} ({:?}): {e}",

@@ -498,7 +498,7 @@ mod tests {
         let (gb, lb, ib) = three_layers("model", "b", 16);
         OomStepDownRunner::run(&ga, &la, &mut be, &ia).unwrap();
         // An error names one allocation. Room is made for all weights that the plan still has to load.
-        let (whole, none) = (&lb.plans[0], BTreeSet::new());
+        let (whole, none) = (lb.primary().unwrap(), BTreeSet::new());
         let peak = whole.peak_total_vram_bytes;
         assert_eq!(be.release_idle(&gb, whole, peak, (1, 0), &none, false), 3 * 1024);
         OomStepDownRunner::run(&ga, &la, &mut be, &ia).unwrap();
@@ -526,7 +526,8 @@ mod tests {
         be.inject_oom_once_at_node = Some(gb.blocks[2].enter_node);
         let (_, receipt) = OomStepDownRunner::run(&gb, &lb, &mut be, &ib).unwrap();
         assert_eq!(receipt.step_downs, 1);
-        assert_eq!(be.resident_pinned_weight_count(), lb.plans[1].resident_weights(&gb).count());
+        let smaller = lb.plan(receipt.winning_tier_index).unwrap();
+        assert_eq!(be.resident_pinned_weight_count(), smaller.resident_weights(&gb).count());
         assert_eq!(be.stats().pinned_bytes_uploaded_total, loaded);
 
         // If the caller can give up something before weights, only those of other models leave, and no lower tier runs.
@@ -622,8 +623,8 @@ mod tests {
             for b in 0..3 {
                 be.insert_weight_f32("model", format!("{name}.{b}"), &vec![0.001; 1 << 20]);
             }
-            let (graph, mut ladder, inputs) = three_layers("model", name, 1 << 10);
-            (graph, ladder.plans.remove(0), inputs)
+            let (graph, ladder, inputs) = three_layers("model", name, 1 << 10);
+            (graph, ladder.primary().unwrap().clone(), inputs)
         });
         let state = be.import_tensor(TensorDesc::contiguous([1, 1 << 20], DType::F32), &vec![0; WEIGHT as usize]).unwrap();
         // Beside the arena and what a chat keeps there is room for eight of the nine weights.
@@ -656,7 +657,7 @@ mod tests {
                 |net, ins| net.linear(name, ins[0], 16),
             )
             .unwrap();
-            let p = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget()).unwrap().plans.remove(0);
+            let p = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget()).unwrap().primary().unwrap().clone();
             let i = BTreeMap::from([(g.inputs[0], vec![0u8; rows * 16 * 4])]);
             (g, p, i)
         };
@@ -713,7 +714,7 @@ mod tests {
         assert!(matches!(be.set_require_cuda(true), Err(ExecError::CudaRequired { .. })));
         let mut cpu_be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
         let g = Net::record(&[("x", TensorDesc::contiguous([1, 4], DType::F32))], &MemoryWeightResolver::new(), |net, ins| net.add(ins[0], ins[0])).unwrap();
-        let mut plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 }).unwrap().plans.remove(0);
+        let mut plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 }).unwrap().primary().unwrap().clone();
         plan.target = ExecTarget::Sm120;
         assert!(matches!(cpu_be.prepare(&g, &plan), Err(ExecError::CudaRequired { .. })));
     }

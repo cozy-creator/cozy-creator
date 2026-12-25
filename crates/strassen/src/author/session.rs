@@ -27,7 +27,7 @@ use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
 use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats, step_bytes};
 use crate::exec::expert_slots::{ExpertFit, ExpertFitted, ExpertLimits, SlotLayers};
-use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, OomStepDownRunner, StepDownReceipt};
+use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, Fit, OomStepDownRunner, StepDownReceipt};
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
 use crate::exec::kernels::{ExecTarget, PlanError};
 use crate::exec::planner::{
@@ -92,7 +92,6 @@ impl TargetInfo {
 /// Immutable host-internal compiled executable (never exposes raw [`PlanLadder`] or mutable backend).
 #[derive(Debug, Clone)]
 pub struct CompiledForward {
-    pub(crate) graph: OpGraph,
     pub(crate) ladder: PlanLadder,
     pub(crate) used_slots: BTreeSet<String>,
     target: TargetInfo,
@@ -119,7 +118,7 @@ fn graph_used_slots(graph: &OpGraph) -> BTreeSet<String> {
 impl CompiledForward {
     #[inline]
     pub fn fingerprint(&self) -> GraphFingerprint {
-        self.graph.fingerprint
+        self.ladder.graph.fingerprint
     }
     #[inline]
     pub fn target(&self) -> TargetInfo {
@@ -127,20 +126,20 @@ impl CompiledForward {
     }
     #[inline]
     pub fn primary_mode(&self) -> Option<ResidencyMode> {
-        self.ladder.primary().map(|p| p.residency_mode)
+        self.ladder.primary().ok().map(|p| p.residency_mode)
     }
     pub fn input_names(&self) -> Vec<&str> {
-        self.graph
+        self.ladder.graph
             .inputs
             .iter()
-            .filter_map(|id| self.graph.values.get(id.index()).map(|v| v.name.as_str()))
+            .filter_map(|id| self.ladder.graph.values.get(id.index()).map(|v| v.name.as_str()))
             .collect()
     }
     pub fn output_descs(&self) -> Vec<&TensorDesc> {
-        self.graph
+        self.ladder.graph
             .outputs
             .iter()
-            .filter_map(|id| self.graph.value_desc(*id))
+            .filter_map(|id| self.ladder.graph.value_desc(*id))
             .collect()
     }
 }
@@ -210,23 +209,13 @@ impl ExecutableKey {
 }
 
 fn estimate_compiled_bytes(compiled: &CompiledForward) -> usize {
-    let graph_bytes = compiled.graph.nodes.len().saturating_mul(256)
-        + compiled.graph.values.len().saturating_mul(128)
-        + compiled.graph.blocks.len().saturating_mul(256)
-        + compiled.graph.pinned_weights.len().saturating_mul(96);
-    let plans_bytes: usize = compiled
-        .ladder
-        .plans
-        .iter()
-        .map(|p| {
-            p.schedule.len().saturating_mul(192)
-                + p.arena.value_slices.len().saturating_mul(64)
-                + p.arena.workspace_slices.len().saturating_mul(64)
-                + p.arena.kernel_choices.len().saturating_mul(128)
-                + p.vmm_reservations.len().saturating_mul(32)
-        })
-        .sum();
-    graph_bytes.saturating_add(plans_bytes).max(1024)
+    let graph = &compiled.ladder.graph;
+    // The graph, its layout and the plan that runs, which has a layout too.
+    let bytes = graph.nodes.len().saturating_mul(256 + 192 + 2 * (64 + 128))
+        + graph.values.len().saturating_mul(128 + 2 * 64)
+        + graph.blocks.len().saturating_mul(256)
+        + graph.pinned_weights.len().saturating_mul(96);
+    bytes.max(1024)
 }
 
 /// Bounded LRU cache of compiled executables capped by both maximum entry count and total
@@ -567,17 +556,6 @@ impl BoundedReusableCache {
     }
 }
 
-/// Remembered `OomStepDownRunner` floor for one [`ExecutableKey`] together with the free GPU
-/// memory observed when the step-down occurred, so subsequent calls avoid immediate Tier-0 thrash
-/// while automatically retrying higher tiers once free VRAM grows (`#5415` review #6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TierFloor {
-    tier: usize,
-    free_vram_at_step_down: Option<u64>,
-}
-
-const TIER_FLOOR_RETRY_HYSTERESIS_BYTES: u64 = 64 * 1024 * 1024;
-
 /// Worker/host-owned execution session backing [`ComputeHost`] and [`crate::author::Request`].
 ///
 /// Reconciles bounded plan caching, `#5332` weight rebind invalidation, bounded `.reusable()`
@@ -594,9 +572,8 @@ pub struct AuthorSession {
     bound_slot_adapter_digests: BTreeMap<String, [u8; 32]>,
     last_weight_invalidation: WeightInvalidationSummary,
     plan_cache: BoundedPlanCache,
-    /// Remembered winning `OomStepDownRunner` tier per `ExecutableKey`, paired with the free VRAM
-    /// observed at step-down so higher tiers are retried automatically once memory frees up.
-    tier_floors: std::collections::HashMap<ExecutableKey, TierFloor>,
+    /// How each graph's last run fitted. What it lacked counts until the request ends.
+    fits: HashMap<ExecutableKey, Fit>,
     #[cfg(test)]
     test_free_vram_override: Option<u64>,
     #[cfg(test)]
@@ -919,7 +896,7 @@ impl AuthorSession {
                 DEFAULT_PLAN_CACHE_MAX_ENTRIES,
                 DEFAULT_PLAN_CACHE_MAX_BYTES,
             ),
-            tier_floors: std::collections::HashMap::new(),
+            fits: HashMap::new(),
             #[cfg(test)]
             test_free_vram_override: None,
             #[cfg(test)]
@@ -1003,7 +980,7 @@ impl AuthorSession {
     pub fn clear_plan_cache(&mut self) {
         let _ = self.plan_cache.clear();
         self.recorded_telemetry_plans.clear();
-        self.tier_floors.clear();
+        self.fits.clear();
     }
     /// Honest invalidation summary from the most recent [`Self::rebind_weights`] call.
     #[inline]
@@ -1178,18 +1155,9 @@ impl AuthorSession {
         self.recorded_telemetry_plans.clear();
     }
 
-    fn record_plan_telemetry(&mut self, compiled: &CompiledForward, winning_mode: ResidencyMode) {
-        let key = (compiled.graph.fingerprint, winning_mode);
-        if !self.recorded_telemetry_plans.insert(key) {
-            return;
-        }
-        if let Some(plan) = compiled
-            .ladder
-            .plans
-            .iter()
-            .find(|p| p.residency_mode == winning_mode)
-            .or_else(|| compiled.ladder.primary())
-        {
+    fn record_plan_telemetry(&mut self, compiled: &CompiledForward, rung: usize) {
+        let Ok(plan) = compiled.ladder.plan(rung) else { return };
+        if self.recorded_telemetry_plans.insert((compiled.fingerprint(), plan.residency_mode)) {
             self.peak_plan_vram_bytes = self.peak_plan_vram_bytes.max(plan.peak_total_vram_bytes);
             for choice in &plan.arena.kernel_choices {
                 if choice.kernel_id != "block_enter" && choice.kernel_id != "block_exit" {
@@ -1528,7 +1496,7 @@ impl AuthorSession {
         let summary = if !same {
             let invalidated_plans = self.plan_cache.clear();
             self.recorded_telemetry_plans.clear();
-            self.tier_floors.clear();
+            self.fits.clear();
             self.clear_llm_prefix_cache();
             self.clear_reusable_cache();
             let inv = self.backend.bind_weight_source_slots(cloned, None);
@@ -1588,7 +1556,7 @@ impl AuthorSession {
             self.clear_reusable_cache();
             if rev_changed_without_slot {
                 let invalidated_plans = self.plan_cache.clear();
-                self.tier_floors.clear();
+                self.fits.clear();
                 let inv = self.backend.bind_weight_source_slots(cloned, None);
                 WeightInvalidationSummary {
                     invalidated_slots: None,
@@ -1601,7 +1569,7 @@ impl AuthorSession {
             } else {
                 let evicted_plan_keys = self.plan_cache.invalidate_slots(&changed_slots);
                 for k in &evicted_plan_keys {
-                    self.tier_floors.remove(k);
+                    self.fits.remove(k);
                 }
                 let inv = self
                     .backend
@@ -1690,7 +1658,7 @@ impl AuthorSession {
     pub fn drain_ephemeral(&mut self) {
         self.clear_llm_prefix_cache();
         self.clear_reusable_cache();
-        self.tier_floors.clear();
+        self.fits.clear();
         self.backend.drain_and_release_ephemeral();
     }
 
@@ -1698,7 +1666,7 @@ impl AuthorSession {
     /// - For `target == usize::MAX`, performs a full [`Self::drain_ephemeral`].
     /// - For finite `target > 0`, trims backend scratch first, clears `llm_prefix_cache` if
     ///   `target` remains unsatisfied, evicts cold pinned weights only for the remaining
-    ///   shortfall, and clears `tier_floors` whenever prefixes or pinned weights evict.
+    ///   shortfall, and clears `fits` whenever prefixes or pinned weights evict.
     ///
     /// Only the GPU memory manager (`varena`) can credit physical slabs once retirement fences
     /// have completed.
@@ -1733,13 +1701,14 @@ impl AuthorSession {
         }
 
         if prefixes_evicted || pinned_evicted {
-            self.tier_floors.clear();
+            self.fits.clear();
         }
     }
 
     /// Drain in-flight work and release ephemeral arena/staging buffers while keeping shared
     /// immutable pinned weights warm (`cr-434` §6 rule 6).
     pub fn drain_ephemeral_keep_pinned(&mut self) {
+        self.forget_shortages();
         self.backend.drain_ephemeral_keep_pinned();
     }
 
@@ -1753,6 +1722,7 @@ impl AuthorSession {
     /// arena, and captured CUDA Graphs whenever VRAM headroom allows (otherwise drains ephemeral
     /// buffers identically to [`Self::drain_ephemeral_keep_pinned`]).
     pub fn settle_request_keep_warm(&mut self) {
+        self.forget_shortages();
         self.backend.settle_request_keep_warm();
     }
 
@@ -1804,7 +1774,6 @@ impl AuthorSession {
                 compile_plan_for_with_policy(graph, &self.backend, &self.spec.hw_budget, policy)?;
             let c = Arc::new(CompiledForward {
                 used_slots: graph_used_slots(graph),
-                graph: graph.clone(),
                 ladder,
                 target,
             });
@@ -1825,52 +1794,18 @@ impl AuthorSession {
             .map(|(used, total)| total.saturating_sub(used))
     }
 
-    fn resolve_start_tier(&self, key: &ExecutableKey, ladder: &PlanLadder) -> (usize, Option<u64>) {
-        let cur_free = self.query_free_vram_bytes();
-        let Some(&floor) = self.tier_floors.get(key) else {
-            return (0, cur_free);
-        };
-        if floor.tier == 0 {
-            return (0, cur_free);
-        }
-        let should_retry_higher = match (floor.free_vram_at_step_down, cur_free) {
-            (Some(prev_free), Some(now_free)) => {
-                let tier0_peak = ladder
-                    .plans
-                    .first()
-                    .map_or(0, |t| t.peak_total_vram_bytes);
-                let floor_peak = ladder
-                    .plans
-                    .get(floor.tier)
-                    .map_or(0, |t| t.peak_total_vram_bytes);
-                let needed_gain = tier0_peak
-                    .saturating_sub(floor_peak)
-                    .max(TIER_FLOOR_RETRY_HYSTERESIS_BYTES);
-                now_free >= prev_free.saturating_add(needed_gain)
-            }
-            (None, Some(_)) => true,
-            _ => false,
-        };
-        if should_retry_higher {
-            (0, cur_free)
-        } else {
-            (floor.tier, cur_free)
-        }
+    /// The runner for a graph whose last run fitted as noted.
+    fn runner(&self, key: &ExecutableKey) -> OomStepDownRunner {
+        OomStepDownRunner::new().after(self.fits.get(key).copied())
     }
 
-    fn update_tier_floor(&mut self, key: ExecutableKey, winning_tier: usize, cur_free: Option<u64>) {
-        if winning_tier == 0 {
-            self.tier_floors.remove(&key);
-        } else {
-            let now_free = self.query_free_vram_bytes().or(cur_free);
-            self.tier_floors.insert(
-                key,
-                TierFloor {
-                    tier: winning_tier,
-                    free_vram_at_step_down: now_free,
-                },
-            );
-        }
+    /// The next request may find what this one lacked.
+    fn forget_shortages(&mut self) {
+        let plans = &self.plan_cache.entries;
+        self.fits.retain(|key, fit| {
+            fit.lacked_bytes = 0;
+            plans.contains_key(key)
+        });
     }
 
     /// Compile (or reuse cached) executable by recorded [`GraphFingerprint`] + discrete grant
@@ -1881,19 +1816,13 @@ impl AuthorSession {
         inputs: &BTreeMap<ValId, Vec<u8>>,
     ) -> AuthorResult<(ExecOutput, ExecReceipt)> {
         let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
-        let (start_tier, cur_free) = self.resolve_start_tier(&key, &compiled.ladder);
-        let (exec_out, step_down) = OomStepDownRunner::run_from_tier(
-            &compiled.graph,
-            &compiled.ladder,
-            start_tier,
-            &mut self.backend,
-            inputs,
-        )?;
-        self.update_tier_floor(key, step_down.winning_tier_index, cur_free);
-        self.record_plan_telemetry(&compiled, step_down.winning_mode);
+        let (exec_out, step_down) =
+            self.runner(&key).run_host(graph, &compiled.ladder, &mut self.backend, inputs)?;
+        self.fits.insert(key, step_down.fit);
+        self.record_plan_telemetry(&compiled, step_down.winning_tier_index);
         let st = self.backend.stats();
         let receipt = ExecReceipt {
-            graph_fingerprint: compiled.graph.fingerprint,
+            graph_fingerprint: compiled.fingerprint(),
             winning_mode: step_down.winning_mode,
             step_downs: step_down.step_downs,
             allocations_during_run: exec_out.allocations_during_run,
@@ -1987,39 +1916,32 @@ impl AuthorSession {
         mut parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
         let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
-        let (start_tier, cur_free) = self.resolve_start_tier(&key, &compiled.ladder);
-        let first_tier = start_tier.min(compiled.ladder.plans.len().saturating_sub(1));
-        if let Some(plan) = compiled.ladder.plans.get(first_tier).filter(|_| keep_weights) {
-            self.keep_loaded_weights(&compiled.graph, plan)?;
+        let ladder = &compiled.ladder;
+        let runner = self
+            .runner(&key)
+            .with_graph_capture(allow_graph_capture)
+            .with_first_plan_only(self.expert_fit.can_make_way(&graph.fingerprint));
+        if keep_weights || parent.is_some() {
+            let first = runner.first_rung(graph, ladder, &self.backend, inputs, output_bindings);
+            let plan = ladder.plan(first)?;
+            if keep_weights {
+                self.keep_loaded_weights(graph, plan)?;
+            }
+            if let Some(parent) = parent.as_deref_mut() {
+                let outputs = output_bindings.iter().filter_map(|(v, b)| {
+                    matches!(b, ExecOutputBinding::Device).then_some(*v)
+                });
+                let peak = plan.peak_vram_with_surviving_outputs(graph, outputs);
+                self.make_room_for_encoder(parent, peak);
+            }
         }
-        if let Some(parent) = parent.as_deref_mut()
-            && let Some(plan) = compiled.ladder.plans.get(first_tier)
-        {
-            let outputs = output_bindings.iter().filter_map(|(v, b)| {
-                matches!(b, ExecOutputBinding::Device).then_some(*v)
-            });
-            let peak = plan.peak_vram_with_surviving_outputs(graph, outputs);
-            self.make_room_for_encoder(parent, peak);
-        }
-        let first_plan_only = first_tier == 0 && self.expert_fit.can_make_way(&graph.fingerprint);
         let run = |backend: &mut CudaExecBackend| {
-            OomStepDownRunner::new()
-                .with_graph_capture(allow_graph_capture)
-                .with_first_plan_only(first_plan_only)
-                .run_bound_from_tier(
-                    &compiled.graph,
-                    &compiled.ladder,
-                    first_tier,
-                    backend,
-                    inputs,
-                    output_bindings,
-                )
+            runner.run_bound(graph, ladder, backend, inputs, output_bindings)
         };
         let (bound_out, step_down) = match run(&mut self.backend) {
             Ok(ok) => ok,
             Err(err @ (ExecError::OutOfMemory { .. } | ExecError::LadderExhausted { .. })) => {
                 if let Some(parent) = parent.as_deref_mut()
-                    && !compiled.ladder.plans.is_empty()
                     && self.same_cuda_device_engine(parent.backend.engine())
                     && parent.has_reclaimable_storage()
                 {
@@ -2036,14 +1958,12 @@ impl AuthorSession {
             }
             Err(err) => return Err(err.into()),
         };
-        self.update_tier_floor(key, step_down.winning_tier_index, cur_free);
-        if let Some(plan) = compiled.ladder.plans.get(step_down.winning_tier_index) {
-            self.last_step_bytes = step_bytes(plan)?;
-        }
-        self.record_plan_telemetry(&compiled, step_down.winning_mode);
+        self.fits.insert(key, step_down.fit);
+        self.last_step_bytes = step_bytes(ladder.plan(step_down.winning_tier_index)?)?;
+        self.record_plan_telemetry(&compiled, step_down.winning_tier_index);
         let st = self.backend.stats();
         let receipt = ExecReceipt {
-            graph_fingerprint: compiled.graph.fingerprint,
+            graph_fingerprint: compiled.fingerprint(),
             winning_mode: step_down.winning_mode,
             step_downs: step_down.step_downs,
             allocations_during_run: bound_out.allocations_during_run,
@@ -2202,65 +2122,6 @@ mod tests {
         }
         assert_eq!(s.cached_plan_count(), 3);
         assert!(s.cached_plan_bytes() <= DEFAULT_PLAN_CACHE_MAX_BYTES);
-    }
-
-    #[test]
-    fn tier_floor_retries_higher_tier_once_free_vram_grows() {
-        use crate::exec::planner::CompiledPlan;
-        let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 2));
-        let fp = crate::exec::GraphFingerprint([7u64; 4]);
-        let key = ExecutableKey::new(fp, &s.spec.hw_budget, None, s.target());
-        let mk_tier = |peak_total_vram_bytes: u64, mode: ResidencyMode| CompiledPlan {
-            graph_fingerprint: fp,
-            target: ExecTarget::CpuRef,
-            residency_mode: mode,
-            arena: crate::exec::ArenaLayout {
-                base_va: 0,
-                align_bytes: 256,
-                target: ExecTarget::CpuRef,
-                kernel_choices: Vec::new(),
-                value_slices: BTreeMap::new(),
-                workspace_slices: BTreeMap::new(),
-                peak_activation_bytes: 0,
-                peak_workspace_bytes: 0,
-                total_arena_bytes: 0,
-                vmm_window_bytes: 0,
-            },
-            vmm_reservations: Vec::new(),
-            bytes_moved_per_step: 0,
-            warm_request_bytes_moved: 0,
-            estimated_transfer_stall_ms: 0.0,
-            peak_total_vram_bytes,
-            quant_act_scratch_bytes: 0,
-            streamed_blocks: Vec::new(),
-            ring_slots: 0,
-            ulysses_plan: None,
-            schedule: Vec::new(),
-            segment_opts: Vec::new(),
-            verified: Default::default(),
-        };
-        let ladder = PlanLadder {
-            graph_fingerprint: fp,
-            effective_cap_bytes: 4 * 1024 * 1024 * 1024,
-            plans: vec![
-                mk_tier(4 * 1024 * 1024 * 1024, ResidencyMode::FullResident),
-                mk_tier(3 * 1024 * 1024 * 1024, ResidencyMode::SingleSlot),
-            ],
-            min_floor_bytes: 3 * 1024 * 1024 * 1024,
-        };
-
-        s.test_free_vram_override = Some(2 * 1024 * 1024 * 1024);
-        s.update_tier_floor(key.clone(), 1, s.test_free_vram_override);
-        assert_eq!(s.resolve_start_tier(&key, &ladder).0, 1);
-
-        s.test_free_vram_override = Some(2 * 1024 * 1024 * 1024 + 32 * 1024 * 1024);
-        assert_eq!(s.resolve_start_tier(&key, &ladder).0, 1);
-
-        s.test_free_vram_override = Some(3 * 1024 * 1024 * 1024);
-        assert_eq!(s.resolve_start_tier(&key, &ladder).0, 0);
-
-        s.update_tier_floor(key.clone(), 0, s.test_free_vram_override);
-        assert!(!s.tier_floors.contains_key(&key));
     }
 
     #[test]
@@ -2466,37 +2327,6 @@ mod tests {
             Err(AuthorError::Exec(ExecError::LadderExhausted { .. }))
         ));
         assert_eq!(parent.stats().drain_count, 1);
-
-        // `start_tier` clamp: an out-of-range remembered tier floor must still clamp to the last
-        // valid plan tier and run `make_room_for_encoder` instead of skipping pressure checks.
-        populate_parent_arena(&mut parent);
-        assert!(parent.has_reclaimable_storage());
-        let cached_key = *child
-            .plan_cache
-            .entries
-            .keys()
-            .next()
-            .expect("child plan cache populated");
-        child.drain_ephemeral();
-        child.tier_floors.insert(
-            cached_key,
-            TierFloor {
-                tier: 99,
-                free_vram_at_step_down: Some(0),
-            },
-        );
-        child.test_free_vram_override = Some(0);
-        {
-            let mut parent_cap = parent.encoder_parent();
-            let mut h = SessionRequestHost::new(&mut child)
-                .with_encoder_parent(Some(&mut parent_cap));
-            with_request(&mut h, |r| {
-                let x = ready(r.import(HostTensor::from_f32(&[2.0; 64], [64]).unwrap())).unwrap();
-                let _ = ready(r.compute(&x, |ops, t| ops.scale(t, 3.0))).unwrap();
-            });
-        }
-        assert_eq!(parent.stats().drain_count, 2);
-        assert!(!parent.has_reclaimable_storage());
     }
 
     #[test]

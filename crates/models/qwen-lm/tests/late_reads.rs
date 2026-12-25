@@ -161,7 +161,7 @@ fn planned_for(
     let mut choices = select_kernels_for_graph(&graph, ExecTarget::Sm120).unwrap();
     resolve_workspaces(&graph, &mut choices, |node, _| Ok(workspace(&graph, node))).unwrap();
     let plan = |arena: ArenaLayout| {
-        let plan = plan_residency_ladder(&graph, &arena, &budget()).unwrap().plans.remove(0);
+        let plan = plan_residency_ladder(&graph, &arena, &budget()).unwrap().primary().unwrap().clone();
         verify_schedule(&graph, &plan).unwrap();
         plan
     };

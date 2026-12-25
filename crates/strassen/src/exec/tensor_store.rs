@@ -553,6 +553,10 @@ impl DeviceTensorStore {
     pub fn resident_tensor_bytes(&self) -> u64 {
         self.resident_tensor_bytes
     }
+    /// What the tensors `ids` take on the device, or will once they are back there.
+    pub(crate) fn bytes_of(&self, ids: &BTreeSet<u64>) -> u64 {
+        ids.iter().filter_map(|id| self.entries.get(id)).map(|entry| entry.byte_len).sum()
+    }
     #[inline]
     pub fn host_ram_tier_bytes(&self) -> u64 {
         self.host_ram_tier_bytes
@@ -2759,8 +2763,9 @@ mod tests {
             },
         )
         .unwrap()
-        .plans
-        .remove(0);
+        .primary()
+        .unwrap()
+        .clone();
 
         let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
         let ref_kv = backend

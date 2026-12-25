@@ -1394,7 +1394,7 @@ mod tests {
             let ladder =
                 compile_plan_ladder_prepared(graph, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20))
                     .expect("AutoencoderKL plans on sm_120");
-            for plan in &ladder.plans {
+            for plan in ladder.plans().unwrap() {
                 bind_cuda_plan(graph, plan).expect("every AutoencoderKL op binds on sm_120");
             }
         };
@@ -1611,7 +1611,7 @@ mod tests {
         let check_sm120 = |g: &strassen::OpGraph, expect: &[usize]| {
             assert_eq!(g.value_desc(g.outputs[0]).unwrap().shape, expect);
             let ladder = compile_plan_ladder_prepared(g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20)).unwrap();
-            for plan in &ladder.plans {
+            for plan in ladder.plans().unwrap() {
                 bind_cuda_plan(g, plan).unwrap();
             }
         };

@@ -148,8 +148,9 @@ fn planned(layer: Layer, rows: usize, copies: bool) -> (OpGraph, CompiledPlan) {
     };
     let plan = compile_plan_ladder_prepared(&graph, ExecTarget::Sm120, &budget, |_, _| Ok(0))
         .unwrap()
-        .plans
-        .remove(0);
+        .primary()
+        .unwrap()
+        .clone();
     verify_schedule(&graph, &plan).unwrap();
     (graph, plan)
 }

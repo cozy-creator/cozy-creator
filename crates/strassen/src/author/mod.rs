@@ -492,8 +492,9 @@ mod tests {
         let plan = |g: &crate::exec::OpGraph| {
             compile_plan_ladder(g, crate::exec::ExecTarget::CpuRef, &budget)
                 .unwrap()
-                .plans
-                .remove(0)
+                .primary()
+                .unwrap()
+                .clone()
         };
         let (a, b) = (plan(&one), plan(&two));
         assert!(matches!(

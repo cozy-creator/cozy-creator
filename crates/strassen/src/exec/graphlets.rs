@@ -647,8 +647,9 @@ mod tests {
         let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &b).unwrap();
 
         let partial = ladder
-            .plans
-            .iter()
+            .plans()
+            .unwrap()
+            .into_iter()
             .find(|p| p.streamed_blocks == [2, 3, 4] && p.ring_slots == 2)
             .unwrap();
         assert!(matches!(
@@ -674,8 +675,9 @@ mod tests {
         assert_eq!(flags, [true, true, false, true]);
 
         let full = ladder
-            .plans
-            .iter()
+            .plans()
+            .unwrap()
+            .into_iter()
             .find(|p| p.streamed_blocks.len() == 5 && p.ring_slots == 2)
             .unwrap();
         assert!(matches!(
@@ -780,8 +782,9 @@ mod tests {
         };
         let plan_a = compile_plan_ladder(&g, ExecTarget::CpuRef, &b)
             .unwrap()
-            .plans
-            .remove(0);
+            .primary()
+            .unwrap()
+            .clone();
         let mut plan_b = plan_a.clone();
         // Shift a live activation slice offset while keeping fingerprint and base VAs identical.
         let out_val = g.outputs[0];
