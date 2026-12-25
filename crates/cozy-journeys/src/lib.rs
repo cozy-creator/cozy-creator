@@ -14,6 +14,19 @@ pub mod media;
 pub mod mutations;
 pub mod report;
 
+/// The tools the journeys use. One that leaves the catalog no longer compiles here.
+pub mod tools {
+    use cozy_model_catalog::targets;
+
+    pub const IMAGE: &str = targets::flux_3_klein::IMAGE;
+    pub const EDIT: &str = targets::qwen_image_2::IMAGE;
+    pub const UPSCALE: &str = targets::seedvr2::UPSCALE_IMAGE;
+    pub const VIDEO: &str = targets::minimax_h3::GENERATE;
+    pub const ASK: &str = targets::qwen4::ASK;
+    pub const CHAT: &str = targets::qwen3_5::ASK;
+    pub const CAPTION: &str = targets::qwen4::CAPTION;
+}
+
 use std::{path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -55,7 +68,7 @@ pub enum Command {
     BenchRecord(BenchRecordArgs),
     /// Judge candidate warm latencies against a historical benchmark ledger (default 10% ceiling, `xs-279`).
     BenchJudge(BenchJudgeArgs),
-    /// Run the deterministic 17-row regression mutation gate (`M01`–`M17`, `xs-278`).
+    /// Run the deterministic regression mutation gate (`xs-278`).
     VerifyMutations(VerifyMutationsArgs),
     /// Qualify chat with a shipped LLM: questions, long conversations, streaming and history (`cr-445`).
     Chat(ChatArgs),
@@ -101,38 +114,27 @@ pub struct Cli {
     #[arg(long)]
     pub keep_on_failure: bool,
 
-    /// Require real CUDA graph parity verification telemetry on GPU journeys (J3/J5); fails closed
-    /// if the build or machine does not emit graph-parity verification telemetry.
-    #[arg(long)]
-    pub verify_graph: bool,
-
-    /// Enable strict live `StepVerifier` qualification mode (`--verify-plan`) on GPU journeys
-    /// (J3/J5); passes `--verify-plan` to `cozy render` and fails closed whenever any run reports
-    /// `plan_verification_mismatches > 0` or omits plan-verification telemetry.
-    #[arg(long = "verify-plan")]
-    pub verify_plan: bool,
-
-    /// Image generation tool for J3/J4/J6a (default: `flux.3-klein/image`).
-    #[arg(long, default_value = "flux.3-klein/image")]
+    /// Image generation tool for J3/J4/J6a.
+    #[arg(long, default_value = tools::IMAGE)]
     pub image_tool: String,
 
-    /// Image editing tool for J3 (default: `qwen-image-2/image`).
-    #[arg(long, default_value = "qwen-image-2/image")]
+    /// Image editing tool for J3.
+    #[arg(long, default_value = tools::EDIT)]
     pub edit_tool: String,
 
-    /// Upscale tool for J3 (default: `seedvr2/upscale_image`).
-    #[arg(long, default_value = "seedvr2/upscale_image")]
+    /// Upscale tool for J3.
+    #[arg(long, default_value = tools::UPSCALE)]
     pub upscale_tool: String,
 
-    /// Video generation tool for J5/J6b (default: `ltx-2.5/generate`).
-    #[arg(long, default_value = "ltx-2.5/generate")]
+    /// Video generation tool for J5/J6b.
+    #[arg(long, default_value = tools::VIDEO)]
     pub video_tool: String,
 
     /// GPU memory limit for J6a never-OOM streaming check (default: `6GiB`).
     #[arg(long, default_value = "6GiB")]
     pub gpu_limit: String,
 
-    /// Maximum allowed latency (ms) for J6b interactive preemption burst while background video denoises.
+    /// How long each of J6b's chats may take (ms) while the video in the background is made.
     #[arg(long, default_value_t = 30_000)]
     pub interactive_sla_ms: u64,
 
@@ -208,8 +210,6 @@ pub async fn cli_main() -> ExitCode {
         keep_on_failure: cli.keep_on_failure,
         machine: cli.on,
         artifacts_dir: artifacts_dir.clone(),
-        verify_graph: cli.verify_graph,
-        verify_plan: cli.verify_plan,
         image_tool: cli.image_tool,
         edit_tool: cli.edit_tool,
         upscale_tool: cli.upscale_tool,

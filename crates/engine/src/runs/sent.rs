@@ -241,7 +241,6 @@ fn spec_of(mut spec: v1::RunSpec, by_owner: bool) -> Result<(crate::runs::Spec, 
         models,
         attention_kernel: spec.attention_kernel,
         attention_capture: spec.attention_capture,
-        verify_plan: spec.verify_plan,
         project_scope: spec.project_scope,
         gpus: spec.gpus,
         lane: spec.lane,
@@ -340,7 +339,8 @@ pub(crate) fn open_private(runs: &Arc<Runs>, project: &v1::LocalPrivateStorage, 
         return Ok(());
     }
     let resumed = crate::private_io::within(Some(project.clone()), || {
-        engine.reconcile()?;
+        // What is left may be another project's, whose disk is full. Dispatch tries it again.
+        if let Err(error) = engine.reconcile() { tracing::warn!("how a run ended couldn't be written: {}", crate::private_io::kind(&error)); }
         if let Some(pool) = runs.service.pool() {
             let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(engine, crate::sealed_vault::current_scope().as_deref());
         }
@@ -360,7 +360,7 @@ pub(crate) fn resume_scope(runs: &Arc<Runs>, project: Option<&str>) -> std::io::
     let mut failed = None;
     for (run, actor, kept) in runs.service.engine.interrupted_for(project)? {
         if let Err(error) = resume_one(runs, &run, &actor, &kept) {
-            runs.service.engine.end_observation(&run);
+            runs.service.engine.leave(&run);
             crate::journal::missed(&mut failed, &run, &error);
         }
     }
@@ -564,6 +564,33 @@ mod tests {
         writer.execute_batch("ROLLBACK").unwrap();
         open_private(&runs, &one, &token, "actor").unwrap();
         assert_eq!(state(&ids[0]), State::Failed);
+    }
+
+    /// cl-1650: a run of one project can't be ended, as its disk is full. Another project opens all the same, and its interrupted run is
+    /// taken up.
+    #[test]
+    fn a_project_opens_though_anothers_run_cannot_be_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let [one, other] = ["one", "other"].map(|name| project(dir.path(), name));
+        let token = "a".repeat(64);
+        let (runs, _pool) = test_runs_and_pool(dir.path());
+        let runs = Arc::new(runs);
+        let engine = &runs.service.engine;
+        open_private(&runs, &one, &token, "actor").unwrap();
+        let ends = accept(&runs, "ends", "", Some(&one));
+        let records = crate::private_io::records(&one).unwrap();
+        records.full(true);
+        let ended = Outcome::Failed(crate::journal::Failure::machine("failed", "x".repeat(60_000)));
+        assert!(crate::journal::unwritten(&engine.end_preparation(&ends, ended).unwrap_err()));
+        crate::private_io::register(&other, &token, "actor").unwrap();
+        let interrupted = accept(&runs, "interrupted", "", Some(&other));
+        engine.leave(&interrupted);
+        open_private(&runs, &other, &token, "actor").unwrap();
+        // Taken up, it ends: nothing it was sent with says what to run.
+        assert_eq!(engine.get(&interrupted).unwrap().state, State::Failed);
+        records.full(false);
+        engine.reconcile().unwrap();
+        assert_eq!(engine.get(&ends).unwrap().state, State::Failed);
     }
 
     /// A project's folder doesn't answer, and a request reads an ended run there. Status answers meanwhile, with the project's unfinished

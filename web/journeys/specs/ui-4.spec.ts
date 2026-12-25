@@ -3,7 +3,7 @@ import { randomInt } from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
 import {
-  createScratchProject, GPU_MACHINE, PageHealthGuard, resolveEvidenceDir, runCozy, StepScreenshots, VIDEO_TOOL,
+  ASK_TOOL, createScratchProject, GPU_MACHINE, PageHealthGuard, resolveEvidenceDir, runCozy, StepScreenshots, VIDEO_TOOL,
 } from "../harness"
 import {
   assertBrowserKeyframesValid, assertComposedCutTake, assertGeneratedTakeAndRunMatch, assertMediaInspection,
@@ -24,7 +24,6 @@ const SHOT_ANCHOR_GROUPS: string[][] = [
 ]
 
 const CUT_FPS = 24
-const CUT_OUT_FRAMES = 36
 
 function resolveSeed(): number {
   const raw = process.env.COZY_JOURNEY_SEED?.trim()
@@ -72,7 +71,7 @@ test("@gpu UI-4: Video Content, VLM Visual Judge (+ Neg Control), Audio, Motion 
     const shotSheet = copyArtifactIfPresent(shotInspect.sheet, path.join(evidenceDir, "shot_contact_sheet.png"))
     const shotWave = copyArtifactIfPresent(shotInspect.audio?.waveform, path.join(evidenceDir, "shot_audio_waveform.png"))
 
-    runCozy(["apply", "-f", "-"], proj.projectDir, `cut:\n  kind: edit\n  cozy/edit:\n    fps: ${CUT_FPS}\n    timeline:\n      tracks:\n        - clips:\n            - clip: "<shot.1>"\n              in: 0\n              out: ${CUT_OUT_FRAMES}\n`)
+    runCozy(["apply", "-f", "-"], proj.projectDir, `cut:\n  kind: edit\n  cozy/edit:\n    fps: ${CUT_FPS}\n    timeline:\n      tracks:\n        - clips:\n            - clip: "<shot.1>"\n`)
 
     // 3. Open `shot` in Focus, verify CSP header + exact take sha256 in <video>.src + smooth playback + start/mid/end keyframes.
     const shotResponse = await page.goto(`${proj.url}/nodes/shot`)
@@ -93,7 +92,7 @@ test("@gpu UI-4: Video Content, VLM Visual Judge (+ Neg Control), Audio, Motion 
     })
     for (const kf of shotFrames.keyframes) await testInfo.attach(`shot_keyframe_${kf.label}`, { path: kf.pngPath, contentType: "image/png" })
 
-    // 4. Open `cut` in VideoEditor, scrub `.tl-scrub`, render `cozy/edit` cut, verify composed MP4 + live playback motion.
+    // 4. Open `cut` in VideoEditor, scrub to its middle, split there and delete the rest. The editor joins the cut by itself: verify the composed MP4 + live playback motion.
     await page.goto(`${proj.url}/nodes/cut`)
     await expect(focusView).toBeVisible({ timeout: 25_000 })
     const scrub = focusView.locator("input.tl-scrub")
@@ -102,28 +101,25 @@ test("@gpu UI-4: Video Content, VLM Visual Judge (+ Neg Control), Audio, Motion 
     if (!scrubBox) throw new Error("Missing .tl-scrub bounding box")
     await page.mouse.click(scrubBox.x + scrubBox.width * 0.5, scrubBox.y + scrubBox.height / 2)
     await expect.poll(async () => Number(await scrub.inputValue()), { timeout: 10_000 }).toBeGreaterThan(0)
+    const cutFramesKept = Number(await scrub.inputValue())
     await shots.snap(page, "timeline_scrubbed")
 
-    const renderBtn = focusView.locator('button.run[aria-label="Render"]')
-    if (await renderBtn.isVisible().catch(() => false)) {
-      await renderBtn.click()
-      await expect(focusView.locator('.takes .take[data-take="1"]')).toBeVisible({ timeout: 120_000 })
-    } else {
-      assertRenderNdjsonClean(runCozy(["render", "cut", "--json"], proj.projectDir), "cut")
-      await page.reload()
-      await expect(focusView).toBeVisible({ timeout: 25_000 })
+    await focusView.getByRole("button", { name: "Split at playhead" }).click()
+    await focusView.getByRole("button", { name: "Delete clip" }).click()
+    const joined = () => {
+      const got = JSON.parse(runCozy(["get", "cut", "--takes", "--full", "--json"], proj.projectDir)) as NodesGetResponse
+      return got.nodes.cut?.takes?.find((take) => take.state === "done" && take.clips?.length === 1 && take.clips[0].out === cutFramesKept)
     }
-
-    const cutGet = JSON.parse(runCozy(["get", "cut", "--takes", "--full", "--json"], proj.projectDir)) as NodesGetResponse
+    await expect.poll(() => Boolean(joined()), { timeout: 120_000 }).toBe(true)
+    const cutTake = joined()
     const cutProv = assertComposedCutTake({
-      cutTake: cutGet.nodes.cut?.takes?.find((t) => t.number === 1),
-      shotTakeId: shotProv.takeId, shotSha256: shotProv.sha256, expectedOutFrames: CUT_OUT_FRAMES,
+      cutTake, shotTakeId: shotProv.takeId, shotSha256: shotProv.sha256, expectedOutFrames: cutFramesKept,
     })
-    const cutInspect = JSON.parse(runCozy(["inspect", "cut.1", "--frames", "6", "--audio", "--motion", "--json"], proj.projectDir)) as InspectReport
-    const expectedCutS = CUT_OUT_FRAMES / CUT_FPS
+    const cutInspect = JSON.parse(runCozy(["inspect", `cut.${cutTake?.number}`, "--frames", "6", "--audio", "--motion", "--json"], proj.projectDir)) as InspectReport
+    const expectedCutS = cutFramesKept / CUT_FPS
     assertMediaInspection(cutInspect, {
-      label: "cut.1", expectedTakeId: cutProv.takeId, expectedSha256: cutProv.sha256,
-      minFrames: CUT_OUT_FRAMES - 3, expectedFrames: { target: CUT_OUT_FRAMES, tolerance: 3 },
+      label: "cut", expectedTakeId: cutProv.takeId, expectedSha256: cutProv.sha256,
+      minFrames: cutFramesKept - 3, expectedFrames: { target: cutFramesKept, tolerance: 3 },
       minDurationS: expectedCutS - 0.25, maxDurationS: expectedCutS + 0.25, requireAudio: shotPlan.expectAudio,
     })
     const cutSheet = copyArtifactIfPresent(cutInspect.sheet, path.join(evidenceDir, "cut_contact_sheet.png"))
@@ -150,9 +146,9 @@ test("@gpu UI-4: Video Content, VLM Visual Judge (+ Neg Control), Audio, Motion 
     //    (wrong-subject prompt on shot.1 AND wrong-subject synthetic checkerboard PNG on SHOT_PROMPT MUST FAIL).
     const shotJudgeImages = [...(shotSheet ? [shotSheet] : []), ...shotFrames.keyframes.map((kf) => kf.pngPath)]
     const cutJudgeImages = [...(cutSheet ? [cutSheet] : []), ...cutFrames.keyframes.map((kf) => kf.pngPath)]
-    const vlmVisualJudge = await runVlmVisualJudge({
-      evidenceDir, targetPrompt: SHOT_PROMPT,
-      shotImagePaths: shotJudgeImages, cutImagePaths: cutJudgeImages, config: { seed },
+    const vlmVisualJudge = runVlmVisualJudge({
+      evidenceDir, targetPrompt: SHOT_PROMPT, shotImagePaths: shotJudgeImages, cutImagePaths: cutJudgeImages, seed,
+      ask: (inputs) => runCozy(["run", ASK_TOOL, "--input", inputs, "--on", GPU_MACHINE, "--json"], proj.projectDir),
     })
     await testInfo.attach("vlm_negative_control", { path: vlmVisualJudge.negative_control.negative_image_path, contentType: "image/png" })
 
@@ -171,7 +167,7 @@ test("@gpu UI-4: Video Content, VLM Visual Judge (+ Neg Control), Audio, Motion 
       vlmVisualJudge,
       run: { id: shotRun.id, number: shotRun.number, target: shotRun.target, machine: shotRun.machine ?? null, execution_ms: shotRun.execution_ms ?? null, memoized: shotRun.memo?.memoized ?? false, warnings: shotRun.warnings ?? [], adjustments: shotRun.adjustments ?? [] },
       shot: { takeId: shotProv.takeId, sha256: shotProv.sha256, playback: shotPlayback, inspect: { frames: shotInspect.frames, duration_s: shotInspect.duration_s, motion: shotInspect.motion, audio: shotInspect.audio ? { ...shotInspect.audio, waveform: shotWave } : null, sheet: shotSheet }, keyframes: shotFrames.keyframes, deltas: shotFrames.deltas },
-      cut: { takeId: cutProv.takeId, sha256: cutProv.sha256, expectedOutFrames: CUT_OUT_FRAMES, inspect: { frames: cutInspect.frames, duration_s: cutInspect.duration_s, motion: cutInspect.motion, audio: cutInspect.audio ? { ...cutInspect.audio, waveform: cutWave } : null, sheet: cutSheet }, keyframes: cutFrames.keyframes, deltas: cutFrames.deltas },
+      cut: { takeId: cutProv.takeId, sha256: cutProv.sha256, expectedOutFrames: cutFramesKept, inspect: { frames: cutInspect.frames, duration_s: cutInspect.duration_s, motion: cutInspect.motion, audio: cutInspect.audio ? { ...cutInspect.audio, waveform: cutWave } : null, sheet: cutSheet }, keyframes: cutFrames.keyframes, deltas: cutFrames.deltas },
       cspObserved,
     }
     fs.writeFileSync(receiptPath, JSON.stringify(receipt, null, 2) + "\n")

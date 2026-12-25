@@ -1732,6 +1732,10 @@ others?: Array<ClientRun>,
  */
 kept_alive_ms?: number | null,
 /**
+ * Encrypted projects locked there: what they hold isn't counted anywhere here.
+ */
+locked_projects?: number,
+/**
  * Shared status protocol version ([`NODE_PROTOCOL_VERSION`]); 0 from older nodes.
  */
 protocol_version?: number, worker_id: string,
@@ -2187,9 +2191,14 @@ ssh_key?: string | null,
 image?: string | null, };
 
 /**
- * A render waiting because its machines have no GPU and nothing measured says its function runs without one (cl-1279).
+ * A render waiting for a machine that can run it: its machines have no GPU, and nothing measured says its function runs without one
+ * (cl-1279), too few GPUs, or too little memory for an encrypted project's files (cl-1585).
  */
-export type NoGpu = {
+export type NoMachine = {
+/**
+ * What they lack: `a GPU`.
+ */
+needs: string,
 /**
  * Why, once: `This computer has no GPU, and nothing measured says this runs without one: render it on a new rental.`
  */
@@ -2810,9 +2819,9 @@ export type Queued = { name: string, running: boolean, run?: number | null,
  */
 no_room?: NoRoom | null,
 /**
- * Its machines have no GPU, and nothing measured says it runs without one (cl-1279): it waits, nothing of it sent or downloaded.
+ * None of its machines can run it for another reason: it waits, nothing of it sent or downloaded.
  */
-no_gpu?: NoGpu | null, };
+no_machine?: NoMachine | null, };
 
 /**
  * One thing an ask queued, and the names ahead of it.
@@ -3466,11 +3475,7 @@ rewriter?: string | null,
 /**
  * Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
-no_enhance?: boolean,
-/**
- * Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
- */
-verify_plan?: boolean, };
+no_enhance?: boolean, };
 
 /**
  * Where a run is: queued, in progress, or completed, failed or canceled.
@@ -3539,11 +3544,7 @@ rewriter?: string | null,
 /**
  * Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
-no_enhance?: boolean,
-/**
- * Strict live StepVerifier qualification mode (`--verify-plan`, fails on any plan drift).
- */
-verify_plan?: boolean, };
+no_enhance?: boolean, };
 
 /**
  * A line a render said, once however often it came: of the assets `names` (a warning's are those whose runs gave it), or of the
@@ -3801,6 +3802,10 @@ contract?: string | null,
  * The named function's request schema (`--describe --json`), with the release and why when it is a published one.
  */
 request?: JsonValue | null,
+/**
+ * Whether a run of the named function has its prompt rewritten first, unless Settings or the run say otherwise.
+ */
+rewrites?: boolean,
 /**
  * Commands to run next.
  */

@@ -211,7 +211,6 @@ fn run_machine(
         logs,
         gpu_samples,
         dev,
-        cuda_graph_replay_audit,
         vault_enabled,
         vault_quota_bytes,
         encrypt_objects,
@@ -453,7 +452,6 @@ fn run_machine(
             "host": {"mode": mode.name()},
             "gpu_samples": gpu_samples,
             "dev": dev,
-            "cuda_graph_replay_audit": cuda_graph_replay_audit,
             "broken": broken.as_ref().map(|broken| format!("broken: {}", broken.message)),
             "zero_trace": zero_trace,
             "ephemeral_root": zero_trace.then(|| service.engine.run_data_root().to_path_buf()),
@@ -549,26 +547,9 @@ fn run_machine(
         let check_ins = crate::machine::hub::Hub::for_check_ins(&hub)?;
         let leased = state.clone();
         let check_in_lifecycle = lifecycle.clone();
-        let mut vault_changes = keys.subscribe();
-        let keys_for_prune = keys.clone();
-        let vault_for_prune = service.engine.sealed_vault().cloned();
-        runtime.spawn(async move {
-            while vault_changes.changed().await.is_ok() {
-                if let Some(vault) = &vault_for_prune {
-                    let allowed: std::collections::HashSet<String> = keys_for_prune
-                        .admitted()
-                        .into_iter()
-                        .map(|vk| {
-                            crate::runs::actor_id(crate::api::auth::VerifiedActor {
-                                public_key: vk.actor_bytes(),
-                                owner: false, owns_machine: false,
-                            })
-                        })
-                        .collect();
-                    vault.prune_revoked_actors(&allowed);
-                }
-            }
-        });
+        if let Some(vault) = service.engine.sealed_vault() {
+            runtime.spawn(crate::sealed_vault::let_go_with_keys(vault.clone(), keys.clone()));
+        }
         std::thread::Builder::new().name("rental-check-ins".into()).spawn(move || {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(own) => own.block_on(crate::machine::lifecycle::keep_authority(
@@ -707,6 +688,14 @@ pub(crate) fn wire_runs(
         move |record| {
             if let Some(runs) = runs.upgrade() {
                 runs.settled(record);
+            }
+        }
+    }));
+    service.engine.on_erased(Box::new({
+        let runs = Arc::downgrade(&runs);
+        move |project, left| {
+            if let Some(runs) = runs.upgrade() {
+                runs.erased(project, left);
             }
         }
     }));

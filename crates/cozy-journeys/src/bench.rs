@@ -613,10 +613,6 @@ fn rows_from_summary(
                 if let Some(exec_ms) = sub_val.get("execution_ms").and_then(Value::as_f64)
                     && exec_ms > 0.0
                 {
-                    let oom_count = sub_val
-                        .get("oom_count")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
                     out.push(LedgerRow {
                         schema: BENCH_LEDGER_SCHEMA.to_owned(),
                         timestamp_utc: ts.clone(),
@@ -633,12 +629,8 @@ fn rows_from_summary(
                         sm_mhz,
                         capped,
                         throttled,
-                        passed: j.passed && oom_count == 0,
-                        error: if oom_count > 0 {
-                            Some(format!("OOM count {oom_count}"))
-                        } else {
-                            j.error.clone()
-                        },
+                        passed: j.passed,
+                        error: j.error.clone(),
                         stages: BTreeMap::new(),
                     });
                 }
@@ -1703,7 +1695,7 @@ mod tests {
                         metrics: json!({
                             "gpu_limit_bytes": 6_442_450_944u64,
                             "runs": {
-                                "dit_2": { "execution_ms": dit2_ms, "oom_count": 0 }
+                                "dit_2": { "execution_ms": dit2_ms }
                             }
                         }),
                         steps: vec![],

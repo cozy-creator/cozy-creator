@@ -305,79 +305,26 @@ pub(crate) struct ChatExecution {
     pub(crate) effective_priority: Option<::api::machine::RequestPriority>,
 }
 
-#[derive(Default)]
-struct RunningAttempts {
-    priorities: std::collections::HashMap<(String, String), ::api::machine::RequestPriority>,
-}
-
-impl RunningAttempts {
-    fn observe(&mut self, id: &RunId, machine: &str, queue: &[::api::machine::Queued]) {
-        for entry in queue {
-            if entry.own && entry.running && crate::store::calcifer_id(&entry.run) == id.as_str() {
-                self.priorities.insert((machine.to_owned(), entry.run.clone()), entry.priority);
-            }
+impl ChatExecution {
+    /// Of a run on `machine` that ended with `outcome`; empty unless it ran there and succeeded.
+    pub(crate) fn of(machine: String, outcome: &::api::machine::Outcome) -> Self {
+        if outcome.status != "succeeded" || outcome.memoized {
+            return Self::default();
         }
-    }
-
-    fn observe_machines(&mut self, api: &Api, id: &RunId) {
-        let seen = crate::machines::lock(&api.machines.seen);
-        for (name, state) in seen.iter() {
-            if let Some(queue) = state.frame.as_ref().and_then(|f| f.queue.as_deref()) {
-                self.observe(id, name, queue);
-            }
-        }
-    }
-
-    fn settled(
-        &self,
-        machine: Option<&str>,
-        sent_id: &str,
-        outcome: Option<&::api::machine::Outcome>,
-    ) -> ChatExecution {
-        let Some(machine) = machine.filter(|s| !s.trim().is_empty()) else {
-            return ChatExecution::default();
-        };
-        if !outcome.is_some_and(|o| o.status == "succeeded" && !o.memoized) {
-            return ChatExecution::default();
-        }
-        let key = (machine.to_owned(), sent_id.to_owned());
-        ChatExecution {
-            executed_machine: Some(machine.to_owned()),
-            effective_priority: self.priorities.get(&key).copied(),
-        }
+        Self { executed_machine: Some(machine), effective_priority: outcome.priority }
     }
 }
 
-/// Watch the existing Engine status stream alongside this response. Completed
-/// roots leave the status queue, so retain the observation until the winning
-/// attempt and actual machine are known from the settled run journal.
 pub(crate) async fn complete_chat_with_execution(
     backend: &VlmBackend,
     req: ChatRequest,
 ) -> Result<(String, ChatExecution), Error> {
     let VlmBackend::CalciferRun { api, .. } = backend;
-    let mut changed = api.calcifer.machines_changed();
     let asked = ask(backend, req).await?;
-    let id = asked.guard.id.clone();
-    let mut seen = RunningAttempts::default();
-    seen.observe_machines(api, &id);
-    let mut answer = std::pin::pin!(asked.answer());
-    let out = loop {
-        tokio::select! {
-            answer = &mut answer => break answer?,
-            Ok(()) = changed.changed() => seen.observe_machines(api, &id),
-        }
-    };
-    let execution = api.calcifer.run_store(id.as_str())
-        .and_then(|store| store.run(id.as_str()))
-        .ok()
-        .flatten()
-        .map(|row| {
-            let machine = row.machine.as_deref().map(|name| api.calcifer.machine_name_now(name));
-            seen.settled(machine.as_deref(), row.sent_id().as_str(), row.outcome.as_ref())
-        })
-        .unwrap_or_default();
-    Ok((out, execution))
+    let (project, id) = (asked.run.project_id.clone(), asked.guard.id.clone());
+    let out = asked.answer().await?;
+    let execution = crate::api::find_scoped(api, project.as_deref(), id.as_str()).await.ok().and_then(|row| Some(ChatExecution::of(api.calcifer.machine_name_now(row.machine.as_deref()?), row.outcome.as_ref()?)));
+    Ok((out, execution.unwrap_or_default()))
 }
 
 fn is_canceled(cancel: Option<&watch::Receiver<bool>>) -> bool {
@@ -429,6 +376,7 @@ struct Asked {
 impl Asked {
     /// Awaits terminal completion and returns the settled run's JSON result document.
     async fn result_value(mut self) -> Result<Value, Error> {
+        let project = self.run.project_id.clone();
         while !is_terminal_status(self.run.status) {
             let received = tokio::select! {
                 received = self.tail.recv() => received,
@@ -444,9 +392,7 @@ impl Asked {
                 )) if id == self.guard.id => self.run = run,
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if let Some(run) = self.record() {
-                        self.run = run;
-                    }
+                    self.run = crate::api::as_it_stands(&self.guard.api, project.as_deref(), &self.guard.id).await?;
                 }
                 Err(broadcast::error::RecvError::Closed) => return Err(stopping()),
             }
@@ -478,15 +424,6 @@ impl Asked {
     async fn answer(self) -> Result<String, Error> {
         let done = self.complete().await?;
         Ok(strip_think_blocks(&done.raw_text).trim().to_owned())
-    }
-
-    fn record(&self) -> Option<Run> {
-        let (calcifer, id) = (&self.guard.api.calcifer, self.guard.id.as_str());
-        let row = calcifer
-            .run_store(id)
-            .and_then(|store| store.run(id))
-            .ok()??;
-        calcifer.record(&row).ok()
     }
 }
 
@@ -1024,52 +961,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn observed_route_uses_only_completed_machine_and_matching_running_attempt() {
-        use ::api::machine::{Outcome, Queued, RequestPriority};
+    fn a_route_says_where_and_at_which_priority_its_chat_ran() {
+        use ::api::machine::{Outcome, RequestPriority};
 
-        let mut attempts = RunningAttempts::default();
-        let id = RunId::mint([42; 12]);
-        let mut root = Queued {
-            own: true,
-            run: id.to_string(),
-            priority: RequestPriority::Interactive,
-            ..Default::default()
-        };
-        let success = Outcome { status: "succeeded".into(), ..Default::default() };
-        let done = |seen: &RunningAttempts| {
-            seen.settled(Some("pod"), id.as_str(), Some(&success))
-        };
-        attempts.observe(&id, "pod", &[root.clone()]);
-        assert_eq!(done(&attempts).effective_priority, None, "only queued");
-        root.running = true;
-        attempts.observe(&id, "elsewhere", &[root.clone()]);
-        root.own = false;
-        attempts.observe(&id, "pod", &[root.clone()]);
-        root.own = true;
-        root.run = RunId::mint([1; 12]).to_string();
-        attempts.observe(&id, "pod", &[root.clone()]);
-        let missing = serde_json::to_value(done(&attempts)).unwrap();
-        assert_eq!(missing, json!({"executed_machine": "pod"}));
-
-        root.run = id.to_string();
-        attempts.observe(&id, "pod", &[root.clone()]);
-        assert_eq!(
-            serde_json::to_value(done(&attempts)).unwrap(),
-            json!({"executed_machine": "pod", "effective_priority": "interactive"})
-        );
-        root.run = format!("{id}~2");
-        assert_eq!(attempts.settled(Some("pod"), &root.run, Some(&success)).effective_priority, None);
-        root.priority = RequestPriority::Background;
-        attempts.observe(&id, "pod", &[root.clone()]);
-        let retry = attempts.settled(Some("pod"), &root.run, Some(&success));
-        assert_eq!(retry.effective_priority, Some(RequestPriority::Background));
-
-        let memo = Outcome { memoized: true, ..success.clone() };
-        for outcome in [Some(&memo), None] {
-            let unseen = attempts.settled(Some("pod"), id.as_str(), outcome);
-            assert_eq!(serde_json::to_value(unseen).unwrap(), json!({}));
-        }
-        assert_eq!(attempts.settled(None, id.as_str(), Some(&success)), ChatExecution::default());
+        let said = |outcome: Outcome| serde_json::to_value(ChatExecution::of("pod".into(), &outcome)).unwrap();
+        let ran = Outcome { status: "succeeded".into(), priority: Some(RequestPriority::Interactive), ..Default::default() };
+        assert_eq!(said(ran.clone()), json!({"executed_machine": "pod", "effective_priority": "interactive"}));
+        assert_eq!(said(Outcome { priority: None, ..ran.clone() }), json!({"executed_machine": "pod"}));
+        assert_eq!(said(Outcome { memoized: true, ..ran.clone() }), json!({}));
+        assert_eq!(said(Outcome { status: "failed".into(), ..ran }), json!({}));
     }
 
     #[test]

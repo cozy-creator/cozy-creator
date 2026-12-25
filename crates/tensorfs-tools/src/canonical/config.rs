@@ -13,7 +13,7 @@ pub(crate) fn synthesize_config_for_arch(
     comp: &Component,
     effective_cfg: &Config,
 ) -> Result<Config> {
-    match arch {
+    match detect::without_experts(arch) {
         COZY_ARCH_FLUX3_KLEIN_DIT => Ok(synth_flux3_klein_config(comp)),
         COZY_ARCH_QWEN_IMAGE_2_DIT => Ok(synth_qwen_image_2_config(comp, effective_cfg)),
         COZY_ARCH_MINIMAX_H3_DIT => Ok(synth_minimax_h3_dit_config(comp, false)),
@@ -726,10 +726,10 @@ pub(super) fn synth_h3_vae_encoder_config(comp: &Component) -> Config {
         .or_insert_with(|| json!([1, 2, 2, 1, 1, 1]));
     out.entry("norm_num_groups").or_insert_with(|| json!(32));
     out.entry("norm_eps").or_insert_with(|| json!(1e-6));
-    out.entry("clip_length").or_insert_with(|| json!(4));
+    out.entry("clip_length").or_insert_with(|| json!(17));
     out.entry("token_drop").or_insert_with(|| json!(3));
     out.entry("tile_size").or_insert_with(|| json!(256));
-    out.entry("min_overlap").or_insert_with(|| json!(32));
+    out.entry("min_overlap").or_insert_with(|| json!(64));
     out.entry("tile_batch_size").or_insert_with(|| json!(4));
     out
 }
@@ -742,23 +742,120 @@ pub(super) fn synth_h3_latent_upscaler_config(comp: &Component) -> Config {
         channels = s[0];
         in_channels = s[1];
     }
-    let embed_dim = cfg_u64(&comp.config, &["embed_dim"])
-        .or_else(|| shapes.get("embed.0.weight").filter(|s| s.len() == 2).map(|s| s[0]))
+    let embed_dim = shapes
+        .get("embed.0.weight")
+        .filter(|s| s.len() == 2)
+        .map(|s| s[0])
+        .or_else(|| cfg_u64(&comp.config, &["embed_dim"]))
         .unwrap_or(64);
-    let in_blocks = cfg_u64(&comp.config, &["in_blocks"])
-        .or_else(|| count_indexed(&shapes, "in_blocks."))
+
+    // `in_blocks` and `out_blocks` interleave `ResBlockEmb3D` (`in_layers.*`) and
+    // `TemporalConv3D` (`dwconv.*` / `pwconv.*`) under sequential indices `0..N`, so
+    // `count_indexed` overcounts whenever `temporal_every > 0` (e.g. 18 sequential modules
+    // for 12 ResBlocks + 6 TemporalConvs). Count distinct `ResBlockEmb3D` indices directly
+    // and prefer the physical tensor count over stale `comp.config` so re-migrating a buggy
+    // v2 checkpoint self-heals.
+    let count_res_blocks = |stage: &str| -> Option<u64> {
+        let prefix = format!("{stage}.");
+        let mut conv_indices = BTreeSet::new();
+        let mut norm_indices = BTreeSet::new();
+        for k in shapes.keys() {
+            let Some(rest) = k.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some((idx_s, tail)) = rest.split_once('.') else {
+                continue;
+            };
+            let Ok(idx) = idx_s.parse::<u64>() else {
+                continue;
+            };
+            if tail == "in_layers.2.weight" {
+                conv_indices.insert(idx);
+            } else if tail == "in_layers.0.weight" {
+                norm_indices.insert(idx);
+            }
+        }
+        if !conv_indices.is_empty() {
+            Some(conv_indices.len() as u64)
+        } else if !norm_indices.is_empty() {
+            Some(norm_indices.len() as u64)
+        } else {
+            None
+        }
+    };
+    let in_res_blocks = count_res_blocks("in_blocks");
+    let out_res_blocks = count_res_blocks("out_blocks");
+    let in_blocks = in_res_blocks
+        .or_else(|| cfg_u64(&comp.config, &["in_blocks"]))
         .unwrap_or(12);
-    let out_blocks = cfg_u64(&comp.config, &["out_blocks"])
-        .or_else(|| count_indexed(&shapes, "out_blocks."))
+    let out_blocks = out_res_blocks
+        .or_else(|| cfg_u64(&comp.config, &["out_blocks"]))
         .unwrap_or(12);
-    let temporal_kernel = cfg_u64(&comp.config, &["temporal_kernel"])
-        .or_else(|| {
-            shapes
-                .iter()
-                .find(|(k, s)| k.ends_with(".dwconv.weight") && s.len() == 5)
-                .map(|(_, s)| s[2])
-        })
+
+    let dwconv_indices = |stage: &str| -> Vec<u64> {
+        let prefix = format!("{stage}.");
+        let mut indices = BTreeSet::new();
+        for k in shapes.keys() {
+            let Some(rest) = k.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some((idx_s, tail)) = rest.split_once('.') else {
+                continue;
+            };
+            if tail == "dwconv.weight" {
+                if let Ok(idx) = idx_s.parse::<u64>() {
+                    indices.insert(idx);
+                }
+            }
+        }
+        indices.into_iter().collect()
+    };
+    let in_dw = dwconv_indices("in_blocks");
+    let out_dw = dwconv_indices("out_blocks");
+    let infer_temporal_every = |dw: &[u64]| -> Option<u64> {
+        (dw.len() >= 2)
+            .then(|| dw[1].checked_sub(dw[0] + 1))
+            .flatten()
+            .filter(|&stride| stride > 0)
+    };
+    let temporal_every = if let Some(stride) =
+        infer_temporal_every(&in_dw).or_else(|| infer_temporal_every(&out_dw))
+    {
+        stride
+    } else if in_dw.is_empty() && out_dw.is_empty() {
+        if in_res_blocks.is_some() || out_res_blocks.is_some() {
+            0
+        } else {
+            cfg_u64(&comp.config, &["temporal_every"]).unwrap_or(2)
+        }
+    } else {
+        let min_stride = [
+            (in_dw.len() == 1).then_some(in_res_blocks).flatten(),
+            (out_dw.len() == 1).then_some(out_res_blocks).flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        match min_stride {
+            Some(n) => {
+                let floor = n.max(1);
+                cfg_u64(&comp.config, &["temporal_every"])
+                    .filter(|&v| v >= floor)
+                    .unwrap_or(floor)
+            }
+            None => cfg_u64(&comp.config, &["temporal_every"])
+                .filter(|&v| v > 0)
+                .unwrap_or(2),
+        }
+    };
+
+    let temporal_kernel = shapes
+        .iter()
+        .find(|(k, s)| k.ends_with(".dwconv.weight") && matches!(s.len(), 3 | 5) && s[2] > 0)
+        .map(|(_, s)| s[2])
+        .or_else(|| cfg_u64(&comp.config, &["temporal_kernel"]))
         .unwrap_or(5);
+
     let mut out = comp.config.clone();
     out.insert("in_channels".into(), json!(in_channels));
     out.insert("channels".into(), json!(channels));
@@ -773,10 +870,7 @@ pub(super) fn synth_h3_latent_upscaler_config(comp: &Component) -> Config {
         "norm_eps".into(),
         json!(cfg_f64(&comp.config, &["norm_eps"]).unwrap_or(1e-5)),
     );
-    out.insert(
-        "temporal_every".into(),
-        json!(cfg_u64(&comp.config, &["temporal_every"]).unwrap_or(2)),
-    );
+    out.insert("temporal_every".into(), json!(temporal_every));
     out.insert("temporal_kernel".into(), json!(temporal_kernel));
     out
 }
@@ -1412,18 +1506,14 @@ pub(super) fn synth_qwen_lm_config(arch: &str, comp: &Component, raw: &Config) -
         .unwrap_or_else(|| !shapes.contains_key("output.weight"));
     let num_experts = cfg_u64(text_cfg, &["num_experts"]).or_else(|| gguf_u64("expert_count"));
 
-    let model_type = match arch {
+    let without = detect::without_experts(arch);
+    let model_type = match without {
         COZY_ARCH_QWEN4_LM => "qwen4",
-        COZY_ARCH_QWEN3_5_LM => {
-            if num_experts.is_some() {
-                "qwen3_5_moe"
-            } else {
-                "qwen3_5"
-            }
-        }
+        COZY_ARCH_QWEN3_5_LM => "qwen3_5",
         COZY_ARCH_QWEN3_VL_LM => "qwen3_vl",
         _ => "qwen3",
     };
+    let model_type = if without == arch { model_type.to_owned() } else { format!("{model_type}_moe") };
 
     let mut out = Config::new();
     out.insert("cozy_canonical".into(), json!(true));
@@ -1948,7 +2038,10 @@ pub(super) fn synth_lora_config(comp: &Component) -> Config {
     // An adapter of whole changes has no rank.
     if let Some(r) = rank {
         out.insert("r".into(), json!(r));
-        out.insert("lora_alpha".into(), json!(cfg_f64(&comp.config, &["lora_alpha"]).unwrap_or(r as f64)));
+        // Not made up: ranks differ, and a module without an α takes its own rank.
+        if let Some(alpha) = cfg_f64(&comp.config, &["lora_alpha"]) {
+            out.insert("lora_alpha".into(), json!(alpha));
+        }
     }
     out.insert("use_dora".into(), json!(use_dora));
     if !out.contains_key("target_modules") {

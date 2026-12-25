@@ -176,7 +176,8 @@ fn fails_alone(ffmpeg: &Path, ffprobe: &Path, piece: &Piece, canvas: &Canvas) ->
 
 /// `pieces` cut, less each clip that can't be (Paul, 2026-11-04: "why would it ever fail the cut?"): when a cut fails, each clip is tried
 /// alone, and those that fail are left out and the rest cut again. If every clip passes alone, a whole encode takes the fast join's place.
-/// If that fails too it is no clip's doing (a full disk, say), and that is the Err. The cut is None once no clip is left.
+/// If that fails too it is no clip's doing (a full disk, say), and that is the Err. The cut is None once no clip is left. `told` answers
+/// false once nobody waits for the cut any more, which ends it with an Err.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cut_around(
     ffmpeg: &Path,
@@ -186,13 +187,13 @@ pub(crate) fn cut_around(
     canvas: &Canvas,
     name: &str,
     cache: &Path,
-    told: &(dyn Fn(f64) + Send + Sync),
+    told: &(dyn Fn(f64) -> bool + Send + Sync),
 ) -> Result<(Option<(Cutted, PathBuf)>, Vec<LeftOut>), Error> {
     let (mut left, mut fast) = (vec![], true);
     while !pieces.is_empty() {
         let error = match cut(ffmpeg, ffprobe, folder, &pieces, canvas, name, cache, told, fast) {
             Ok(made) => return Ok((Some(made), left)),
-            Err(error) if error.code == TOOL_WONT_START => return Err(error),
+            Err(error) if error.code == TOOL_WONT_START || !told(0.0) => return Err(error),
             Err(error) => error,
         };
         let mut failing = vec![];
@@ -726,7 +727,7 @@ fn cut(
     canvas: &Canvas,
     name: &str,
     cache: &Path,
-    told: &(dyn Fn(f64) + Send + Sync),
+    told: &(dyn Fn(f64) -> bool + Send + Sync),
     fast: bool,
 ) -> Result<(Cutted, PathBuf), Error> {
     let probes = pieces.iter().map(|piece| probe(ffprobe, &piece.path, true)).collect::<Result<Vec<_>, _>>()?;
@@ -791,7 +792,7 @@ fn cut(
                 let _ = writeln!(list, "file '{}'", part.display().to_string().replace('\'', r"'\''"));
             }
             done += end - start;
-            told(share(done));
+            if !told(share(done)) { return Err(failed("The cut was stopped.".into())); }
         }
         let listed = work.path().join("pieces.txt");
         std::fs::write(&listed, list).map_err(io)?;
@@ -1234,8 +1235,8 @@ fn quiet(ffmpeg: &Path) -> Media {
     run
 }
 
-/// One ffmpeg run, `frame` told each frame count it reports.
-fn run_counting(ffmpeg: &mut Media, frame: &dyn Fn(u64)) -> Result<(), Error> {
+/// One ffmpeg run, `frame` told each frame count it reports. It's killed once that answers false.
+fn run_counting(ffmpeg: &mut Media, frame: &dyn Fn(u64) -> bool) -> Result<(), Error> {
     let started = ffmpeg.piped();
     let mut child = started.map_err(|e| failed(format!("ffmpeg didn't start: {e}.")))?;
     let (stdout, stderr) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
@@ -1243,7 +1244,7 @@ fn run_counting(ffmpeg: &mut Media, frame: &dyn Fn(u64)) -> Result<(), Error> {
     let said = std::thread::spawn(move || std::io::read_to_string(stderr).unwrap_or_default());
     for line in std::io::BufRead::lines(std::io::BufReader::new(stdout)).map_while(Result::ok) {
         if let Some(count) = line.strip_prefix("frame=").and_then(|count| count.trim().parse().ok()) {
-            frame(count);
+            if !frame(count) { let _ = child.kill(); }
         }
     }
     let status = child.wait().map_err(|e| failed(format!("ffmpeg failed: {e}.")))?;

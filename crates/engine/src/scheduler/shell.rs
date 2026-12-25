@@ -4784,7 +4784,6 @@ mod tests {
                 host_ram_credit_bytes: None,
                 nccl_bootstrap: None,
                 store_leases: vec![],
-                verify_plan: false,
                 resume_checkpoint: false,
             },
             slab_lease: None,

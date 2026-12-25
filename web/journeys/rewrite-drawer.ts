@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { expect, type Page, test } from "@playwright/test"
-import { createScratchProject, PageHealthGuard, runCozy, type ScratchProjectHandle, StepScreenshots } from "./harness"
+import { createScratchProject, PageHealthGuard, runCozy, type ScratchProjectHandle, StepScreenshots, VIDEO_EDIT_TOOL, VIDEO_TOOL } from "./harness"
+import { buildVideoShotYaml } from "./video-verify"
 
 const OUTDATED = "Something the last rewrite was written from has changed. A render asks for a new one."
 const WAITS = "This mentions a box that isn't made yet. Your prompt is rewritten once it is."
@@ -51,8 +52,8 @@ test("a rewrite is only read, and one box can skip it", async ({ page }, info) =
   const shots = new StepScreenshots("rewrite-drawer", info)
   const scratch = createScratchProject("rewrite")
   try {
-    runCozy(["apply", "-f", "-"], scratch.projectDir, 'shot:\n  kind: video\n  ltx-2.5/generate:\n    prompt: ""\n    duration_s: 2\n    aspect_ratio: "16:9"\n')
-    const { asked, state, patch, drawer, prompt, words, refresh, skip, badge } = await open(page, scratch, "ltx-2.5/generate")
+    runCozy(["apply", "-f", "-"], scratch.projectDir, buildVideoShotYaml("shot", VIDEO_TOOL, "", 12345).yaml)
+    const { asked, state, patch, drawer, prompt, words, refresh, skip, badge } = await open(page, scratch, VIDEO_TOOL)
     await prompt.click()
     await page.keyboard.type("A red lighthouse at noon.")
     await expect(words).toHaveText(/^Rewrite \d+\./)
@@ -118,8 +119,8 @@ test("a change of the guide video, its range or the edit mode takes the old rewr
   const scratch = createScratchProject("rewrite_guide")
   try {
     const clips = filed(scratch, "Turn", "video", "testsrc=size=832x480:rate=24") + filed(scratch, "Walk", "video", "testsrc2=size=832x480:rate=24")
-    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clips}shot:\n  kind: video\n  minimax-h3/edit:\n    prompt: ""\n    plate: <Turn>\n    edit: motion_transfer\n`)
-    const { asked, patch, drawer, prompt, words, refresh } = await open(page, scratch, "minimax-h3/edit")
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${clips}shot:\n  kind: video\n  ${VIDEO_EDIT_TOOL}:\n    prompt: ""\n    plate: <Turn>\n    edit: motion_transfer\n`)
+    const { asked, patch, drawer, prompt, words, refresh } = await open(page, scratch, VIDEO_EDIT_TOOL)
     await prompt.click()
     await page.keyboard.type("A man turns on a dark street.")
     await expect(words).toHaveText(/^Rewrite \d+\./)
@@ -144,8 +145,8 @@ test("a prompt that mentions a box that isn't made waits for it", async ({ page 
   const shots = new StepScreenshots("rewrite-waits", info)
   const scratch = createScratchProject("rewrite_waits")
   try {
-    runCozy(["apply", "-f", "-"], scratch.projectDir, 'Performer:\n  kind: image\nshot:\n  kind: video\n  minimax-h3/generate:\n    prompt: "<Performer> walks along a beach."\n')
-    const { asked, drawer, prompt, words, refresh } = await open(page, scratch, "minimax-h3/generate")
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `Performer:\n  kind: image\nshot:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: "<Performer> walks along a beach."\n`)
+    const { asked, drawer, prompt, words, refresh } = await open(page, scratch, VIDEO_TOOL)
     await expect(drawer).toContainText(WAITS)
     await expect(refresh).toBeDisabled()
     await prompt.click()

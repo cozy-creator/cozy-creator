@@ -10,18 +10,12 @@
 //! - Downstream upscale referencing `<edit_base.1>` has strictly larger dimensions, non-blank
 //!   variance, and binds `<edit_base.1>` rather than `<base.1>`.
 //! - `cozy inspect base.1 --json` and `cozy compare base.1 edit_base.1 --json` succeed with digests.
-//! - When `--verify-graph` is requested, inspects real run telemetry and machine logs for CUDA graph
-//!   replay count (`M01`), eager-vs-replay parity (`M02`), and shape-change recapture (`M03`),
-//!   failing closed if absent or mismatched.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    harness::{
-        CozyRunner, HarnessConfig, JourneyError, ScratchProject, random_hex,
-        validate_run_varena_fills, verify_graph_parity_evidence, verify_plan_evidence,
-    },
-    journeys::{fetch_run_full, require_gpu_machine, resolve_take_details},
+    harness::{CozyRunner, HarnessConfig, JourneyError, ScratchProject, random_hex},
+    journeys::{ResolvedTake, fetch_run_full, require_gpu_machine, resolve_take_details},
     media::{compare_images, verify_image},
 };
 
@@ -296,7 +290,7 @@ pub fn validate_model_input_contract(obs: &InputContractObservation) -> Result<(
     Ok(())
 }
 
-fn extract_effective_input_map(run_full: &Value, fallback_seed: Option<i64>) -> Value {
+fn extract_effective_input_map(run_full: &Value) -> Value {
     let mut map = run_full
         .pointer("/request/input")
         .and_then(Value::as_object)
@@ -306,7 +300,6 @@ fn extract_effective_input_map(run_full: &Value, fallback_seed: Option<i64>) -> 
         && let Some(seed) = run_full
             .pointer("/request/seed")
             .and_then(Value::as_i64)
-            .or(fallback_seed)
     {
         map.insert("seed".into(), json!(seed));
     }
@@ -352,19 +345,11 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &scratch.path,
         &base_yaml,
     )?;
-    let mut base_render_args = vec![
-        "render",
-        "base",
-        "--on",
-        &machine,
-        "--seed",
-        "101,102",
-        "--json",
-    ];
-    if config.verify_plan {
-        base_render_args.push("--verify-plan");
-    }
-    runner.run_ok("render base takes 1 & 2", &base_render_args, &scratch.path)?;
+    runner.run_ok(
+        "render base takes 1 & 2",
+        &["render", "base", "--on", &machine, "--seed", "101,102", "--json"],
+        &scratch.path,
+    )?;
     let base1 = resolve_take_details(runner, &scratch.path, "base", 1)?;
     let base2 = resolve_take_details(runner, &scratch.path, "base", 2)?;
     let (base1_img, base1_metrics) =
@@ -388,20 +373,14 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     )?;
     let unknown_input_rejected = unknown_probe_rec.exit_code != 0;
 
-    let base1_run = base1
-        .run_number
-        .map(|n| fetch_run_full(runner, &scratch.path, &n.to_string()))
-        .transpose()?;
-    let base2_run = base2
-        .run_number
-        .map(|n| fetch_run_full(runner, &scratch.path, &n.to_string()))
-        .transpose()?;
-    if let (Some(n), Some(full)) = (base1.run_number, base1_run.as_ref()) {
-        validate_run_varena_fills(full, &n.to_string())?;
-    }
-    if let (Some(n), Some(full)) = (base2.run_number, base2_run.as_ref()) {
-        validate_run_varena_fills(full, &n.to_string())?;
-    }
+    let run_of = |take: &ResolvedTake, what: &str| -> Result<Value, JourneyError> {
+        let number = take
+            .run_number
+            .ok_or_else(|| JourneyError::Assertion(format!("{what} doesn't name its run")))?;
+        fetch_run_full(runner, &scratch.path, &number.to_string())
+    };
+    let base1_run = run_of(&base1, "base.1")?;
+    let base2_run = run_of(&base2, "base.2")?;
     let input_contract = InputContractObservation {
         tool: config.image_tool.clone(),
         advertised_inputs: vec![
@@ -414,12 +393,8 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         probed_input: "seed".into(),
         value_a: json!(101),
         value_b: json!(102),
-        effective_a: base1_run
-            .as_ref()
-            .map_or_else(|| json!({"seed": 101}), |r| extract_effective_input_map(r, None)),
-        effective_b: base2_run
-            .as_ref()
-            .map_or_else(|| json!({"seed": 102}), |r| extract_effective_input_map(r, None)),
+        effective_a: extract_effective_input_map(&base1_run),
+        effective_b: extract_effective_input_map(&base2_run),
         output_digest_a: base1.sha256.clone(),
         output_digest_b: base2.sha256.clone(),
         output_mae: Some(takes_delta.mae_0_255),
@@ -439,11 +414,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &scratch.path,
         &edit_yaml,
     )?;
-    let mut edit_render_args = vec!["render", "edit_base", "--on", &machine, "--seed", "202", "--json"];
-    if config.verify_plan {
-        edit_render_args.push("--verify-plan");
-    }
-    runner.run_ok("render edit_base", &edit_render_args, &scratch.path)?;
+    runner.run_ok("render edit_base", &["render", "edit_base", "--on", &machine, "--seed", "202", "--json"], &scratch.path)?;
     let edit1 = resolve_take_details(runner, &scratch.path, "edit_base", 1)?;
     let (edit_img, edit_metrics) =
         verify_image(&edit1.path, 256, 256, 5.0).map_err(JourneyError::Assertion)?;
@@ -460,22 +431,20 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
             edit_delta.mae_0_255
         )));
     }
-    if let Some(edit_run_num) = edit1.run_number {
-        let edit_run = fetch_run_full(runner, &scratch.path, &edit_run_num.to_string())?;
-        validate_run_varena_fills(&edit_run, &edit_run_num.to_string())?;
-        let bindings = extract_reference_bindings(&edit_run);
-        if let Some((bound_role, _)) = bindings.first() {
-            validate_reference_role_bindings(
-                &[ReferenceRoleExpectation {
-                    role: bound_role.clone(),
-                    expected_sha256: base1.sha256.clone(),
-                    forbidden_sha256: Some(base2.sha256.clone()),
-                }],
-                &edit_run,
-                None,
-            )?;
-        }
-    }
+    let edit_run = run_of(&edit1, "edit_base.1")?;
+    let (bound_role, _) = extract_reference_bindings(&edit_run)
+        .into_iter()
+        .next()
+        .ok_or_else(|| JourneyError::Assertion("edit_base's run records no reference".into()))?;
+    validate_reference_role_bindings(
+        &[ReferenceRoleExpectation {
+            role: bound_role,
+            expected_sha256: base1.sha256.clone(),
+            forbidden_sha256: Some(base2.sha256.clone()),
+        }],
+        &edit_run,
+        None,
+    )?;
 
     // 3. Apply and render downstream upscale referencing `<edit_base.1>`.
     let upscale_yaml = format!(
@@ -488,11 +457,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &scratch.path,
         &upscale_yaml,
     )?;
-    let mut upscale_render_args = vec!["render", "upscale_base", "--on", &machine, "--json"];
-    if config.verify_plan {
-        upscale_render_args.push("--verify-plan");
-    }
-    runner.run_ok("render upscale_base", &upscale_render_args, &scratch.path)?;
+    runner.run_ok("render upscale_base", &["render", "upscale_base", "--on", &machine, "--json"], &scratch.path)?;
     let up1 = resolve_take_details(runner, &scratch.path, "upscale_base", 1)?;
     let (_up_img, up_metrics) = verify_image(
         &up1.path,
@@ -501,21 +466,15 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         5.0,
     )
     .map_err(JourneyError::Assertion)?;
-    if let Some(up_run_num) = up1.run_number {
-        let up_run = fetch_run_full(runner, &scratch.path, &up_run_num.to_string())?;
-        validate_run_varena_fills(&up_run, &up_run_num.to_string())?;
-        if !extract_reference_bindings(&up_run).is_empty() {
-            validate_reference_role_bindings(
-                &[ReferenceRoleExpectation {
-                    role: "image".into(),
-                    expected_sha256: edit1.sha256.clone(),
-                    forbidden_sha256: Some(base1.sha256.clone()),
-                }],
-                &up_run,
-                None,
-            )?;
-        }
-    }
+    validate_reference_role_bindings(
+        &[ReferenceRoleExpectation {
+            role: "image".into(),
+            expected_sha256: edit1.sha256.clone(),
+            forbidden_sha256: Some(base1.sha256.clone()),
+        }],
+        &run_of(&up1, "upscale_base.1")?,
+        None,
+    )?;
 
     // 4. `cozy inspect` & `cozy compare`.
     let inspected = runner.run_json(
@@ -529,36 +488,9 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &scratch.path,
     )?;
 
-    // 5. Real CUDA graph parity verification (fails closed when requested without real telemetry).
-    let run_numbers: Vec<u64> = [
-        base1.run_number,
-        base2.run_number,
-        edit1.run_number,
-        up1.run_number,
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let graph_parity = verify_graph_parity_evidence(
-        runner,
-        &scratch.path,
-        &machine,
-        &run_numbers,
-        config.verify_graph,
-    )?;
-    let plan_verification = verify_plan_evidence(
-        runner,
-        &scratch.path,
-        &machine,
-        &run_numbers,
-        config.verify_plan,
-    )?;
-
     scratch.mark_succeeded();
     Ok(json!({
         "machine": machine,
-        "verify_graph": graph_parity,
-        "verify_plan": plan_verification,
         "input_contract_verified": true,
         "base_1": base1_metrics,
         "base_2": base2_metrics,

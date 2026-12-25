@@ -921,7 +921,7 @@ group_kind   = ["pinned_shared"]
   - Third-party packages (e.g. `.wasm` model packages) MAY define their own namespace (e.g. `alice/my_dit/1` or
     `org.example.my_dit/1`) and their own typed `config` map; `cozytensors` and runtime loaders MUST accept any valid
     namespaced `arch` string without requiring a central registration.
-  - `cozy.unrecognized/1` is a component its import didn't recognize: its keys and `config` are its source's own, so §12.3 and the next rule don't hold for it, and a loader that needs a known model MUST refuse it. A writer MUST NOT give a component the architecture of a model it only resembles.
+  - `cozy.unrecognized/1` is a component its import didn't recognize: its keys and `config` are its source's own, so §12.3 and the next rule don't hold for it, and a loader that needs a known model MUST refuse it. A writer MUST NOT give a component the architecture of a model it only resembles. A mixture of experts has a name of its own beside the model without (`cozy.qwen3_5_moe.lm/1` beside `cozy.qwen3_5.lm/1`), whatever class its source declares.
 - `component.config` MUST hold the **complete canonical typed config** expected by `arch`, deserializable directly via
   `Component::config_as::<T>()` with zero missing required fields, zero tensor-shape sniffing, zero GGUF-KV synthesis,
   and zero upstream alias probing.

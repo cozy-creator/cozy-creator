@@ -7,8 +7,10 @@ import {
   runCozy,
   sampleElementPixelStddev,
   StepScreenshots,
+  VIDEO_TOOL,
   waitForCanvasReady,
 } from "./harness"
+import { buildVideoShotYaml, toolMatches } from "./video-verify"
 
 type Run = {
   id: string
@@ -40,7 +42,7 @@ async function waitForRender(dir: string, machine: string): Promise<Run> {
         throw new Error(`Run ${run.id} ${run.stalled ? "stalled" : run.status}: ${run.reason?.message ?? run.progress?.stage}`)
       }
     }
-    const run = runs.find((r) => r.target.includes("ltx-2.5/generate"))
+    const run = runs.find((r) => toolMatches(r.target, VIDEO_TOOL))
     if (run) {
       const status = [run.id, run.machine, run.status, run.progress?.stage, run.progress?.completed, run.progress?.bytes_done].join(" ")
       if (status !== previous) console.log(status)
@@ -64,16 +66,7 @@ test("Canvas smoke renders a video in a new encrypted project and plays its firs
     console.log(`Scratch ${dir} on ${machine}`)
     requireMachine(dir, machine)
     // Disable speculative rewriting. Only the explicitly pinned video render should run.
-    runCozy(["apply", "-f", "-"], dir, `shot:
-  kind: video
-  ltx-2.5/generate:
-    prompt: ""
-    duration_s: 2
-    resolution: 720p
-    aspect_ratio: "16:9"
-    audio: true
-    seed: ${randomInt(1, 2147483647)}
-`)
+    runCozy(["apply", "-f", "-"], dir, buildVideoShotYaml("shot", VIDEO_TOOL, "", randomInt(1, 2147483647)).yaml)
     await page.goto(scratch.url)
     await waitForCanvasReady(page)
     await expect.poll(() => readInspection(page, (i) => i.names())).toEqual(["shot"])
