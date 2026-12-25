@@ -1894,6 +1894,11 @@ fn retire_orphaned_views(root: &FsPath) -> Result<(), Error> {
     retire_views(root, |view| set_aside(root, view, KeptCopy::opened))
 }
 
+/// The same at a start, unless its folder is a copy with an open project's files in it: those wait until someone opens it.
+fn retire_views_at_start(root: &FsPath) {
+    if copied_open(root).is_empty() { let _ = retire_orphaned_views(root); }
+}
+
 /// The files a copy of a project's folder has where the view was mounted, if it was made while the project was open.
 fn copied_view(runtime: &FsPath) -> Option<PathBuf> {
     let view = project_mount::view_path(runtime).ok()?;
@@ -2179,7 +2184,7 @@ pub(crate) fn adopt_live(api: &Arc<Api>) {
                     let _ = fs::remove_file(&record.socket_path);
                 }
                 if valid_record_paths(record) && held(&record.root).is_none() {
-                    let _ = retire_orphaned_views(&record.root);
+                    retire_views_at_start(&record.root);
                 }
             };
             if !valid_record_paths(&record) || !safe_socket_path(&mounts_dir, &record.socket_path) {
@@ -2413,7 +2418,7 @@ pub(super) fn scrub_index(api: &Api, project: &crate::state::KnownProject, wait:
     }
     if locked() {
         if let Err(e) = api.calcifer.store().project_locked(&project.id, root) { tracing::warn!("{}: {e}", root.display()); }
-        let _ = retire_orphaned_views(root);
+        retire_views_at_start(root);
     }
     true
 }
@@ -3919,10 +3924,20 @@ use decrypt_tests::step;
 #[cfg(not(test))]
 fn step() -> Result<(), Error> { Ok(()) }
 
+/// Saves the first receipt of a storage change. If it can't, the change's two folders, still empty, go again.
+fn begin_conversion(record: &Conversion) -> Result<(), Error> {
+    save_conversion(record).inspect_err(|_| for made in [&record.staged, &record.saved] { let _ = fs::remove_dir(made); })
+}
+
 fn save_conversion(record: &Conversion) -> Result<(), Error> {
     step()?;
     let path = receipt_path(&record.root);
     platform::durable::replace(&path, &serde_json::to_vec(record).map_err(|e| error("vault_recovery", e))?, 0o600).map_err(provider)
+}
+
+/// One of Cozy's records in a project's folder. What a copy has there may not be a file.
+fn read_record(path: &FsPath) -> Option<Vec<u8>> {
+    fs::symlink_metadata(path).ok()?.is_file().then(|| fs::read(path).ok())?
 }
 
 fn receipt_path(root: &FsPath) -> PathBuf {
@@ -4146,7 +4161,7 @@ fn undo_stage(record: &Conversion) -> Result<(), Error> {
 fn conversion(root: &FsPath) -> Result<Option<Conversion>, Error> {
     let path = receipt_path(root);
     if !exists(&path)? { return Ok(None); }
-    if fs::symlink_metadata(&path).map_err(io)?.file_type().is_symlink() { return Err(error("vault_recovery", "conversion receipt cannot be a symlink")); }
+    if !fs::symlink_metadata(&path).map_err(io)?.is_file() { return Err(error("vault_recovery", "the conversion receipt isn't an ordinary file")); }
     let bytes = fs::read(path).map_err(io)?;
     let mut record: Conversion = serde_json::from_slice(&bytes).map_err(|_| error("vault_recovery", "invalid conversion receipt"))?;
     // Another directory than the change was made in: a copy of the project's folder, or the project put back from one.
@@ -4326,6 +4341,7 @@ fn finish_or_set_aside(root: &FsPath) -> Result<(), Error> {
 /// ([`kept_copies`]). None if nothing is left to do, else what [`recover_internal`] goes on with.
 fn settle_copy(mut record: Conversion) -> Result<Option<Conversion>, Error> {
     let root = record.root.clone();
+    for at in [&root, &record.saved, &record.staged] { for name in [BACKING, KEYBAG_FILE, TRANSITION_VERIFY] { storage_files(&at.join(name), &mut vec![])?; } }
     let (decrypts, switched) = (record.plain.is_some(), record.switched == Some(true));
     if decrypts { forget_lacks(&root)?; }
     // Of the source and its replacement: the folder of its own, the keys of an encrypted one, and its files.
@@ -4384,6 +4400,7 @@ fn settle_copy(mut record: Conversion) -> Result<Option<Conversion>, Error> {
         && (!lists[*side].is_empty() && absent(&[&homes[*side]], &lists[*side]).is_empty() || used(*side));
     let order = if switched { [1, 0] } else { [0, 1] };
     let side = record.settled.or_else(|| order.into_iter().find(whole)).or_else(|| order.into_iter().find(|side| opens(*side, &[&homes[*side]]))).ok_or_else(unopenable)?;
+    if side == 0 { for path in outdated(&homes[0], &lists[0], keys[0].is_some())? { set_apart(&homes[0].join(&path), &homes[0], &path)?; } }
     let (mut checked, mut other) = (!lists[side].is_empty(), vec![]);
     for file in &lists[side] {
         let same = unchanged(&homes[side], file)?;
@@ -4412,7 +4429,7 @@ fn settle_copy(mut record: Conversion) -> Result<Option<Conversion>, Error> {
     Ok(None)
 }
 
-/// In a side's own folder, files the copying caught twice that differ, by their paths in the project.
+/// In a side's own folder, by their paths in the project: files the copying caught twice that differ, and older ones ([`outdated`]).
 const TWICE: &str = "copied-twice";
 
 /// Moves `path` of the project from its folder `root` to `home`. A folder in both is one again. Of a file in both that differs, the one
@@ -4420,12 +4437,7 @@ const TWICE: &str = "copied-twice";
 /// and the replacement's comes from the project's, where it was used.
 fn gather(home: &FsPath, root: &FsPath, path: &FsPath, known: &BTreeMap<&FsPath, &[u8; 32]>, source: bool) -> Result<(), Error> {
     let (from, to) = (root.join(path), home.join(path));
-    let place = |at: &FsPath, to: &FsPath| {
-        fs::create_dir_all(to.parent().expect("in its side's folder")).map_err(io)?;
-        step()?;
-        fs::rename(at, to).map_err(io)
-    };
-    if !exists(&to)? { return place(&from, &to); }
+    if !exists(&to)? { return place(&from, home, path); }
     let kind = |at: &FsPath| fs::symlink_metadata(at).map(|meta| meta.file_type()).map_err(io);
     let (here, there) = (kind(&from)?, kind(&to)?);
     if here.is_dir() && there.is_dir() {
@@ -4433,13 +4445,64 @@ fn gather(home: &FsPath, root: &FsPath, path: &FsPath, known: &BTreeMap<&FsPath,
         return fs::remove_dir(&from).map_err(io);
     }
     let held = if here.is_file() && there.is_file() { Some([hash(&from)?, hash(&to)?]) } else { None };
-    if held.is_some_and(|[from, to]| from == to) { return fs::rename(&from, &to).map_err(io); }
-    let mut spare = home.join(TWICE).join(path);
-    while exists(&spare)? { spare.as_mut_os_string().push("-2"); }
+    // Not renamed over it: of two names of one file, that leaves both.
+    if held.is_some_and(|[from, to]| from == to) { return fs::remove_file(&from).map_err(io); }
     let listed = |at: usize| held.is_some_and(|held| known.get(path) == Some(&&held[at]));
-    if listed(1) || source && !listed(0) { return place(&from, &spare); }
-    place(&to, &spare)?;
-    place(&from, &to)
+    if listed(1) || source && !listed(0) { return set_apart(&from, home, path); }
+    set_apart(&to, home, path)?;
+    place(&from, home, path)
+}
+
+/// Moves `from` to [`TWICE`] in its side's folder `home`, as `path` of the project.
+fn set_apart(from: &FsPath, home: &FsPath, path: &FsPath) -> Result<(), Error> {
+    let mut to = FsPath::new(TWICE).join(path);
+    while exists(&home.join(&to))? { to.as_mut_os_string().push("-2"); }
+    place(from, home, &to)
+}
+
+/// Moves `from` to `path` in `home`, with the folders on the way to it. None of those may be a link.
+fn place(from: &FsPath, home: &FsPath, path: &FsPath) -> Result<(), Error> {
+    let mut on = home.to_owned();
+    for part in path.parent().into_iter().flat_map(FsPath::components) {
+        on.push(part);
+        if !exists(&on)? { fs::create_dir(&on).map_err(io)?; }
+        else if !fs::symlink_metadata(&on).map_err(io)?.is_dir() { return Err(no_storage(&on)); }
+    }
+    step()?;
+    fs::rename(from, home.join(path)).map_err(io)
+}
+
+/// Adds the files at or below `at`, a place of the project's storage. There, a copy may have only files and folders.
+fn storage_files(at: &FsPath, files: &mut Vec<PathBuf>) -> Result<(), Error> {
+    if !exists(at)? { return Ok(()); }
+    let kind = fs::symlink_metadata(at).map_err(io)?.file_type();
+    if kind.is_file() { files.push(at.to_owned()); return Ok(()); }
+    if !kind.is_dir() { return Err(no_storage(at)); }
+    for entry in fs::read_dir(at).map_err(io)? { storage_files(&entry.map_err(io)?.path(), files)?; }
+    Ok(())
+}
+
+fn no_storage(at: &FsPath) -> Error {
+    Error::new(Kind::Conflict, "vault_copy_link", format!("This copy of a project can't be opened: {} is a link or a special file, and a project's storage has only files and folders.", at.display()))
+        .remedy("copy the project's folder again")
+}
+
+/// The source's files in `home` that are older than its list. The project was closed when that was made, so a database that is as listed
+/// needs no log, and one the list doesn't have would undo its last edits. Encrypted, a log can't be told by its name: there, it's every
+/// file that isn't listed.
+fn outdated(home: &FsPath, files: &[(PathBuf, [u8; 32])], encrypted: bool) -> Result<Vec<PathBuf>, Error> {
+    let listed: BTreeSet<&FsPath> = files.iter().map(|(path, _)| &**path).collect();
+    let mut found = vec![];
+    if encrypted && !files.is_empty() {
+        storage_files(&home.join(BACKING), &mut found)?;
+        found = found.iter().filter_map(|at| at.strip_prefix(home).ok()).filter(|path| !listed.contains(path)).map(FsPath::to_owned).collect();
+    }
+    for file in files.iter().filter(|_| !encrypted) {
+        let logs = ["-wal", "-shm", "-journal"].map(|end| { let mut log = file.0.clone(); log.as_mut_os_string().push(end); log });
+        let logs: Vec<_> = logs.into_iter().filter(|log| !listed.contains(&**log) && there(home, log).is_some()).collect();
+        if !logs.is_empty() && unchanged(home, file)? == Some(true) { found.extend(logs); }
+    }
+    Ok(found)
 }
 
 /// Removes the folder `at`, in which there are only folders: one with a file in it stays, and is an error.
@@ -4450,16 +4513,22 @@ fn remove_folders(at: &FsPath) -> Result<(), Error> {
 
 /// The `files` that aren't in any of `places`. A path that leads out of them is no file of the project's.
 fn absent(places: &[&FsPath], files: &[(PathBuf, [u8; 32])]) -> Vec<PathBuf> {
-    files.iter().map(|(path, _)| path).filter(|path| inside(path) && !places.iter().any(|at| fs::symlink_metadata(at.join(path)).is_ok())).cloned().collect()
+    files.iter().map(|(path, _)| path).filter(|path| inside(path) && !places.iter().any(|at| there(at, path).is_some())).cloned().collect()
+}
+
+/// What is at `path` in `at`, if only folders lead to it: what's behind a link isn't in the project.
+fn there(at: &FsPath, path: &FsPath) -> Option<fs::Metadata> {
+    let mut way = path.ancestors().skip(1).filter(|way| !way.as_os_str().is_empty());
+    if !inside(path) || !way.all(|way| fs::symlink_metadata(at.join(way)).is_ok_and(|meta| meta.is_dir())) { return None; }
+    fs::symlink_metadata(at.join(path)).ok()
 }
 
 fn inside(path: &FsPath) -> bool { path.components().all(|part| matches!(part, std::path::Component::Normal(_))) }
 
 /// Whether that file in `at` holds what it did. None without it.
 fn unchanged(at: &FsPath, (path, held): &(PathBuf, [u8; 32])) -> Result<Option<bool>, Error> {
-    let there = at.join(path);
-    if !inside(path) || !fs::symlink_metadata(&there).is_ok_and(|meta| meta.is_file()) { return Ok(None); }
-    Ok(Some(hash(&there)? == *held))
+    if !there(at, path).is_some_and(|meta| meta.is_file()) { return Ok(None); }
+    Ok(Some(hash(&at.join(path))? == *held))
 }
 
 /// Whether what's left of a copy's source is only that: nothing in it was added or changed since the change began.
@@ -4480,7 +4549,7 @@ fn only_its_source(record: &Conversion) -> bool {
 
 /// The list that came with the files in `at`, if one did.
 fn listed(at: &FsPath) -> Files {
-    fs::read(at.join(TRANSITION_VERIFY)).ok().and_then(|bytes| serde_json::from_slice::<VerifiedSnapshot>(&bytes).ok()).map(|list| list.files).unwrap_or_default()
+    read_record(&at.join(TRANSITION_VERIFY)).and_then(|bytes| serde_json::from_slice::<VerifiedSnapshot>(&bytes).ok()).map(|list| list.files).unwrap_or_default()
 }
 
 /// In place of that list, with a copy that isn't whole: the files its copying missed, and those it caught another version of. With
@@ -4498,7 +4567,7 @@ impl Lacks {
 
 /// What the files in `at` still lack, if any.
 fn lacks(at: &FsPath) -> Option<Lacks> {
-    let mut lacks: Lacks = serde_json::from_slice(&fs::read(at.join(TRANSITION_VERIFY)).ok()?).ok()?;
+    let mut lacks: Lacks = serde_json::from_slice(&read_record(&at.join(TRANSITION_VERIFY))?).ok()?;
     let unknown = lacks.missed.is_empty() && lacks.other.is_empty();
     let there = |path: &PathBuf| !inside(path) || fs::symlink_metadata(at.join(path)).is_ok();
     lacks.missed.retain(|path| !there(path));
@@ -4509,7 +4578,7 @@ fn lacks(at: &FsPath) -> Option<Lacks> {
 /// Lets go of it, before a list takes its place.
 fn forget_lacks(at: &FsPath) -> Result<(), Error> {
     let path = at.join(TRANSITION_VERIFY);
-    if fs::read(&path).is_ok_and(|bytes| serde_json::from_slice::<Lacks>(&bytes).is_ok()) { fs::remove_file(path).map_err(io)?; }
+    if read_record(&path).is_some_and(|bytes| serde_json::from_slice::<Lacks>(&bytes).is_ok()) { fs::remove_file(path).map_err(io)?; }
     Ok(())
 }
 
@@ -4630,7 +4699,7 @@ impl KeptCopy {
 }
 
 fn kept(root: &FsPath) -> Vec<KeptCopy> {
-    let records: Vec<serde_json::Value> = fs::read(root.join(KEPT_COPIES)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    let records: Vec<serde_json::Value> = read_record(&root.join(KEPT_COPIES)).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
     records.into_iter().filter_map(|record| serde_json::from_value(record).ok()).collect()
 }
 
@@ -4916,13 +4985,7 @@ fn decrypt(api: &Arc<Api>, root: &FsPath, progress: &mut Progress, transition: &
             source_id: directory_id(root)?, staged_id: directory_id(&staged)?, cleanup_started: false }),
         source_files, target_files: vec![], copied: false, switched: None, settled: None,
     };
-    if let Err(why) = save_conversion(&record) {
-        let _ = fs::remove_dir(&saved);
-        return match fs::remove_dir(&staged) {
-            Ok(()) => Err(why),
-            Err(cleanup) => Err(error("vault_cleanup_pending", format!("{why}; remove the empty owned stage {} before retrying: {cleanup}", staged.display()))),
-        };
-    }
+    begin_conversion(&record)?;
     let outcome = (|| {
         let runtime = project_runtime(root)?;
         let source_view = project_mount::view_path(&runtime).map_err(provider)?;
@@ -5037,7 +5100,7 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
         staged_id: Some(directory_id(&staged)?), ready: false, internal: true,
         source_key: Keybag::load(&root.join(KEYBAG_FILE)).ok().map(|bag| bag.info().key_id),
         backing_id: None, verified: false, plain: None, source_files, target_files: vec![], copied: false, switched: None, settled: None };
-    save_conversion(&receipt)?;
+    begin_conversion(&receipt)?;
     secret.with_bytes(|bytes| engine.create(&staged.join(BACKING), bytes)).map_err(mounting)?;
     keybag.save(&staged.join(KEYBAG_FILE)).map_err(key)?;
     receipt.backing_id = Some(directory_id(&staged.join(BACKING))?);

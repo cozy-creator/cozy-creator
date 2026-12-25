@@ -1156,6 +1156,167 @@ impl Changing {
     }
 }
 
+/// A copy whose storage has anything but files and folders in it is refused, and says what that is. Nothing outside it changes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_with_links_in_its_storage_is_refused() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let link = |to: &FsPath, at: &FsPath| { fs::create_dir_all(at.parent().unwrap()).unwrap(); std::os::unix::fs::symlink(to, at).unwrap(); };
+    for kind in ["twice", "saved", "whole", "listed", "deep", "keys", "pipe", "elsewhere"] {
+        let project = Replacing::new(!matches!(kind, "twice" | "elsewhere"));
+        let copy = project.copied();
+        let outside = copy.root.with_file_name("outside");
+        fs::create_dir(&outside).unwrap();
+        for name in ["a.db", "a.db-wal", "sealed"] { fs::write(outside.join(name), name).unwrap(); }
+        let (backing, saved) = (copy.root.join(BACKING), &copy.record.saved);
+        let mut list = |path: PathBuf| {
+            let mut record: Conversion = serde_json::from_slice(&fs::read(receipt_path(&copy.root)).unwrap()).unwrap();
+            record.source_files.push((path, hash(&outside.join("a.db")).unwrap()));
+            fs::write(receipt_path(&copy.root), serde_json::to_vec(&record).unwrap()).unwrap();
+        };
+        let at = match kind {
+            "twice" => {
+                for (at, held) in [(&copy.root, "one"), (saved, "another")] { fs::write(at.join("notes.txt"), held).unwrap(); }
+                saved.join(TWICE)
+            }
+            "saved" => { fs::write(backing.join("added"), "of neither").unwrap(); saved.join(BACKING) }
+            "whole" | "listed" => {
+                fs::rename(&backing, saved.join(BACKING)).unwrap();
+                if kind == "listed" { list(FsPath::new(BACKING).join("a.db")); }
+                backing.clone()
+            }
+            "keys" => { fs::rename(copy.root.join(KEYBAG_FILE), saved.join(KEYBAG_FILE)).unwrap(); copy.root.join(KEYBAG_FILE) }
+            "deep" | "pipe" => backing.join("folder/one"),
+            // Anywhere else in a project a link is only a link.
+            _ => { list("linked/a.db".into()); copy.root.join("linked") }
+        };
+        if kind == "pipe" { fs::create_dir(at.parent().unwrap()).unwrap(); assert!(std::process::Command::new("mkfifo").arg(&at).status().unwrap().success()); } else { link(&outside, &at); }
+        let before = (contents(&outside), contents(&copy.root));
+        for _ in 0..2 {
+            let opened = recover_opening(&copy.root);
+            assert_eq!(contents(&outside), before.0, "{kind}");
+            if kind == "elsewhere" { opened.unwrap(); break; }
+            let why = opened.unwrap_err();
+            assert!(why.code == "vault_copy_link" && why.message.contains(at.to_str().unwrap()), "{kind}: {}", why.message);
+            if kind != "twice" { assert_eq!(contents(&copy.root), before.1, "{kind}"); }
+        }
+    }
+}
+
+/// Of a copy's records, only ordinary files are read.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_with_pipes_for_records_is_looked_at() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let copy = Replacing::new(true).copied();
+    for name in [KEPT_COPIES, TRANSITION_VERIFY, TRANSITION_RECEIPT] {
+        let at = copy.root.join(name);
+        let _ = fs::remove_file(&at);
+        assert!(std::process::Command::new("mkfifo").arg(&at).status().unwrap().success());
+    }
+    assert!(status(&copy.root).kept.is_empty() && listed(&copy.root).is_empty() && lacks(&copy.root).is_none());
+    assert_eq!(recover_opening(&copy.root).unwrap_err().code, "vault_recovery");
+}
+
+/// A file the copying caught twice may be one file under two names.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_with_one_file_under_two_names_opens() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::new(true);
+    let copy = project.copied();
+    let twice = copy.record.saved.join(BACKING);
+    fs::create_dir(&twice).unwrap();
+    fs::hard_link(copy.root.join(BACKING).join("sealed"), twice.join("sealed")).unwrap();
+    recover_opening(&copy.root).unwrap();
+    assert!(copy.original_is_whole(&copy.root) && copy.cleaned_up());
+}
+
+/// The copying read a database's log while the project was open, and the database once a storage change had closed it: the log is older.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_with_an_older_log_of_a_database_has_its_last_edits() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::new(false);
+    let at = project.root.join(db::DB);
+    let conn = db::open(&at).unwrap();
+    conn.execute_batch("PRAGMA wal_autocheckpoint = 0; CREATE TABLE edits (n INTEGER PRIMARY KEY, text TEXT)").unwrap();
+    let edit = |rows: std::ops::Range<i32>, text: &str| for n in rows { conn.execute("INSERT OR REPLACE INTO edits VALUES (?1, ?2)", rusqlite::params![n, text.repeat(30)]).unwrap(); };
+    edit(0..200, "early");
+    let logs = ["project.db-wal", "project.db-shm"].map(|name| (name, fs::read(project.root.join(name)).unwrap()));
+    let early = fs::read(&at).unwrap();
+    edit(100..2000, "late");
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    drop(conn);
+    for (name, _) in &logs { let _ = fs::remove_file(project.root.join(name)); }
+    let mut record = project.record.clone();
+    record.source_files.iter_mut().find(|(path, _)| path == FsPath::new(db::DB)).unwrap().1 = hash(&at).unwrap();
+    save_conversion(&record).unwrap();
+    let copy = project.copied();
+    for (name, held) in &logs { fs::write(copy.root.join(name), held).unwrap(); }
+    recover_opening(&copy.root).unwrap();
+    let holds = |copy: &Replacing, text: &str| -> i32 {
+        rusqlite::Connection::open(copy.root.join(db::DB)).unwrap().query_row("SELECT COUNT(*) FROM edits WHERE text LIKE ?1", [format!("{text}%")], |row| row.get(0)).unwrap()
+    };
+    let (late, kept) = (holds(&copy, "late"), kept_copies(&copy.root));
+    assert!(late == 1900 && copy.cleaned_up() && kept.len() == 1 && kept[0].contains(copy.aside().to_str().unwrap()), "{late} {kept:?}");
+    for (name, held) in &logs { assert_eq!(fs::read(copy.aside().join(TWICE).join(name)).unwrap(), *held, "{name}"); }
+
+    // With the database it belongs to, it stays: together they are an earlier version, and that's said.
+    let copy = project.copied();
+    for (name, held) in logs.iter().map(|(name, held)| (*name, held)).chain([(db::DB, &early)]) { fs::write(copy.root.join(name), held).unwrap(); }
+    recover_opening(&copy.root).unwrap();
+    assert!(holds(&copy, "early") == 200 && kept_copies(&copy.root)[0].contains(db::DB), "{:?}", kept_copies(&copy.root));
+
+    // The names of encrypted files don't say what they are.
+    let changing = Changing::new("decrypt");
+    let root = changing.home.path().join("copy/film");
+    copy_all(&changing.record.root, &root, FsPath::new(""));
+    let root = platform::durable::canonical(&root).unwrap();
+    fs::write(root.join(BACKING).join("older"), "a log").unwrap();
+    recover_opening(&root).unwrap();
+    let aside = root.with_file_name("film-encrypted-copy");
+    assert!(!receipt_path(&root).exists() && Changing::whole(&[&root], &changing.record.source_files) && !root.join(BACKING).join("older").exists());
+    assert_eq!(fs::read(aside.join(TWICE).join(BACKING).join("older")).unwrap(), b"a log");
+    assert!(kept_copies(&root).iter().any(|line| line.contains(aside.to_str().unwrap())));
+}
+
+/// A program that keeps the folder on two computers may still be at it, and would take what a start moved for deleted.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_leaves_a_copy_as_it_is() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for (rekeyed, after) in [(true, 0), (true, 2), (true, 20), (false, 1), (false, 20)] {
+        let project = Replacing::new(rekeyed);
+        stopped(after, || switch_storage(&project.record));
+        for changing in [true, false] {
+            let copy = project.copied();
+            if !changing { fs::remove_file(receipt_path(&copy.root)).unwrap(); }
+            let runtime = copy.root.join(RUNTIME_DIR).join("one");
+            fs::create_dir_all(runtime.join("view")).unwrap();
+            for (at, held) in [(runtime.with_file_name("owner"), RUNTIME_MARKER), (runtime.join("supervisor.lock"), b""), (runtime.join("view/clip.mp4"), CLIP)] { fs::write(at, held).unwrap(); }
+            copy.api.calcifer.store().project_opened(&copy.id, "film", &copy.root, None, None).unwrap();
+            let entry = copy.api.calcifer.store().known_projects().unwrap().remove(0);
+            let all = || (contents(&copy.root), fs::read_dir(copy.root.parent().unwrap()).unwrap().count());
+            let before = all();
+            assert!(scrub_index(&copy.api, &entry, false));
+            assert!(all() == before, "rekeyed {rekeyed}, step {after}, changing {changing}");
+        }
+    }
+}
+
+/// A storage change whose first receipt can't be saved, as on a full disk, leaves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_storage_change_that_can_t_begin_leaves_no_folders() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::new(false);
+    let folder = project.root.with_file_name("other");
+    let record = Conversion { root: folder.clone(), staged: folder.join("stage"), saved: folder.join("saved"), ..project.record.clone() };
+    for at in [&record.staged, &record.saved, &receipt_path(&folder)] { fs::create_dir_all(at).unwrap(); }
+    begin_conversion(&record).unwrap_err();
+    assert!(!record.staged.exists() && !record.saved.exists());
+}
+
 /// A copy made while a storage change went from any of its steps to any later one opens, or is refused, with nothing lost.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
