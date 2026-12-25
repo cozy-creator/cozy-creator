@@ -3493,6 +3493,10 @@ pub struct OpGraph {
     /// their room to others.
     #[serde(default)]
     pub leaving: BTreeSet<ValId>,
+    /// The bytes of `in_place` and `leaving`, if plans are to leave room for them beside their own. Not for a language
+    /// model's state: its session makes that room.
+    #[serde(default)]
+    pub beside: u64,
     pub states: Vec<StateDecl>,
     pub nodes: Vec<OpNode>,
     pub blocks: Vec<BlockSummary>,
@@ -3534,6 +3538,14 @@ impl OpGraph {
     /// See [`Self::leaving`].
     pub fn with_leaving(mut self, outputs: BTreeSet<ValId>) -> Self {
         self.leaving = outputs;
+        self.fingerprint = self.compute_fingerprint();
+        self
+    }
+
+    /// See [`Self::beside`].
+    pub fn with_room_beside(mut self) -> Self {
+        let held = self.in_place.iter().chain(&self.leaving);
+        self.beside = held.filter_map(|&val| self.value_desc(val)?.byte_len().ok()).sum();
         self.fingerprint = self.compute_fingerprint();
         self
     }
@@ -3746,6 +3758,7 @@ impl OpGraph {
         for &out in &self.leaving {
             h.write_u32(out.0);
         }
+        h.write_u64(self.beside);
 
         h.write_usize(self.states.len());
         for st in &self.states {
@@ -4469,6 +4482,7 @@ impl GraphBuilder {
             growing: BTreeMap::new(),
             outputs: self.outputs,
             leaving: BTreeSet::new(),
+            beside: 0,
             states: self.states,
             nodes: self.nodes,
             blocks: self.blocks,

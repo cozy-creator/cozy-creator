@@ -410,7 +410,7 @@ mod tests {
 
     use strassen::exec::graph::{OpGraph, OpKind};
     use strassen::models::DitArchitecture as _;
-    use strassen::exec::{ExecTarget, allocate_arena, plan_residency_ladder, resolve_workspaces, select_kernels_for_graph, verify_schedule};
+    use strassen::exec::{CompiledPlan, ExecTarget, allocate_arena, plan_residency_ladder, resolve_workspaces, select_kernels_for_graph, verify_schedule};
     use strassen::HardwareBudget;
 
     use super::*;
@@ -430,10 +430,10 @@ mod tests {
         }
     }
 
-    /// The least of the card's memory that a run of `graph` takes beside `kept` bytes, and how much of it are weights.
-    fn need(graph: &OpGraph, kept: u64) -> (u64, u64) {
+    /// The plans for `graph` on a card with `room` bytes, the largest first.
+    fn plans(graph: &OpGraph, room: u64) -> Vec<CompiledPlan> {
         let budget = HardwareBudget {
-            usable_vram_bytes: 1 << 42,
+            usable_vram_bytes: room,
             vram_cap_bytes: None,
             pcie_h2d_gbps: 25.0,
             steps: 1,
@@ -453,9 +453,15 @@ mod tests {
         for plan in &ladder.plans {
             verify_schedule(graph, plan).unwrap();
         }
+        ladder.plans
+    }
+
+    /// The least of the card's memory that a run of `graph` takes beside `kept` bytes, and how much of it are weights.
+    fn need(graph: &OpGraph, kept: u64) -> (u64, u64) {
+        let least = plans(graph, 1 << 42).iter().map(|plan| plan.peak_total_vram_bytes).min().unwrap();
         let bytes = |weights: &[strassen::exec::graph::WeightRef]| weights.iter().map(|w| w.bytes).sum::<u64>();
         let block = graph.blocks.iter().map(|block| bytes(&block.weights)).max().unwrap();
-        (ladder.plans.iter().map(|plan| plan.peak_total_vram_bytes).min().unwrap() + kept, bytes(&graph.pinned_weights) + block)
+        (least + kept, bytes(&graph.pinned_weights) + block)
     }
 
     /// The pass over a prompt with references, one step, and the bytes of the references' keys and values.
@@ -531,6 +537,31 @@ mod tests {
                 // What is refused can't run, and little is let in that can't.
                 let need = pass.max(step);
                 assert!(least <= need && least > need / 100 * 95);
+            }
+        }
+    }
+
+    #[test]
+    fn plans_leave_room_for_the_keys_and_values_beside_them() {
+        const MIB: u64 = 1 << 20;
+        let peaks = |graph: &OpGraph, room: u64| -> Vec<_> {
+            plans(graph, room).iter().map(|plan| (plan.residency_mode, plan.peak_total_vram_bytes)).collect()
+        };
+        // What plans get of a limit of 8 and of 6 GiB, and of a whole card of 24 GB.
+        for (megapixels, room, roomy) in [(1, 7680 * MIB, false), (1, 5632 * MIB, false), (4, 22488 * MIB, true)] {
+            let (pass, step, kv, _) = graphs(WeightEncoding::Int8, megapixels, 1);
+            let made = pass.outputs.iter().copied().collect();
+            let read = step.inputs[4..].iter().copied().collect();
+            for graph in [pass.with_leaving(made), step.with_in_place(read)] {
+                let (unaware, aware) = (peaks(&graph, room), peaks(&graph.clone().with_room_beside(), room));
+                println!("{megapixels} MP, {} MiB: {unaware:?} -> {aware:?}, beside {}", room / MIB, kv / MIB);
+                assert!(aware[0].1 + kv <= room);
+                assert_eq!(unaware == aware, roomy);
+                assert_eq!(unaware[0].1 + kv <= room, roomy);
+                // The smallest plan stays, also where they leave no room for it.
+                assert_eq!(unaware.last(), aware.last());
+                let least = aware.last().unwrap().1;
+                assert_eq!(peaks(&graph.clone().with_room_beside(), least + kv / 2), peaks(&graph, least + kv / 2));
             }
         }
     }

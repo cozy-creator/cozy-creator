@@ -1559,6 +1559,9 @@ pub fn plan_residency_ladder_with_policy(
             pinned_bytes: pinned_non_block_vmm,
         });
     }
+    // A plan that needs their room would load weights until none is left, and fail. If they leave room for no plan at all,
+    // the run says what it lacks.
+    let cap = cap.checked_sub(graph.beside).filter(|&room| min_floor_bytes <= room).unwrap_or(cap);
 
     let num_blocks = graph.blocks.len();
     let base_fixed_unstriped = checked_add_u64(
