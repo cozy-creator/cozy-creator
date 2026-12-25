@@ -1237,11 +1237,7 @@ async fn sync_project_dir_with_gate(
         // Another replica may have appended between our read and our write. Remember
         // our own envelope, but leave the cursor before the unseen entries for retry.
         // The copy may have been replaced since it was read: with as many entries, another one is behind this.
-        let same_log = rotating || cursor.last_synced_seq == 0 || {
-            let log = client.get_vault_log(&vault_id, cursor.last_synced_seq - 1, 1).await;
-            let entries = log.map_err(|err| translate_peer_error(machine_name, err))?.entries;
-            entries.last().map(|entry| &entry.envelope.envelope_id) == cursor.last_envelope.as_ref()
-        };
+        let same_log = rotating || still_there(client, machine_name, &vault_id, cursor.last_synced_seq, cursor.last_envelope.as_ref()).await?;
         if same_log && cursor.last_synced_seq.checked_add(1) == Some(ans.seq) {
             cursor.last_synced_seq = ans.seq;
             cursor.last_envelope = Some(ans.envelope_id);
@@ -1376,6 +1372,16 @@ struct PulledLog {
     project_key: Option<String>,
 }
 
+/// Whether entry `seq` of the copy's log is still `last`: if the copy was replaced, another is there, or none.
+async fn still_there(client: &Machine, machine_name: &str, vault_id: &str, seq: u64, last: Option<&String>) -> Result<bool, Error> {
+    // Nothing read yet, or a place from before an entry's id was kept with it.
+    if seq == 0 || last.is_none() {
+        return Ok(true);
+    }
+    let log = client.get_vault_log(vault_id, seq - 1, 1).await.map_err(|err| translate_peer_error(machine_name, err))?;
+    Ok(log.entries.last().map(|entry| &entry.envelope.envelope_id) == last)
+}
+
 /// Replay in peer sequence order for both sync and clone. The caller persists
 /// this provisional cursor only after the document and media have been applied.
 async fn pull_log(
@@ -1400,6 +1406,7 @@ async fn pull_log(
     let mut project_code = None;
     let mut project_key = None;
     loop {
+        let (follows, last) = (after, cursor.last_envelope.clone());
         let batch = match client.get_vault_log(&vault_id, after, limit).await {
             // Each entry lists all of the project's files, so an answer may be too large with fewer than were asked for.
             Err(machine_client::Error::Answer(_)) if limit > 1 => {
@@ -1408,6 +1415,9 @@ async fn pull_log(
             }
             batch => batch.map_err(|err| translate_peer_error(machine_name, err))?,
         };
+        if !still_there(client, machine_name, &vault_id, follows, last.as_ref()).await? {
+            return Err(Error::conflict("vault_copy_replaced", format!("The copy on {machine_name} was replaced while it was being read. Nothing was taken from it.")).remedy("Sync again."));
+        }
         if batch.entries.len() > LOG_PAGE_LIMIT as usize {
             return Err(Error::conflict(
                 "vault_log_page_too_large",
@@ -1511,6 +1521,8 @@ async fn pull_log(
             }
             break;
         }
+        #[cfg(test)]
+        tests::checkpoint(FsPath::new(&vault_id), tests::Step::Part).await;
     }
 
     cursor.last_synced_seq = after;
