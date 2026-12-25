@@ -262,7 +262,7 @@ mod tests {
             decision(&cast, reply.clone()).unwrap()["characters"],
             json!(["Jay.Winter"])
         );
-        reply["source_1"] = yes;
+        reply["source_1"] = yes.clone();
         let conflict = decision(&cast, reply.clone()).unwrap();
         assert_eq!(conflict["proposal"], "review");
         assert_eq!(conflict["characters"], json!([]));
