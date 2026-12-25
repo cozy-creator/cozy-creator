@@ -1876,6 +1876,28 @@ async fn decode_audio_stereo_on_request(
     ))
 }
 
+/// VRAM headroom (`2 GiB`) above Video VAE working-set estimate required to skip
+/// `MemoryPhase::ReleaseEphemera` ahead of decode (`cr-469`), preserving warm DiT activation arenas
+/// and captured CUDA graphlets on datacenter GPUs (`80 GiB` H100) while keeping 24–32 GiB / 6 GiB
+/// VRAM-cap behavior unchanged.
+const H3_VAE_RETAIN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Free VRAM threshold (`1 GiB`) below which Video VAE releases ephemera before multi-GPU P2P
+/// gather (sufficient for the `<= 64 MiB` gather staging buffer without triggering an 8-process
+/// `varena` unmap + `cuDeviceGraphMemTrim` storm when ample VRAM is already free).
+const H3_VAE_GATHER_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[inline]
+fn should_release_ephemera_for_vram(
+    free_vram: u64,
+    required_bytes: u64,
+    headroom_bytes: u64,
+) -> bool {
+    // On CUDA (`meta.is_cuda`), `free_vram == 0` means VRAM is exhausted or at the configured
+    // `--gpu-memory-limit` cap and MUST release ephemera rather than skipping it.
+    free_vram < required_bytes.saturating_add(headroom_bytes)
+}
+
 async fn run_h3_video_vae_follower_after_probe(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
@@ -1912,16 +1934,31 @@ async fn run_h3_video_vae_follower_after_probe(
     .to_f32()?;
     let pix_h = pkt.shape[3].saturating_mul(dec_cfg.patch_size_s.max(1));
     let pix_w = pkt.shape[4].saturating_mul(dec_cfg.patch_size_s.max(1));
-    let mut free_vram = req
-        .memory_phase(if meta.is_cuda {
-            MemoryPhase::ReleaseEphemera
-        } else {
-            MemoryPhase::Inspect
-        })
-        .free_vram_bytes;
+    let mut free_vram = req.memory_phase(MemoryPhase::Inspect).free_vram_bytes;
+    // Size against unthrottled full-batch VRAM (`u64::MAX`) when deciding whether to keep DiT
+    // ephemera so 24–32 GiB GPUs never self-throttle to a degraded half-batch instead of releasing
+    // DiT's arena to get full tile batching (`cr-469`).
+    let full_batch_needed_bytes = estimate_h3_video_decode_working_set_bytes(
+        dec_cfg,
+        pix_h,
+        pix_w,
+        pkt.spatial_plan,
+        u64::MAX,
+    );
+    if meta.is_cuda
+        && should_release_ephemera_for_vram(
+            free_vram,
+            full_batch_needed_bytes,
+            H3_VAE_RETAIN_HEADROOM_BYTES,
+        )
+    {
+        free_vram = req
+            .memory_phase(MemoryPhase::ReleaseEphemera)
+            .free_vram_bytes;
+    }
     let min_tiled_bytes =
         estimate_h3_video_decode_working_set_bytes(dec_cfg, pix_h, pix_w, pkt.spatial_plan, 0);
-    if meta.is_cuda && free_vram > 0 && free_vram < min_tiled_bytes {
+    if meta.is_cuda && free_vram < min_tiled_bytes {
         free_vram = req
             .memory_phase(MemoryPhase::PreDecode {
                 min_free_bytes: min_tiled_bytes,
@@ -1968,7 +2005,13 @@ async fn run_h3_video_vae_follower_after_probe(
     };
     drop(z_denorm);
 
-    if meta.is_cuda {
+    if meta.is_cuda
+        && should_release_ephemera_for_vram(
+            req.memory_phase(MemoryPhase::Inspect).free_vram_bytes,
+            0,
+            H3_VAE_GATHER_HEADROOM_BYTES,
+        )
+    {
         let _ = req.memory_phase(MemoryPhase::ReleaseEphemera);
     }
     send_h3_video_follower_slice(
@@ -2016,24 +2059,37 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
     let pix_h = latent_shape[3].saturating_mul(dec_cfg.patch_size_s.max(1));
     let pix_w = latent_shape[4].saturating_mul(dec_cfg.patch_size_s.max(1));
 
-    // Release DiT's finished ephemeral activation arena before sizing video decode batching while
-    // keeping all warm pinned DiT + Video VAE weights resident: gives `H3ViTDecoder` full tile
-    // batching (`eff_batch=24–27`), cuts idle end-of-request VRAM by ~4.4 GiB, and avoids
-    // pre-TE arena reclamation on the next prompt.
-    let mut free_vram = req
-        .memory_phase(if meta.is_cuda {
-            MemoryPhase::ReleaseEphemera
-        } else {
-            MemoryPhase::Inspect
-        })
-        .free_vram_bytes;
+    // Release DiT's ephemeral activation arena ahead of video decode ONLY when free VRAM is tight
+    // relative to the unthrottled full-batch VAE working set (`24–32 GiB` consumer GPUs / `6 GiB`
+    // cap). On `80 GiB` datacenter GPUs with `> full_batch_needed + 2 GiB` already free, skipping
+    // `ReleaseEphemera` keeps DiT arenas and all 51+51 captured CUDA graphlets warm (`cr-469`).
+    let mut free_vram = req.memory_phase(MemoryPhase::Inspect).free_vram_bytes;
+    let full_batch_plan = select_h3_video_decode_tiling(dec_cfg, pix_h, pix_w, u64::MAX);
+    let full_batch_needed_bytes = estimate_h3_video_decode_working_set_bytes(
+        dec_cfg,
+        pix_h,
+        pix_w,
+        full_batch_plan,
+        u64::MAX,
+    );
+    if meta.is_cuda
+        && should_release_ephemera_for_vram(
+            free_vram,
+            full_batch_needed_bytes,
+            H3_VAE_RETAIN_HEADROOM_BYTES,
+        )
+    {
+        free_vram = req
+            .memory_phase(MemoryPhase::ReleaseEphemera)
+            .free_vram_bytes;
+    }
     let plan = select_h3_video_decode_tiling(dec_cfg, pix_h, pix_w, free_vram);
     let needed_bytes =
         estimate_h3_video_decode_working_set_bytes(dec_cfg, pix_h, pix_w, plan, free_vram);
     let min_tiled_bytes =
         estimate_h3_video_decode_working_set_bytes(dec_cfg, pix_h, pix_w, plan, 0);
 
-    if meta.is_cuda && free_vram > 0 && free_vram < min_tiled_bytes {
+    if meta.is_cuda && free_vram < min_tiled_bytes {
         free_vram = req
             .memory_phase(MemoryPhase::PreDecode {
                 min_free_bytes: min_tiled_bytes,
@@ -2176,7 +2232,13 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
     drop(z_denorm);
 
     if let Some(win_plan) = distributed_win_plan {
-        if meta.is_cuda {
+        if meta.is_cuda
+            && should_release_ephemera_for_vram(
+                req.memory_phase(MemoryPhase::Inspect).free_vram_bytes,
+                0,
+                H3_VAE_GATHER_HEADROOM_BYTES,
+            )
+        {
             let _ = req.memory_phase(MemoryPhase::ReleaseEphemera);
         }
         return gather_and_emit_h3_video_follower_slices(
@@ -5433,5 +5495,45 @@ mod tests {
         assert_eq!(dk.len(), 1);
         assert_eq!(dq[0].effective_scale, PlateMode::VfxEdit.default_strength() * 4.0);
         assert_eq!(dk[0].effective_scale, PlateMode::VfxEdit.default_strength() * 6.0);
+    }
+
+    #[test]
+    fn should_release_ephemera_for_vram_handles_zero_tight_and_spacious_vram() {
+        let gib = 1024 * 1024 * 1024_u64;
+        // `free_vram == 0` means VRAM is exhausted or at the configured `--gpu-memory-limit` cap:
+        // MUST release ephemera (both pre-decode and pre-gather).
+        assert!(should_release_ephemera_for_vram(
+            0,
+            2 * gib,
+            H3_VAE_RETAIN_HEADROOM_BYTES
+        ));
+        assert!(should_release_ephemera_for_vram(
+            0,
+            0,
+            H3_VAE_GATHER_HEADROOM_BYTES
+        ));
+        // Tight consumer GPU headroom (< needed + 2 GiB) releases ephemera.
+        assert!(should_release_ephemera_for_vram(
+            3 * gib,
+            2 * gib,
+            H3_VAE_RETAIN_HEADROOM_BYTES
+        ));
+        // Exact boundary and spacious datacenter GPU (80 GiB H100) keep DiT ephemera warm.
+        assert!(!should_release_ephemera_for_vram(
+            4 * gib,
+            2 * gib,
+            H3_VAE_RETAIN_HEADROOM_BYTES
+        ));
+        assert!(!should_release_ephemera_for_vram(
+            40 * gib,
+            2 * gib,
+            H3_VAE_RETAIN_HEADROOM_BYTES
+        ));
+        // Saturating addition avoids wrap-around overflow.
+        assert!(should_release_ephemera_for_vram(
+            100 * gib,
+            u64::MAX,
+            H3_VAE_RETAIN_HEADROOM_BYTES
+        ));
     }
 }
