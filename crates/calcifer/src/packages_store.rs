@@ -388,10 +388,7 @@ impl PackagesStore {
                 ),
             ));
         }
-        if let Some(model) = builtins::removed(&package) {
-            return Err(Error::conflict("package_name_taken", format!("{} is the name of {}, a model Cozy had built in.", shown(&package), model.title))
-                .remedy("Install it under another name."));
-        }
+        refuse_removed(&package)?;
 
         let version = normalize_version(&input.version)?;
         let sha256 = validate_wasm_bytes(&input.wasm_bytes, input.expected_sha256.as_deref())?;
@@ -1035,6 +1032,13 @@ pub(crate) fn is_valid_sha256(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Refuses a package under the name of a model that left the catalog.
+pub(crate) fn refuse_removed(package: &str) -> Result<(), Error> {
+    let Some(model) = builtins::removed(package) else { return Ok(()) };
+    Err(Error::conflict("package_name_taken", format!("{} is the name of {}, a model Cozy had built in.", shown(package), model.title))
+        .remedy("Install it under another name."))
 }
 
 /// Validate a package name (`org/name` or bare `name` normalized to `_/name`).

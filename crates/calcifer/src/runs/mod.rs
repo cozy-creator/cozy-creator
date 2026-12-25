@@ -1790,6 +1790,10 @@ pub(crate) async fn prefetch_upcoming(
             "Specify at least one model or target to prefetch.",
         )));
     }
+    // Below, what's no target is taken for a checkpoint's name.
+    if let Some(refused) = ask.models.iter().find_map(|item| removed_model(api::target::display_package(item.trim()))) {
+        return Err(Refusal(refused));
+    }
     let machine_name = match ask.on.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => {
             api::calcifer::local_usable(name).map_err(Refusal)?;
@@ -3020,9 +3024,8 @@ mod tests {
         let routes = Router::new()
             .route(
                 "/v1/packages/{org}/{name}",
-                get(move |AxumPath((org, name)): AxumPath<(String, String)>| async move {
+                get(|AxumPath((org, name)): AxumPath<(String, String)>| async move {
                     let pkg = format!("{org}/{name}");
-                    asked_of_hub.lock().unwrap().push(pkg.clone());
                     let known = matches!(
                         pkg.as_str(),
                         "_/ltx-2.5" | "_/sdxl" | "_/flux-2" | "_/qwen3.6" | "acme/audio-tts" | "sdxl/image" | "acme/klein-preview"
@@ -3175,7 +3178,17 @@ mod tests {
                     };
                     (StatusCode::OK, Json(card))
                 }),
-            );
+            )
+            .route(
+                "/v1/models/{org}/{name}",
+                get(|AxumPath((org, name)): AxumPath<(String, String)>| async move {
+                    Json(serde_json::json!({"model": {"org": org, "name": name, "latest_release": "0.14.0"}, "releases": [{"release": "0.14.0"}]}))
+                }),
+            )
+            .layer(axum::middleware::from_fn(move |request: axum::extract::Request, next: axum::middleware::Next| {
+                asked_of_hub.lock().unwrap().push(request.uri().path().to_owned());
+                next.run(request)
+            }));
         tokio::spawn(async move {
             axum::serve(listener, routes).await.unwrap();
         });
@@ -3234,6 +3247,12 @@ mod tests {
             assert_eq!(refused.message, format!("{target} cannot run: {why}"));
             let described = super::target::describe(&api, hub, target, None, None, &On::New(None)).await.expect_err(target);
             assert_eq!(described.code, BuiltinUnavailable::UNMIGRATED_CODE, "{target}: {described}");
+            let list = serde_json::json!({"models": ["acme/weights", target], "hub": hub}).to_string();
+            let prefetched = super::prefetch_upcoming(axum::extract::State(api.clone()), Ok(list.into())).await.expect_err(target);
+            assert_eq!(prefetched.0.message, refused.message);
+            let package = serde_json::json!({"package": target.split('@').next(), "hub": hub}).to_string();
+            let installed = crate::toolbox::install_package(axum::extract::State(api.clone()), Ok(package.into())).await.expect_err(target);
+            assert_eq!(installed.0.code, "package_name_taken", "{target}");
         }
 
         // Host-owned `quantize` recipes remain unblocked by `model_unmigrated`.
@@ -3273,8 +3292,8 @@ mod tests {
             check_native_servable("acme/klein-preview", "acme/klein-preview/image", &renamed_klein, false, false).is_ok(),
             "renamed active native Strassen package must stay servable"
         );
-        let asked = asked.lock().unwrap().clone();
-        assert!(asked.contains(&"acme/audio-tts".to_owned()) && !asked.contains(&"sdxl/image".to_owned()), "{asked:?}");
+        let asked = asked.lock().unwrap().join(" ");
+        assert!(asked.contains("/acme/audio-tts") && !asked.contains("/sdxl/image"), "{asked}");
 
         machines.close();
         calcifer.close();

@@ -651,8 +651,7 @@ pub fn servable(tool_id: &str) -> Result<(), BuiltinUnavailable> {
 pub fn removed(tool_or_pkg: &str) -> Option<&'static Removed> {
     let plain = node::plain(tool_or_pkg.trim());
     let package = normalize_package(&Published::parse(plain).map_or_else(|_| plain.to_owned(), |parsed| parsed.package));
-    let model = REMOVED.iter().find(|model| model.package == package || model.aliases.contains(&package.as_str()))?;
-    find(&package).is_none().then_some(model)
+    REMOVED.iter().find(|model| model.package == package || model.aliases.contains(&package.as_str()))
 }
 
 /// Look up a retired-field refusal reason declared by a built-in [`ModelSpec`] for `tool_or_pkg`
@@ -726,7 +725,9 @@ mod tests {
     #[test]
     fn a_removed_model_is_known_by_every_name_it_had() {
         for model in REMOVED {
-            assert!(find(model.package).is_none(), "{} is in the catalog", model.package);
+            for name in std::iter::once(&model.package).chain(model.aliases) {
+                assert!(find(name).is_none(), "{name} is in the catalog");
+            }
             assert!(model.instead.is_none_or(|tool| tool_of(tool).is_some_and(|found| found.id == tool) && servable(tool).is_ok()), "{:?}", model.instead);
         }
         for name in ["sdxl", "_/sdxl", "SDXL/image", "_/sdxl/image@0.13.2", "stable-diffusion-xl/upscale"] {
