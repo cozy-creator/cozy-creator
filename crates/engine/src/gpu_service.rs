@@ -10425,7 +10425,8 @@ mod option_b_pool_tests {
     #[cfg(unix)]
     impl OneGpu {
         /// Run `id` breaks the GPU, its worker's process stays a moment longer, and the run ends as `state` once it's gone.
-        fn ends_with_its_worker(&mut self, id: &str, state: State) {
+        /// Returns how often the dispatch loop was woken in 200 ms of that wait.
+        fn ends_with_its_worker(&mut self, id: &str, state: State) -> u64 {
             let engine = self.service.engine.clone();
             let until = Instant::now() + std::time::Duration::from_secs(10);
             while engine.owns_key(&engine.run_key(id)) || engine.get(id).unwrap().pending_completion.is_none() {
@@ -10436,10 +10437,11 @@ mod option_b_pool_tests {
             assert_eq!(engine.get(id).unwrap().state, State::Running);
             let passes = engine.activity_epoch();
             std::thread::sleep(std::time::Duration::from_millis(200));
-            assert!(engine.activity_epoch() - passes < 5, "dispatch spins while a worker exits");
+            let passes = engine.activity_epoch() - passes;
             self.worker.kill().unwrap();
             self.worker.wait().unwrap();
             self.comes_to(id, state);
+            passes
         }
     }
     #[cfg(unix)]
@@ -10458,7 +10460,7 @@ mod option_b_pool_tests {
         let mut machine = OneGpu::new();
         *machine.fault.lock().unwrap() = Some("the attention kernel broke the GPU".into());
         let run = machine.asks("faulted", OneGpu::GENERATION);
-        machine.ends_with_its_worker(&run, State::Failed);
+        assert!(machine.ends_with_its_worker(&run, State::Failed) < 5, "dispatch spins while a worker exits");
         assert!(machine.service.engine.get(&run).unwrap().failure.unwrap().contains("the attention kernel broke the GPU"));
         let next = machine.asks("next", OneGpu::GENERATION);
         machine.comes_to(&next, State::Completed);
@@ -10494,7 +10496,7 @@ mod option_b_pool_tests {
         let (tell, told) = std::sync::mpsc::channel();
         assert!(engine.on_completion(&call, Box::new(move |run| { let _ = tell.send(run.state); })));
         engine.bind_prepared(&call, called, "", Default::default(), None).unwrap();
-        machine.ends_with_its_worker(&call, State::Failed);
+        assert!(machine.ends_with_its_worker(&call, State::Failed) < 5, "dispatch spins while a worker exits");
         assert_eq!(told.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), State::Failed);
         assert!(engine.get(&call).unwrap().failure.unwrap().contains("the attention kernel broke the GPU"));
     }
