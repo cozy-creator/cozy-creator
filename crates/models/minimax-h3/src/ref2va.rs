@@ -43,14 +43,12 @@ pub const H3_DEFAULT_KV_MIN_COND_TOKENS: usize = 1024;
 pub struct H3CondOptConfig {
     /// Post-VAE PCRG static-patch pruning config (`None` disables pruning cleanly).
     pub pcrg: Option<PcrgPruneConfig>,
-    /// Enable 3-tier `strassen::KvCache` for unprotected conditioning video tokens.
+    /// Keep K and V of the unprotected conditioning video tokens, on a card with room for them beside the model.
     pub kv_cache_enabled: bool,
     /// Storage precision inside `strassen::KvCache` (default: `KvStorageDType::Fp8E4m3`).
     pub kv_storage_dtype: KvStorageDType,
-    /// Tier placement policy (default: `KvResidencyPolicy::Auto`, waterfall `Vram -> PinnedHost -> Disk`).
+    /// Every profile has the whole cache on the card or none: beside a model that keeps its blocks there, RAM or files are to come back (cr-595).
     pub kv_policy: KvResidencyPolicy,
-    /// Encrypt Tier 2 ephemeral disk spills with AES-256-GCM (`aws-lc-rs`).
-    pub kv_encrypt_disk: bool,
     /// Optional global step index at which to run a full bidirectional refresh pass and overwrite
     /// cached K/V (e.g. `Some(4)` at the dense→sparse transition); `None` captures once on
     /// `start_step` and reuses through the final step.
@@ -72,8 +70,7 @@ impl Default for H3CondOptConfig {
             }),
             kv_cache_enabled: true,
             kv_storage_dtype: KvStorageDType::Fp8E4m3,
-            kv_policy: KvResidencyPolicy::Auto,
-            kv_encrypt_disk: false,
+            kv_policy: KvResidencyPolicy::ForceVram,
             kv_refresh_step: None,
             kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
         }
@@ -87,8 +84,7 @@ impl H3CondOptConfig {
             pcrg: None,
             kv_cache_enabled: false,
             kv_storage_dtype: KvStorageDType::Fp8E4m3,
-            kv_policy: KvResidencyPolicy::Auto,
-            kv_encrypt_disk: false,
+            kv_policy: KvResidencyPolicy::ForceVram,
             kv_refresh_step: None,
             kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
         }
@@ -115,8 +111,7 @@ impl H3CondOptConfig {
                 }),
                 kv_cache_enabled: true,
                 kv_storage_dtype: KvStorageDType::Fp8E4m3,
-                kv_policy: KvResidencyPolicy::Auto,
-                kv_encrypt_disk: false,
+                kv_policy: KvResidencyPolicy::ForceVram,
                 kv_refresh_step: (sol_dense_steps > 0).then_some(sol_dense_steps),
                 kv_min_cond_tokens: H3_DEFAULT_KV_MIN_COND_TOKENS,
             },
@@ -1685,6 +1680,14 @@ pub fn build_ref2va_qwen_presentation(
 mod tests {
     use super::*;
     use crate::MinimaxH3Config;
+
+    #[test]
+    fn every_profile_has_its_cache_on_the_card() {
+        use InferenceProfile::{Aggressive, Exact, Fast, Quality};
+        for profile in [Exact, Quality, Fast, Aggressive] {
+            assert_eq!(H3CondOptConfig::for_profile(profile, 1).kv_policy, KvResidencyPolicy::ForceVram, "{profile:?}");
+        }
+    }
 
     #[test]
     fn clip_canvas_size_uses_downscale_only_768p_cap_with_aspect_clamp() {

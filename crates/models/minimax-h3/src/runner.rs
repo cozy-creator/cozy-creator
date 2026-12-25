@@ -1456,33 +1456,31 @@ fn try_prepare_h3_kv_cache_geometry(
     })
 }
 
-/// Conservative estimate of resident INT8 DiT weights + active live-step working VRAM + 2 rotating
-/// KV staging slots so `KvCacheConfig.vram_budget_bytes` preserves resident DiT weights on 32 GiB
-/// GPUs, fits all 50 FP8 KV layers in Tier 0 on 80 GiB GPUs, and streams cleanly via Tier 1/2
-/// under a 6 GiB VRAM cap.
-fn estimate_h3_dit_working_bytes(
+/// Whether the card has room for the model's weights, a whole step and the clip's cache together. Where blocks have to leave the card for
+/// it, loading them again costs more than it saves (cr-595).
+fn h3_kv_cache_fits(
+    req: &mut Request<'_>,
     cfg: &MinimaxH3Config,
-    live_len: usize,
-    u_len: usize,
-    ff_stripes_live: usize,
-) -> u64 {
-    let h = cfg.hidden_size as u64;
-    let inner = cfg.attn_inner_dim() as u64;
-    let ff = cfg.ffn_dim as u64;
-    let layers = cfg.num_layers as u64;
-    let per_layer_params = 4 * h * inner + 3 * h * ff;
-    let dit_weights_bytes = layers.saturating_mul(per_layer_params).saturating_mul(135) / 100;
-    let live = live_len as u64;
-    let u = u_len as u64;
-    let stripes = (ff_stripes_live.max(1)) as u64;
-    let live_act_bytes = live.saturating_mul(h).saturating_mul(6)
-        + live.div_ceil(stripes).saturating_mul(ff).saturating_mul(5);
-    // 2× BF16 active (K_U, V_U) + 2 rotating FP8 staging slots (2×2×1 B/elem) = 8 B/elem.
-    let kv_active_bytes = u.saturating_mul(inner).saturating_mul(8);
-    let base = dit_weights_bytes
-        .saturating_add(live_act_bytes)
-        .saturating_add(kv_active_bytes);
-    base.saturating_add(base / 10)
+    spec: &H3DitBlockSpec,
+    geom: &H3KvCacheGeometry,
+    dtype: KvStorageDType,
+) -> AuthorResult<bool> {
+    let (h, layers) = (cfg.hidden_size as usize, cfg.num_layers);
+    let values = 2 * geom.u_len as u64 * cfg.attn_inner_dim() as u64;
+    let cache = layers as u64 * values * if dtype == KvStorageDType::Bf16 { 2 } else { 1 };
+    // The clip's rows wait beside the steps, and the block at work has its K and V in BF16 as well, as they are read and as they are used.
+    let more = cache + 4 * values + (geom.full_len * h * 2) as u64;
+    let rope = TensorDesc::contiguous([geom.full_len, cfg.rotary_dim() / 2], DType::F32);
+    let inputs = [
+        ("x", TensorDesc::contiguous([geom.full_len, h], DType::Bf16)),
+        ("adaln", TensorDesc::contiguous([layers, spec.segments.len() * 6, h], DType::Bf16)),
+        ("cos", rope.clone()),
+        ("sin", rope),
+    ];
+    let fits = req.room_for_whole(&inputs, more, |ops, v| forward_h3_dit_blocks(ops, cfg, spec, v[0], v[1], v[2], v[3]))?;
+    let used = if fits { "used" } else { "not used: it doesn't fit on the card with the model" };
+    tracing::info!(cache_mib = cache >> 20, "the clip's K/V cache is {used}");
+    Ok(fits)
 }
 
 #[cfg(test)]
@@ -1844,7 +1842,6 @@ async fn denoise_h3_ref2va_with_kv_cache<'r>(
     block_norm_weights: Option<&[(Vec<f32>, Vec<f32>)]>,
     cond_opt: &H3CondOptConfig,
     ff_stripes_capture: usize,
-    effective_vram: u64,
     report_steps: bool,
     step_lo: usize,
     step_hi: usize,
@@ -1888,20 +1885,15 @@ async fn denoise_h3_ref2va_with_kv_cache<'r>(
         })
         .ffn_row_stripes;
 
-    let mut kv_cfg = KvCacheConfig::new(cfg.num_layers)
+    let kv_cfg = KvCacheConfig::new(cfg.num_layers)
         .with_storage_dtype(cond_opt.kv_storage_dtype)
         .with_scale_granularity(KvScaleGranularity::PerHead)
         .with_seq_axis(1)
         .with_policy(cond_opt.kv_policy)
         .with_disk_spill(true)
-        .with_encrypt_disk(cond_opt.kv_encrypt_disk)
+        .with_encrypt_disk(true)
         .with_staging_slots(2);
-    if effective_vram > 0 && cond_opt.kv_policy == KvResidencyPolicy::Auto {
-        let working_bytes =
-            estimate_h3_dit_working_bytes(cfg, geom.live_len, geom.u_len, ff_stripes_live);
-        kv_cfg = kv_cfg.with_vram_budget(effective_vram.saturating_sub(working_bytes));
-    }
-    let mut kv_cache = req.create_kv_cache(kv_cfg.clone())?;
+    let mut kv_cache = req.create_kv_cache(kv_cfg)?;
 
     let (full_tv_spans, full_ta_spans) = collect_target_output_spans(&stage.pack_runs);
     let (live_tv_spans, live_ta_spans) = collect_target_output_spans(&geom.live_pack_runs);
@@ -1915,23 +1907,32 @@ async fn denoise_h3_ref2va_with_kv_cache<'r>(
         cached_cond_tokens = geom.u_len,
         kv_storage = ?cond_opt.kv_storage_dtype,
         kv_policy = ?cond_opt.kv_policy,
-        kv_vram_budget_mib = kv_cfg.vram_budget_bytes.map(|b| b >> 20),
         kv_refresh_step = ?cond_opt.kv_refresh_step,
         ff_stripes_capture,
         ff_stripes_live,
         fold_norm_weights,
         "MiniMax-H3 3-tier KvCache DiT execution geometry"
     );
+    // Something else holds the room after all: the video goes on without the cache.
+    let give_up = |cache: &mut KvCache<'r>, s_idx: usize, err: AuthorError| {
+        if !err.is_oom() {
+            return Err(err);
+        }
+        tracing::warn!(step = s_idx, error = %err, "the clip's K/V cache is given up, as the card has no room for it after all");
+        cache.clear()
+    };
 
     let t_run = Instant::now();
-    let mut kv_populated = false;
+    let (mut caches, mut kv_populated) = (true, false);
     let mut capture_steps = 0usize;
     let mut cached_steps = 0usize;
 
-    for (rel, s_idx) in (step_lo..step_hi).enumerate() {
+    let mut s_idx = step_lo;
+    while s_idx < step_hi {
+        let rel = s_idx - step_lo;
         req.check_cancelled()?;
         let is_capture = !kv_populated || cond_opt.kv_refresh_step == Some(s_idx);
-        let write_kv = is_capture && s_idx + 1 < step_hi;
+        let mut write_kv = caches && is_capture && s_idx + 1 < step_hi;
 
         let slot_ts = &plan.row_timestep_plan[s_idx].unique_timesteps;
         let tv = schedule.video.timesteps[s_idx];
@@ -2044,8 +2045,15 @@ async fn denoise_h3_ref2va_with_kv_cache<'r>(
                     // and writing `(k_u, v_u)` into `kv_cache`, immediately freeing ~1.5-2.7 GiB
                     // of VRAM headroom for on-GPU FP8 quantization.
                     cur = next_cur;
-                    kv_cache.write_layer(blk_idx, &k_u, &v_u)?;
+                    #[cfg(test)]
+                    let written = tests::full_card_at(s_idx, blk_idx).and_then(|()| kv_cache.write_layer(blk_idx, &k_u, &v_u));
+                    #[cfg(not(test))]
+                    let written = kv_cache.write_layer(blk_idx, &k_u, &v_u);
                     drop((k_u, v_u));
+                    if let Err(err) = written {
+                        give_up(&mut kv_cache, s_idx, err)?;
+                        (caches, kv_populated, write_kv) = (false, false, false);
+                    }
                 } else {
                     cur = req
                         .compute(
@@ -2072,43 +2080,52 @@ async fn denoise_h3_ref2va_with_kv_cache<'r>(
                 kv_populated = true;
             }
         } else {
-            cached_steps += 1;
-            kv_cache.prefetch_layer(0)?;
-            for blk_idx in 0..cfg.num_layers {
-                let (k_u, v_u) = kv_cache.read_layer(blk_idx)?;
-                if blk_idx + 1 < cfg.num_layers {
-                    kv_cache.prefetch_layer(blk_idx + 1)?;
+            let passed = async {
+                kv_cache.prefetch_layer(0)?;
+                for blk_idx in 0..cfg.num_layers {
+                    #[cfg(test)]
+                    tests::full_card_at(s_idx, blk_idx)?;
+                    let (k_u, v_u) = kv_cache.read_layer(blk_idx)?;
+                    if blk_idx + 1 < cfg.num_layers {
+                        kv_cache.prefetch_layer(blk_idx + 1)?;
+                    }
+                    cur = req
+                        .compute(
+                            &(
+                                (&cur, &adaln_dev),
+                                (&cos_live_dev, &sin_live_dev),
+                                (&k_u, &v_u),
+                            ),
+                            |ops, ((x, ad), (c, s), (ku, vu))| {
+                                let (h_out, _) = forward_h3_single_dit_block(
+                                    ops,
+                                    cfg,
+                                    &block_spec,
+                                    blk_idx,
+                                    x,
+                                    ad,
+                                    c,
+                                    s,
+                                    H3BlockKvMode::Reuse {
+                                        p_len: geom.p_len,
+                                        k_u: ku,
+                                        v_u: vu,
+                                    },
+                                )?;
+                                Ok(h_out)
+                            },
+                        )
+                        .await?;
                 }
-                let next_cur = req
-                    .compute(
-                        &(
-                            (&cur, &adaln_dev),
-                            (&cos_live_dev, &sin_live_dev),
-                            (&k_u, &v_u),
-                        ),
-                        |ops, ((x, ad), (c, s), (ku, vu))| {
-                            let (h_out, _) = forward_h3_single_dit_block(
-                                ops,
-                                cfg,
-                                &block_spec,
-                                blk_idx,
-                                x,
-                                ad,
-                                c,
-                                s,
-                                H3BlockKvMode::Reuse {
-                                    p_len: geom.p_len,
-                                    k_u: ku,
-                                    v_u: vu,
-                                },
-                            )?;
-                            Ok(h_out)
-                        },
-                    )
-                    .await?;
-                drop((k_u, v_u));
-                cur = next_cur;
+                Ok::<_, AuthorError>(())
+            };
+            if let Err(err) = passed.await {
+                give_up(&mut kv_cache, s_idx, err)?;
+                (caches, kv_populated) = (false, false);
+                // The same step again, as a whole one.
+                continue;
             }
+            cached_steps += 1;
         }
 
         let dt_v = euler_dt(
@@ -2172,6 +2189,7 @@ async fn denoise_h3_ref2va_with_kv_cache<'r>(
                 target_audio_f32,
             });
         }
+        s_idx += 1;
     }
 
     let kv_stats = kv_cache.stats().ok();
@@ -2399,10 +2417,9 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
         build_phase_local_segments(plan, step_lo, step_hi, r_start, r_end, stage.pad_len)
             .map_err(|e| invalid_op("build_phase_local_segments", e))?;
 
-    // Opt-in 3-tier `strassen::KvCache` path for single-GPU runs with clean unprotected
-    // conditioning video tokens (`[P | U | TV]`). Multi-GPU Ulysses, T2V/I2V, short clips,
-    // `Exact` profile, 1-step resumes, and low-VRAM budgets (`<= 8.5 GiB`, where per-block
-    // `cur` + `[h_out, k_u, v_u]` boundary tensors add ~700–830 MiB on top of `SingleSlot`)
+    // `strassen::KvCache` path for single-GPU runs with clean unprotected conditioning video
+    // tokens (`[P | U | TV]`) on a card with room for the cache beside the model. Multi-GPU
+    // Ulysses, T2V/I2V, short clips, `Exact` profile, 1-step resumes and all other cards
     // fall through cleanly to `Request::sample_streams` while preserving PCRG + uniform Sol.
     let low_vram_cap =
         effective_vram > 0 && effective_vram <= 8 * (1u64 << 30) + 512 * (1u64 << 20);
@@ -2411,9 +2428,20 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     } else {
         ff_stripes
     };
-    if !low_vram_cap
-        && let Some(kv_geom) =
-            try_prepare_h3_kv_cache_geometry(cfg, plan, &stage, cond_opt, step_lo, step_hi, is_sp)
+    let whole_step = H3DitBlockSpec {
+        segments: phase_segments.to_vec(),
+        step_idx: step_lo,
+        total_steps: num_steps,
+        global_seq_len: stage.global_seq,
+        protected_prefix: plan.protected_prefix(),
+        attn_policy: attn_policy.clone(),
+        outlier_key_blocks: outlier_key_blocks.to_vec(),
+        sequence_parallel: false,
+        ff_stripes,
+        fold_norm_weights,
+    };
+    if let Some(kv_geom) = try_prepare_h3_kv_cache_geometry(cfg, plan, &stage, cond_opt, step_lo, step_hi, is_sp)
+        && h3_kv_cache_fits(req, cfg, &whole_step, &kv_geom, cond_opt.kv_storage_dtype)?
     {
         return denoise_h3_ref2va_with_kv_cache(
             req,
@@ -2437,7 +2465,6 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
             block_norm_weights,
             cond_opt,
             ff_stripes,
-            effective_vram,
             report_steps,
             step_lo,
             step_hi,
@@ -3085,6 +3112,7 @@ mod tests {
 
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
     use strassen::author::{CheckpointWeightStore, HostTensor};
+    use strassen::exec::ExecError;
     use strassen::{Engine, SmArch};
     use strassen_model::{HostAuthorSession, LocalRunHarness};
 
@@ -3620,6 +3648,19 @@ mod tests {
         assert_eq!(all_ts.len(), crate::p_h3_image::PH3_IMAGE_STEPS);
     }
 
+    thread_local! {
+        /// The step and the block at which the card turns out to be fuller than was counted.
+        static FULL_AT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn full_card_at(step: usize, block: usize) -> AuthorResult<()> {
+        if FULL_AT.get() != Some((step, block)) {
+            return Ok(());
+        }
+        FULL_AT.set(None);
+        Err(AuthorError::Exec(ExecError::OutOfMemory { location: "test".into(), requested_bytes: 1, available_bytes: 0 }))
+    }
+
     fn tiny_dit_cfg_for_kv_tests() -> MinimaxH3Config {
         let mut cfg = MinimaxH3Config::ref2va();
         cfg.num_layers = 2;
@@ -3646,7 +3687,7 @@ mod tests {
     }
 
     fn build_tiny_dit_host(cfg: &MinimaxH3Config) -> HostAuthorSession {
-        // A 24 GB card's memory: with a CPU engine's usual 6 GiB the loop with the cache isn't taken.
+        // A 24 GB card's memory: with a CPU engine's usual 6 GiB, a block's feed-forward runs in more parts.
         let engine = Engine::cpu_with_vram_budget(SmArch::Sm120, 24 << 30);
         let store = Arc::new(CheckpointWeightStore::new());
         let h = cfg.hidden_size as usize;
@@ -3912,6 +3953,23 @@ mod tests {
         };
 
         for fold in [false, true] {
+            // As the model runs it, but for clips this short.
+            let as_shipped = H3CondOptConfig { pcrg: None, kv_min_cond_tokens: 1, ..H3CondOptConfig::default() };
+            let mut run = |card_mib: u64, opt: &H3CondOptConfig| {
+                let mut card = LocalRunHarness::new().with_engine(Engine::cpu_with_vram_budget(SmArch::Sm120, card_mib << 20));
+                run_case(&mut host, &mut card, &plan, &adaln_src, &text_bytes, fold, opt).target_video_f32
+            };
+            let whole_steps = run(8, &H3CondOptConfig::disabled());
+            let with_cache = run(8, &as_shipped);
+            assert_ne!(with_cache, whole_steps, "fold={fold}: the card has room for the model, a step and the cache");
+            assert_eq!(run(6, &as_shipped), whole_steps, "fold={fold}: this one hasn't");
+            // It has by the count, but is full when the second block writes its keys and values, or reads them.
+            for step in 0..2 {
+                FULL_AT.set(Some((step, 1)));
+                assert_eq!(run(8, &as_shipped), whole_steps, "fold={fold}: the video goes on without the cache");
+                assert_eq!(FULL_AT.get(), None);
+            }
+
             let baseline = run_case(
                 &mut host,
                 &mut harness,
@@ -3930,7 +3988,6 @@ mod tests {
                 kv_cache_enabled: true,
                 kv_storage_dtype: KvStorageDType::Bf16,
                 kv_policy: KvResidencyPolicy::ForceVram,
-                kv_encrypt_disk: false,
                 kv_refresh_step: Some(1),
                 kv_min_cond_tokens: 1,
             };
@@ -3970,7 +4027,6 @@ mod tests {
                     kv_cache_enabled: true,
                     kv_storage_dtype: KvStorageDType::Bf16,
                     kv_policy: KvResidencyPolicy::ForceVram,
-                    kv_encrypt_disk: false,
                     kv_refresh_step: None,
                     kv_min_cond_tokens: 1,
                 },
@@ -3988,7 +4044,6 @@ mod tests {
                     kv_cache_enabled: true,
                     kv_storage_dtype: KvStorageDType::Bf16,
                     kv_policy: KvResidencyPolicy::ForceHost,
-                    kv_encrypt_disk: false,
                     kv_refresh_step: None,
                     kv_min_cond_tokens: 1,
                 },
@@ -4005,7 +4060,6 @@ mod tests {
                     kv_cache_enabled: true,
                     kv_storage_dtype: KvStorageDType::Fp8E4m3,
                     kv_policy: KvResidencyPolicy::ForceDisk,
-                    kv_encrypt_disk: true,
                     kv_refresh_step: None,
                     kv_min_cond_tokens: 1,
                 },
@@ -4075,7 +4129,6 @@ mod tests {
                 kv_cache_enabled: true,
                 kv_storage_dtype: KvStorageDType::Bf16,
                 kv_policy: KvResidencyPolicy::ForceVram,
-                kv_encrypt_disk: false,
                 kv_refresh_step: None,
                 kv_min_cond_tokens: 1,
             },
@@ -4092,7 +4145,6 @@ mod tests {
                 kv_cache_enabled: true,
                 kv_storage_dtype: KvStorageDType::Bf16,
                 kv_policy: KvResidencyPolicy::ForceHost,
-                kv_encrypt_disk: false,
                 kv_refresh_step: None,
                 kv_min_cond_tokens: 1,
             },
