@@ -1418,14 +1418,23 @@ impl From<Adjustment> for Value {
 }
 
 impl Frame {
-    /// The rows of `adjustments`, each read by itself: a malformed one is an error that names it.
+    /// The rows of `adjustments`, each read by itself. The error of a malformed one names its field and kind, and never a value:
+    /// somebody typed those.
     pub fn adjustment_rows(&self) -> impl Iterator<Item = Result<Adjustment, String>> {
         let rows: &[Value] = match &self.adjustments {
             Value::Null => &[],
             Value::Array(rows) => rows.as_slice(),
             other => std::slice::from_ref(other),
         };
-        rows.iter().map(|row| Adjustment::deserialize(row).map_err(|error| format!("{error}: {row}")))
+        rows.iter().map(|row| {
+            Adjustment::deserialize(row).map_err(|_| {
+                let said = |key: &str| row[key].as_str().unwrap_or("?");
+                let lacking: Vec<_> = ["field", "kind", "requested", "applied", "reason", "source"]
+                    .into_iter().filter(|key| !row[*key].is_string()).collect();
+                let why = if lacking.is_empty() { "unknown kind".into() } else { format!("no text in {}", lacking.join(", ")) };
+                format!("field {}, kind {}: {why}", said("field"), said("kind"))
+            })
+        })
     }
 
     /// A `log` observation (`Telemetry.log`) as its log line: the level (debug, info, warning or
@@ -1863,6 +1872,23 @@ pub mod base64_bytes {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn a_malformed_adjustment_is_named_without_its_values() {
+        let row = |change: Value| {
+            let mut row = serde_json::json!({"field": "prompt", "kind": "ignored", "requested": "a secret", "applied": "", "reason": "", "source": "policy"});
+            row.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            row
+        };
+        let rows = serde_json::json!([row(serde_json::json!({})), row(serde_json::json!({"kind": "else"})), row(serde_json::json!({"applied": ["a secret"]})), "a secret"]);
+        let said: Vec<_> = Frame { adjustments: rows, ..Frame::default() }.adjustment_rows().map(|row| row.map(|row| row.requested)).collect();
+        assert_eq!(said, [
+            Ok("a secret".into()),
+            Err("field prompt, kind else: unknown kind".into()),
+            Err("field prompt, kind ignored: no text in applied".into()),
+            Err("field ?, kind ?: no text in field, kind, requested, applied, reason, source".into()),
+        ]);
+    }
 
     #[test]
     fn frame_and_reply_types_round_trip_through_wire_helpers() {
