@@ -38,6 +38,10 @@ use crate::exec::ulysses::UlyssesRankConfig;
 #[cfg(test)]
 mod f32_tests;
 
+/// Rows in a list that several tokens share. ggml's attention for these adds its values up in F16: the more rows, the less
+/// each step adds beside the sum, until it is rounded away (0.2% at 16,384 rows, 8% at 32,768; llama.cpp#35562).
+pub(crate) const MAX_SHARED_LIST_ROWS: usize = 16_640;
+
 /// Typed authoring, recording, validation, planning, and execution error surface for thin models.
 #[derive(Debug, thiserror::Error)]
 pub enum AuthorError {
@@ -5156,6 +5160,15 @@ impl<'p> Net<'p> {
                     detail: format!(
                         "kv_attention lists {lists:?} and mask {mask:?} don't fit {} tokens",
                         q_desc.shape[1]
+                    ),
+                });
+            }
+            if mask[0] > lists[0] && lists[1] > MAX_SHARED_LIST_ROWS {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!(
+                        "kv_attention lists shared by several tokens have up to {MAX_SHARED_LIST_ROWS} rows, not {}",
+                        lists[1]
                     ),
                 });
             }
