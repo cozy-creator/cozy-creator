@@ -25,6 +25,18 @@ pub struct Durable {
     syncs: AtomicU64,
 }
 
+/// Throwaway: names this wait's callers in the system-call trace.
+fn audit_mark(kind: &str, wal: &std::path::Path) {
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    let names: Vec<&str> = trace
+        .lines()
+        .filter_map(|line| line.trim().split_once(": ").map(|(_, name)| name))
+        .filter(|name| ["engine::", "calcifer::", "<engine::", "<calcifer::", "tensorfs::", "<tensorfs::"].iter().any(|own| name.starts_with(own)))
+        .take(14)
+        .collect();
+    let _ = std::fs::metadata(format!("/AUDIT/{kind}/{}/{}", wal.file_name().unwrap_or_default().to_string_lossy(), names.join("/")));
+}
+
 impl Durable {
     pub fn for_path(db: PathBuf, wal: bool) -> Self {
         let mut journal = db.as_os_str().to_owned();
@@ -75,6 +87,7 @@ impl Durable {
         if !self.wal_enabled.load(Ordering::Acquire) {
             return Ok(());
         }
+        audit_mark(if self.lock_flushed().0 >= commit { "had" } else { "own" }, &self.wal);
         let mut state = self.lock_flushed();
         if state.0 >= commit {
             return Ok(());
