@@ -20,14 +20,14 @@ print(u.urlopen(u.Request(f"http://{at['address']}/v1/packages/install", json.du
 P
 """)
 subprocess.run(["sudo", "bash", "-c", f"mkdir -p /opt/fit && cp {T}/prepare /opt/fit/prepare && chmod -R a+rX /opt/small /opt/fit"], check=True)
-long = json.loads((here / "long-chat.json").read_text()); long["turns"] = [" ".join(say.split(" ")[:500]) for say in long["turns"]]; (here / "long-chat.json").write_text(json.dumps(long)) # A stand-in reads no more.
+long = json.loads((here / "long-chat.json").read_text()); long["turns"] = [" ".join(say.split(" ")[:300]) for say in long["turns"]]; (here / "long-chat.json").write_text(json.dumps(long)) # A stand-in reads no more.
 # The summaries alone, as the shared session of 2026-12-25 runs them, on a machine nothing else ran on. A stand-in reads as long a chat only with a limit.
 phases = (here / "phases.txt").read_text(); (here / "phases.txt").write_text(phases.replace("summaries:9b:head", "summaries:9b:head:40GiB").replace("summaries:qwen4:head", "summaries:qwen4:head:40GiB"))
 t = time.time(); o = subprocess.run(["bash", here / "run.sh", "trial", T / "short", "8"], env={**os.environ, "PATH": f"{BIN}:{os.environ['PATH']}", "PHASES": "setup summaries:9b:head:40GiB summaries:qwen4:head:40GiB"}, timeout=900)
 check("the summaries alone get to their end", o.returncode == 0 and "all done" in (T / "short/run.log").read_text(), o.returncode); say("minutes", round((time.time() - t) / 60, 1))
 for name in ("summaries-9b-head-40GiB", "summaries-qwen4-head-40GiB"):
     at = T / "short/out" / name; talk = json.loads((at / "talk.json").read_text()) if (at / "talk.json").exists() else []
-    check(f"{name}: the chat, its summary and what was asked before and after it are home", len(talk) == 25 and all(one["said"]["status"] == "completed" for one in talk) and "## The summary" in (at / "talk.md").read_text() and json.loads((at / "summary.json").read_text())["summary"]["text"], [one["title"] for one in talk][-6:])
+    check(f"{name}: the chat, its summary and what was asked before and after it are home", len(talk) == len(long["turns"]) + 5 and all(one["said"]["status"] == "completed" for one in talk) and "## The summary" in (at / "talk.md").read_text() and json.loads((at / "summary.json").read_text())["summary"]["text"], [one["title"] for one in talk][-6:])
 if os.environ.get("ONLY_SUMMARIES", "yes") == "yes": subprocess.run(["cat", T / "short/out/summaries-9b-head-40GiB/talk.md"]); finish(); sys.exit()
 t = time.time(); o = subprocess.run(["bash", here / "run.sh", "trial", T / "damaged", "32"], env={**os.environ, "PATH": f"{BIN}:{os.environ['PATH']}"}, timeout=2160)
 check("run.sh gets to its end", o.returncode == 0 and "all done" in (T / "damaged/run.log").read_text(), o.returncode); say("minutes", round((time.time() - t) / 60, 1))
