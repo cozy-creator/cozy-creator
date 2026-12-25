@@ -19,6 +19,8 @@ mod sys;
 #[cfg(feature = "sqlite")]
 pub mod sealed;
 #[cfg(feature = "sqlite")]
+pub mod torn;
+#[cfg(feature = "sqlite")]
 pub mod wal;
 
 pub use commits::Durable;

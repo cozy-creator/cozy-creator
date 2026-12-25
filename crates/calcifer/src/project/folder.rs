@@ -33,6 +33,8 @@ use super::{
 const BOARD: &str = "board";
 /// The Calcifer that sent the project's runs last.
 const RUNS_OF: &str = "runs_calcifer";
+/// The warning that some of the walk couldn't be read (`WalkFile::unread`).
+pub(super) const UNREAD: &str = "unread";
 /// The machines the project's runs go to (cl-873), as a JSON list of names.
 const MACHINES: &str = "machines";
 /// How the page looks with it open (cl-1097), as JSON: none, as everywhere.
@@ -472,6 +474,9 @@ pub(crate) struct Asset {
     /// The file its box showed of its own when it was deleted, which no version holds: an imported picture's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
+    /// Media held for Undo by a composite box, independent of the source boxes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub held_media: BTreeSet<String>,
 }
 
 /// What stopped the last try at it, on `inputs`: kept until a version lands or it's tried again, so a reader who wasn't watching hears it too.
@@ -526,7 +531,7 @@ impl Asset {
 
     /// Every file it holds: its versions', discarded too, and the one its box showed of its own.
     pub(crate) fn files(&self) -> impl Iterator<Item = &String> {
-        self.on_record().flat_map(Version::kept).chain(&self.held)
+        self.on_record().flat_map(Version::kept).chain(&self.held).chain(&self.held_media)
     }
 
     /// A delete set it aside and its undo window ended by `now`: nothing brings it back.
@@ -707,6 +712,9 @@ pub(crate) struct WalkFile {
     pub pending: BTreeMap<String, Pending>,
     #[serde(default)]
     pub walk: Owed,
+    /// What of it couldn't be read, as it was saved (`db::WALK_UNREAD`): its runs go on, and what they land is kept.
+    #[serde(skip)]
+    pub unread: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -762,6 +770,19 @@ pub(crate) fn sent_here(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> 
 }
 
 impl WalkFile {
+    /// The walk `text` holds; one that can't be read is none, with all of `text` kept.
+    pub(super) fn read(text: String) -> Self {
+        serde_json::from_str(&text).unwrap_or_else(|error| {
+            warn!("a project's saved walk couldn't be read, so it's kept aside: {error}");
+            Self { unread: vec![text.into()], ..Self::default() }
+        })
+    }
+
+    /// Of `here` while there's any of it.
+    fn bind(&mut self, here: Option<Bound>) {
+        self.bound = here.filter(|_| !self.is_empty() || !self.unread.is_empty());
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.pending.is_empty() && self.walk.is_empty()
     }
@@ -814,7 +835,7 @@ pub(crate) struct Ask {
     /// New versions of named assets, one each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub takes: Vec<Take>,
-    /// On `new[:sku]`, the one rental it agreed to (cl-1066): its walk orders it as it sends, and its work goes there.
+    /// On `new:<sku>`, the one rental it agreed to (cl-1066): its walk orders it as it sends, and its work goes there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<crate::rentals::RenderOrder>,
 }
@@ -877,6 +898,12 @@ pub(crate) struct Take {
     /// A chat's: how it was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<super::chat::Next>,
+    /// The destination of a generated Character take, independent of later edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_look: Option<String>,
+    /// Render the selected edit by stable span ID, keeping the source outside the interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_span: Option<String>,
     /// Explicit seed override for this take (`cozy render --seed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
@@ -1071,7 +1098,7 @@ impl Lock {
     /// Every sha256 a version or a run has on record here, of any asset, discarded too: all `reclaim` may delete, once nothing uses it.
     pub(crate) fn recorded(&self) -> BTreeSet<String> {
         let discarded = self.assets.values().flat_map(|held| &held.discarded).flat_map(Version::kept).map(String::as_str);
-        let held = self.assets.values().filter_map(|row| row.held.as_deref());
+        let held = self.assets.values().flat_map(|row| row.held.iter().chain(&row.held_media)).map(String::as_str);
         self.named(|_| true).into_iter().chain(discarded).chain(held).chain(self.runs.iter().map(|row| row.sha256.as_str())).map(str::to_owned).collect()
     }
 
@@ -1098,6 +1125,7 @@ impl Lock {
         let at = latest(!id.is_empty()).or_else(|| latest(false));
         let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else { return false };
         (held.deleted_ms, held.held) = (None, None);
+        held.held_media.clear();
         if held.on_record().next().is_some() {
             self.assets.insert(key, held);
         }
@@ -1105,13 +1133,14 @@ impl Lock {
     }
 
     /// Box `name` deleted now: its row and `pin`, the file it showed of its own, set aside for Undo under `id`, its box's.
-    pub(crate) fn set_aside(&mut self, name: &str, id: &str, pin: Option<String>) {
+    pub(crate) fn set_aside(&mut self, name: &str, id: &str, pin: Option<String>, media: BTreeSet<String>) {
         let key = self.row_of(name);
-        if pin.is_some() || self.assets.contains_key(&key) {
+        if pin.is_some() || !media.is_empty() || self.assets.contains_key(&key) {
             let row = self.asset_mut(name, "");
             if row.id.is_empty() {
                 id.clone_into(&mut row.id);
             }
+            row.held_media = media;
             row.held = pin.filter(|pin| !row.on_record().any(|version| version.files.values().any(|file| file == pin)));
         }
         self.bury(&key);
@@ -1643,8 +1672,7 @@ impl Folder {
             let conn = match writer.as_ref() {
                 Some(conn) => conn,
                 None => {
-                    extra = rusqlite::Connection::open_with_flags(self.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-                        .map_err(|e| Error::new(api::error::Kind::Unavailable, "vault_database", format!("Cozy couldn't open the project to save it: {e}.")))?;
+                    extra = db::connect(&self.db(), false)?;
                     &extra
                 }
             };
@@ -1901,6 +1929,10 @@ impl Folder {
         };
         if held.as_ref().is_none_or(|held| db::data_version(conn) != held.seen) {
             let (seen, mut stored) = db::read(conn, &self.db())?;
+            // At the heads it was at, its document is the one already decoded: only its log was folded in, or a row beside it written.
+            if stored.crdt.is_none() {
+                stored.crdt = held.as_ref().and_then(|held| held.stored.crdt.clone()).filter(|doc| same_heads(&doc.heads(), &stored.heads));
+            }
             let files = super::stamp(&self.dir.join(FILES));
             self.fill(Arc::make_mut(&mut stored.lock), &stored.measured);
             let loads = held.as_ref().map_or(0, |held| held.loads + 1);
@@ -2558,10 +2590,15 @@ impl Folder {
         self.writing_canvas(change)
     }
 
-    /// The history: this and `update_lock` are the one way to it, whatever holds it. What the walk owes is in it.
+    /// The history: this and `update_lock` are the one way to it, whatever holds it. What the walk owes is in it, of the same commit.
     pub(crate) fn lock(&self) -> Result<Lock, Error> {
-        let mut lock = self.reading_bare_lock(Lock::clone)?;
-        let walk = self.reading_walk(WalkFile::clone)?;
+        let (mut lock, walk) = match acting(self.id()) {
+            Some(_) => (self.reading_bare_lock(Lock::clone)?, self.walk_now()?),
+            None => {
+                let now = self.node_snapshot()?;
+                (Lock::clone(&now.lock), WalkFile::clone(&now.walk))
+            }
+        };
         (lock.pending, lock.walk) = (walk.pending, walk.walk);
         Ok(lock)
     }
@@ -2586,7 +2623,7 @@ impl Folder {
                 let bound = self.bound();
                 self.writing_walk(|walk| {
                     (walk.pending, walk.walk) = (pending, owed);
-                    walk.bound = (!walk.is_empty()).then_some(bound).flatten();
+                    walk.bind(bound);
                     Ok(())
                 })?;
             }
@@ -2604,7 +2641,40 @@ impl Folder {
         let bound = self.bound();
         self.writing_walk(|walk| {
             change(walk);
-            walk.bound = (!walk.is_empty()).then_some(bound).flatten();
+            walk.bind(bound);
+            Ok(())
+        })
+    }
+
+    /// What the project says of what's kept unread of its walk, until its person dismisses it: how much its takes left in no box too.
+    pub(super) fn unread_said(&self, lock: &Lock) -> Result<Option<super::ProjectWarning>, Error> {
+        if self.reading_walk(|walk| walk.unread.is_empty())? {
+            return Ok(None);
+        }
+        let boxed = lock.named(|_| true);
+        let loose = lock.runs.iter().filter(|row| !boxed.contains(row.sha256.as_str()) && row.run_id.as_ref().is_some_and(|id| self.take_run(id)));
+        let files: BTreeSet<&str> = loose.map(|row| row.sha256.as_str()).collect();
+        let bytes = crate::bytes(files.iter().map(|sha256| self.size(lock, sha256)).sum::<u64>() as f64);
+        let there = match files.len() {
+            0 => String::new(),
+            1 => format!(" (1 file so far, {bytes})"),
+            many => format!(" ({many} files so far, {bytes})"),
+        };
+        let said = format!("Cozy couldn't read its record of what was rendering here. Renders that had started still finish: what they make is under Runs in the menu (`cozy run ls`), not in its box{there}. The queue is gone, and so is any question a chat was asking. Render again what you still need.");
+        Ok(Some(super::ProjectWarning { id: Some(UNREAD.into()), ..super::ProjectWarning::of_project(said) }))
+    }
+
+    /// Its person has seen that some of the walk couldn't be read: what was kept of that goes, and no file.
+    pub(crate) fn dismiss_unread(&self) -> Result<(), Error> {
+        self.act(|| {
+            let mut idle = false;
+            self.update_walk(|walk| {
+                walk.unread.clear();
+                idle = walk.is_empty();
+            })?;
+            if idle {
+                self.drop_snapshots();
+            }
             Ok(())
         })
     }
@@ -2642,7 +2712,11 @@ impl Folder {
                 copied.iter().try_for_each(|id| crate::store::end_copied(tx, id))
             }).map_err(failed)?;
         }
-        let elsewhere = self.reading_walk(|walk| walk.bound.as_ref().is_some_and(|bound| bound.elsewhere(&here)))?;
+        // One just unread says no owner: it came with the runs that did.
+        let elsewhere = self.reading_walk(|walk| match &walk.bound {
+            Some(bound) => bound.elsewhere(&here),
+            None => !walk.unread.is_empty() && !copied.is_empty(),
+        })?;
         if !elsewhere {
             return Ok(());
         }
@@ -2678,7 +2752,7 @@ impl Folder {
         let _ = self.extra(|extra| extra.asked.push((digest.to_owned(), None)));
     }
 
-    /// No render holds any.
+    /// No render holds any but what's kept of a walk unread.
     pub(crate) fn drop_snapshots(&self) {
         let _ = self.extra(|extra| {
             extra.asked.clear();
@@ -2818,8 +2892,8 @@ impl Folder {
         drop(self.held()?);
         // A take's run that no version on record is of, and none the walk has on its way: its take was deleted and purged before this
         // landed (an export that resumed late, cl-1093), so nothing of the project is its and nothing keeps it here. While a run is being
-        // sent (a pending one with no number yet) the walk can't say whose it is: it lands as before.
-        let unclaimed = |walk: &WalkFile| !walk.walk.runs.contains_key(&made.run) && !walk.pending.values().any(|pending| pending.run == 0 || pending.run == made.run);
+        // sent (a pending one with no number yet), or some of the walk couldn't be read, it can't say whose it is: it lands as before.
+        let unclaimed = |walk: &WalkFile| walk.unread.is_empty() && !walk.walk.runs.contains_key(&made.run) && !walk.pending.values().any(|pending| pending.run == 0 || pending.run == made.run);
         if take && self.reading_walk(unclaimed)?
             && !self.reading_lock(|lock| lock.assets.values().flat_map(Asset::on_record).any(|version| made.of(version)))?
         {
@@ -3392,7 +3466,10 @@ impl Folder {
         let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
         let paths: Vec<(String, PathBuf)> = self.act(|| {
             let lock = self.lock()?;
-            let named = lock.recorded();
+            let mut named = lock.recorded();
+            if sha256s.iter().any(|digest| !named.contains(digest)) {
+                super::media_refs::retain(&super::Doc::load(self)?, &lock, &mut named);
+            }
             let unused: Vec<String> = sha256s.iter().filter(|sha256| !named.contains(sha256.as_str())).cloned().collect();
             if unused.is_empty() {
                 return Ok(vec![]);
@@ -3759,6 +3836,27 @@ mod audit_tests {
         db::create(&db_path, &db::Stored::default(), &[], &[]).unwrap();
         db::set_identity(&mut db::open(&db_path).unwrap(), &db_path, "audit-test-id", "Audit Test", None).unwrap();
         Folder::at(dir)
+    }
+
+    /// Another connection's write beside the document (its log folded in, a key kept) leaves the decoded one held; one of the document
+    /// doesn't, and nor does a lock.
+    #[test]
+    fn a_reread_decodes_the_document_again_only_when_it_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = init_project(dir.path());
+        let loads = || folder.held().unwrap().as_ref().unwrap().loads;
+        let (doc, first) = (folder.loaded().unwrap(), loads());
+        let mut other = db::open(&folder.db()).unwrap();
+        db::set_meta(&other, &folder.db(), "beside", Some("1")).unwrap();
+        assert_eq!(loads(), first + 1);
+        assert!(Arc::ptr_eq(&folder.loaded().unwrap(), &doc));
+        db::set_identity(&mut other, &folder.db(), "audit-test-id", "Renamed", None).unwrap();
+        assert_eq!(folder.loaded().unwrap().identity().unwrap().1, "Renamed");
+        drop(other);
+        // A lock closes it, and nothing of the document stays, nor comes back with the next read.
+        folder.close_connections(true, Instant::now() + std::time::Duration::from_secs(5)).unwrap();
+        assert!(folder.shared.held.lock().is_none());
+        assert!(folder.held().unwrap().as_ref().unwrap().stored.crdt.is_none());
     }
 
     #[test]

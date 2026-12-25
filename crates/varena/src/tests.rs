@@ -421,7 +421,7 @@ fn persistent_pool_2mib_granularity_zero_16mib_stranding() {
     assert_eq!(backend.allocated_bytes(), SLAB_GRANULARITY);
     assert_eq!(mgr.persistent_stats().small_slab_count, 1);
 
-    // 2. Large allocation (3 MiB) allocates exact 4 MiB (2 x 2 MiB handles, NOT 16 MiB!).
+    // 2. Large allocation (3 MiB) allocates exact 4 MiB (NOT 16 MiB!).
     let l1 = mgr.alloc_persistent(3 * MIB, 1).unwrap();
     assert_eq!(backend.allocated_bytes(), 6 * MIB);
     assert_eq!(mgr.persistent_stats().large_alloc_count, 1);
@@ -3921,7 +3921,7 @@ fn sync_pending_persistent_fences_unmaps_slabs_without_running_rung2_or_rung3() 
 /// Count actual backend operations across complete fresh batches of K and V.
 #[test]
 fn persistent_reuses_fenced_batches_without_hiding_physical_charge() {
-    for (len, slabs) in [(MIB, 36), (MIB + MIB / 2, 72), (4 * MIB, 144)] {
+    for (len, slabs, maps) in [(MIB, 36, 36), (MIB + MIB / 2, 72, 72), (4 * MIB, 144, 72)] {
         let backend = Arc::new(MockBackend::new(0, 1024 * MIB, 0));
         let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
         let physical = slabs * SLAB_GRANULARITY;
@@ -3932,14 +3932,14 @@ fn persistent_reuses_fenced_batches_without_hiding_physical_charge() {
             assert_eq!(batch.len(), 72, "each live tensor needs a distinct slot");
             assert_eq!(mgr.persistent_stats().live_bytes, 72 * len);
             assert_eq!(mgr.tracked_resident_bytes(), physical);
-            assert_eq!(backend.total_map_calls(), slabs, "allocation size {len}");
+            assert_eq!(backend.total_map_calls(), maps, "allocation size {len}");
             assert_eq!(backend.total_unmap_calls(), 0);
             for ptr in batch {
                 mgr.free_persistent(ptr, stream).unwrap();
             }
         }
         assert_eq!(mgr.trim_fast().unwrap(), physical);
-        assert_eq!(backend.total_unmap_calls(), slabs);
+        assert_eq!(backend.total_unmap_calls(), maps);
         assert_eq!(mgr.tracked_resident_bytes(), 0);
         assert_eq!(backend.allocated_bytes(), 0);
     }
@@ -3963,7 +3963,7 @@ fn persistent_handoff_preserves_secondary_fences_and_forgets_completed_borrowers
     assert_eq!(third, first, "same physical size class");
     let stats = mgr.persistent_stats();
     assert_eq!(stats.live_bytes, 8 * MIB);
-    assert_eq!((stats.maps, stats.unmaps, stats.mapping_reuses), (4, 0, 1));
+    assert_eq!((stats.maps, stats.unmaps, stats.mapping_reuses), (2, 0, 1));
     // Capturing the prior borrower cannot defer a subsequent owner's fences.
     let capture = mgr.enter_capture(2).unwrap();
     mgr.free_persistent(third, 3).unwrap();
@@ -4017,7 +4017,7 @@ fn persistent_mixed_handoff_never_grows_while_holding_idle_mappings() {
         let requests = [MIB, MIB, MIB + 1, MIB + 2, 3 * MIB];
         for _ in 0..2 {
             let live = requests.map(|len| mgr.alloc_persistent(len, 1).unwrap());
-            assert_eq!(backend.total_map_calls(), 5);
+            assert_eq!(backend.total_map_calls(), 4);
             for ptr in live {
                 mgr.free_persistent(ptr, 1).unwrap();
             }
@@ -4037,6 +4037,58 @@ fn persistent_mixed_handoff_never_grows_while_holding_idle_mappings() {
         0,
         "teardown must release ready storage"
     );
+}
+
+#[test]
+fn an_allocation_grows_at_its_address_and_gives_all_of_it_back() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    let ptr = mgr.alloc_persistent_to_grow(3 * MIB, 32 * MIB, 1).unwrap();
+    assert_eq!(backend.allocated_bytes(), 4 * MIB); // Addresses alone take no memory.
+
+    let maps = mgr.persistent_stats().maps;
+    assert!(mgr.grow_persistent(ptr, 4 * MIB, 1).unwrap());
+    assert_eq!(mgr.persistent_stats().maps, maps); // There was room.
+    assert!(mgr.grow_persistent(ptr, 9 * MIB, 1).unwrap());
+    assert_eq!((backend.allocated_bytes(), mgr.tracked_resident_bytes()), (10 * MIB, 10 * MIB));
+    assert!(backend.is_mapped(ptr + 4 * MIB as u64));
+    assert_eq!(mgr.persistent_stats().live_bytes, 9 * MIB);
+    assert_eq!(backend.total_unmap_calls(), 0);
+    assert!(!mgr.grow_persistent(ptr, 33 * MIB, 1).unwrap()); // Past the reserved addresses.
+
+    // What can't be had changes nothing, and a stream that records a graph maps nothing.
+    mgr.set_vram_cap(Some(12 * MIB));
+    assert!(mgr.grow_persistent(ptr, 20 * MIB, 1).unwrap_err().is_oom());
+    let capture = mgr.enter_capture(1).unwrap();
+    assert!(matches!(mgr.grow_persistent(ptr, 12 * MIB, 1), Err(Error::CaptureMap { .. })));
+    drop(capture);
+    backend.set_fail_map_on_call(Some(1));
+    assert!(mgr.grow_persistent(ptr, 12 * MIB, 1).is_err());
+    assert_eq!((backend.allocated_bytes(), mgr.tracked_resident_bytes()), (10 * MIB, 10 * MIB));
+
+    // A smaller allocation shares its pages, so it has room up to its size class only.
+    let small = mgr.alloc_persistent_to_grow(300 * 1024, 32 * MIB, 1).unwrap();
+    assert!(mgr.grow_persistent(small, 512 * 1024, 1).unwrap());
+    assert!(!mgr.grow_persistent(small, 513 * 1024, 1).unwrap());
+    mgr.free_persistent(small, 1).unwrap();
+
+    mgr.free_persistent(ptr, 1).unwrap();
+    assert_eq!(mgr.trim_fast().unwrap(), 12 * MIB);
+    assert_eq!((backend.allocated_bytes(), mgr.tracked_resident_bytes()), (0, 0));
+    assert!(!backend.is_mapped(ptr) && !backend.is_mapped(ptr + 4 * MIB as u64));
+    assert_eq!(mgr.persistent_stats().quarantined_count, 0);
+}
+
+#[test]
+fn a_retired_range_serves_a_growing_allocation_only_with_addresses_to_grow() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend, 0);
+    let short = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+    mgr.free_persistent(short, 1).unwrap();
+    let long = mgr.alloc_persistent_to_grow(4 * MIB, 32 * MIB, 1).unwrap();
+    assert!(mgr.grow_persistent(long, 6 * MIB, 1).unwrap());
+    mgr.free_persistent(long, 1).unwrap();
+    assert_eq!(mgr.alloc_persistent_to_grow(6 * MIB, 32 * MIB, 1).unwrap(), long);
 }
 
 #[test]
@@ -4107,8 +4159,8 @@ fn set_vram_cap_shrink_defers_trim_during_capture_and_while_poisoned() {
         assert_eq!(mgr.persistent_stats().quarantined_count, 0);
         assert_eq!(mgr.tracked_resident_bytes(), 4 * MIB);
         assert_eq!(backend.allocated_bytes(), 4 * MIB);
-        assert_eq!(backend.total_unmap_calls(), 3);
-        assert_eq!(backend.total_release_physical_calls(), 3);
+        assert_eq!(backend.total_unmap_calls(), 2);
+        assert_eq!(backend.total_release_physical_calls(), 2);
         assert_eq!(backend.total_free_va_calls(), 2);
 
         mgr.free_persistent(live, 1).unwrap();

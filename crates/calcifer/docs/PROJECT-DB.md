@@ -28,7 +28,7 @@ an `edited-*` side copy. The retained version's media and timeline stay in `file
 |---|---|
 | `crdt_document(id, format, snapshot, heads)` | The complete native Automerge snapshot and causal heads; logical schema 1 |
 | `crdt_changes(hash, seq, actor, bytes)` | Original immutable native changes, keyed by native change hash |
-| `meta(key, value)` | `seq`: the revision, one more per committed transaction; `format`: 1; `id` and `name`, the project's identity (cl-819); `board`: the board its last render ended on, and whose (a copy's or another Calcifer's isn't shown); `rows_at`: the document's heads and stream length the rows were written at, and their digest; `conflicts`: the document's concurrent alternatives |
+| `meta(key, value)` | `seq`: the revision, one more per committed transaction; `format`: 1; `id` and `name`, the project's identity (cl-819); `board`: the board its last render ended on, and whose (a copy's or another Calcifer's isn't shown); `rows_at`: the document's heads and stream length the rows were written at, and their digest; `conflicts`: the document's concurrent alternatives; `walk_unread`: a saved `walk` that couldn't be read, as it was, and whose it was (cl-1544) |
 | `head(key, value)` | A top-level section other than `assets` (`defaults`), as JSON |
 | `boxes(key, name, ord, id)` | One box: its name key, its name as written, its place in the list, its permanent id |
 | `fields(box, ord, field, value)` | One field of a box, as JSON (`tool`, `approved`, `description`, `models`, `lora`, every input) |
@@ -39,7 +39,7 @@ an `edited-*` side copy. The retained version's media and timeline stay in `file
 | `run_files(run, function, output, sha256)` | What a `cozy run` left in the project |
 | `facts(kind, name, value)` | A package's tags (`reserved`) and what a tool makes (`makes`), as last read |
 | `walk(id, record)` | What the render owes: its asks, pending runs, renames, numbers, and the folder and Calcifer it is bound to |
-| `asked(digest, text)` | The project's boxes as a render asked them (its snapshot, JSON, by sha256), until the render ends |
+| `asked(digest, text)` | The project's boxes as a render asked them (its snapshot, JSON, by sha256), until the render ends; one `walk_unread` names stays |
 | `measured(sha256, record)` | What is measured of a file. Disposable |
 | `request_keys(key, digest, status, content_type, body, at_ms)` | One write's `Idempotency-Key`, its ask's digest and its answer, a day |
 | `ops(id, seq, at_ms, by, words, edits, changes, undone)` | One history entry: undo/redo |
@@ -107,8 +107,8 @@ the current native CRDT document; physical `.history.json` files are never impor
 ## Keys
 
 `keyed::answered`, cl-812's layer, is around every write. A project write under an `Idempotency-Key` writes its key row in its act's
-transaction: the effect and "done" commit together. The answer is kept on that row just after the response is built. The same key and
-ask again is answered what it was (`Idempotent-Replayed: true`); one still going is waited for; another ask is `409
+transaction: the effect and "done" commit together. An answer the act itself says is kept in it, any other on that row just after
+the response is built. `PATCH /view` keeps neither: where the canvas stands can be said twice. The same key and ask again is answered what it was (`Idempotent-Replayed: true`); one still going is waited for; another ask is `409
 idempotency_conflict`. A row with no answer (Calcifer died between commit and keeping it) answers `200 {}` replayed: done once, its
 words lost. `POST /v1/projects`, before there's a project, keeps its answer in `state.db` (cl-812). The page's key is its outbox action's
 id and the ask's hash; the CLI's one per call. The render's own `.keys.json`, `walk.asked` and in-memory maps go.

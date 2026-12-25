@@ -228,13 +228,30 @@ pub struct BinaryPacketWriter {
 
 impl BinaryPacketWriter {
     pub fn new<T: Serialize>(meta: &T) -> Result<Self> {
+        Self::new_with_prefix(&[], meta, 0)
+    }
+
+    /// Construct a framed packet with an upfront fixed binary `prefix` and pre-reserved payload
+    /// capacity (`extra_capacity`) so callers avoid copying the finished payload buffer.
+    pub fn new_with_prefix<T: Serialize>(
+        prefix: &[u8],
+        meta: &T,
+        extra_capacity: usize,
+    ) -> Result<Self> {
         let json = serde_json::to_vec(meta).map_err(|e| {
             ModelError::Execution(format!("BinaryPacketWriter meta encode failed: {e}"))
         })?;
         let json_len = u32::try_from(json.len()).map_err(|_| {
             ModelError::Execution("BinaryPacketWriter json meta exceeds u32".into())
         })?;
-        let mut buf = Vec::with_capacity(4 + json.len());
+        let mut buf = Vec::with_capacity(
+            prefix
+                .len()
+                .saturating_add(4)
+                .saturating_add(json.len())
+                .saturating_add(extra_capacity),
+        );
+        buf.extend_from_slice(prefix);
         buf.extend_from_slice(&json_len.to_le_bytes());
         buf.extend_from_slice(&json);
         Ok(Self { buf })
@@ -391,6 +408,8 @@ pub struct RunArtifactMeta {
     pub has_alpha: bool,
     pub single_image_result: bool,
     pub image_collection_result: bool,
+    /// Ordered output fields for a record with named images. Empty for single/list image results.
+    pub named_image_outputs: Vec<String>,
     pub per_image_meta: Vec<BTreeMap<String, Value>>,
     pub references: Vec<BoundReferenceRecord>,
     pub peak_vram_bytes: u64,

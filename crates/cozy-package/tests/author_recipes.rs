@@ -54,7 +54,6 @@ fn no_recipes_keeps_the_original_manifest_shape() {
 
 #[test]
 fn all_builtin_recipe_variants_round_trip_through_toml() {
-    let mut same_lane_alternatives = false;
     let mut kinds = std::collections::BTreeSet::new();
     let mut calibrated = false;
     for builtin in api::builtins::all() {
@@ -74,25 +73,25 @@ fn all_builtin_recipe_variants_round_trip_through_toml() {
             "recipes":recipes
         })).unwrap_or_else(|e| panic!("{}: {e}", builtin.package));
         assert_eq!(&result.manifest.recipes, recipes, "{}", builtin.package);
-        let mut lanes = std::collections::BTreeSet::new();
         for r in recipes {
-            same_lane_alternatives |= !lanes.insert(r["lane"].as_str().unwrap());
             calibrated |= r["calibrate"].is_string();
             kinds.insert(r["plan"]["kind"].as_str().unwrap().to_owned());
         }
     }
-    assert!(same_lane_alternatives && calibrated);
+    assert!(calibrated);
     for kind in ["quantization", "derivation", "selection"] {
         assert!(kinds.contains(kind));
     }
 }
 
 #[test]
-fn duplicate_recipe_selection_is_an_error() {
+fn a_lane_takes_recipes_of_different_names_and_no_duplicate() {
     let mut doc = package();
     let recipe = doc["recipes"][0].clone();
     doc["recipes"].as_array_mut().unwrap().push(recipe);
     assert!(build(&doc).unwrap_err().to_string().contains("duplicate"));
+    doc["recipes"][1]["name"] = json!("another_int8");
+    assert_eq!(json!(build(&doc).unwrap().manifest.recipes), doc["recipes"]);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 /**
- * Typed data models, target normalization, RAII ScopedArtifact, ArtifactRef, RunResult, and
- * detached `.wasm` workflow contracts for @cozy-creator/sdk.
+ * Typed data models, target normalization, RAII ScopedArtifact, ArtifactRef, and RunResult
+ * contracts for @cozy-creator/sdk.
  */
 
 import { CozyError } from "./errors.ts";
@@ -635,48 +635,9 @@ export interface PrefetchResult {
   raw: JsonObject;
 }
 
-export type WorkflowStatus = "running" | "succeeded" | "failed" | "canceled" | "unknown";
-
-export interface WorkflowOutput {
-  name: string;
-  artifact_ref: string;
-}
-
-export interface WorkflowState {
-  id: string;
-  name?: string;
-  status: WorkflowStatus;
-  wasm_sha256: string;
-  started_at_ms: number;
-  finished_at_ms?: number | null;
-  result?: string | null;
-  error_code?: string | null;
-  error_message?: string | null;
-  outputs?: WorkflowOutput[];
-  child_runs?: string[];
-  fuel_consumed?: number;
-  machine?: string | null;
-}
-
-export interface WorkflowList {
-  workflows: WorkflowState[];
-}
-
-export interface WorkflowEvent {
-  seq: number;
-  at_ms: number;
-  event: "status" | "log" | "progress" | "step" | "output" | "done";
-  state?: WorkflowState;
-  level?: string;
-  message?: string;
-  stage?: string;
-  fraction?: number | null;
-  detail?: string | null;
-  target?: string;
-  run_id?: string;
-  status?: string;
-  name?: string;
-  artifact_ref?: string;
+export interface LocalCodeRef {
+  tree: string;
+  at: string;
 }
 
 export function outputItemToArtifactRef(

@@ -1,5 +1,5 @@
-//! End-to-end IPC server tests for `cozy-runtime` hosting `cozy:plugin@0.2.0` components
-//! via `cozy-wasm-host`.
+//! End-to-end IPC server tests for `cozy-runtime` hosting `cozy:package@0.3.0` components
+//! via `cozy-wasm-host`, including multi-module SHA-256 caching across `Start` switches.
 
 #![cfg(feature = "wasm")]
 
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use cozy_model_catalog::models::qwen3_5::AskInput;
 use cozy_plugin_spec::ModelInputs;
 use cozy_runtime::server::{ServerConfig, parse_child_call_target, serve_listen_once};
-use cozy_wasm_host::WIT_PLUGIN_CONTRACT_VERSION;
+use cozy_wasm_host::WIT_PACKAGE_CONTRACT_VERSION;
 use executor_api::{
     Answer, Binding, CallInterface, Cancel, Command, Event, Frame, InputFile, Invoke, Json, Kind,
     Load, PrepareRequest, RESULT_DOCUMENT, Start, read_frame, write_frame,
@@ -24,20 +24,25 @@ fn compile_component_wat(src: &str) -> Vec<u8> {
     wat::parse_str(src).expect("valid Component Model WAT")
 }
 
-fn build_full_plugin_component() -> Vec<u8> {
+fn build_full_package_component() -> Vec<u8> {
     compile_component_wat(
         r#"
 (component
-  (import "cozy:plugin/host@0.2.0" (instance $host
+  (import "cozy:package/host@0.3.0" (instance $host
     (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
     (export "error" (type $err (eq $err_t)))
     (type $lvl_t (enum "debug" "info" "warn" "error"))
     (export "log-level" (type $lvl (eq $lvl_t)))
     (export "artifact" (type $art (sub resource)))
+    (export "[method]artifact.read-bytes" (func (param "self" (borrow $art)) (result (result (list u8) (error $err)))))
+    (type $call_spec_t (record (field "target" string) (field "input-json" string) (field "memo-key" (option string))))
+    (export "call-spec" (type $call_spec (eq $call_spec_t)))
+    (type $call_out_t (record (field "result-json" string) (field "artifacts" (list (own $art)))))
+    (export "call-output" (type $call_out (eq $call_out_t)))
     (export "progress" (func (param "stage" string) (param "fraction" (option f32)) (param "detail" (option string))))
     (export "log" (func (param "level" $lvl) (param "msg" string)))
-    (export "call" (func (param "function" string) (param "request-json" string) (result (result string (error $err)))))
-    (export "read-input" (func (param "handle" string) (result (result (list u8) (error $err)))))
+    (export "call" (func (param "spec" $call_spec) (result (result $call_out (error $err)))))
+    (export "get-input" (func (param "name" string) (result (option (own $art)))))
     (export "write-output" (func (param "name" string) (param "mime" string) (param "bytes" (list u8)) (result (result (own $art) (error $err)))))
     (type $llm_req_t (record
       (field "model" (option string)) (field "system" (option string)) (field "prompt" string) (field "images" (list string))
@@ -67,14 +72,16 @@ fn build_full_plugin_component() -> Vec<u8> {
   (alias export $host "progress" (func $f_progress))
   (alias export $host "log" (func $f_log))
   (alias export $host "call" (func $f_call))
-  (alias export $host "read-input" (func $f_read))
+  (alias export $host "get-input" (func $f_get_input))
+  (alias export $host "[method]artifact.read-bytes" (func $f_art_read))
   (alias export $host "write-output" (func $f_write))
   (alias export $host "llm-ask" (func $f_llm))
 
   (core func $c_progress (canon lower (func $f_progress) (memory $mem)))
   (core func $c_log (canon lower (func $f_log) (memory $mem)))
   (core func $c_call (canon lower (func $f_call) (memory $mem) (realloc $realloc)))
-  (core func $c_read (canon lower (func $f_read) (memory $mem) (realloc $realloc)))
+  (core func $c_get_input (canon lower (func $f_get_input) (memory $mem)))
+  (core func $c_art_read (canon lower (func $f_art_read) (memory $mem) (realloc $realloc)))
   (core func $c_write (canon lower (func $f_write) (memory $mem) (realloc $realloc)))
   (core func $c_llm (canon lower (func $f_llm) (memory $mem) (realloc $realloc)))
   (core func $c_art_drop (canon resource.drop $hart))
@@ -83,25 +90,27 @@ fn build_full_plugin_component() -> Vec<u8> {
     (export "progress" (func $c_progress))
     (export "log" (func $c_log))
     (export "call" (func $c_call))
-    (export "read-input" (func $c_read))
+    (export "get-input" (func $c_get_input))
+    (export "art-read" (func $c_art_read))
     (export "write-output" (func $c_write))
     (export "llm-ask" (func $c_llm))
     (export "art-drop" (func $c_art_drop))
   )
 
-  (core module $plugin_core
+  (core module $pkg_core
     (import "mem" "memory" (memory 2))
     (import "host" "progress" (func $progress (param i32 i32 i32 f32 i32 i32 i32)))
     (import "host" "log" (func $log (param i32 i32 i32)))
-    (import "host" "call" (func $call_builtin (param i32 i32 i32 i32 i32)))
-    (import "host" "read-input" (func $read_input (param i32 i32 i32)))
+    (import "host" "call" (func $call_builtin (param i32 i32 i32 i32 i32 i32 i32 i32)))
+    (import "host" "get-input" (func $get_input (param i32 i32 i32)))
+    (import "host" "art-read" (func $art_read (param i32 i32)))
     (import "host" "write-output" (func $write_output (param i32 i32 i32 i32 i32 i32 i32)))
     (import "host" "llm-ask" (func $llm_ask (param i32 i32)))
     (import "host" "art-drop" (func $art_drop (param i32)))
 
     (data (i32.const 100) "preprocess")
     (data (i32.const 120) "reading input")
-    (data (i32.const 150) "wasm plugin running")
+    (data (i32.const 150) "wasm package running")
     (data (i32.const 180) "prompt_file")
     (data (i32.const 1180) "flux.3-klein/generate")
     (data (i32.const 220) "{\"prompt\":\"from-wasm\"}")
@@ -109,9 +118,9 @@ fn build_full_plugin_component() -> Vec<u8> {
     (data (i32.const 270) "image/png")
     (data (i32.const 290) "\89PNG\0d\0a\1a\0aWASM")
     (data (i32.const 320) "done")
-    (data (i32.const 340) "{\"ok\":true,\"source\":\"wasm-plugin\"}")
+    (data (i32.const 340) "{\"ok\":true,\"source\":\"wasm-package\"}")
     (data (i32.const 400) "err")
-    (data (i32.const 500) "{\"format\":\"cozy.package/1\",\"package\":\"acme/demo_wasm\",\"release\":\"0.2.0\",\"functions\":[]}")
+    (data (i32.const 500) "{\"format\":\"cozy.package/1\",\"package\":\"acme/demo_wasm\",\"release\":\"0.3.0\",\"functions\":[]}")
     (data (i32.const 900) "../escape")
     (data (i32.const 1000) "what is it?")
     (data (i32.const 1020) "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
@@ -134,20 +143,30 @@ fn build_full_plugin_component() -> Vec<u8> {
     )
 
     (func (export "invoke") (param $ep_ptr i32) (param $ep_len i32) (param $req_ptr i32) (param $req_len i32) (result i32)
+      (local $in_art i32)
       (call $progress (i32.const 100) (i32.const 10) (i32.const 1) (f32.const 0.25) (i32.const 1) (i32.const 120) (i32.const 13))
-      (call $log (i32.const 1) (i32.const 150) (i32.const 19))
+      (call $log (i32.const 1) (i32.const 150) (i32.const 20))
 
-      (call $read_input (i32.const 900) (i32.const 9) (i32.const 2048))
-      (if (i32.eqz (i32.load8_u (i32.const 2048)))
-        (then (return (call $fail)))
-      )
-
-      (call $read_input (i32.const 180) (i32.const 11) (i32.const 2048))
+      ;; Path traversal handle must return None (tag 0).
+      (call $get_input (i32.const 900) (i32.const 9) (i32.const 2048))
       (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 0))
         (then (return (call $fail)))
       )
 
-      (call $call_builtin (i32.const 1180) (i32.const 21) (i32.const 220) (i32.const 22) (i32.const 2080))
+      ;; Allowlisted staged input must return Some(artifact) (tag 1) and read-bytes -> Ok (tag 0).
+      (call $get_input (i32.const 180) (i32.const 11) (i32.const 2048))
+      (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 1))
+        (then (return (call $fail)))
+      )
+      (local.set $in_art (i32.load (i32.const 2052)))
+      (call $art_read (local.get $in_art) (i32.const 2060))
+      (call $art_drop (local.get $in_art))
+      (if (i32.ne (i32.load8_u (i32.const 2060)) (i32.const 0))
+        (then (return (call $fail)))
+      )
+
+      ;; call(call-spec { target, input-json, memo-key: none })
+      (call $call_builtin (i32.const 1180) (i32.const 21) (i32.const 220) (i32.const 22) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2080))
       (if (i32.ne (i32.load8_u (i32.const 2080)) (i32.const 0))
         (then (return (call $fail)))
       )
@@ -178,18 +197,18 @@ fn build_full_plugin_component() -> Vec<u8> {
 
       (i32.store8 (i32.const 4200) (i32.const 0))
       (i32.store (i32.const 4204) (i32.const 340))
-      (i32.store (i32.const 4208) (i32.const 34))
+      (i32.store (i32.const 4208) (i32.const 35))
       (i32.const 4200)
     )
   )
 
-  (core instance $plugin_inst (instantiate $plugin_core
+  (core instance $pkg_inst (instantiate $pkg_core
     (with "mem" (instance $mem_inst))
     (with "host" (instance $host_core))
   ))
 
-  (alias core export $plugin_inst "invoke" (core func $c_invoke))
-  (alias core export $plugin_inst "describe" (core func $c_describe))
+  (alias core export $pkg_inst "invoke" (core func $c_invoke))
+  (alias core export $pkg_inst "describe" (core func $c_describe))
 
   (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
     (canon lift (core func $c_invoke) (memory $mem) (realloc $realloc))
@@ -202,11 +221,46 @@ fn build_full_plugin_component() -> Vec<u8> {
     )
 }
 
+fn build_constant_response_component(tag: &str) -> Vec<u8> {
+    let payload = format!(r#"{{"pkg":"{tag}"}}"#);
+    let len = payload.len();
+    let escaped = payload.replace('"', "\\\"");
+    compile_component_wat(&format!(
+        r#"
+(component
+  (import "cozy:package/host@0.3.0" (instance $host
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+  ))
+  (alias export $host "error" (type $herr))
+  (core module $m
+    (memory (export "memory") 1)
+    (data (i32.const 128) "{escaped}")
+    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+    (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+      (i32.store8 (i32.const 512) (i32.const 0))
+      (i32.store (i32.const 516) (i32.const 128))
+      (i32.store (i32.const 520) (i32.const {len}))
+      (i32.const 512)
+    )
+  )
+  (core instance $i (instantiate $m))
+  (alias core export $i "memory" (core memory $mem))
+  (alias core export $i "cabi_realloc" (core func $realloc))
+  (alias core export $i "invoke" (core func $c_invoke))
+  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
+    (canon lift (core func $c_invoke) (memory $mem) (realloc $realloc))
+  )
+)
+"#
+    ))
+}
+
 fn build_infinite_loop_component() -> Vec<u8> {
     compile_component_wat(
         r#"
 (component
-  (import "cozy:plugin/host@0.2.0" (instance $host
+  (import "cozy:package/host@0.3.0" (instance $host
     (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
     (export "error" (type $err (eq $err_t)))
   ))
@@ -231,10 +285,51 @@ fn build_infinite_loop_component() -> Vec<u8> {
     )
 }
 
+fn make_invoke(request_id: &str, construction: &str, spool: std::path::PathBuf, inputs: BTreeMap<String, InputFile>) -> Invoke {
+    Invoke {
+        tensorfs: None,
+        max_output_bytes: 1024 * 1024,
+        request_id: request_id.into(),
+        construction: construction.into(),
+        entrypoint: "run".into(),
+        spool,
+        deadline_s: None,
+        attention_kernel: String::new(),
+        attention_capture: String::new(),
+        bits: 0,
+        inputs,
+        trees: BTreeMap::new(),
+        sources: BTreeMap::new(),
+        unbound: BTreeMap::new(),
+        weights: BTreeMap::new(),
+        destination: String::new(),
+        actor: "actor".into(),
+        operation: String::new(),
+        family: String::new(),
+        display_limit: vec![],
+        scratch: None,
+        store: None,
+        target_devices: Vec::new(),
+        project_scope: None,
+        job_id: None,
+        attempt_id: None,
+        scope_id: None,
+        worker_incarnation: 0,
+        gpus: Vec::new(),
+        group_generation: 0,
+        vram_budget: None,
+        host_ram_credit_bytes: None,
+        nccl_bootstrap: None,
+        store_leases: Vec::new(),
+        verify_plan: false,
+        resume_checkpoint: None,
+    }
+}
+
 #[test]
 fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
     let tmp = tempfile::tempdir().unwrap();
-    let wasm_bytes = build_full_plugin_component();
+    let wasm_bytes = build_full_package_component();
     let wasm_sha = hex_digest(&wasm_bytes);
     let wasm_path = tmp.path().join("module.wasm");
     fs::write(&wasm_path, &wasm_bytes).unwrap();
@@ -273,7 +368,8 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
     assert!(start_reply.ok, "start failed: {start_reply:?}");
     assert_eq!(start_reply.fields["executor"], "cozy-runtime-wasm");
     assert_eq!(start_reply.fields["wasm_sha256"], wasm_sha);
-    assert_eq!(start_reply.fields["wasm_wit"], WIT_PLUGIN_CONTRACT_VERSION);
+    assert_eq!(start_reply.fields["wasm_wit"], WIT_PACKAGE_CONTRACT_VERSION);
+    assert_eq!(start_reply.fields["wasm_cache_hit"], false);
 
     write_frame(
         &mut client,
@@ -290,7 +386,9 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
     .unwrap();
     let load_reply: Frame = loop {
         let f: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
-        if f.event == Some(Event::ResidencyReport) { continue; }
+        if f.event == Some(Event::ResidencyReport) {
+            continue;
+        }
         break f;
     };
     assert!(load_reply.ok, "load failed: {load_reply:?}");
@@ -322,48 +420,12 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
             digest: "sha256:abc".into(),
             length: 15,
             order: 0,
+            ..InputFile::default()
         },
     );
     write_frame(
         &mut client,
-        &Command::Invoke(Box::new(Invoke {
-            tensorfs: None,
-            max_output_bytes: 1024 * 1024,
-            request_id: "ipc-req-1".into(),
-            construction: "c0".into(),
-            entrypoint: "run".into(),
-            spool: spool.clone(),
-            deadline_s: None,
-            attention_kernel: String::new(),
-            attention_capture: String::new(),
-            bits: 0,
-            inputs,
-            trees: BTreeMap::new(),
-            sources: BTreeMap::new(),
-            unbound: BTreeMap::new(),
-            weights: BTreeMap::new(),
-            destination: String::new(),
-            actor: "actor".into(),
-            operation: String::new(),
-            family: String::new(),
-            display_limit: vec![],
-            scratch: None,
-            store: None,
-            target_devices: Vec::new(),
-            project_scope: None,
-            job_id: None,
-            attempt_id: None,
-            scope_id: None,
-            worker_incarnation: 0,
-            gpus: Vec::new(),
-            group_generation: 0,
-            vram_budget: None,
-            host_ram_credit_bytes: None,
-            nccl_bootstrap: None,
-            store_leases: Vec::new(),
-            verify_plan: false,
-            resume_checkpoint: None,
-        })),
+        &Command::Invoke(Box::new(make_invoke("ipc-req-1", "c0", spool.clone(), inputs))),
     )
     .unwrap();
 
@@ -426,7 +488,7 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
     assert_eq!(
         log_lines,
         vec![
-            ("info".into(), "wasm plugin running".into()),
+            ("info".into(), "wasm package running".into()),
             ("info".into(), r#"{"it":"a fox"}"#.into()),
         ]
     );
@@ -458,7 +520,154 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
     );
     let doc: Value = serde_json::from_slice(&canonical).unwrap();
     assert_eq!(doc["ok"], true);
-    assert_eq!(doc["source"], "wasm-plugin");
+    assert_eq!(doc["source"], "wasm-package");
+
+    drop(client);
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn wasm_ipc_caches_multiple_compiled_packages_by_sha256_across_start_switches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wasm_a = build_constant_response_component("alpha");
+    let sha_a = hex_digest(&wasm_a);
+    let path_a = tmp.path().join("alpha.wasm");
+    fs::write(&path_a, &wasm_a).unwrap();
+
+    let wasm_b = build_constant_response_component("beta");
+    let sha_b = hex_digest(&wasm_b);
+    let path_b = tmp.path().join("beta.wasm");
+    fs::write(&path_b, &wasm_b).unwrap();
+
+    let sock = tmp.path().join("wasm-multi.sock");
+    let listener = LocalListener::bind(&sock).unwrap();
+    let server_thread = std::thread::spawn(move || {
+        serve_listen_once(&listener, ServerConfig::default()).unwrap();
+    });
+    let mut client = LocalStream::connect(&sock).unwrap();
+
+    // Start + Load alpha (cold compile)
+    write_frame(
+        &mut client,
+        &Command::Start(Start {
+            application: "alpha:app".into(),
+            wasm_module: Some(path_a.clone()),
+            wasm_sha256: Some(sha_a.clone()),
+            ..Start::default()
+        }),
+    )
+    .unwrap();
+    let s1: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
+    assert!(s1.ok);
+    assert_eq!(s1.fields["wasm_cache_hit"], false);
+
+    write_frame(
+        &mut client,
+        &Command::Load(Box::new(Load {
+            construction: "c-alpha".into(),
+            tensorfs: None,
+            actor: "actor".into(),
+            devices: String::new(),
+            models: vec![],
+            attention_pin: String::new(),
+            store_leases: Vec::new(),
+        })),
+    )
+    .unwrap();
+    let l1: Frame = loop {
+        let f: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
+        if f.event != Some(Event::ResidencyReport) {
+            break f;
+        }
+    };
+    assert!(l1.ok && !l1.reused);
+
+    // Switch Start + Load beta (cold compile, must NOT wipe c-alpha!)
+    write_frame(
+        &mut client,
+        &Command::Start(Start {
+            application: "beta:app".into(),
+            wasm_module: Some(path_b.clone()),
+            wasm_sha256: Some(sha_b.clone()),
+            ..Start::default()
+        }),
+    )
+    .unwrap();
+    let s2: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
+    assert!(s2.ok);
+    assert_eq!(s2.fields["wasm_cache_hit"], false);
+
+    write_frame(
+        &mut client,
+        &Command::Load(Box::new(Load {
+            construction: "c-beta".into(),
+            tensorfs: None,
+            actor: "actor".into(),
+            devices: String::new(),
+            models: vec![],
+            attention_pin: String::new(),
+            store_leases: Vec::new(),
+        })),
+    )
+    .unwrap();
+    let l2: Frame = loop {
+        let f: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
+        if f.event != Some(Event::ResidencyReport) {
+            break f;
+        }
+    };
+    assert!(l2.ok && !l2.reused);
+
+    // Invoke c-alpha directly while beta is the most recent Start -> still loaded & returns alpha!
+    let spool_a = tmp.path().join("spool-a");
+    fs::create_dir_all(&spool_a).unwrap();
+    write_frame(
+        &mut client,
+        &Command::Invoke(Box::new(make_invoke("req-a", "c-alpha", spool_a.clone(), BTreeMap::new()))),
+    )
+    .unwrap();
+    let r_a: Frame = loop {
+        let f: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
+        if f.event != Some(Event::ResidencyReport) {
+            break f;
+        }
+    };
+    assert_eq!(r_a.outcome.as_ref().unwrap().terminal, "succeeded");
+    let doc_a: Value = serde_json::from_slice(&fs::read(spool_a.join(RESULT_DOCUMENT)).unwrap()).unwrap();
+    assert_eq!(doc_a["pkg"], "alpha");
+
+    // Switch Start back to alpha -> cache hit!
+    write_frame(
+        &mut client,
+        &Command::Start(Start {
+            application: "alpha:app".into(),
+            wasm_module: Some(path_a),
+            wasm_sha256: Some(sha_a),
+            ..Start::default()
+        }),
+    )
+    .unwrap();
+    let s3: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
+    assert!(s3.ok);
+    assert_eq!(s3.fields["wasm_cache_hit"], true);
+
+    // Invoke c-beta -> still loaded & returns beta!
+    let spool_b = tmp.path().join("spool-b");
+    fs::create_dir_all(&spool_b).unwrap();
+    write_frame(
+        &mut client,
+        &Command::Invoke(Box::new(make_invoke("req-b", "c-beta", spool_b.clone(), BTreeMap::new()))),
+    )
+    .unwrap();
+    let r_b: Frame = loop {
+        let f: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
+        if f.event != Some(Event::ResidencyReport) {
+            break f;
+        }
+    };
+    assert_eq!(r_b.outcome.as_ref().unwrap().terminal, "succeeded");
+    let doc_b: Value = serde_json::from_slice(&fs::read(spool_b.join(RESULT_DOCUMENT)).unwrap()).unwrap();
+    assert_eq!(doc_b["pkg"], "beta");
 
     drop(client);
     server_thread.join().unwrap();
@@ -509,7 +718,9 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
     .unwrap();
     let load_r: Frame = loop {
         let f: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
-        if f.event == Some(Event::ResidencyReport) { continue; }
+        if f.event == Some(Event::ResidencyReport) {
+            continue;
+        }
         break f;
     };
     assert!(load_r.ok);
@@ -517,44 +728,7 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
     let t0 = Instant::now();
     write_frame(
         &mut client,
-        &Command::Invoke(Box::new(Invoke {
-            tensorfs: None,
-            max_output_bytes: 1024,
-            request_id: "cancel-me".into(),
-            construction: "c0".into(),
-            entrypoint: "run".into(),
-            spool,
-            deadline_s: None,
-            attention_kernel: String::new(),
-            attention_capture: String::new(),
-            bits: 0,
-            inputs: BTreeMap::new(),
-            trees: BTreeMap::new(),
-            sources: BTreeMap::new(),
-            unbound: BTreeMap::new(),
-            weights: BTreeMap::new(),
-            destination: String::new(),
-            actor: "actor".into(),
-            operation: String::new(),
-            family: String::new(),
-            display_limit: vec![],
-            scratch: None,
-            store: None,
-            target_devices: Vec::new(),
-            project_scope: None,
-            job_id: None,
-            attempt_id: None,
-            scope_id: None,
-            worker_incarnation: 0,
-            gpus: Vec::new(),
-            group_generation: 0,
-            vram_budget: None,
-            host_ram_credit_bytes: None,
-            nccl_bootstrap: None,
-            store_leases: Vec::new(),
-            verify_plan: false,
-            resume_checkpoint: None,
-        })),
+        &Command::Invoke(Box::new(make_invoke("cancel-me", "c0", spool, BTreeMap::new()))),
     )
     .unwrap();
 
@@ -572,7 +746,9 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
 
     let reply: Frame = loop {
         let f: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
-        if f.event == Some(Event::ResidencyReport) { continue; }
+        if f.event == Some(Event::ResidencyReport) {
+            continue;
+        }
         break f;
     };
     let elapsed = t0.elapsed();
@@ -687,10 +863,15 @@ fn wasm_to_wasm_child_call_dispatches_via_ipc_child_dispatcher_with_schema_hash(
     let wasm_bytes = compile_component_wat(
         r#"
 (component
-  (import "cozy:plugin/host@0.2.0" (instance $host
+  (import "cozy:package/host@0.3.0" (instance $host
     (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
     (export "error" (type $err (eq $err_t)))
-    (export "call" (func (param "function" string) (param "request-json" string) (result (result string (error $err)))))
+    (export "artifact" (type $art (sub resource)))
+    (type $call_spec_t (record (field "target" string) (field "input-json" string) (field "memo-key" (option string))))
+    (export "call-spec" (type $call_spec (eq $call_spec_t)))
+    (type $call_out_t (record (field "result-json" string) (field "artifacts" (list (own $art)))))
+    (export "call-output" (type $call_out (eq $call_out_t)))
+    (export "call" (func (param "spec" $call_spec) (result (result $call_out (error $err)))))
   ))
   (alias export $host "error" (type $herr))
 
@@ -714,14 +895,14 @@ fn wasm_to_wasm_child_call_dispatches_via_ipc_child_dispatcher_with_schema_hash(
 
   (core module $plugin_core
     (import "mem" "memory" (memory 2))
-    (import "host" "call" (func $call_child (param i32 i32 i32 i32 i32)))
+    (import "host" "call" (func $call_child (param i32 i32 i32 i32 i32 i32 i32 i32)))
 
     (data (i32.const 100) "acme/child-wasm/apply")
     (data (i32.const 200) "{\"strength\":0.5}")
     (data (i32.const 400) "err")
 
     (func (export "invoke") (param $ep_ptr i32) (param $ep_len i32) (param $req_ptr i32) (param $req_len i32) (result i32)
-      (call $call_child (i32.const 100) (i32.const 21) (i32.const 200) (i32.const 16) (i32.const 2080))
+      (call $call_child (i32.const 100) (i32.const 21) (i32.const 200) (i32.const 16) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2080))
       (if (i32.ne (i32.load8_u (i32.const 2080)) (i32.const 0))
         (then
           (i32.store8 (i32.const 4200) (i32.const 1))

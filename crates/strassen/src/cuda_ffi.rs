@@ -8,6 +8,7 @@
 
 #![allow(unsafe_code)]
 
+use std::alloc::GlobalAlloc as _;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::path::Path;
@@ -33,6 +34,7 @@ pub use crate::kernels::abi::{
     StrassenCudnnSdpaDesc, StrassenGgmlBundle, StrassenGgmlFattnVecDesc, StrassenGgmlGdnDesc,
     StrassenGgmlMmqDesc, StrassenGgmlMmvqDesc, StrassenGgmlRopeDesc, StrassenGgmlSsmConvDesc,
     StrassenGgmlSsmConvStateDesc, StrassenGgmlTopkMoeDesc, StrassenLoraBakeDelta,
+    StrassenQsaSparseAttnDesc,
 };
 use crate::kernels::abi::{
     StrassenConvVaeBundle, StrassenCudnnBundle, StrassenElementwiseBundle,
@@ -40,6 +42,9 @@ use crate::kernels::abi::{
 use libloading::Library;
 
 use crate::{Error, Result};
+
+mod graph_nodes;
+pub(crate) use graph_nodes::GraphReader;
 
 /// CUDA device ordinal handle (`CUdevice`).
 pub type CuDevice = c_int;
@@ -144,6 +149,85 @@ impl LoraBakeDeltaArgs {
     }
 }
 
+/// Safe launch descriptor for `StrassenKernelOps::qsa_sparse_attention` (`strassen_qsa_sparse_attention`).
+#[derive(Debug, Clone, Copy)]
+pub struct QsaSparseAttnLaunch {
+    pub q: CuDevicePtr,
+    pub k: CuDevicePtr,
+    pub v: CuDevicePtr,
+    pub block_indices: CuDevicePtr,
+    pub out: CuDevicePtr,
+    pub workspace: Option<CuDevicePtr>,
+    pub workspace_bytes: usize,
+    pub scale: f32,
+    pub q_dtype: i32,
+    pub kv_dtype: i32,
+    pub out_dtype: i32,
+    pub batch: i32,
+    pub seq_q: i32,
+    pub phys_seq_q: i32,
+    pub kv_cap: i32,
+    pub n_head_q: i32,
+    pub n_head_kv: i32,
+    pub head_dim: i32,
+    pub kpool: i32,
+    pub top_k_blocks: i32,
+    pub split_k: i32,
+}
+
+impl QsaSparseAttnLaunch {
+    fn to_abi(&self) -> StrassenQsaSparseAttnDesc {
+        StrassenQsaSparseAttnDesc {
+            q: self.q as *const c_void,
+            k: self.k as *const c_void,
+            v: self.v as *const c_void,
+            block_indices: self.block_indices as *const i32,
+            out: self.out as *mut c_void,
+            workspace: self
+                .workspace
+                .map_or(std::ptr::null_mut(), |p| p as *mut c_void),
+            workspace_bytes: self.workspace_bytes,
+            scale: self.scale,
+            q_dtype: self.q_dtype,
+            kv_dtype: self.kv_dtype,
+            out_dtype: self.out_dtype,
+            batch: self.batch,
+            seq_q: self.seq_q,
+            phys_seq_q: self.phys_seq_q,
+            kv_cap: self.kv_cap,
+            n_head_q: self.n_head_q,
+            n_head_kv: self.n_head_kv,
+            head_dim: self.head_dim,
+            kpool: self.kpool,
+            top_k_blocks: self.top_k_blocks,
+            split_k: self.split_k,
+        }
+    }
+}
+
+/// Required Split-K workspace bytes for `strassen_qsa_sparse_attention` (`0` when `split_k <= 1`).
+pub fn qsa_sparse_attn_workspace_bytes(
+    batch: usize,
+    seq_q: usize,
+    n_head_q: usize,
+    head_dim: usize,
+    split_k: usize,
+) -> usize {
+    if split_k <= 1 {
+        return 0;
+    }
+    let parts = batch
+        .saturating_mul(seq_q)
+        .saturating_mul(n_head_q)
+        .saturating_mul(split_k);
+    let o_bytes = parts
+        .saturating_mul(head_dim)
+        .saturating_mul(4)
+        .next_multiple_of(256);
+    let m_bytes = parts.saturating_mul(8).next_multiple_of(256);
+    o_bytes.saturating_add(m_bytes)
+}
+
 /// Type-safe wrapper around a live `CUstream` owned by a [`CudaBlockGraphRuntime`].
 #[derive(Debug, Clone, Copy)]
 pub struct StreamHandle(CuStream);
@@ -199,6 +283,8 @@ pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x1;
 /// `CU_MEMHOSTREGISTER_PORTABLE` / `CU_MEMHOSTREGISTER_READ_ONLY` (`cuda.h`).
 pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x1;
 pub const CU_MEMHOSTREGISTER_READ_ONLY: c_uint = 0x8;
+/// The card gets an address for it (`cuda.h`).
+pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x2;
 /// `CUDA_ERROR_NOT_READY` (returned by `cuEventQuery` when work is still in flight).
 const CUDA_ERROR_NOT_READY: CuResult = 600;
 const CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED: CuResult = 712;
@@ -254,6 +340,7 @@ type FnCuMemHostAlloc = unsafe extern "system" fn(*mut *mut c_void, usize, c_uin
 type FnCuMemFreeHost = unsafe extern "system" fn(*mut c_void) -> CuResult;
 type FnCuMemHostRegister = unsafe extern "system" fn(*mut c_void, usize, c_uint) -> CuResult;
 type FnCuMemHostUnregister = unsafe extern "system" fn(*mut c_void) -> CuResult;
+type FnCuMemHostGetDevicePointer = unsafe extern "system" fn(*mut CuDevicePtr, *mut c_void, c_uint) -> CuResult;
 type FnCuMemGetInfo = unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult;
 type FnCuStreamCreate = unsafe extern "system" fn(*mut CuStream, c_uint) -> CuResult;
 type FnCuStreamCreateWithPriority =
@@ -352,6 +439,7 @@ pub struct CudaDriver {
     cu_mem_free_host: FnCuMemFreeHost,
     cu_mem_host_register: Option<FnCuMemHostRegister>,
     cu_mem_host_unregister: Option<FnCuMemHostUnregister>,
+    cu_mem_host_get_device_pointer: Option<FnCuMemHostGetDevicePointer>,
     cu_mem_get_info: FnCuMemGetInfo,
     cu_stream_create: FnCuStreamCreate,
     cu_stream_create_with_priority: Option<FnCuStreamCreateWithPriority>,
@@ -383,6 +471,7 @@ pub struct CudaDriver {
     cu_graph_instantiate_with_params: Option<FnCuGraphInstantiateWithParams>,
     cu_graph_get_nodes: Option<FnCuGraphGetNodes>,
     cu_graph_node_get_type: Option<FnCuGraphNodeGetType>,
+    graph_nodes: Option<graph_nodes::GraphNodeFns>,
     cu_graph_launch: FnCuGraphLaunch,
     cu_graph_exec_destroy: FnCuGraphExecDestroy,
     cu_graph_destroy: FnCuGraphDestroy,
@@ -544,6 +633,7 @@ impl CudaDriver {
             cu_mem_host_register: opt_sym!(b"cuMemHostRegister_v2\0", FnCuMemHostRegister)
                 .or_else(|| opt_sym!(b"cuMemHostRegister\0", FnCuMemHostRegister)),
             cu_mem_host_unregister: opt_sym!(b"cuMemHostUnregister\0", FnCuMemHostUnregister),
+            cu_mem_host_get_device_pointer: opt_sym!(b"cuMemHostGetDevicePointer_v2\0", FnCuMemHostGetDevicePointer),
             cu_mem_get_info: sym!(b"cuMemGetInfo_v2\0", FnCuMemGetInfo),
             cu_stream_create: sym!(b"cuStreamCreate\0", FnCuStreamCreate),
             // SAFETY: Optional CUDA Driver API symbols with exact documented signatures.
@@ -591,6 +681,7 @@ impl CudaDriver {
             ),
             cu_graph_get_nodes: opt_sym!(b"cuGraphGetNodes\0", FnCuGraphGetNodes),
             cu_graph_node_get_type: opt_sym!(b"cuGraphNodeGetType\0", FnCuGraphNodeGetType),
+            graph_nodes: graph_nodes::GraphNodeFns::load(&lib),
             cu_graph_launch: sym!(b"cuGraphLaunch\0", FnCuGraphLaunch),
             cu_graph_exec_destroy: sym!(b"cuGraphExecDestroy\0", FnCuGraphExecDestroy),
             cu_graph_destroy: sym!(b"cuGraphDestroy\0", FnCuGraphDestroy),
@@ -913,7 +1004,27 @@ impl CudaDriver {
         }
     }
 
-    /// Unregister a host mapping previously registered by [`Self::mem_host_register_readonly`].
+    /// Page-locks `ptr..ptr + bytes` for every context and maps it for the card ([`Self::mem_host_on_card`]).
+    ///
+    /// # Safety
+    /// `ptr..ptr + bytes` must stay allocated until [`Self::mem_host_unregister`].
+    unsafe fn mem_host_register(&self, ptr: *mut c_void, bytes: usize) -> Result<()> {
+        let why = || Error::Kernel("the driver can't page-lock RAM it didn't allocate".into());
+        let (register, flags) = (self.cu_mem_host_register.ok_or_else(why)?, CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP);
+        // SAFETY: The caller keeps the range allocated while it is registered.
+        check_cu("cuMemHostRegister_v2", unsafe { register(ptr, bytes, flags) })
+    }
+
+    /// The card's address of page-locked RAM, which may differ from `ptr`.
+    fn mem_host_on_card(&self, ptr: *mut c_void) -> Result<CuDevicePtr> {
+        let why = || Error::Kernel("the driver can't say where the card finds RAM".into());
+        let address = self.cu_mem_host_get_device_pointer.ok_or_else(why)?;
+        let mut at = 0;
+        // SAFETY: `at` is a valid out-pointer; the driver refuses a `ptr` it doesn't know.
+        check_cu("cuMemHostGetDevicePointer_v2", unsafe { address(&mut at, ptr, 0) }).map(|()| at)
+    }
+
+    /// Unregister a host mapping registered by [`Self::mem_host_register_readonly`] or [`Self::mem_host_register`].
     ///
     /// # Safety
     /// `ptr` must be a live mapping registered by this process with no in-flight DMA.
@@ -2022,6 +2133,17 @@ impl DeviceBuf {
         bytes: usize,
         stream: u64,
     ) -> Result<Self> {
+        Self::alloc_to_grow(driver, device, bytes, bytes, stream)
+    }
+
+    /// `bytes` with addresses for `reserve_bytes`, for [`Self::grow`].
+    pub(crate) fn alloc_to_grow(
+        driver: Arc<CudaDriver>,
+        device: CuDevice,
+        bytes: usize,
+        reserve_bytes: usize,
+        stream: u64,
+    ) -> Result<Self> {
         if bytes == 0 {
             return Ok(Self {
                 driver,
@@ -2033,7 +2155,7 @@ impl DeviceBuf {
         }
         let mgr = varena::GpuMemoryManager::open(device).map_err(varena_bridge::map_varena_err)?;
         let ptr = mgr
-            .alloc_persistent(bytes, stream)
+            .alloc_persistent_to_grow(bytes, reserve_bytes, stream)
             .map_err(varena_bridge::map_varena_err)?;
         Ok(Self {
             driver,
@@ -2042,6 +2164,21 @@ impl DeviceBuf {
             ptr,
             bytes,
         })
+    }
+
+    /// Makes this hold `bytes` at the same address, and says whether it could. What was in it
+    /// stays, the rest is uninitialized.
+    pub(crate) fn grow(&mut self, bytes: usize) -> Result<bool> {
+        let mgr =
+            varena::GpuMemoryManager::open(self.device).map_err(varena_bridge::map_varena_err)?;
+        let grown = self.ptr != 0
+            && mgr
+                .grow_persistent(self.ptr, bytes, self.stream)
+                .map_err(varena_bridge::map_varena_err)?;
+        if grown {
+            self.bytes = self.bytes.max(bytes);
+        }
+        Ok(grown)
     }
 
     /// Raw 64-bit CUDA device virtual address (`CUdeviceptr`).
@@ -2250,59 +2387,6 @@ impl DeviceBuf {
         Ok(())
     }
 
-    /// Async H2D DMA (`cuMemcpyHtoDAsync_v2`) of `src[..len]` into `self[byte_offset..]` on
-    /// `stream`, fenced by `done_event` inside a safe [`PinnedH2DTransfer`] guard (`cr-429`).
-    pub fn upload_pinned_async(&self, byte_offset: usize, src: PinnedHostBuf, len: usize, stream: StreamHandle, done_event: SyncEvent) -> Result<PinnedH2DTransfer> {
-        if byte_offset.checked_add(len).is_none_or(|e| e > self.bytes) || len > src.len() || stream.raw().is_null() {
-            return Err(Error::Kernel("DeviceBuf::upload_pinned_async invalid bounds or stream".into()));
-        }
-        if len == 0 {
-            return Ok(PinnedH2DTransfer { driver: Arc::clone(&self.driver), stream, buf: Some(src), event: Some(done_event), synced: true });
-        }
-        if stream.as_u64() != self.stream { self.record_stream(stream)?; }
-        let _ctx = self.driver.push_context(done_event.context)?;
-        // SAFETY: Bounds/stream validated; `PinnedH2DTransfer` keeps `src` pinned until `done_event` completes.
-        unsafe { self.driver.memcpy_htod_async(self.ptr + byte_offset as u64, src.as_ptr().cast(), len, stream.raw())?; }
-        if let Err(err) = done_event.record(stream) { let _ = self.driver.synchronize_stream(stream); return Err(err); }
-        Ok(PinnedH2DTransfer { driver: Arc::clone(&self.driver), stream, buf: Some(src), event: Some(done_event), synced: false })
-    }
-
-    /// Zero-copy read-only H2D DMA (`cuMemHostRegister_v2(READ_ONLY | PORTABLE)` +
-    /// `cuMemcpyHtoDAsync_v2` + `SyncEvent` fence + `cuMemHostUnregister`) for a page-aligned slice.
-    pub fn try_upload_registered_readonly(&self, byte_offset: usize, data: &[u8], stream: StreamHandle, done_event: &SyncEvent, budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>) -> Result<bool> {
-        const PAGE: usize = 4096;
-        if byte_offset.checked_add(data.len()).is_none_or(|e| e > self.bytes) || stream.raw().is_null() {
-            return Err(Error::Kernel("DeviceBuf::try_upload_registered_readonly invalid bounds or stream".into()));
-        }
-        if data.is_empty() { return Ok(true); }
-        if data.len() < PAGE || !(data.as_ptr() as usize).is_multiple_of(PAGE) { return Ok(false); }
-        let Some(charge) = data.len().checked_add(PAGE - 1).map(|v| v & !(PAGE - 1)) else { return Ok(false); };
-        let Some((_budget_res, host_pin)) = budget.try_reserve_live_for_alloc(charge) else { return Ok(false); };
-        let _ctx = self.driver.push_context(done_event.context)?;
-        // SAFETY: `data` stays mapped for this call; `Unreg` syncs & unregisters on every exit path.
-        let ok = unsafe { self.driver.mem_host_register_readonly(data.as_ptr().cast(), data.len()) }.unwrap_or(false);
-        drop(host_pin);
-        if !ok { return Ok(false); }
-        struct Unreg<'a> { drv: &'a CudaDriver, ptr: *const c_void, stream: StreamHandle, active: bool }
-        impl Drop for Unreg<'_> {
-            fn drop(&mut self) {
-                if self.active { let _ = self.drv.synchronize_stream(self.stream); }
-                // SAFETY: `self.ptr` was registered above and all referencing DMA is synchronized.
-                let _ = unsafe { self.drv.mem_host_unregister(self.ptr) };
-            }
-        }
-        let mut unreg = Unreg { drv: &self.driver, ptr: data.as_ptr().cast(), stream, active: false };
-        if stream.as_u64() != self.stream { self.record_stream(stream)?; }
-        // SAFETY: `data` is registered read-only and bounds/stream are validated; `unreg` guards cleanup.
-        unsafe { self.driver.memcpy_htod_async(self.ptr + byte_offset as u64, data.as_ptr().cast(), data.len(), stream.raw())?; }
-        unreg.active = true;
-        done_event.record(stream)?;
-        done_event.synchronize()?;
-        unreg.active = false;
-        drop(unreg);
-        Ok(true)
-    }
-
     #[inline]
     pub(crate) fn driver(&self) -> &Arc<CudaDriver> {
         &self.driver
@@ -2331,6 +2415,12 @@ pub struct PinnedH2DTransfer {
 }
 
 impl PinnedH2DTransfer {
+    /// False on an error too, which [`Self::wait_reclaim`] then returns.
+    pub fn is_done(&self) -> bool {
+        // SAFETY: the event is owned by `self` and was recorded when the transfer started.
+        self.synced || self.event.as_ref().is_some_and(|ev| unsafe { self.driver.event_query(ev.event) }.unwrap_or(false))
+    }
+
     pub fn wait_on(&self, consumer_stream: StreamHandle) -> Result<()> {
         if let Some(ev) = &self.event { ev.wait_on(consumer_stream)?; }
         Ok(())
@@ -2397,15 +2487,34 @@ impl Drop for StagedF32Upload<'_> {
     }
 }
 
-/// RAII CUDA page-locked (pinned) host buffer (`cuMemHostAlloc` / `cuMemFreeHost`) for
+/// RAII CUDA page-locked (pinned) host buffer (`cuMemHostAlloc` / `cuMemFreeHost`, or [`RamToLock`]) for
 /// full-speed asynchronous PCIe H2D DMA overlapped with `compute_stream` kernels.
 pub struct PinnedHostBuf {
     driver: Arc<CudaDriver>,
     ptr: *mut u8,
     bytes: usize,
+    /// Where the card finds it.
+    on_card: CuDevicePtr,
+    /// Ordinary RAM locked after it was filled; `None` if `cuMemHostAlloc` made it.
+    ram: Option<Ram>,
     owner_device: Option<CuDevice>,
     owner_context: CuContext,
     budget_reservation: Option<crate::raw_weights::PinnedHostReservation>,
+}
+
+/// A number in page-locked memory that kernels raise and the host reads.
+pub(crate) struct PinnedCounter(PinnedHostBuf);
+
+impl PinnedCounter {
+    pub(crate) fn new(driver: Arc<CudaDriver>) -> Result<Self> {
+        PinnedHostBuf::alloc_zeroed(driver, 4).map(Self)
+    }
+
+    /// What it was when the stream was last waited for, or later.
+    pub(crate) fn get(&self) -> u32 {
+        // SAFETY: four live bytes, aligned as every page-locked allocation is, and never written by the host again.
+        unsafe { std::sync::atomic::AtomicU32::from_ptr(self.0.ptr.cast()) }.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 // SAFETY: Page-locked host memory allocated with `CU_MEMHOSTALLOC_PORTABLE` is safely accessible
@@ -2416,6 +2525,28 @@ unsafe impl Send for PinnedHostBuf {}
 unsafe impl Sync for PinnedHostBuf {}
 
 impl PinnedHostBuf {
+    /// Async H2D DMA (`cuMemcpyHtoDAsync_v2`) of ranges of `self`, each `(dst, offset in dst, offset
+    /// here, bytes)`, on `stream`, fenced by one `done_event` inside a safe [`PinnedH2DTransfer`]
+    /// guard (`cr-429`).
+    pub fn copy_parts_async<'a>(self, parts: impl Iterator<Item = (&'a DeviceBuf, usize, usize, usize)>, stream: StreamHandle, done_event: SyncEvent) -> Result<PinnedH2DTransfer> {
+        let driver = Arc::clone(&self.driver);
+        let _ctx = driver.push_context(done_event.context)?;
+        let started = (|| {
+            for (dst, dst_offset, offset, len) in parts {
+                let fits = |at: usize, bytes: usize| at.checked_add(len).is_some_and(|end| end <= bytes);
+                if !fits(dst_offset, dst.bytes) || !fits(offset, self.bytes) || stream.raw().is_null() {
+                    return Err(Error::Kernel("PinnedHostBuf::copy_parts_async invalid bounds or stream".into()));
+                }
+                if stream.as_u64() != dst.stream { dst.record_stream(stream)?; }
+                // SAFETY: Bounds/stream validated; `self` stays pinned until `done_event` completes or the stream is drained.
+                unsafe { driver.memcpy_htod_async(dst.ptr + dst_offset as u64, self.as_ptr().add(offset).cast(), len, stream.raw())?; }
+            }
+            done_event.record(stream)
+        })();
+        if let Err(err) = started { let _ = driver.synchronize_stream(stream); return Err(err); }
+        Ok(PinnedH2DTransfer { driver: Arc::clone(&self.driver), stream, buf: Some(self), event: Some(done_event), synced: false })
+    }
+
     fn alloc_inner(
         driver: Arc<CudaDriver>,
         bytes: usize,
@@ -2436,6 +2567,8 @@ impl PinnedHostBuf {
             driver,
             ptr,
             bytes,
+            on_card: ptr as CuDevicePtr,
+            ram: None,
             owner_device,
             owner_context,
             budget_reservation,
@@ -2522,22 +2655,26 @@ impl Drop for PinnedHostBuf {
     fn drop(&mut self) {
         let mut freed_ok = true;
         if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and is owned exclusively by
-            // `self`. `mem_free_host_ensuring_ctx` guarantees a current CUDA context even if `Drop`
+            let (ptr, device, context) = (self.ptr.cast(), self.owner_device, self.owner_context);
+            // SAFETY: `self.ptr` was page-locked by `cuMemHostAlloc` or `cuMemHostRegister` and is owned
+            // exclusively by `self`. Both calls guarantee a current CUDA context even if `Drop`
             // runs on an arbitrary Tokio/worker thread.
-            if let Err(err) = unsafe {
-                self.driver.mem_free_host_ensuring_ctx(
-                    self.ptr.cast(),
-                    self.owner_device,
-                    self.owner_context,
-                )
-            } {
+            let freed = unsafe {
+                match self.ram {
+                    Some(_) => self.driver.mem_host_unregister_ensuring_ctx(ptr, device, context),
+                    None => self.driver.mem_free_host_ensuring_ctx(ptr, device, context),
+                }
+            };
+            let ram = self.ram.take();
+            if let Err(err) = freed {
                 freed_ok = false;
+                // Still locked, so nothing else may get this RAM.
+                std::mem::forget(ram);
                 tracing::error!(
                     bytes = self.bytes,
                     device = ?self.owner_device,
                     error = %err,
-                    "cuMemFreeHost failed in PinnedHostBuf::drop; retaining budget charge to avoid accounting underflow"
+                    "freeing page-locked RAM failed in PinnedHostBuf::drop; retaining budget charge to avoid accounting underflow"
                 );
             }
             self.ptr = std::ptr::null_mut();
@@ -2550,6 +2687,72 @@ impl Drop for PinnedHostBuf {
         } else if let Some(res) = self.budget_reservation.take() {
             std::mem::forget(res);
         }
+    }
+}
+
+/// Page-aligned RAM from the system's own allocator, which gives a block this large back at once. Cozy's own keeps it a while.
+struct Ram {
+    ptr: std::ptr::NonNull<u8>,
+    layout: std::alloc::Layout,
+}
+
+impl Ram {
+    /// `None` if there is none, or for no bytes. Nothing is written yet, so it takes no RAM so far.
+    fn uninit(bytes: usize) -> Option<Self> {
+        let layout = std::alloc::Layout::from_size_align(bytes, 4096).ok().filter(|l| l.size() > 0)?;
+        // SAFETY: The layout isn't empty.
+        let ptr = std::ptr::NonNull::new(unsafe { std::alloc::System.alloc(layout) })?;
+        Some(Self { ptr, layout })
+    }
+}
+
+impl Drop for Ram {
+    fn drop(&mut self) {
+        // SAFETY: Allocated by `Self::uninit` with this layout.
+        unsafe { std::alloc::System.dealloc(self.ptr.as_ptr(), self.layout) }
+    }
+}
+
+/// Ordinary RAM to fill and page-lock after that, which takes less than half the time of filling what `cuMemHostAlloc`
+/// locked (`cr-519`). The budget for page-locked RAM counts it from the start.
+pub(crate) struct RamToLock {
+    ram: Ram,
+    reserved: crate::raw_weights::PinnedHostReservation,
+    /// Holds the RAM in the machine's ledger until it is in use.
+    _pin: varena::ledger::host::HostPinReservation,
+}
+
+impl RamToLock {
+    /// `None` if the budget or the machine has no room for `bytes`.
+    pub(crate) fn try_alloc(bytes: usize, budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>) -> Option<Self> {
+        let (reserved, _pin) = budget.try_reserve_live_for_alloc(bytes)?;
+        Some(Self { ram: Ram::uninit(bytes)?, reserved, _pin })
+    }
+
+    pub(crate) fn as_uninit(&mut self) -> UninitByteSlice<'_> {
+        let (ptr, bytes) = (self.ram.ptr.as_ptr().cast(), self.ram.layout.size());
+        // SAFETY: `ram` owns `bytes` bytes at `ptr`, lent out exclusively here.
+        UninitByteSlice(unsafe { std::slice::from_raw_parts_mut(ptr, bytes) })
+    }
+
+    /// Page-locks it once `filled` proves that all of it was written.
+    pub(crate) fn lock(self, driver: Arc<CudaDriver>, filled: InitProof) -> Result<PinnedHostBuf> {
+        let (ptr, bytes) = (self.ram.ptr.as_ptr(), self.ram.layout.size());
+        assert_eq!(filled.len, bytes, "RAM to lock isn't filled");
+        // SAFETY: `ram` stays until the buffer made next has unlocked it.
+        unsafe { driver.mem_host_register(ptr.cast(), bytes) }?;
+        let mut locked = PinnedHostBuf {
+            ptr,
+            bytes,
+            on_card: 0,
+            ram: Some(self.ram),
+            owner_device: driver.current_device(),
+            owner_context: driver.current_context().unwrap_or(std::ptr::null_mut()),
+            budget_reservation: Some(self.reserved),
+            driver,
+        };
+        locked.on_card = locked.driver.mem_host_on_card(ptr.cast())?;
+        Ok(locked)
     }
 }
 
@@ -2907,6 +3110,8 @@ impl RawUninitPinnedHostBuf {
             driver,
             ptr,
             bytes,
+            on_card: ptr as CuDevicePtr,
+            ram: None,
             owner_device,
             owner_context,
             budget_reservation,
@@ -3638,12 +3843,15 @@ pub(crate) struct CapturedBlockGraph {
     graph: CuGraph,
 }
 
+// SAFETY: it owns `graph` alone, and CUDA graphs aren't tied to a thread.
+unsafe impl Send for CapturedBlockGraph {}
+
 impl CapturedBlockGraph {
     /// Instantiate this captured `CUgraph`, routing `CUDA_ERROR_OUT_OF_MEMORY` through
     /// `varena::acquire_with_reclaim` (trimming the CUDA graph mempool and evicting idle working
     /// slabs / stable-VA Belady weight blocks without touching cuDNN scratch) before retrying.
     pub(crate) fn instantiate_with_reclaim(
-        self,
+        &self,
     ) -> std::result::Result<CuGraphExec, (Error, bool)> {
         const GRAPH_INSTANTIATE_RECLAIM_HINT: usize = 64 * 1024 * 1024;
         // SAFETY: `self.graph` is a validated non-null captured `CUgraph` owned by `self`.
@@ -3957,6 +4165,11 @@ const CUBLASLT_MATMUL_DESC_TRANSA: c_int = 3;
 const CUBLASLT_MATMUL_DESC_TRANSB: c_int = 4;
 const CUBLASLT_MATMUL_DESC_EPILOGUE: c_int = 7;
 const CUBLASLT_MATMUL_DESC_BIAS_POINTER: c_int = 8;
+
+/// `alpha` and `beta` of every product. What cuBLASLt launches holds their addresses beside their
+/// values, so they stay in one place: the same product then launches the same bytes.
+static ONE_ZERO_F32: [f32; 2] = [1.0, 0.0];
+static ONE_ZERO_I32: [i32; 2] = [1, 0];
 const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: c_int = 17;
 const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: c_int = 18;
 const CUBLASLT_EPILOGUE_BIAS: c_uint = 4;
@@ -4642,10 +4855,7 @@ impl CublasLt {
         } else {
             std::ptr::null_mut()
         };
-        let alpha_f32: f32 = 1.0;
-        let beta_f32: f32 = 0.0;
-        let alpha_ptr: *const c_void = (&alpha_f32 as *const f32).cast();
-        let beta_ptr: *const c_void = (&beta_f32 as *const f32).cast();
+        let [alpha_ptr, beta_ptr] = ONE_ZERO_F32.each_ref().map(|v| std::ptr::from_ref(v).cast());
         let bias_ptr_val = bias as *const c_void;
 
         // Serialize `BIAS_POINTER` update + `cublasLtMatmul` per cached shape descriptor so
@@ -4733,8 +4943,6 @@ impl CublasLt {
             CublasComputeType::F32,
             CublasDataType::F32,
             false,
-            1.0,
-            0.0,
             x,
             k,
             b,
@@ -4912,8 +5120,6 @@ impl CublasLt {
             CublasComputeType::F32,
             CublasDataType::F32,
             false,
-            1.0,
-            0.0,
             x,
             k,
             b,
@@ -4951,8 +5157,6 @@ impl CublasLt {
             CublasComputeType::F32,
             CublasDataType::F32,
             false,
-            1.0,
-            0.0,
             x,
             k,
             b,
@@ -5041,8 +5245,6 @@ impl CublasLt {
             compute_type,
             scale_type,
             true,
-            1.0,
-            0.0,
             x,
             x_stride,
             w,
@@ -5068,8 +5270,6 @@ impl CublasLt {
         compute_type: CublasComputeType,
         scale_type: CublasDataType,
         trans_w: bool,
-        alpha: f32,
-        beta: f32,
         x: CuDevicePtr,
         x_stride: usize,
         w: CuDevicePtr,
@@ -5102,19 +5302,9 @@ impl CublasLt {
         } else {
             std::ptr::null_mut()
         };
-        let alpha_f32: f32 = alpha;
-        let beta_f32: f32 = beta;
-        let alpha_i32: i32 = 1;
-        let beta_i32: i32 = 0;
-        let (alpha_ptr, beta_ptr): (*const c_void, *const c_void) = match compute_type {
-            CublasComputeType::F32 => (
-                (&alpha_f32 as *const f32).cast(),
-                (&beta_f32 as *const f32).cast(),
-            ),
-            CublasComputeType::I32 => (
-                (&alpha_i32 as *const i32).cast(),
-                (&beta_i32 as *const i32).cast(),
-            ),
+        let [alpha_ptr, beta_ptr]: [*const c_void; 2] = match compute_type {
+            CublasComputeType::F32 => ONE_ZERO_F32.each_ref().map(|v| std::ptr::from_ref(v).cast()),
+            CublasComputeType::I32 => ONE_ZERO_I32.each_ref().map(|v| std::ptr::from_ref(v).cast()),
         };
 
         if a_scale_ptr == Some(0) || b_scale_ptr == Some(0) {
@@ -9770,11 +9960,53 @@ impl StrassenKernelOps {
         })
     }
 
+    /// Gives the experts in `ids` (rows of `top_k`, `ids_stride` apart) slots in `table`, and writes the slots in their
+    /// place. If there are too few, adds one to `without_slot`, and the ids are no use. That buffer must outlive the
+    /// launch, and every replay if it is captured.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_expert_assign(&self, ids: CuDevicePtr, table: CuDevicePtr, without_slot: &PinnedCounter, tokens: i32, top_k: i32, ids_stride: i32, experts: i32, stream: StreamHandle) -> Result<()> {
+        let func = self.ew().moe_expert_assign.ok_or_else(|| Error::Kernel("sidecar missing strassen_moe_expert_assign".into()))?;
+        // SAFETY: Caller supplies live device buffers of `tokens * ids_stride` ids and one slot table for `experts`; the
+        // counter is page-locked and the host only reads it, atomically.
+        check_cu("strassen_moe_expert_assign", unsafe { func(ids as _, table as _, without_slot.0.ptr.cast(), tokens, top_k, ids_stride, experts, stream.raw()) })
+    }
+
+    /// Copies the experts `table` lacks from `host`, where every expert lies `slot_bytes` after the one before it, into
+    /// their slots. `host` must outlive the launch, and every replay if it is captured.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_expert_fill(&self, host: &PinnedHostBuf, slots: CuDevicePtr, table: CuDevicePtr, slot_bytes: u64, experts: i32, blocks: i32, stream: StreamHandle) -> Result<()> {
+        let func = self.ew().moe_expert_fill.ok_or_else(|| Error::Kernel("sidecar missing strassen_moe_expert_fill".into()))?;
+        if (host.len() as u64) < slot_bytes * experts as u64 {
+            return Err(Error::Kernel("moe_expert_fill: the experts' RAM is too small".into()));
+        }
+        // SAFETY: `host` is page-locked and long enough; the caller supplies the live slots and table that go with it.
+        check_cu("strassen_moe_expert_fill", unsafe { func(host.on_card as _, slots as _, table as _, slot_bytes as i64, experts, blocks, stream.raw()) })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn ple_gate_value_f32(&self, key: CuDevicePtr, query: CuDevicePtr, value: CuDevicePtr, gated_out: CuDevicePtr, n_tokens: i32, hc: i32, d: i32, stream: StreamHandle) -> Result<()> {
         let func = self.ew().ple_gate_value_f32.ok_or_else(|| Error::Kernel("sidecar missing strassen_ple_gate_value_f32".into()))?;
         // SAFETY: Caller supplies valid F32 device buffers `[n_tokens, hc, d]` and `[n_tokens, d]`.
         check_cu("strassen_ple_gate_value_f32", unsafe { func(key as _, query as _, value as _, gated_out as _, n_tokens, hc, d, stream.raw()) })
+    }
+
+    /// Launch true block-skipping GQA-grouped QSA sparse FlashAttention (`strassen_qsa_sparse_attention`).
+    pub fn qsa_sparse_attention(
+        &self,
+        params: &QsaSparseAttnLaunch,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().qsa_sparse_attention.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar is missing strassen_qsa_sparse_attention; rebuild sidecar".into(),
+            )
+        })?;
+        let desc = params.to_abi();
+        // SAFETY: `desc` points to caller-validated device buffers (`q`, `k`, `v`, `block_indices`,
+        // `out`, and optional Split-K `workspace`) matching `StrassenQsaSparseAttnDesc`.
+        check_cu("strassen_qsa_sparse_attention", unsafe {
+            func(&desc, stream.raw())
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -14728,10 +14960,35 @@ impl StrassenKernelOps {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn ggml_qsa_build_mask_from_topk(&self, top_k_ids: CuDevicePtr, scores: CuDevicePtr, d_pos: CuDevicePtr, mask_out: CuDevicePtr, mask_dtype: i32, m: i32, n_pools: i32, n_top_pool: i32, top_k_stride: i32, kpool: i32, kv_len: i32, stream: StreamHandle) -> Result<()> {
+    pub fn ggml_qsa_pack_topk_blocks(
+        &self,
+        top_k_ids: CuDevicePtr,
+        scores: CuDevicePtr,
+        d_pos: CuDevicePtr,
+        blocks_out: CuDevicePtr,
+        m: i32,
+        n_pools: i32,
+        top_k_blocks: i32,
+        top_k_stride: i32,
+        kpool: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
         let g = self.require_ggml()?;
-        // SAFETY: Caller supplies valid I32/F32 inputs and typed `mask_out` `[m, kv_len]` device buffer.
-        check_cu("strassen_ggml_qsa_build_mask_from_topk", unsafe { (g.qsa_build_mask_from_topk)(top_k_ids as _, scores as _, d_pos as _, mask_out as _, mask_dtype, m, n_pools, n_top_pool, top_k_stride, kpool, kv_len, stream.raw()) })
+        // SAFETY: Caller supplies valid I32/F32 inputs and `[m, top_k_blocks + 2]` I32 `blocks_out` device buffer.
+        check_cu("strassen_ggml_qsa_pack_topk_blocks", unsafe {
+            (g.qsa_pack_topk_blocks)(
+                top_k_ids as _,
+                scores as _,
+                d_pos as _,
+                blocks_out as _,
+                m,
+                n_pools,
+                top_k_blocks,
+                top_k_stride,
+                kpool,
+                stream.raw(),
+            )
+        })
     }
 
     /// Query required varena workspace bytes and split-K `parallel_blocks` for `fattn-vec`.

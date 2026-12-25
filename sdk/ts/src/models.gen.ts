@@ -51,6 +51,9 @@ export interface ModelSpecMeta {
 /** Exact canonical `package/function` target union for all built-in Cozy models. */
 export type ModelTarget =
   | "birefnet/remove_background"
+  | "character/crop"
+  | "character/look"
+  | "character/prepare"
   | "flux.3-klein/generate"
   | "flux.3-klein/generate_turbo"
   | "flux.3-klein/image"
@@ -70,6 +73,7 @@ export type ModelTarget =
   | "p-h3-image/generate"
   | "p-h3-image/quantize"
   | "p-h3-image/upscale"
+  | "prompt-enhancer/enhance"
   | "qwen-image-2/generate"
   | "qwen-image-2/generate_turbo"
   | "qwen-image-2/image"
@@ -88,13 +92,19 @@ export type ModelTarget =
   | "qwen4/quantize"
   | "qwen4/write"
   | "relayvsr/upscale"
-  | "upscale-models/upscale_image"
+  | "seedvr2/upscale"
+  | "seedvr2/upscale_image"
 ;
 
 /** Canonical target constants grouped by model and entrypoint. */
 export const MODEL_TARGETS = {
   birefnet: {
     remove_background: "birefnet/remove_background",
+  },
+  character: {
+    crop: "character/crop",
+    look: "character/look",
+    prepare: "character/prepare",
   },
   flux_3_klein: {
     generate: "flux.3-klein/generate",
@@ -125,6 +135,9 @@ export const MODEL_TARGETS = {
     quantize: "p-h3-image/quantize",
     upscale: "p-h3-image/upscale",
   },
+  prompt_enhancer: {
+    enhance: "prompt-enhancer/enhance",
+  },
   qwen_image_2: {
     generate: "qwen-image-2/generate",
     generate_turbo: "qwen-image-2/generate_turbo",
@@ -153,8 +166,9 @@ export const MODEL_TARGETS = {
   relayvsr: {
     upscale: "relayvsr/upscale",
   },
-  upscale_models: {
-    upscale_image: "upscale-models/upscale_image",
+  seedvr2: {
+    upscale: "seedvr2/upscale",
+    upscale_image: "seedvr2/upscale_image",
   },
 } as const;
 
@@ -168,6 +182,39 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     summary: "An image's subject cut out as transparent RGBA, onto a white background, or as an alpha matte, in WebP or PNG.",
     runtime: "strassen",
     output: "image",
+    internal: false,
+    aliases: [],
+  },
+  "character/crop": {
+    target: "character/crop",
+    package: "character",
+    function: "crop",
+    title: "Character",
+    summary: "Extract a rectangle from the original image as an image artifact.",
+    runtime: "strassen",
+    output: "image",
+    internal: true,
+    aliases: [],
+  },
+  "character/look": {
+    target: "character/look",
+    package: "character",
+    function: "look",
+    title: "Character",
+    summary: "Edit an approved character sheet to give the same person a new outfit.",
+    runtime: "strassen",
+    output: "image",
+    internal: false,
+    aliases: [],
+  },
+  "character/prepare": {
+    target: "character/prepare",
+    package: "character",
+    function: "prepare",
+    title: "Character",
+    summary: "Build a turnaround, expression sheet and description from photos of one person.",
+    runtime: "strassen",
+    output: "multi",
     internal: false,
     aliases: [],
   },
@@ -341,7 +388,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "orbit",
     function: "orbit",
     title: "Orbit",
-    summary: "The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions.",
+    summary: "Turn the camera clockwise around the frozen subject of one reference image. H3 and ORB360 create a full 360° loop that ends where it began.",
     runtime: "strassen",
     output: "video",
     internal: false,
@@ -379,6 +426,17 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     output: "image",
     internal: false,
     aliases: ["ph3-image"],
+  },
+  "prompt-enhancer/enhance": {
+    target: "prompt-enhancer/enhance",
+    package: "prompt-enhancer",
+    function: "enhance",
+    title: "Prompt Enhancer",
+    summary: "Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation.",
+    runtime: "strassen",
+    output: "multi",
+    internal: false,
+    aliases: [],
   },
   "qwen-image-2/generate": {
     target: "qwen-image-2/generate",
@@ -578,16 +636,27 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     internal: false,
     aliases: ["relay-vsr"],
   },
-  "upscale-models/upscale_image": {
-    target: "upscale-models/upscale_image",
-    package: "upscale-models",
+  "seedvr2/upscale": {
+    target: "seedvr2/upscale",
+    package: "seedvr2",
+    function: "upscale",
+    title: "SeedVR2 7B",
+    summary: "A video restored and upscaled by SeedVR2 7B, preserving frame rate and audio.",
+    runtime: "strassen",
+    output: "video",
+    internal: false,
+    aliases: ["seedvr2-7b", "seed-vr2"],
+  },
+  "seedvr2/upscale_image": {
+    target: "seedvr2/upscale_image",
+    package: "seedvr2",
     function: "upscale_image",
-    title: "Upscale Models",
-    summary: "A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it.",
+    title: "SeedVR2 7B",
+    summary: "A picture restored and upscaled by SeedVR2 7B as an RGBA PNG/WebP, enlarging transparency alongside.",
     runtime: "strassen",
     output: "image",
     internal: false,
-    aliases: ["upscale-dat2"],
+    aliases: ["seedvr2-7b", "seed-vr2"],
   },
 } as const;
 
@@ -596,6 +665,29 @@ export interface BirefnetRemoveBackgroundRequest {
   image: ModelMediaInput;
   output_mode?: "rgba" | "white" | "mask";
   output_format?: "webp" | "png";
+}
+
+/** Request payload for `character/crop` [internal]: Extract a rectangle from the original image as an image artifact. */
+export interface CharacterCropRequest {
+  image: ModelMediaInput;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Request payload for `character/look`: Edit an approved character sheet to give the same person a new outfit. */
+export interface CharacterLookRequest {
+  body: ModelMediaInput;
+  face: ModelMediaInput;
+  instruction: string;
+  seed?: number | null;
+}
+
+/** Request payload for `character/prepare`: Build a turnaround, expression sheet and description from photos of one person. */
+export interface CharacterPrepareRequest {
+  images: ModelMediaInput[];
+  seed?: number | null;
 }
 
 /** Request payload for `flux.3-klein/generate`: Klein Base, 50 steps with CFG 4: text to image, or an edit of up to ten ordered pictures. */
@@ -787,7 +879,7 @@ export interface MinimaxH3ImageQuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `orbit/orbit`: The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions. */
+/** Request payload for `orbit/orbit`: Turn the camera clockwise around the frozen subject of one reference image. H3 and ORB360 create a full 360° loop that ends where it began. */
 export interface OrbitOrbitRequest {
   prompt?: ModelPromptInput;
   aspect_ratio?: string | null;
@@ -817,6 +909,32 @@ export interface PH3ImageUpscaleRequest {
   megapixels?: number;
   denoise?: number;
   seed?: number | null;
+}
+
+/** Request payload for `prompt-enhancer/enhance`: Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation. */
+export interface PromptEnhancerEnhanceRequest {
+  /** Raw or compiled prompt text (preserving target-model reference labels such as `<Picture 1>`, `<image1>`, `image 1`). */
+  prompt: string;
+  /** Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description? }`). */
+  media?: Array<{ slot?: number; role?: string; kind?: string; label?: string; asset?: string; description?: string | null }>;
+  /** Optional attached reference images staged for VLM inspection (in slot order; omitted when digests are supplied only via `media[].asset`). */
+  images?: ModelMediaInput[];
+  /** Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide). */
+  guide?: string | null;
+  /** Enhancer mode: `"qwen4"` (default) or `"official"` (uses the target model's declared official upsampler). */
+  mode?: "qwen4" | "official";
+  /** Target generative model (`"minimax-h3-image/generate"`, `"flux.3-klein/image"`, `"qwen-image-2/image"`, etc.) used to resolve `PROMPT_GUIDE.md` or official rewriter config. */
+  target_model?: string | null;
+  /** Optional target aspect ratio (e.g. `"16:9"`, `"1:1"`). */
+  aspect_ratio?: string | null;
+  /** Optional negative prompt authored by the caller. */
+  negative_prompt?: string | null;
+  /** Optional video-plate edit mode when editing a video plate. */
+  edit_mode?: string | null;
+  /** Optional model checkpoint override for the underlying rewriter (`mode == "qwen4"` or `"official"`). */
+  checkpoint?: string | null;
+  /** Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot). */
+  loras?: string[];
 }
 
 /** Request payload for `qwen-image-2/generate`: Qwen-Image-2.1, the 40-step base model. */
@@ -1111,15 +1229,37 @@ export interface RelayvsrUpscaleRequest {
   window_size?: number;
 }
 
-/** Request payload for `upscale-models/upscale_image`: A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it. */
-export interface UpscaleModelsUpscaleImageRequest {
+/** Request payload for `seedvr2/upscale`: A video restored and upscaled by SeedVR2 7B, preserving frame rate and audio. */
+export interface Seedvr2UpscaleRequest {
+  video: ModelMediaInput;
+  resolution?: "1080p" | "1440p" | "2160p";
+  seed?: number;
+  aspect_ratio?: string | null;
+  batch_size?: number | null;
+  uniform_batch_size?: boolean;
+  temporal_overlap?: number;
+  prepend_frames?: number;
+  color_correction?: "lab" | "wavelet" | "wavelet_adaptive" | "hsv" | "adain" | "none";
+  input_noise_scale?: number;
+  latent_noise_scale?: number;
+}
+
+/** Request payload for `seedvr2/upscale_image`: A picture restored and upscaled by SeedVR2 7B as an RGBA PNG/WebP, enlarging transparency alongside. */
+export interface Seedvr2UpscaleImageRequest {
   image: ModelMediaInput;
   resolution?: "1080p" | "1440p" | "2160p";
+  seed?: number;
+  color_correction?: "lab" | "wavelet" | "wavelet_adaptive" | "hsv" | "adain" | "none";
+  input_noise_scale?: number;
+  latent_noise_scale?: number;
 }
 
 /** Mapping from canonical `ModelTarget` to its typed request interface. */
 export interface ModelRequestMap {
   "birefnet/remove_background": BirefnetRemoveBackgroundRequest;
+  "character/crop": CharacterCropRequest;
+  "character/look": CharacterLookRequest;
+  "character/prepare": CharacterPrepareRequest;
   "flux.3-klein/generate": Flux3KleinGenerateRequest;
   "flux.3-klein/generate_turbo": Flux3KleinGenerateTurboRequest;
   "flux.3-klein/image": Flux3KleinImageRequest;
@@ -1139,6 +1279,7 @@ export interface ModelRequestMap {
   "p-h3-image/generate": PH3ImageGenerateRequest;
   "p-h3-image/quantize": PH3ImageQuantizeRequest;
   "p-h3-image/upscale": PH3ImageUpscaleRequest;
+  "prompt-enhancer/enhance": PromptEnhancerEnhanceRequest;
   "qwen-image-2/generate": QwenImage2GenerateRequest;
   "qwen-image-2/generate_turbo": QwenImage2GenerateTurboRequest;
   "qwen-image-2/image": QwenImage2ImageRequest;
@@ -1157,7 +1298,8 @@ export interface ModelRequestMap {
   "qwen4/quantize": Qwen4QuantizeRequest;
   "qwen4/write": Qwen4WriteRequest;
   "relayvsr/upscale": RelayvsrUpscaleRequest;
-  "upscale-models/upscale_image": UpscaleModelsUpscaleImageRequest;
+  "seedvr2/upscale": Seedvr2UpscaleRequest;
+  "seedvr2/upscale_image": Seedvr2UpscaleImageRequest;
 }
 
 /** Typed request payload for a canonical `ModelTarget`. */
@@ -1202,6 +1344,11 @@ export interface CozyModels {
   readonly birefnet: {
     readonly remove_background: <TJson = JsonValue>(input: BirefnetRemoveBackgroundRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
+  readonly character: {
+    readonly crop: <TJson = JsonValue>(input: CharacterCropRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly look: <TJson = JsonValue>(input: CharacterLookRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly prepare: <TJson = JsonValue>(input: CharacterPrepareRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+  };
   readonly flux_3_klein: {
     readonly generate: <TJson = JsonValue>(input?: Flux3KleinGenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly generate_turbo: <TJson = JsonValue>(input?: Flux3KleinGenerateTurboRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -1231,6 +1378,9 @@ export interface CozyModels {
     readonly quantize: <TJson = JsonValue>(input: PH3ImageQuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale: <TJson = JsonValue>(input: PH3ImageUpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
+  readonly prompt_enhancer: {
+    readonly enhance: <TJson = JsonValue>(input: PromptEnhancerEnhanceRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+  };
   readonly qwen_image_2: {
     readonly generate: <TJson = JsonValue>(input?: QwenImage2GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly generate_turbo: <TJson = JsonValue>(input?: QwenImage2GenerateTurboRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -1259,8 +1409,9 @@ export interface CozyModels {
   readonly relayvsr: {
     readonly upscale: <TJson = JsonValue>(input: RelayvsrUpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
-  readonly upscale_models: {
-    readonly upscale_image: <TJson = JsonValue>(input: UpscaleModelsUpscaleImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+  readonly seedvr2: {
+    readonly upscale: <TJson = JsonValue>(input: Seedvr2UpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly upscale_image: <TJson = JsonValue>(input: Seedvr2UpscaleImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
 }
 
@@ -1269,6 +1420,11 @@ export function createModels(client: CozyClient): CozyModels {
   return {
     birefnet: {
       remove_background: <TJson = JsonValue>(input: BirefnetRemoveBackgroundRequest, options?: ModelCallOptions) => client.run<TJson>("birefnet/remove_background", { ...options, input: toRawInput(input) }),
+    },
+    character: {
+      crop: <TJson = JsonValue>(input: CharacterCropRequest, options?: ModelCallOptions) => client.run<TJson>("character/crop", { ...options, input: toRawInput(input) }),
+      look: <TJson = JsonValue>(input: CharacterLookRequest, options?: ModelCallOptions) => client.run<TJson>("character/look", { ...options, input: toRawInput(input) }),
+      prepare: <TJson = JsonValue>(input: CharacterPrepareRequest, options?: ModelCallOptions) => client.run<TJson>("character/prepare", { ...options, input: toRawInput(input) }),
     },
     flux_3_klein: {
       generate: <TJson = JsonValue>(input?: Flux3KleinGenerateRequest, options?: ModelCallOptions) => client.run<TJson>("flux.3-klein/generate", { ...options, input: toRawInput(input) }),
@@ -1299,6 +1455,9 @@ export function createModels(client: CozyClient): CozyModels {
       quantize: <TJson = JsonValue>(input: PH3ImageQuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("p-h3-image/quantize", { ...options, input: toRawInput(input) }),
       upscale: <TJson = JsonValue>(input: PH3ImageUpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("p-h3-image/upscale", { ...options, input: toRawInput(input) }),
     },
+    prompt_enhancer: {
+      enhance: <TJson = JsonValue>(input: PromptEnhancerEnhanceRequest, options?: ModelCallOptions) => client.run<TJson>("prompt-enhancer/enhance", { ...options, input: toRawInput(input) }),
+    },
     qwen_image_2: {
       generate: <TJson = JsonValue>(input?: QwenImage2GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("qwen-image-2/generate", { ...options, input: toRawInput(input) }),
       generate_turbo: <TJson = JsonValue>(input?: QwenImage2GenerateTurboRequest, options?: ModelCallOptions) => client.run<TJson>("qwen-image-2/generate_turbo", { ...options, input: toRawInput(input) }),
@@ -1327,8 +1486,9 @@ export function createModels(client: CozyClient): CozyModels {
     relayvsr: {
       upscale: <TJson = JsonValue>(input: RelayvsrUpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("relayvsr/upscale", { ...options, input: toRawInput(input) }),
     },
-    upscale_models: {
-      upscale_image: <TJson = JsonValue>(input: UpscaleModelsUpscaleImageRequest, options?: ModelCallOptions) => client.run<TJson>("upscale-models/upscale_image", { ...options, input: toRawInput(input) }),
+    seedvr2: {
+      upscale: <TJson = JsonValue>(input: Seedvr2UpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/upscale", { ...options, input: toRawInput(input) }),
+      upscale_image: <TJson = JsonValue>(input: Seedvr2UpscaleImageRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/upscale_image", { ...options, input: toRawInput(input) }),
     },
   };
 }

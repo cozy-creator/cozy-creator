@@ -47,13 +47,13 @@ const EXAMPLES: &str = "Examples
   cozy render shot_2 -n 3             three takes of shot_2
   cozy render shot_2 --seed 101,102,103
                                       three takes with explicit seeds (no YAML edit needed)
-  cozy render film --on new           film on one new rental, its price agreed first
+  cozy render film --on new:rtx-4090  film on a rented RTX 4090, its price agreed first (`cozy machine rent` lists the cards)
   cozy render shot_2 --pickup '<shot_2.1>@243'
                                       Pick up from here: take 1 up to frame 243 kept, the rest rendered again
 
 Only the named nodes render: a node reads each box it mentions as it is now, its approved take else its newest, and one with no take
 yet says to render that first. Rendering a node already rendering joins matching active takes (and submits the rest when -n asks for
-more); explicit --on targets only join active takes on those machines (never --on new). Stopping this command never cancels
+more); explicit --on targets only join active takes on those machines (never a new rental). Stopping this command never cancels
 the render (cozy run cancel <run> does), and running it again joins it.";
 
 /// Render nodes, as the page's Render does, and follow them until their takes land.
@@ -69,10 +69,13 @@ pub(crate) struct Args {
     /// The nodes to render.
     #[arg(required = true, value_name = "NAME")]
     names: Vec<String>,
-    /// The machines it may go to: `local`, a machine, or several (`a,b`); or `new[:SKU]`, one new rental for all of it, its price
-    /// agreed first (a prompt, or --yes). Default: the project's machines, else any.
+    /// The machines it may go to: `local`, a machine, or several (`a,b`); or `new:<card>`, one new rental for all of it, its price
+    /// agreed first (a prompt, or --yes; `cozy machine rent` lists the cards). Default: the project's machines, else any.
     #[arg(long = "on", value_name = "MACHINE[,MACHINE]")]
     on: Option<String>,
+    /// With --on new:<card>, rent this many GPUs.
+    #[arg(long, value_name = "N", value_parser = api::calcifer::gpu_count)]
+    gpus: Option<u32>,
     /// Takes of each named node.
     #[arg(short = 'n', value_name = "N", default_value_t = 1)]
     n: u32,
@@ -82,6 +85,9 @@ pub(crate) struct Args {
     /// Pick up from here: keep a take up to a frame and render the rest again. One node.
     #[arg(long, value_name = "<NAME.N>@FRAME")]
     pickup: Option<String>,
+    /// Render one saved video edit and keep the rest of the source footage.
+    #[arg(long, value_name = "SPAN_ID", conflicts_with = "pickup")]
+    video_span: Option<String>,
     /// Prompt enhancer override for this render (`auto`, `native`, `qwen4` or `off`).
     #[arg(long = "rewriter", value_name = "ENHANCER")]
     rewriter: Option<String>,
@@ -98,6 +104,7 @@ pub(crate) async fn render_node(
     ctx: &Context,
     name: String,
     on: Option<String>,
+    gpus: Option<u32>,
     detach: bool,
     rewriter: Option<String>,
     no_enhance: bool,
@@ -110,9 +117,11 @@ pub(crate) async fn render_node(
             action_id: None,
             names: vec![name],
             on,
+            gpus,
             n: 1,
             seeds: vec![],
             pickup: None,
+            video_span: None,
             rewriter,
             no_enhance,
             verify_plan,
@@ -160,6 +169,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         // Where Calcifer places it, this computer's alone too: a render there that may be slow says so as it goes (cl-1066).
         None => vec![],
     };
+    crate::run::validate_run_gpus(&on, args.gpus)?;
     if args.detach || args.action_id.is_some() {
         let runs = Runs {
             names: args.names.clone(),
@@ -170,9 +180,11 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             join: false,
             pickup,
             question: None,
+            character_look: None, video_span: args.video_span.clone(),
             returned: vec![],
             seeds: args.seeds.clone(),
             takes: vec![],
+            gpus: args.gpus,
             agreed: None,
             rewriter: args.rewriter.clone(),
             no_enhance: args.no_enhance,
@@ -192,15 +204,17 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         join: true,
         pickup,
         question: None,
+        character_look: None, video_span: args.video_span.clone(),
         returned: vec![],
         seeds: args.seeds.clone(),
         takes: vec![],
+        gpus: args.gpus,
         agreed: None,
         rewriter: args.rewriter.clone(),
         no_enhance: args.no_enhance,
         verify_plan: args.verify_plan,
     };
-    // One rental for all it sends, quoted and agreed first as `cozy run --on new` is (cl-1066). None: it sends nothing to a machine.
+    // One rental for all it sends, quoted and agreed first as `cozy run --on new:<card>` is (cl-1066). None: it sends nothing to a machine.
     if matches!(runs.on.as_slice(), [On::New(_)]) {
         let quoted: Option<RunQuote> = project.calcifer.post(&project.at(&["render-quotes"]), &runs, None).await?;
         runs.agreed = crate::machine::agreed(ctx, quoted.as_ref(), "nothing was rendered")?;
@@ -1021,7 +1035,7 @@ mod tests {
     #[test]
     fn durable_recovery_requires_the_same_take() {
         let mut job = shot("requested", None);
-        let pending = TakeNow { id: job.id.clone(), run: Some(9), queued: true, asked: None, after: None };
+        let pending = TakeNow { id: job.id.clone(), run: Some(9), queued: true, asked: None, after: None, character_look: None };
         assert!(!recovered(&mut job, &[pending], &[]).unwrap());
         assert_eq!(job.run, Some(9));
         let mut version: VersionPrefix = serde_json::from_value(json!({

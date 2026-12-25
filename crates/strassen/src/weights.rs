@@ -3137,7 +3137,7 @@ fn validate_location_bounds(header: &Header, loc: &Location) -> bool {
 }
 
 #[cfg(unix)]
-fn read_exact_at_file_ref(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+pub(crate) fn read_exact_at_file_ref(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(buf, offset)
 }
@@ -3173,7 +3173,7 @@ fn read_exact_at_loop(
 }
 
 #[cfg(windows)]
-fn read_exact_at_file_ref(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+pub(crate) fn read_exact_at_file_ref(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
     read_exact_at_loop(offset, buf, |chunk, off| file.seek_read(chunk, off))
 }
@@ -3245,7 +3245,7 @@ fn read_exact_at_via_pageable_bounce_mut(
 }
 
 #[cfg(all(feature = "cuda", any(unix, windows)))]
-fn read_exact_at_uninit_via_pageable_bounce(
+pub(crate) fn read_exact_at_uninit_via_pageable_bounce(
     file: &std::fs::File,
     mut offset: u64,
     mut dst: crate::cuda_ffi::UninitByteSlice<'_>,
@@ -3273,7 +3273,7 @@ fn read_exact_at_uninit_via_pageable_bounce(
 }
 
 #[cfg(all(feature = "cuda", not(any(unix, windows))))]
-fn read_exact_at_uninit_via_pageable_bounce(
+pub(crate) fn read_exact_at_uninit_via_pageable_bounce(
     file: &std::fs::File,
     offset: u64,
     dst: crate::cuda_ffi::UninitByteSlice<'_>,

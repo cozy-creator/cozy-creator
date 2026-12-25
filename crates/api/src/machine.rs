@@ -3,11 +3,6 @@
 //! files move by ranged `PUT`/`GET`. Refusals are [`crate::error::Envelope`]. Unknown fields
 //! are ignored, and clients skip SSE events they do not know.
 pub use crate::node_status::{NODE_PROTOCOL_VERSION, NodePhase, NodeStatus, PeerTier, node_cap};
-pub use crate::workflow::{
-    MAX_WORKFLOW_WASM_BYTES, WASM_MAGIC, WorkflowEvent, WorkflowEventKind, WorkflowList,
-    WorkflowOutput, WorkflowRequest, WorkflowState, WorkflowStatus, decode_workflow_wasm,
-    validate_wasm_workflow_bytes, validate_workflow_id,
-};
 pub use executor_api::TensorFSOptions;
 use executor_api::base64_bytes;
 use serde::{Deserialize, Serialize};
@@ -281,12 +276,6 @@ pub mod path {
     pub const VAULT_BLOB: &str = "/v1/vaults/{vault_id}/blobs/{blob_id}";
     /// `DELETE`: purge retired generation ciphertext (envelopes and blobs) for a vault (`VaultPeer` only).
     pub const VAULT_GENERATION: &str = "/v1/vaults/{vault_id}/generations/{generation}";
-    /// `POST`: launch a detached sandboxed `.wasm` workflow (`WORKFLOWS_V1`); `GET`: list active/recent workflows.
-    pub const WORKFLOWS: &str = "/v1/workflows";
-    /// `GET`: workflow status (JSON) or RAM-only SSE stream (`Accept: text/event-stream`); `DELETE`: cancel workflow.
-    pub const WORKFLOW: &str = "/v1/workflows/{id}";
-    /// `GET`: download an emitted `.wasm` workflow output by output name.
-    pub const WORKFLOW_OUTPUT: &str = "/v1/workflows/{id}/outputs/{name}";
 }
 
 /// A preview's step, `<position>/<total>` (`path::PREVIEW`).
@@ -1727,8 +1716,8 @@ pub enum Basis {
     /// Its release's benchmark of this card (`estimate::References`, cl-1024), scaled to its size.
     Reference,
     /// Estimated: another of the caller's machines' runs of it on another card (cl-1107), else its release's benchmark of another
-    /// card, scaled to this one by how the two compare across the functions both were measured on, else by the Hub's spec speeds
-    /// (`References::time`; Paul 11-15, "a rough guess"). Never counted as measured.
+    /// card, scaled to this one by how the two compare across the functions both were measured on (`References::time`; Paul 11-15,
+    /// "a rough guess"). Never counted as measured.
     Scaled,
     /// Nothing measured relates to it: its time is unknown.
     #[default]

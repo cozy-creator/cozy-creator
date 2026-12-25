@@ -201,8 +201,9 @@ pub use crate::author::child::{
     CancelToken, Child, ChildByteGrant, ChildEvent, ChildEvents, Children, Operation,
 };
 pub use crate::author::facade::{
-    AttentionPolicyRequest, Bindings, Conditioning, Distributed, MemoryPhase, MemorySnapshot,
-    Request, Reusable, SampleOutcome, Seed, State, StateBindings, Steps, Tensor, YieldCheck,
+    AttentionPolicyRequest, Bindings, Conditioning, Distributed, DistributedPlan, DistributedRun,
+    LeaderPrep, MemoryPhase, MemorySnapshot, Request, Reusable, SampleOutcome, Seed, State,
+    StateBindings, Steps, Tensor, YieldCheck,
 };
 pub use crate::author::host_tensor::HostTensor;
 pub use crate::author::llm::{
@@ -247,7 +248,7 @@ pub use crate::author::text::{
     TextMeta, TokenKind,
 };
 pub use crate::author::tile::{
-    Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window, plan_tile_axis,
+    Blend, Region, Tile, TilePlan, TilePolicy, Window,
 };
 pub use crate::exec::graph::{
     DType, FfnAct, GateMode, Layout, Moe, MoeKeys, NormKind, PrecisionReq, Router, RouterScore,

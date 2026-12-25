@@ -5,9 +5,13 @@
 #![deny(unused_variables)]
 #![deny(clippy::rest_pat_in_fully_bound_structs)]
 
-use cozy_plugin_spec::ImageFormat;
+use std::convert::Infallible;
+use std::sync::Arc;
+
+use cozy_plugin_spec::{ImageFormat, StagedMedia};
 use serde::{Deserialize, Serialize};
 use strassen::adapter::{AttentionPolicy, ModelWorkload};
+use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::QuantLane;
 use strassen_media::edit_frame::{
@@ -18,19 +22,37 @@ use strassen_media::edit_preserve::{
     KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
 };
 use strassen_model::diffusion::{
-    apply_flow_outpaint_velocity, attach_flow_outpaint_tables, prepare_flow_outpaint_from_host,
+    FlowOutpaintDevice, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
+    prepare_flow_outpaint_from_host,
 };
+use strassen_model::entrypoint_pkg::{
+    EntrypointPrepareHints, ImageDitPrepareSummary, TypedEntrypointPackage, WarmSessionKeySpec,
+};
+use strassen_model::step_checkpoint::expect_tensor;
 use strassen_model::{
-    BinaryPacketReader, BinaryPacketWriter, ResolvedImageRef, reference_conditioned_seed,
+    FlowOutpaintHost, ModelError, ResolvedImageRef, Result as ModelResult, StepCheckpointReader,
+    StepCheckpointWriter, TensorDtypeCheck, TextEncodeRequest, TypedPrepareCtx, WeightSlots,
+    checked_grid_area, detect_component_quant_lane, estimate_reference_tokens,
+    expect_flow_outpaint_host, prefetch_checkpoint_needs, reference_conditioned_seed,
+    stage_image_references, validate_ref_grids_tokens,
 };
+use tensorfs::store::Checkpoint;
 
+use crate::checkpoints::{
+    align_h3_dit_on_store, h3_trunk_need_set, load_base_adaln_tables_from_checkpoint,
+    load_side_file_adaln_tables,
+};
 use crate::image_h3::unpatchify_h3_image_rows;
+use crate::pdd::AdalnTableLayout;
 use crate::runner::{
-    H3AdalnSource, H3DitBlockSpec, H3PackedSegment, PrecomputedAdalnTables, dynamic_linear_f32,
-    forward_h3_dit_blocks, linear_auto_cast,
+    H3AdalnSource, H3DitBlockSpec, H3PackRun, H3PackedSegment, H3Ref2VaStepSpec,
+    PrecomputedAdalnTables, detect_outlier_key_blocks, forward_h3_ref2va_dit_velocities,
+    linear_auto_cast, load_h3_block_norm_weights_from_store,
 };
 use crate::video_vae::decoder::{H3ViTDecoderConfig, decode_h3_vit_image_rgb8};
-use crate::{MinimaxH3Config, build_h3_rope_tables, h3_token_tags_from_token_kinds};
+use crate::{
+    MinimaxH3Config, MinimaxH3Modulation, build_h3_rope_tables, h3_token_tags_from_token_kinds,
+};
 
 pub(crate) const VAE_ENCODER_SLOT: &str = "vae_encoder";
 pub(crate) const VAE_DECODER_SLOT: &str = "vae_decoder";
@@ -197,26 +219,23 @@ pub(crate) fn resolve_image_attn_and_seed(
 // Shared Step-Boundary Checkpoint Codec (`cr-497`) for H3 Image DiTs
 // ============================================================================
 
-const H3_IMAGE_STEP_CHECKPOINT_VERSION: u32 = 1;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum H3ImageCheckpointKind {
     MinimaxH3Image,
     PH3Image,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct H3ImageTensorMeta {
-    pub(crate) shape: Vec<usize>,
-    pub(crate) dtype: DType,
+impl H3ImageCheckpointKind {
+    pub(crate) const fn checkpoint_kind(self) -> &'static str {
+        match self {
+            Self::MinimaxH3Image => "minimax-h3-image",
+            Self::PH3Image => "p-h3-image",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct H3ImageStepCheckpointMeta {
-    pub(crate) version: u32,
-    pub(crate) kind: H3ImageCheckpointKind,
-    pub(crate) next_step: usize,
-    pub(crate) total_steps: usize,
+pub(crate) struct H3ImageResumeMeta {
     pub(crate) first_step: usize,
     pub(crate) target_width: u32,
     pub(crate) target_height: u32,
@@ -226,195 +245,62 @@ pub(crate) struct H3ImageStepCheckpointMeta {
     pub(crate) cond_len: usize,
     pub(crate) token_tags: Vec<u8>,
     pub(crate) ref_grids: Vec<(u32, u32)>,
-    pub(crate) has_outpaint_mask: bool,
-    pub(crate) edit_source_dims: Option<(usize, usize, usize)>,
-    pub(crate) state: H3ImageTensorMeta,
-    pub(crate) refined_text: H3ImageTensorMeta,
-    pub(crate) cond_rows: Option<H3ImageTensorMeta>,
-    pub(crate) blend_z_orig: Option<H3ImageTensorMeta>,
-    pub(crate) blend_eps0: Option<H3ImageTensorMeta>,
-    pub(crate) blend_keep: Option<H3ImageTensorMeta>,
 }
 
-pub(crate) struct H3ImageStepCheckpoint {
-    pub(crate) meta: H3ImageStepCheckpointMeta,
+pub(crate) struct H3ImageResumeState {
+    pub(crate) next_step: usize,
+    pub(crate) meta: H3ImageResumeMeta,
     pub(crate) state: HostTensor,
+    pub(crate) audio_state: Option<HostTensor>,
     pub(crate) refined_text: HostTensor,
     pub(crate) cond_rows: Option<HostTensor>,
-    pub(crate) latent_blend: Option<(HostTensor, HostTensor, HostTensor)>,
+    pub(crate) latent_blend: Option<FlowOutpaintHost>,
     pub(crate) outpaint_mask: Option<Vec<u8>>,
     pub(crate) edit_source: Option<SourceImage>,
 }
 
-fn h3_image_tensor_meta(t: &HostTensor) -> H3ImageTensorMeta {
-    H3ImageTensorMeta {
-        shape: t.shape().to_vec(),
-        dtype: t.dtype(),
-    }
+pub(crate) struct H3ImagePausedState {
+    pub(crate) next_step: usize,
+    pub(crate) total_steps: usize,
+    pub(crate) state: HostTensor,
+    pub(crate) audio_state: Option<HostTensor>,
+    pub(crate) refined_text: HostTensor,
+    pub(crate) cond_rows: Option<HostTensor>,
+    pub(crate) latent_blend: Option<FlowOutpaintHost>,
 }
 
-fn read_h3_tensor_blob(
-    r: &mut BinaryPacketReader<'_>,
-    meta: &H3ImageTensorMeta,
-) -> AuthorResult<HostTensor> {
-    let bytes = r
-        .next_bytes()
-        .map_err(|e| invalid_op("unpack_h3_image_step_checkpoint", e))?;
-    HostTensor::from_raw(TensorDesc::contiguous(meta.shape.clone(), meta.dtype), bytes.to_vec())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn pack_h3_image_step_checkpoint(
+fn build_h3_image_checkpoint_writer(
     kind: H3ImageCheckpointKind,
-    next_step: usize,
-    total_steps: usize,
-    first_step: usize,
-    target_width: u32,
-    target_height: u32,
-    target_lat_h: u32,
-    target_lat_w: u32,
-    text_len: usize,
-    cond_len: usize,
-    token_tags: &[u8],
-    ref_grids: &[(u32, u32)],
-    state: &HostTensor,
-    refined_text: &HostTensor,
-    cond_rows: Option<&HostTensor>,
-    latent_blend: Option<&(HostTensor, HostTensor, HostTensor)>,
+    paused: H3ImagePausedState,
+    meta: H3ImageResumeMeta,
     outpaint_mask: Option<&[u8]>,
     edit_source: Option<&SourceImage>,
-) -> AuthorResult<Vec<u8>> {
-    let meta = H3ImageStepCheckpointMeta {
-        version: H3_IMAGE_STEP_CHECKPOINT_VERSION,
-        kind,
-        next_step,
-        total_steps,
-        first_step,
-        target_width,
-        target_height,
-        target_lat_h,
-        target_lat_w,
-        text_len,
-        cond_len,
-        token_tags: token_tags.to_vec(),
-        ref_grids: ref_grids.to_vec(),
-        has_outpaint_mask: outpaint_mask.is_some(),
-        edit_source_dims: edit_source.map(|s| (s.width, s.height, s.channels)),
-        state: h3_image_tensor_meta(state),
-        refined_text: h3_image_tensor_meta(refined_text),
-        cond_rows: cond_rows.map(h3_image_tensor_meta),
-        blend_z_orig: latent_blend.map(|(z, _, _)| h3_image_tensor_meta(z)),
-        blend_eps0: latent_blend.map(|(_, e, _)| h3_image_tensor_meta(e)),
-        blend_keep: latent_blend.map(|(_, _, k)| h3_image_tensor_meta(k)),
-    };
-    let mut w = BinaryPacketWriter::new(&meta)
-        .map_err(|e| invalid_op("pack_h3_image_step_checkpoint", e))?;
-    w.push_bytes(state.bytes());
-    w.push_bytes(refined_text.bytes());
-    if let Some(cr) = cond_rows {
-        w.push_bytes(cr.bytes());
-    }
-    if let Some((z0, eps0, kw)) = latent_blend {
-        w.push_bytes(z0.bytes());
-        w.push_bytes(eps0.bytes());
-        w.push_bytes(kw.bytes());
-    }
-    if let Some(mask) = outpaint_mask {
-        w.push_bytes(mask);
-    }
-    if let Some(src) = edit_source {
-        w.push_bytes(&src.pixels);
-    }
-    Ok(w.finish())
-}
-
-pub(crate) fn unpack_h3_image_step_checkpoint(
-    raw: &[u8],
-    expected_kind: H3ImageCheckpointKind,
-) -> AuthorResult<H3ImageStepCheckpoint> {
-    let (meta, mut r) = BinaryPacketReader::open::<H3ImageStepCheckpointMeta>(raw)
-        .map_err(|e| invalid_op("unpack_h3_image_step_checkpoint", e))?;
-    if meta.version != H3_IMAGE_STEP_CHECKPOINT_VERSION {
-        return Err(invalid_op(
-            "unpack_h3_image_step_checkpoint",
-            format!("unsupported checkpoint version {}", meta.version),
-        ));
-    }
-    if meta.kind != expected_kind {
-        return Err(invalid_op(
-            "unpack_h3_image_step_checkpoint",
-            format!("checkpoint kind {:?} != expected {expected_kind:?}", meta.kind),
-        ));
-    }
-    let state = read_h3_tensor_blob(&mut r, &meta.state)?;
-    let refined_text = read_h3_tensor_blob(&mut r, &meta.refined_text)?;
-    let cond_rows = match meta.cond_rows.as_ref() {
-        Some(tm) => Some(read_h3_tensor_blob(&mut r, tm)?),
-        None => None,
-    };
-    let latent_blend = match (
-        meta.blend_z_orig.as_ref(),
-        meta.blend_eps0.as_ref(),
-        meta.blend_keep.as_ref(),
-    ) {
-        (Some(zm), Some(em), Some(km)) => Some((
-            read_h3_tensor_blob(&mut r, zm)?,
-            read_h3_tensor_blob(&mut r, em)?,
-            read_h3_tensor_blob(&mut r, km)?,
-        )),
-        (None, None, None) => None,
-        _ => {
-            return Err(invalid_op(
-                "unpack_h3_image_step_checkpoint",
-                "incomplete outpaint latent_blend checkpoint metadata",
-            ));
-        }
-    };
-    let outpaint_mask = if meta.has_outpaint_mask {
-        Some(
-            r.next_bytes()
-                .map_err(|e| invalid_op("unpack_h3_image_step_checkpoint", e))?
-                .to_vec(),
-        )
-    } else {
-        None
-    };
-    let edit_source = if let Some((width, height, channels)) = meta.edit_source_dims {
-        let pixels = r
-            .next_bytes()
-            .map_err(|e| invalid_op("unpack_h3_image_step_checkpoint", e))?
-            .to_vec();
-        let src = match channels {
-            3 => SourceImage::rgb8(width, height, pixels),
-            4 => SourceImage::rgba8(width, height, pixels),
-            other => {
-                return Err(invalid_op(
-                    "unpack_h3_image_step_checkpoint",
-                    format!("unsupported edit_source channels {other}"),
-                ));
-            }
-        }
-        .map_err(|e| invalid_op("unpack_h3_image_step_checkpoint", e))?;
-        Some(src)
-    } else {
-        None
-    };
-    r.finish()
-        .map_err(|e| invalid_op("unpack_h3_image_step_checkpoint", e))?;
-    Ok(H3ImageStepCheckpoint {
+) -> AuthorResult<StepCheckpointWriter<H3ImageResumeMeta>> {
+    let mut w = StepCheckpointWriter::new(
+        kind.checkpoint_kind(),
+        paused.next_step,
+        paused.total_steps,
         meta,
-        state,
-        refined_text,
-        cond_rows,
-        latent_blend,
-        outpaint_mask,
-        edit_source,
-    })
+    );
+    w.push_host_tensor("state", paused.state)?;
+    w.push_opt_host_tensor("audio_state", paused.audio_state)?;
+    w.push_host_tensor("refined_text", paused.refined_text)?;
+    w.push_opt_host_tensor("cond_rows", paused.cond_rows)?;
+    w.push_flow_outpaint_host(paused.latent_blend)?;
+    w.push_outpaint_artifacts(outpaint_mask, edit_source)?;
+    Ok(w)
 }
 
-#[inline]
-fn is_float_dtype(dt: DType) -> bool {
-    matches!(dt, DType::Bf16 | DType::Fp16 | DType::F32)
+pub(crate) fn finish_h3_image_paused(
+    req: &mut Request<'_>,
+    kind: H3ImageCheckpointKind,
+    paused: H3ImagePausedState,
+    meta: H3ImageResumeMeta,
+    outpaint_mask: Option<&[u8]>,
+    edit_source: Option<&SourceImage>,
+) -> AuthorResult<Infallible> {
+    build_h3_image_checkpoint_writer(kind, paused, meta, outpaint_mask, edit_source)?
+        .finish_paused(req)
 }
 
 pub(crate) struct H3ImageResumeExpect<'a> {
@@ -439,42 +325,21 @@ pub(crate) struct H3ImageResumeExpect<'a> {
     pub(crate) allow_outpaint_artifacts: bool,
 }
 
-/// Fail-closed validation of an unpacked [`H3ImageStepCheckpoint`] against the current request
+/// Fail-closed decode + validation of an H3 image step checkpoint against the current request
 /// layout and model config BEFORE any GPU tensor import or packed-layout allocation (`cr-497`).
-pub(crate) fn validate_h3_image_resume_checkpoint(
-    ckpt: &H3ImageStepCheckpoint,
+pub(crate) fn decode_h3_image_resume_checkpoint(
+    raw: &[u8],
+    kind: H3ImageCheckpointKind,
     expect: &H3ImageResumeExpect<'_>,
-) -> AuthorResult<(u32, u32)> {
+) -> AuthorResult<(H3ImageResumeState, u32, u32)> {
     let op = expect.op;
-    if ckpt.meta.first_step != expect.expected_first_step
-        || ckpt.meta.total_steps != expect.expected_total_steps
-        || ckpt.meta.next_step == 0
-        || ckpt.meta.next_step >= expect.expected_total_steps
-    {
-        return Err(invalid_op(
-            op,
-            format!(
-                "checkpoint step {}/{} (first_step={}) must satisfy 1 <= next_step < {} (first_step={})",
-                ckpt.meta.next_step,
-                ckpt.meta.total_steps,
-                ckpt.meta.first_step,
-                expect.expected_total_steps,
-                expect.expected_first_step
-            ),
-        ));
-    }
-    if ckpt.meta.ref_grids.len() != expect.expected_ref_count
-        || ckpt.meta.ref_grids.len() > expect.max_pictures
-    {
-        return Err(invalid_op(
-            op,
-            format!(
-                "checkpoint ref count {} != request ref count {} (max {})",
-                ckpt.meta.ref_grids.len(),
-                expect.expected_ref_count,
-                expect.max_pictures
-            ),
-        ));
+    let mut ckpt = StepCheckpointReader::<H3ImageResumeMeta>::open(
+        raw,
+        kind.checkpoint_kind(),
+        expect.expected_total_steps,
+    )?;
+    if ckpt.meta.first_step != expect.expected_first_step {
+        return Err(invalid_op(op, format!("checkpoint first_step {} != expected {}", ckpt.meta.first_step, expect.expected_first_step)));
     }
     let (tw, th) = (ckpt.meta.target_width, ckpt.meta.target_height);
     if !expect.can_inherit_canvas {
@@ -541,40 +406,14 @@ pub(crate) fn validate_h3_image_resume_checkpoint(
             ),
         });
     }
-    let target_rows = usize::try_from(lat_h / 2)
-        .ok()
-        .and_then(|h| usize::try_from(lat_w / 2).ok().and_then(|w| h.checked_mul(w)))
-        .ok_or_else(|| AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!("checkpoint target latent grid {lat_h}x{lat_w} overflows rows"),
-        })?;
-    let mut ref_rows = 0usize;
-    for &(rh, rw) in &ckpt.meta.ref_grids {
-        if rh == 0 || rw == 0 || !rh.is_multiple_of(2) || !rw.is_multiple_of(2) {
-            return Err(AuthorError::InvalidShape {
-                op: op.into(),
-                detail: format!("checkpoint reference grid {rh}x{rw} must be positive even"),
-            });
-        }
-        let rows = usize::try_from(rh / 2)
-            .ok()
-            .and_then(|h| usize::try_from(rw / 2).ok().and_then(|w| h.checked_mul(w)))
-            .ok_or_else(|| AuthorError::InvalidShape {
-                op: op.into(),
-                detail: format!("checkpoint reference grid {rh}x{rw} overflows rows"),
-            })?;
-        ref_rows = ref_rows.checked_add(rows).ok_or_else(|| AuthorError::InvalidShape {
-            op: op.into(),
-            detail: "checkpoint reference rows overflow usize".into(),
-        })?;
-    }
+    let target_rows = checked_grid_area(lat_h / 2, lat_w / 2, op)?;
+    let ref_rows = validate_ref_grids_tokens(
+        &ckpt.meta.ref_grids, expect.expected_ref_count, expect.max_pictures, 2, 1, op,
+    )?;
     if ref_rows != ckpt.meta.cond_len {
         return Err(AuthorError::InvalidShape {
             op: op.into(),
-            detail: format!(
-                "checkpoint cond_len {} != summed ref_grids rows {ref_rows}",
-                ckpt.meta.cond_len
-            ),
+            detail: format!("checkpoint cond_len {} != summed ref_grids rows {ref_rows}", ckpt.meta.cond_len),
         });
     }
     if ckpt.meta.text_len == 0
@@ -591,143 +430,53 @@ pub(crate) fn validate_h3_image_resume_checkpoint(
             ),
         });
     }
-    if !is_float_dtype(ckpt.refined_text.dtype())
-        || ckpt.refined_text.shape() != [ckpt.meta.text_len, expect.hidden_size]
-    {
-        return Err(AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!(
-                "checkpoint refined_text {:?} ({:?}) != [{}, {}] (float)",
-                ckpt.refined_text.shape(),
-                ckpt.refined_text.dtype(),
-                ckpt.meta.text_len,
-                expect.hidden_size
-            ),
-        });
-    }
-    let v_elems = target_rows
-        .checked_mul(expect.patch_dim)
-        .ok_or_else(|| AuthorError::InvalidShape {
-            op: op.into(),
-            detail: "checkpoint target video elements overflow usize".into(),
-        })?;
-    let expected_state_shape: Vec<usize> = match expect.mode {
-        H3ImageSampleMode::PddSingle { .. } => vec![target_rows, expect.patch_dim],
+    let text_len = ckpt.meta.text_len;
+    let cond_len = ckpt.meta.cond_len;
+    let state = ckpt.take_host_tensor("state", &[target_rows, expect.patch_dim], TensorDtypeCheck::Exact(DType::F32))?;
+    let audio_state = match expect.mode {
+        H3ImageSampleMode::PddSingle { .. } => None,
         H3ImageSampleMode::CoupledAudio { audio_rows, audio_dim } => {
-            let a_elems = audio_rows
-                .checked_mul(audio_dim)
-                .ok_or_else(|| AuthorError::InvalidShape {
-                    op: op.into(),
-                    detail: "checkpoint coupled audio elements overflow usize".into(),
-                })?;
-            let total_elems = v_elems
-                .checked_add(a_elems)
-                .ok_or_else(|| AuthorError::InvalidShape {
-                    op: op.into(),
-                    detail: "checkpoint coupled state elements overflow usize".into(),
-                })?;
-            vec![total_elems]
+            Some(ckpt.take_host_tensor("audio_state", &[audio_rows, audio_dim], TensorDtypeCheck::Exact(DType::F32))?)
         }
     };
-    if ckpt.state.dtype() != DType::F32 || ckpt.state.shape() != expected_state_shape.as_slice() {
-        return Err(AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!(
-                "checkpoint state {:?} ({:?}) != {expected_state_shape:?} (F32)",
-                ckpt.state.shape(),
-                ckpt.state.dtype()
-            ),
-        });
-    }
-    match (ckpt.meta.cond_len > 0, ckpt.cond_rows.as_ref()) {
-        (true, Some(cr)) => {
-            if cr.dtype() != DType::F32 || cr.shape() != [ckpt.meta.cond_len, expect.patch_dim] {
-                return Err(AuthorError::InvalidShape {
-                    op: op.into(),
-                    detail: format!(
-                        "checkpoint cond_rows {:?} ({:?}) != [{}, {}] (F32)",
-                        cr.shape(),
-                        cr.dtype(),
-                        ckpt.meta.cond_len,
-                        expect.patch_dim
-                    ),
-                });
-            }
-        }
-        (false, None) => {}
-        _ => {
-            return Err(invalid_op(
-                op,
-                format!("inconsistent cond_rows for cond_len={}", ckpt.meta.cond_len),
-            ));
-        }
-    }
-    match (expect.allow_latent_blend, ckpt.latent_blend.as_ref()) {
-        (_, None) => {}
-        (true, Some((z0, eps0, kw))) => {
-            if z0.dtype() != DType::F32
-                || eps0.dtype() != DType::F32
-                || kw.dtype() != DType::F32
-                || z0.shape() != [target_rows, expect.patch_dim]
-                || eps0.shape() != [target_rows, expect.patch_dim]
-                || kw.shape() != [target_rows, 1]
-            {
-                return Err(AuthorError::InvalidShape {
-                    op: op.into(),
-                    detail: "checkpoint latent_blend shapes/dtypes mismatch target grid".into(),
-                });
-            }
-        }
-        (false, Some(_)) => {
-            return Err(invalid_op(op, "unexpected latent_blend in checkpoint"));
-        }
-    }
-    if !expect.allow_outpaint_artifacts
-        && (ckpt.outpaint_mask.is_some() || ckpt.edit_source.is_some())
-    {
-        return Err(invalid_op(
-            op,
-            "unexpected outpaint_mask/edit_source in checkpoint for non-outpaint request",
-        ));
-    }
-    let canvas_pixels = usize::try_from(tw)
-        .ok()
-        .and_then(|w| usize::try_from(th).ok().and_then(|h| w.checked_mul(h)))
-        .ok_or_else(|| AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!("checkpoint canvas {tw}x{th} overflows usize"),
-        })?;
-    if let Some(ref mask) = ckpt.outpaint_mask
-        && mask.len() != canvas_pixels
-    {
-        return Err(AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!("checkpoint outpaint_mask len {} != canvas pixels {canvas_pixels}", mask.len()),
-        });
-    }
-    if let Some(ref src) = ckpt.edit_source
-        && (src.width != tw as usize || src.height != th as usize)
-    {
-        return Err(AuthorError::InvalidShape {
-            op: op.into(),
-            detail: format!(
-                "checkpoint edit_source {}x{} != canvas {tw}x{th}",
-                src.width, src.height
-            ),
-        });
-    }
-    Ok((lat_h, lat_w))
+    let refined_text =
+        ckpt.take_host_tensor("refined_text", &[text_len, expect.hidden_size], TensorDtypeCheck::AnyFloat)?;
+    let cond_rows = (cond_len > 0)
+        .then(|| ckpt.take_host_tensor("cond_rows", &[cond_len, expect.patch_dim], TensorDtypeCheck::Exact(DType::F32)))
+        .transpose()?;
+    let latent_blend =
+        ckpt.take_flow_outpaint_host(target_rows, expect.patch_dim, expect.allow_latent_blend)?;
+    let (outpaint_mask, edit_source) =
+        ckpt.take_outpaint_artifacts(tw, th, expect.allow_outpaint_artifacts)?;
+    let next_step = ckpt.next_step;
+    let meta = ckpt.finish()?;
+    Ok((
+        H3ImageResumeState {
+            next_step,
+            meta,
+            state,
+            audio_state,
+            refined_text,
+            cond_rows,
+            latent_blend,
+            outpaint_mask,
+            edit_source,
+        },
+        lat_h,
+        lat_w,
+    ))
 }
 
 // ============================================================================
-// Shared High-Level `req.sample_resumable(...)` H3 Image Denoising Driver
+// Shared High-Level Resumable H3 Image Denoising Driver
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum H3ImageSampleMode {
     /// `minimax-h3-image`: single `[target_len, patch_dim]` state with per-step FP32 PDD heads.
     PddSingle { has_dynamic_heads: bool },
-    /// `p-h3-image`: coupled 1D `[target_len * patch_dim + audio_rows * audio_dim]` state.
+    /// `p-h3-image`: coupled 2-stream `([target_len, patch_dim], [audio_rows, audio_dim])`
+    /// natively on [`Request::sample_streams_resumable`].
     CoupledAudio { audio_rows: usize, audio_dim: usize },
 }
 
@@ -742,21 +491,15 @@ pub(crate) enum H3ImageSampleInput {
     Resumed {
         start_step: usize,
         state: HostTensor,
+        audio_state: Option<HostTensor>,
         cond_rows: Option<HostTensor>,
-        latent_blend: Option<(HostTensor, HostTensor, HostTensor)>,
+        latent_blend: Option<FlowOutpaintHost>,
     },
 }
 
 pub(crate) enum H3ImageSampleOutcome {
     Completed(Vec<f32>),
-    Paused {
-        next_step: usize,
-        total_steps: usize,
-        state: HostTensor,
-        refined_text: HostTensor,
-        cond_rows: Option<HostTensor>,
-        latent_blend: Option<(HostTensor, HostTensor, HostTensor)>,
-    },
+    Paused(H3ImagePausedState),
 }
 
 pub(crate) struct H3ImageSampleParams<'a> {
@@ -774,6 +517,7 @@ pub(crate) struct H3ImageSampleParams<'a> {
     pub(crate) total_tokens: usize,
     pub(crate) attn_policy: &'a AttentionPolicy,
     pub(crate) outlier_key_blocks: &'a [bool],
+    pub(crate) block_norm_weights: Option<&'a [(Vec<f32>, Vec<f32>)]>,
     pub(crate) mode: H3ImageSampleMode,
 }
 
@@ -806,33 +550,34 @@ fn cast_if_needed<'g>(ops: &Ops<'g>, v: Value<'g>, target: DType) -> AuthorResul
 }
 
 #[allow(clippy::too_many_arguments)]
-fn modulate_h3_norm_out<'g>(
+fn h3_image_step_forward<'g>(
     ops: &Ops<'g>,
-    hidden: Value<'g>,
-    offset: usize,
-    len: usize,
-    norm_out_step: Value<'g>,
-    norm_row_idx: usize,
-    h: usize,
-    eps: f32,
-) -> AuthorResult<Value<'g>> {
-    let row = ops.reshape(ops.slice(norm_out_step, 0, norm_row_idx, 1)?, [2, h])?;
-    let (sh, sc) = (ops.slice(row, 0, 0, 1)?, ops.slice(row, 0, 1, 1)?);
-    let seg_h = ops.reshape(ops.slice(hidden, 0, offset, len)?, [1, len, h])?;
-    ops.reshape(
-        ops.modulate(
-            seg_h,
-            &Mod { shift: Some(sh), scale: sc, rows: Rows::PerBatch },
-            Norm::rms(NormWeight::Plain("norm_out.norm")),
-            eps,
-        )?,
-        [len, h],
+    cfg: &MinimaxH3Config,
+    base_spec: &H3Ref2VaStepSpec,
+    v_x: Value<'g>,
+    a_x: Option<Value<'g>>,
+    st: &Step<'g>,
+    static_v: Option<Value<'g>>,
+    cos_v: Value<'g>,
+    sin_v: Value<'g>,
+    step_idx: usize,
+    video_proj_name: Option<String>,
+    pdd_v: Option<(Value<'g>, Value<'g>)>,
+) -> AuthorResult<(Option<Value<'g>>, Option<Value<'g>>)> {
+    let mut spec = base_spec.clone();
+    spec.blocks.step_idx = step_idx;
+    spec.video_proj_name = video_proj_name;
+    forward_h3_ref2va_dit_velocities(
+        ops, cfg, &spec, v_x, a_x, static_v, None,
+        st.tensor("adaln")?, st.tensor("norm_out")?, cos_v, sin_v, pdd_v, None,
     )
 }
 
-/// Execute the full on-device H3 image denoising loop strictly through resumable
-/// [`Request::sample_resumable`], returning either denoised target patch rows
-/// (`[target_len * patch_dim]` in `f32`) or the compact step-boundary pause state (`cr-497`).
+/// Execute the full on-device H3 image denoising loop through the unified
+/// [`forward_h3_ref2va_dit_velocities`] DiT forward pass (`Request::sample_resumable` for
+/// single-stream `minimax-h3-image`, `Request::sample_streams_resumable` for coupled 2-stream
+/// `p-h3-image`), returning either denoised target patch rows (`[target_len * patch_dim]` in `f32`)
+/// or the compact step-boundary pause state (`cr-497`).
 pub(crate) async fn sample_h3_image_dit<'r>(
     req: &mut Request<'r>,
     refined_text: &Tensor<'r>,
@@ -843,18 +588,110 @@ pub(crate) async fn sample_h3_image_dit<'r>(
 
     let (h_dim, patch_dim) = (params.dit_cfg.hidden_size as usize, params.dit_cfg.video_patch_dim() as usize);
     let num_steps = params.step_slot_timesteps.len();
-    let step_adalns = params
-        .step_slot_timesteps
-        .iter()
-        .zip(params.step_norm_timesteps.iter())
-        .map(|(slot_ts, norm_ts)| {
-            params
-                .adaln_source
-                .pack_step_tensors(params.dit_cfg.num_layers, h_dim, params.segments, slot_ts, norm_ts, DType::Bf16)
-                .map_err(|e| invalid_op("pack_step_tensors", e))
-        })
-        .collect::<AuthorResult<Vec<_>>>()?;
-    let sampler = build_h3_times_sampler(params.sigmas, step_adalns, params.pdd_heads)?;
+    if num_steps == 0 || params.step_norm_timesteps.len() != num_steps || params.sigmas.len() != num_steps + 1 {
+        return Err(invalid_op(
+            "sample_h3_image_dit",
+            format!("inconsistent schedule lengths: slot={num_steps} norm={} sigmas={}", params.step_norm_timesteps.len(), params.sigmas.len()),
+        ));
+    }
+    if let H3ImageSampleMode::CoupledAudio { audio_dim, .. } = params.mode
+        && audio_dim != params.dit_cfg.audio_in_channels as usize
+    {
+        return Err(AuthorError::InvalidShape {
+            op: "sample_h3_image_dit".into(),
+            detail: format!("CoupledAudio audio_dim {audio_dim} != dit_cfg.audio_in_channels {}", params.dit_cfg.audio_in_channels),
+        });
+    }
+
+    let (start_step, cond_dev, init_v, init_a, fresh_outpaint, resumed_blend) = match input {
+        H3ImageSampleInput::Fresh {
+            cond_rows_f32,
+            target_rows_f32,
+            dummy_audio_f32,
+            latent_outpaint,
+        } => {
+            let cond_dev = match (params.cond_len > 0, cond_rows_f32.as_deref()) {
+                (true, Some(rows)) => {
+                    Some(req.import(HostTensor::from_f32(rows, vec![params.cond_len, patch_dim])?).await?)
+                }
+                (false, None) => None,
+                _ => return Err(invalid_op("sample_h3_image_dit", format!("inconsistent cond_rows_f32 for cond_len={}", params.cond_len))),
+            };
+            let init_v = req.import(HostTensor::from_f32(&target_rows_f32, vec![params.target_len, patch_dim])?).await?;
+            let init_a = match params.mode {
+                H3ImageSampleMode::PddSingle { .. } => None,
+                H3ImageSampleMode::CoupledAudio { audio_rows, audio_dim } => {
+                    let audio = dummy_audio_f32.as_deref().ok_or_else(|| {
+                        invalid_op("sample_h3_image_dit", "CoupledAudio requires dummy_audio_f32")
+                    })?;
+                    Some(req.import(HostTensor::from_f32(audio, vec![audio_rows, audio_dim])?).await?)
+                }
+            };
+            (0usize, cond_dev, init_v, init_a, latent_outpaint, None)
+        }
+        H3ImageSampleInput::Resumed {
+            start_step,
+            state,
+            audio_state,
+            cond_rows,
+            latent_blend,
+        } => {
+            const OP: &str = "sample_h3_image_dit::resume";
+            let f32_dt = TensorDtypeCheck::Exact(DType::F32);
+            if start_step == 0 || start_step >= num_steps {
+                return Err(invalid_op(OP, format!("resumed start_step {start_step} outside 1..{num_steps}")));
+            }
+            expect_tensor(&state, &[params.target_len, patch_dim], f32_dt, OP, "state")?;
+            let init_a = match (params.mode, audio_state) {
+                (H3ImageSampleMode::PddSingle { .. }, None) => None,
+                (H3ImageSampleMode::CoupledAudio { audio_rows, audio_dim }, Some(a_ht)) => {
+                    expect_tensor(&a_ht, &[audio_rows, audio_dim], f32_dt, OP, "audio_state")?;
+                    Some(req.import(a_ht).await?)
+                }
+                _ => return Err(invalid_op(OP, "audio_state presence mismatches H3ImageSampleMode")),
+            };
+            let cond_dev = match (params.cond_len > 0, cond_rows) {
+                (true, Some(ht)) => {
+                    expect_tensor(&ht, &[params.cond_len, patch_dim], f32_dt, OP, "cond_rows")?;
+                    Some(req.import(ht).await?)
+                }
+                (false, None) => None,
+                _ => return Err(invalid_op(OP, format!("inconsistent cond_rows for cond_len={}", params.cond_len))),
+            };
+            if let Some(ref blend) = latent_blend {
+                if !matches!(params.mode, H3ImageSampleMode::PddSingle { .. }) {
+                    return Err(invalid_op(OP, "latent_blend checkpoint only valid for PddSingle mode"));
+                }
+                expect_flow_outpaint_host(blend, params.target_len, patch_dim, OP)?;
+            }
+            let init_v = req.import(state).await?;
+            (start_step, cond_dev, init_v, init_a, None, latent_blend)
+        }
+    };
+
+    // Pre-project static `[refined_text | proj_in(cond_rows)]` ONCE before step 0 (mirrors
+    // `runner.rs::forward_h3_project_static_rows`, eliminating redundant `proj_in(cond)` every step).
+    let static_len = params.text_len + params.cond_len;
+    let static_packed: Option<Tensor<'r>> = if static_len == 0 {
+        None
+    } else if params.cond_len == 0 && refined_text.dtype() == DType::Bf16 {
+        Some(refined_text.clone())
+    } else {
+        Some(
+            req.compute(&(refined_text, cond_dev.as_ref()), |ops, (txt_v, cv_opt)| {
+                let mut parts = Vec::with_capacity(2);
+                if params.text_len > 0 {
+                    parts.push(cast_if_needed(ops, txt_v, DType::Bf16)?);
+                }
+                if let Some(cv) = cv_opt && params.cond_len > 0 {
+                    let c_h = linear_auto_cast(ops, "proj_in", cv, h_dim, BiasMode::Required)?;
+                    parts.push(cast_if_needed(ops, c_h, DType::Bf16)?);
+                }
+                if parts.len() == 1 { Ok(parts[0]) } else { ops.concat(&parts, 0) }
+            })
+            .await?,
+        )
+    };
 
     let (cos_f32, sin_f32) = build_h3_rope_tables(
         params.position_ids, params.dit_cfg.rope_freq_dim, params.dit_cfg.rope_theta,
@@ -863,277 +700,263 @@ pub(crate) async fn sample_h3_image_dit<'r>(
     let cos_dev = req.import(HostTensor::from_f32(&cos_f32, vec![params.total_tokens, half])?).await?;
     let sin_dev = req.import(HostTensor::from_f32(&sin_f32, vec![params.total_tokens, half])?).await?;
 
-    let v_elems = params.target_len * patch_dim;
-    let (start_step, cond_dev, init_latent, sampler, latent_blend) = match input {
-        H3ImageSampleInput::Fresh {
-            cond_rows_f32,
-            target_rows_f32,
-            dummy_audio_f32,
-            latent_outpaint,
-        } => {
-            let cond_dev = match cond_rows_f32.as_deref().filter(|_| params.cond_len > 0) {
-                Some(rows) => {
-                    Some(req.import(HostTensor::from_f32(rows, vec![params.cond_len, patch_dim])?).await?)
-                }
-                None => None,
-            };
-            let init_latent = match params.mode {
-                H3ImageSampleMode::PddSingle { .. } => {
-                    req.import(HostTensor::from_f32(&target_rows_f32, vec![params.target_len, patch_dim])?).await?
-                }
-                H3ImageSampleMode::CoupledAudio { audio_rows, audio_dim } => {
-                    let a_elems = audio_rows * audio_dim;
-                    let audio = dummy_audio_f32.as_deref().ok_or_else(|| {
-                        invalid_op("sample_h3_image_dit", "CoupledAudio requires dummy_audio_f32")
-                    })?;
-                    if target_rows_f32.len() != v_elems || audio.len() != a_elems {
-                        return Err(AuthorError::InvalidShape {
-                            op: "sample_h3_image_dit".into(),
-                            detail: format!(
-                                "coupled init len mismatch: video {}!={v_elems}, audio {}!={a_elems}",
-                                target_rows_f32.len(),
-                                audio.len()
-                            ),
-                        });
-                    }
-                    let mut flat = Vec::with_capacity(v_elems + a_elems);
-                    flat.extend_from_slice(&target_rows_f32);
-                    flat.extend_from_slice(audio);
-                    req.import(HostTensor::from_f32(&flat, vec![v_elems + a_elems])?).await?
-                }
-            };
-            let (sampler, latent_blend) = if matches!(params.mode, H3ImageSampleMode::PddSingle { .. })
-                && let Some((z0, kw)) = latent_outpaint.as_ref()
-            {
-                prepare_flow_outpaint_from_host(
-                    req, sampler, z0, &init_latent, kw, params.target_len, patch_dim, true,
-                )
-                .await?
-            } else {
-                (sampler, None)
-            };
-            (0usize, cond_dev, init_latent, sampler, latent_blend)
-        }
-        H3ImageSampleInput::Resumed {
-            start_step,
-            state,
-            cond_rows,
-            latent_blend,
-        } => {
-            if start_step == 0 || start_step >= sampler.num_steps() {
-                return Err(invalid_op(
-                    "sample_h3_image_dit::resume",
-                    format!(
-                        "resumed start_step {start_step} must satisfy 1 <= start_step < sampler steps {}",
-                        sampler.num_steps()
-                    ),
-                ));
-            }
-            let expected_state_shape: Vec<usize> = match params.mode {
-                H3ImageSampleMode::PddSingle { .. } => vec![params.target_len, patch_dim],
-                H3ImageSampleMode::CoupledAudio { audio_rows, audio_dim } => {
-                    vec![v_elems + audio_rows * audio_dim]
-                }
-            };
-            if state.dtype() != DType::F32 || state.shape() != expected_state_shape.as_slice() {
-                return Err(AuthorError::InvalidShape {
-                    op: "sample_h3_image_dit::resume".into(),
-                    detail: format!(
-                        "checkpoint state {:?} ({:?}) != expected {expected_state_shape:?} (F32)",
-                        state.shape(),
-                        state.dtype()
-                    ),
-                });
-            }
-            let cond_dev = match (params.cond_len > 0, cond_rows) {
-                (true, Some(ht)) => {
-                    if ht.dtype() != DType::F32 || ht.shape() != [params.cond_len, patch_dim] {
-                        return Err(AuthorError::InvalidShape {
-                            op: "sample_h3_image_dit::resume".into(),
-                            detail: format!(
-                                "checkpoint cond_rows {:?} ({:?}) != expected [{}, {patch_dim}] (F32)",
-                                ht.shape(),
-                                ht.dtype(),
-                                params.cond_len
-                            ),
-                        });
-                    }
-                    Some(req.import(ht).await?)
-                }
-                (false, None) => None,
-                _ => {
-                    return Err(invalid_op(
-                        "sample_h3_image_dit::resume",
-                        format!("inconsistent cond_rows for cond_len={}", params.cond_len),
-                    ));
-                }
-            };
-            let init_latent = req.import(state).await?;
-            let (sampler, latent_blend) = match latent_blend {
-                Some((z0, eps0, kw)) => {
-                    if !matches!(params.mode, H3ImageSampleMode::PddSingle { .. }) {
-                        return Err(invalid_op(
-                            "sample_h3_image_dit::resume",
-                            "latent_blend checkpoint only valid for PddSingle mode",
-                        ));
-                    }
-                    if z0.dtype() != DType::F32
-                        || eps0.dtype() != DType::F32
-                        || kw.dtype() != DType::F32
-                        || z0.shape() != [params.target_len, patch_dim]
-                        || eps0.shape() != [params.target_len, patch_dim]
-                        || kw.shape() != [params.target_len, 1]
-                    {
-                        return Err(AuthorError::InvalidShape {
-                            op: "sample_h3_image_dit::resume".into(),
-                            detail: "checkpoint latent_blend shapes/dtypes mismatch target grid".into(),
-                        });
-                    }
-                    let steps_vec: Vec<StepInfo> = sampler.steps().collect();
-                    let sampler = attach_flow_outpaint_tables(sampler, &steps_vec, true)?;
-                    let blend = (
-                        req.import(z0).await?,
-                        req.import(eps0).await?,
-                        req.import(kw).await?,
-                    );
-                    (sampler, Some(blend))
-                }
-                None => (sampler, None),
-            };
-            (start_step, cond_dev, init_latent, sampler, latent_blend)
+    let fold_norm_weights = params.block_norm_weights.is_some();
+    let ff_stripes = req
+        .memory_phase(MemoryPhase::PreDenoise { rows: params.total_tokens, ffn_dim: params.dit_cfg.ffn_dim as usize })
+        .ffn_row_stripes;
+    let mut pack_runs = Vec::with_capacity(3);
+    if static_len > 0 {
+        pack_runs.push(H3PackRun::Static { offset: 0, len: static_len });
+    }
+    let target_audio_len = match params.mode {
+        H3ImageSampleMode::PddSingle { .. } => 0,
+        H3ImageSampleMode::CoupledAudio { audio_rows, .. } => {
+            pack_runs.push(H3PackRun::TargetAudio { offset: 0, len: audio_rows });
+            audio_rows
         }
     };
+    pack_runs.push(H3PackRun::TargetVideo { offset: 0, len: params.target_len });
 
-    let cond = (&cond_dev, refined_text, &cos_dev, &sin_dev, &latent_blend);
-    let sample_outcome = req
-        .sample_resumable(
-            init_latent,
-            start_step,
-            &sampler,
-            &cond,
-            |ops, cur_x, st, (cond_v, txt_v, cos_v, sin_v, lb)| {
-                let (adaln_step, norm_out_step) = (st.tensor("adaln")?, st.tensor("norm_out")?);
-                let act_dtype = ops.dtype(adaln_step)?;
-                let step_idx = if params.attn_policy.backend.is_sparse() { st.index() } else { 0 };
-                let spec = H3DitBlockSpec {
-                    segments: params.segments.to_vec(),
-                    step_idx,
-                    total_steps: num_steps,
-                    global_seq_len: params.total_tokens,
-                    protected_prefix: params.text_len + params.cond_len,
-                    attn_policy: params.attn_policy.clone(),
-                    outlier_key_blocks: params.outlier_key_blocks.to_vec(),
-                    sequence_parallel: false,
-                    ff_stripes: 1,
-                    fold_norm_weights: false,
-                };
+    let base_spec = H3Ref2VaStepSpec {
+        blocks: H3DitBlockSpec {
+            segments: params.segments.to_vec(),
+            step_idx: 0,
+            total_steps: num_steps,
+            global_seq_len: params.total_tokens,
+            protected_prefix: static_len,
+            attn_policy: params.attn_policy.clone(),
+            outlier_key_blocks: params.outlier_key_blocks.to_vec(),
+            sequence_parallel: false,
+            ff_stripes,
+            fold_norm_weights,
+        },
+        pack_runs,
+        target_video_len: params.target_len,
+        target_audio_len,
+        update_video: true,
+        update_audio: target_audio_len > 0,
+        video_proj_name: None,
+    };
 
-                let (v_x, audio_in) = match params.mode {
-                    H3ImageSampleMode::PddSingle { .. } => (cur_x, None),
-                    H3ImageSampleMode::CoupledAudio { audio_rows, audio_dim } => {
-                        let v = ops.reshape(ops.slice(cur_x, 0, 0, v_elems)?, [params.target_len, patch_dim])?;
-                        let a = ops.reshape(ops.slice(cur_x, 0, v_elems, audio_rows * audio_dim)?, [audio_rows, audio_dim])?;
-                        (v, Some((a, audio_rows, audio_dim)))
-                    }
-                };
+    let pack_adaln_range = |range: std::ops::Range<usize>| -> AuthorResult<Vec<(HostTensor, HostTensor)>> {
+        params.step_slot_timesteps[range.clone()]
+            .iter()
+            .zip(params.step_norm_timesteps[range].iter())
+            .map(|(slot_ts, norm_ts)| {
+                params
+                    .adaln_source
+                    .pack_step_tensors_with_norms(
+                        params.dit_cfg.num_layers, h_dim, params.segments, slot_ts, norm_ts,
+                        DType::Bf16, params.block_norm_weights,
+                    )
+                    .map_err(|e| invalid_op("pack_step_tensors_with_norms", e))
+            })
+            .collect()
+    };
 
-                let mut packed_parts = Vec::with_capacity(4);
-                if params.text_len > 0 {
-                    packed_parts.push(cast_if_needed(ops, txt_v, act_dtype)?);
-                }
-                if let Some(cv) = cond_v && params.cond_len > 0 {
-                    let c_h = linear_auto_cast(ops, "proj_in", cv, h_dim, BiasMode::Required)?;
-                    packed_parts.push(cast_if_needed(ops, c_h, act_dtype)?);
-                }
-                let prefix_rows = packed_parts
-                    .iter()
-                    .try_fold(0usize, |acc, &v| Ok::<_, AuthorError>(acc + ops.shape(v)?[0]))?;
-                let video_offset = if let Some((a_x, audio_rows, _)) = audio_in {
-                    let a_h = linear_auto_cast(ops, "audio_proj_in", a_x, h_dim, BiasMode::Required)?;
-                    packed_parts.push(cast_if_needed(ops, a_h, act_dtype)?);
-                    prefix_rows + audio_rows
+    let (sample_outcome, latent_blend): (SampleOutcome<'r, Tensor<'r>>, Option<FlowOutpaintDevice<'r>>) =
+        match params.mode {
+            H3ImageSampleMode::PddSingle { has_dynamic_heads } => {
+                let sampler = build_h3_times_sampler(params.sigmas, pack_adaln_range(0..num_steps)?, params.pdd_heads)?;
+                let (sampler, latent_blend) = if let Some((z0, kw)) = fresh_outpaint.as_ref() {
+                    prepare_flow_outpaint_from_host(req, sampler, z0, &init_v, kw, params.target_len, patch_dim, true).await?
+                } else if let Some((z0, eps0, kw)) = resumed_blend {
+                    let steps_vec: Vec<StepInfo> = sampler.steps().collect();
+                    let sampler = attach_flow_outpaint_tables(sampler, &steps_vec, true)?;
+                    (sampler, Some((req.import(z0).await?, req.import(eps0).await?, req.import(kw).await?)))
                 } else {
-                    prefix_rows
+                    (sampler, None)
                 };
-                let v_h = linear_auto_cast(ops, "proj_in", v_x, h_dim, BiasMode::Required)?;
-                packed_parts.push(cast_if_needed(ops, v_h, act_dtype)?);
-
-                let packed_in = if packed_parts.len() == 1 { packed_parts[0] } else { ops.concat(&packed_parts, 0)? };
-                let hidden = forward_h3_dit_blocks(ops, params.dit_cfg, &spec, packed_in, adaln_step, cos_v, sin_v)?;
-                let v_norm = modulate_h3_norm_out(
-                    ops, hidden, video_offset, params.target_len, norm_out_step, 0, h_dim, params.dit_cfg.final_norm_eps,
-                )?;
-
-                match params.mode {
-                    H3ImageSampleMode::PddSingle { has_dynamic_heads } => {
-                        let v_pred = if has_dynamic_heads {
-                            dynamic_linear_f32(ops, v_norm, st.tensor("pdd_head_w")?, st.tensor("pdd_head_b")?)?
+                let cond = (static_packed.as_ref(), &cos_dev, &sin_dev, &latent_blend);
+                let out = req
+                    .sample_resumable(init_v, start_step, &sampler, &cond, |ops, cur_x, st, (static_v, cos_v, sin_v, lb)| {
+                        let step_idx = if params.attn_policy.backend.is_sparse() { st.index() } else { 0 };
+                        let (proj, pdd_v) = if has_dynamic_heads {
+                            (None, Some((st.tensor("pdd_head_w")?, st.tensor("pdd_head_b")?)))
                         } else {
-                            let pred = linear_auto_cast(
-                                ops, &format!("pdd_proj_out.{}", st.index()), v_norm, patch_dim, BiasMode::Required,
-                            )?;
-                            cast_if_needed(ops, pred, DType::F32)?
+                            (Some(format!("pdd_proj_out.{}", st.index())), None)
                         };
-                        apply_flow_outpaint_velocity(ops, v_pred, v_x, st, lb)
+                        let (v_pred, _) = h3_image_step_forward(
+                            ops, params.dit_cfg, &base_spec, cur_x, None, st, static_v, cos_v, sin_v,
+                            step_idx, proj, pdd_v,
+                        )?;
+                        let v_pred = v_pred.ok_or_else(|| invalid_op("sample_h3_image_dit", "missing video velocity"))?;
+                        apply_flow_outpaint_velocity(ops, v_pred, cur_x, st, lb)
+                    })
+                    .await?;
+                (out, latent_blend)
+            }
+            H3ImageSampleMode::CoupledAudio { .. } => {
+                let init_a = init_a.expect("CoupledAudio initialized audio stream");
+                let times: Vec<f32> = params.sigmas.iter().map(|&s| 1.0_f32 - s).collect();
+                let dts: Vec<f32> = times[start_step..].windows(2).map(|w| w[1] - w[0]).collect();
+                let (blk_adalns, norm_adalns): (Vec<_>, Vec<_>) =
+                    pack_adaln_range(start_step..num_steps)?.into_iter().unzip();
+                let sched = StreamUpdateSchedule::from_dts(dts)?;
+                let ms_sampler = MultiStreamSampler::new(vec![sched.clone(), sched])?
+                    .with_step_window(start_step, num_steps)?
+                    .with_progress_stage(Some("denoising"))
+                    .with_tensor_table("adaln", blk_adalns)?
+                    .with_tensor_table("norm_out", norm_adalns)?;
+                let cond = (static_packed.as_ref(), &cos_dev, &sin_dev);
+                let out = match req
+                    .sample_streams_resumable(vec![init_v, init_a], &ms_sampler, &cond, |ops, xs, st, (static_v, cos_v, sin_v)| {
+                        let step_idx = if params.attn_policy.backend.is_sparse() { start_step + st.index() } else { 0 };
+                        let (v_pred, a_pred) = h3_image_step_forward(
+                            ops, params.dit_cfg, &base_spec, xs[0], Some(xs[1]), st, static_v, cos_v, sin_v,
+                            step_idx, None, None,
+                        )?;
+                        Ok(vec![v_pred, a_pred])
+                    })
+                    .await?
+                {
+                    SampleOutcome::Completed(mut ts) => SampleOutcome::Completed(ts.remove(0)),
+                    SampleOutcome::Paused { state_tensors, next_step, total_steps } => {
+                        SampleOutcome::Paused { state_tensors, next_step, total_steps }
                     }
-                    H3ImageSampleMode::CoupledAudio { audio_rows, audio_dim } => {
-                        let v_pred = cast_if_needed(
-                            ops, linear_auto_cast(ops, "proj_out", v_norm, patch_dim, BiasMode::Required)?, DType::F32,
-                        )?;
-                        let a_norm = modulate_h3_norm_out(
-                            ops, hidden, prefix_rows, audio_rows, norm_out_step, 1, h_dim, params.dit_cfg.final_norm_eps,
-                        )?;
-                        let a_pred = cast_if_needed(
-                            ops, linear_auto_cast(ops, "audio_proj_out", a_norm, audio_dim, BiasMode::Required)?, DType::F32,
-                        )?;
-                        ops.concat(&[ops.reshape(v_pred, [v_elems])?, ops.reshape(a_pred, [audio_rows * audio_dim])?], 0)
-                    }
-                }
-            },
-        )
-        .await?;
+                };
+                (out, None)
+            }
+        };
 
     match sample_outcome {
-        SampleOutcome::Completed(final_latent) => {
-            let mut denoised_rows = req.readback(&final_latent).await?.to_f32()?;
-            if matches!(params.mode, H3ImageSampleMode::CoupledAudio { .. }) {
-                denoised_rows.truncate(v_elems);
-            }
+        SampleOutcome::Completed(final_v) => {
+            let denoised_rows = req.readback(&final_v).await?.to_f32()?;
             req.check_cancelled()?;
             Ok(H3ImageSampleOutcome::Completed(denoised_rows))
         }
-        SampleOutcome::Paused {
-            state_tensors,
-            next_step,
-            total_steps,
-        } => {
-            let cur_state = state_tensors.into_iter().next().ok_or_else(|| {
+        SampleOutcome::Paused { state_tensors, next_step, total_steps } => {
+            let mut it = state_tensors.into_iter();
+            let cur_v = it.next().ok_or_else(|| {
                 invalid_op("sample_h3_image_dit::pause", "paused sampler returned empty state_tensors")
             })?;
-            let state_ht = req.readback(&cur_state).await?;
-            let refined_text_ht = req.readback(refined_text).await?;
-            let cond_rows_ht = match cond_dev.as_ref() {
-                Some(cd) => Some(req.readback(cd).await?),
+            let state = req.readback(&cur_v).await?;
+            let audio_state = match it.next() { Some(cur_a) => Some(req.readback(&cur_a).await?), None => None };
+            let refined_text = req.readback(refined_text).await?;
+            let cond_rows = match cond_dev.as_ref() { Some(cd) => Some(req.readback(cd).await?), None => None };
+            let latent_blend = match latent_blend.as_ref() {
+                Some((z0, eps0, kw)) => Some((req.readback(z0).await?, req.readback(eps0).await?, req.readback(kw).await?)),
                 None => None,
             };
-            let latent_blend_ht = match latent_blend.as_ref() {
-                Some((z0, eps0, kw)) => Some((
-                    req.readback(z0).await?,
-                    req.readback(eps0).await?,
-                    req.readback(kw).await?,
-                )),
-                None => None,
-            };
-            Ok(H3ImageSampleOutcome::Paused {
-                next_step,
-                total_steps,
-                state: state_ht,
-                refined_text: refined_text_ht,
-                cond_rows: cond_rows_ht,
-                latent_blend: latent_blend_ht,
-            })
+            Ok(H3ImageSampleOutcome::Paused(H3ImagePausedState {
+                next_step, total_steps, state, audio_state, refined_text, cond_rows, latent_blend,
+            }))
         }
     }
+}
+
+// ============================================================================
+// Shared Image Prepare, Trunk Mount, and Package Slot Helpers
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_h3_image_prepare_hints<T: Send + Sync + 'static>(
+    ctx: &TypedPrepareCtx<'_>,
+    prompt: String,
+    width: u32,
+    height: u32,
+    steps: usize,
+    seed: u64,
+    megapixels: f64,
+    aspect_ratio: Option<String>,
+    upscale_denoise: Option<f64>,
+    edit_preserve: bool,
+    ref_prefix: &str,
+    references: &[StagedMedia],
+    has_edit_target: bool,
+    build_prepared: impl FnOnce(Vec<ResolvedImageRef>) -> T,
+) -> ModelResult<EntrypointPrepareHints> {
+    let staged = stage_image_references(ref_prefix, references, has_edit_target, ctx.is_staged)?;
+    let ref_count = references.len();
+    let summary = ImageDitPrepareSummary {
+        prompt, width, height, steps, seed,
+        turbo: false,
+        text_tokens: 128,
+        reference_tokens: estimate_reference_tokens(width, height, 32, ref_count as u32),
+        reference_count: ref_count,
+        aspect_ratio,
+        guidance_scale: None,
+        prompt_drafting: None,
+        upscale_denoise,
+        edit_preserve,
+        transparent: false,
+        adjustments: Vec::new(),
+        staged_media: staged.staged_media,
+        staged_media_digests: staged.staged_media_digests,
+        bound_references: staged.bound_references,
+    };
+    let mut hints = EntrypointPrepareHints::from_image_dit_summary(ctx, summary, build_prepared(staged.resolved));
+    hints.set_feature("megapixels", megapixels);
+    Ok(hints)
+}
+
+pub(crate) type MountedH3ImageDitTrunk = (
+    QuantLane,
+    Option<H3AdalnSource>,
+    Vec<bool>,
+    Option<Vec<(Vec<f32>, Vec<f32>)>>,
+);
+
+/// Mount an H3 image DiT trunk onto `"model"`, prefetching any selective side-file AdaLN table,
+/// detecting outlier blocks, and loading per-block `(norm1.weight, norm2.weight)` for Pass B/E
+/// folded-norm execution.
+pub(crate) fn mount_h3_image_dit_trunk(
+    store: &CheckpointWeightStore,
+    primary_ck: &Arc<Checkpoint>,
+    dit_cfg: &mut MinimaxH3Config,
+    pruned_layout_fallback: Option<&AdalnTableLayout>,
+) -> ModelResult<MountedH3ImageDitTrunk> {
+    let dit_comp = primary_ck.component("transformer").map_err(|e| ModelError::Weights(e.to_string()))?;
+    let dit_lane = detect_component_quant_lane(dit_comp);
+    let mut side_tables = None;
+    if let Some(needs) = h3_trunk_need_set(primary_ck, "transformer")? {
+        prefetch_checkpoint_needs(primary_ck, &needs)?;
+        dit_cfg.modulation = MinimaxH3Modulation::AdalnPruned;
+        side_tables = load_side_file_adaln_tables(primary_ck, "transformer", "default", dit_cfg)?;
+    }
+    align_h3_dit_on_store(store, "model", primary_ck, "transformer")?;
+    let outlier_key_blocks = detect_outlier_key_blocks(store, "model", dit_cfg.num_layers);
+    let block_norm_weights = load_h3_block_norm_weights_from_store(
+        store, "model", dit_cfg.num_layers, dit_cfg.hidden_size as usize,
+    );
+    let static_adaln = if let Some(tbls) = side_tables {
+        Some(H3AdalnSource::Tables(tbls))
+    } else if let Some(layout) = pruned_layout_fallback {
+        Some(
+            H3AdalnSource::from_store_tables(
+                store, "model", layout.clone(), dit_cfg.num_layers, dit_cfg.hidden_size as usize,
+            )
+            .map_err(|e| ModelError::Weights(e.to_string()))?,
+        )
+    } else {
+        let tbls = load_base_adaln_tables_from_checkpoint(primary_ck, "transformer", dit_cfg)?;
+        if dit_cfg.modulation == MinimaxH3Modulation::AdalnPruned && tbls.is_none() {
+            return Err(ModelError::Weights("H3 image AdaLN-pruned checkpoint missing baked AdaLN tables".into()));
+        }
+        tbls.map(H3AdalnSource::Tables)
+    };
+    Ok((dit_lane, static_adaln, outlier_key_blocks, block_norm_weights))
+}
+
+pub(crate) fn h3_image_package_with_vae_slots(
+    pkg: TypedEntrypointPackage,
+    text_template: TextEncodeRequest,
+    extra_roles: &'static [&'static str],
+    warm_key: impl Fn(&WeightSlots) -> Option<WarmSessionKeySpec> + Send + Sync + 'static,
+) -> TypedEntrypointPackage {
+    pkg.with_resolve_alias(|_, ep, _| ep.trim().eq_ignore_ascii_case("image").then_some("generate"))
+        .map_mount_plan(move |weights, _, plan| {
+            let mut plan = plan.with_host_text_encoder_template(text_template.clone());
+            for slot in &mut plan.slots {
+                if slot.slot_name == "vae" {
+                    slot.slot_name = VAE_DECODER_SLOT.into();
+                }
+            }
+            plan.declared_roles.retain(|r| r != "vae");
+            plan.declared_roles.extend(extra_roles.iter().map(|&r| r.into()));
+            plan.warm_key = warm_key(weights);
+            Ok(plan)
+        })
 }
 
 // ============================================================================
@@ -1168,28 +991,19 @@ pub(crate) async fn decode_and_finish_h3_image(
             })
             .free_vram_bytes;
     }
-    let chunk = match decode_h3_vit_image_rgb8(
-        req, VAE_DECODER_SLOT, spec.dec_cfg, latent, spec.latent_shape, spec.vae_decoder_dtype, true, cur_free,
+    let chunk = decode_h3_vit_image_rgb8(
+        req,
+        VAE_DECODER_SLOT,
+        spec.dec_cfg,
+        latent,
+        spec.latent_shape,
+        spec.vae_decoder_dtype,
+        true,
+        cur_free,
+        spec.relieve_bytes,
     )
     .await
-    .map_err(|e| e.into_author_error(spec.decode_op_name))
-    {
-        Ok(c) => c,
-        Err(err) if err.is_oom() && req.check_cancelled().is_ok() => {
-            let retry_free = req
-                .memory_phase(MemoryPhase::PreDecode {
-                    min_free_bytes: spec.relieve_bytes,
-                    aggressive: true,
-                })
-                .free_vram_bytes;
-            decode_h3_vit_image_rgb8(
-                req, VAE_DECODER_SLOT, spec.dec_cfg, latent, spec.latent_shape, spec.vae_decoder_dtype, true, retry_free,
-            )
-            .await
-            .map_err(|e| e.into_author_error(spec.decode_op_name))?
-        }
-        Err(other) => return Err(other),
-    };
+    .map_err(|e| e.into_author_error(spec.decode_op_name))?;
 
     let (out_w, out_h) = (chunk.width as u32, chunk.height as u32);
     let rgb = if let (Some(src), Some(mask)) = (raw_edit_source, outpaint_mask) {
@@ -1223,9 +1037,6 @@ pub(crate) fn unpatchify_h3_target_rows(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use strassen::author::CheckpointWeightStore;
     use strassen_model::{HostAuthorSession, LocalRunHarness};
 
     use super::*;
@@ -1292,33 +1103,40 @@ mod tests {
         }
         assert_eq!(single_out, expected);
 
-        let coupled_sampler = build_h3_times_sampler(&ph3_sigs[5..], dummy_pairs(PH3_IMAGE_STEPS - 5, [2, 2], [2]), None).unwrap();
-        let coupled_out = host
+        let coupled_times: Vec<f32> = ph3_sigs[5..].iter().map(|&s| 1.0_f32 - s).collect();
+        let coupled_dts: Vec<f32> = coupled_times.windows(2).map(|w| w[1] - w[0]).collect();
+        let (blk_t, norm_t): (Vec<_>, Vec<_>) = dummy_pairs(PH3_IMAGE_STEPS - 5, [2, 2], [2]).into_iter().unzip();
+        let sched = StreamUpdateSchedule::from_dts(coupled_dts).unwrap();
+        let coupled_ms = MultiStreamSampler::new(vec![sched.clone(), sched])
+            .unwrap()
+            .with_tensor_table("adaln", blk_t)
+            .unwrap()
+            .with_tensor_table("norm_out", norm_t)
+            .unwrap();
+        let (out_v, out_a) = host
             .run_request(&mut env, PH3_IMAGE_STEPS - 5, move |req| {
                 Box::pin(async move {
-                    let flat0 = req.import(HostTensor::from_f32(&[1.0, -2.0, 3.0, -4.0, 0.5, -0.5], [6])?).await?;
-                    let fin = req
-                        .sample(flat0, &coupled_sampler, &(), |ops, cur, st, ()| {
+                    let v0 = req.import(HostTensor::from_f32(&[1.0, -2.0, 3.0, -4.0], [2, 2])?).await?;
+                    let a0 = req.import(HostTensor::from_f32(&[0.5, -0.5], [1, 2])?).await?;
+                    let fins = req
+                        .sample_streams(vec![v0, a0], &coupled_ms, &(), |_ops, xs, st, ()| {
                             let _ = (st.tensor("adaln")?, st.tensor("norm_out")?);
-                            let v = ops.reshape(ops.slice(cur, 0, 0, 4)?, [2, 2])?;
-                            let a = ops.reshape(ops.slice(cur, 0, 4, 2)?, [1, 2])?;
-                            ops.concat(&[ops.reshape(v, [4])?, ops.reshape(a, [2])?], 0)
+                            Ok(vec![Some(xs[0]), Some(xs[1])])
                         })
                         .await?;
-                    req.readback(&fin).await
+                    Ok((req.readback(&fins[0]).await?.to_f32()?, req.readback(&fins[1]).await?.to_f32()?))
                 })
             })
-            .unwrap()
-            .to_f32()
             .unwrap();
-        let mut expected_c = [1.0_f32, -2.0, 3.0, -4.0, 0.5, -0.5];
+        let mut exp_v = [1.0_f32, -2.0, 3.0, -4.0];
+        let mut exp_a = [0.5_f32, -0.5];
         for i in 5..PH3_IMAGE_STEPS {
             let dt = ph3_sigs[i] - ph3_sigs[i + 1];
-            for slot in &mut expected_c {
-                *slot += dt * *slot;
-            }
+            for slot in &mut exp_v { *slot += dt * *slot; }
+            for slot in &mut exp_a { *slot += dt * *slot; }
         }
-        assert_eq!(coupled_out, expected_c);
+        assert_eq!(out_v, exp_v);
+        assert_eq!(out_a, exp_a);
     }
 
     #[test]
@@ -1329,56 +1147,19 @@ mod tests {
         let z0 = HostTensor::from_f32(&[0.1_f32; 8], [2, 4]).unwrap();
         let eps0 = HostTensor::from_f32(&[-0.2_f32; 8], [2, 4]).unwrap();
         let kw = HostTensor::from_f32(&[1.0_f32, 0.0], [2, 1]).unwrap();
-        let mask = vec![255u8, 0, 128, 255];
-        let src = SourceImage::rgb8(2, 2, vec![77u8; 12]).unwrap();
-
-        let raw_h3 = pack_h3_image_step_checkpoint(
-            H3ImageCheckpointKind::MinimaxH3Image,
-            2, 6, 0, 64, 64, 4, 4, 2, 2, &[1, 0], &[(2, 2)],
-            &state, &text, Some(&cond), Some(&(z0.clone(), eps0.clone(), kw.clone())),
-            Some(&mask), Some(&src),
-        )
-        .unwrap();
-        let dec_h3 = unpack_h3_image_step_checkpoint(&raw_h3, H3ImageCheckpointKind::MinimaxH3Image).unwrap();
-        assert_eq!((dec_h3.meta.next_step, dec_h3.meta.total_steps, dec_h3.meta.first_step), (2, 6, 0));
-        assert_eq!(dec_h3.meta.token_tags, vec![1, 0]);
-        assert_eq!(dec_h3.state, state);
-        assert_eq!(dec_h3.refined_text, text);
-        assert_eq!(dec_h3.cond_rows.as_ref(), Some(&cond));
-        assert_eq!(dec_h3.latent_blend, Some((z0, eps0, kw)));
-        assert_eq!(dec_h3.outpaint_mask.as_deref(), Some(mask.as_slice()));
-        let dec_src = dec_h3.edit_source.expect("edit_source");
-        assert_eq!((dec_src.width, dec_src.height, dec_src.channels), (2, 2, 3));
-        assert_eq!(dec_src.pixels, src.pixels);
-
-        // Cross-kind feeding MUST refuse loudly.
-        assert!(unpack_h3_image_step_checkpoint(&raw_h3, H3ImageCheckpointKind::PH3Image).is_err());
-
-        // P-H3-Image coupled `[video | dummy_audio]` + `first_step = 2` upscale checkpoint.
-        let coupled = HostTensor::from_f32(&[1.0_f32, 2.0, 3.0, 4.0, -0.5, 0.5], [6]).unwrap();
-        let raw_ph3 = pack_h3_image_step_checkpoint(
-            H3ImageCheckpointKind::PH3Image,
-            3, 6, 2, 128, 128, 8, 8, 2, 0, &[1, 1], &[],
-            &coupled, &text, None, None, None, None,
-        )
-        .unwrap();
-        let dec_ph3 = unpack_h3_image_step_checkpoint(&raw_ph3, H3ImageCheckpointKind::PH3Image).unwrap();
-        assert_eq!((dec_ph3.meta.next_step, dec_ph3.meta.total_steps, dec_ph3.meta.first_step), (3, 6, 2));
-        assert_eq!(dec_ph3.state, coupled);
-        assert!(dec_ph3.latent_blend.is_none());
-        assert!(unpack_h3_image_step_checkpoint(&raw_ph3[..raw_ph3.len() - 3], H3ImageCheckpointKind::PH3Image).is_err());
-
-        // Adversarial resume validation & overflow-safe layout checks (`cr-497`).
         let valid_mask = vec![255u8; 64 * 32];
         let valid_src = SourceImage::rgb8(64, 32, vec![77u8; 64 * 32 * 3]).unwrap();
-        let make_valid_h3 = || {
-            let raw = pack_h3_image_step_checkpoint(
-                H3ImageCheckpointKind::MinimaxH3Image,
-                2, 6, 0, 64, 32, 2, 4, 2, 2, &[1, 0], &[(2, 4)],
-                &state, &text, Some(&cond), None, Some(&valid_mask), Some(&valid_src),
-            )
-            .unwrap();
-            unpack_h3_image_step_checkpoint(&raw, H3ImageCheckpointKind::MinimaxH3Image).unwrap()
+
+        let base_meta = H3ImageResumeMeta {
+            first_step: 0,
+            target_width: 64,
+            target_height: 32,
+            target_lat_h: 2,
+            target_lat_w: 4,
+            text_len: 2,
+            cond_len: 2,
+            token_tags: vec![1, 0],
+            ref_grids: vec![(2, 4)],
         };
         let base_expect = |can_inherit_canvas: bool, allow_outpaint: bool| H3ImageResumeExpect {
             op: "test::resume",
@@ -1401,57 +1182,197 @@ mod tests {
             allow_latent_blend: true,
             allow_outpaint_artifacts: allow_outpaint,
         };
-        assert_eq!(
-            validate_h3_image_resume_checkpoint(&make_valid_h3(), &base_expect(false, true)).unwrap(),
-            (2, 4)
+
+        let raw_h3 = build_h3_image_checkpoint_writer(
+            H3ImageCheckpointKind::MinimaxH3Image,
+            H3ImagePausedState {
+                next_step: 2,
+                total_steps: 6,
+                state: state.clone(),
+                audio_state: None,
+                refined_text: text.clone(),
+                cond_rows: Some(cond.clone()),
+                latent_blend: Some((z0.clone(), eps0.clone(), kw.clone())),
+            },
+            base_meta.clone(),
+            Some(&valid_mask),
+            Some(&valid_src),
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        let (dec_h3, lat_h, lat_w) = decode_h3_image_resume_checkpoint(
+            &raw_h3, H3ImageCheckpointKind::MinimaxH3Image, &base_expect(false, true),
+        )
+        .unwrap();
+        assert_eq!((lat_h, lat_w), (2, 4));
+        assert_eq!((dec_h3.next_step, dec_h3.meta.first_step), (2, 0));
+        assert_eq!(dec_h3.meta.token_tags, vec![1, 0]);
+        assert_eq!(dec_h3.state, state);
+        assert!(dec_h3.audio_state.is_none());
+        assert_eq!(dec_h3.refined_text, text);
+        assert_eq!(dec_h3.cond_rows.as_ref(), Some(&cond));
+        assert_eq!(dec_h3.latent_blend, Some((z0, eps0, kw)));
+        assert_eq!(dec_h3.outpaint_mask.as_deref(), Some(valid_mask.as_slice()));
+        let dec_src = dec_h3.edit_source.expect("edit_source");
+        assert_eq!((dec_src.width, dec_src.height, dec_src.channels), (64, 32, 3));
+        assert_eq!(dec_src.pixels, valid_src.pixels);
+
+        // Cross-kind feeding MUST refuse loudly.
+        assert!(
+            decode_h3_image_resume_checkpoint(
+                &raw_h3, H3ImageCheckpointKind::PH3Image, &base_expect(false, true),
+            )
+            .is_err()
         );
-        for bad_step in [0usize, 6usize] {
-            let mut ck = make_valid_h3();
-            ck.meta.next_step = bad_step;
-            assert!(
-                validate_h3_image_resume_checkpoint(&ck, &base_expect(false, true)).is_err(),
-                "next_step={bad_step} must fail closed"
-            );
-        }
+
+        // P-H3-Image coupled 2-stream `(state, audio_state)` + `first_step = 2` upscale checkpoint.
+        let ph3_v = HostTensor::from_f32(&[1.0_f32, 2.0, 3.0, 4.0, -0.5, 0.5, 0.1, -0.1], [2, 4]).unwrap();
+        let ph3_a = HostTensor::from_f32(&[0.2_f32, 0.3], [1, 2]).unwrap();
+        let ph3_meta = H3ImageResumeMeta {
+            first_step: 2,
+            target_width: 64,
+            target_height: 32,
+            target_lat_h: 2,
+            target_lat_w: 4,
+            text_len: 2,
+            cond_len: 0,
+            token_tags: vec![1, 1],
+            ref_grids: vec![],
+        };
+        let ph3_expect = H3ImageResumeExpect {
+            expected_first_step: 2,
+            expected_ref_count: 0,
+            mode: H3ImageSampleMode::CoupledAudio { audio_rows: 1, audio_dim: 2 },
+            allow_latent_blend: false,
+            ..base_expect(false, false)
+        };
+        let raw_ph3 = build_h3_image_checkpoint_writer(
+            H3ImageCheckpointKind::PH3Image,
+            H3ImagePausedState {
+                next_step: 3,
+                total_steps: 6,
+                state: ph3_v.clone(),
+                audio_state: Some(ph3_a.clone()),
+                refined_text: text.clone(),
+                cond_rows: None,
+                latent_blend: None,
+            },
+            ph3_meta.clone(),
+            None,
+            None,
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        let (dec_ph3, _, _) = decode_h3_image_resume_checkpoint(
+            &raw_ph3, H3ImageCheckpointKind::PH3Image, &ph3_expect,
+        )
+        .unwrap();
+        assert_eq!((dec_ph3.next_step, dec_ph3.meta.first_step), (3, 2));
+        assert_eq!(dec_ph3.state, ph3_v);
+        assert_eq!(dec_ph3.audio_state.as_ref(), Some(&ph3_a));
+        assert!(dec_ph3.latent_blend.is_none());
+        assert!(
+            decode_h3_image_resume_checkpoint(
+                &raw_ph3[..raw_ph3.len() - 3], H3ImageCheckpointKind::PH3Image, &ph3_expect,
+            )
+            .is_err()
+        );
+        // Missing audio_state in CoupledAudio and unexpected audio_state in PddSingle fail closed.
+        let raw_ph3_missing_a = build_h3_image_checkpoint_writer(
+            H3ImageCheckpointKind::PH3Image,
+            H3ImagePausedState {
+                next_step: 3, total_steps: 6, state: ph3_v, audio_state: None,
+                refined_text: text.clone(), cond_rows: None, latent_blend: None,
+            },
+            ph3_meta, None, None,
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        assert!(decode_h3_image_resume_checkpoint(&raw_ph3_missing_a, H3ImageCheckpointKind::PH3Image, &ph3_expect).is_err());
+        let raw_h3_extra_a = build_h3_image_checkpoint_writer(
+            H3ImageCheckpointKind::MinimaxH3Image,
+            H3ImagePausedState {
+                next_step: 2, total_steps: 6, state: state.clone(), audio_state: Some(ph3_a),
+                refined_text: text.clone(), cond_rows: Some(cond.clone()), latent_blend: None,
+            },
+            base_meta.clone(), None, None,
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        assert!(decode_h3_image_resume_checkpoint(&raw_h3_extra_a, H3ImageCheckpointKind::MinimaxH3Image, &base_expect(false, true)).is_err());
+
+        // Adversarial resume validation & overflow-safe layout checks (`cr-497`).
+        let pack_h3 = |meta: H3ImageResumeMeta, txt: &HostTensor| {
+            build_h3_image_checkpoint_writer(
+                H3ImageCheckpointKind::MinimaxH3Image,
+                H3ImagePausedState {
+                    next_step: 2,
+                    total_steps: 6,
+                    state: state.clone(),
+                    audio_state: None,
+                    refined_text: txt.clone(),
+                    cond_rows: Some(cond.clone()),
+                    latent_blend: None,
+                },
+                meta,
+                Some(&valid_mask),
+                Some(&valid_src),
+            )
+            .unwrap()
+            .finish()
+            .unwrap()
+        };
+        // Mismatched total_steps fails closed.
+        let mut wrong_steps = base_expect(false, true);
+        wrong_steps.expected_total_steps = 8;
+        assert!(decode_h3_image_resume_checkpoint(&raw_h3, H3ImageCheckpointKind::MinimaxH3Image, &wrong_steps).is_err());
+
         // T2I / non-inheritable request must reject mismatched canvas dimensions.
         {
-            let mut ck = make_valid_h3();
-            ck.meta.target_width = 96;
-            ck.meta.target_lat_w = 6;
-            assert!(validate_h3_image_resume_checkpoint(&ck, &base_expect(false, true)).is_err());
+            let mut m = base_meta.clone();
+            m.target_width = 96;
+            m.target_lat_w = 6;
+            let raw = pack_h3(m, &text);
+            assert!(decode_h3_image_resume_checkpoint(&raw, H3ImageCheckpointKind::MinimaxH3Image, &base_expect(false, true)).is_err());
         }
         // Inheritable request must reject out-of-bounds / overflowing canvas dimensions.
         {
-            let mut ck = make_valid_h3();
-            ck.meta.target_width = u32::MAX - 31;
-            ck.meta.target_height = u32::MAX - 31;
-            assert!(validate_h3_image_resume_checkpoint(&ck, &base_expect(true, true)).is_err());
+            let mut m = base_meta.clone();
+            m.target_width = u32::MAX - 31;
+            m.target_height = u32::MAX - 31;
+            let raw = pack_h3(m, &text);
+            assert!(decode_h3_image_resume_checkpoint(&raw, H3ImageCheckpointKind::MinimaxH3Image, &base_expect(true, true)).is_err());
         }
         // Overflowing ref_grids must fail closed in both resume validator and packed layout builders.
         {
-            let mut ck = make_valid_h3();
-            ck.meta.ref_grids = vec![(u32::MAX - 1, u32::MAX - 1)];
-            assert!(validate_h3_image_resume_checkpoint(&ck, &base_expect(false, true)).is_err());
+            let mut m = base_meta.clone();
+            m.ref_grids = vec![(u32::MAX - 1, u32::MAX - 1)];
+            let raw = pack_h3(m, &text);
+            assert!(decode_h3_image_resume_checkpoint(&raw, H3ImageCheckpointKind::MinimaxH3Image, &base_expect(false, true)).is_err());
             assert!(crate::image_h3::build_h3_image_packed_layout(&[1], &[(u32::MAX - 1, u32::MAX - 1)], 4, 4).is_err());
             assert!(crate::p_h3_image::build_ph3_image_packed_layout(&[1], &[(u32::MAX - 1, u32::MAX - 1)], 4, 4).is_err());
         }
         // Non-float refined_text & unexpected outpaint artifacts on non-outpaint/upscale resume fail closed.
         {
-            let mut ck = make_valid_h3();
-            ck.refined_text = HostTensor::from_raw(TensorDesc::contiguous(vec![2, 8], DType::U8), vec![0u8; 16]).unwrap();
-            assert!(validate_h3_image_resume_checkpoint(&ck, &base_expect(false, true)).is_err());
+            let u8_txt = HostTensor::from_raw(TensorDesc::contiguous(vec![2, 8], DType::U8), vec![0u8; 16]).unwrap();
+            let raw = pack_h3(base_meta, &u8_txt);
+            assert!(decode_h3_image_resume_checkpoint(&raw, H3ImageCheckpointKind::MinimaxH3Image, &base_expect(false, true)).is_err());
         }
-        assert!(validate_h3_image_resume_checkpoint(&make_valid_h3(), &base_expect(false, false)).is_err());
+        assert!(decode_h3_image_resume_checkpoint(&raw_h3, H3ImageCheckpointKind::MinimaxH3Image, &base_expect(false, false)).is_err());
     }
 
     #[test]
     fn h3_image_and_ph3_sample_resumable_pause_resume_is_bit_exact() {
         use std::collections::BTreeMap;
         use strassen::yield_gate::StepYieldGate;
-        use strassen_model::{InvokeMeta, ModelError};
+        use strassen_model::InvokeMeta;
 
         use crate::p_h3_image::ph3_image_timesteps;
-        use crate::runner::{PrecomputedAdalnTables, canonical_f32_bits};
+        use crate::runner::canonical_f32_bits;
 
         let mut dit_cfg = MinimaxH3Config::fl2va();
         dit_cfg.num_layers = 1;
@@ -1462,6 +1383,7 @@ mod tests {
         dit_cfg.attention_head_dim = 8;
         dit_cfg.ffn_dim = 16;
         dit_cfg.in_channels = 1; // video_patch_dim = 1 * 2 * 2 = 4
+        dit_cfg.audio_in_channels = 4;
         dit_cfg.rope_freq_dim = 1; // rotary_dim = 6 <= attention_head_dim = 8 (partial RoPE)
 
         let (h, ff, p_dim, a_dim) = (8usize, 16, 4, 4);
@@ -1483,8 +1405,11 @@ mod tests {
         store.insert_f32("model", "audio_proj_out.bias", [a_dim], &[-0.02; 4]).unwrap();
         store.insert_f32("model", "norm_out.norm.weight", [h], &[1.0; 8]).unwrap();
         let bp = "transformer_blocks.0";
-        store.insert_bf16("model", format!("{bp}.norm1.weight"), [h], &[1.0; 8]).unwrap();
-        store.insert_bf16("model", format!("{bp}.norm2.weight"), [h], &[1.0; 8]).unwrap();
+        let norm1_w = [1.0_f32, 0.85, 1.15, 0.95, 1.05, 0.9, 1.1, 1.0];
+        let norm2_w = [0.95_f32, 1.1, 0.9, 1.05, 0.85, 1.15, 1.0, 0.92];
+        store.insert_bf16("model", format!("{bp}.norm1.weight"), [h], &norm1_w).unwrap();
+        store.insert_bf16("model", format!("{bp}.norm2.weight"), [h], &norm2_w).unwrap();
+        let folded_norms = load_h3_block_norm_weights_from_store(&store, "model", 1, h).expect("block norms");
         for leaf in ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0"] {
             store.insert_bf16("model", format!("{bp}.{leaf}.weight"), [h, h], &diag(h, h, 0.12)).unwrap();
         }
@@ -1555,7 +1480,7 @@ mod tests {
         let h3_slot_ts: Vec<Vec<f32>> = h3_ts.iter().map(|&t| vec![t]).collect();
         let h3_norm_ts: Vec<Vec<f32>> = h3_ts.iter().map(|&t| vec![t]).collect();
 
-        let run_h3_seg = |host: &mut HostAuthorSession, resume: Option<Vec<u8>>, pause_after: Option<usize>|
+        let run_h3_seg = |host: &mut HostAuthorSession, resume: Option<Vec<u8>>, pause_after: Option<usize>, use_folded: bool|
             -> std::result::Result<Vec<f32>, (usize, usize, Vec<u8>)>
         {
             let mut harness = LocalRunHarness::new();
@@ -1568,9 +1493,10 @@ mod tests {
                 resume_checkpoint: resume.map(Arc::from),
                 ..Default::default()
             });
-            let (cfg_c, adaln_c, segs_c, slot_c, norm_c, heads_c, pos_c) = (
+            let (cfg_c, adaln_c, segs_c, slot_c, norm_c, heads_c, pos_c, norms_c) = (
                 dit_cfg.clone(), h3_adaln.clone(), h3_segs.clone(), h3_slot_ts.clone(),
                 h3_norm_ts.clone(), h3_pdd_heads.clone(), h3_pos.clone(),
+                use_folded.then(|| folded_norms.clone()),
             );
             let (txt_c, cond_c, tgt_c, z0_c, kw_c, gate_c) = (
                 h3_text_ht.clone(), h3_cond.clone(), h3_target.clone(), h3_z0.clone(), h3_kw.clone(), Arc::clone(&gate),
@@ -1579,16 +1505,26 @@ mod tests {
                 Box::pin(async move {
                     let (refined_text, input, start_step) =
                         if let Some(raw) = req.resume_checkpoint().map(|b| b.to_vec()) {
-                            let ck = unpack_h3_image_step_checkpoint(&raw, H3ImageCheckpointKind::MinimaxH3Image)?;
-                            let rt = req.import(ck.refined_text).await?;
-                            let ns = ck.meta.next_step;
+                            let mut ck = StepCheckpointReader::<H3ImageResumeMeta>::open(
+                                &raw,
+                                H3ImageCheckpointKind::MinimaxH3Image.checkpoint_kind(),
+                                H3_IMAGE_STEPS,
+                            )?;
+                            let rt_ht = ck.take_host_tensor("refined_text", &[1, h], TensorDtypeCheck::AnyFloat)?;
+                            let st_ht = ck.take_host_tensor("state", &[2, p_dim], TensorDtypeCheck::Exact(DType::F32))?;
+                            let cr_ht = Some(ck.take_host_tensor("cond_rows", &[1, p_dim], TensorDtypeCheck::Exact(DType::F32))?);
+                            let lb_ht = ck.take_flow_outpaint_host(2, p_dim, true)?;
+                            let ns = ck.next_step;
+                            let _ = ck.finish()?;
+                            let rt = req.import(rt_ht).await?;
                             (
                                 rt,
                                 H3ImageSampleInput::Resumed {
                                     start_step: ns,
-                                    state: ck.state,
-                                    cond_rows: ck.cond_rows,
-                                    latent_blend: ck.latent_blend,
+                                    state: st_ht,
+                                    audio_state: None,
+                                    cond_rows: cr_ht,
+                                    latent_blend: lb_ht,
                                 },
                                 ns,
                             )
@@ -1627,24 +1563,31 @@ mod tests {
                             total_tokens: 4,
                             attn_policy: &attn_policy,
                             outlier_key_blocks: &[false],
+                            block_norm_weights: norms_c.as_deref(),
                             mode: H3ImageSampleMode::PddSingle { has_dynamic_heads: true },
                         },
                     )
                     .await?
                     {
                         H3ImageSampleOutcome::Completed(rows) => Ok(rows),
-                        H3ImageSampleOutcome::Paused {
-                            next_step, total_steps, state, refined_text, cond_rows, latent_blend,
-                        } => {
-                            let bytes = pack_h3_image_step_checkpoint(
-                                H3ImageCheckpointKind::MinimaxH3Image,
-                                next_step, total_steps, 0, 64, 32, 4, 2, 1, 1, &[1], &[(2, 2)],
-                                &state, &refined_text, cond_rows.as_ref(), latent_blend.as_ref(),
-                                None, None,
-                            )?;
-                            req.finish_paused(&bytes, next_step, total_steps)?;
-                            unreachable!()
-                        }
+                        H3ImageSampleOutcome::Paused(paused) => match finish_h3_image_paused(
+                            req,
+                            H3ImageCheckpointKind::MinimaxH3Image,
+                            paused,
+                            H3ImageResumeMeta {
+                                first_step: 0,
+                                target_width: 64,
+                                target_height: 32,
+                                target_lat_h: 4,
+                                target_lat_w: 2,
+                                text_len: 1,
+                                cond_len: 1,
+                                token_tags: vec![1],
+                                ref_grids: vec![(2, 2)],
+                            },
+                            None,
+                            None,
+                        )? {},
                     }
                 })
             });
@@ -1657,20 +1600,23 @@ mod tests {
             }
         };
 
-        let h3_full = run_h3_seg(&mut host, None, None).unwrap();
+        let h3_full = run_h3_seg(&mut host, None, None, true).unwrap();
+        let h3_unfolded = run_h3_seg(&mut host, None, None, false).unwrap();
+        let h3_max_diff = h3_full.iter().zip(h3_unfolded.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+        assert!(h3_max_diff < 5e-3, "minimax-h3-image folded vs unfolded norm max_diff={h3_max_diff}");
         // Pause at step 1 (inside early outpaint clamp window!) -> step 2 -> complete (6 steps).
-        let (ns1, tot1, ck1) = run_h3_seg(&mut host, None, Some(1)).unwrap_err();
+        let (ns1, tot1, ck1) = run_h3_seg(&mut host, None, Some(1), true).unwrap_err();
         assert_eq!((ns1, tot1), (1, H3_IMAGE_STEPS));
-        let (ns2, tot2, ck2) = run_h3_seg(&mut host, Some(ck1), Some(2)).unwrap_err();
+        let (ns2, tot2, ck2) = run_h3_seg(&mut host, Some(ck1), Some(2), true).unwrap_err();
         assert_eq!((ns2, tot2), (2, H3_IMAGE_STEPS));
-        let h3_resumed = run_h3_seg(&mut host, Some(ck2), None).unwrap();
+        let h3_resumed = run_h3_seg(&mut host, Some(ck2), None, true).unwrap();
         assert_eq!(
             h3_resumed.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             h3_full.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             "minimax-h3-image pause+resume with PDD heads + LatentEarly outpaint must be bit-exact"
         );
 
-        // --- Case 2: P-H3-Image (CoupledAudio + upscale `first_step = 2` -> 6 active steps) ---
+        // --- Case 2: P-H3-Image (CoupledAudio via sample_streams_resumable + upscale `first_step = 2`) ---
         let ph3_sigs = ph3_image_sigmas_f32();
         let ph3_all_ts = ph3_image_timesteps();
         let ph3_first = 2usize;
@@ -1693,7 +1639,7 @@ mod tests {
         let ph3_slot_ts: Vec<Vec<f32>> = ph3_active_ts.iter().map(|&t| vec![t, t]).collect();
         let ph3_norm_ts: Vec<Vec<f32>> = ph3_active_ts.iter().map(|&t| vec![t, t]).collect();
 
-        let run_ph3_seg = |host: &mut HostAuthorSession, resume: Option<Vec<u8>>, pause_after: Option<usize>|
+        let run_ph3_seg = |host: &mut HostAuthorSession, resume: Option<Vec<u8>>, pause_after: Option<usize>, use_folded: bool|
             -> std::result::Result<Vec<f32>, (usize, usize, Vec<u8>)>
         {
             let mut harness = LocalRunHarness::new();
@@ -1706,9 +1652,10 @@ mod tests {
                 resume_checkpoint: resume.map(Arc::from),
                 ..Default::default()
             });
-            let (cfg_c, adaln_c, segs_c, slot_c, norm_c, pos_c) = (
+            let (cfg_c, adaln_c, segs_c, slot_c, norm_c, pos_c, norms_c) = (
                 dit_cfg.clone(), ph3_adaln.clone(), ph3_segs.clone(), ph3_slot_ts.clone(),
                 ph3_norm_ts.clone(), ph3_pos.clone(),
+                use_folded.then(|| folded_norms.clone()),
             );
             let (txt_c, tgt_c, aud_c, gate_c) = (
                 h3_text_ht.clone(), h3_target.clone(), ph3_audio.clone(), Arc::clone(&gate),
@@ -1717,16 +1664,25 @@ mod tests {
                 Box::pin(async move {
                     let (refined_text, input, start_step) =
                         if let Some(raw) = req.resume_checkpoint().map(|b| b.to_vec()) {
-                            let ck = unpack_h3_image_step_checkpoint(&raw, H3ImageCheckpointKind::PH3Image)?;
+                            let mut ck = StepCheckpointReader::<H3ImageResumeMeta>::open(
+                                &raw,
+                                H3ImageCheckpointKind::PH3Image.checkpoint_kind(),
+                                ph3_active_steps,
+                            )?;
                             assert_eq!(ck.meta.first_step, ph3_first);
-                            let rt = req.import(ck.refined_text).await?;
-                            let ns = ck.meta.next_step;
+                            let rt_ht = ck.take_host_tensor("refined_text", &[1, h], TensorDtypeCheck::AnyFloat)?;
+                            let st_ht = ck.take_host_tensor("state", &[2, p_dim], TensorDtypeCheck::Exact(DType::F32))?;
+                            let au_ht = ck.take_host_tensor("audio_state", &[2, a_dim], TensorDtypeCheck::Exact(DType::F32))?;
+                            let ns = ck.next_step;
+                            let _ = ck.finish()?;
+                            let rt = req.import(rt_ht).await?;
                             (
                                 rt,
                                 H3ImageSampleInput::Resumed {
                                     start_step: ns,
-                                    state: ck.state,
-                                    cond_rows: ck.cond_rows,
+                                    state: st_ht,
+                                    audio_state: Some(au_ht),
+                                    cond_rows: None,
                                     latent_blend: None,
                                 },
                                 ns,
@@ -1766,24 +1722,31 @@ mod tests {
                             total_tokens: 5,
                             attn_policy: &attn_policy,
                             outlier_key_blocks: &[false],
+                            block_norm_weights: norms_c.as_deref(),
                             mode: H3ImageSampleMode::CoupledAudio { audio_rows: 2, audio_dim: a_dim },
                         },
                     )
                     .await?
                     {
                         H3ImageSampleOutcome::Completed(rows) => Ok(rows),
-                        H3ImageSampleOutcome::Paused {
-                            next_step, total_steps, state, refined_text, cond_rows, latent_blend,
-                        } => {
-                            let bytes = pack_h3_image_step_checkpoint(
-                                H3ImageCheckpointKind::PH3Image,
-                                next_step, total_steps, ph3_first, 64, 32, 4, 2, 1, 0, &[1], &[],
-                                &state, &refined_text, cond_rows.as_ref(), latent_blend.as_ref(),
-                                None, None,
-                            )?;
-                            req.finish_paused(&bytes, next_step, total_steps)?;
-                            unreachable!()
-                        }
+                        H3ImageSampleOutcome::Paused(paused) => match finish_h3_image_paused(
+                            req,
+                            H3ImageCheckpointKind::PH3Image,
+                            paused,
+                            H3ImageResumeMeta {
+                                first_step: ph3_first,
+                                target_width: 64,
+                                target_height: 32,
+                                target_lat_h: 4,
+                                target_lat_w: 2,
+                                text_len: 1,
+                                cond_len: 0,
+                                token_tags: vec![1],
+                                ref_grids: vec![],
+                            },
+                            None,
+                            None,
+                        )? {},
                     }
                 })
             });
@@ -1796,12 +1759,15 @@ mod tests {
             }
         };
 
-        let ph3_full = run_ph3_seg(&mut host, None, None).unwrap();
-        let (pns1, ptot1, pck1) = run_ph3_seg(&mut host, None, Some(1)).unwrap_err();
+        let ph3_full = run_ph3_seg(&mut host, None, None, true).unwrap();
+        let ph3_unfolded = run_ph3_seg(&mut host, None, None, false).unwrap();
+        let ph3_max_diff = ph3_full.iter().zip(ph3_unfolded.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+        assert!(ph3_max_diff < 5e-3, "p-h3-image folded vs unfolded norm max_diff={ph3_max_diff}");
+        let (pns1, ptot1, pck1) = run_ph3_seg(&mut host, None, Some(1), true).unwrap_err();
         assert_eq!((pns1, ptot1), (1, ph3_active_steps));
-        let (pns2, ptot2, pck2) = run_ph3_seg(&mut host, Some(pck1), Some(2)).unwrap_err();
+        let (pns2, ptot2, pck2) = run_ph3_seg(&mut host, Some(pck1), Some(2), true).unwrap_err();
         assert_eq!((pns2, ptot2), (2, ph3_active_steps));
-        let ph3_resumed = run_ph3_seg(&mut host, Some(pck2), None).unwrap();
+        let ph3_resumed = run_ph3_seg(&mut host, Some(pck2), None, true).unwrap();
         assert_eq!(
             ph3_resumed.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             ph3_full.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),

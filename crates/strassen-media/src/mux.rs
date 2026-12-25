@@ -1,6 +1,6 @@
 //! Pure-Rust video/audio crossfaders, shot-cut detector, WAV PCM decoder, and (under
-//! `feature = "ffmpeg"`) hardened streaming BT.709 H.264/AAC [`Mp4StreamWriter`],
-//! [`Mp4Reader`], and packet-copy [`splice_mp4_packet_copy`].
+//! `feature = "ffmpeg"`) hardened streaming BT.709 H.264/AAC [`Mp4StreamWriter`] and
+//! [`Mp4Reader`].
 //!
 //! Security hardening across all `ffmpeg` / `ffprobe` paths:
 //! - Explicit `file:<path>` `OsString` arguments paired with `-protocol_whitelist file[,pipe]`
@@ -8,7 +8,7 @@
 //! - Symlink rejection (`reject_if_symlink`) + atomic `O_NOFOLLOW` + `create_new(true)` file
 //!   creation (`create_new_file_no_follow`).
 //! - Private `0o700` RAII temporary working directories (`TempDirGuard::create_private`) for
-//!   intermediate mux/splice files.
+//!   intermediate mux files.
 //! - Output-path aliasing checks and drained `stderr` threads (zero pipe deadlocks).
 
 use std::f64::consts::FRAC_PI_2;
@@ -851,7 +851,7 @@ pub(crate) fn ffmpeg_file_arg(path: &Path) -> Result<OsString> {
 }
 
 #[cfg(feature = "ffmpeg")]
-fn comparable_path_key(path: &Path) -> Result<PathBuf> {
+pub(crate) fn comparable_path_key(path: &Path) -> Result<PathBuf> {
     validate_local_path_no_nul(path)?;
     if let Ok(canon) = fs::canonicalize(path) {
         return Ok(canon);
@@ -1003,7 +1003,7 @@ pub fn ffprobe_available() -> bool {
 }
 
 #[cfg(feature = "ffmpeg")]
-fn run_ffmpeg_checked(args: &[&OsStr]) -> Result<()> {
+pub(crate) fn run_ffmpeg_checked(args: &[&OsStr]) -> Result<()> {
     let out = Command::new("ffmpeg")
         .args(args)
         .stdin(Stdio::null())
@@ -1081,6 +1081,8 @@ pub struct Mp4StreamWriterConfig {
     pub color_range: VideoColorRange,
     /// Optional audio track (`None` produces a silent MP4 with zero audio track).
     pub audio: Option<Mp4AudioConfig>,
+    /// ALAC in place of AAC, which spoils the first 25 ms of a sound that starts loud.
+    pub lossless_audio: bool,
     /// Optional container metadata tags (written via `-movflags +faststart+use_metadata_tags`).
     pub metadata: BTreeMap<String, String>,
     /// Optional explicit `ffmpeg` binary path (defaults to `"ffmpeg"` on `PATH`).
@@ -1102,6 +1104,7 @@ impl Mp4StreamWriterConfig {
             preset: "medium".into(),
             color_range: VideoColorRange::Full,
             audio: Some(Mp4AudioConfig::default()),
+            lossless_audio: false,
             metadata: BTreeMap::new(),
             ffmpeg_bin: None,
         }
@@ -1160,6 +1163,13 @@ impl Mp4StreamWriterConfig {
 
     pub fn with_crf(mut self, crf: u8) -> Self {
         self.crf = crf;
+        self
+    }
+
+    /// For a part that `splice_video` encodes again: next to nothing is lost before that.
+    pub fn for_splicing(mut self) -> Self {
+        self.crf = 8;
+        self.lossless_audio = true;
         self
     }
 
@@ -1562,6 +1572,7 @@ impl Mp4StreamWriter {
             } else {
                 "stereo"
             };
+            let (codec, format) = if self.config.lossless_audio { ("alac", "s32p") } else { ("aac", "fltp") };
             let v_arg = ffmpeg_file_arg(v_tmp)?;
             let a_arg = ffmpeg_file_arg(a_tmp)?;
             let out_arg = ffmpeg_file_arg(&self.config.output_path)?;
@@ -1595,12 +1606,12 @@ impl Mp4StreamWriter {
                 "-c:v",
                 "copy",
                 "-c:a",
-                "aac",
+                codec,
                 "-b:a",
                 &format!("{}k", audio_cfg.bitrate_kbps),
                 "-af",
                 &format!(
-                    "aformat=sample_fmts=fltp:sample_rates={}:channel_layouts={layout}",
+                    "aformat=sample_fmts={format}:sample_rates={}:channel_layouts={layout}",
                     audio_cfg.sample_rate
                 ),
                 "-movflags",
@@ -1858,267 +1869,6 @@ pub fn apply_image_conditioning_crf_rgb8(
 }
 
 // ============================================================================
-// Hardened Frame-Exact MP4 Splicer (`splice_mp4_packet_copy`)
-// ============================================================================
-
-/// Splice `replacement_mp4` into `source_mp4` over frame window `[start_frame, end_frame)` at
-/// `fps` with frame-exact `trim`/`atrim` boundaries and normalized BT.709 H.264/AAC encoding
-/// (eliminating long-GOP keyframe pre-roll repeats and cross-encoder SPS/PPS mismatches).
-#[cfg(feature = "ffmpeg")]
-pub fn splice_mp4_packet_copy(
-    source_mp4: &Path,
-    replacement_mp4: &Path,
-    output_mp4: &Path,
-    start_frame: u32,
-    end_frame: u32,
-    fps: u32,
-) -> Result<()> {
-    if fps == 0 {
-        return Err(MediaError::Config(
-            "splice_mp4_packet_copy fps must be positive".into(),
-        ));
-    }
-    if end_frame <= start_frame {
-        return Err(MediaError::Geometry(format!(
-            "splice_mp4_packet_copy requires end_frame ({end_frame}) > start_frame ({start_frame})"
-        )));
-    }
-    validate_local_path_no_nul(source_mp4)?;
-    validate_local_path_no_nul(replacement_mp4)?;
-    validate_local_path_no_nul(output_mp4)?;
-    reject_if_symlink(source_mp4)?;
-    reject_if_symlink(replacement_mp4)?;
-    reject_if_symlink(output_mp4)?;
-
-    let out_key = comparable_path_key(output_mp4)?;
-    if out_key == comparable_path_key(source_mp4)?
-        || out_key == comparable_path_key(replacement_mp4)?
-    {
-        return Err(MediaError::Config(format!(
-            "splice_mp4_packet_copy output_mp4 ({}) must not alias source_mp4 or replacement_mp4",
-            output_mp4.display()
-        )));
-    }
-
-    let src_probe = Mp4Reader::probe(source_mp4)?;
-    let rep_probe = Mp4Reader::probe(replacement_mp4)?;
-
-    let parent = output_mp4
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-
-    let target_w = rep_probe.width;
-    let target_h = rep_probe.height;
-    let range_flag = match rep_probe
-        .color_range
-        .as_deref()
-        .or(src_probe.color_range.as_deref())
-    {
-        Some("pc") => "pc",
-        _ => "tv",
-    };
-    let vf_range = if range_flag == "pc" { "full" } else { "limited" };
-
-    let has_prefix = start_frame > 0;
-    let has_suffix = src_probe
-        .frame_count
-        .is_none_or(|total| u64::from(end_frame) < total);
-
-    let v_norm = format!(
-        "setpts=PTS-STARTPTS,scale=w={target_w}:h={target_h}:flags=lanczos+accurate_rnd+full_chroma_int:out_range={vf_range}:out_color_matrix=bt709,setsar=1,format=yuv420p"
-    );
-
-    let mut fc = String::new();
-    let (pre_v_in, suf_v_in) = if has_prefix && has_suffix {
-        fc.push_str("[0:v]split=2[sp][ss];");
-        ("[sp]", "[ss]")
-    } else {
-        ("[0:v]", "[0:v]")
-    };
-
-    let mut v_labels: Vec<String> = Vec::with_capacity(3);
-    if has_prefix {
-        let lbl = format!("[v{}]", v_labels.len());
-        fc.push_str(&format!(
-            "{pre_v_in}trim=start_frame=0:end_frame={start_frame},{v_norm}{lbl};"
-        ));
-        v_labels.push(lbl);
-    }
-    {
-        let lbl = format!("[v{}]", v_labels.len());
-        fc.push_str(&format!("[1:v]{v_norm}{lbl};"));
-        v_labels.push(lbl);
-    }
-    if has_suffix {
-        let lbl = format!("[v{}]", v_labels.len());
-        fc.push_str(&format!(
-            "{suf_v_in}trim=start_frame={end_frame},{v_norm}{lbl};"
-        ));
-        v_labels.push(lbl);
-    }
-
-    let v_map = if v_labels.len() == 1 {
-        fc.pop(); // strip trailing ';'
-        v_labels[0].clone()
-    } else {
-        for lbl in &v_labels {
-            fc.push_str(lbl);
-        }
-        fc.push_str(&format!("concat=n={}:v=1:a=0[vout]", v_labels.len()));
-        "[vout]".to_owned()
-    };
-
-    let any_audio = src_probe.has_audio || rep_probe.has_audio;
-    let a_map = if any_audio {
-        fc.push(';');
-        let sr = rep_probe
-            .audio_sample_rate
-            .or(src_probe.audio_sample_rate)
-            .unwrap_or(48_000);
-        let a_fmt = format!(
-            "asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:sample_rates={sr}:channel_layouts=stereo"
-        );
-        let (pre_a_in, suf_a_in) = if src_probe.has_audio && has_prefix && has_suffix {
-            fc.push_str("[0:a]asplit=2[ap][as];");
-            ("[ap]", "[as]")
-        } else {
-            ("[0:a]", "[0:a]")
-        };
-        let mut a_labels: Vec<String> = Vec::with_capacity(3);
-        if has_prefix {
-            let lbl = format!("[a{}]", a_labels.len());
-            let start_s = f64::from(start_frame) / f64::from(fps);
-            if src_probe.has_audio {
-                fc.push_str(&format!(
-                    "{pre_a_in}atrim=start=0:end={start_s:.9},{a_fmt}{lbl};"
-                ));
-            } else {
-                fc.push_str(&format!(
-                    "anullsrc=r={sr}:cl=stereo,atrim=0:{start_s:.9},{a_fmt}{lbl};"
-                ));
-            }
-            a_labels.push(lbl);
-        }
-        {
-            let lbl = format!("[a{}]", a_labels.len());
-            if rep_probe.has_audio {
-                fc.push_str(&format!("[1:a]{a_fmt}{lbl};"));
-            } else {
-                let rep_dur = rep_probe
-                    .duration_secs
-                    .filter(|d| d.is_finite() && *d > 0.0)
-                    .unwrap_or_else(|| f64::from(end_frame - start_frame) / f64::from(fps));
-                fc.push_str(&format!(
-                    "anullsrc=r={sr}:cl=stereo,atrim=0:{rep_dur:.9},{a_fmt}{lbl};"
-                ));
-            }
-            a_labels.push(lbl);
-        }
-        if has_suffix {
-            let lbl = format!("[a{}]", a_labels.len());
-            let end_s = f64::from(end_frame) / f64::from(fps);
-            if src_probe.has_audio {
-                fc.push_str(&format!(
-                    "{suf_a_in}atrim=start={end_s:.9},{a_fmt}{lbl};"
-                ));
-            } else {
-                let min_dur = 1.0 / f64::from(fps);
-                let suffix_dur = src_probe
-                    .duration_secs
-                    .filter(|d| d.is_finite())
-                    .map(|d| (d - end_s).max(min_dur))
-                    .or_else(|| {
-                        src_probe.frame_count.map(|t| {
-                            (t.saturating_sub(u64::from(end_frame)) as f64 / f64::from(fps))
-                                .max(min_dur)
-                        })
-                    })
-                    .unwrap_or(min_dur);
-                fc.push_str(&format!(
-                    "anullsrc=r={sr}:cl=stereo,atrim=0:{suffix_dur:.9},{a_fmt}{lbl};"
-                ));
-            }
-            a_labels.push(lbl);
-        }
-
-        if a_labels.len() == 1 {
-            fc.pop(); // strip trailing ';'
-            Some(a_labels[0].clone())
-        } else {
-            for lbl in &a_labels {
-                fc.push_str(lbl);
-            }
-            fc.push_str(&format!("concat=n={}:v=0:a=1[aout]", a_labels.len()));
-            Some("[aout]".to_owned())
-        }
-    } else {
-        None
-    };
-
-    let src_arg = ffmpeg_file_arg(source_mp4)?;
-    let rep_arg = ffmpeg_file_arg(replacement_mp4)?;
-    let out_arg = ffmpeg_file_arg(output_mp4)?;
-    let fps_str = fps.to_string();
-
-    let mut args: Vec<&OsStr> = vec![
-        OsStr::new("-y"),
-        OsStr::new("-loglevel"),
-        OsStr::new("error"),
-        OsStr::new("-protocol_whitelist"),
-        OsStr::new("file"),
-        OsStr::new("-i"),
-        src_arg.as_os_str(),
-        OsStr::new("-i"),
-        rep_arg.as_os_str(),
-        OsStr::new("-filter_complex"),
-        OsStr::new(&fc),
-        OsStr::new("-map"),
-        OsStr::new(&v_map),
-    ];
-    if let Some(ref am) = a_map {
-        args.push(OsStr::new("-map"));
-        args.push(OsStr::new(am));
-    }
-    args.extend_from_slice(&[
-        OsStr::new("-c:v"),
-        OsStr::new("libx264"),
-        OsStr::new("-preset"),
-        OsStr::new("veryfast"),
-        OsStr::new("-crf"),
-        OsStr::new("18"),
-        OsStr::new("-pix_fmt"),
-        OsStr::new("yuv420p"),
-        OsStr::new("-colorspace"),
-        OsStr::new("bt709"),
-        OsStr::new("-color_primaries"),
-        OsStr::new("bt709"),
-        OsStr::new("-color_trc"),
-        OsStr::new("bt709"),
-        OsStr::new("-color_range"),
-        OsStr::new(range_flag),
-        OsStr::new("-r"),
-        OsStr::new(&fps_str),
-    ]);
-    if a_map.is_some() {
-        args.extend_from_slice(&[
-            OsStr::new("-c:a"),
-            OsStr::new("aac"),
-            OsStr::new("-b:a"),
-            OsStr::new("192k"),
-        ]);
-    }
-    args.extend_from_slice(&[
-        OsStr::new("-movflags"),
-        OsStr::new("+faststart"),
-        out_arg.as_os_str(),
-    ]);
-
-    run_ffmpeg_checked(&args)
-}
-
-// ============================================================================
 // `Mp4Reader` Probe & Frame/Audio Decode Helper
 // ============================================================================
 
@@ -2137,11 +1887,19 @@ pub struct Mp4Probe {
     pub fps_den: u32,
     pub frame_count: Option<u64>,
     pub duration_secs: Option<f64>,
+    /// How long after the file's start its picture does: some start with a little sound.
+    #[serde(default)]
+    pub picture_from_s: f64,
     pub has_audio: bool,
     pub audio_sample_rate: Option<u32>,
     pub audio_channels: Option<u16>,
+    /// Colour tags as ffprobe names them; `None` where the file has none.
     pub color_space: Option<String>,
+    pub color_primaries: Option<String>,
+    pub color_transfer: Option<String>,
     pub color_range: Option<String>,
+    /// One tick of the video stream's clock, in seconds: `(num, den)`.
+    pub time_base: (u32, u32),
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -2157,37 +1915,15 @@ impl Mp4Probe {
         }
     }
 
-    /// Estimate total frame count on `target_fps`'s presentation clock, returning
-    /// `(frames_at_target_fps, is_exact_fps_match)`.
-    pub fn frame_count_at_fps(&self, target_fps: u32) -> Option<(usize, bool)> {
-        if target_fps == 0 {
-            return None;
-        }
-        let tfps = f64::from(target_fps);
-        let fps = self.fps();
-        if fps.is_finite()
-            && (fps - tfps).abs() <= 0.05
-            && let Some(fc) = self.frame_count
-            && fc > 0
-        {
-            return Some((fc as usize, true));
-        }
-        if let Some(dur) = self.duration_secs
-            && dur.is_finite()
-            && dur > 0.0
-        {
-            let frames = (dur * tfps).round().max(1.0) as usize;
-            return Some((frames, false));
-        }
-        if let Some(fc) = self.frame_count
-            && fc > 0
-            && fps.is_finite()
-            && fps > 0.0
-        {
-            let frames = (((fc as f64) / fps) * tfps).round().max(1.0) as usize;
-            return Some((frames, false));
-        }
-        None
+    /// What an untagged clip's colours are read as: BT.709 from 720 lines up and BT.601 below, as browsers do.
+    pub(crate) fn untagged_colors(&self) -> &'static str {
+        let lines = if matches!(self.rotation_deg, 90 | 270) { self.width } else { self.height };
+        if lines >= 720 { "bt709" } else { "smpte170m" }
+    }
+
+    /// The filter that makes the sound stereo. FFmpeg's own way plays a mono track 3 dB quieter.
+    pub(crate) fn to_stereo(&self) -> &'static str {
+        if self.audio_channels == Some(1) { "pan=stereo|c0=c0|c1=c0" } else { "aformat=channel_layouts=stereo" }
     }
 }
 
@@ -2232,10 +1968,12 @@ impl Mp4Reader {
     /// explicit `file:<path>`, symlink rejected). Returns post-rotation (and square-pixel SAR)
     /// display `width`/`height` along with normalized clockwise `rotation_deg`.
     pub fn probe(path: &Path) -> Result<Mp4Probe> {
-        Self::probe_internal(path).map(|(probe, _)| probe)
+        Self::probe_internal(path).map(|(probe, _, _)| probe)
     }
 
-    fn probe_internal(path: &Path) -> Result<(Mp4Probe, bool)> {
+    /// The ordinary probe plus non-square pixel geometry and whether the first
+    /// audio stream lies entirely within the first video's presentation interval.
+    pub(crate) fn probe_internal(path: &Path) -> Result<(Mp4Probe, bool, bool)> {
         validate_local_path_no_nul(path)?;
         reject_if_symlink(path)?;
         let file_arg = ffmpeg_file_arg(path)?;
@@ -2329,6 +2067,16 @@ impl Mp4Reader {
                     .and_then(|s| s.parse::<f64>().ok())
             });
 
+        let starts = |of: &serde_json::Value| of["start_time"].as_str()?.parse::<f64>().ok();
+        let picture_from_s = starts(video).zip(starts(&json["format"])).map_or(0.0, |(picture, file)| (picture - file).max(0.0));
+        let bounds = |stream: &serde_json::Value| {
+            let start = starts(stream)?;
+            let duration = stream["duration"].as_str()?.parse::<f64>().ok()?;
+            (duration > 0.).then_some((start, start + duration))
+        };
+        let audio_in_picture = audio.and_then(bounds).zip(bounds(video))
+            .is_some_and(|((a, b), (start, end))| start <= a && b <= end);
+
         let frame_count = video["nb_frames"]
             .as_str()
             .and_then(|s| s.parse::<u64>().ok())
@@ -2351,6 +2099,9 @@ impl Mp4Reader {
             }
         }
 
+        let tag = |name: &str| {
+            video[name].as_str().filter(|v| !matches!(*v, "unknown" | "reserved")).map(str::to_owned)
+        };
         let audio_sample_rate = audio
             .and_then(|a| a["sample_rate"].as_str())
             .and_then(|s| s.parse::<u32>().ok());
@@ -2367,14 +2118,19 @@ impl Mp4Reader {
                 fps_den,
                 frame_count,
                 duration_secs,
+                picture_from_s,
                 has_audio: audio.is_some(),
                 audio_sample_rate,
                 audio_channels,
-                color_space: video["color_space"].as_str().map(str::to_owned),
-                color_range: video["color_range"].as_str().map(str::to_owned),
+                color_space: tag("color_space"),
+                color_primaries: tag("color_primaries"),
+                color_transfer: tag("color_transfer"),
+                color_range: tag("color_range"),
+                time_base: parse_rate_pair(video["time_base"].as_str().unwrap_or("1/90000")),
                 metadata,
             },
             non_square_sar,
+            audio_in_picture,
         ))
     }
 
@@ -2386,7 +2142,7 @@ impl Mp4Reader {
         start_frame: usize,
         max_frames: Option<usize>,
     ) -> Result<(Mp4Probe, DecodedVideoRgb8)> {
-        let (mut probe, non_square_sar) = Self::probe_internal(path)?;
+        let (mut probe, non_square_sar, _) = Self::probe_internal(path)?;
         if max_frames == Some(0) {
             let (width, height) = (probe.width, probe.height);
             return Ok((
@@ -2410,6 +2166,9 @@ impl Mp4Reader {
             .args(&input_args);
 
         let mut vf_parts: Vec<String> = Vec::new();
+        if probe.color_space.is_none() {
+            vf_parts.push(format!("setparams=colorspace={}", probe.untagged_colors()));
+        }
         if start_frame > 0 {
             let end_expr = match max_frames {
                 Some(n) => {
@@ -2436,9 +2195,10 @@ impl Mp4Reader {
         if !vf_parts.is_empty() {
             cmd.args(["-vf", &vf_parts.join(",")]);
         }
-        if start_frame > 0 {
-            cmd.args(ffmpeg_passthrough_args());
-        } else if let Some(n) = max_frames {
+        cmd.args(ffmpeg_passthrough_args());
+        if start_frame == 0
+            && let Some(n) = max_frames
+        {
             cmd.args(["-frames:v", &n.to_string()]);
         }
         cmd.args([
@@ -2474,6 +2234,30 @@ impl Mp4Reader {
         Ok((probe, decoded))
     }
 
+    /// When each frame is shown, in seconds from the first. A file that doesn't say plays at its constant rate.
+    pub fn video_frame_times(path: &Path) -> Result<Vec<f64>> {
+        let probe = Self::probe(path)?;
+        let mut cmd = Command::new("ffprobe");
+        cmd.args(["-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0"])
+            .args(["-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", "--"])
+            .arg(ffmpeg_file_arg(path)?);
+        let out = run_ffmpeg_stdout_bounded(cmd, 256 << 20, "ffprobe frame times")?;
+        let packets = String::from_utf8_lossy(&out);
+        let shown = packets.lines().filter_map(|line| {
+            let (time, flags) = line.split_once(',')?;
+            // `D`: decoded for the frames after it, but never shown.
+            (!flags.contains('D')).then_some(time)
+        });
+        let Ok(mut times) = shown.map(str::parse::<f64>).collect::<std::result::Result<Vec<_>, _>>() else {
+            let frames = probe.frame_count.unwrap_or(0);
+            return Ok((0..frames).map(|frame| frame as f64 / probe.fps()).collect());
+        };
+        times.sort_by(f64::total_cmp);
+        let first = times.first().copied().unwrap_or(0.0);
+        times.iter_mut().for_each(|time| *time -= first);
+        Ok(times)
+    }
+
     /// Decode RGB8 video frames starting at `start_frame` (up to `max_frames` if `Some`).
     pub fn read_video_frames_rgb8(
         path: &Path,
@@ -2500,7 +2284,8 @@ impl Mp4Reader {
         let probe = Self::probe(path)?;
         let eff_dur = match (probe.duration_secs.filter(|d| d.is_finite() && *d > 0.0), video_end) { (Some(d), Some(e)) => Some(d.min(e)), (Some(d), None) => Some(d), (None, e) => e };
         let sample_fps = eff_dur.map_or(req_fps, |dur| (((dur * req_fps).round().max(1.0) as usize).clamp(min_f, max_f) as f64) / dur).clamp(1e-4, 30.0);
-        let vf = format!("fps={sample_fps:.6},scale='if(gt(iw,ih),min(iw,{limit}),-2)':'if(gt(iw,ih),-2,min(ih,{limit}))'");
+        let tags = if probe.color_space.is_none() { format!("setparams=colorspace={},", probe.untagged_colors()) } else { String::new() };
+        let vf = format!("{tags}fps={sample_fps:.6},scale='if(gt(iw,ih),min(iw,{limit}),-2)':'if(gt(iw,ih),-2,min(ih,{limit}))'");
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-loglevel", "error", "-nostdin"]).args(ffmpeg_input_args(path, false, true)?);
         if let Some(end) = video_end { cmd.args(["-t", &format!("{end:.6}")]); }
@@ -2550,10 +2335,10 @@ impl Mp4Reader {
         }
         cmd.args([
             "-vn",
+            "-af",
+            probe.to_stereo(),
             "-ar",
             &sample_rate.to_string(),
-            "-ac",
-            "2",
             "-f",
             "f32le",
             "pipe:1",
@@ -2931,7 +2716,7 @@ mod tests {
 
     #[cfg(feature = "ffmpeg")]
     #[test]
-    fn live_ffmpeg_bt709_mux_probe_read_splice_and_security_guards() {
+    fn live_ffmpeg_bt709_mux_probe_read_and_security_guards() {
         if !ffmpeg_available() || !ffprobe_available() {
             return;
         }
@@ -2986,7 +2771,7 @@ mod tests {
             );
         }
 
-        // 3. Silent GOP=1 + packet-copy splice
+        // 3. Silent GOP=1
         let orbit_path = dir.path().join("orbit.mp4");
         let mut ow = Mp4StreamWriter::start(
             Mp4StreamWriterConfig::orbit_silent(&orbit_path, w, h).with_preset("ultrafast"),
@@ -2994,19 +2779,6 @@ mod tests {
         .unwrap();
         ow.push_rgb8_chunk(&chunk, 8).unwrap();
         ow.finish().unwrap();
-
-        let rep_path = dir.path().join("rep.mp4");
-        let mut rw = Mp4StreamWriter::start(
-            Mp4StreamWriterConfig::orbit_silent(&rep_path, w, h).with_preset("ultrafast"),
-        )
-        .unwrap();
-        rw.push_rgb8_chunk(&vec![200u8; 4 * frame_bytes], 4).unwrap();
-        rw.finish().unwrap();
-
-        let out_path = dir.path().join("spliced.mp4");
-        splice_mp4_packet_copy(&orbit_path, &rep_path, &out_path, 2, 6, 24).unwrap();
-        assert!(Mp4Reader::probe(&out_path).unwrap().frame_count.unwrap_or(0) >= 6);
-        assert!(splice_mp4_packet_copy(&orbit_path, &rep_path, &orbit_path, 2, 6, 24).is_err());
 
         // 4. Bounded async stdin writer (> queue cap 4), early drop, and bad-preset error propagation.
         let async_path = dir.path().join("async_multi.mp4");

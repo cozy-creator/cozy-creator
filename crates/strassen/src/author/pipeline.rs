@@ -96,6 +96,8 @@ pub struct RequestSpec {
     /// Optional block-weight byte ceiling above which 1-step multi-block graphs prefer
     /// `FullDoubleBuffered` streaming instead of pinning & immediately unpinning weights.
     pub streaming_block_threshold_bytes: Option<u64>,
+    /// How many experts of each mixture layer are on the card, the others in page-locked RAM; `None` for all.
+    pub expert_slots: Option<usize>,
     cancel_token: CancelToken,
 }
 
@@ -108,12 +110,18 @@ impl RequestSpec {
             engine_request_id: None,
             operation_label: None,
             streaming_block_threshold_bytes: None,
+            expert_slots: None,
             cancel_token: CancelToken::new(),
         }
     }
 
     pub fn with_streaming_block_threshold_bytes(mut self, bytes: u64) -> Self {
         self.streaming_block_threshold_bytes = Some(bytes);
+        self
+    }
+
+    pub fn with_expert_slots(mut self, count: usize) -> Self {
+        self.expert_slots = Some(count);
         self
     }
 
@@ -172,6 +180,7 @@ impl RequestSpec {
             engine_request_id: self.engine_request_id.clone(),
             operation_label: None,
             streaming_block_threshold_bytes: self.streaming_block_threshold_bytes,
+            expert_slots: self.expert_slots,
             cancel_token: self.cancel_token.child(),
         }
     }
@@ -425,35 +434,28 @@ impl<B: ExecBackend> ComputeHost for LocalComputeHost<B> {
 // Typed Slice Encoding Helpers (F32 / BF16 / FP16)
 // ============================================================================
 
-/// Encode an `f32` slice into raw little-endian bytes for `dtype` (`F32`, `Bf16`, or `Fp16`).
+/// Encode `values` as raw little-endian bytes of `dtype` (`F32`, `Bf16`, or `Fp16`).
 pub fn encode_f32_slice(values: &[f32], dtype: DType) -> AuthorResult<Vec<u8>> {
+    let mut out = vec![0; values.len() * dtype.byte_size()];
+    encode_f32_into(values, dtype, &mut out)?;
+    Ok(out)
+}
+
+/// [`encode_f32_slice`] into bytes that are there already, as many as `values` take.
+pub(crate) fn encode_f32_into(values: &[f32], dtype: DType, out: &mut [u8]) -> AuthorResult<()> {
+    debug_assert_eq!(out.len(), values.len() * dtype.byte_size());
     match dtype {
-        DType::F32 => {
-            let mut out = Vec::with_capacity(values.len() * 4);
-            for &v in values {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            Ok(out)
+        DType::F32 => out.chunks_exact_mut(4).zip(values).for_each(|(o, v)| o.copy_from_slice(&v.to_le_bytes())),
+        DType::Bf16 => out.chunks_exact_mut(2).zip(values).for_each(|(o, v)| o.copy_from_slice(&f32_to_bf16_bits(*v).to_le_bytes())),
+        DType::Fp16 => out.chunks_exact_mut(2).zip(values).for_each(|(o, v)| o.copy_from_slice(&f32_to_f16_bits(*v).to_le_bytes())),
+        other => {
+            return Err(AuthorError::InvalidOp {
+                op: "encode_f32_slice".to_owned(),
+                detail: format!("unsupported activation dtype {other}"),
+            });
         }
-        DType::Bf16 => {
-            let mut out = Vec::with_capacity(values.len() * 2);
-            for &v in values {
-                out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-            }
-            Ok(out)
-        }
-        DType::Fp16 => {
-            let mut out = Vec::with_capacity(values.len() * 2);
-            for &v in values {
-                out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
-            }
-            Ok(out)
-        }
-        other => Err(AuthorError::InvalidOp {
-            op: "encode_f32_slice".to_owned(),
-            detail: format!("unsupported activation dtype {other}"),
-        }),
     }
+    Ok(())
 }
 
 /// Decode raw little-endian bytes of `dtype` (`F32`, `Bf16`, or `Fp16`) into `Vec<f32>`.
@@ -526,6 +528,8 @@ mod streaming_policy_tests {
         OpGraph {
             values: Vec::new(),
             inputs: Vec::new(),
+            in_place: Default::default(),
+            growing: Default::default(),
             outputs: Vec::new(),
             states: Vec::new(),
             nodes: Vec::new(),

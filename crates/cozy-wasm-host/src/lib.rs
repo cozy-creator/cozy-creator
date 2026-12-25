@@ -1,11 +1,10 @@
 //! Unified zero-unsafe, zero-WASI WebAssembly Component Model sandbox host for Cozy
-//! (`cozy:plugin@0.2.0`, `cozy:workflow@0.2.0`, `cozy:media@0.2.0`) powered by `wasmtime`.
+//! (`cozy:package@0.3.0`, `cozy:media@0.2.0`) powered by `wasmtime`.
 //!
 //! Security & safety invariants:
 //! - `#![forbid(unsafe_code)]`: safe `Component::new` compilation only; never `unsafe Component::deserialize`.
-//! - Zero WASI capabilities: the `Linker` exposes ONLY explicit Cozy `@0.2.0` WIT interfaces
-//!   (`cozy:plugin/host@0.2.0` + `cozy:media/ops@0.2.0` for plugins; `cozy:workflow/host@0.2.0`
-//!   + `cozy:media/ops@0.2.0` for detached workflows). Any component importing `wasi:*` or any
+//! - Zero WASI capabilities: the `Linker` exposes ONLY explicit Cozy WIT interfaces
+//!   (`cozy:package/host@0.3.0` + `cozy:media/ops@0.2.0`). Any component importing `wasi:*` or any
 //!   ambient host OS API is rejected at `instantiate_pre` link time.
 //! - Strict memory ceiling (`TrackingLimits`), deterministic fuel metering (`consume_fuel`),
 //!   and condvar-woken cooperative epoch interruption (`WatchdogGuard`).
@@ -18,9 +17,8 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod media;
-pub mod plugin;
+pub mod package;
 pub mod sandbox;
-pub mod workflow;
 
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -35,26 +33,18 @@ pub use media::{
     MAX_MEDIA_BUFFER_BYTES, MAX_MEDIA_DIMENSION, MAX_MEDIA_HANDLES, MAX_TOTAL_MEDIA_BYTES,
     MediaAudioInfo, MediaHandleTable, MediaImageInfo,
 };
-pub use plugin::{
-    CompiledPlugin, EventSink, NullEventSink, PluginHostBackend, PluginInvokeContext,
-    PluginInvokeResult, UnavailablePluginBackend, WasmHostEvent,
+pub use package::{
+    ArtifactDescriptor, CallOutput, CallSpec, CompiledPackage, EmittedOutput, EventSink,
+    GrantedBytes, GrantedInput, LlmRequest, LlmResponse, NullEventSink, PackageHostBackend,
+    PackageInvokeContext, PackageInvokeResult, UnavailablePackageBackend, WasmHostEvent,
+    default_discover, default_guide,
 };
-pub use sandbox::{
-    CancelSignal, ComponentWorldInfo, EventBudget, inspect_component_world,
-};
-pub use workflow::{
-    ArtifactDescriptor, CallOutput, CallSpec, CompiledWorkflow, LlmRequest, LlmResponse,
-    RewriteRequest, RewriteResponse, WorkflowHostBackend, WorkflowRunContext, WorkflowRunResult,
-};
+pub use sandbox::{CancelSignal, ComponentWorldInfo, EventBudget, inspect_component_world};
 
-/// Canonical WIT contract version for Cozy `.wasm` plugins (`cozy:plugin@0.2.0`).
-pub const WIT_PLUGIN_CONTRACT_VERSION: &str = "cozy:plugin@0.2.0";
-/// Canonical WIT host interface imported by Cozy `.wasm` plugins.
-pub const WIT_PLUGIN_HOST_INTERFACE: &str = "cozy:plugin/host@0.2.0";
-/// Canonical WIT contract version for detached `.wasm` workflows (`cozy:workflow@0.2.0`).
-pub const WIT_WORKFLOW_CONTRACT_VERSION: &str = "cozy:workflow@0.2.0";
-/// Canonical WIT host interface imported by detached `.wasm` workflows.
-pub const WIT_WORKFLOW_HOST_INTERFACE: &str = "cozy:workflow/host@0.2.0";
+/// Canonical WIT contract version for Cozy `.wasm` packages (`cozy:package@0.3.0`).
+pub const WIT_PACKAGE_CONTRACT_VERSION: &str = "cozy:package@0.3.0";
+/// Canonical WIT host interface imported by Cozy `.wasm` packages.
+pub const WIT_PACKAGE_HOST_INTERFACE: &str = "cozy:package/host@0.3.0";
 /// Canonical WIT native media operations interface (`cozy:media/ops@0.2.0`).
 pub const WIT_MEDIA_CONTRACT_VERSION: &str = "cozy:media/ops@0.2.0";
 
@@ -72,7 +62,7 @@ pub const DEFAULT_MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
 /// Default maximum number of spool/emitted outputs per invocation.
 pub const DEFAULT_MAX_OUTPUT_COUNT: usize = 256;
-/// Maximum byte length of the JSON result returned by `invoke()` or `run()` (16 MiB).
+/// Maximum byte length of the JSON result returned by `invoke()` (16 MiB).
 pub const MAX_RESULT_JSON_BYTES: usize = 16 * 1024 * 1024;
 /// Default maximum number of tool/builtin sub-calls per invocation.
 pub const DEFAULT_MAX_TOOL_CALLS: u32 = 256;
@@ -108,7 +98,7 @@ pub const MAX_ARTIFACT_HANDLES: usize = 512;
 /// Standard WebAssembly binary magic header (`\0asm`).
 const WASM_MAGIC: &[u8; 4] = b"\0asm";
 
-/// Sandbox limits applied to each `.wasm` plugin or workflow invocation.
+/// Sandbox limits applied to each `.wasm` package invocation.
 #[derive(Clone, Debug)]
 pub struct WasmSandboxConfig {
     pub max_memory_bytes: usize,
@@ -154,7 +144,7 @@ impl Default for WasmSandboxConfig {
     }
 }
 
-/// Structured error exchanged across the `@0.2.0` WIT boundary (`record error`).
+/// Structured error exchanged across the `cozy:package@0.3.0` WIT boundary (`record error`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostError {
     pub code: String,
@@ -188,7 +178,7 @@ impl HostError {
     }
 
     pub fn timed_out() -> Self {
-        Self::new("workflow_timeout", "execution deadline exceeded", true)
+        Self::new("wasm_timeout", "execution deadline exceeded", true)
     }
 }
 
@@ -202,7 +192,7 @@ impl std::fmt::Display for HostError {
     }
 }
 
-/// Structured log severity matching `enum log-level` in `@0.2.0`.
+/// Structured log severity matching `enum log-level` in `cozy:package@0.3.0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogLevel {
     Debug,
@@ -258,7 +248,7 @@ pub enum WasmError {
 }
 
 impl WasmError {
-    /// Machine-readable error code surfaced in `executor-api` and workflow replies.
+    /// Machine-readable error code surfaced in `executor-api` and Engine runs.
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidModule(_) => "wasm_module_invalid",
@@ -269,7 +259,7 @@ impl WasmError {
             Self::MemoryLimitExceeded(_) => "wasm_memory_limit_exceeded",
             Self::OutputLimitExceeded(_) => "wasm_output_limit_exceeded",
             Self::Cancelled => "cancelled",
-            Self::TimedOut => "workflow_timeout",
+            Self::TimedOut => "wasm_timeout",
             Self::GuestError { .. } => "wasm_guest_error",
             Self::Trap(_) => "wasm_trap",
             Self::Io(_) => "wasm_io_error",

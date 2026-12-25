@@ -30,10 +30,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard, Weak,
-    },
+    sync::{Arc, Mutex, MutexGuard, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tensorfs::format::ObjectRef;
@@ -109,26 +106,21 @@ pub(crate) struct Upload {
     storage: Arc<storage::Store>,
     private: Option<api::machine::LocalPrivateStorage>,
     object: ObjectRef,
-    /// The backing partial (TensorFS plaintext or encrypted `CZVB1` segments), until settle takes it.
+    /// The backing partial (TensorFS plaintext or encrypted `CZVB1` segments), until settle takes it: later writes
+    /// land nowhere, and a new upload starts afresh.
     backing: Mutex<Option<UploadBacking>>,
     /// The bytes held, for those following the upload as it lands.
     landed: tokio::sync::watch::Sender<u64>,
     /// One settle at a time.
     settling: Mutex<()>,
-    /// Stored or dropped: later writes to it land nowhere, and a new upload starts afresh.
-    ended: AtomicBool,
 }
 
 impl Upload {
     /// A writer for one request's bytes; None once the upload ended.
-    pub(crate) fn writer(&self) -> Result<Option<UploadWriter>, Refused> {
-        let backing = self.backing.lock().unwrap();
-        match backing.as_ref() {
-            Some(UploadBacking::Plain(partial)) => Ok(Some(UploadWriter::Plain(
-                partial.writer().map_err(store_refused)?,
-            ))),
-            Some(UploadBacking::Encrypted(_)) => Ok(Some(UploadWriter::Encrypted)),
-            None => Ok(None),
+    pub(crate) fn writer(&self) -> Option<UploadWriter> {
+        match self.backing.lock().unwrap().as_ref()? {
+            UploadBacking::Plain(partial) => Some(UploadWriter::Plain(partial.writer())),
+            UploadBacking::Encrypted(_) => Some(UploadWriter::Encrypted),
         }
     }
 
@@ -145,7 +137,7 @@ impl Upload {
                 "more bytes than the object's declared length",
             ));
         }
-        let Some(writer) = writer.as_mut().filter(|_| !self.ended.load(Ordering::Acquire)) else {
+        let Some(writer) = writer.as_mut() else {
             return Ok(());
         };
         match writer {
@@ -932,18 +924,172 @@ impl Objects {
         computation: &str,
         run: &str,
     ) -> io::Result<Option<ResultRecord>> {
+        let private = crate::private_io::current();
+        let blob_scope = self.engine.blob_scope_for_actor(actor, private.as_ref());
         let key = resource_actor(actor);
-        let actor = key.as_str();
+        let scoped_actor = key.as_str();
+        // Fast O(1) in-memory memo cache hit (`cl-1495`): pure JSON/text hits return immediately;
+        // binary artifacts verify liveness and honor ephemeral-blob vs durable-disk custody!
+        if let Some(mut cached) =
+            self.engine
+                .recall_memo_in_memory_for(actor, private.as_ref(), computation)
+        {
+            if cached.artifacts.is_empty() {
+                return Ok(Some(cached));
+            }
+            if self.engine.is_ephemeral_child(run) {
+                let blobs = self.engine.blobs();
+                let mut ok = true;
+                for artifact in &mut cached.artifacts {
+                    let digest = format!("sha256:{}", artifact.sha256);
+                    if let Some(bk) =
+                        crate::blob_store::BlobId::from_digest_str(&artifact.sha256)
+                            .map(|id| blob_scope.key(id))
+                            .filter(|bk| blobs.contains(bk))
+                    {
+                        blobs.pin_for_owner(&bk, run);
+                        artifact.path = bk.id.artifact_path();
+                        continue;
+                    }
+                    if let Some(bytes) = self.read(actor, &digest)? {
+                        if bytes.len() as u64 == artifact.length {
+                            let media_type = cached
+                                .asset_bindings
+                                .iter()
+                                .find(|b| b.relative_path == artifact.name)
+                                .map(|b| b.media_type.as_str())
+                                .unwrap_or("application/octet-stream");
+                            let meta =
+                                blobs.put_bytes(&blob_scope, Some(run), &bytes, media_type)?;
+                            artifact.path = meta.id.artifact_path();
+                            continue;
+                        }
+                    }
+                    ok = false;
+                    break;
+                }
+                if ok {
+                    return Ok(Some(cached));
+                }
+                self.engine
+                    .evict_memo_in_memory_for(actor, private.as_ref(), computation);
+            } else {
+                // Durable top-level run MUST materialize durable files in `results/<run>/`
+                // (never persisting ephemeral `blob:<hex>` references into SQLite!).
+                let custody = self.engine.custody_root(run)?.join("results").join(run);
+                let blobs = self.engine.blobs();
+                let mut ok = true;
+                for (index, artifact) in cached.artifacts.iter_mut().enumerate() {
+                    let digest = format!("sha256:{}", artifact.sha256);
+                    let name = format!("{index}-{}", artifact.sha256);
+                    let dest = custody.join(&name);
+                    if artifact.path.starts_with("blob:") {
+                        let Some(bk) =
+                            crate::blob_store::BlobId::from_digest_str(&artifact.sha256)
+                                .map(|id| blob_scope.key(id))
+                                .filter(|bk| blobs.contains(bk))
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        let bytes = blobs.read_bytes(&bk)?;
+                        if bytes.len() as u64 != artifact.length {
+                            ok = false;
+                            break;
+                        }
+                        fs::create_dir_all(&custody)?;
+                        let tmp = custody.join(format!("{index}.memo.pending"));
+                        let mut out = platform::durable::Mode::mode(
+                            fs::OpenOptions::new().write(true).create_new(true),
+                            0o600,
+                        )
+                        .open(&tmp)?;
+                        std::io::Write::write_all(&mut out, &bytes)?;
+                        platform::durable::set_file_mode(&out, 0o400)?;
+                        if !self.engine.is_zero_trace() {
+                            out.sync_all()?;
+                        }
+                        drop(out);
+                        fs::rename(&tmp, &dest)?;
+                        artifact.path = format!("results/{run}/{name}");
+                    } else {
+                        if self
+                            .stat(actor, &digest)?
+                            .is_none_or(|st| st.length != artifact.length)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        fs::create_dir_all(&custody)?;
+                        if self
+                            .materialize_to(actor, &digest, &dest)?
+                            .is_none_or(|len| len != artifact.length)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        artifact.path = format!("results/{run}/{name}");
+                    }
+                }
+                if ok {
+                    if !self.engine.is_zero_trace() {
+                        platform::durable::sync_dir(&custody)?;
+                        platform::durable::sync_dir(&self.engine.custody_root(run)?.join("results"))?;
+                    }
+                    return Ok(Some(cached));
+                }
+                let _ = fs::remove_dir_all(&custody);
+                self.engine
+                    .evict_memo_in_memory_for(actor, private.as_ref(), computation);
+            }
+        }
+        let actor = scoped_actor;
         let _custody = self.guard();
         let Some(raw) = self
             .engine
-            .with_journal(|j| j.held_memo(actor, computation))?
+            .read_journal(|j| j.held_memo(actor, computation))?
         else {
             return Ok(None);
         };
         let Ok(mut record) = serde_json::from_slice::<ResultRecord>(&raw) else {
             return Ok(None);
         };
+        if record.artifacts.is_empty() {
+            return Ok(Some(record));
+        }
+        if self.engine.is_ephemeral_child(run) {
+            let blobs = self.engine.blobs();
+            for artifact in &mut record.artifacts {
+                let digest = format!("sha256:{}", artifact.sha256);
+                if let Some(bk) = crate::blob_store::BlobId::from_digest_str(&artifact.sha256)
+                    .map(|id| blob_scope.key(id))
+                    .filter(|bk| blobs.contains(bk))
+                {
+                    blobs.pin_for_owner(&bk, run);
+                    artifact.path = bk.id.artifact_path();
+                    continue;
+                }
+                let Some(bytes) = self.read(actor, &digest)? else {
+                    self.engine
+                        .with_journal(|j| j.drop_held_memos(&artifact.sha256))?;
+                    return Ok(None);
+                };
+                if bytes.len() as u64 != artifact.length {
+                    self.engine
+                        .with_journal(|j| j.drop_held_memos(&artifact.sha256))?;
+                    return Ok(None);
+                }
+                let media_type = record
+                    .asset_bindings
+                    .iter()
+                    .find(|b| b.relative_path == artifact.name)
+                    .map(|b| b.media_type.as_str())
+                    .unwrap_or("application/octet-stream");
+                let meta = blobs.put_bytes(&blob_scope, Some(run), &bytes, media_type)?;
+                artifact.path = meta.id.artifact_path();
+            }
+            return Ok(Some(record));
+        }
         let custody = self.engine.custody_root(run)?.join("results").join(run);
         for (index, artifact) in record.artifacts.iter_mut().enumerate() {
             let digest = format!("sha256:{}", artifact.sha256);
@@ -1025,6 +1171,18 @@ impl Objects {
         };
         let raw = serde_json::to_vec(&held)?;
         if raw.len() > MEMO_RESULT_BYTES {
+            return Ok(None);
+        }
+        if bound.iter().any(|a| a.path.starts_with("blob:")) {
+            // Ephemeral child media artifacts live in Engine's zero-copy `BlobStore`: cache via
+            // `cache_memo_in_memory_for` which pins under a tracked `memo:...` owner and releases
+            // deterministically on eviction, purge, project close, or vault lock (`cl-1495`).
+            self.engine.cache_memo_in_memory_for(
+                &submission.actor,
+                record.invocation.local_private.as_ref(),
+                &record.memo.computation,
+                result.clone(),
+            );
             return Ok(None);
         }
         for artifact in &bound {
@@ -1289,7 +1447,6 @@ impl Objects {
                 backing: Mutex::new(Some(UploadBacking::Encrypted(partial))),
                 landed,
                 settling: Mutex::default(),
-                ended: AtomicBool::new(false),
             });
             uploads.insert(key, Arc::downgrade(&upload));
             return Ok(Some(upload));
@@ -1336,7 +1493,6 @@ impl Objects {
             backing: Mutex::new(Some(UploadBacking::Plain(partial))),
             landed,
             settling: Mutex::default(),
-            ended: AtomicBool::new(false),
         });
         uploads.insert(key, Arc::downgrade(&upload));
         Ok(Some(upload))
@@ -1358,7 +1514,7 @@ impl Objects {
         let Some(upload) = self.upload(actor, digest, length)? else {
             return Ok(());
         };
-        let mut writer = upload.writer()?;
+        let mut writer = upload.writer();
         upload.write_at(&mut writer, 0, data)?;
         drop(writer);
         match self.settle(&upload)? == whole(length) {
@@ -1385,7 +1541,7 @@ impl Objects {
     fn settle_in_with_hooks(&self, upload: &Upload, after_commit: impl FnOnce(), after_keep: impl FnOnce()) -> Result<(Ranges, bool), Refused> {
         let digest = format!("sha256:{}", upload.object.sha256);
         let _settling = upload.settling.lock().unwrap();
-        if upload.ended.load(Ordering::Acquire) {
+        if upload.backing.lock().unwrap().is_none() {
             return Ok((self.held(&upload.actor, &digest)?, false));
         }
         let held = upload.held();
@@ -1393,7 +1549,6 @@ impl Objects {
             return Ok((held, false));
         }
         let _custody = self.guard();
-        upload.ended.store(true, Ordering::Release);
         self.uploads
             .lock()
             .unwrap()
@@ -1411,7 +1566,7 @@ impl Objects {
             .lock()
             .unwrap()
             .take()
-            .expect("an upload has its backing until it ends");
+            .expect("only a settle takes it");
         let _pin = match backing {
             UploadBacking::Plain(partial) => {
                 let pin = partial.commit_pinned().map_err(store_refused)?;
@@ -1501,7 +1656,7 @@ impl From<Refused> for api::error::Error {
 mod pin_regression_tests {
     use super::*;
     use std::collections::BTreeSet;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tensorfs::store::StoreWriter;
 
     fn test_objects() -> (tempfile::TempDir, StoreWriter, Arc<storage::Store>, Arc<Engine>, Objects) {
@@ -1523,7 +1678,7 @@ mod pin_regression_tests {
         let digest = format!("sha256:{}", obj.sha256);
 
         let upload = objects.upload(actor, &digest, obj.length).unwrap().expect("new upload");
-        let mut writer = upload.writer().unwrap();
+        let (mut writer, mut late) = (upload.writer(), upload.writer());
         upload.write_at(&mut writer, 0, &payload).unwrap();
         drop(writer);
         objects.settle_in_with_hooks(
@@ -1531,6 +1686,7 @@ mod pin_regression_tests {
             || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
             || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
         ).expect("upload settle must survive aggressive GC");
+        upload.write_at(&mut late, 0, &[0; 1024]).expect("a write after the settle lands nowhere");
 
         let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
         assert_eq!(objects.read(actor, &digest).unwrap().as_deref(), Some(payload.as_slice()));

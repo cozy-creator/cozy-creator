@@ -101,7 +101,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::ple_gate_value" => (OpTag::PleGateValue, DENSE),
         "cuda_backend::gated_stream_sum" => (OpTag::GatedStreamSum, BF16_F32),
         "cuda_backend::gated_stream_add" => (OpTag::GatedStreamAdd, BF16_F32),
-        "cuda_backend::qsa_index_mask" => (OpTag::QsaIndexMask, DENSE),
+        "cuda_backend::qsa_index_blocks" => (OpTag::QsaIndexBlocks, DENSE),
         "cuda_backend::masked_sdpa_dense"
         | "cuda_backend::masked_sdpa_causal"
         | "cuda_backend::masked_sdpa_block" => (OpTag::MaskedAttention, DENSE),
@@ -2369,7 +2369,7 @@ fn check_operands(
             has_new_kv,
             has_kv_len,
             has_scatter_pos,
-            has_mask_bias,
+            select_block_size,
             ..
         } => {
             ensure(sliding_window.is_none(), || {
@@ -2383,10 +2383,11 @@ fn check_operands(
                     return Err("kv_attention requires prefix KV or new KV".to_owned());
                 }
             };
+            let has_select = *select_block_size > 0;
             let expected_ins = base_ins
                 + usize::from(*has_kv_len)
                 + usize::from(*has_scatter_pos)
-                + usize::from(*has_mask_bias);
+                + usize::from(has_select);
             arity(ins, outs, expected_ins, 1)?;
             let [b, seq_q, h, hd] = bshd(ins[0], "q")?;
             same(ins[0], outs[0], "kv_attention output vs q")?;
@@ -2457,20 +2458,23 @@ fn check_operands(
                     || format!("kv_attention scatter_pos must be {seq_q}-element I32"),
                 )?;
             }
-            if *has_mask_bias {
-                let mb = ins[base_ins + usize::from(*has_kv_len) + usize::from(*has_scatter_pos)];
+            if has_select {
+                let sel = ins[base_ins + usize::from(*has_kv_len) + usize::from(*has_scatter_pos)];
                 ensure(
-                    mb.shape.len() == 2
-                        && mb.shape[0] == seq_q
-                        && mb.shape[1] > 0
-                        && matches!(mb.dtype, DType::F32 | DType::Fp16 | DType::Bf16),
+                    sel.shape.len() == 2
+                        && sel.shape[0] == seq_q
+                        && sel.shape[1] >= 3
+                        && sel.dtype == DType::I32,
                     || {
                         format!(
-                            "kv_attention mask_bias must be 2D [{seq_q}, stride] float, got {:?} {}",
-                            mb.shape, mb.dtype
+                            "kv_attention select blocks must be 2D [{seq_q}, top_k_blocks + 2] I32, got {:?} {}",
+                            sel.shape, sel.dtype
                         )
                     },
                 )?;
+                ensure(matches!(*head_dim, 64 | 128 | 256), || {
+                    format!("CUDA sparse kv_attention requires head_dim in {{64, 128, 256}}, got {head_dim}")
+                })?;
             }
             ensure(has_workspace, || {
                 "kv_attention requires a prepared workspace".to_owned()
@@ -2529,11 +2533,10 @@ fn check_operands(
             if *has_state_snap {
                 let snap = ins[valid_idx + 1];
                 ensure(
-                    snap.dtype == DType::F32 && snap.shape == [s + 1, hv, d, d],
+                    snap.dtype == DType::F32 && snap.shape == [s, hv, d, d],
                     || {
                         format!(
-                            "delta_net state_snap must be F32 [{}, {hv}, {d}, {d}], got {:?} {}",
-                            s + 1,
+                            "delta_net state_snap must be F32 [{s}, {hv}, {d}, {d}], got {:?} {}",
                             snap.shape,
                             snap.dtype
                         )
@@ -2625,7 +2628,7 @@ fn check_operands(
             )?;
             shaped(ins[2], Some(&[t, s]), ins[0].dtype, "gated_stream_add gate")
         }
-        OpKind::QsaIndexMask {
+        OpKind::QsaIndexBlocks {
             n_idx_heads,
             idx_dim,
             kpool,
@@ -2646,39 +2649,40 @@ fn check_operands(
             let iq = ins[0];
             let seq_q = if iq.shape.len() == 4 && iq.shape[0] == 1 {
                 ensure(iq.shape[2] == *n_idx_heads && iq.shape[3] == *idx_dim, || {
-                    format!("qsa_index_mask idx_q {:?} mismatch", iq.shape)
+                    format!("qsa_index_blocks idx_q {:?} mismatch", iq.shape)
                 })?;
                 iq.shape[1]
             } else if iq.shape.len() == 3 {
                 ensure(iq.shape[1] == *n_idx_heads && iq.shape[2] == *idx_dim, || {
-                    format!("qsa_index_mask idx_q {:?} mismatch", iq.shape)
+                    format!("qsa_index_blocks idx_q {:?} mismatch", iq.shape)
                 })?;
                 iq.shape[0]
             } else {
-                return Err(format!("qsa_index_mask idx_q must be 3D or 4D, got {:?}", iq.shape));
+                return Err(format!("qsa_index_blocks idx_q must be 3D or 4D, got {:?}", iq.shape));
             };
             ensure(
                 seq_q > 0 && *n_idx_heads > 0 && *idx_dim > 0 && *kpool > 0 && *top_k_blocks > 0,
-                || "qsa_index_mask dimensions must be > 0".to_owned(),
+                || "qsa_index_blocks dimensions must be > 0".to_owned(),
             )?;
             let ik = ins[1];
             ensure(
                 ik.shape == [seq_q, *idx_dim] && ik.dtype == iq.dtype,
-                || format!("qsa_index_mask idx_k_raw {:?} mismatch", ik.shape),
+                || format!("qsa_index_blocks idx_k_raw {:?} mismatch", ik.shape),
             )?;
             let pos = ins[2];
             ensure(
                 pos.dtype == DType::I32
                     && (pos.shape == [seq_q] || pos.shape == [4, seq_q]),
-                || format!("qsa_index_mask pos_ids {:?} invalid", pos.shape),
+                || format!("qsa_index_blocks pos_ids {:?} invalid", pos.shape),
             )?;
+            let expected_out_shape = [seq_q, *top_k_blocks + 2];
             if *has_cache {
                 ensure(
                     ins[3].dtype == DType::I64
                         && ins[3].numel().ok() == Some(1)
                         && ins[4].dtype == DType::I64
                         && ins[4].numel().ok() == Some(1),
-                    || "qsa_index_mask prefix_len/valid_q_len must be scalar I64".to_owned(),
+                    || "qsa_index_blocks prefix_len/valid_q_len must be scalar I64".to_owned(),
                 )?;
                 let kc = ins[5];
                 let pk = ins[6];
@@ -2693,7 +2697,7 @@ fn check_operands(
                         && pk.shape[0] == kc.shape[0] / *kpool,
                     || {
                         format!(
-                            "qsa_index_mask caches invalid: key_cache={:?} pooled={:?}",
+                            "qsa_index_blocks caches invalid: key_cache={:?} pooled={:?}",
                             kc.shape, pk.shape
                         )
                     },
@@ -2702,32 +2706,40 @@ fn check_operands(
                     let sp = ins[7];
                     ensure(
                         sp.dtype == DType::I32 && sp.numel().ok() == Some(seq_q),
-                        || format!("qsa_index_mask scatter_pos must be {seq_q}-element I32"),
+                        || format!("qsa_index_blocks scatter_pos must be {seq_q}-element I32"),
                     )?;
                 }
                 ensure(
-                    outs[0].shape == [seq_q, kc.shape[0]]
-                        && matches!(outs[0].dtype, DType::F32 | DType::Fp16 | DType::Bf16),
-                    || format!("qsa_index_mask mask output {:?} invalid", outs[0].shape),
+                    outs[0].shape == expected_out_shape && outs[0].dtype == DType::I32,
+                    || {
+                        format!(
+                            "qsa_index_blocks output {:?} {} invalid (expected {:?} I32)",
+                            outs[0].shape, outs[0].dtype, expected_out_shape
+                        )
+                    },
                 )?;
                 if !*in_place_cache {
-                    same(kc, outs[1], "qsa_index_mask key_cache_out")?;
-                    same(pk, outs[2], "qsa_index_mask pooled_keys_out")?;
+                    same(kc, outs[1], "qsa_index_blocks key_cache_out")?;
+                    same(pk, outs[2], "qsa_index_blocks pooled_keys_out")?;
                 }
             } else {
                 ensure(
                     ins[3].dtype == DType::I64 && ins[3].numel().ok() == Some(1),
-                    || "qsa_index_mask valid_q_len must be scalar I64".to_owned(),
+                    || "qsa_index_blocks valid_q_len must be scalar I64".to_owned(),
                 )?;
                 ensure(
-                    outs[0].shape == [seq_q, seq_q]
-                        && matches!(outs[0].dtype, DType::F32 | DType::Fp16 | DType::Bf16),
-                    || format!("qsa_index_mask stateless mask {:?} invalid", outs[0].shape),
+                    outs[0].shape == expected_out_shape && outs[0].dtype == DType::I32,
+                    || {
+                        format!(
+                            "qsa_index_blocks stateless output {:?} {} invalid (expected {:?} I32)",
+                            outs[0].shape, outs[0].dtype, expected_out_shape
+                        )
+                    },
                 )?;
             }
             check_weight_any_dense(k_norm_weight, *idx_dim)?;
             ensure(has_workspace, || {
-                "qsa_index_mask requires prepared workspace".to_owned()
+                "qsa_index_blocks requires prepared workspace".to_owned()
             })
         }
         // Slice and concat bounds are refused at record time by `Net`; markers and transfers

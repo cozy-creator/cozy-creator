@@ -69,9 +69,7 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
         sku: sku.clone(),
         gpus: Some(gpus),
         quote,
-        why: None,
-        alternatives: vec![],
-        warnings: vec![],
+        note: None,
     };
     if !agree(ctx, &quoted)? {
         output::say(ctx, "nothing was rented");
@@ -216,40 +214,14 @@ fn price(sku: &str, gpus: u32, q: &Quote) -> String {
     format!("{gpus}× {} at {}/h{at}", sku.to_ascii_uppercase(), usd(q.usd_micros_per_hour))
 }
 
-/// A quote as `price` says it, then why the Hub placed it there and the machines it would rent
-/// instead, each against the pick: its time and its price an hour.
-fn placed(q: &RunQuote) -> String {
-    let mut said = price(&q.sku, q.gpus.unwrap_or(1), &q.quote);
-    if let Some(why) = &q.why {
-        said += &format!("\n  {why}");
-    }
-    for a in &q.alternatives {
-        let label = match a.label.is_empty() {
-            true => String::new(),
-            false => format!(" ({})", a.label),
-        };
-        said += &format!(
-            "\n  or {}× {}{label}: {:.2}× the time, {}/h",
-            a.gpus,
-            a.sku.to_ascii_uppercase(),
-            a.time,
-            usd(a.usd_micros_per_hour),
-        );
-    }
-    if !q.alternatives.is_empty() {
-        said += "\n  rent another with --on new:<sku> [--gpus N]";
-    }
-    said
-}
-
-/// The renter's yes to `quoted` (said as `placed`: its first line the offer, the rest why):
+/// The renter's yes to `quoted` (said as `price`, then what is still open):
 /// `--yes`, else a person's on a terminal (a no is `false`). With neither nothing is rented, and
 /// the refusal carries the offer, in text and JSON. `--json` first prints the quote as one line,
 /// for tools to check: the machine, our price an hour, and the disk the Hub sized for it. Once the
 /// Hub accepts the order, `cozy machine rent` prints `{"type":"rental.accepted", rental_id, name}`
 /// at once, and the machine's document when it is ready.
 pub(crate) fn agree(ctx: &Context, quoted: &RunQuote) -> Result<bool, Error> {
-    quoted.quote.warnings.iter().chain(&quoted.warnings).for_each(|warning| output::warn(warning));
+    quoted.quote.warnings.iter().for_each(|warning| output::warn(warning));
     if ctx.json {
         output::ndjson(&serde_json::json!({
             "type": "rental.quote",
@@ -260,17 +232,15 @@ pub(crate) fn agree(ctx: &Context, quoted: &RunQuote) -> Result<bool, Error> {
                 "container_disk_gb": quoted.quote.disk_gb,
                 "provider": quoted.quote.provider,
                 "datacenter": quoted.quote.datacenter,
-                "why": quoted.why,
-                "alternatives": quoted.alternatives,
+                "note": quoted.note,
             }
         }));
     }
-    let said = placed(quoted);
-    let (offer, why) = said.split_once('\n').unwrap_or((&said, ""));
+    let offer = price(&quoted.sku, quoted.gpus.unwrap_or(1), &quoted.quote);
     if ctx.yes {
         output::say(ctx, &format!("Renting {offer}"));
-        if !why.is_empty() {
-            output::say(ctx, why);
+        if let Some(note) = &quoted.note {
+            output::say(ctx, note);
         }
         return Ok(true);
     }
@@ -278,8 +248,8 @@ pub(crate) fn agree(ctx: &Context, quoted: &RunQuote) -> Result<bool, Error> {
         return Err(Error::new(Kind::Usage, "quote_unagreed", format!("Rental not confirmed: {offer}. Nothing was rented"))
             .remedy("Run the same command with --yes to accept this price"));
     }
-    if !why.is_empty() {
-        anstream::eprintln!("{why}");
+    if let Some(note) = &quoted.note {
+        anstream::eprintln!("{note}");
     }
     anstream::eprint!("Rent {offer}? [Y/n] ");
     let _ = std::io::stderr().flush();

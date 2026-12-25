@@ -28,9 +28,17 @@ pub(super) const FORMAT: i64 = 1;
 pub(super) struct Document {
     pub(super) doc: AutoCommit,
     projection: Arc<Projection>,
-    conflicts: Arc<OnceLock<Vec<String>>>,
+    beside: Arc<OnceLock<Vec<Beside>>>,
     /// Where it stands: what a typed edit was made on (`typed`).
     heads: Arc<Vec<ChangeHash>>,
+}
+
+/// A single value that a merge took, and what the others were: where, what stands, and those that say something else.
+#[derive(Clone, Debug)]
+struct Beside {
+    path: String,
+    stands: String,
+    others: BTreeSet<String>,
 }
 
 /// One splice of a box's words, in Unicode code points: `delete` of them at `at`, then `insert`.
@@ -109,7 +117,7 @@ fn actor(_at: &Path) -> ActorId {
 
 /// Materialize native winners and inspect conflicts in the same sequential walk. Only
 /// conflicting properties need get_all; their alternative objects are still all inspected.
-fn materialize(doc: &AutoCommit, object: &ObjId, value: AmValue<'_>, path: &str, mut found: Option<&mut Vec<String>>) -> Result<Value, Error> {
+fn materialize(doc: &AutoCommit, object: &ObjId, value: AmValue<'_>, path: &str, mut found: Option<&mut Vec<Beside>>) -> Result<Value, Error> {
     match value {
         AmValue::Object(ObjType::Map | ObjType::Table) => {
             read_map(doc, object, path, found, |_, child, value, at, nested| {
@@ -135,8 +143,8 @@ fn read_map<T, M: FromIterator<(String, T)>>(
     doc: &AutoCommit,
     object: &ObjId,
     path: &str,
-    mut found: Option<&mut Vec<String>>,
-    mut read: impl FnMut(&str, &ObjId, AmValue<'_>, &str, Option<&mut Vec<String>>) -> Result<T, Error>,
+    mut found: Option<&mut Vec<Beside>>,
+    mut read: impl FnMut(&str, &ObjId, AmValue<'_>, &str, Option<&mut Vec<Beside>>) -> Result<T, Error>,
 ) -> Result<M, Error> {
     doc.map_range(object, ..).map(|item| {
         let child = (item.conflict || matches!(item.value, ValueRef::Object(_))).then(|| item.id());
@@ -151,7 +159,7 @@ fn read_map<T, M: FromIterator<(String, T)>>(
     }).collect()
 }
 
-fn project(doc: &AutoCommit, found: &mut Vec<String>) -> Result<Projection, Error> {
+fn project(doc: &AutoCommit, found: &mut Vec<Beside>) -> Result<Projection, Error> {
     read_map(doc, &ROOT, "", Some(found), |key, object, value, path, found| {
         if record_namespace(key) && matches!(value, AmValue::Object(ObjType::Map | ObjType::Table)) {
             let rows = read_map(doc, object, path, found, |_, child, value, at, nested| {
@@ -168,7 +176,7 @@ fn beneath(path: &str, label: &str) -> String {
     if path.is_empty() { label.to_owned() } else { format!("{path}/{label}") }
 }
 
-fn conflicts_under(doc: &AutoCommit, object: &ObjId, path: &str, found: &mut Vec<String>) {
+fn conflicts_under(doc: &AutoCommit, object: &ObjId, path: &str, found: &mut Vec<Beside>) {
     match doc.object_type(object) {
         Ok(ObjType::Map | ObjType::Table) => {
             for item in doc.map_range(object, ..) {
@@ -190,20 +198,24 @@ fn conflicts_under(doc: &AutoCommit, object: &ObjId, path: &str, found: &mut Vec
     }
 }
 
-fn conflict_at(doc: &AutoCommit, object: &ObjId, property: Prop, path: &str, child: Option<&ObjId>, conflict: bool, found: &mut Vec<String>) {
+fn conflict_at(doc: &AutoCommit, object: &ObjId, property: Prop, path: &str, child: Option<&ObjId>, conflict: bool, found: &mut Vec<Beside>) {
     let label = match &property { Prop::Map(key) => key.clone(), Prop::Seq(index) => index.to_string() };
     let at = beneath(path, &label);
     if !conflict {
         if let Some(child) = child { conflicts_under(doc, child, &at, found); }
         return;
     }
-    let Ok(values) = doc.get_all(object, property) else { return };
-    if values.len() > 1 {
-        let alternatives = values.iter().map(|(value, operation)| {
-            let value = value.as_str().map(str::to_owned).unwrap_or_else(|| format!("{value:?}"));
-            format!("{operation}: {value}")
-        }).collect::<Vec<_>>().join(" | ");
-        found.push(format!("Concurrent project values at {at}: {alternatives}. The alternatives are retained for explicit resolution."));
+    let (Ok(values), Ok(Some(stands))) = (doc.get_all(object, property.clone()), doc.get(object, property)) else { return };
+    let said = |(value, child): &(AmValue<'_>, ObjId)| match materialize(doc, child, value.clone(), "", None) {
+        Ok(Value::String(words)) => words,
+        Ok(value) => value.to_string(),
+        Err(error) => error.message.clone(),
+    };
+    // A change puts the others of a single value aside. Those of a text, a list or a map stay whatever becomes of it, so they'd be told of for good.
+    if matches!(stands.0, AmValue::Scalar(_)) {
+        let stands = said(&stands);
+        let others = values.iter().map(said).filter(|other| *other != stands).collect();
+        found.push(Beside { path: at.clone(), stands, others });
     }
     for (value, child) in values {
         if matches!(value, AmValue::Object(_)) { conflicts_under(doc, &child, &at, found); }
@@ -252,7 +264,7 @@ impl Document {
         Ok(Self {
             doc,
             projection: Arc::new(projection),
-            conflicts: Arc::new(OnceLock::from(found)),
+            beside: Arc::new(OnceLock::from(found)),
             heads,
         })
     }
@@ -261,7 +273,7 @@ impl Document {
         Self {
             doc: AutoCommit::new().with_actor(actor(at)),
             projection: Arc::default(),
-            conflicts: Arc::new(OnceLock::new()),
+            beside: Arc::new(OnceLock::new()),
             heads: Arc::default(),
         }
     }
@@ -280,7 +292,7 @@ impl Document {
         Ok(Self {
             doc,
             projection: Arc::new(projection),
-            conflicts: Arc::new(OnceLock::from(found)),
+            beside: Arc::new(OnceLock::from(found)),
             heads,
         })
     }
@@ -308,7 +320,7 @@ impl Document {
         }
         self.heads = Arc::new(after_heads);
         self.projection = Arc::new(projection);
-        self.conflicts = Arc::new(OnceLock::from(found));
+        self.beside = Arc::new(OnceLock::from(found));
         Ok(true)
     }
 
@@ -458,6 +470,7 @@ impl Document {
                     }
                     row_map.insert("deleted_ms".into(), json!(asset.deleted_ms));
                     row_map.insert("held".into(), json!(asset.held));
+                    put_media(&mut row_map, asset);
                     if key.contains(TOMBSTONE) && asset.deleted_ms.is_none() {
                         row_map.insert("tombstone".into(), Value::Bool(true));
                     } else {
@@ -639,18 +652,18 @@ impl Document {
     }
 
     fn update_projection(&mut self, projection: Projection) -> Result<(), Error> {
-        let known_empty = self.conflicts.get().is_some_and(Vec::is_empty);
+        let known_empty = self.beside.get().is_some_and(Vec::is_empty);
         reconcile_projection(&mut self.doc, &self.projection, &projection)?;
         self.doc.commit();
         self.heads = Arc::new(self.doc.get_heads());
         self.projection = Arc::new(projection);
         // A local observing mutation cannot introduce concurrency. Imported snapshots seed
         // this cache during materialization; existing alternatives invalidate it on mutation.
-        let conflicts = OnceLock::new();
+        let beside = OnceLock::new();
         if known_empty {
-            let _ = conflicts.set(Vec::new());
+            let _ = beside.set(Vec::new());
         }
-        self.conflicts = Arc::new(conflicts);
+        self.beside = Arc::new(beside);
         Ok(())
     }
 
@@ -710,15 +723,30 @@ impl Document {
         found.and_then(Value::as_str).unwrap_or_default().to_owned()
     }
 
-    /// Explicit conflict metadata, rather than silently presenting AutoSerde's selected winner.
+    /// What a person is told of the values a merge didn't take, once each: which one stands, and what the others were.
     pub(super) fn conflicts(&self) -> Vec<String> {
-        self.conflicts
-            .get_or_init(|| {
-                let mut found = Vec::new();
-                conflicts_under(&self.doc, &ROOT, "", &mut found);
-                found
-            })
-            .clone()
+        let beside = self.beside.get_or_init(|| {
+            let mut found = Vec::new();
+            conflicts_under(&self.doc, &ROOT, "", &mut found);
+            found
+        });
+        let mut told = BTreeSet::new();
+        beside.iter().filter_map(|held| self.told(held)).filter(|said| told.insert(said.clone())).collect()
+    }
+
+    /// Only what a person set, and can set again: a box's field or name, or the project's. Not of a box that is gone.
+    fn told(&self, Beside { path, stands, others }: &Beside) -> Option<String> {
+        if others.is_empty() {
+            return None;
+        }
+        let was = others.iter().map(String::as_str).collect::<Vec<_>>().join(" and ");
+        let name = |id: &str| root_records(&self.projection, "boxes")?.get(id).filter(|held| present(held)).map(|held| text(held, "name"));
+        match path.split('/').collect::<Vec<_>>()[..] {
+            ["boxes", id, "name"] => Some(format!("More than one computer renamed {} before they synced. Another called it {was}.", name(id)?)),
+            ["boxes", id, "fields", field] => Some(format!("More than one computer set `{field}` of {} before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.", name(id)?)),
+            ["head", key] => Some(format!("More than one computer set this project's `{key}` before they synced. It's {stands} now, and was {was} on another. This goes once it's changed.")),
+            _ => None,
+        }
     }
 
     pub(super) fn identity(&self) -> Option<(String, String)> {
@@ -955,16 +983,18 @@ fn text(value: &Value, key: &str) -> String {
 fn present(value: &Value) -> bool {
     value.get("present").and_then(Value::as_bool).unwrap_or(true)
 }
+/// `values` as `order` lists them, the rest after. A merge can list a key twice: each side added it.
 fn ordered<'a>(order: Option<&Value>, values: Option<&'a Map<String, Value>>) -> Vec<(&'a String, &'a Value)> {
     let Some(values) = values else { return Vec::new() };
+    let mut listed = BTreeSet::new();
     let mut rows: Vec<_> = order
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .filter_map(|key| values.get_key_value(key))
+        .filter(|(key, _)| listed.insert(key.as_str()))
         .collect();
-    let listed: BTreeSet<_> = rows.iter().map(|(key, _)| key.as_str()).collect();
     rows.extend(values.iter().filter(|(key, _)| !listed.contains(key.as_str())));
     rows
 }
@@ -1599,6 +1629,7 @@ pub(super) fn has_canonical_content(asset: &Asset) -> bool {
         || !asset.discarded.is_empty()
         || asset.deleted_ms.is_some()
         || asset.held.is_some()
+        || !asset.held_media.is_empty()
 }
 
 /// Canonical fingerprint of one version excluding host-local `run` and delta-compression layout.
@@ -1650,6 +1681,7 @@ fn canonical_asset_sig(key: &str, asset: &Asset) -> Value {
         "tombstone": key.contains(TOMBSTONE) || asset.deleted_ms.is_some(),
         "deleted_ms": asset.deleted_ms,
         "held": asset.held,
+        "held_media": asset.held_media,
         "versions": versions,
     })
 }
@@ -1837,11 +1869,21 @@ fn asset_doc_value(
     map.insert("kind".into(), Value::String(asset.kind.clone()));
     map.insert("deleted_ms".into(), json!(asset.deleted_ms));
     map.insert("held".into(), json!(asset.held));
+    put_media(&mut map, asset);
     if key.contains(TOMBSTONE) && asset.deleted_ms.is_none() {
         map.insert("tombstone".into(), Value::Bool(true));
     }
     map.insert("versions".into(), Value::Object(versions));
     Value::Object(map)
+}
+
+// Keep legacy rows unchanged unless a deleted node pins several project files.
+fn put_media(map: &mut Map<String, Value>, asset: &Asset) {
+    if asset.held_media.is_empty() {
+        map.remove("held_media");
+    } else {
+        map.insert("held_media".into(), json!(asset.held_media));
+    }
 }
 
 fn retire_asset_records<'a>(records: &mut Records, live: impl Iterator<Item = &'a str>) {
@@ -1853,6 +1895,7 @@ fn retire_asset_records<'a>(records: &mut Records, live: impl Iterator<Item = &'
         let needs_retire = present(row)
             || !row["deleted_ms"].is_null()
             || !row["held"].is_null()
+            || !row["held_media"].is_null()
             || object(row, "versions").is_some_and(|versions| {
                 versions.values().any(|v| !v["purged"].as_bool().unwrap_or(false))
             });
@@ -1863,6 +1906,7 @@ fn retire_asset_records<'a>(records: &mut Records, live: impl Iterator<Item = &'
         row_mut["present"] = Value::Bool(false);
         row_mut["deleted_ms"] = Value::Null;
         row_mut["held"] = Value::Null;
+        row_mut.as_object_mut().expect("asset map").remove("held_media");
         if let Some(versions) = row_mut.get_mut("versions").and_then(Value::as_object_mut) {
             for v in versions.values_mut() {
                 if let Some(obj) = v.as_object_mut() {
@@ -1999,6 +2043,7 @@ struct RawAssetDoc {
     kind: String,
     deleted_ms: Option<i64>,
     held: Option<String>,
+    held_media: BTreeSet<String>,
     tombstone: bool,
     versions: BTreeMap<String, RawVersionDoc>,
 }
@@ -2106,6 +2151,12 @@ fn read_raw_assets_from_doc(doc: &AutoCommit) -> Result<BTreeMap<String, RawAsse
             .iter()
             .rev()
             .find_map(|v| v.get("held").and_then(Value::as_str).map(str::to_owned));
+        let held_media = materialized_assets.iter()
+            .filter_map(|v| v.get("held_media")?.as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|digest| super::folder::valid_sha256(digest))
+            .map(str::to_owned).collect();
         let tombstone = materialized_assets
             .iter()
             .any(|v| v.get("tombstone").and_then(Value::as_bool).unwrap_or(false));
@@ -2206,6 +2257,7 @@ fn read_raw_assets_from_doc(doc: &AutoCommit) -> Result<BTreeMap<String, RawAsse
                 kind,
                 deleted_ms,
                 held,
+                held_media,
                 tombstone,
                 versions,
             },
@@ -2228,6 +2280,9 @@ fn merged_asset_records_from_doc(doc: &AutoCommit) -> Result<Records, Error> {
         map.insert("kind".into(), Value::String(asset.kind));
         map.insert("deleted_ms".into(), json!(asset.deleted_ms));
         map.insert("held".into(), json!(asset.held));
+        if !asset.held_media.is_empty() {
+            map.insert("held_media".into(), json!(asset.held_media));
+        }
         if asset.tombstone && asset.deleted_ms.is_none() {
             map.insert("tombstone".into(), Value::Bool(true));
         }
@@ -2361,6 +2416,7 @@ fn project_assets_from_doc(
             failed: local.and_then(|l| l.failed.clone()),
             deleted_ms: raw.deleted_ms,
             held: raw.held,
+            held_media: raw.held_media,
         };
 
         if asset.deleted_ms.is_some() || raw.tombstone {

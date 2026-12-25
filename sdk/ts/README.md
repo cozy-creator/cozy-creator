@@ -50,7 +50,7 @@ const verdict = await cozy.askJson<{ passed: boolean; score: number }>({
 
 if (verdict.passed) {
   await using finalImg = (
-    await cozy.models.upscale_models.upscale_image({
+    await cozy.models.seedvr2.upscale_image({
       image: draft,
       resolution: "2160p",
     })
@@ -59,15 +59,14 @@ if (verdict.passed) {
 }
 ```
 
-## Detached Sandboxed `.wasm` Workflows (`/v1/workflows`)
+## Running Sandboxed `.wasm` Packages (`cozy:package@0.3.0` on `/v1/runs`)
 
 ```ts
-const launched = await cozy.workflows.launch({
+await using pkgRun = await cozy.runWasm({
   wasm: "./target/wasm32-wasip2/release/hero_shot_workflow.wasm",
-  params: { concept: "Editorial studio portrait" },
+  input: { prompt: "Editorial studio portrait" },
 });
-const finalState = await cozy.workflows.watch(launched.id);
-const bytes = await cozy.workflows.downloadOutput(finalState.id, "hero_shot");
+const bytes = await pkgRun.download("hero_shot", "hero_shot.png");
 ```
 
 ## Verification

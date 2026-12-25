@@ -18,13 +18,14 @@ import {
 } from "./CanvasStore"
 import { NOT_YET, QUIET_RENDER } from "./state"
 import { clampCardBox, clampWorldPoint } from "./board/Camera"
-import { startingFields, TEXT_TOOL } from "./controls"
+import { initialCharacter } from "./character/model"
+import { CHARACTER_TOOL, startingFields, TEXT_TOOL } from "./controls"
 import { type CopiedBox, copyOf } from "./copy"
 import { tile } from "./homes"
 import { asName, nameKey, stemName } from "./names"
 import { pictureSize } from "./pictureSize"
 import { heightFor, underOf, valuesOf } from "./shown"
-import { mentionsMoved } from "./text"
+import { indefiniteArticle, mentionsMoved } from "./text"
 
 const GAP = 32
 /** How long a drop waits for its pictures to decode before it's placed anyway, each then drawn as it's ready. */
@@ -155,6 +156,9 @@ export class Placer {
   addTool(tool: Tool, point: { x: number; y: number }, fields?: Record<string, unknown>): string {
     const bounded = clampCardBox({ x: Math.round(point.x - CARD_WIDTH / 2), y: Math.round(point.y - 16), w: CARD_WIDTH })
     const at = { x: bounded.x, y: bounded.y }
+    if (tool.id === CHARACTER_TOOL.id) {
+      return this.box("Character", { kind: "image", fields: { node_kind: "image", asset_type: "character", character: initialCharacter() } }, at, "Couldn’t place Character")
+    }
     const text = tool.id === TEXT_TOOL.id
     const timeline = tool.fields.some((field) => field.type === "timeline") ? { fps: 24, tracks: [{ clips: [] }] } : undefined
     const initial = startingFields(tool)
@@ -259,7 +263,7 @@ export class Placer {
     const signal = this.store.signal
     for (const file of files) {
       if (kind && file.type && file.type.split("/")[0] !== kind) {
-        say(`${name} is ${an(kind)} ${kind} box, so it can't take ${file.name}`, undefined, { project: this.store.projectId ?? undefined })
+        say(`${name} is ${indefiniteArticle(kind)} ${kind} box, so it can't take ${file.name}`, undefined, { project: this.store.projectId ?? undefined })
         continue
       }
       const held = inLine(async () => {
@@ -429,9 +433,4 @@ export class Placer {
     )
     return this.made
   }
-}
-
-/** `a` or `an`, as `kind` is said. */
-function an(kind: string): string {
-  return /^[aeiou]/i.test(kind) ? "an" : "a"
 }

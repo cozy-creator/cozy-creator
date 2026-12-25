@@ -1,13 +1,14 @@
+import { characterOf, resolveLook } from "./character/model"
 import type { Tool } from "../api/calcifer"
 import { lookupTool } from "./autoRoute"
 import { isRenderAsked, placingOf, type CanvasStore, type NodeRecord } from "./CanvasStore"
-import { fieldsOf, mainText } from "./controls"
+import { fieldsOf, mainText, shapeNear } from "./controls"
 import { type CropRect, framePixelAspect } from "./cropMath"
 import { nameKey } from "./names"
-import { angleOf, degrees, FPS, framesIn, isEditMention, mentionRoleOf, rangeOf, stripRolePrefix, timecode } from "./ranges"
-import { shapeNear } from "./controls"
+import { PLATFORM_FIELDS } from "./platformFields"
+import { angleOf, degrees, FPS, framesIn, isEditMention, mentionRoleOf, rangeOf, stripRolePrefix, timecode, type VideoFrameSource } from "./ranges"
 import { SELF } from "./versions"
-import { mentionsIn, slotDisplayLabel, textsIn } from "./text"
+import { isEditPlate, mentionsIn, slotDisplayLabel, textsIn } from "./text"
 
 export type ReferenceMediaKind = "image" | "video" | "audio" | "text" | "file"
 export type ReferenceRole = "edit" | "reference" | "slot"
@@ -46,21 +47,16 @@ export interface TakeReferencesOverride {
   includeEditTargets?: boolean
 }
 
-const NON_REFERENCE_TAKE_KEYS = new Set([
+const NON_REFERENCE_TAKE_KEYS = new Set<string>([
+  ...PLATFORM_FIELDS,
   "enhanced",
   "models",
   "lora",
   "loras",
   "seed",
   "rewriter",
-  "edit_frame",
-  "description",
   "aspect_ratio",
   "megapixels",
-  "face_identity",
-  "starred",
-  "node_kind",
-  "asset_type",
 ])
 
 const KIND_LABELS: Record<ReferenceMediaKind, string> = {
@@ -81,7 +77,7 @@ function formatReferenceTitle(
   version: number | undefined,
   mention: string,
   fpsFallback: number,
-  durationMs?: number | null,
+  source?: VideoFrameSource | null,
 ): string {
   const base = version !== undefined ? `${targetName}.${version}` : targetName
   const angled = angleOf(mention)
@@ -89,7 +85,7 @@ function formatReferenceTitle(
   const range = rangeOf(mention)
   if (range) {
     const start = timecode(range.from, fpsFallback)
-    const end = timecode(range.to ?? framesIn(durationMs, fpsFallback), fpsFallback)
+    const end = timecode(range.to ?? framesIn(source, fpsFallback), fpsFallback)
     return `${base} · ${start}–${end}`
   }
   return base
@@ -97,7 +93,7 @@ function formatReferenceTitle(
 
 function mentionDedupKey(
   mention: string,
-  said: { name: string; number?: number } | null | undefined,
+  said: { name: string; number?: number; look?: string } | null | undefined,
   slotFieldKeyOverride?: string,
 ): string {
   const parsedRole = mentionRoleOf(mention)
@@ -115,7 +111,7 @@ function mentionDedupKey(
           ? `slot:${slotFieldKeyOverride}`
           : "ref"
   const spanTag = angled ? `a:${angled.from}-${angled.to ?? ""}` : ranged ? `r:${ranged.from}-${ranged.to ?? ""}` : ""
-  return `${roleKey}:${nameKey(targetName)}:${said?.number ?? ""}:${spanTag}`
+  return `${roleKey}:${nameKey(targetName)}:${said?.number ?? said?.look ?? ""}:${spanTag}`
 }
 
 /**
@@ -186,15 +182,18 @@ export function collectFocusReferences(
   const toolFields = isTakeScoped ? fields : store.toolFieldsOf(name)
   const missingSet = isTakeScoped ? new Set<string>() : new Set(asset.missing ?? [])
   const includeEditTargets = Boolean(takeOverride?.includeEditTargets)
+  const plate = toolFields.find(isEditPlate)
   const seen = new Set<string>()
   const editItems: FocusReferenceItem[] = []
   const otherItems: FocusReferenceItem[] = []
 
   for (const { mention, slotField } of rawMentions) {
     const parsedRole = mentionRoleOf(mention)
-    const isEdit = parsedRole.kind === "edit"
-    // In draft mode, reserve the center backdrop exclusively for `<edit:...>` targets.
-    if (isEdit && !includeEditTargets) continue
+    const isPlate = plate && (slotField?.field === plate.field || (parsedRole.kind === "slot" && parsedRole.key === "plate")
+      || (parsedRole.kind === "edit" && store.kindOf(mention, name) === "video"))
+    const isEdit = parsedRole.kind === "edit" || isPlate
+    // Image edits own the center backdrop. A video source stays visible in the references rail.
+    if (isEdit && !isPlate && !includeEditTargets) continue
 
     const said = store.mentionOf(mention, name)
     const explicitMissing = missingSet.has(mention)
@@ -204,7 +203,7 @@ export function collectFocusReferences(
     const targetName = said?.name ?? stripRolePrefix(mention)
     const angled = angleOf(mention)
     const ranged = rangeOf(mention)
-    const dedupKey = mentionDedupKey(mention, said, slotField?.field)
+    const dedupKey = mentionDedupKey(isPlate ? `Edit:${stripRolePrefix(mention)}` : mention, said, slotField?.field)
     if (seen.has(dedupKey)) continue
     seen.add(dedupKey)
 
@@ -245,13 +244,17 @@ export function collectFocusReferences(
 
     const aspect = file?.width && file?.height ? file.width / file.height : targetView?.ui.aspect
     const displayName = formatReferenceTitle(
-      targetName,
+      said?.look ? targetName + "." + said.look : targetName,
       said?.number,
       mention,
       file?.fps ?? FPS,
-      file?.duration_ms,
+      file,
     )
 
+    // A historic run must never borrow the Character’s current portrait for an earlier take.
+    const character = characterOf(targetView?.asset?.fields?.character)
+    const look = character && (said?.look ? resolveLook(character, said.look) : character.looks[0])
+    const take = !isTakeScoped && !isMissing ? look?.takes.find((t) => t.id === look.approved) : undefined
     const item: FocusReferenceItem = {
       key: dedupKey,
       mention,
@@ -263,7 +266,7 @@ export function collectFocusReferences(
       ...(isEdit ? { isEditTarget: true } : {}),
       roleLabel,
       kindLabel: KIND_LABELS[kind],
-      sha256: file && !file.absent ? file.sha256 : undefined,
+      sha256: character ? take?.face : file && !file.absent ? file.sha256 : undefined,
       aspect,
       snippet,
       making,

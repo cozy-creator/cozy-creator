@@ -461,6 +461,7 @@ dependencies = [
  "axum",
  "base64",
  "bytes",
+ "cozy-wasm-host",
  "engine",
  "futures-util",
  "getrandom 0.4.3",
@@ -495,6 +496,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "wat",
  "zip",
 ]
 
@@ -552,6 +554,21 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "character-workflow"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "qwen-image-2",
+ "qwen-lm",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
 ]
 
 [[package]]
@@ -804,8 +821,6 @@ dependencies = [
  "api",
  "base64",
  "clap",
- "face-detailer",
- "face-swap",
  "hex",
  "jiff",
  "platform",
@@ -893,6 +908,7 @@ dependencies = [
  "api",
  "base64",
  "birefnet",
+ "character-workflow",
  "clap",
  "cozy-model-catalog",
  "cozy-plugin-spec",
@@ -901,9 +917,11 @@ dependencies = [
  "flux-3-klein",
  "minimax-h3",
  "platform",
+ "prompt-enhancer",
  "qwen-image-2",
  "qwen-lm",
  "relayvsr",
+ "seedvr2",
  "serde",
  "serde_json",
  "strassen",
@@ -916,7 +934,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "upscale-dat2",
  "varena",
  "wat",
 ]
@@ -946,6 +963,7 @@ name = "cozy-wasm-host"
 version = "0.30.0-dev"
 dependencies = [
  "api",
+ "base64",
  "executor-api",
  "hex",
  "platform",
@@ -1614,34 +1632,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
-]
-
-[[package]]
-name = "face-detailer"
-version = "0.30.0-dev"
-dependencies = [
- "serde",
- "strassen",
- "strassen-media",
- "tensorfs",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "face-swap"
-version = "0.30.0-dev"
-dependencies = [
- "cozy-model-catalog",
- "cozy-plugin-spec",
- "face-detailer",
- "serde",
- "serde_json",
- "strassen",
- "strassen-media",
- "strassen-model",
- "tempfile",
- "tensorfs",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2982,6 +2972,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "prompt-enhancer"
+version = "0.30.0-dev"
+dependencies = [
+ "api",
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tempfile",
+]
+
+[[package]]
 name = "pulley-interpreter"
 version = "51.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3111,6 +3118,7 @@ dependencies = [
  "strassen-model",
  "tempfile",
  "tensorfs",
+ "tensorfs-tools",
  "tracing",
  "varena",
 ]
@@ -3644,6 +3652,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "seedvr2"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "rayon",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tempfile",
+ "tensorfs",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3787,6 +3811,19 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "shot-planner"
+version = "0.30.0-dev"
+dependencies = [
+ "clap",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "strassen-media",
+ "tempfile",
+]
 
 [[package]]
 name = "signal-hook"
@@ -4092,6 +4129,7 @@ dependencies = [
  "cozy-inputs-derive",
  "cozy-plugin-spec",
  "cozytensors",
+ "hashbrown 0.17.1",
  "libloading 0.9.0",
  "platform",
  "serde",
@@ -4161,6 +4199,7 @@ dependencies = [
  "tempfile",
  "tensorfs",
  "thiserror 2.0.21",
+ "tracing",
  "varena",
 ]
 
@@ -4719,21 +4758,6 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
-
-[[package]]
-name = "upscale-dat2"
-version = "0.30.0-dev"
-dependencies = [
- "cozy-model-catalog",
- "cozy-plugin-spec",
- "serde",
- "serde_json",
- "strassen",
- "strassen-media",
- "strassen-model",
- "tempfile",
- "tensorfs",
-]
 
 [[package]]
 name = "url"

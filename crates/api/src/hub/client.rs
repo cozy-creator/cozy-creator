@@ -870,18 +870,6 @@ impl Client {
         self.json(request.json(&json!({}))).await
     }
 
-    /// The machines that hold one run of a package function, the pick first. Nothing is bought.
-    pub async fn place_rental(
-        &self,
-        ask: &RentalPlacementRequest,
-    ) -> Result<RentalPlacement, Error> {
-        self.json(
-            self.at(Method::POST, "/v1/rental-placements", &[])
-                .json(ask),
-        )
-        .await
-    }
-
     /// Prices `request` at the offer a rental of it would buy.
     pub async fn quote_rental(&self, request: &RentalRequest) -> Result<RentalQuote, Error> {
         self.json(

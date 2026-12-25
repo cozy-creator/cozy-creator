@@ -21,7 +21,7 @@ use strassen::prelude::*;
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, PddOutputHeads};
 use crate::ref2va::{ClipRows, Ref2VaPackedPlan};
 pub use crate::video_io::canonical_f32_bits;
-use crate::video_io::{UlyssesRowShardPlan, ulysses_broadcast_f32_slices};
+use crate::video_io::UlyssesRowShardPlan;
 use crate::{
     H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, H3DualSchedule, MinimaxH3Config, MinimaxH3Error,
     MinimaxH3Modulation, Result, build_h3_rope_tables, timestep_sinusoidal_f32,
@@ -755,7 +755,7 @@ pub enum H3PackRun {
 }
 
 /// Generalized per-step spec for [`forward_h3_ref2va_dit_velocities`] supporting arbitrary Ref2VA /
-/// FL2VA / edit-plate / continuation / retake / Ulysses sequence layouts.
+/// FL2VA / edit-plate / continuation / retake / Ulysses / image sequence layouts.
 #[derive(Debug, Clone)]
 pub struct H3Ref2VaStepSpec {
     pub blocks: H3DitBlockSpec,
@@ -764,6 +764,9 @@ pub struct H3Ref2VaStepSpec {
     pub target_audio_len: usize,
     pub update_video: bool,
     pub update_audio: bool,
+    /// Optional static video output projection weight prefix (defaults to `"proj_out"` when `None`,
+    /// e.g. `Some("pdd_proj_out.0")` for `minimax-h3-image` manifest derivation or non-dynamic PDD).
+    pub video_proj_name: Option<String>,
 }
 
 fn concat_hidden_spans<'g>(
@@ -806,7 +809,7 @@ pub fn forward_h3_ref2va_dit_velocities<'g>(
     cfg: &MinimaxH3Config,
     spec: &H3Ref2VaStepSpec,
     video_state_f32: Value<'g>,
-    audio_state_f32: Value<'g>,
+    audio_state_f32: Option<Value<'g>>,
     static_packed: Option<Value<'g>>,
     pad_zeros: Option<Value<'g>>,
     adaln_step: Value<'g>,
@@ -821,6 +824,10 @@ pub fn forward_h3_ref2va_dit_velocities<'g>(
     let v_dim = cfg.video_patch_dim() as usize;
     let a_dim = cfg.audio_in_channels as usize;
 
+    let missing = |msg: &str| AuthorError::InvalidOp {
+        op: "h3_ref2va_step".into(),
+        detail: msg.into(),
+    };
     let tv_h = if spec.target_video_len > 0 {
         let p = linear_auto_cast(ops, "proj_in", video_state_f32, h, BiasMode::Required)?;
         Some(cast_if_needed(ops, p, act_dtype)?)
@@ -828,16 +835,14 @@ pub fn forward_h3_ref2va_dit_velocities<'g>(
         None
     };
     let ta_h = if spec.target_audio_len > 0 {
-        let p = linear_auto_cast(ops, "audio_proj_in", audio_state_f32, h, BiasMode::Required)?;
+        let a_in = audio_state_f32
+            .ok_or_else(|| missing("audio_state_f32 required when target_audio_len > 0"))?;
+        let p = linear_auto_cast(ops, "audio_proj_in", a_in, h, BiasMode::Required)?;
         Some(cast_if_needed(ops, p, act_dtype)?)
     } else {
         None
     };
 
-    let missing = |msg: &str| AuthorError::InvalidOp {
-        op: "h3_ref2va_step".into(),
-        detail: msg.into(),
-    };
     let mut packed_parts = Vec::with_capacity(spec.pack_runs.len());
     let mut cursor = 0usize;
     let mut tv_out_spans: Vec<(usize, usize)> = Vec::new();
@@ -900,7 +905,7 @@ pub fn forward_h3_ref2va_dit_velocities<'g>(
             spec.target_video_len,
             norm_out_step,
             0,
-            "proj_out",
+            spec.video_proj_name.as_deref().unwrap_or("proj_out"),
             v_dim,
             pdd_video_head,
         )?)
@@ -1272,13 +1277,14 @@ fn h3_ref2va_step_predict<'g>(
         target_audio_len: target_a_len,
         update_video,
         update_audio,
+        video_proj_name: None,
     };
     let (v_pred, a_pred) = forward_h3_ref2va_dit_velocities(
         ops,
         cfg,
         &spec,
         xs[0],
-        xs[1],
+        Some(xs[1]),
         st_v,
         pz,
         adaln_step,
@@ -1775,14 +1781,30 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
         if is_sp && phase_idx + 1 < total_phases {
             let v_len = total_v_rows * v_dim;
             let a_len = total_a_rows * a_dim;
-            let rank0_pair = [cur_target_video.as_slice(), cur_target_audio.as_slice()];
-            let mut synced = ulysses_broadcast_f32_slices(
-                req,
-                (rank_cfg.rank == 0).then_some(rank0_pair.as_slice()),
-                &[v_len, a_len],
-            )?;
-            cur_target_audio = synced.pop().expect("audio slice");
-            cur_target_video = synced.pop().expect("video slice");
+            let rank0_tensors = req
+                .distributed()
+                .is_leader()
+                .then(|| -> AuthorResult<Vec<HostTensor>> {
+                    Ok(vec![
+                        HostTensor::from_f32(&cur_target_video, vec![v_len])?,
+                        HostTensor::from_f32(&cur_target_audio, vec![a_len])?,
+                    ])
+                })
+                .transpose()?;
+            let synced = req.distributed().broadcast_tensors(rank0_tensors)?;
+            if req.distributed().is_follower() {
+                if synced.len() != 2 || synced[0].shape() != [v_len] || synced[1].shape() != [a_len] {
+                    return Err(AuthorError::InvalidShape {
+                        op: "denoise_h3_ref2va_phase_sync".into(),
+                        detail: format!(
+                            "unexpected synced target shapes {:?} (expected [{v_len}], [{a_len}])",
+                            synced.iter().map(|t| t.shape()).collect::<Vec<_>>()
+                        ),
+                    });
+                }
+                cur_target_video = synced[0].to_f32()?;
+                cur_target_audio = synced[1].to_f32()?;
+            }
         }
     }
 
@@ -2143,6 +2165,7 @@ pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManif
         target_audio_len: 2,
         update_video: true,
         update_audio: true,
+        video_proj_name: None,
     };
     let step_g = Ops::record_multi(
         &[
@@ -2164,7 +2187,7 @@ pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManif
                 cfg,
                 &spec,
                 xs[0],
-                xs[1],
+                Some(xs[1]),
                 Some(xs[2]),
                 None,
                 xs[3],

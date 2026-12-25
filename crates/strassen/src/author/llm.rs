@@ -23,7 +23,7 @@ use std::future::{Future, IntoFuture};
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -362,7 +362,7 @@ pub type HostTableGatherFn = fn(&HostTableCtx<'_>) -> AuthorResult<Vec<u8>>;
 /// Generic host-resident per-token table lookup specification for [`Toks::host_table`].
 ///
 /// A step's rows are read from host storage together (e.g. via
-/// `WeightResolver::load_weight_rows_f32`, keeping multi-GB tables completely out of GPU VRAM)
+/// `WeightResolver::load_weight_rows`, keeping multi-GB tables completely out of GPU VRAM)
 /// while streaming only `[seq_len, cols]` bytes per step as a `FastGraphInput::Host` input
 /// (preserving warm CUDA-graph decode replay).
 #[derive(Clone)]
@@ -797,10 +797,10 @@ impl<'g> Pos<'g> {
 /// How a kept value follows the tokens: what giving it room, saving it and taking tokens back mean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Keep {
-    /// A row for each token, or for each group of a few, at its place. Taking tokens back only moves
+    /// A row for each group of `tokens`, mostly one, at its place. Taking tokens back only moves
     /// the end: rows past it are written again before they are read. So it's never a ring, which
     /// would write over rows still needed; a sliding window is a mask over all of them.
-    Rows,
+    Rows { axis: usize, tokens: usize },
     /// One value, left by the last token. Taking tokens back puts an earlier one back.
     Latest,
 }
@@ -910,6 +910,17 @@ pub(crate) struct Kept {
     left: Left,
     /// Room for a copy from before the step and after each of its tokens, and the bytes between two.
     copies: Option<(TensorDesc, usize)>,
+}
+
+impl Kept {
+    /// Its shape with room for `cap` tokens.
+    fn with_room(&self, cap: usize) -> TensorDesc {
+        let mut desc = self.desc.clone();
+        if let Keep::Rows { axis, tokens } = self.keep {
+            desc.shape[axis] = (cap / tokens).max(1);
+        }
+        desc
+    }
 }
 
 struct Declared<'g> {
@@ -1035,8 +1046,8 @@ impl<'g> Kv<'g> {
         }
     }
 
-    /// Room for a copy of a value written in place, from before the step and after each token, for
-    /// a step whose tokens may be taken back. `stride` is the bytes between two copies.
+    /// Room for a copy of a value written in place, from before each of the step's tokens, for a
+    /// step whose tokens may be taken back. `stride` is the bytes between two copies.
     fn copies(
         &mut self,
         layer: usize,
@@ -1090,12 +1101,13 @@ impl<'g> Kv<'g> {
         kv: Option<(Value<'g>, Value<'g>)>,
         p: &Attn<'g>,
     ) -> AuthorResult<Value<'g>> {
-        self.attend_with_dense_threshold(ops, layer, cache, q, kv, p, 0)
+        self.attend_with_dense_threshold(ops, layer, cache, q, kv, p, 0, 0)
     }
 
-    /// Attend `q` over cached prefix + optional new `(k, v)` with an optional additive mask bias
-    /// (`p.bias = Some(Bias::Key(mask))`) and dense-causal shortcut threshold `mask_dense_up_to`
-    /// (for Qwen4 QSA, `(top_k_blocks + 1) * kpool - 1`).
+    /// Attend `q` over cached prefix + optional new `(k, v)` with optional compact sparse block
+    /// selection (`p.select = Some(block_indices)` of shape `[seq_q, top_k_blocks + 2]` `I32`,
+    /// block granularity `select_block_size`) and dense-causal shortcut threshold
+    /// `mask_dense_up_to` (for Qwen4 QSA, `(top_k_blocks + 1) * kpool - 1`).
     #[allow(clippy::too_many_arguments)]
     pub fn attend_with_dense_threshold(
         &mut self,
@@ -1105,28 +1117,32 @@ impl<'g> Kv<'g> {
         q: Value<'g>,
         kv: Option<(Value<'g>, Value<'g>)>,
         p: &Attn<'g>,
+        select_block_size: usize,
         mask_dense_up_to: usize,
     ) -> AuthorResult<Value<'g>> {
-        let mask_bias = match p.bias {
-            None => None,
-            Some(crate::author::ops::Bias::Key(v)) => Some(v),
-            Some(crate::author::ops::Bias::Segment(_)) => {
-                return Err(AuthorError::Unsupported {
-                    op: "Kv::attend".into(),
-                    detail: "Bias::Segment is not supported in Kv::attend".into(),
-                });
-            }
-        };
+        if p.bias.is_some() {
+            return Err(AuthorError::Unsupported {
+                op: "Kv::attend".into(),
+                detail: "additive Bias is not supported in Kv::attend; use Attn::select for sparse block attention".into(),
+            });
+        }
         if p.query_rows.is_some() {
             return Err(AuthorError::Unsupported {
                 op: "Kv::attend".into(),
                 detail: "query_rows subsetting not yet supported in Kv::attend".into(),
             });
         }
-        if p.select.is_some() {
-            return Err(AuthorError::Unsupported {
+        let select_blocks = p.select;
+        if select_blocks.is_some() && select_block_size == 0 {
+            return Err(AuthorError::InvalidOp {
                 op: "Kv::attend".into(),
-                detail: "sparse select indices not yet supported in Kv::attend".into(),
+                detail: "Attn::select requires select_block_size > 0".into(),
+            });
+        }
+        if select_blocks.is_none() && select_block_size != 0 {
+            return Err(AuthorError::InvalidOp {
+                op: "Kv::attend".into(),
+                detail: "select_block_size > 0 requires Attn::select = Some(blocks)".into(),
             });
         }
         let mask = match p.causal {
@@ -1182,7 +1198,8 @@ impl<'g> Kv<'g> {
                     mask,
                     p.scale.map(CanonicalF32::new),
                     None,
-                    mask_bias,
+                    select_blocks,
+                    select_block_size,
                     mask_dense_up_to,
                     prec_override,
                 )
@@ -1219,7 +1236,8 @@ impl<'g> Kv<'g> {
                         mask,
                         p.scale.map(CanonicalF32::new),
                         sliding_window,
-                        mask_bias,
+                        select_blocks,
+                        select_block_size,
                         mask_dense_up_to,
                         prec_override,
                     )
@@ -1240,11 +1258,12 @@ impl<'g> Kv<'g> {
                         dtype,
                         Layout::Bshd,
                     );
+                    let keep = Keep::Rows { axis: 1, tokens: 1 };
                     let (k_pre, v_pre) = match (self.last(layer, KEYS), self.last(layer, VALUES)) {
                         (Some(kp), Some(vp)) => (kp, vp),
                         _ => (
-                            self.declare(layer, KEYS, Keep::Rows, rows.clone())?,
-                            self.declare(layer, VALUES, Keep::Rows, rows)?,
+                            self.declare(layer, KEYS, keep, rows.clone())?,
+                            self.declare(layer, VALUES, keep, rows)?,
                         ),
                     };
                     if self.scatter_into_prefix {
@@ -1274,7 +1293,8 @@ impl<'g> Kv<'g> {
                         mask,
                         p.scale.map(CanonicalF32::new),
                         sliding_window,
-                        mask_bias,
+                        select_blocks,
+                        select_block_size,
                         mask_dense_up_to,
                         prec_override,
                     )
@@ -1377,7 +1397,7 @@ impl<'g> Kv<'g> {
             let state_bytes = batch * num_v_heads * head_dim * head_dim * DType::F32.byte_size();
             let state_in = self.declare(layer, "gdn", Keep::Latest, state_desc)?;
             let copies = TensorDesc::contiguous(
-                vec![vd.shape[1] + 1, num_v_heads, head_dim, head_dim],
+                vec![vd.shape[1], num_v_heads, head_dim, head_dim],
                 DType::F32,
             );
             let copies = self.copies(layer, "gdn", copies, state_bytes);
@@ -1416,7 +1436,8 @@ impl<'g> Kv<'g> {
 
     /// Declare a row-indexed stateful buffer (`Keep::Rows`, eligible for `DeviceDirect` in-place
     /// CUDA-graph replay when `step_cursor().scatter_into_prefix` is true and automatic rollback
-    /// on speculative draft rejection).
+    /// on speculative draft rejection). Each `tokens` tokens share a row of its first dimension, so
+    /// `desc` has `step_cursor().kv_cap / tokens` of them.
     ///
     /// Callers using out-of-place kernels (`!step_cursor().scatter_into_prefix`) MUST pass the
     /// returned updated buffer to [`Self::commit_in_place_rows`].
@@ -1424,6 +1445,7 @@ impl<'g> Kv<'g> {
         &mut self,
         layer: usize,
         name: &'static str,
+        tokens: usize,
         desc: TensorDesc,
     ) -> AuthorResult<Value<'g>> {
         if self.stateless {
@@ -1434,13 +1456,17 @@ impl<'g> Kv<'g> {
                 ),
             });
         }
-        if desc.shape.is_empty() || desc.shape.iter().any(|&d| d == 0) {
+        let rows = self.kv_cap.checked_div(tokens).map(|n| n.max(1));
+        if rows.is_none() || desc.shape.first() != rows.as_ref() || desc.shape.contains(&0) {
             return Err(AuthorError::InvalidShape {
                 op: "Kv::declare_in_place_rows".into(),
-                detail: format!("layer {layer} '{name}': invalid shape {:?}", desc.shape),
+                detail: format!(
+                    "layer {layer} '{name}': {:?} hasn't a row for each {tokens} of {} tokens",
+                    desc.shape, self.kv_cap
+                ),
             });
         }
-        self.declare_own(layer, name, Keep::Rows, desc)
+        self.declare_own(layer, name, Keep::Rows { axis: 0, tokens }, desc)
     }
 
     /// Record the out-of-place updated tensor for a buffer declared via
@@ -1458,7 +1484,7 @@ impl<'g> Kv<'g> {
                 detail: format!("layer {layer} has no declared rows buffer named {name:?}"),
             });
         };
-        if d.kept.keep != Keep::Rows {
+        if !matches!(d.kept.keep, Keep::Rows { .. }) {
             return Err(AuthorError::InvalidOp {
                 op: "Kv::commit_in_place_rows".into(),
                 detail: format!("layer {layer} {name:?} was not declared with Keep::Rows"),
@@ -1507,7 +1533,7 @@ impl<'g> Kv<'g> {
             });
         };
         *room = self.kv_cap;
-        let last = self.declare_own(layer, name, Keep::Rows, desc)?;
+        let last = self.declare_own(layer, name, Keep::Rows { axis: 0, tokens: 1 }, desc)?;
         let start = Index::Bound(self.earlier_tokens("Kv::rows")?);
         let all = ops.write_slice(last, &[(0, start)], x)?;
         self.leave(layer, name, Left::Rows(0), x);
@@ -2160,19 +2186,56 @@ impl Default for Penalties {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Grammar {
-    JsonSchema(String),
+    JsonSchema(Schema),
     Lark(String),
     Regex(String),
     Tokens(Vec<u32>),
-    /// The calls [`Chat::tools`] lets the model make, in an answer that may have to fit this schema. `generate` sets it
-    /// itself for a prompt that offers functions.
-    Calls(Option<String>),
+}
+
+impl Grammar {
+    pub fn json_schema(text: impl Into<String>) -> Self {
+        Self::JsonSchema(Schema { text: text.into(), read: OnceLock::new() })
+    }
+}
+
+/// A JSON schema as it was written. The first answer held to it reads it, once for all.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Schema {
+    text: String,
+    #[serde(skip)]
+    read: OnceLock<Result<JsonSchema, Refused>>,
+}
+
+impl Schema {
+    fn read(&self) -> AuthorResult<&JsonSchema> {
+        let op = || "Grammar::JsonSchema".to_owned();
+        self.read.get_or_init(|| JsonSchema::parse(&self.text)).as_ref().map_err(|refused| match refused.clone() {
+            Refused::Unsupported(detail) => AuthorError::Unsupported { op: op(), detail },
+            Refused::Invalid(detail) => AuthorError::InvalidOp { op: op(), detail },
+        })
+    }
+}
+
+impl PartialEq for Schema {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for Schema {}
+
+impl std::hash::Hash for Schema {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+    }
 }
 
 /// Speculative drafting policy (`Off` default on raw [`GenerateOptions`]; `Auto` enables adaptive
-/// `ShiftedOwnKv` MTP speculation when eligible — text-only, `has_mtp_draft=true`, no grammar or
-/// logit filter, ample VRAM headroom, `max_tokens > 2` — with lossless rejection sampling and
-/// adaptive `k` backoff; `Force(k)` forces fixed `k` proposals per round for diagnostics).
+/// `ShiftedOwnKv` MTP speculation when eligible — text-only, `has_mtp_draft=true`, no logit filter
+/// of the host's, ample VRAM headroom, `max_tokens > 2` — with lossless rejection sampling and
+/// adaptive `k` backoff; `Force(k)` forces fixed `k` proposals per round for diagnostics). The head
+/// proposes freely under a [`Grammar`] too: a word that doesn't fit is a wrong one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DraftPolicy {
@@ -2190,6 +2253,9 @@ pub enum Stream {
     Off,
     Parts,
 }
+
+/// The longest answer a language model's functions let anyone ask for.
+pub const MAX_ANSWER_TOKENS: u32 = 32_768;
 
 /// Options passed to `req.generate(&mut session, &prompt, model, &opts)` (`f0fb08ccc` §4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2338,6 +2404,7 @@ pub(crate) struct LmBucketKey {
     copies: bool,
     mrope_4d: bool,
     is_draft: bool,
+    expert_slots: Option<usize>,
 }
 
 /// What an input after the fixed ones binds.
@@ -2356,6 +2423,8 @@ pub(crate) struct RecordedLmGraph {
     /// One for each input after the fixed ones.
     bound: Vec<Bound>,
     host_table_specs: Vec<RecordedHostTableSpec>,
+    /// Whether a run may have less room than it was recorded with.
+    any_room: bool,
     /// Whether the kernels that write kept values in place can.
     in_place: bool,
     has_hidden: bool,
@@ -2389,6 +2458,8 @@ pub struct Session<'r> {
     /// The target's values as they were before its last step and after each of its tokens.
     copies: BTreeMap<StateKey, Tensor<'r>>,
     pub(crate) diagnostic_draft_rounds: VecDeque<Vec<u32>>,
+    /// [`PROMPT_PIECE`].
+    piece: usize,
     pub(crate) recorded_buckets: HashMap<LmBucketKey, Arc<RecordedLmGraph>>,
     pub(crate) rng_branch: u64,
     _brand: Brand<'r>,
@@ -2415,6 +2486,7 @@ impl<'r> Session<'r> {
             state: ModelState::default(),
             copies: BTreeMap::new(),
             diagnostic_draft_rounds: VecDeque::new(),
+            piece: PROMPT_PIECE,
             recorded_buckets: HashMap::new(),
             rng_branch: 0,
             _brand: PhantomData,
@@ -2514,6 +2586,7 @@ impl<'r> Session<'r> {
             state: self.state.clone(),
             copies: BTreeMap::new(),
             diagnostic_draft_rounds: VecDeque::new(),
+            piece: self.piece,
             recorded_buckets: HashMap::new(),
             rng_branch: self.rng_branch,
             _brand: PhantomData,
@@ -3560,19 +3633,6 @@ pub fn render_chat_template(
     out.finish(role, calls)
 }
 
-/// `opts`, held to the calls `prompt` lets the model make.
-fn with_calls(opts: &GenerateOptions, prompt: &Tokens) -> GenerateOptions {
-    let mut opts = opts.clone();
-    if let Some(calls) = &prompt.calls {
-        opts.grammar = match opts.grammar.take() {
-            None if calls.held() => Some(Grammar::Calls(None)),
-            Some(Grammar::JsonSchema(answer)) => Some(Grammar::Calls(Some(answer))),
-            other => other,
-        };
-    }
-    opts
-}
-
 fn media_to_info(media: &Media) -> MediaInfo {
     match media {
         Media::Image(img) => MediaInfo {
@@ -3701,120 +3761,68 @@ fn apply_penalties(logits: &mut [f32], history: &[u32], prompt_len: usize, penal
     }
 }
 
-/// Upfront grammar validation executed BEFORE prefill/GPU work (`cr-445` / Codex P4.1):
-/// refuses unsupported grammar variants (`Regex`, `Lark`) loudly with `AuthorError::Unsupported`
-/// instead of silently ignoring them!
-fn validate_grammar_request(grammar: Option<&Grammar>, vocab_size: usize) -> AuthorResult<()> {
-    let Some(g) = grammar else {
-        return Ok(());
-    };
-    match g {
-        Grammar::Tokens(allowed) => {
-            if allowed.is_empty() {
-                return Err(AuthorError::InvalidOp {
-                    op: "Grammar::Tokens".into(),
-                    detail: "allowed token list cannot be empty".into(),
-                });
+/// What an answer is held to, read before the model runs.
+#[derive(Clone, Copy)]
+enum Rules<'s> {
+    /// Every word of it is one of these tokens.
+    Tokens(&'s [u32]),
+    Schema(&'s JsonSchema),
+    /// The calls the prompt lets the model make, in an answer that may have to fit a schema.
+    Calls(&'s Calls, Option<&'s JsonSchema>),
+}
+
+impl<'s> Rules<'s> {
+    /// `calls`: what the prompt offers. None: the answer is free.
+    fn of(grammar: Option<&'s Grammar>, calls: Option<&'s Calls>, vocab_size: usize) -> AuthorResult<Option<Self>> {
+        let unsupported = |kind: &str| AuthorError::Unsupported {
+            op: format!("Request::generate(Grammar::{kind})"),
+            detail: format!("Grammar::{kind} constrained decoding is not implemented in Strassen LLM; refusing before generation"),
+        };
+        Ok(match grammar {
+            None => calls.filter(|calls| calls.held()).map(|calls| Self::Calls(calls, None)),
+            Some(Grammar::JsonSchema(schema)) => {
+                let schema = schema.read()?;
+                Some(calls.map_or(Self::Schema(schema), |calls| Self::Calls(calls, Some(schema))))
             }
-            if !allowed.iter().any(|&id| (id as usize) < vocab_size) {
+            Some(Grammar::Tokens(allowed)) if allowed.iter().any(|&id| (id as usize) < vocab_size) => Some(Self::Tokens(allowed)),
+            Some(Grammar::Tokens(_)) => {
                 return Err(AuthorError::InvalidOp {
                     op: "Grammar::Tokens".into(),
                     detail: "no allowed token id lies within vocabulary".into(),
                 });
             }
-            Ok(())
-        }
-        Grammar::JsonSchema(schema) | Grammar::Calls(Some(schema)) => read_json_schema(schema).map(drop),
-        Grammar::Calls(None) => Ok(()),
-        Grammar::Regex(_) => Err(AuthorError::Unsupported {
-            op: "Request::generate(Grammar::Regex)".into(),
-            detail: "Grammar::Regex constrained decoding is not implemented in Strassen LLM; refusing before generation".into(),
-        }),
-        Grammar::Lark(_) => Err(AuthorError::Unsupported {
-            op: "Request::generate(Grammar::Lark)".into(),
-            detail: "Grammar::Lark constrained decoding is not implemented in Strassen LLM; refusing before generation".into(),
-        }),
+            Some(Grammar::Regex(_)) => return Err(unsupported("Regex")),
+            Some(Grammar::Lark(_)) => return Err(unsupported("Lark")),
+        })
     }
-}
 
-/// `most`: how many of the likeliest legal tokens the caller may choose from; 0 is all.
-fn apply_grammar_mask(
-    logits: &mut [f32],
-    grammar: Option<&Grammar>,
-    tok: &Tokenizer,
-    stream: &StreamAccumulator,
-    most: usize,
-) -> AuthorResult<()> {
-    let Some(g) = grammar else {
-        return Ok(());
-    };
-    match g {
-        Grammar::Tokens(allowed) => {
-            if allowed.is_empty() {
-                return Err(AuthorError::InvalidOp {
-                    op: "Grammar::Tokens".into(),
-                    detail: "allowed token list cannot be empty".into(),
-                });
-            }
-            let mut mask = vec![false; logits.len()];
-            let mut any_valid = false;
-            for &id in allowed {
-                if let Some(slot) = mask.get_mut(id as usize) {
-                    *slot = true;
-                    any_valid = true;
-                }
-            }
-            if !any_valid {
-                return Err(AuthorError::InvalidOp {
-                    op: "Grammar::Tokens".into(),
-                    detail: "no allowed token id lies within vocabulary".into(),
-                });
-            }
-            for (i, slot) in logits.iter_mut().enumerate() {
-                if !mask[i] {
-                    *slot = f32::NEG_INFINITY;
-                }
-            }
-            Ok(())
+    /// Before the first byte.
+    fn begin(self) -> Reading<'s> {
+        match self {
+            Self::Tokens(allowed) => Reading::Tokens(allowed),
+            Self::Schema(schema) => Reading::Schema(schema.begin()),
+            Self::Calls(calls, answer) => Reading::Calls(calls.begin(answer)),
         }
-        // A thought is free, but the answer comes after it.
-        Grammar::JsonSchema(_) | Grammar::Calls(_) if stream.in_thinking => {
-            for id in end_token_ids(tok) {
-                if let Some(logit) = logits.get_mut(id as usize) {
-                    *logit = f32::NEG_INFINITY;
-                }
-            }
-            Ok(())
-        }
-        Grammar::JsonSchema(schema) => {
-            let schema = read_json_schema(schema)?;
-            keep_to(logits, Held::Schema(schema.begin()), tok, stream, most)
-        }
-        Grammar::Calls(answer) => {
-            let answer = answer.as_deref().map(read_json_schema).transpose()?;
-            let calls = stream.calls.as_ref().map(|reader| &*reader.calls).ok_or_else(|| AuthorError::InvalidOp {
-                op: "Grammar::Calls".into(),
-                detail: "the prompt offers no functions".into(),
-            })?;
-            keep_to(logits, Held::Calls(calls.begin(answer.as_ref())), tok, stream, most)
-        }
-        Grammar::Regex(_) => Err(AuthorError::Unsupported {
-            op: "Grammar::Regex".into(),
-            detail: "Grammar::Regex constrained decoding is not implemented in Strassen LLM".into(),
-        }),
-        Grammar::Lark(_) => Err(AuthorError::Unsupported {
-            op: "Grammar::Lark".into(),
-            detail: "Grammar::Lark constrained decoding is not implemented in Strassen LLM".into(),
-        }),
     }
-}
 
-fn read_json_schema(schema: &str) -> AuthorResult<JsonSchema> {
-    let op = || "Grammar::JsonSchema".to_owned();
-    JsonSchema::parse(schema).map_err(|refused| match refused {
-        Refused::Unsupported(detail) => AuthorError::Unsupported { op: op(), detail },
-        Refused::Invalid(detail) => AuthorError::InvalidOp { op: op(), detail },
-    })
+    /// Whether the finished answer `text` is whole. Calls aren't part of it, but one that was cut short is.
+    /// `partway` says why an answer that is right as far as it goes ended there.
+    fn check(&self, text: &str, partway: impl FnOnce() -> AuthorError) -> AuthorResult<()> {
+        let said = text.trim();
+        let schema = match self {
+            Self::Schema(schema) => schema,
+            Self::Calls(_, Some(schema)) if !said.is_empty() && !said.starts_with(CALL) => schema,
+            _ => return Ok(()),
+        };
+        match schema.begin().with(said.as_bytes()) {
+            Some(read) if read.complete() => Ok(()),
+            Some(_) => Err(partway()),
+            None => Err(AuthorError::InvalidOp {
+                op: "Grammar::JsonSchema".into(),
+                detail: "the answer doesn't fit its schema".into(),
+            }),
+        }
+    }
 }
 
 /// The tokens that end an answer.
@@ -3829,16 +3837,19 @@ fn end_token_ids(tok: &Tokenizer) -> Vec<u32> {
     ids
 }
 
-/// What an answer is held to, and how far it got.
-enum Held<'s> {
+/// Rules, as far as an answer got in them.
+#[derive(Clone)]
+enum Reading<'s> {
+    Tokens(&'s [u32]),
     Schema(json_schema::Reading<'s>),
     Calls(tool_calls::Reading<'s>),
 }
 
-impl Held<'_> {
+impl Reading<'_> {
     /// `tags`: `bytes` may spell the tags of a call.
     fn with(&self, bytes: &[u8], tags: bool) -> Option<Self> {
         Some(match self {
+            Self::Tokens(allowed) => Self::Tokens(allowed),
             Self::Schema(read) => Self::Schema(read.with(bytes)?),
             Self::Calls(read) => Self::Calls(read.with(bytes, tags)?),
         })
@@ -3846,6 +3857,7 @@ impl Held<'_> {
 
     fn complete(&self) -> bool {
         match self {
+            Self::Tokens(_) => true,
             Self::Schema(read) => read.complete(),
             Self::Calls(read) => read.complete(),
         }
@@ -3862,104 +3874,134 @@ fn spells(begun: &[u8], bytes: &[u8]) -> bool {
     (begun.is_empty() && bytes.is_ascii()) || std::str::from_utf8(&[begun, bytes].concat()).map_or_else(|e| e.error_len().is_none(), |_| true)
 }
 
-/// Leaves the `most` likeliest tokens (0: all) after which an answer that fits is still possible.
-fn keep_to(
-    logits: &mut [f32],
-    held: Held<'_>,
-    tok: &Tokenizer,
-    stream: &StreamAccumulator,
-    most: usize,
-) -> AuthorResult<()> {
-    /// Past these, a token matters only if none of them is legal.
-    const LIKELY: usize = 1024;
-    let (op, tags) = match held {
-        Held::Schema(_) => ("Grammar::JsonSchema", None),
-        Held::Calls(_) => ("Grammar::Calls", call_tokens(tok)),
-    };
-    let refuse = |detail: &str| AuthorError::InvalidOp { op: op.into(), detail: detail.into() };
-    let written = stream.written();
-    let read = match (held, &stream.calls) {
-        (Held::Calls(read), Some(calls)) => calls.follow(read, &written).map(Held::Calls),
-        (held, _) => held.with(&written, true),
-    };
-    let read = read.ok_or_else(|| refuse("the answer no longer fits its schema"))?;
-    let ends = end_token_ids(tok);
-    // The newlines after a thought aren't kept, so they make no room for more blanks.
-    let skips = stream.skip_newlines && written.is_empty();
-    let begun = std::str::from_utf8(&written).err().map_or(&[][..], |e| &written[e.valid_up_to()..]);
-    let fits = |bytes: &[u8], tags: bool| {
-        let skipped = if skips { bytes.iter().take_while(|&&byte| byte == b'\n').count() } else { 0 };
-        spells(begun, bytes) && read.with(&bytes[skipped..], tags).is_some()
-    };
-    // Qwen3's template leaves it to the model to begin its thought.
-    let thinks = tok.token_to_id("<think>").filter(|_| stream.allow_thinking_open && written.is_empty());
-    let legal = |id: &u32| {
-        if thinks == Some(*id) {
-            return true;
-        }
-        if ends.contains(id) {
-            return read.complete();
-        }
-        if let (Some((open, close)), Held::Calls(read)) = (tags, &read)
-            && [open, close].contains(id)
-        {
-            return if *id == open { read.opens() } else { read.closes() };
-        }
-        !tok.is_special_token(*id)
-            && tok.decode_token_bytes(*id).is_some_and(|b| !b.is_empty() && fits(&b, tags.is_none()))
-    };
-    let mut ids: Vec<u32> = (0..logits.len() as u32).filter(|&id| logits[id as usize].is_finite()).collect();
-    let falling = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]).then(a.cmp(b));
-    let likely = ids.len().min(LIKELY);
-    if likely < ids.len() {
-        ids.select_nth_unstable_by(likely, falling);
-    }
-    let (likely, rest) = ids.split_at_mut(likely);
-    likely.sort_unstable_by(falling);
-    let most = if most == 0 { usize::MAX } else { most };
-    let mut kept: Vec<u32> = likely.iter().copied().filter(legal).take(most).collect();
-    if kept.is_empty() {
-        kept.extend(rest.iter().copied().filter(legal));
-    }
-    if kept.is_empty() {
-        return Err(refuse("no token of this vocabulary goes on with an answer that fits the schema"));
-    }
-    let kept: Vec<(u32, f32)> = kept.into_iter().map(|id| (id, logits[id as usize])).collect();
+/// Leaves only the tokens `kept`, with their scores.
+fn leave(logits: &mut [f32], kept: &[(usize, f32)]) {
     logits.fill(f32::NEG_INFINITY);
-    for (id, logit) in kept {
-        logits[id as usize] = logit;
+    for &(id, logit) in kept {
+        logits[id] = logit;
     }
-    Ok(())
 }
 
-fn validate_final_grammar(grammar: Option<&Grammar>, visible_text: &str) -> AuthorResult<()> {
-    let Some(g) = grammar else {
-        return Ok(());
+/// Holds the words picked for an answer to its rules. It reads on from the word before, so one that has picked a word can only
+/// go on with that answer: a round of drafts takes a copy.
+#[derive(Clone)]
+struct Held<'s> {
+    /// None: the answer is free.
+    rules: Option<Rules<'s>>,
+    /// As far as the first `read` bytes of the answer got in them.
+    at: Option<Reading<'s>>,
+    read: usize,
+}
+
+impl<'s> Held<'s> {
+    fn new(rules: Option<Rules<'s>>) -> Self {
+        Self { rules, at: rules.map(Rules::begin), read: 0 }
+    }
+
+    /// Leaves the `most` likeliest tokens (0: all) after which `stream`, the answer so far, can still end as its rules have it.
+    fn mask(&mut self, tok: &Tokenizer, logits: &mut [f32], stream: &StreamAccumulator, most: usize) -> AuthorResult<()> {
+        /// Past these, a token matters only if none of them is legal.
+        const LIKELY: usize = 1024;
+        /// Finding the likeliest few takes one pass over the vocabulary, and nearly always enough of them are legal.
+        const FEW: usize = 64;
+        let at = match &self.at {
+            None => return Ok(()),
+            Some(Reading::Tokens(allowed)) => {
+                let kept: Vec<_> =
+                    allowed.iter().filter_map(|&id| Some((id as usize, *logits.get(id as usize)?))).collect();
+                leave(logits, &kept);
+                return Ok(());
+            }
+            // A thought is free, but the answer comes after it. What the model spelled to begin it isn't part of that.
+            Some(_) if stream.in_thinking => {
+                *self = Self::new(self.rules);
+                for id in end_token_ids(tok) {
+                    if let Some(logit) = logits.get_mut(id as usize) {
+                        *logit = f32::NEG_INFINITY;
+                    }
+                }
+                return Ok(());
+            }
+            Some(at) => at,
+        };
+        let (op, tags) = match at {
+            Reading::Calls(_) => ("Chat::tools", call_tokens(tok)),
+            _ => ("Grammar::JsonSchema", None),
+        };
+        let refuse = |detail: &str| AuthorError::InvalidOp { op: op.into(), detail: detail.into() };
+        let written = stream.written();
+        let read = match (at, &stream.calls) {
+            (Reading::Calls(read), Some(calls)) => calls.follow(read.clone(), &written, self.read).map(Reading::Calls),
+            _ => written.get(self.read..).and_then(|more| at.with(more, true)),
+        };
+        let read = read.ok_or_else(|| refuse("the answer no longer fits its schema"))?;
+        let ends = end_token_ids(tok);
+        // The newlines after a thought aren't kept, so they make no room for more blanks.
+        let skips = stream.skip_newlines && written.is_empty();
+        let begun = std::str::from_utf8(&written).err().map_or(&[][..], |e| &written[e.valid_up_to()..]);
+        let fits = |bytes: &[u8], tags: bool| {
+            let skipped = if skips { bytes.iter().take_while(|&&byte| byte == b'\n').count() } else { 0 };
+            spells(begun, bytes) && read.with(&bytes[skipped..], tags).is_some()
+        };
+        // Qwen3's template leaves it to the model to begin its thought.
+        let thinks = tok.token_to_id("<think>").filter(|_| stream.allow_thinking_open && written.is_empty());
+        let legal = |id: u32| {
+            if thinks == Some(id) {
+                return true;
+            }
+            if ends.contains(&id) {
+                return read.complete();
+            }
+            if let (Some((open, close)), Reading::Calls(read)) = (tags, &read)
+                && [open, close].contains(&id)
+            {
+                return if id == open { read.opens() } else { read.closes() };
+            }
+            !tok.is_special_token(id)
+                && tok.decode_token_bytes(id).is_some_and(|b| !b.is_empty() && fits(&b, tags.is_none()))
+        };
+        let most = if most == 0 { usize::MAX } else { most };
+        let mut kept = Vec::new();
+        for likely in [if most <= FEW / 2 { FEW } else { LIKELY }, LIKELY, 0] {
+            let likeliest = top_candidates(logits, likely).into_iter();
+            kept = likeliest.filter(|&(id, _)| legal(id as u32)).take(most).collect();
+            if kept.len() == most || (likely == LIKELY && !kept.is_empty()) {
+                break;
+            }
+        }
+        if kept.is_empty() {
+            return Err(refuse("no token of this vocabulary goes on with an answer that fits the schema"));
+        }
+        leave(logits, &kept);
+        self.at = Some(read);
+        self.read = written.len();
+        Ok(())
+    }
+}
+
+/// Why an answer of `written` tokens, `said` with its prompt, ended before its schema let it. Its model reads `limit`.
+fn ended_partway(
+    stop: &StopReason,
+    no_memory: Option<AuthorError>,
+    written: usize,
+    said: usize,
+    limit: Option<usize>,
+) -> AuthorError {
+    if let Some(err) = no_memory {
+        return err;
+    }
+    let why = match stop {
+        StopReason::Capacity { .. } => return AuthorError::ContextLengthExceeded { prompt: said + 1, limit: said },
+        StopReason::MaxTokens if written < MAX_ANSWER_TOKENS as usize && limit.is_none_or(|limit| said < limit) => {
+            "it ended partway; more `max_tokens` may finish it".to_owned()
+        }
+        StopReason::MaxTokens => format!("it reached its `max_tokens` ({written})"),
+        StopReason::StopString(words) => format!("it stopped at {words:?}"),
+        StopReason::Eos | StopReason::StopToken(_) | StopReason::Cancelled => "it ended partway".to_owned(),
     };
-    match g {
-        Grammar::JsonSchema(schema) => {
-            let schema = read_json_schema(schema)?;
-            let read = schema.begin().with(visible_text.trim().as_bytes());
-            let detail = match read {
-                Some(read) if read.complete() => return Ok(()),
-                Some(_) => "generated output is not valid complete JSON: it ended partway; more `max_tokens` may finish it",
-                None => "the answer doesn't fit its schema",
-            };
-            Err(AuthorError::InvalidOp { op: "Grammar::JsonSchema".into(), detail: detail.into() })
-        }
-        // Calls aren't part of `visible_text`, but one that was cut short is.
-        Grammar::Calls(Some(schema)) if !matches!(visible_text.trim(), "") && !visible_text.trim().starts_with(CALL) => {
-            validate_final_grammar(Some(&Grammar::JsonSchema(schema.clone())), visible_text)
-        }
-        Grammar::Tokens(_) | Grammar::Calls(_) => Ok(()),
-        Grammar::Regex(_) => Err(AuthorError::Unsupported {
-            op: "Grammar::Regex".into(),
-            detail: "Grammar::Regex constrained decoding is not implemented in Strassen LLM".into(),
-        }),
-        Grammar::Lark(_) => Err(AuthorError::Unsupported {
-            op: "Grammar::Lark".into(),
-            detail: "Grammar::Lark constrained decoding is not implemented in Strassen LLM".into(),
-        }),
+    AuthorError::InvalidOp {
+        op: "Grammar::JsonSchema".into(),
+        detail: format!("generated output is not valid complete JSON: {why}"),
     }
 }
 
@@ -4159,7 +4201,7 @@ fn refuse_nan_and_inf(logits: &[f32], which: &str) -> AuthorResult<()> {
     })
 }
 
-/// Apply penalties, the host's filter, the grammar (last, so nothing undoes it), temperature scaling, `top_k`, softmax, `min_p`, and
+/// Apply penalties, the host's filter, the answer's rules (last, so nothing undoes them), temperature scaling, `top_k`, softmax, `min_p`, and
 /// `top_p` in one shared pipeline used by both non-speculative `select_next_token` and
 /// speculative rejection sampling.
 #[allow(clippy::too_many_arguments)]
@@ -4169,6 +4211,7 @@ fn build_filtered_sample_probs(
     history: &[u32],
     prompt_len: usize,
     opts: &GenerateOptions,
+    held: &mut Held<'_>,
     tok: &Tokenizer,
     stream: &StreamAccumulator,
     temperature: f32,
@@ -4179,7 +4222,7 @@ fn build_filtered_sample_probs(
     validate_unmasked_logits(logits)?;
     apply_penalties(logits, history, prompt_len, &opts.penalties);
     host.apply_logit_filter(logits)?;
-    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, stream, top_k as usize)?;
+    held.mask(tok, logits, stream, top_k as usize)?;
 
     refuse_nan_and_inf(logits, "masked")?;
 
@@ -4249,6 +4292,7 @@ fn select_next_token(
     history: &[u32],
     prompt_len: usize,
     opts: &GenerateOptions,
+    held: &mut Held<'_>,
     tok: &Tokenizer,
     stream: &StreamAccumulator,
     rng_branch: u64,
@@ -4261,6 +4305,7 @@ fn select_next_token(
             history,
             prompt_len,
             opts,
+            held,
             tok,
             stream,
             temperature,
@@ -4284,7 +4329,7 @@ fn select_next_token(
     // Apply penalties BEFORE BOTH Greedy and Sample (Codex review / f0fb08ccc).
     apply_penalties(logits, history, prompt_len, &opts.penalties);
     host.apply_logit_filter(logits)?;
-    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, stream, 1)?;
+    held.mask(tok, logits, stream, 1)?;
 
     let mut best_id: Option<usize> = None;
     let mut best_val = f32::NEG_INFINITY;
@@ -4595,8 +4640,17 @@ pub(crate) fn config_json_digest(val: &serde_json::Value) -> [u8; 32] {
 
 #[inline]
 pub(crate) fn kv_bucket_capacity(needed: usize) -> usize {
-    const CELL_BUCKET: usize = 256;
-    needed.max(1).next_multiple_of(CELL_BUCKET)
+    // Every room is a plan of its own, and growing copies all rows: a long text grows in larger steps.
+    let step = if needed <= PROMPT_PIECE { 256 } else { 2048 };
+    needed.max(1).next_multiple_of(step)
+}
+
+/// The room a short step is planned for while a state has `cap`: one plan and one captured graph
+/// serve a chat that grows.
+fn planned_room(cap: usize) -> usize {
+    // More makes the arena larger for every chat (`QsaIndexBlocks` scores all live pools).
+    const SHORT_CHAT: usize = 32_768;
+    cap.next_power_of_two().max(SHORT_CHAT)
 }
 
 fn import_i32_vec(
@@ -6174,14 +6228,14 @@ fn gather_host_table_bytes(
 }
 
 #[inline]
-fn can_use_device_argmax(opts: &GenerateOptions, host: &dyn RequestHost) -> bool {
+fn can_use_device_argmax(opts: &GenerateOptions, rules: Option<Rules<'_>>, host: &dyn RequestHost) -> bool {
     let greedy = match opts.sampling {
         Sampling::Greedy => true,
         Sampling::Sample { temperature, .. } => temperature == 0.0,
     };
     greedy
         && host.supports_device_argmax()
-        && opts.grammar.is_none()
+        && rules.is_none()
         && !host.has_logit_filter()
         && (opts.penalties.last_n == 0
             || (opts.penalties.presence == 0.0
@@ -6249,6 +6303,11 @@ type Wrap<'w, 'r> = dyn Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r> + 'w;
 /// The longest step that is captured as a CUDA graph, and that may leave copies of its state.
 const SHORT_STEP: usize = 8;
 
+/// How many tokens of a prompt a step reads at most, but for a longer picture or video. What a step
+/// computes has a row for each of them, so any prompt takes the memory of one piece beside its state.
+/// A multiple of what a sparse attention pools, and of the steps its room grows in.
+const PROMPT_PIECE: usize = 4096;
+
 /// Tokens to read, and what to return for them.
 #[derive(Clone, Copy, Default)]
 struct Step<'a, 'r> {
@@ -6258,6 +6317,10 @@ struct Step<'a, 'r> {
     mrope_4d: bool,
     /// How many tokens were read before these.
     cursor: usize,
+    /// How many tokens to make room for, where more follow.
+    room: usize,
+    /// How many tokens the next step reads, where that is known.
+    next: Option<usize>,
     /// The rows to return logits for: the last one if empty.
     out_rows: &'a [i32],
     logits: bool,
@@ -6269,6 +6332,8 @@ struct Step<'a, 'r> {
     media: Option<&'a EncodedMediaDevice>,
     /// The target's hidden row of the token before each of these: the draft head reads them.
     carry: Option<&'a Tensor<'r>>,
+    /// Only a speed-up: refused if weights would have to leave the device for it.
+    keep_weights: bool,
 }
 
 impl Step<'_, '_> {
@@ -6289,19 +6354,21 @@ struct StepOut<'r> {
 
 /// How values of [`Keep::Latest`] get back to an earlier token of a step.
 enum Undo<'r> {
-    /// Their kernels left copies, this many bytes apart, from before the step and after each token.
+    /// Their kernels left copies, this many bytes apart, from before each of the step's tokens.
     Copies(Vec<(StateKey, usize)>),
     /// As they were before the step: the tokens that stay are read again.
     Before(State<Tensor<'r>>),
 }
 
+/// `src` and zeros after it in a buffer of its own, with addresses to grow to `reserve` bytes.
 fn private_copy<'r>(
     host: &mut (dyn RequestHost + '_),
     desc: &TensorDesc,
+    reserve: u64,
     src: Option<&Tensor<'r>>,
     wrap: &Wrap<'_, 'r>,
 ) -> AuthorResult<Tensor<'r>> {
-    let fresh = wrap(host.create_zeros(desc.clone())?, None);
+    let fresh = wrap(host.create_zeros_to_grow(desc.clone(), reserve)?, None);
     if let Some(src) = src {
         let start = vec![0; desc.shape.len()];
         host.write_slice_unpublished(fresh.handle_id(), src.handle_id(), &start, 1)?;
@@ -6310,7 +6377,7 @@ fn private_copy<'r>(
 }
 
 /// Gives every kept value room for `cap` tokens, and those the step writes to a buffer no fork or
-/// saved prefix shares. Says whether that took new buffers.
+/// saved prefix shares. Says whether that took memory.
 fn ready_state<'r>(
     host: &mut (dyn RequestHost + '_),
     state: &mut State<Tensor<'r>>,
@@ -6322,14 +6389,22 @@ fn ready_state<'r>(
     // First, so that a value left larger by a failure here is never copied into a smaller one.
     state.cap = cap;
     for k in kept {
+        let desc = k.with_room(cap);
         let now = state.kept.get(&k.key).map(|(_, now)| now);
         if let Some(now) = now {
             let own = now.interest_count() == 1 && host.is_handle_unaliased(now.handle_id(), 1);
-            if *now.desc() != k.desc {
+            if *now.desc() != desc {
                 if !grew {
                     host.maybe_inject_speculative_repair_fault("kv_growth_oom")?;
                 }
-                grew = true;
+                (grew, fresh) = (true, true);
+                if let Keep::Rows { axis, .. } = k.keep
+                    && own
+                    && let Some(longer) = host.grow_handle(now.handle_id(), &desc, axis)?
+                {
+                    state.kept.insert(k.key, (k.keep, wrap(longer, None)));
+                    continue;
+                }
             } else if own || k.left == Left::Whole {
                 continue;
             } else {
@@ -6337,7 +6412,8 @@ fn ready_state<'r>(
             }
         }
         fresh = true;
-        let own = private_copy(host, &k.desc, now, wrap)?;
+        let reserve = k.with_room(planned_room(cap)).byte_len()?;
+        let own = private_copy(host, &desc, reserve, now, wrap)?;
         state.kept.insert(k.key, (k.keep, own));
     }
     if grew {
@@ -6347,9 +6423,48 @@ fn ready_state<'r>(
     Ok(fresh)
 }
 
-/// The graph of a step of this shape with room for `cap` tokens, recorded once. `direct` is for
-/// kernels that write kept values in place, `copies` for those to leave copies of them.
+/// The graph of a step that reads `rows` tokens of a prompt with room for `room` tokens, as a card runs it.
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(private_interfaces)]
+pub fn recorded_step(
+    host: &mut (dyn RequestHost + '_),
+    role: &str,
+    model: &'static Lm,
+    rows: usize,
+    room: usize,
+) -> AuthorResult<OpGraph> {
+    let step = Step {
+        ids: &vec![0; rows],
+        positions: &vec![0; rows],
+        out_rows: &[(rows - 1) as i32],
+        logits: true,
+        ..Step::default()
+    };
+    Ok(record_step(host, &mut Session::new(role, 0, 0), model, &step, room, true, false)?.graph.clone())
+}
+
+/// The graph of a step of this shape for a state with room for `cap` tokens, recorded once. `direct`
+/// is for kernels that write kept values in place, `copies` for those to leave copies of them.
 fn record_step<'r>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    model: &'static Lm,
+    step: &Step<'_, 'r>,
+    cap: usize,
+    direct: bool,
+    copies: bool,
+) -> AuthorResult<Arc<RecordedLmGraph>> {
+    if direct && step.ids.len() <= SHORT_STEP {
+        let room = planned_room(cap);
+        let recorded = record_step_with(host, session, model, step, room, direct, copies)?;
+        if recorded.any_room || room == cap {
+            return Ok(recorded);
+        }
+    }
+    record_step_with(host, session, model, step, cap, direct, copies)
+}
+
+fn record_step_with<'r>(
     host: &mut (dyn RequestHost + '_),
     session: &mut Session<'r>,
     model: &'static Lm,
@@ -6361,6 +6476,8 @@ fn record_step<'r>(
     let n = step.ids.len();
     let argmax = direct && step.logits && step.argmax;
     let (weights_revision, adapter_digest) = host.weights_revision();
+    // A draft head keeps all its experts on the card.
+    let expert_slots = host.expert_slots().filter(|_| step.carry.is_none());
     let key = LmBucketKey {
         role: session.role.clone(),
         model_ptr: model.semantic_id(),
@@ -6377,6 +6494,7 @@ fn record_step<'r>(
         copies,
         mrope_4d: step.mrope_4d,
         is_draft: step.carry.is_some(),
+        expert_slots,
     };
     let cacheable = step.media.is_none();
     if cacheable {
@@ -6512,12 +6630,39 @@ fn record_step<'r>(
                 detail: format!("nothing to bind input {name:?} to"),
             })
     });
-    let bound = bound.collect::<AuthorResult<_>>()?;
+    let bound = bound.collect::<AuthorResult<Vec<_>>>()?;
+    let stays = |bound: &Bound| match *bound {
+        // A value that is replaced at every step has no place of its own to be read from.
+        Bound::Kept(i) => direct && kept[i].left != Left::Whole,
+        Bound::Copies(_) => true,
+        Bound::HostTable(_) | Bound::Window(_) => false,
+    };
+    let named = graph.inputs[descs.len()..].iter().zip(&bound);
+    let stay = named.clone().filter(|(_, bound)| stays(bound)).map(|(&input, _)| input).collect();
+    let rows = named.filter_map(|(&input, bound)| match *bound {
+        Bound::Kept(i) => match kept[i].keep {
+            Keep::Rows { axis, .. } => Some((input, axis)),
+            Keep::Latest => None,
+        },
+        _ => None,
+    });
+    let rows: BTreeMap<_, _> = rows.collect();
+    let mut any_room = direct && n <= SHORT_STEP;
+    let mut graph = graph.with_in_place(stay);
+    if any_room && !rows.is_empty() {
+        graph = graph.with_growing(rows);
+        any_room = !graph.growing.is_empty();
+    }
+    let graph = match expert_slots {
+        Some(count) => graph.with_expert_slots(count)?,
+        None => graph,
+    };
     let recorded = Arc::new(RecordedLmGraph {
         graph,
         kept,
         bound,
         host_table_specs,
+        any_room,
         in_place,
         has_hidden,
         logits_dtype,
@@ -6550,7 +6695,8 @@ fn run_step<'r>(
     let last = [(n - 1) as i32];
     let out_rows = if step.out_rows.is_empty() { &last } else { step.out_rows };
     let step = &Step { out_rows, ..*step };
-    let cap = session.state_read_by(head)?.cap.max(kv_bucket_capacity(step.cursor + n));
+    let room = kv_bucket_capacity(step.room.max(step.cursor + n));
+    let cap = session.state_read_by(head)?.cap.max(room);
 
     // Kernels write in place only what is on the card.
     let on_card = |host: &mut (dyn RequestHost + '_), t: &Tensor<'r>| {
@@ -6576,7 +6722,7 @@ fn run_step<'r>(
         let mut fresh = false;
         for (key, desc) in recorded.kept.iter().filter_map(|k| Some((k.key, &k.copies.as_ref()?.0))) {
             if session.copies.get(&key).is_none_or(|t| t.desc() != desc) {
-                session.copies.insert(key, private_copy(host, desc, None, wrap)?);
+                session.copies.insert(key, private_copy(host, desc, 0, None, wrap)?);
                 fresh = true;
             }
         }
@@ -6678,16 +6824,14 @@ fn keep_step<'r>(
         inputs.extend(em.deepstack.values().map(|(h, _)| FastGraphInput::Device(*h)));
     }
     let mut looked_up = looked_up.iter();
-    for bound in &recorded.bound {
+    let named = &graph.inputs[inputs.len()..];
+    for (bound, input) in recorded.bound.iter().zip(named) {
         inputs.push(match *bound {
             Bound::Kept(i) => {
-                let k = &recorded.kept[i];
-                let handle = state.kept[&k.key].1.handle_id();
-                // A value that is replaced at every step has no place of its own to be read from.
-                if direct && k.left != Left::Whole {
-                    FastGraphInput::DeviceDirect(handle)
-                } else {
-                    FastGraphInput::Device(handle)
+                let handle = state.kept[&recorded.kept[i].key].1.handle_id();
+                match graph.in_place.contains(input) {
+                    true => FastGraphInput::DeviceDirect(handle),
+                    false => FastGraphInput::Device(handle),
                 }
             }
             Bound::Copies(i) => {
@@ -6716,7 +6860,10 @@ fn keep_step<'r>(
     }
     let (bytes, outs) = match replayed {
         Some(bytes) => (bytes, Vec::new()),
-        None => host.run_lm_graph(graph, &inputs, step.logits, n <= SHORT_STEP)?,
+        None => {
+            let capture = n <= SHORT_STEP;
+            host.run_lm_graph(graph, &inputs, step.logits, capture, step.next, step.keep_weights)?
+        }
     };
     let mut outs = outs.into_iter().map(|rec| wrap(rec, None)).collect::<VecDeque<_>>();
     let hidden = if recorded.has_hidden { outs.pop_front() } else { None };
@@ -6751,6 +6898,20 @@ fn keep_step<'r>(
     host.maybe_inject_speculative_repair_fault("step_halfway")?;
     state.kept.extend(whole);
     Ok(StepOut { logits, argmax, hidden, undo: None })
+}
+
+/// Where the step that reads a prompt from `start` on ends, on the way to `end`: at the next multiple
+/// of `piece`, so that prompts of any length share their steps' shapes, and never inside a picture.
+fn piece_end(prompt: &Tokens, start: usize, end: usize, piece: usize) -> usize {
+    if end - start <= piece {
+        return end;
+    }
+    let cut = (start / piece + 1) * piece;
+    match prompt.media_spans().iter().find(|s| s.start < cut && cut < s.start + s.len) {
+        Some(picture) if picture.start > start => picture.start,
+        Some(picture) => picture.start + picture.len,
+        None => cut,
+    }
 }
 
 /// Reads the session's own text up to `end`, pictures included, and returns what `want` asks for.
@@ -6838,6 +6999,7 @@ fn head_reads<'r>(
     stay: usize,
     skip: usize,
     hidden: &Tensor<'r>,
+    keep_weights: bool,
     wrap: &Wrap<'_, 'r>,
 ) -> AuthorResult<()> {
     if session.state.head.is_none() && step.cursor == 0 {
@@ -6863,8 +7025,11 @@ fn head_reads<'r>(
             positions: &step.positions_of(skip..stay),
             mrope_4d: step.mrope_4d,
             cursor: step.cursor + skip,
+            room: step.room,
+            next: step.next,
             media: step.media,
             carry: Some(&carry),
+            keep_weights,
             ..Step::default()
         };
         run_step(host, session, model, &read, wrap)?;
@@ -6919,7 +7084,7 @@ fn keeps_latest<'r>(
     host: &mut (dyn RequestHost + '_),
     session: &mut Session<'r>,
     model: &'static Lm,
-    opts: &GenerateOptions,
+    argmax: bool,
 ) -> AuthorResult<bool> {
     if !session.state.target.kept.is_empty() {
         return Ok(session.state.target.recurrent());
@@ -6932,7 +7097,7 @@ fn keeps_latest<'r>(
         mrope_4d,
         out_rows: &[0],
         logits: true,
-        argmax: can_use_device_argmax(opts, host),
+        argmax,
         ..Step::default()
     };
     let cap = kv_bucket_capacity(session.history.len() + 1);
@@ -7065,6 +7230,7 @@ fn auto_draft_vram_ok(host: &dyn RequestHost, session: &Session<'_>) -> bool {
         return false;
     };
     headroom >= AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES
+        && host.may_have_room_now()
         && !session.state.values().any(|t| host.is_handle_host_spilled(t.handle_id()))
 }
 
@@ -7140,7 +7306,7 @@ fn binding_config_tokenizer_digest(cfg_json: &serde_json::Value, tok: &Tokenizer
     h.finish()
 }
 
-struct ActiveDecodeState {
+struct ActiveDecodeState<'s> {
     tok: Tokenizer,
     config_digest: [u8; 32],
     eos_ids: Vec<u32>,
@@ -7158,13 +7324,16 @@ struct ActiveDecodeState {
     drafted_total: u32,
     accepted_total: u32,
     stream_acc: StreamAccumulator,
+    held: Held<'s>,
     thinking_limit: Option<usize>,
     /// Tokens said next whatever the model picks.
     forced: VecDeque<u32>,
+    /// The error that left no room for more of the answer.
+    no_memory: Option<AuthorError>,
     mode: DecodeModeState,
 }
 
-impl ActiveDecodeState {
+impl ActiveDecodeState<'_> {
     /// How many tokens the thought may still take. It opens the answer, so all said so far is its own.
     fn thought_left(&self) -> usize {
         match self.thinking_limit {
@@ -7186,7 +7355,7 @@ impl ActiveDecodeState {
     }
 }
 
-enum GeneratePhase {
+enum GeneratePhase<'s> {
     Init {
         tok: Tokenizer,
         config_digest: [u8; 32],
@@ -7194,7 +7363,7 @@ enum GeneratePhase {
         has_mtp_draft: bool,
         gen_t0: Instant,
     },
-    Decoding(Box<ActiveDecodeState>),
+    Decoding(Box<ActiveDecodeState<'s>>),
     Done,
 }
 
@@ -7208,8 +7377,12 @@ pub(crate) struct GenerateRunner<'s, 'r> {
     session: &'s mut Session<'r>,
     prompt: Tokens,
     model: &'static Lm,
-    opts: GenerateOptions,
-    phase: GeneratePhase,
+    opts: &'s GenerateOptions,
+    /// As `opts` has it, until the prompt has to be read again without the draft head.
+    draft: DraftPolicy,
+    /// What `opts` and the prompt's functions hold the answer to.
+    rules: Option<Rules<'s>>,
+    phase: GeneratePhase<'s>,
 }
 
 /// Construct an incremental [`Generating<'s, 'r>`] handle after running upfront zero-GPU
@@ -7222,13 +7395,12 @@ pub(crate) fn start_generate<'s, 'r>(
     request_nonce: u64,
     drop_queue: Arc<Mutex<Vec<u64>>>,
     session: &'s mut Session<'r>,
-    prompt: &Tokens,
+    prompt: &'s Tokens,
     model: &'static Lm,
-    opts: &GenerateOptions,
+    opts: &'s GenerateOptions,
 ) -> Generating<'s, 'r> {
     let gen_t0 = Instant::now();
-    let opts = &with_calls(opts, prompt);
-    let upfront: AuthorResult<(Tokenizer, [u8; 32], Option<usize>, bool)> = (|| {
+    let upfront: AuthorResult<(Tokenizer, Option<Rules<'s>>, [u8; 32], Option<usize>, bool)> = (|| {
         let mut h_ref = host.borrow_mut();
         let h: &mut (dyn RequestHost + '_) = &mut **h_ref;
         h.reclaim_dropped_handles();
@@ -7245,7 +7417,7 @@ pub(crate) fn start_generate<'s, 'r>(
         prompt.validate_vocab(tok.vocab_size())?;
         // Refuse unsupported grammars (`Regex`, `Lark`) and invalid schemas/token lists BEFORE
         // any KV lookup, prefill, or GPU work (`cr-445` / Codex P4.1)!
-        validate_grammar_request(opts.grammar.as_ref(), tok.vocab_size())?;
+        let rules = Rules::of(opts.grammar.as_ref(), prompt.calls.as_deref(), tok.vocab_size())?;
 
         let cfg_json = h.slot_config_json(&session.role)?;
         let max_ctx = configured_max_context_len(&cfg_json);
@@ -7261,8 +7433,7 @@ pub(crate) fn start_generate<'s, 'r>(
         }
         // Upfront speculative draft capability validation BEFORE mutating `session` (Codex P4.3/P4.4):
         // refuse missing draft heads cleanly without touching any prior session state!
-        let has_active_filter = opts.grammar.is_some() || h.has_logit_filter();
-        if !has_active_filter
+        if !h.has_logit_filter()
             && let DraftPolicy::Force(k) = opts.draft
             && k > 0
         {
@@ -7306,11 +7477,11 @@ pub(crate) fn start_generate<'s, 'r>(
                 detail: "slot config changed on an active Session; start a new Session".into(),
             });
         }
-        Ok((tok, config_digest, max_ctx, has_mtp_draft))
+        Ok((tok, rules, config_digest, max_ctx, has_mtp_draft))
     })();
 
     match upfront {
-        Ok((tok, config_digest, max_ctx, has_mtp_draft)) => {
+        Ok((tok, rules, config_digest, max_ctx, has_mtp_draft)) => {
             Generating::running(GenerateRunner {
                 host,
                 request_id,
@@ -7319,7 +7490,9 @@ pub(crate) fn start_generate<'s, 'r>(
                 session,
                 prompt: prompt.clone(),
                 model,
-                opts: opts.clone(),
+                opts,
+                draft: opts.draft,
+                rules,
                 phase: GeneratePhase::Init {
                     tok,
                     config_digest,
@@ -7339,8 +7512,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
         host: &mut (dyn RequestHost + '_),
         session: &Session<'r>,
         model: &'static Lm,
-        opts: &GenerateOptions,
-        st: ActiveDecodeState,
+        rules: Option<Rules<'_>>,
+        st: ActiveDecodeState<'_>,
         stop_reason: StopReason,
         out_events: &mut VecDeque<TextDelta>,
         staged_prefixes: &[Session<'r>],
@@ -7364,8 +7537,11 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
 
         // Validate required final grammar BEFORE publishing to the reusable prefix cache so a
         // failed request NEVER leaks cached rows into `LlmPrefixCache` (Codex review #1)!
-        if !matches!(stop_reason, StopReason::Cancelled) {
-            validate_final_grammar(opts.grammar.as_ref(), &text)?;
+        if let Some(rules) = rules.filter(|_| stop_reason != StopReason::Cancelled) {
+            rules.check(&text, || {
+                let (written, said) = (st.generated_tokens.len(), session.history.len());
+                ended_partway(&stop_reason, st.no_memory, written, said, st.max_ctx)
+            })?;
         }
         // The template writes a finished answer differently from how it was generated, so recurrent
         // state taken after one can never be resumed: the point before the answer is the one to keep.
@@ -7445,17 +7621,17 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
 
                     // Owner decision (2026-12-22): `DraftPolicy::Auto` enables adaptive MTP
                     // speculation (`AutoDraftController`) when ALL safety gates pass:
-                    // ShiftedOwnKv draft head + `has_mtp_draft == true` + no grammar/logit filter
+                    // ShiftedOwnKv draft head + `has_mtp_draft == true` + no logit filter
                     // + ample VRAM headroom (`>= 1.5 GiB`, zero host-spilled KV/recurrent
                     // handles) + `max_tokens > 2`. Otherwise `Auto` silently falls
                     // back to lockstep (`k = 0`) without failing the request.
-                    // Whenever ANY grammar or stateful host logit filter is active, stay strictly
-                    // lockstep so uncommitted speculative groups can never mutate filter cursors!
-                    let has_any_filter = self.opts.grammar.is_some() || host.has_logit_filter();
+                    // The host's logit filter may keep state of its own that a refused draft
+                    // couldn't take back, so it stays strictly lockstep.
+                    let has_filter = host.has_logit_filter();
                     let has_diagnostic_rounds = !self.session.diagnostic_draft_rounds.is_empty();
-                    let is_auto_draft = matches!(self.opts.draft, DraftPolicy::Auto);
+                    let is_auto_draft = matches!(self.draft, DraftPolicy::Auto);
                     let auto_eligible = is_auto_draft
-                        && !has_any_filter
+                        && !has_filter
                         && has_mtp_draft
                         && matches!(
                             model.draft,
@@ -7464,10 +7640,10 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         && self.opts.max_tokens > 2
                         && auto_draft_vram_ok(host, self.session);
                     tried_drafting = auto_eligible;
-                    let initial_draft_k: usize = if has_any_filter {
+                    let initial_draft_k: usize = if has_filter {
                         0
                     } else {
-                        match self.opts.draft {
+                        match self.draft {
                             DraftPolicy::Force(k) => k as usize,
                             DraftPolicy::Auto => {
                                 if auto_eligible {
@@ -7569,9 +7745,12 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         }
                     }
                     // The head reads on only from where the target is. Without that, `Auto` keeps a
-                    // long prefix and doesn't draft; else the prompt is read again from its start.
+                    // prefix that is long or has media, whose encoder may push out the weights, and
+                    // doesn't draft; else the prompt is read again from its start.
                     if drafting && read > 0 && state.head.is_none() {
-                        if auto_controller.is_some() && read > AUTO_DRAFT_MAX_REPREFILL_TOKENS {
+                        let costly = read > AUTO_DRAFT_MAX_REPREFILL_TOKENS
+                            || self.prompt.media_spans().iter().any(|span| span.start < read);
+                        if auto_controller.is_some() && costly {
                             active_draft_k = 0;
                             auto_controller = None;
                             drafting = false;
@@ -7617,8 +7796,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         checkpoint_ends.sort_unstable();
                         checkpoint_ends.dedup();
                     }
+                    let use_argmax = can_use_device_argmax(self.opts, self.rules, host);
                     if !checkpoint_ends.is_empty()
-                        && !keeps_latest(host, self.session, model, &self.opts)?
+                        && !keeps_latest(host, self.session, model, use_argmax)?
                     {
                         checkpoint_ends.clear();
                     }
@@ -7630,16 +7810,31 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     if drafting {
                         host.maybe_inject_speculative_repair_fault("draft_rows_oom")?;
                     }
-                    let mut last = StepOut::default();
-                    for end in checkpoint_ends.iter().copied().chain([full_n]) {
+                    // Where each step ends, and how far its state needs room.
+                    let (mut steps, mut at) = (Vec::new(), cached_len);
+                    for room in checkpoint_ends.iter().copied().chain([full_n]) {
+                        while at < room {
+                            at = piece_end(&self.prompt, at, room, self.session.piece);
+                            steps.push((at, room));
+                        }
+                    }
+                    let mut next_logits = None;
+                    let mut steps = steps.into_iter().peekable();
+                    while let Some((end, room)) = steps.next() {
+                        let next = steps.peek().map(|&(next, _)| next - end);
+                        if host.is_cancelled() {
+                            return Err(AuthorError::Cancelled);
+                        }
                         // Without logits a model returns a text encoder's output, not the head's rows.
                         let want = Step {
+                            room,
+                            next,
                             logits: drafting || end == full_n,
                             hidden: drafting,
                             ..Step::default()
                         };
                         let mut undrafted = None;
-                        last = read_text(
+                        let read = read_text(
                             host,
                             self.session,
                             model,
@@ -7664,7 +7859,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 let read = hidden.and_then(|hidden| {
                                     host.maybe_inject_speculative_repair_fault("draft_prefill")?;
                                     let n = step.ids.len();
-                                    head_reads(host, session, model, step, n, 0, hidden, &wrap_tensor)
+                                    head_reads(host, session, model, step, n, 0, hidden, is_auto_draft, &wrap_tensor)
                                 });
                                 match read {
                                     // Drafting is only a speed-up: `Auto` answers without it.
@@ -7683,12 +7878,13 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             auto_controller = None;
                             self.session.state.head = None;
                         }
-                        if end < full_n {
+                        next_logits = read.logits;
+                        if end == room && end < full_n {
                             // Hold the boundary privately through suffix execution and validation.
                             staged_prefixes.push(self.session.shared_state());
                         }
                     }
-                    let next_logits = last.logits.ok_or_else(|| AuthorError::InvalidOp {
+                    let next_logits = next_logits.ok_or_else(|| AuthorError::InvalidOp {
                         op: "Request::generate".into(),
                         detail: "prefill produced no logits".into(),
                     })?;
@@ -7706,7 +7902,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         matches!(self.opts.stream, Stream::Parts),
                     );
                     let stream_acc = StreamAccumulator {
-                        calls: self.prompt.calls.clone().map(|calls| CallReader::new(calls, matches!(self.opts.grammar, Some(Grammar::Calls(Some(_)))), call_tokens(&tok).is_some())),
+                        calls: self.prompt.calls.clone().map(|calls| CallReader::new(calls, matches!(self.rules, Some(Rules::Calls(_, Some(_)))), call_tokens(&tok).is_some())),
                         ..stream_acc
                     };
                     // About half of the tokens there is room for are kept for ending the thought and the answer.
@@ -7716,7 +7912,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     let thinking_limit =
                         self.opts.thinking_limit.map(|limit| (limit as usize).min(room / 2).max(1));
                     let use_speculative =
-                        !has_any_filter && (active_draft_k > 0 || has_diagnostic_rounds);
+                        !has_filter && (active_draft_k > 0 || has_diagnostic_rounds);
                     let mode = if use_speculative {
                         DecodeModeState::Speculative {
                             prefill_logits: Some(next_logits),
@@ -7730,7 +7926,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             next_logits: Some(next_logits),
                             pending_fast_tok: None,
                             read_on: false,
-                            use_device_argmax: can_use_device_argmax(&self.opts, host),
+                            use_device_argmax: use_argmax,
                             step_idx: 0,
                         }
                     };
@@ -7752,8 +7948,10 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         drafted_total: 0,
                         accepted_total: 0,
                         stream_acc,
+                        held: Held::new(self.rules),
                         thinking_limit,
                         forced: VecDeque::new(),
+                        no_memory: None,
                         mode,
                     };
                     if self.opts.max_tokens == 0 {
@@ -7761,7 +7959,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             host,
                             self.session,
                             model,
-                            &self.opts,
+                            self.rules,
                             st,
                             StopReason::MaxTokens,
                             out_events,
@@ -7793,7 +7991,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     // was, so the prompt can be read again with the memory of an undrafted answer.
                     Err(e) if tried_drafting && e.is_oom() => {
                         tracing::warn!("this answer isn't drafted: {e}");
-                        self.opts.draft = DraftPolicy::Off;
+                        self.draft = DraftPolicy::Off;
                         self.phase = undrafted;
                         None
                     }
@@ -7859,6 +8057,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     if is_kv_capacity_err(&e)
                                         && !st.generated_tokens.is_empty() =>
                                 {
+                                    st.no_memory = Some(e);
                                     return Ok(Some(StopReason::Capacity {
                                         resource: "kv_cache".into(),
                                         retryable: true,
@@ -7891,7 +8090,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 &mut logits,
                                 self.session.history.ids(),
                                 st.prompt_count as usize,
-                                &self.opts,
+                                self.opts,
+                                &mut st.held,
                                 &st.tok,
                                 &st.stream_acc,
                                 self.session.rng_branch,
@@ -7971,7 +8171,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 &mut logits,
                                 self.session.history.ids(),
                                 st.prompt_count as usize,
-                                &self.opts,
+                                self.opts,
+                                &mut st.held,
                                 &st.tok,
                                 &st.stream_acc,
                                 self.session.rng_branch,
@@ -8051,16 +8252,17 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         // 1. Obtain `k` draft proposals (diagnostic forced OR real `ShiftedOwnKv`
                         //    draft starting from exact caught-up `session.draft_consumed`).
                         let round_t0 = Instant::now();
-                        let sampling_params = active_sampling_params(&self.opts)?;
+                        let sampling_params = active_sampling_params(self.opts)?;
                         let cur_draft_k = auto_controller
                             .as_ref()
                             .map_or(*draft_k, AutoDraftController::current_k);
                         let mut used_diagnostic_draft = false;
                         let mut first_proposal_logits: Option<Vec<f32>> = None;
                         let mut draft_dists: Vec<SampleDistribution> = Vec::new();
-                        let use_argmax = can_use_device_argmax(&self.opts, host);
-                        let draft_use_argmax =
-                            use_argmax && !host.should_capture_draft_proposals();
+                        let use_argmax = can_use_device_argmax(self.opts, self.rules, host);
+                        // The head proposes what it likes; only what the target picks is held.
+                        let draft_use_argmax = can_use_device_argmax(self.opts, None, host)
+                            && !host.should_capture_draft_proposals();
                         let base_pos = *self
                             .session
                             .history
@@ -8102,6 +8304,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     argmax: draft_use_argmax,
                                     hidden: true,
                                     carry: Some(&cur_carry),
+                                    keep_weights: auto_controller.is_some(),
                                     ..Step::default()
                                 };
                                 let d_out = run_step(host, self.session, model, &step, &wrap_tensor)?;
@@ -8129,7 +8332,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             &mut d_logits,
                                             &draft_probe_hist,
                                             st.prompt_count as usize,
-                                            &self.opts,
+                                            self.opts,
+                                            &mut Held::new(None),
                                             &st.tok,
                                             &st.stream_acc,
                                             temperature,
@@ -8155,7 +8359,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             &mut d_logits,
                                             &draft_probe_hist,
                                             st.prompt_count as usize,
-                                            &self.opts,
+                                            self.opts,
+                                            &mut Held::new(None),
                                             &st.tok,
                                             &st.stream_acc,
                                             self.session.rng_branch,
@@ -8218,6 +8423,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             ..Step::default()
                         };
                         let mut undo: Option<Undo<'r>> = None;
+                        let mut held = st.held.clone();
 
                         let round_tx: AuthorResult<(
                             Vec<u32>,
@@ -8281,7 +8487,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         &mut row_logits,
                                         &probe_history_ids,
                                         st.prompt_count as usize,
-                                        &self.opts,
+                                        self.opts,
+                                        &mut held,
                                         &st.tok,
                                         &probe_stream,
                                         temperature,
@@ -8320,7 +8527,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         &mut row_logits,
                                         &probe_history_ids,
                                         st.prompt_count as usize,
-                                        &self.opts,
+                                        self.opts,
+                                        &mut held,
                                         &st.tok,
                                         &probe_stream,
                                         self.session.rng_branch,
@@ -8382,7 +8590,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         &mut bonus_logits,
                                         &probe_history_ids,
                                         st.prompt_count as usize,
-                                        &self.opts,
+                                        self.opts,
+                                        &mut held,
                                         &st.tok,
                                         &probe_stream,
                                         self.session.rng_branch,
@@ -8432,6 +8641,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             consumed_in_round,
                                             usize::from(read),
                                             &hidden,
+                                            auto_controller.is_some(),
                                             &wrap_tensor,
                                         )
                                     });
@@ -8477,6 +8687,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     return Ok(None);
                                 }
                                 if is_kv_capacity_err(&err) && !st.generated_tokens.is_empty() {
+                                    st.no_memory = Some(err);
                                     return Ok(Some(StopReason::Capacity {
                                         resource: "kv_cache".into(),
                                         retryable: true,
@@ -8521,6 +8732,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
 
                         // 5. ATOMIC COMMIT & PUBLICATION: all repairs & filter commits succeeded!
                         self.session.consumed = pre_c + consumed_in_round;
+                        st.held = held;
 
                         for &acc_tok in &tentative_accepted {
                             st.accepted_total = st.accepted_total.saturating_add(1);
@@ -8614,7 +8826,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         host,
                         self.session,
                         model,
-                        &self.opts,
+                        self.rules,
                         *st,
                         stop_reason,
                         out_events,
@@ -8628,7 +8840,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 next_logits: None,
                                 pending_fast_tok: None,
                                 read_on: true,
-                                use_device_argmax: can_use_device_argmax(&self.opts, host),
+                                use_device_argmax: can_use_device_argmax(self.opts, self.rules, host),
                                 step_idx: st.generated_tokens.len() as u32,
                             };
                         }
@@ -9276,26 +9488,12 @@ mod mtp_auto_tests {
         assert_eq!(auto_log.first().copied(), Some(AUTO_DRAFT_K));
 
         // 2. Silently falls back to Off on: has_mtp_draft=false, missing key, tight VRAM cap,
-        //    host-spilled KV, grammar active and max_tokens <= 2.
+        //    host-spilled KV and max_tokens <= 2.
         let fallback_cases: Vec<(&str, serde_json::Value, u64, Option<u64>, bool, Tokens, GenerateOptions)> = vec![
             ("has_mtp_draft=false", cfg_false.clone(), 4 << 30, None, false, prompt.clone(), opts_auto.clone()),
             ("has_mtp_draft_absent", serde_json::json!({}), 4 << 30, None, false, prompt.clone(), opts_auto.clone()),
             ("tight_vram_cap", cfg_true.clone(), 4 << 30, Some(512 << 20), false, prompt.clone(), opts_auto.clone()),
             ("host_spilled_kv", cfg_true.clone(), 4 << 30, None, true, prompt.clone(), opts_auto.clone()),
-            (
-                "grammar_active",
-                cfg_true.clone(),
-                4 << 30,
-                None,
-                false,
-                prompt.clone(),
-                GenerateOptions {
-                    max_tokens: 6,
-                    grammar: Some(Grammar::Tokens(vec![5])),
-                    draft: DraftPolicy::Auto,
-                    ..GenerateOptions::default()
-                },
-            ),
             (
                 "max_tokens_le_2",
                 cfg_true.clone(),
@@ -9406,6 +9604,79 @@ mod mtp_auto_tests {
         assert_eq!((auto.usage.drafted, auto.usage.accepted), (AUTO_DRAFT_K as u32, 0));
         let forced = run(DraftPolicy::Force(2), Some(stage)).unwrap();
         assert!(matches!(forced.stop, StopReason::Capacity { .. }), "{:?}", forced.stop);
+    }
+
+    #[test]
+    fn an_answer_cut_short_under_a_schema_says_what_ended_it() {
+        struct CancelAt(usize, crate::author::CancelToken);
+        impl crate::author::facade::LlmLogitFilter for CancelAt {
+            fn mask_logits(&mut self, _: &mut [f32]) -> AuthorResult<()> {
+                Ok(())
+            }
+            fn commit_token(&mut self, _: u32) -> AuthorResult<()> {
+                self.0 -= 1;
+                if self.0 == 0 {
+                    self.1.cancel();
+                }
+                Ok(())
+            }
+        }
+        // It says `[ 1 , 1 , 1` and so on: it never closes the list.
+        let mut names = vec!["<unk>", "<|endoftext|>", "[", "1", ",", "]"];
+        names.resize(VOCAB, "x");
+        let mut says = vec![0.0; VOCAB * HIDDEN];
+        for (id, strength) in [(2, 1.0), (3, 2.0), (4, 3.0)] {
+            says[id * HIDDEN..][..HIDDEN].fill(strength);
+        }
+        let store = make_weights(says.clone(), says);
+        // Three more tokens fill the room the first step makes, for 256.
+        let prompt = Tokens::from_ids(&[2; 253]);
+        let run = |fault: Option<&'static str>, limit: usize, cancel_at: usize, opts: GenerateOptions| {
+            let mut sess = make_session(Arc::clone(&store), 4 << 30, None);
+            let host = SessionRequestHost::new(&mut sess)
+                .with_resolver(store.as_ref())
+                .with_slot_config("m", &serde_json::json!({"max_position_embeddings": limit}))
+                .unwrap()
+                .with_tokenizer("m", Tokenizer::from_whitespace_vocab(&names));
+            let cancel = CancelAt(cancel_at, host.cancel_token());
+            let mut host = host.with_logit_filter(cancel);
+            if let Some(stage) = fault {
+                host = host.with_speculative_repair_fault(stage);
+            }
+            let opts = GenerateOptions {
+                grammar: Some(Grammar::json_schema(r#"{"type":"array","items":{"type":"integer"}}"#)),
+                ..opts
+            };
+            with_request(&mut host, |req| {
+                let mut s = req.session("m");
+                block_on(req.generate(&mut s, &prompt, &TINY_MTP_LM, &opts))
+            })
+        };
+        let most = |max_tokens| GenerateOptions { max_tokens, ..GenerateOptions::default() };
+        let never = usize::MAX;
+
+        let no_memory = run(Some("kv_growth_oom"), 4096, never, most(16)).unwrap_err();
+        assert!(
+            matches!(&no_memory, AuthorError::ResourceExhausted(why) if why.contains("kv_growth_oom")),
+            "{no_memory}"
+        );
+        let longest = run(None, 4096, never, most(16)).unwrap_err().to_string();
+        assert!(longest.contains("more `max_tokens` may finish it"), "{longest}");
+        // Where the model reads no more, or nobody may ask for more, the number is all there is to say.
+        let both = run(None, 260, never, most(7)).unwrap_err().to_string();
+        assert!(both.ends_with("it reached its `max_tokens` (7)"), "{both}");
+        let of_all = ended_partway(&StopReason::MaxTokens, None, MAX_ANSWER_TOKENS as usize, 40_000, Some(1 << 18));
+        assert!(of_all.to_string().ends_with("it reached its `max_tokens` (32768)"), "{of_all}");
+        let no_room = run(None, 260, never, most(16)).unwrap_err();
+        assert!(
+            matches!(no_room, AuthorError::ContextLengthExceeded { prompt: 261, limit: 260 }),
+            "{no_room}"
+        );
+        let stop = Bounded::new(vec![",".to_owned()]).unwrap();
+        let at_word = run(None, 4096, never, GenerateOptions { stop, ..most(16) }).unwrap_err().to_string();
+        assert!(at_word.contains("it stopped at \",\"") && !at_word.contains("max_tokens"), "{at_word}");
+        let canceled = run(None, 4096, 3, most(16)).unwrap();
+        assert_eq!((canceled.stop, canceled.tokens.len()), (StopReason::Cancelled, 3));
     }
 
     #[test]
@@ -9769,7 +10040,7 @@ mod mtp_auto_tests {
             ))?;
             let t1_dc = s.draft_consumed();
 
-            // Turn 2: grammar forces lockstep (Auto Off) on extending conversation.
+            // Turn 2: undrafted, on extending conversation.
             let mut p2 = p1.clone();
             p2.extend(&Tokens::from_ids(&t1.tokens))?;
             p2.extend(&Tokens::from_ids(&[5, 6]))?;
@@ -9780,7 +10051,7 @@ mod mtp_auto_tests {
                 &GenerateOptions {
                     max_tokens: 4,
                     grammar: Some(Grammar::Tokens(vec![7, 8])),
-                    draft: DraftPolicy::Auto,
+                    draft: DraftPolicy::Off,
                     ..GenerateOptions::default()
                 },
             ))?;
@@ -9820,7 +10091,7 @@ mod mtp_auto_tests {
 
         assert!(t1.usage.drafted > 0, "Turn 1 Auto must be active");
         assert!(t1_dc > 0);
-        assert_eq!(t2.usage.drafted, 0, "Turn 2 grammar must disable Auto");
+        assert_eq!(t2.usage.drafted, 0, "Turn 2 is undrafted");
         assert_eq!(t2_dc, 0, "Turn 2 non-MTP turn must clear stale draft_consumed");
         assert!(t3.usage.drafted > 0, "Turn 3 short-prefix Auto must re-enable MTP");
         assert_eq!(t3_dc, t3_c, "Turn 3 draft_consumed must stay aligned with consumed");
@@ -9963,10 +10234,11 @@ mod template_dialect_tests {
     fn a_schema_holds_an_answer_as_it_is_kept_after_a_thought() {
         let words = ["<think>", "</think>", "\n", "\n\n", " ", "  ", "\n {", "\n  {", "\n\n{", "  {", "{", "}"];
         let tok = Tokenizer::from_whitespace_vocab(&words);
-        let schema = read_json_schema(r#"{"type": "object"}"#).unwrap();
+        let schema = JsonSchema::parse(r#"{"type": "object"}"#).unwrap();
+        let rules = Rules::Schema(&schema);
         let kept = |stream: &StreamAccumulator| {
             let mut logits = vec![1.0; words.len()];
-            keep_to(&mut logits, Held::Schema(schema.begin()), &tok, stream, 0).unwrap();
+            Held::new(Some(rules)).mask(&tok, &mut logits, stream, 0).unwrap();
             words.into_iter().enumerate().filter(|(id, _)| logits[*id].is_finite()).map(|(_, word)| word).collect::<Vec<_>>()
         };
         // A stop string that begins with a newline has the stream hold newlines back.
@@ -10026,6 +10298,42 @@ mod template_dialect_tests {
         assert!(!spells(&[], &e[1..]) && !spells(&[], &[b'a', e[1]]) && !spells(&e[..1], b"\""));
     }
 
+    #[test]
+    fn the_likeliest_word_that_fits_is_found_wherever_it_ranks() {
+        let schema = JsonSchema::parse(r#"{"type": "integer"}"#).unwrap();
+        let rules = Rules::Schema(&schema);
+        for (ranks, most, expected) in
+            [(&[10, 12][..], 1, &[10][..]), (&[70, 90], 1, &[70]), (&[1500], 1, &[1500]), (&[3, 500, 1500], 3, &[3, 500]), (&[3, 1500], 0, &[3])]
+        {
+            let words: Vec<String> = (0..2000).map(|i| if ranks.contains(&i) { "7".into() } else { format!("w{i}") }).collect();
+            let tok = Tokenizer::from_whitespace_vocab(&words.iter().map(String::as_str).collect::<Vec<_>>());
+            let mut logits: Vec<f32> = (0..2000).map(|i| -(i as f32)).collect();
+            let stream = StreamAccumulator::new(0, "", Vec::new(), false);
+            Held::new(Some(rules)).mask(&tok, &mut logits, &stream, most).unwrap();
+            let kept: Vec<usize> = (0..2000).filter(|&i| logits[i].is_finite()).collect();
+            assert_eq!(kept, expected, "{ranks:?} {most}");
+        }
+    }
+
+    /// Qwen3 begins its thought itself, in one token or in several.
+    #[test]
+    fn a_thought_spelled_in_pieces_is_no_part_of_the_answer() {
+        let words = ["<unk>", "</s>", CALL, CALL_END, "<th", "ink>", "So.", "</think>", "\n\n", "It's", " clear."];
+        let tok = Tokenizer::from_whitespace_vocab(&words);
+        let function = Function { name: "f".into(), description: String::new(), parameters: serde_json::json!({"type": "object"}), strict: None };
+        let tools = Tools { functions: vec![function], choice: ToolChoice::Auto, allowed: Vec::new(), parallel: true };
+        let calls = Calls::new(&tools, CallForm::Json).unwrap();
+        let mut stream = StreamAccumulator::new(0, "", Vec::new(), false);
+        let mut held = Held::new(Some(Rules::Calls(&calls, None)));
+        for id in 4..words.len() {
+            let mut logits = vec![0.0; words.len()];
+            held.mask(&tok, &mut logits, &stream, 0).unwrap();
+            assert!(logits[id].is_finite(), "{:?}", words[id]);
+            stream.push_token(id as u32, &tok, None);
+        }
+        assert_eq!(stream.visible_text, "It's clear.");
+    }
+
     /// Each has a token of its own, which is a tag only there; words that look like one are spelled with others.
     #[test]
     fn a_calls_tags_may_come_only_where_it_begins_and_ends() {
@@ -10036,7 +10344,8 @@ mod template_dialect_tests {
             let function = Function { name: "f".into(), description: String::new(), parameters: parameters.clone(), strict: None };
             let tools = Tools { functions: vec![function], choice, allowed: Vec::new(), parallel: true };
             let mut stream = StreamAccumulator::new(0, "<think>\n", Vec::new(), false);
-            stream.calls = Some(CallReader::new(Arc::new(Calls::new(&tools, form).unwrap()), answer.is_some(), true));
+            let calls = Arc::new(Calls::new(&tools, form).unwrap());
+            stream.calls = Some(CallReader::new(calls.clone(), answer.is_some(), true));
             stream.push_bytes(thought.as_bytes(), None);
             let mut rest = written;
             while let Some((at, tag)) = [CALL, CALL_END].into_iter().filter_map(|tag| Some((rest.find(tag)?, tag))).min() {
@@ -10047,8 +10356,8 @@ mod template_dialect_tests {
             stream.push_bytes(rest.as_bytes(), None);
             stream.push_bytes(spelled.as_bytes(), None);
             let mut logits = vec![0.0; tok.vocab_size()];
-            let grammar = Grammar::Calls(answer.map(ToString::to_string));
-            apply_grammar_mask(&mut logits, Some(&grammar), &tok, &stream, 0).unwrap();
+            let answer = answer.map(|answer| JsonSchema::parse(&answer.to_string()).unwrap());
+            Held::new(Some(Rules::Calls(&calls, answer.as_ref()))).mask(&tok, &mut logits, &stream, 0).unwrap();
             [CALL, CALL_END, "a"].map(|tag| logits[tok.token_to_id(tag).unwrap() as usize].is_finite())
         };
         let (nowhere, begins, ends) = ([false; 2], [true, false], [false, true]);
@@ -10076,6 +10385,96 @@ mod template_dialect_tests {
                     assert_eq!([opens, closes], expected, "{form:?} {choice:?} {thought:?} {written:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn repeat_penalty_covers_conversation_past_64_while_presence_and_frequency_cover_reply_only() {
+        // Token 0 appears at pos 0, followed by 100 filler tokens (distance 100 > 64).
+        let mut history = Vec::with_capacity(103);
+        history.push(0u32);
+        history.extend(std::iter::repeat_n(2u32, 100));
+        let prompt_len = history.len();
+
+        // Neutral penalties leave logits untouched.
+        let mut neutral = [10.0_f32, 8.5, -2.0];
+        apply_penalties(&mut neutral, &history, prompt_len, &Penalties::default());
+        assert_eq!(neutral, [10.0, 8.5, -2.0]);
+
+        // Presence & frequency ignore prompt-only occurrences (before any reply token is written).
+        let mut reply_only = [10.0_f32, 8.5, -2.0];
+        let pf = Penalties { presence: 3.0, frequency: 2.0, ..Penalties::default() };
+        apply_penalties(&mut reply_only, &history, prompt_len, &pf);
+        assert_eq!(reply_only, [10.0, 8.5, -2.0]);
+
+        // Repeat penalty covers the entire conversation past 64 tokens (positive divided, negative multiplied).
+        let mut rep = [10.0_f32, 8.5, -2.0];
+        let rp = Penalties { repeat: 1.5, ..Penalties::default() };
+        apply_penalties(&mut rep, &history, prompt_len, &rp);
+        assert!((rep[0] - 10.0 / 1.5).abs() < 1e-5 && rep[0] < rep[1]);
+        assert_eq!(rep[1], 8.5);
+        assert!((rep[2] - (-3.0)).abs() < 1e-5);
+
+        // Once the reply itself repeats token 0 twice, presence + frequency penalize only token 0.
+        history.extend([0u32, 0u32]);
+        let mut after_reply = [10.0_f32, 8.5, -2.0];
+        apply_penalties(&mut after_reply, &history, prompt_len, &pf);
+        assert!((after_reply[0] - 3.0).abs() < 1e-5 && after_reply[0] < after_reply[1]);
+        assert_eq!(after_reply[1], 8.5);
+        assert_eq!(after_reply[2], -2.0, "prompt-only filler token must stay unpenalized");
+    }
+
+    #[test]
+    fn multi_token_stop_holdback_and_mid_answer_literal_think_preserve_clean_stream() {
+        // Multi-token stop string "END" split across "E", "N", "D" must hold back partial prefixes
+        // with zero TextDelta or visible_text leakage.
+        let tok = Tokenizer::from_whitespace_vocab(&[
+            "<unk>", "alpha", "E", "N", "D", "Here", "tag:", "<think>", "hello", "</think>",
+        ]);
+        let mut acc = StreamAccumulator::new(0, "", vec!["END".to_owned()], true);
+        let mut out_events = VecDeque::new();
+        assert_eq!(acc.push_token(1, &tok, None), None);
+        acc.drain_new_events(&mut out_events);
+        assert_eq!(out_events.len(), 1);
+        assert_eq!(acc.push_token(2, &tok, None), None);
+        acc.drain_new_events(&mut out_events);
+        assert_eq!(out_events.len(), 1, "partial prefix 'E' must be held back");
+        assert_eq!(acc.push_token(3, &tok, None), None);
+        acc.drain_new_events(&mut out_events);
+        assert_eq!(out_events.len(), 1, "partial prefix 'EN' must be held back");
+        assert_eq!(acc.push_token(4, &tok, None), Some("END".to_owned()));
+        acc.drain_new_events(&mut out_events);
+        assert!(acc.holdback.is_empty());
+        assert_eq!(acc.visible_text, "alpha");
+        let joined: String = out_events
+            .iter()
+            .filter_map(|d| match &d.part {
+                Part::Text(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(joined, "alpha");
+
+        // Mid-answer literal `<think>` (both after visible text and under closed Reasoning::Off
+        // prefix) stays verbatim Part::Text and never opens Part::Thinking.
+        for gen_prefix in ["", "<think>\n\n</think>\n\n"] {
+            let mut acc = StreamAccumulator::new(0, gen_prefix, Vec::new(), true);
+            for id in [5u32, 6, 7, 8, 9] {
+                assert_eq!(acc.push_token(id, &tok, None), None);
+            }
+            assert!(acc.holdback.is_empty());
+            assert!(
+                acc.visible_text.contains("<think>")
+                    && acc.visible_text.contains("hello")
+                    && acc.visible_text.contains("</think>"),
+                "gen_prefix={gen_prefix:?}: got {:?}",
+                acc.visible_text
+            );
+            assert!(
+                acc.parts.iter().all(|p| !matches!(p, Part::Thinking(_))),
+                "gen_prefix={gen_prefix:?}: literal mid-answer <think> must stay Part::Text, got {:?}",
+                acc.parts
+            );
         }
     }
 }

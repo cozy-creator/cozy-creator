@@ -2,13 +2,13 @@ import { type PointerEvent, useEffect, useRef, useState } from "react"
 import type { ToolField } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { useSignal } from "../../ui/signal"
-import { autoWords, shortAutoWords } from "../cardViewModel"
+import { autoWords, shapeFallback, shortAutoWords } from "../cardViewModel"
 import { useCanvasStore } from "../context"
 import { fieldsOf, shapeNear } from "../controls"
 import { type FocusResizeStage, useFocusResize } from "../FocusFrame"
 import { computeCenterFitResize, ratioBoundsOf } from "../focusResizeMath"
 import { ratioWords } from "../ratios"
-import { reshapes } from "../shown"
+import { isRatio, reshapes } from "../shown"
 import type { NodeRecord } from "../state"
 
 /** The corner changes output shape smoothly around Focus's center within its tool's bounds, committing once on release. */
@@ -19,20 +19,12 @@ export function CornerResize({ name, view, width }: { name: string; view: NodeRe
   focusResizeRef.current = focusResize
   const tools = useSignal(store.tools)
   const control = view.asset && reshapes(view) ? fieldsOf(view.asset, tools).find((held) => held.type === "shape") : undefined
-  const validRatio = (ratio: unknown): ratio is string =>
-    typeof ratio === "string" &&
-    ratio.split(":").length === 2 &&
-    ratio
-      .split(":")
-      .map(Number)
-      .every((value) => value > 0 && Number.isFinite(value))
-  const ratios = (control?.ratios ?? []).filter(validRatio)
+  const ratios = (control?.ratios ?? []).filter(isRatio)
   const resizable = Boolean(control && ratios.length !== 1)
   const dynamic = Boolean(control?.auto) && ratios.length !== 1
-  const fallback = control?.default
-  const defaultShape = ratios.length === 1 ? ratios[0] : validRatio(fallback) ? fallback : ratios[0] ?? "1:1"
+  const defaultShape = ratios.length === 1 ? ratios[0] : control ? shapeFallback(control) : "1:1"
   const held = control ? store.valueOf(name, control.field) : undefined
-  const override = validRatio(held) ? held : null
+  const override = isRatio(held) ? held : null
   const hasOverride = held !== undefined && held !== null && held !== ""
   const badge = Boolean(control && view.ui.hereWords && (view.asset?.kind === "image" || view.asset?.kind === "video"))
 

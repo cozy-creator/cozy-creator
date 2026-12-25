@@ -4,24 +4,28 @@
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use base64::Engine as _;
 use executor_api::{Answer, ByteGrant};
+use platform::shm::SharedSlabRo;
 use serde_json::{Value, json};
 use strassen::author::{
     AuthorError, AuthorResult, CancelToken, ChildByteGrant, ChildDispatcher, ChildEvent,
-    ChildWaitPermit, PendingChild, PermitReleaseGuard,
+    ChildGrantBytes, ChildWaitPermit, PendingChild, PermitReleaseGuard,
 };
 
-use crate::model_need::{AnswerDemux, FrameSink};
+use crate::model_need::{AnswerDemux, DeliveredAnswer, FrameSink};
 
 /// Default bounded in-flight child call ceiling per `cozy-runtime` IPC session.
 pub const DEFAULT_IPC_MAX_IN_FLIGHT_CHILDREN: usize = 64;
 /// Explicit internal envelope marker distinguishing pre-wrapped serving envelopes from arbitrary
 /// typed operation inputs that happen to contain a `"payload"` field (`review-5400-author` S9).
 pub const SERVING_ENVELOPE_MARKER: &str = "__cozy_serving_envelope__";
-const CHILD_POLL_SLEEP: Duration = Duration::from_millis(20);
+/// Optional saved-file list carried inside a [`SERVING_ENVELOPE_MARKER`] envelope and lifted onto
+/// `executor_api::ChildCall.saved` so weightless parents can pass derived files to child calls.
+pub const SERVING_SAVED_KEY: &str = "__cozy_saved__";
 
 /// Parsed engine acknowledgment of `Request::GpuRelease` (`cr-444` Spec #5 / `review-5400-author` S4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,11 +179,14 @@ impl IpcGpuReleasePermit {
                 "gpu_release IPC send failed: {err}"
             )));
         }
-        let ans = rx.recv().map_err(|_| {
-            AuthorError::ResourceExhausted(
-                "gpu_release IPC channel closed before engine acknowledged release".to_owned(),
-            )
-        })?;
+        let ans = rx
+            .recv()
+            .map_err(|_| {
+                AuthorError::ResourceExhausted(
+                    "gpu_release IPC channel closed before engine acknowledged release".to_owned(),
+                )
+            })?
+            .into_answer();
         match parse_gpu_release_answer(ans) {
             GpuReleaseResponse::NoGrantHeld => {
                 active.grant_token = None;
@@ -233,7 +240,8 @@ impl IpcGpuReleasePermit {
             return;
         }
         match rx.recv() {
-            Ok(ans) => {
+            Ok(delivered) => {
+                let ans = delivered.into_answer();
                 if let Err(reason) = parse_gpu_reacquire_answer(ans) {
                     Self::record_reacquire_failure(reacquire_error, reason);
                 } else if let Some(after_reacquire) = on_after_reacquire {
@@ -403,6 +411,20 @@ impl IpcChildDispatcher {
         self
     }
 
+    /// Clone this dispatcher sharing the same IPC sink/demux/sequence/in-flight counters,
+    /// without any GPU wait-permit hook.
+    pub fn without_wait_permit(&self) -> Self {
+        Self {
+            sink: Arc::clone(&self.sink),
+            demux: Arc::clone(&self.demux),
+            request_seq: Arc::clone(&self.request_seq),
+            next_call_index: Arc::clone(&self.next_call_index),
+            max_in_flight: self.max_in_flight,
+            in_flight: Arc::clone(&self.in_flight),
+            wait_permit: None,
+        }
+    }
+
     fn try_reserve_slot(&self) -> AuthorResult<InFlightGuard> {
         let mut cur = self.in_flight.load(Ordering::Acquire);
         loop {
@@ -459,9 +481,10 @@ fn send_cancel_once(
     }));
 }
 
-fn wrap_serving_payload(payload_json: &str) -> AuthorResult<String> {
+fn wrap_serving_payload(payload_json: &str) -> AuthorResult<(String, Vec<Value>)> {
     let parsed: Value = serde_json::from_str(payload_json)
         .map_err(|e| AuthorError::ChildSerialization(e.to_string()))?;
+    let mut saved = Vec::new();
     let env = match parsed {
         Value::Object(mut m)
             if m.get(SERVING_ENVELOPE_MARKER)
@@ -469,18 +492,85 @@ fn wrap_serving_payload(payload_json: &str) -> AuthorResult<String> {
                 .unwrap_or(false) =>
         {
             m.remove(SERVING_ENVELOPE_MARKER);
+            if let Some(Value::Array(items)) = m.remove(SERVING_SAVED_KEY) {
+                saved = items;
+            }
             Value::Object(m)
         }
         Value::Object(_) => json!({ "payload": parsed, "models": {} }),
         other => json!({ "payload": { "input": other }, "models": {} }),
     };
-    serde_json::to_string(&env).map_err(|e| AuthorError::ChildSerialization(e.to_string()))
+    let encoded =
+        serde_json::to_string(&env).map_err(|e| AuthorError::ChildSerialization(e.to_string()))?;
+    Ok((encoded, saved))
 }
 
-fn map_byte_grants(grants: Vec<ByteGrant>) -> Vec<ChildByteGrant> {
-    grants
-        .into_iter()
-        .map(|g| ChildByteGrant {
+struct SharedSlabSlice(Arc<SharedSlabRo>);
+impl AsRef<[u8]> for SharedSlabSlice {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+fn map_byte_grants(
+    grants: Vec<ByteGrant>,
+    slabs: Vec<Arc<SharedSlabRo>>,
+) -> AuthorResult<Vec<ChildByteGrant>> {
+    let mut slab_iter = slabs.into_iter();
+    let mut out = Vec::with_capacity(grants.len());
+    for g in grants {
+        let bytes = if g.slab_fd {
+            let slab = slab_iter.next().ok_or_else(|| {
+                dispatch_err(
+                    "missing_byte_grant_slab",
+                    format!(
+                        "child byte grant {} ({}) declared slab_fd=true but no SharedSlabRo FD arrived",
+                        g.output_id, g.digest
+                    ),
+                )
+            })?;
+            if g.length > 0 && slab.len() as u64 != g.length {
+                return Err(dispatch_err(
+                    "byte_grant_length_mismatch",
+                    format!(
+                        "child byte grant {} ({}) slab length {} != declared {}",
+                        g.output_id,
+                        g.digest,
+                        slab.len(),
+                        g.length
+                    ),
+                ));
+            }
+            Some(ChildGrantBytes::from_shared(SharedSlabSlice(slab)))
+        } else if let Some(b64) = g.inline_bytes_b64.as_deref() {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| {
+                    dispatch_err(
+                        "invalid_byte_grant_b64",
+                        format!(
+                            "child byte grant {} ({}) carried invalid base64: {e}",
+                            g.output_id, g.digest
+                        ),
+                    )
+                })?;
+            if g.length > 0 && decoded.len() as u64 != g.length {
+                return Err(dispatch_err(
+                    "byte_grant_length_mismatch",
+                    format!(
+                        "child byte grant {} ({}) inline length {} != declared {}",
+                        g.output_id,
+                        g.digest,
+                        decoded.len(),
+                        g.length
+                    ),
+                ));
+            }
+            Some(ChildGrantBytes::from_vec(decoded))
+        } else {
+            None
+        };
+        out.push(ChildByteGrant {
             output_id: g.output_id,
             kind: g.kind,
             digest: g.digest,
@@ -488,8 +578,11 @@ fn map_byte_grants(grants: Vec<ByteGrant>) -> Vec<ChildByteGrant> {
             length: g.length,
             content_bytes: g.content_bytes,
             media_type: g.media_type,
-        })
-        .collect()
+            blob_id: g.blob_id,
+            bytes,
+        });
+    }
+    Ok(out)
 }
 
 fn normalize_hex_sha256(raw: &str) -> Option<String> {
@@ -606,12 +699,13 @@ fn hydrate_artifact_handles(result_json: &str, grants: &[ChildByteGrant]) -> Str
 }
 
 fn classify_answer(
-    ans: Answer,
+    delivered: impl Into<DeliveredAnswer>,
     call_index: u64,
     child_cancel: &CancelToken,
 ) -> Option<(AuthorResult<String>, Vec<ChildByteGrant>)> {
-    let grants = map_byte_grants(ans.byte_grants);
+    let DeliveredAnswer { answer: ans, slabs } = delivered.into();
     if !ans.ok {
+        let grants = map_byte_grants(ans.byte_grants, slabs).unwrap_or_default();
         let err = if ans.code == "child_canceled" {
             cancel_err_for(call_index, child_cancel)
         } else {
@@ -628,6 +722,10 @@ fn classify_answer(
     }
     match ans.state.as_str() {
         "completed" | "succeeded" => {
+            let grants = match map_byte_grants(ans.byte_grants, slabs) {
+                Ok(g) => g,
+                Err(err) => return Some((Err(err), Vec::new())),
+            };
             let hydrated = if ans.result.is_empty() {
                 "null".into()
             } else {
@@ -635,7 +733,7 @@ fn classify_answer(
             };
             Some((Ok(hydrated), grants))
         }
-        "canceled" | "cancelled" => Some((Err(cancel_err_for(call_index, child_cancel)), grants)),
+        "canceled" | "cancelled" => Some((Err(cancel_err_for(call_index, child_cancel)), Vec::new())),
         "failed" | "refused" => Some((
             Err(dispatch_err(
                 if ans.code.is_empty() {
@@ -645,7 +743,7 @@ fn classify_answer(
                 },
                 ans.detail,
             )),
-            grants,
+            Vec::new(),
         )),
         _ => None,
     }
@@ -666,7 +764,7 @@ impl IpcChildDispatcher {
             return Err(cancel_err_for(call_index, &child_cancel));
         }
         let slot_guard = self.try_reserve_slot()?;
-        let serving_payload = wrap_serving_payload(&payload_json)?;
+        let (serving_payload, saved) = wrap_serving_payload(&payload_json)?;
         let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
         let first_rx = self
             .demux
@@ -683,6 +781,9 @@ impl IpcChildDispatcher {
             "progress_label": format!("{op_module}:{op_export}")
         });
         if let Some(obj) = frame.as_object_mut() {
+            if !saved.is_empty() {
+                obj.insert("saved".into(), Value::Array(saved));
+            }
             if typed {
                 obj.insert("typed".into(), json!(true));
             }
@@ -695,20 +796,30 @@ impl IpcChildDispatcher {
             return Err(dispatch_err("ipc_write_failed", err.to_string()));
         }
 
-        let (active_seq, cancel_sent) = (
-            Arc::new(AtomicU64::new(seq)),
-            Arc::new(AtomicBool::new(false)),
-        );
-        let (cs, cd, cr, ca, cf) = (
+        let cancel_sent = Arc::new(AtomicBool::new(false));
+        let (cs, cd, cr, cf) = (
             Arc::clone(&self.sink),
             Arc::clone(&self.demux),
             Arc::clone(&self.request_seq),
-            Arc::clone(&active_seq),
             Arc::clone(&cancel_sent),
         );
+        // Wire direct `CancelToken::cancel()` (parent or child) to cancel the child RPC and drop
+        // the `AnswerDemux` waiter immediately so `first_rx` wakes with zero delay (`cl-1495`).
+        {
+            let (cs2, cd2, cr2, cf2) = (
+                Arc::clone(&self.sink),
+                Arc::clone(&self.demux),
+                Arc::clone(&self.request_seq),
+                Arc::clone(&cancel_sent),
+            );
+            child_cancel.on_cancel(move || {
+                send_cancel_once(&cf2, &*cs2, &cd2, &cr2, call_index);
+                cd2.cancel_waiter(seq);
+            });
+        }
         let (pending, completer) = PendingChild::channel(call_index, child_cancel.clone(), move || {
             send_cancel_once(&cf, &*cs, &cd, &cr, call_index);
-            cd.cancel_waiter(ca.load(Ordering::Acquire));
+            cd.cancel_waiter(seq);
         });
 
         let (sink, demux, request_seq, cancel_sent_w) = (
@@ -721,19 +832,49 @@ impl IpcChildDispatcher {
             .name(format!("child-ipc-{call_index}"))
             .spawn(move || {
                 let _guard = slot_guard;
-                let mut rx = first_rx;
                 let mut last_progress_seq = 0u64;
+                // Single-hop multiplexed completion push (`cl-1495`): Engine pushes intermediate
+                // `state == "progress"` updates and the final terminal answer directly under
+                // `seq` on the existing worker socket — zero `ChildPoll` round-trips!
+                // Direct `CancelToken::cancel()` wakes `first_rx` instantaneously via `on_cancel`;
+                // the 50 ms timeout acts solely as a backstop if an external raw `AtomicBool`
+                // cancel flag is flipped without calling `CancelToken::cancel()`.
                 loop {
-                    let Ok(ans) = rx.recv() else {
-                        let err = if child_cancel.is_cancelled() {
-                            cancel_err_for(call_index, &child_cancel)
-                        } else {
-                            dispatch_err("ipc_closed", "IPC channel closed")
-                        };
-                        completer.complete(Err(err));
-                        return;
+                    let delivered = match first_rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(delivered) => delivered,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if child_cancel.is_cancelled() {
+                                send_cancel_once(
+                                    &cancel_sent_w,
+                                    &*sink,
+                                    &demux,
+                                    &request_seq,
+                                    call_index,
+                                );
+                                demux.cancel_waiter(seq);
+                                completer.complete(Err(cancel_err_for(call_index, &child_cancel)));
+                                return;
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            let err = if child_cancel.is_cancelled() {
+                                send_cancel_once(
+                                    &cancel_sent_w,
+                                    &*sink,
+                                    &demux,
+                                    &request_seq,
+                                    call_index,
+                                );
+                                cancel_err_for(call_index, &child_cancel)
+                            } else {
+                                dispatch_err("ipc_closed", "IPC channel closed")
+                            };
+                            completer.complete(Err(err));
+                            return;
+                        }
                     };
-                    if let Some(ref prog) = ans.progress
+                    if let Some(ref prog) = delivered.answer.progress
                         && prog.sequence > last_progress_seq
                     {
                         last_progress_seq = prog.sequence;
@@ -758,44 +899,23 @@ impl IpcChildDispatcher {
                         });
                     }
                     if let Some((outcome, grants)) =
-                        classify_answer(ans, call_index, &child_cancel)
+                        classify_answer(delivered, call_index, &child_cancel)
                     {
                         completer.complete_with_grants(outcome, grants);
                         return;
                     }
-                    for step in 0..2 {
-                        if child_cancel.is_cancelled() {
-                            send_cancel_once(
-                                &cancel_sent_w,
-                                &*sink,
-                                &demux,
-                                &request_seq,
-                                call_index,
-                            );
-                            completer.complete(Err(cancel_err_for(call_index, &child_cancel)));
-                            return;
-                        }
-                        if step == 0 {
-                            std::thread::sleep(CHILD_POLL_SLEEP);
-                        }
-                    }
-                    let pseq = request_seq.fetch_add(1, Ordering::Relaxed);
-                    let Some(next_rx) = demux.register(pseq) else {
-                        completer.complete(Err(dispatch_err("ipc_closed", "IPC demux closed")));
-                        return;
-                    };
-                    active_seq.store(pseq, Ordering::Release);
-                    if let Err(err) = sink.send_frame(&json!({
-                        "event": "request",
-                        "seq": pseq,
-                        "kind": "child_poll",
-                        "call_index": call_index
-                    })) {
-                        demux.cancel_waiter(pseq);
-                        completer.complete(Err(dispatch_err("ipc_write_failed", err.to_string())));
+                    if child_cancel.is_cancelled() {
+                        send_cancel_once(
+                            &cancel_sent_w,
+                            &*sink,
+                            &demux,
+                            &request_seq,
+                            call_index,
+                        );
+                        demux.cancel_waiter(seq);
+                        completer.complete(Err(cancel_err_for(call_index, &child_cancel)));
                         return;
                     }
-                    rx = next_rx;
                 }
             });
         if let Err(e) = spawn_res {
@@ -863,10 +983,58 @@ impl ChildDispatcher for IpcChildDispatcher {
     }
 }
 
+/// Delegating [`ChildDispatcher`] wrapper for weightless (`degree == 0`, 0 GPU lease) packages:
+/// forwards all child submission and call-index operations to the inner dispatcher while
+/// suppressing [`ChildDispatcher::wait_permit`] so `spawn_via_dispatcher` never falls back to
+/// `IpcGpuReleasePermit` or emits spurious `gpu-0` `ResidencyReport` / `gpu_release` IPC calls.
+pub(crate) struct WeightlessChildDispatcher(pub(crate) Arc<dyn ChildDispatcher>);
+
+impl ChildDispatcher for WeightlessChildDispatcher {
+    fn submit(
+        &self,
+        call_index: u64,
+        op_module: &str,
+        op_export: &str,
+        payload_json: String,
+        child_cancel: CancelToken,
+    ) -> AuthorResult<PendingChild> {
+        self.0
+            .submit(call_index, op_module, op_export, payload_json, child_cancel)
+    }
+
+    fn submit_checked(
+        &self,
+        call_index: u64,
+        op_module: &str,
+        op_export: &str,
+        schema_hash: u64,
+        payload_json: String,
+        child_cancel: CancelToken,
+    ) -> AuthorResult<PendingChild> {
+        self.0.submit_checked(
+            call_index,
+            op_module,
+            op_export,
+            schema_hash,
+            payload_json,
+            child_cancel,
+        )
+    }
+
+    fn wait_permit(&self) -> Option<Arc<dyn ChildWaitPermit>> {
+        None
+    }
+
+    fn next_call_index(&self) -> Option<u64> {
+        self.0.next_call_index()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use super::*;
 
@@ -1003,20 +1171,24 @@ mod tests {
         // An ordinary typed Operation input containing a "payload" object AND sibling fields MUST
         // be wrapped rather than mistaken for a pre-wrapped serving envelope!
         let input = r#"{"payload":{"x":1},"seed":42,"steps":8}"#;
-        let wrapped = wrap_serving_payload(input).unwrap();
+        let (wrapped, saved0) = wrap_serving_payload(input).unwrap();
+        assert!(saved0.is_empty());
         let v: Value = serde_json::from_str(&wrapped).unwrap();
         assert_eq!(v["payload"]["seed"], 42);
         assert_eq!(v["payload"]["steps"], 8);
         assert_eq!(v["payload"]["payload"]["x"], 1);
 
-        // Explicit internal marker unwraps once cleanly.
+        // Explicit internal marker unwraps once cleanly and lifts optional __cozy_saved__.
         let pre = format!(
-            r#"{{"{SERVING_ENVELOPE_MARKER}":true,"payload":{{"a":2}},"models":{{}}}}"#
+            r#"{{"{SERVING_ENVELOPE_MARKER}":true,"payload":{{"a":2}},"models":{{}},"{SERVING_SAVED_KEY}":[{{"asset_ref":"sha256:aa","digest":"sha256:aa","media_type":"image/png"}}]}}"#
         );
-        let unwrapped = wrap_serving_payload(&pre).unwrap();
+        let (unwrapped, saved1) = wrap_serving_payload(&pre).unwrap();
         let v2: Value = serde_json::from_str(&unwrapped).unwrap();
         assert_eq!(v2["payload"]["a"], 2);
         assert!(v2.get(SERVING_ENVELOPE_MARKER).is_none());
+        assert!(v2.get(SERVING_SAVED_KEY).is_none());
+        assert_eq!(saved1.len(), 1);
+        assert_eq!(saved1[0]["digest"], "sha256:aa");
     }
 
     #[test]
@@ -1034,6 +1206,7 @@ mod tests {
             length: 4096,
             content_bytes: 4096,
             media_type: "image/png".into(),
+            ..ByteGrant::default()
         });
         let (res, grants) = classify_answer(ans, 7, &child).unwrap();
         assert_eq!(res.unwrap(), r#"{"ok":true}"#);
@@ -1158,7 +1331,8 @@ mod tests {
 
         // Outgoing child call payload serializes `content_digest` as 64 lowercase hex chars!
         let raw_payload = serde_json::to_string(&json!({ "image": img })).unwrap();
-        let wrapped = wrap_serving_payload(&raw_payload).unwrap();
+        let (wrapped, saved) = wrap_serving_payload(&raw_payload).unwrap();
+        assert!(saved.is_empty());
         let wire: Value = serde_json::from_str(&wrapped).unwrap();
         assert_eq!(wire["payload"]["image"]["artifact_id"], "img-7-abababababababab");
         assert_eq!(wire["payload"]["image"]["media_type"], "image/png");
@@ -1196,6 +1370,7 @@ mod tests {
             length: 4096,
             content_bytes: 4096,
             media_type: "image/png".into(),
+            ..ByteGrant::default()
         });
         let (res, grants) = classify_answer(ans, 0, &child).unwrap();
         assert_eq!(grants.len(), 1);
@@ -1229,6 +1404,7 @@ mod tests {
             length: 8192,
             content_bytes: 8192,
             media_type: "image/webp".into(),
+            ..ByteGrant::default()
         });
         let (res2, _) = classify_answer(ans_rewritten, 1, &child).unwrap();
         let decoded2: strassen::author::Image = serde_json::from_str(&res2.unwrap())
@@ -1423,5 +1599,219 @@ mod tests {
             frames[1].get("schema_hash").is_none(),
             "legacy untyped submit must omit wire schema_hash field"
         );
+    }
+
+    #[test]
+    fn single_hop_multiplexed_call_receives_progress_and_completion_without_polling() {
+        let demux = Arc::new(AnswerDemux::new(None));
+        let seq = Arc::new(AtomicU64::new(10));
+        let recorded_seq = Arc::new(AtomicU64::new(0));
+        let recorded_seq_cb = Arc::clone(&recorded_seq);
+        let sink = MockSink::new(Arc::clone(&demux), move |frame| {
+            recorded_seq_cb.store(frame["seq"].as_u64().unwrap(), Ordering::Release);
+            None
+        });
+        let disp = IpcChildDispatcher::new(
+            Arc::clone(&sink) as Arc<dyn FrameSink>,
+            Arc::clone(&demux),
+            Arc::clone(&seq),
+        );
+        let cancel = CancelToken::new();
+        let pending = disp
+            .submit(
+                0,
+                "_/qwen4",
+                "ask",
+                r#"{"prompt":"enhance"}"#.into(),
+                cancel.child(),
+            )
+            .expect("submit succeeds");
+        let wire_seq = recorded_seq.load(Ordering::Acquire);
+        assert_eq!(wire_seq, 10);
+
+        // Push an intermediate progress update on the SAME `seq`.
+        let mut prog_ans = Answer::ok(wire_seq);
+        prog_ans.state = "progress".into();
+        prog_ans.progress = Some(executor_api::CallProgress {
+            sequence: 1,
+            payload: executor_api::Json(json!({"stage": "decoding", "position": 2, "total": 4})),
+        });
+        demux.deliver(prog_ans);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(!pending.is_settled(), "progress frame must not settle child");
+
+        // Push final completion directly on the SAME `seq` — zero `child_poll` frames sent!
+        let mut done_ans = Answer::ok(wire_seq);
+        done_ans.state = "succeeded".into();
+        done_ans.result = r#"{"text":"enhanced prompt"}"#.into();
+        demux.deliver(done_ans);
+
+        for _ in 0..200 {
+            if pending.is_settled() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(pending.is_settled(), "child must settle on direct completion push");
+        let frames = sink.frames.lock().unwrap();
+        assert_eq!(frames.len(), 1, "must send only one child_call frame (zero child_poll): {frames:?}");
+        assert_eq!(frames[0]["kind"], "child_call");
+    }
+
+    #[test]
+    fn byte_grants_deliver_inline_under_4mib_and_scm_rights_slab_over_4mib() {
+        let cancel = CancelToken::new();
+
+        // 1. `< 4 MiB` inline media arrives in `ChildByteGrant::read_bytes()` with empty `local`.
+        let small_bytes = vec![0x42u8; 64 * 1024];
+        let small_b64 = base64::engine::general_purpose::STANDARD.encode(&small_bytes);
+        let mut ans_small = Answer::ok(1);
+        ans_small.state = "succeeded".into();
+        ans_small.result = r#"{"image":{"asset_ref":"sha256:0000000000000000000000000000000000000000000000000000000000000001"}}"#.into();
+        ans_small.byte_grants.push(ByteGrant {
+            output_id: "image".into(),
+            kind: "image".into(),
+            digest: "sha256:0000000000000000000000000000000000000000000000000000000000000001".into(),
+            blob_id: "sha256:0000000000000000000000000000000000000000000000000000000000000001".into(),
+            local: PathBuf::new(),
+            inline_bytes_b64: Some(small_b64),
+            slab_fd: false,
+            length: small_bytes.len() as u64,
+            content_bytes: small_bytes.len() as u64,
+            media_type: "image/png".into(),
+        });
+        let (res_small, grants_small) = classify_answer(ans_small, 0, &cancel).unwrap();
+        assert!(res_small.is_ok());
+        assert_eq!(grants_small.len(), 1);
+        assert_eq!(grants_small[0].as_bytes(), Some(small_bytes.as_slice()));
+        assert_eq!(grants_small[0].read_bytes().unwrap().as_ref(), small_bytes.as_slice());
+
+        // 2. `>= 4 MiB` media arrives zero-copy over `SCM_RIGHTS` (`SharedSlabRo`).
+        let big_bytes: Vec<u8> = (0..(5 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        let mut slab = platform::shm::SharedSlab::create("test-grant-5m", big_bytes.len()).unwrap();
+        slab.as_mut_slice().copy_from_slice(&big_bytes);
+        let ro = slab.seal().unwrap();
+        let (tx, rx) = platform::ipc::pair().unwrap();
+        platform::shm::send_slab_fd(&tx, &ro).unwrap();
+        let recv_ro = Arc::new(platform::shm::recv_slab_fd(&rx).unwrap());
+
+        let mut ans_big = Answer::ok(2);
+        ans_big.state = "succeeded".into();
+        ans_big.result = r#"{"video":{"asset_ref":"sha256:0000000000000000000000000000000000000000000000000000000000000002"}}"#.into();
+        ans_big.byte_grants.push(ByteGrant {
+            output_id: "video".into(),
+            kind: "video".into(),
+            digest: "sha256:0000000000000000000000000000000000000000000000000000000000000002".into(),
+            blob_id: "sha256:0000000000000000000000000000000000000000000000000000000000000002".into(),
+            local: PathBuf::new(),
+            inline_bytes_b64: None,
+            slab_fd: true,
+            length: big_bytes.len() as u64,
+            content_bytes: big_bytes.len() as u64,
+            media_type: "video/mp4".into(),
+        });
+        let (res_big, grants_big) =
+            classify_answer(DeliveredAnswer::new(ans_big, vec![recv_ro]), 1, &cancel).unwrap();
+        assert!(res_big.is_ok());
+        assert_eq!(grants_big.len(), 1);
+        assert_eq!(grants_big[0].as_bytes(), Some(big_bytes.as_slice()));
+        assert_eq!(grants_big[0].blob_id, "sha256:0000000000000000000000000000000000000000000000000000000000000002");
+    }
+
+    #[test]
+    fn direct_cancel_token_cancellation_wakes_ipc_child_immediately_and_pending_keeps_waiter() {
+        let demux = Arc::new(AnswerDemux::new(None));
+        let seq = Arc::new(AtomicU64::new(100));
+        let sink = MockSink::new(Arc::clone(&demux), |_| None);
+        let disp = IpcChildDispatcher::new(
+            Arc::clone(&sink) as Arc<dyn FrameSink>,
+            Arc::clone(&demux),
+            Arc::clone(&seq),
+        );
+        let parent_cancel = CancelToken::new();
+        let child_cancel = parent_cancel.child();
+        let pending = disp
+            .submit(0, "_/qwen4", "ask", r#"{"prompt":"wait"}"#.into(), child_cancel)
+            .expect("submit");
+
+        // Intermediate `"pending"` frame MUST NOT remove the waiter from `AnswerDemux`.
+        let mut pending_ans = Answer::ok(100);
+        pending_ans.state = "pending".into();
+        demux.deliver(pending_ans);
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(!pending.is_settled(), "pending frame must leave child waiting");
+
+        // Direct `parent_cancel.cancel()` (without calling `pending.cancel()`) must wake
+        // `child-ipc` immediately and transmit `child_cancel`!
+        let t0 = std::time::Instant::now();
+        parent_cancel.cancel();
+        while !pending.is_settled() && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pending.is_settled(), "direct CancelToken::cancel() must wake child wait immediately");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "cancel wakeup took too long: {:?}",
+            t0.elapsed()
+        );
+        let frames = sink.frames.lock().unwrap();
+        assert!(
+            frames.iter().any(|f| f["kind"] == "child_cancel" && f["call_index"] == 0),
+            "must transmit child_cancel on direct CancelToken cancel: {frames:?}"
+        );
+
+        // Verify dead-waiter pruning on intermediate progress after receiver drops.
+        let rx_dead = demux.register(999).expect("register");
+        drop(rx_dead);
+        let mut prog = Answer::ok(999);
+        prog.state = "progress".into();
+        demux.deliver(prog);
+        // Subsequent frame on seq=999 falls through (waiter was pruned, not stuck in map).
+        let (fb_tx, fb_rx) = mpsc::channel();
+        let demux_fb = AnswerDemux::new(Some(fb_tx));
+        let rx_dead2 = demux_fb.register(555).expect("register");
+        drop(rx_dead2);
+        let mut p1 = Answer::ok(555);
+        p1.state = "progress".into();
+        demux_fb.deliver(p1);
+        let mut p2 = Answer::ok(555);
+        p2.state = "progress".into();
+        demux_fb.deliver(p2);
+        assert!(
+            fb_rx.try_recv().is_ok(),
+            "dead waiter must be pruned so subsequent frame does not hit dead channel"
+        );
+    }
+
+    #[test]
+    fn without_wait_permit_strips_gpu_release_permit_while_sharing_sequence_counters() {
+        let demux = Arc::new(AnswerDemux::new(None));
+        let seq = Arc::new(AtomicU64::new(1));
+        let sink = MockSink::new(Arc::clone(&demux), |_| None);
+        let permit = Arc::new(IpcGpuReleasePermit::new(
+            Arc::clone(&sink) as Arc<dyn FrameSink>,
+            Arc::clone(&demux),
+            Arc::clone(&seq),
+        ));
+        let with_permit = IpcChildDispatcher::new(
+            Arc::clone(&sink) as Arc<dyn FrameSink>,
+            Arc::clone(&demux),
+            Arc::clone(&seq),
+        )
+        .with_wait_permit(permit);
+        assert!(with_permit.wait_permit().is_some());
+
+        let weightless = with_permit.without_wait_permit();
+        assert!(
+            weightless.wait_permit().is_none(),
+            "weightless dispatcher must not expose IpcGpuReleasePermit"
+        );
+        let wrapped = WeightlessChildDispatcher(Arc::new(with_permit));
+        assert!(
+            wrapped.wait_permit().is_none(),
+            "WeightlessChildDispatcher must suppress inner wait_permit"
+        );
+        assert_eq!(wrapped.next_call_index(), Some(0));
+        assert_eq!(weightless.next_call_index(), Some(1));
     }
 }

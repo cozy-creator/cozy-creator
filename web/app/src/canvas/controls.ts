@@ -1,12 +1,14 @@
 import type { Asset, ToolField, Tool } from "../api/calcifer"
 import type { Media } from "../types"
 import { lookupTool } from "./autoRoute"
+import { PLATFORM_FIELDS } from "./platformFields"
 import { ratioWords } from "./ratios"
 import { ratioOf } from "./shown"
 import { type Row, rowsIn } from "./text"
 
 /** Words with a name, which whatever mentions them reads: in the tool list, and no function of any package. */
 export const TEXT_TOOL: Tool = { id: "text", package: "cozy", package_title: "Cozy", function: "", release: "", name: "text", label: "Text", makes: "text", fields: [] }
+export const CHARACTER_TOOL: Tool = { ...TEXT_TOOL, id: "character", name: "Character", label: "Character", makes: "image" }
 /** The Video Timeline, Calcifer's own tool: its list says what it asks for (`tool::edit`). */
 export const EDIT = "cozy/edit"
 
@@ -55,7 +57,7 @@ export function mainText(fields: ToolField[]): ToolField | undefined {
 }
 
 /** The platform's words on any box, whatever made it: no tool asks for them. */
-export const OWN = ["description", "models", "lora", "node_kind", "selected_version", "edit_frame", "face_identity", "enhanced", "rewriter"]
+export const OWN: readonly string[] = [...PLATFORM_FIELDS, "models", "lora", "enhanced", "rewriter"]
 
 /** What a box asks for: its tool's fields, or what its fields hold. Nothing here knows any function. */
 export function fieldsOf(asset: Asset, tools: Map<string, Tool>): ToolField[] {

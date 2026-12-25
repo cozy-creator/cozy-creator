@@ -245,13 +245,14 @@ impl Projects {
 
     /// On boot, scans unlocked projects (plain projects and already-adopted unlocked vaults) to claim
     /// pending rental order digest keys BEFORE `resume_asks` forgets unclaimed project orders (cl-1367).
-    /// Locked encrypted vaults are never opened or touched here.
+    /// Locked encrypted vaults are never opened or touched here. Last used first, and only until each order has its project: this goes
+    /// before the first answer, and one that nothing claims reads every project's `project.db` (cl-1549).
     pub(crate) async fn claim_boot_orders(&self, api: &Arc<Api>) {
         use crate::store::{AskKind, RunJournal as _};
-        let pending_keys: std::collections::HashSet<String> = match api.calcifer.maintenance_store().pending_asks() {
+        let mut pending_keys: std::collections::HashSet<String> = match api.calcifer.maintenance_store().pending_asks() {
             Ok(asks) => asks
                 .into_iter()
-                .filter(|ask| ask.kind == AskKind::Rent && ask.run.is_none())
+                .filter(|ask| ask.kind == AskKind::Rent && crate::rentals::is_project_order(ask))
                 .map(|ask| ask.key)
                 .collect(),
             Err(_) => return,
@@ -264,7 +265,10 @@ impl Projects {
             Err(_) => return,
         };
         for entry in known {
-            if vault::encrypted(&entry.path) && !vault::unlocked(&entry.path) {
+            if pending_keys.is_empty() {
+                return;
+            }
+            if !tokio::task::block_in_place(|| super::owes_work(&entry.path)) {
                 continue;
             }
             let Ok(store) = self.store(api, &entry.id).await else {
@@ -276,7 +280,7 @@ impl Projects {
                         continue;
                     }
                     let key = crate::machines::Machines::project_run_order_key(&run.id);
-                    if pending_keys.contains(&key) {
+                    if pending_keys.remove(&key) {
                         api.machines.claim_run_order(&key, &run.id);
                     }
                 }
@@ -284,7 +288,7 @@ impl Projects {
             if let Ok(walk) = store.project.folder.walk_now() {
                 for ask in &walk.walk.asks {
                     let key = super::order_key(&store.project.id, &ask.id);
-                    if pending_keys.contains(&key) {
+                    if pending_keys.remove(&key) {
                         let project = Arc::downgrade(&store.project);
                         let id = ask.id.clone();
                         let over: crate::rentals::Over = Arc::new(move || {

@@ -79,10 +79,10 @@ function normalizeQuietOrQueued(
   return { kind: "queued", takes, watchTakeId, askSeq, canceling, suppressedTakes }
 }
 
-export function addOptimisticTake(render: RenderOverlay, takeId: string): RenderOverlay {
+export function addOptimisticTake(render: RenderOverlay, takeId: string, characterLook?: string): RenderOverlay {
   const existing = render.kind === "queued" || render.kind === "streaming" ? render.takes : []
   if (existing.some((t) => t.id === takeId)) return render
-  const takes = [...existing, { id: takeId, ackSeq: null }]
+  const takes = [...existing, { id: takeId, ackSeq: null, ...(characterLook ? { characterLook } : {}) }]
   const suppressed = withoutSuppressed(render.suppressedTakes, takeId)
   if (render.kind === "streaming") return { ...render, takes, suppressedTakes: suppressed }
   return {
@@ -97,12 +97,12 @@ export function addOptimisticTake(render: RenderOverlay, takeId: string): Render
 
 export function startRenderOverlay(
   render: RenderOverlay,
-  opts: { takeId?: string; watchTakeId?: string },
+  opts: { takeId?: string; watchTakeId?: string; characterLook?: string },
 ): RenderOverlay {
   const existing = render.kind === "queued" || render.kind === "streaming" ? render.takes : []
   const takes =
     opts.takeId && !existing.some((t) => t.id === opts.takeId)
-      ? [...existing, { id: opts.takeId, ackSeq: null }]
+      ? [...existing, { id: opts.takeId, ackSeq: null, ...(opts.characterLook ? { characterLook: opts.characterLook } : {}) }]
       : existing
   const suppressed = opts.takeId ? withoutSuppressed(render.suppressedTakes, opts.takeId) : render.suppressedTakes
   const watch = opts.watchTakeId !== undefined ? opts.watchTakeId : render.kind === "queued" || render.kind === "streaming" ? render.watchTakeId : undefined

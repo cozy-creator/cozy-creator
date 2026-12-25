@@ -1,6 +1,6 @@
 //! Shared pure-Rust media encoding/decoding & IPC progress callback helpers across
 //! `cozy-runtime` Tier-1 model handlers (`qwen-image-2`, `ltx-2-5`, `minimax-h3-image`,
-//! `orbit`, `upscale-dat2`, `birefnet`).
+//! `orbit`, `birefnet`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -735,6 +735,7 @@ mod tests {
                 digest: digest_ref.clone(),
                 length: ppm.len() as u64,
                 order: 0,
+                ..executor_api::InputFile::default()
             },
         );
         let staged = StagedInputs::from_invoke(&invoke_inputs);

@@ -107,8 +107,8 @@ pub struct BenchmarkRanOn {
     pub runtime: String,
 }
 
-/// What a quote stands on past a machine's own picture: the benchmarks of what it never ran (cl-1024), each function's release's rows
-/// and the Hub's per-card speeds, which scale a row to a card none measured; and the caller's clocks of its runs going there (cl-1073).
+/// What a quote stands on past a machine's own picture: the benchmarks of what it never ran (cl-1024), each function's release's rows;
+/// and the caller's clocks of its runs going there (cl-1073).
 /// Calcifer's; a machine packing its own queue has none.
 #[derive(Clone, Debug, Default)]
 pub struct References {
@@ -117,9 +117,6 @@ pub struct References {
     /// By function, as `rows`: its rows measured under a memory budget (`Benchmark::budget_bytes`), which time it only on a card its
     /// peak doesn't fit (`memory_bound`).
     pub budgeted: HashMap<String, Vec<Benchmark>>,
-    /// By function, as `rows`: each card the Hub sells for it, as the Hub names it, and its speed at its lane. A time on one card
-    /// times its speed over another's is the other's.
-    pub speeds: HashMap<String, BTreeMap<String, f64>>,
     /// By function, as `rows`: every kept package's newest rows (th-377), which say how cards compare (`ratio`).
     pub fleet: HashMap<String, Vec<Benchmark>>,
     /// By a running root's caller id (`Queued::run`): its time left there, as its caller's clock says it.
@@ -180,11 +177,6 @@ impl References {
         for row in rows.iter().filter(|row| row.budget_bytes.is_none()) {
             self.fleet.entry(format!("{name}/{}", row.function)).or_default().push(row.clone());
         }
-    }
-
-    /// `function`'s per-card speeds as its Hub sells cards for it.
-    pub fn add_speeds(&mut self, function: &str, speeds: BTreeMap<String, f64>) {
-        self.speeds.entry(reference_key(function)).or_default().extend(speeds);
     }
 
     pub(super) fn of(&self, function: &str) -> &[Benchmark] {
@@ -264,9 +256,8 @@ impl References {
     }
 
     /// `function`'s time on one GPU of `gpu` at `size` where no row measured that card (Paul 11-15: "a rough guess"): its rows of
-    /// other cards, each scaled by `ratio`, their median, standing on the row whose time scaled is nearest it; with no card related
-    /// so, the row of the card nearest this in the Hub's spec speeds, scaled by them. A guess: never what a rental is recommended by.
-    /// None: no row, or nothing relates this card to one.
+    /// other cards, each scaled by `ratio`, their median, standing on the row whose time scaled is nearest it. A guess: never what a
+    /// rented card's time is said by. None: no row, or no benchmark relates this card to one.
     pub fn scaled(&self, function: &str, gpu: &str, size: &JobSize, runs: Runs) -> Option<Pick<'_>> {
         if gpu.is_empty() {
             return None;
@@ -274,28 +265,17 @@ impl References {
         let mut cards: Vec<&str> = self.of(function).iter().filter(|row| row.gpus == 1).map(|row| row.gpu.as_str()).collect();
         cards.sort_unstable();
         cards.dedup();
-        let at = |card: &str| self.measured(function, card, size, runs);
         let related: Vec<(f64, &Benchmark, f64)> = cards
             .iter()
-            .filter_map(|card| Some((at(card)?, self.ratio(card, gpu)?.0)))
+            .filter_map(|card| Some((self.measured(function, card, size, runs)?, self.ratio(card, gpu)?.0)))
             .map(|((ms, row), ratio)| (ms, row, ratio))
             .collect();
-        if !related.is_empty() {
-            let ms = median(&related.iter().map(|(at, _, ratio)| at * ratio).collect::<Vec<_>>());
-            let (at, row, ratio) = *related.iter().min_by(|a, b| (a.0 * a.2 - ms).abs().total_cmp(&(b.0 * b.2 - ms).abs()))?;
-            return Some(Pick { row, scale: if at > 0.0 { ms / at } else { ratio }, ms, basis: Basis::Scaled });
+        if related.is_empty() {
+            return None;
         }
-        let speeds = self.speeds.get(&reference_key(function))?;
-        let speed = |card: &str| speeds.iter().find(|(sold, _)| is_card(card, sold)).map(|(_, speed)| *speed).filter(|speed| *speed > 0.0);
-        let to = speed(gpu)?;
-        (cards.into_iter())
-            .filter_map(|card| {
-                let from = speed(card)?;
-                let (ms, row) = at(card)?;
-                Some(((from / to).ln().abs(), Pick { row, scale: from / to, ms: ms * from / to, basis: Basis::Scaled }))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, pick)| pick)
+        let ms = median(&related.iter().map(|(at, _, ratio)| at * ratio).collect::<Vec<_>>());
+        let (at, row, ratio) = *related.iter().min_by(|a, b| (a.0 * a.2 - ms).abs().total_cmp(&(b.0 * b.2 - ms).abs()))?;
+        Some(Pick { row, scale: if at > 0.0 { ms / at } else { ratio }, ms, basis: Basis::Scaled })
     }
 
     /// How much longer a run takes on `to` than on `from` (Paul 11-15: "if a 4090 is usually 20% slower than a 5090, then we go with
@@ -324,7 +304,7 @@ impl References {
 
     /// `function`'s time on one GPU of `card` at `size` by the caller's machines' runs of it (cl-1107, the user-flow: lillie was
     /// quoted a minute for H3's generate while chocola had just timed it at 247 s): the median of theirs on this card (`same`), else on
-    /// others, each scaled to it (`factor`), as is where nothing relates the two. GPUs only: a machine without one has no class to
+    /// others, each scaled to it (`ratio`), as is where nothing relates the two. GPUs only: a machine without one has no class to
     /// compare by. Each machine's runs scaled to `size` by `shape`, as its own are. None: none ran it so.
     pub fn elsewhere(&self, function: &str, card: &str, size: &JobSize, shape: &Shape, warm: bool, same: bool) -> Option<f64> {
         if card.is_empty() {
@@ -333,28 +313,11 @@ impl References {
         let times: Vec<f64> = (self.timed.get(function)?.iter())
             .filter(|(other, _)| !other.is_empty() && same_card(other, card) == same)
             .filter_map(|(other, runs)| {
-                let scaled = if same { 1.0 } else { self.factor(other, card, function).unwrap_or(1.0) };
+                let scaled = if same { 1.0 } else { self.ratio(other, card).map_or(1.0, |(ratio, _)| ratio) };
                 Some(time(runs, size, shape, None, warm).one_ms? * scaled)
             })
             .collect();
         (!times.is_empty()).then(|| median(&times))
-    }
-
-    /// How much longer a run takes on `to` than on `from`: as their benchmarks compare them (`ratio`), else the Hub's speeds of the two
-    /// for `function`, else the median of every function's it holds. None: nothing relates them.
-    pub fn factor(&self, from: &str, to: &str, function: &str) -> Option<f64> {
-        if let Some((ratio, _)) = self.ratio(from, to) {
-            return Some(ratio);
-        }
-        let speed = |speeds: &BTreeMap<String, f64>, card: &str| -> Option<f64> {
-            speeds.iter().find(|(sold, _)| is_card(card, sold)).map(|(_, speed)| *speed).filter(|speed| *speed > 0.0)
-        };
-        let of = |speeds: &BTreeMap<String, f64>| -> Option<f64> { Some(speed(speeds, from)? / speed(speeds, to)?) };
-        if let Some(own) = self.speeds.get(&reference_key(function)).and_then(|speeds| of(speeds)) {
-            return Some(own);
-        }
-        let all: Vec<f64> = self.speeds.values().filter_map(|speeds| of(speeds)).collect();
-        (!all.is_empty()).then(|| median(&all))
     }
 
     /// How `function` goes faster with GPUs on `gpu`, by its rows of that card at one GPU and the widest more: that width and its

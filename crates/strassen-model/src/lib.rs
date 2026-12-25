@@ -27,7 +27,9 @@ pub mod llm_worker;
 pub mod media;
 pub mod native_llm;
 pub mod prepare;
+pub mod step_checkpoint;
 pub mod text_encoder;
+pub mod tiled_vae;
 pub mod weights;
 
 pub use crate::adapters::{
@@ -107,9 +109,10 @@ pub use crate::geometry::{
     preserve_outpaint_rgba8,
 };
 pub use crate::media::{
-    MultimodalRefLimits, parse_positive_canvas_pair, parse_quality_profile, parse_sha256_bytes,
-    resolve_attention_policy_with_override, resolve_sparse_attention_policy_with_override,
-    staged_media_digest, validate_time_range,
+    MultimodalRefLimits, decode_staged_video_rgb8, emit_mp4_video, parse_positive_canvas_pair,
+    parse_quality_profile, parse_sha256_bytes, resolve_attention_policy_with_override,
+    resolve_sparse_attention_policy_with_override, resolve_work_dir, staged_media_digest,
+    validate_time_range,
 };
 pub use crate::prepare::{
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitRequestInput, ImageDitResolvedLayout,
@@ -117,14 +120,30 @@ pub use crate::prepare::{
     image_dit_package, normalize_reference_maps, normalize_request_for_spec,
     plan_image_dit_geometry, resolve_prepared_or, resolved_ref_digests, stage_image_references,
 };
+pub use crate::step_checkpoint::{
+    FlowOutpaintHost, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
+    checked_grid_area, expect_flow_outpaint_host, validate_ref_grids_tokens,
+};
 pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,
     TextEncodeRgbImage, TextEncodeVideoClip, TextEncoderService, encode_text_bf16,
 };
+pub use crate::tiled_vae::{
+    DEFAULT_GATHER_EPHEMERA_HEADROOM_BYTES, DEFAULT_RETAIN_EPHEMERA_HEADROOM_BYTES,
+    SpatialBlendMode, TiledVaeOomPolicy, TiledVaePlan, decode_spatial_tiled_with_oom_retry,
+    decode_tiled_distributed, feather_1d, probe_and_prepare_vram, stitch_host_tiles,
+};
+/// Host resource key carrying the current attempt's spool directory (`PathBuf`) for weightless
+/// composable packages that stage derived inputs (`ChildCall.saved`) for child calls (`cl-1496`).
+pub const SPOOL_DIR_RESOURCE_KEY: &str = "__cozy_spool_dir__";
+
+/// Host resource key carrying the full [`cozy_plugin_spec::StagedInputs`] table for weightless
+/// composable packages that resolve staged files dynamically from request descriptors (`cl-1496`).
+pub const STAGED_INPUTS_RESOURCE_KEY: &str = "__cozy_staged_inputs__";
 pub use crate::weights::{
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot,
     BoundWeightSlot, HOST_LATENT_MEMO_MAX_BYTES, HOST_LATENT_MEMO_MAX_ENTRIES, HostLatentMemo,
-    INVOKE_UNBOUND_RESOURCE_KEY, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
+    INVOKE_UNBOUND_RESOURCE_KEY, LazyResource, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
     VARIANT_NAME_RESOURCE_KEY, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
     WORK_DIR_RESOURCE_KEY, WeightSlots, align_checkpoint_tensors_on_store,
     load_checkpoint_tokenizer, mount_typed_checkpoint_component, prefetch_checkpoint_needs,

@@ -32,6 +32,12 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
         .route("/assets/{file}", get(asset))
 }
 
+/// The notices of everything Cozy ships, which `scripts/notices.sh` puts beside the page.
+pub fn notices() -> Option<&'static str> {
+    let (_, text, _) = FILES.iter().find(|(name, ..)| *name == "assets/NOTICES.txt")?;
+    std::str::from_utf8(text).ok()
+}
+
 fn not_built() -> Refusal {
     let error = Error::new(Kind::Unavailable, "page_not_built", "This cozy was built without its web page.")
         .remedy("cd web/app && pnpm install --frozen-lockfile && pnpm build, then build cozy again");
@@ -76,7 +82,7 @@ async fn index(State(api): State<Arc<Api>>, request: Request) -> Result<Response
     Ok(if is_head { answer_head(body.len(), media_type) } else { answer(body, media_type) })
 }
 
-/// A file Vite names by its hash: the built page's when this cozy holds it (the built page standing in for Vite, cl-1087), else
+/// One of the page's files: the built page's when this cozy holds it (the built page standing in for Vite, cl-1087), else
 /// in dev mode Vite's.
 async fn asset(State(api): State<Arc<Api>>, Path(file): Path<String>, request: Request) -> Result<Response, Refusal> {
     let name = format!("assets/{file}");
@@ -89,8 +95,21 @@ async fn asset(State(api): State<Arc<Api>>, Path(file): Path<String>, request: R
     }
     let (_, body, media_type) = found.ok_or_else(|| refuse(Kind::NotFound, "asset_not_found", format!("The page has no {name}.")))?;
     let mut response = answer(body, media_type);
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(IMMUTABLE));
+    if hashed(&file) {
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(IMMUTABLE));
+    }
     Ok(response)
+}
+
+/// Vite's names end in `-` and eight characters of the content's hash. The icons and `NOTICES.txt` keep theirs from build to build.
+fn hashed(file: &str) -> bool {
+    file.rsplit_once('.').and_then(|(stem, _)| stem.len().checked_sub(9).and_then(|at| stem.as_bytes().get(at))) == Some(&b'-')
+}
+
+#[test]
+fn only_files_with_a_hash_in_their_name_are_kept() {
+    assert!(["index-BKk1t_9D.js", "rolldown-runtime-Q-pX0aZ1.js"].into_iter().all(hashed));
+    assert!(!["NOTICES.txt", "favicon-16x16.png", "apple-touch-icon.png"].into_iter().any(hashed));
 }
 
 /// Non-`/v1` GET/HEAD routes outside `/assets/*` serve the SPA shell (`index.html`), so the page's router is the

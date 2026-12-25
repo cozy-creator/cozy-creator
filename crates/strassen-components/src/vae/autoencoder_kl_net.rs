@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use strassen::author::{
@@ -17,10 +18,10 @@ use strassen::exec::{
     AccumulationMask, ExecError, PlanError, PrecisionReq, WeightEncoding,
 };
 use strassen::prelude::{
-    Accum, Approx, Attn, DType, Ops, Region, Request, Tensor, Tile, TilePlan, Window,
+    Approx, Attn, DType, Ops, Region, Request, Tensor, Tile, TilePlan, Window,
 };
 use strassen_media::tiling::tile_spans_1d;
-use tensorfs::format::{Body, Component, Dtype as CozyDtype, Location, Tensor as CozyTensor};
+use tensorfs::format::{Component, Dtype as CozyDtype, Tensor as CozyTensor};
 use tensorfs::store::Checkpoint;
 
 use crate::fixture::{convert_bytes_to_bf16, convert_bytes_to_f32};
@@ -639,63 +640,47 @@ pub fn mount_autoencoder_kl_slot(
     let cfg = AutoencoderKlConfig::from_component(comp)?;
     store.mount(CheckpointMount::new(slot, Arc::clone(&checkpoint), &comp_name))?;
 
-    // CUDA `group_norm` supports BF16/FP16 only: if a checkpoint stores non-BN VAE weights in F32,
-    // batch-read all plain F32 tensors in one `read_targets_host` call and convert once at mount
-    // into BF16 overrides (`tfs-323`).
-    let mut plain_f32: Vec<(&CozyTensor, &Location, Vec<u8>)> = Vec::new();
-    let mut encoded_f32: Vec<&CozyTensor> = Vec::new();
-    for t in &comp.tensors {
-        if t.dtype == CozyDtype::F32 && !t.key.starts_with("bn.") {
-            match &t.body {
-                Body::Data(loc) => {
-                    let len = usize::try_from(loc.length).map_err(|_| AuthorError::InvalidOp {
-                        op: "mount_autoencoder_kl_slot".into(),
-                        detail: format!(
-                            "tensor {comp_name}.{} length {} overflows usize",
-                            t.key, loc.length
-                        ),
-                    })?;
-                    plain_f32.push((t, loc, vec![0u8; len]));
-                }
-                Body::Encoded { .. } => encoded_f32.push(t),
-            }
-        }
-    }
-    if !plain_f32.is_empty() {
-        let mut targets: Vec<(&Location, &mut [u8])> = plain_f32
-            .iter_mut()
-            .map(|(_, loc, buf)| (*loc, buf.as_mut_slice()))
-            .collect();
-        checkpoint
-            .read_targets_host(&mut targets)
-            .map_err(|e| AuthorError::InvalidOp {
-                op: "mount_autoencoder_kl_slot".into(),
-                detail: format!("batch read {comp_name} F32 weights: {e}"),
-            })?;
-        for (t, _, raw) in plain_f32 {
-            let bf16 = convert_bytes_to_bf16(t.dtype.name(), &raw).map_err(|e| {
-                AuthorError::InvalidOp {
-                    op: "mount_autoencoder_kl_slot".into(),
-                    detail: format!("convert {comp_name}.{} to bf16: {e}", t.key),
-                }
-            })?;
-            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
-            store.insert_bytes(slot, &t.key, shape, WeightEncoding::Bf16, bf16)?;
-        }
-    }
-    for t in encoded_f32 {
+    // CUDA `group_norm` supports BF16/FP16 only: non-BN VAE weights stored in F32 are converted once
+    // at mount into BF16 overrides (`tfs-323`), each read and converted by one of a few threads.
+    let stored_f32: Vec<&CozyTensor> = comp
+        .tensors
+        .iter()
+        .filter(|t| t.dtype == CozyDtype::F32 && !t.key.starts_with("bn."))
+        .collect();
+    let read_bf16 = |t: &CozyTensor| -> AuthorResult<Vec<u8>> {
+        let failed = |what: &str, e: &dyn std::fmt::Display| AuthorError::InvalidOp {
+            op: "mount_autoencoder_kl_slot".into(),
+            detail: format!("{what} {comp_name}.{}: {e}", t.key),
+        };
         let raw = checkpoint
             .read(&comp_name, &t.key)
-            .map_err(|e| AuthorError::InvalidOp {
-                op: "mount_autoencoder_kl_slot".into(),
-                detail: format!("read {comp_name}.{}: {e}", t.key),
-            })?;
-        let bf16 = convert_bytes_to_bf16(t.dtype.name(), &raw).map_err(|e| {
-            AuthorError::InvalidOp {
-                op: "mount_autoencoder_kl_slot".into(),
-                detail: format!("convert {comp_name}.{} to bf16: {e}", t.key),
-            }
-        })?;
+            .map_err(|e| failed("read", &e))?;
+        convert_bytes_to_bf16(t.dtype.name(), &raw).map_err(|e| failed("convert to bf16", &e))
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8)
+        .min(stored_f32.len());
+    let next = AtomicUsize::new(0);
+    let converted = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    std::iter::from_fn(|| stored_f32.get(next.fetch_add(1, Ordering::Relaxed)))
+                        .map(|t| Ok((*t, read_bf16(t)?)))
+                        .collect::<AuthorResult<Vec<_>>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| {
+                w.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect::<AuthorResult<Vec<_>>>()
+    })?;
+    for (t, bf16) in converted.into_iter().flatten() {
         let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
         store.insert_bytes(slot, &t.key, shape, WeightEncoding::Bf16, bf16)?;
     }
@@ -1063,7 +1048,7 @@ pub async fn encode_flux2_rgb_adaptive<'r>(
                 ));
             }
         }
-        let plan = TilePlan::approximate("flux2_vae_encode", tiles, Accum::F32);
+        let plan = TilePlan::approximate("flux2_vae_encode", tiles);
         match req
             .tile_map(&rgb_dev, &plan, |ops, x_tile| {
                 autoencoder_kl_encode_ops(&ops.slot(vae_slot)?, x_tile, cfg)
@@ -1142,7 +1127,7 @@ pub async fn decode_flux2_tokens_adaptive<'r>(
                 ));
             }
         }
-        let plan = TilePlan::approximate("flux2_vae_decode", tiles, Accum::F32);
+        let plan = TilePlan::approximate("flux2_vae_decode", tiles);
         match req
             .tile_map(&unpatched_dev, &plan, |ops, z_tile| {
                 autoencoder_kl_decode_ops(&ops.slot(vae_slot)?, z_tile, cfg)
@@ -1248,6 +1233,7 @@ fn mid_attention_ops<'g>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tensorfs::format::{Body, Location};
     use strassen::author::MemoryWeightResolver;
     use strassen::exec::{
         ExecTarget, HardwareBudget, TensorDesc, bind_cuda_plan, compile_plan_ladder_prepared,
@@ -1435,7 +1421,7 @@ mod tests {
     }
 
     #[test]
-    fn mount_autoencoder_kl_slot_batches_plain_f32_reads_and_preserves_bf16_and_bn() {
+    fn mount_autoencoder_kl_slot_converts_f32_and_preserves_bf16_and_bn() {
         use std::collections::BTreeMap;
         use strassen::author::WeightResolver;
         use strassen::exec::WeightByteSource;
@@ -1542,7 +1528,7 @@ mod tests {
         let cfg = mount_autoencoder_kl_slot(&store, "vae", ck, "vae").unwrap();
         assert!(cfg.has_batch_norm);
 
-        // Plain F32 non-BN weights converted to BF16 overrides via batched read_targets_host.
+        // Plain F32 non-BN weights converted to BF16 overrides.
         assert_eq!(
             store.resolve("vae", "decoder.conv_out.weight").unwrap().encoding,
             WeightEncoding::Bf16

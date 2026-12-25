@@ -230,9 +230,10 @@ set(TABLE_DEFINES "")
 set(EXACT_SOURCES "")
 foreach(_u norm adaln rope residual activation sampling flash_attention window_attention
     conv1d conv2d conv3d resample elementwise layout dat2
-    gemm_nvfp4 moe lora_bake qkv_norm_rope_quantize residual_rms_norm_adaln_quantize
+    gemm_nvfp4 moe moe_expert_slots lora_bake qkv_norm_rope_quantize residual_rms_norm_adaln_quantize
     flash_attention_fp16acc attention_quantize block_sparse_select block_sparse_merge
-    attention_int8_mma attention_int8_fp8_wgmma attention_fp8_tcgen05 quantize_activations)
+    attention_int8_mma attention_int8_fp8_wgmma attention_fp8_tcgen05 quantize_activations
+    qsa_sparse_attention)
     list(APPEND EXACT_SOURCES "${CSRC_DIR}/custom/${_u}.cu")
 endforeach()
 if(NOT STRASSEN_SM MATCHES "^(100|103)$")

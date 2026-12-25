@@ -2180,8 +2180,10 @@ impl CalciferRewriteHttpClient {
                 join: false,
                 pickup: None,
                 question: None,
+                character_look: None, video_span: None,
                 seeds: Vec::new(),
                 takes: Vec::new(),
+                gpus: None,
                 agreed: None,
                 rewriter: None,
                 no_enhance: false,
@@ -6494,8 +6496,6 @@ pub(crate) mod tests {
             "minimax-h3/generate",
             "orbit",
             "birefnet",
-            "upscale-models",
-            "upscale-dat2",
         ] {
             assert!(
                 official_pe_for_model(m).is_none(),

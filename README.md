@@ -36,7 +36,7 @@ The installer places `cozy` in `~/.local/bin` (state in `~/.cozy`, caches in `~/
 up encrypted-project support (FUSE on Linux, WinFsp on Windows; macOS uses native encrypted APFS
 sparsebundles), `git`, and `ffmpeg`.
 
-| Platform | CLI, Calcifer, Canvas Web UI & Encrypted Projects | Local GPU Inference | Rented (`--on new`) & Paired Linux GPUs |
+| Platform | CLI, Calcifer, Canvas Web UI & Encrypted Projects | Local GPU Inference | Rented (`--on new:<card>`) & Paired Linux GPUs |
 |---|---|---|---|
 | **Linux (NVIDIA CUDA `sm_80`–`sm_121`)** | Supported | Supported (driver only — prebuilt per-SM sidecars + bundled CUDA runtime/cuDNN) | Supported |
 | **macOS (Apple Silicon)** | Supported | Not enabled yet (`local_unavailable`) | Supported |
@@ -78,9 +78,9 @@ cozy run minimax-h3/generate prompt='ocean waves breaking against coastal basalt
 # Native LLM / VLM (streams tokens as generated)
 cozy run qwen3.5/ask prompt='Why is the sky blue?'
 
-# Background removal (RGBA alpha) & 4x super-resolution
+# Background removal (RGBA alpha) & upscaling to 4K
 cozy run birefnet/remove_background --file image=./character.png
-cozy run upscale-models/upscale_image --file image=./photo.png
+cozy run seedvr2/upscale_image --file image=./photo.png
 ```
 
 Useful flags:
@@ -88,7 +88,7 @@ Useful flags:
 - `--input request.yaml` with inline `key=value` overrides.
 - `--model SLOT=REF` (repeatable) and `--lora ...` to override model/adapter slots.
 - `--file key=./path` to pass local media by content (Calcifer never reads arbitrary directories on remote machines).
-- `--on <machine>` or `--on new` (auto-rent a Linux GPU); omit `--on` to let Cozy route to the fastest available machine.
+- `--on <machine>`, or `--on new:<card>` to rent a Linux GPU at a price you agree to first (`cozy machine rent` lists the cards and prices); omit `--on` to let Cozy route to the fastest available machine.
 - `-o <dir>` downloads outputs; `--json` emits machine-readable JSON/NDJSON; Ctrl-C stops following without canceling the run (`cozy run watch <N>` reattaches).
 - Local `.wasm` / `cozy.package/1` packages run as `./dir/function`.
 
@@ -119,7 +119,7 @@ All active built-in packages run natively in Rust on Strassen (no Python workers
 | `minimax-h3-image` | `generate` | MiniMax-H3-Image 6-step 4–20 MP T2I & up to 16-reference editing |
 | `p-h3-image` | `generate`, `upscale` | P-H3-Image 8-step 4–8 MP T2I & up to 8-reference editing |
 | `birefnet` | `remove_background` | Foreground matting (transparent RGBA PNG/WebP, white backdrop, or alpha mask) |
-| `upscale-models` (`upscale-dat2`) | `upscale_image` | DAT2 tiled 4× RGBA-preserving super-resolution |
+| `seedvr2` | `upscale_image`, `upscale` | SeedVR2 7B one-step restoration & upscaling of pictures (keeps transparency) and videos to 1080p–2160p |
 | `qwen3` / `qwen3.5` / `qwen4` | `ask`, `caption`, `write` | Native Rust Qwen3, Qwen3-VL, Qwen3.5 & Qwen4-35B-A3B MoE/GDN LLMs & VLMs (JSON schema constraints, reasoning budgets, MTP drafting) |
 
 Zero-GPU project tools built into Calcifer: `cozy/edit` (timeline video cutting & `.otio` export) and `cozy/frame` (frame extraction).
@@ -160,7 +160,7 @@ Detailed references:
 ## Sandboxed `.wasm` Packages & Workflow SDKs
 
 Custom multi-step workflows run inside Cozy's `#![forbid(unsafe_code)]` Wasmtime Component Model sandbox
-(`crates/cozy-wasm-host`, WIT worlds `cozy:plugin@0.2.0`, `cozy:workflow@0.2.0`, `cozy:media@0.2.0`) with
+(`crates/cozy-wasm-host`, WIT worlds `cozy:package@0.3.0`, `cozy:media@0.2.0`) with
 no ambient filesystem, network, or process access:
 
 - **Rust SDK (`crates/cozy-sdk`):** Dual-target native HTTP/2 and `wasm32-wasip2` — see [examples/hero-shot-workflow](examples/hero-shot-workflow).
@@ -185,7 +185,7 @@ cargo build --release -p cozy --features dev-unpinned-kernels
 - **Storage:** `crates/cozytensors`, `crates/tensorfs`, `crates/tensorfs-tools` (`tfs` CLI & offline converters)
 - **Native Inference (Strassen):** `crates/varena`, `crates/strassen-kernels` (+ `codegen/`), `crates/strassen`, `crates/strassen-components`, `crates/strassen-media`, `crates/strassen-model`, `crates/cozy-runtime`
 - **Schemas, Plugins & SDKs:** `crates/cozy-plugin-spec`, `crates/cozy-inputs-derive`, `crates/cozy-model-catalog`, `crates/cozy-codegen`, `crates/cozy-package`, `crates/cozy-wasm-host`, `crates/cozy-sdk`
-- **Active Model Crates:** `crates/models/{birefnet,flux-3-klein,minimax-h3,qwen-image-2,qwen-lm,upscale-dat2}` (plus `face-detailer` & `face-swap` used by `cozy-eval`)
+- **Active Model Crates:** `crates/models/{birefnet,flux-3-klein,minimax-h3,qwen-image-2,qwen-lm,relayvsr,seedvr2}`
 - **Web, SDKs & Verification:** `web/app` (React 19 + PixiJS 8 Canvas UI), `web/journeys` (Playwright UI tests), `web/player` (WebRTC player), `sdk/{ts,python}`, `crates/cozy-eval`, `crates/cozy-journeys`, `examples/hero-shot-workflow`
 
 ### Local & Remote Dev Loops
@@ -305,10 +305,11 @@ Cozy Creator is dual-licensed under either of:
 
 at your option.
 
+`cozy licenses` shows the licenses and notices of everything Cozy ships; so does the `NOTICES.txt` in each archive.
 Third-party attributions and upstream kernel/helper notices are preserved in
 [`crates/strassen-kernels/NOTICE`](crates/strassen-kernels/NOTICE),
 [`crates/project-mount/helper/NOTICE.md`](crates/project-mount/helper/NOTICE.md), and
-[`web/app/public/assets/NOTICES.txt`](web/app/public/assets/NOTICES.txt).
+[`web/app/NOTICES.txt`](web/app/NOTICES.txt).
 
 ### Contribution
 

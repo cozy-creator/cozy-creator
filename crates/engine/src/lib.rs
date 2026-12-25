@@ -9,6 +9,7 @@ mod activity;
 mod ahead;
 mod adapter;
 mod api;
+mod blob_store;
 mod boundary_json;
 pub(crate) mod estimate;
 mod call_memo;
@@ -51,6 +52,7 @@ pub(crate) mod sealed_vault;
 mod published;
 mod reclaim;
 mod registry;
+mod run_table;
 mod runs;
 pub mod serve;
 pub use strassen_media;
@@ -65,7 +67,7 @@ mod triage;
 mod trees;
 mod uuid;
 mod vault_store;
-mod workflows;
+mod wasm_exec;
 
 /// Writes a program that is started right away, by a process of its own: a process another test starts meanwhile would hold a copy
 /// of our open file, and Linux starts nothing that is open for writing.

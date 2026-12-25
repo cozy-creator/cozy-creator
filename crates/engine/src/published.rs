@@ -370,7 +370,7 @@ pub(crate) struct Publisher {
 const FRESH: Duration = Duration::from_secs(10 * 60);
 
 /// The rule held answers and the preparations made of them were resolved under: one moved makes them again.
-const RESOLVE: &str = "resolve-v1";
+const RESOLVE: &str = "resolve-v2";
 
 /// What a capability's reads resolved to (`Publisher::resolve`), by it and the name and hardware asked, and when: kept `ASKED_FOR`.
 type AnswerSlot = Arc<Mutex<Option<(Instant, Answer)>>>;
@@ -1491,7 +1491,7 @@ impl Publisher {
 
     /// Install a `.wasm` package generation from a controller-pushed object (`request.wasm_object`)
     /// or Hub download URL, verifying `\0asm` magic, 32 MiB cap, and exact SHA-256 before binding
-    /// `NativeExecutor::StrassenWasm`.
+    /// `NativeExecutor::InProcessWasm` (for weightless packages) or `NativeExecutor::StrassenWasm`.
     fn install_wasm(
         &self,
         service: &Service,
@@ -1526,38 +1526,59 @@ impl Publisher {
         })?;
         let uses_custom_gpu_kernels = artifact_tier.requires_isolated_gpu_worker()
             || api::interface::uses_custom_gpu_kernels(&card.interface);
-        let runtime = crate::native_executor::NativeDiscovery::from_env()
-            .select_runtime_for_wasm(&request.package)
-            .map_err(|refusal| (refusal.code, refusal.detail))?;
+        let weightless = !uses_custom_gpu_kernels && is_weightless_wasm_interface(&card.interface);
         let origin = request.origin();
-        let mut id_doc = json!({
-            "native": if uses_custom_gpu_kernels {
-                "cozy-wasm-gpu-worker"
-            } else {
-                "cozy-runtime-wasm"
-            },
-            "binary": runtime.binary,
-            "package": request.package,
-            "release": release,
-            "interface": card.interface,
-            "wasm_sha256": expected_sha,
-            "hub": origin,
-        });
-        if runtime.multi_call {
-            id_doc["multi_call"] = json!(true);
-        }
-        if uses_custom_gpu_kernels {
-            id_doc["uses_custom_gpu_kernels"] = json!(true);
-        }
-        let identity = sha256::hex_digest(id_doc.to_string().as_bytes())[..32].to_string();
-        let gen_dir = service.catalog.root().join(&identity);
-        let wasm_dest = gen_dir.join("module.wasm");
-        let native = crate::native_executor::NativeExecutor::StrassenWasm {
-            binary: runtime.binary,
-            multi_call: runtime.multi_call,
-            wasm_module: wasm_dest.clone(),
-            wasm_sha256: expected_sha.clone(),
-            uses_custom_gpu_kernels,
+        let (identity, gen_dir, wasm_dest, native) = if weightless {
+            let id_doc = json!({
+                "native": "engine-wasm-in-process",
+                "package": request.package,
+                "release": release,
+                "interface": card.interface,
+                "wasm_sha256": expected_sha,
+                "hub": origin,
+            });
+            let identity = sha256::hex_digest(id_doc.to_string().as_bytes())[..32].to_string();
+            let gen_dir = service.catalog.root().join(&identity);
+            let wasm_dest = gen_dir.join("module.wasm");
+            let native = crate::native_executor::NativeExecutor::InProcessWasm {
+                wasm_module: wasm_dest.clone(),
+                wasm_sha256: expected_sha.clone(),
+            };
+            (identity, gen_dir, wasm_dest, native)
+        } else {
+            let runtime = crate::native_executor::NativeDiscovery::from_env()
+                .select_runtime_for_wasm(&request.package)
+                .map_err(|refusal| (refusal.code, refusal.detail))?;
+            let mut id_doc = json!({
+                "native": if uses_custom_gpu_kernels {
+                    "cozy-wasm-gpu-worker"
+                } else {
+                    "cozy-runtime-wasm"
+                },
+                "binary": runtime.binary,
+                "package": request.package,
+                "release": release,
+                "interface": card.interface,
+                "wasm_sha256": expected_sha,
+                "hub": origin,
+            });
+            if runtime.multi_call {
+                id_doc["multi_call"] = json!(true);
+            }
+            if uses_custom_gpu_kernels {
+                id_doc["uses_custom_gpu_kernels"] = json!(true);
+            }
+            let identity = sha256::hex_digest(id_doc.to_string().as_bytes())[..32].to_string();
+            let gen_dir = service.catalog.root().join(&identity);
+            let wasm_dest = gen_dir.join("module.wasm");
+            let native = crate::native_executor::NativeExecutor::StrassenWasm {
+                binary: runtime.binary,
+                multi_call: runtime.multi_call,
+                wasm_module: wasm_dest.clone(),
+                wasm_sha256: expected_sha.clone(),
+                uses_custom_gpu_kernels,
+            };
+            (identity, gen_dir, wasm_dest, native)
         };
         let alias = self.native_release_alias(request, release, &native);
         if let Some(held) = service.engine.installation(actor, &alias).map_err(io_failure)? {
@@ -2043,7 +2064,7 @@ impl Publisher {
             let why = format!("{param} is not needed by this request");
             granted.unbound.insert(param, (ON_DEMAND_UNNEEDED_CODE.to_owned(), why));
         }
-        let main = main_model(&slots);
+        let mains = main_models(&slots);
         // One slot's grant, its Hub checkpoint, its warnings, and optional free VRAM ceiling.
         let pick = |slot: &Value| -> Result<(ModelGrant, Option<(Named, Option<origin::Remote>)>, Vec<String>, Option<u64>), Failure> {
             let path = slot.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -2074,7 +2095,7 @@ impl Publisher {
             }
             let mut named = choose(choice, &path)?;
             // The run's lane is its main model's; another slot's is its choice's or its own.
-            if Some(slot) == main && !request.lane.is_empty() {
+            if !request.lane.is_empty() && mains.contains(&slot) {
                 named.lane = request.lane.clone();
             }
             // A class that takes no encoded leaves, or raw weights read as data, takes plain lanes only; a lane fits on the
@@ -2187,7 +2208,7 @@ impl Publisher {
                 // A slot the call may never read: a definite answer why it did not bind fails the
                 // call only when its function reads it. A Hub that doesn't answer is waited for
                 // (`patiently`), and a cancel ends the plan.
-                Err(failure) if slot["on_demand"] == true && !matches!(failure.0, CANCELED | UNREACHABLE) => {
+                Err(failure) if may_stay_unbound(slot, &mains) && !matches!(failure.0, CANCELED | UNREACHABLE) => {
                     let (parameter, refusal) = unbound_slot(slot, &choices, failure);
                     tracing::info!(slot = %parameter, code = %refusal.0, "an on-demand slot is unbound: {}", refusal.1);
                     granted.unbound.insert(parameter, refusal);
@@ -2225,7 +2246,7 @@ pub(crate) fn left_unneeded(unbound: &BTreeMap<String, (String, String)>) -> BTr
 }
 
 /// The slots a call binds, in order. An unneeded slot constructed up front gives its place to the needed sibling
-/// that shares its model: `--lane` and the plan's precision go by the first slot (`main_model`, `Plan::bits`).
+/// that shares its model: the main model is the first marked one of these that always loads (`main_models`).
 pub(crate) fn bound_slots(slots: &[Value], unneeded: &BTreeSet<String>) -> Vec<Value> {
     let needed = |slot: &Value| api::interface::slot_param(slot).is_none_or(|param| !unneeded.contains(param));
     let mut bound: Vec<Value> = vec![];
@@ -2290,11 +2311,18 @@ fn forward(source: &hub::Source, named: Named) -> (Named, Option<String>) {
     }
 }
 
-/// A function's main model, the one a run's `--lane` names (owner, 10-22): its first slot
-/// constructed up front, neither raw weights nor on demand. Its LoRAs and auxiliary models take
-/// their own choice's lane, else the Hub's pick.
-fn main_model(slots: &[Value]) -> Option<&Value> {
-    slots.iter().find(|slot| crate::gpu_service::constructed(slot) && slot["on_demand"] != true)
+/// A call's main model, the one a run's `--lane` names (owner, 10-22), of the slots it binds. Its LoRAs and auxiliary models
+/// take their own choice's lane, else the Hub's pick.
+fn main_models(slots: &[Value]) -> Vec<&Value> {
+    let lora = |slot: &Value| api::choices::holds_lora(api::interface::slot_param(slot).unwrap_or_default(), slot["class"].as_str().unwrap_or_default());
+    let built = slots.iter().filter(|slot| crate::gpu_service::constructed(slot) && !lora(slot));
+    api::choices::main_slots(built.map(|slot| (slot, slot["primary"] == true, slot["on_demand"] != true)))
+}
+
+/// Whether a plan goes on without `slot` when it does not bind: the call may never read an on-demand one, unless it's the
+/// call's one main model.
+fn may_stay_unbound(slot: &Value, mains: &[&Value]) -> bool {
+    slot["on_demand"] == true && mains != [slot]
 }
 
 /// The components a slot reads (`components=`); none declared: all of them.
@@ -2666,6 +2694,12 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
             .replace('_', "-")
     };
     let pkg_short = normalize_pkg_short(package);
+    let parent_family = interface
+        .get("family")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| api::builtins::find(package).map(|b| b.spec.family));
     let mut external_packages: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
 
     let callee_priority = |parent_name: &str, callee_fn: &str| -> u8 {
@@ -2723,7 +2757,10 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
         let Some(parent_name) = api::interface::name(entry).map(str::to_owned) else {
             continue;
         };
-        if api::interface::internal(entry) || parent_name == api::interface::RECIPES {
+        if api::interface::internal(entry)
+            || parent_name == api::interface::RECIPES
+            || entry.get("ephemeral").and_then(Value::as_bool) == Some(true)
+        {
             continue;
         }
         let existing_models = api::interface::models(entry).to_vec();
@@ -2732,6 +2769,16 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
             .and_then(Value::as_array)
             .is_some_and(|c| !c.is_empty());
         let is_cpu = api::interface::cpu(entry);
+        // A weightless orchestrator runs its declared public operations as real
+        // child requests. Hoisting the children's models here would turn that
+        // parent into a GPU job and load all of their weights twice. Legacy
+        // wrappers over internal segments still require slot promotion.
+        if is_cpu && existing_models.is_empty() && has_calls
+            && api::builtins::find(package)
+                .is_some_and(|b| !crate::calls::declared_children(b, Some(&parent_name)).is_empty())
+        {
+            continue;
+        }
         // Promote onto CPU-orchestrated parents (`accelerator: false`) with `calls` even when they
         // already declare optional/`weights: true` slots (e.g. `_/moss-image/generate`,
         // `_/moss-image/image`, `_/minimax-h3/edit`), as well as any non-internal parent with no
@@ -2772,11 +2819,22 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                 } else {
                     if !external_packages.contains_key(&target_pkg_short) {
                         if let Some(builtin) = api::builtins::find(call_pkg) {
-                            let iface = builtin.interface_value();
-                            let map: BTreeMap<String, Value> = api::interface::entrypoints(&iface)
-                                .filter_map(|e| Some((api::interface::name(e)?.to_owned(), e.clone())))
-                                .collect();
-                            external_packages.insert(target_pkg_short.clone(), map);
+                            // Only promote cross-package built-in GPU slots when the callee shares
+                            // the parent's model family (e.g. `orbit` -> `minimax-h3`, both
+                            // `family: "minimax-h3"`). Weightless cross-family orchestrators (e.g.
+                            // `_/prompt-enhancer` calling `_/qwen4/ask`) run deviceless on CPU and
+                            // invoke their children via `Engine::calls`.
+                            let same_family = parent_family
+                                .is_some_and(|pf| pf.eq_ignore_ascii_case(builtin.spec.family));
+                            if same_family {
+                                let iface = builtin.interface_value();
+                                let map: BTreeMap<String, Value> = api::interface::entrypoints(&iface)
+                                    .filter_map(|e| Some((api::interface::name(e)?.to_owned(), e.clone())))
+                                    .collect();
+                                external_packages.insert(target_pkg_short.clone(), map);
+                            } else {
+                                external_packages.insert(target_pkg_short.clone(), BTreeMap::new());
+                            }
                         } else {
                             external_packages.insert(target_pkg_short.clone(), BTreeMap::new());
                         }
@@ -3611,11 +3669,20 @@ fn keep_card(generation: &Path, card: &Card) {
 
 /// The newest release of `org/name` at the Hub (a run naming none), by the one version ordering
 /// (`newest_by`): the newest final release, else the newest pre-release; yanked ones never.
+///
+/// When the Hub returns a package record with an empty `releases` list (`200 {"releases": []}` —
+/// package registered on Hub with zero published releases yet, not yanked), fall back to the
+/// embedded built-in release string if `org/name` is a built-in package (`cl-1496`).
 fn newest_release(catalog: &Catalog, org: &str, name: &str) -> Result<String, Failure> {
     let card = catalog
         .package(org, name)
         .map_err(|e| absent(e, "package_absent", &format!("the releases of {org}/{name} at {}", catalog.origin()),
             || format!("{org}/{name} is not published at {}: `cozy package ls {name}` lists what you can see", catalog.origin())))?;
+    if card.releases.is_empty() {
+        if let Some(builtin) = api::builtins::find(&format!("{org}/{name}")) {
+            return Ok(builtin.release.to_owned());
+        }
+    }
     let open = card.releases.iter().filter(|row| row.yanked != Some(true) && row.yanked_at.as_deref().is_none_or(str::is_empty));
     tensorfs::format::newest_by(open, |row| row.release.as_str())
         .map(|row| row.release.clone())
@@ -3840,6 +3907,19 @@ fn installation_supports_multi_gpu_group(
 /// Installation alias for a native Rust executor (`cozy-runtime`) at `(origin, package, release)`.
 /// Versioned as `native-v1:` so stale cached native installations are invalidated for both pinned
 /// and unpinned requests.
+fn is_weightless_wasm_interface(interface: &Value) -> bool {
+    api::interface::entrypoints(interface).all(|ep| {
+        let explicit_accel = ep
+            .get("accelerator")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let has_constructed_models = api::interface::models(ep)
+            .iter()
+            .any(crate::gpu_service::constructed);
+        !explicit_accel && !has_constructed_models
+    })
+}
+
 fn native_release_alias_for(
     origin: &str,
     package: &str,
@@ -4037,7 +4117,7 @@ mod tests {
             "wasm": {
                 "sha256": wasm_sha,
                 "length": wasm_bytes.len(),
-                "wit_version": "cozy:plugin@0.2.0",
+                "wit_version": "cozy:package@0.3.0",
                 "url": "",
             }
         });
@@ -4211,10 +4291,82 @@ mod tests {
     }
 
     #[test]
-    fn renamed_minimax_h3_resolves_after_engine_promotes_real_child_models() {
-        let mut doc = api::builtins::find("_/minimax-h3").unwrap().interface_value();
-        let package = "acme/preview";
-        doc["package"] = json!(package);
+    fn unpinned_builtin_resolves_when_hub_returns_empty_releases_list() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock hub");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                let (status, body) = match path {
+                    "/v1/packages/_/qwen3.5" => (
+                        "200 OK",
+                        r#"{"package":{"org":"_","name":"qwen3.5"},"releases":[]}"#,
+                    ),
+                    "/v1/packages/_/qwen4" => (
+                        "200 OK",
+                        r#"{"package":{"org":"_","name":"qwen4"},"releases":[{"release":"0.1.0","yanked":true}]}"#,
+                    ),
+                    "/v1/packages/alice/empty-pkg" => (
+                        "200 OK",
+                        r#"{"package":{"org":"alice","name":"empty-pkg"},"releases":[]}"#,
+                    ),
+                    _ => ("404 Not Found", r#"{"error":"not_found"}"#),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let source = hub::Source {
+            origin: format!("http://{addr}"),
+            ca_der: None,
+            capability: None,
+        };
+        let catalog = Catalog::new(&source).expect("mock catalog");
+        let expected_rel = api::builtins::find("_/qwen3.5").unwrap().release;
+
+        // 1. Live Hub returning `200 {"releases": []}` for built-in `_/qwen3.5` falls back cleanly
+        //    to its embedded release string and embedded interface card (cold-start `mode=official`).
+        let rel = newest_release(&catalog, "_", "qwen3.5")
+            .or_else(|err| builtin_fallback_release("_/qwen3.5", err))
+            .expect("empty Hub releases list for built-in _/qwen3.5 must fall back to embedded release");
+        assert_eq!(rel, expected_rel);
+        let card = hub_card(&catalog, "_/qwen3.5", &rel, "")
+            .or_else(|err| builtin_fallback_card("_/qwen3.5", &rel, "", err))
+            .expect("embedded card fallback must succeed for _/qwen3.5@0.9.0");
+        assert_eq!(card.interface["package"], json!("_/qwen3.5"));
+
+        // 2. Explicitly yanked Hub release MUST still fail loudly with `release_absent`.
+        let yanked = newest_release(&catalog, "_", "qwen4")
+            .or_else(|err| builtin_fallback_release("_/qwen4", err))
+            .expect_err("all-yanked Hub releases must not silently fall back");
+        assert_eq!(yanked.0, "release_absent");
+
+        // 3. Non-builtin package with `200 {"releases": []}` MUST still fail with `release_absent`.
+        let non_builtin = newest_release(&catalog, "alice", "empty-pkg")
+            .or_else(|err| builtin_fallback_release("alice/empty-pkg", err))
+            .expect_err("non-builtin empty releases list must fail with release_absent");
+        assert_eq!(non_builtin.0, "release_absent");
+
+        let _ = server.join();
+    }
+
+    #[test]
+    fn minimax_h3_keeps_its_application_after_engine_promotes_real_child_models() {
+        let package = "_/minimax-h3";
+        let doc = api::builtins::find(package).unwrap().interface_value();
         let native = NativeExecutor::Strassen("cozy-runtime".into());
         assert_eq!(api::interface::application(&doc), Some("h3:app"));
         let promoted = execution_interface(package, &doc, Some(&native)).unwrap();
@@ -4733,6 +4885,26 @@ mod tests {
             !outer_slots.iter().any(|s| s["path"] == "outer.models.unused"),
             "transitive needs:\"false\" slot must be skipped: {outer_slots:?}"
         );
+
+        // Weightless cross-family orchestrator `_/prompt-enhancer/enhance` MUST stay deviceless
+        // (`accelerator: false`, `models: []`) so it holds 0 GPU lease while calling `_/qwen4/ask`.
+        let pe_builtin =
+            api::builtins::find("_/prompt-enhancer").expect("prompt-enhancer builtin present");
+        let pe_promoted = promote_native_parent_entrypoint_models(
+            "_/prompt-enhancer",
+            &pe_builtin.interface_value(),
+        );
+        let pe_ep = api::interface::entrypoint(&pe_promoted, "enhance")
+            .expect("enhance entrypoint present");
+        assert!(
+            api::interface::cpu(pe_ep),
+            "prompt-enhancer/enhance must stay accelerator:false (0 GPU lease)"
+        );
+        assert!(
+            api::interface::models(pe_ep).is_empty(),
+            "prompt-enhancer/enhance must not promote child LLM slots onto itself: {:?}",
+            api::interface::models(pe_ep)
+        );
     }
 
     #[cfg(unix)]
@@ -4904,6 +5076,76 @@ mod tests {
     }
 
     #[test]
+    fn a_runs_lane_goes_to_the_model_that_makes_its_output() {
+        for builtin in api::builtins::all() {
+            let interface = promote_native_parent_entrypoint_models(builtin.package, &builtin.interface_value());
+            for name in api::interface::entrypoints(&interface).filter_map(api::interface::name) {
+                let Ok(Some(slots)) = model_slots(&interface, name) else { continue };
+                if name == "quantize" || slots.is_empty() {
+                    continue;
+                }
+                let named = |input: Value| -> Vec<(String, String)> {
+                    let bound = bound_slots(&slots, &unneeded_slots(&interface, name, &input));
+                    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+                    main_models(&bound).into_iter().map(|slot| (api::interface::slot_param(slot).unwrap().to_owned(), text(&slot["default"]))).collect()
+                };
+                let tool = format!("{}/{name}", builtin.package);
+                for input in [json!({}), json!({"turbo": true}), json!({"turbo": false})] {
+                    let mains = named(input.clone());
+                    let [(slot, model)] = mains.as_slice() else { panic!("{tool} {input}: {mains:?}") };
+                    assert!(!api::model_ref::is_auxiliary_slot(slot), "{tool} {input}: --lane names {slot}");
+                    if tool == "_/flux.3-klein/image" {
+                        let base = input["turbo"] == false;
+                        assert_eq!(model.contains("flux-3-klein-base@"), base, "{tool} {input}: {model}");
+                    }
+                }
+                let default = &named(json!({}))[0].0;
+                let card = api::builtins::tools().into_iter().find(|card| tool.ends_with(&format!("/{}", card.id)));
+                if let Some(shown) = card.and_then(|card| card.model) {
+                    assert_eq!(api::model_ref::slot_leaf(&shown.slot), default, "{tool}: its card names another main model");
+                }
+                // A warm-up says nothing of the request: both of Klein's come in the lane.
+                let warm = named(Value::Null);
+                assert_eq!(warm.len(), if tool == "_/flux.3-klein/image" { 2 } else { 1 }, "{tool}: {warm:?}");
+            }
+        }
+    }
+
+    /// So `--lane fp8`, which Klein doesn't publish, ends the run with the Hub's reason.
+    #[test]
+    fn a_plan_never_goes_on_without_its_main_model() {
+        let left_out = |package: &str, input: Value| -> Vec<String> {
+            let interface = api::builtins::find(package).unwrap().interface_value();
+            let slots = model_slots(&interface, "image").unwrap().unwrap();
+            let bound = bound_slots(&slots, &unneeded_slots(&interface, "image", &input));
+            let mains = main_models(&bound);
+            let spared = bound.iter().filter(|slot| may_stay_unbound(slot, &mains));
+            spared.map(|slot| api::interface::slot_param(slot).unwrap().to_owned()).collect()
+        };
+        for turbo in [true, false] {
+            assert!(left_out("flux.3-klein", json!({"turbo": turbo})).is_empty(), "turbo {turbo}");
+        }
+        assert_eq!(left_out("qwen-image-2", json!({"turbo": true})), ["turbo_lora"]);
+        // A warm-up may read either of Klein's, so one that isn't there leaves the other.
+        assert_eq!(left_out("flux.3-klein", Value::Null), ["full", "model", "expander"]);
+    }
+
+    #[test]
+    fn a_lora_is_never_the_main_model() {
+        let slot = |name: &str, class: &str, more: Value| {
+            let mut slot = json!({"slot": name, "path": format!("generate.models.{name}"), "class": class});
+            slot.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            slot
+        };
+        let lora = slot("speed_lora", "SpeedLoRA", json!({"primary": true}));
+        let encoder = slot("text_encoder", "Encoder", json!({}));
+        let needed = slot("model", "Flora", json!({"primary": true, "on_demand": true}));
+        assert_eq!(main_models(&[lora.clone(), encoder.clone(), needed.clone()]), [&needed]);
+        let unmarked = slot("model", "Flora", json!({}));
+        assert_eq!(main_models(&[lora, unmarked.clone(), encoder]), [&unmarked]);
+    }
+
+    #[test]
     fn unneeded_slots_are_the_enhancers_a_render_never_runs() {
         let h3 = api::builtins::find("minimax-h3-image").expect("minimax-h3-image builtin");
         let h3_iface = h3.interface_value();
@@ -4959,7 +5201,7 @@ mod tests {
                 "module": {
                     "sha256": wasm_hex,
                     "length": 4096,
-                    "world": "cozy:plugin@0.2.0"
+                    "world": "cozy:package@0.3.0"
                 },
                 "functions": []
             },
@@ -4989,7 +5231,7 @@ mod tests {
         assert_eq!(wasm.sha256, wasm_hex);
         assert_eq!(wasm.length, 4096);
         assert_eq!(wasm.url, "https://cdn.example/module.wasm");
-        assert_eq!(wasm.wit_version, "cozy:plugin@0.2.0");
+        assert_eq!(wasm.wit_version, "cozy:package@0.3.0");
 
         let card = Card {
             interface,

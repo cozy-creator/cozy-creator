@@ -363,23 +363,25 @@ fn validate_request_obj(
         return Ok(());
     };
     fold_request_aliases(&schema, obj)?;
-    let mut unknown: Vec<String> = obj
-        .keys()
-        .filter(|name| {
-            !schema.fields.iter().any(|f| f.name == **name)
-                && !SYSTEM_FIELDS.contains(&name.as_str())
-        })
-        .cloned()
-        .collect();
-    if !unknown.is_empty() {
-        unknown.sort();
-        let target = format_target(interface, entry, package);
-        return Err(refuse_unknown_top_level(
-            target.as_deref(),
-            entry,
-            &schema,
-            &unknown,
-        ));
+    if !schema.open {
+        let mut unknown: Vec<String> = obj
+            .keys()
+            .filter(|name| {
+                !schema.fields.iter().any(|f| f.name == **name)
+                    && !SYSTEM_FIELDS.contains(&name.as_str())
+            })
+            .cloned()
+            .collect();
+        if !unknown.is_empty() {
+            unknown.sort();
+            let target = format_target(interface, entry, package);
+            return Err(refuse_unknown_top_level(
+                target.as_deref(),
+                entry,
+                &schema,
+                &unknown,
+            ));
+        }
     }
     validate_envelope_fields(&schema, obj)?;
     let staged = build_staged_set(inputs);
@@ -1095,5 +1097,51 @@ mod tests {
                 err_draft.message
             );
         }
+    }
+
+    #[test]
+    fn open_request_schema_allows_custom_fields_while_closed_rejects_them() {
+        let open_entry = json!({
+            "name": "run",
+            "request": {
+                "open": true,
+                "fields": [
+                    { "name": "prompt", "type": "str", "wire": "optional", "default": "" }
+                ]
+            }
+        });
+        let closed_entry = json!({
+            "name": "run",
+            "request": {
+                "open": false,
+                "fields": [
+                    { "name": "prompt", "type": "str", "wire": "optional", "default": "" }
+                ]
+            }
+        });
+        let mut payload = json!({
+            "prompt": "studio watch",
+            "concept": "minimalist editorial",
+            "candidates": 3,
+            "nested": { "seed": 42 }
+        });
+
+        validate_request_inputs(&open_entry, &payload, &[])
+            .expect("open: true must accept undeclared custom JSON fields at admission");
+        validate_and_normalize_request_with_interface(
+            None,
+            &open_entry,
+            Some("local/bare-pkg"),
+            &mut payload,
+            &[],
+        )
+        .expect("open: true must accept undeclared custom JSON fields in prepare");
+        assert_eq!(payload["concept"], "minimalist editorial");
+        assert_eq!(payload["candidates"], 3);
+        assert_eq!(payload["nested"]["seed"], 42);
+
+        let err_closed = validate_request_inputs(&closed_entry, &payload, &[]).unwrap_err();
+        assert_eq!(err_closed.code, "invalid_request");
+        assert!(err_closed.message.contains("concept") || err_closed.message.contains("candidates"));
     }
 }

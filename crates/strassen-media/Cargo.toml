@@ -1,6 +1,6 @@
 [package]
 name = "strassen-media"
-description = "Thin pure-Rust media I/O leaf crate: BT.709 H.264/AAC MP4 muxer/reader/packet-copy splicer, PNG/WebP/PPM codecs, Lanczos/bilinear/bicubic/area resize, aspect-grid snapping, feathered inpaint masking, and 2D/3D blend tiling"
+description = "Thin pure-Rust media I/O leaf crate: BT.709 H.264/AAC MP4 muxer/reader/splicer, PNG/WebP/PPM codecs, Lanczos/bilinear/bicubic/area resize, aspect-grid snapping, feathered inpaint masking, and 2D/3D blend tiling"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,10 +13,11 @@ path = "src/lib.rs"
 
 [features]
 default = ["ffmpeg"]
-# Subprocess-backed ffmpeg/ffprobe MP4 muxing, reading, packet-copy splicing, and image decoding.
-ffmpeg = ["dep:platform"]
+# Subprocess-backed ffmpeg/ffprobe MP4 muxing, reading, splicing, and image decoding.
+ffmpeg = ["dep:platform", "dep:tempfile"]
 
 [dependencies]
+tempfile = { workspace = true, optional = true }
 flate2 = { workspace = true, default-features = false, features = ["zlib-rs"] }
 platform = { workspace = true, features = ["seams-core"], optional = true }
 rayon = "1.12.0"

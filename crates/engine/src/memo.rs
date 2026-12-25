@@ -304,3 +304,211 @@ fn spooled(spool: &Path, local: &Path, length: u64) -> Option<Vec<u8>> {
     file.take(length + 1).read_to_end(&mut raw).ok()?;
     (raw.len() as u64 == length).then_some(raw)
 }
+
+/// Isolation scope for in-process `.wasm` package `memo-get`/`memo-put` entries (`cl-1497`).
+/// Prevents any cross-project or cross-vault collision between global, private-project, and
+/// sealed-vault executions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct MemoScope {
+    pub vault_scope: Option<String>,
+    pub private_project_id: Option<String>,
+}
+
+impl MemoScope {
+    /// Captures the active thread/task's sealed-vault and local-private project scope.
+    pub(crate) fn current() -> Self {
+        Self {
+            vault_scope: crate::sealed_vault::current_scope(),
+            private_project_id: crate::private_io::current().map(|s| s.project_id),
+        }
+    }
+}
+
+/// Maximum scoped `(scope, actor, key) -> sha256:<hex>` entries tracked in RAM for `.wasm`
+/// package `memo-get`/`memo-put` calls (`cl-1497`).
+const MAX_PACKAGE_MEMO_ENTRIES: usize = 1024;
+
+type MemoKey = (MemoScope, String, String);
+
+/// Artifact lease owned by a [`MemoStore`] entry (`wasm-memo:<boot>:<scope_hash>:<key_hash>:<gen>:<idx>`).
+/// Persists across runs on `zero_trace` / sealed-vault rentals and is released ONLY when the entry
+/// is overwritten, LRU-evicted, purged on `close_private`/`lock_vault_scope`, or swept on restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemoLease {
+    pub lease_id: String,
+    pub actor_key: String,
+    pub scope: MemoScope,
+}
+
+struct MemoEntry {
+    digest: String,
+    leases: Vec<MemoLease>,
+}
+
+/// Bounded scope- and actor-isolated index mapping `(MemoScope, actor, memo_key)` -> `sha256:<hex>`
+/// digest stored in Engine's `Objects` store for in-process `cozy:package@0.3.0` `.wasm` runs,
+/// together with its memo-owned `wasm-memo:*` artifact leases.
+#[derive(Default)]
+pub(crate) struct MemoStore {
+    order: std::collections::VecDeque<MemoKey>,
+    entries: HashMap<MemoKey, MemoEntry>,
+    live_leases: HashSet<String>,
+    /// Leases currently being created in SQLite before `put` commits them; prevents a concurrent
+    /// `sweep_stale_leases` from deleting a brand-new `wasm-memo:*` lease mid-creation.
+    pending_leases: HashSet<String>,
+}
+
+impl MemoStore {
+    pub(crate) fn get(&self, scope: &MemoScope, actor: &str, key: &str) -> Option<String> {
+        self.entries
+            .get(&(scope.clone(), actor.to_owned(), key.to_owned()))
+            .map(|entry| entry.digest.clone())
+    }
+
+    /// Returns whether `lease_id` is currently owned by a live or in-flight entry in this [`MemoStore`].
+    pub(crate) fn is_live_lease(&self, lease_id: &str) -> bool {
+        self.live_leases.contains(lease_id) || self.pending_leases.contains(lease_id)
+    }
+
+    /// Reserve in-flight `wasm-memo:*` lease IDs BEFORE inserting their SQLite rows so concurrent
+    /// sweeps never observe them as orphaned.
+    pub(crate) fn reserve_pending_leases(&mut self, lease_ids: &[String]) {
+        for id in lease_ids {
+            self.pending_leases.insert(id.clone());
+        }
+    }
+
+    /// Release in-flight `wasm-memo:*` lease reservations (called by RAII drop guard on error or
+    /// after commit).
+    pub(crate) fn release_pending_leases(&mut self, lease_ids: &[String]) {
+        for id in lease_ids {
+            self.pending_leases.remove(id);
+        }
+    }
+
+    /// Insert or overwrite `(scope, actor, key) -> digest` along with its memo-owned leases,
+    /// returning any displaced or LRU-evicted leases to release outside the lock.
+    pub(crate) fn put(
+        &mut self,
+        scope: MemoScope,
+        actor: &str,
+        key: &str,
+        digest: String,
+        leases: Vec<MemoLease>,
+    ) -> Vec<MemoLease> {
+        let mut released = Vec::new();
+        for lease in &leases {
+            self.pending_leases.remove(&lease.lease_id);
+            self.live_leases.insert(lease.lease_id.clone());
+        }
+        let map_key = (scope, actor.to_owned(), key.to_owned());
+        if let Some(prev) = self.entries.insert(
+            map_key.clone(),
+            MemoEntry { digest, leases },
+        ) {
+            for lease in &prev.leases {
+                self.live_leases.remove(&lease.lease_id);
+            }
+            released.extend(prev.leases);
+            return released;
+        }
+        self.order.push_back(map_key);
+        while self.entries.len() > MAX_PACKAGE_MEMO_ENTRIES {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(prev) = self.entries.remove(&evicted) {
+                for lease in &prev.leases {
+                    self.live_leases.remove(&lease.lease_id);
+                }
+                released.extend(prev.leases);
+            }
+        }
+        released
+    }
+
+    /// Purge every memo entry associated with local private project `project_id`
+    /// (called on `close_private`, `project_gone`, and `project_gone_at`), returning
+    /// `(purged_count, released_leases)`.
+    pub(crate) fn purge_private_project(&mut self, project_id: &str) -> (usize, Vec<MemoLease>) {
+        let mut released = Vec::new();
+        let mut purged = 0usize;
+        self.entries.retain(|(scope, _, _), entry| {
+            if scope.private_project_id.as_deref() == Some(project_id) {
+                purged += 1;
+                for lease in &entry.leases {
+                    self.live_leases.remove(&lease.lease_id);
+                }
+                released.extend(entry.leases.iter().cloned());
+                false
+            } else {
+                true
+            }
+        });
+        self.order
+            .retain(|(scope, _, _)| scope.private_project_id.as_deref() != Some(project_id));
+        (purged, released)
+    }
+
+    /// Purge every memo entry associated with sealed vault scope `vault_scope`
+    /// (called on `lock_vault_scope`), returning `(purged_count, released_leases)`.
+    pub(crate) fn purge_vault_scope(&mut self, vault_scope: &str) -> (usize, Vec<MemoLease>) {
+        let mut released = Vec::new();
+        let mut purged = 0usize;
+        self.entries.retain(|(scope, _, _), entry| {
+            if scope.vault_scope.as_deref() == Some(vault_scope) {
+                purged += 1;
+                for lease in &entry.leases {
+                    self.live_leases.remove(&lease.lease_id);
+                }
+                released.extend(entry.leases.iter().cloned());
+                false
+            } else {
+                true
+            }
+        });
+        self.order
+            .retain(|(scope, _, _)| scope.vault_scope.as_deref() != Some(vault_scope));
+        (purged, released)
+    }
+}
+
+/// Release displaced, evicted, or purged `wasm-memo:*` artifact leases on `zero_trace` machines.
+/// Best-effort for scopes that are already locked or closed (those are cleaned up automatically by
+/// `CompiledPackageCache::sweep_stale_leases` on the next unlock/reopen).
+pub(crate) fn release_memo_leases(engine: &crate::execution::Engine, leases: Vec<MemoLease>) {
+    if !engine.is_zero_trace() || leases.is_empty() {
+        return;
+    }
+    let mut released_any = false;
+    for lease in leases {
+        let mut release_in_current = || {
+            if matches!(
+                engine.release_artifact_lease(&lease.actor_key, &lease.lease_id),
+                Ok(crate::journal::DeleteLeaseOutcome::Deleted { .. })
+            ) {
+                released_any = true;
+            }
+        };
+        crate::sealed_vault::within_scope_opt(lease.scope.vault_scope.as_deref(), || {
+            if let Some(ref project_id) = lease.scope.private_project_id {
+                if crate::private_io::current()
+                    .as_ref()
+                    .is_some_and(|cur| cur.project_id == *project_id)
+                {
+                    release_in_current();
+                } else if let Some(private) = crate::private_io::verified_scopes()
+                    .into_iter()
+                    .find(|s| s.project_id == *project_id)
+                {
+                    crate::private_io::within(Some(private), release_in_current);
+                }
+            } else {
+                release_in_current();
+            }
+        });
+    }
+    if released_any {
+        crate::reclaim::wake_all();
+    }
+}

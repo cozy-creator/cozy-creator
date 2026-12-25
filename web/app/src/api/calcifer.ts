@@ -106,12 +106,6 @@ held_back?: string | null,
 guess?: boolean, };
 
 /**
- * Another machine a run could rent, against the pick: its time as a multiple of the pick's, and
- * the Hub's one price an hour. `label` says which way it trades.
- */
-export type Alternative = { sku: string, gpus: number, label?: string, time: number, usd_micros_per_hour: number, };
-
-/**
  * How the page looks (cl-1097): a theme, and that theme's own options by name (Paper's `landscape`: `shown` or `hidden`). `GET` and
  * `PUT /v1/appearance` keep it for every page of this Calcifer; a project's own (`ProjectAppearance`) is over it.
  */
@@ -451,8 +445,8 @@ card: string,
  */
 run_ms: number | null, basis: Basis,
 /**
- * The tool's recommended GPU (the Hub's pick for its release), when a rented one runs it more than 3× faster and a minute sooner,
- * or it would run here on a CPU.
+ * What its release's benchmarks measured on a card for rent, where that is more than 3× faster and a minute sooner, or it would run
+ * here on a CPU.
  */
 faster?: Faster | null, };
 
@@ -893,7 +887,7 @@ export type Families = { families: Array<string>, };
 export type FamilyFrom = "owner" | "weights";
 
 /**
- * A rented GPU that runs a box far faster than where it would go.
+ * A rented GPU that runs a box far faster than where it would go: said to a person, who picks the card they rent (cl-1548).
  */
 export type Faster = {
 /**
@@ -903,7 +897,7 @@ run_ms: number,
 /**
  * Both times, in a line: `On this computer's RTX 4070 this takes about 38 min; on a rented RTX 5090, about 6 min.`
  */
-line: string, rent: RentFor, };
+line: string, };
 
 /**
  * Semantic UI role of a [`ToolField`] emitted from `cozy.package/1` metadata.
@@ -923,14 +917,9 @@ export type FieldType = "words" | "prompt" | "toggle" | "number" | "choice" | "s
 export type FileTerm = { name?: string | null, file: string, };
 
 /**
- * How this computer would do what a render asks: each tool it would do poorly, and the GPU to rent instead. Empty: well enough, or
- * nothing says otherwise.
+ * How this computer would do what a render asks: each tool it would do poorly. Empty: well enough, or nothing says otherwise.
  */
 export type Fit = { tools: Array<ToolFit>,
-/**
- * What the Hub places them all on.
- */
-rent?: RentFor | null,
 /**
  * Each box named, where a render of it would go now and how long it runs there (cl-1004).
  */
@@ -1227,7 +1216,7 @@ package_interface?: JsonValue | null,
  */
 sha256?: string | null,
 /**
- * Optional WIT contract version (defaults to `cozy:plugin@0.2.0`).
+ * Optional WIT contract version (defaults to `cozy:package@0.3.0`).
  */
 wit_version?: string | null,
 /**
@@ -1280,7 +1269,7 @@ sha256?: string | null,
  */
 size_bytes?: number | null,
 /**
- * Declared WIT contract version (`cozy:plugin@0.2.0`), when present.
+ * Declared WIT contract version (`cozy:package@0.3.0`), when present.
  */
 wit_version?: string | null,
 /**
@@ -2204,7 +2193,7 @@ export type Note = { level: NoteLevel, message: string, };
 export type NoteLevel = "info" | "warning";
 
 /**
- * Where a run goes: `local`, a machine's name, `any`, or `new[:sku]`.
+ * Where a run goes: `local`, a machine's name, `any`, or `new:<sku>`, a new rental of that card.
  */
 export type On = string;
 
@@ -2734,7 +2723,11 @@ export type ProjectViewport = { x: number, y: number, zoom: number, };
 /**
  * What reading a project said: of the asset or entity `name`, or of the project as a whole.
  */
-export type ProjectWarning = { name?: string | null, message: string, };
+export type ProjectWarning = { name?: string | null, message: string,
+/**
+ * What dismisses it (`DELETE /v1/projects/{id}/warnings/{warning}`), of one that stays until its person has seen it.
+ */
+id?: string | null, };
 
 /**
  * `GET /v1/projects`: the projects this computer's Calcifer has opened, last used first.
@@ -2946,19 +2939,6 @@ asks?: Array<string>, };
  * than that when they ran at once.
  */
 export type Rendered = { takes: number, versions: number, elapsed_ms: number, execution_ms: number, };
-
-/**
- * A GPU to rent for it, as `POST /v1/machines` `{kind: rent}` names one.
- */
-export type RentFor = { sku: string, gpus: number,
-/**
- * The card, in a person's words: `RTX 4090`.
- */
-card: string, vram_gb: number, usd_micros_per_hour: number,
-/**
- * What renting it does for these, in a line.
- */
-line: string, };
 
 /**
  * A rental as its Hub says it.
@@ -3347,14 +3327,13 @@ unreadable?: Array<string>,
 others?: Array<Run>, };
 
 /**
- * `POST /v1/run-quotes`: what a `new` run would rent, and its price; when the Hub placed it, why,
- * and two other machines it would rent instead. `null` for a run that rents nothing: one Calcifer carries out itself.
+ * `POST /v1/run-quotes`: what a `new` run would rent, and its price. `null` for a run that rents nothing: one Calcifer carries out itself.
  */
-export type RunQuote = { sku: string, gpus?: number | null, quote: Quote, why?: string | null, alternatives?: Array<Alternative>,
+export type RunQuote = { sku: string, gpus?: number | null, quote: Quote,
 /**
- * What the Hub's placement wants its asker to know.
+ * What is still open as it is priced: `model=auto` picks its tool once it runs.
  */
-warnings?: Array<string>, };
+note?: string | null, };
 
 /**
  * `POST /v1/runs` and `POST /v1/run-quotes`: a run as people ask for it, which Calcifer resolves and
@@ -3372,7 +3351,7 @@ target: string,
  */
 code?: LocalCode | null,
 /**
- * `local`, a machine's name, several machines (the one of them that finishes it soonest), `any`, or `new[:sku]`. None,
+ * `local`, a machine's name, several machines (the one of them that finishes it soonest), `any`, or `new:<sku>`. None,
  * Calcifer's to say: a call goes to its project's machines (cl-873), else where it finishes soonest, and a job that makes
  * something present on a machine to this computer's, else any rental it has.
  */
@@ -3450,6 +3429,10 @@ agreed?: Agreed | null,
  */
 stays?: boolean,
 /**
+ * Prompt enhancer choice (`"auto"`, `"native"`, `"official"`, `"qwen4"`, `"off"`, or `<org>/<pkg>/<fn>`; Owner decision 2026-12-24).
+ */
+rewriter?: string | null,
+/**
  * Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
 no_enhance?: boolean,
@@ -3490,6 +3473,14 @@ pickup?: Pickup | null,
  */
 question?: string | null,
 /**
+ * Prepare one Character Look in the project walker using this stable Look id.
+ */
+character_look?: string | null,
+/**
+ * Render the selected edit by stable span ID, keeping the source outside the interval.
+ */
+video_span?: string | null,
+/**
  * What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
  */
 returned?: Array<Returned>,
@@ -3503,7 +3494,11 @@ seeds?: Array<number>,
  */
 takes?: Array<string>,
 /**
- * With `on` `new[:sku]`, the price its asker agreed to (`POST /v1/projects/{id}/render-quotes`): one rental for all it sends.
+ * With `on` `new:<sku>`, how many GPUs that rental has; none: one.
+ */
+gpus?: number | null,
+/**
+ * With `on` `new:<sku>`, the price its asker agreed to (`POST /v1/projects/{id}/render-quotes`): one rental for all it sends.
  */
 agreed?: Agreed | null,
 /**
@@ -3724,7 +3719,11 @@ asked?: Question | null,
 /**
  * A chat's: the id of the answer it goes on from. None: it opens a conversation.
  */
-after?: string | null, };
+after?: string | null,
+/**
+ * A Character's: the destination Look id (`"default"` or a named Look's id).
+ */
+character_look?: string | null, };
 
 /**
  * Bytes make_room took of one class (F, O, S, N, D, W, P).
@@ -4335,6 +4334,14 @@ run?: number | null,
  */
 main?: MainFile | null,
 /**
+ * A Character's: the Look id this version belongs to (`"default"` or a named Look's id), for both succeeded and failed takes.
+ */
+character_look?: string | null,
+/**
+ * A Character's: the face sheet for this version (including when inherited from an earlier Look/version).
+ */
+face?: MainFile | null,
+/**
  * The shape its render asked for, `16:9`, whatever size its model made: what its box says of it. None: Auto, or no render's.
  */
 aspect_ratio?: string | null,
@@ -4444,7 +4451,7 @@ renders?: boolean, };
  * `POST /v1/projects/{id}/assets/{name}/work`: what a person says to chat `name` as its calls are done, answered with what it's doing
  * then (`Asset::work`).
  */
-export type WorkSay = { "say": "agree", answer: string, asked: WorkAsks, on: Array<On>, agreed?: Agreed | null, } | { "say": "refuse", answer: string, call: string, } | { "say": "go_on", answer: string, on: Array<On>, };
+export type WorkSay = { "say": "agree", answer: string, asked: WorkAsks, on: Array<On>, gpus?: number | null, agreed?: Agreed | null, } | { "say": "refuse", answer: string, call: string, } | { "say": "go_on", answer: string, on: Array<On>, };
 
 /** Clean whole-number standard ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */
 export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:4","4:5","5:4","3:2","2:3","21:9","9:21","2:1","1:2"]

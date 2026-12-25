@@ -322,6 +322,8 @@ fn plan_target(
         local(asking, folder, i, &mut target, full);
     } else if api::calcifer::tool::is_auto(&target.tool) {
         auto_target(asking, i, frame, full, &mut target);
+    } else if let Some(refused) = crate::runs::removed_model(&target.tool) {
+        target.blockers.push(refused.into_message());
     } else if !asking.doc.assets[i].hollow {
         match catalog.package(&target.tool) {
             Some((package, card)) => {
@@ -421,6 +423,15 @@ fn describe(asking: &Asking, folder: &Folder, i: usize, selected: &BTreeSet<usiz
             })
             .collect();
         let (selection, take, files) = match read.number {
+            _ if doc.assets[j].character().is_some() => {
+                // A named Look can use completely different sheets from the
+                // Character's default. Show the exact sheets bound to this shot.
+                let files = stand[i].reads.iter()
+                    .find(|r| r.asset == j && r.name == read.said && r.number == read.number)
+                    .filter(|r| !r.files.is_empty() && read.number.is_none())
+                    .map(|r| r.files.clone());
+                ("approved", None, files)
+            }
             Some(take) if gone.contains(&read.said) => ("fixed", Some(take), None),
             Some(take) => ("fixed", Some(take), doc.version_files(j, take, lock)),
             None if selected.contains(&j) => ("pending_target", None, None),
@@ -438,6 +449,10 @@ fn describe(asking: &Asking, folder: &Folder, i: usize, selected: &BTreeSet<usiz
             out.warnings.push(format!(
                 "{name} is also named. Its new take and digest are unknown until it finishes."
             ));
+        } else if files.is_none() && doc.assets[j].character().is_some() {
+            let reason = doc.assets[j].select_look(graph::mention(&read.said))
+                .err().unwrap_or("select an approved Look by name");
+            out.blockers.push(format!("<{}>: {reason}.", read.said));
         } else if read.number.is_some() && gone.contains(&read.said) {
             out.warnings.push(format!(
                 "No available take for <{}>, so Cozy will continue without it. Review cozy get {name} --takes.",
@@ -1122,6 +1137,15 @@ mod tests {
                     ],
                     ..Default::default()
                 },
+                Boxed {
+                    name: "removed_model".into(),
+                    fields: vec![
+                        ("tool".into(), json!("upscale-models/upscale_image")),
+                        ("image".into(), json!("<hero.1>")),
+                        ("resolution".into(), json!("1080p")),
+                    ],
+                    ..Default::default()
+                },
             ],
         };
         let doc = Doc::of(&folder, &written, &lock).unwrap();
@@ -1251,6 +1275,12 @@ mod tests {
             "{:?}",
             text_auto.blockers
         );
+
+        // A saved box of a removed model is told what to use instead, and isn't sent there by itself.
+        let removed_i = asking.doc.find("removed_model").unwrap();
+        let removed = plan_target(&asking, &folder, &catalog, removed_i, &BTreeSet::from([removed_i]), None, false);
+        assert_eq!(removed.tool, "upscale-models/upscale_image");
+        assert_eq!(removed.blockers, ["upscale-models/upscale_image cannot run: DAT2 isn't in this version of Cozy; use seedvr2/upscale_image instead"]);
     }
 
     #[test]

@@ -18,6 +18,9 @@ use crate::types::{CallSpec, MediaInput, MediaOr, ModelRequest, PromptInput};
 /// Every canonical `package/function` target string across all built-in models (sorted).
 pub const ALL_TARGETS: &[&str] = &[
     "birefnet/remove_background",
+    "character/crop",
+    "character/look",
+    "character/prepare",
     "flux.3-klein/generate",
     "flux.3-klein/generate_turbo",
     "flux.3-klein/image",
@@ -37,6 +40,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "p-h3-image/generate",
     "p-h3-image/quantize",
     "p-h3-image/upscale",
+    "prompt-enhancer/enhance",
     "qwen-image-2/generate",
     "qwen-image-2/generate_turbo",
     "qwen-image-2/image",
@@ -55,7 +59,8 @@ pub const ALL_TARGETS: &[&str] = &[
     "qwen4/quantize",
     "qwen4/write",
     "relayvsr/upscale",
-    "upscale-models/upscale_image",
+    "seedvr2/upscale",
+    "seedvr2/upscale_image",
 ];
 
 /// Canonical `package/function` target string constants grouped by model.
@@ -64,6 +69,13 @@ pub mod targets {
     pub mod birefnet {
         pub const PACKAGE: &str = "birefnet";
         pub const REMOVE_BACKGROUND: &str = "birefnet/remove_background";
+    }
+    /// Canonical endpoint targets for `_/character`.
+    pub mod character {
+        pub const PACKAGE: &str = "character";
+        pub const CROP: &str = "character/crop";
+        pub const LOOK: &str = "character/look";
+        pub const PREPARE: &str = "character/prepare";
     }
     /// Canonical endpoint targets for `_/flux.3-klein`.
     pub mod flux_3_klein {
@@ -104,6 +116,11 @@ pub mod targets {
         pub const QUANTIZE: &str = "p-h3-image/quantize";
         pub const UPSCALE: &str = "p-h3-image/upscale";
     }
+    /// Canonical endpoint targets for `_/prompt-enhancer`.
+    pub mod prompt_enhancer {
+        pub const PACKAGE: &str = "prompt-enhancer";
+        pub const ENHANCE: &str = "prompt-enhancer/enhance";
+    }
     /// Canonical endpoint targets for `_/qwen-image-2`.
     pub mod qwen_image_2 {
         pub const PACKAGE: &str = "qwen-image-2";
@@ -142,10 +159,11 @@ pub mod targets {
         pub const PACKAGE: &str = "relayvsr";
         pub const UPSCALE: &str = "relayvsr/upscale";
     }
-    /// Canonical endpoint targets for `_/upscale-models`.
-    pub mod upscale_models {
-        pub const PACKAGE: &str = "upscale-models";
-        pub const UPSCALE_IMAGE: &str = "upscale-models/upscale_image";
+    /// Canonical endpoint targets for `_/seedvr2`.
+    pub mod seedvr2 {
+        pub const PACKAGE: &str = "seedvr2";
+        pub const UPSCALE: &str = "seedvr2/upscale";
+        pub const UPSCALE_IMAGE: &str = "seedvr2/upscale_image";
     }
 }
 
@@ -161,6 +179,46 @@ pub struct BirefnetRemoveBackgroundRequest {
 
 impl ModelRequest for BirefnetRemoveBackgroundRequest {
     const TARGET: &'static str = "birefnet/remove_background";
+}
+
+/// Request payload for `character/crop` [internal]: Extract a rectangle from the original image as an image artifact.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterCropRequest {
+    pub image: MediaInput,
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+impl ModelRequest for CharacterCropRequest {
+    const TARGET: &'static str = "character/crop";
+}
+
+/// Request payload for `character/look`: Edit an approved character sheet to give the same person a new outfit.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterLookRequest {
+    pub body: MediaInput,
+    pub face: MediaInput,
+    pub instruction: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+}
+
+impl ModelRequest for CharacterLookRequest {
+    const TARGET: &'static str = "character/look";
+}
+
+/// Request payload for `character/prepare`: Build a turnaround, expression sheet and description from photos of one person.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterPrepareRequest {
+    pub images: Vec<MediaInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+}
+
+impl ModelRequest for CharacterPrepareRequest {
+    const TARGET: &'static str = "character/prepare";
 }
 
 /// Structured field payload for `Flux3KleinGenerateRegionsItem`.
@@ -673,7 +731,7 @@ impl ModelRequest for MinimaxH3ImageQuantizeRequest {
     const TARGET: &'static str = "minimax-h3-image/quantize";
 }
 
-/// Request payload for `orbit/orbit`: The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions.
+/// Request payload for `orbit/orbit`: Turn the camera clockwise around the frozen subject of one reference image. H3 and ORB360 create a full 360° loop that ends where it began.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct OrbitOrbitRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -744,6 +802,64 @@ pub struct PH3ImageUpscaleRequest {
 
 impl ModelRequest for PH3ImageUpscaleRequest {
     const TARGET: &'static str = "p-h3-image/upscale";
+}
+
+/// Structured field payload for `PromptEnhancerEnhanceMediaItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptEnhancerEnhanceMediaItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Request payload for `prompt-enhancer/enhance`: Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptEnhancerEnhanceRequest {
+    /// Raw or compiled prompt text (preserving target-model reference labels such as `<Picture 1>`, `<image1>`, `image 1`).
+    pub prompt: String,
+    /// Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description? }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<Vec<PromptEnhancerEnhanceMediaItem>>,
+    /// Optional attached reference images staged for VLM inspection (in slot order; omitted when digests are supplied only via `media[].asset`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<MediaInput>>,
+    /// Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<String>,
+    /// Enhancer mode: `"qwen4"` (default) or `"official"` (uses the target model's declared official upsampler).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Target generative model (`"minimax-h3-image/generate"`, `"flux.3-klein/image"`, `"qwen-image-2/image"`, etc.) used to resolve `PROMPT_GUIDE.md` or official rewriter config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_model: Option<String>,
+    /// Optional target aspect ratio (e.g. `"16:9"`, `"1:1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    /// Optional negative prompt authored by the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative_prompt: Option<String>,
+    /// Optional video-plate edit mode when editing a video plate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_mode: Option<String>,
+    /// Optional model checkpoint override for the underlying rewriter (`mode == "qwen4"` or `"official"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<String>,
+    /// Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loras: Option<Vec<String>>,
+}
+
+impl ModelRequest for PromptEnhancerEnhanceRequest {
+    const TARGET: &'static str = "prompt-enhancer/enhance";
 }
 
 /// Structured field payload for `QwenImage2GenerateEditFrame`.
@@ -1534,16 +1650,54 @@ impl ModelRequest for RelayvsrUpscaleRequest {
     const TARGET: &'static str = "relayvsr/upscale";
 }
 
-/// Request payload for `upscale-models/upscale_image`: A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it.
+/// Request payload for `seedvr2/upscale`: A video restored and upscaled by SeedVR2 7B, preserving frame rate and audio.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct UpscaleModelsUpscaleImageRequest {
+pub struct Seedvr2UpscaleRequest {
+    pub video: MediaInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uniform_batch_size: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal_overlap: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepend_frames: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_correction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_noise_scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latent_noise_scale: Option<f64>,
+}
+
+impl ModelRequest for Seedvr2UpscaleRequest {
+    const TARGET: &'static str = "seedvr2/upscale";
+}
+
+/// Request payload for `seedvr2/upscale_image`: A picture restored and upscaled by SeedVR2 7B as an RGBA PNG/WebP, enlarging transparency alongside.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Seedvr2UpscaleImageRequest {
     pub image: MediaInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_correction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_noise_scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latent_noise_scale: Option<f64>,
 }
 
-impl ModelRequest for UpscaleModelsUpscaleImageRequest {
-    const TARGET: &'static str = "upscale-models/upscale_image";
+impl ModelRequest for Seedvr2UpscaleImageRequest {
+    const TARGET: &'static str = "seedvr2/upscale_image";
 }
 
 /// Typed model endpoint accessors bound to a [`CozyCtx`].
@@ -1560,6 +1714,11 @@ impl<'a> CozyModels<'a> {
     /// Typed entrypoints for `_/birefnet`.
     pub fn birefnet(&self) -> BirefnetModels<'a> {
         BirefnetModels { ctx: self.ctx }
+    }
+
+    /// Typed entrypoints for `_/character`.
+    pub fn character(&self) -> CharacterModels<'a> {
+        CharacterModels { ctx: self.ctx }
     }
 
     /// Typed entrypoints for `_/flux.3-klein`.
@@ -1587,6 +1746,11 @@ impl<'a> CozyModels<'a> {
         PH3ImageModels { ctx: self.ctx }
     }
 
+    /// Typed entrypoints for `_/prompt-enhancer`.
+    pub fn prompt_enhancer(&self) -> PromptEnhancerModels<'a> {
+        PromptEnhancerModels { ctx: self.ctx }
+    }
+
     /// Typed entrypoints for `_/qwen-image-2`.
     pub fn qwen_image_2(&self) -> QwenImage2Models<'a> {
         QwenImage2Models { ctx: self.ctx }
@@ -1612,9 +1776,9 @@ impl<'a> CozyModels<'a> {
         RelayvsrModels { ctx: self.ctx }
     }
 
-    /// Typed entrypoints for `_/upscale-models`.
-    pub fn upscale_models(&self) -> UpscaleModelsModels<'a> {
-        UpscaleModelsModels { ctx: self.ctx }
+    /// Typed entrypoints for `_/seedvr2`.
+    pub fn seedvr2(&self) -> Seedvr2Models<'a> {
+        Seedvr2Models { ctx: self.ctx }
     }
 }
 
@@ -1632,6 +1796,42 @@ impl<'a> BirefnetModels<'a> {
 
     /// Build a [`CallSpec`] for `birefnet/remove_background` (for `CozyCtx::join_all` or memoized calls).
     pub fn remove_background_spec(&self, req: &BirefnetRemoveBackgroundRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+}
+
+/// Typed endpoint helpers for `_/character`.
+#[derive(Clone, Copy)]
+pub struct CharacterModels<'a> {
+    ctx: &'a CozyCtx,
+}
+
+impl<'a> CharacterModels<'a> {
+    /// Invoke `character/crop`.
+    pub async fn crop(&self, req: CharacterCropRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `character/crop` (for `CozyCtx::join_all` or memoized calls).
+    pub fn crop_spec(&self, req: &CharacterCropRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+    /// Invoke `character/look`.
+    pub async fn look(&self, req: CharacterLookRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `character/look` (for `CozyCtx::join_all` or memoized calls).
+    pub fn look_spec(&self, req: &CharacterLookRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+    /// Invoke `character/prepare`.
+    pub async fn prepare(&self, req: CharacterPrepareRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `character/prepare` (for `CozyCtx::join_all` or memoized calls).
+    pub fn prepare_spec(&self, req: &CharacterPrepareRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
 }
@@ -1852,6 +2052,24 @@ impl<'a> PH3ImageModels<'a> {
     }
 }
 
+/// Typed endpoint helpers for `_/prompt-enhancer`.
+#[derive(Clone, Copy)]
+pub struct PromptEnhancerModels<'a> {
+    ctx: &'a CozyCtx,
+}
+
+impl<'a> PromptEnhancerModels<'a> {
+    /// Invoke `prompt-enhancer/enhance`.
+    pub async fn enhance(&self, req: PromptEnhancerEnhanceRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `prompt-enhancer/enhance` (for `CozyCtx::join_all` or memoized calls).
+    pub fn enhance_spec(&self, req: &PromptEnhancerEnhanceRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+}
+
 /// Typed endpoint helpers for `_/qwen-image-2`.
 #[derive(Clone, Copy)]
 pub struct QwenImage2Models<'a> {
@@ -2059,20 +2277,29 @@ impl<'a> RelayvsrModels<'a> {
     }
 }
 
-/// Typed endpoint helpers for `_/upscale-models`.
+/// Typed endpoint helpers for `_/seedvr2`.
 #[derive(Clone, Copy)]
-pub struct UpscaleModelsModels<'a> {
+pub struct Seedvr2Models<'a> {
     ctx: &'a CozyCtx,
 }
 
-impl<'a> UpscaleModelsModels<'a> {
-    /// Invoke `upscale-models/upscale_image`.
-    pub async fn upscale_image(&self, req: UpscaleModelsUpscaleImageRequest) -> Result<CallOutput, CozyError> {
+impl<'a> Seedvr2Models<'a> {
+    /// Invoke `seedvr2/upscale`.
+    pub async fn upscale(&self, req: Seedvr2UpscaleRequest) -> Result<CallOutput, CozyError> {
         self.ctx.call_model(&req).await
     }
 
-    /// Build a [`CallSpec`] for `upscale-models/upscale_image` (for `CozyCtx::join_all` or memoized calls).
-    pub fn upscale_image_spec(&self, req: &UpscaleModelsUpscaleImageRequest) -> Result<CallSpec, CozyError> {
+    /// Build a [`CallSpec`] for `seedvr2/upscale` (for `CozyCtx::join_all` or memoized calls).
+    pub fn upscale_spec(&self, req: &Seedvr2UpscaleRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+    /// Invoke `seedvr2/upscale_image`.
+    pub async fn upscale_image(&self, req: Seedvr2UpscaleImageRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `seedvr2/upscale_image` (for `CozyCtx::join_all` or memoized calls).
+    pub fn upscale_image_spec(&self, req: &Seedvr2UpscaleImageRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
 }

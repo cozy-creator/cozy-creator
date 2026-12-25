@@ -42,7 +42,7 @@ The machine builds its `GpuConfig` at start (`serve.rs`) from its GPUs and `conf
 - Degree: determined automatically from the machine envelope and runtime-advertised
   `Hello::parallel_capabilities` (single-GPU `1` for any model/entrypoint without wired in-process
   multi-rank execution). Static JSON `sequence_parallel.degrees` claims are not trusted, and
-  `RunSpec.gpus` is provisioning-only (`--on new[:sku] --gpus N`), never a runtime parallelism
+  `RunSpec.gpus` is provisioning-only (`--on new:<sku> --gpus N`), never a runtime parallelism
   override. Model lanes/checkpoint overrides never change it; the Hub resolves models for the
   selected group's GPUs. Busy GPUs cause queuing, not a smaller group.
 - Degree 0 (deviceless): `accelerator=False`, or a machine without GPUs. Such a call runs on a

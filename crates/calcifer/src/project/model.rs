@@ -144,7 +144,8 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
         Doc::of(folder, written, &lock).map(|doc| (doc, etags, ids, heads))
     })??;
     let stand = doc.stand(&lock);
-    let mut warnings = doc.warnings.clone();
+    let mut warnings = Vec::from_iter(folder.unread_said(&lock)?);
+    warnings.extend(doc.warnings.iter().cloned());
     warnings.extend(folder.crdt_conflicts()?.into_iter().map(api::calcifer::project::Warning::of_project));
     warnings.extend(doc.said_of_known(&lock));
     let known = known_packages(api, &doc, &folder.dir);

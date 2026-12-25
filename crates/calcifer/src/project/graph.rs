@@ -33,6 +33,11 @@ pub(crate) enum MentionRole<'a> {
 }
 
 impl MentionRole<'_> {
+    /// Character scope uses the existing prefix grammar and keeps its original spelling.
+    pub(crate) fn is_face(&self) -> bool {
+        matches!(self, Self::Slot(raw) if raw.eq_ignore_ascii_case("face"))
+    }
+
     pub(crate) fn is_reference(&self) -> bool {
         matches!(self, Self::Reference)
     }
@@ -77,9 +82,15 @@ impl MentionRole<'_> {
     }
 }
 
-/// Normalizes a slot prefix or declared slot field name to lowercase snake_case (`first-frame` -> `first_frame`).
+/// Preserve the written prefix on rename, but bind all three frame spellings
+/// to the same slot. Other field names retain their separators.
 pub(crate) fn slot_field_key(text: &str) -> String {
-    text.replace('-', "_").to_ascii_lowercase()
+    let key = text.replace('-', "_").to_ascii_lowercase();
+    match key.as_str() {
+        "firstframe" => "first_frame".into(),
+        "lastframe" => "last_frame".into(),
+        _ => key,
+    }
 }
 
 fn is_role_prefix(text: &str) -> bool {
@@ -425,6 +436,12 @@ mod tests {
         assert_eq!(ff.written_prefix(), "first-frame:");
         assert_eq!(ff.canonical_prefix(), "first_frame:");
         assert_eq!(ff.spelled("Hero"), "Hero");
+
+        let frame = mention("FirstFrame:shot.2").unwrap();
+        assert_eq!(frame.canonical_prefix(), "first_frame:");
+        assert_eq!(frame.written_prefix(), "FirstFrame:");
+        assert_eq!(mention_moved("LastFrame:shot.2", "shot", "Hero"), Some("LastFrame:Hero.2".into()));
+        assert_eq!(mention("FirstFrame").unwrap().slot_key(), None);
 
         let ff_snake = mention("FIRST_FRAME:shot.2").unwrap();
         assert_eq!(ff_snake, Mention { role: MentionRole::Slot("FIRST_FRAME"), name: "shot", version: Some(2), part: None, span: None });

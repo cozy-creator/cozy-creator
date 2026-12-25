@@ -36,11 +36,14 @@ export interface GlimpseFrame {
   readonly sha256?: string
 }
 
-/** What goes with one render: a pickup, its take's id, and optional new rental with agreed price. */
+/** What goes with one render: a pickup, its take's id, and optional new rental: its card, count and agreed price. */
 export interface Also {
+  readonly characterLook?: string
+  readonly videoSpan?: string
   readonly pickup?: Pickup
   readonly take?: string
   readonly on?: string
+  readonly gpus?: number
   readonly agreed?: Agreed
   /** What a chat is asked: its prompt field is only the composer. */
   readonly question?: string
@@ -59,6 +62,7 @@ export interface OverlayPatch {
 export interface OptimisticTake {
   readonly id: string
   readonly ackSeq: MutationSeq | null
+  readonly characterLook?: string
 }
 
 /** In-flight/draft write payload carried inside `writing` (and preserved across concurrent `creating`/`renaming`). */
@@ -188,7 +192,13 @@ export interface NodeUiState {
   readonly noGpu?: NoGpu
   readonly warnings?: string[]
   readonly viewed?: number
+  readonly characterLook?: string
+  readonly characterDraft?: boolean
+  readonly characterPreview?: string
+  readonly characterSheet?: "body" | "face"
   readonly seek?: { readonly at: number; readonly ask: number }
+  /** The expanded timeline is a local view of this node, never an authored edit. */
+  readonly timelineOpen?: boolean
   readonly preview?: { readonly url: string; readonly sha256?: string }
   readonly draftName?: string
   readonly aspect?: number

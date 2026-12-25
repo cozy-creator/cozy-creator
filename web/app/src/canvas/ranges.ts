@@ -59,11 +59,21 @@ export type MentionRole =
   | { kind: "edit" }
   | { kind: "slot"; raw: string; key: string }
 
-/** Normalizes a slot prefix or declared field name to lowercase snake_case (`first-frame` -> `first_frame`). */
-export const slotFieldKey = (name: string): string => name.replace(/-/g, "_").toLowerCase()
+/** Keep the two established frame spellings as aliases for the same declared slots. */
+export function slotFieldKey(name: string): string {
+  const key = name.replace(/-/g, "_").toLowerCase()
+  if (key === "firstframe") return "first_frame"
+  if (key === "lastframe") return "last_frame"
+  return key
+}
 
-/** Formats a declared slot field name as a kebab-case mention prefix (`first_frame` -> `first-frame`). */
-export const slotPrefixOf = (field: string): string => field.replace(/_/g, "-").toLowerCase()
+/** Preferred spelling for new mentions only. */
+export function slotPrefixOf(field: string): string {
+  const key = slotFieldKey(field)
+  if (key === "first_frame") return "FirstFrame"
+  if (key === "last_frame") return "LastFrame"
+  return key.replace(/_/g, "-")
+}
 
 /** Splits a leading role/slot prefix (`edit:` or `<slot-name>:`) from `mention`, keeping `<clip:48-120>` and `<orbit:90deg>` spans unambiguous. */
 export function splitRolePrefix(mention: string): { role: MentionRole; rest: string } {
@@ -90,8 +100,7 @@ export const stripRolePrefix = (mention: string): string => splitRolePrefix(ment
 
 /** Returns the leading role/slot prefix including `:` (`"edit:"`, `"first-frame:"`, or `""`). */
 export const rolePrefixOf = (mention: string): string => {
-  const { role } = splitRolePrefix(mention)
-  return role.kind === "edit" ? "edit:" : role.kind === "slot" ? `${role.raw}:` : ""
+  return mention.slice(0, mention.length - splitRolePrefix(mention).rest.length)
 }
 
 /** What a mention names without its range or angle, preserving any role/slot prefix (`edit:clip:0-24` -> `edit:clip`, `plate:clip:0-24` -> `plate:clip`). */
@@ -106,15 +115,60 @@ export function ranged(base: string, from: number, to: number, last: number): st
   return `${base}:${Math.max(0, from)}-${to >= last ? "" : to}`
 }
 
-/** A frame as timecode: minutes, seconds and the frame within that second. */
-export function timecode(frame: number, fps: number): string {
-  const seconds = Math.floor(frame / fps)
-  const within = Math.round(frame - seconds * fps)
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}.${String(within).padStart(2, "0")}`
+/** Source timing metadata used to resolve exact or duration-derived frame counts. */
+export interface VideoFrameSource {
+  readonly frames?: number | null
+  readonly fps?: number | null
+  readonly duration_ms?: number | null
 }
 
-/** How many frames a video of `ms` holds. */
-export const framesIn = (ms: number | null | undefined, fps: number) => Math.max(1, Math.round(((ms ?? 0) / 1000) * fps))
+/** Whole-frame rate used for non-drop frame/timecode labels (e.g. `30000/1001` -> `30`). */
+export const frameRate = (fps: number): number => Math.max(1, Math.round(Number.isFinite(fps) && fps > 0 ? fps : FPS))
+
+/** Decomposes a non-negative integer frame index into non-drop timecode components at `fps`. */
+export function frameParts(
+  frame: number,
+  fps: number,
+): { rate: number; totalSeconds: number; hours: number; minutes: number; seconds: number; frames: number } {
+  const rate = frameRate(fps)
+  const safe = Math.max(0, Math.floor(Number.isFinite(frame) ? frame : 0))
+  const totalSeconds = Math.floor(safe / rate)
+  const frames = safe % rate
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor(totalSeconds / 60) % 60
+  const seconds = totalSeconds % 60
+  return { rate, totalSeconds, hours, minutes, seconds, frames }
+}
+
+/** A frame as compact non-drop timecode: `m:ss.ff`. */
+export function timecode(frame: number, fps: number): string {
+  const { totalSeconds, seconds, frames } = frameParts(frame, fps)
+  return `${Math.floor(totalSeconds / 60)}:${String(seconds).padStart(2, "0")}.${String(frames).padStart(2, "0")}`
+}
+
+/**
+ * Resolves a video's integer frame count at `fps` (default `FPS`):
+ * - Prefers explicit positive `source.frames` when `source.fps` is absent or matches `fps`.
+ * - Converts explicitly via `(source.frames / source.fps) * fps` when a multi-clip timeline targets a different rate.
+ * - Otherwise applies one documented duration-to-frame rule: `Math.max(1, Math.round((duration_ms / 1000) * fps))`.
+ */
+export function framesIn(source: VideoFrameSource | number | null | undefined, fps = FPS): number {
+  const rate = Number.isFinite(fps) && fps > 0 ? fps : FPS
+  if (source == null) return 1
+  if (typeof source === "number") {
+    return Math.max(1, Math.round((Math.max(0, Number.isFinite(source) ? source : 0) / 1000) * rate))
+  }
+  const explicitFrames = typeof source.frames === "number" && Number.isFinite(source.frames) && source.frames > 0 ? source.frames : null
+  const sourceFps = typeof source.fps === "number" && Number.isFinite(source.fps) && source.fps > 0 ? source.fps : null
+  if (explicitFrames !== null) {
+    if (sourceFps === null || Math.abs(sourceFps - rate) <= 1e-4 * Math.max(1, rate)) {
+      return Math.max(1, Math.round(explicitFrames))
+    }
+    return Math.max(1, Math.round((explicitFrames / sourceFps) * rate))
+  }
+  const ms = typeof source.duration_ms === "number" && Number.isFinite(source.duration_ms) && source.duration_ms > 0 ? source.duration_ms : 0
+  return Math.max(1, Math.round((ms / 1000) * rate))
+}
 
 /** A take's segments as `[start, end)` frames, from its seams (where each after the first starts, se-130) and its length. */
 export function segmentsOf(seams: readonly number[], last: number): Array<[number, number]> {

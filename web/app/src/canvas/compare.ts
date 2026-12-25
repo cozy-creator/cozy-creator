@@ -1,25 +1,55 @@
 import type { Asset, MainFile } from "../api/calcifer"
+import { characterOf } from "./character/model"
 
 export interface Pin {
   id: string
   sha256: string
 }
 
+export const candidateKey = (pin: Pick<Pin, "id" | "sha256">): string => `${pin.id}:${pin.sha256}`
+
 export interface Candidate extends Pin {
   label: string
   file: MainFile
   approved: boolean
   elapsed?: number | null
+  sheet?: "body" | "face"
+  look?: string
 }
 
 /** Only project-owned, local, completed files. No live references or remote playback requests. */
 export function candidates(assets: Asset[]): Candidate[] {
-  return assets.flatMap((asset) => (asset.prefixes ?? []).flatMap((take) => {
-    const file = take.main
-    if (!take.id || !file?.path || !file.sha256 || file.absent || !["image", "video"].includes(file.field)) return []
-    return [{ id: take.id, sha256: file.sha256, label: `${asset.name}.${take.number}`, file,
-      approved: asset.approved === take.number, elapsed: take.execution_ms }]
-  }))
+  return assets.flatMap((asset) => {
+    const character = asset.fields?.character ? characterOf(asset.fields.character) : undefined
+    return (asset.prefixes ?? []).flatMap((take) => {
+      const file = take.main
+      if (!take.id || !file?.path || !file.sha256 || file.absent || !["image", "video"].includes(file.field)) return []
+      const look = character?.looks.find((l) => l.takes.some((t) => t.id === take.id))
+      const approved = character ? Boolean(look && look.approved === take.id) : asset.approved === take.number
+      const list: Candidate[] = [{
+        id: take.id,
+        sha256: file.sha256,
+        label: `${asset.name}.${take.number}`,
+        file,
+        approved,
+        elapsed: take.execution_ms,
+        ...(character ? { sheet: "body" as const, look: look?.id ?? take.character_look ?? undefined } : {}),
+      }]
+      if (character && take.face?.path && take.face.sha256 && !take.face.absent && take.face.sha256 !== file.sha256) {
+        list.push({
+          id: take.id,
+          sha256: take.face.sha256,
+          label: `${asset.name}.${take.number} · face`,
+          file: take.face,
+          approved,
+          elapsed: take.execution_ms,
+          sheet: "face",
+          look: look?.id ?? take.character_look ?? undefined,
+        })
+      }
+      return list
+    })
+  })
 }
 
 export interface Comparison {
@@ -34,9 +64,10 @@ export function readComparison(query: URLSearchParams): Comparison | null {
   const ids = query.getAll("compare")
   const hashes = query.getAll("sha256")
   const samples = query.getAll("at")
-  if (!ids.length || ids.length > 3 || new Set(ids).size !== ids.length || ids.length !== hashes.length || samples.length > 64) return null
+  if (!ids.length || ids.length > 3 || ids.length !== hashes.length || samples.length > 64) return null
   const pins = ids.map((id, i) => ({ id, sha256: hashes[i] }))
   if (pins.some((pin) => !pin.id || !pin.sha256)) return null
+  if (new Set(pins.map(candidateKey)).size !== pins.length) return null
   const cursor = query.get("cursor") ?? samples[0] ?? "0"
   if ([cursor, ...samples].some((s) => !s.trim() || !Number.isFinite(Number(s)) || Number(s) < 0)) return null
   return { pins, times: samples.map(Number), at: Number(cursor) }

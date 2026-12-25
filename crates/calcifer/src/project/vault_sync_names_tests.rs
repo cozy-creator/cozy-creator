@@ -44,7 +44,7 @@ fn rename(dir: &FsPath, from: &str, to: &str) {
 }
 
 /// The project in `dir`, which its own reader opens.
-fn opened(dir: &FsPath) -> db::Stored {
+pub(super) fn opened(dir: &FsPath) -> db::Stored {
     read_boxes(dir);
     let at = dir.join(db::DB);
     db::load(&db::open(&at).unwrap(), &at).unwrap()
@@ -72,7 +72,7 @@ async fn at_once(f: &Fixture, dirs: &[&PathBuf], step: Step) {
 }
 
 /// Synced until every copy has it all: they hold one document, and nothing more is sent.
-async fn settled(f: &Fixture, dirs: &[&PathBuf]) {
+pub(super) async fn settled(f: &Fixture, dirs: &[&PathBuf]) {
     for _ in 0..3 {
         for dir in dirs {
             f.sync(dir).await;
@@ -99,7 +99,7 @@ fn open(f: &Fixture, dir: &FsPath) -> (Arc<crate::api::Api>, Arc<Project>, PathB
     (api, project, dir)
 }
 
-fn open_with(api: &Arc<crate::api::Api>, dir: &FsPath) -> (Arc<Project>, PathBuf) {
+pub(super) fn open_with(api: &Arc<crate::api::Api>, dir: &FsPath) -> (Arc<Project>, PathBuf) {
     // The fixture's public code isn't one a project opens with: opening makes a real one.
     db::open(&dir.join(db::DB)).unwrap().execute("DELETE FROM meta WHERE key = 'code'", []).unwrap();
     let dir = platform::durable::canonical(dir).unwrap();
@@ -108,7 +108,7 @@ fn open_with(api: &Arc<crate::api::Api>, dir: &FsPath) -> (Arc<Project>, PathBuf
 
 impl Fixture {
     /// `sync`, of a project Cozy has open.
-    async fn sync_open(&self, dir: &FsPath, project: &Arc<Project>) -> Result<api::calcifer::project::VaultSyncResult, api::error::Error> {
+    pub(super) async fn sync_open(&self, dir: &FsPath, project: &Arc<Project>) -> Result<api::calcifer::project::VaultSyncResult, api::error::Error> {
         let keybag = self.created.keybag.to_bytes().unwrap();
         super::super::super::sync_project_dir_with_gate(super::super::super::Project::Plain(&keybag, Some(project)), dir, self.keys(), "nas", &self.client).await
     }
@@ -453,11 +453,17 @@ async fn a_queued_take_goes_on_with_its_own_box() {
     let key = id_of('c', 1);
     queue(&project, &key);
     let work = Work { name: "hero".into(), target: Target::default(), waits: None };
-    project.folder.update_walk(|walk| drop(walk.walk.works.insert(key.clone(), work))).unwrap();
+    project.folder.update_walk(|walk| {
+        walk.walk.works.insert(key.clone(), work);
+        // What couldn't be read of it is kept as the merge saves it.
+        walk.unread = vec![json!("unread")];
+    }).unwrap();
     f.sync(&f.a).await;
     f.sync_open(&b, &project).await.unwrap();
 
-    let walk = project.folder.walk_now().unwrap().walk;
+    let walk = project.folder.walk_now().unwrap();
+    assert_eq!(walk.unread, [json!("unread")]);
+    let walk = walk.walk;
     assert_eq!(walk.works[&key].name, "hero_2");
     let asked = &walk.asks[0];
     assert_eq!((asked.takes[0].asset.as_str(), asked.takes[0].pickup.as_ref().unwrap().take.as_str()), ("hero_2", "<hero_2.1>"));

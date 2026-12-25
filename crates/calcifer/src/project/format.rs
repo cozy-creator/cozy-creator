@@ -2,6 +2,8 @@
 //! and words for whatever mentions it. The platform reads `tool`, `approved`, `description`, `models`, `lora` and `<name>` in any text, and
 //! knows no field's meaning, but for the reserved package `cozy`, which it runs itself. Every other key is a field: the binder gives it to
 //! the tool by its type, and it counts in the key. What one box gets wrong is said, and that box does the best it can.
+mod character;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
@@ -23,7 +25,7 @@ use super::{
 /// The name that cancels every asset's work.
 pub(crate) const ALL: &str = "all";
 /// What the platform reads of an asset. Any other key is an input.
-const PLATFORM: [&str; 12] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
+const PLATFORM: [&str; 13] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
 /// What goes on a function's first call, beside its input.
 const MADE: [&str; 2] = ["models", "lora"];
 pub(super) const KINDS: [&str; 3] = ["image", "video", "audio"];
@@ -33,6 +35,8 @@ pub(super) const TEXT: &str = "text";
 pub(super) const NODE_KIND: &str = "node_kind";
 /// Semantic asset category (`character`, `prop`, `environment`); project metadata, never a tool input.
 pub(super) const ASSET_TYPE: &str = "asset_type";
+/// An editable plan on a video, independent of the model used to make a take.
+pub(super) const VIDEO_TIMELINE: &str = "video_timeline";
 /// A cutout an earlier Cozy cached on a version (automatic BiRefNet, removed by xs-261): no input, sent only when a mention names it.
 pub(super) const CLEANED: &str = "cleaned";
 /// The exact current media version, independently of whether two versions contain identical bytes.
@@ -295,7 +299,12 @@ pub(super) fn rewriter_choice(value: Option<&Value>) -> Result<Option<String>, E
                 "auto" | "default" => Ok(None),
                 "off" | "raw" | "none" => Ok(Some("off".to_owned())),
                 "native" | "official" => Ok(Some(lower)),
-                "qwen4" | "qwen-4" => Ok(Some("qwen4".to_owned())),
+                "qwen4" | "qwen-4" | "_/prompt-enhancer/enhance" | "prompt-enhancer/enhance" => {
+                    Ok(Some("qwen4".to_owned()))
+                }
+                _ if matches!(EnhancerMode::parse_lenient(trimmed), Some(EnhancerMode::Custom(_))) => {
+                    Ok(Some(trimmed.to_owned()))
+                }
                 _ => Err(refused(&json!(raw))),
             }
         }
@@ -449,6 +458,7 @@ pub(crate) struct Asset {
     pub node_kind: Option<String>,
     /// Semantic asset category (`character`, `prop`, `environment`), when tagged.
     pub asset_type: Option<String>,
+    pub video_timeline: Option<Value>,
     /// The exact version selected by navigation; `pin` retains compatibility with existing file pins.
     pub selected_version: Option<u32>,
     /// Stable take identity paired with `selected_version` so pins survive offline renumbering cleanly.
@@ -672,7 +682,11 @@ impl Doc {
             }
         }
         for i in 0..doc.assets.len() {
-            if doc.assets[i].hollow && doc.assets[i].pin.is_none() && doc.assets[i].description.is_empty() && doc.assets[i].text.is_none() && lock.asset(&doc.assets[i].name).is_none_or(|held| !held.has_succeeded()) {
+            let asset = &doc.assets[i];
+            if asset.tool.is_none() && asset.kind == "image" && asset.character().is_some() {
+                continue;
+            }
+            if asset.hollow && asset.pin.is_none() && asset.description.is_empty() && asset.text.is_none() && lock.asset(&asset.name).is_none_or(|held| !held.has_succeeded()) {
                 let (name, said) = (doc.assets[i].name.clone(), doc.nothing_to_make(i));
                 doc.warn(&name, said);
             }
@@ -759,7 +773,7 @@ impl Doc {
         let starred = body.get(STARRED).and_then(Value::as_bool).unwrap_or(false);
         let enhanced = enhanced_map(body.get(ENHANCED)).expect("enhanced was validated");
         let rewriter = rewriter_choice(body.get(REWRITER)).ok().flatten();
-        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, rewriter, shown_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
+        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, video_timeline: body.get(VIDEO_TIMELINE).cloned(), selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, rewriter, shown_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
     }
 
     /// Each mention of a text asset in what a tool is given replaced by its words, and theirs in turn. Only here: what's read, what's sent and
@@ -903,7 +917,11 @@ impl Doc {
         let override_neg = asset.shown_enhanced_effective().is_some_and(|ep| ep.negative_non_empty().is_some());
         asset.inputs.iter()
             .filter(|(field, _)| !(override_neg && field.as_str() == NEGATIVE_PROMPT_FIELD))
-            .flat_map(|(_, value)| mentions_in(value))
+            .flat_map(|(field, value)| match field.as_str() {
+                // Editorial notes and captions cannot create render dependencies.
+                "character" if asset.character().is_some() => mentions_in(&value["raws"]),
+                _ => mentions_in(value),
+            })
             .collect()
     }
 
@@ -950,7 +968,8 @@ impl Doc {
                     Some((j, None)) => {
                         if j != i && !upstream[i].contains(&j) {
                             upstream[i].push(j);
-                            reads[i].push(Reading { asset: j, number: None, said: self.assets[j].name.clone() });
+                            let said = if self.assets[j].character().is_some() { mention } else { self.assets[j].name.clone() };
+                            reads[i].push(Reading { asset: j, number: None, said });
                         }
                     }
                 }
@@ -1090,6 +1109,7 @@ impl Doc {
         flat.extend(asset.made.iter().map(|(field, value)| (field.clone(), value.clone())));
         flat.extend(asset.text.iter().map(|text| (TEXT.to_owned(), json!(text))));
         if let Some(kind) = &asset.node_kind { flat.insert(NODE_KIND.to_owned(), json!(kind)); }
+        if let Some(timeline) = &asset.video_timeline { flat.insert(VIDEO_TIMELINE.to_owned(), timeline.clone()); }
         if let Some(asset_type) = &asset.asset_type { flat.insert(ASSET_TYPE.to_owned(), json!(asset_type)); }
         if !asset.description.is_empty() {
             flat.insert("description".to_owned(), json!(asset.description));
@@ -1117,7 +1137,10 @@ impl Doc {
             if override_neg && field == NEGATIVE_PROMPT_FIELD {
                 continue;
             }
-            said_in(value, field.clone(), &mut said);
+            match field.as_str() {
+                "character" if asset.character().is_some() => said_in(&value["raws"], "character.raws".into(), &mut said),
+                _ => said_in(value, field.clone(), &mut said),
+            }
         }
         // Show where Enhanced actually inlined a text box. Native labels and media-like
         // words from the rewriter are never places where an attachment was authored.
@@ -1143,13 +1166,13 @@ impl Doc {
         };
         let tool = self.tool(i).is_some();
         let sent = |read: &Reading| {
-            let held = now.iter().find(|held| held.asset == read.asset && held.number == read.number)?;
-            let files: Vec<_> = held.files.iter().filter(|(role, _)| role.as_str() != CLEANED).map(|(_, sha)| sha).collect();
-            let sends = if tool || read.asset == i { json!({"files": files}) } else { json!({"description": self.assets[read.asset].description, "files": files}) };
+            let held = now.iter().find(|held| held.asset == read.asset && held.number == read.number
+                && (self.assets[read.asset].character().is_none() || held.name == read.said))?;
+            let sends = self.read_signature(i, held, tool);
             Some(digest(&sends)[..READ_PART].to_owned())
         };
         let read = |read: &Reading| {
-            let key = if read.number.is_some() { norm(&read.said) } else { name_key(&self.assets[read.asset].name) };
+            let key = if read.number.is_some() || self.assets[read.asset].character().is_some() { norm(&read.said) } else { name_key(&self.assets[read.asset].name) };
             Read { name: self.assets[read.asset].name.clone(), version: read.number, at: at(&key), key: sent(read) }
         };
         let words = asset.inlined.iter().map(|&j| {
@@ -1390,6 +1413,12 @@ impl Doc {
         let inputs = reads.as_ref().map(|reads| self.key(i, reads, enhanced));
         let reads = reads.unwrap_or_default();
         let stand = |state, files| Standing { state, files, inputs: inputs.clone(), reads: reads.clone(), basis: basis.clone(), enhanced };
+        if asset.character().is_some() {
+            return match asset.select_look(None) {
+                Ok(view) => stand(State::Pinned { version: None }, Some(view.files())),
+                Err(_) => stand(State::Missing, None),
+            };
+        }
         let held = self.held(i, lock);
         let versions = held.map(|held| held.versions.as_slice()).unwrap_or_default();
         if let Some(sha256) = &asset.pin {
@@ -1417,6 +1446,14 @@ impl Doc {
         let mut reads = vec![];
         for read in &self.assets[i].reads {
             let j = read.asset;
+            if self.assets[j].character().is_some() {
+                // Report invalid selections in the binder rather than waiting
+                // for a tool-less node to render its missing take.
+                let files = self.assets[j].select_look(graph::mention(&read.said))
+                    .map(|view| view.files()).unwrap_or_default();
+                reads.push(ReadNow { name: read.said.clone(), asset: j, files, number: read.number });
+                continue;
+            }
             // A deleted/missing fixed version is skipped here; the binder warns and continues without it
             // (Owner decision 2026-12-18).
             if let Some(number) = read.number {
@@ -1490,7 +1527,10 @@ impl Doc {
         // A tool's key holds what it reads of its inputs.
         let tool = self.tool(i).is_some();
         let active_enh = (!tool).then_some(active_enh).flatten();
-        let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some());
+        // A rewrite that splits a Character falls back to Original. Its words
+        // must still distinguish such requests in the render cache.
+        let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some())
+            && !asset.reads.iter().any(|r| self.assets[r.asset].character().is_some());
         let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
         let mut inputs: Value = Value::Object(
             (asset.written.as_ref().unwrap_or(&asset.inputs).iter())
@@ -1576,6 +1616,15 @@ impl Doc {
         each_text(value, &mut walk);
     }
 
+    fn read_signature(&self, i: usize, read: &ReadNow, tool: bool) -> Value {
+        let of = &self.assets[read.asset];
+        if of.character().is_some() {
+            return of.select_look(graph::mention(&read.name)).map_or(Value::Null, |view| view.signature(of));
+        }
+        let files: Vec<_> = read.files.iter().filter(|(role, _)| role.as_str() != CLEANED).map(|(_, sha)| sha).collect();
+        if tool || read.asset == i { json!({"files": files}) } else { json!({"description": of.description, "files": files}) }
+    }
+
     /// What each box asset `i` mentions sends, in `order`, by name: a text box its words, numbered on, and a box its files and description,
     /// of each version read. Calcifer's own tools read files alone.
     fn parts(&self, i: usize, reads: &[ReadNow], order: &mut Vec<Result<usize, String>>) -> Vec<(String, String)> {
@@ -1600,8 +1649,7 @@ impl Doc {
                 }
                 None => {
                     let mut read: Vec<(Option<u32>, Value)> = reads.iter().filter(|read| read.asset == j).map(|read| {
-                        let files: Vec<_> = read.files.iter().filter(|(role, _)| role.as_str() != CLEANED).map(|(_, sha)| sha).collect();
-                        (read.number, if tool || j == i { json!({"files": files}) } else { json!({"description": of.description, "files": files}) })
+                        (read.number, self.read_signature(i, read, tool))
                     }).collect();
                     read.sort_by_key(|(number, _)| *number);
                     json!(read)
@@ -1835,7 +1883,7 @@ pub(super) fn canonical(value: &Value) -> Value {
     }
 }
 
-fn digest(value: &Value) -> String {
+pub(super) fn digest(value: &Value) -> String {
     hex::encode(Sha256::digest(canonical(value).to_string().as_bytes()))
 }
 

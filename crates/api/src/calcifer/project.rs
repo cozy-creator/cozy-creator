@@ -264,6 +264,9 @@ pub struct TakeNow {
     /// A chat's: the id of the answer it goes on from. None: it opens a conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// A Character's: the destination Look id (`"default"` or a named Look's id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_look: Option<String>,
 }
 
 /// A chat's question: its words as its box said them, and the files it mentions, by hash, in order.
@@ -393,6 +396,8 @@ pub enum WorkSay {
         asked: WorkAsks,
         #[serde(default)]
         on: Vec<On>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gpus: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agreed: Option<crate::calcifer::Agreed>,
     },
@@ -539,17 +544,20 @@ pub struct Warning {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub message: String,
+    /// What dismisses it (`DELETE /v1/projects/{id}/warnings/{warning}`), of one that stays until its person has seen it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 impl Warning {
     /// A warning about the asset or entity `name`.
     pub fn of(name: &str, message: String) -> Self {
-        Self { name: Some(name.to_owned()), message }
+        Self { name: Some(name.to_owned()), message, id: None }
     }
 
     /// A warning about the project as a whole.
     pub fn of_project(message: String) -> Self {
-        Self { name: None, message }
+        Self { name: None, message, id: None }
     }
 }
 
@@ -811,6 +819,12 @@ pub struct VersionPrefix {
     /// Its main file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main: Option<MainFile>,
+    /// A Character's: the Look id this version belongs to (`"default"` or a named Look's id), for both succeeded and failed takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_look: Option<String>,
+    /// A Character's: the face sheet for this version (including when inherited from an earlier Look/version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<MainFile>,
     /// The shape its render asked for, `16:9`, whatever size its model made: what its box says of it. None: Auto, or no render's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
@@ -1355,6 +1369,12 @@ pub struct Runs {
     /// What one chat box is asked, in place of the words its prompt field holds: the field is only its composer, and isn't written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
+    /// Prepare one Character Look in the project walker using this stable Look id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_look: Option<String>,
+    /// Render the selected edit by stable span ID, keeping the source outside the interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_span: Option<String>,
     /// What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returned: Vec<Returned>,
@@ -1365,7 +1385,10 @@ pub struct Runs {
     /// from here to its version. Only for one box named; asked again with an id it already has, it's the same take. None: Calcifer's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub takes: Vec<String>,
-    /// With `on` `new[:sku]`, the price its asker agreed to (`POST /v1/projects/{id}/render-quotes`): one rental for all it sends.
+    /// With `on` `new:<sku>`, how many GPUs that rental has; none: one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpus: Option<u32>,
+    /// With `on` `new:<sku>`, the price its asker agreed to (`POST /v1/projects/{id}/render-quotes`): one rental for all it sends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agreed: Option<crate::calcifer::Agreed>,
     /// This render's prompt enhancer (`"auto"`, `"native"`, `"qwen4"` or `"off"`; Owner decision 2026-12-18).
@@ -1392,15 +1415,11 @@ pub struct FitAsk {
     pub names: Vec<String>,
 }
 
-/// How this computer would do what a render asks: each tool it would do poorly, and the GPU to rent instead. Empty: well enough, or
-/// nothing says otherwise.
+/// How this computer would do what a render asks: each tool it would do poorly. Empty: well enough, or nothing says otherwise.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Fit {
     pub tools: Vec<ToolFit>,
-    /// What the Hub places them all on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rent: Option<RentFor>,
     /// Each box named, where a render of it would go now and how long it runs there (cl-1004).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub estimates: Vec<BoxEstimate>,
@@ -1434,13 +1453,13 @@ pub struct BoxEstimate {
     /// there.
     pub run_ms: Option<u64>,
     pub basis: crate::machine::Basis,
-    /// The tool's recommended GPU (the Hub's pick for its release), when a rented one runs it more than 3× faster and a minute sooner,
-    /// or it would run here on a CPU.
+    /// What its release's benchmarks measured on a card for rent, where that is more than 3× faster and a minute sooner, or it would run
+    /// here on a CPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub faster: Option<Faster>,
 }
 
-/// A rented GPU that runs a box far faster than where it would go.
+/// A rented GPU that runs a box far faster than where it would go: said to a person, who picks the card they rent (cl-1548).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Faster {
@@ -1448,7 +1467,6 @@ pub struct Faster {
     pub run_ms: u64,
     /// Both times, in a line: `On this computer's RTX 4070 this takes about 38 min; on a rented RTX 5090, about 6 min.`
     pub line: String,
-    pub rent: RentFor,
 }
 
 /// One tool this computer would run poorly.
@@ -1464,20 +1482,6 @@ pub struct ToolFit {
     /// Its weights' bytes, as its machine would load them; 0: unknown.
     #[serde(default)]
     pub bytes: u64,
-}
-
-/// A GPU to rent for it, as `POST /v1/machines` `{kind: rent}` names one.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct RentFor {
-    pub sku: String,
-    pub gpus: u32,
-    /// The card, in a person's words: `RTX 4090`.
-    pub card: String,
-    pub vram_gb: i64,
-    pub usd_micros_per_hour: i64,
-    /// What renting it does for these, in a line.
-    pub line: String,
 }
 
 /// `POST /v1/projects/{id}/approve`: `name` approved at `version`: a short run of digits is its version (1 first),

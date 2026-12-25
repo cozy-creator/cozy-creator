@@ -4,7 +4,7 @@
 //! - [`default_model_catalog`]: projected directly from active servable built-in packages in
 //!   `api::builtins` (`b.servable().is_ok()`), keeping `cozy-eval` in lockstep with workspace
 //!   model crates (`minimax-h3`, `orbit`, `minimax-h3-image`, `p-h3-image`, `qwen-image-2`,
-//!   `flux.3-klein`, `birefnet`, `upscale-models`/`upscale-dat2`, `qwen3`, `qwen3.5`, `qwen4`).
+//!   `flux.3-klein`, `birefnet`, `qwen3`, `qwen3.5`, `qwen4`).
 //! - [`resolve_hub_dataset`]: pulls, verifies, and materializes TensorHub benchmark datasets
 //!   (`--dataset <org/name[@rev]>`) into the local dataset CAS.
 
@@ -122,7 +122,7 @@ pub enum PromptStyle {
     /// Standard top-level string/prompt field named by `ModelSpec::prompt_field` (`"prompt"`).
     #[default]
     Field,
-    /// Model accepts no text prompt field (e.g. `birefnet/remove_background`, `upscale-models/upscale_image`).
+    /// Model accepts no text prompt field (e.g. `birefnet/remove_background`).
     None,
 }
 
@@ -137,7 +137,7 @@ pub enum ReferenceStyle {
     Pictures,
     /// Video I2V `first_frame: "<path>"` (and inline `references` when `<ref1>` is referenced in a `Prompt` field).
     FirstFrame,
-    /// Single-image input `image: "<path>"` with no denoise/prompt (e.g. `birefnet`, `upscale-models`).
+    /// Single-image input `image: "<path>"` with no denoise/prompt (e.g. `birefnet`).
     ImageInput,
     /// Multi-image list `images: ["<path>", ...]` (e.g. VLM/LLM `qwen3/ask`, `qwen3.5/ask`, `qwen4/ask`).
     ImagesList,
@@ -1335,7 +1335,7 @@ pub fn resolve_hub_dataset(
 }
 
 /// Normalize a model name or built-in package alias (e.g. `"flux-3-klein"` -> `"flux.3-klein"`,
-/// `"flux-3-klein-base"` -> `"flux.3-klein-base"`, `"upscale-dat2"` -> `"upscale-models"`,
+/// `"flux-3-klein-base"` -> `"flux.3-klein-base"`,
 /// `"qwen-4"` -> `"qwen4"`) using `api::builtins::find`.
 pub fn canonical_model_name(raw: &str) -> String {
     let norm = raw.trim().to_ascii_lowercase();
@@ -1392,19 +1392,21 @@ fn select_builtin_entrypoints<'a>(
     Some((primary, None))
 }
 
-/// Canonical catalog of all active servable Cozy models, projected directly from
+/// Canonical catalog of all active servable Cozy models with weight slots, projected directly from
 /// `api::builtins::all()` (`b.servable().is_ok()`).
 ///
 /// Includes every active workspace Strassen and native LLM package (`minimax-h3`, `orbit`,
 /// `minimax-h3-image`, `p-h3-image`, `qwen-image-2`, `flux.3-klein`, `birefnet`,
-/// `upscale-models`/`upscale-dat2`, `qwen3`, `qwen3.5`, `qwen4`) plus non-primary entrypoint
+/// `qwen3`, `qwen3.5`, `qwen4`) plus non-primary entrypoint
 /// variants (`qwen-image-2-turbo`, `flux.3-klein-base`).
 pub fn default_model_catalog() -> Vec<ModelSpec> {
     let mut primary_specs = Vec::new();
     let mut variant_specs = Vec::new();
 
     for builtin in api::builtins::all() {
-        if builtin.servable().is_err() {
+        // The suite measures individual models. An orchestration package delegates
+        // to its children and may return several artifacts with different roles.
+        if builtin.servable().is_err() || builtin.spec.slots.is_empty() {
             continue;
         }
         let iface = builtin.interface();
@@ -1470,11 +1472,11 @@ pub fn primary_text_model_names() -> Vec<String> {
 
 /// Resolve a comma-separated model selector (`"all"`, `"all-image"`, `"all-video"`, `"all-text"`,
 /// `"all-utility"`, `"all-variants"`, or `"m1,m2,..."` including `api::builtins` aliases such as
-/// `flux-3-klein`, `upscale-dat2`, `qwen-4`) against a model catalog.
+/// `flux-3-klein`, `relay-vsr`, `seedvr2-7b`, `qwen-4`) against a model catalog.
 ///
-/// Generative bulk selectors (`"all"`, `"all-image"`) exclude promptless image utility tools
-/// (`PromptStyle::None`, e.g. `birefnet`, `upscale-models`); select those explicitly by name/alias
-/// or via `"all-utility"`.
+/// Generative bulk selectors (`"all"`, `"all-image"`, `"all-video"`) exclude promptless utility
+/// tools (`PromptStyle::None`, e.g. `birefnet`, `relayvsr`, `seedvr2`); select
+/// those explicitly by name/alias or via `"all-utility"`.
 pub fn resolve_models(selector: &str, catalog: &[ModelSpec]) -> Result<Vec<ModelSpec>> {
     let trimmed = selector.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
@@ -1496,7 +1498,9 @@ pub fn resolve_models(selector: &str, catalog: &[ModelSpec]) -> Result<Vec<Model
     if trimmed.eq_ignore_ascii_case("all-video") || trimmed.eq_ignore_ascii_case("videos") {
         return Ok(catalog
             .iter()
-            .filter(|m| m.primary && m.modality == ModelModality::Video)
+            .filter(|m| {
+                m.primary && m.modality == ModelModality::Video && m.prompt_style != PromptStyle::None
+            })
             .cloned()
             .collect());
     }

@@ -7,7 +7,8 @@
 //! zero static JSON copies.
 
 use std::collections::BTreeMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use cozy_model_catalog::CATALOG;
 use cozy_plugin_spec::{LlmUnavailable, ModelSpec, RuntimeKind};
@@ -49,14 +50,16 @@ impl BuiltinRuntime {
 /// Re-add each model here as its `#[entrypoint]` port lands.
 pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/birefnet",
+    "_/character",
     "_/flux.3-klein",
     "_/qwen-image-2",
     "_/minimax-h3",
     "_/orbit",
     "_/minimax-h3-image",
     "_/p-h3-image",
+    "_/prompt-enhancer",
     "_/relayvsr",
-    "_/upscale-models",
+    "_/seedvr2",
 ];
 
 /// Canonical native LLM package IDs served by `strassen-llm` / `qwen-lm`.
@@ -73,6 +76,8 @@ pub enum BuiltinUnavailable {
     Llm(LlmUnavailable),
     /// Built-in Strassen model not yet migrated onto the `#[entrypoint]` runtime (`cr-446` / `#5423`).
     Unmigrated { package: &'static str },
+    /// A model that left the catalog ([`removed`]).
+    Removed(&'static Removed),
 }
 
 impl BuiltinUnavailable {
@@ -83,7 +88,7 @@ impl BuiltinUnavailable {
     pub const fn code(self) -> &'static str {
         match self {
             Self::Llm(_) => LlmUnavailable::CODE,
-            Self::Unmigrated { .. } => Self::UNMIGRATED_CODE,
+            Self::Unmigrated { .. } | Self::Removed(_) => Self::UNMIGRATED_CODE,
         }
     }
 }
@@ -96,18 +101,56 @@ impl std::fmt::Display for BuiltinUnavailable {
                 f,
                 "built-in package `{package}` is not yet enabled in this build (pending migration to the native #[entrypoint] runtime)"
             ),
+            Self::Removed(model) => {
+                write!(f, "{} isn't in this version of Cozy", model.title)?;
+                model.instead.map_or(Ok(()), |tool| write!(f, "; use {tool} instead"))
+            }
         }
     }
 }
 
 impl std::error::Error for BuiltinUnavailable {}
 
+/// A model that left the catalog.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Removed {
+    pub package: &'static str,
+    aliases: &'static [&'static str],
+    pub title: &'static str,
+    /// The built-in `package/function` to use in its place.
+    pub instead: Option<&'static str>,
+}
+
+const fn gone(package: &'static str, aliases: &'static [&'static str], title: &'static str, instead: Option<&'static str>) -> Removed {
+    Removed { package, aliases, title, instead }
+}
+
+/// Models that left the catalog, by the names saved boxes and takes still have for them.
+const REMOVED: &[Removed] = &[
+    gone("_/anima", &[], "Anima", None),
+    gone("_/face-identity", &["_/face-detailer", "_/face-swap", "_/refine-faces", "_/swap-face"], "Face Identity", None),
+    gone("_/fibo-2", &[], "Fibo 2.0", None),
+    gone("_/flux-2", &["_/flux2", "_/flux-2-klein", "_/flux.2-klein"], "FLUX.2 Klein", Some("flux.3-klein/image")),
+    gone("_/hidream-o1", &["_/hidream_o1"], "HiDream-O1", None),
+    gone("_/hunyuan-image-3", &["_/hunyuan-image3"], "HunyuanImage 3.0", None),
+    gone("_/hy-nomas", &["_/hynomas"], "Hy-Nomas", None),
+    gone("_/ideogram-4-6", &["_/ideogram-4.6", "_/ideogram46"], "Ideogram 4.6", None),
+    gone("_/kandinsky-6", &["_/kandinsky6", "_/kandinsky-6.0"], "Kandinsky 6.0", None),
+    gone("_/krea-2", &["_/krea2"], "Krea 2", None),
+    gone("_/ltx-2.5", &["_/ltx-2-5", "_/ltx25"], "LTX-2.5", None),
+    gone("_/moss-image", &[], "MOSS-Image", None),
+    gone("_/qwen3.6", &[], "Qwen3.6", None),
+    gone("_/rmbg-3", &["_/rmbg3", "_/rmbg-3.0", "_/fibo-edit-rmbg"], "RMBG 3.0", None),
+    gone("_/sdxl", &["_/stable-diffusion-xl"], "SDXL", None),
+    gone("_/upscale-models", &["_/upscale-dat2"], "DAT2", Some("seedvr2/upscale_image")),
+];
+
 /// One built-in package shipped natively with Cozy, projected from a [`ModelSpec`].
 #[derive(Clone, Copy, Debug)]
 pub struct BuiltinPackage {
     /// Canonical Hub package name (`_/flux-2`).
     pub package: &'static str,
-    /// Additional accepted package names / legacy spellings (`_/flux-3-klein`, `_/upscale-dat2`).
+    /// Additional accepted package names / legacy spellings (`_/flux-3-klein`).
     pub aliases: &'static [&'static str],
     /// Canonical release version of the `cozy.package/1` manifest.
     pub release: &'static str,
@@ -177,6 +220,11 @@ const fn project_spec(spec: &'static ModelSpec) -> BuiltinPackage {
 }
 
 impl BuiltinPackage {
+    /// The family of its checkpoints as the Hub and their headers spell it (`flux-3-klein`).
+    pub fn checkpoint_family(&self) -> Option<&'static str> {
+        self.model_family.map(cozy_model_catalog::shared::canonical_tensorfs_family)
+    }
+
     /// Whether this build can run this specific built-in package natively.
     ///
     /// Matches the exact packages compiled and registered in `cozy-runtime`'s
@@ -227,6 +275,17 @@ impl BuiltinPackage {
         let mut doc = self.spec.to_package_manifest_json();
         stamp_interface_schema_hashes(&mut doc);
         doc
+    }
+
+    /// Return this built-in package's pre-cached normalized descriptor (`cl-1495`), performing
+    /// zero per-call JSON projection or serialization after first initialization per
+    /// [`schema_hash_epoch`].
+    pub fn cached_descriptor(&self) -> Arc<CachedBuiltinDescriptor> {
+        let all = cached_descriptors();
+        all.iter()
+            .find(|d| d.package == self.package)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(build_cached_descriptor(self)))
     }
 
     /// Look up the verified runtime `OperationDescriptor::schema_hash` (16 lowercase hex chars)
@@ -305,19 +364,92 @@ fn canonical_schema_package(raw: &str) -> String {
 type SchemaHashes = BTreeMap<(String, String), String>;
 
 static BUILT_IN: OnceLock<fn() -> Vec<(String, String, String)>> = OnceLock::new();
+static RUNTIME_SCHEMA_HASHES: OnceLock<RwLock<SchemaHashes>> = OnceLock::new();
 
 /// Where the hashes of the runtime built into this program come from: read at the first look-up, since building its registry takes
 /// tens of milliseconds and most commands look none up.
 pub fn schema_hashes_from(built_in: fn() -> Vec<(String, String, String)>) {
-    let _ = BUILT_IN.set(built_in);
+    if BUILT_IN.set(built_in).is_ok() {
+        if let Some(lock) = RUNTIME_SCHEMA_HASHES.get() {
+            let mut map = lock.write().unwrap_or_else(|e| e.into_inner());
+            let (_, changed) = insert_schema_hashes(&mut map, built_in());
+            drop(map);
+            if changed {
+                SCHEMA_HASH_EPOCH.fetch_add(1, Ordering::AcqRel);
+            }
+        } else {
+            // Bump epoch so any early `cached_descriptors()` snapshot taken before registration
+            // refreshes on next read (triggering lazy `BUILT_IN` initialization).
+            SCHEMA_HASH_EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Pre-cached normalized descriptor for a built-in package (`cl-1495`).
+///
+/// Built once per [`schema_hash_epoch`] so child dispatch and Wasm invocable discovery incur
+/// zero per-call `to_package_manifest_json()` / `serde_json::to_vec` / `serde_json::from_slice`
+/// overhead.
+#[derive(Debug)]
+pub struct CachedBuiltinDescriptor {
+    pub package: &'static str,
+    pub application: &'static str,
+    pub interface: Arc<Value>,
+    pub interface_bytes: Arc<[u8]>,
+}
+
+fn build_cached_descriptor(builtin: &BuiltinPackage) -> CachedBuiltinDescriptor {
+    let value = builtin.interface_value();
+    let bytes = serde_json::to_vec(&value).unwrap_or_default();
+    CachedBuiltinDescriptor {
+        package: builtin.package,
+        application: builtin.application,
+        interface: Arc::new(value),
+        interface_bytes: Arc::from(bytes),
+    }
+}
+
+static SCHEMA_HASH_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic epoch bumped whenever [`register_schema_hashes`] changes any built-in schema hash.
+pub fn schema_hash_epoch() -> u64 {
+    SCHEMA_HASH_EPOCH.load(Ordering::Acquire)
+}
+
+/// Pre-cached descriptors for every built-in package (`cl-1495`), refreshed automatically if
+/// [`register_schema_hashes`] updates any schema hash.
+pub fn cached_descriptors() -> Arc<Vec<Arc<CachedBuiltinDescriptor>>> {
+    static CACHE: OnceLock<RwLock<(u64, Arc<Vec<Arc<CachedBuiltinDescriptor>>>)>> = OnceLock::new();
+    let epoch = schema_hash_epoch();
+    let lock = CACHE.get_or_init(|| {
+        let built: Vec<_> = BUILTINS
+            .iter()
+            .map(|b| Arc::new(build_cached_descriptor(b)))
+            .collect();
+        RwLock::new((epoch, Arc::new(built)))
+    });
+    if let Ok(guard) = lock.read()
+        && guard.0 == epoch
+    {
+        return Arc::clone(&guard.1);
+    }
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    let fresh_epoch = schema_hash_epoch();
+    if guard.0 != fresh_epoch {
+        let built: Vec<_> = BUILTINS
+            .iter()
+            .map(|b| Arc::new(build_cached_descriptor(b)))
+            .collect();
+        *guard = (fresh_epoch, Arc::new(built));
+    }
+    Arc::clone(&guard.1)
 }
 
 fn runtime_schema_hashes() -> &'static RwLock<SchemaHashes> {
-    static HASHES: OnceLock<RwLock<SchemaHashes>> = OnceLock::new();
-    HASHES.get_or_init(|| {
+    RUNTIME_SCHEMA_HASHES.get_or_init(|| {
         let mut hashes = SchemaHashes::new();
         if let Some(built_in) = BUILT_IN.get() {
-            insert_schema_hashes(&mut hashes, built_in());
+            let _ = insert_schema_hashes(&mut hashes, built_in());
         }
         RwLock::new(hashes)
     })
@@ -330,11 +462,24 @@ pub fn register_schema_hashes<I>(entries: I) -> usize
 where
     I: IntoIterator<Item = (String, String, String)>,
 {
-    insert_schema_hashes(&mut runtime_schema_hashes().write().unwrap_or_else(|e| e.into_inner()), entries)
+    let (inserted, changed) = {
+        let mut map = runtime_schema_hashes()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        insert_schema_hashes(&mut map, entries)
+    };
+    if changed {
+        SCHEMA_HASH_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+    inserted
 }
 
-fn insert_schema_hashes(map: &mut SchemaHashes, entries: impl IntoIterator<Item = (String, String, String)>) -> usize {
+fn insert_schema_hashes(
+    map: &mut SchemaHashes,
+    entries: impl IntoIterator<Item = (String, String, String)>,
+) -> (usize, bool) {
     let mut inserted = 0usize;
+    let mut changed = false;
     for (pkg, ep, hash) in entries {
         let canonical = canonical_schema_package(&pkg);
         let ep_trimmed = ep.trim();
@@ -344,10 +489,13 @@ fn insert_schema_hashes(map: &mut SchemaHashes, entries: impl IntoIterator<Item 
         if canonical.is_empty() || ep_trimmed.is_empty() {
             continue;
         }
-        map.insert((canonical, ep_trimmed.to_owned()), norm_hash);
+        let prev = map.insert((canonical, ep_trimmed.to_owned()), norm_hash.clone());
+        if prev.as_deref() != Some(norm_hash.as_str()) {
+            changed = true;
+        }
         inserted += 1;
     }
-    inserted
+    (inserted, changed)
 }
 
 /// Number of built-in `(package, entrypoint)` schema hashes currently published in-process.
@@ -506,6 +654,13 @@ pub fn servable(tool_id: &str) -> Result<(), BuiltinUnavailable> {
     find(&package).map_or(Ok(()), BuiltinPackage::servable)
 }
 
+/// The model `tool_or_pkg` names, if it left the catalog.
+pub fn removed(tool_or_pkg: &str) -> Option<&'static Removed> {
+    let plain = node::plain(tool_or_pkg.trim());
+    let package = normalize_package(&Published::parse(plain).map_or_else(|_| plain.to_owned(), |parsed| parsed.package));
+    REMOVED.iter().find(|model| model.package == package || model.aliases.contains(&package.as_str()))
+}
+
 /// Look up a retired-field refusal reason declared by a built-in [`ModelSpec`] for `tool_or_pkg`
 /// (`flux-2/image`, `_/minimax-h3/generate@0.29.0`, `minimax-h3`, etc.).
 pub fn retired_field_reason(tool_or_pkg: &str, field: &str) -> Option<String> {
@@ -575,8 +730,24 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn a_removed_model_is_known_by_every_name_it_had() {
+        for model in REMOVED {
+            for name in std::iter::once(&model.package).chain(model.aliases) {
+                assert!(find(name).is_none(), "{name} is in the catalog");
+            }
+            assert!(model.instead.is_none_or(|tool| tool_of(tool).is_some_and(|found| found.id == tool) && servable(tool).is_ok()), "{:?}", model.instead);
+        }
+        for name in ["sdxl", "_/sdxl", "SDXL/image", "_/sdxl/image@0.13.2", "stable-diffusion-xl/upscale"] {
+            assert_eq!(removed(name).map(|model| model.title), Some("SDXL"), "{name}");
+        }
+        for name in ["acme/sdxl/image", "sdxl/image/generate", "acme/sdxl@1.0.0", "flux.3-klein/image", "qwen3.5/ask", ""] {
+            assert_eq!(removed(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 12);
+        assert_eq!(BUILTINS.len(), 14);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -644,11 +815,19 @@ mod tests {
                 interface.unavailable
             );
             let tools = builtin.tools();
-            assert!(
-                !tools.is_empty(),
-                "{} must expose at least one canvas tool",
-                builtin.package
-            );
+            if builtin.spec.slots.is_empty() && builtin.spec.canvas.is_none() {
+                // Workflow / composable enhancer entrypoints are callable without pretending to be a single model tool.
+                assert!(interface.callables.iter().any(|c| !c.internal && !c.calls.is_empty()));
+                if builtin.package == "_/prompt-enhancer" {
+                    assert!(
+                        tools.is_empty(),
+                        "{} is a composable enhancer and must not expose a canvas tool",
+                        builtin.package
+                    );
+                }
+            } else {
+                assert!(!tools.is_empty(), "{} must expose at least one canvas tool", builtin.package);
+            }
             for tool in &tools {
                 assert!(!tool.id.is_empty());
                 assert!(!tool.makes.is_empty());
@@ -666,10 +845,6 @@ mod tests {
         assert_eq!(
             find("_/flux.3-klein@0.13.2").map(|b| b.package),
             Some("_/flux.3-klein")
-        );
-        assert_eq!(
-            find("upscale-dat2").map(|b| b.package),
-            Some("_/upscale-models")
         );
         assert_eq!(
             find_by_application("h3:app").map(|b| b.package),
@@ -818,7 +993,6 @@ mod tests {
         for legacy in [
             "ideogram-4",
             "qwen-image",
-            "seedvr2",
             "pan2",
             "minimax-h3-tools",
         ] {
@@ -1167,17 +1341,19 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 12);
+        assert_eq!(actual_servable.len(), 14);
 
         for target in [
             "_/birefnet",
             "birefnet/remove_background",
+            "_/character",
             "_/relayvsr",
             "relayvsr/upscale",
             "relay-vsr/upscale",
-            "_/upscale-models",
-            "upscale-dat2/upscale",
-            "upscale-models/upscale_image",
+            "_/seedvr2",
+            "seedvr2/upscale",
+            "seedvr2/upscale_image",
+            "seedvr2-7b/upscale",
             "_/flux.3-klein",
             "flux.3-klein/image",
             "flux-3-klein/generate",
@@ -1191,6 +1367,8 @@ mod tests {
             "minimax-h3-image/generate",
             "_/p-h3-image",
             "p-h3-image/generate",
+            "_/prompt-enhancer",
+            "prompt-enhancer/enhance",
             "_/qwen3.5",
             "qwen3.5/ask",
             "_/qwen3",

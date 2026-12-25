@@ -1079,6 +1079,9 @@ fn lapsed(folder: &Folder, lock: &Lock, back: &Boxed) -> bool {
     if lock.deleted_box(&back.name, &back.id).is_some_and(|held| held.lapsed(now) || held.files().next().is_none()) {
         return true;
     }
+    if super::media_refs::of_box(back).iter().any(|digest| lock.files.get(digest).is_none_or(|file| folder.missing(file))) {
+        return true;
+    }
     let Some(approved) = back.get("approved").filter(|approved| !approved.is_null()) else { return false };
     super::format::approved_file(Some(approved), lock).is_none_or(|sha256| lock.files.get(&sha256).is_none_or(|file| folder.missing(file)))
 }
@@ -1109,7 +1112,7 @@ fn put(api: &Arc<Api>, project: &Arc<Project>, id: &str, change: &Change, way: W
         }
         Change::Fields { name, fields } => {
             let set: Map<String, Value> = fields.iter().map(|(field, (before, after))| (field.clone(), wanted(way, before, after).clone())).collect();
-            folder.edit(|written| written.set(name, &set).map(drop)).map_err(Refusal)
+            folder.edit(|written| written.restore_fields(name, &set)).map_err(Refusal)
         }
         // Before its asset is back, as a put back writes it: a page that reads the name has somewhere to put it.
         Change::Card { name, before, after } => canvas::set(folder, id, BTreeMap::from([(name.clone(), wanted(way, before, after).clone())])).map(drop).map_err(Refusal),

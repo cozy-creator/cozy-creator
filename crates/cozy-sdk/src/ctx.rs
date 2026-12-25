@@ -1,4 +1,4 @@
-//! Unified dual-target [`CozyCtx`], [`CallOutput`], [`LlmClient`], and [`WorkflowsClient`].
+//! Unified dual-target [`CozyCtx`], [`CallOutput`], [`LlmClient`], and [`RunsClient`].
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
@@ -18,13 +18,11 @@ use crate::models::CozyModels;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::native::{ClientConfig, NativeBackend};
 use crate::types::{
-    CallSpec, LlmRequest, LlmResponse, LogLevel, ModelRequest, RewriteRequest, RewriteResponse,
-    answer, extract_text_result, parse_typed_json,
+    CallSpec, LlmRequest, LlmResponse, LogLevel, ModelRequest, answer, extract_text_result,
+    parse_typed_json,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use crate::types::{
-    ArtifactRef, MediaInput, WorkflowEvent, WorkflowList, WorkflowRequest, WorkflowState,
-};
+use crate::types::{ArtifactRef, MediaInput, RunEvent, RunList, RunState};
 
 /// Result of a completed Cozy tool invocation, owning RAII [`ScopedArtifact`] output handles.
 #[derive(Debug)]
@@ -72,7 +70,9 @@ impl CallOutput {
     /// Decode the JSON result payload into `T`.
     pub fn json<T: DeserializeOwned>(&self) -> Result<T, CozyError> {
         if let Some(raw_json) = self.result.get("json") {
-            if let Some(s) = raw_json.as_str() && !self.result["texts"].is_array() {
+            if let Some(s) = raw_json.as_str()
+                && !self.result["texts"].is_array()
+            {
                 return parse_typed_json(s);
             }
             return serde_json::from_value(raw_json.clone()).map_err(CozyError::Json);
@@ -96,7 +96,7 @@ impl CallOutput {
     }
 }
 
-/// Unified dual-target workflow context (`native` HTTP/2 + `wasm32-wasip2` `cozy:workflow@0.2.0`).
+/// Unified dual-target package context (`native` HTTP/2 + `wasm32-wasip2` `cozy:package@0.3.0`).
 #[derive(Clone)]
 pub struct CozyCtx {
     #[cfg(not(target_arch = "wasm32"))]
@@ -120,7 +120,7 @@ impl CozyCtx {
         })
     }
 
-    /// Construct a `wasm32-wasip2` [`CozyCtx`] bound to `cozy:workflow/host@0.2.0` imports.
+    /// Construct a `wasm32-wasip2` [`CozyCtx`] bound to `cozy:package/host@0.3.0` imports.
     #[cfg(target_arch = "wasm32")]
     pub fn from_wasm_host() -> Self {
         Self {
@@ -162,7 +162,7 @@ impl CozyCtx {
 
     /// Parallel fan-out across multiple Cozy tool calls, preserving exact input order.
     ///
-    /// - On `wasm32`: lowers directly into a single `cozy:workflow/host@0.2.0.call-batch` call.
+    /// - On `wasm32`: lowers directly into a single `cozy:package/host@0.3.0.call-batch` call.
     /// - On native: dispatches concurrently over HTTP/2 up to `max_batch_concurrency`.
     pub async fn join_all<I>(&self, specs: I) -> Result<Vec<Result<CallOutput, CozyError>>, CozyError>
     where
@@ -179,12 +179,12 @@ impl CozyCtx {
         }
     }
 
-    /// Read raw memoized bytes by key (`cozy:workflow/host@0.2.0.memo-get` on wasm32).
+    /// Read raw memoized bytes by key (`cozy:package/host@0.3.0.memo-get` on wasm32).
     pub async fn memo_get(&self, key: &str) -> Result<Option<Vec<u8>>, CozyError> {
         self.backend.memo_get(key)
     }
 
-    /// Store raw memoized bytes by key (`cozy:workflow/host@0.2.0.memo-put` on wasm32).
+    /// Store raw memoized bytes by key (`cozy:package/host@0.3.0.memo-put` on wasm32).
     pub async fn memo_put(&self, key: &str, value: &[u8]) -> Result<(), CozyError> {
         self.backend.memo_put(key, value)
     }
@@ -213,18 +213,6 @@ impl CozyCtx {
         LlmClient { ctx: self }
     }
 
-    /// Rewrite or expand a prompt for a target model using its authoritative prompting guide.
-    pub async fn rewrite(&self, req: RewriteRequest) -> Result<RewriteResponse, CozyError> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.backend.rewrite(req).await
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.backend.rewrite(req)
-        }
-    }
-
     /// Discover models, LoRAs, or tools matching `query`.
     pub async fn discover(&self, query: &Value) -> Result<Value, CozyError> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -249,22 +237,29 @@ impl CozyCtx {
         }
     }
 
-    /// Return the JSON parameters string passed to this workflow.
-    pub fn params_json(&self) -> String {
-        self.backend.params_json()
-    }
-
-    /// Deserialize the workflow's JSON parameters into `T`.
-    pub fn params<T: DeserializeOwned>(&self) -> Result<T, CozyError> {
-        serde_json::from_str(&self.params_json()).map_err(CozyError::Json)
-    }
-
-    /// Acquire a named workflow input artifact handle, if provided.
+    /// Acquire a named input artifact handle, if provided.
     pub fn get_input(&self, name: &str) -> Option<ScopedArtifact> {
         self.backend.get_input(name)
     }
 
-    /// Register a named workflow output and persist `art` so dropping it will NOT release it early.
+    /// Write raw output artifact bytes (`cozy:package/host@0.3.0.write-output` on wasm32).
+    pub async fn write_output(
+        &self,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<ScopedArtifact, CozyError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.backend.write_output(name, mime, bytes).await
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.backend.write_output(name, mime, bytes)
+        }
+    }
+
+    /// Register a named output and persist `art` so dropping it will NOT release it early.
     pub async fn emit_output(&self, name: &str, art: &mut ScopedArtifact) -> Result<(), CozyError> {
         self.backend.emit_output(name, art)
     }
@@ -285,16 +280,21 @@ impl CozyCtx {
         self.backend.log(level, msg);
     }
 
+    /// Stream an intermediate preview image/frame (`cozy:package/host@0.3.0.report-preview`).
+    pub fn report_preview(&self, mime: &str, bytes: &[u8]) -> Result<(), CozyError> {
+        self.backend.report_preview(mime, bytes)
+    }
+
     /// Access code-generated typed endpoint helpers for every built-in Cozy model.
     pub fn models(&self) -> CozyModels<'_> {
         CozyModels::new(self)
     }
 
-    /// Access the `/v1/workflows` client for launching, watching, listing, and canceling detached
-    /// `.wasm` workflows (native HTTP/2 only).
+    /// Access unified `/v1/runs` helpers for launching `.wasm` packages, listing, watching,
+    /// canceling runs, and downloading outputs (native HTTP/2 only).
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn workflows(&self) -> WorkflowsClient<'_> {
-        WorkflowsClient {
+    pub fn runs(&self) -> RunsClient<'_> {
+        RunsClient {
             backend: &self.backend,
         }
     }
@@ -340,99 +340,87 @@ impl<'a> LlmClient<'a> {
     }
 }
 
-/// Options for launching a compiled `.wasm` workflow via [`WorkflowsClient::launch_wasm_bytes`].
+/// Options for launching a compiled `.wasm` package on `/v1/runs` via [`RunsClient`].
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, Default)]
-pub struct LaunchWorkflowOptions {
-    pub id: Option<String>,
+pub struct LaunchWasmRunOptions {
+    /// Logical `.wasm` file name inside the uploaded code tree (defaults to `"package.wasm"`).
     pub name: Option<String>,
-    pub params: BTreeMap<String, Value>,
-    pub inputs: BTreeMap<String, MediaInput>,
-    pub timeout_s: Option<u64>,
+    /// Optional entrypoint inside the `.wasm` package (defaults to `"run"` when omitted).
+    pub entrypoint: Option<String>,
+    /// JSON input object passed to `invoke(entrypoint, request-json)`.
+    pub input: BTreeMap<String, Value>,
+    /// Optional named input files to upload and attach alongside the run.
+    pub files: BTreeMap<String, MediaInput>,
+    /// Optional target machine selector (`local`, machine name, `any`, `new:<sku>`).
     pub machine: Option<String>,
 }
 
-/// Client for Calcifer / Engine's detached sandboxed `.wasm` workflow API (`/v1/workflows`).
+/// Unified client for Calcifer / Engine `/v1/runs` (including `.wasm` packages).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
-pub struct WorkflowsClient<'a> {
+pub struct RunsClient<'a> {
     backend: &'a Arc<NativeBackend>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl<'a> WorkflowsClient<'a> {
-    /// Launch a detached `.wasm` workflow with a pre-built [`WorkflowRequest`] (`POST /v1/workflows`).
-    pub async fn launch(&self, req: WorkflowRequest) -> Result<WorkflowState, CozyError> {
-        self.backend.launch_workflow(req).await
-    }
-
-    /// Validate `\0asm` magic, stage any local file inputs, base64-encode, and launch a `.wasm` workflow.
-    pub async fn launch_wasm_bytes(
+impl<'a> RunsClient<'a> {
+    /// Validate `\0asm` magic, upload the `.wasm` component tree to `/v1/files`, and submit a
+    /// unified run on `POST /v1/runs`.
+    pub async fn submit_wasm_bytes(
         &self,
         wasm_bytes: &[u8],
-        opts: LaunchWorkflowOptions,
-    ) -> Result<WorkflowState, CozyError> {
-        self.backend.launch_workflow_bytes(wasm_bytes, opts).await
+        opts: LaunchWasmRunOptions,
+    ) -> Result<RunState, CozyError> {
+        self.backend.submit_wasm_run_bytes(wasm_bytes, opts).await
     }
 
-    /// Read a compiled `.wasm` component file from disk and launch it on Cozy (`POST /v1/workflows`).
-    pub async fn launch_wasm_file(
+    /// Read a compiled `.wasm` component file from disk and submit it on `POST /v1/runs`.
+    pub async fn submit_wasm_file(
         &self,
         path: impl AsRef<Path>,
-        mut opts: LaunchWorkflowOptions,
-    ) -> Result<WorkflowState, CozyError> {
+        mut opts: LaunchWasmRunOptions,
+    ) -> Result<RunState, CozyError> {
         let path = path.as_ref();
         let bytes = tokio::fs::read(path)
             .await
-            .map_err(|e| CozyError::Io(format!("cannot read workflow {}: {e}", path.display())))?;
+            .map_err(|e| CozyError::Io(format!("cannot read package {}: {e}", path.display())))?;
         if opts.name.is_none() {
             opts.name = path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .map(str::to_owned);
         }
-        self.launch_wasm_bytes(&bytes, opts).await
+        self.submit_wasm_bytes(&bytes, opts).await
     }
 
-    /// List active and recent detached workflows (`GET /v1/workflows`).
-    pub async fn list(&self, machine: Option<&str>) -> Result<WorkflowList, CozyError> {
-        self.backend.list_workflows(machine).await
+    /// List active and recent runs (`GET /v1/runs`).
+    pub async fn list(&self, machine: Option<&str>) -> Result<RunList, CozyError> {
+        self.backend.list_runs(machine).await
     }
 
-    /// Fetch the current snapshot of workflow `id` (`GET /v1/workflows/{id}`).
-    pub async fn get(&self, id: &str, machine: Option<&str>) -> Result<WorkflowState, CozyError> {
-        self.backend.get_workflow(id, machine).await
+    /// Fetch the current snapshot of run `id` (`GET /v1/runs/{id}`).
+    pub async fn get(&self, id: &str) -> Result<RunState, CozyError> {
+        self.backend.get_run(id).await
     }
 
-    /// Stream live RAM-only SSE events for workflow `id` until completion (`GET /v1/workflows/{id}`).
+    /// Stream live SSE events for run `id` until completion (`GET /v1/runs/{id}/events`).
     pub async fn watch(
         &self,
         id: &str,
-        machine: Option<&str>,
         after: u64,
-        on_event: impl FnMut(WorkflowEvent),
-    ) -> Result<WorkflowState, CozyError> {
-        self.backend
-            .watch_workflow(id, machine, after, on_event)
-            .await
+        on_event: impl FnMut(RunEvent),
+    ) -> Result<RunState, CozyError> {
+        self.backend.watch_run(id, after, on_event).await
     }
 
-    /// Cancel workflow `id` and propagate cancellation to active child runs (`DELETE /v1/workflows/{id}`).
-    pub async fn cancel(
-        &self,
-        id: &str,
-        machine: Option<&str>,
-    ) -> Result<WorkflowState, CozyError> {
-        self.backend.cancel_workflow(id, machine).await
+    /// Cancel run `id` (`POST /v1/runs/{id}/cancel`).
+    pub async fn cancel(&self, id: &str) -> Result<RunState, CozyError> {
+        self.backend.cancel_run(id).await
     }
 
-    /// Download an emitted workflow output's raw bytes (`GET /v1/workflows/{id}/outputs/{name}`).
-    pub async fn download_output(
-        &self,
-        id: &str,
-        name: &str,
-        machine: Option<&str>,
-    ) -> Result<Vec<u8>, CozyError> {
-        self.backend.download_workflow_output(id, name, machine).await
+    /// Download an output's raw bytes (`GET /v1/runs/{id}/outputs/{name}`).
+    pub async fn download_output(&self, id: &str, name: &str) -> Result<Vec<u8>, CozyError> {
+        self.backend.download_run_output(id, name).await
     }
 }

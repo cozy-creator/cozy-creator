@@ -4,6 +4,8 @@
 //! written in it; a box's pickup comes only from the gesture, a run's as it writes it. What's past a bound is clamped and said. It knows
 //! no model. A mention its tool can't use where it's written is never sent: `unusable` is the one rule, and the page strikes it through
 //! with the same reason (cl-944).
+mod character;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -124,6 +126,7 @@ struct SlotBinding {
 
 /// Accumulated reference/warning state while binding mentions across Original carry-over and active prompt text.
 struct PromptBindState {
+    characters: Vec<character::Subject>,
     references: Vec<Value>,
     keys: HashMap<String, usize>,
     names: HashMap<String, String>,
@@ -170,6 +173,9 @@ struct Binder<'a> {
     used_inline: BTreeSet<String>,
     /// A named run must fail if the prompt's limit would discard an attachment.
     inline_overflow: Option<String>,
+    /// A bad Character selection is never silently omitted from a shot.
+    character_error: Option<String>,
+    selected_looks: HashMap<usize, (String, bool)>,
 }
 
 impl<'a> Binder<'a> {
@@ -194,6 +200,8 @@ impl<'a> Binder<'a> {
             foreseen,
             used_inline: BTreeSet::new(),
             inline_overflow: None,
+            character_error: None,
+            selected_looks: HashMap::new(),
         }
     }
 }
@@ -279,6 +287,9 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
     let mut binder = Binder::new(call, false);
     binder.scan_edited();
     binder.fields()?;
+    if let Some(message) = binder.character_error {
+        return Err(Error::new(Kind::Validation, "character_reference", message));
+    }
     binder.apply_slot_bindings();
     let declared = &call.callable.request;
     if call.pickup.is_some() && !declared.fields.iter().any(|field| matches!(field.ty.plain(), Type::Pickup(_))) {
@@ -315,7 +326,11 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
             continue;
         }
         if declared.fields.iter().all(|field| field.name != **written) {
-            if call.own.is_none() {
+            if declared.open {
+                if let Some(value) = call.fields.get(written) {
+                    binder.bound.payload.insert(written.clone(), value.clone());
+                }
+            } else if call.own.is_none() {
                 // Owner decision (2026-12-22 / cr-455 / cl-1453): direct `cozy run` calls fail
                 // fast on undeclared fields instead of silently warning and dropping them.
                 unknown_direct.push(written.clone());
@@ -448,6 +463,10 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
             return Err(Error::new(Kind::Unavailable, "tool_input_unknown", said).next("cozy update"));
         }
         if !matches!(field.ty.plain(), Type::Model | Type::Tree) {
+            if binder.video_plate() == Some(field.name.as_str()) {
+                return Err(Error::new(Kind::Usage, "tool_input_missing", format!("{} needs a source video to edit.", call.name))
+                    .remedy("Use <Edit:Video1> in the prompt, replacing Video1 with your video’s name."));
+            }
             // As the box asks it: "choose its Edit (Character swap, Head swap or Style transfer)", never its wire name.
             let (step, label, options) = api::calcifer::tool::asked(field);
             let options = options.map(|options| format!(" ({options})")).unwrap_or_default();
@@ -470,6 +489,13 @@ pub(crate) fn foreseen(call: &Call) -> Map<String, Value> {
     binder.apply_slot_bindings();
     let mut payload = std::mem::take(&mut binder.bound.payload);
     binder.rows(&call.callable.request, &mut payload, call.name);
+    if call.callable.request.open {
+        for (k, v) in call.fields {
+            if !payload.contains_key(k) {
+                payload.insert(k.clone(), v.clone());
+            }
+        }
+    }
     payload
 }
 
@@ -545,13 +571,14 @@ impl<'a> Binder<'a> {
     }
 
     fn declared_slot_names(&self) -> Vec<String> {
+        let plate = self.video_plate();
         self.call
             .callable
             .request
             .fields
             .iter()
             .filter(|f| self.declared_slot(&graph::slot_field_key(&f.name)).is_some())
-            .map(|f| f.name.clone())
+            .map(|f| if plate == Some(f.name.as_str()) { "Edit".to_owned() } else { f.name.clone() })
             .collect()
     }
 
@@ -618,10 +645,13 @@ impl<'a> Binder<'a> {
                 continue;
             }
             let Some(mention) = self.mention_of(inner) else { continue };
-            if !mention.is_edit() || self.text_box(&mention) || self.kind_of(&mention).is_none() {
-                continue;
+            // An additional plain reference to the same plate remains a reference.
+            if mention.is_edit() && !self.text_box(&mention)
+                && let Some(kind) = self.kind_of(&mention)
+                && !(kind == "video" && self.video_plate().is_some())
+            {
+                edited_keys.insert(self.canonical_target_key(&mention));
             }
-            edited_keys.insert(self.canonical_target_key(&mention));
         }
     }
 
@@ -958,6 +988,12 @@ impl<'a> Binder<'a> {
             let Some(mention) = self.mention_of(inner) else {
                 return PromptAction::Keep;
             };
+            if self.box_of(&mention).is_some_and(|j| self.call.doc.assets[j].character().is_some()) {
+                self.character_error.get_or_insert_with(|| format!(
+                    "<{inner}> needs an image-capable prompt. {at} takes text only."
+                ));
+                return PromptAction::Strip;
+            }
             let Some(kind) = self.kind_of(&mention) else {
                 if self.call.own.is_none() {
                     return PromptAction::Keep;
@@ -992,6 +1028,25 @@ impl<'a> Binder<'a> {
         text
     }
 
+    fn video_plate(&self) -> Option<&'a str> {
+        self.declared_slot("plate")
+            .filter(|s| s.field.wire == Wire::Required && !s.many && s.kind == "video")
+            .map(|s| s.field.name.as_str())
+    }
+
+    fn record_edit_target(&mut self, mention: &graph::Mention, inner: &str) {
+        let canonical = self.canonical_target_key(mention);
+        match &self.edit_target {
+            None => self.edit_target = Some((canonical, inner.to_owned())),
+            Some((first, _)) if *first != canonical => {
+                if !self.extra_edits.iter().any(|held| held == inner) {
+                    self.extra_edits.push(inner.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn canonical_target_key(&self, mention: &graph::Mention) -> String {
         let base = self
             .box_of(mention)
@@ -1002,6 +1057,14 @@ impl<'a> Binder<'a> {
 
     fn check_malformed_prompt_roles(&mut self, text: &str) {
         for raw in graph::bracketed(text) {
+            let (_, stripped) = graph::strip_role(raw);
+            if graph::mention(raw).is_none()
+                && let Some((name, _)) = stripped.split_once('.')
+                && self.call.doc.dotted_box(stripped).is_none()
+                && self.call.doc.find(name).is_some_and(|j| self.call.doc.assets[j].character().is_some())
+            {
+                self.character_error.get_or_insert_with(|| format!("<{raw}> is not a valid Character Look."));
+            }
             match graph::malformed_role(raw) {
                 Some(MentionRole::Edit) => {
                     if !self.malformed_edits.iter().any(|held| held == raw) {
@@ -1010,7 +1073,7 @@ impl<'a> Binder<'a> {
                 }
                 Some(MentionRole::Slot(prefix)) => {
                     let key = graph::slot_field_key(prefix);
-                    if (self.declared_slot(&key).is_some() || raw.ends_with(':'))
+                    if (key == "face" || self.declared_slot(&key).is_some() || raw.ends_with(':'))
                         && !self.malformed_slots.iter().any(|held| held == raw)
                     {
                         self.malformed_slots.push(raw.to_owned());
@@ -1033,9 +1096,31 @@ impl<'a> Binder<'a> {
         if self.tag(inner) {
             return PromptAction::Keep;
         }
-        let Some(mention) = self.mention_of(inner) else {
+        let Some(mut mention) = self.mention_of(inner) else {
             return PromptAction::Keep;
         };
+        if let Some(j) = self.box_of(&mention)
+            && self.call.doc.assets[j].character().is_some()
+        {
+            return match self.bind_character(j, &mention, takes, state) {
+                Ok(key) => PromptAction::BoundRef { key },
+                Err(why) => {
+                    self.character_error.get_or_insert_with(|| format!("<{inner}>: {why}."));
+                    self.left_out(at, inner, why);
+                    PromptAction::Strip
+                }
+            };
+        }
+        if mention.role.is_face() && self.declared_slot("face").is_none() {
+            self.character_error.get_or_insert_with(|| format!("<{inner}> needs a Character with an approved Look."));
+            return PromptAction::Strip;
+        }
+        // Count the edit before assigning this mention to the required video input.
+        // Existing slot handling checks ranges, explicit field conflicts and duplicates.
+        if mention.is_edit() && self.video_plate().is_some() && self.kind_of(&mention).as_deref() == Some("video") {
+            self.record_edit_target(&mention, inner);
+            mention.role = MentionRole::Slot("plate");
+        }
         if let MentionRole::Slot(raw_prefix) = mention.role {
             let slot_key = graph::slot_field_key(raw_prefix);
             let Some(slot) = self.declared_slot(&slot_key) else {
@@ -1184,16 +1269,7 @@ impl<'a> Binder<'a> {
             return PromptAction::Words(mention.name.to_owned());
         }
         if mention.is_edit() {
-            let canonical = self.canonical_target_key(&mention);
-            match &self.edit_target {
-                None => self.edit_target = Some((canonical, inner.to_owned())),
-                Some((first, _)) if *first != canonical => {
-                    if !self.extra_edits.iter().any(|held| held == inner) {
-                        self.extra_edits.push(inner.to_owned());
-                    }
-                }
-                _ => {}
-            }
+            self.record_edit_target(&mention, inner);
         }
         let is_edited = self.is_edited_mention(&mention);
         let role = if is_edited { "edit" } else { "reference" };
@@ -1307,6 +1383,7 @@ impl<'a> Binder<'a> {
         // Only Original can bind, reorder or promote an attachment.
         self.check_malformed_prompt_roles(carried.unwrap_or(text));
         let mut state = PromptBindState {
+            characters: vec![],
             references: vec![],
             keys: HashMap::new(),
             names: HashMap::new(),
@@ -1314,10 +1391,11 @@ impl<'a> Binder<'a> {
             nothing: vec![],
             missing_keys: BTreeSet::new(),
         };
+        let mut original_tokens = None;
         let segments = if let Some(original) = carried {
-            for inner in mentions(original) {
-                let _ = self.bind_prompt_mention(at, ptr, &takes, inner, true, &mut state);
-            }
+            original_tokens = Some(tokenize_prompt_mentions(original, &mut |inner| {
+                self.bind_prompt_mention(at, ptr, &takes, inner, true, &mut state)
+            }));
             // Previously saved rewrites can still contain the author's aliases.
             // Resolve only those already bound by Original. A native positional
             // label must survive even if a box happens to have that name.
@@ -1378,6 +1456,12 @@ impl<'a> Binder<'a> {
         if let Some(max_refs) = spec.max
             && state.references.len() > max_refs
         {
+            if !state.characters.is_empty() {
+                self.character_error.get_or_insert_with(|| format!(
+                    "{}: the selected Looks need more than {max_refs} references.", self.call.name
+                ));
+                return Value::Null;
+            }
             let dropped = state.references.split_off(max_refs);
             let dropped_keys: Vec<&str> = dropped.iter().filter_map(|r| r.get("key").and_then(Value::as_str)).collect();
             if !self.call.inline.is_empty() {
@@ -1395,6 +1479,13 @@ impl<'a> Binder<'a> {
             }
         }
 
+        let six_section = !state.characters.is_empty()
+            && api::guides::for_tool(self.call.package.rsplit('/').next().unwrap_or(self.call.package), None, None)
+                .is_some_and(|g| g.prompting.dialect == "six_section");
+        if six_section && let Err(why) = state.number_character_images() {
+            self.character_error.get_or_insert_with(|| why.to_owned());
+            return Value::Null;
+        }
         // 3. Record cut slots against the final post-promotion, post-truncation reference indices.
         for (idx, r) in state.references.iter().enumerate() {
             if let Some(file) = r.get("file").and_then(Value::as_str) {
@@ -1420,7 +1511,11 @@ impl<'a> Binder<'a> {
         }
 
         // 5. Render final prompt text from tokenized segments.
-        let mut rendered_text = render_tokenized_prompt(segments, &label_by_key);
+        let mut rendered_text = if state.characters.is_empty() {
+            render_tokenized_prompt(segments, &label_by_key)
+        } else {
+            state.character_text(segments, original_tokens, label_by_key, six_section, spec.renders_description(), self.video_plate().is_some())
+        };
         if spec.renders_description() && !state.references.is_empty() {
             // Collapse extra spaces left by empty `{description}` substitutions (matching SDXL),
             // while preserving intentional line breaks.
@@ -1482,6 +1577,12 @@ impl<'a> Binder<'a> {
 
     /// What `mention` sends, a part of it cut. None: it names nothing; Some(None): its box has no file.
     fn named(&mut self, mention: &graph::Mention) -> Option<Option<Named>> {
+        if self.box_of(mention).is_some_and(|j| self.call.doc.assets[j].character().is_some()) {
+            self.character_error.get_or_insert_with(|| format!(
+                "<{}> is a Character. Use it in a prompt or select a concrete file for this field.", mention.name
+            ));
+            return None;
+        }
         let Some(mut named) = self.found(mention)? else { return Some(None) };
         let cut = match mention.span {
             None => return Some(Some(named)),
@@ -2521,6 +2622,141 @@ mod tests {
     }
 
     #[test]
+    fn character_sheet_pairs_follow_edit_promotion_and_survive_a_bad_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut lock = Lock::default();
+        for c in 'a'..='f' {
+            lock.files.insert(hash(c), folder::File {
+                sha256: hash(c), path: format!("files/{c}.png"), here: true, ..Default::default()
+            });
+        }
+        let person = |name: &str, face, body| Boxed {
+            name: name.into(), id: format!("{name}-id"), at: None,
+            fields: vec![("node_kind".into(), json!("image")), ("character".into(), json!({
+                "raws":[], "looks":[
+                    {"id":"default","name":"Default","approved":"first","description":"distinct coat",
+                     "takes":[{"id":"first","face":hash(face),"body":hash(body),
+                               "identity":hash('f'),"description":"old coat"}]},
+                    {"id":"winter","name":"Winter","approved":"second",
+                     "takes":[{"id":"second","face":hash(face),"body":hash('e'),"description":"blue coat"}]}
+                ]
+            }))],
+        };
+        let written = Written { head: vec![], boxes: vec![
+            person("Alice", 'a','b'), person("Bob",'c','d'),
+            Boxed { id:"plate".into(), name:"Plate".into(), at:None,
+                fields: vec![("node_kind".into(), json!("image"))] },
+        ]};
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = vec![Standing::default(), Standing::default(), Standing {
+            state: AssetState::Current(1), files: Some(Files::from([("image".into(),hash('e'))])),
+            ..Default::default()
+        }];
+        let iface = api::builtins::find("minimax-h3").unwrap().interface();
+        let callable = iface.callables.iter().find(|c| c.name=="generate").unwrap();
+        let run = |prompt: &str, rewrite: Option<&str>, gone: BTreeSet<String>| {
+            let fields = Map::from_iter([("prompt".to_owned(),json!(prompt))]);
+            let enhanced = rewrite.map(|s| EnhancedPrompt { prompt:Some(s.into()),..Default::default() });
+            bind(&Call {name:"shot", tool:"minimax-h3/generate",package:"_/minimax-h3",title:"H3",
+                callable,fields:&fields,reserved:&[],doc:&doc,own:None,lock:&lock,stand:&stand,
+                gone:&gone,pickup:None,inline:&[],enhanced:enhanced.as_ref()})
+        };
+        let text = "<Alice> greets <Bob> in <edit:Plate>. <Alice> smiles.";
+        let bound = run(text, Some("Two people in a park"), BTreeSet::new()).unwrap();
+        let wire = &bound.payload["prompt"];
+        let ordered = wire["references"].as_array().unwrap().iter().map(|r| r["file"].clone()).collect::<Vec<_>>();
+        assert_eq!(ordered, ['e','a','b','c','d'].map(|c| json!(hash(c))));
+        let prompt = wire["text"].as_str().unwrap();
+        assert!(prompt.contains("<Subject 1> greets <Subject 2>"), "{prompt}");
+        assert!(prompt.contains("distinct coat") && !prompt.contains("old coat"));
+        assert!(prompt.lines().any(|l| l.starts_with("<Subject 1>") && l.contains("<Picture 2>") && l.contains("<Picture 3>")));
+        assert!(prompt.lines().any(|l| l.starts_with("<Subject 2>") && l.contains("<Picture 4>") && l.contains("<Picture 5>")));
+        assert!(run("<Alice> meets <Alice.Winter>", None, BTreeSet::new()).is_err());
+        assert!(run("<Bob>", None, BTreeSet::from([hash('d')])).is_err());
+        let face = run("<Face:Bob>", None, BTreeSet::from([hash('d')])).unwrap();
+        assert_eq!(face.payload["prompt"]["references"].as_array().unwrap().len(), 1);
+        assert!(!face.payload["prompt"]["text"].as_str().unwrap().contains("source video"));
+        assert!(run("<Face:Bob>", None, BTreeSet::from([hash('c')])).is_err());
+        for prompt in ["<Face:Alice> <Alice>", "<Alice> <Face:Alice.Winter>", "<Face:Plate>", "<Face:Missing>"] {
+            assert!(run(prompt, None, BTreeSet::new()).is_err(), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn character_face_scope_uses_only_the_approved_face_in_a_mixed_edit() {
+        let temp = tempfile::tempdir().unwrap();
+        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut lock = Lock::default();
+        for (c, ext) in [('a',"png"),('b',"png"),('c',"png"),('d',"mp4")] {
+            lock.files.insert(hash(c), folder::File {
+                sha256:hash(c),path:format!("files/{c}.{ext}"),here:true,..Default::default()
+            });
+        }
+        let person = |name: &str, face, body, description: &str| Boxed {
+            name:name.into(),id:format!("{name}-id"),at:None,
+            fields:vec![("node_kind".into(),json!("image")),("character".into(),json!({
+                "raws":["<Private>"], "rawPins":[{"sha256":hash('f')}], "looks":[
+                    {"id":"default","name":"Default","approved":"first","takes":[
+                        {"id":"first","face":hash(face),"body":hash(body),"description":description}
+                    ]},
+                    {"id":"winter","name":"Winter","approved":"second","description":"neon tutu","takes":[
+                        {"id":"second","face":hash(face),"description":"silver cape"}
+                    ]}
+                ]
+            }))],
+        };
+        let text = "<Edit:Video1> Cast <Face:Mara.Winter> beside <Jay>. <Face:Mara.Winter> waves.";
+        let written = Written { head:vec![],boxes:vec![
+            person("Mara",'a','e',"violet suit"), person("Jay",'b','c',"blue shirt"),
+            Boxed {id:"v".into(),name:"Video1".into(),at:None,fields:vec![("node_kind".into(),json!("video")),("approved".into(),json!("d".repeat(64)))]},
+            Boxed {id:"s".into(),name:"Swap".into(),at:None,fields:vec![
+                ("node_kind".into(),json!("video")),("tool".into(),json!("minimax-h3/edit")),
+                ("prompt".into(),json!(text)),("edit".into(),json!("character_swap")),
+            ]},
+        ]};
+        let folder = Folder::at(temp.path());
+        let doc = Doc::of(&folder,&written,&lock).unwrap();
+        let stand = doc.stand(&lock);
+        let shot = doc.find("Swap").unwrap();
+        let read = stand[shot].reads.iter().find(|r| r.asset==doc.find("Mara").unwrap()).unwrap();
+        assert_eq!(read.files, Files::from([("image".into(),hash('a'))]));
+        let fields = doc.inputs_of(shot);
+        let iface = api::builtins::find("minimax-h3").unwrap().interface();
+        let callable = iface.callables.iter().find(|c| c.name=="edit").unwrap();
+        let mut call = Call {name:"Swap",tool:"minimax-h3/edit",package:"_/minimax-h3",title:"H3",
+            callable,fields:&fields,reserved:&[],doc:&doc,own:Some(shot),lock:&lock,stand:&stand,
+            gone:&BTreeSet::new(),pickup:None,inline:&[],enhanced:None};
+        let canonical = crate::enhance::compile_project_prompt(&call).unwrap().unwrap();
+        let media = canonical.media.iter().map(|m| m.asset.clone()).collect::<Vec<_>>();
+        assert_eq!(media, ['d','a','b','c'].map(hash));
+        assert!(!serde_json::to_string(&canonical).unwrap().contains("tutu"));
+        let rewrite = EnhancedPrompt {prompt:Some("subject_definitions:\n<Subject 1> from <Picture 1> wears a stolen dress.\n<Subject 2> from <Picture 2> and <Picture 3>.\nsummary:\nWaving in daylight.\nretention_analysis:\n<Subject 1>: fully_preserved - stolen satin suit.\n<Subject 2>: keep green glasses.".into()),..Default::default()};
+        for enhanced in [None,Some(&rewrite)] {
+            call.enhanced = enhanced;
+            let result = bind(&call).unwrap();
+            assert_eq!(result.payload["plate"],json!(hash('d')));
+            assert_eq!(result.payload["edit"],"character_swap");
+            let wire = &result.payload["prompt"];
+            let refs = wire["references"].as_array().unwrap();
+            assert_eq!(refs.iter().map(|r| r["file"].clone()).collect::<Vec<_>>(), ['a','b','c'].map(|c| json!(hash(c))));
+            assert_eq!(refs[0]["metadata"]["scope"],"face");
+            assert_eq!(refs[0]["description"],"");
+            let prompt = wire["text"].as_str().unwrap();
+            let line = |n| prompt.lines().find(|s| s.starts_with(&format!("<Subject {n}> is"))).unwrap();
+            assert!(line(1).contains("<Picture 1> for facial identity only") && line(1).contains("hair, body, clothing, expression and performance"));
+            assert!(line(2).contains("<Picture 2>") && line(2).contains("<Picture 3>") && line(2).contains("blue shirt"));
+            assert!(!line(2).contains("original hair"));
+            if enhanced.is_some() {
+                assert!(prompt.contains("Waving in daylight.") && prompt.contains("keep green glasses."), "{prompt}");
+            }
+            for omitted in ["tutu","silver cape","stolen dress","stolen satin","violet suit",&hash('f'),&hash('e')] {
+                assert!(!wire.to_string().contains(omitted));
+            }
+        }
+    }
+
+    #[test]
     fn edit_mention_binding_roles_cardinality_validation() {
         let dir = tempfile::tempdir().unwrap();
         let sha = |c: char| format!("sha256:{}", c.to_string().repeat(64));
@@ -3245,6 +3481,11 @@ mod tests {
         assert_eq!(bound.payload["prompt"]["text"], json!("The camera glides smoothly forward."));
         assert_eq!(bound.payload["prompt"]["references"], json!([]));
         assert!(unused(&h3_call!(&fields_fl2va)).is_empty());
+        for (first, last) in [("FirstFrame", "LastFrame"), ("first_frame", "LAST_FRAME")] {
+            let mut aliases = fields_fl2va.clone();
+            aliases.insert("prompt".into(), json!(format!("<{first}:opening> <{last}:ending> The camera glides smoothly forward.")));
+            assert_eq!(bind(&h3_call!(&aliases)).unwrap().payload, bound.payload);
+        }
 
         // 2. Mixed `<first-frame:opening>` + plain `<hero>` + `<last-frame:ending>`:
         //    keyframes and plain `<hero>` keep their original files.
@@ -3366,6 +3607,33 @@ mod tests {
         assert_eq!(bound_plate.payload["plate"], json!("cut:0"));
         assert_eq!(bound_plate.cut_slots, vec!["/plate".to_owned()]);
         assert_eq!(bound_plate.payload["prompt"]["text"], json!("Turn daylight into neon rain."));
+
+        // The ordinary Edit spelling must agree with saved Plate prompts, including trims.
+        let edited = |text: &str, field: Option<&str>| {
+            let mut fields = Map::from_iter([("prompt".to_owned(), json!(text))]);
+            if let Some(plate) = field {
+                fields.insert("plate".into(), json!(plate));
+            }
+            bind(&Call { fields: &fields, ..edit_call })
+        };
+        let alias = edited("<Edit:clip:0-24> Turn daylight into neon rain.", None).unwrap();
+        assert_eq!(alias.payload, bound_plate.payload);
+        assert_eq!(alias.cuts, bound_plate.cuts);
+        assert_eq!(alias.cut_slots, bound_plate.cut_slots);
+        for text in ["<edit:clip> Swap her in <edit:hero>.", "<edit:hero> Swap her in <edit:clip>."] {
+            assert_eq!(edited(text, None).unwrap_err().code, "multiple_edit_targets");
+        }
+        assert_eq!(edited("<Edit:clip> Change the light.", Some("<clip:0-24>")).unwrap_err().code, "slot_conflict");
+        let missing = edited("Change the light.", None).unwrap_err();
+        assert_eq!(missing.code, "tool_input_missing");
+        assert!(serde_json::to_string(&missing).unwrap().contains("<Edit:Video1>"));
+        let both = edited("<Edit:clip> Keep the camera of <clip>.", Some("<clip>")).unwrap();
+        assert_eq!(both.payload["plate"], json!(clip_orig));
+        assert_eq!(both.payload["prompt"]["references"][0]["role"], "reference");
+        let same_video = Map::from_iter([("prompt".to_owned(), json!("<Edit:clip> Change the light."))]);
+        let generated = bind(&h3_call!(&same_video)).unwrap();
+        assert!(!generated.payload.contains_key("plate"));
+        assert_eq!(generated.payload["prompt"]["references"][0]["role"], "edit");
 
         // 11. `Type::Media` slot binds full media object with description, and `foreseen` fills unmade slot placeholders.
         let media_callable: Callable = serde_json::from_value(json!({
@@ -4445,11 +4713,10 @@ mod tests {
         let capped_spec = json!({
             "kinds": ["image"],
             "labels": [
-                {"as": "{name}", "when": "ref_count == 1"},
+                {"as": "{name}", "normalize_dots": true, "when": "size(references) == 1"},
                 {"as": "<image_{n}>"}
             ],
             "max": 4,
-            "normalize_dots": true,
             "promote_edit_to_front": true
         });
         let (text1, _, _) = bind_synthetic(
