@@ -21,15 +21,18 @@ case "$platform" in
         cudart=(libcudart.so.13)
         cublas=(libcublas.so.13 libcublasLt.so.13)
         nvrtc=(libnvrtc.so.13 libnvrtc-builtins.so.13.2)
+        # every part cuDNN opens on its own; only libcudnn_adv and libcudnn_ext are left out, whose functions no kernel calls
         cudnn=(libcudnn.so.9 libcudnn_ops.so.9 libcudnn_graph.so.9 libcudnn_cnn.so.9
-            libcudnn_engines_precompiled.so.9 libcudnn_engines_runtime_compiled.so.9 libcudnn_heuristic.so.9)
+            libcudnn_engines_precompiled.so.9 libcudnn_engines_runtime_compiled.so.9
+            libcudnn_engines_tensor_ir.so.9 libcudnn_heuristic.so.9)
         ;;
     windows-x86_64)
         cudart=(cudart64_13.dll)
         cublas=(cublas64_13.dll cublasLt64_13.dll)
         nvrtc=(nvrtc64_130_0.dll nvrtc-builtins64_132.dll)
         cudnn=(cudnn64_9.dll cudnn_ops64_9.dll cudnn_graph64_9.dll cudnn_cnn64_9.dll
-            cudnn_engines_precompiled64_9.dll cudnn_engines_runtime_compiled64_9.dll cudnn_heuristic64_9.dll)
+            cudnn_engines_precompiled64_9.dll cudnn_engines_runtime_compiled64_9.dll
+            cudnn_engines_tensor_ir64_9.dll cudnn_heuristic64_9.dll)
         ;;
     *)
         echo "error: unsupported platform '$platform'" >&2

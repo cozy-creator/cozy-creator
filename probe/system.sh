@@ -18,7 +18,8 @@ t() { echo " $1"; shift; env "$@" || true; }
 all() { t "a) as an executor" LD_LIBRARY_PATH=$S:$1 /w/who $S/libshim.so $S names; t "b) the shim alone, no search path" /w/who $S/libshim.so $S; t "c) the package as it was" LD_LIBRARY_PATH=$O:$1 /w/who $O/libshim.so $O; }
 echo "== $(. /etc/os-release; echo $PRETTY_NAME), no cuDNN on the system"; all ""
 apt-get -qq update >/dev/null; apt-get -qq install -y curl ca-certificates >/dev/null 2>&1; curl -fsSLo /tmp/k.deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb; dpkg -i /tmp/k.deb >/dev/null; apt-get -qq update >/dev/null
-for v in 9.12.0.46-1 9.29.0.40-1; do apt-get -qq install -y --allow-downgrades --no-install-recommends libcudnn9-cuda-13=$v >/dev/null 2>&1; echo "== the system has cuDNN $v: $(ldconfig -p | grep -c libcudnn) names"; all ""; done
+for v in 9.12.0.46-1 9.29.0.40-1; do apt-get -qq install -y --allow-downgrades --no-install-recommends libcudnn9-cuda-13=$v >/dev/null 2>&1; ldconfig; echo "== the system has cuDNN $v: $(ldconfig -p | grep -c libcudnn) names"; all ""; done
+for f in $S/libcudnn*.so.9; do cmp $f $L/${f##*/} && echo "  ${f##*/} is byte for byte the one of the Ubuntu package"; done
 echo "== and libcublas, NVRTC and the CUDA runtime"; apt-get -qq install -y --no-install-recommends cuda-libraries-13-2 >/dev/null 2>&1 || apt-get -qq install -y --no-install-recommends libcublas-13-2 cuda-nvrtc-13-2 cuda-cudart-13-2 2>&1 | tail -2; ldconfig; ldconfig -p | grep -E 'libcublas|libnvrtc|libcudart'; all ""
 echo "== the system's files under a newer version's names (9.30.0)"; for f in $L/libcudnn*.so.9.29.0; do mv $f ${f%.29.0}.30.0; done; ldconfig; ls $L | grep cudnn.*30 | tr '\n' ' '; echo; all ""
 echo "== and another cuDNN in LD_LIBRARY_PATH"; mkdir /other; cp $L/libcudnn*.so.9.30.0 /other; (cd /other; for f in *; do ln -s $f ${f%.30.0}; ln -s $f ${f%.30.0}.29.0; done); all /other

@@ -12,9 +12,9 @@ int main(int c, char **v) {
     const char *f[] = {"cudnnCreateTensorDescriptor", "cudnnCreateConvolutionDescriptor", "cudnnCreateActivationDescriptor", "cudnnCreatePoolingDescriptor", "cudnnCreateOpTensorDescriptor"};
     for (int i = 0; i < 5; i++) { int (*g)(void **) = d ? dlsym(d, f[i]) : 0; if (g) g(&p); else printf("  no %s\n", f[i]); }
     if (c > 3 && strstr(v[3], "names")) {
-        const char *part[] = {"libcudnn_graph.so", "libcudnn_ops.so", "libcudnn_cnn.so", "libcudnn_heuristic.so", "libcudnn_engines_precompiled.so", "libcudnn_engines_runtime_compiled.so", "libcudnn_engines_tensor_ir.so", "libcudnn_ext.so", "libcudnn_adv.so"};
+        const char *part[] = {"libcudnn_graph.so", "libcudnn_ops.so", "libcudnn_cnn.so", "libcudnn_heuristic.so", "libcudnn_engines_precompiled.so", "libcudnn_engines_runtime_compiled.so", "libcudnn_engines_tensor_ir.so"}; /* not _ext and _adv: no function the kernels call is in them */
         const char *ver[] = {".9.29.0", ".9.29", ".9"}; char n[256];
-        for (int i = 0; i < 9; i++) for (int k = 0; k < 3; k++) { snprintf(n, sizeof n, "%s%s", part[i], ver[k]); if (dlopen(n, RTLD_LAZY | RTLD_LOCAL)) break; }
+        for (int i = 0; i < 7; i++) for (int k = 0; k < 3; k++) { snprintf(n, sizeof n, "%s%s", part[i], ver[k]); if (dlopen(n, RTLD_LAZY | RTLD_LOCAL)) break; }
         for (const char **q = (const char *[]){"libnvrtc.so.13", "libnvrtc-builtins.so.13.2", "libcublas.so.13", "libcublasLt.so.13", "libcudart.so.13", 0}; *q; q++) if (!dlopen(*q, RTLD_LAZY | RTLD_LOCAL)) printf("  FAILS %s\n", dlerror());
     }
     char l[4096], last[4096] = ""; FILE *m = fopen("/proc/self/maps", "r"); int in = 0, out = 0;
