@@ -1315,6 +1315,8 @@ struct Shared {
     journal: Mutex<JournalReaders>,
     /// The pages in `project.db`'s WAL as `writing`'s last commit left it, and whether a checkpoint is going.
     logged: Arc<std::sync::atomic::AtomicI32>,
+    /// The pages past which it's too long (`Shared::checkpoint`).
+    long: std::sync::atomic::AtomicI32,
     checkpointing: std::sync::atomic::AtomicBool,
     /// Group-commit WAL durability for `writing` (when `project.db` is in WAL mode): flushes
     /// run outside `writing` and `held` so readers never stall on `fdatasync` and concurrent
@@ -1337,6 +1339,28 @@ struct Shared {
     file_sizes: Mutex<HashMap<String, u64>>,
     /// The packages installed here, once the project is opened with them.
     packages: OnceLock<Arc<PackagesStore>>,
+}
+
+impl Shared {
+    /// Moves what the WAL holds into the database beside the writes, until it has caught up with them: the next commit then begins the WAL
+    /// again, unless somebody still reads what it held before. While that never happens it only grows, so past `long` the writes wait for
+    /// the rest (cl-1657). If a reader stands in the way of that, it's tried again once the WAL is twice as long.
+    fn checkpoint(&self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut before = 0;
+        loop {
+            let moved = db::checkpoint(conn)?;
+            let pages = self.logged.load(Relaxed);
+            if pages >= self.long.load(Relaxed) {
+                let _writing = self.writing.lock();
+                let long = if db::begin_wal_anew(conn) { crate::store::LONG_WAL_PAGES } else { pages.saturating_mul(2) };
+                self.long.store(long, Relaxed);
+                return Ok(());
+            }
+            if moved >= pages || moved <= before { return Ok(()); }
+            before = moved;
+        }
+    }
 }
 
 /// Idle journal readers, and how many are reading now.
@@ -1637,6 +1661,7 @@ fn shared(dir: &Path) -> Arc<Shared> {
         reading: Used::new(None, &ended),
         journal: Mutex::default(),
         logged: Arc::default(),
+        long: crate::store::LONG_WAL_PAGES.into(),
         checkpointing: std::sync::atomic::AtomicBool::default(),
         durable,
         refused: std::sync::atomic::AtomicBool::default(),
@@ -2626,13 +2651,14 @@ impl Folder {
     }
 
     /// After a commit: once the WAL holds CHECKPOINT_PAGES, a checkpoint moves them into the database beside the writes, and the next
-    /// commit begins the WAL again. One that commits outran leaves them there, for the one a later commit starts.
+    /// commit begins the WAL again.
     fn checkpoint_beside(&self) {
         let full = self.shared.logged.load(std::sync::atomic::Ordering::Relaxed) >= crate::store::CHECKPOINT_PAGES;
         if full && !self.shared.checkpointing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let (shared, path) = (self.shared.clone(), self.db());
             std::thread::spawn(move || {
-                db::checkpoint(&path);
+                let done = db::open(&path).map_err(|error| error.code.to_string()).and_then(|conn| shared.checkpoint(&conn).map_err(|error| format!("{:?}", error.sqlite_error_code())));
+                if let Err(why) = done { tracing::warn!("a project: its log couldn't be copied into its database: {why}"); }
                 shared.checkpointing.store(false, std::sync::atomic::Ordering::Release);
                 shared.ended.ring();
             });
@@ -4397,5 +4423,35 @@ mod audit_tests {
             folder.durable().sync_count() > syncs_after_durable,
             "durable Folder::act must complete fdatasync before returning"
         );
+    }
+
+    /// Saves that follow each other closely outrun each checkpoint beside them, and somebody always reads: the WAL still begins again
+    /// (cl-1657).
+    #[test]
+    fn a_wal_stays_short_while_saves_follow_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = init_project(dir.path());
+        let save = |n: usize| {
+            let document = format!(r#"{{"of":"{}"}}"#, format!("{n:08}").repeat(50_000)); // every page of it changes
+            let write = "INSERT INTO project_view(singleton,document) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET document=excluded.document";
+            folder.journal_write(|tx| Ok(tx.execute(write, [&document])?)).unwrap();
+            std::fs::metadata(dir.path().join("project.db-wal")).unwrap().len()
+        };
+        let saved = std::sync::atomic::AtomicBool::new(false);
+        let longest = std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| while !saved.load(std::sync::atomic::Ordering::Relaxed) {
+                    let reader = db::connect(&folder.db(), true).unwrap();
+                    let tx = reader.unchecked_transaction().unwrap();
+                    tx.query_row("SELECT length(document) FROM project_view", [], |_| Ok(())).ok();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                });
+            }
+            let savers = [0, 1, 2, 3].map(|own| scope.spawn(move || (0..375).map(|n| save(4 * n + own)).max().unwrap()));
+            let longest = savers.map(|saver| saver.join());
+            saved.store(true, std::sync::atomic::Ordering::Relaxed);
+            longest.map(Result::unwrap).into_iter().max().unwrap()
+        });
+        assert!(longest < 150_000_000, "600 MB written, and the WAL had {} MB", longest / 1_000_000);
     }
 }
