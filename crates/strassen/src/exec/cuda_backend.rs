@@ -6621,39 +6621,30 @@ impl LiveExecBackend {
                 .cast_dtype(dst_f32_ptr, scratch_ptr, n as i64, 0, dst_code, stream)
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         } else {
-            dispatch_cuda_linear(
-                cuda,
-                sib_plan.dtype,
-                x_ptr,
-                base_w_ptr,
-                None,
-                scratch_ptr,
-                1,
-                sib_plan.total_out,
-                sib_plan.in_features,
-                stream,
-            )
-            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-            if keep_f32 {
-                let dst_f32_ptr = state
-                    .f32_decode_scratch
-                    .as_ref()
-                    .ok_or_else(|| ExecError::Backend {
+            let shape = [1, sib_plan.total_out, sib_plan.in_features];
+            let kept_f32 = match (keep_f32, state.f32_decode_scratch.as_ref()) {
+                (false, _) => None,
+                (true, Some(scratch)) => Some(scratch.lin_ptr()),
+                (true, None) => {
+                    return Err(ExecError::Backend {
                         context: node.name.clone(),
-                        detail: "fused BF16 sibling linear keep_f32 missing f32_decode_scratch"
-                            .to_owned(),
-                    })?
-                    .lin_ptr();
-                let src_code = dtype_to_cast_code(sib_plan.dtype)?;
+                        detail: "fused BF16 sibling linear keep_f32 missing f32_decode_scratch".to_owned(),
+                    });
+                }
+            };
+            if let Some(out) = kept_f32
+                && try_matvec(cuda, x_ptr, (base_w_ptr, sib_plan.dtype), (out, DType::F32), shape, stream)
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?
+            {
+                return Ok(());
+            }
+            let [rows, n, k] = shape;
+            dispatch_cuda_linear(cuda, sib_plan.dtype, x_ptr, base_w_ptr, None, scratch_ptr, rows, n, k, stream)
+                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+            if let Some(out) = kept_f32 {
+                let from = dtype_to_cast_code(sib_plan.dtype)?;
                 cuda.ops()
-                    .cast_dtype(
-                        scratch_ptr,
-                        dst_f32_ptr,
-                        sib_plan.total_out as i64,
-                        src_code,
-                        0,
-                        stream,
-                    )
+                    .cast_dtype(scratch_ptr, out, n as i64, from, 0, stream)
                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                 return Ok(());
             }
@@ -21238,33 +21229,25 @@ fn launch_cuda_moe_packed_ggml(
     }
     let rw_ptr = resolve_cuda_weight_ptr(state, router_weight, weight_slot)?;
     let rw_dt = weight_dtype(router_weight)?;
-    let rw_f32 = if rw_dt == DType::F32 {
-        rw_ptr
-    } else {
-        cuda.ops()
-            .cast_dtype(
-                rw_ptr,
-                rw_f32,
-                (experts * in_features) as i64,
-                dtype_to_cast_code(rw_dt)?,
-                0,
-                stream,
-            )
+    let router_x = if rw_dt == DType::F32 { x_f32 } else { x_ptr };
+    let shape = [tokens, experts, in_features];
+    let launched = (rw_dt == DType::F32 || rw_dt == in_dtype)
+        && try_matvec(cuda, router_x, (rw_ptr, rw_dt), (logits_f32, DType::F32), shape, stream)
             .map_err(|e| map_strassen_err(node_name, 0, e))?;
-        rw_f32
-    };
-    cuda.cublas()
-        .linear_f32(
-            x_f32,
-            rw_f32,
-            logits_f32,
-            tokens,
-            experts,
-            in_features,
-            cuda.cublas_workspace(),
-            stream,
-        )
-        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    if !launched {
+        let rw_f32 = if rw_dt == DType::F32 {
+            rw_ptr
+        } else {
+            let numel = (experts * in_features) as i64;
+            cuda.ops()
+                .cast_dtype(rw_ptr, rw_f32, numel, dtype_to_cast_code(rw_dt)?, 0, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            rw_f32
+        };
+        cuda.cublas()
+            .linear_f32(x_f32, rw_f32, logits_f32, tokens, experts, in_features, cuda.cublas_workspace(), stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    }
     if let Some(rb) = router_bias {
         let rb_ptr = resolve_cuda_weight_ptr(state, rb, weight_slot)?;
         let rb_dt = weight_dtype(rb)?;
@@ -23137,6 +23120,55 @@ fn dispatch_cuda_quant_linear(
     }
 }
 
+/// Whether ggml's matrix-vector kernel is the faster one for `rows` rows of `[rows, k] @ [n, k]^T`. cuBLASLt gives so
+/// small a product to a handful of blocks. Measured on an RTX 4090 and an RTX 5090 (cr-521).
+#[cfg(feature = "cuda")]
+fn matvec_is_faster(weight: DType, out: DType, rows: usize, n: usize, k: usize) -> bool {
+    let few = rows <= 3 || (rows <= 7 && n * k <= 1 << 18);
+    k >= 1024
+        && k % 2 == 0
+        && match (weight, out) {
+            (DType::F32, DType::F32) => (2..=8).contains(&rows) && n <= 256 && rows * k <= 1 << 14,
+            (DType::Bf16, DType::F32) => n <= 512 && few,
+            // The result's cast is a second launch.
+            (DType::Bf16, DType::Bf16) => (rows == 1 && n == 1) || (rows >= 2 && few && (16..=256).contains(&n)),
+            _ => false,
+        }
+}
+
+/// `out = x @ w^T` by that kernel, or `false` where cuBLASLt is to do it. `x` has the weight's dtype.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn try_matvec(
+    cuda: &CudaEngineInner,
+    x: CuDevicePtr,
+    (w, w_dtype): (CuDevicePtr, DType),
+    (out, out_dtype): (CuDevicePtr, DType),
+    [rows, n, k]: [usize; 3],
+    stream: crate::cuda_ffi::StreamHandle,
+) -> Result<bool, Error> {
+    let ops = cuda.ops();
+    let scratch = cuda.cublas_workspace();
+    let casts = out_dtype != DType::F32;
+    if !matvec_is_faster(w_dtype, out_dtype, rows, n, k)
+        || !ops.has_ggml()
+        || x % 8 != 0
+        || w % 8 != 0
+        || (casts && scratch.bytes() < rows * n * 4)
+    {
+        return Ok(false);
+    }
+    let ty = GgmlType::from_dtype(w_dtype)
+        .ok_or_else(|| Error::Unsupported(format!("dense product with a {w_dtype} matrix")))?
+        .as_raw();
+    let product = if casts { scratch.ptr() } else { out };
+    ops.ggml_mul_mat_vec_f((w, ty), (x, ty), product, k as i32, n as i32, rows as i32, stream)?;
+    if casts {
+        ops.cast_dtype(product, out, (rows * n) as i64, 0, dtype_to_cast_code(out_dtype).map_err(|e| Error::Unsupported(e.to_string()))?, stream)?;
+    }
+    Ok(true)
+}
+
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_cuda_linear(
@@ -23151,6 +23183,11 @@ fn dispatch_cuda_linear(
     in_features: usize,
     stream: crate::cuda_ffi::StreamHandle,
 ) -> Result<(), Error> {
+    if b_ptr.is_none()
+        && try_matvec(cuda, x_ptr, (w_ptr, dtype), (out_ptr, dtype), [rows, out_features, in_features], stream)?
+    {
+        return Ok(());
+    }
     let ws = cuda.cublas_workspace();
     match dtype {
         DType::Bf16 => {
