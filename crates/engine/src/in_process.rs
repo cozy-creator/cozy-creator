@@ -1289,7 +1289,7 @@ impl InProcessMachine {
             })?;
             if let Some(pool) = runs.service.pool() {
                 if let Err(error) = pool.close_project_namespace(&project) {
-                    tracing::warn!("a project whose folder is gone: its executors: {error}");
+                    tracing::warn!("a project whose folder is gone: its executors: {}", crate::private_io::kind(&error));
                 }
             }
             runs.purge_private_wasm_memo(&project);
@@ -1320,7 +1320,7 @@ impl InProcessMachine {
             for project in projects {
                 if let Some(pool) = runs.service.pool() {
                     pool.close_project_namespace(&project).map_err(|error| {
-                        tracing::warn!("a vault view a lock ended: its executors: {error}");
+                        tracing::warn!("a vault view a lock ended: its executors: {}", crate::private_io::kind(&error));
                         Error::conflict(
                             "private_storage_busy",
                             "the project's executors there didn't close; asked again",

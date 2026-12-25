@@ -358,7 +358,7 @@ fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests:
     for id in &unlined {
         match runs.cancel(actor, id) {
             Ok(_) => tracing::info!("list item {id} dropped before it was in line: its run ends, and what it was fetching stops"),
-            Err(error) => tracing::warn!("a list's dropped item {id} wasn't canceled: {}", error.message),
+            Err(error) => tracing::warn!("a list's dropped item {id} wasn't canceled: {}", error.code),
         }
     }
     // Noted before any is admitted: one in line at once is heard.
@@ -398,10 +398,10 @@ fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests:
         }
     }
     let mut planning = lock(&PLANNING);
-    let refused = |planning: &mut HashMap<String, Option<String>>, id: &String, why: &str| {
-        tracing::warn!("list item {id} won't be ready ahead: {why}");
+    let refused = |planning: &mut HashMap<String, Option<String>>, id: &String, error: &Error| {
+        tracing::warn!("list item {id} won't be ready ahead: {}", error.code);
         if let Some(held) = planning.get_mut(id) {
-            *held = Some(why.to_owned());
+            *held = Some(error.message.clone());
         }
     };
     match admitted {
@@ -409,11 +409,11 @@ fn admit(runs: &Arc<Runs>, actor: VerifiedActor, list: List, put: u64, requests:
             for (id, admitted) in ids.iter().zip(admitted) {
                 match admitted {
                     Ok(_) => drop(planning.remove(id)),
-                    Err(error) => refused(&mut *planning, id, &error.message),
+                    Err(error) => refused(&mut *planning, id, &error),
                 }
             }
         }
-        Err(error) => ids.iter().for_each(|id| refused(&mut *planning, id, &error.message)),
+        Err(error) => ids.iter().for_each(|id| refused(&mut *planning, id, &error)),
     }
     tracing::info!("{prefix} list: {} items admitted in {} ms", ids.len(), began.elapsed().as_millis());
 }
@@ -472,7 +472,7 @@ fn settle(runs: &Runs, change: impl FnOnce(&mut Vec<Handed>)) {
                     }
                     match runs.cancel(actor, id) {
                         Ok(_) => tracing::info!("list item {id} dropped: its run ends, and what only it wanted stops downloading"),
-                        Err(error) => tracing::warn!("a list's dropped item {id} wasn't canceled: {}", error.message),
+                        Err(error) => tracing::warn!("a list's dropped item {id} wasn't canceled: {}", error.code),
                     }
                 }
             })

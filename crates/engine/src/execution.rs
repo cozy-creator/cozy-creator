@@ -1248,7 +1248,7 @@ impl Engine {
             .collect();
         active.extend(self.run_table.active_ids_for_project(project_id));
         for id in active {
-            if let Err(error) = self.cancel(&id, actor) { tracing::warn!("run {id} of a project whose folder is gone: {error}"); }
+            if let Err(error) = self.cancel(&id, actor) { tracing::warn!("run {id} of a project whose folder is gone: {}", crate::private_io::kind(&error)); }
         }
         self.erase_project(project_id, ended, false)
     }
@@ -1349,7 +1349,7 @@ impl Engine {
         };
         for (project, roots) in projects {
             if roots.iter().any(|root| holds_project(root, &project)) { continue; }
-            if let Err(error) = self.forget_project(&project, "machine") { tracing::warn!("a project whose folder is gone keeps its records here: {error}"); }
+            if let Err(error) = self.forget_project(&project, "machine") { tracing::warn!("a project whose folder is gone keeps its records here: {}", crate::private_io::kind(&error)); }
         }
     }
     /// Keeps `objects` from the store's eviction while this machine runs, until the next sweep
@@ -1973,7 +1973,7 @@ impl Engine {
             let dir = root.join("results").join(id);
             if let Err(error) = fs::remove_dir_all(&dir) {
                 if error.kind() != io::ErrorKind::NotFound {
-                    tracing::warn!(run = %id, "result copies were not removed immediately: {error}");
+                    crate::private_io::failed(self, id, "result copies were not removed immediately", &error);
                 }
             }
         }
@@ -3553,7 +3553,7 @@ impl Engine {
         // immediately on terminal completion and never expired by a TTL timer).
         // The last run of a project whose folder is gone takes its records with it (cl-1031).
         if let Some(scope) = record.invocation.local_private.as_ref().filter(|scope| record.state.terminal() && self.gone.lock().unwrap().contains(&scope.project_id)) {
-            if let Err(error) = self.erase_project(&scope.project_id, None, false) { tracing::warn!("a project whose folder is gone keeps its records here: {error}"); }
+            if let Err(error) = self.erase_project(&scope.project_id, None, false) { tracing::warn!("a project whose folder is gone keeps its records here: {}", crate::private_io::kind(&error)); }
         }
         Ok(record)
     }
@@ -3570,7 +3570,7 @@ impl Engine {
         }
         if record.invocation.local_private.is_some() {
             if let Err(error) = self.with_journal_coalesced(|journal| Ok(journal.said(record))) {
-                tracing::warn!("other programs still can't write to a project's records: {error}");
+                tracing::warn!("other programs still can't write to a project's records: {}", crate::private_io::kind(&error));
             }
         }
     }
@@ -3973,7 +3973,7 @@ impl Engine {
         self.notify_activity();
         match returned {
             // Only bookkeeping: what the run made stands, and its end is written after.
-            Err(error) if crate::journal::unwritten(&error) => tracing::warn!("run {id}: its executor's return wasn't written: {error}"),
+            Err(error) if crate::journal::unwritten(&error) => crate::private_io::failed(self, id, "its executor's return wasn't written", &error),
             returned => drop(returned?),
         }
         Ok(())
@@ -4101,7 +4101,7 @@ impl Engine {
     pub(crate) fn drop_scratch(&self, id: &str) {
         let Ok(root) = self.custody_root(id) else { return };
         match fs::remove_dir_all(root.join("scratch").join(id)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => tracing::warn!(run = %id, "its scratch was not removed: {error}"),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => crate::private_io::failed(self, id, "its scratch was not removed", &error),
             _ => {}
         }
     }
@@ -4252,7 +4252,7 @@ impl Engine {
         self.backend.give_up_records();
         for scope in self.dispatch_scopes() {
             if let (_, Some(error)) = crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.write_ends(waits)) {
-                tracing::warn!("how a run ended couldn't be written: {error}");
+                tracing::warn!("how a run ended couldn't be written: {}", crate::private_io::kind(&error));
             }
         }
     }
@@ -4837,6 +4837,42 @@ mod tests {
         let engine = Engine::open(&base.join("engine"), crate::storage::open(&base.join("store")).unwrap()).unwrap();
         fs::create_dir(base.join("was")).unwrap();
         (dir, engine, crate::uuid::simple().to_string(), base.join("was"), base.join("now"))
+    }
+
+    /// What fails for a project is in the machine's log by its kind, and never where the project is; what fails for a run of none,
+    /// with all the error says.
+    #[test]
+    fn the_log_says_a_projects_error_by_its_kind() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let (dir, engine, project, was, beside) = a_project_to_move();
+        let in_theirs = project_open(&project, &was, 1);
+        let theirs = goes_in(&engine, "theirs", &in_theirs);
+        let call = Invocation { parent: theirs.clone(), entrypoint: "upscale".into(), local_private: Some(in_theirs), ..Default::default() };
+        let call = engine.accept_child("actor", "theirs/0", "sha256:call", call, &engine.get(&theirs).unwrap(), None).unwrap().0.id;
+        let accepting = crate::journal::Accepting { id: "free", digest: "sha256:a", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        let free = engine.accept_runs("actor", vec![accepting], true).unwrap().remove(0).unwrap().0.id;
+
+        // A folder is where its records' file would be, so they can't be opened.
+        fs::create_dir_all(beside.join(crate::private_io::AREA).join("objects.sqlite3")).unwrap();
+        let storage = api::machine::LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: beside.clone(), ordinary: false };
+        let marker = api::machine::LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "1".repeat(64) };
+        fs::write(beside.join(api::machine::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+
+        let logs = dir.path().join("logs");
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(crate::config::log_layer(&logs).unwrap()), || {
+            crate::private_io::failed(&engine, &theirs, "its size", &io::Error::other(format!("no room in {}", was.display())));
+            crate::private_io::failed(&engine, &call, "its scratch", &io::Error::other(format!("no room in {}", was.display())));
+            crate::private_io::failed(&engine, &free, "its size", &io::Error::other("no room in the machine's own folder"));
+            crate::private_io::admit(&engine, &storage, &marker.token, "actor").unwrap();
+        });
+        let said: String = fs::read_dir(&logs).unwrap().map(|file| fs::read_to_string(file.unwrap().path()).unwrap()).collect();
+        assert!(crate::private_io::records(&storage).err().unwrap().to_string().contains("objects.sqlite3"), "the run that needs them is told all");
+        assert!(said.contains("its size: other error") && said.contains("its size: no room in the machine's own folder"), "{said}");
+        assert!(said.contains("a project's records couldn't be opened: ") && said.contains("(SQLite error "), "{said}");
+        let kept: String = engine.logs(&theirs).unwrap().iter().map(|line| String::from_utf8_lossy(&line.product).into_owned()).collect();
+        assert!(kept.contains(&format!("its size: no room in {}", was.display())), "the run's own history has it all: {kept}");
+        assert!(kept.contains(&format!("upscale: its scratch: no room in {}", was.display())), "and what fails for a call of it: {kept}");
+        assert!(!said.contains(was.parent().unwrap().to_str().unwrap()), "{said}");
     }
 
     /// Its folder went while a run of it went: it isn't gone once it's open where it moved to, before anything ran there and after.
