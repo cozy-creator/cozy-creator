@@ -7,10 +7,11 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError, atomic::{AtomicUsize, Ordering}},
+    sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, atomic::{AtomicUsize, Ordering}},
     time::Instant,
 };
 
+use crate::packages_store::PackagesStore;
 use infer::MatcherType;
 use platform::{durable, paths::Home};
 use api::{
@@ -518,10 +519,15 @@ impl Asset {
         self.versions.iter().any(|version| !version.is_failed())
     }
 
-    /// The answer a function gives the same `inputs` (and `seed`, when one is asked) every time, made already. A chat's later turn has
-    /// more than its inputs, and one someone stopped isn't the whole answer.
-    pub(crate) fn made_of(&self, inputs: &str, seed: Option<u64>) -> Option<&Version> {
-        let same = |version: &&Version| version.inputs == inputs && (seed.is_none() || version.seed == seed);
+    /// The highest number it gave, whether that take landed or not, or holds from another computer.
+    pub(crate) fn last_number(&self) -> u32 {
+        self.on_record().map(|version| version.number).fold(self.numbered, u32::max)
+    }
+
+    /// The answer a function gives the same `inputs` and `seed` every time, made already. `own` is the seed `inputs` themselves name, which a
+    /// version made with no other says nothing of. A chat's later turn has more than its inputs, and one someone stopped isn't the whole answer.
+    pub(crate) fn made_of(&self, inputs: &str, seed: Option<u64>, own: Option<u64>) -> Option<&Version> {
+        let same = |version: &&Version| version.inputs == inputs && version.seed.or(own) == seed;
         self.succeeded_versions().rev().filter(same).find(|version| !version.goes_on() && !version.stopped())
     }
 
@@ -688,9 +694,6 @@ pub(crate) struct Owed {
     /// What renders going may still call an asset, (from, to): a run on its way, a job being sent. Its row is under the new name; these find it until the walk ends.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub renames: Vec<(String, String)>,
-    /// The last number each asset's jobs took, by name key: taking one rewrites nothing of the project. One that failed stays taken.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub numbered: BTreeMap<String, u32>,
     /// This walk's runs not over: what they land is their version's. With the version listed whose file is on its way, which a restart follows.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub runs: BTreeMap<u64, Option<Coming>>,
@@ -789,7 +792,6 @@ impl WalkFile {
         apart::<Vec<Ask>, Ask>(&mut saved, "/walk/asks", &mut unread);
         apart::<BTreeMap<String, String>, String>(&mut saved, "/walk/asked", &mut unread);
         apart::<Vec<(String, String)>, (String, String)>(&mut saved, "/walk/renames", &mut unread);
-        apart::<BTreeMap<String, u32>, u32>(&mut saved, "/walk/numbered", &mut unread);
         apart::<BTreeMap<u64, Option<Coming>>, Option<Coming>>(&mut saved, "/walk/runs", &mut unread);
         apart::<Vec<RunFile>, RunFile>(&mut saved, "/walk/landing", &mut unread);
         apart::<BTreeMap<String, super::chat_work::Work>, super::chat_work::Work>(&mut saved, "/walk/works", &mut unread);
@@ -824,12 +826,8 @@ impl WalkFile {
     /// What was noted as sent under `key` never was: its render owes it again, under the same key and number, unless someone stopped it.
     pub(crate) fn owe_again(&mut self, key: &str) {
         let Some(pending) = self.pending.remove(key) else { return };
-        let name = name_key(&pending.asset);
-        if let Some(last) = self.walk.numbered.get_mut(&name).filter(|last| **last == pending.version.number) {
-            *last -= 1;
-        }
         if let (Some(take), Some(ask)) = (pending.take.filter(|_| !pending.stopped), self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask)) {
-            ask.sent.remove(&name);
+            ask.sent.remove(&name_key(&pending.asset));
             ask.takes.push(Take { asset: pending.asset, ..*take });
         }
     }
@@ -934,6 +932,14 @@ impl Owed {
     pub(crate) fn is_empty(&self) -> bool {
         self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty()
     }
+
+    /// `asset` was tried by render `ask`, whichever way it went: it isn't owed again, a restart too.
+    pub(crate) fn settled(&mut self, ask: &str, asset: &str, key: &str) {
+        for mine in self.asks.iter_mut().filter(|mine| mine.id == ask) {
+            mine.sent.insert(name_key(asset));
+            mine.takes.retain(|take| take.key != key);
+        }
+    }
 }
 
 /// A version listed before its files have landed.
@@ -963,6 +969,9 @@ pub(crate) struct Target {
 pub(crate) struct Take {
     pub key: String,
     pub asset: String,
+    /// Its number, given as it's asked and nobody else's from then on (cl-1573). 0: this computer makes it, and numbers it as it lands.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub number: u32,
     /// What its box was when asked, as a digest: its key without its rewrite, its rewriter, and what it read.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub asked_as: String,
@@ -1012,24 +1021,29 @@ impl Lock {
         !self.walk.asks.is_empty() || !self.pending.is_empty() || !self.walk.renames.is_empty() || !self.walk.runs.is_empty()
     }
 
-    /// The next version of `name`'s number, taken: past what's listed and what this walk gave.
-    pub(crate) fn next_number(&mut self, name: &str) -> u32 {
-        let listed = self.listed_number(name);
-        let last = self.walk.numbered.entry(name_key(name)).or_default();
-        *last = (*last).max(listed) + 1;
-        *last
-    }
-
-    /// The number `version` of `name` lands with: the one it was sent with, else the next when another version took that meanwhile, as one
-    /// from another computer does.
-    pub(crate) fn number_for(&mut self, name: &str, version: &Version) -> u32 {
+    /// The number `version` of `name` lands with: the one it was asked with, else the next, as when another computer's version took that
+    /// one meanwhile.
+    pub(crate) fn number_for(&mut self, name: &str, kind: &str, version: &Version) -> u32 {
         let taken = self.asset(name).is_some_and(|held| held.on_record().any(|other| other.number == version.number && other.id != version.id));
-        if taken && !version.id.is_empty() { self.next_number(name) } else { version.number }
+        if version.number == 0 || taken && !version.id.is_empty() { self.number(name, kind) } else { version.number }
     }
 
-    /// The number the next version of `name` would take, as far as what's listed says.
-    pub(crate) fn listed_number(&self, name: &str) -> u32 {
-        self.asset(name).map_or(0, |held| held.numbered.max(held.versions.iter().map(|version| version.number).max().unwrap_or(0)))
+    /// Take `key` isn't needed, as its box has what it would make: the next one asked gets its number, unless one was asked since.
+    pub(crate) fn unneeded(&mut self, key: &str) {
+        let Some(take) = self.walk.asks.iter().flat_map(|ask| &ask.takes).find(|take| take.key == key) else { return };
+        if let Some(held) = self.assets.get_mut(&name_key(&take.asset)).filter(|held| take.number > 0 && held.numbered == take.number) {
+            held.numbered -= 1;
+        }
+    }
+
+    /// The seed `name` failed with on `inputs`, which its next take goes on with, so finished segments aren't paid twice. None once a take
+    /// asked or on its way has it.
+    pub(crate) fn seed_again(&self, name: &str, inputs: &str) -> Option<u64> {
+        let key = name_key(name);
+        let seed = self.asset(name)?.tried.as_ref().filter(|tried| tried.inputs == inputs)?.seed;
+        let asked = self.walk.asks.iter().flat_map(|ask| &ask.takes).any(|take| name_key(&take.asset) == key && take.seed == Some(seed));
+        let going = self.pending.values().any(|pending| name_key(&pending.asset) == key && pending.version.inputs == inputs && pending.version.seed == Some(seed));
+        (!asked && !going).then_some(seed)
     }
 
     pub(crate) fn asset(&self, name: &str) -> Option<&Asset> {
@@ -1073,7 +1087,6 @@ impl Lock {
         let key = name_key(name);
         self.walk.renames.iter().any(|(was, _)| name_key(was) == key)
             || self.assets.get(&key).is_some_and(|held| held.on_record().next().is_none())
-            || self.walk.numbered.contains_key(&key)
     }
 
     /// A new box takes `name`: drop any stale rename alias from `name` and any non-versioned remnant
@@ -1083,11 +1096,6 @@ impl Lock {
         self.walk.renames.retain(|(was, _)| name_key(was) != key);
         if self.assets.get(&key).is_some_and(|held| held.on_record().next().is_none()) {
             self.assets.remove(&key);
-        }
-        let active = self.pending.values().any(|pending| name_key(&pending.asset) == key)
-            || self.walk.asks.iter().any(|ask| ask.takes.iter().any(|take| name_key(&take.asset) == key));
-        if !active {
-            self.walk.numbered.remove(&key);
         }
     }
 
@@ -1104,10 +1112,11 @@ impl Lock {
         asset
     }
 
-    /// `name`'s next number, given now: one past every number it gave.
+    /// `name`'s next number, given now: one past every number it gave. Of a take on its way, an older build kept that only here (cl-1573).
     pub(crate) fn number(&mut self, name: &str, kind: &str) -> u32 {
+        let going = self.pending.values().filter(|pending| name_key(&pending.asset) == name_key(name)).map(|pending| pending.version.number).max();
         let asset = self.asset_mut(name, kind);
-        asset.numbered = asset.numbered.max(asset.versions.iter().map(|version| version.number).max().unwrap_or(0)) + 1;
+        asset.numbered = asset.last_number().max(going.unwrap_or(0)) + 1;
         asset.numbered
     }
 
@@ -1319,6 +1328,8 @@ struct Shared {
     /// Immutable CAS file sizes under `files/`, cached by relative path (`files/<hex>.<ext>`) so
     /// `orphans()` doesn't stat every orphaned file over FUSE on every revision.
     file_sizes: Mutex<HashMap<String, u64>>,
+    /// The packages installed here, once the project is opened with them.
+    packages: OnceLock<Arc<PackagesStore>>,
 }
 
 /// Idle journal readers, and how many are reading now.
@@ -1618,6 +1629,7 @@ fn shared(dir: &Path) -> Arc<Shared> {
         book: Mutex::default(),
         films: Mutex::default(),
         file_sizes: Mutex::default(),
+        packages: OnceLock::new(),
     });
     shared.insert(key, Arc::downgrade(&held));
     held
@@ -1806,6 +1818,11 @@ impl Folder {
         let inspected = inspect(&folder)?;
         folder.unbind_elsewhere()?;
         Ok((folder, inspected))
+    }
+
+    /// What's written from now on asks these packages' tools which of their fields are prose.
+    pub(crate) fn knows(&self, packages: &Arc<PackagesStore>) {
+        drop(self.shared.packages.set(packages.clone()));
     }
 
     /// Its identity: the document's, as its rows keep it beside it (`db::identity`).
@@ -2130,6 +2147,7 @@ impl Folder {
             extra.key = Some(key);
         }
         extra.answer = said;
+        extra.packages = self.shared.packages.get().cloned();
         if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.key.is_none() && extra.answer.is_none() {
             return Ok(answer);
         }
@@ -2252,13 +2270,13 @@ impl Folder {
                 .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't configure {}: {e}.", self.db().display())))?;
             let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap_or_default();
             let wal = mode.eq_ignore_ascii_case("wal");
+            self.shared.durable.set_wal(wal);
             if wal {
                 // In WAL mode commits append to the WAL without inline fdatasync; durable writes
                 // flush via `self.shared.durable.wait(commit)` outside `writing` and `held`.
-                conn.pragma_update(None, "synchronous", "NORMAL")
+                platform::durable::sealed::flushed_by(&conn, &self.shared.durable)
                     .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't configure {}: {e}.", self.db().display())))?;
             }
-            self.shared.durable.set_wal(wal);
             *turn = Some(conn);
         }
         Ok(turn.as_mut().expect("opened"))

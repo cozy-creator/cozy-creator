@@ -51,7 +51,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use platform::durable::{self, DiskClass};
+use platform::durable::{self, create_dir_below, DiskClass};
 
 use crate::err::{Code, Refusal};
 use crate::format::{self, is_digest, ObjectRef};
@@ -319,11 +319,11 @@ impl std::fmt::Debug for Reclaim {
 impl Store {
     /// This process's writable handle on the store at `root`, opened (or created) on first use.
     /// A second call for the same root, or one after a [`StoreWriter`] opened it here, shares
-    /// that handle. Another process holding `<root>/owner.lock` fails it with
+    /// that handle. The folder `root` is in has to be there. Another process holding `<root>/owner.lock` fails it with
     /// [`Error::StoreBusy`]. Read-only callers use [`ReadOnlyStore::open`].
     pub fn shared(root: impl Into<PathBuf>) -> Result<Store> {
         let root = root.into();
-        fs::create_dir_all(&root).map_err(fail("create", &root))?;
+        create_dir_below(root.parent().unwrap_or(&root), &root).map_err(fail("create", &root))?;
         let real = platform::durable::canonical(&root).map_err(|e| fail("resolve", &root)(e.into()))?;
         loop {
             let mut open = open_stores();
@@ -376,7 +376,6 @@ impl Store {
         owner_lock: Arc<writer::OwnerLock>,
     ) -> Result<Store> {
         let root = root.into();
-        fs::create_dir_all(&root).map_err(fail("create", &root))?;
         let real = platform::durable::canonical(&root).map_err(|e| fail("resolve", &root)(e.into()))?;
         Self::open_initialized(
             real,
@@ -426,7 +425,7 @@ impl Store {
         }
         for dir in LAYOUT {
             let path = root.join(dir);
-            fs::create_dir_all(&path).map_err(fail("create", &path))?;
+            create_dir_below(&root, &path).map_err(fail("create", &path))?;
         }
         let store = Store {
             durability: Durability::of(&root),
@@ -968,7 +967,7 @@ impl Store {
         let shard = blob.parent().expect("a blob has a shard");
         let created = !shard.is_dir();
         if created {
-            fs::create_dir_all(shard).map_err(fail("create", shard))?;
+            create_dir_below(&self.root, shard).map_err(fail("create", shard))?;
         }
         fs::rename(temp, blob).map_err(fail("rename into", blob))?;
         if !self.flushes() {
@@ -994,7 +993,7 @@ impl Store {
             let dir = path.parent().expect("a record has a directory");
             let created = !dir.is_dir();
             if created {
-                fs::create_dir_all(dir).map_err(fail("create", dir))?;
+                create_dir_below(&self.root, dir).map_err(fail("create", dir))?;
             }
             fs::rename(&temp, path).map_err(fail("rename into", path))?;
             if flush {
@@ -1592,6 +1591,20 @@ pub(crate) fn test_store(root: impl Into<PathBuf>) -> (StoreWriter, Store) {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_store_brings_back_no_folder_that_has_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().join("place");
+        assert!(Store::shared(place.join("store")).is_err());
+        assert!(!place.exists());
+        fs::create_dir(&place).unwrap();
+        let store = Store::shared(place.join("store")).unwrap();
+        store.put(&b"before"[..], None).unwrap();
+        fs::remove_dir_all(&place).unwrap();
+        assert!(store.put(&b"after"[..], None).is_err());
+        assert!(!place.exists());
+    }
 
     #[test]
     fn stale_held_journal_with_missing_partial_is_truncated() {

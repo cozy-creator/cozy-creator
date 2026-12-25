@@ -642,8 +642,8 @@ export class Client {
   }
 
   /** These boxes as they stand, at once: those gone said as gone, an answer, never a 404 a browser logs. */
-  readAssets(id: string, names: string[]): Promise<AssetsRead> {
-    return this.json(`${project(id)}/read`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ names } satisfies ReadAssets) })
+  readAssets(id: string, names: string[], signal?: AbortSignal): Promise<AssetsRead> {
+    return this.json(`${project(id)}/read`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ names } satisfies ReadAssets), signal })
   }
 
   projectAddress(reference: string): Promise<ProjectAddress> {

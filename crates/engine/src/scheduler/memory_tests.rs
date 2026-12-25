@@ -253,7 +253,7 @@ fn a_render_is_paused_only_for_a_job_that_has_the_memory_then() {
             let steps = Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(1000), remaining_ms: Some((200 - step) * 1000) };
             if !m.apply(steps).iter().any(|c| matches!(c, Command::YieldWorkerJob { .. })) { continue }
             paused += 1;
-            let cmds = m.apply(Event::JobPaused { job_id: JobId(1), checkpoint_path: Some("/x".into()), next_step: step as u32, total_steps: 200 });
+            let cmds = m.apply(Event::JobPaused { job_id: JobId(1), state_bytes: 20 << 20, next_step: step as u32, total_steps: 200 });
             assert!(sent(&cmds, 2), "paused for a job that didn't start");
             assert!(sent(&m.ends(2), 1), "the render didn't go on");
         }
@@ -342,7 +342,7 @@ impl World {
                         let gpus = self.jobs.get_mut(&job_id).map(|on| std::mem::take(&mut on.1)).unwrap_or_default();
                         if gpus.is_empty() { continue }
                         for on in &gpus { cmds.extend(self.m.reports(index(on))) }
-                        cmds.extend(self.m.apply(Event::JobPaused { job_id, checkpoint_path: Some("/x".into()), next_step: 1, total_steps: 100 }));
+                        cmds.extend(self.m.apply(Event::JobPaused { job_id, state_bytes: 20 << 20, next_step: 1, total_steps: 100 }));
                     }
                     Command::CancelWorkerJob { job_id, .. } => if let Some((run, gpus)) = self.jobs.remove(&job_id) {
                         for on in &gpus { cmds.extend(self.m.reports(index(on))) }

@@ -646,7 +646,7 @@ impl RunTable {
             (live.record.state == State::Running).then_some(live.record.started_at_ms);
         let out = f(live)?;
         if let Some(since) =
-            running_since.filter(|&s| s > 0 && live.record.state != State::Running)
+            running_since.filter(|&s| s > 0 && live.record.state != State::Running && live.record.started_at_ms > 0)
         {
             let now = crate::machine::lifecycle::now_ms().max(0) as u64;
             live.record.executed_ms += now.saturating_sub(since);

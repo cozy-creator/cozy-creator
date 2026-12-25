@@ -238,6 +238,8 @@ pub struct Flux3KleinGenerateEditFrame {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_interior: Option<bool>,
 }
 
 /// Request payload for `flux.3-klein/generate`: Klein Base, 50 steps with CFG 4: text to image, or an edit of up to ten ordered pictures.
@@ -288,6 +290,8 @@ pub struct Flux3KleinGenerateTurboEditFrame {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_interior: Option<bool>,
 }
 
 /// Request payload for `flux.3-klein/generate_turbo`: The distilled Klein, 16 steps, no guidance: text to image, or an edit of up to ten ordered pictures.
@@ -334,6 +338,8 @@ pub struct Flux3KleinImageEditFrame {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_interior: Option<bool>,
 }
 
 /// Request payload for `flux.3-klein/image`: FLUX.3 Klein on a canvas, upsampled: the distilled model, or Base, which loads only when asked for.
@@ -696,6 +702,8 @@ pub struct MinimaxH3ImageGenerateEditFrame {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_interior: Option<bool>,
 }
 
 /// Request payload for `minimax-h3-image/generate`: MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the prompt mentions.
@@ -753,6 +761,8 @@ pub struct PH3ImageGenerateEditFrame {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_interior: Option<bool>,
 }
 
 /// Request payload for `p-h3-image/generate`: P-H3-Image, 8 steps without CFG at 4 MP: text to image, or an edit of the pictures the prompt mentions.
@@ -869,6 +879,8 @@ pub struct QwenImage2GenerateEditFrame {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_interior: Option<bool>,
 }
 
 /// Request payload for `qwen-image-2/generate`: Qwen-Image-2.1, the 40-step base model.
@@ -897,6 +909,8 @@ pub struct QwenImage2GenerateTurboEditFrame {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_interior: Option<bool>,
 }
 
 /// Request payload for `qwen-image-2/generate_turbo`: Qwen-Image-2.1 with Alibaba PAI's Fun Acc: the same inputs, in 4 steps.
@@ -925,6 +939,8 @@ pub struct QwenImage2ImageEditFrame {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_interior: Option<bool>,
 }
 
 /// Request payload for `qwen-image-2/image`: Qwen Image 2.1 on a canvas: Turbo (the base model and its Fun Acc overlay), or the full 40 steps.

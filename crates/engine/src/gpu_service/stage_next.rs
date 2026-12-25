@@ -54,11 +54,11 @@ impl Pool {
         engine.notify_activity();
     }
 
-    /// Run `key` left its GPU.
-    pub(super) fn unstepped(&self, key: &RunKey) {
+    /// Run `key` left its GPU: whether it had taken a step.
+    pub(super) fn unstepped(&self, key: &RunKey) -> bool {
         let mut calls = self.stage_next.calls.lock().unwrap();
         calls.invoked.remove(key);
-        calls.stepped.remove(key);
+        calls.stepped.remove(key)
     }
 
     /// Whether any active GPU call has not yet reported its first compute step (still reading

@@ -1024,7 +1024,17 @@ impl Service {
             for record in ready_in_scope {
                 let key = RunKey::new(scope.clone(), &record.id);
                 let step = crate::sealed_vault::within_scope_opt(scope.as_deref(), || -> io::Result<bool> {
-                    match calls.as_ref().map_or(crate::access::Ready::Yes, |calls| calls.source_ready(&key)) {
+                    let ready = match calls.as_ref().and_then(|calls| calls.source_ready(&key)) {
+                        Some(ready) => ready,
+                        // An engine before this one prepared it, and what fetched its models ended with that one (cl-1576).
+                        None if self.engine.prepare_again(&record.id)? => {
+                            // Read after that write: without them yet, the start takes it up once they're there (`serve::wire_runs`).
+                            if let Some(calls) = self.calls() { calls.resume_beside(&self.engine, &record.id)?; }
+                            return Ok(false);
+                        }
+                        None => crate::access::Ready::Yes,
+                    };
+                    match ready {
                         crate::access::Ready::Yes => return Ok(true),
                         crate::access::Ready::Waiting(on) => {
                             let reason = match on.is_empty() {
@@ -1129,6 +1139,8 @@ impl Service {
                         "waiting for an earlier process to let go of the GPUs".to_owned()
                     } else if cpu_full {
                         self.cpu_wait(&scope, &record, &holders)
+                    } else if self.submitted_gpu_jobs.lock().unwrap().get(&key).is_some_and(|sent| pool.scheduler().waits_for_ram(sent.job)) {
+                        "waiting for free RAM".to_owned()
                     } else if invocation.degree > 0 {
                         let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|sent| sent.job);
                         sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| "waiting for a free GPU".to_owned())

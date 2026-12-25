@@ -2,17 +2,23 @@
 use super::{NativeDetachedRequest, NativeServeRequest, unix_common};
 use crate::{
     APFS_MARKER, CONTROL_ACK, Error, Missing, MountOptions, Provider, Result, SessionControl,
-    clean_command, control_status, io_error, requirements,
+    clean_command, control_process, io_error, requirements,
 };
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fs::{self, OpenOptions},
     io,
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    sync::{
+        LazyLock, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 pub(crate) use unix_common::{
@@ -252,8 +258,9 @@ pub(crate) fn configure_detached_command(ext: &ProviderExt, command: &mut Comman
     unix_common::configure_unix_arg0(command);
 }
 
-pub(crate) fn configure_securefs_mount(_command: &mut Command) -> Result<()> {
-    Ok(())
+/// `securefs` ends with its supervisor, however that ends: nothing serves the view on.
+pub(crate) fn configure_securefs_mount(command: &mut Command) -> Result<()> {
+    Ok(platform::process::end_with_this_process(command)?)
 }
 
 pub(crate) fn debug_readiness(_view: &Path, _supervisor: u32) {}
@@ -263,7 +270,202 @@ pub(crate) fn shutdown_ack(_ext: &ProviderExt) -> Duration {
 }
 
 pub(crate) fn is_mounted(_provider: &Provider, view: &Path) -> Result<bool> {
+    mounted(view)
+}
+
+pub(crate) fn mounted(view: &Path) -> Result<bool> {
     Ok(linux_identity(view)?.is_some())
+}
+
+/// How long taking a dead view off the mount table is waited for: nothing can be read in it any more.
+const STALE: Duration = Duration::from_secs(2);
+
+/// How long an unmount may take before what serves the view is ended instead.
+const LATE: Duration = Duration::from_secs(2);
+
+/// Takes a live view away. Says whether what was `serving` it had to be ended for that.
+///
+/// It's away once it's off the mount table: a slow disk may hold up the unmounting program for long after. If it stays on the table,
+/// `serving` is ended, or the view is [`Error::Busy`] if a file in it is open. Without `serving` the unmount is waited for while it goes on.
+pub(crate) fn unmount_live(
+    provider: &Provider,
+    view: &Path,
+    serving: Option<&mut Child>,
+) -> Result<bool> {
+    unmount(view, serving, |status| provider.failure("unmount", status))
+}
+
+/// [`unmount_live`] for a view that isn't known by whom it's served.
+pub(crate) fn end_left(view: &Path) -> Result<()> {
+    unmount(view, None, |status| {
+        io_error("unmount")(io::Error::other(status.to_string()))
+    })
+    .map(drop)
+}
+
+fn unmount(
+    view: &Path,
+    mut serving: Option<&mut Child>,
+    failed: impl Fn(ExitStatus) -> Error,
+) -> Result<bool> {
+    let mut program = start_unmount(view, false)?;
+    let began = Instant::now();
+    let exact = platform::process::Birth::of(program.id())
+        .and_then(|birth| platform::process::Exact::open(&birth))?;
+    let mut watcher = platform::liveness::PidWatcher::new(program.id(), began);
+    let mut watched = began;
+    let away = loop {
+        if exact
+            .as_ref()
+            .map_or(Ok(true), |exact| exact.wait_for(Duration::from_millis(50)))?
+        {
+            let status = program.wait().map_err(io_error("wait for the unmount"))?;
+            if mounted(view)? {
+                return Err(Error::Busy(view.to_path_buf()));
+            }
+            if !status.success() {
+                return Err(failed(status));
+            }
+            return Ok(false);
+        }
+        if !mounted(view)? {
+            break Ok(false);
+        }
+        if let Some(serving) = serving.as_mut().filter(|_| began.elapsed() >= LATE) {
+            if end_unused(serving, view)? {
+                break Ok(true);
+            }
+            let _ = program.kill();
+            break Err(Error::Busy(view.to_path_buf()));
+        }
+        if watched.elapsed() >= platform::liveness::SAMPLE_INTERVAL {
+            watched = Instant::now();
+            // Held up in the kernel, it goes on while the disks are written to.
+            let written = platform::process::in_kernel(program.id()).map_or(0, |_| written_pages());
+            let report = watcher.check(watched, written);
+            if report.is_stalled()
+                && report.evidence != Some(platform::liveness::Evidence::Exited)
+            {
+                let _ = program.kill();
+                break Err(Error::ControlTimeout("unmount"));
+            }
+        }
+    };
+    thread::spawn(move || {
+        let _ = program.wait();
+    });
+    away
+}
+
+/// The program that takes `view` off the mount table; if `dead`, also with files in it still open.
+fn start_unmount(view: &Path, dead: bool) -> Result<Child> {
+    for program in ["fusermount3", "fusermount"] {
+        let mut command = clean_command(Path::new(program));
+        command
+            .args(if dead { &["-u", "-z"][..] } else { &["-u"] })
+            .arg(view)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error("start filesystem control command")(error)),
+        }
+    }
+    Err(Error::DriverMissing(requirements()))
+}
+
+/// Takes a view that nothing serves off the mount table, waited for at most `budget`. It goes on after that.
+fn detach(view: &Path, budget: Duration) {
+    static GOING: LazyLock<Mutex<BTreeSet<PathBuf>>> = LazyLock::new(Mutex::default);
+    let going = || GOING.lock().unwrap_or_else(PoisonError::into_inner);
+    let began = Instant::now();
+    if going().insert(view.to_owned()) {
+        let started = start_unmount(view, true);
+        let view = view.to_owned();
+        thread::spawn(move || {
+            if let Ok(mut program) = started {
+                let _ = program.wait();
+            }
+            going().remove(&view);
+        });
+    }
+    while mounted(view).unwrap_or(false) && going().contains(view) && began.elapsed() < budget {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The pages the kernel has written to this computer's disks.
+fn written_pages() -> u64 {
+    let counts = fs::read_to_string("/proc/vmstat").unwrap_or_default();
+    counts
+        .lines()
+        .find_map(|line| line.strip_prefix("nr_written ")?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Ends what serves `view`, unless a file in it is open. What was written there is in the encrypted files by then, all but what is only
+/// in a mapping of an open file. It's stopped while that's looked at, so nothing opens one meanwhile.
+fn end_unused(serving: &mut Child, view: &Path) -> Result<bool> {
+    let pid = serving.id();
+    let exact = platform::process::Birth::of(pid)
+        .and_then(|birth| platform::process::Exact::open(&birth))?;
+    if let Some(exact) = exact {
+        exact.pause(true)?;
+        let unused = thread::scope(|scope| {
+            let (say, said) = mpsc::channel();
+            scope.spawn(move || say.send(in_use(view, pid)));
+            // What waits for the stopped one can keep its mappings from being read: it's at work there, and goes on.
+            let used = said.recv_timeout(LATE).unwrap_or(true);
+            if used { exact.pause(false) } else { Ok(()) }.map(|()| !used)
+        })?;
+        if !unused {
+            return Ok(false);
+        }
+    }
+    let _ = serving.kill();
+    serving.wait().map_err(io_error("end the filesystem provider"))?;
+    Ok(true)
+}
+
+/// Whether a program has a file in `view` open or mapped, or works in it: any but this one and `serving`. Read from `/proc` alone, as the
+/// view may not answer. One that keeps from others what it has open, as an ssh agent does, isn't seen.
+pub(crate) fn in_use(view: &Path, serving: u32) -> bool {
+    let view = resolved(view);
+    let Ok(Some(identity)) = linux_identity(&view) else {
+        return false;
+    };
+    let mut ids = identity.split(':').filter_map(|id| id.parse::<u32>().ok());
+    let (Some(mount), Some(major), Some(minor)) = (ids.next(), ids.next(), ids.next()) else {
+        return false;
+    };
+    let mapped = format!(" {major:02x}:{minor:02x} ");
+    let processes = fs::read_dir("/proc").into_iter().flatten().flatten();
+    let own = [std::process::id(), serving];
+    processes
+        .filter(|entry| {
+            let pid = entry.file_name().to_str().and_then(|pid| pid.parse().ok());
+            pid.is_some_and(|pid| !own.contains(&pid))
+        })
+        .any(|entry| {
+            let process = entry.path();
+            let inside = |link: PathBuf| fs::read_link(link).ok().filter(|to| to.starts_with(&view));
+            // The folder below the view has its path too, and is held open.
+            let of_view = |fd: OsString| {
+                fs::read_to_string(process.join("fdinfo").join(fd)).is_ok_and(|info| {
+                    info.lines()
+                        .filter_map(|line| line.strip_prefix("mnt_id:"))
+                        .any(|id| id.trim().parse() == Ok(mount))
+                })
+            };
+            let files = fs::read_dir(process.join("fd")).into_iter().flatten().flatten();
+            inside(process.join("cwd")).is_some()
+                || files
+                    .into_iter()
+                    .any(|fd| inside(fd.path()).is_some_and(|to| to != view || of_view(fd.file_name())))
+                || fs::read_to_string(process.join("maps")).is_ok_and(|maps| maps.contains(&mapped))
+        })
 }
 
 pub(crate) fn unmount_with_budget(
@@ -273,7 +475,8 @@ pub(crate) fn unmount_with_budget(
 ) -> Result<()> {
     // securefs may detach a live Unix mount. Normal locking instead lets the kernel refuse
     // open handles; a missing acknowledgment never authorizes killing a live provider.
-    let status = linux_unmount(view, false, budget)?;
+    let program = start_unmount(view, false)?;
+    let (status, _) = control_process(program, "unmount", budget)?;
     if is_mounted(provider, view)? {
         return Err(Error::Busy(view.to_path_buf()));
     }
@@ -284,8 +487,8 @@ pub(crate) fn unmount_with_budget(
 }
 
 pub(crate) fn detach_stale(view: &Path) {
-    if linux_identity(view).is_ok_and(|identity| identity.is_some()) {
-        let _ = linux_unmount(view, true, CONTROL_ACK);
+    if mounted(view).unwrap_or(false) {
+        detach(view, STALE);
     }
 }
 
@@ -299,15 +502,13 @@ pub(crate) fn detach_moved(view: &Path) {
         if fields.get(separator + 1) != Some(&b"fuse.securefs".as_slice()) { continue }
         let Some(at) = fields.get(4).map(|at| PathBuf::from(OsString::from_vec(unescape_mount_path(at)))) else { continue };
         if at.ends_with(&named) {
-            let _ = linux_unmount(&at, true, CONTROL_ACK);
+            detach(&at, STALE);
         }
     }
 }
 
 pub(crate) fn ender_cleanup(view: &Path, _live: bool) {
-    if linux_identity(view).is_ok_and(|identity| identity.is_some()) {
-        let _ = linux_unmount(view, true, Duration::from_secs(2));
-    }
+    detach_stale(view);
 }
 
 pub(crate) fn serve_native(_request: NativeServeRequest) -> Result<()> {
@@ -376,11 +577,9 @@ impl MountState {
         Ok(self.identity.is_some() && linux_identity(view)? == self.identity)
     }
 
+    /// Nothing can be read in a view that nothing serves, though a slow disk may keep it on the mount table for a while.
     pub(crate) fn reconcile_dead(&mut self, _provider: &Provider, view: &Path) -> Result<()> {
         cleanup_dead_identity(view, &self.identity);
-        if self.identity.is_some() && linux_identity(view)? == self.identity {
-            return Err(Error::StillRunning);
-        }
         Ok(())
     }
 
@@ -388,7 +587,7 @@ impl MountState {
         // A view whose folder moved (cl-1124: dragged to the Trash) is unmounted nowhere it was:
         // detached where it is now.
         if let Some(at) = self.identity.as_deref().and_then(linux_mounted_at) {
-            let _ = linux_unmount(&at, true, CONTROL_ACK);
+            detach(&at, STALE);
         }
     }
 }
@@ -422,7 +621,7 @@ impl ChildIdentity {
 fn cleanup_dead_identity(view: &Path, identity: &Option<String>) {
     if identity.is_some() && linux_identity(view).ok().as_ref() == Some(identity) {
         // Only after waiting for the key-holding provider to exit: remove stale kernel state.
-        let _ = linux_unmount(view, true, Duration::from_secs(2));
+        detach(view, STALE);
     }
 }
 
@@ -467,14 +666,17 @@ fn unescape_mount_path(encoded: &[u8]) -> Vec<u8> {
     decoded
 }
 
-fn linux_identity(view: &Path) -> Result<Option<String>> {
-    // Canonicalize only the parent: probing the mounted root can issue FUSE operations and
-    // accidentally renew its idle timeout. The parent remains the private ordinary directory.
-    let view = view
-        .parent()
+/// Canonicalize only the parent: probing the mounted root can issue FUSE operations and
+/// accidentally renew its idle timeout. The parent remains the private ordinary directory.
+fn resolved(view: &Path) -> PathBuf {
+    view.parent()
         .and_then(|parent| fs::canonicalize(parent).ok())
         .zip(view.file_name())
-        .map_or_else(|| view.to_path_buf(), |(parent, name)| parent.join(name));
+        .map_or_else(|| view.to_path_buf(), |(parent, name)| parent.join(name))
+}
+
+fn linux_identity(view: &Path) -> Result<Option<String>> {
+    let view = resolved(view);
     let table = fs::read("/proc/self/mountinfo").map_err(io_error("read kernel mount state"))?;
     for line in table.split(|byte| *byte == b'\n') {
         let fields: Vec<_> = line.split(|byte| *byte == b' ').collect();
@@ -496,23 +698,6 @@ fn linux_identity(view: &Path) -> Result<Option<String>> {
         }
     }
     Ok(None)
-}
-
-fn linux_unmount(view: &Path, dead_provider: bool, budget: Duration) -> Result<ExitStatus> {
-    for program in ["fusermount3", "fusermount"] {
-        let mut command = clean_command(Path::new(program));
-        command.arg("-u");
-        if dead_provider {
-            command.arg("-z");
-        }
-        command.arg(view);
-        match control_status(command, "unmount", budget) {
-            Ok(status) => return Ok(status),
-            Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Err(Error::DriverMissing(requirements()))
 }
 
 fn systemd_exe_path() -> Option<PathBuf> {
@@ -546,4 +731,16 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     dirs.into_iter()
         .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `securefs` ends with its supervisor only if the supervisor's main thread starts it.
+    #[test]
+    fn securefs_starts_only_from_the_main_thread() {
+        let refused = thread::spawn(|| configure_securefs_mount(&mut Command::new("securefs")));
+        assert!(refused.join().unwrap().is_err());
+    }
 }

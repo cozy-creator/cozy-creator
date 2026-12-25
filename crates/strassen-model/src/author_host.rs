@@ -1494,6 +1494,7 @@ impl HostAuthorSession {
         //    under their exact IDs (preserving RGBA alpha when unresized; cleaned up automatically
         //    by `_artifact_cleanup` on drop).
         let default_vision_fps = self.core.default_vision_fps();
+        self.artifacts.lock().unwrap_or_else(|e| e.into_inner()).set_folder(env.work_dir().map(Path::to_path_buf));
         stage_entrypoint_media_into_store(
             &self.artifacts,
             &hints.staged_media,
@@ -1799,7 +1800,6 @@ impl HostAuthorSession {
         let raw_request_id = env.invoke_meta().request_id.clone();
         let authority_scope = env.invoke_meta().authority_scope.clone();
         let resume_checkpoint = env.invoke_meta().resume_checkpoint.clone();
-        let pause_checkpoint_path = env.invoke_meta().pause_checkpoint_path.clone();
         let text_output_field = text_output_field.unwrap_or("text").to_owned();
         let op_label = operation_label_from_env(env);
         let profile = env.profile();
@@ -1863,6 +1863,28 @@ impl HostAuthorSession {
                 Mutex::new((sink, 0usize, 0usize, String::new()));
             let sink_ref = &sink_mutex;
 
+            let progress = |pausable: bool| {
+                move |step: usize, total: usize, msg: &str| {
+                    vram_monitor.sample_now();
+                    if let Ok(mut guard) = sink_ref.lock() {
+                        if !msg.is_empty() && guard.3 != msg {
+                            guard.0.on_stage(msg);
+                            guard.3.clear();
+                            guard.3.push_str(msg);
+                        }
+                        if total > 0 || step > 0 {
+                            guard.1 = step;
+                            guard.2 = total;
+                            if pausable {
+                                guard.0.on_step(step, total);
+                            } else {
+                                guard.0.on_progress(step, total, None);
+                            }
+                        }
+                    }
+                }
+            };
+
             let mut host = self
                 .core
                 .build_base_request_host(&mut sess_guard)
@@ -1909,21 +1931,8 @@ impl HostAuthorSession {
                         guard.3.push_str(stage);
                     }
                 })
-                .with_progress_cb(move |step, total, msg| {
-                    vram_monitor.sample_now();
-                    if let Ok(mut guard) = sink_ref.lock() {
-                        if !msg.is_empty() && guard.3 != msg {
-                            guard.0.on_stage(msg);
-                            guard.3.clear();
-                            guard.3.push_str(msg);
-                        }
-                        if total > 0 || step > 0 {
-                            guard.1 = step;
-                            guard.2 = total;
-                            guard.0.on_progress(step, total, None);
-                        }
-                    }
-                })
+                .with_progress_cb(progress(false))
+                .with_step_cb(progress(true))
                 .with_count_cb(move |done, total, unit| {
                     vram_monitor.sample_now();
                     if let Ok(mut guard) = sink_ref.lock() {
@@ -1963,9 +1972,6 @@ impl HostAuthorSession {
             }
             if let Some(ckpt) = resume_checkpoint {
                 host = host.with_resume_checkpoint(ckpt);
-            }
-            if let Some(path) = pause_checkpoint_path {
-                host = host.with_pause_checkpoint_path(path);
             }
 
             if wants_previews {
@@ -2452,7 +2458,6 @@ mod tests {
             operation_name: Some("generate".into()),
             authority_scope: None,
             resume_checkpoint: None,
-            pause_checkpoint_path: None,
         });
         let mut host = HostAuthorSession::open_inner(&env, Arc::clone(&store), false).unwrap();
 
@@ -3134,7 +3139,7 @@ mod tests {
             path: img_path,
             media_type: "image/png".into(),
         }];
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         stage_entrypoint_media_into_store(
             &store,
             &staged,
@@ -3182,7 +3187,7 @@ mod tests {
         };
         let stage = |staged: &[StagedMediaRegistration], canceled: bool| {
             let store = Arc::new(Mutex::new(ArtifactStore::new()));
-            let cancel = std::sync::atomic::AtomicBool::new(canceled);
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(canceled));
             stage_entrypoint_media_into_store(&store, staged, &BTreeMap::new(), None, &[], 2.0, &cancel).map(|()| store)
         };
 

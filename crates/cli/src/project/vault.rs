@@ -328,6 +328,19 @@ pub(super) fn save_recovery(path: &Path, secret: &str) -> Result<(), Error> {
     writeln!(file, "{secret}").and_then(|()| file.sync_all()).map_err(|e| failed(e.to_string()))
 }
 
+/// A new recovery secret no one could read, as the command's output was closed.
+pub(super) fn recovery_unshown() -> Error {
+    Error::new(Kind::Unavailable, "vault_recovery_unshown", "The new recovery secret couldn't be shown: the command's output was closed")
+        .remedy("Replace it with another one").next("cozy vault recovery")
+}
+
+/// Prints `document`. If it `has_recovery`, a closed output is an error.
+pub(super) fn print_json<T: serde::Serialize>(document: &T, has_recovery: bool) -> Result<(), Error> {
+    let shown = output::try_json(document);
+    if has_recovery && !matches!(shown, Ok(output::StdoutState::Open)) { return Err(recovery_unshown()); }
+    shown.map(drop)
+}
+
 /// Whether it was shown.
 pub(super) fn show_recovery(ctx: &Context, secret: &str) -> bool {
     output::say(ctx, "Save this recovery secret on another device or in your password manager. TensorHub does not receive it:");
@@ -392,7 +405,8 @@ async fn change(ctx: &Context, path: &str, request: VaultAsk, recovery_out: Opti
     }
     // Calcifer keeps a new recovery secret until it was shown here, or saved.
     if ctx.json {
-        if output::try_json(&changed)? == output::StdoutState::Open || changed.recovery_secret.is_none() { client.vault_read(&operation).await; }
+        print_json(&changed, changed.recovery_secret.is_some())?;
+        client.vault_read(&operation).await;
         return Ok(ExitCode::SUCCESS);
     }
     if !changed.ended.is_empty() {
@@ -402,7 +416,8 @@ async fn change(ctx: &Context, path: &str, request: VaultAsk, recovery_out: Opti
     show(ctx, &changed.vault);
     if request.action == "encrypt" && changed.unfinished.is_none() { output::say(ctx, "The unencrypted project was removed."); }
     for line in keys_changed(&request.action, &changed.stale_copies) { output::say(ctx, &line); }
-    if changed.recovery_secret.is_none_or(|secret| show_recovery(ctx, &secret)) { client.vault_read(&operation).await; }
+    if changed.recovery_secret.is_some_and(|secret| !show_recovery(ctx, &secret)) { return Err(recovery_unshown()); }
+    client.vault_read(&operation).await;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -881,6 +896,7 @@ mod tests {
             idle_timeout_s: 900,
             next: vec![],
             holding: String::new(),
+            held_by: String::new(),
             kept: vec![],
         };
         assert!(super::is_unlockable(&status(true, "locked")));

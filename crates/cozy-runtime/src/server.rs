@@ -27,6 +27,7 @@ use executor_api::{
 };
 use platform::ipc::{LocalListener, LocalStream};
 use platform::process::{Birth, Exact};
+use platform::shm::{SharedSlab, SharedSlabRo};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tensorfs::sha256::hex_digest;
@@ -49,7 +50,7 @@ use crate::plugin_host::{
 #[cfg(test)]
 use crate::plugin_host::resolve_checkpoint;
 use crate::model_need::{
-    AnswerDemux, DeliveredAnswer, FrameSink, FrameSinkWriter, IpcObjectFetcher, SharedWriter,
+    AnswerDemux, DeliveredAnswer, FrameSink, FrameSinkWriter, IpcObjectFetcher, SendSlab, SharedWriter,
     SwappableObjectFetcher,
 };
 use crate::worker_state::WorkerState;
@@ -1043,6 +1044,10 @@ pub struct ExecutorSession {
     wasm_construction_use_seq: HashMap<String, u64>,
     call_interfaces: Vec<executor_api::CallInterface>,
     request_seq: Arc<AtomicU64>,
+    /// The state that came with an `Invoke` that goes on with a paused call.
+    resume_state: Option<SharedSlabRo>,
+    /// The state of the call that just paused, for its reply to take along.
+    paused_state: Option<SharedSlabRo>,
     preview_deadlines: BTreeMap<String, Instant>,
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     yield_registry: Arc<ActiveYieldRegistry>,
@@ -1061,8 +1066,8 @@ pub struct ExecutorSession {
     answer_rx: Option<mpsc::Receiver<DeliveredAnswer>>,
     active_fetcher: Arc<SwappableObjectFetcher>,
     stage_memo_settings: Option<executor_api::MemoSettings>,
-    stage_memo_ipc: Option<Arc<crate::stage_memo::StageMemoIpcTransport>>,
-    child_dispatcher: Option<Arc<dyn strassen::author::ChildDispatcher>>,
+    stage_memo_ipc: Option<crate::stage_memo::StageMemoIpcTransport>,
+    child_dispatcher: Option<crate::child_dispatch::IpcChildDispatcher>,
     /// Test-only hooks (simulated VRAM, workspace resolver, parallel caps, admission snapshot).
     #[cfg(test)]
     test_hooks: tests::ExecutorTestHooks,
@@ -1160,6 +1165,8 @@ impl ExecutorSession {
             wasm_construction_use_seq: HashMap::new(),
             call_interfaces: Vec::new(),
             request_seq: Arc::new(AtomicU64::new(1)),
+            resume_state: None,
+            paused_state: None,
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
             yield_registry: Arc::new(ActiveYieldRegistry::default()),
@@ -1552,12 +1559,15 @@ impl ExecutorSession {
 
     fn set_stage_memo_ipc(
         &mut self,
-        ipc: Option<Arc<crate::stage_memo::StageMemoIpcTransport>>,
+        ipc: Option<crate::stage_memo::StageMemoIpcTransport>,
     ) {
         self.stage_memo_ipc = ipc;
     }
 
-    pub fn set_child_dispatcher(&mut self, d: Option<Arc<dyn strassen::author::ChildDispatcher>>) { self.child_dispatcher = d; }
+    /// What `request_id` calls its children through.
+    fn child_dispatcher_of(&self, request_id: &str) -> Option<Arc<dyn strassen::author::ChildDispatcher>> {
+        self.child_dispatcher.as_ref().map(|dispatcher| Arc::new(dispatcher.of_request(request_id)) as Arc<dyn strassen::author::ChildDispatcher>)
+    }
 
     fn has_quantize_entrypoint_for(&self, iface: Option<&Value>) -> bool {
         iface.or(self.package_interface.as_ref()).is_some_and(|iface| {
@@ -1590,11 +1600,13 @@ impl ExecutorSession {
     fn send_checkpoint_item<W: Write + Send>(
         &mut self,
         writer: &mut W,
+        request_id: &str,
         item: &CheckpointItem,
     ) -> std::result::Result<(), String> {
         let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
         let wire = json!({
             "event": "request",
+            "request_id": request_id,
             "seq": seq,
             "kind": "checkpoint_item",
             "output": item.output,
@@ -3028,6 +3040,7 @@ impl ExecutorSession {
                     weights_fingerprint: text_encoder_weights_fingerprint,
                     model_name: text_encoder_model_name,
                     stage_memo: crate::stage_memo::StageMemoHandle(None),
+                    folder: None,
                 })
                 .unwrap_or_default();
             let bound: Vec<(&str, &Arc<Checkpoint>)> =
@@ -3545,7 +3558,7 @@ impl ExecutorSession {
             Arc::clone(&self.cancelled_ids),
             invoke.request_id.clone(),
         );
-        let _model_need_cancel_guard = self.active_fetcher.scoped_cancel(Arc::clone(&cancel_flag));
+        let _model_need_cancel_guard = self.active_fetcher.serving(&invoke.request_id, Some(Arc::clone(&cancel_flag)));
         let entrypoint = if !invoke.entrypoint.is_empty() {
             invoke.entrypoint.clone()
         } else {
@@ -4128,7 +4141,8 @@ impl ExecutorSession {
         };
 
         let request_id = invoke.request_id.clone();
-        let child_dispatcher = self.child_dispatcher.clone();
+        let child_dispatcher = self.child_dispatcher_of(&request_id);
+        let wait_permit = child_dispatcher.as_ref().and_then(|d| d.wait_permit());
         let spool_for_backend = invoke.spool.clone();
         let builtin_handler = self.config.builtin_handler.clone();
         let call_interfaces = self.call_interfaces.clone();
@@ -4245,10 +4259,7 @@ impl ExecutorSession {
         // Reacquire any GPU wait permit and surface sticky `gpu_reacquire` failures before
         // returning quiescent to Engine (matching native `on_invoke`, `P1-1`).
         let reacquire_res = if holds_gpu {
-            self.child_dispatcher
-                .as_ref()
-                .and_then(|d| d.wait_permit())
-                .map_or(Ok(()), |p| p.ensure_device_ready())
+            wait_permit.map_or(Ok(()), |p| p.ensure_device_ready())
         } else {
             Ok(())
         };
@@ -5201,6 +5212,7 @@ impl ExecutorSession {
         let req_id = invoke.request_id.clone();
         let (worker_state, answering, places) = (Arc::clone(&self.worker_state), Arc::clone(&self.active_llm_tasks), self.places.clone());
         let report_dev = first_device_ordinal(&self.devices).unwrap_or(0);
+        let resume_state = self.resume_state.take();
         let finish_frame = |sink: &mut InvokeSink<'_, W>, mut frame: Frame| -> io::Result<Option<Frame>> {
             if frame.request_id.is_empty() && !req_id.is_empty() {
                 frame.request_id = req_id.clone();
@@ -5520,7 +5532,7 @@ impl ExecutorSession {
                 tag: String::new(),
                 variant: String::new(),
             };
-            if let Err(detail) = self.send_checkpoint_item(writer, &item) {
+            if let Err(detail) = self.send_checkpoint_item(writer, &invoke.request_id, &item) {
                 return Ok(Some(Frame {
                     reply: "invoke".into(),
                     ok: true,
@@ -5634,13 +5646,13 @@ impl ExecutorSession {
                 policies,
             )
             .with_scratch_base(work_base);
-            if let Some(ref dispatcher) = self.child_dispatcher {
+            if let Some(dispatcher) = self.child_dispatcher_of(&invoke.request_id) {
                 // Weightless packages run deviceless (`degree == 0`, 0 GPU lease): wrap the
                 // dispatcher to suppress `wait_permit()` so `spawn_via_dispatcher` cannot fall
                 // back to `IpcGpuReleasePermit` and emit spurious `gpu-0` `ResidencyReport` /
                 // `gpu_release` (`no_grant_held`) IPC round-trips.
                 run_ctx = run_ctx.with_child_dispatcher(Arc::new(
-                    crate::child_dispatch::WeightlessChildDispatcher(Arc::clone(dispatcher)),
+                    crate::child_dispatch::WeightlessChildDispatcher(dispatcher),
                 ));
             }
             let app_res = self
@@ -5776,7 +5788,7 @@ impl ExecutorSession {
             }
         }
 
-        let (active_comm_key, active_comm_gen, active_pg, resume_checkpoint_bytes, pause_checkpoint_path) =
+        let (active_comm_key, active_comm_gen, active_pg, resume_checkpoint_bytes) =
             if mode == ConcurrencyMode::Exclusive {
                 if let Some(ref boot) = invoke.nccl_bootstrap {
                     let comm_id = boot.effective_comm_id();
@@ -5878,20 +5890,17 @@ impl ExecutorSession {
                         .as_ref()
                         .is_some_and(|b| b.world_size > 1 && b.rank > 0);
                 let resume_bytes: Option<Arc<[u8]>> = if !is_follower {
-                    if let Some(ref ckpt_path) = invoke.resume_checkpoint {
-                        match fs::read(ckpt_path) {
-                            Ok(bytes) => Some(Arc::from(bytes)),
-                            Err(err) => {
+                    if invoke.resume_checkpoint {
+                        match resume_state {
+                            Some(state) => Some(Arc::from(state.as_slice())),
+                            None => {
                                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                                 return finish_frame(
                                     &mut sink,
                                     typed_invoke_refusal(
                                         invoke.request_id,
                                         "invalid_resume_checkpoint",
-                                        format!(
-                                            "failed to read resume checkpoint {}: {err}",
-                                            ckpt_path.display()
-                                        ),
+                                        "the state to go on from didn't come with the call".into(),
                                         t0,
                                     ),
                                 );
@@ -5903,11 +5912,9 @@ impl ExecutorSession {
                 } else {
                     None
                 };
-                let pause_path = (!is_follower && !invoke.spool.as_os_str().is_empty())
-                    .then(|| invoke.spool.join("step_checkpoint.bin"));
-                (comm_key, comm_gen, pg, resume_bytes, pause_path)
+                (comm_key, comm_gen, pg, resume_bytes)
             } else {
-                (0, 0, None, None, None)
+                (0, 0, None, None)
             };
 
         // Ensure every participating GPU has its own immutable physical capacity, hardware UUID,
@@ -6241,7 +6248,7 @@ impl ExecutorSession {
             stage_memo: crate::stage_memo::StageMemoHandle(Some(Arc::new(
                 crate::stage_memo::StageMemoClient::for_invoke(
                     self.worker_state.stage_memo_cache(),
-                    self.stage_memo_ipc.clone(),
+                    self.stage_memo_ipc.as_ref().map(|ipc| Arc::new(ipc.of_request(&invoke.request_id))),
                     Some(invoke.spool.clone()),
                     self.stage_memo_settings,
                     crate::stage_memo::te_numerics_tag(
@@ -6252,6 +6259,7 @@ impl ExecutorSession {
                 )
                 .with_project_scope(invoke_project_scope.clone()),
             ))),
+            folder: Some(invoke.scratch.as_deref().unwrap_or(&invoke.spool).to_path_buf()).filter(|dir| !dir.as_os_str().is_empty()),
             ..te.binding.clone()
         });
         let (plugin_call, adjustments, active_variant_override) = (
@@ -6334,8 +6342,7 @@ impl ExecutorSession {
             active_comm_key,
             active_comm_gen,
             resume_checkpoint_bytes,
-            pause_checkpoint_path,
-            child_dispatcher: self.child_dispatcher.clone(),
+            child_dispatcher: self.child_dispatcher_of(&req_id),
             mode,
         };
 
@@ -6346,9 +6353,9 @@ impl ExecutorSession {
                 let _cancel_flag_guard =
                     CancelFlagGuard::new(Arc::clone(&self.cancelled_ids), req_id.clone());
                 let _model_need_cancel_guard =
-                    self.active_fetcher.scoped_cancel(Arc::clone(&cancel_flag));
+                    self.active_fetcher.serving(&req_id, Some(Arc::clone(&cancel_flag)));
                 let _stage_step_clock_guard = StageStepClockGuard(req_id);
-                let mut frame = run_prepared_plugin_invoke(exec, writer);
+                let mut frame = run_prepared_plugin_invoke(exec, writer, &mut self.paused_state);
                 if frame.poisoned.is_empty()
                     && (!frame.ok
                         || !frame.quiescent
@@ -6383,8 +6390,9 @@ impl ExecutorSession {
                 let thread_sink = Arc::clone(&async_sink);
                 let worker_state = Arc::clone(&self.worker_state);
                 let cancelled_ids = Arc::clone(&self.cancelled_ids);
+                let serving = self.active_fetcher.serving(&req_id, None);
                 let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
-                    let held = (gang_vram_guard, active_model_leases, invoke_lease_guard);
+                    let held = (gang_vram_guard, active_model_leases, invoke_lease_guard, serving);
                     let _cancel_flag_guard =
                         CancelFlagGuard::new(Arc::clone(&cancelled_ids), thread_req_id);
                     let mut sink_writer = FrameSinkWriter(Arc::clone(&thread_sink));
@@ -6401,8 +6409,9 @@ impl ExecutorSession {
                             );
                         }),
                     };
-                    let frame = run_prepared_plugin_invoke(exec, &mut output);
-                    // Whoever waits for the last answer to end finds its memory free to take.
+                    let mut paused_state = None;
+                    let frame = run_prepared_plugin_invoke(exec, &mut output, &mut paused_state);
+                    // Whoever waits for the last answer to end finds its memory free to take, and nothing is asked for in an answered call's name.
                     drop(held);
                     active_guard.finish(|last| {
                         // A poisoned worker's reply says so itself.
@@ -6415,7 +6424,10 @@ impl ExecutorSession {
                                 last,
                             );
                         }
-                        let _ = write_frame(&mut sink_writer, &frame);
+                        let _ = match paused_state {
+                            Some(state) => send_with_state(&*thread_sink, &frame, &state),
+                            None => write_frame(&mut sink_writer, &frame),
+                        };
                     });
                 });
                 if let Err(err) = spawn_res {
@@ -6674,7 +6686,6 @@ struct PreparedPluginExecution {
     active_comm_key: u64,
     active_comm_gen: u64,
     resume_checkpoint_bytes: Option<Arc<[u8]>>,
-    pause_checkpoint_path: Option<PathBuf>,
     child_dispatcher: Option<Arc<dyn strassen::author::ChildDispatcher>>,
     mode: ConcurrencyMode,
 }
@@ -6682,6 +6693,7 @@ struct PreparedPluginExecution {
 fn run_prepared_plugin_invoke(
     exec: PreparedPluginExecution,
     writer: &mut (dyn Write + Send),
+    paused_state: &mut Option<SharedSlabRo>,
 ) -> Frame {
     let PreparedPluginExecution {
         invoke,
@@ -6718,7 +6730,6 @@ fn run_prepared_plugin_invoke(
         active_comm_key,
         active_comm_gen,
         resume_checkpoint_bytes,
-        pause_checkpoint_path,
         child_dispatcher,
         mode,
     } = exec;
@@ -6806,7 +6817,6 @@ fn run_prepared_plugin_invoke(
         .with_scratch_base(work_base)
         .with_authority_scope(authority_scope)
         .with_resume_checkpoint(resume_checkpoint_bytes)
-        .with_pause_checkpoint_path(pause_checkpoint_path)
         .with_te_binding(te_binding.as_ref());
     if let Some(ref pg) = active_pg {
         run_ctx = run_ctx.with_process_group(Arc::clone(pg));
@@ -6845,13 +6855,23 @@ fn run_prepared_plugin_invoke(
         (res, _) => res,
     };
 
+    let app_res = app_res.and_then(|out| {
+        if let AppOutputs::Paused { state: Some(state), .. } = &out {
+            *paused_state = Some(seal_state(state.bytes()).map_err(|err| InvokeError::Categorized {
+                code: "paused_state",
+                message: err.to_string(),
+            })?);
+        }
+        Ok(out)
+    });
+
     let mut frame = match app_res {
         Ok(app_out) if app_out.is_cancelled() => {
             drop(nccl_guard);
             cancelled_invoke_frame(&req_id, t0)
         }
         Ok(AppOutputs::Paused {
-            checkpoint_path,
+            state,
             next_step,
             total_steps,
             peak_vram_bytes,
@@ -6872,7 +6892,7 @@ fn run_prepared_plugin_invoke(
             attach_frame_adjustments(
                 paused_invoke_frame(
                     &req_id,
-                    checkpoint_path,
+                    state.is_some(),
                     next_step,
                     total_steps,
                     peak,
@@ -8337,12 +8357,14 @@ pub fn send_stage_frame<W: Write + ?Sized>(
     write_frame(writer, &frame)
 }
 
-/// Emit one `Event::Progress` (`Kind::Progress`) frame over IPC and flush immediately.
+/// Emit one `Event::Progress` (`Kind::Progress`) frame over IPC and flush immediately. `phase` is `Denoise` only for the steps of a
+/// loop that can pause: the machine's scheduler counts them against the run's own to tell how much is left.
 #[allow(clippy::too_many_arguments)]
 pub fn send_progress_frame<W: Write + ?Sized>(
     writer: &mut W,
     request_id: &str,
     stage: &str,
+    phase: Option<StagePhase>,
     position: u64,
     total: u64,
     unit: &str,
@@ -8360,8 +8382,7 @@ pub fn send_progress_frame<W: Write + ?Sized>(
         kind: Kind::Progress,
         request_id: request_id.to_owned(),
         stage: stage.to_owned(),
-        // Only a loop's steps are the phase a run can pause in, which its machine's scheduler hears of.
-        phase: unit.is_empty().then_some(StagePhase::Denoise),
+        phase,
         position: Some(position),
         total: Some(total),
         unit: unit.to_owned(),
@@ -8825,7 +8846,7 @@ fn validate_spool_dir(spool: &Path) -> io::Result<()> {
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(spool)?;
+            platform::durable::create_dir_below(spool.parent().unwrap_or(spool), spool)?;
         }
         Err(e) => return Err(e),
     }
@@ -9504,9 +9525,21 @@ fn cancelled_invoke_frame(request_id: &str, t0: Instant) -> Frame {
     }
 }
 
+/// Memory that has no name and can't be changed any more, holding `state`.
+fn seal_state(state: &[u8]) -> platform::Result<SharedSlabRo> {
+    let mut slab = SharedSlab::create("cozy-paused-state", state.len())?;
+    slab.as_mut_slice().copy_from_slice(state);
+    slab.seal()
+}
+
+/// Sends the reply of a call that paused, and its state right behind.
+fn send_with_state(sink: &dyn FrameSink, frame: &Frame, state: &SharedSlabRo) -> io::Result<()> {
+    sink.send_frame_with_slab(&serde_json::to_value(frame)?, state)
+}
+
 fn paused_invoke_frame(
     request_id: &str,
-    checkpoint_path: Option<PathBuf>,
+    has_state: bool,
     next_step: u32,
     total_steps: u32,
     peak_vram_bytes: u64,
@@ -9524,12 +9557,7 @@ fn paused_invoke_frame(
             code: String::new(),
             message: String::new(),
             traceback: String::new(),
-            paused_checkpoint: checkpoint_path.map(|path| PausedCheckpoint {
-                path,
-                next_step,
-                total_steps,
-                blob_id: String::new(),
-            }),
+            paused_checkpoint: has_state.then_some(PausedCheckpoint { next_step, total_steps }),
         }),
         metrics: Some(Metrics {
             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -10528,10 +10556,12 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     session: &mut ExecutorSession,
     demux: Arc<AnswerDemux>,
     yield_sink: Option<Arc<dyn FrameSink>>,
-    recv_slab: Option<fn(&R) -> std::result::Result<platform::shm::SharedSlabRo, String>>,
+    recv_slab: Option<fn(&R) -> std::result::Result<SharedSlabRo, String>>,
 ) -> Result<()> {
     enum ReaderMsg {
         Command(Command),
+        /// The state for the `Invoke` right behind it to go on from.
+        PausedState(SharedSlabRo),
         Reply(Frame),
         CancelCleanup(String),
         DecodeError(String),
@@ -10544,7 +10574,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let yield_reg = session.yield_registry();
     let reader_worker_state = session.worker_state();
     let reader_demux = Arc::clone(&demux);
-    let llm_yield_sink = yield_sink.clone();
+    let (llm_yield_sink, state_sink) = (yield_sink.clone(), yield_sink.clone());
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
         .spawn(move || {
@@ -10669,6 +10699,21 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 if tx.send(ReaderMsg::Reply(frame)).is_err() { break; }
                             }
                             Ok(cmd) => {
+                                if let Some(recv) = recv_slab.filter(|_| matches!(&cmd, Command::Invoke(inv) if inv.resume_checkpoint)) {
+                                    let msg = recv(&reader).map_or_else(
+                                        |err| ReaderMsg::IoError(io::Error::other(format!("failed receiving a paused call's state: {err}"))),
+                                        ReaderMsg::PausedState,
+                                    );
+                                    let failed = matches!(msg, ReaderMsg::IoError(_));
+                                    if failed {
+                                        cancel_all_active(&cancel_reg);
+                                        yield_reg.cancel_all();
+                                        reader_demux.close();
+                                    }
+                                    if tx.send(msg).is_err() || failed {
+                                        break;
+                                    }
+                                }
                                 match &cmd {
                                     Command::PrepareRequest(prep) => {
                                         let _ = acquire_cancel_flag(&cancel_reg, &prep.request_id);
@@ -10706,6 +10751,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let mut result = Ok(());
     while let Ok(msg) = rx.recv() {
         match msg {
+            ReaderMsg::PausedState(state) => session.resume_state = Some(state),
             ReaderMsg::Command(Command::Invoke(invoke))
                 if llm_yield_sink.is_some()
                     && session.invoke_concurrency_mode(&invoke) == ConcurrencyMode::Multiplexed =>
@@ -10729,7 +10775,11 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                 }
                 match session.handle_command_with_writer(cmd, writer) {
                     Ok(Some(frame)) => {
-                        if let Err(err) = write_frame(&mut *writer, &frame) {
+                        let sent = match (session.paused_state.take(), &state_sink) {
+                            (Some(state), Some(sink)) => send_with_state(&**sink, &frame, &state),
+                            _ => write_frame(&mut *writer, &frame),
+                        };
+                        if let Err(err) = sent {
                             result = Err(Error::Io(err));
                             break;
                         }
@@ -10794,7 +10844,7 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
 /// `Checkpoint` while keeping `Command::Cancel` responsive out-of-band.
 pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'static>(
     reader: R, writer: W, session: &mut ExecutorSession,
-) -> Result<()> { serve_stream_split_owned_with_slabs(reader, writer, session, None) }
+) -> Result<()> { serve_stream_split_owned_with_slabs(reader, writer, session, None, None) }
 
 /// Pre-release hook executed when a GPU parent parks to await child run(s) (`GEMINI-NEXT-11` §4 #5).
 ///
@@ -10820,28 +10870,29 @@ fn prepare_gpu_park_release(
 
 fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send + 'static>(
     reader: R, writer: W, session: &mut ExecutorSession,
-    recv_slab: Option<fn(&R) -> std::result::Result<platform::shm::SharedSlabRo, String>>,
+    recv_slab: Option<fn(&R) -> std::result::Result<SharedSlabRo, String>>,
+    send_slab: Option<SendSlab<W>>,
 ) -> Result<()> {
-    let mut shared_writer = SharedWriter::new(writer);
+    let mut shared_writer = SharedWriter::new(writer).with_slabs(send_slab);
     let (answer_tx, answer_rx) = mpsc::channel::<DeliveredAnswer>();
     session.set_answer_receiver(answer_rx);
     let demux = Arc::new(AnswerDemux::new(Some(answer_tx)));
-    let ipc_fetcher: Arc<dyn ObjectFetcher> = Arc::new(IpcObjectFetcher::with_cancel_slot(
+    let ipc_fetcher: Arc<dyn ObjectFetcher> = Arc::new(IpcObjectFetcher::for_served(
         shared_writer.frame_sink(),
         Arc::clone(&demux),
         Arc::clone(&session.request_seq),
-        session.active_fetcher.cancel_slot(),
+        session.active_fetcher.served(),
     ));
-    let stage_memo_ipc = Arc::new(crate::stage_memo::StageMemoIpcTransport::new(
+    let stage_memo_ipc = crate::stage_memo::StageMemoIpcTransport::new(
         shared_writer.frame_sink(),
         Arc::clone(&demux),
         Arc::clone(&session.request_seq),
-    ));
+    );
     let wait_ws_release = session.worker_state();
     let wait_sink_release = shared_writer.frame_sink();
     let wait_ws_reacquire = session.worker_state();
     let wait_sink_reacquire = shared_writer.frame_sink();
-    let wait_permit: Arc<dyn strassen::author::ChildWaitPermit> = Arc::new(
+    let wait_permit = Arc::new(
         crate::child_dispatch::IpcGpuReleasePermit::new(
             shared_writer.frame_sink(),
             Arc::clone(&demux),
@@ -10867,16 +10918,16 @@ fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send
             }),
         ),
     );
-    let child_dispatcher: Arc<dyn strassen::author::ChildDispatcher> = Arc::new(crate::child_dispatch::IpcChildDispatcher::new(
+    let child_dispatcher = crate::child_dispatch::IpcChildDispatcher::new(
         shared_writer.frame_sink(), Arc::clone(&demux), Arc::clone(&session.request_seq),
-    ).with_wait_permit(wait_permit));
+    ).with_wait_permit(wait_permit);
     session.set_stage_memo_ipc(Some(stage_memo_ipc));
-    session.set_child_dispatcher(Some(child_dispatcher));
+    session.child_dispatcher = Some(child_dispatcher);
     let _fetcher_guard = session.active_fetcher.scoped(ipc_fetcher);
     let yield_sink = shared_writer.frame_sink();
     let res = serve_stream_split_impl(reader, &mut shared_writer, session, demux, Some(yield_sink), recv_slab);
     session.set_stage_memo_ipc(None);
-    session.set_child_dispatcher(None);
+    session.child_dispatcher = None;
     res
 }
 
@@ -10895,7 +10946,13 @@ pub fn serve_ipc_stream_with_session(
 ) -> Result<()> {
     let reader = stream.try_clone()?;
     let shutdown_handle = stream.try_clone().ok();
-    let res = serve_stream_split_owned_with_slabs(reader, stream, &mut session, Some(|s: &LocalStream| platform::shm::recv_slab_fd(s).map_err(|e| e.to_string())));
+    let res = serve_stream_split_owned_with_slabs(
+        reader,
+        stream,
+        &mut session,
+        Some(|s: &LocalStream| platform::shm::recv_slab_fd(s).map_err(|e| e.to_string())),
+        Some(|s: &LocalStream, slab: &SharedSlabRo| platform::shm::send_slab_fd(s, slab).map_err(io::Error::from)),
+    );
     if (res.is_err() || session.is_cuda_poisoned())
         && let Some(handle) = shutdown_handle
     {
@@ -11712,6 +11769,15 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoints_request_carries_its_calls_id() {
+        let item = CheckpointItem { output: "model".into(), model_id: "a/b".into(), revision: String::new(), tag: String::new(), variant: String::new() };
+        let mut sent = Vec::new();
+        ExecutorSession::new(ServerConfig::default()).send_checkpoint_item(&mut sent, "job-7", &item).unwrap();
+        let sent: Value = serde_json::from_slice(&read_frame(&mut sent.as_slice()).unwrap().unwrap()).unwrap();
+        assert_eq!((&sent["kind"], &sent["request_id"]), (&json!("checkpoint_item"), &json!("job-7")));
+    }
+
+    #[test]
     fn declared_checkpoint_binding_refuses_cross_family_weights() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("model.cozytensors");
@@ -11839,7 +11905,6 @@ mod tests {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
-            job_id: None,
             attempt_id: None,
             scope_id: None,
             worker_incarnation: 0,
@@ -11850,7 +11915,7 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
-            resume_checkpoint: None,
+            resume_checkpoint: false,
         }))
     }
 
@@ -12460,7 +12525,6 @@ mod tests {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
-            job_id: None,
             attempt_id: None,
             scope_id: None,
             worker_incarnation: 0,
@@ -12471,7 +12535,7 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
-            resume_checkpoint: None,
+            resume_checkpoint: false,
         }))
     }
 
@@ -12692,6 +12756,7 @@ mod tests {
             staged_videos: Vec::new(),
             resolved_slot_configs: BTreeMap::new(),
             prepared_resources: BTreeMap::new(),
+            folder: None,
         };
         let mut rows = prepared.adjustments;
         rows.extend(worker.submit_and_stream(job, |_| {}).unwrap().warnings);
@@ -13586,7 +13651,6 @@ mod tests {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
-            job_id: None,
             attempt_id: None,
             scope_id: None,
             worker_incarnation: 0,
@@ -13597,7 +13661,7 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
-            resume_checkpoint: None,
+            resume_checkpoint: false,
         };
         let (dit_t, vae_t) = select_active_dit_and_vae(&loaded, &invoke_turbo, true);
         assert_eq!(dit_t.id().sha256, model_ck.id().sha256);
@@ -14519,7 +14583,6 @@ mod tests {
             store: None,
             target_devices: Vec::new(),
             project_scope: None,
-            job_id: None,
             attempt_id: None,
             scope_id: None,
             worker_incarnation: 0,
@@ -14530,7 +14593,7 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
-            resume_checkpoint: None,
+            resume_checkpoint: false,
         };
 
         let source_slots = open_invoke_source_checkpoints(&invoke, &loaded_slots, None)
@@ -16575,9 +16638,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
         // 3. Final step completion reports a tiny post-heartbeat delta (`0.1 ms`), which
         //    `send_progress_frame` restores to the full step wall-clock (`>= 20 ms`).
-        send_progress_frame(&mut wire, req_id, "denoising", 1, 4, "", 0.1, 1).unwrap();
+        send_progress_frame(&mut wire, req_id, "denoising", Some(StagePhase::Denoise), 1, 4, "", 0.1, 1).unwrap();
         // 4. A decode's slices name their unit and no phase: the machine's scheduler isn't told of each.
-        send_progress_frame(&mut wire, req_id, "decoding", 7, 992, "slices", 0.1, 2).unwrap();
+        send_progress_frame(&mut wire, req_id, "decoding", None, 7, 992, "slices", 0.1, 2).unwrap();
 
         let mut cursor = std::io::Cursor::new(wire);
         let f_stage: Frame =
@@ -18149,10 +18212,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
         // 3. `paused_invoke_frame` reports `terminal == "paused"`, `quiescent == true`, carries
         //    `PausedCheckpoint` on rank 0 (None on followers), and is NOT classified as failed/canceled.
-        let ckpt_path = PathBuf::from("/tmp/spool/step_checkpoint.bin");
         let r0_frame = paused_invoke_frame(
             "req-pause-r0",
-            Some(ckpt_path.clone()),
+            true,
             3,
             20,
             128 << 20,
@@ -18165,21 +18227,16 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(r0_out.terminal, "paused");
         assert_eq!(
             r0_out.paused_checkpoint,
-            Some(PausedCheckpoint {
-                path: ckpt_path,
-                next_step: 3,
-                total_steps: 20,
-                blob_id: String::new(),
-            })
+            Some(PausedCheckpoint { next_step: 3, total_steps: 20 })
         );
         let follower_frame =
-            paused_invoke_frame("req-pause-f", None, 3, 20, 64 << 20, true, Instant::now());
+            paused_invoke_frame("req-pause-f", false, 3, 20, 64 << 20, true, Instant::now());
         assert_eq!(
             follower_frame.outcome.as_ref().and_then(|o| o.paused_checkpoint.as_ref()),
             None
         );
 
-        // 4. `Invoke.resume_checkpoint` pointing to a missing file fails closed with
+        // 4. An `Invoke` that is to go on with a paused call without its state fails closed with
         //    `invalid_resume_checkpoint` before GPU kernel probing.
         let dir = tempfile::tempdir().unwrap();
         let header_path = dir.path().join("flux2.cozytensors");
@@ -18190,7 +18247,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             Command::Invoke(i) => *i,
             _ => unreachable!(),
         };
-        inv.resume_checkpoint = Some(dir.path().join("does-not-exist.bin"));
+        inv.resume_checkpoint = true;
         let frames = round_trip_commands(
             vec![
                 sample_start_command(),
