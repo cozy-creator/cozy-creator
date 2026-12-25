@@ -158,12 +158,19 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 # Keep the vault's memory-hard key derivation usable in local development builds.
 # Dependencies optimized in a dev build (dev-local's Calcifer): unoptimized SQLite, serde_json and tokio made each store read
-# several times slower. Workspace crates stay unoptimized, quick to rebuild.
+# several times slower. Workspace crates stay unoptimized, quick to rebuild, but the two that loop over a picture's
+# pixels: a 4K picture is saved as PNG in 0.5 s instead of 2 (cl-1590).
 [profile.dev.package."*"]
 opt-level = 2
 
 [profile.dev.package.argon2]
 opt-level = 3
+
+[profile.dev.package.strassen]
+opt-level = 2
+
+[profile.dev.package.strassen-media]
+opt-level = 2
 
 # No LTO, 16 codegen units: half the build time of fat LTO, whose binary measured the same on startup and runs
 # and 3-5% less CPU on a TensorFS download (cl-669).
