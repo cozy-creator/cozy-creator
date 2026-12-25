@@ -1,7 +1,9 @@
 //! Shared canvas fitting, cover-cropping, video canvas resolution, and explicit size
 //! snapping/clamping rules (`cr-357`, `cr-366`).
 
-use crate::resize::{RoundingMode, center_crop_rgb_u8, resize_cover_crop_rgb8};
+use crate::resize::{
+    RoundingMode, center_crop_rgb_u8, resize_cover_crop_rgb8, resize_lanczos3_rgb8,
+};
 use crate::{MediaError, Result};
 
 /// Declarative grid, side-bound, and optional aspect-bound rule for snapping/clamping
@@ -210,16 +212,25 @@ pub fn cover_within_aspect(
     }
 }
 
-/// Resample and cover-fit packed `[num_frames, src_h, src_w, 3]` RGB8 frames along `frame_indices`
-/// into `[frame_indices.len(), dst_h, dst_w, 3]`, caching consecutive duplicate frame indices and
-/// optionally clamping source aspect ratio to `max_aspect_ratio`.
+/// How a frame is brought to another shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameFit {
+    /// Scaled evenly until it fills the shape, then its edges cropped.
+    Cover,
+    /// [`Self::Cover`], first cropped to a ratio within `1/n..=n`.
+    CoverWithin(u32),
+    /// Scaled to the shape itself, all of it kept: scaled back, every pixel is where it was.
+    Stretch,
+}
+
+/// Fit the packed RGB8 frames that `frame_indices` names to `dst_size`, one after another.
 pub fn fit_resampled_rgb8_frames(
     raw_frames: &[u8],
     num_frames: usize,
     frame_indices: &[usize],
     src_size: (u32, u32),
     dst_size: (u32, u32),
-    max_aspect_ratio: Option<u32>,
+    fit: FrameFit,
 ) -> Result<Vec<u8>> {
     let (src_w, src_h) = src_size;
     let (dst_w, dst_h) = dst_size;
@@ -260,9 +271,19 @@ pub fn fit_resampled_rgb8_frames(
             continue;
         }
         let slice = &raw_frames[src_idx * src_frame_len..(src_idx + 1) * src_frame_len];
-        let fitted = match max_aspect_ratio {
-            Some(max_r) => cover_within_aspect(slice, src_w, src_h, dst_w, dst_h, max_r)?,
-            None => cover(slice, src_w, src_h, dst_w, dst_h)?,
+        let fitted = match fit {
+            FrameFit::Cover => cover(slice, src_w, src_h, dst_w, dst_h)?,
+            FrameFit::CoverWithin(max_r) => {
+                cover_within_aspect(slice, src_w, src_h, dst_w, dst_h, max_r)?
+            }
+            FrameFit::Stretch => resize_lanczos3_rgb8(
+                slice,
+                src_w as usize,
+                src_h as usize,
+                dst_w as usize,
+                dst_h as usize,
+                RoundingMode::HalfAwayFromZero,
+            )?,
         };
         resized.extend_from_slice(&fitted);
         last_fitted = Some((src_idx, fitted));
@@ -341,23 +362,19 @@ impl FrameGrid {
     }
 }
 
-/// Convert a clip's `(num_frames, src_fps)` onto `target_fps`, returning
-/// `(frames_at_target_fps, is_exact_fps_match)`.
+/// How many frames a clip of `num_frames` at `src_fps` has at `target_fps`.
 pub fn resample_frame_count_at_fps(
     num_frames: usize,
     src_fps: f64,
     target_fps: u32,
-) -> Option<(usize, bool)> {
+) -> Option<usize> {
     if num_frames == 0 || target_fps == 0 {
         return None;
     }
-    let tfps = f64::from(target_fps);
-    if !src_fps.is_finite() || src_fps <= 0.0 || (src_fps - tfps).abs() <= 0.05 {
-        Some((num_frames, true))
-    } else {
-        let frames = (((num_frames as f64) / src_fps) * tfps).round().max(1.0) as usize;
-        Some((frames, false))
+    if !src_fps.is_finite() || src_fps <= 0.0 {
+        return Some(num_frames);
     }
+    Some(((num_frames as f64) / src_fps * f64::from(target_fps)).round().max(1.0) as usize)
 }
 
 /// Clamp `(width, height)` so its aspect ratio stays within `[1 / max_ratio ..= max_ratio]`.
@@ -504,8 +521,8 @@ mod tests {
         assert_eq!(ltx.snap_up(2), 9);
         assert_eq!(ltx.snap_up(121), 121);
 
-        assert_eq!(resample_frame_count_at_fps(120, 24.0, 24), Some((120, true)));
-        assert_eq!(resample_frame_count_at_fps(150, 30.0, 24), Some((120, false)));
+        assert_eq!(resample_frame_count_at_fps(120, 24.0, 24), Some(120));
+        assert_eq!(resample_frame_count_at_fps(150, 30.0, 24), Some(120));
         assert_eq!(resample_frame_count_at_fps(0, 24.0, 24), None);
 
         assert_eq!(clamp_aspect_dims(4000, 100, 4), (400, 100));
@@ -601,10 +618,10 @@ mod tests {
         let mut two_frames = vec![10u8; 8 * 8 * 3];
         two_frames.extend(vec![200u8; 8 * 8 * 3]);
         let resampled =
-            fit_resampled_rgb8_frames(&two_frames, 2, &[0, 0, 1], (8, 8), (4, 4), None).unwrap();
+            fit_resampled_rgb8_frames(&two_frames, 2, &[0, 0, 1], (8, 8), (4, 4), FrameFit::Cover).unwrap();
         assert_eq!(resampled.len(), 3 * 4 * 4 * 3);
         assert_eq!(&resampled[..4 * 4 * 3], &resampled[4 * 4 * 3..2 * 4 * 4 * 3]);
         assert!(resampled[2 * 4 * 4 * 3] > 180);
-        assert!(fit_resampled_rgb8_frames(&two_frames, 2, &[2], (8, 8), (4, 4), None).is_err());
+        assert!(fit_resampled_rgb8_frames(&two_frames, 2, &[2], (8, 8), (4, 4), FrameFit::Cover).is_err());
     }
 }
