@@ -4,7 +4,6 @@ import { type CSSProperties, useEffect, useRef, useState } from "react"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
 import { AUTO_TOOL_LABEL, AUTO_TOOL_TOOLTIP, isAutoTool, lookupTool } from "./autoRoute"
-import { AutoRouteBadge } from "./AutoRouteBadge"
 import { useCanvasStore, useElement } from "./context"
 import { MegapixelsBarControl } from "./MegapixelsControl"
 import { ModelPicker, visibleSlotsOf } from "./ModelPicker"
@@ -184,7 +183,6 @@ export function ToolLine({ name, view, width }: { name: string; view: NodeRecord
         {!auto && picking && <ModelPicker key="picker" name={name} onClose={() => setPicking(false)} />}
       </AnimatePresence>
       {!auto && <ModelConfig name={name} />}
-      <AutoRouteBadge name={name} view={view} />
     </div>
   )
 }

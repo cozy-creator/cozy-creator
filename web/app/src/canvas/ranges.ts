@@ -115,15 +115,60 @@ export function ranged(base: string, from: number, to: number, last: number): st
   return `${base}:${Math.max(0, from)}-${to >= last ? "" : to}`
 }
 
-/** A frame as timecode: minutes, seconds and the frame within that second. */
-export function timecode(frame: number, fps: number): string {
-  const seconds = Math.floor(frame / fps)
-  const within = Math.round(frame - seconds * fps)
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}.${String(within).padStart(2, "0")}`
+/** Source timing metadata used to resolve exact or duration-derived frame counts. */
+export interface VideoFrameSource {
+  readonly frames?: number | null
+  readonly fps?: number | null
+  readonly duration_ms?: number | null
 }
 
-/** How many frames a video of `ms` holds. */
-export const framesIn = (ms: number | null | undefined, fps: number) => Math.max(1, Math.round(((ms ?? 0) / 1000) * fps))
+/** Whole-frame rate used for non-drop frame/timecode labels (e.g. `30000/1001` -> `30`). */
+export const frameRate = (fps: number): number => Math.max(1, Math.round(Number.isFinite(fps) && fps > 0 ? fps : FPS))
+
+/** Decomposes a non-negative integer frame index into non-drop timecode components at `fps`. */
+export function frameParts(
+  frame: number,
+  fps: number,
+): { rate: number; totalSeconds: number; hours: number; minutes: number; seconds: number; frames: number } {
+  const rate = frameRate(fps)
+  const safe = Math.max(0, Math.floor(Number.isFinite(frame) ? frame : 0))
+  const totalSeconds = Math.floor(safe / rate)
+  const frames = safe % rate
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor(totalSeconds / 60) % 60
+  const seconds = totalSeconds % 60
+  return { rate, totalSeconds, hours, minutes, seconds, frames }
+}
+
+/** A frame as compact non-drop timecode: `m:ss.ff`. */
+export function timecode(frame: number, fps: number): string {
+  const { totalSeconds, seconds, frames } = frameParts(frame, fps)
+  return `${Math.floor(totalSeconds / 60)}:${String(seconds).padStart(2, "0")}.${String(frames).padStart(2, "0")}`
+}
+
+/**
+ * Resolves a video's integer frame count at `fps` (default `FPS`):
+ * - Prefers explicit positive `source.frames` when `source.fps` is absent or matches `fps`.
+ * - Converts explicitly via `(source.frames / source.fps) * fps` when a multi-clip timeline targets a different rate.
+ * - Otherwise applies one documented duration-to-frame rule: `Math.max(1, Math.round((duration_ms / 1000) * fps))`.
+ */
+export function framesIn(source: VideoFrameSource | number | null | undefined, fps = FPS): number {
+  const rate = Number.isFinite(fps) && fps > 0 ? fps : FPS
+  if (source == null) return 1
+  if (typeof source === "number") {
+    return Math.max(1, Math.round((Math.max(0, Number.isFinite(source) ? source : 0) / 1000) * rate))
+  }
+  const explicitFrames = typeof source.frames === "number" && Number.isFinite(source.frames) && source.frames > 0 ? source.frames : null
+  const sourceFps = typeof source.fps === "number" && Number.isFinite(source.fps) && source.fps > 0 ? source.fps : null
+  if (explicitFrames !== null) {
+    if (sourceFps === null || Math.abs(sourceFps - rate) <= 1e-3 * Math.max(1, rate)) {
+      return Math.max(1, Math.round(explicitFrames))
+    }
+    return Math.max(1, Math.round((explicitFrames / sourceFps) * rate))
+  }
+  const ms = typeof source.duration_ms === "number" && Number.isFinite(source.duration_ms) && source.duration_ms > 0 ? source.duration_ms : 0
+  return Math.max(1, Math.round((ms / 1000) * rate))
+}
 
 /** A take's segments as `[start, end)` frames, from its seams (where each after the first starts, se-130) and its length. */
 export function segmentsOf(seams: readonly number[], last: number): Array<[number, number]> {

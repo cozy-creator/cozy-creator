@@ -13,16 +13,11 @@ import { useCanvasStore } from "./context"
 import { modelLabel, paletteEntries, withBuiltIns, type Operation, type PaletteEntry } from "./palette"
 import { useDragScroll } from "./dragScroll"
 import { toolName } from "./shown"
+import { indefiniteArticle } from "./text"
 import { carryingTool } from "./toolchange"
 import "./ToolPanel.css"
 
-/** `a` or `an` before a tool category label (handles vowel-initial words and acronyms like `LLM`). */
-export function indefiniteArticle(label: string): "a" | "an" {
-  const word = label.trim()
-  if (/^[aeiou]/i.test(word)) return "an"
-  if (/^[FHLMNRSX](?:[A-Z0-9]|$)/.test(word)) return "an"
-  return "a"
-}
+export { indefiniteArticle }
 
 /** A tool dragged out or clicked/activated to place on the canvas. */
 const toolLoad = (tool: Tool): Load => ({ tool, box: carryingTool(tool) })

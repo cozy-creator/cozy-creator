@@ -17,7 +17,21 @@ export const isControl = (target: EventTarget | null) => {
   return Boolean(held && !held.matches("[data-looked-at]"))
 }
 
+const TEXT_INPUT_TYPES = new Set(["text", "search", "url", "email", "number", "password", "tel"])
+
+/**
+ * Whether `target` accepts typed text (contenteditable, textarea, text-like `<input>`, or optionally `<select>`).
+ * Excludes non-typing `<input>` controls such as range sliders and checkboxes so canvas/player shortcuts keep working.
+ */
+export function isTextInput(target: EventTarget | null, options?: { includeSelect?: boolean }): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (target.isContentEditable || target.tagName === "TEXTAREA") return true
+  if (options?.includeSelect && target.tagName === "SELECT") return true
+  return target instanceof HTMLInputElement && TEXT_INPUT_TYPES.has(target.type)
+}
+
 /** Where typed keys go to what has the focus, not to the canvas's keys: text being written and the canvas's own controls. A plain button
  *  isn't: Space still pans over one, as the pan's press takes the focus to the canvas. */
-const TYPING = "input, select, textarea, [contenteditable]:not([contenteditable=false]), .canvas-control"
-export const takesKeys = (target: EventTarget | null) => target instanceof Element && Boolean(target.closest(TYPING))
+const KEY_HOST = "input, [contenteditable]:not([contenteditable=false]), .canvas-control"
+export const takesKeys = (target: EventTarget | null) =>
+  isTextInput(target, { includeSelect: true }) || (target instanceof Element && Boolean(target.closest(KEY_HOST)))

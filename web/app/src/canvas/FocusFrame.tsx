@@ -1,9 +1,9 @@
 import { createContext, type PointerEvent, type ReactNode, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
-import { isControl } from "../ui/press"
+import { isControl, isTextInput } from "../ui/press"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore } from "./context"
 import { clampSizeToRoom, type FocusResizeStage } from "./focusResizeMath"
-import { canFull, enterFull, fullElement, fullNow, FullScreenContext, justLeft, leaveFull, typing } from "./FullScreen"
+import { canFull, enterFull, fullElement, fullNow, FullScreenContext, justLeft, leaveFull } from "./FullScreen"
 
 type Camera = { scale: number; x: number; y: number }
 export type { FocusResizeStage }
@@ -299,7 +299,7 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
         if (fullNow() !== held && !justLeft()) return
         event.preventDefault()
         leaveFull()
-      } else if (event.key.toLowerCase() === "f" && !event.repeat && !typing(event.target)) {
+      } else if (event.key.toLowerCase() === "f" && !event.repeat && !isTextInput(event.target, { includeSelect: true })) {
         event.preventDefault()
         toggle()
       }

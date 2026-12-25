@@ -1,23 +1,13 @@
 // Declarative canvas keyboard shortcut dispatch table and clipboard copy/paste handlers (#4650 §3.1).
 import { type RefObject, useEffect, useRef } from "react"
 import type { Client } from "../../api/client"
+import { isTextInput } from "../../ui/press"
 import type { Board } from "../board/Board"
 import { type CanvasStore, placingOf } from "../CanvasStore"
 import { copyBoxes, ownCopy } from "../copy"
 import { isFocusedRenameShortcut } from "../focusedRename"
 import type { Placer } from "../place"
 import { shownOf, viewedFailedVersion } from "../shown"
-
-const typing = (target: EventTarget | null) =>
-  target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
-
-/** A field with words in it, which keeps its own undo. */
-const words = (target: EventTarget | null) =>
-  target instanceof HTMLElement &&
-  (target.isContentEditable ||
-    target.tagName === "TEXTAREA" ||
-    (target instanceof HTMLInputElement &&
-      ["text", "search", "url", "email", "number", "password", "tel"].includes(target.type)))
 
 export interface UseCanvasShortcutsOptions {
   active: boolean
@@ -222,6 +212,7 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
         view.ui.hereWords ||
         store.chatOf(name) ||
         event.target instanceof HTMLSelectElement ||
+        (event.target instanceof HTMLInputElement && event.target.type === "range") ||
         !["ArrowLeft", "ArrowRight", "Enter"].includes(event.key)
       ) {
         return false
@@ -264,8 +255,8 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
         command: event.metaKey || event.ctrlKey,
         letter: event.key.toLowerCase(),
         here: cur.store.inPlace?.name,
-        typingTarget: typing(event.target),
-        wordsTarget: words(event.target),
+        typingTarget: isTextInput(event.target, { includeSelect: true }),
+        wordsTarget: isTextInput(event.target),
         transitioning: Boolean(cur.store.focusEntering.get() || cur.isHoming()),
         store: cur.store,
         flow: cur.flow,
@@ -286,7 +277,7 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
     // A text copies and pastes its own, and so does any selection of words on the page.
     // A paste into review must never add a version to the underlying focused image (guarded by `comparing`).
     const onCopy = (event: ClipboardEvent) => {
-      if (typing(event.target) || !event.clipboardData || !document.getSelection()?.isCollapsed) return
+      if (isTextInput(event.target, { includeSelect: true }) || !event.clipboardData || !document.getSelection()?.isCollapsed) return
       const { store, client, chosen } = latest.current
       const here = store.inPlace?.name
       if (copyBoxes(store, client, here ? [here] : chosen(), event.clipboardData)) event.preventDefault()
@@ -294,7 +285,7 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
 
     const onPaste = (event: ClipboardEvent) => {
       const data = event.clipboardData
-      if (typing(event.target) || !data) return
+      if (isTextInput(event.target, { includeSelect: true }) || !data) return
       const { store, flow, placer, pointer, visibleCentre, selectOnly } = latest.current
       const own = ownCopy(store, data)
       if (own?.length === 0) return event.preventDefault()

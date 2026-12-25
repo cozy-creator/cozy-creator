@@ -1,4 +1,4 @@
-import type { Asset, ErrorBody } from "../api/calcifer"
+import type { Asset, ErrorBody, VersionPrefix } from "../api/calcifer"
 import { madeHere, takingOf, viewedFailedVersion, watched, type Taking } from "./shown"
 import { isRenderAsked, type NodeRecord } from "./state"
 
@@ -22,6 +22,54 @@ export function shouldShowRenderButton(view: NodeRecord): boolean {
   return Boolean(view.ui.hereWords) || !(asset.prefixes?.some((version) => !version.failure) || asset.sha256)
 }
 
+export interface NodeTakesProjection<D extends TakeDraftLike = TakeDraftLike> {
+  readonly pending: Taking[]
+  readonly making: number[]
+  readonly waiting: boolean
+  readonly minNumber: number
+  readonly items: OrderedTake<VersionPrefix, D>[]
+  readonly highestNumber: number
+  readonly hasTakes: boolean
+}
+
+/**
+ * Single projection of a node's Focus takes rail (`pending`, `making`, `waiting`, `minNumber`,
+ * `items`, `highestNumber`, and rail visibility `hasTakes`). Shared by `CanvasStore`, `TakesRail`,
+ * and `cardViewModel` so numbering and rail visibility never drift.
+ */
+export function projectNodeTakes<D extends TakeDraftLike = TakeDraftLike>(
+  view: NodeRecord,
+  drafts: readonly D[] = [],
+  draftCount = drafts.length,
+): NodeTakesProjection<D> {
+  const asset = view.asset
+  if (!asset) {
+    return { pending: [], making: [], waiting: false, minNumber: 0, items: [], highestNumber: 0, hasTakes: false }
+  }
+  const versions = asset.prefixes ?? []
+  const pending = takingOf(view)
+  const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
+  const waiting = !pending.length && !making.length && Boolean(view.ui.queued || isRenderAsked(view))
+  const minNumber = Math.max(view.ui.maxVersionSeen ?? 0, asset.version ?? 0, asset.approved ?? 0)
+  const items = orderTakes({ waiting, pending, making, versions, minNumber, drafts })
+  let highestNumber = minNumber
+  for (const item of items) {
+    if (typeof item.number === "number" && item.number > highestNumber) highestNumber = item.number
+  }
+  const hasTakes = Boolean(
+    view.ui.here &&
+      !(asset.kind === "text" && !asset.tool) &&
+      (versions.length ||
+        view.ui.joining ||
+        pending.length ||
+        making.length ||
+        waiting ||
+        draftCount > 0 ||
+        canDraftNewTake(asset)),
+  )
+  return { pending, making, waiting, minNumber, items, highestNumber, hasTakes }
+}
+
 /**
  * Whether Focus renders the right-hand Takes rail for `view`.
  * - Shown for any draft-capable tool node (`canDraftNewTake(asset)`) so users can click
@@ -31,22 +79,7 @@ export function shouldShowRenderButton(view: NodeRecord): boolean {
  *   the 280px rail width.
  */
 export function shouldShowTakesRail(view: NodeRecord, draftCount = 0): boolean {
-  const asset = view.asset
-  if (!view.ui.here || !asset) return false
-  if (asset.kind === "text" && !asset.tool) return false
-  const versions = asset.prefixes ?? []
-  const pending = takingOf(view)
-  const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
-  const waiting = !pending.length && !making.length && (view.ui.queued || isRenderAsked(view))
-  return Boolean(
-    versions.length ||
-      view.ui.joining ||
-      pending.length ||
-      making.length ||
-      waiting ||
-      draftCount > 0 ||
-      canDraftNewTake(asset),
-  )
+  return projectNodeTakes(view, [], draftCount).hasTakes
 }
 
 export interface TakeVersionLike {

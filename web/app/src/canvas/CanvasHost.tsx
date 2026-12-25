@@ -373,7 +373,6 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
   useLayoutEffect(
     () =>
       store.bindPorts({
-        fitHere: () => {},
         enterFocus: camera.enterFocus,
         openHere: camera.openHere,
         leaveHere: camera.leaveHere,

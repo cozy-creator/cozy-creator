@@ -2,11 +2,11 @@ import { characterOf, resolveLook } from "./character/model"
 import type { Tool } from "../api/calcifer"
 import { lookupTool } from "./autoRoute"
 import { isRenderAsked, placingOf, type CanvasStore, type NodeRecord } from "./CanvasStore"
-import { fieldsOf, mainText } from "./controls"
+import { fieldsOf, mainText, shapeNear } from "./controls"
 import { type CropRect, framePixelAspect } from "./cropMath"
 import { nameKey } from "./names"
-import { angleOf, degrees, FPS, framesIn, isEditMention, mentionRoleOf, rangeOf, stripRolePrefix, timecode } from "./ranges"
-import { shapeNear } from "./controls"
+import { PLATFORM_FIELDS } from "./platformFields"
+import { angleOf, degrees, FPS, framesIn, isEditMention, mentionRoleOf, rangeOf, stripRolePrefix, timecode, type VideoFrameSource } from "./ranges"
 import { SELF } from "./versions"
 import { isEditPlate, mentionsIn, slotDisplayLabel, textsIn } from "./text"
 
@@ -47,21 +47,16 @@ export interface TakeReferencesOverride {
   includeEditTargets?: boolean
 }
 
-const NON_REFERENCE_TAKE_KEYS = new Set([
+const NON_REFERENCE_TAKE_KEYS = new Set<string>([
+  ...PLATFORM_FIELDS,
   "enhanced",
   "models",
   "lora",
   "loras",
   "seed",
   "rewriter",
-  "edit_frame",
-  "description",
   "aspect_ratio",
   "megapixels",
-  "face_identity",
-  "starred",
-  "node_kind",
-  "asset_type",
 ])
 
 const KIND_LABELS: Record<ReferenceMediaKind, string> = {
@@ -82,7 +77,7 @@ function formatReferenceTitle(
   version: number | undefined,
   mention: string,
   fpsFallback: number,
-  durationMs?: number | null,
+  source?: VideoFrameSource | null,
 ): string {
   const base = version !== undefined ? `${targetName}.${version}` : targetName
   const angled = angleOf(mention)
@@ -90,7 +85,7 @@ function formatReferenceTitle(
   const range = rangeOf(mention)
   if (range) {
     const start = timecode(range.from, fpsFallback)
-    const end = timecode(range.to ?? framesIn(durationMs, fpsFallback), fpsFallback)
+    const end = timecode(range.to ?? framesIn(source, fpsFallback), fpsFallback)
     return `${base} · ${start}–${end}`
   }
   return base
@@ -253,7 +248,7 @@ export function collectFocusReferences(
       said?.number,
       mention,
       file?.fps ?? FPS,
-      file?.duration_ms,
+      file,
     )
 
     // A historic run must never borrow the Character’s current portrait for an earlier take.

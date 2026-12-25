@@ -37,11 +37,6 @@ export function leaveFull() {
 /** Within a moment of leaving full screen: the Esc that left it, if a browser hands it on too, must not also leave Focus. */
 export const justLeft = () => performance.now() - leftAt < 400
 
-/** A key typed into words, where F is a letter. */
-export const typing = (target: EventTarget | null) =>
-  target instanceof HTMLElement &&
-  (target.isContentEditable || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || (target instanceof HTMLInputElement && ["text", "search", "url", "email", "number", "password", "tel"].includes(target.type)))
-
 export interface FullScreen {
   full: boolean
   toggle(): void
