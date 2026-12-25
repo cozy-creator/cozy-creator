@@ -183,6 +183,9 @@ pub(crate) fn map_author_error(err: AuthorError) -> ModelError {
     }
 }
 
+/// How many staged pictures are decoded side by side: each holds a whole photo's pixels.
+const PICTURES_AT_ONCE: usize = 4;
+
 /// Stage declared images as RGBA8 (with optional premultiplied-alpha Lanczos3 max-edge resize)
 /// and videos (with real `ffprobe` source FPS + per-frame `frame_times`) into the caller-owned
 /// artifact store.
@@ -195,46 +198,33 @@ pub(crate) fn stage_entrypoint_media_into_store(
     default_vision_fps: f64,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    for staged in images {
-        if !staged.media_type.is_empty() && !staged.media_type.starts_with("image/") {
-            continue;
+    let images: Vec<_> = images
+        .iter()
+        .filter(|staged| staged.media_type.is_empty() || staged.media_type.starts_with("image/"))
+        .collect();
+    for some in images.chunks(PICTURES_AT_ONCE) {
+        let decoded: Vec<_> = std::thread::scope(|scope| {
+            let each: Vec<_> = some
+                .iter()
+                .map(|staged| scope.spawn(|| decode_staged_image(staged, image_digests, image_max_edge)))
+                .collect();
+            each.into_iter()
+                .map(|one| one.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                .collect()
+        });
+        for (staged, picture) in some.iter().zip(decoded) {
+            let (host_img, precomputed_digest) = picture?;
+            artifacts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .register_staged_image_with_digest(
+                    &staged.artifact_id,
+                    &staged.media_type,
+                    host_img,
+                    precomputed_digest,
+                )
+                .map_err(map_author_error)?;
         }
-        let lookup_digest = || {
-            image_digests
-                .get(&staged.artifact_id)
-                .and_then(|s| crate::media::parse_sha256_bytes(s))
-        };
-        let (width, height, rgba) = decode_image_file_rgba(&staged.path).map_err(|e| {
-            ModelError::Execution(format!(
-                "decode staged image `{}` ({}): {e}",
-                staged.artifact_id,
-                staged.path.display()
-            ))
-        })?;
-        let (width, height, rgba, precomputed_digest) = match image_max_edge {
-            Some(lim) if lim > 0 && width.max(height) > lim => {
-                let (dw, dh, resized) =
-                    fit_resize_rgba8_lanczos(rgba, width, height, lim).map_err(|e| {
-                        ModelError::Execution(format!(
-                            "resize staged image `{}` to max_edge={lim}: {e}",
-                            staged.artifact_id
-                        ))
-                    })?;
-                (dw, dh, resized, None)
-            }
-            _ => (width, height, rgba, lookup_digest()),
-        };
-        let host_img = HostImage::from_rgba8(width, height, rgba).map_err(map_author_error)?;
-        artifacts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .register_staged_image_with_digest(
-                &staged.artifact_id,
-                &staged.media_type,
-                host_img,
-                precomputed_digest,
-            )
-            .map_err(map_author_error)?;
     }
     for vid in videos {
         let source_fps = Mp4Reader::probe(&vid.path)
@@ -286,6 +276,38 @@ pub(crate) fn stage_entrypoint_media_into_store(
             .map_err(map_author_error)?;
     }
     Ok(())
+}
+
+/// A staged picture's pixels, no longer than `max_edge`, with its file's digest while they are the file's own.
+fn decode_staged_image(
+    staged: &StagedMediaRegistration,
+    digests: &BTreeMap<String, String>,
+    max_edge: Option<u32>,
+) -> Result<(HostImage, Option<[u8; 32]>)> {
+    let (width, height, rgba) = decode_image_file_rgba(&staged.path).map_err(|e| {
+        ModelError::Execution(format!(
+            "decode staged image `{}` ({}): {e}",
+            staged.artifact_id,
+            staged.path.display()
+        ))
+    })?;
+    let (width, height, rgba, digest) = match max_edge {
+        Some(lim) if lim > 0 && width.max(height) > lim => {
+            let (dw, dh, resized) =
+                fit_resize_rgba8_lanczos(rgba, width, height, lim).map_err(|e| {
+                    ModelError::Execution(format!(
+                        "resize staged image `{}` to max_edge={lim}: {e}",
+                        staged.artifact_id
+                    ))
+                })?;
+            (dw, dh, resized, None)
+        }
+        _ => {
+            let digest = digests.get(&staged.artifact_id);
+            (width, height, rgba, digest.and_then(|s| crate::media::parse_sha256_bytes(s)))
+        }
+    };
+    Ok((HostImage::from_rgba8(width, height, rgba).map_err(map_author_error)?, digest))
 }
 
 /// Canonicalize & validate requested LLM LoRA adapters (e.g. `magic_prompt_lora`) against mounted
