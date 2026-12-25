@@ -10,7 +10,7 @@ v = W/"clips"
 if not v.exists():
     v.mkdir()
     for i in range(6): subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"mandelbrot=s=1920x1080:r=24:start_scale={0.6+i*0.3}", "-t", "5", "-vf", f"hue=h={i*60},noise=alls=3:allf=t", "-c:v", "libx264", "-preset", "fast", "-b:v", "16M", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(v/f"{i}.mp4")], check=True)
-    h.cozy("apply", "-f", "-", cwd=small, stdin=json.dumps({"shots": {"kind": "video", "takes": [{"file": str(v/f"{i}.mp4")} for i in range(6)]}, **{f"draft_{p}": {"kind": "image", "flux.3-klein/image": {"prompt": f"a studio portrait for {p}"}} for p in ("base", "mine", "base2", "mine2")}})); time.sleep(12)
+    h.cozy("apply", "-f", "-", cwd=small, stdin=json.dumps({"shots": {"kind": "video", "takes": [{"file": str(v/f"{i}.mp4")} for i in range(6)]}, **{f"draft_{p}": {"kind": "image", "flux.3-klein/image": {"prompt": f"a studio portrait for {p}"}} for p in ("base", "mine", "quick", "base2", "mine2")}})); time.sleep(12)
 with sync_playwright() as pw:
     g = Page(pw, h, profile=W/f"profile-{tag}")
     def dbl(name): at = g.at(name); g.p.mouse.dblclick(at["x"], at["y"])
