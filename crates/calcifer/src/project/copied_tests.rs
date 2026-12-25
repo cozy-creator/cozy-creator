@@ -456,3 +456,32 @@ fn a_calcifer_id_that_can_t_be_read_is_left_alone() {
     assert_eq!(bind_calcifer(temp.path()).unwrap_err().code, "calcifer_id");
     assert_eq!(std::fs::read(&id).unwrap(), b"\xff\xfe");
 }
+
+/// cl-1585: `cozy` asks whose folder a file is in, also of a backup, a broken project and a locked one: that opens and changes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asking_whether_a_folder_is_encrypted_leaves_a_backup_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let base = platform::durable::canonical(home.path()).unwrap();
+    let api = computer(&base.join("computer"));
+    let root = project(&base.join("film"), "film-original");
+    api.projects.open(&api, &root).unwrap();
+    let backup = copy(&root, &base.join("backups/film"));
+    for folder in ["backups/film/files", "broken/pictures", "locked/pictures", "nobodys"] {
+        std::fs::create_dir_all(base.join(folder)).unwrap();
+    }
+    std::fs::write(base.join("broken").join(db::DB), "another program's file").unwrap();
+    std::fs::write(base.join("locked").join(project_vault::KEYBAG_FILE), "{}").unwrap();
+    let before = (kept_identity(&backup), api.calcifer.store().project_roots().unwrap());
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/v1/projects", listen.local_addr().unwrap());
+    let served = routes(&api).with_state(api.clone());
+    let serving = tokio::spawn(async move { axum::serve(listen, served).await.unwrap() });
+    for (folder, encrypted) in [("backups/film/files", Some(false)), ("broken/pictures", Some(false)), ("locked/pictures", Some(true)), ("nobodys", None)] {
+        let url = format!("{at}/{}/vault", base.join(folder).to_str().unwrap().replace('/', "%2F"));
+        let answer: Value = reqwest::Client::new().get(&url).send().await.unwrap().json().await.unwrap();
+        assert_eq!(answer["encrypted"].as_bool(), encrypted, "{folder}: {answer}");
+    }
+    assert_eq!((kept_identity(&backup), api.calcifer.store().project_roots().unwrap()), before);
+    serving.abort();
+    off(&api).await;
+}

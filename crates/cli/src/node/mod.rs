@@ -1271,6 +1271,9 @@ async fn read_file(ctx: &Context, project: &Project, file: &Path, dry_run: bool)
         true => std::io::read_to_string(std::io::stdin()).map_err(|why| Error::new(Kind::Usage, "file_unreadable", format!("stdin: {why}")))?,
         false => std::fs::read_to_string(file).map_err(|why| Error::new(Kind::NotFound, "file_unreadable", format!("{}: {why}", file.display())))?,
     };
+    if !stdin && !dry_run {
+        Sender::for_project(ctx, &project.id).await?.independent(file, false).await?;
+    }
     let shown = if stdin { "stdin".to_owned() } else { file.display().to_string() };
     let nodes = match serde_json::from_str::<Value>(&text).or_else(|_| api::yaml::to_json(&text)) {
         Ok(Value::Object(nodes)) => nodes,
@@ -1554,6 +1557,23 @@ pub(crate) async fn delete(ctx: &Context, args: Delete) -> Result<ExitCode, Erro
 mod tests {
     use super::*;
     use api::calcifer::hub::ModelExpertPrompting;
+
+    /// cl-1585: a file of nodes in an encrypted project is applied to no plain project, to one of its own it is.
+    #[tokio::test]
+    async fn an_encrypted_projects_nodes_are_applied_only_where_they_stay_encrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(dir.join("film")).unwrap();
+        let file = dir.join("film/nodes.yaml");
+        std::fs::write(&file, "hero:\n  prompt: some words\n").unwrap();
+        let (ctx, _) = crate::send::tests::two_encrypted_and_a_plain_project(&dir);
+        let read = async |project: &str| {
+            let project = Project { id: project.into(), calcifer: ctx.calcifer().await.unwrap() };
+            read_file(&ctx, &project, &file, false).await
+        };
+        assert_eq!(read("plain").await.err().unwrap().code, "project_source_scope");
+        assert_eq!(read("film").await.unwrap().nodes.len(), 1);
+    }
 
     #[test]
     fn explain_json_returns_structured_documents_for_file_kind_tool_and_field() {
