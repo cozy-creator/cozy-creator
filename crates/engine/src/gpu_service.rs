@@ -11308,6 +11308,8 @@ mod option_b_pool_tests {
         root: PathBuf,
         /// Lets it answer the calls it has, the last first.
         answer: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        /// The ids of the calls it was given.
+        given: Arc<Mutex<Vec<String>>>,
     }
     #[cfg(unix)]
     impl crate::scheduler::shell::WorkerSpawner for TwoCallsSpawner {
@@ -11324,7 +11326,7 @@ mod option_b_pool_tests {
                 Frame { reply: "invoke".into(), request_id: id.into(), ok: true, quiescent: true, outcome: Some(Outcome { terminal: terminal.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }), result_ref: result, ..Frame::default() }
             };
             // The calls that run: each one's id, and the prompt prepared for it.
-            let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let (calls, given) = (Arc::new(Mutex::new(Vec::<(String, String)>::new())), self.given.clone());
             if let Some(answer) = self.answer.lock().unwrap().take() {
                 let (calls, send) = (calls.clone(), send.clone());
                 std::thread::spawn(move || while answer.recv().is_ok() {
@@ -11346,6 +11348,7 @@ mod option_b_pool_tests {
                             }
                         }
                         Command::Invoke(call) => {
+                            given.lock().unwrap().push(call.request_id.clone());
                             let mut calls = calls.lock().unwrap();
                             calls.push((call.request_id.clone(), prepared.remove(&call.request_id).unwrap_or_else(|| "nothing prepared".into())));
                             if calls.len() == 2 {
@@ -11371,17 +11374,18 @@ mod option_b_pool_tests {
 
     #[cfg(unix)]
     #[test]
-    fn calls_a_worker_answers_at_once_each_get_their_own() {
+    fn each_call_a_worker_takes_at_once_is_answered_by_its_own_job_id() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::storage::open(&dir.path().join("store")).unwrap();
         let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
         cfg.inventory = vec![crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: "GPU-two-calls".into(), driver_version: "570.0".into(), memory_bytes: 32 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() }];
         let (answer, answers) = std::sync::mpsc::channel();
-        let spawner = Arc::new(TwoCallsSpawner { inc: Default::default(), root: dir.path().join("w"), answer: Mutex::new(Some(answers)) });
+        let spawner = Arc::new(TwoCallsSpawner { inc: Default::default(), root: dir.path().join("w"), answer: Mutex::new(Some(answers)), given: Default::default() });
+        let given = spawner.given.clone();
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(spawner as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).unwrap();
         let engine = Engine::open_with_options(&dir.path().join("exec"), store, false, api::config::EncryptObjects::Ephemeral, false).unwrap();
-        let scopes = ["project:a", "project:b"];
-        for (scope, key) in scopes.iter().zip([[0x11; 32], [0x22; 32]]) { engine.sealed_vault().unwrap().unlock_scope(scope, key, "u").unwrap(); }
+        let callers = ["scratch:a", "scratch:b"];
+        for (caller, key) in callers.iter().zip([[0x11; 32], [0x22; 32]]) { engine.sealed_vault().unwrap().unlock_scope(caller, key, "u").unwrap(); }
         let bin = dir.path().join("stub-runtime");
         fs::write(&bin, b"stub").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -11394,9 +11398,9 @@ mod option_b_pool_tests {
             while !pred() { assert!(Instant::now() < until, "{what}"); std::thread::sleep(std::time::Duration::from_millis(10)); }
         };
         wait("the worker is up", &|| pool.scheduler().gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_pid.is_some()));
-        let asks = |scope: &str, round: &str| crate::sealed_vault::within_scope(scope.into(), || {
+        let asks = |caller: &str, round: &str| crate::sealed_vault::within_scope(caller.into(), || {
             let held = catalog.resolve(generation).unwrap();
-            let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "ask".into(), generation: generation.into(), gpus: 1, input: serde_json::json!({"prompt": format!("{round} of {scope}")}), ..Default::default() };
+            let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "ask".into(), generation: generation.into(), gpus: 1, input: serde_json::json!({"prompt": format!("{round} of {caller}")}), ..Default::default() };
             let run = engine.accept_runs("u", vec![crate::journal::Accepting { id: round, digest: &format!("sha256:{round}"), invocation, objects: &[], spec: b"{}" }], false).unwrap().remove(0).unwrap().0;
             let mut plan = Plan { id: "p".into(), construction: "llm".into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "ask".into(), slots: vec![], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
             plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
@@ -11405,31 +11409,31 @@ mod option_b_pool_tests {
             pool.submit_gpu_run(&engine, &run, held, plan, spec, None).unwrap();
             run.id
         });
-        let of = |scope: &str, id: &str| crate::sealed_vault::within_scope(scope.into(), || engine.get(id).unwrap());
-        let ends = |scope: &str, id: &str, state: State| wait(&format!("{scope}'s run {id} is {:?}, not {state:?}: {:?}", of(scope, id).state, of(scope, id).failure), &|| of(scope, id).state == state);
-        let heard = |scope: &str, id: &str| crate::sealed_vault::within_scope(scope.into(), || engine.texts_after(id, &mut BTreeMap::new()).into_iter().map(|(_, _, text)| text).collect::<String>());
-        let hear_their_own = |ids: &[String; 2], round: &str| for (scope, id) in scopes.iter().zip(ids) {
-            wait(&format!("{scope} hears {:?}", heard(scope, id)), &|| heard(scope, id) == format!("{round} of {scope}"));
+        let of = |caller: &str, id: &str| crate::sealed_vault::within_scope(caller.into(), || engine.get(id).unwrap());
+        let ends = |caller: &str, id: &str, state: State| wait(&format!("{caller}'s run {id} is {:?}, not {state:?}: {:?}", of(caller, id).state, of(caller, id).failure), &|| of(caller, id).state == state);
+        let heard = |caller: &str, id: &str| crate::sealed_vault::within_scope(caller.into(), || engine.texts_after(id, &mut BTreeMap::new()).into_iter().map(|(_, _, text)| text).collect::<String>());
+        let hear_their_own = |ids: &[String; 2], round: &str| for (caller, id) in callers.iter().zip(ids) {
+            wait(&format!("{caller} hears {:?}", heard(caller, id)), &|| heard(caller, id) == format!("{round} of {caller}"));
         };
 
-        let ids = scopes.map(|scope| asks(scope, "first"));
-        assert_eq!(ids[0], ids[1]);
+        let ids = callers.map(|caller| asks(caller, "first"));
         hear_their_own(&ids, "first");
         answer.send(()).unwrap();
-        for (scope, id) in scopes.iter().zip(&ids) {
-            ends(scope, id, State::Completed);
-            assert_eq!(of(scope, id).result.unwrap().value["text"], format!("first of {scope}"));
+        for (caller, id) in callers.iter().zip(&ids) {
+            ends(caller, id, State::Completed);
+            assert_eq!(of(caller, id).result.unwrap().value["text"], format!("first of {caller}"));
         }
 
-        let ids = scopes.map(|scope| asks(scope, "second"));
-        assert_eq!(ids[0], ids[1]);
+        let ids = callers.map(|caller| asks(caller, "second"));
         hear_their_own(&ids, "second");
-        crate::sealed_vault::within_scope(scopes[0].into(), || engine.cancel(&ids[0], "u").unwrap());
-        ends(scopes[0], &ids[0], State::Canceled);
-        assert_eq!(of(scopes[1], &ids[1]).state, State::Running);
+        crate::sealed_vault::within_scope(callers[0].into(), || engine.cancel(&ids[0], "u").unwrap());
+        ends(callers[0], &ids[0], State::Canceled);
+        assert_eq!(of(callers[1], &ids[1]).state, State::Running);
         answer.send(()).unwrap();
-        ends(scopes[1], &ids[1], State::Completed);
-        assert_eq!(of(scopes[1], &ids[1]).result.unwrap().value["text"], format!("second of {}", scopes[1]));
+        ends(callers[1], &ids[1], State::Completed);
+        assert_eq!(of(callers[1], &ids[1]).result.unwrap().value["text"], format!("second of {}", callers[1]));
+        let given = given.lock().unwrap();
+        assert_eq!(given.iter().collect::<BTreeSet<_>>().len(), 4, "each call has an id of its own: {given:?}");
         pool.stop().unwrap();
     }
 

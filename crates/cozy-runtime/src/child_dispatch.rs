@@ -1122,11 +1122,9 @@ mod tests {
                 _ => None,
             }
         });
-        let permit = IpcGpuReleasePermit::new(
-            Arc::clone(&sink) as Arc<dyn FrameSink>,
-            Arc::clone(&demux),
-            Arc::clone(&seq),
-        );
+        let sink_dyn = Arc::clone(&sink) as Arc<dyn FrameSink>;
+        let permit = IpcGpuReleasePermit::new(Arc::clone(&sink_dyn), Arc::clone(&demux), Arc::clone(&seq));
+        let permit = IpcChildDispatcher::new(sink_dyn, demux, seq).with_wait_permit(Arc::new(permit)).of_request("job-7").wait_permit().unwrap();
         let guard = permit
             .suspend_for_child_wait()
             .expect("released grant must return guard");
@@ -1137,6 +1135,7 @@ mod tests {
         assert_eq!(sent[0]["kind"], "gpu_release");
         assert_eq!(sent[1]["kind"], "gpu_reacquire");
         assert_eq!(sent[1]["grant_token"], "gpu-grant-42");
+        assert!(sent.iter().all(|frame| frame["request_id"] == "job-7"), "{sent:?}");
 
         // 2. NoGrantHeld -> explicitly acknowledged Ok(noop), zero reacquire frame on drop.
         let demux2 = Arc::new(AnswerDemux::new(None));

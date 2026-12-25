@@ -6388,8 +6388,7 @@ impl ExecutorSession {
                 let cancelled_ids = Arc::clone(&self.cancelled_ids);
                 let serving = self.active_fetcher.serving(&req_id, None);
                 let spawn_res = std::thread::Builder::new().name(thread_name).spawn(move || {
-                    let _serving = serving;
-                    let held = (gang_vram_guard, active_model_leases, invoke_lease_guard);
+                    let held = (gang_vram_guard, active_model_leases, invoke_lease_guard, serving);
                     let _cancel_flag_guard =
                         CancelFlagGuard::new(Arc::clone(&cancelled_ids), thread_req_id);
                     let mut sink_writer = FrameSinkWriter(Arc::clone(&thread_sink));
@@ -6407,7 +6406,7 @@ impl ExecutorSession {
                         }),
                     };
                     let frame = run_prepared_plugin_invoke(exec, &mut output);
-                    // Whoever waits for the last answer to end finds its memory free to take.
+                    // Whoever waits for the last answer to end finds its memory free to take, and nothing is asked for in an answered call's name.
                     drop(held);
                     active_guard.finish(|last| {
                         // A poisoned worker's reply says so itself.
@@ -11710,6 +11709,15 @@ mod tests {
             .unwrap()
             .to_cbor()
             .unwrap()
+    }
+
+    #[test]
+    fn a_checkpoints_request_carries_its_calls_id() {
+        let item = CheckpointItem { output: "model".into(), model_id: "a/b".into(), revision: String::new(), tag: String::new(), variant: String::new() };
+        let mut sent = Vec::new();
+        ExecutorSession::new(ServerConfig::default()).send_checkpoint_item(&mut sent, "job-7", &item).unwrap();
+        let sent: Value = serde_json::from_slice(&read_frame(&mut sent.as_slice()).unwrap().unwrap()).unwrap();
+        assert_eq!((&sent["kind"], &sent["request_id"]), (&json!("checkpoint_item"), &json!("job-7")));
     }
 
     #[test]

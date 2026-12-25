@@ -1691,7 +1691,7 @@ mod tests {
             Arc::clone(&mock) as Arc<dyn FrameSink>,
             Arc::clone(&demux),
             Arc::clone(&seq),
-        ));
+        ).of_request("job-7"));
         let settings = Some(MemoSettings {
             process_bytes: -1,
             entry_bytes: 512 * 1024,
@@ -1738,6 +1738,7 @@ mod tests {
         drop(pending3);
 
         let frames = mock.recorded.lock().unwrap();
+        assert!(frames.iter().all(|frame| frame["request_id"] == "job-7"), "{frames:?}");
         let last = frames.last().unwrap();
         assert_eq!(last["kind"], json!("stage_memo_store"));
         assert_eq!(last["reason"], json!("failed"));
