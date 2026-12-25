@@ -51,8 +51,9 @@ pub fn keeps_groups(text: &str, groups: &[(&str, &str)]) -> bool {
             && line
                 .trim_start_matches([' ', '\t', '-', '*'])
                 .starts_with(&tag)
-            && line.contains(face)
-            && line.contains(body)
+            && line.matches(face).count() == 1
+            && line.matches(body).count() == 1
+            && line.find(face) < line.find(body)
     })
 }
 
@@ -60,7 +61,27 @@ pub fn render(text: &str, definitions: &[String]) -> String {
     let text = text.trim();
     let defs = definitions.join("\n");
     let rest = if let Some(body) = text.strip_prefix("subject_definitions:") {
-        format!("\n{}", body.trim_start())
+        // Use the approved definitions even when the rewriter supplied its own
+        // wording. Leave other people and subsequent sections intact.
+        let (prior, rest) = body.split_once("summary:").unwrap_or((body, ""));
+        let extra = prior
+            .lines()
+            .filter(|line| {
+                let line = line.trim_start_matches([' ', '\t', '-', '*']);
+                !(1..=definitions.len()).any(|n| line.starts_with(&subject(n)))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut suffix = String::new();
+        if !extra.trim().is_empty() {
+            suffix.push('\n');
+            suffix.push_str(extra.trim());
+        }
+        if body.contains("summary:") {
+            suffix.push_str("\n\nsummary:");
+            suffix.push_str(rest);
+        }
+        suffix
     } else if [
         "summary:",
         "retention_analysis:",
@@ -91,4 +112,37 @@ pub fn render(text: &str, definitions: &[String]) -> String {
         )
     };
     format!("subject_definitions:\n{defs}{rest}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewritten_subjects_cannot_exchange_sheets_or_overwrite_the_binding() {
+        let groups = [
+            ("<Picture 1>", "<Picture 2>"),
+            ("<Picture 3>", "<Picture 4>"),
+        ];
+        let text = "subject_definitions:\n<Subject 1> from <Picture 1> and <Picture 2>\n<Subject 2> from <Picture 3> and <Picture 4>\nsummary:\nWave.";
+        assert!(keeps_groups(text, &groups));
+        assert!(!keeps_groups(
+            &text.replace("<Picture 1> and <Picture 2>", "<Picture 2> and <Picture 1>"),
+            &groups
+        ));
+        assert!(!keeps_groups(
+            &text.replace("<Picture 2>", "<Picture 4>"),
+            &groups
+        ));
+        let result = render(
+            text,
+            &["<Subject 1> approved".into(), "<Subject 2> approved".into()],
+        );
+        assert_eq!(
+            result,
+            "subject_definitions:\n<Subject 1> approved\n<Subject 2> approved\n\nsummary:\nWave."
+        );
+        assert!(check_budget(["image"; 9]).is_ok());
+        assert!(check_budget(["image"; 10]).is_err());
+    }
 }
