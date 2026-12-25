@@ -1,6 +1,7 @@
 //! A private window of the user's own browser (cl-1067; Paul, 11-16: "always open an incognito browser window, no matter what", so a
 //! project's pages stay out of the browser's history and its files out of its cache). Started, then left alone.
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     path::Path,
     process::{Command, Stdio},
@@ -21,11 +22,12 @@ fn flag(name: &str) -> Option<&'static str> {
 
 /// `url` in a private window: of `$BROWSER`'s first browser that has one, else of the system's default browser, else of the first known
 /// one installed. Which it opened, or why none did.
-pub(super) async fn open(url: &str) -> Result<String, String> {
+pub(super) async fn open(home: &platform::paths::Home, url: &str) -> Result<String, String> {
     let found = candidates(url);
+    let environment = crash_reports(home);
     let mut why = Vec::new();
     for (name, words) in &found {
-        match start(words).await {
+        match start(words, environment.as_ref()).await {
             Ok(()) => return Ok(name.clone()),
             Err(failed) => why.push(failed),
         }
@@ -34,6 +36,28 @@ pub(super) async fn open(url: &str) -> Result<String, String> {
         why.push(if cfg!(any(target_os = "macos", windows)) || display() { "none found" } else { "no display" }.into());
     }
     Err(why.join("; "))
+}
+
+/// The environment that has a Chromium-based browser keep its crash reports in memory, under `home`'s runtime folder; what the last window
+/// left there goes first. The browser makes the folder itself: made here, one that a sandboxed browser can't write to would keep it from
+/// starting.
+#[cfg(target_os = "linux")]
+fn crash_reports(home: &platform::paths::Home) -> Option<BTreeMap<String, String>> {
+    let runtime = home.runtime_dir();
+    if !matches!(platform::durable::filesystem(&runtime).kind, "tmpfs" | "ramfs") {
+        crate::output::warn("no folder in memory (XDG_RUNTIME_DIR): if the browser crashes, it keeps its report on the disk");
+        return None;
+    }
+    let reports = runtime.join("window-crashes");
+    let _ = std::fs::remove_dir_all(&reports);
+    let mut environment: BTreeMap<_, _> = std::env::vars_os().filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?))).collect();
+    environment.insert("BREAKPAD_DUMP_LOCATION".into(), reports.into_os_string().into_string().ok()?);
+    Some(environment)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn crash_reports(_: &platform::paths::Home) -> Option<BTreeMap<String, String>> {
+    None
 }
 
 /// Each browser to try, by name, as the words that start its private window at `url`.
@@ -152,10 +176,10 @@ fn default_handler() -> Option<std::path::PathBuf> {
 }
 
 /// `words` started on their own, given a moment to fail: one that exits well, or is still going, opened the window.
-async fn start(words: &[String]) -> Result<(), String> {
+async fn start(words: &[String], environment: Option<&BTreeMap<String, String>>) -> Result<(), String> {
     let program = &words[0];
     let args: Vec<OsString> = words[1..].iter().map(OsString::from).collect();
-    let mut started = platform::process::detach(Path::new(program), &args, None).map_err(|e| format!("{program}: {e}"))?;
+    let mut started = platform::process::detach_with_env(Path::new(program), &args, None, environment).map_err(|e| format!("{program}: {e}"))?;
     let until = Instant::now() + Duration::from_secs(1);
     while Instant::now() < until {
         match started.try_wait() {
@@ -166,4 +190,37 @@ async fn start(words: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Where a browser started for `home` is told to keep its crash reports: a stand-in one, which writes it down.
+    async fn told(home: &platform::paths::Home) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let (browser, said) = (dir.path().join("browser"), dir.path().join("said"));
+        std::fs::write(&browser, "#!/bin/sh\nprintf %s \"$BREAKPAD_DUMP_LOCATION\" > \"$1\"\n").unwrap();
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+        start(&[browser, said.clone()].map(|path| path.to_str().unwrap().to_owned()), crash_reports(home).as_ref()).await.unwrap();
+        std::fs::read_to_string(said).unwrap()
+    }
+
+    /// In memory, and gone when the next window opens. With no such place the browser opens all the same.
+    #[tokio::test]
+    async fn a_window_keeps_its_crash_reports_in_memory() {
+        let (memory, disk) = (tempfile::tempdir_in("/dev/shm").unwrap(), tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap());
+        let home = platform::paths::Home::at(memory.path());
+        std::fs::create_dir(home.runtime_dir()).unwrap();
+        let reports = told(&home).await;
+        assert!(Path::new(&reports).starts_with(home.runtime_dir()) && !Path::new(&reports).exists(), "{reports}");
+        std::fs::create_dir(&reports).unwrap();
+        assert_eq!(told(&home).await, reports);
+        assert!(!Path::new(&reports).exists(), "what the last window left is gone");
+
+        let home = platform::paths::Home::at(disk.path());
+        std::fs::create_dir(home.runtime_dir()).unwrap();
+        assert_eq!(told(&home).await, "");
+    }
 }
