@@ -112,7 +112,11 @@ with sync_playwright() as pw:
             if all(100 < (g.at(name) or {"y": 0})["y"] < 850 for name in cards): break
             g.p.mouse.move(900, 500); g.p.keyboard.down("Control"); g.p.mouse.wheel(0, 200); g.p.keyboard.up("Control"); g.wait(900)
     def said(name): return ((asset(name) or {}).get("fields") or {}).get("prompt", "")
-    def types(name, words): dbl(name); g.p.locator(".focus-viewport .focus-body [contenteditable]:not([contenteditable=false]), .focus-viewport .focus-body textarea").first.click(); g.p.keyboard.press("Control+End"); g.p.keyboard.type(words); g.wait(900); esc()
+    def types(name, words):
+        """In the card's words, those of its next take where it's being rendered."""
+        dbl(name); at = g.p.locator(".focus-viewport .focus-body [contenteditable]:not([contenteditable=false]), .focus-viewport .focus-body textarea")
+        if not at.count(): g.p.get_by_text("New Take").first.click(); g.wait(900)
+        at.first.click(); g.p.keyboard.press("Control+End"); g.p.keyboard.type(words); g.wait(900); esc()
     def render(name): dbl(name); g.p.locator("button[aria-label=Render]").first.click(); g.wait(900); esc()
     def rendered(n): return [x[2] for x in writes(n) if x[1].endswith("runs")]
     def words_first():
