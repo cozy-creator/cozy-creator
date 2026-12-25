@@ -1059,6 +1059,24 @@ fn a_client_calls_them_too() {
         chat.edits("note", json!({"fields": {"text": "Mine now"}})).await;
         assert_eq!((keyed().await, chat.field("note", "text")), (first, json!("Mine now")));
 
+        // A keyed write waits for one flush, its answer in it. What the project does by itself meanwhile can flush too, so the least counts.
+        let mut flushes = vec![];
+        for n in 0..5 {
+            let (before, key) = (chat.project.folder.durable().sync_count(), format!("move-{n}"));
+            let moved = json!({"cards": {"note": {"x": f64::from(n), "y": 5.0, "w": 320.0}}});
+            let reply = chat.http.patch(format!("{}/canvas", chat.at)).header("idempotency-key", &key).json(&moved).send().await.unwrap();
+            let answer = reply.bytes().await.unwrap();
+            flushes.push(chat.project.folder.durable().sync_count() - before);
+            assert_eq!(chat.project.folder.keyed(&key).unwrap().unwrap().answer.unwrap().2, answer);
+        }
+        assert_eq!(flushes.iter().min(), Some(&1), "{flushes:?}");
+
+        // Where the canvas stands is no such write: it's kept, and its answer isn't.
+        let view = json!({"viewport": {"x": 4.0, "y": 2.0, "zoom": 1.0}});
+        let reply = chat.http.patch(format!("{}/view", chat.at)).header("idempotency-key", "view-1").json(&view).send().await.unwrap();
+        assert_eq!(reply.json::<Value>().await.unwrap()["viewport"], view["viewport"]);
+        assert!(chat.project.folder.keyed("view-1").unwrap().is_none() && chat.project.folder.keyed("note-1").unwrap().is_some());
+
         // Its render is its own to start.
         let (status, answer) = chat.calls("render", json!({"names": ["shot_2"], "takes": 2}), None).await;
         assert_eq!((status, &answer["said"], answer["renders"]["board"]["jobs"].as_array().map(Vec::len)), (200, &json!("Rendering shot_2"), Some(2)), "{answer}");

@@ -1929,6 +1929,10 @@ impl Folder {
         };
         if held.as_ref().is_none_or(|held| db::data_version(conn) != held.seen) {
             let (seen, mut stored) = db::read(conn, &self.db())?;
+            // At the heads it was at, its document is the one already decoded: only its log was folded in, or a row beside it written.
+            if stored.crdt.is_none() {
+                stored.crdt = held.as_ref().and_then(|held| held.stored.crdt.clone()).filter(|doc| same_heads(&doc.heads(), &stored.heads));
+            }
             let files = super::stamp(&self.dir.join(FILES));
             self.fill(Arc::make_mut(&mut stored.lock), &stored.measured);
             let loads = held.as_ref().map_or(0, |held| held.loads + 1);
@@ -3832,6 +3836,27 @@ mod audit_tests {
         db::create(&db_path, &db::Stored::default(), &[], &[]).unwrap();
         db::set_identity(&mut db::open(&db_path).unwrap(), &db_path, "audit-test-id", "Audit Test", None).unwrap();
         Folder::at(dir)
+    }
+
+    /// Another connection's write beside the document (its log folded in, a key kept) leaves the decoded one held; one of the document
+    /// doesn't, and nor does a lock.
+    #[test]
+    fn a_reread_decodes_the_document_again_only_when_it_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = init_project(dir.path());
+        let loads = || folder.held().unwrap().as_ref().unwrap().loads;
+        let (doc, first) = (folder.loaded().unwrap(), loads());
+        let mut other = db::open(&folder.db()).unwrap();
+        db::set_meta(&other, &folder.db(), "beside", Some("1")).unwrap();
+        assert_eq!(loads(), first + 1);
+        assert!(Arc::ptr_eq(&folder.loaded().unwrap(), &doc));
+        db::set_identity(&mut other, &folder.db(), "audit-test-id", "Renamed", None).unwrap();
+        assert_eq!(folder.loaded().unwrap().identity().unwrap().1, "Renamed");
+        drop(other);
+        // A lock closes it, and nothing of the document stays, nor comes back with the next read.
+        folder.close_connections(true, Instant::now() + std::time::Duration::from_secs(5)).unwrap();
+        assert!(folder.shared.held.lock().is_none());
+        assert!(folder.held().unwrap().as_ref().unwrap().stored.crdt.is_none());
     }
 
     #[test]

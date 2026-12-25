@@ -92,8 +92,8 @@ names itself (files by `sha256:`) is written with an idempotent PUT instead.
 **Every project write can be sent again.** A POST, PATCH, PUT or DELETE under `/v1/projects/` that carries an
 `Idempotency-Key` is done once: the same key and the same ask (method, path and body) again is answered what it was
 the first time, with `Idempotent-Replayed: true`, across a restart too, and one still going is waited for. A project's
-write keeps its key in its `project.db`, committed in the transaction of its effect, and its answer on that row just after;
-one whose answer was lost there (Calcifer stopped between) is answered `200 {}`, replayed: it was done once. `POST
+write keeps its key in its `project.db`, committed in the transaction of its effect, and its answer there or just after
+(`PATCH /v1/projects/{id}/view` keeps neither: said twice, it says the same); one whose answer was lost there (Calcifer stopped between) is answered `200 {}`, replayed: it was done once. `POST
 /v1/projects` keeps its answer in `state.db`. Each is kept a day. The same key for another ask is `409
 idempotency_conflict`. The CLI makes one key per call and the page one per outbox action and ask, so a resent undo steps
 once and a resent discard is no `404`.
