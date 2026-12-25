@@ -1109,6 +1109,9 @@ pub struct AssetsRead {
     /// The project document's heads they were read at.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub heads: Vec<String>,
+    /// These boxes are at least as new as this event; what a later one says of them is newer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered: Option<super::ProjectEventCursor>,
 }
 
 /// `GET /v1/projects/{id}/assets/{name}`: an asset and each of its versions, 1 first.

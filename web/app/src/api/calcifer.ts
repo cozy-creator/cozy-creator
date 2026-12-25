@@ -389,7 +389,11 @@ export type AssetsRead = { found: Array<Asset>, gone: Array<string>,
 /**
  * The project document's heads they were read at.
  */
-heads?: Array<string>, };
+heads?: Array<string>,
+/**
+ * These boxes are at least as new as this event; what a later one says of them is newer.
+ */
+covered?: ProjectEventCursor | null, };
 
 /**
  * A booting rental's acquisition attempt: the first is 1. `state` is the Hub's: obligated or
