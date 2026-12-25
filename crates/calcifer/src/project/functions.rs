@@ -453,7 +453,7 @@ impl Doing {
         if let Then::Write { worked, .. } = then
             && let Err(error) = worked.done(api, project).await
         {
-            warn!("after a function's edit: {}", error.message);
+            warn!("after a function's edit: {}", error.code);
         }
         Ok(())
     }

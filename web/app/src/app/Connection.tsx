@@ -5,7 +5,7 @@ import { EventStream } from "../api/events"
 import { forgetPictures } from "../api/kept"
 import { Outbox } from "../api/outbox"
 import { nextProjectOrder } from "../api/projectOrder"
-import { applyRunsToLists, isCursorAtOrPast, machinesQuery, newerRun, projectsQuery, withAssets } from "../api/queries"
+import { applyRunsToLists, hearing, isCursorAtOrPast, machinesQuery, newerRun, projectsQuery, withAssets } from "../api/queries"
 import { heardThumb } from "../api/thumbs"
 import { sameOrigin } from "../api/transport"
 import type { Asset, Machine, MachineList, ProjectState, Run, StreamEvent, CalciferStatus, ProjectEventCursor } from "../api/calcifer"
@@ -31,6 +31,8 @@ interface PendingInline {
   heads: Record<string, string[]>
   cursor: ProjectEventCursor | null
   began: number
+  /** The whole read it goes onto (`wholeBegan`). One that landed since has all of this, or later. */
+  onto?: number
 }
 
 /** What's to read of a project, and when it last was. */
@@ -47,7 +49,7 @@ interface Owed {
 }
 
 /** Stream events into the query cache. The stream invalidates, so nothing goes stale by itself. */
-class Bridge {
+export class Bridge {
   /** Calcifer came back as another version: the page reloads itself when it's safe to (`reloadWhenSafe`). */
   readonly newVersion = signal<string | null>(null)
   private queries: QueryClient
@@ -273,26 +275,30 @@ class Bridge {
       return
     }
     const began = nextProjectOrder()
+    const heard = hearing(this.stream, id)
     try {
       // What changed, in one read that says a box gone as an answer: one deleted as it's asked for is no 404 a browser logs (cl-973).
       const [read, said] = await Promise.all([
         names.length ? this.client.readAssets(id, names) : undefined,
         head ? this.client.projectHead(id) : undefined,
       ])
-      const at = read?.heads ?? []
-      const heads: Record<string, string[]> = Object.fromEntries(at.length ? (read?.found ?? []).map((asset) => [asset.name, at]) : [])
       if (this.privateBlocked.has(id) || (this.privacyEpoch.get(id) ?? 0) !== epoch) return
-      // Gone since it was asked for, renamed or taken off: the answer is from before, and would bring it back as another box.
-      const asked = (read?.found ?? []).filter(({ name }) => !this.gone.get(id)?.has(name) && !this.taken.get(id)?.has(name))
+      // A box the stream said more of since is as it said, and one this page took off meanwhile stays off: this read is older.
+      const newer = new Set(heard.since(read?.covered).flatMap(({ event }) => [...(event.assets ?? []), ...(event.gone ?? [])]))
+      const asked = (read?.found ?? []).filter(({ name }) => !newer.has(name) && !this.taken.get(id)?.has(name))
+      const at = read?.heads ?? []
+      const heads: Record<string, string[]> = Object.fromEntries(at.length ? asked.map((asset) => [asset.name, at]) : [])
       // One not found went after the stream said it changed: renamed or deleted, as the stream says next. Taken off now, a rename would
       // come as another box, and its Focus and what's typed in it would go.
-      const left = gone
+      const left = gone.filter((name) => this.gone.get(id)?.has(name))
       if (asked.length || left.length || said) this.queries.setQueryData<Project>(key, (state) => state && { ...withAssets(state, asked, left, said, heads, cursor, Object.fromEntries(asked.map((asset) => [asset.name, began]))), began })
       if (cursor) this.stream.setCursor(id, cursor)
     } catch {
       // Whatever kept it from reading those, the next says why, of all of it.
       held.whole = true
       held.wholeCursor = null
+    } finally {
+      heard.done()
     }
   }
 
@@ -375,7 +381,7 @@ class Bridge {
       const rows = [...batch.rows.values()]
       if (!rows.length && !batch.gone.size && !batch.state && !batch.cursor) continue
       this.queries.setQueryData<Project>(["project", id], (prev) =>
-        prev && {
+        prev && prev.wholeBegan === batch.onto ? {
           ...withAssets(
             prev,
             rows,
@@ -385,7 +391,7 @@ class Bridge {
             batch.cursor,
           ),
           began: batch.began,
-        },
+        } : prev,
       )
       if (batch.cursor) this.stream.setCursor(id, batch.cursor)
     }
@@ -533,14 +539,15 @@ class Bridge {
           const at = event.heads ?? []
           const needsAssetFetch = Boolean(event.assets?.length && event.rows == null)
           const needsHeadFetch = Boolean(event.head && event.state == null)
-          const inlineCursor = needsAssetFetch || needsHeadFetch ? null : (event.cursor ?? null)
+          // With a read of the whole owed, what this covers leaves out what that's for.
+          const inlineCursor = needsAssetFetch || needsHeadFetch || this.owed.get(event.id)?.whole ? null : (event.cursor ?? null)
           if (state || needsAssetFetch || needsHeadFetch) {
             this.revs.set(event.id, revision)
           }
           if (state && (filteredRows.length || gone.length || event.state != null || inlineCursor)) {
             let batch = this.pendingInline.get(event.id)
-            if (!batch) {
-              batch = { rows: new Map(), gone: new Set(), heads: {}, cursor: null, began }
+            if (!batch || batch.onto !== state.wholeBegan) {
+              batch = { rows: new Map(), gone: new Set(), heads: {}, cursor: null, began, onto: state.wholeBegan }
               this.pendingInline.set(event.id, batch)
             }
             for (const row of filteredRows) {
@@ -645,7 +652,7 @@ export async function connect(): Promise<Boot> {
   })
   const stream = new EventStream(client)
   const outbox = new Outbox((project, files) =>
-    say(files === 1 ? "A file wasn't saved before this project was locked. Add it again." : `${files} files weren't saved before this project was locked. Add them again.`, undefined, { project }))
+    say(files === 1 ? "A file wasn't saved. Add it again." : `${files} files weren't saved. Add them again.`, undefined, { project }))
   const canvases = new Map<string, CanvasStore>()
   const keepCanvas = (id: string, store: CanvasStore) => {
     canvases.delete(id)

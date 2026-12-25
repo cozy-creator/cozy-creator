@@ -1,15 +1,15 @@
 //! J6 (`gpu`) — Hard 6 GiB VRAM Cap Never-OOM Streaming (`J6a`) & Interactive LLM Preemption (`J6b`).
 //!
-//! - **J6a (`M06`):** Captures the machine's prior GPU memory limit via RAII `GpuLimitGuard`
+//! - **J6a:** Captures the machine's prior GPU memory limit via RAII `GpuLimitGuard`
 //!   (restoring the exact prior limit and failing loudly if restoration fails), sets
 //!   `--gpu-memory-limit 6GiB`, runs a heavy DiT generation + interleaved LLM call + second
 //!   DiT take ALL THE WAY through VAE decode, and verifies real execution + measured peak & transient
 //!   VRAM telemetry (`<= cap_bytes`) + non-blank media. No run may end for want of memory.
-//! - **J6b (`M07`, `M08`, `M14`):** Renders a video in the background and, once it counts its denoising
+//! - **J6b:** Renders a video in the background and, once it counts its denoising
 //!   steps, asks three chats at once (`cozy route`, interactive priority). They must be answered by the same
-//!   machine (`M08`), at that priority and in time. The video must have all of the machine's GPUs, and its
-//!   own progress (`cozy run watch --json`) must show that it stopped for them and went on at the next step
-//!   (`M07`). It ends as one take with a sound file (`M14`). `M09` is checked by the mutation gate only.
+//!   machine, at that priority and in time. The video must have all of the machine's GPUs, and its
+//!   own progress (`cozy run watch --json`) must show that it stopped for them and went on at the next step.
+//!   It ends as one take with a sound file.
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,7 @@ use crate::{
     media::{VideoVerifyOptions, verify_image, verify_mp4},
 };
 
-/// Measured per-run GPU execution & peak VRAM telemetry inspected by `J6a` (`M06`).
+/// Measured per-run GPU execution & peak VRAM telemetry inspected by `J6a`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunVramTelemetry {
     pub run_ref: String,
@@ -46,9 +46,9 @@ impl RunVramTelemetry {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InteractiveRequestTrace {
     pub label: String,
-    /// The machine that ran it (`M08`); empty when the answer doesn't say.
+    /// The machine that ran it; empty when the answer doesn't say.
     pub executed_machine: String,
-    /// The priority it ran at (`M07`); empty when the answer doesn't say.
+    /// The priority it ran at; empty when the answer doesn't say.
     pub effective_priority: String,
     pub latency_ms: u64,
     pub routed_model: String,
@@ -118,29 +118,7 @@ pub struct J6bPreemptionObservation {
     pub interactive_requests: Vec<InteractiveRequestTrace>,
 }
 
-/// Observation of multi-GPU nonzero NCCL rank termination & fault isolation (`M09`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MultiGpuFaultIsolationObservation {
-    pub affected_gang_id: String,
-    pub affected_gpus: Vec<u32>,
-    /// Rank terminated inside the affected gang (MUST be `> 0` for nonzero-rank fault test).
-    pub terminated_rank: u32,
-    pub affected_gang_aborted: bool,
-    pub affected_gang_status: String,
-    pub abort_nccl_sent_to_affected_survivors: bool,
-    pub zombie_ranks_remaining: u32,
-    pub affected_gang_resumed_after_fault: bool,
-    pub failed_generation: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovered_generation: Option<u64>,
-    pub disjoint_job_id: String,
-    pub disjoint_gpus: Vec<u32>,
-    pub disjoint_job_survived: bool,
-    pub disjoint_job_status: String,
-    pub abort_nccl_sent_to_disjoint: bool,
-}
-
-/// Validate a single settled GPU run's peak & transient VRAM telemetry against `cap_bytes` (`M06`).
+/// Validate a single settled GPU run's peak & transient VRAM telemetry against `cap_bytes`.
 ///
 /// Checks ALL reported high-water sources (driver peak, time-series transient samples, varena
 /// resident/peak observations, and report measured peaks) so even a brief transient spike above
@@ -260,7 +238,7 @@ pub fn validate_run_vram_telemetry(
     })
 }
 
-/// Validate aggregate `J6a` VRAM suite telemetry across all runs and live NVML readings (`M06`).
+/// Validate aggregate `J6a` VRAM suite telemetry across all runs and live NVML readings.
 pub fn validate_j6a_vram_suite(
     runs: &[RunVramTelemetry],
     live_gpu_used_bytes: Option<u64>,
@@ -297,12 +275,12 @@ pub fn validate_j6a_vram_suite(
     Ok(max_measured_peak_bytes)
 }
 
-/// The chats' machine (`M08`), priority and time, and the video's pause for them (`M07`). A video that
+/// The chats' machine, priority and time, and the video's pause for them. A video that
 /// left a GPU free needn't pause, and so shows nothing.
 pub fn validate_j6b_preemption(obs: &J6bPreemptionObservation) -> Result<(), JourneyError> {
     let wrong = |why: String| Err(JourneyError::Assertion(format!("J6b on `{}`: {why}", obs.target_machine)));
     if obs.gpu_count == 0 || obs.video_gpus != obs.gpu_count {
-        return wrong(format!("the video {} had {} of {} GPUs, so no chat needs its pause (M07)", obs.video_run, obs.video_gpus, obs.gpu_count));
+        return wrong(format!("the video {} had {} of {} GPUs, so no chat needs its pause", obs.video_run, obs.video_gpus, obs.gpu_count));
     }
     if !obs.video_progress.iter().any(|s| s.at_ms <= 0 && s.steps > 1 && s.step >= 1) {
         return wrong(format!("the video {} had counted no step when the chats were asked", obs.video_run));
@@ -316,10 +294,10 @@ pub fn validate_j6b_preemption(obs: &J6bPreemptionObservation) -> Result<(), Jou
             return wrong(format!("{label} was answered without a model"));
         }
         if chat.executed_machine != obs.target_machine {
-            return wrong(format!("{label} ran on {:?}, not on the video's machine (M08)", chat.executed_machine));
+            return wrong(format!("{label} ran on {:?}, not on the video's machine", chat.executed_machine));
         }
         if chat.effective_priority != "interactive" {
-            return wrong(format!("{label} ran at priority {:?}, not \"interactive\" (M07)", chat.effective_priority));
+            return wrong(format!("{label} ran at priority {:?}, not \"interactive\"", chat.effective_priority));
         }
         if chat.latency_ms > obs.interactive_sla_ms {
             return wrong(format!("{label} took {} ms, more than {} ms", chat.latency_ms, obs.interactive_sla_ms));
@@ -328,110 +306,14 @@ pub fn validate_j6b_preemption(obs: &J6bPreemptionObservation) -> Result<(), Jou
 
     let pauses = pauses(&obs.video_progress);
     if let Some(Pause { after, next }) = pauses.iter().find(|p| p.next.step != p.after.step + 1) {
-        return wrong(format!("the video stopped after step {} of {} and went on at step {} (M07)", after.step, after.steps, next.step));
+        return wrong(format!("the video stopped after step {} of {} and went on at step {}", after.step, after.steps, next.step));
     }
     let for_chats = |p: &Pause| p.next.at_ms > 0 && p.after.at_ms <= first_answer_ms as i64;
     if !pauses.iter().any(for_chats) {
         return wrong(format!(
-            "the video's progress shows no pause that began before the first answer at {first_answer_ms} ms and went on (M07): {:?}",
+            "the video's progress shows no pause that began before the first answer at {first_answer_ms} ms and went on: {:?}",
             obs.video_progress
         ));
-    }
-    Ok(())
-}
-
-/// Validate multi-GPU nonzero NCCL rank fault isolation (`M09`):
-/// affected gang aborts cleanly with zero zombie ranks while a disjoint healthy job survives
-/// untouched and never receives an NCCL abort.
-pub fn validate_multigpu_fault_isolation(
-    obs: &MultiGpuFaultIsolationObservation,
-) -> Result<(), JourneyError> {
-    if obs.terminated_rank == 0 {
-        return Err(JourneyError::Assertion(format!(
-            "M09 fault-isolation check requires terminating a nonzero NCCL rank (got rank 0 on gang `{}`)",
-            obs.affected_gang_id
-        )));
-    }
-    if obs.affected_gpus.len() < 2 {
-        return Err(JourneyError::Assertion(format!(
-            "M09 fault-isolation check requires a multi-GPU affected gang (gang `{}` has {:?})",
-            obs.affected_gang_id, obs.affected_gpus
-        )));
-    }
-    if obs.disjoint_gpus.is_empty()
-        || obs
-            .disjoint_gpus
-            .iter()
-            .any(|g| obs.affected_gpus.contains(g))
-    {
-        return Err(JourneyError::Assertion(format!(
-            "M09 fault-isolation check requires disjoint GPU sets (affected={:?}, disjoint={:?})",
-            obs.affected_gpus, obs.disjoint_gpus
-        )));
-    }
-
-    if !obs.affected_gang_aborted
-        || !matches!(
-            obs.affected_gang_status.as_str(),
-            "aborted" | "failed_cleanly" | "failed" | "canceled"
-        )
-    {
-        return Err(JourneyError::Assertion(format!(
-            "M09 nonzero rank {} termination failed to abort affected gang `{}` cleanly (aborted={}, status={:?})",
-            obs.terminated_rank,
-            obs.affected_gang_id,
-            obs.affected_gang_aborted,
-            obs.affected_gang_status
-        )));
-    }
-    if !obs.abort_nccl_sent_to_affected_survivors {
-        return Err(JourneyError::Assertion(format!(
-            "M09 affected gang `{}` surviving rank(s) did not receive AbortNcclComm after rank {} death (risk of NCCL collective hang)",
-            obs.affected_gang_id, obs.terminated_rank
-        )));
-    }
-    if obs.zombie_ranks_remaining > 0 {
-        return Err(JourneyError::Assertion(format!(
-            "M09 affected gang `{}` leaked {} zombie rank(s) after rank {} termination",
-            obs.affected_gang_id, obs.zombie_ranks_remaining, obs.terminated_rank
-        )));
-    }
-    if obs.affected_gang_resumed_after_fault {
-        return Err(JourneyError::Assertion(format!(
-            "M09 affected gang `{}` illegally resumed surviving rank(s) after rank {} death",
-            obs.affected_gang_id, obs.terminated_rank
-        )));
-    }
-    if let Some(rec_gen) = obs.recovered_generation
-        && rec_gen <= obs.failed_generation
-    {
-        return Err(JourneyError::Assertion(format!(
-            "M09 communicator recovery reused stale generation {rec_gen} <= failed generation {}",
-            obs.failed_generation
-        )));
-    }
-
-    if obs.abort_nccl_sent_to_disjoint {
-        return Err(JourneyError::Assertion(format!(
-            "M09 fault-isolation breach: AbortNcclComm leaked to disjoint healthy job `{}` on GPUs {:?}",
-            obs.disjoint_job_id, obs.disjoint_gpus
-        )));
-    }
-    if !obs.disjoint_job_survived
-        || !matches!(
-            obs.disjoint_job_status.as_str(),
-            "completed" | "succeeded" | "running"
-        )
-    {
-        return Err(JourneyError::Assertion(format!(
-            "M09 fault-isolation breach: disjoint healthy job `{}` on GPUs {:?} did not survive rank {} termination on gang `{}` (survived={}, status={:?})",
-            obs.disjoint_job_id,
-            obs.disjoint_gpus,
-            obs.terminated_rank,
-            obs.affected_gang_id,
-            obs.disjoint_job_survived,
-            obs.disjoint_job_status
-        )));
     }
     Ok(())
 }
@@ -1065,8 +947,8 @@ mod tests {
             interactive_requests: vec![InteractiveRequestTrace::read("chat 1", &answer, 44_899)],
             ..paused.clone()
         };
-        assert!(refused(&with(json!({"model": "m", "effective_priority": "interactive"}))).contains("M08"));
-        assert!(refused(&with(json!({"model": "m", "executed_machine": "pod"}))).contains("M07"));
+        assert!(refused(&with(json!({"model": "m", "effective_priority": "interactive"}))).contains("not on the video's machine"));
+        assert!(refused(&with(json!({"model": "m", "executed_machine": "pod"}))).contains("ran at priority"));
         assert!(refused(&with(json!({"executed_machine": "pod", "effective_priority": "interactive"}))).contains("without a model"));
         assert!(refused(&J6bPreemptionObservation { interactive_sla_ms: 30_000, ..paused.clone() }).contains("more than 30000 ms"));
         assert!(refused(&J6bPreemptionObservation { video_gpus: 0, ..paused }).contains("had 0 of 2 GPUs"));

@@ -49,6 +49,13 @@ it("follows a box's next run once the first has ended", async () => {
   assert.equal(store.get("hero").run.machine, "box6")
 })
 
+it("follows a box's next run though the first was never read", async () => {
+  const { store, read } = page((number) => number === 5 ? Promise.reject(new TypeError("Failed to fetch")) : Promise.resolve({ number, project_id: "p", status: "in_progress", machine: `box${number}` }))
+  await read(5, 6)
+  await read(6)
+  assert.equal(store.get("hero").run?.machine, "box6")
+})
+
 it("says nothing of a machine before the run is read, canceling it too", async () => {
   const { store, read } = page(() => new Promise(() => {}))
   await read(5)

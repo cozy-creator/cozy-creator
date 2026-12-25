@@ -492,6 +492,10 @@ pub struct SlotSpec {
     pub min_bits: Option<u8>,
     /// Optional encoded-leaves policy (`"accept"`, `"refuse"`).
     pub encoded_leaves: Option<&'static str>,
+    /// Optional: the architectures its loader runs, by component (`&[("model", &["cozy.qwen3.lm/1"])]`), or under `*` when it takes any
+    /// component that is one of them. A model of another one is refused before its weights are downloaded; a component not named here can
+    /// be anything.
+    pub archs: &'static [(&'static str, &'static [&'static str])],
     /// Optional placeable component list (`["text_encoder"]`).
     pub placeable: &'static [&'static str],
     /// Optional human-readable slot label for Canvas `ModelPicker` (e.g. `"Speed-up LoRA"`).
@@ -541,6 +545,7 @@ impl SlotSpec {
         phase: None,
         min_bits: None,
         encoded_leaves: None,
+        archs: &[],
         placeable: &[],
         label: None,
         primary: None,
@@ -1064,6 +1069,10 @@ pub struct InputFieldSpec {
     /// Words that a person writes: two changes of them merge by character, where any other string is one of the two.
     pub prose: bool,
     pub hidden: bool,
+    /// Pure boolean opt-in for LLM invocation-parameter inference (`#[cozy(inferable)]`, emitted
+    /// as `extra.inferable = true` in `cozy.package/1`). Model-specific inference guidance lives
+    /// in the model's `PROMPT_GUIDE.md`, never in Rust attributes (`xs-291`).
+    pub inferable: bool,
     /// Optional canonical JSON schema override for structured wire types (`EditFrame`, `Control`,
     /// `PromptSpec` with `labels`, `Beat`, `Pickup`, `AskPrompt`, etc.).
     pub type_json: Option<&'static str>,
@@ -1089,6 +1098,7 @@ impl InputFieldSpec {
         advanced: false,
         prose: false,
         hidden: false,
+        inferable: false,
         type_json: None,
         extra_json: None,
         choice_options: &[],
@@ -1882,6 +1892,9 @@ impl ModelSpec {
         if f.hidden {
             extra.insert("hidden".into(), Value::Bool(true));
         }
+        if f.inferable {
+            extra.insert("inferable".into(), Value::Bool(true));
+        }
         if !f.doc.is_empty() {
             extra.insert("doc".into(), Value::String(f.doc.to_owned()));
         }
@@ -2017,6 +2030,10 @@ fn emit_slot_json(fn_name: &str, slot: &SlotSpec) -> Value {
             "encoded_leaves".into(),
             Value::String(encoded_leaves.to_owned()),
         );
+    }
+    if !slot.archs.is_empty() {
+        let archs = slot.archs.iter().map(|&(component, archs)| (component.to_owned(), json!(archs)));
+        m.insert("archs".into(), Value::Object(archs.collect()));
     }
     if !slot.placeable.is_empty() {
         m.insert("placeable".into(), json!(slot.placeable));

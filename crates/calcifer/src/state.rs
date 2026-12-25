@@ -283,7 +283,7 @@ impl Store {
         if path != entry.path && !crate::project::vault::unlocked(&entry.path) {
             match self.project_moved(&entry.path, &path) {
                 Ok(()) => entry.path = path,
-                Err(why) => tracing::warn!("{} is {} now, which the index couldn't keep: {why}", entry.path.display(), path.display()),
+                Err(why) => tracing::warn!("a project: its folder moved, which the index couldn't keep: {why}"),
             }
         }
         crate::project::plain_again(self, &entry).unwrap_or(entry)

@@ -496,7 +496,7 @@ impl Calcifer {
                         continue;
                     }
                     Err(error) => {
-                        warn!(run = %id, machine = %machine_name, output = %item.name, "failed to lease stays output: {error}");
+                        warn!(run = %id, machine = %machine_name, "failed to lease stays output: {error}");
                     }
                 }
             }

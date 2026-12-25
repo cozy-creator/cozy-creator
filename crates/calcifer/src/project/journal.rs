@@ -190,7 +190,6 @@ impl Projects {
                 .collect()
         };
         for project in open {
-            let id = project.id.clone();
             let Ok(view) = vault::try_admit_work(&project) else {
                 continue;
             };
@@ -205,10 +204,10 @@ impl Projects {
                 Ok(Ok(true)) => return true,
                 Ok(Ok(false)) => {}
                 Ok(Err(e)) => {
-                    tracing::warn!(project = %id, "dropping old project measurements: {e}");
+                    tracing::warn!("dropping old project measurements: {e}");
                 }
                 Err(e) => {
-                    tracing::warn!(project = %id, "dropping old project measurements: {e}");
+                    tracing::warn!("dropping old project measurements: {e}");
                 }
             }
         }

@@ -65,11 +65,11 @@ describe("Outbox: what waits for an upload", () => {
   })
 
   it("renders nothing without a file that won't come, whichever was asked after it", async () => {
-    const [video, another] = [upload("video", ["a"], { brings: "video" }), upload("another", ["b"], { brings: "another" })]
+    const [video, another] = [upload("video", ["a"], { brings: () => "video" }), upload("another", ["b"], { brings: () => "another" })]
     let why
     add("render d", [], { uses: ["d"], refused: (error) => (why = error.message) })
     add("words after a", [], { after: ["a"] })
-    const later = upload("later", ["c"], { brings: "later" })
+    const later = upload("later", ["c"], { brings: () => "later" })
     later.reject(new Error("no room"))
     await settle()
     assert.deepEqual([refused.splice(0), why, sent], [["later"], undefined, []], "it was asked before that one")
@@ -127,7 +127,7 @@ describe("Outbox: what waits for an upload", () => {
   it("keeps a dropped file, and the render that waits for it, while the disk refuses the save", async () => {
     let full = true
     const video = upload("video", ["a"], {
-      brings: "video",
+      brings: () => "video",
       send: async () => {
         if (full) throw new ApiError(503, { kind: "unavailable", code: "disk_failed", message: "This computer's disk refused a save." })
         sent.push("video")
@@ -144,7 +144,7 @@ describe("Outbox: what waits for an upload", () => {
   })
 
   it("sends nothing of a project that was locked, and says so once it's open again", async () => {
-    const video = upload("video", ["a"], { brings: "video" })
+    const video = upload("video", ["a"], { brings: () => "video" })
     add("render with a", [], { uses: ["a"] })
     outbox.discardProject("p")
     video.resolve()
@@ -154,5 +154,15 @@ describe("Outbox: what waits for an upload", () => {
     outbox.allowProject("p")
     outbox.allowProject("p")
     assert.deepEqual(missed, [["p", 1]])
+  })
+
+  it("says so too of a file refused because the project was locked before the page heard", async () => {
+    const video = upload("video", ["a"], { brings: () => "video" })
+    upload("another", ["b"], { brings: () => "another" })
+    video.reject(new ApiError(409, { kind: "conflict", code: "project_locked", message: "This project is locked" }))
+    await settle()
+    outbox.discardProject("p")
+    outbox.allowProject("p")
+    assert.deepEqual([refused, missed], [["video", "another"], [["p", 2]]])
   })
 })

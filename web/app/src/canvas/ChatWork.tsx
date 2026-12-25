@@ -54,12 +54,11 @@ export function Did({ calls, working }: { calls: readonly Called[]; working: boo
 }
 
 /** What answer `answer` of a chat asks its person before it does it: what that is and, of a render, where and what that costs. */
-export function Asks({ name, answer, asks }: { name: string; answer: string; asks: WorkAsks }) {
+export function Asks({ name, answer, asks, saying }: { name: string; answer: string; asks: WorkAsks; saying: boolean }) {
   const store = useCanvasStore()
   const { client } = useConnection()
   const { data } = useQuery(machinesQuery(client))
   const machines = useSignal(store.machineSet).split(",").filter(Boolean)
-  const [saying, setSaying] = useState(false)
   const [changed, setChanged] = useState(false)
   const renders = Object.keys(asks.takes ?? {})
   const text = renders.join("\n")
@@ -67,9 +66,7 @@ export function Asks({ name, answer, asks }: { name: string; answer: string; ask
   // biome-ignore lint/correctness/useExhaustiveDependencies: the boxes, as text
   const quote = useCallback(({ on, gpus }: Card) => client.renderQuote(store.projectId!, renders, on, { gpus, n: most }), [client, store, text, most])
   const say = async (said: WorkSay) => {
-    setSaying(true)
     const now = await store.sayToChat(name, said)
-    setSaying(false)
     // It would come to something else by now: nothing was done, and it asks again.
     setChanged(Boolean(now?.some((work) => work.answer === answer && work.asks?.call === asks.call)))
   }
@@ -91,6 +88,7 @@ export function Asks({ name, answer, asks }: { name: string; answer: string; ask
           : <button type="button" className="tb primary canvas-control" disabled={saying} onClick={() => agree()}>{renders.length ? "Render" : "Yes"}</button>}
         <button type="button" className="tb canvas-control" disabled={saying} onClick={() => void say({ say: "refuse", answer, call: asks.call })}>Don't</button>
       </div>
+      {saying && <p className="muted">Waiting…</p>}
     </div>
   )
 }

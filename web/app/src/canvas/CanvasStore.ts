@@ -1,8 +1,8 @@
 import type { Board, CanvasNode } from "./board/Board"
 import type { CropRect } from "./cropMath"
 import { clampCardBox, type Viewport } from "./board/Camera"
-import { ApiError, type Client, type CropAssetResponse, type Write } from "../api/client"
-import { type Action, FILE_NOT_SAVED, keepLastWord, type LastWord, lastWordsOf, lost, type OutboxPort } from "../api/outbox"
+import { ApiError, type Client, type CropAssetResponse, type Write, type WriteInTurn } from "../api/client"
+import { type Action, type Doing, FILE_NOT_SAVED, keepLastWord, type LastWord, lastWordsOf, lost, type OutboxPort } from "../api/outbox"
 import { nextProjectOrder } from "../api/projectOrder"
 import { newerRun } from "../api/queries"
 import { isProjectRetired, projectRetired } from "../api/transport"
@@ -371,6 +371,8 @@ function nextTake(rec: NodeRecord & { asset: Asset }, main: MainFile): { number:
 export const CARD_WIDTH = 240
 const GAP_BESIDE = 48
 const NOT_THERE = Symbol("the box went before its turn came")
+/** What's done to one box, sent by the name it has then. */
+type BoxAction<T, W extends Write> = Doing<T> & { send: (served: string, write: W) => Promise<T>; gone?(): void }
 const TYPING_PAUSE_MS = 300
 const KEPT_THOUGHTS = 32
 const lasts = (body: AssetPatch | Draft | null) => JSON.stringify(body).length < 48_000
@@ -3126,7 +3128,7 @@ export class CanvasStore {
       "crop",
       edit,
       {
-        brings: `The crop of ${key}`,
+        brings: () => `The crop of ${key}`,
         adds: next,
         done: (answer) => {
           this.takeSaved(rec.id, next, cut, answer.version)
@@ -3380,24 +3382,32 @@ export class CanvasStore {
     )
   }
 
-  /** Says `said` to chat `name` as it works on the project: what it's doing then, or nothing when it was refused, which is said. */
+  /** Says `said` to chat `name` as it works on the project: what it's doing then, or nothing when it was refused, which is said, or taken back. */
   async sayToChat(name: string, said: WorkSay): Promise<WorkNow[] | undefined> {
-    if (!this.projectId) return
+    this.acceptNames()
+    const id = this.idOf(name)
+    const project = this.projectId
+    if (!id || !project) return
+    this.patchUiById(id, { saying: said.answer })
     try {
-      return await this.client.chatWork(this.projectId, this.servedName(name), said)
+      if (said.say === "refuse") return await this.client.refuseWork(project, this.servedName(name), said)
+      return await new Promise<WorkNow[] | undefined>((done, refused) =>
+        this.start<WorkNow[]>(id, [id, said.answer], { send: (served, write) => this.client.chatWork(project, served, said, write), done, gone: () => done(undefined), refused }))
     } catch (error) {
-      this.note(said.say === "agree" ? "Couldn't do it" : said.say === "go_on" ? "Couldn't go on" : "Couldn't say no", error)
+      if (error !== CANCELED) this.note(said.say === "agree" ? "Couldn't do it" : said.say === "go_on" ? "Couldn't go on" : "Couldn't say no", error)
+    } finally {
+      this.patchUiById(id, { saying: undefined })
     }
   }
 
-  /** Stops chat `name` working on the project from its answer `turn`, and whatever it has asked its model since. */
+  /** Stops a chat working on the project from its answer `turn`, and whatever it has asked its model since. */
   async stopWork(turn: string) {
-    if (!this.projectId) return
-    try {
-      await this.client.cancelTakes(this.projectId, [turn])
-    } catch (error) {
-      this.note("Couldn't stop it", error)
-    }
+    const project = this.projectId
+    this.outbox.giveUp(CANCELED, turn)
+    if (!project) return
+    // After what's being sent, or a yes on its way would go on past this.
+    await new Promise<unknown>((done, refused) => this.outbox.add({ atOnce: true, send: (once) => this.client.cancelTakes(project, [turn], once), done, refused }))
+      .catch((error) => this.note("Couldn't stop it", error))
   }
 
   /** The question `take` asked wasn't sent, as a file isn't there: it's back where it was written, before what was written since. */
@@ -3425,8 +3435,13 @@ export class CanvasStore {
     return Promise.all([this.save(name), ...this.owed.values()]).then((all) => all.every(Boolean))
   }
 
+  /** What a person pressed Render for. */
   run(name: string, also: Also = {}) {
     this.acceptNames()
+    this.render(name, also)
+  }
+
+  private render(name: string, also: Also) {
     const rec = this.get(name)
     const asset = rec?.asset
     if (!rec || !asset) return
@@ -3506,34 +3521,29 @@ export class CanvasStore {
     const once = `take-${crypto.randomUUID()}`
     const saying = this.saying(id, { pickup: also.pickup, question: also.question })
     let asks: Pick<Also, "pickup" | "question"> | undefined
-    this.act(id, {
-      changes: [],
-      uses: [id, take],
-      send: async (served, write) => {
+    this.start(id, [id, take], {
+      send: (served, write) => {
         asks ??= this.goingOut(saying)
-        return (await saved)
-          ? this.client.render(
-              this.projectId!,
-              [served],
-              local || also.on ? on : [],
-              once,
-              {
-                pickup: asks.pickup,
-                takes: [take],
-                character_look: also.characterLook,
-                video_span: also.videoSpan,
-                gpus: also.gpus,
-                ...(also.agreed ? { agreed: also.agreed } : {}),
-                question: asks.question,
-                returned: also.returned,
-              },
-              write.once,
-            )
-          : null
+        return this.client.render(
+          this.projectId!,
+          [served],
+          local || also.on ? on : [],
+          once,
+          {
+            pickup: asks.pickup,
+            takes: [take],
+            character_look: also.characterLook,
+            video_span: also.videoSpan,
+            gpus: also.gpus,
+            ...(also.agreed ? { agreed: also.agreed } : {}),
+            question: asks.question,
+            returned: also.returned,
+          },
+          write,
+        )
       },
-      done: (answer) => {
-        settle(answer ? nextProjectOrder() : undefined)
-        if (!answer && also.question !== undefined) this.notAsked(id, take, { kind: "conflict", code: "not_saved", message: "This box's settings couldn't be saved, so the question wasn't sent." })
+      done: () => {
+        settle(nextProjectOrder())
         this.readAfter([id])
       },
       refused: (error) => {
@@ -3545,7 +3555,7 @@ export class CanvasStore {
         if (asks.question && error instanceof ApiError && error.body.code === FILE_NOT_SAVED) return this.unasked(id, take, asks.question, error)
         this.notAsked(id, take, error instanceof ApiError ? error.body : { kind: "unavailable", code: "not_sent", message: "Cozy couldn't be reached, so the question wasn't sent." })
       },
-    })
+    }, saved)
   }
 
   async renderQuote(name: string, { on, gpus }: { on: string; gpus?: number }, also: Also = {}): Promise<RunQuote | null> {
@@ -3629,7 +3639,6 @@ export class CanvasStore {
   }
 
   join(name: string) {
-    this.acceptNames()
     const rec = this.get(name)
     if (!rec?.asset?.timeline || !this.projectId) return
     const id = rec.id
@@ -3638,12 +3647,10 @@ export class CanvasStore {
     const settle = (ackSeq?: MutationSeq) =>
       this.updateRecord(id, (cur) => ({ ...cur, render: ackRenderOverlay(cur.render, { ackSeq }) }))
     const once = `join-${crypto.randomUUID()}`
-    this.act(id, {
-      changes: [],
-      uses: [id],
-      send: (served, write) => this.client.render(this.projectId!, [served], ["local"], once, {}, write.once),
-      done: (answer) => {
-        settle(answer ? nextProjectOrder() : undefined)
+    this.start(id, [id], {
+      send: (served, write) => this.client.render(this.projectId!, [served], ["local"], once, {}, write),
+      done: () => {
+        settle(nextProjectOrder())
         this.readAfter([id])
       },
       refused: (error) => {
@@ -3672,7 +3679,7 @@ export class CanvasStore {
 
   machineUp() {
     for (const rec of this.activeRecords()) {
-      if (rec.ui.waiting) this.run(rec.localName, rec.ui.waiting)
+      if (rec.ui.waiting) this.render(rec.localName, rec.ui.waiting)
     }
   }
 
@@ -4011,7 +4018,7 @@ export class CanvasStore {
       edit,
       {
         until: this.uploading(here, edit, async (signal, again) => { source = await bytes(signal, again) }),
-        brings: what,
+        brings: () => what,
         adds: number,
         done: (answer) => {
           this.files.saved(here, source)
@@ -6732,15 +6739,26 @@ export class CanvasStore {
 
   // ─── Serial Outbox Action Dispatch (by NodeId!) ───────────────────────────
 
-  private act<T>(
-    id: NodeId,
-    /** It changes its box's words or settings, unless it says otherwise. */
-    action: Omit<Action<T>, "send"> & { send(served: string, write: Write): Promise<T>; gone?(): void },
-  ) {
-    const inTurn = {
-      changes: [id],
+  /** It changes its box's words or settings, unless it says otherwise. */
+  private act<T>(id: NodeId, action: BoxAction<T, Write>) {
+    this.outbox.add({ changes: [id], ...this.ofBox(id, action) })
+  }
+
+  /** The one way to start a run, whatever was pressed for it: behind every file dropped before it, once box `id`'s words are `saved`. By `uses` it can be
+   *  taken back. */
+  private start<T>(id: NodeId, uses: string[], action: BoxAction<T, WriteInTurn>, saved = this.ready(this.getById(id)!.localName)) {
+    const send = async (served: string, write: WriteInTurn) => {
+      if (!(await saved)) throw new ApiError(409, { kind: "conflict", code: "not_saved", message: "What it uses couldn't be saved, so it wasn't sent" })
+      return action.send(served, write)
+    }
+    this.outbox.add({ ...this.ofBox(id, { ...action, send }), uses })
+  }
+
+  /** `action`, by whatever its box is called as its turn comes. */
+  private ofBox<T, S extends AbortSignal>(id: NodeId, action: BoxAction<T, Write & { once: S }>) {
+    return {
       ...action,
-      send: async (once: AbortSignal, outboxed: string) => {
+      send: async (once: S, outboxed: string) => {
         let refusedAs: string | undefined
         for (;;) {
           const rec = this.getById(id)
@@ -6763,8 +6781,7 @@ export class CanvasStore {
         if (answer !== NOT_THERE) action.done?.(answer as T)
         else action.gone?.()
       },
-    } as Action<T | typeof NOT_THERE>
-    this.outbox.add(inTurn)
+    }
   }
 
   private heardOf(id: NodeId, served: string, signal: AbortSignal, refusal: unknown): Promise<void> {
@@ -6899,7 +6916,7 @@ export class CanvasStore {
     const named = boxes[0].spec.naming && new Promise<string>((done) => this.naming.set(placed[0].id, done))
     this.outbox.add<{ made: T[]; kept?: Record<string, Card | null> }>({
       changes: [...placed.map(({ id }) => id), ...copied].flatMap(bothOf),
-      brings: placed[0].name,
+      brings: () => this.getById(placed[0].id)?.localName ?? placed[0].name,
       edit: by,
       until: bytes && this.uploading(here, by, async (signal, again) => {
         const [sent, name] = await Promise.all([bytes(signal, again), named])

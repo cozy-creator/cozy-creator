@@ -771,7 +771,7 @@ impl Drop for GpuLimitGuard {
     }
 }
 
-/// Observation of a durable `--action-id` render surviving restart/retry idempotency (`M14`).
+/// Observation of a durable `--action-id` render surviving restart/retry idempotency.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DurableRenderObservation {
     pub action_id: String,
@@ -805,7 +805,7 @@ pub fn extract_node_takes_from_get_doc(doc: &Value, node_name: &str) -> Result<V
         .unwrap_or_default())
 }
 
-/// Assert durable render-action idempotency across restart/retry (`M14`):
+/// Assert durable render-action idempotency across restart/retry:
 /// exactly 1 logical run ID, terminal `completed` status, and **exactly 1 new take** produced
 /// with zero duplicates.
 pub fn validate_durable_render_idempotency(
@@ -871,74 +871,6 @@ pub fn validate_durable_render_idempotency(
             "durable render action `{}` produced a take without a content sha256: {}",
             obs.action_id, new_takes[0]
         )));
-    }
-    Ok(())
-}
-
-/// Observation of a cancellation racing with output publication (`M15`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CancelPublicationObservation {
-    pub node_name: String,
-    pub canceled_run_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub canceled_run_number: Option<u64>,
-    pub final_run_status: String,
-    /// Real `cozy get <node> --full --json` (or `cozy get --all --full --json`) document inspected
-    /// after cancellation settled.
-    pub board_nodes_doc: Value,
-    /// Take numbers that existed on `node_name` BEFORE the cancelled render was submitted.
-    #[serde(default)]
-    pub baseline_take_numbers: Vec<u64>,
-}
-
-/// Assert zero cancelled takes appear in the project/board after cancelling during output
-/// publication (`M15`).
-pub fn validate_cancel_publication_race(
-    obs: &CancelPublicationObservation,
-) -> Result<(), JourneyError> {
-    if obs.final_run_status != "canceled" && obs.final_run_status != "cancelled" {
-        return Err(JourneyError::Assertion(format!(
-            "cancel-during-publication race failed on run `{}`: expected terminal status \"canceled\", observed {:?}",
-            obs.canceled_run_id, obs.final_run_status
-        )));
-    }
-
-    let baseline: HashSet<u64> = obs.baseline_take_numbers.iter().copied().collect();
-    let takes = extract_node_takes_from_get_doc(&obs.board_nodes_doc, &obs.node_name)?;
-    for take in &takes {
-        let take_num = take.get("number").and_then(Value::as_u64);
-        let take_run_num = take.get("run").and_then(Value::as_u64);
-        let take_run_id = take.get("run_id").and_then(Value::as_str);
-        let take_state = take.get("state").and_then(Value::as_str).unwrap_or_default();
-
-        if take_state == "canceled" || take_state == "cancelled" {
-            return Err(JourneyError::Assertion(format!(
-                "cancel-during-publication leaked cancelled take {:?} onto board node `{}`: {take}",
-                take_num, obs.node_name
-            )));
-        }
-        if take_run_id == Some(obs.canceled_run_id.as_str()) {
-            return Err(JourneyError::Assertion(format!(
-                "cancel-during-publication leaked take {:?} for cancelled run_id `{}` onto board node `{}`",
-                take_num, obs.canceled_run_id, obs.node_name
-            )));
-        }
-        if let (Some(c_num), Some(t_num)) = (obs.canceled_run_number, take_run_num)
-            && c_num == t_num
-        {
-            return Err(JourneyError::Assertion(format!(
-                "cancel-during-publication leaked take {:?} for cancelled run #{c_num} onto board node `{}`",
-                take_num, obs.node_name
-            )));
-        }
-        if let Some(n) = take_num
-            && !baseline.contains(&n)
-        {
-            return Err(JourneyError::Assertion(format!(
-                "cancel-during-publication published unexpected new take #{n} onto board node `{}` after cancellation (baseline={:?})",
-                obs.node_name, obs.baseline_take_numbers
-            )));
-        }
     }
     Ok(())
 }
