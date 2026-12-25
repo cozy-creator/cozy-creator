@@ -2808,7 +2808,7 @@ mod tests {
                             "files": [],
                             "benchmark_rows": []
                         }),
-                        "acme/audio-tts" | "sdxl/image" => serde_json::json!({
+                        "acme/audio-tts" | "sdxl/image" | "flux-3-klein/image" | "flux.3-klein/speak" | "ideogram-4/speak" => serde_json::json!({
                             "release": { "release": release, "digest": "sha256:ee", "created_at": "2026-12-24T00:00:00Z" },
                             "summary": "Wasm Audio TTS",
                             "wasm": { "sha256": "0000000000000000000000000000000000000000000000000000000000000001", "size": 128 },
@@ -2907,6 +2907,8 @@ mod tests {
         // A removed model's name is its own, whatever the Hub has under it: absent, an account's package, or no Hub at all.
         for (target, hub, why) in [
             ("kandinsky-6/generate", hub_origin.as_str(), "Kandinsky 6.0 isn't in this version of Cozy"),
+            ("ideogram-4/speak", hub_origin.as_str(), "Ideogram 4 isn't in this version of Cozy"),
+            ("qwen_image/image@1.0.0", "http://127.0.0.1:9", "Qwen-Image isn't in this version of Cozy; use qwen-image-2/image instead"),
             ("sdxl/image", hub_origin.as_str(), "SDXL isn't in this version of Cozy"),
             ("SDXL/image@1.0.0", hub_origin.as_str(), "SDXL isn't in this version of Cozy"),
             ("flux-2/image", "http://127.0.0.1:9", "FLUX.2 Klein isn't in this version of Cozy; use flux.3-klein/image instead"),
@@ -2928,6 +2930,23 @@ mod tests {
             let on_a_machine = RunRequest { target: api::calcifer::hub::job::PACKAGE_INSTALL.into(), input: Some(input), hub: hub.into(), on: vec![On::New("rtx-4090".into())], ..Default::default() };
             assert_eq!(priced(&api, on_a_machine).await.expect_err(target).code, "package_name_taken", "{target}");
         }
+
+        // So is the name of a built-in, with a release or a function it doesn't have too, for a run and for a prefetch.
+        let on = On::New("rtx-4090".into());
+        for hub in [hub_origin.as_str(), "http://127.0.0.1:9"] {
+            for target in ["flux-3-klein/image@9.9.9", "flux.3-klein/speak", "flux.3-klein/speak@0.14.0", "flux_3_klein/speak"] {
+                let super::Resolved::Release { package, .. } = super::target::foreseen(&api, hub, target, None, &on).await.expect(target);
+                assert_eq!(package, "_/flux.3-klein", "{target}");
+            }
+        }
+        assert!(super::target::describe(&api, &hub_origin, "flux.3-klein/speak", None, None, &on).await.is_err());
+        for package in ["flux-3-klein/image", "flux_3_klein/image", "ideogram-4/speak"] {
+            let asked = serde_json::json!({"package": package, "hub": hub_origin}).to_string();
+            let installed = crate::toolbox::install_package(axum::extract::State(api.clone()), Ok(asked.into())).await.expect_err(package);
+            assert_eq!(installed.0.code, "package_name_taken", "{package}");
+        }
+        let spaced = serde_json::json!({"models": ["sdxl/image @1.0.0"], "hub": hub_origin}).to_string();
+        assert_eq!(super::prefetch_upcoming(axum::extract::State(api.clone()), Ok(spaced.into())).await.expect_err("spaced").0.code, BuiltinUnavailable::UNMIGRATED_CODE);
 
         // Host-owned `quantize` recipes remain unblocked by `model_unmigrated`.
         let quantize_ask = RunRequest {
@@ -2967,7 +2986,8 @@ mod tests {
             "renamed active native Strassen package must stay servable"
         );
         let asked = asked.lock().unwrap().join(" ");
-        assert!(asked.contains("/acme/audio-tts") && !asked.contains("/sdxl/image"), "{asked}");
+        let others = ["/sdxl/image", "/flux-3-klein/image", "/flux.3-klein/speak", "/ideogram-4/speak"];
+        assert!(asked.contains("/acme/audio-tts") && !others.iter().any(|other| asked.contains(other)), "{asked}");
 
         machines.close();
         calcifer.close();

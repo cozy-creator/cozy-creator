@@ -168,6 +168,7 @@ async fn execution_link_inner(
             .with_next(next),
         crate::link::LinkError::NotFound => Error::new(Kind::Conflict, "project_worker_upgrade_required",
             "This machine is too old to run a project's work. Update it, then try again.").next("cozy doctor"),
+        crate::link::LinkError::Held(message) => Error::new(Kind::Unavailable, "file_held", message),
         _ => Error::new(Kind::Unavailable, "project_worker_unavailable",
             "This computer's machine couldn't confirm it can keep the project's files private, so Cozy didn't send them.").next("cozy doctor"),
     })?;

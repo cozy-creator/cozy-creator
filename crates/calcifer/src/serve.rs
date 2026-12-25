@@ -82,8 +82,8 @@ pub fn main_with_home(explicit_home: Option<PathBuf>) -> ExitCode {
     // The controller holds keybags and project data: it writes no core, but stays dumpable (cl-984).
     #[cfg(unix)]
     let _ = platform::private_exec::limit_own_cores();
-    // The panic payload and location never enter stderr or the health sink.
-    std::panic::set_hook(Box::new(|_| crate::health::service_health(crate::health::HealthEvent::Panicked)));
+    // A panic says nothing on stderr; the health log names its place, never its message.
+    std::panic::set_hook(Box::new(crate::health::panicked));
     // Before the runtime's workers start: Linux names the calling thread.
     if let Err(e) = process::set_name("calcifer")
         && !e.is_unsupported()
