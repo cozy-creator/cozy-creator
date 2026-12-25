@@ -1015,8 +1015,7 @@ fn a_log_torn_as_it_began_begins_again() {
     }
 }
 
-/// The power goes while a checkpoint writes a block of the database. The log has all that was to go there, but SQLite reads the first one
-/// before it looks at the log. If the power goes as that one is written again, all is as before.
+/// The power goes while a checkpoint writes a block of the database, which the log has. SQLite asks for the first one before it looks there.
 #[test]
 fn a_block_of_the_database_is_torn_as_the_log_is_copied() {
     let _one = encrypted();
@@ -1030,25 +1029,21 @@ fn a_block_of_the_database_is_torn_as_the_log_is_copied() {
     let last = (end(&writer) - 1) / BLOCK;
     copy_all(&writer, "TRUNCATE").unwrap();
     let copied = fs::read(&from).unwrap();
-    let blocks = was
-        .database
-        .chunks(BLOCK as usize)
-        .zip(copied.chunks(BLOCK as usize));
-    let written: Vec<_> = blocks
-        .enumerate()
-        .filter_map(|(block, (old, new))| (old != new).then_some(block as u64))
+    let blocks = was.database.chunks(BLOCK as usize);
+    let written: Vec<_> = (0..)
+        .zip(blocks.zip(copied.chunks(BLOCK as usize)))
+        .filter_map(|(block, (old, new))| (old != new).then_some(block))
         .collect();
     assert!(written[0] == 0 && written.len() > 1);
     for block in written {
         // A plain disk gives back a half of the new one.
-        let mut half = Was {
-            database: was.database.clone(),
-            log: was.log.clone(),
-        };
         let new = (block * BLOCK) as usize..(block * BLOCK + BLOCK / 2) as usize;
-        half.database[new.clone()].copy_from_slice(&copied[new]);
-        half.put(&to);
+        was.put(&to);
+        let mut half = was.database.clone();
+        half[new.clone()].copy_from_slice(&copied[new]);
+        fs::write(&to, half).unwrap();
         assert_eq!(count(&to), 20, "a half of block {block}");
+
         was.put(&to);
         tear_too(&to, block);
         let database = try_open(&to).unwrap();
@@ -1057,24 +1052,21 @@ fn a_block_of_the_database_is_torn_as_the_log_is_copied() {
         drop(database);
         assert_eq!(count(&to), 21);
         assert!(kept(&to).is_empty());
+
+        // A save was on its way meanwhile, so the end of the log is torn as well.
+        was.put(&to);
+        tear(&to, last);
+        tear_too(&to, block);
+        assert!((19..=20).contains(&count(&to)));
+        let kept = kept(&to).pop().unwrap();
+        let (mut there, torn) = (was.database.clone(), (block * BLOCK) as usize);
+        there[torn..torn + BLOCK as usize].fill(0);
+        assert!(fs::read(&kept.database).unwrap() == there);
     }
 
-    // The end of the log is torn as well: a save was written meanwhile.
-    was.put(&to);
-    tear(&to, last);
-    tear_too(&to, 0);
-    assert!((19..=20).contains(&count(&to)));
-    let kept = kept(&to).pop().unwrap();
-    assert!(
-        fs::read(&kept.database)
-            .unwrap()
-            .starts_with(b"SQLite format 3\0")
-    );
-
     // Nothing else has it.
-    writer
-        .execute("UPDATE saved SET what = upper(what) WHERE n = 1", [])
-        .unwrap();
+    let small = "UPDATE saved SET what = upper(what) WHERE n = 1";
+    writer.execute(small, []).unwrap();
     let was = Was::of(&from);
     was.put(&to);
     tear_too(&to, 0);
@@ -1082,4 +1074,71 @@ fn a_block_of_the_database_is_torn_as_the_log_is_copied() {
     assert!(said.contains("its log doesn't have that part"), "{said}");
     assert!(said.ends_with("Nothing was changed"), "{said}");
     was.is(&to);
+}
+
+/// Several saves were on their way to the disk as the power went, so later ones can be there without the first. Whatever is there of them,
+/// the project opens with all that were on the disk before, also if a checkpoint had copied some of those.
+#[test]
+fn saves_that_went_to_the_disk_together_are_lost_together() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("to.db");
+    let mut dice = 1_u64;
+    let mut roll = |sides: u64| {
+        dice = dice
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (dice >> 33) % sides
+    };
+    let mut gaps = 0;
+    for copied in [0, 3, 6] {
+        let from = dir.path().join(format!("{copied}.db"));
+        let writer = create_as(&from, true);
+        let reader = Connection::open(&from).unwrap();
+        for n in 1..=6 {
+            save(&writer, n);
+            if n == copied {
+                // Its read keeps the log from beginning anew.
+                let reads = "BEGIN; SELECT COUNT(*) FROM saved";
+                reader.execute_batch(reads).unwrap();
+                copy_all(&writer, "PASSIVE").unwrap();
+            }
+        }
+        let sure = end(&writer).div_ceil(BLOCK);
+        (7..=12).for_each(|n| save(&writer, n));
+        let was = Was::of(&from);
+        let blocks = sure..end(&writer).div_ceil(BLOCK);
+        for _ in 0..400 {
+            let mut left = Was {
+                database: was.database.clone(),
+                log: was.log.clone(),
+            };
+            let (most, mut torn) = (1 + roll(4), vec![]);
+            for block in blocks.clone() {
+                match roll(5) {
+                    // Of a new part of a file, zeros.
+                    side if side < most / 2 => {
+                        let at = (block * BLOCK) as usize;
+                        left.log[at..at + BLOCK as usize].fill(0);
+                    }
+                    side if side < most => torn.push(block),
+                    _ => {}
+                }
+            }
+            let Some(first) = torn.first() else {
+                continue;
+            };
+            left.put(&to);
+            tear(&to, *first);
+            for (_, all) in TORN.lock().unwrap().values_mut() {
+                all.extend(torn.iter().map(|block| (*block, ALWAYS)));
+            }
+            let there = found(&try_open(&to).unwrap()).unwrap();
+            assert!((6..=12).contains(&there), "{there} saves with {torn:?}");
+            let said = kept(&to).first().map_or(0, |kept| kept.saves.unwrap());
+            assert!(i64::from(said) >= 12 - there, "{said}, not {}", 12 - there);
+            gaps += u32::from(said > 1);
+        }
+    }
+    assert!(gaps > 300, "{gaps}");
 }

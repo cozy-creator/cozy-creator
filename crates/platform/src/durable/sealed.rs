@@ -62,7 +62,7 @@ pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<C
         Err((Some(ErrorCode::SystemIoFailure), _)) => {
             drop(database);
             torn::mend(
-                &mut Alone::with(open(OpenFlags::SQLITE_OPEN_READ_WRITE)?)?,
+                &Alone::with(open(OpenFlags::SQLITE_OPEN_READ_WRITE)?)?,
                 path,
             )?;
             open(flags)
@@ -100,8 +100,6 @@ pub(super) struct Alone {
     /// SQLite's own open file: to open and close it once more would let go of SQLite's locks on it.
     file: *mut ffi::sqlite3_file,
     _open: Connection,
-    /// How it begins, if the disk doesn't have that (`torn::head`).
-    pub(super) head: Vec<u8>,
 }
 
 impl Alone {
@@ -111,7 +109,6 @@ impl Alone {
         let alone = Self {
             file: file(&database)?,
             _open: database,
-            head: vec![],
         };
         // SAFETY: nothing was read of the file yet, so the connection holds no lock on it. `Alone` keeps it open, and lets go of the locks.
         unsafe {
@@ -138,32 +135,8 @@ impl Alone {
 
     /// Fills `to` from what it has at `at`, with zeros past its end.
     pub(super) fn read(&self, to: &mut [u8], at: u64) -> rusqlite::Result<()> {
-        let head = self.head.get(at as usize..).unwrap_or_default();
-        let (known, rest) = to.split_at_mut(head.len().min(to.len()));
-        known.copy_from_slice(&head[..known.len()]);
-        match rest.is_empty() {
-            true => Ok(()),
-            // SAFETY: as above.
-            false => said(unsafe { get(self.file, rest, at as i64 + known.len() as i64) }),
-        }
-    }
-
-    /// Writes `head` to the disk.
-    pub(super) fn put_head(&self) -> rusqlite::Result<()> {
-        if self.head.is_empty() {
-            return Ok(());
-        }
-        // SAFETY: as above, with the lock that a checkpoint would take to write to it.
-        unsafe {
-            let own = &*(*ours(self.file)).own;
-            let write = own.xWrite.expect("a file writes");
-            let head = self.head.as_ptr().cast();
-            said(write(self.file, head, self.head.len() as c_int, 0))?;
-            said(own.xSync.expect("a file is flushed")(
-                self.file,
-                ffi::SQLITE_SYNC_FULL,
-            ))
-        }
+        // SAFETY: as above.
+        said(unsafe { get(self.file, to, at as i64) })
     }
 }
 
@@ -288,6 +261,7 @@ unsafe extern "C" fn open_file(
                     methods.xShmUnmap = Some(unmap);
                 }
                 methods.xFileControl = Some(control);
+                methods.xRead = Some(begins);
                 methods.xWrite = Some(copy);
                 // A write cut short breaks its whole block, not only the bytes that it writes. Told so, SQLite writes the last page of
                 // a flushed commit once more if it ends within a block. The next commit begins in the block that this copy ends in,
@@ -631,6 +605,26 @@ unsafe extern "C" fn control(
             _ => {}
         }
         (*(*ours(file)).own).xFileControl.expect("a file answers")(file, what, with)
+    }
+}
+
+/// A read of a database. As it opens one, SQLite asks for how it begins, only to know how large its pages are, and needs no answer: it goes
+/// by the first page as it reads that, which may be in the log. A checkpoint may be writing the block as the power goes, and in an encrypted
+/// folder that error would keep the project shut (cl-1623).
+unsafe extern "C" fn begins(
+    file: *mut ffi::sqlite3_file,
+    to: *mut c_void,
+    amount: c_int,
+    at: ffi::sqlite3_int64,
+) -> c_int {
+    // SAFETY: SQLite's own call, on its own method, with room for `amount`.
+    unsafe {
+        let read = (*(*ours(file)).own).xRead.expect("a file reads")(file, to, amount, at);
+        if read == ffi::SQLITE_OK || (at, amount) != (0, 100) {
+            return read;
+        }
+        ptr::write_bytes(to.cast::<u8>(), 0, amount as usize);
+        ffi::SQLITE_IOERR_SHORT_READ
     }
 }
 

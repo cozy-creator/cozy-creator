@@ -3,9 +3,10 @@
 //! before that block takes its place, in one step, once the database and its log are kept beside them as they were.
 //!
 //! That is done only where it is shown that nothing else is wrong: the disk has every byte of the encrypted log, every save before the
-//! first torn block is whole by its checksums, no later one is behind it, and the database is as one of the saves left it, with no part
-//! of a lost one. In every other case nothing is changed, and the error says what is wrong with which file. Two cases are left out, and
-//! open as a mix that no save left (`Log::cut`):
+//! first torn block is whole by its checksums, and the database is as one of the saves left it, with no part of a lost one. If a later one
+//! is whole behind it, several were on their way to the disk together, or it isn't the power loss that tore the block: then at least four
+//! have to stand before it, so that the database shows which (cl-1631). In every other case nothing is changed, and the error says what is
+//! wrong with which file. Two cases are left out, and open as a mix that no save left (`Log::cut`):
 //! - A block that goes bad after it was flushed, in a log whose last checkpoint didn't finish, can hide that the database has only the
 //!   later of two lost saves. So can two in a row, in a log that an earlier build wrote, if fewer than two whole saves are left in it.
 //! - A build from before cl-1631 took the flush after a failed one for all, and a checkpoint copied the save from memory: a middle that was
@@ -13,6 +14,7 @@
 use super::{FileAt as _, Mode as _, log::Log as Open, replace, sealed::Alone, space, sync_file};
 use rusqlite::ffi;
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::{self, Write as _},
     ops::Range,
@@ -65,8 +67,8 @@ pub fn kept(database: &Path) -> Vec<Kept> {
     kept
 }
 
-/// Puts right what keeps a database from being read, if that is its log's index, a torn save at its log's end, or its own first block.
-pub(super) fn mend(database: &mut Alone, path: &Path) -> rusqlite::Result<()> {
+/// Puts right what keeps a database from being read, if that is its log's index or a torn save at its log's end.
+pub(super) fn mend(database: &Alone, path: &Path) -> rusqlite::Result<()> {
     // It only says where the log's pages are, and nobody uses it: SQLite makes it anew.
     let index = beside(path, "-shm");
     match fs::remove_file(&index) {
@@ -74,19 +76,17 @@ pub(super) fn mend(database: &mut Alone, path: &Path) -> rusqlite::Result<()> {
         _ => {}
     }
     let at = beside(path, "-wal");
-    let log = Log::read(&at)?;
-    database.head = head(database, path, log.as_ref())?;
-    let database = &*database;
-    let begin = || {
-        let put = database.put_head();
-        put.map_err(|why| error(ffi::SQLITE_IOERR, format!("{}: {why}", path.display())))
-    };
-    let Some(mut log) = log.filter(|log| !log.torn.is_empty()) else {
-        return begin();
+    let Some(mut log) = Log::read(&at)? else {
+        let first = database.read(&mut [0; BLOCK], 0);
+        return first.map_err(|why| {
+            let why =
+                format!("it can't be read at byte 0, and its log doesn't have that part: {why}");
+            failed(path, why)
+        });
     };
     let was = log.bytes.clone();
     let Some((ends, saves)) = log.cut(database, path, &at)? else {
-        return begin();
+        return Ok(());
     };
     let size = database.size()?;
     let needs = size + 2 * was.len() as u64;
@@ -115,7 +115,7 @@ pub(super) fn mend(database: &mut Alone, path: &Path) -> rusqlite::Result<()> {
     for (to, bytes) in &copies {
         let written = keep(to, |file| match bytes {
             Some(bytes) => file.write_all(bytes),
-            None => copy_of(database, path, size, file),
+            None => copy_of(database, size, file),
         });
         if let Err(error) = written {
             // The log is still as it was.
@@ -125,7 +125,6 @@ pub(super) fn mend(database: &mut Alone, path: &Path) -> rusqlite::Result<()> {
             return Err(failed(to, error));
         }
     }
-    begin()?;
     // The encrypted folder passes on no flush of a folder, but one of a file, and that takes the file's new name along.
     let mode = super::mode(&about).unwrap_or(0o600);
     replace(&at, &log.bytes[..ends], mode)
@@ -139,27 +138,6 @@ pub(super) fn mend(database: &mut Alone, path: &Path) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// How the database begins, if its disk can't read that: as the last save in the log has it. A checkpoint writes there only what the log has
-/// on the disk, and a power loss tears it (cl-1623). SQLite reads this block before it looks at the log, and any other after that.
-fn head(database: &Alone, path: &Path, log: Option<&Log>) -> rusqlite::Result<Vec<u8>> {
-    let Err(why) = database.read(&mut [0; BLOCK], 0) else {
-        return Ok(vec![]);
-    };
-    let found = log.and_then(|log| {
-        let (page, pages, _) = log.saves()?;
-        let newest = |number| {
-            let (_, at) = pages.iter().rfind(|(other, _)| *other == number)?;
-            Some(&log.bytes[*at..at + page])
-        };
-        let all: Option<Vec<_>> = (1..=BLOCK.div_ceil(page) as u32).map(newest).collect();
-        Some(all?.concat())
-    });
-    found.ok_or_else(|| {
-        let why = format!("it can't be read at byte 0, which Cozy can't put right, as its log doesn't have that part ({why})");
-        failed(path, why)
-    })
-}
-
 /// Whether an earlier process left a log beside the database at `path`: this one has none open there.
 pub(super) fn is_left(path: &Path) -> bool {
     let log = beside(path, "-wal");
@@ -170,8 +148,7 @@ pub(super) fn is_left(path: &Path) -> bool {
 }
 
 /// Writes the log that an earlier process left to a new file, which takes its place once it is on the disk: after a flush that failed, a
-/// part of it may be in memory alone (cl-1631). Returns where its last save ends. None if nothing in it counts, or if there is a save
-/// behind the first page that isn't whole: then it stays as it is.
+/// part of it may be in memory alone (cl-1631). Returns where its last save ends. None if it has none.
 pub(super) fn anew(_: &Alone, path: &Path) -> io::Result<Option<u64>> {
     let at = beside(path, "-wal");
     let file = File::open(&at)?;
@@ -186,9 +163,15 @@ pub(super) fn anew(_: &Alone, path: &Path) -> io::Result<Option<u64>> {
         bytes,
         torn: vec![],
     };
-    let Some(ends) = log.ends() else {
+    let Some((ends, behind)) = log.ends() else {
         return Ok(None);
     };
+    if behind > 0 {
+        let at = at.display();
+        tracing::warn!(
+            "{at}: what is before its last {behind} saves never got to the disk, so they are left out"
+        );
+    }
     let index = beside(path, "-shm");
     match fs::remove_file(&index) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
@@ -214,12 +197,18 @@ fn keep(to: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Resul
     super::sync_dir(folder(to)).map_err(io::Error::other)
 }
 
-fn copy_of(database: &Alone, path: &Path, size: u64, to: &mut File) -> io::Result<()> {
+/// With zeros for the blocks that can't be read, as `Log::read`.
+fn copy_of(database: &Alone, size: u64, to: &mut File) -> io::Result<()> {
     let mut many = vec![0; 64 * BLOCK];
     for at in (0..size).step_by(many.len()) {
         let some = &mut many[..(size - at).min(64 * BLOCK as u64) as usize];
-        let read = database.read(some, at);
-        read.map_err(|why| io::Error::other(format!("{} can't be read: {why}", path.display())))?;
+        if database.read(some, at).is_err() {
+            for (block, bytes) in some.chunks_mut(BLOCK).enumerate() {
+                if database.read(bytes, at + (block * BLOCK) as u64).is_err() {
+                    bytes.fill(0);
+                }
+            }
+        }
         to.write_all(some)?;
     }
     Ok(())
@@ -252,7 +241,7 @@ struct Log {
 }
 
 impl Log {
-    /// None if there is none. A read that fails is no proof that a block is torn: only the encrypted
+    /// None if every block of it can be read, or there is none. A read that fails is no proof that a block is torn: only the encrypted
     /// folder refuses one that its disk has, so without all of it from there that failure is the error.
     fn read(path: &Path) -> rusqlite::Result<Option<Self>> {
         let file = match File::open(path) {
@@ -273,9 +262,15 @@ impl Log {
             let again = read(&file, &mut bytes[*at..end], *at);
             again.map_err(|again| *error = again).is_err()
         });
-        if let Some((at, error)) = torn.first().filter(|_| !stored) {
-            let why = format!("it can't be read at byte {at}: {error}");
-            return Err(failed(path, why));
+        match torn.first() {
+            None => return Ok(None),
+            Some((at, error)) if !stored => {
+                return Err(failed(
+                    path,
+                    format!("it can't be read at byte {at}: {error}"),
+                ));
+            }
+            Some(_) => {}
         }
         let torn: Vec<_> = torn.into_iter().map(|(at, _)| at).collect();
         for at in &torn {
@@ -336,28 +331,24 @@ impl Log {
         if !sound {
             return refused(0, "the database has no pages");
         }
-        // A page as the database has it. None past its end.
+        // A page as the database has it. None past its end, or if a checkpoint was writing it as the power went: that copies only what the
+        // log has on the disk, so nothing of what is lost.
         let size = database.size()?;
         let there = |number: u32| {
-            let (mut there, begin) = (
-                vec![0; page],
-                u64::from(number.saturating_sub(1)) * page as u64,
-            );
-            match begin + page as u64 <= size {
-                true => database.read(&mut there, begin).map(|()| Some(there)),
-                false => Ok(None),
-            }
-            .map_err(|error| failed(path, format!("page {number} can't be read: {error}")))
+            let begin = u64::from(number.saturating_sub(1)) * page as u64;
+            let mut there = vec![0; page];
+            let read = begin + page as u64 <= size && database.read(&mut there, begin).is_ok();
+            read.then_some(there)
         };
 
         // The pages up to the first that isn't whole, and how many of them are of saves that ended.
-        let (mut pages, mut saved, mut ends) = (vec![], 0, 0);
+        let (mut pages, mut saves, mut ends) = (vec![], vec![], 0);
         // Whether saves write their last page twice here, so that none ends within a block, as they do since `flushed_by`: none has
         // shown it yet, or the last that did. And whether the page before is such a last one, written once so far.
         let (mut twice, mut once) = (None, false);
         let step = PAGE_HEADER + page;
         let mut at = HEADER;
-        while begins && self.whole(at, page, &pages, &there)? {
+        while begins && self.whole(at, page, &pages, &there) {
             pages.push((self.word(at), at + PAGE_HEADER));
             let end = self.word(at + 4) != 0;
             let again = once
@@ -368,8 +359,12 @@ impl Log {
             }
             at += step;
             once = end && !again && !at.is_multiple_of(BLOCK);
+            if again {
+                saves.pop();
+            }
             if end {
-                (saved, ends) = (pages.len(), at);
+                saves.push(pages.len());
+                ends = at;
             }
         }
         let first = at..at + step;
@@ -387,9 +382,12 @@ impl Log {
         // it is. If the last checkpoint finished, and the database has it and none of the others, then all that is lost up to there is this
         // page alone, so whether it comes from the log or the database, one of the saves left it so. With two such pages the later one may
         // be there without the first.
-        let (mut most, mut lost) = (0, pages.split_off(saved));
+        let (mut most, mut lost) = (0, pages.split_off(saves.last().copied().unwrap_or(0)));
         // Whether all pages so far are of one save, so that the first end is its own.
         let (mut one, mut hidden) = (true, false);
+        // Why there may be a gap with whole saves behind it, and how many pages were never written before the last that was: each may have
+        // ended one.
+        let (mut gap, mut never, mut between) = (None, 0, 0);
         let own = |at: usize| {
             self.word(at) != 0 && (!begins || self.bytes[at + 8..at + 16] == self.bytes[16..24])
         };
@@ -433,6 +431,10 @@ impl Log {
             let again = twice != Some(false) && (alone || once && end && same);
             once = end && !again && !next.is_multiple_of(BLOCK);
             absent = !torn_here && !own(at);
+            match absent {
+                true => never += 1,
+                false => between = never,
+            }
             let after_copy = std::mem::replace(&mut copied, again && !(torn_here && torn_before));
             if again {
                 most += u32::from(twice.is_none() || alone && most == 0);
@@ -447,7 +449,7 @@ impl Log {
                 // room by whole blocks.
                 let unended = once && after_copy && empty(next);
                 if hidden && !unended {
-                    return refused(torn, "more than one of its pages can't be identified");
+                    gap = Some("more than one of its pages can't be identified");
                 }
                 (most, one, hidden) = (most + 1, false, true);
                 continue;
@@ -458,7 +460,7 @@ impl Log {
             }
             if end {
                 if !one {
-                    return refused(torn, "more than the last save may be damaged");
+                    gap = Some("more than the last save may be damaged");
                 }
                 (most, one) = (most + 1, false);
             }
@@ -469,30 +471,45 @@ impl Log {
         }
 
         // Whether the database may have, for this page, the one that is lost at `at`.
-        let has = |number: u32, at: usize| -> rusqlite::Result<bool> {
-            let there = there(number)?.unwrap_or_default();
+        let has = |number: u32, at: usize| {
+            let there = there(number).unwrap_or_default();
             let newest = pages.iter().rfind(|(other, _)| *other == number);
             let kept = newest.is_some_and(|(_, at)| self.bytes[*at..at + page] == there[..]);
             let mut readable = (at..(at + page).min(self.bytes.len())).zip(&there);
-            Ok(!kept
+            !kept
                 && !there.is_empty()
-                && readable
-                    .all(|(at, byte)| self.is_torn(&(at..at + 1)) || self.bytes[at] == *byte))
+                && readable.all(|(at, byte)| self.is_torn(&(at..at + 1)) || self.bytes[at] == *byte)
         };
-        for (number, at) in lost {
-            if has(number, at)? {
-                return refused(
-                    torn,
-                    "the database already has a part of what was being saved",
-                );
-            }
+        if lost.into_iter().any(|(number, at)| has(number, at)) {
+            return refused(
+                torn,
+                "the database already has a part of what was being saved",
+            );
         }
-        Ok(Some((ends, most)))
+        // Several saves were on their way to the disk together, and none is reported as saved before all of them are there. A gap can also be
+        // of an earlier build, or a block gone bad, and then the database may have what was in it. So it has to be as one of the saves here
+        // left it, as far as they go, or have nothing of them. With few of them that shows too little.
+        let is_there = |(number, at): &(u32, usize)| {
+            there(*number).is_some_and(|there| there == self.bytes[*at..*at + page])
+        };
+        let as_saved = || {
+            let Some(last) = pages.iter().rposition(is_there) else {
+                return true;
+            };
+            let till = saves.iter().find(|till| **till > last);
+            let mut seen = BTreeSet::new();
+            let mut newest = pages[..*till.expect("its save ended")].iter().rev();
+            newest.all(|own| !seen.insert(own.0) || is_there(own))
+        };
+        match gap {
+            Some(why) if saves.len() < 4 || !as_saved() => refused(torn, why),
+            Some(_) => Ok(Some((ends, most + between))),
+            None => Ok(Some((ends, most))),
+        }
     }
 
-    /// How large its pages are, those of its saves before the first that isn't whole (the number of each, and where it begins), and where that
-    /// one is.
-    fn saves(&self) -> Option<(usize, Vec<(u32, usize)>, usize)> {
+    /// Where the last save ends that SQLite would find, if one is there, and how many end behind it.
+    fn ends(&self) -> Option<(usize, usize)> {
         let log = &self.bytes;
         if log.len() < HEADER || sum(log, [0, 0], &log[..24]) != self.words(24) {
             return None;
@@ -501,37 +518,21 @@ impl Log {
         if !page.is_power_of_two() || !(512..=65536).contains(&page) {
             return None;
         }
-        let (mut last, mut pages, mut saved) = (self.words(24), vec![], 0);
-        let mut at = HEADER;
-        while let Some(own) = log.get(at..at + PAGE_HEADER + page) {
-            last = sum(log, sum(log, last, &own[..8]), &own[PAGE_HEADER..]);
-            if own[8..16] != log[16..24] || last != self.words(at + 16) {
+        let (mut last, mut whole, mut ends, mut behind) = (self.words(24), true, None, 0);
+        for at in (HEADER..log.len()).step_by(PAGE_HEADER + page) {
+            let Some(own) = log.get(at..at + PAGE_HEADER + page) else {
                 break;
+            };
+            let same = own[8..16] == log[16..24];
+            last = sum(log, sum(log, last, &own[..8]), &own[PAGE_HEADER..]);
+            whole &= same && last == self.words(at + 16);
+            match same && self.word(at + 4) != 0 {
+                true if whole => ends = Some(at + own.len()),
+                true => behind += 1,
+                false => {}
             }
-            pages.push((self.word(at), at + PAGE_HEADER));
-            if self.word(at + 4) != 0 {
-                saved = pages.len();
-            }
-            at += own.len();
         }
-        pages.truncate(saved);
-        Some((page, pages, at))
-    }
-
-    /// Where its last save ends, if one is there, and none behind the first page that isn't whole. (Pages of a transaction that was taken
-    /// back can be there.)
-    fn ends(&self) -> Option<usize> {
-        let (page, pages, first) = self.saves()?;
-        let (_, last) = pages.last()?;
-        let mut behind = (first..self.bytes.len())
-            .step_by(PAGE_HEADER + page)
-            .skip(1);
-        let save = behind.any(|at| {
-            at + PAGE_HEADER <= self.bytes.len()
-                && self.bytes[at + 8..at + 16] == self.bytes[16..24]
-                && self.word(at + 4) != 0
-        });
-        (!save).then_some(last + page)
+        Some((ends?, behind))
     }
 
     /// Whether the page at `at` begins as the one before it, as far as its first block goes and both can be read.
@@ -575,24 +576,24 @@ impl Log {
         at: usize,
         page: usize,
         pages: &[(u32, usize)],
-        there: &impl Fn(u32) -> rusqlite::Result<Option<Vec<u8>>>,
-    ) -> rusqlite::Result<bool> {
+        there: &impl Fn(u32) -> Option<Vec<u8>>,
+    ) -> bool {
         let content = at + PAGE_HEADER..at + PAGE_HEADER + page;
         if content.end > self.bytes.len() {
-            return Ok(false);
+            return false;
         }
         let before = match at {
             HEADER => 24,
             at => at - page - 8,
         };
         if self.is_torn(&(at..content.end)) && self.has_copy(at, page, self.words(before)) {
-            return Ok(true);
+            return true;
         }
         if self.is_torn(&(at..content.start))
             || self.bytes[at + 8..at + 16] != self.bytes[16..24]
             || self.word(at) == 0
         {
-            return Ok(false);
+            return false;
         }
         let is = |log: &Self| {
             let bytes = &log.bytes;
@@ -600,22 +601,22 @@ impl Log {
             sum(bytes, header, &bytes[content.clone()]) == log.words(at + 16)
         };
         if !self.is_torn(&content) {
-            return Ok(is(self));
+            return is(self);
         }
         let number = self.word(at);
         let older = pages.iter().rfind(|(other, _)| *other == number);
         let older = older.map(|(_, at)| self.bytes[*at..at + page].to_vec());
-        for from in [older, there(number)?].into_iter().flatten() {
+        for from in [older, there(number)].into_iter().flatten() {
             for (at, byte) in content.clone().zip(from) {
                 if self.is_torn(&(at..at + 1)) {
                     self.bytes[at] = byte;
                 }
             }
             if is(self) {
-                return Ok(true);
+                return true;
             }
         }
-        Ok(false)
+        false
     }
 }
 
