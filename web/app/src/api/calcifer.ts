@@ -3740,7 +3740,11 @@ asked?: Question | null,
 /**
  * A chat's: the id of the answer it goes on from. None: it opens a conversation.
  */
-after?: string | null, };
+after?: string | null,
+/**
+ * A Character's: the destination Look id (`"default"` or a named Look's id).
+ */
+character_look?: string | null, };
 
 /**
  * Bytes make_room took of one class (F, O, S, N, D, W, P).
@@ -4350,6 +4354,14 @@ run?: number | null,
  * Its main file.
  */
 main?: MainFile | null,
+/**
+ * A Character's: the Look id this version belongs to (`"default"` or a named Look's id), for both succeeded and failed takes.
+ */
+character_look?: string | null,
+/**
+ * A Character's: the face sheet for this version (including when inherited from an earlier Look/version).
+ */
+face?: MainFile | null,
 /**
  * The shape its render asked for, `16:9`, whatever size its model made: what its box says of it. None: Auto, or no render's.
  */
