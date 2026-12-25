@@ -1169,3 +1169,41 @@ fn h3_dit_distinguishes_video_ph3_and_image_with_norm_out_table() {
         Some(COZY_ARCH_MINIMAX_H3_IMAGE_DIT)
     );
 }
+
+#[test]
+fn a_model_is_never_taken_for_one_it_resembles() {
+    let block = |prefix: &str, names: &[&str]| -> Vec<String> {
+        let all = names.iter().map(|n| format!("{prefix}layers.0.{n}.weight"));
+        all.chain([format!("{prefix}embed_tokens.weight"), format!("{prefix}norm.weight")]).collect()
+    };
+    let llama = [
+        "input_layernorm", "mlp.down_proj", "mlp.gate_proj", "mlp.up_proj", "post_attention_layernorm", "self_attn.k_proj",
+        "self_attn.o_proj", "self_attn.q_proj", "self_attn.v_proj",
+    ];
+    let qwen3 = [&llama[..], &["self_attn.k_norm", "self_attn.q_norm"]].concat();
+    let gemma = [&qwen3[..], &["pre_feedforward_layernorm", "post_feedforward_layernorm"]].concat();
+    let heads = ["x_embedder.proj1.weight", "t_embedder1.mlp.0.weight", "final_layer2.linear.weight"].map(str::to_owned);
+    let hidream = [block("model.language_model.", &qwen3), heads.map(|k| format!("model.{k}")).to_vec()].concat();
+    let lokr = ["blocks.0.attn.gate.lokr_w1", "blocks.0.attn.gate.lokr_w2"].map(str::to_owned).to_vec();
+    for (what, class, model_type, keys, arch) in [
+        ("Qwen3 without a config", "", "", block("model.", &qwen3), Some(COZY_ARCH_QWEN3_LM)),
+        ("Llama without a config", "", "", block("model.", &llama), None),
+        ("Gemma 4 without a config", "", "", block("model.", &gemma), None),
+        ("a declared model with Qwen3's names", "ToyForCausalLM", "toy", block("model.", &qwen3), None),
+        ("Gemma 4", "Gemma4ForConditionalGeneration", "gemma4", block("model.language_model.", &gemma), Some("cozy.gemma4.lm/1")),
+        ("Qwen2.5-VL", "Qwen2_5_VLForConditionalGeneration", "qwen2_5_vl", block("model.", &llama), Some("cozy.qwen2_5_vl.lm/1")),
+        ("HiDream-O1", "Qwen3VLForConditionalGeneration", "qwen3_vl", hidream, Some(COZY_ARCH_HIDREAM_O1)),
+        ("a LoKr", "", "", lokr, Some(COZY_ARCH_LOKR)),
+    ] {
+        let tensor = |key: String| Tensor { key, dtype: Dtype::BF16, shape: vec![8, 8], body: Body::Data(Location::default()) };
+        let config = (!model_type.is_empty()).then(|| ("model_type".to_owned(), json!(model_type)));
+        let comp = Component {
+            name: "model".into(),
+            class: if class.is_empty() { ClassRef::default() } else { ClassRef::new("transformers", "5", class) },
+            config: config.into_iter().collect(),
+            tensors: keys.into_iter().map(tensor).collect(),
+            ..Component::default()
+        };
+        assert_eq!(detected(&comp, &[]), arch, "{what}");
+    }
+}

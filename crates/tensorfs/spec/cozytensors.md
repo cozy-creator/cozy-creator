@@ -919,13 +919,14 @@ group_kind   = ["pinned_shared"]
   - Third-party packages (e.g. `.wasm` model packages) MAY define their own namespace (e.g. `alice/my_dit/1` or
     `org.example.my_dit/1`) and their own typed `config` map; `cozytensors` and runtime loaders MUST accept any valid
     namespaced `arch` string without requiring a central registration.
+  - `cozy.unrecognized/1` is a component its import didn't recognize: its keys and `config` are its source's own, so §12.3 and the next rule don't hold for it, and a loader that needs a known model MUST refuse it. A writer MUST NOT give a component the architecture of a model it only resembles.
 - `component.config` MUST hold the **complete canonical typed config** expected by `arch`, deserializable directly via
   `Component::config_as::<T>()` with zero missing required fields, zero tensor-shape sniffing, zero GGUF-KV synthesis,
   and zero upstream alias probing.
 
 ### 12.3 Canonical Cozy Tensor Namespace
 
-All ETL normalization happens strictly at offline import or migration time (`tfs migrate-v2`):
+All ETL normalization happens strictly when a checkpoint is imported or migrated; both give the same tensors, names and groups:
 
 - Strip wrapper prefixes (`model.`, `diffusion_model.`, `fl2va_turbo.`, `fl2va_regenerate.`, `.base_layer.`).
 - Strip all training-only / eval-unused tensors (`*.num_batches_tracked`, `*.relative_position_index`, BiRefNet
