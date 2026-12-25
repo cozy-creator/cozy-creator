@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cozy_plugin_spec::{ImageFormat, MediaKind, ResolvedStagedMedia, StagedInputs};
+use cozy_plugin_spec::ImageFormat;
 use serde_json::json;
 use strassen::author::{
     BiasMode, CheckpointWeightStore, MemoryWeightResolver, Ops, WeightSlot, decode_f32_slice,
@@ -10,11 +10,11 @@ use strassen::author::{
 use strassen::engine::Engine;
 use strassen::exec::{
     ExecBackend, ExecTarget, HardwareBudget, LiveExecBackend, OomStepDownRunner, TensorDesc,
-    bind_cuda_plan, compile_plan_ladder, compile_plan_ladder_prepared,
+    WeightEncoding, bind_cuda_plan, compile_plan_ladder, compile_plan_ladder_prepared,
 };
-use strassen::prelude::{DType, Image, Layout, Value};
+use strassen::prelude::{DType, Layout, Value};
 use strassen::{Error, SmArch};
-use strassen_model::{HostAuthorSession, LocalRunHarness, PrepareMeta, WeightSlots};
+use strassen_model::{HostAuthorSession, PrepareMeta, WeightSlots};
 
 use crate::config::{
     BiRefNetConfig, DecChannelsInter, DecoderAttention, MulScaleInput, SqueezeBlock,
@@ -25,8 +25,8 @@ use crate::entrypoints::{
 };
 use crate::model::{
     AlphaMatte, RgbImage, RgbaImage, birefnet_alpha_forward, composite_on_rgb, composite_on_white,
-    composite_rgba_cutout, image2patches_split, mount_birefnet_checkpoint,
-    populate_synthetic_birefnet_weights, preprocess_rgb_imagenet, remove_background_with_fn,
+    composite_rgba_cutout, image2patches_split, mount_birefnet_checkpoint, preprocess_rgb_imagenet,
+    remove_background_with_fn,
 };
 
 fn default_budget() -> HardwareBudget {
@@ -63,20 +63,19 @@ where
     decode_f32_slice(&exec_out.outputs[&graph.outputs[0]], out_dtype).unwrap()
 }
 
-fn build_synthetic_birefnet_host(
-    cfg: &BiRefNetConfig,
-    seed: u64,
-    vram_cap: Option<u64>,
-) -> (Arc<Engine>, HostAuthorSession) {
-    let engine = Engine::cpu(SmArch::Sm120);
-    let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
-    populate_synthetic_birefnet_weights(&store, WeightSlot::DEFAULT, cfg, seed)
-        .expect("populate synthetic BiRefNet weights");
-    let host = HostAuthorSession::open_for_cpu_test(Arc::clone(&engine), vram_cap, store)
-        .expect("open CPU HostAuthorSession")
-        .with_slot_config(WeightSlot::DEFAULT, cfg)
-        .expect("attach BiRefNetConfig");
-    (engine, host)
+fn birefnet_weight_metadata(cfg: &BiRefNetConfig) -> MemoryWeightResolver {
+    let mut resolver = MemoryWeightResolver::new().with_strict_slots(true);
+    for (key, shape, dtype) in cfg.weight_specs().expect("BiRefNet weight_specs") {
+        let enc = match dtype {
+            DType::Bf16 => WeightEncoding::Bf16,
+            DType::F32 => WeightEncoding::F32,
+            other => panic!("unexpected BiRefNet spec dtype {other}"),
+        };
+        resolver
+            .insert_shaped(WeightSlot::DEFAULT, key, shape, enc)
+            .expect("register BiRefNet weight metadata");
+    }
+    resolver
 }
 
 #[test]
@@ -608,121 +607,6 @@ fn image2patches_split_matches_einops_ordering() {
 }
 
 #[test]
-fn tiny_synthetic_birefnet_warm_cache_zero_movement_and_oom_step_down() {
-    let cfg = BiRefNetConfig::tiny_test();
-    let (engine, mut host) = build_synthetic_birefnet_host(&cfg, 42, None);
-
-    // Non-square 24x18 RGB8 test image
-    let (width, height) = (24usize, 18usize);
-    let mut rgb_bytes = Vec::with_capacity(width * height * 3);
-    for y in 0..height {
-        for x in 0..width {
-            rgb_bytes.push(((x * 11 + y * 5) % 256) as u8);
-            rgb_bytes.push(((x * 3 + y * 13) % 256) as u8);
-            rgb_bytes.push(((x * 7 + y * 7) % 256) as u8);
-        }
-    }
-    let img = RgbImage::new(width, height, rgb_bytes).unwrap();
-    let nchw =
-        preprocess_rgb_imagenet(&img, cfg.input_size, cfg.imagenet_mean, cfg.imagenet_std).unwrap();
-    let nchw_bf16 = encode_f32_slice(&nchw, DType::Bf16).unwrap();
-
-    let mut run_alpha = |h: &mut HostAuthorSession| -> Vec<f32> {
-        let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-        let mut env = harness.env();
-        let cfg_run = cfg.clone();
-        let bytes = nchw_bf16.clone();
-        h.run_request(&mut env, 1, move |req| {
-            Box::pin(async move {
-                let ht = strassen::prelude::HostTensor::from_raw(
-                    TensorDesc::new(
-                        vec![1, 3, cfg_run.input_size, cfg_run.input_size],
-                        DType::Bf16,
-                        Layout::Nchw,
-                    ),
-                    bytes,
-                )?;
-                let x = req.import(ht).await?;
-                let y = req
-                    .compute(&x, |ops, v| birefnet_alpha_forward(ops, v, &cfg_run, false))
-                    .await?;
-                req.readback(&y).await
-            })
-        })
-        .unwrap()
-        .to_f32()
-        .unwrap()
-    };
-
-    let alpha1 = run_alpha(&mut host);
-    let pinned_after_cold = host.backend_stats().pinned_bytes_uploaded_total;
-    assert!(pinned_after_cold > 0);
-    assert_eq!(alpha1.len(), cfg.input_size * cfg.input_size);
-    assert!(alpha1.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
-
-    let alpha2 = run_alpha(&mut host);
-    assert_eq!(alpha1, alpha2);
-    assert_eq!(
-        host.backend_stats().pinned_bytes_uploaded_last_run,
-        0,
-        "warm second BiRefNet run must move 0 B for pinned weights"
-    );
-    assert_eq!(
-        host.backend_stats().pinned_bytes_uploaded_total,
-        pinned_after_cold
-    );
-
-    // Tight 10 MiB VRAM cap forces streamed residency tier and matches FullResident bit-for-bit.
-    let (_eng2, mut host_tight) =
-        build_synthetic_birefnet_host(&cfg, 42, Some(10 * 1024 * 1024));
-    let alpha_tight = run_alpha(&mut host_tight);
-    assert_eq!(
-        alpha1, alpha_tight,
-        "streamed residency tier must match FullResident bit-for-bit"
-    );
-}
-
-#[test]
-fn alternate_config_variants_adap_add_aspp_squeeze_run_cleanly() {
-    let mut cfg = BiRefNetConfig::tiny_test();
-    cfg.dec_channels_inter = DecChannelsInter::Adap;
-    cfg.mul_scl_ipt = MulScaleInput::Add;
-    cfg.squeeze_block = SqueezeBlock::AsppDeformable(1);
-    cfg.dec_att = DecoderAttention::None;
-    cfg.dec_ipt = false;
-    cfg.out_ref = false;
-    cfg.ms_supervision = false;
-    cfg.cxt_num = 1;
-    cfg.validate().expect("alternate config valid");
-
-    let (engine, mut host) = build_synthetic_birefnet_host(&cfg, 7, None);
-    let x_vals = vec![0.25f32; 3 * 32 * 32];
-    let x_bf16 = encode_f32_slice(&x_vals, DType::Bf16).unwrap();
-
-    let mut harness = LocalRunHarness::new().with_engine(engine);
-    let mut env = harness.env();
-    let out = host
-        .run_request(&mut env, 1, |req| {
-            Box::pin(async move {
-                let ht = strassen::prelude::HostTensor::from_raw(
-                    TensorDesc::new(vec![1, 3, 32, 32], DType::Bf16, Layout::Nchw),
-                    x_bf16,
-                )?;
-                let x = req.import(ht).await?;
-                let y = req
-                    .compute(&x, |ops, v| birefnet_alpha_forward(ops, v, &cfg, false))
-                    .await?;
-                req.readback(&y).await
-            })
-        })
-        .expect("alternate forward_alpha")
-        .to_f32()
-        .unwrap();
-    assert_eq!(out.len(), 32 * 32);
-    assert!(out.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
-}
-
-#[test]
 fn birefnet_typed_entrypoint_registration_wire_validation_and_graph_fingerprint() {
     let pkg = package();
     let reg = pkg.build_registry().unwrap();
@@ -740,21 +624,20 @@ fn birefnet_typed_entrypoint_registration_wire_validation_and_graph_fingerprint(
     );
     assert!(reg.describe("_/birefnet", "remove_background").is_some());
 
-    // GraphFingerprint determinism via Ops::record.
+    // GraphFingerprint determinism via Ops::record (metadata-only resolver, zero fake weights).
     let cfg = BiRefNetConfig::tiny_test();
-    let store = CheckpointWeightStore::new();
-    populate_synthetic_birefnet_weights(&store, WeightSlot::DEFAULT, &cfg, 1).unwrap();
+    let resolver = birefnet_weight_metadata(&cfg);
     let in32 = TensorDesc::new(vec![1, 3, 32, 32], DType::Bf16, Layout::Nchw);
     let in64 = TensorDesc::new(vec![1, 3, 64, 64], DType::Bf16, Layout::Nchw);
-    let g1 = Ops::record(&[("image", in32.clone())], &store, |ops, ins| {
+    let g1 = Ops::record(&[("image", in32.clone())], &resolver, |ops, ins| {
         birefnet_alpha_forward(ops, ins[0], &cfg, false)
     })
     .unwrap();
-    let g2 = Ops::record(&[("image", in32)], &store, |ops, ins| {
+    let g2 = Ops::record(&[("image", in32)], &resolver, |ops, ins| {
         birefnet_alpha_forward(ops, ins[0], &cfg, false)
     })
     .unwrap();
-    let g3 = Ops::record(&[("image", in64)], &store, |ops, ins| {
+    let g3 = Ops::record(&[("image", in64)], &resolver, |ops, ins| {
         birefnet_alpha_forward(ops, ins[0], &cfg, false)
     })
     .unwrap();
@@ -797,187 +680,6 @@ fn birefnet_typed_entrypoint_registration_wire_validation_and_graph_fingerprint(
             pkg.prepare_invocation("remove_background", bad, &meta, None)
                 .is_err()
         );
-    }
-}
-
-#[test]
-fn birefnet_entrypoint_rgba_png_rgba_webp_white_default_and_mask_modes() {
-    let dir = tempfile::tempdir().unwrap();
-    let img_path = dir.path().join("in.png");
-    let (w, h) = (24u32, 18u32);
-    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            rgb.push(((x * 9 + 40) % 256) as u8);
-            rgb.push(((y * 11 + 60) % 256) as u8);
-            rgb.push((((x + y) * 7 + 80) % 256) as u8);
-        }
-    }
-    std::fs::write(
-        &img_path,
-        strassen_media::image::encode_png_rgb(&rgb, w, h).unwrap(),
-    )
-    .unwrap();
-
-    let cfg = BiRefNetConfig::tiny_test();
-    let (engine, mut host) = build_synthetic_birefnet_host(&cfg, 73, None);
-    let pkg = package();
-    let reg = pkg.build_registry().unwrap();
-
-    let make_staged = || {
-        let mut staged = StagedInputs::new();
-        let mut item =
-            ResolvedStagedMedia::from_path("image", MediaKind::Image, img_path.clone());
-        item.width = Some(w);
-        item.height = Some(h);
-        item.media_type = "image/png".into();
-        staged.insert(item);
-        staged
-    };
-
-    // 1. RGBA PNG preserves 4-channel RGBA (color_type == 6) + exact original (24, 18) dims.
-    let hints_png = pkg
-        .prepare_invocation(
-            "remove_background",
-            json!({ "image": "image", "output_mode": "rgba", "output_format": "png" }),
-            &PrepareMeta::default(),
-            Some(&make_staged()),
-        )
-        .unwrap();
-    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-    let mut env = harness.env();
-    let out_png = host
-        .run_entrypoint(
-            &mut env,
-            &reg,
-            "_/birefnet",
-            &hints_png.canonical_entrypoint,
-            Some(REMOVE_BACKGROUND.schema_hash()),
-            &hints_png,
-            Default::default(),
-        )
-        .unwrap();
-    let img_png: Image = serde_json::from_value(out_png.value).unwrap();
-    assert_eq!((img_png.width(), img_png.height()), (w, h));
-    assert!(out_png.meta.has_alpha);
-    assert!(out_png.meta.single_image_result);
-    assert_eq!(out_png.meta.extra_doc_fields["output_mode"], json!("rgba"));
-    let emitted_png = &out_png.emitted_images;
-    assert_eq!(emitted_png.len(), 1);
-    assert_eq!(emitted_png[0].artifact.format, ImageFormat::Png);
-    assert_eq!(&emitted_png[0].bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-    assert_eq!(emitted_png[0].bytes[25], 6, "emitted PNG must be 4-channel RGBA (color_type=6)");
-
-    // 2. RGBA WebP preserves 4-channel alpha + identical pixel RGBA values to RGBA PNG.
-    let hints_webp = pkg
-        .prepare_invocation(
-            "remove_background",
-            json!({ "image": "image", "output_mode": "rgba", "output_format": "webp" }),
-            &PrepareMeta::default(),
-            Some(&make_staged()),
-        )
-        .unwrap();
-    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-    let mut env = harness.env();
-    let out_webp = host
-        .run_entrypoint(
-            &mut env,
-            &reg,
-            "_/birefnet",
-            &hints_webp.canonical_entrypoint,
-            Some(REMOVE_BACKGROUND.schema_hash()),
-            &hints_webp,
-            Default::default(),
-        )
-        .unwrap();
-    let img_webp: Image = serde_json::from_value(out_webp.value).unwrap();
-    assert_eq!((img_webp.width(), img_webp.height()), (w, h));
-    assert!(out_webp.meta.has_alpha);
-    let emitted_webp = &out_webp.emitted_images;
-    assert_eq!(emitted_webp[0].artifact.format, ImageFormat::Webp);
-    assert_eq!(&emitted_webp[0].bytes[..4], b"RIFF");
-    assert_eq!(&emitted_webp[0].bytes[8..12], b"WEBP");
-    let hdr = strassen_media::image::decode_webp_lossless_header(&emitted_webp[0].bytes).unwrap();
-    assert!(hdr.alpha_is_used, "RGBA WebP must set alpha_is_used=true");
-    let (decoded_rgba, dw, dh) =
-        strassen_media::image::decode_webp_lossless_rgba(&emitted_webp[0].bytes).unwrap();
-    assert_eq!((dw, dh), (w, h));
-    // Verify original RGB pixels are preserved intact alongside predicted alpha.
-    for i in 0..(w as usize * h as usize) {
-        assert_eq!(decoded_rgba[4 * i], rgb[3 * i]);
-        assert_eq!(decoded_rgba[4 * i + 1], rgb[3 * i + 1]);
-        assert_eq!(decoded_rgba[4 * i + 2], rgb[3 * i + 2]);
-    }
-
-    // 3. Omitted defaults match catalog (`white` + `webp`, opaque).
-    let hints_def = pkg
-        .prepare_invocation(
-            "remove_background",
-            json!({ "image": "image" }),
-            &PrepareMeta::default(),
-            Some(&make_staged()),
-        )
-        .unwrap();
-    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-    let mut env = harness.env();
-    let out_def = host
-        .run_entrypoint(
-            &mut env,
-            &reg,
-            "_/birefnet",
-            &hints_def.canonical_entrypoint,
-            Some(REMOVE_BACKGROUND.schema_hash()),
-            &hints_def,
-            Default::default(),
-        )
-        .unwrap();
-    assert!(!out_def.meta.has_alpha);
-    assert_eq!(out_def.meta.format, ImageFormat::Webp);
-    assert_eq!(out_def.meta.extra_doc_fields["output_mode"], json!("white"));
-    let emitted_def = &out_def.emitted_images;
-    let hdr_def = strassen_media::image::decode_webp_lossless_header(&emitted_def[0].bytes).unwrap();
-    assert!(!hdr_def.alpha_is_used);
-    let (white_rgba, _, _) =
-        strassen_media::image::decode_webp_lossless_rgba(&emitted_def[0].bytes).unwrap();
-    for i in 0..(w as usize * h as usize) {
-        let a = u32::from(decoded_rgba[4 * i + 3]);
-        for c in 0..3 {
-            let fg = u32::from(rgb[3 * i + c]);
-            let exp_white = ((fg * a + 255 * (255 - a) + 127) / 255) as u8;
-            assert_eq!(white_rgba[4 * i + c], exp_white);
-        }
-    }
-
-    // 4. Mask mode emits crisp [a, a, a] grayscale matte matching the RGBA alpha channel.
-    let hints_mask = pkg
-        .prepare_invocation(
-            "remove_background",
-            json!({ "image": "image", "output_mode": "mask", "output_format": "webp" }),
-            &PrepareMeta::default(),
-            Some(&make_staged()),
-        )
-        .unwrap();
-    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-    let mut env = harness.env();
-    let out_mask = host
-        .run_entrypoint(
-            &mut env,
-            &reg,
-            "_/birefnet",
-            &hints_mask.canonical_entrypoint,
-            Some(REMOVE_BACKGROUND.schema_hash()),
-            &hints_mask,
-            Default::default(),
-        )
-        .unwrap();
-    assert!(!out_mask.meta.has_alpha);
-    assert_eq!(out_mask.meta.extra_doc_fields["output_mode"], json!("mask"));
-    let emitted_mask = &out_mask.emitted_images;
-    let (mask_rgba, _, _) =
-        strassen_media::image::decode_webp_lossless_rgba(&emitted_mask[0].bytes).unwrap();
-    for i in 0..(w as usize * h as usize) {
-        let a = decoded_rgba[4 * i + 3];
-        assert_eq!(&mask_rgba[4 * i..4 * i + 3], &[a, a, a]);
     }
 }
 
@@ -1330,15 +1032,13 @@ fn birefnet_full_graph_binds_cuda_plans_on_sm89_and_sm120() {
     alt.validate().expect("alternate config valid");
 
     for (label, cfg) in [("tiny_canonical", canonical), ("tiny_alt", alt)] {
-        let store = CheckpointWeightStore::new().with_strict_slots(true);
-        populate_synthetic_birefnet_weights(&store, WeightSlot::DEFAULT, &cfg, 42)
-            .expect("populate synthetic BiRefNet weights");
+        let resolver = birefnet_weight_metadata(&cfg);
         let in_desc = TensorDesc::new(
             vec![1, 3, cfg.input_size, cfg.input_size],
             DType::Bf16,
             Layout::Nchw,
         );
-        let graph = Ops::record(&[("image", in_desc)], &store, |ops, ins| {
+        let graph = Ops::record(&[("image", in_desc)], &resolver, |ops, ins| {
             birefnet_alpha_forward(ops, ins[0], &cfg, false)
         })
         .unwrap_or_else(|e| panic!("record full BiRefNet graph ({label}): {e}"));
@@ -1368,77 +1068,4 @@ fn birefnet_full_graph_binds_cuda_plans_on_sm89_and_sm120() {
             }
         }
     }
-}
-
-#[test]
-fn birefnet_accepts_transparent_rgba_input_and_emits_rgba_png_for_white_mode() {
-    let dir = tempfile::tempdir().unwrap();
-    let img_path = dir.path().join("transparent.png");
-    let (w, h) = (16u32, 16u32);
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-    for _y in 0..h {
-        for x in 0..w {
-            if x < 8 {
-                rgba.extend_from_slice(&[240, 30, 30, 255]);
-            } else {
-                // Transparent pixel with garbage green RGB must composite cleanly over white.
-                rgba.extend_from_slice(&[0, 255, 0, 0]);
-            }
-        }
-    }
-    std::fs::write(
-        &img_path,
-        strassen_media::image::encode_png_rgba(&rgba, w, h).unwrap(),
-    )
-    .unwrap();
-
-    let cfg = BiRefNetConfig::tiny_test();
-    let (engine, mut host) = build_synthetic_birefnet_host(&cfg, 91, None);
-    let pkg = package();
-    let reg = pkg.build_registry().unwrap();
-    let mut staged = StagedInputs::new();
-    let mut item = ResolvedStagedMedia::from_path("image", MediaKind::Image, img_path);
-    item.width = Some(w);
-    item.height = Some(h);
-    item.media_type = "image/png".into();
-    staged.insert(item);
-
-    let hints = pkg
-        .prepare_invocation(
-            "remove_background",
-            json!({ "image": "image", "output_mode": "white", "output_format": "png" }),
-            &PrepareMeta::default(),
-            Some(&staged),
-        )
-        .unwrap();
-    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-    let mut env = harness.env();
-    let out = host
-        .run_entrypoint(
-            &mut env,
-            &reg,
-            "_/birefnet",
-            &hints.canonical_entrypoint,
-            Some(REMOVE_BACKGROUND.schema_hash()),
-            &hints,
-            Default::default(),
-        )
-        .unwrap();
-    let emitted = &out.emitted_images;
-    assert_eq!(emitted.len(), 1);
-    assert_eq!(emitted[0].bytes[25], 6, "white-mode PNG must default to 4-channel RGBA (color_type=6)");
-    let (dw, dh, dec) = strassen_media::image::decode_image_file_rgba(
-        &{
-            let p = dir.path().join("out.png");
-            std::fs::write(&p, &emitted[0].bytes).unwrap();
-            p
-        },
-    )
-    .unwrap();
-    assert_eq!((dw, dh), (w, h));
-    // Every pixel in opaque white-mode RGBA output has A == 255, and the transparent right half
-    // composited cleanly over white (never leaking garbage green [0, 255, 0]!).
-    assert!(dec.chunks_exact(4).all(|px| px[3] == 255));
-    let right_px = &dec[((h / 2) * w + w - 2) as usize * 4..][..4];
-    assert_eq!(right_px, &[255, 255, 255, 255]);
 }

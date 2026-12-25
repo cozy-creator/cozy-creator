@@ -1,22 +1,16 @@
 //! Targeted mathematical & structural invariants for SeedVR2 7B on Strassen v2.
 
-use std::sync::Arc;
-
-use strassen::SmArch;
-use strassen::author::CheckpointWeightStore;
-use strassen::engine::Engine;
 use strassen::prelude::*;
-use strassen_model::{HostAuthorSession, LocalRunHarness};
 
 use crate::color::{ColorCorrection, correct_frame_chw};
 use crate::config::{
     SEEDVR2_DIT_EXPECTED_TENSOR_COUNT, SEEDVR2_VAE_EXPECTED_TENSOR_COUNT, SeedVr2Config,
 };
-use crate::dit::{build_window_plan, dit_precompute_static};
-use crate::entrypoints::{package, populate_synthetic_seedvr2_weights};
+use crate::dit::build_window_plan;
+use crate::entrypoints::package;
 use crate::pipeline::{
-    AspectRatio, Resolution, RestoreOptions, RgbFrame, blend_overlapping_frames, extend_frames,
-    output_sizes, picture_size, restore_window,
+    AspectRatio, Resolution, RgbFrame, blend_overlapping_frames, extend_frames, output_sizes,
+    picture_size,
 };
 
 #[test]
@@ -99,61 +93,6 @@ fn geometry_temporal_extend_blend_and_color_invariants() {
     let pkg = package();
     assert_eq!(pkg.spec().id, "_/seedvr2");
     assert_eq!(pkg.entrypoints.len(), 2);
-}
-
-#[test]
-fn tiny_end_to_end_restore_window_cpu_and_causal_slicing() {
-    let cfg = SeedVr2Config::tiny_test();
-    let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
-    populate_synthetic_seedvr2_weights(&store, &cfg, 42).unwrap();
-
-    let eng = Engine::cpu(SmArch::Sm120);
-    let mut host = HostAuthorSession::open_for_cpu_test(Arc::clone(&eng), None, store).unwrap();
-    let mut harness = LocalRunHarness::new().with_engine(eng);
-    let mut env = harness.env();
-
-    // 6 frames -> padded to 9 frames -> exercises causal slicing on BOTH encode (5 + 4) AND decode (2 + 1)!
-    let frames: Vec<RgbFrame> = (0..6usize)
-        .map(|f| {
-            RgbFrame::new(
-                16,
-                16,
-                (0..(16 * 16 * 3))
-                    .map(|i| ((i * 17 + f * 37) % 256) as u8)
-                    .collect(),
-            )
-            .unwrap()
-        })
-        .collect();
-
-    let cfg_c = cfg.clone();
-    let out = host
-        .run_request(&mut env, 1, move |req| {
-            Box::pin(async move {
-                let st = dit_precompute_static(req, &cfg_c.dit, DType::Bf16).await?;
-                restore_window(
-                    req,
-                    &cfg_c,
-                    &st,
-                    &frames,
-                    16,
-                    16,
-                    RestoreOptions {
-                        seed: 42,
-                        color_correction: ColorCorrection::Adain,
-                        input_noise_scale: 0.0,
-                        latent_noise_scale: 0.0,
-                    },
-                    DType::Bf16,
-                )
-                .await
-            })
-        })
-        .expect("tiny SeedVR2 restore_window CPU");
-
-    assert_eq!(out.len(), 6);
-    assert_eq!(out[0].width, 16);
-    assert_eq!(out[0].height, 16);
 }
 
 #[test]

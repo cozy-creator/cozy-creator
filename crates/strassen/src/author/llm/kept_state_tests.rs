@@ -5,9 +5,11 @@
 //! what reading the same tokens once would leave.
 
 use std::cell::RefCell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
-use crate::author::facade::{SessionRequestHost, with_request};
+use crate::author::facade::{LlmLogitFilter, SessionRequestHost, with_request};
 use crate::author::media::ArtifactStore;
 use crate::author::ops::Bias;
 use crate::author::pending::block_on;
@@ -1500,4 +1502,354 @@ fn kept_graphs_leave_before_weights_do() {
         // Weights that had left would have been loaded again.
         assert_eq!(after.pinned_bytes_uploaded_total, before.pinned_bytes_uploaded_total);
     });
+}
+
+#[test]
+fn failed_reusable_prefill_publishes_no_prefix_and_disjoint_replacement_restores_state() {
+    let (store, names) = weights();
+    let mut session = session_with(Engine::cpu(SmArch::Sm120), &store);
+    let mut host = host_of(&mut session, &store, &names);
+
+    with_request(&mut host, |req| {
+        let a = Tokens::from_ids(&[2, 9, 4]);
+        let b = Tokens::from_ids(&[7, 13, 8]);
+        let invalid = GenerateOptions {
+            max_tokens: 0,
+            grammar: Some(Grammar::json_schema(r#"{"type":"object"}"#)),
+            ..GenerateOptions::default()
+        };
+
+        // 1. Failed `.reusable()` prefill must publish ZERO entries to `LlmPrefixCache`.
+        let mut s_fail = req.session("m").reusable();
+        let err = block_on(req.generate(&mut s_fail, &a, &AVERAGE, &invalid)).unwrap_err();
+        assert!(err.to_string().contains("not valid complete JSON"), "{err}");
+        assert_eq!(block_on(s_fail.snapshot()).unwrap().layer_count(), 0);
+
+        let mut a_ext = a.clone();
+        a_ext.push(&[11]).unwrap();
+        let mut s_after = req.session("m").reusable();
+        let out_after = say(&AVERAGE, req, &mut s_after, Prompt(a_ext.clone()), 0, DraftPolicy::Off).unwrap();
+        assert_eq!(out_after.usage.cached, 0, "failed prefill published a cache entry");
+
+        // Positive control: succeeding prefill of `a` publishes `consumed == 3`, hit by `a_ext`.
+        let mut s_ok = req.session("m").reusable();
+        say(&AVERAGE, req, &mut s_ok, Prompt(a.clone()), 0, DraftPolicy::Off).unwrap();
+        let mut s_hit = req.session("m").reusable();
+        let out_hit = say(&AVERAGE, req, &mut s_hit, Prompt(a_ext.clone()), 0, DraftPolicy::Off).unwrap();
+        assert_eq!(out_hit.usage.cached, 3);
+
+        // 2. Disjoint (`read == 0`) replacement failure restores target + draft bytes & continuation.
+        let mut s = req.session("m");
+        say(&AVERAGE, req, &mut s, Prompt(a.clone()), 0, DraftPolicy::Force(2)).unwrap();
+        let expected = kept(req, &s);
+        let rep_err = block_on(req.generate(&mut s, &b, &AVERAGE, &invalid)).unwrap_err();
+        assert!(rep_err.to_string().contains("not valid complete JSON"), "{rep_err}");
+        assert_eq!((s.tokens(), s.consumed, s.draft_consumed()), (a.ids(), 3, 3));
+        assert!(kept(req, &s) == expected, "disjoint replacement rollback must restore target + draft bytes");
+
+        let resumed = say(&AVERAGE, req, &mut s, Prompt(a_ext.clone()), 4, DraftPolicy::Force(2)).unwrap();
+        let mut fresh = req.session("m");
+        let isolated = say(&AVERAGE, req, &mut fresh, Prompt(a_ext), 4, DraftPolicy::Force(2)).unwrap();
+        assert_eq!(resumed.usage.cached, 3);
+        assert_eq!(resumed.tokens, isolated.tokens);
+    });
+}
+
+#[test]
+fn speculative_repair_fault_filter_lockstep_and_cancel_boundaries_emit_exact_deltas() {
+    let (store, names) = weights();
+    let prompt = Tokens::from_ids(&[2, 9, 4, 11, 6, 13]);
+    let want = {
+        let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let mut host = host_of(&mut sess, &store, &names);
+        with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            say(&AVERAGE, req, &mut s, Prompt(prompt.clone()), 4, DraftPolicy::Off).unwrap().tokens
+        })
+    };
+    assert_eq!(want.len(), 4);
+    let wrong_2 = (want[2] + 1) % 29 + 2;
+
+    // 1. Speculative repair failure (`recurrent_rollback`) emits zero uncommitted TextDeltas or advances.
+    {
+        let deltas = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deltas_cb = Arc::clone(&deltas);
+        let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let mut host = host_of(&mut sess, &store, &names)
+            .with_text_delta_cb(move |d| {
+                if let Part::Text(t) = &d.part {
+                    deltas_cb.lock().unwrap().push(t.clone());
+                }
+            })
+            .with_speculative_repair_fault("recurrent_rollback");
+        let opts = GenerateOptions {
+            max_tokens: 4,
+            stream: Stream::Parts,
+            draft: DraftPolicy::Force(2),
+            ..GenerateOptions::default()
+        };
+        let (res, len, consumed) = with_request(&mut host, |req| {
+            let mut s = req.session("m").with_diagnostic_draft_rounds(vec![vec![want[1], wrong_2]]);
+            let r = block_on(req.generate(&mut s, &prompt, &AVERAGE, &opts));
+            (r, s.tokens().len(), s.consumed)
+        });
+        assert!(matches!(res, Err(AuthorError::InvalidOp { ref op, .. }) if op.contains("speculative_repair")), "{res:?}");
+        assert_eq!(deltas.lock().unwrap().len(), 1, "zero deltas for uncommitted draft token");
+        assert_eq!((len, consumed), (prompt.len() + 1, prompt.len()));
+    }
+
+    // 2. `LlmLogitFilter` forces lockstep under `Force(2)` + `grammar == None`, and failing
+    //    `commit_token` on token #2 emits zero delta for token #2.
+    {
+        struct Filter {
+            committed: Arc<Mutex<Vec<u32>>>,
+            fail_on_second: bool,
+        }
+        impl LlmLogitFilter for Filter {
+            fn mask_logits(&mut self, _: &mut [f32]) -> AuthorResult<()> {
+                Ok(())
+            }
+            fn commit_token(&mut self, id: u32) -> AuthorResult<()> {
+                let mut g = self.committed.lock().unwrap();
+                if self.fail_on_second && g.len() == 1 {
+                    return Err(AuthorError::InvalidOp { op: "filter::commit".into(), detail: "fail #2".into() });
+                }
+                g.push(id);
+                Ok(())
+            }
+        }
+        let committed = Arc::new(Mutex::new(Vec::new()));
+        let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let mut host = host_of(&mut sess, &store, &names).with_logit_filter(Filter {
+            committed: Arc::clone(&committed),
+            fail_on_second: false,
+        });
+        let lock_out = with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            say(&AVERAGE, req, &mut s, Prompt(prompt.clone()), 4, DraftPolicy::Force(2)).unwrap()
+        });
+        assert_eq!(lock_out.usage.drafted, 0, "host filter must force lockstep");
+        assert_eq!(lock_out.tokens, want);
+        assert_eq!(*committed.lock().unwrap(), want);
+
+        committed.lock().unwrap().clear();
+        let deltas = Arc::new(AtomicUsize::new(0));
+        let deltas_cb = Arc::clone(&deltas);
+        let mut sess2 = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let mut host2 = host_of(&mut sess2, &store, &names)
+            .with_text_delta_cb(move |_| { deltas_cb.fetch_add(1, Ordering::SeqCst); })
+            .with_logit_filter(Filter { committed: Arc::clone(&committed), fail_on_second: true });
+        let opts = GenerateOptions {
+            max_tokens: 4,
+            stream: Stream::Parts,
+            draft: DraftPolicy::Force(2),
+            ..GenerateOptions::default()
+        };
+        let fail_res = with_request(&mut host2, |req| {
+            let mut s = req.session("m");
+            block_on(req.generate(&mut s, &prompt, &AVERAGE, &opts))
+        });
+        assert!(fail_res.is_err());
+        assert_eq!(committed.lock().unwrap().as_slice(), &[want[0]]);
+        assert_eq!(deltas.load(Ordering::SeqCst), 1, "failed commit_token must emit zero delta for token #2");
+    }
+
+    // 3. Cancel during `mask_logits` discards uncommitted token vs cancel inside callback preserves it.
+    {
+        struct CancelInMask(crate::author::CancelToken);
+        impl LlmLogitFilter for CancelInMask {
+            fn mask_logits(&mut self, _: &mut [f32]) -> AuthorResult<()> {
+                self.0.cancel();
+                Ok(())
+            }
+            fn commit_token(&mut self, _: u32) -> AuthorResult<()> {
+                panic!("commit_token must not be called after cancel in mask_logits");
+            }
+        }
+        let deltas = Arc::new(AtomicUsize::new(0));
+        let deltas_cb = Arc::clone(&deltas);
+        let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let host = host_of(&mut sess, &store, &names)
+            .with_text_delta_cb(move |_| { deltas_cb.fetch_add(1, Ordering::SeqCst); });
+        let cancel = host.cancel_token();
+        let mut host = host.with_logit_filter(CancelInMask(cancel));
+        let opts = GenerateOptions { max_tokens: 4, stream: Stream::Parts, ..GenerateOptions::default() };
+        let out = with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            block_on(req.generate(&mut s, &prompt, &AVERAGE, &opts)).unwrap()
+        });
+        assert_eq!((out.stop, out.tokens.len(), deltas.load(Ordering::SeqCst)), (StopReason::Cancelled, 0, 0));
+
+        let mut sess2 = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let host2 = host_of(&mut sess2, &store, &names);
+        let cancel2 = host2.cancel_token();
+        let mut host2 = host2.with_text_delta_cb(move |_| cancel2.cancel());
+        let out2 = with_request(&mut host2, |req| {
+            let mut s = req.session("m");
+            block_on(req.generate(&mut s, &prompt, &AVERAGE, &opts)).unwrap()
+        });
+        assert_eq!((out2.stop, out2.tokens.len()), (StopReason::Cancelled, 1));
+    }
+}
+
+#[test]
+fn multimodal_aba_rebind_weights_and_authority_scope_invalidate_cached_state() {
+    let (store, names) = weights();
+    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0_f32, f32::max)
+    };
+
+    // 1. Same-session multimodal `A -> B -> A` invalidates changed media digest despite identical
+    //    token IDs, positions, and kinds (and `max_tokens = 1` keeps `consumed == prompt.len()`).
+    let artifacts: Arc<Mutex<ArtifactStore>> = Arc::default();
+    let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+    let toks_a = {
+        let mut host = host_of(&mut sess, &store, &names)
+            .with_artifact_store(Arc::clone(&artifacts))
+            .with_capture_prefill_logits(true);
+        let mut toks_a = about_a_picture(&host, 3);
+        let toks_b = about_a_picture(&host, 200);
+        assert_eq!(
+            (toks_a.ids(), toks_a.positions(), toks_a.kinds()),
+            (toks_b.ids(), toks_b.positions(), toks_b.kinds())
+        );
+
+        let run_fresh = |host: &mut SessionRequestHost<'_>, t: &Tokens| -> (Vec<f32>, Vec<u32>) {
+            host.clear_last_prefill_logits();
+            let out = with_request(host, |req| {
+                let mut s = req.session("m");
+                say(&AVERAGE, req, &mut s, Prompt(t.clone()), 1, DraftPolicy::Off).unwrap()
+            });
+            (host.last_prefill_logits().unwrap().to_vec(), out.tokens)
+        };
+        let (fresh_a_logits, fresh_a_toks) = run_fresh(&mut host, &toks_a);
+        let (fresh_b_logits, fresh_b_toks) = run_fresh(&mut host, &toks_b);
+        assert!(max_diff(&fresh_a_logits, &fresh_b_logits) > 1e-4, "distinct images must yield distinct logits");
+
+        let (o1, o2, o3) = with_request(&mut host, |req| {
+            let mut same = req.session("m");
+            let o1 = say(&AVERAGE, req, &mut same, Prompt(toks_a.clone()), 1, DraftPolicy::Off).unwrap();
+            let o2 = say(&AVERAGE, req, &mut same, Prompt(toks_b.clone()), 1, DraftPolicy::Off).unwrap();
+            let o3 = say(&AVERAGE, req, &mut same, Prompt(toks_a.clone()), 1, DraftPolicy::Off).unwrap();
+            (o1, o2, o3)
+        });
+        assert_eq!((&o1.tokens, &o2.tokens, &o3.tokens), (&fresh_a_toks, &fresh_b_toks, &fresh_a_toks));
+        assert!(max_diff(host.last_prefill_logits().unwrap(), &fresh_a_logits) < 1e-5);
+
+        host.clear_last_prefill_logits();
+        with_request(&mut host, |req| {
+            let mut same = req.session("m");
+            say(&AVERAGE, req, &mut same, Prompt(toks_a.clone()), 1, DraftPolicy::Off).unwrap();
+            say(&AVERAGE, req, &mut same, Prompt(toks_b.clone()), 1, DraftPolicy::Off).unwrap();
+        });
+        assert!(max_diff(host.last_prefill_logits().unwrap(), &fresh_b_logits) < 1e-5);
+
+        // 2. `rebind_weights` bumps weights_revision and invalidates `LlmPrefixCache`.
+        toks_a.turn_boundaries = vec![7];
+        let hit_before = with_request(&mut host, |req| {
+            let mut s1 = req.session("m").reusable();
+            assert_eq!(say(&AVERAGE, req, &mut s1, Prompt(toks_a.clone()), 2, DraftPolicy::Off).unwrap().usage.cached, 0);
+            let mut s2 = req.session("m").reusable();
+            say(&AVERAGE, req, &mut s2, Prompt(toks_a.clone()), 2, DraftPolicy::Off).unwrap().usage.cached
+        });
+        assert!(hit_before >= 7);
+        toks_a
+    };
+    let (store2, _) = weights();
+    sess.rebind_weights(Arc::clone(&store2));
+    {
+        let mut host2 = host_of(&mut sess, &store2, &names).with_artifact_store(artifacts);
+        let after_rebind = with_request(&mut host2, |req| {
+            let mut s = req.session("m").reusable();
+            say(&AVERAGE, req, &mut s, Prompt(toks_a), 2, DraftPolicy::Off).unwrap().usage.cached
+        });
+        assert_eq!(after_rebind, 0, "rebind_weights must invalidate LlmPrefixCache");
+    }
+
+    // 3. Authority-scoped `LlmPrefixCache` isolates `proj-a` -> `proj-b` (`cached == 0`) & forgets cleanly.
+    let mut sess_scope = session_with(Engine::cpu(SmArch::Sm120), &store);
+    let mut prompt = Tokens::from_ids(&[2, 9, 4, 11, 6, 13, 8, 15, 10]);
+    prompt.turn_boundaries = vec![7];
+    let run_scoped = |sess: &mut AuthorSession, scope: &str| -> u32 {
+        let mut h = host_of(sess, &store, &names).with_authority_scope(Some(scope.to_owned()));
+        with_request(&mut h, |req| {
+            let mut s = req.session("m").reusable();
+            say(&AVERAGE, req, &mut s, Prompt(prompt.clone()), 2, DraftPolicy::Off).unwrap().usage.cached
+        })
+    };
+    assert_eq!(run_scoped(&mut sess_scope, "proj-a"), 0);
+    assert!(run_scoped(&mut sess_scope, "proj-a") >= 7);
+    assert_eq!(run_scoped(&mut sess_scope, "proj-b"), 0, "proj-b must not reuse proj-a prefix");
+    assert!(sess_scope.forget_llm_prefix_scope("proj-a") >= 1);
+    assert!(run_scoped(&mut sess_scope, "proj-b") >= 7, "forgetting proj-a preserves proj-b");
+    assert_eq!(run_scoped(&mut sess_scope, "proj-a"), 0, "proj-a misses after forget");
+}
+
+#[test]
+fn upfront_unsupported_grammar_midflight_streaming_and_unconstrained_capacity_stop() {
+    let (store, names) = weights();
+    let prompt = Tokens::from_ids(&[2, 9, 4, 11, 6, 13]);
+
+    // 1. Upfront refusal of `Grammar::Regex` / `Grammar::Lark` before prefill (zero recordings).
+    for bad in [Grammar::Regex("[0-9]+".into()), Grammar::Lark("start: /[a-z]+/".into())] {
+        let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let mut host = host_of(&mut sess, &store, &names);
+        let opts = GenerateOptions { max_tokens: 4, grammar: Some(bad), ..GenerateOptions::default() };
+        let (res, consumed) = with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            let r = block_on(req.generate(&mut s, &prompt, &AVERAGE, &opts));
+            (r, s.consumed)
+        });
+        assert!(matches!(res, Err(AuthorError::Unsupported { .. })), "{res:?}");
+        assert_eq!((consumed, host.llm_stats().graph_recordings), (0, 0));
+    }
+
+    // 2. `Generating::next_event()` delivers committed visible first delta before completion.
+    {
+        let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let mut host = host_of(&mut sess, &store, &names);
+        let opts = GenerateOptions {
+            max_tokens: 6,
+            stream: Stream::Parts,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let (first, unfinished, out) = with_request(&mut host, |req| {
+            let cancel = req.cancel_token();
+            let mut s = req.session("m");
+            let mut generating = req.generate(&mut s, &prompt, &AVERAGE, &opts);
+            let first = generating.next_event().expect("first committed visible delta");
+            let unfinished = !generating.is_finished();
+            cancel.cancel();
+            (first, unfinished, block_on(generating).unwrap())
+        });
+        assert!(matches!(&first.part, Part::Text(t) if !t.is_empty()), "{first:?}");
+        assert!(unfinished, "generation must still be in flight when first delta arrives");
+        assert_eq!((out.stop, out.tokens.len()), (StopReason::Cancelled, 1));
+    }
+
+    // 3. Unconstrained `kv_growth_oom` returns `StopReason::Capacity { retryable: true }` preserving partial tokens.
+    {
+        struct SuppressEos;
+        impl LlmLogitFilter for SuppressEos {
+            fn mask_logits(&mut self, logits: &mut [f32]) -> AuthorResult<()> {
+                logits[1] = f32::NEG_INFINITY;
+                Ok(())
+            }
+            fn commit_token(&mut self, _: u32) -> AuthorResult<()> {
+                Ok(())
+            }
+        }
+        let mut sess = session_with(Engine::cpu(SmArch::Sm120), &store);
+        let mut host = host_of(&mut sess, &store, &names)
+            .with_logit_filter(SuppressEos)
+            .with_speculative_repair_fault("kv_growth_oom");
+        let long_prompt = Tokens::from_ids(&words(253));
+        let out = with_request(&mut host, |req| {
+            let mut s = req.session("m");
+            say(&AVERAGE, req, &mut s, Prompt(long_prompt), 16, DraftPolicy::Off).unwrap()
+        });
+        assert!(matches!(out.stop, StopReason::Capacity { retryable: true, .. }), "{:?}", out.stop);
+        assert!(!out.tokens.is_empty() && out.tokens.len() < 16, "got {} tokens", out.tokens.len());
+    }
 }

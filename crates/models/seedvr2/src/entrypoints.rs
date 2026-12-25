@@ -600,63 +600,6 @@ pub fn mount_seedvr2_checkpoints(
     Ok(())
 }
 
-/// Populate deterministic synthetic weights for `dit`, `vae`, and `conditioning` into `store`
-/// for offline CPU tests and live CUDA-vs-CPU parity verification.
-pub fn populate_synthetic_seedvr2_weights(
-    store: &CheckpointWeightStore,
-    cfg: &SeedVr2Config,
-    seed: u64,
-) -> strassen::Result<()> {
-    cfg.validate()?;
-    let fill = |slot: &str, specs: Vec<(String, Vec<usize>, DType)>, salt: u64| -> strassen::Result<()> {
-        for (idx, (key, shape, dt)) in specs.into_iter().enumerate() {
-            let numel: usize = shape.iter().product();
-            let is_norm_w = (key.contains("norm") && key.ends_with(".weight"))
-                || key.ends_with("_scale");
-            let vals: Vec<f32> = (0..numel)
-                .map(|j| {
-                    if is_norm_w {
-                        1.0
-                    } else if key.ends_with("_shift") || key.ends_with("_gate") || key.ends_with(".bias") {
-                        0.0
-                    } else {
-                        let mut z = seed
-                            .wrapping_add(salt)
-                            .wrapping_add((idx as u64).wrapping_mul(0x9e37_79b9))
-                            .wrapping_add(j as u64);
-                        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                        let u = ((z >> 40) as f32) / ((1u32 << 24) as f32);
-                        (u - 0.5) * 0.04
-                    }
-                })
-                .collect();
-            let res = match dt {
-                DType::Bf16 => store.insert_bf16(slot, &key, shape, &vals),
-                DType::Fp16 => store.insert_f16(slot, &key, shape, &vals),
-                DType::F32 => store.insert_f32(slot, &key, shape, &vals),
-                other => {
-                    return Err(strassen::Error::Config(format!(
-                        "unsupported synthetic seedvr2 dtype {other}"
-                    )));
-                }
-            };
-            res.map_err(|e| strassen::Error::Runtime(e.to_string()))?;
-        }
-        Ok(())
-    };
-    fill(DIT_COMPONENT_NAME, cfg.dit.weight_specs(DType::Bf16)?, 0x101)?;
-    fill(VAE_COMPONENT_NAME, cfg.vae.weight_specs(DType::Fp16)?, 0x202)?;
-    fill(
-        CONDITIONING_COMPONENT_NAME,
-        vec![
-            ("positive".into(), vec![cfg.dit.text_tokens, cfg.dit.txt_in_dim], DType::Bf16),
-            ("negative".into(), vec![cfg.dit.text_tokens, cfg.dit.txt_in_dim], DType::Bf16),
-        ],
-        0x303,
-    )?;
-    Ok(())
-}
-
 fn prepare_upscale_video(
     input: &UpscaleInput,
     ctx: &TypedPrepareCtx<'_>,
