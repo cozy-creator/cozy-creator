@@ -216,8 +216,8 @@ fn next_pinned_lru_gen() -> u64 {
 pub trait EvictablePinnedEntry: Send + Sync {
     /// Pinned bytes currently held by this slot (`0` when unpopulated or evicted).
     fn pinned_bytes(&self) -> usize;
-    /// Which allocation that is. Two slots can hold the same one.
-    fn pinned_address(&self) -> Option<usize>;
+    /// What [`Self::evict_pinned`] would free now: nothing while someone else holds the payload too.
+    fn evictable_bytes(&self) -> usize;
     /// Monotonic LRU touch generation (smaller = older = evicted first).
     fn last_used_gen(&self) -> u64;
     /// Owner/set identifier (e.g. model set name) used to prevent self-eviction thrashing and
@@ -264,18 +264,11 @@ pub trait PinnedBackingPayload: Clone + Send + Sync {
         true
     }
 
-    /// The pinned allocation this handle keeps alive.
-    fn address(&self) -> usize;
-
     /// Drop `self` and return exact bytes actually freed (never phantom bytes for shared slabs).
     fn drop_and_measure_freed(self, expected_bytes: usize) -> usize;
 }
 
 impl PinnedBackingPayload for Arc<PinnedHostReservation> {
-    fn address(&self) -> usize {
-        Arc::as_ptr(self) as usize
-    }
-
     fn is_sole_owner(&self) -> bool {
         Arc::strong_count(self) == 1
     }
@@ -353,8 +346,9 @@ impl<T: PinnedBackingPayload> EvictablePinnedEntry for EvictablePinnedSlot<T> {
         }
     }
 
-    fn pinned_address(&self) -> Option<usize> {
-        self.payload.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(T::address)
+    fn evictable_bytes(&self) -> usize {
+        let held = self.payload.read().unwrap_or_else(|e| e.into_inner());
+        if held.as_ref().is_some_and(T::is_sole_owner) { self.byte_len } else { 0 }
     }
 
     fn last_used_gen(&self) -> u64 {
@@ -413,12 +407,10 @@ impl PinnedSlabRegistry {
         live
     }
 
-    /// Total bytes currently pinned across all live registered evictable slots, each allocation once.
+    /// Total bytes currently pinned across all live registered evictable slots.
     pub fn total_pinned_bytes(&self) -> usize {
-        let mut seen = std::collections::BTreeSet::new();
         self.live_entries()
             .into_iter()
-            .filter(|e| e.pinned_address().is_some_and(|at| seen.insert(at)))
             .map(|e| e.pinned_bytes())
             .fold(0usize, usize::saturating_add)
     }
@@ -498,13 +490,11 @@ fn owner_matches_exclude(owner_tag: &str, exclude: &str) -> bool {
 
 impl varena::GivesBack for PinnedSlabRegistry {
     fn could_give(&self) -> usize {
-        self.total_pinned_bytes()
+        self.live_entries().iter().map(|e| e.evictable_bytes()).fold(0, usize::saturating_add)
     }
 
     fn give_back(&self, bytes: usize) {
-        // Of a slab in two slots, the first round frees one and the second the slab.
-        let freed = self.evict_to_fit(bytes, None);
-        self.evict_to_fit(bytes.saturating_sub(freed), None);
+        self.evict_to_fit(bytes, None);
     }
 }
 
@@ -756,8 +746,9 @@ impl<T: PinnedBackingPayload> EvictablePinnedEntry for SharedPinnedSlot<T> {
         }
     }
 
-    fn pinned_address(&self) -> Option<usize> {
-        self.payload.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(T::address)
+    fn evictable_bytes(&self) -> usize {
+        let held = self.payload.read().unwrap_or_else(|e| e.into_inner());
+        if held.as_ref().is_some_and(T::is_sole_owner) { self.key.byte_len } else { 0 }
     }
 
     fn last_used_gen(&self) -> u64 {
@@ -3860,10 +3851,6 @@ pub mod varena_bind {
     }
 
     impl PinnedBackingPayload for CachedPinnedBacking {
-        fn address(&self) -> usize {
-            self.pinned_buf().as_ptr() as usize
-        }
-
         fn is_sole_owner(&self) -> bool {
             match self {
                 Self::Owned(buf) => Arc::strong_count(buf) == 1,
@@ -7858,21 +7845,23 @@ mod tests {
         let budget = GlobalPinnedHostBudget::with_limit(20 * mib);
         let registry = Arc::new(PinnedSlabRegistry::new());
         budget.lend(varena::PinnedFor::WeightCopies, Arc::downgrade(&registry) as Weak<dyn varena::GivesBack>);
-        // 6 MiB in two slots, and 5 MiB in one of its own.
-        let slots = [6, 6, 5].map(|n| Arc::new(EvictablePinnedSlot::<Arc<PinnedHostReservation>>::new(format!("model:{n}"), n * mib)));
-        let twice = Arc::new(budget.try_reserve(6 * mib).unwrap());
-        for (slot, held) in slots.iter().zip([twice.clone(), twice, Arc::new(budget.try_reserve(5 * mib).unwrap())]) {
-            registry.register(Arc::downgrade(slot) as Weak<dyn EvictablePinnedEntry>);
-            slot.set(held);
+        let cache = SharedPinnedHostWeightCache::<Arc<PinnedHostReservation>>::with_registry(Arc::clone(&registry));
+        let key = |n: usize| SharedPinnedRegionKey::new(format!("model{n}"), "dit", "block", n * mib);
+        for n in [6, 5, 4] {
+            cache.insert(key(n), None, format!("model{n}"), Arc::new(budget.try_reserve(n * mib).unwrap()));
         }
-        assert_eq!((budget.used_bytes(), budget.available(varena::PinnedFor::Needed)), (11 * mib, 20 * mib));
+        // A model's region holds the first one as long as it lives.
+        let region = cache.get(&key(6), None).unwrap();
+        assert_eq!((budget.used_bytes(), budget.available(varena::PinnedFor::Needed)), (15 * mib, 14 * mib));
 
         assert!(budget.reserve(varena::PinnedFor::WeightCopies, 10 * mib).is_none(), "a copy pushes no other out");
-        assert!(budget.reserve(varena::PinnedFor::Needed, 21 * mib).is_none(), "nothing leaves for what can't fit");
-        assert_eq!(registry.total_pinned_bytes(), 11 * mib);
+        assert!(budget.reserve(varena::PinnedFor::Needed, 15 * mib).is_none(), "nothing leaves for what can't fit");
+        assert_eq!(registry.total_pinned_bytes(), 15 * mib);
 
-        let experts = budget.reserve(varena::PinnedFor::Needed, 15 * mib).unwrap();
-        assert_eq!((registry.total_pinned_bytes(), budget.used_bytes()), (5 * mib, 20 * mib));
+        let experts = budget.reserve(varena::PinnedFor::Needed, 10 * mib).unwrap();
+        assert_eq!((registry.total_pinned_bytes(), budget.used_bytes()), (10 * mib, 20 * mib), "the oldest one left");
+        drop(region);
+        assert_eq!(budget.available(varena::PinnedFor::Needed), 10 * mib);
         drop(experts);
     }
 

@@ -518,36 +518,15 @@ impl DeviceTensorStore {
         len: usize,
         location: &'static str,
     ) -> Result<varena::PinnedHostReservation, ExecError> {
-        if let Some(res) = self.host_ram_budget.try_reserve(len) {
-            return Ok(res);
-        }
-        if let Some((res, _pin)) = self.host_ram_budget.reserve(varena::PinnedFor::Needed, len) {
-            return Ok(res);
-        }
-        if let Some(reclaim) = self.host_ram_reclaim.as_ref() {
-            loop {
-                let limit = self.host_ram_budget.limit_bytes();
-                if len > limit {
-                    break;
-                }
-                let deficit = self
-                    .host_ram_budget
-                    .used_bytes()
-                    .saturating_add(len)
-                    .saturating_sub(limit);
-                if deficit == 0 {
-                    if let Some(res) = self.host_ram_budget.try_reserve(len) {
-                        return Ok(res);
-                    }
-                    break;
-                }
-                let freed = reclaim(deficit);
-                if let Some(res) = self.host_ram_budget.try_reserve(len) {
-                    return Ok(res);
-                }
-                if freed == 0 {
-                    break;
-                }
+        let budget = &self.host_ram_budget;
+        while len <= budget.limit_bytes() {
+            if let Some(res) = budget.charge(varena::PinnedFor::Needed, len) {
+                return Ok(res);
+            }
+            // Cached results go for what copies of weights can't give, and then both are asked again.
+            let missing = len.saturating_sub(budget.available(varena::PinnedFor::Needed)).max(1);
+            if self.host_ram_reclaim.as_ref().is_none_or(|reclaim| reclaim(missing) == 0) {
+                break;
             }
         }
         Err(ExecError::OutOfMemory {
@@ -2931,6 +2910,29 @@ mod tests {
             dst, original,
             "all already-written runs must be restored identically on mid-write error"
         );
+    }
+
+    #[test]
+    fn a_tensor_finds_room_that_copies_and_cached_results_give_only_together() {
+        use crate::raw_weights::{PinnedSlabRegistry, SharedPinnedHostWeightCache, SharedPinnedRegionKey};
+        let budget = varena::PinnedHostBudget::with_limit(20);
+        let _fixed = budget.try_reserve(11).unwrap();
+        let registry = Arc::new(PinnedSlabRegistry::new());
+        let copies = SharedPinnedHostWeightCache::with_registry(Arc::clone(&registry));
+        let lent: Arc<dyn varena::GivesBack> = registry;
+        budget.lend(varena::PinnedFor::WeightCopies, Arc::downgrade(&lent));
+        let key = SharedPinnedRegionKey::new("model", "dit", "block", 5);
+        copies.insert(key, None, "model".to_owned(), Arc::new(budget.try_reserve(5).unwrap()));
+        let result = std::sync::Mutex::new(Some(budget.try_reserve(4).unwrap()));
+
+        let mut store = DeviceTensorStore::with_host_ram_budget(None, Arc::clone(&budget));
+        store.set_host_ram_reclaim(Arc::new(move |_| result.lock().unwrap().take().map_or(0, |r| r.bytes())));
+        assert!(store.try_reserve_host_ram_tier(10, "more than both have").is_err());
+        assert_eq!(budget.used_bytes(), 16, "the copy stays, for even that wouldn't be enough");
+        let result = std::sync::Mutex::new(Some(budget.try_reserve(4).unwrap()));
+        store.set_host_ram_reclaim(Arc::new(move |_| result.lock().unwrap().take().map_or(0, |r| r.bytes())));
+        assert_eq!(store.try_reserve_host_ram_tier(8, "test").unwrap().bytes(), 8);
+        assert_eq!(budget.used_bytes(), 11);
     }
 
     #[test]

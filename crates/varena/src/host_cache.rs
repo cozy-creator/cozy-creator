@@ -108,7 +108,7 @@ pub enum PinnedFor {
 
 /// Holds page-locked RAM it can do without. Called without any of the budget's locks held.
 pub trait GivesBack: Send + Sync {
-    /// The most it could give back now. What someone is still reading may count, so less can come of it.
+    /// The most it could give back now, without what someone else still holds.
     fn could_give(&self) -> usize;
     /// Frees `bytes` or more if it can, what's of least use first.
     fn give_back(&self, bytes: usize);
@@ -211,6 +211,11 @@ impl PinnedHostBudget {
             holder.give_back(self.missing(bytes));
             self.try_reserve_live_for_alloc(bytes)
         })
+    }
+
+    /// Like [`Self::reserve`], for RAM that counts against the limit without being page-locked itself.
+    pub fn charge(self: &Arc<Self>, kind: PinnedFor, bytes: usize) -> Option<PinnedHostReservation> {
+        self.try_reserve(bytes).or_else(|| Some(self.reserve(kind, bytes)?.0))
     }
 
     #[inline]

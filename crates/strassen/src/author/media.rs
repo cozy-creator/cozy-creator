@@ -2101,7 +2101,7 @@ impl<'r> VideoReader<'r> {
                 detail: "VideoReader was opened without a RequestHost; use frames_window for host access".into(),
             })?;
             let window_bytes = self.spool.window_byte_len(range.clone())?;
-            let _resv = self.host_budget.try_reserve(window_bytes).ok_or_else(|| {
+            let _resv = self.host_budget.charge(varena::PinnedFor::Needed, window_bytes).ok_or_else(|| {
                 AuthorError::ResourceExhausted(format!(
                     "VideoReader::frames({range:?}) requires {window_bytes} B host RAM, exceeding remaining PinnedHostBudget ({} B / {} B)",
                     self.host_budget.remaining_bytes(),
@@ -2334,13 +2334,13 @@ impl<'r> VideoWriter<'r> {
             });
         }
         let frame_bytes = frame.byte_len();
-        let resv = match g.host_budget.try_reserve(frame_bytes) {
+        let resv = match g.host_budget.charge(varena::PinnedFor::Needed, frame_bytes) {
             Some(r) => r,
             None => {
                 if !g.chunk_frames.is_empty() {
                     g.flush_chunk()?;
                 }
-                g.host_budget.try_reserve(frame_bytes).ok_or_else(|| {
+                g.host_budget.charge(varena::PinnedFor::Needed, frame_bytes).ok_or_else(|| {
                     AuthorError::ResourceExhausted(format!(
                         "VideoWriter frame ({frame_bytes} B) exceeds remaining PinnedHostBudget ({} B / {} B)",
                         g.host_budget.remaining_bytes(),
