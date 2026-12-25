@@ -2217,6 +2217,71 @@ async fn a_readable_copy_goes_into_its_encrypted_project_whole() {
     assert!(!next.join(left).exists());
 }
 
+/// Stopped anywhere, and then changed outside, a copy has lost nothing: neither what went in before nor what it is now. `emptied`: stopped
+/// with its last file gone, and a file manager has left one there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_readable_copy_changed_after_a_stop_loses_nothing() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for emptied in [false, true] {
+        let mut last = 0;
+        for after in 0.. {
+            let project = Replacing::set_aside(false);
+            let (aside, database) = (project.aside(), project.aside().join(db::DB));
+            let original = contents(&aside);
+            if !killed(after, || project.take_in()) { break; }
+            let was_whole = kept(&project.root)[0].whole;
+            let left: Vec<PathBuf> = if aside.exists() { contents(&aside).into_iter().filter(|(_, bytes)| bytes.is_some()).map(|(path, _)| aside.join(path)).collect() } else { vec![] };
+            let only_database = left == [database.clone()];
+            last += usize::from(only_database);
+            if emptied {
+                if !only_database { continue; }
+                fs::remove_file(&database).unwrap();
+                fs::write(aside.join("Thumbs.db"), b"a file manager's").unwrap();
+            } else {
+                for file in &left {
+                    if *file == database { rusqlite::Connection::open(file).unwrap().execute_batch("PRAGMA user_version = 7").unwrap(); } else { fs::write(file, b"edited since").unwrap(); }
+                }
+            }
+            let edited = if aside.exists() { contents(&aside) } else { BTreeMap::new() };
+            project.take_in();
+            let held: Vec<_> = fs::read_dir(project.view.join(TAKEN_IN)).unwrap().map(|copy| contents(&copy.unwrap().path())).collect();
+            for (path, bytes) in edited.iter().chain(original.iter().filter(|_| was_whole)).filter(|(_, bytes)| bytes.is_some()) {
+                assert!(held.iter().any(|copy| copy.get(path) == Some(bytes)), "step {after}, emptied {emptied}: {}", path.display());
+            }
+            assert!(!aside.exists() && status(&project.root).kept.len() == held.len(), "step {after}, emptied {emptied}");
+        }
+        assert!(last > 0);
+    }
+}
+
+/// Somebody opens it as a project of its own while it's copied in: it stays as it is, and what was copied so far goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_readable_copy_opened_while_it_goes_in_stays() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let mut opened = 0;
+    for after in 0.. {
+        let project = Replacing::set_aside(false);
+        let aside = project.aside();
+        let original = contents(&aside);
+        let copying = Arc::new(AtomicBool::new(false));
+        let open = {
+            let (api, root, aside, copying) = (project.api.clone(), project.root.clone(), aside.clone(), copying.clone());
+            move || if !kept(&root)[0].whole {
+                api.calcifer.store().project_opened("its own", "copy", &aside, None, None).unwrap();
+                copying.store(true, Ordering::Release);
+            }
+        };
+        BEFORE.set(Some((after, Box::new(open))));
+        project.take_in();
+        BEFORE.set(None);
+        if !copying.load(Ordering::Acquire) { break; }
+        opened += 1;
+        let told = status(&project.root).kept;
+        assert!(contents(&aside) == original && !project.kept().exists() && told.len() == 1 && told[0].contains("is an unencrypted project with files of this one"), "step {after}: {told:?}");
+    }
+    assert!(opened > 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_readable_copy_that_can_t_go_in_stays_and_says_why() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
@@ -2235,11 +2300,18 @@ async fn a_readable_copy_that_can_t_go_in_stays_and_says_why() {
     fs::remove_file(&large).unwrap();
     #[cfg(unix)]
     {
-        let link = aside.join("link");
-        std::os::unix::fs::symlink(aside.join("clip.mp4"), &link).unwrap();
-        stays("link in it isn't an ordinary file");
-        fs::remove_file(&link).unwrap();
+        // To a file that's there, and to one on a drive that isn't: the link says where that is.
+        for target in ["clip.mp4", "no drive/clip.mp4"] {
+            let link = aside.join("a private name");
+            std::os::unix::fs::symlink(aside.join(target), &link).unwrap();
+            stays("there's a link or another special file in it");
+            assert!(!fs::read_to_string(project.root.join(KEPT_COPIES)).unwrap().contains("a private name"));
+            fs::remove_file(&link).unwrap();
+        }
     }
+    let reading = try_read_gate(&aside).unwrap();
+    stays("its files are in use");
+    drop(reading);
     // A copy of the project's folder names it too, but it's the project's.
     #[cfg(unix)]
     {

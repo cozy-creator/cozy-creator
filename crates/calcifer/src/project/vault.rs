@@ -5030,16 +5030,20 @@ const COPIED_PART: &str = "part of a storage change that was going as this folde
 
 /// Marks the copies somebody has opened as projects of their own since: they're in use, unencrypted, and nothing Cozy left there.
 fn mark_own_projects(api: &Api, root: &FsPath) -> Result<(), Error> {
-    let mut copies = kept(root);
-    if copies.is_empty() { return Ok(()); }
-    let projects = api.calcifer.store().known_projects().map_err(|why| error("vault_index", why))?;
-    let (this, mut changed) = (project_id(root), false);
+    let (mut copies, mut changed) = (kept(root), false);
     for copy in &mut copies {
-        let own = copy.readable_at(root).is_some_and(|at| projects.iter().any(|project| project.path == at && this.as_ref() != Some(&project.id)) || this.clone().zip(plain_project_id(&at)).is_some_and(|(this, other)| this != other));
+        let own = is_own(api, root, copy)?;
         changed |= std::mem::replace(&mut copy.own, own) != own;
     }
     if changed { keep(root, &copies)?; }
     Ok(())
+}
+
+fn is_own(api: &Api, root: &FsPath, copy: &KeptCopy) -> Result<bool, Error> {
+    let Some(at) = copy.readable_at(root) else { return Ok(false) };
+    let projects = api.calcifer.store().known_projects().map_err(|why| error("vault_index", why))?;
+    let this = project_id(root);
+    Ok(projects.iter().any(|project| project.path == at && this.as_ref() != Some(&project.id)) || this.zip(plain_project_id(&at)).is_some_and(|(this, other)| this != other))
 }
 
 /// Takes what's readable beside the project into it, now that it's open. All of a copy goes in and onto the disk before any of it goes
@@ -5052,13 +5056,13 @@ fn take_in(api: &Api, root: &FsPath, progress: &mut Progress) -> Result<(), Erro
     while at < copies.len() {
         if let Some(from) = copies[at].to_take_in(root) {
             progress.phase("copying");
-            if let Err(why) = move_in(root, &view, &from, &mut copies, at, progress) {
+            if let Err(why) = move_in(api, root, &view, &from, &mut copies, at, progress) {
                 copies[at].stays = Some(why.message.clone());
                 keep(root, &copies)?;
             }
-        } else if copies[at].whole && copies[at].found(root).is_none() && let Some(into) = copies[at].into.take() {
-            (copies[at].path, copies[at].whole) = (into, false);
-            keep(root, &copies)?;
+        } else if copies[at].whole && (copies[at].own || copies[at].found(root).is_none()) {
+            let left = copies[at].readable_at(root);
+            all_in(root, &mut copies, at, left.as_deref())?;
         }
         at += 1;
     }
@@ -5078,7 +5082,7 @@ fn not_in_yet(root: &FsPath, why: &Error) {
     once(root, "taking in", &why.code, || format!("{}: what is readable beside it isn't in it yet: {}", root.display(), why.message));
 }
 
-fn move_in(root: &FsPath, view: &FsPath, from: &FsPath, copies: &mut Vec<KeptCopy>, at: usize, progress: &mut Progress) -> Result<(), Error> {
+fn move_in(api: &Api, root: &FsPath, view: &FsPath, from: &FsPath, copies: &mut Vec<KeptCopy>, at: usize, progress: &mut Progress) -> Result<(), Error> {
     let mut files = vec![];
     files_to_keep(from, FsPath::new(""), &mut files)?;
     // What shows whose it is goes last.
@@ -5107,7 +5111,8 @@ fn move_in(root: &FsPath, view: &FsPath, from: &FsPath, copies: &mut Vec<KeptCop
         let _ = fs::remove_dir_all(&to);
         let _ = fs::remove_dir(view.join(TAKEN_IN));
     };
-    if !copies[at].whole {
+    let copying = !copies[at].whole;
+    if copying {
         if let Err(why) = copy_in(from, &to, &files, progress).and_then(|()| platform::durable::sync_dir(view).map_err(provider)) {
             // Outside it's all there still.
             take_back();
@@ -5116,37 +5121,48 @@ fn move_in(root: &FsPath, view: &FsPath, from: &FsPath, copies: &mut Vec<KeptCop
         copies[at].whole = true;
         keep(root, copies)?;
     }
-    let mut removed = files.is_empty();
-    for (path, _) in &files {
+    // Held, nobody opens it as a project any more, which waits for this or is known by now. Without it, somebody reads it.
+    let alone = try_transition(from);
+    copies[at].own = is_own(api, root, &copies[at])?;
+    let goes = alone.is_some() && !copies[at].own;
+    let mut removed = goes && files.is_empty();
+    for (path, _) in files.iter().filter(|_| goes) {
         if !same(&from.join(path), &to.join(path))? { continue; }
         step()?;
         fs::remove_file(from.join(path)).map_err(io)?;
         removed = true;
     }
-    if !removed {
-        // Outside it's all there still, and may be another by now.
+    if copying && !removed {
+        // Outside it's all there still, and may be another by now. Of one that was whole before, a part can be in the project alone.
         copies[at].whole = false;
         keep(root, copies)?;
         take_back();
-        return Err(error("vault_copy_changing", "its files are being changed"));
+        if copies[at].own { return Ok(()); }
     }
-    // What was changed since is a copy of its own.
-    let rest = KeptCopy { into: None, whole: false, stays: None, ..copies[at].clone() };
-    remove_emptied(from, FsPath::new(""))?;
+    if alone.is_none() && !copies[at].own || copying && !removed { return Err(error("vault_copy_changing", "its files are in use")); }
+    if goes { remove_emptied(from, FsPath::new(""))?; }
     step()?;
-    copies[at] = KeptCopy { path: into, ..rest.clone() };
-    if exists(from)? { copies.push(rest); }
+    all_in(root, copies, at, Some(from).filter(|_| exists(from).unwrap_or(true)))
+}
+
+/// All of a copy is in the project. What was changed outside since, or is in use there, is a copy of its own: what's `left`.
+fn all_in(root: &FsPath, copies: &mut Vec<KeptCopy>, at: usize, left: Option<&FsPath>) -> Result<(), Error> {
+    let left = left.map(directory_id).transpose()?;
+    let Some(path) = copies[at].into.take() else { return Ok(()) };
+    let rest = KeptCopy { whole: false, stays: None, ..copies[at].clone() };
+    copies[at] = KeptCopy { path, own: false, ..rest.clone() };
+    if let Some(id) = left { copies.push(KeptCopy { id, ..rest }); }
     keep(root, copies)
 }
 
-/// Removes the folder `within` of a copy, with what Cozy makes again and links to nothing. One that has a file in it stays.
+/// Removes the folder `within` of a copy, with what Cozy makes again. One that has anything else in it stays.
 fn remove_emptied(copy: &FsPath, within: &FsPath) -> Result<(), Error> {
     for entry in fs::read_dir(copy.join(within)).map_err(io)? {
         let entry = entry.map_err(io)?;
         let (path, kind) = (within.join(entry.file_name()), entry.file_type().map_err(io)?);
         if made_again(&path) && kind.is_dir() { fs::remove_dir_all(entry.path()).map_err(io)?; }
         else if kind.is_dir() { remove_emptied(copy, &path)?; }
-        else if made_again(&path) || kind.is_symlink() && leads_nowhere(&entry.path()) { fs::remove_file(entry.path()).map_err(io)?; }
+        else if made_again(&path) { fs::remove_file(entry.path()).map_err(io)?; }
     }
     match fs::remove_dir(copy.join(within)) {
         Err(why) if why.kind() != std::io::ErrorKind::DirectoryNotEmpty => Err(io(why)),
@@ -5187,19 +5203,15 @@ fn files_to_keep(copy: &FsPath, within: &FsPath, files: &mut Vec<(PathBuf, u64)>
         if made_again(&path) { continue; }
         if kind.is_dir() { files_to_keep(copy, &path, files)?; }
         else if kind.is_file() { files.push((path, entry.metadata().map_err(io)?.len())); }
-        // A link to nothing holds nothing.
-        else if !kind.is_symlink() || !leads_nowhere(&entry.path()) {
-            return Err(error("vault_file_type", format!("{} in it isn't an ordinary file", path.display())));
-        }
+        // Without its name: the reason is kept beside the project.
+        else { return Err(error("vault_file_type", "there's a link or another special file in it")); }
     }
     Ok(())
 }
 
-fn leads_nowhere(link: &FsPath) -> bool { fs::metadata(link).is_err_and(|why| why.kind() == std::io::ErrorKind::NotFound) }
-
 /// Whether both are files that hold the same.
 fn same(one: &FsPath, other: &FsPath) -> Result<bool, Error> {
-    Ok(fs::symlink_metadata(other).is_ok_and(|meta| meta.is_file()) && hash(one)? == hash(other)?)
+    Ok(exists(other)? && fs::symlink_metadata(other).map_err(io)?.is_file() && hash(one)? == hash(other)?)
 }
 
 /// What a write of the project's database or its log left at `path` as it was cut short (`durable::replace`): the old file is still there.
