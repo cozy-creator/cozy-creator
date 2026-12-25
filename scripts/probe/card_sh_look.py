@@ -20,8 +20,8 @@ def trial(name, prepare, line="cozytry new ~/p --unencrypted --no-open --json"):
 p=$(pgrep -u {name} -x calcifer | head -1); [ -z "$p" ] || for t in /proc/$p/task/*; do echo "$(cat $t/comm) $(cat $t/wchan)"; done | sort | uniq -c"""); say(d.stdout, d.stderr[-300:])
     sh(f"pkill -KILL -u {name}; sleep 1")
 skel = "cp -a /etc/skel/.cozy /home/{}/"
-trial("fresh", "true")
-trial("whole", skel.format("whole"))
-trial("nostate", skel.format("nostate") + "; rm -rf /home/nostate/.cozy/calcifer")
-trial("onlypkg", "mkdir -p /home/onlypkg/.cozy; cp -a /etc/skel/.cozy/packages /home/onlypkg/.cozy/")
+trial("unset", "true", "env -u XDG_RUNTIME_DIR sh -c \"echo runtime=\\$XDG_RUNTIME_DIR; cozytry new ~/p --unencrypted --no-open --json\"")
+trial("isset", "true", "sh -c \"export XDG_RUNTIME_DIR=/run/user/\\$(id -u); cozytry new ~/p --unencrypted --no-open --json\"")
+sh("printf '#!/bin/sh\nexit 1\n' > /usr/local/bin/systemctl; chmod 755 /usr/local/bin/systemctl")
+trial("nosystemd", "true")
 finish()

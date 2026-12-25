@@ -205,6 +205,7 @@ def main():
             build(b); r = project(b, "plain").run(short(), 60, bound=1500); check(f"{b}: the model is there and answers", r["status"] == "completed", r); project(b, "plain").run(long(), 400); say(f"{b}: its first answer took {r['took']:.0f} s, with whatever had to be downloaded")
         if BAD: raise SystemExit("so nothing was measured")
         t = time.time(); parts = A.parts.split(); [speed(b, i) for i, b in enumerate(ROUNDS, 1) if "speed" in parts]; [f(b) for f in (beside, held, cut) if f.__name__ in parts for b in ("rc", "records")]
+    except BaseException as error: BAD.append(f"it ended early: {type(error).__name__} {str(error)[:300]}"); raise
     finally:
         for (kind, n), l in WORDS.items(): say(f"question {n}, {kind}: {len({x for _, x in l})} different answers in {len(l)} turns", [(b, len(x), hex(hash(x) & 0xffff)) for b, x in l])
         say(f"the measuring took {(time.time() - t) / 60:.1f} min"); told(); [p.gone() for p in P.values()]; stop(); left = mine(); say("left running:", left or "nothing", "| on the card:", smi("--query-compute-apps=pid") or "nothing")
