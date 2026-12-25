@@ -1,9 +1,11 @@
 import { useQuery } from "@tanstack/react-query"
 import { useCallback, useEffect, useRef, useState } from "react"
+import { Link } from "react-router-dom"
 import type { Agreed, RunQuote } from "../api/calcifer"
 import { rentalSkusQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
-import { Failure } from "../panels/common"
+import { useTo } from "../app/project"
+import { Failure, useCanRent } from "../panels/common"
 import { agreeable, cardAt, counted, fewest, GpuCount, NewOptions, offered, QuoteNotes } from "../panels/machines/quote"
 import { Icon } from "../ui/Icon"
 import { pressBeganOutside } from "../ui/press"
@@ -70,7 +72,9 @@ export interface Card {
  *  another one, or another count, takes the price away until its own comes. */
 export function NewRental({ quote, onAgree }: { quote: (card: Card) => Promise<RunQuote | null>; onAgree: (card: Card, agreed: Agreed) => void }) {
   const { client } = useConnection()
-  const { data: skus, error: unlisted } = useQuery(rentalSkusQuery(client))
+  const to = useTo()
+  const signedIn = useCanRent()
+  const { data: skus, error: unlisted } = useQuery({ ...rentalSkusQuery(client), enabled: signedIn })
   const [card, setCard] = useState<Card | null>(null)
   const [quoted, setQuoted] = useState<{ card: Card; answer: RunQuote | null } | null>(null)
   const [failed, setFailed] = useState<{ card: Card; error: unknown } | null>(null)
@@ -86,6 +90,20 @@ export function NewRental({ quote, onAgree }: { quote: (card: Card) => Promise<R
       live = false
     }
   }, [quote, card])
+  if (!signedIn) {
+    return (
+      <div className="on-new">
+        <div className="row">
+          <span className="muted">Sign in to rent a GPU.</span>
+          {!client.transport.channel && (
+            <Link className="tb primary canvas-control" to={to("account")}>
+              Sign in
+            </Link>
+          )}
+        </div>
+      </div>
+    )
+  }
   const current = card && quoted?.card === card ? quoted : null
   const answer = current?.answer
   const error = card && failed?.card === card && !current ? failed.error : null
