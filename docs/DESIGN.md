@@ -473,7 +473,7 @@ Every built-in Cozy model is engineered to finish end-to-end under `--gpu-memory
 
 | Crate | Safety & Dependency Contract | Owned Surface |
 |---|---|---|
-| **[`crates/cozytensors`](../crates/cozytensors/)** | `#![forbid(unsafe_code)]`; **zero `faer`, zero `pulp`, zero `rayon`** (verified across both `Cargo.toml` and `Cargo.lock` in `check-strassen-invariants.sh`) | `.cozytensors` CBOR header & chunk reader/writer, closed `ExecLayout` validator, pure-Rust encoded CPU decode (`int8.convrot`, `#4971`), content SHA-256 verification, and node-wide `HostMemoryBudget`. |
+| **[`crates/cozytensors`](../crates/cozytensors/)** | `#![forbid(unsafe_code)]`; **zero `faer`, zero `pulp`, zero `rayon`** (verified across both `Cargo.toml` and `Cargo.lock` in `check-strassen-invariants.sh`) | `.cozytensors` CBOR header, read and written, a read-only store that opens a header by digest or commit (`tensorfs` opens it as a `Checkpoint`, with its chunks and assets), closed `ExecLayout` validator, pure-Rust encoded CPU decode (`int8.convrot`, `#4971`), content SHA-256 verification, and node-wide `HostMemoryBudget`. |
 | **[`crates/tensorfs`](../crates/tensorfs/)** | `#![deny(unsafe_code)]` (audited `mmap` boundaries in `fetch/mod.rs` & `store/mod.rs`) | Single-writer daemon store (`StoreWriter`), content-addressed blob fetch & Hugging Face remote ingest, durable `WorkerLeaseRecord` registry, and zero-copy read-only worker opening. |
 | **[`crates/tensorfs-tools`](../crates/tensorfs-tools/)** | Offline CLI & conversion toolkit | Offline checkpoint import, `conform`, quantization (`int8.convrot`, FP8, NVFP4, W4A8), repacking, GGUF name mapping, and export. |
 

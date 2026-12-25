@@ -708,6 +708,15 @@ mod tests {
             ]),
             floats(&[1.0, 2.0].repeat(8))
         );
+        // The same elements in MXFP4; its scale, 128 in E8M0, is 2.
+        let mxfp4 = Encoding::of("mxfp4", &[("block_size", 32u64.into()), ("transposed", false.into())]);
+        assert_eq!(
+            decoded(&[1, 32], mxfp4, &[
+                ("weight", Dtype::F4, &[1, 32], &[0x21; 16]),
+                ("scale", Dtype::F8_E8M0, &[1, 1], &[128]),
+            ]),
+            floats(&[1.0, 2.0].repeat(16))
+        );
         // One Q8_0 block: its scale, 1, in F16, then 32 signed bytes.
         let block: Vec<u8> = [0x00, 0x3c].into_iter().chain((-16i8..16).map(|v| v as u8)).collect();
         assert_eq!(

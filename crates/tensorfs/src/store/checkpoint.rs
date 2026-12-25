@@ -191,10 +191,6 @@ impl ReadOnlyStore {
     pub fn view(&self, header: &[u8], own: &[Vec<u8>]) -> Result<Checkpoint> {
         Ok(self.wrap_view(OpenedCheckpoint::of(header)?.canonical()?, own))
     }
-
-    pub fn view_unvalidated(&self, header: &[u8], own: &[Vec<u8>]) -> Result<Checkpoint> {
-        Ok(self.wrap_view(OpenedCheckpoint::of(header)?, own))
-    }
 }
 
 impl Store {
@@ -2795,7 +2791,7 @@ mod tests {
         assert_eq!(vck.read("model", "weight").unwrap(), weights);
         assert!(!root.join("holds").exists(), "ReadOnlyStore must never create holds/gc.lock");
 
-        // Non-canonical ComfyUI NVFP4 header refused fail-closed on Checkpoint::folder.
+        // A ComfyUI NVFP4 header outside the closed set is refused, as a view and as a folder.
         let bad_dir = dir.path().join("bad-folder");
         fs::create_dir_all(bad_dir.join(CHUNKS_DIR)).unwrap();
         let bad = Header::new(vec![ObjectRef::of(&vec![0u8; 16384])], None, vec![Component {
@@ -2809,6 +2805,7 @@ mod tests {
                 ],
             } }], ..Default::default()
         }], BTreeMap::new()).unwrap().to_cbor().unwrap();
+        assert!(ro.view(&bad, &[]).unwrap_err().to_string().contains("high_first"));
         fs::write(bad_dir.join("model.cozytensors"), bad).unwrap();
         assert!(Checkpoint::folder(&bad_dir, None).unwrap_err().to_string().contains("high_first"));
     }
