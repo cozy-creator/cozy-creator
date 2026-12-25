@@ -57,6 +57,7 @@ import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, readsOf, warningsOf } from "./graph"
 import { homesFor } from "./homes"
 import { branch, chatField, endOf, ownFunctions, type Turn, turnsOf, wentOn } from "./chat"
+import { chosenOf, promptSaved } from "./chosen"
 import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
 import {
   angleOf,
@@ -987,9 +988,9 @@ export class CanvasStore {
   }
 
   private reauto(rec: NodeRecord): NodeRecord {
-    const { ratio: auto, from: autoFrom } = this.autoOf(rec)
-    if (auto === rec.ui.auto && autoFrom === rec.ui.autoFrom) return rec
-    const now: NodeRecord = { ...rec, ui: { ...rec.ui, auto, autoFrom } }
+    const { ratio: auto, from: autoFrom, open: autoOpen } = this.autoOf(rec)
+    if (auto === rec.ui.auto && autoFrom === rec.ui.autoFrom && autoOpen === rec.ui.autoOpen) return rec
+    const now: NodeRecord = { ...rec, ui: { ...rec.ui, auto, autoFrom, autoOpen } }
     this.commitRecord(now)
     if (reshapes(now)) {
       this.notify(now.localName)
@@ -998,13 +999,16 @@ export class CanvasStore {
     return now
   }
 
-  private autoOf(rec: NodeRecord): { ratio?: number; from?: string } {
+  private autoOf(rec: NodeRecord): { ratio?: number; from?: string; open?: boolean } {
     const asset = rec.asset
     const tools = this.tools.get()
     const fields = asset && makes(rec) ? fieldsOf(asset, tools) : []
     const control = fields.find((held) => held.type === "shape")
     if (!asset || !control) return {}
     if (!control.auto) return { ratio: heldTo(control, ratioOf(control.default) ?? 1) }
+    const read = control.inferable && promptSaved(rec, tools) ? chosenOf(rec)?.[control.field] : undefined
+    const chosen = ratioOf(read?.value)
+    if (chosen) return { ratio: heldTo(control, chosen), from: read?.said ? "your words" : "Qwen-4" }
     const kind = lookupTool(tools, asset.tool, asset.kind)?.makes ?? asset.kind
     const shapeOf = (mention: string, media: string[]) => {
       const read = this.mentionOf(mention, rec.localName)
@@ -1023,7 +1027,7 @@ export class CanvasStore {
           if (ratio) return { ratio: heldTo(control, ratio), from: slot.label.toLowerCase() }
         }
       }
-      return { ratio: heldTo(control, ratioOf(control.default) ?? 16 / 9) }
+      return { ratio: heldTo(control, ratioOf(control.default ?? control.usual) ?? 16 / 9), open: control.inferable }
     }
     // Inherit aspect ratio on explicit slot inputs (e.g. upscale / remove_background) or `<edit:name>`
     // targets only; plain `<name>` references stay neutral 1:1 (Owner decision 2026-12-17).
@@ -1044,7 +1048,7 @@ export class CanvasStore {
       const ratio = shapeOf(mention, [kind])
       if (ratio) return { ratio: heldTo(control, ratio), from: `<${mention}>` }
     }
-    return { ratio: heldTo(control, ratioOf(control.default) ?? 1) }
+    return { ratio: heldTo(control, ratioOf(control.default ?? control.usual) ?? 1), open: control.inferable }
   }
 
   mentionedPictures(name: string, mentions?: string[]): Ghost[] {

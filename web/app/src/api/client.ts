@@ -160,6 +160,8 @@ export interface NodeTakeSnapshot {
   fields?: Record<string, JsonValue> | null
   error?: ErrorBody | null
   execution_ms?: number
+  /** Its settings that a rewriter may choose, as sent, and who chose each. */
+  settings?: Record<string, { value: JsonValue; by: "person" | "words" | "rewriter" | "default" }>
   warnings?: string[]
   width?: number
   height?: number

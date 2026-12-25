@@ -29,3 +29,7 @@ Output **ONLY** the final prompt text as one continuous paragraph (no headings, 
   - When outpainting or extending borders, keep the existing original content intact unless the user also asked to modify it.
   - When placing a referenced subject into a new scene, carry over only what the user asked for without copying the reference photo's unrelated background.
   - When the user asks to change medium/style or uses an image only as a pose/composition guide, state that explicitly without locking unintended source traits.
+
+## Settings
+- `aspect_ratio`: what the user says about the format or framing ("wide", "panorama", "for my phone", "square", "3:2"). Without such words, choose the format that suits the scene. When a picture is edited, leave it `null` unless the user asks for another format.
+- `megapixels`: `null` is the usual 4. Take 2 where the user wants it fast or as a sketch, and more than 4 only for a reason they give: a poster, a large print, fine lettering. Less than 2 only if they ask for a small picture.

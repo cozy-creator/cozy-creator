@@ -24,7 +24,7 @@ use std::path::PathBuf;
 
 use api::canonical_prompt::{CanonicalMedia, CanonicalPrompt};
 use api::param_inference::{
-    InferableParamSpec, sanitize_param_value, strip_markdown_fence,
+    Chosen, InferableParamSpec, answer_schema, sanitize_param_value, strip_markdown_fence,
 };
 use cozy_model_catalog::models::{prompt_enhancer, qwen3_5, qwen4};
 use cozy_plugin_spec::StagedInputs;
@@ -53,8 +53,9 @@ pub struct EnhanceOutput {
     pub checkpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewriter_label: Option<String>,
+    /// The settings it chose, each `{value, said}`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub params: BTreeMap<String, Value>,
+    pub params: BTreeMap<String, Chosen>,
 }
 
 impl WireSchema for EnhanceOutput {
@@ -379,25 +380,21 @@ fn parse_inferable_params(raw: &[Value]) -> Vec<InferableParamSpec> {
         .collect()
 }
 
-/// Append a compact JSON-envelope addendum to the system prompt when user-unset inferable
-/// invocation parameters are present (`xs-291`).
-fn append_inferable_params_addendum(guide: &str, specs: &[InferableParamSpec]) -> String {
-    let mut out = String::from(guide.trim_end());
-    out.push_str(
-        "\n\n## Structured Output & Parameter Inference\n\
-         Because optional invocation parameters are unset, override any plain-text-only output rule above and respond with ONLY a single valid JSON object (no markdown fences, no commentary):\n\
-         {\"prompt\": \"<final enhanced prompt following the guide above>\", \"params\": {<optional key:value overrides>}}\n\n\
-         Rules for `params`:\n\
-         - ONLY include a key from the list below when the user's prompt clearly implies a specific value; omit any parameter not clearly implied (or return `{}` if none apply).\n\
-         - Use exact valid values matching each parameter's type, choices, or bounds.\n\
-         - Never drop any media labels (`<Picture 1>`, `<image1>`, `image 1`) from `prompt`.\n\n\
-         Inferable parameters:\n",
-    );
-    for spec in specs {
-        out.push_str(&spec.format_prompt_line());
-        out.push('\n');
-    }
-    out
+/// `guide` with the settings nobody has set, which the answer holds beside the prompt (`answer_schema`).
+fn with_settings(guide: &str, specs: &[InferableParamSpec]) -> String {
+    let settings: Vec<String> = specs.iter().map(InferableParamSpec::format_prompt_line).collect();
+    format!(
+        "{}\n\n## Settings\n\
+         Instead of plain text, answer with one JSON object: {{\"params\": {{…}}, \"prompt\": \"<the final prompt, written by the guide above>\"}}.\n\
+         `params` names every setting below. Each is `null`, which keeps its default, or {{\"said\": \"…\", \"value\": …}}.\n\
+         - Settle `params` first, from the request's `prompt`, then write the final prompt so that it fits them.\n\
+         - `said` is the user's own words that ask for the value, copied letter for letter in their language. Without such words it is \"\", and the value stays `null` unless the guide lets you choose it by yourself.\n\
+         - What the user asked for goes into the setting, whatever the guide says about sound, length or format of the text.\n\
+         - Keep every media label (`<Picture 1>`, `<image1>`, `image 1`) in the final prompt.\n\n\
+         {}\n",
+        guide.trim_end(),
+        settings.join("\n")
+    )
 }
 
 /// Whether `text` holds the asked-for object or a part of it, however it's quoted.
@@ -406,9 +403,9 @@ fn holds_envelope(text: &str) -> bool {
     text.contains("{\"") || text.contains("{'") || [r#""prompt""#, "'prompt'", r#""params""#, "'params'"].into_iter().any(after)
 }
 
-/// The prompt and the sanitized `params` of a structured reply. Plain text without any such object is the prompt as it
+/// The prompt and the settings of a structured reply. Plain text without any such object is the prompt as it
 /// stands. Anything else gives `""`, a failed rewrite: no JSON in a prompt, and no word fished out of a sentence.
-fn parse_qwen4_structured_reply(raw: &str, specs: &[InferableParamSpec]) -> (String, BTreeMap<String, Value>) {
+fn parse_qwen4_structured_reply(raw: &str, specs: &[InferableParamSpec]) -> (String, BTreeMap<String, Chosen>) {
     let cleaned = api::think::strip_think_blocks(raw);
     let text = strip_markdown_fence(&cleaned);
     let Ok(Value::Object(reply)) = serde_json::from_str::<Value>(text) else {
@@ -419,7 +416,8 @@ fn parse_qwen4_structured_reply(raw: &str, specs: &[InferableParamSpec]) -> (Str
     let params = (reply.get("params").and_then(Value::as_object).into_iter().flatten())
         .filter_map(|(key, value)| {
             let spec = specs.iter().find(|spec| spec.name == *key)?;
-            Some((key.clone(), sanitize_param_value(value, spec)?))
+            let chosen: Chosen = serde_json::from_value(value.clone()).ok()?;
+            Some((key.clone(), Chosen { value: sanitize_param_value(&chosen.value, spec)?, ..chosen }))
         })
         .collect();
     (prompt, params)
@@ -582,7 +580,7 @@ pub mod ops {
                 && let Some(ar_spec) = inferable_specs.iter().find(|s| s.name == "aspect_ratio")
                 && let Some(clean) = sanitize_param_value(&Value::String(ar), ar_spec)
             {
-                params.insert("aspect_ratio".to_owned(), clean);
+                params.insert("aspect_ratio".to_owned(), Chosen { value: clean, said: String::new() });
             }
 
             Ok(EnhanceOutput {
@@ -599,7 +597,7 @@ pub mod ops {
             let system = if inferable_specs.is_empty() {
                 guide
             } else {
-                append_inferable_params_addendum(&guide, &inferable_specs)
+                with_settings(&guide, &inferable_specs)
             };
             let user_json = serde_json::to_string_pretty(&canonical)
                 .unwrap_or_else(|_| canonical.prompt.clone());
@@ -622,7 +620,11 @@ pub mod ops {
             }
             payload.insert("max_edge".into(), json!(ENHANCE_IMAGE_MAX_EDGE));
             payload.insert("thinking".into(), Value::Bool(false));
-            payload.insert("max_tokens".into(), json!(1024));
+            // The prompt in a JSON string, and the settings beside it, take more than the prompt alone.
+            payload.insert("max_tokens".into(), json!(if inferable_specs.is_empty() { 1024 } else { 2048 }));
+            if !inferable_specs.is_empty() {
+                payload.insert("schema".into(), answer_schema(&inferable_specs));
+            }
             payload.insert("temperature".into(), json!(0.35));
             payload.insert("top_p".into(), json!(0.9));
             payload.insert("top_k".into(), json!(40));
@@ -1036,7 +1038,7 @@ mod tests {
             dir.path().to_path_buf(),
             json!({
                 "texts": [
-                    "<think>user wants panoramic</think>\n```json\n{\"prompt\":\"A sweeping wide panoramic golden sunset over jagged snow-capped alpine peaks.\",\"params\":{\"aspect_ratio\":\"16:9\",\"duration_s\":999,\"undeclared\":\"evil\"}}\n```"
+                    "<think>user wants panoramic</think>\n```json\n{\"prompt\":\"A sweeping wide panoramic golden sunset over jagged snow-capped alpine peaks.\",\"params\":{\"aspect_ratio\":{\"said\":\"wide\",\"value\":\"16:9\"},\"duration_s\":{\"said\":\"\",\"value\":999},\"undeclared\":{\"said\":\"\",\"value\":\"evil\"}}}\n```"
                 ],
                 "finish_reason": "stop"
             }),
@@ -1047,15 +1049,12 @@ mod tests {
             "A sweeping wide panoramic golden sunset over jagged snow-capped alpine peaks."
         );
         assert_eq!(out.params.len(), 1);
-        assert_eq!(out.params.get("aspect_ratio"), Some(&json!("16:9")));
-        assert!(!out.params.contains_key("duration_s"));
-        assert!(!out.params.contains_key("undeclared"));
-        assert!(
-            calls[0].payload["payload"]["system"]
-                .as_str()
-                .unwrap()
-                .contains("Structured Output & Parameter Inference")
-        );
+        assert_eq!(out.params["aspect_ratio"], Chosen { value: json!("16:9"), said: "wide".into() });
+        let asked = &calls[0].payload["payload"];
+        assert!(asked["system"].as_str().unwrap().contains("- duration_s (float, range 5..=15, default=5.0)"));
+        let settings = &asked["schema"]["properties"]["params"];
+        assert_eq!(settings["required"], json!(["aspect_ratio", "duration_s"]));
+        assert_eq!(settings["properties"]["duration_s"]["anyOf"][1]["properties"]["value"], json!({"type": "number", "minimum": 5.0, "maximum": 15.0}));
 
         // 2. Falls back cleanly to plain text when Qwen-4 ignores JSON envelope (even with incidental `{x}`).
         let (plain_ok, _) = run_enhance_with_mock(

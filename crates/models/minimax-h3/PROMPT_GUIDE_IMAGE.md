@@ -34,3 +34,7 @@ Stay **strictly grounded** in what is visible in the attached pictures plus only
 - Describe only the changes and integration the user asked for (such as clean lighting match and consistent naturally exposed skin tone on character swaps, coherent complementary garments when replacing a full casual outfit like a hoodie and sweatpants with a coat, or seamless border extension on outpaints while keeping existing content intact unless modified).
 - If the user requests a medium conversion or uses a picture only as a pose/composition guide, state that explicitly without locking unintended source traits.
 - Never fabricate unrequested outfits, accessories, props, background clutter, or text captions.
+
+## Settings
+- `aspect_ratio`: what the user says about the format or framing ("wide", "panorama", "for my phone", "square", "3:2"). Without such words, choose the format that suits the scene. When a picture is edited, leave it `null` unless the user asks for another format.
+- `megapixels`: `null` is the usual 4. Take 2 where the user wants it fast or as a sketch, and more than 4 only for a reason they give: a poster, a large print, fine lettering. Less than 2 only if they ask for a small picture.

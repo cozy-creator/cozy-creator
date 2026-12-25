@@ -4,7 +4,7 @@ import { AsWritten, useRewriterSetting } from "../panels/common"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
 import type { NodeRecord } from "./CanvasStore"
-import { chosenIn, settingWords } from "./chosen"
+import { chosenOf, promptSaved, type Setting, settingsOf, settingWords } from "./chosen"
 import { useCanvasStore } from "./context"
 
 const IDLE_ENHANCE_MS = 1800
@@ -169,7 +169,13 @@ export function EnhancedPromptDrawer({
     void triggerEnhance({ speculative: true, force: false })
   }, [blurTick, enhancerMode, prompt, triggerEnhance])
 
-  const chosen = off ? [] : chosenIn(view, tools)
+  const settings = settingsOf(view, tools)
+  const reads = !off && !waits && Boolean(tool && prompt.trim()) && settings.length > 0
+  const read = Boolean(rewrite && chosenOf(view) && promptSaved(view, tools))
+  const reading = !reads || read ? undefined : note && !busy ? "failed" : "now"
+  useEffect(() => {
+    if (store.get(name)?.ui.reading !== reading) store.patchUi(name, { reading })
+  }, [store, name, reading])
   const badge = off ? "Off" : busy ? "Enhancing…" : rewrite ? entry?.rewriter_label || "Ready" : ""
 
   return (
@@ -187,16 +193,7 @@ export function EnhancedPromptDrawer({
         <span className="enhanced-drawer-title">Enhanced prompt</span>
         {badge && <span className="enhanced-drawer-badge">{badge}</span>}
       </button>
-      {chosen.length > 0 && (
-        <div className="enhanced-drawer-chosen" role="group" aria-label="Settings read from your prompt">
-          <span className="muted">From your words</span>
-          {chosen.map(({ field, value }) => (
-            <button key={field.field} type="button" className="tb canvas-control" title={`Set ${field.label.toLowerCase()} by hand`} onClick={() => void store.setField(name, field.field, value)}>
-              {settingWords(field, value)}
-            </button>
-          ))}
-        </div>
-      )}
+      <ReadSettings settings={settings} reading={reading} set={(field, value) => void store.setField(name, field, value)} />
       {open && (
         <div id={panelId} className="enhanced-drawer-body">
           {rewrite ? (
@@ -220,6 +217,38 @@ export function EnhancedPromptDrawer({
           {note && <p className="enhanced-drawer-note muted">{note}</p>}
         </div>
       )}
+    </div>
+  )
+}
+
+/** What the rewriter read from the prompt, what it chose by itself, and what's set by hand, which one click gives back to it. */
+function ReadSettings({ settings, reading, set }: { settings: Setting[]; reading?: "now" | "failed"; set: (field: string, value: unknown) => void }) {
+  const by = (who: Setting["by"]) => settings.filter((setting) => setting.by === who)
+  const usual = by("default")
+  const groups = ([["From your words", "words"], ["Chosen", "rewriter"], ["By hand", "person"]] as const).map(([label, who]) => ({ label, held: by(who) })).filter(({ held }) => held.length)
+  if (!reading && !groups.length) return null
+  return (
+    <div className="enhanced-drawer-chosen" role="group" aria-label="Settings of this render">
+      {groups.map(({ label, held }) => (
+        <span key={label} className="enhanced-drawer-read">
+          <span className="muted">{label}</span>
+          {held.map(({ field, value, by: who, said }) => (
+            <button
+              key={field.field}
+              type="button"
+              className="tb canvas-control"
+              aria-label={who === "person" ? `${field.label}: back to Auto` : `${field.label}: set by hand`}
+              title={who === "person" ? "Back to Auto" : `${said ? `“${said}”. ` : ""}Click to set it by hand`}
+              onClick={() => set(field.field, who === "person" ? null : value)}
+            >
+              {settingWords(field, value)}
+              {who === "person" && <Icon name="close" />}
+            </button>
+          ))}
+        </span>
+      ))}
+      {reading === "now" && <span className="muted" role="status">Reading your words…</span>}
+      {reading === "failed" && <span className="muted" role="status">Your words couldn’t be read{usual.length ? `, so the usual goes: ${usual.map(({ field, value }) => settingWords(field, value)).join(", ")}` : ""}.</span>}
     </div>
   )
 }

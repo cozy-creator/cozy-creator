@@ -497,6 +497,12 @@ pub struct ToolField {
     /// `| None`: unset is Auto, the tool's choice.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
+    /// A prompt's rewriter may set it while nobody has: unset is Auto, and its own default is in `usual`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inferable: bool,
+    /// What goes out for an inferable field that neither a person nor a rewriter set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usual: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<String>,
     /// `Advanced()`: drawn in a collapsed Advanced section under More.
@@ -1677,6 +1683,9 @@ fn field_of(field: &Field, default: Option<Value>) -> Option<ToolField> {
                 && out.options.as_ref().is_some_and(|opts| !opts.is_empty())))
     {
         out.promoted = true;
+    }
+    if field.is_inferable() {
+        (out.inferable, out.auto, out.usual) = (true, true, out.default.take());
     }
     Some(out)
 }

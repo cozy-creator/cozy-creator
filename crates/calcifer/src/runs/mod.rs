@@ -15,6 +15,7 @@ use axum::{
     response::{IntoResponse as _, Response},
 };
 use api::{
+    param_inference::Chosen,
     calcifer::{Kind as RunKind, MachineEstimate, MachineKind, MachineState, Note, NoteLevel, On, PrefetchRequest, Prefetched, ReleaseArtifactRequest, RunEstimate, RunQuote, RunRequest, StagedInput, SubmitRun, Submitted},
     code::LocalCode,
     error::{Error, Kind},
@@ -1061,29 +1062,14 @@ pub(crate) struct Unwritten {
 }
 
 impl Unwritten {
-    /// What `run` is sent with once its prompt is `words` and its inferred parameters are
-    /// `inferred_params`, along with the typed prompt words and exact applied inferred parameters.
-    pub(crate) fn payload(
-        &self,
-        run: &crate::store::RunRow,
-        words: &str,
-        inferred_params: &std::collections::BTreeMap<String, serde_json::Value>,
-    ) -> Option<(
-        v1::Json,
-        std::collections::BTreeMap<String, String>,
-        std::collections::BTreeMap<String, serde_json::Value>,
-    )> {
+    /// What `run` is sent with once its prompt is `words` and its rewriter chose `chosen`, the words it held, and what of `chosen` it took.
+    pub(crate) fn payload(&self, run: &crate::store::RunRow, words: &str, chosen: &BTreeMap<String, Chosen>) -> Option<(v1::Json, BTreeMap<String, String>, BTreeMap<String, Chosen>)> {
         let typed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(run.spec.payload.as_ref()?.get()).ok()?;
         let mut sent = typed.clone();
         if !crate::enhance::apply_enhanced_prompt_to_payload(&self.field, &mut sent, words) {
             return None;
         }
-        let applied = crate::enhance::apply_inferred_params_to_payload(
-            &mut sent,
-            inferred_params,
-            &self.rewriting.inferable_params,
-            &self.explicit_fields,
-        );
+        let applied = crate::enhance::apply_chosen(&mut sent, chosen, &self.explicit_fields);
         Some((bind::json_object(&sent), crate::enhance::typed_words(&typed, &sent), applied))
     }
 

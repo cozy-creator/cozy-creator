@@ -221,6 +221,7 @@ describe("takeDetailsData enhanced prompt provenance (cl-1629)", () => {
         routed: {
           tool: "_/minimax-h3-image/generate@0.2.0",
           checkpoint: "_/minimax-h3-v2@1.0",
+          settings: [],
           loras: [],
         },
         fields: {
@@ -248,6 +249,7 @@ describe("takeDetailsData enhanced prompt provenance (cl-1629)", () => {
       routed: {
         tool: "_/minimax-h3-image/generate@0.2.0",
         checkpoint: "_/minimax-h3-v2@1.0",
+        settings: [],
         loras: [],
       },
       fields: {
@@ -435,6 +437,7 @@ describe("TakeDetailsView post-generation original + expandable enhanced prompt 
       checkpoint: null,
       extraModels: [],
     },
+    settings: [],
     loras: [{ ref: "acme/film-grain@1", label: "acme / film-grain", strength: 0.7 }],
     originalPrompt: "A fox under Kyoto lanterns",
     enhancedPrompt: {
@@ -446,6 +449,7 @@ describe("TakeDetailsView post-generation original + expandable enhanced prompt 
     routed: {
       tool: "_/qwen-image-2/image",
       checkpoint: null,
+      settings: [],
       loras: [{ model: "acme/film-grain@1", strength: 0.7 }],
     },
   }

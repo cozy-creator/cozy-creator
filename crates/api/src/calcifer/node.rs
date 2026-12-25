@@ -319,7 +319,7 @@ pub fn schema(tools: &[Tool]) -> Value {
             "seed": {"type": "integer", "readOnly": true},
             "tool": {"type": "string", "readOnly": true},
             "routed": {"type": "object", "readOnly": true, "description": "Auto-routing provenance when generated via cozy/auto"},
-            "inferred_params": {"type": "object", "readOnly": true, "description": "Invocation parameters inferred by the prompt enhancer for user-unset fields"},
+            "settings": {"type": "object", "readOnly": true, "description": "Settings a rewriter may choose, as sent: each value, and by whom (person, words, rewriter, default)"},
             "warnings": {"type": "array", "items": {"type": "string"}, "readOnly": true},
             "seams": {"type": "array", "items": {"type": "integer"}, "readOnly": true},
             "latents": {"type": "object", "readOnly": true},
@@ -648,9 +648,14 @@ fn row(name: &str, said: &str) -> String {
 
 /// A field's type in words, its range, choices and default.
 pub fn words(field: &ToolField) -> String {
-    let default = |shown: &str| if field.default.is_some() { format!(", default {shown}") } else { String::new() };
+    let default = |shown: &str| match (&field.usual, &field.default) {
+        (Some(_), _) => format!("; null reads it from the prompt, else {shown}"),
+        (None, _) if field.inferable => "; null reads it from the prompt".to_owned(),
+        (None, Some(_)) => format!(", default {shown}"),
+        (None, None) => String::new(),
+    };
     let value = |value: &Value| value.as_str().map_or_else(|| value.to_string(), str::to_owned);
-    let default_value = field.default.as_ref().map(value).unwrap_or_default();
+    let default_value = field.usual.as_ref().or(field.default.as_ref()).map(value).unwrap_or_default();
     let said = match field.ty {
         FieldType::Words => "text".to_owned(),
         FieldType::Prompt => match &field.takes {

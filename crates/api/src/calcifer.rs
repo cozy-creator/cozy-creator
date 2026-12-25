@@ -709,14 +709,14 @@ pub struct AskedPrompt {
     /// The rewriter they chose for this run, as `RunRequest.rewriter` takes it; `off` for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewriter: Option<String>,
-    /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
+    /// The settings the rewriter chose of those they left unset, by field.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub inferred_params: BTreeMap<String, serde_json::Value>,
+    pub chosen: BTreeMap<String, crate::param_inference::Chosen>,
 }
 
 impl AskedPrompt {
     pub fn is_empty(&self) -> bool {
-        self.typed.is_empty() && self.rewriter.is_none() && self.inferred_params.is_empty()
+        self.typed.is_empty() && self.rewriter.is_none() && self.chosen.is_empty()
     }
 }
 

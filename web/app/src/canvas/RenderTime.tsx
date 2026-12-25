@@ -4,7 +4,7 @@ import { Icon } from "../ui/Icon"
 import { POPOVER_TRANSITION } from "../ui/motion"
 import { useSignal } from "../ui/signal"
 import type { NodeRecord } from "./CanvasStore"
-import { chosenIn, settingWords } from "./chosen"
+import { settingsOf, settingWords } from "./chosen"
 import { useCanvasStore } from "./context"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "./RenderOnNew"
 
@@ -40,18 +40,21 @@ export function RenderTime({ name, view }: { name: string; view: NodeRecord }) {
     return () => clearTimeout(later)
   }, [store, name, asked, machines])
   const tools = useSignal(store.tools)
-  const length = chosenIn(view, tools).find(({ field }) => field.unit === "s")
+  // What a video costs goes by its length, so that stands beside Render whoever chose it.
+  const length = settingsOf(view, tools).find(({ field }) => field.unit === "s")
+  const video = length && `${settingWords(length.field, length.value)} video`
+  const reading = view.ui.reading === "now"
   const estimate = estimates.get(name)
   const runMs = estimate?.run_ms != null && estimate.run_ms >= SHOWN_MS ? estimate.run_ms : undefined
   const faster = Boolean(estimate?.faster)
-  if (runMs === undefined && !faster) return null
+  if (runMs === undefined && !faster && !video && !reading) return null
   const machine = estimate?.machine === "local" ? "this computer" : estimate?.machine
   const where = estimate?.card ? `${machine}'s ${estimate.card}` : machine
   return (
     <span className="render-notes">
-      {runMs !== undefined && (
-        <span className="render-time" role="note" aria-label="Render time" title={`Typical time on ${where}, once it starts`}>
-          {length ? `${settingWords(length.field, length.value)} video · ${about(runMs)}` : about(runMs)}
+      {(runMs !== undefined || video || reading) && (
+        <span className="render-time" role="note" aria-label="Render time" title={runMs !== undefined ? `Typical time on ${where}, once it starts` : undefined}>
+          {reading ? "reading your words…" : [video, runMs !== undefined && about(runMs)].filter(Boolean).join(" · ")}
         </span>
       )}
       {faster && (

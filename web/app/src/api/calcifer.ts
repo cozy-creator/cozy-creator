@@ -3938,7 +3938,11 @@ auto?: boolean,
 /**
  * The rewriter may choose it while nobody has set it: unset is Auto, and its default is only what a render falls back to.
  */
-inferable?: boolean, placeholder?: string | null,
+inferable?: boolean,
+/**
+ * What goes out for an inferable field that neither a person nor a rewriter set.
+ */
+usual?: JsonValue | null, placeholder?: string | null,
 /**
  * `Advanced()`: drawn in a collapsed Advanced section under More.
  */

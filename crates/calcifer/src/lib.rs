@@ -2660,13 +2660,12 @@ impl Calcifer {
         let (payload, level, said) = match outcome {
             Ok(EnhanceOutcome::Enhanced(made)) => {
                 let mut said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
-                let payload = unwritten.payload(run, &made.prompt, &made.params).map(|(payload, typed, applied)| {
+                let payload = unwritten.payload(run, &made.prompt, &made.chosen).map(|(payload, typed, applied)| {
                     if !applied.is_empty() {
-                        let summary: Vec<String> = applied.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                        said = format!("{said} Inferred params: {}.", summary.join(", "));
+                        said = format!("{said} {}", ::api::param_inference::chosen_words(&applied));
                     }
                     asked.typed = typed;
-                    asked.inferred_params = applied;
+                    asked.chosen = applied;
                     payload
                 });
                 (payload, "info", said)

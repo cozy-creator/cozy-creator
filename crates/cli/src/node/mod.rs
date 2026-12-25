@@ -646,7 +646,7 @@ fn offline_tool_catalog(kind: Option<&str>) -> ToolCatalog {
                     field: f.field.clone(),
                     ty: f.ty,
                     required: f.required,
-                    default: f.default.clone(),
+                    default: f.default.clone().or_else(|| f.usual.clone()),
                     accept: f.accept.clone(),
                 })
                 .collect();

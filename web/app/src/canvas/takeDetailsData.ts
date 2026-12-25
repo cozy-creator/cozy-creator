@@ -11,7 +11,7 @@
  * - client-specified seed (ONLY from `fields.seed`, never auto-generated `take.seed`)
  * Returns `null` for imported takes or takes with no generation metadata.
  */
-import type { Asset, AutoRouteProvenance, Tool, ToolModel } from "../api/calcifer"
+import type { Asset, AutoRouteProvenance, Tool, ToolField, ToolModel } from "../api/calcifer"
 import type { NodeTakeSnapshot } from "../api/client"
 import {
   isAutoTool,
@@ -23,6 +23,7 @@ import {
   slotLeaf,
   stripRelease,
 } from "./autoRoute"
+import { settingWords } from "./chosen"
 
 export interface TakeLoraDetail {
   ref: string
@@ -43,7 +44,15 @@ export interface TakeEnhancedPromptDetail {
   rewriterLabel: string | null
 }
 
+export interface TakeSettingDetail {
+  field: string
+  words: string
+  /** Who chose it, where it wasn't the person by hand. */
+  by: string | null
+}
+
 export interface TakeDetailsData {
+  settings: TakeSettingDetail[]
   model: TakeModelDetail | null
   loras: TakeLoraDetail[]
   originalPrompt: string | null
@@ -51,6 +60,15 @@ export interface TakeDetailsData {
   negativePrompt: string | null
   seed: string | null
   routed: AutoRouteProvenance | null
+}
+
+const CHOSEN_BY = { person: null, words: "from the prompt", rewriter: "chosen by Qwen-4", default: "usual" } as const
+
+function extractSettings(take: NodeTakeSnapshot, toolObj: Tool | undefined): TakeSettingDetail[] {
+  return Object.entries(take.settings ?? {}).map(([name, { value, by }]) => {
+    const field = toolObj?.fields.find((held) => held.field === name) ?? { field: name, type: "words", label: name.replaceAll("_", " ") }
+    return { field: name, words: settingWords(field as ToolField, value), by: CHOSEN_BY[by] }
+  })
 }
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
@@ -507,6 +525,7 @@ export function extractTakeDetails(
   }
 
   return {
+    settings: extractSettings(take, toolObj),
     model,
     loras,
     originalPrompt,

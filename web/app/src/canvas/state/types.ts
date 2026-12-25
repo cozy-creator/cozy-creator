@@ -218,6 +218,10 @@ export interface NodeUiState {
   readonly shape?: string
   readonly auto?: number
   readonly autoFrom?: string
+  /** `auto` is only how the box is drawn: the rewriter may still choose another ratio. */
+  readonly autoOpen?: boolean
+  /** The rewriter is reading the prompt for this box's settings, or couldn't. */
+  readonly reading?: "now" | "failed"
   readonly warned?: boolean
   readonly hot?: boolean
   readonly refused?: string

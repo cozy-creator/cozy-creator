@@ -416,7 +416,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                 fields: version.fields.clone().or_else(|| recovered.get(&version.inputs).cloned()),
                 execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
                 routed: version.routed.clone(),
-                inferred_params: version.inferred_params.clone(),
+                settings: version.settings.clone(),
                 failure: version.failure.clone(),
             })
             .collect();

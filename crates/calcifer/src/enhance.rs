@@ -24,8 +24,7 @@ use ::api::{
     error::{Error, Kind},
     interface::{Callable, Interface, Type},
     param_inference::{
-        InferableParamSpec, collect_explicit_fields, collect_inferable_params,
-        sanitize_param_value,
+        Chosen, InferableParamSpec, collect_explicit_fields, collect_inferable_params,
     },
 };
 use futures_util::{
@@ -54,8 +53,8 @@ pub(crate) struct EnhancedResult {
     pub checkpoint: String,
     pub reused: bool,
     pub timing_ms: u64,
-    /// Sanitized invocation parameters inferred for user-unset inferable fields (`xs-291`).
-    pub params: BTreeMap<String, Value>,
+    /// The settings it chose of those nobody had set.
+    pub chosen: BTreeMap<String, Chosen>,
 }
 
 impl EnhancedResult {
@@ -71,7 +70,7 @@ impl EnhancedResult {
             checkpoint: (!self.checkpoint.is_empty()).then(|| self.checkpoint.clone()),
             reused: Some(self.reused),
             timing_ms: Some(self.timing_ms),
-            inferred_params: self.params.clone(),
+            chosen: self.chosen.clone(),
         }
     }
 }
@@ -84,7 +83,8 @@ pub(crate) struct EnhancerPackageReply {
     pub rewriter: Option<String>,
     pub rewriter_label: Option<String>,
     pub checkpoint: String,
-    pub params: BTreeMap<String, Value>,
+    /// The settings it chose, before `InferableParamSpec::settle`.
+    pub params: BTreeMap<String, Chosen>,
 }
 
 impl EnhancerPackageReply {
@@ -129,9 +129,9 @@ impl EnhancerPackageReply {
             .to_owned();
         let mut params = BTreeMap::new();
         if let Some(Value::Object(raw_params)) = obj.get("params") {
-            for (k, v) in raw_params {
-                if !k.trim().is_empty() && !v.is_null() {
-                    params.insert(k.clone(), v.clone());
+            for (name, held) in raw_params {
+                if let Ok(chosen) = serde_json::from_value(held.clone()) {
+                    params.insert(name.clone(), chosen);
                 }
             }
         }
@@ -303,6 +303,7 @@ impl EnhancerService {
             mode,
             fallback_label,
             Vec::new(),
+            String::new(),
             force,
             hard_fail,
             run_enhancer,
@@ -310,15 +311,16 @@ impl EnhancerService {
         .await
     }
 
-    /// Memoized + in-flight coalesced execution core with strict validation of returned `params`
-    /// against `allowed_params` (`xs-291`).
+    /// Memoized + in-flight coalesced execution core. Of the settings in `unset`, it keeps those that may be chosen for a prompt a
+    /// person wrote as `written`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn enhance_with_params<F, Fut>(
         &self,
         cache_key: String,
         mode: &EnhancerMode,
         fallback_label: String,
-        allowed_params: Vec<InferableParamSpec>,
+        unset: Vec<InferableParamSpec>,
+        written: String,
         force: bool,
         hard_fail: bool,
         run_enhancer: F,
@@ -355,7 +357,8 @@ impl EnhancerService {
                         cache_key.clone(),
                         mode.clone(),
                         fallback_label,
-                        allowed_params,
+                        unset,
+                        written,
                         run_enhancer(),
                     );
                     in_flight.insert(cache_key, rewrite.downgrade().expect("not polled yet"));
@@ -378,7 +381,8 @@ impl EnhancerService {
         key: String,
         mode: EnhancerMode,
         fallback_label: String,
-        allowed_params: Vec<InferableParamSpec>,
+        unset: Vec<InferableParamSpec>,
+        written: String,
         run_enhancer: impl Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     ) -> Shared<Rewrite> {
         let place = InFlight(self.clone(), key);
@@ -418,14 +422,12 @@ impl EnhancerService {
                     .unwrap_or(fallback_label),
                 _ => reply.rewriter_label.unwrap_or(fallback_label),
             };
-            let mut validated_params = BTreeMap::new();
-            for (k, v) in reply.params {
-                if let Some(spec) = allowed_params.iter().find(|s| s.name == k)
-                    && let Some(clean) = sanitize_param_value(&v, spec)
-                {
-                    validated_params.insert(k, clean);
-                }
-            }
+            let chosen = (reply.params.iter())
+                .filter_map(|(name, chosen)| {
+                    let spec = unset.iter().find(|spec| spec.name == *name)?;
+                    Some((name.clone(), spec.settle(&chosen.value, &chosen.said, &written)?))
+                })
+                .collect();
             let done = EnhancedResult {
                 prompt,
                 rewriter,
@@ -433,7 +435,7 @@ impl EnhancerService {
                 checkpoint: reply.checkpoint,
                 reused: false,
                 timing_ms,
-                params: validated_params,
+                chosen,
             };
             service.cache.lock().expect("enhancer cache lock").insert(key.clone(), done.clone());
             Ok(done)
@@ -468,7 +470,8 @@ impl EnhancerService {
     ) -> Result<EnhanceOutcome, Error> {
         let Rewriting { target, input, cache_key, mode, label, inferable_params } = rewriting;
         let api = api.clone();
-        self.enhance_with_params(cache_key, &mode, label, inferable_params, force, hard_fail, || async move {
+        let written = input.get("prompt").and_then(Value::as_str).unwrap_or_default().to_owned();
+        self.enhance_with_params(cache_key, &mode, label, inferable_params, written, force, hard_fail, || async move {
             EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, place, &target, input).await?)
         })
         .await
@@ -1156,33 +1159,12 @@ pub(crate) fn apply_enhanced_prompt_to_payload(
     }
 }
 
-/// Applies validated inferred parameters returned by `_/prompt-enhancer/enhance` onto a direct
-/// `cozy run` payload, strictly honoring `explicit_fields` precedence and `allowed_specs`
-/// allowlisting (`xs-291`). Returns the exact map of applied parameters for provenance recording.
-pub(crate) fn apply_inferred_params_to_payload(
-    payload: &mut Map<String, Value>,
-    inferred: &BTreeMap<String, Value>,
-    allowed_specs: &[InferableParamSpec],
-    explicit_fields: &BTreeSet<String>,
-) -> BTreeMap<String, Value> {
-    let has_edit_frame = explicit_fields.contains("edit_frame")
-        || payload.get("edit_frame").is_some_and(|v| !v.is_null());
-    let mut applied = BTreeMap::new();
-    for (key, raw_val) in inferred {
-        if explicit_fields.contains(key) || (key == "aspect_ratio" && has_edit_frame) {
-            continue;
-        }
-        let Some(spec) = allowed_specs.iter().find(|s| s.name == *key) else {
-            continue;
-        };
-        let Some(clean) = sanitize_param_value(raw_val, spec) else {
-            continue;
-        };
-        if !payload.get(key).is_some_and(|v| !v.is_null()) {
-            payload.insert(key.clone(), clean.clone());
-            applied.insert(key.clone(), clean);
-        }
-    }
+/// Sets on `payload` what a rewriter chose, except what a person has set in `explicit`, and says which it set.
+pub(crate) fn apply_chosen(payload: &mut Map<String, Value>, chosen: &BTreeMap<String, Chosen>, explicit: &BTreeSet<String>) -> BTreeMap<String, Chosen> {
+    let framed = payload.get("edit_frame").is_some_and(|frame| !frame.is_null());
+    let free = |name: &String| !explicit.contains(name) && !(framed && name == "aspect_ratio");
+    let applied: BTreeMap<_, _> = chosen.iter().filter(|(name, _)| free(name)).map(|(name, chosen)| (name.clone(), chosen.clone())).collect();
+    payload.extend(applied.iter().map(|(name, chosen)| (name.clone(), chosen.value.clone())));
     applied
 }
 
@@ -1846,113 +1828,60 @@ mod tests {
         assert!(compile_bound_prompt(qwen2_call, &multi_payload).is_some());
     }
 
+    /// What a person left unset is asked of the rewriter, and only what may be chosen for their words comes back, for every way to render:
+    /// the page, `cozy render`, `cozy run` and an agent all go through here.
     #[tokio::test]
-    async fn inferable_params_cache_key_validation_and_user_locked_precedence() {
-        let qwen2 = ::api::builtins::find("qwen-image-2").expect("qwen-image-2");
-        let mut qwen2_iface = qwen2.interface();
-        for field in qwen2_iface.callables.iter_mut().flat_map(|c| &mut c.request.fields).filter(|f| f.name == "aspect_ratio") {
-            field.extra.insert("inferable".into(), json!(true));
-        }
-        let qwen2_call = qwen2_iface
-            .callables
-            .iter()
-            .find(|c| c.name == "image")
-            .unwrap();
-        let canonical = CanonicalPrompt {
-            prompt: "a wide panoramic sunset".into(),
-            media: Vec::new(),
-            edit_mode: None,
-            negative_prompt: None,
-            aspect_ratio: None,
-        };
-
-        // 1. Unset aspect_ratio sends `inferable_params: [aspect_ratio]`; locked aspect_ratio omits it
-        //    and produces a distinct cache key.
-        let unset_inputs = Map::from_iter([("prompt".into(), json!("a wide panoramic sunset"))]);
-        let rw_unset = PromptFor {
-            package: qwen2.package,
-            entrypoint: "image",
-            model_target: "qwen-image-2/image",
-            callable: qwen2_call,
-            interface: Some(&qwen2_iface),
-            made: &Map::new(),
-            canonical: &canonical,
-            explicit_inputs: &unset_inputs,
-            explicit_fields: None,
-            mode: EnhancerMode::Qwen4,
-        }
-        .rewriting()
-        .expect("rewriting built");
-        assert_eq!(
-            rw_unset.inferable_params.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["aspect_ratio"]
-        );
-        assert!(rw_unset.input.contains_key("inferable_params"));
-
-        let locked_inputs = Map::from_iter([
-            ("prompt".into(), json!("a wide panoramic sunset")),
-            ("aspect_ratio".into(), json!("1:1")),
-        ]);
-        let rw_locked = PromptFor {
-            package: qwen2.package,
-            entrypoint: "image",
-            model_target: "qwen-image-2/image",
-            callable: qwen2_call,
-            interface: Some(&qwen2_iface),
-            made: &Map::new(),
-            canonical: &canonical,
-            explicit_inputs: &locked_inputs,
-            explicit_fields: None,
-            mode: EnhancerMode::Qwen4,
-        }
-        .rewriting()
-        .expect("rewriting built");
-        assert!(rw_locked.inferable_params.is_empty());
-        assert!(!rw_locked.input.contains_key("inferable_params"));
-        assert_ne!(rw_unset.cache_key, rw_locked.cache_key);
-
-        // 2. Host defense-in-depth drops undeclared or invalid keys from `reply.params`.
-        let svc = EnhancerService::default();
-        let outcome = svc
-            .enhance_with_params(
-                rw_unset.cache_key.clone(),
-                &EnhancerMode::Qwen4,
-                "Qwen-4".into(),
-                rw_unset.inferable_params.clone(),
-                false,
-                false,
-                || async {
-                    Ok(EnhancerPackageReply {
-                        prompt: "A sweeping wide panoramic sunset over ridges.".into(),
-                        rewriter: Some("qwen4".into()),
-                        rewriter_label: Some("Qwen-4".into()),
-                        checkpoint: "ckpt".into(),
-                        params: BTreeMap::from([
-                            ("aspect_ratio".into(), json!("16:9")),
-                            ("turbo".into(), json!(false)),
-                            ("seed".into(), json!(123)),
-                        ]),
-                    })
-                },
-            )
-            .await
-            .unwrap();
-        match outcome {
-            EnhanceOutcome::Enhanced(res) => {
-                assert_eq!(res.params, BTreeMap::from([("aspect_ratio".into(), json!("16:9"))]));
+    async fn a_rewriter_sets_only_what_the_words_allow() {
+        let h3 = ::api::builtins::find("minimax-h3").unwrap();
+        let interface = h3.interface();
+        let callable = interface.callables.iter().find(|callable| callable.name == "generate").unwrap();
+        let written = "A silent 15 second shot of a lighthouse";
+        let canonical = CanonicalPrompt { prompt: written.into(), media: vec![], edit_mode: None, negative_prompt: None, aspect_ratio: None };
+        let rewriting = |inputs: Value| {
+            let (inputs, made) = (inputs.as_object().unwrap().clone(), Map::new());
+            PromptFor {
+                package: h3.package,
+                entrypoint: "generate",
+                model_target: "minimax-h3/generate",
+                callable,
+                interface: Some(&interface),
+                made: &made,
+                canonical: &canonical,
+                explicit_inputs: &inputs,
+                explicit_fields: None,
+                mode: EnhancerMode::Qwen4,
             }
-            other => panic!("expected Enhanced, got {other:?}"),
-        }
+            .rewriting()
+            .unwrap()
+        };
+        let names = |rewriting: &Rewriting| rewriting.inferable_params.iter().map(|spec| spec.name.clone()).collect::<Vec<_>>();
+        let unset = rewriting(json!({"prompt": written}));
+        assert_eq!(names(&unset), ["duration_s", "aspect_ratio", "hear_source_audio", "generate_audio"]);
+        let set = rewriting(json!({"prompt": written, "duration_s": 5.0, "aspect_ratio": "1:1", "hear_source_audio": false, "generate_audio": true}));
+        assert!(names(&set).is_empty() && !set.input.contains_key("inferable_params"));
+        assert_ne!(unset.cache_key, set.cache_key);
 
-        // 3. `apply_inferred_params_to_payload` sets what's unset and never what's explicit.
-        let inferred = BTreeMap::from([("aspect_ratio".into(), json!("16:9"))]);
-        let allowed = &rw_unset.inferable_params;
-        let mut payload = Map::from_iter([("aspect_ratio".into(), json!("1:1"))]);
-        let explicit = BTreeSet::from(["aspect_ratio".to_owned()]);
-        assert!(apply_inferred_params_to_payload(&mut payload, &inferred, allowed, &explicit).is_empty());
-        assert_eq!(payload["aspect_ratio"], json!("1:1"));
+        let chosen = async |params: Value| {
+            let reply = EnhancerPackageReply::from_result_value(&json!({"prompt": "[Shot 1] A lighthouse.", "params": params})).unwrap();
+            let asked = unset.inferable_params.clone();
+            let outcome = EnhancerService::default().enhance_with_params(String::new(), &EnhancerMode::Qwen4, "Qwen-4".into(), asked, written.into(), false, false, || async { Ok(reply) }).await;
+            let Ok(EnhanceOutcome::Enhanced(rewrite)) = outcome else { panic!("{outcome:?}") };
+            serde_json::to_value(rewrite.chosen).unwrap()
+        };
+        assert_eq!(
+            chosen(json!({"duration_s": {"said": "15 second", "value": 15}, "generate_audio": {"said": "silent", "value": false}, "aspect_ratio": null})).await,
+            json!({"duration_s": {"said": "15 second", "value": 15}, "generate_audio": {"said": "silent", "value": false}})
+        );
+        // A longer video that nobody asked for, a setting it wasn't asked about, and a sound that nobody turned off.
+        assert_eq!(chosen(json!({"duration_s": {"said": "a long shot", "value": 15}, "turbo": {"said": "", "value": false}, "generate_audio": {"said": "", "value": false}})).await, json!({}));
+
+        // On a direct run, what its person set stays, though the rewrite came for something else.
+        let read = BTreeMap::from([("duration_s".to_owned(), Chosen { value: json!(15), said: "15 second".into() })]);
+        let mut payload = json!({"duration_s": 8.0}).as_object().unwrap().clone();
+        assert!(apply_chosen(&mut payload, &read, &BTreeSet::from(["duration_s".to_owned()])).is_empty());
+        assert_eq!(payload["duration_s"], json!(8.0));
         payload.clear();
-        assert_eq!(apply_inferred_params_to_payload(&mut payload, &inferred, allowed, &BTreeSet::new()), inferred);
-        assert_eq!(payload["aspect_ratio"], json!("16:9"));
+        assert_eq!(apply_chosen(&mut payload, &read, &BTreeSet::new()), read);
+        assert_eq!(payload["duration_s"], json!(15));
     }
 }

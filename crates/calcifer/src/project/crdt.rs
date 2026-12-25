@@ -1960,7 +1960,7 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "text": asset.text_of(version.number),
         "fields": version.fields,
         "routed": version.routed,
-        "inferred_params": version.inferred_params,
+        "settings": version.settings,
         "failure": version.failure,
     })
 }
@@ -2105,8 +2105,8 @@ fn version_doc_value(
     map.insert("text".into(), encoded(&full_text));
     map.insert("fields".into(), encoded(&version.fields));
     map.insert("routed".into(), encoded(&version.routed));
-    if !version.inferred_params.is_empty() {
-        map.insert("inferred_params".into(), encoded(&version.inferred_params));
+    if !version.settings.is_empty() {
+        map.insert("settings".into(), encoded(&version.settings));
     }
     map.insert("failure".into(), encoded(&version.failure));
     map.insert("discarded".into(), Value::Bool(discarded));
@@ -2639,7 +2639,7 @@ fn decode_version_doc(raw: &Value, id: &str, local_run: Option<u64>) -> Result<V
         text: raw.get("text").and_then(Value::as_str).map(str::to_owned),
         fields: raw.get("fields").filter(|v| !v.is_null()).map(decode).transpose()?,
         routed: raw.get("routed").filter(|v| !v.is_null()).map(decode).transpose()?,
-        inferred_params: raw.get("inferred_params").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
+        settings: raw.get("settings").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
         failure: raw.get("failure").filter(|v| !v.is_null()).map(decode).transpose()?,
     })
 }

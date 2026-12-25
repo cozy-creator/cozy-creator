@@ -7128,13 +7128,13 @@ impl Walk {
                                     && !ep.is_empty()
                                     && ep.basis.as_deref() == standing.basis.as_deref()
                                     && ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
+                                    && ::api::param_inference::still_fits(&callable, ep.chosen.keys(), &explicit_fields)
                             })
                     } else {
                         doc.enhanced_in_force(i, stand)
                             .filter(|ep| {
                                 ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
+                                    && ::api::param_inference::still_fits(&callable, ep.chosen.keys(), &explicit_fields)
                             })
                     };
                     if let Some(ep) = cached_ep {
@@ -7213,14 +7213,15 @@ impl Walk {
             let (pickup, answered) = if chat.is_some() { (None, pickup) } else { (pickup, None) };
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
-            let inferred_params = std::mem::take(&mut bound.inferred_params);
+            let chosen = std::mem::take(&mut bound.chosen);
+            let settings = ::api::param_inference::settings_sent(&callable, &bound.payload, &explicit_fields, &chosen);
             let prompt = AskedPrompt {
                 typed: (active_enhanced.as_ref())
                     .and_then(|_| binder::bind(&binder::Call { enhanced: None, ..call }).ok())
                     .map(|typed| crate::enhance::typed_words(&typed.payload, &bound.payload))
                     .unwrap_or_default(),
                 rewriter: chosen_rewriter,
-                inferred_params: inferred_params.clone(),
+                chosen,
             };
             // Keep the selected plate alive through upload. The project source itself never
             // enters the list of staged media for this request.
@@ -7392,7 +7393,7 @@ impl Walk {
                 // Asked of an older build, which numbered a take as it was sent (cl-1573).
                 self.folder().update_lock(|lock| number = lock.number(&name, &asset.kind))?;
             }
-            let mut version = Version { id: key.clone(), number, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, ..Default::default() };
+            let mut version = Version { id: key.clone(), number, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, settings, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
                 version.seed = Some(seed);
             } else if seeded {
