@@ -14,7 +14,7 @@ import { ContinueFrom, Segments } from "../Segments"
 import { ratioOf, shownOf, valuesOf } from "../shown"
 import { isRenderAsked, type NodeRecord } from "../state"
 import { TakeDetails } from "../TakeDetails"
-import { chipWords, noHash, piecesOf, rowsIn, took } from "../text"
+import { chipWords, piecesOf, rowsIn, took } from "../text"
 import { ToolLine } from "../ToolLine"
 
 /** The take shown, as words mention it: `<Kyogre_3.2>`, its one name. A click copies it; dragged onto a box or into a prompt it's a mention,
@@ -230,7 +230,7 @@ export function FocusControlsRow({
   )
 }
 
-/** Focus bottom footer (`.here-under`): slow-run notice, parameter controls, take chip, warnings, and render status.
+/** Focus bottom footer (`.here-under`): slow-run notice, parameter controls, take chip, and render status.
  *  Renders a fragment so `.here-under` stays a direct grid child of `.card.focus-card`. */
 export function FocusFooter({ name, view, vm }: { name: string; view: NodeRecord; vm: CardViewModel }) {
   return (
@@ -256,13 +256,6 @@ export function FocusFooter({ name, view, vm }: { name: string; view: NodeRecord
                 {/* With no tool, a picture or a video asks nothing and has nothing to render (Paul, 11-12). */}
                 {vm.showAssetEdit && <AssetEdit name={name} view={view} editing={vm.editing} />}
                 {vm.showTakeName && <TakeName view={view} />}
-                {vm.showWarnings ? (
-                  <div className="warned-lines">
-                    {view.ui.warnings!.map((warning) => (
-                      <p key={warning}>{noHash(warning)}</p>
-                    ))}
-                  </div>
-                ) : null}
                 {vm.showStatus && <Status view={view} name={name} />}
               </>
             )}

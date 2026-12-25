@@ -1,4 +1,5 @@
 import type { AutoRouteProvenance, JsonValue, Tool, ToolField, ToolModel } from "../api/calcifer"
+import { PLATFORM_FIELDS } from "./platformFields"
 
 /** Canonical tool ID for the built-in opt-in Qwen4-35B Auto router. */
 export const AUTO_TOOL = "cozy/auto"
@@ -35,7 +36,8 @@ export const AUXILIARY_MODEL_SLOTS = [
 ] as const
 
 /** Platform / prompt fields that `buildPinSetupPatch` must never copy from `routed.params`. */
-const DISALLOWED_PIN_PARAM_KEYS = new Set([
+const DISALLOWED_PIN_PARAM_KEYS = new Set<string>([
+  ...PLATFORM_FIELDS,
   "prompt",
   "text",
   "negative_prompt",
@@ -46,12 +48,7 @@ const DISALLOWED_PIN_PARAM_KEYS = new Set([
   "lora",
   "loras",
   "tool",
-  "node_kind",
-  "asset_type",
-  "description",
   "approved",
-  "selected_version",
-  "starred",
 ])
 
 export function stripRelease(raw: string): string {
@@ -201,92 +198,54 @@ export function findAutoTool(
   return fallbackAutoTool(makes)
 }
 
-/** Looks up a tool descriptor from Calcifer's `/v1/tools` catalog, scoping `cozy/auto` by media `kind`. */
+/** Looks up a tool descriptor from Calcifer's `/v1/tools` catalog, scoping `cozy/auto` by media `kind`
+ *  and falling back to release-stripped canonical ID / function matching. */
 export function lookupTool(
   tools: Map<string, Tool> | Iterable<Tool> | undefined,
   toolId?: string | null,
   kind?: string | null,
 ): Tool | undefined {
-  if (!toolId) return undefined
-  if (isAutoTool(toolId)) return findAutoTool(tools, kind)
+  const trimmed = toolId?.trim()
+  if (!trimmed) return undefined
+  if (isAutoTool(trimmed)) return findAutoTool(tools, kind)
   if (!tools) return undefined
-  if (tools instanceof Map) return tools.get(toolId)
-  for (const tool of tools) {
-    if (tool.id === toolId) return tool
-  }
-  return undefined
-}
-
-/** Short human-readable model leaf name: `org/nova-anime-xl@1.0` -> `nova-anime-xl`. */
-export function shortModelName(ref: string): string {
-  const withoutScheme = ref.split("://").pop() ?? ref
-  const withoutRelease = stripRelease(withoutScheme)
-  const leaf = withoutRelease.split("/").filter(Boolean).pop() ?? withoutRelease
-  return leaf.replace(/\.safetensors$/i, "")
-}
-
-function findTool(toolId: string, tools?: Map<string, Tool> | ReadonlyArray<Tool>): Tool | undefined {
-  if (!tools || !toolId.trim()) return undefined
   if (tools instanceof Map) {
-    const exact = tools.get(toolId)
+    const exact = tools.get(trimmed)
     if (exact) return exact
-    const target = canonicalToolId(toolId)
-    for (const candidate of tools.values()) {
-      if (canonicalToolId(candidate.id) === target) return candidate
-    }
-    return undefined
   }
-  const exact = tools.find((candidate) => candidate.id === toolId)
+  const list = tools instanceof Map ? [...tools.values()] : [...tools]
+  const exact = list.find((candidate) => candidate.id === trimmed)
   if (exact) return exact
-  const target = canonicalToolId(toolId)
-  return tools.find((candidate) => canonicalToolId(candidate.id) === target)
+  const want = canonicalToolId(trimmed).toLowerCase()
+  return list.find((candidate) => {
+    const id = canonicalToolId(candidate.id).toLowerCase()
+    if (id === want) return true
+    const fn = candidate.function ? canonicalToolId(candidate.function).toLowerCase() : ""
+    if (fn && fn === want) return true
+    const pkg = candidate.package ? canonicalToolId(candidate.package).toLowerCase() : ""
+    return Boolean(pkg && candidate.name && `${pkg}/${candidate.name}`.toLowerCase() === want)
+  })
 }
 
-const GENERIC_DISPLAY_LABELS = new Set(["image", "video", "audio", "shot", "generate"])
+const GENERIC_TOOL_LABELS = new Set(["image", "video", "audio", "shot", "generate"])
 
-function formatToolDisplayName(tool: Tool): string {
+export const namesItsPackage = (tool: Tool): boolean =>
+  Boolean(tool.package_title) && tool.label.toLowerCase().includes(tool.package_title.toLowerCase())
+
+/** Human-readable display label for a tool descriptor. */
+export function toolName(tool: Tool): string {
   if (isAutoTool(tool.id)) return AUTO_TOOL_LABEL
-  const namesPackage = Boolean(tool.package_title) && tool.label.toLowerCase().includes(tool.package_title.toLowerCase())
-  if (namesPackage || !tool.package_title) return tool.label
+  if (namesItsPackage(tool) || !tool.package_title) return tool.label
   const lower = tool.label.trim().toLowerCase()
-  if (!lower || lower === tool.makes.toLowerCase() || GENERIC_DISPLAY_LABELS.has(lower)) return tool.package_title
+  if (!lower || lower === tool.makes.toLowerCase() || GENERIC_TOOL_LABELS.has(lower)) return tool.package_title
   return `${tool.package_title} · ${tool.label}`
 }
 
 /** Formats a routed concrete tool ID using installed `tools` metadata when available. */
 export function resolveToolLabel(toolId: string, tools?: Map<string, Tool> | ReadonlyArray<Tool>): string {
-  const matched = findTool(toolId, tools)
-  if (matched) return formatToolDisplayName(matched)
+  const matched = lookupTool(tools, toolId)
+  if (matched) return toolName(matched)
   return canonicalToolId(toolId) || toolId.trim()
-}
-
-export interface AutoRouteSummary {
-  toolLabel: string
-  checkpointShort: string | null
-  loraCount: number
-  text: string
-}
-
-/** Formats the compact collapsed Focus provenance pill text:
- *  `Auto chose: <Tool label>` plus `· <short checkpoint name>` and `· +N LoRA(s)` when present. */
-export function formatAutoRouteSummary(
-  routed: AutoRouteProvenance,
-  tools?: Map<string, Tool> | ReadonlyArray<Tool>,
-): AutoRouteSummary {
-  const toolLabel = resolveToolLabel(routed.tool, tools)
-  const checkpointShort = routed.checkpoint?.trim() ? shortModelName(routed.checkpoint.trim()) : null
-  const loraCount = (routed.loras ?? []).filter(
-    (lora) => Boolean(lora && typeof lora.model === "string" && lora.model.trim().length > 0),
-  ).length
-  const parts = [`Auto chose: ${toolLabel}`]
-  if (checkpointShort) parts.push(checkpointShort)
-  if (loraCount > 0) parts.push(`+${loraCount} ${loraCount === 1 ? "LoRA" : "LoRAs"}`)
-  return {
-    toolLabel,
-    checkpointShort,
-    loraCount,
-    text: parts.join(" · "),
-  }
 }
 
 export function slotLeaf(slot: string): string {
@@ -335,7 +294,7 @@ export function buildPinSetupPatch(
   routed: AutoRouteProvenance,
   tools?: Map<string, Tool> | ReadonlyArray<Tool>,
 ): PinSetupPatch {
-  const matched = findTool(routed.tool, tools)
+  const matched = lookupTool(tools, routed.tool)
   const tool = matched?.id ?? routed.tool.trim()
   const fields: Record<string, JsonValue> = {}
 

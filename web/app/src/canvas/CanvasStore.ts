@@ -69,7 +69,6 @@ import {
   splitRolePrefix,
   stripRolePrefix,
 } from "./ranges"
-import { orbitOf } from "./Orbit"
 import { addPhotos } from "./character/edit"
 import { characterOf, resolveLook } from "./character/model"
 import { asName, freeName, nameKey } from "./names"
@@ -84,6 +83,7 @@ import {
   madeHere,
   makes,
   NARROWEST,
+  orbitOf,
   paints,
   ratioOf,
   reshapes,
@@ -118,8 +118,8 @@ import {
   snapshotDraftFields,
   updateDraftTake,
 } from "./draftTakes"
-import { canDraftNewTake, orderTakes } from "./takeOrder"
-import { isEditPlate, mentionsIn, rowsIn, slotFieldFor, slotMentionPrefix, textsIn, toolSlotsOf } from "./text"
+import { canDraftNewTake, projectNodeTakes } from "./takeOrder"
+import { indefiniteArticle, isEditPlate, mentionsIn, rowsIn, slotFieldFor, slotMentionPrefix, textsIn, toolSlotsOf } from "./text"
 import { clipOf, wire } from "./timeline/model"
 import { PageHistory, type Target } from "./history"
 import {
@@ -284,7 +284,6 @@ export interface CanvasPorts {
   openHere: (name: string) => void
   duplicate: (names: string[]) => void
   placeFiles: (files: File[] | PendingImage, then: (name: string) => void, near?: string) => void
-  fitHere: (only?: boolean) => void
   hereRenamed: (name: string) => void
   machines: () => string[]
   onFirstRead?: (held: boolean) => void
@@ -305,7 +304,6 @@ const DEFAULT_PORTS: CanvasPorts = {
   openHere: () => {},
   duplicate: () => {},
   placeFiles: () => {},
-  fitHere: () => {},
   hereRenamed: () => {},
   machines: () => [],
 }
@@ -1160,24 +1158,11 @@ export class CanvasStore {
   }
 
   private orderedRailFor(rec: NodeRecord) {
-    const asset = rec.asset
-    if (!asset) return []
-    const pending = takingOf(rec)
-    const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
-    const waiting = !pending.length && !making.length && (rec.ui.queued || isRenderAsked(rec))
-    const minNumber = Math.max(rec.ui.maxVersionSeen ?? 0, asset.version ?? 0, asset.approved ?? 0)
-    const drafts = this.draftTakes.get(rec.id)?.drafts ?? []
-    return orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [], minNumber, drafts })
+    return projectNodeTakes(rec, this.draftTakes.get(rec.id)?.drafts ?? []).items
   }
 
   private highestTakeNumberOf(rec: NodeRecord): number {
-    const asset = rec.asset
-    if (!asset) return 0
-    let maxNum = Math.max(rec.ui.maxVersionSeen ?? 0, asset.version ?? 0, asset.approved ?? 0)
-    for (const item of this.orderedRailFor(rec)) {
-      if (typeof item.number === "number" && item.number > maxNum) maxNum = item.number
-    }
-    return maxNum
+    return projectNodeTakes(rec, this.draftTakes.get(rec.id)?.drafts ?? []).highestNumber
   }
 
   private ensureDraftForId(id: NodeId, persistNow = true): DraftTake | null {
@@ -1218,31 +1203,6 @@ export class CanvasStore {
   snapshotActiveDraft(name: string) {
     const id = this.byLocalName.get(name)
     if (id) this.syncActiveDraftFromLive(id, true, false)
-  }
-
-  /**
-   * Commits field updates directly into a draft slot that is currently in the background
-   * (e.g., when a Prompt Enhancer stream finishes for Draft 1 while the user is editing Draft 2).
-   */
-  commitBackgroundDraftFields(
-    name: string,
-    draftId: string,
-    updater: (fields: Record<string, unknown>) => Record<string, unknown>,
-  ): boolean {
-    const rec = this.get(name)
-    if (!rec) return false
-    const id = rec.id
-    const cur = this.draftTakes.get(id)
-    if (!cur) return false
-    const target = cur.drafts.find((draft) => draft.id === draftId)
-    if (!target) return false
-    const nextFields = snapshotDraftFields(updater({ ...target.fields }))
-    const updated = updateDraftTake(cur, draftId, { tool: target.tool, fields: nextFields })
-    if (updated === cur) return true
-    this.draftTakes.set(id, updated)
-    this.persistDraftTakesNow()
-    this.notify(rec.localName)
-    return true
   }
 
   private fetchVersionInputs(
@@ -1288,7 +1248,7 @@ export class CanvasStore {
 
   /**
    * Syncs the live Calcifer box's tool and fields to match `target` without leaving stale
-   * overrides from the previous draft or touching box-level metadata (`node_kind`, `description`).
+   * overrides from the previous draft or touching box-level metadata (`BOX_LEVEL_FIELDS`).
    */
   private applyDraftSnapshot(id: NodeId, target: DraftSeed) {
     const rec = this.getById(id)
@@ -2956,11 +2916,6 @@ export class CanvasStore {
     }
   }
 
-  finishImageEdit(name: string) {
-    void this.save(name)
-    this.patchUi(name, { hereWords: undefined })
-  }
-
   async beginVideoPickup(name: string, frame: number) {
     const rec = this.get(name)
     const shown = rec && shownOf(rec)
@@ -2983,7 +2938,7 @@ export class CanvasStore {
         }
       }
       const fps = shown.fps ?? FPS
-      const cut = pickupAt(frame, framesIn(shown.duration_ms, fps), tool.pickup)
+      const cut = pickupAt(frame, framesIn(shown, fps), tool.pickup)
       this.ports.focusFit?.()
       this.updateRecord(id, (cur) => ({
         ...cur,
@@ -3010,7 +2965,7 @@ export class CanvasStore {
     const snap = lookupTool(this.tools.get(), rec.asset?.tool, rec.asset?.kind)?.pickup
     if (!snap || file?.field !== "video") return
     const fps = file.fps ?? FPS
-    const last = framesIn(file.duration_ms, fps)
+    const last = framesIn(file, fps)
     const end = pickupAt(last, last, snap)
     if (end === null) return this.note(`Take ${number} of ${from} is too short for this tool to continue from`)
     this.updateRecord(rec.id, (cur) => ({
@@ -3760,7 +3715,7 @@ export class CanvasStore {
       return true
     }
     if (!asset.tool && asset.kind !== file.field) {
-      this.note(`${key} is ${an(asset.kind)} ${asset.kind} box, so it can't take ${an(file.field)} ${file.field}`)
+      this.note(`${key} is ${indefiniteArticle(asset.kind)} ${asset.kind} box, so it can't take ${indefiniteArticle(file.field)} ${file.field}`)
       return true
     }
     const own = file.from !== undefined && nameKey(file.from) === nameKey(key)
@@ -3862,7 +3817,7 @@ export class CanvasStore {
     const word = known ? toolName(known) : isAutoTool(before) ? "Auto" : "the tool"
     const words = holdsPictures(rec.asset)
       ? "Its images stay."
-      : `It's still ${an(rec.asset.kind)} ${rec.asset.kind} box.`
+      : `It's still ${indefiniteArticle(rec.asset.kind)} ${rec.asset.kind} box.`
     this.retool(rec.id, key, comingOff(rec.asset, valuesOf(rec), known), `Took ${word} off ${name}. ${words}`)
   }
 
@@ -6724,8 +6679,4 @@ export class CanvasStore {
       },
     })
   }
-}
-
-function an(kind: string): string {
-  return /^[aeiou]/i.test(kind) ? "an" : "a"
 }

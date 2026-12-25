@@ -11,9 +11,9 @@ import type { DraftTake } from "../draftTakes"
 import { shortFailureSummary } from "../FailedTakePanel"
 import { downloadable, Preview, Thumb, usePreview } from "../Media"
 import { caretToEnd } from "../MentionText"
-import { makingShape, shownOf, takingOf, toolName, viewedFailedVersion, watched } from "../shown"
-import { isRenderAsked, type NodeRecord } from "../state"
-import { canDraftNewTake, orderTakes, shouldShowTakesRail } from "../takeOrder"
+import { makingShape, shownOf, toolName, viewedFailedVersion, watched } from "../shown"
+import type { NodeRecord } from "../state"
+import { canDraftNewTake, projectNodeTakes } from "../takeOrder"
 import { TakeProgress } from "../TakeProgress"
 import { rowsIn, took } from "../text"
 
@@ -121,16 +121,10 @@ export function TakesRail({ view, name, width }: { view: NodeRecord; name: strin
   // Rendered from its words, what's being made is what's looked at.
   const shown = onWords || watch ? null : shownOf(view)
   const viewedFailed = onWords || watch ? null : viewedFailedVersion(view)
-  // Each take on its way by its id, from the click to its version (cl-945); a run no take names, and what's asked with no take named
-  // (what a box reads, before Calcifer lists it), merged with completed versions in strict newest-queued order.
-  const pending = takingOf(view)
-  const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
-  const waiting = !pending.length && !making.length && (view.ui.queued || isRenderAsked(view))
-  const minNumber = Math.max(view.ui.maxVersionSeen ?? 0, asset.version ?? 0, asset.approved ?? 0)
   const { drafts, activeDraftId } = useDraftTakes(name)
-  const items = orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [], minNumber, drafts })
+  const { items, hasTakes } = projectNodeTakes(view, drafts)
   const canDraft = canDraftNewTake(asset)
-  if (!shouldShowTakesRail(view, drafts.length)) return null
+  if (!hasTakes) return null
   const isImage = asset.kind === "image"
   const isVideo = asset.kind === "video"
   const hasMediaRail = isImage || isVideo
