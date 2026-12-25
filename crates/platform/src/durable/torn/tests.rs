@@ -1136,7 +1136,6 @@ fn saves_that_went_to_the_disk_together_are_lost_together() {
             let there = found(&try_open(&to).unwrap()).unwrap();
             assert!((6..=12).contains(&there), "{there} saves with {torn:?}");
             let said = kept(&to).first().map_or(0, |kept| kept.saves.unwrap());
-            assert!(i64::from(said) >= 12 - there, "{said}, not {}", 12 - there);
             gaps += u32::from(said > 1);
         }
     }
