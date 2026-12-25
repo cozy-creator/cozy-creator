@@ -1,0 +1,100 @@
+# What must hold of a dropped file, by real mouse and keyboard, in a plain and an encrypted project. KIND=plain|sealed.
+from lib import *
+import signal
+h = Home(); kind = os.environ["KIND"]; proj = W/"projects"/("plainp" if kind == "plain" else "sealed"); d = W/"media"; names = "window.__i().names()"; profile = W/f"profile-{kind}"
+FAILS = []
+def check(what, ok, *more):
+    print("CHECK", "ok  " if ok else "FAIL", kind, what, *more, flush=True)
+    if not ok: FAILS.append(what)
+def fresh(f, n): out = W/f"{kind}-{n}-{f}"; out.write_bytes((d/f).read_bytes() + (kind + n).encode()); return out
+URLS = "(() => { const make = URL.createObjectURL, end = URL.revokeObjectURL; window.__urls = new Set(); URL.createObjectURL = (b) => { const u = make.call(URL, b); window.__urls.add(u); return u }; URL.revokeObjectURL = (u) => { window.__urls.delete(u); return end.call(URL, u) } })()"
+with sync_playwright() as pw:
+    g = Page(pw, h, profile=profile); g.p.add_init_script(URLS); g.p.on("dialog", lambda x: (print("DIALOG", x.type, flush=True), x.accept()))
+    HOLDUP = {"on": False, "fail": False}
+    def files(route):
+        if route.request.method != "PUT" or not (HOLDUP["on"] or HOLDUP["fail"]): return route.continue_()
+        if HOLDUP["fail"]: return route.fulfill(status=507, content_type="application/json", body=json.dumps(dict(error=dict(kind="unavailable", code="disk_full", message="The disk is full"))))
+        HELD.append(route)
+    HELD = []; g.p.route("**/v1/files/**", files)
+    def let_go():
+        HOLDUP["on"] = False
+        for r in HELD:
+            try: r.continue_()
+            except Exception: pass
+        HELD.clear()
+    def start(): g.open(proj); g.wait(2500); g.p.keyboard.press("f"); g.wait(1500); [(g.p.locator("button[aria-label='Zoom out']").first.click(), g.wait(500)) for _ in range(2)]
+    def server(): return g.js("async () => { const id = location.pathname.split('/')[2]; const r = await fetch(`/v1/projects/${id}`); return r.json() }")
+    def asset(name): return next((a for a in server()["assets"] if a["name"] == name), None)
+    def esc():
+        for _ in range(6):
+            g.p.keyboard.press("Escape"); g.wait(900)
+            if not g.js("() => !!document.querySelector('.focus-viewport')"): break
+        g.wait(500)
+    def card(name): return g.js("(n) => window.__i().cards().find((c) => c.name === n) ?? null", name)
+    def bounds(name): b = card(name)["bounds"]; return tuple(round(b[k]) for k in ("x", "y", "width", "height"))
+    def dbl(name): at = g.at(name); g.p.mouse.dblclick(at["x"], at["y"]); g.wait(2200)
+    def ns(): return g.js(f"() => {names}")
+    def text(sel="body"): return g.js("(s) => document.querySelector(s)?.innerText ?? ''", sel)
+    def writes(n): return [(r["m"], r["u"].split("?")[0].split("/", 3)[-1][-60:], r["body"][:120]) for r in g.reqs[n:] if r["m"] not in ("GET", "HEAD") and not r["u"].split("?")[0].endswith(("/vault", "/focus", "/held", "/estimate", "/read"))]
+    def part(f):
+        say("--", f.__name__); 
+        try: f()
+        except Exception as e: check(f.__name__ + " ran", False, type(e).__name__, str(e)[:500]); g.shot(f"{kind}-broke-{f.__name__}")
+        HOLDUP["fail"] = False; let_go(); esc(); g.wait(500)
+
+    def on_canvas():
+        HOLDUP["on"] = True; at = g.spot(); n = len(g.reqs); g.drop(at, fresh("drop4k.png", "a")); g.wait(900); g.shot(f"{kind}-1-dropped")
+        new = [x for x in ns() if "drop4k" in x]; check("the dropped picture's card is there while its file is still going", len(new) == 1, new); was = bounds(new[0])
+        g.p.keyboard.press("Control+a"); g.p.keyboard.type("hero"); g.wait(300); g.shot(f"{kind}-1-naming"); g.p.keyboard.press("Enter"); g.wait(500); check("it's called what was typed", "hero" in ns(), ns()); check("nothing was saved before its bytes were", not any("imports" in w[1] for w in writes(n)), writes(n))
+        let_go(); g.wait(4000); a = asset("hero"); check("Calcifer has it under that name", bool(a and a.get("sha256")), a and {k: a.get(k) for k in ("name", "versions", "field", "width", "height")}); check("its card never moved or changed size", bounds("hero") == was, was, bounds("hero")); g.shot(f"{kind}-1-saved")
+    def renamed_later():
+        g.p.reload(); g.ready(); g.wait(2500); check("after a reload it's there, drawn from Calcifer", card("hero") is not None and card("hero")["rendered"]["media"]["ready"], card("hero") and card("hero")["rendered"]["media"]); g.shot(f"{kind}-1-reloaded")
+    def escaped():
+        n = len(g.reqs); before = ns(); g.drop(g.spot(), fresh("drop1k.png", "b")); g.wait(700); check("a second card came", len(ns()) == len(before) + 1); g.p.keyboard.press("Escape"); g.wait(1200)
+        check("Esc in its name takes the dropped file back", sorted(ns()) == sorted(before), set(ns()) - set(before)); g.wait(2500); check("and nothing of it is saved", not any("imports" in w[1] for w in writes(n)), writes(n))
+    def onto_card():
+        HOLDUP["on"] = True; g.drop(g.at("pic"), fresh("drop1k.png", "c")); g.wait(1200); g.shot(f"{kind}-2-take-on-its-way"); dbl("pic"); g.shot(f"{kind}-2-take-open"); check("its row has two takes, the new one shown", g.js("() => document.querySelectorAll('.take[data-take]').length") == 2, text(".focus-viewport")[:200])
+        let_go(); g.wait(3500); g.shot(f"{kind}-2-take-saved"); a = asset("pic"); check("Calcifer has both", a["versions"] == 2, a["versions"])
+    def onto_open():
+        dbl("pic2"); g.drop(dict(x=660, y=500), fresh("drop4k.jpg", "d")); g.wait(700); g.shot(f"{kind}-3-open-dropped"); check("a picture dropped on the open card is its next take", g.js("() => document.querySelectorAll('.take[data-take]').length") == 2); g.wait(4000); g.shot(f"{kind}-3-open-saved"); a = asset("pic2"); check("Calcifer has it", a["versions"] == 2, a["versions"]); check("still open", g.js("() => !!document.querySelector('.focus-viewport')"))
+    def onto_open_prompt():
+        dbl("draft_3"); g.drop(dict(x=660, y=400), fresh("drop1k.png", "e")); g.wait(900); g.shot(f"{kind}-3-open-reference"); g.wait(4000); f = json.dumps(asset("draft_3")["fields"]); check("a picture dropped on the open card with a prompt is its reference", "drop1k" in f, f[:300])
+    def onto_prompt():
+        HOLDUP["on"] = True; n = len(g.reqs); g.drop(g.at("draft_0"), fresh("drop1k.png", "f"), fresh("drop1k2.png", "f")); g.wait(1500); g.shot(f"{kind}-4-references"); dbl("draft_0"); g.shot(f"{kind}-4-references-open"); g.p.locator("button[aria-label=Render]").first.click(); g.wait(1200); check("a render that uses the files waits for them", not any("drop1k" in w[2] or "render" in w[1] for w in writes(n)), writes(n))
+        let_go(); g.wait(6000); w = [x[1].rsplit("/", 1)[-1] for x in writes(n)]; print("order", w); f = json.dumps(asset("draft_0")["fields"]); check("Calcifer has both files as its references", f.count("drop1k") >= 2, f[:300]); g.shot(f"{kind}-4-saved")
+    def while_going():
+        """A big file on its way: everything else goes on."""
+        HOLDUP["on"] = True; at = g.spot(); g.drop(at, fresh("long.mp4", "g")); g.wait(1500); g.shot(f"{kind}-5-video"); g.p.keyboard.press("Enter"); g.wait(400); n = len(g.reqs)
+        dbl("draft_1"); box = g.p.locator(".focus-viewport [contenteditable=true], .focus-viewport textarea").first; box.click(); g.p.keyboard.press("Control+End"); g.p.keyboard.type(" at dusk"); g.wait(900); esc()
+        at = g.at("note"); g.p.mouse.move(at["x"], at["y"]); g.p.mouse.down(); g.p.mouse.move(at["x"] + 40, at["y"] + 160, steps=8); g.p.mouse.up(); g.wait(900); g.p.mouse.click(*[g.at("draft_2")[k] for k in ("x", "y")]); g.wait(300); g.p.keyboard.press("Delete"); g.wait(1200); check("a deleted card goes", "draft_2" not in ns()); g.p.keyboard.press("Control+z"); g.wait(1500); check("Undo brings it back, not the video away", "draft_2" in ns() and any("long" in x for x in ns()), ns())
+        w = writes(n); print("sent meanwhile", [x[:2] for x in w]); check("the words, the move, the delete and the undo were all sent meanwhile", "at dusk" in json.dumps(asset("draft_1")["fields"]) and asset("draft_2") is not None and any("undo" in x[1] for x in w)); check("and the video wasn't", not any("imports" in x[1] for x in w))
+        small = len(g.reqs); g.shot(f"{kind}-5-meanwhile"); check("the page says something is being saved", "Saving" in text(), [l for l in text().splitlines() if "Sav" in l][:3]); let_go(); g.wait(25000); v = next((a for a in server()["assets"] if "long" in a["name"]), None); check("then the video lands", bool(v and v.get("sha256")), v and v["name"]); g.shot(f"{kind}-5-landed")
+        dbl(v["name"]); g.wait(1500); g.p.locator("button[aria-label=Play]").first.click(); g.wait(1500); check("and plays", g.js("() => document.querySelector('.focus-viewport video')?.currentTime > 0.3")); g.shot(f"{kind}-5-plays")
+    def undone():
+        HOLDUP["on"] = True; before = ns(); n = len(g.reqs); g.drop(g.spot(), fresh("drop12mp.jpg", "h")); g.wait(800); g.p.keyboard.press("Enter"); g.wait(500); g.p.keyboard.press("Control+z"); g.wait(1200); check("Undo takes a file back that's still going", sorted(ns()) == sorted(before), set(ns()) ^ set(before)); let_go(); g.wait(2500); check("nothing of it was saved, and nothing else undone", not any("imports" in w[1] or "undo" in w[1] for w in writes(n)), writes(n))
+        HOLDUP["on"] = True; g.drop(g.at("old"), fresh("drop1k.png", "h")); g.wait(900); g.p.keyboard.press("Control+z"); g.wait(1200); dbl("old"); check("and a take that's still going", g.js("() => document.querySelectorAll('.take[data-take]').length") <= 1); esc(); let_go(); g.wait(2500); check("whose card is as it was", asset("old")["versions"] == 1, asset("old")["versions"])
+    def refused():
+        before = ns(); HOLDUP["fail"] = True; g.drop(g.at("draft_1"), fresh("drop1k.png", "i")); g.wait(2500); g.shot(f"{kind}-6-failed"); check("a file that can't be saved leaves no card", sorted(ns()) == sorted(before), set(ns()) ^ set(before)); check("and says so", "disk is full" in text(), [l for l in text().splitlines() if "disk" in l][:3]); HOLDUP["fail"] = False; g.wait(1500); f = json.dumps(asset("draft_1")["fields"]); check("the card it was dropped on keeps its words, without the file", "at dusk" in f and "drop1k" not in f, f[:300])
+        HOLDUP["fail"] = True; g.drop(g.at("old"), fresh("drop1k.png", "i2")); g.wait(2500); g.shot(f"{kind}-6-take-failed"); check("a take that can't be saved goes", asset("old")["versions"] == 1 and "disk is full" in text())
+    def reloaded():
+        HOLDUP["on"] = True; before = ns(); g.drop(g.spot(), fresh("drop4k.jpg", "j")); g.wait(800); g.p.keyboard.press("Enter"); g.wait(300); at = g.at("draft_1"); g.p.mouse.click(at["x"], at["y"]); g.p.keyboard.press("Delete"); g.wait(1500); g.p.reload(); HELD.clear(); HOLDUP["on"] = False; g.ready(); g.wait(2500); check("a reload meanwhile leaves no card without its file, and keeps what was done since", sorted(ns()) == sorted(x for x in before if x != "draft_1"), set(ns()) ^ set(before)); g.shot(f"{kind}-7-reloaded")
+    def restarted():
+        g.drop(g.spot(), fresh("long.mp4", "k")); g.wait(700); g.p.keyboard.press("Enter"); g.wait(1500); subprocess.run(["pkill", "-9", "-f", str(W/"cozy")]); g.wait(1500); print("opened", h.cozy("open", "--port", "18818", "--no-open", "--json", cwd=proj).stdout[-200:])
+        g.wait(40000); g.shot(f"{kind}-8-restarted"); say("page says", text()[:300].replace("\n", " | ")); lands = [x for x in ns() if "long" in x]; a = server().get("assets", []); check("Calcifer killed and started again meanwhile: the file gets there", sum("long" in x["name"] for x in a) >= 2, lands, [x["name"] for x in a if "long" in x["name"]])
+    def pasted():
+        g.ctx.grant_permissions(["clipboard-read", "clipboard-write"]); before = ns(); g.js("async (b) => { const bytes = Uint8Array.from(atob(b), (c) => c.charCodeAt(0)); await navigator.clipboard.write([new ClipboardItem({ 'image/png': new Blob([bytes], { type: 'image/png' }) })]) }", base64.b64encode((d/"drop1k.png").read_bytes()).decode()); g.p.mouse.click(*g.spot().values()); g.p.keyboard.press("Control+v"); g.wait(3500); new = set(ns()) - set(before); check("a pasted picture is a card", len(new) == 1, new); g.shot(f"{kind}-9-pasted"); g.p.keyboard.press("Control+z"); g.wait(2500); check("and Undo takes it away", sorted(ns()) == sorted(before), set(ns()) ^ set(before))
+    def remembered():
+        dbl("vid"); g.wait(2500); before = ns(); g.p.keyboard.press("b"); g.wait(4500); new = set(ns()) - set(before); g.shot(f"{kind}-9-remembered"); check("a remembered view is a card, and says so", len(new) == 1 and "Remembered" in text(), new)
+    def on_timeline():
+        g.p.mouse.click(*g.spot().values()); before = ns(); g.p.get_by_text("Edit", exact=True).first.click(); g.wait(2500); g.shot(f"{kind}-9-edit"); new = set(ns()) - set(before)
+        if not new: return check("an Edit card was made", False, text()[:300])
+        name = new.pop(); dbl(name) if not g.js("() => !!document.querySelector('.focus-viewport')") else None; box = g.p.locator(".timeline, .tl, [class*=tl-track]").first.bounding_box(); print("timeline", box); g.drop(dict(x=box["x"] + box["width"] / 2, y=box["y"] + box["height"] / 2), fresh("clip_3.mp4", "l"), fresh("clip_4.mp4", "l")); g.wait(1500); g.shot(f"{kind}-9-timeline"); g.wait(4000); t = json.dumps(asset(name).get("timeline")); check("two videos dropped on a timeline are its clips, in order", t.count('"clip": ') == 2 and t.index("clip_3") < t.index("clip_4"), t[:400])
+    def locked():
+        """Locked with a file on its way: nothing of it is left in the page, and nothing was ever written by the browser."""
+        HOLDUP["on"] = True; g.drop(g.spot(), fresh("drop4k.png", "m")); g.wait(900); urls = g.js("() => [...window.__urls]"); check("the page draws dropped files from their own addresses", len(urls) >= 1, len(urls)); kept = "async () => ({ local: Object.entries({ ...localStorage }).filter(([k, v]) => /drop|page:|blob:/.test(k + v)), session: Object.entries({ ...sessionStorage }).filter(([k, v]) => /drop|page:|blob:/.test(k + v)), caches: await caches.keys(), idb: (await indexedDB.databases()).map((d) => d.name) })"
+        k = g.js(kept); check("the browser's own stores hold nothing of them", not any(k.values()), k); blobs = [(p.name, p.stat().st_size) for p in profile.rglob("*") if "blob_storage" in str(p) and p.is_file()]; check("nor do its files on the disk", not blobs, blobs[:5])
+        if kind == "plain": let_go(); return
+        o = h.cozy("lock", cwd=proj); say("lock", o.returncode, (o.stdout + o.stderr)[-300:]); g.wait(3000); g.shot(f"{kind}-10-locked"); left = g.js("() => [...window.__urls]"); check("locked, every address is given back", not left, left[:3]); gone = g.js("async (urls) => Promise.all(urls.map((u) => new Promise((done) => { const i = new Image(); i.onload = () => done('drawn'); i.onerror = () => done('gone'); i.src = u })))", urls); check("and draws nothing any more", all(x == "gone" for x in gone), gone); check("the page names none of it", "drop4k" not in text() and "hero" not in text(), text()[:300])
+    start()
+    for f in (on_canvas, renamed_later, escaped, onto_card, onto_open, onto_open_prompt, onto_prompt, while_going, undone, refused, reloaded, pasted, remembered, on_timeline, restarted, locked): part(f)
+    bad = [(r["u"][:90], r["status"]) for r in g.reqs if r.get("status", 0) >= 500]; print("5xx", bad); print("console", g.bad); print("FAILS", kind, len(FAILS), FAILS, flush=True); g.close()

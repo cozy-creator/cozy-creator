@@ -187,6 +187,13 @@ class Page:
         for e in events:
             if e.get("dur") and any(k in e["name"] for k in ("Decode", "RasterTask", "ImageUpload")): n, ms = by.get(e["name"], (0, 0)); by[e["name"]] = (n + 1, ms + e["dur"] / 1000)
         print("    traced:", {k: (n, round(ms)) for k, (n, ms) in sorted(by.items(), key=lambda kv: -kv[1][1])[:9]}, flush=True); return out
+    def drop(s, at, *files):
+        """Files let go there with the mouse, as from the computer's own file manager: the browser's own drag, not made-up events."""
+        data = dict(items=[], files=[str(f) for f in files], dragOperationsMask=1)
+        for kind in ("dragEnter", "dragOver", "dragOver", "drop"): s.cdp.send("Input.dispatchDragEvent", dict(type=kind, x=at["x"], y=at["y"], data=data)); s.wait(40)
+    def spot(s, w=190):
+        """Bare canvas, with room for a card."""
+        return s.js("(w) => { const c = window.__i().cards(); for (let y = 200; y < 860; y += 20) for (let x = 420; x < 1450; x += 20) if (!c.some((b) => x + w > b.bounds.x && x - w < b.bounds.x + b.bounds.width && y + w > b.bounds.y && y - 60 < b.bounds.y + b.bounds.height)) return { x, y }; return null }", w)
     def close(s):
         if s.bad: say("console errors:", len(s.bad), s.bad[:4])
         (s.b or s.ctx).close()
