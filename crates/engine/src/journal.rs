@@ -4100,17 +4100,13 @@ impl Journal {
         )?;
         Ok(appended.then_some(record.revision))
     }
-    pub(crate) fn calls(&self, id: &str) -> io::Result<Vec<StoredProduct>> {
-        self.stored(
-            "SELECT sequence,at_ms,record FROM run_calls WHERE execution=?1 ORDER BY sequence",
-            id,
-        )
+    /// The execution's settled calls after sequence `after`, oldest first.
+    pub(crate) fn calls(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
+        self.stored("SELECT sequence,at_ms,record FROM run_calls WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
-    pub(crate) fn logs(&self, id: &str) -> io::Result<Vec<StoredProduct>> {
-        self.stored(
-            "SELECT sequence,at_ms,record FROM run_logs WHERE execution=?1 ORDER BY sequence",
-            id,
-        )
+    /// Its log lines, likewise.
+    pub(crate) fn logs(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
+        self.stored("SELECT sequence,at_ms,record FROM run_logs WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
 
     /// What the execution's executor measured of its latest attempt (`run watch`).
@@ -4132,12 +4128,9 @@ impl Journal {
         }
     }
 
-    /// The execution's output log, oldest first.
-    pub(crate) fn products(&self, id: &str) -> io::Result<Vec<StoredProduct>> {
-        self.stored(
-            "SELECT sequence,at_ms,product FROM run_products WHERE execution=?1 ORDER BY sequence",
-            id,
-        )
+    /// Its outputs, likewise.
+    pub(crate) fn products(&self, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
+        self.stored("SELECT sequence,at_ms,product FROM run_products WHERE execution=?1 AND sequence>?2 ORDER BY sequence", id, after)
     }
     /// Does `then` once, as this connection comes to read `table`.
     #[cfg(test)]
@@ -4154,10 +4147,11 @@ impl Journal {
         };
         self.connection.authorizer(Some(hook)).unwrap();
     }
-    fn stored(&self, query: &str, id: &str) -> io::Result<Vec<StoredProduct>> {
+    fn stored(&self, query: &str, id: &str, after: u64) -> io::Result<Vec<StoredProduct>> {
         let mut statement = self.connection.prepare(query).map_err(db_error)?;
         let kind = if query.contains("run_calls") { "call" } else if query.contains("run_logs") { "log" } else { "product" };
-        let rows = statement.query_map([id], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64, row.get::<_, Vec<u8>>(2)?))).map_err(db_error)?;
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
+        let rows = statement.query_map(params![id, after], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64, row.get::<_, Vec<u8>>(2)?))).map_err(db_error)?;
         rows.filter_map(|row| {
             let read = row.map_err(db_error).and_then(|(sequence, at_ms, body)| {
                 Ok(StoredProduct { sequence, at_ms, product: read_payload(&self.connection, id, &format!("{kind}:{sequence}"), &body)? })
@@ -4738,7 +4732,7 @@ mod tests {
         let mut journal = Journal::open(&root).unwrap();
         let kept = journal.get(&id).unwrap();
         assert_eq!((kept.state, kept.submission.unwrap().preparation_id.as_str()), (State::Starting, "prepared"));
-        assert!(journal.logs(&id).unwrap().is_empty());
+        assert!(journal.logs(&id, 0).unwrap().is_empty());
         let again = journal.requeue_unstarted(&id).unwrap();
         assert_eq!(again.state, State::Queued);
         assert!(again.revision > told);

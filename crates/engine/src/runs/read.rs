@@ -500,14 +500,12 @@ impl Runs {
             )),
         }
     }
-    /// The run's journaled log: its published products, its memoized calls' results and its
+    /// The run's journaled log after `after`: its published products, its memoized calls' results and its
     /// settled calls, as events with their journaled sequences.
-    fn product_events(&self, record: &Execution) -> Result<Vec<stored::LogEvent>, Error> {
+    fn product_events(&self, record: &Execution, after: u64) -> Result<Vec<stored::LogEvent>, Error> {
         let attempt = record.attempt.max(1) as u64;
-        let engine = &self.service.engine;
-        let mut events = engine
-            .products(&record.id)
-            .map_err(problem)?
+        let [products, calls, logs] = self.service.engine.history(&record.id, after).map_err(problem)?;
+        let mut events = products
             .iter()
             .map(|stored| {
                 let product = crate::products::decode(stored).map_err(problem)?;
@@ -522,9 +520,8 @@ impl Runs {
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let calls = engine.calls(&record.id).map_err(problem)?.into_iter().map(|c| ("call", c));
-        let logs = engine.logs(&record.id).map_err(problem)?.into_iter().map(|l| ("log", l));
-        for (kind, stored) in calls.chain(logs) {
+        let calls = calls.into_iter().map(|c| ("call", c));
+        for (kind, stored) in calls.chain(logs.into_iter().map(|l| ("log", l))) {
             events.push(stored::LogEvent {
                 sequence: stored.sequence,
                 attempt_ordinal: attempt,
@@ -665,7 +662,7 @@ impl Runs {
         }
         // The log's published products keep their sequences; the result publishes only what
         // the log does not already show, after them.
-        let mut events = self.product_events(record)?;
+        let mut events = self.product_events(record, 0)?;
         let shown: Vec<_> = events.iter().filter_map(|e| e.product.clone()).collect();
         let mut manifest_products = products.clone();
         let mut latest_shown: BTreeMap<(String, i32, u32), stored::RunProduct> = BTreeMap::new();
@@ -909,7 +906,7 @@ impl Runs {
         let events = if terminal {
             self.terminal(record)?.events
         } else {
-            self.product_events(record)?
+            self.product_events(record, 0)?
         };
         let (op, position) = match index {
             Some(index) => (
@@ -1248,11 +1245,14 @@ impl Runs {
         }
         // Read before the record: what moves meanwhile is read at the next look.
         let mut seen = engine.cursor();
+        // Lines asked for by now are of this page too (`log_after`).
+        engine.flush_journal();
         let mut record = self.record(actor, id)?;
         let quiet = !record.state.terminal() && record.revision <= log.after && !engine.texts_untold(&record.id, &log.heard);
         if quiet && !waited && !self.service.stopping() {
             engine.wait_told(seen, Some(LOOK_AGAIN));
             seen = engine.cursor();
+            engine.flush_journal();
             record = self.record(actor, id)?;
         }
         let (own, terminal) = (record.id.clone(), record.state.terminal());
@@ -1287,9 +1287,12 @@ impl Runs {
             })
         };
         // Published products keep their journaled sequences; see `products.rs`.
-        let mut events = self.product_events(&record)?;
+        let mut events = self.product_events(&record, after)?;
+        let head_sequence = events.last().map_or(0, |event| event.sequence).max(record.revision);
+        // What was written since `record` was read is the next page's: some of it may be missing here, and a follower who went on
+        // after the rest would never get it (cl-1614).
+        events.retain(|event| event.sequence > after && event.sequence <= record.revision);
         let published = events.last().map_or(0, |event| event.sequence);
-        events.retain(|event| event.sequence > after);
         let running = record.state == State::Running && record.running_revision > 0;
         if running && record.running_revision > after {
             let mut started = event(
@@ -1340,7 +1343,7 @@ impl Runs {
         Ok(stored::LogPage {
             next_after: events.last().map(|e| e.sequence).unwrap_or(after),
             events,
-            head_sequence: record.revision,
+            head_sequence,
             compacted_through: record.revision.saturating_sub(1),
         })
     }
@@ -1821,6 +1824,8 @@ impl Runs {
             let Some(mut event) = log.event(event) else { continue };
             if let v1::Event::Outcome(outcome) = &mut event.event {
                 let record = self.record(actor, id)?;
+                // All that is stored, whatever this follower was sent.
+                outcome.outputs = self.child_outcome(&record.id)?.outputs;
                 let measured = self.service.engine.measurements(&record.id).map_err(problem)?;
                 outcome.gpu_width = (record.width > 0).then_some(record.width).or_else(|| {
                     let v: Value = serde_json::from_slice(measured.as_deref()?).ok()?;
