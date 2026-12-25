@@ -4418,6 +4418,31 @@ fn idle_small_slot_cannot_satisfy_a_physical_deficit_by_itself() {
 }
 
 #[test]
+fn freed_memory_and_what_other_owners_would_give_back_is_not_in_use() {
+    struct Cache(u64, usize);
+    impl ReclaimHook for Cache {
+        fn name(&self) -> &str { "cache" }
+        fn priority(&self) -> HookPriority { HookPriority::WarmCache }
+        fn owner_id(&self) -> Option<u64> { Some(self.0) }
+        fn reclaimable_bytes(&self) -> usize { self.1 }
+        fn reclaim(&self, _: usize) -> usize { 0 }
+    }
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    let (own, other) = (mgr.register_owner("own"), mgr.register_owner("other"));
+    let [_live, idle, pending] = [16, 4, 8].map(|n| mgr.alloc_persistent(n * MIB, 1).unwrap());
+    assert_eq!(mgr.bytes_in_use_for(Some(own.id())), 28 * MIB);
+    mgr.free_persistent(idle, 1).unwrap();
+    backend.set_events_start_pending(true);
+    mgr.free_persistent(pending, 1).unwrap();
+    assert_eq!(mgr.tracked_resident_bytes(), 28 * MIB);
+    assert_eq!(mgr.bytes_in_use_for(Some(own.id())), 16 * MIB);
+    let _own = mgr.register_hook(Arc::new(Cache(own.id(), 2 * MIB)));
+    let _other = mgr.register_hook(Arc::new(Cache(other.id(), 6 * MIB)));
+    assert_eq!(mgr.bytes_in_use_for(Some(own.id())), 10 * MIB);
+}
+
+#[test]
 fn pending_small_slot_does_not_starve_large_pending_buffer_behind_it() {
     let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
     let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
