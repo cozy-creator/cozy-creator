@@ -42,7 +42,7 @@ def form(g, p, new, told):
         asks(f"?again={n}"); g.shot("again"); told("Run again brings both back as they were typed", (row("prompt").input_value(), row("seed").input_value()) == ("A paper boat", "7"), (row("prompt").input_value(), row("seed").input_value()))
     # A prompt with a picture, written as text.
     asks("?target=journeys/takes/takes"); g.click(g.page.get_by_role("button", name="YAML")); picture = T / "boat.png"
-    picture.write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")); g.page.locator("input.picker").first.set_input_files(str(picture)); area = g.page.get_by_label("Input as YAML"); g.page.wait_for_function("() => document.querySelector('[aria-label=\"Input as YAML\"]').value.includes('(file 1)')", timeout=30000)
+    picture.write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")); g.page.locator(".drawer-body input[type=file]").first.set_input_files(str(picture)); area = g.page.get_by_label("Input as YAML"); g.page.wait_for_function("() => document.querySelector('[aria-label=\"Input as YAML\"]').value.includes('(file 1)')", timeout=30000)
     g.click(area); g.page.keyboard.press("Control+A"); g.page.keyboard.type(json.dumps({"prompt": {"text": "Like this", "references": [{"key": "boat", "type": "image", "file": "(file 1)"}]}})); g.shot("yaml")
     try:
         n = runs(); say(p.cozy("run", "show", n, "--json").out[:1200]); asks(f"?again={n}"); g.shot("again-with-a-picture"); held = row("prompt").input_value(); told("Run again of a prompt with a picture keeps the picture in the form", "Like this" in held and "references" in held and "boat" in held, held)
@@ -75,7 +75,7 @@ def signed_out(g, p, home):
     g.click(asks.get_by_role("link", name="Sign in")); g.page.wait_for_url(re.compile("/account")); drawer = g.page.locator(".drawer-body").last; mail = drawer.locator("input").first; mail.wait_for(); g.click(mail); g.page.keyboard.type("scratch@example.test"); g.shot("account-email"); g.page.keyboard.press("Enter")
     word = drawer.locator("input[autocomplete=one-time-code]").first; word.wait_for(timeout=20000); word.focus(); g.page.keyboard.type("123456", delay=20); g.page.wait_for_timeout(1500); g.shot("account-code")
     if drawer.get_by_text("Credit").count() == 0: g.page.keyboard.press("Enter")
-    drawer.get_by_text("Credit").first.wait_for(timeout=20000); g.shot("account-signed-in"); g.click(g.page.locator("a.iconb[aria-label=Close]").first); g.focus("chat")
+    drawer.get_by_text("Credit").first.wait_for(timeout=20000); g.shot("account-signed-in"); g.back(); g.focus("chat")
     pick = asks.get_by_label("New rental"); pick.wait_for(timeout=30000); g.shot("chat-signed-in"); check("signed in on the account's page: the chat has the cards for rent, with no reload", asks.get_by_role("link", name="Sign in").count() == 0); rents(g, "signed in", asks, "chat"); check("nothing is ordered", not ordered(), ordered())
     g.back() if g.page.locator("a.iconb[aria-label=Close]").count() else g.page.goto(g.url); g.ready()
 
