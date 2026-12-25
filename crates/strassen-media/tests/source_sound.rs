@@ -140,6 +140,23 @@ fn a_model_hears_the_sound_where_it_is_against_the_picture() {
             assert!(off < 0.25, "{kind}, sound {sound_late_s} s late, whole: {off} off");
         }
     }
+
+    // Two parts of 3 s in one file, the second's clock some seconds ahead: its frames come in a row, and so
+    // does the sound. The second part starts with its encoder's lead-in.
+    for jump_s in [30, 5] {
+        let part = |name: &str, args: &[&str]| {
+            let out = dir.path().join(name);
+            ffmpeg(&[&["-i", made.to_str().unwrap(), "-t", "3", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-b:a", "192k"], args].concat(), &out);
+            std::fs::read(out).unwrap()
+        };
+        let joined = dir.path().join("joined.ts");
+        std::fs::write(&joined, [part("1.ts", &[]), part("2.ts", &["-ss", "3", "-output_ts_offset", &(3 + jump_s).to_string()])].concat()).unwrap();
+        let whole = decode_video_file_packed_rgb8_with_audio(&joined, Some(48_000)).unwrap();
+        let left = whole.audio.unwrap().left;
+        assert!(whole.frame_count == 180 && left.len().abs_diff(288_000) < 4_800, "{jump_s}: {} frames, {} samples", whole.frame_count, left.len());
+        let (first, second) = (apart(&left, 0.0, 1.5), apart(&left, -1024.0 / 48_000.0, 4.0));
+        assert!(first < 0.25 && second < 0.25, "{jump_s}: {first} and {second} off");
+    }
 }
 
 /// Models were tuned on what FFmpeg gives: a clip whose sound starts with its picture is read as ever.
