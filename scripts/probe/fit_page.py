@@ -131,7 +131,7 @@ def talk(pw, p):
             for (const type of ['dragenter', 'dragover', 'drop']) root.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: data, clientX: at.x + 900, clientY: at.y + 700 })) }""", PICTURE)
         g.page.wait_for_timeout(1500); g.page.keyboard.press("Enter"); g.page.wait_for_timeout(1500); g.shot("picture-dropped"); g.open(); g.click("New conversation"); g.ask("Look at <boat>. " + FIRST); g.answer(); g.page.wait_for_timeout(500); g.shot("picture-asked")
         check(f"{tag}: the picture is in the question", g.turns.first.locator(".chat-files img").count() == 1, g.turns.first.inner_text()[:200])
-        tight(g); g.till("its summary", lambda: not g.says(), 60); g.ask(ASK); g.answer(); line = g.lines.last; said = line.inner_text(); g.press(line.get_by_role("button")); g.page.wait_for_timeout(900); g.shot("picture-unseen")
+        tight(g); g.till("its summary", lambda: not g.says(), 60); g.ask(MUCH); g.answer(); line = g.lines.last; said = line.inner_text(); g.press(line.get_by_role("button")); g.page.wait_for_timeout(900); g.shot("picture-unseen")
         check(f"{tag}: it says that its model no longer sees the picture, and shows which", "no longer sees one image" in said and line.locator(".chat-unseen img").count() == 1 and "boat" in line.locator(".chat-unseen").inner_text(), (said, line.inner_text()))
         check(f"{tag}: no console error, no broken page and no 5xx answer", not g.bad, g.bad)
         if tag == "encrypted":
