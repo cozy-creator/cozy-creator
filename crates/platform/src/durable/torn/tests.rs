@@ -170,6 +170,14 @@ fn tear(database: &Path, block: u64) {
     block_fails(database, block, ALWAYS, true);
 }
 
+/// This block of the database can't be read either.
+fn tear_too(database: &Path, block: u64) {
+    let file = File::open(database).unwrap();
+    let blocks = BTreeMap::from([(block, ALWAYS)]);
+    let number = file.metadata().unwrap().ino();
+    TORN.lock().unwrap().insert(number, (file, blocks));
+}
+
 fn try_open(database: &Path) -> rusqlite::Result<Connection> {
     sealed::open(database, OpenFlags::default(), Duration::from_secs(5))
 }
@@ -1005,4 +1013,73 @@ fn a_log_torn_as_it_began_begins_again() {
         drop(database);
         assert_eq!(count(&path), n);
     }
+}
+
+/// The power goes while a checkpoint writes a block of the database. The log has all that was to go there, but SQLite reads the first one
+/// before it looks at the log. If the power goes as that one is written again, all is as before.
+#[test]
+fn a_block_of_the_database_is_torn_as_the_log_is_copied() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from.db"), dir.path().join("to.db"));
+    let writer = create_as(&from, true);
+    (1..=10).for_each(|n| save(&writer, n));
+    copy_all(&writer, "PASSIVE").unwrap();
+    (11..=20).for_each(|n| save(&writer, n));
+    let was = Was::of(&from);
+    let last = (end(&writer) - 1) / BLOCK;
+    copy_all(&writer, "TRUNCATE").unwrap();
+    let copied = fs::read(&from).unwrap();
+    let blocks = was
+        .database
+        .chunks(BLOCK as usize)
+        .zip(copied.chunks(BLOCK as usize));
+    let written: Vec<_> = blocks
+        .enumerate()
+        .filter_map(|(block, (old, new))| (old != new).then_some(block as u64))
+        .collect();
+    assert!(written[0] == 0 && written.len() > 1);
+    for block in written {
+        // A plain disk gives back a half of the new one.
+        let mut half = Was {
+            database: was.database.clone(),
+            log: was.log.clone(),
+        };
+        let new = (block * BLOCK) as usize..(block * BLOCK + BLOCK / 2) as usize;
+        half.database[new.clone()].copy_from_slice(&copied[new]);
+        half.put(&to);
+        assert_eq!(count(&to), 20, "a half of block {block}");
+        was.put(&to);
+        tear_too(&to, block);
+        let database = try_open(&to).unwrap();
+        assert_eq!(found(&database).unwrap(), 20, "block {block}");
+        save(&database, 21);
+        drop(database);
+        assert_eq!(count(&to), 21);
+        assert!(kept(&to).is_empty());
+    }
+
+    // The end of the log is torn as well: a save was written meanwhile.
+    was.put(&to);
+    tear(&to, last);
+    tear_too(&to, 0);
+    assert!((19..=20).contains(&count(&to)));
+    let kept = kept(&to).pop().unwrap();
+    assert!(
+        fs::read(&kept.database)
+            .unwrap()
+            .starts_with(b"SQLite format 3\0")
+    );
+
+    // Nothing else has it.
+    writer
+        .execute("UPDATE saved SET what = upper(what) WHERE n = 1", [])
+        .unwrap();
+    let was = Was::of(&from);
+    was.put(&to);
+    tear_too(&to, 0);
+    let said = try_open(&to).unwrap_err().to_string();
+    assert!(said.contains("its log doesn't have that part"), "{said}");
+    assert!(said.ends_with("Nothing was changed"), "{said}");
+    was.is(&to);
 }

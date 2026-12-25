@@ -62,7 +62,7 @@ pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<C
         Err((Some(ErrorCode::SystemIoFailure), _)) => {
             drop(database);
             torn::mend(
-                &Alone::with(open(OpenFlags::SQLITE_OPEN_READ_WRITE)?)?,
+                &mut Alone::with(open(OpenFlags::SQLITE_OPEN_READ_WRITE)?)?,
                 path,
             )?;
             open(flags)
@@ -100,6 +100,8 @@ pub(super) struct Alone {
     /// SQLite's own open file: to open and close it once more would let go of SQLite's locks on it.
     file: *mut ffi::sqlite3_file,
     _open: Connection,
+    /// How it begins, if the disk doesn't have that (`torn::head`).
+    pub(super) head: Vec<u8>,
 }
 
 impl Alone {
@@ -109,6 +111,7 @@ impl Alone {
         let alone = Self {
             file: file(&database)?,
             _open: database,
+            head: vec![],
         };
         // SAFETY: nothing was read of the file yet, so the connection holds no lock on it. `Alone` keeps it open, and lets go of the locks.
         unsafe {
@@ -135,8 +138,32 @@ impl Alone {
 
     /// Fills `to` from what it has at `at`, with zeros past its end.
     pub(super) fn read(&self, to: &mut [u8], at: u64) -> rusqlite::Result<()> {
-        // SAFETY: as above.
-        said(unsafe { get(self.file, to, at as i64) })
+        let head = self.head.get(at as usize..).unwrap_or_default();
+        let (known, rest) = to.split_at_mut(head.len().min(to.len()));
+        known.copy_from_slice(&head[..known.len()]);
+        match rest.is_empty() {
+            true => Ok(()),
+            // SAFETY: as above.
+            false => said(unsafe { get(self.file, rest, at as i64 + known.len() as i64) }),
+        }
+    }
+
+    /// Writes `head` to the disk.
+    pub(super) fn put_head(&self) -> rusqlite::Result<()> {
+        if self.head.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: as above, with the lock that a checkpoint would take to write to it.
+        unsafe {
+            let own = &*(*ours(self.file)).own;
+            let write = own.xWrite.expect("a file writes");
+            let head = self.head.as_ptr().cast();
+            said(write(self.file, head, self.head.len() as c_int, 0))?;
+            said(own.xSync.expect("a file is flushed")(
+                self.file,
+                ffi::SQLITE_SYNC_FULL,
+            ))
+        }
     }
 }
 
