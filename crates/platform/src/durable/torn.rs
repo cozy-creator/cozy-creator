@@ -172,17 +172,10 @@ pub(super) fn is_left(path: &Path) -> bool {
 pub(super) fn anew(database: &Alone, path: &Path) -> io::Result<Option<u64>> {
     let at = beside(path, "-wal");
     let file = File::open(&at)?;
-    let mut bytes = vec![0; file.metadata()?.len() as usize];
-    let mut blocks = bytes.chunks_mut(BLOCK).enumerate();
-    // What can't be read is for `mend`.
-    if blocks.any(|(block, bytes)| read(&file, bytes, block * BLOCK).is_err()) {
-        return Ok(None);
-    }
+    let (bytes, torn) = blocks(&file, file.metadata()?.len());
     drop(file);
-    let log = Log {
-        bytes,
-        torn: vec![],
-    };
+    let torn = torn.into_iter().map(|(at, _)| at).collect();
+    let log = Log { bytes, torn };
     let Some((ends, behind)) = log.ends() else {
         return Ok(None);
     };
@@ -199,6 +192,18 @@ pub(super) fn anew(database: &Alone, path: &Path) -> io::Result<Option<u64>> {
     let log = log.up_to(ends);
     put(&at, &log)?;
     Ok(Some(log.len() as u64))
+}
+
+/// All of `file`, and where its blocks begin that can't be read, which are zeros there.
+fn blocks(file: &File, size: u64) -> (Vec<u8>, Vec<(usize, io::Error)>) {
+    let (mut bytes, mut torn) = (vec![0; size as usize], vec![]);
+    for (block, bytes) in bytes.chunks_mut(BLOCK).enumerate() {
+        if let Err(error) = read(file, bytes, block * BLOCK) {
+            bytes.fill(0);
+            torn.push((block * BLOCK, error));
+        }
+    }
+    (bytes, torn)
 }
 
 /// Writes the file `to`, and flushes it.
@@ -263,12 +268,7 @@ impl Log {
             file => file.map_err(|error| failed(path, error))?,
         };
         let about = file.metadata().map_err(|error| failed(path, error))?;
-        let (mut bytes, mut torn) = (vec![0; about.len() as usize], vec![]);
-        for (block, bytes) in bytes.chunks_mut(BLOCK).enumerate() {
-            if let Err(error) = read(&file, bytes, block * BLOCK) {
-                torn.push((block * BLOCK, error));
-            }
-        }
+        let (mut bytes, mut torn) = blocks(&file, about.len());
         let stored = torn.is_empty() || stored(path, &about);
         // Asked again once the disk has given all of it.
         torn.retain_mut(|(at, error)| {
@@ -503,10 +503,13 @@ impl Log {
     }
 
     /// Where the last save ends that SQLite would find, if one is there, and how many may be lost if whole ones are behind it: each page in
-    /// between that never got to the disk may have ended one.
+    /// between that never got to the disk may have ended one. None too if SQLite comes to a block that can't be read: that is for `mend`.
     fn ends(&self) -> Option<(usize, u32)> {
         let log = &self.bytes;
-        if log.len() < HEADER || sum(log, [0, 0], &log[..24]) != self.words(24) {
+        if log.len() < HEADER
+            || self.is_torn(&(0..HEADER))
+            || sum(log, [0, 0], &log[..24]) != self.words(24)
+        {
             return None;
         }
         let page = self.word(8) as usize;
@@ -518,7 +521,11 @@ impl Log {
         let (mut lost, mut behind) = (0, 0);
         for at in self.pages(step) {
             let own = &log[at..at + step];
-            let same = own[8..16] == log[16..24];
+            if whole && self.is_torn(&(at..at + step)) {
+                return None;
+            }
+            let torn = self.is_torn(&(at..at + PAGE_HEADER));
+            let same = !torn && own[8..16] == log[16..24];
             last = sum(log, sum(log, last, &own[..8]), &own[PAGE_HEADER..]);
             whole &= same && last == self.words(at + 16);
             let end = same && self.word(at + 4) != 0;
@@ -527,7 +534,7 @@ impl Log {
             }
             if !whole {
                 lost += u32::from(!same || end && !self.repeats(at, step));
-                behind = if end { lost } else { behind };
+                behind = if end || torn { lost } else { behind };
             }
         }
         Some((ends?, behind))
