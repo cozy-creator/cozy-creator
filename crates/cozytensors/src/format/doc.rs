@@ -306,6 +306,35 @@ pub fn is_gguf_record(asset: &str) -> bool {
     asset.to_ascii_lowercase().ends_with(".gguf.json")
 }
 
+/// By which rule a GGUF's own tokenizer cuts a text into words. The file only names it (`tokenizer.ggml.pre`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GgufWords {
+    Default,
+    Gpt2,
+    Llama3,
+    Qwen2,
+    Qwen35,
+    Qwen4,
+    Tekken,
+}
+
+impl GgufWords {
+    /// The rule llama.cpp takes for `name` (b13710, `src/llama-vocab.cpp`), where no name is its `default`. None: one this
+    /// version doesn't know, as llama.cpp refuses one that it doesn't.
+    pub fn named(name: Option<&str>) -> Option<Self> {
+        Some(match name.unwrap_or_default() {
+            "" | "default" => Self::Default,
+            "gpt-2" | "gpt2" => Self::Gpt2,
+            "llama-bpe" | "llama3" | "llama-v3" => Self::Llama3,
+            "qwen2" | "deepseek-r1-qwen" => Self::Qwen2,
+            "qwen35" => Self::Qwen35,
+            "qwen4" => Self::Qwen4,
+            "tekken" => Self::Tekken,
+            _ => return None,
+        })
+    }
+}
+
 /// Borrowing deserializer over a component's [`Config`] map with full JSON-object semantics
 /// (`Option<T>` and newtype wrappers work the same as deserializing from `Value::Object`).
 struct ConfigDeserializer<'de>(&'de Config);

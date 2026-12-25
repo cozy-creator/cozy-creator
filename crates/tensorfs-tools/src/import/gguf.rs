@@ -27,7 +27,7 @@ use serde_json::Value as Json;
 
 use crate::err::{refuse, Code, Result};
 use crate::format::decode::ggml::{blocks_shape, Type};
-use crate::format::{Dtype, Encoding};
+use crate::format::{Dtype, Encoding, GgufWords};
 use crate::gguf_names;
 
 /// The dtype of an unblocked ggml type, stored as a plain tensor.
@@ -505,6 +505,13 @@ pub(crate) struct Meta {
 impl Meta {
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("the record serializes")
+    }
+
+    /// Its tokenizer's kind, if this version doesn't know how one of it cuts a text.
+    pub(crate) fn unknown_tokenizer(&self) -> Option<&str> {
+        let text = |key: &str| self.kv.iter().find(|(name, ..)| name == key).and_then(|(.., value)| value.as_str());
+        let kind = text("tokenizer.ggml.pre").filter(|kind| GgufWords::named(Some(kind)).is_none());
+        kind.filter(|_| text("tokenizer.ggml.model") == Some("gpt2"))
     }
 
     /// With each tensor under the key it is stored by (`kept`: by its planned one), and no place for one whose bytes changed.

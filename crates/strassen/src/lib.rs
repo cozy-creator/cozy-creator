@@ -171,7 +171,7 @@ pub mod weights {
 /// Tokenization shared by model loaders and text encoders.
 pub mod tokenizer {
     pub use crate::internal::tokenizer::{
-        EncodeOptions, GgufTokenizerMetadata, Tokenizer, TokenizerKind, gguf_pre_tokenizer_regex,
+        EncodeOptions, GgufTokenizerMetadata, Tokenizer, TokenizerKind,
     };
 }
 

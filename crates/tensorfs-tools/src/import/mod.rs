@@ -1044,6 +1044,14 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
             let (pin, added) = gguf_documents(reference, into, req, &area, &mut files, &mut versions)?;
             filled.extend((!added.is_empty()).then_some((pin, added)));
         }
+        let another = files.keys().any(|path| matches!(name(path), "tokenizer.json" | "merges.txt"));
+        if let Some(kind) = plan.meta.unknown_tokenizer().filter(|_| !another) {
+            progress(&format!(
+                "warning: this version of Cozy doesn't know the kind of tokenizer in {file:?} ({kind:?}), so it can't run the file \
+                 as a language model. To run it as one, take the model from the repository the file was made from, which has its \
+                 tokenizer.json"
+            ), 0, 0);
+        }
         records.push((component.clone(), record, plan.meta));
         ggufs_planned.push((p.file, component, plan.tensors));
     }
@@ -1613,6 +1621,37 @@ mod tests {
         let out = dir.path().join("out");
         crate::export::gguf(&checkpoint, &out).unwrap();
         assert!(std::fs::read(out.join("model.gguf")).unwrap() == file);
+    }
+
+    #[test]
+    fn a_gguf_whose_tokenizer_is_of_an_unknown_kind_says_so_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let q8 = crate::format::decode::ggml::Type::by_name("q8_0").unwrap();
+        let said = |folder: &str, kind: &str, documents: &[&str]| {
+            let kv = [("general.type", "model"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", kind)]
+                .map(|(key, value)| (key.to_owned(), "string".to_owned(), json!(value)));
+            let mut file = super::gguf::header(3, &kv, &[("w.weight".into(), vec![32, 1], q8)]).unwrap();
+            file.resize(file.len() + 64, 1);
+            let source = dir.path().join(folder);
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(source.join("model.gguf"), file).unwrap();
+            for document in documents {
+                std::fs::write(source.join(document), "{}").unwrap();
+            }
+            let said = std::sync::Mutex::new(Vec::new());
+            convert(&Request {
+                sources: &[source.display().to_string()], converter: None, source_variant: None, trained_on: None, to_run: false,
+                archs: &Default::default(), access: &Access::default(), tmp: &dir.path().join(format!("{folder}-staging")),
+                progress: &|stage, _, _| said.lock().unwrap().push(stage.to_owned()), stop: None,
+            }, &mut Collected::default()).unwrap();
+            let said = said.into_inner().unwrap();
+            let at = |what: &str| said.iter().position(|line| line.contains(what));
+            (at("doesn't know the kind of tokenizer in \"model.gguf\" (\"glm4\")"), at("converting"))
+        };
+        let (warned, converting) = said("unknown", "glm4", &[]);
+        assert!(warned.is_some() && warned < converting, "{warned:?} {converting:?}");
+        assert_eq!(said("its-own", "glm4", &["tokenizer.json"]).0, None);
+        assert_eq!(said("known", "qwen2", &[]).0, None);
     }
 
     /// The file is 15 GB, and its server gives no more than the first MiB.
