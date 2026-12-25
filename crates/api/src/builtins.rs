@@ -60,7 +60,6 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/prompt-enhancer",
     "_/relayvsr",
     "_/seedvr2",
-    "_/upscale-models",
 ];
 
 /// Canonical native LLM package IDs served by `strassen-llm` / `qwen-lm`.
@@ -143,6 +142,7 @@ const REMOVED: &[Removed] = &[
     gone("_/qwen3.6", &[], "Qwen3.6", None),
     gone("_/rmbg-3", &["_/rmbg3", "_/rmbg-3.0", "_/fibo-edit-rmbg"], "RMBG 3.0", None),
     gone("_/sdxl", &["_/stable-diffusion-xl"], "SDXL", None),
+    gone("_/upscale-models", &["_/upscale-dat2"], "DAT2", Some("seedvr2/upscale_image")),
 ];
 
 /// One built-in package shipped natively with Cozy, projected from a [`ModelSpec`].
@@ -150,7 +150,7 @@ const REMOVED: &[Removed] = &[
 pub struct BuiltinPackage {
     /// Canonical Hub package name (`_/flux-2`).
     pub package: &'static str,
-    /// Additional accepted package names / legacy spellings (`_/flux-3-klein`, `_/upscale-dat2`).
+    /// Additional accepted package names / legacy spellings (`_/flux-3-klein`).
     pub aliases: &'static [&'static str],
     /// Canonical release version of the `cozy.package/1` manifest.
     pub release: &'static str,
@@ -747,7 +747,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 15);
+        assert_eq!(BUILTINS.len(), 14);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -845,10 +845,6 @@ mod tests {
         assert_eq!(
             find("_/flux.3-klein@0.13.2").map(|b| b.package),
             Some("_/flux.3-klein")
-        );
-        assert_eq!(
-            find("upscale-dat2").map(|b| b.package),
-            Some("_/upscale-models")
         );
         assert_eq!(
             find_by_application("h3:app").map(|b| b.package),
@@ -1345,7 +1341,7 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 15);
+        assert_eq!(actual_servable.len(), 14);
 
         for target in [
             "_/birefnet",
@@ -1358,9 +1354,6 @@ mod tests {
             "seedvr2/upscale",
             "seedvr2/upscale_image",
             "seedvr2-7b/upscale",
-            "_/upscale-models",
-            "upscale-dat2/upscale",
-            "upscale-models/upscale_image",
             "_/flux.3-klein",
             "flux.3-klein/image",
             "flux-3-klein/generate",

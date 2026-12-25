@@ -912,40 +912,11 @@ fn load_raw_entry(entry: &WeightEntry, ctx: &str) -> Result<Vec<u8>, ExecError> 
             length,
         } => {
             let mut buf = vec![0u8; *length];
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileExt;
-                file.read_exact_at(&mut buf, *offset).map_err(|e| ExecError::Backend {
-                    context: ctx.into(),
-                    detail: format!(
-                        "read {length} B at offset {offset} from '{}': {e}",
-                        path.display()
-                    ),
-                })?;
-            }
-            #[cfg(not(unix))]
-            {
-                use std::io::{Read, Seek, SeekFrom};
-                let mut f = file.try_clone().map_err(|e| ExecError::Backend {
-                    context: ctx.into(),
-                    detail: format!("clone weight shard '{}': {e}", path.display()),
-                })?;
-                f.seek(SeekFrom::Start(*offset))
-                    .map_err(|e| ExecError::Backend {
-                        context: ctx.into(),
-                        detail: format!(
-                            "seek weight shard '{}' to offset {offset}: {e}",
-                            path.display()
-                        ),
-                    })?;
-                f.read_exact(&mut buf).map_err(|e| ExecError::Backend {
-                    context: ctx.into(),
-                    detail: format!(
-                        "read {length} B at offset {offset} from '{}': {e}",
-                        path.display()
-                    ),
-                })?;
-            }
+            // Not by the file's position: other readers use the same handle.
+            cozytensors::direct::read_file_exact_at(file, &mut buf, *offset).map_err(|e| ExecError::Backend {
+                context: ctx.into(),
+                detail: format!("read {length} B at offset {offset} from '{}': {e}", path.display()),
+            })?;
             Ok(buf)
         }
     }
@@ -4207,6 +4178,29 @@ mod tests {
         let expected: Vec<f32> = [39, 10, 0, 10].iter().flat_map(|r| table[r * 100..(r + 1) * 100].to_vec()).collect();
         assert_eq!(rows, expected);
         assert!(store.load_weight_rows_f32("llm", "table", &[0, 40], 100).is_err());
+    }
+
+    /// The threads share one handle, and on Windows its position with it.
+    #[test]
+    fn threads_that_read_one_file_at_once_each_get_the_weight_they_asked_for() {
+        let weights: Vec<(String, Vec<u8>)> = (0..8).map(|n| (format!("w{n}"), vec![n; 4096])).collect();
+        let tensors: Vec<_> = weights.iter().map(|(key, bytes)| (key.as_str(), "F32", &[1024][..], &bytes[..])).collect();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("model.safetensors"), build_test_safetensors(&tensors)).unwrap();
+        let store = CheckpointWeightStore::new();
+        store.mount_safetensors_dir("model", dir.path(), SafetensorsMountOptions::new()).unwrap();
+
+        std::thread::scope(|threads| {
+            for first in 0..4 {
+                let (store, weights) = (&store, &weights);
+                threads.spawn(move || {
+                    for (key, bytes) in weights.iter().cycle().skip(first).take(2000) {
+                        let got = store.load_weight_bytes("model", key).unwrap();
+                        assert!(got == *bytes, "{key} came with the bytes {}..{}", got[0], got[4095]);
+                    }
+                });
+            }
+        });
     }
 
     #[test]

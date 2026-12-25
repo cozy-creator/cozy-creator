@@ -23,8 +23,7 @@ fn slot_leaf(slot: &Slot) -> &str {
 }
 
 fn is_lora_slot(slot: &Slot) -> bool {
-    let name = slot_leaf(slot).to_ascii_lowercase();
-    name.contains("lora") || slot.class.to_ascii_lowercase().contains("lora")
+    api::choices::holds_lora(slot_leaf(slot), &slot.class)
 }
 
 /// Whether a callable's declared model slot is a primary checkpoint weight (as opposed to an

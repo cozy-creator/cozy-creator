@@ -5844,7 +5844,7 @@ impl ExecutorSession {
                 // AND targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`) immediately
                 // while keeping pre-packed host-RAM weight regions alive within the safe host-RAM
                 // budget — leaving sibling `Level::Gpu` constructions' resident VRAM pages
-                // untouched. Non-VMM runners (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`) drop to
+                // untouched. Non-VMM runners (`BiRefNet`, `FaceIdentity`) drop to
                 // `Cold` so non-VMM GPU weights never leak across `Map(Level::Ram)`. Run
                 // device-wide `reclaim_idle` only when no sibling construction (in this lane or
                 // any sibling daemon lane) remains at `Level::Gpu` or active on this GPU.
@@ -16938,12 +16938,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             assert!(spec.is_some(), "`{fam}` is not in the catalog");
             caps
         };
-        for fam in ["bi-ref-net", "upscale-dat2"] {
-            assert!(
-                !caps_of(fam).supports_host_ram_demotion,
-                "non-VMM utility family `{fam}` must evict to Cold instead of stranding HostRam"
-            );
-        }
+        assert!(!caps_of("bi-ref-net").supports_host_ram_demotion, "a utility family must evict to Cold instead of stranding HostRam");
         for fam in ["flux3-klein", "qwen-image-2", "minimax-h3", "llm"] {
             assert!(caps_of(fam).supports_host_ram_demotion, "{fam}");
         }

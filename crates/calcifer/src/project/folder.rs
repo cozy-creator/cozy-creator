@@ -1676,8 +1676,7 @@ impl Folder {
             let conn = match writer.as_ref() {
                 Some(conn) => conn,
                 None => {
-                    extra = rusqlite::Connection::open_with_flags(self.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-                        .map_err(|e| Error::new(api::error::Kind::Unavailable, "vault_database", format!("Cozy couldn't open the project to save it: {e}.")))?;
+                    extra = db::connect(&self.db(), false)?;
                     &extra
                 }
             };

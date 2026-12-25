@@ -78,9 +78,9 @@ cozy run minimax-h3/generate prompt='ocean waves breaking against coastal basalt
 # Native LLM / VLM (streams tokens as generated)
 cozy run qwen3.5/ask prompt='Why is the sky blue?'
 
-# Background removal (RGBA alpha) & 4x super-resolution
+# Background removal (RGBA alpha) & upscaling to 4K
 cozy run birefnet/remove_background --file image=./character.png
-cozy run upscale-models/upscale_image --file image=./photo.png
+cozy run seedvr2/upscale_image --file image=./photo.png
 ```
 
 Useful flags:
@@ -119,7 +119,7 @@ All active built-in packages run natively in Rust on Strassen (no Python workers
 | `minimax-h3-image` | `generate` | MiniMax-H3-Image 6-step 4–20 MP T2I & up to 16-reference editing |
 | `p-h3-image` | `generate`, `upscale` | P-H3-Image 8-step 4–8 MP T2I & up to 8-reference editing |
 | `birefnet` | `remove_background` | Foreground matting (transparent RGBA PNG/WebP, white backdrop, or alpha mask) |
-| `upscale-models` (`upscale-dat2`) | `upscale_image` | DAT2 tiled 4× RGBA-preserving super-resolution |
+| `seedvr2` | `upscale_image`, `upscale` | SeedVR2 7B one-step restoration & upscaling of pictures (keeps transparency) and videos to 1080p–2160p |
 | `qwen3` / `qwen3.5` / `qwen4` | `ask`, `caption`, `write` | Native Rust Qwen3, Qwen3-VL, Qwen3.5 & Qwen4-35B-A3B MoE/GDN LLMs & VLMs (JSON schema constraints, reasoning budgets, MTP drafting) |
 
 Zero-GPU project tools built into Calcifer: `cozy/edit` (timeline video cutting & `.otio` export) and `cozy/frame` (frame extraction).
@@ -185,7 +185,7 @@ cargo build --release -p cozy --features dev-unpinned-kernels
 - **Storage:** `crates/cozytensors`, `crates/tensorfs`, `crates/tensorfs-tools` (`tfs` CLI & offline converters)
 - **Native Inference (Strassen):** `crates/varena`, `crates/strassen-kernels` (+ `codegen/`), `crates/strassen`, `crates/strassen-components`, `crates/strassen-media`, `crates/strassen-model`, `crates/cozy-runtime`
 - **Schemas, Plugins & SDKs:** `crates/cozy-plugin-spec`, `crates/cozy-inputs-derive`, `crates/cozy-model-catalog`, `crates/cozy-codegen`, `crates/cozy-package`, `crates/cozy-wasm-host`, `crates/cozy-sdk`
-- **Active Model Crates:** `crates/models/{birefnet,flux-3-klein,minimax-h3,qwen-image-2,qwen-lm,upscale-dat2}` (plus `face-detailer` & `face-swap` used by `cozy-eval`)
+- **Active Model Crates:** `crates/models/{birefnet,flux-3-klein,minimax-h3,qwen-image-2,qwen-lm,relayvsr,seedvr2}` (plus `face-detailer` & `face-swap` used by `cozy-eval`)
 - **Web, SDKs & Verification:** `web/app` (React 19 + PixiJS 8 Canvas UI), `web/journeys` (Playwright UI tests), `web/player` (WebRTC player), `sdk/{ts,python}`, `crates/cozy-eval`, `crates/cozy-journeys`, `examples/hero-shot-workflow`
 
 ### Local & Remote Dev Loops

@@ -5,7 +5,7 @@
 //! - `crates/strassen` is the pure-Rust `libtorch`-replacement library (tensors, ops, per-SM
 //!   sidecar CUDA kernels, `cuGraph`, NCCL Ulysses, `varena`).
 //! - `crates/models/*` (`flux-2`, `flux-3-klein`, `minimax-h3`, `ltx-2-5`, `qwen-image-2`,
-//!   `krea-2`, `moss-image`, `relayvsr`, `sdxl`, `upscale-dat2`, `birefnet`) depend only on
+//!   `krea-2`, `moss-image`, `relayvsr`, `sdxl`, `birefnet`) depend only on
 //!   `strassen`.
 //! - `crates/cozy-runtime` is the thin persistent `executor-api` worker process that wires
 //!   `executor-api`, `strassen`, and all Tier-1 + Tier-2 model crates together for Engine serving.

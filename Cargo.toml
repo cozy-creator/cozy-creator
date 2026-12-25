@@ -30,7 +30,6 @@ members = [
     "crates/models/qwen-lm",
     "crates/models/relayvsr",
     "crates/models/seedvr2",
-    "crates/models/upscale-dat2",
     "crates/needs",
     "crates/platform",
     "crates/project-vault",

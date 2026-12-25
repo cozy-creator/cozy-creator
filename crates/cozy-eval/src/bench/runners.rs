@@ -3128,18 +3128,12 @@ esac
         assert!(h3_vid_payload.get("width").is_none());
         assert!(h3_vid_payload.get("height").is_none());
 
-        // 4. Utility image tools (`birefnet`, `upscale-dat2` -> `upscale-models`) emit only `image`
-        //    (no prompt/seed) and never declare `cozy_edit_target`.
+        // 4. The utility image tool (`birefnet`) emits only `image`
+        //    (no prompt/seed) and never declares `cozy_edit_target`.
         let birefnet = find_model_spec("birefnet").unwrap();
         assert!(birefnet.cozy_edit_target.is_none());
         let biref_payload = build_cozy_bench_payload(&birefnet, edit, "");
         assert_eq!(biref_payload, json!({ "image": edit.ref_paths[0] }));
-
-        let upscale = find_model_spec("upscale-dat2").unwrap();
-        assert_eq!(upscale.id, "upscale-models");
-        assert!(upscale.cozy_edit_target.is_none());
-        let upscale_payload = build_cozy_bench_payload(&upscale, edit, "");
-        assert_eq!(upscale_payload, json!({ "image": edit.ref_paths[0] }));
 
         // Promptless video restoration utilities (`relayvsr`, `seedvr2`) resolve via aliases and
         // emit `video` without `prompt`.

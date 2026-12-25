@@ -18,7 +18,7 @@ use crate::ctx::{CozyCtx, LaunchWasmRunOptions};
 use crate::error::CozyError;
 use crate::models::{
     Flux3KleinImageRegionsItem, Flux3KleinImageRequest, Qwen4AskRequest,
-    UpscaleModelsUpscaleImageRequest, targets,
+    Seedvr2UpscaleImageRequest, targets,
 };
 use crate::native::ClientConfig;
 use crate::types::{
@@ -155,13 +155,14 @@ fn typed_generated_model_requests_serialize_canonically() {
 
     let released = Arc::new(Mutex::new(Vec::new()));
     let draft = make_scoped("deadbeef", &released);
-    let upscale_req = UpscaleModelsUpscaleImageRequest {
+    let upscale_req = Seedvr2UpscaleImageRequest {
         image: (&draft).into(),
         resolution: Some("2160p".into()),
+        ..Default::default()
     };
     let up_spec = upscale_req.to_call_spec().expect("serialize upscale spec");
-    assert_eq!(up_spec.target, targets::upscale_models::UPSCALE_IMAGE);
-    assert_eq!(up_spec.target, "upscale-models/upscale_image");
+    assert_eq!(up_spec.target, targets::seedvr2::UPSCALE_IMAGE);
+    assert_eq!(up_spec.target, "seedvr2/upscale_image");
     assert_eq!(up_spec.input["image"], "artifact:sha256:deadbeef");
     assert_eq!(up_spec.input["resolution"], "2160p");
 
@@ -178,7 +179,7 @@ fn typed_generated_model_requests_serialize_canonically() {
 #[test]
 fn target_normalization_and_wasm_validation_work() {
     assert_eq!(normalize_target("_/flux.3-klein/image").unwrap(), "flux.3-klein/image");
-    assert_eq!(normalize_target("upscale-models/upscale_image").unwrap(), "upscale-models/upscale_image");
+    assert_eq!(normalize_target("seedvr2/upscale_image").unwrap(), "seedvr2/upscale_image");
     assert_eq!(normalize_target("acme/my-pkg/run@1.2.3").unwrap(), "acme/my-pkg/run@1.2.3");
     assert!(normalize_target("").is_err());
 
@@ -524,10 +525,11 @@ async fn native_http_join_all_memo_ask_json_rewrite_workflows_and_raii_release()
     // 5. Typed models() upscale + emit_output persists final while dropping rejected candidate releases it
     let mut final_art = ctx
         .models()
-        .upscale_models()
-        .upscale_image(UpscaleModelsUpscaleImageRequest {
+        .seedvr2()
+        .upscale_image(Seedvr2UpscaleImageRequest {
             image: (&winner).into(),
             resolution: Some("2160p".into()),
+            ..Default::default()
         })
         .await
         .unwrap()
