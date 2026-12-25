@@ -10,6 +10,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use api::estimate::{Scaling, min_tokens_for_width, sanitize_ulysses_degrees};
 use executor_api::{JobId, PhysicalGpuId, StagePhase};
@@ -206,21 +207,24 @@ pub fn pauses(gpus: &[GpuSlot], jobs: &[RunnableJob], ctx: &AllocationContext) -
             _ => None,
         })
         .collect();
+    let levels: BTreeSet<Priority> = jobs.iter().filter(|job| is_waiting(job)).map(|job| job.priority).collect();
     let mut found = BTreeSet::new();
     for (holder, held, ..) in running.iter().filter(|(_, _, leaves, can)| *leaves || *can) {
-        let mut host = HostAccounting::new(gpus, ctx);
-        for (other, on, leaves, can) in &running {
-            if other.id != holder.id && (*leaves || !*can) {
-                host.commit_pinned(other, on, &gpu_by_id);
+        for &level in levels.range((Bound::Excluded(holder.priority), Bound::Unbounded)) {
+            let mut host = HostAccounting::new(gpus, ctx);
+            for (other, on, leaves, can) in &running {
+                if other.id != holder.id && (*leaves || !*can || other.priority >= level) {
+                    host.commit_pinned(other, on, &gpu_by_id);
+                }
             }
-        }
-        for job in jobs.iter().filter(|job| is_waiting(job) && job.priority > holder.priority) {
-            let room = |g: &PhysicalGpuId| {
-                gpu_by_id.get(g).is_some_and(|s| s.total_vram_bytes >= job.per_rank_vram_bytes && s.avail_vram_bytes >= job.free_vram_bytes)
-                    && host.fits(job, std::slice::from_ref(g))
-            };
-            if held.iter().any(room) {
-                found.insert((job.id, holder.id));
+            for job in jobs.iter().filter(|job| is_waiting(job) && job.priority == level) {
+                let room = |g: &PhysicalGpuId| {
+                    gpu_by_id.get(g).is_some_and(|s| s.total_vram_bytes >= job.per_rank_vram_bytes && s.avail_vram_bytes >= job.free_vram_bytes)
+                        && host.fits(job, std::slice::from_ref(g))
+                };
+                if held.iter().any(room) {
+                    found.insert((job.id, holder.id));
+                }
             }
         }
     }
@@ -1720,6 +1724,22 @@ mod tests {
         paused.state = JobRunState::Paused { next_step: 5, total_steps: 20, paused_at: Tick(120) };
         let p2 = plan_allocation(&idle_gpu, &[paused], &ctx(1), Tick(200));
         assert_eq!(p2.dispatches, vec![(JobId(1), vec![gpu(0)])]);
+    }
+
+    /// A job of the waiting one's own level keeps its host memory, so the batch job beside it is paused only if both have room.
+    #[test]
+    fn a_batch_job_pauses_only_with_host_memory_for_who_stays() {
+        let gpus = vec![slot(0, false, &[]), slot(1, false, &[])];
+        let peer = running(1, Priority::Normal, vec![gpu(0)], vec![1], 15, 1_500);
+        let batch = running(2, Priority::Batch, vec![gpu(1)], vec![1], 15, 1_500);
+        let mut waits = queued(3, Priority::Normal, vec![1], 50);
+        waits.per_rank_host_ram_bytes = 6 * GIB;
+        let jobs = [peer, batch, waits];
+        for (limit, pauses_it) in [(8 * GIB, false), (10 * GIB, true)] {
+            let ctx = AllocationContext { host_budget_limit_bytes: limit, ..ctx(2) };
+            assert_eq!(pauses(&gpus, &jobs, &ctx).contains(&(JobId(3), JobId(2))), pauses_it);
+            assert_eq!(plan_allocation(&gpus, &jobs, &ctx, Tick(100)).yields.iter().any(|y| y.job_id == JobId(2)), pauses_it);
+        }
     }
 
     #[test]

@@ -415,6 +415,8 @@ pub(crate) struct Picture {
     pub ready_at_ms: Option<i64>,
     /// What waits there that its frame doesn't list yet, as jobs ahead of any asked: every run sent to one on its way.
     pub ahead: Vec<v1::EstimateJob>,
+    /// The most urgent it runs anything of this computer's (`most_urgent`).
+    pub most: v1::Priority,
     /// The benchmarks its quotes stand on where a function's runs don't (cl-1024): those of every job quoted with it (`benched`).
     pub references: Arc<References>,
 }
@@ -667,11 +669,11 @@ pub(crate) fn formula(ask: &mut v1::EstimateJob, cost: Option<&::needs::Cost>, p
 }
 
 /// When `picture`'s machine would run each of `jobs` were they all sent there now, after its queue and what is ahead of it there; one on
-/// its way begins none before it serves. On this computer's clock.
+/// its way begins none before it serves. None is more urgent than the machine will run it. On this computer's clock.
 pub(crate) fn quote(picture: &Picture, jobs: &[v1::EstimateJob], now: i64) -> Vec<Offer> {
     let ready = picture.ready_at_ms.map_or(0, |at| (at - now).max(0) as u64);
     let asks: Vec<v1::EstimateJob> = (picture.ahead.iter().chain(jobs))
-        .map(|job| v1::EstimateJob { after_ms: job.after_ms.max(ready), ..job.clone() })
+        .map(|job| v1::EstimateJob { after_ms: job.after_ms.max(ready), priority: job.priority.min(picture.most), ..job.clone() })
         .collect();
     let quotes = api::estimate::quote(&picture.frame, now, &asks, &picture.references);
     let load = (picture.frame.queue.as_ref().map_or(0, Vec::len) + picture.ahead.len()) as u32;
@@ -764,7 +766,8 @@ fn last_picture(api: &Arc<Api>, on: &On, name: &str) -> Result<Picture, String> 
     if let Some(broken) = &frame.broken {
         return Err(format!("it's broken: {}", broken.message));
     }
-    Ok(Picture { on: on.clone(), name: name.to_owned(), frame: linked(api, name, frame), ready_at_ms: None, ahead: vec![], references: Arc::default() })
+    let most = most_urgent(api.calcifer.store(), name);
+    Ok(Picture { on: on.clone(), name: name.to_owned(), frame: linked(api, name, frame), ready_at_ms: None, ahead: vec![], most, references: Arc::default() })
 }
 
 /// Whether `frame` is its machine's whole picture: Engine answers its status while it starts with its identity and boot step alone
@@ -802,10 +805,8 @@ async fn offered(api: &Arc<Api>, jobs: &[Job], machines: &[On], pictured: &[Resu
         let answer = match pictured {
             Ok(picture) => {
                 let mut asks = vec![];
-                let most = most_urgent(api.calcifer.store(), &picture.name);
                 for &at in &mine {
                     let mut ask = asked(&jobs[at], prior(api, picture, &jobs[at]).await);
-                    ask.priority = ask.priority.min(most);
                     formula(&mut ask, jobs[at].cost.as_deref(), picture);
                     api::estimate::learn_reads(frames, &mut ask);
                     asks.push(ask);
@@ -967,7 +968,8 @@ async fn picture(api: &Arc<Api>, on: &On, update: bool) -> Result<Picture, Strin
         return Err(format!("it's updating to cozy {own} first (run {})", run.name));
     }
     let frame = linked(api, &row.name, frame);
-    Ok(Picture { on: on.clone(), name: row.name, frame, ready_at_ms: None, ahead: vec![], references: Arc::default() })
+    let most = most_urgent(api.calcifer.store(), &row.name);
+    Ok(Picture { on: on.clone(), name: row.name, frame, ready_at_ms: None, ahead: vec![], most, references: Arc::default() })
 }
 
 /// An offer in a line of the log: `stand-c finishes in 480 s (Measured, warm)`, `pluto finishes in 390 s (None; 120 s preparing,
@@ -1113,6 +1115,67 @@ mod tests {
             ready_at_ms: None,
             colocation_hits: 0,
         }
+    }
+
+    /// A fast machine in a ten-minute video against a slow idle one (cl-1607).
+    #[test]
+    fn a_question_goes_to_a_busy_machine_only_if_it_pauses_there() {
+        let picture = |name: &str, answer_ms: f64, most: v1::Priority| Picture {
+            on: On::Machine(name.into()),
+            name: name.into(),
+            frame: v1::StatusFrame {
+                node: v1::NodeStatus { phase: v1::NodePhase::Ready, ..Default::default() },
+                serving_gpus: 1,
+                gpus: vec![v1::Gpu { name: "RTX 4090".into(), memory_bytes: 24 << 30, ..Default::default() }],
+                environments: vec![v1::Environment {
+                    package: "org/chat".into(),
+                    release: "1.0.0".into(),
+                    functions: vec![v1::HeldFunction { entrypoint: "write".into(), timed_as: "org/chat/write".into(), widths: vec![1] }],
+                    ..Default::default()
+                }],
+                times: Some(
+                    [("org/chat/write", answer_ms), ("org/video/generate", 600_000.0)]
+                        .map(|(function, ms)| v1::Timed {
+                            function: function.into(),
+                            runs: vec![v1::TimedRun { width: 1, ms, ..Default::default() }],
+                            ..Default::default()
+                        })
+                        .into(),
+                ),
+                ..Default::default()
+            },
+            ready_at_ms: None,
+            ahead: vec![],
+            most,
+            references: Arc::default(),
+        };
+        let goes_to = |most: v1::Priority| {
+            let mut busy = picture("busy", 2_000.0, most);
+            busy.frame.gpus[0].tier2_yield_eta_ms = Some(1_200);
+            busy.frame.queue = Some(vec![v1::Queued {
+                run: "video".into(),
+                function: "org/video/generate".into(),
+                widths: vec![1],
+                running: true,
+                width: 1,
+                gpu_at_unix_ms: 1_000,
+                ..Default::default()
+            }]);
+            let question = crate::plan::Job {
+                ask: v1::EstimateJob { key: "0".into(), function: "org/chat/write@1.0.0".into(), gpu: true, priority: v1::Priority::Interactive, ..Default::default() },
+                priors: vec![],
+                machines: vec![0, 1],
+                needs: vec![],
+                after_at_ms: None,
+                after_untimed: false,
+                stay: None,
+                cost: None,
+            };
+            let placed = crate::plan::plan(&[busy, picture("idle", 20_000.0, v1::Priority::Interactive)], &[question], 1_000);
+            placed[0].chosen.as_ref().map(|(_, offer)| offer.machine.to_string())
+        };
+        assert_eq!(goes_to(v1::Priority::Interactive).as_deref(), Some("busy"));
+        assert_eq!(goes_to(v1::Priority::Normal).as_deref(), Some("idle"));
     }
 
     #[test]
