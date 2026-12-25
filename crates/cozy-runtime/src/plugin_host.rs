@@ -2123,7 +2123,8 @@ impl PluginHost {
                     .unwrap_or_else(|| "text".to_owned());
                 let numeric_req_id =
                     NEXT_LLM_WORKER_REQ_ID.fetch_add(1, Ordering::Relaxed).max(1);
-                let job = strassen_model::LlmWorkerJob::from_hints(
+                let work_dir = run_ctx.create_optional_work_dir()?;
+                let mut job = strassen_model::LlmWorkerJob::from_hints(
                     numeric_req_id,
                     target_pkg,
                     expected_hash,
@@ -2133,6 +2134,7 @@ impl PluginHost {
                     Arc::clone(&cancel_token),
                     active_loras,
                 );
+                job.folder = work_dir.as_ref().map(|dir| dir.path().to_path_buf());
 
                 let mut progress_sink = IpcRunProgressSink::new(
                     &request_id,

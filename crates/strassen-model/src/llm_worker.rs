@@ -19,6 +19,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -81,6 +82,8 @@ pub struct LlmWorkerJob {
     pub resolved_slot_configs: BTreeMap<String, Value>,
     /// Per-request typed immutable resources (`req.prepared::<T>()`) swapped per lane (`cr-455`).
     pub prepared_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
+    /// The call's own, for its videos' frames.
+    pub folder: Option<PathBuf>,
 }
 
 impl LlmWorkerJob {
@@ -113,6 +116,7 @@ impl LlmWorkerJob {
             staged_videos: hints.staged_videos.clone(),
             resolved_slot_configs: hints.resolved_slot_configs.clone(),
             prepared_resources: hints.prepared_resources.clone(),
+            folder: None,
         }
     }
 }
@@ -798,7 +802,9 @@ fn admit_job<'r>(
     }
     // Input names are local to the invocation. A failed admission drops its
     // partial store here without touching any running task or retained weights.
-    let artifacts = Arc::new(Mutex::new(ArtifactStore::new()));
+    let mut artifacts = ArtifactStore::new();
+    artifacts.set_folder(job.folder);
+    let artifacts = Arc::new(Mutex::new(artifacts));
     if let Err(err) = stage_entrypoint_media_into_store(
         &artifacts,
         &job.staged_media,
@@ -1251,6 +1257,69 @@ mod tests {
         }))
     }
 
+    #[derive(ModelInputs)]
+    #[cozy(entrypoint = "clips", summary = "Opens one input video after the other")]
+    struct ClipsInputs {
+        folder: String,
+    }
+
+    #[entrypoint(package = "_/test-clips")]
+    async fn clips(req: &mut Request<'_>, args: ClipsInputs) -> AuthorResult<Value> {
+        let ClipsInputsFields { folder } = args.into_fields();
+        let files = || std::fs::read_dir(&folder).unwrap().count();
+        assert_eq!(files(), 0, "nothing is unpacked before it's asked for");
+        let mut seen = Vec::new();
+        for id in ["a", "b", "a"] {
+            req.release_staged_videos(&[id])?;
+            let video = req.staged_video(id)?;
+            assert_eq!(req.staged_video(id)?, video);
+            let mut frames = req.open_video(&video).await?;
+            assert_eq!(files(), 1, "only this one's frames");
+            seen.push((video.width(), frames.frame(0)?.bytes().len()));
+        }
+        Ok(serde_json::json!(seen))
+    }
+
+    #[test]
+    fn a_calls_videos_are_unpacked_one_at_a_time_in_its_folder() {
+        let (dir, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let staged_videos = [("a", 64), ("b", 32)].map(|(id, width)| {
+            let path = dir.path().join(format!("{id}.mp4"));
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", &format!("testsrc2=s={width}x32:r=8:d=1"), "-pix_fmt", "yuv420p"])
+                .arg(&path)
+                .status();
+            assert!(made.unwrap().success());
+            StagedVideoRegistration { artifact_id: id.into(), path, fps: Some(4.0), min_frames: None, max_frames: None, max_edge: None, video_end: None }
+        });
+        let store = Arc::new(CheckpointWeightStore::new());
+        let host = WorkerLlmHost::open_mounted(Engine::cpu(SmArch::Sm120), None, store, "model", BTreeMap::new(), BTreeMap::new(), None).unwrap();
+        let mut registry = OperationRegistry::new();
+        registry.register(&CLIPS_REGISTRATION).unwrap();
+        let job = LlmWorkerJob {
+            request_id: 1,
+            package: "_/test-clips".into(),
+            entrypoint: "clips".into(),
+            expected_schema_hash: Some(CLIPS_REGISTRATION.schema_hash()),
+            payload: serde_json::json!({ "folder": folder.path() }),
+            decoded_input: None,
+            registry: Arc::new(registry),
+            authority_scope: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            loras: LoraSet::empty_arc(),
+            staged_media: Vec::new(),
+            staged_media_digests: BTreeMap::new(),
+            staged_image_max_edge: None,
+            staged_videos: staged_videos.to_vec(),
+            resolved_slot_configs: BTreeMap::new(),
+            prepared_resources: BTreeMap::new(),
+            folder: Some(folder.path().into()),
+        };
+        let out = host.submit_and_stream(job, |_| {}).unwrap();
+        assert_eq!(out.raw_output, serde_json::json!([[64, 64 * 32 * 3], [32, 32 * 32 * 3], [64, 64 * 32 * 3]]));
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0, "they go with the call");
+    }
+
     #[test]
     fn worker_llm_host_isolates_concurrent_lane_states_across_interleaved_polls() {
         let dir = tempfile::tempdir().unwrap();
@@ -1333,6 +1402,7 @@ mod tests {
                     staged_videos: Vec::new(),
                     resolved_slot_configs: slot_cfgs,
                     prepared_resources: res,
+                    folder: None,
                 }
             };
 
@@ -1469,6 +1539,7 @@ mod tests {
             staged_videos: Vec::new(),
             resolved_slot_configs: BTreeMap::new(),
             prepared_resources: BTreeMap::new(),
+            folder: None,
         };
 
         // Run A (proj-A, item=1) and B (proj-B, item=2) concurrently on ONE WorkerLlmHost.
@@ -1555,6 +1626,7 @@ mod tests {
             staged_videos: Vec::new(),
             resolved_slot_configs: BTreeMap::new(),
             prepared_resources: BTreeMap::new(),
+            folder: None,
         };
 
         let h_a = Arc::clone(&host);
@@ -1673,6 +1745,7 @@ mod tests {
             staged_videos: Vec::new(),
             resolved_slot_configs: BTreeMap::new(),
             prepared_resources: BTreeMap::new(),
+            folder: None,
         };
 
         let out = host
@@ -1718,6 +1791,7 @@ mod tests {
             staged_videos: Vec::new(),
             resolved_slot_configs: BTreeMap::new(),
             prepared_resources: BTreeMap::new(),
+            folder: None,
         };
         let h_busy = Arc::clone(&host);
         let th_busy = std::thread::spawn(move || h_busy.submit_and_stream(busy_job, |_| {}));

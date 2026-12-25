@@ -409,24 +409,12 @@ pub fn decode_staged_video_rgb8(
     )
 }
 
-/// Resolve `WORK_DIR_RESOURCE_KEY` or create an RAII [`tempfile::TempDir`] guard for scratch
-/// mux/splice files.
-pub fn resolve_work_dir(req: &Request<'_>) -> AuthorResult<(PathBuf, Option<tempfile::TempDir>)> {
-    if let Some(dir) = req.host_resource::<PathBuf>(WORK_DIR_RESOURCE_KEY) {
-        let path = (*dir).clone();
-        std::fs::create_dir_all(&path).map_err(|e| AuthorError::InvalidOp {
-            op: "resolve_work_dir".into(),
-            detail: e.to_string(),
-        })?;
-        Ok((path, None))
-    } else {
-        let tmp = tempfile::tempdir().map_err(|e| AuthorError::InvalidOp {
-            op: "resolve_work_dir".into(),
-            detail: e.to_string(),
-        })?;
-        let path = tmp.path().to_path_buf();
-        Ok((path, Some(tmp)))
-    }
+/// The call's own folder, which goes with the call. Only a call with no media in or out has none.
+pub fn resolve_work_dir(req: &Request<'_>) -> AuthorResult<PathBuf> {
+    req.host_resource::<PathBuf>(WORK_DIR_RESOURCE_KEY).map(|dir| (*dir).clone()).ok_or_else(|| AuthorError::InvalidOp {
+        op: "resolve_work_dir".into(),
+        detail: "this call has no folder of its own".into(),
+    })
 }
 
 /// Build standard [`EncodedVideoOutput`] (`RationalFps`, `video_meta`, `output_meta`) and emit

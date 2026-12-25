@@ -16,7 +16,7 @@
 #![forbid(unsafe_code)]
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -65,6 +65,8 @@ pub struct TeBinding {
     pub model_name: Option<String>,
     /// Per-invoke stage memo (Tier 0 host-RAM LRU + Tier 1 Engine disk store).
     pub stage_memo: StageMemoHandle,
+    /// The call's own, for the frames of its reference videos.
+    pub folder: Option<PathBuf>,
 }
 
 struct ThreadWake(Thread);
@@ -991,7 +993,7 @@ impl StrassenNativeTeService {
         req: &TextEncodeRequest,
         on_stage: Option<&mut (dyn FnMut(&str) + Send)>,
     ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
-        self.encode_scoped(req, on_stage, None, PostEncodeHygieneMode::Final)
+        self.encode_scoped(req, on_stage, None, PostEncodeHygieneMode::Final, None)
     }
 
     fn encode_scoped(
@@ -1000,6 +1002,7 @@ impl StrassenNativeTeService {
         on_stage: Option<&mut (dyn FnMut(&str) + Send)>,
         parent: Option<&mut EncoderParent<'_>>,
         hygiene: PostEncodeHygieneMode,
+        folder: Option<&Path>,
     ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
         Self::validate_request(req).map_err(ModelError::Strassen)?;
 
@@ -1024,7 +1027,9 @@ impl StrassenNativeTeService {
             .resolve_taps_and_depth(req)
             .map_err(ModelError::Strassen)?;
 
-        let artifacts = Arc::new(Mutex::new(ArtifactStore::new()));
+        let mut artifacts = ArtifactStore::new();
+        artifacts.set_folder(folder.map(Path::to_path_buf));
+        let artifacts = Arc::new(Mutex::new(artifacts));
         let (formatted, media_items, drop_prefix, add_special, parse_special) = {
             let mut art = artifacts.lock().unwrap_or_else(|e| e.into_inner());
             self.prepare_prompt_and_media(req, &mut art)
@@ -1850,7 +1855,7 @@ impl<'a> NativeTeAdapter<'a> {
         if let Some(flag) = dispatched_flag.as_deref_mut() {
             *flag = true;
         }
-        match svc.encode_scoped(req, on_stage, parent, hygiene) {
+        match svc.encode_scoped(req, on_stage, parent, hygiene, self.binding.folder.as_deref()) {
             Ok((raw_out, tags)) => {
                 self.native_dispatch_count.fetch_add(1, Ordering::Relaxed);
                 let norm =

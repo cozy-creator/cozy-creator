@@ -1494,6 +1494,7 @@ impl HostAuthorSession {
         //    under their exact IDs (preserving RGBA alpha when unresized; cleaned up automatically
         //    by `_artifact_cleanup` on drop).
         let default_vision_fps = self.core.default_vision_fps();
+        self.artifacts.lock().unwrap_or_else(|e| e.into_inner()).set_folder(env.work_dir().map(Path::to_path_buf));
         stage_entrypoint_media_into_store(
             &self.artifacts,
             &hints.staged_media,
@@ -3126,7 +3127,7 @@ mod tests {
             path: img_path,
             media_type: "image/png".into(),
         }];
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         stage_entrypoint_media_into_store(
             &store,
             &staged,

@@ -173,9 +173,23 @@ if [[ -n "$unexpected_py" ]]; then
   printf '%s' "$unexpected_py" >&2
 fi
 
+# 6. A call writes in its own folder (`resolve_work_dir`), which goes with it: no shared temporary folder in what runs one, outside tests.
+shared_temp="$(
+  git ls-files --cached --others --exclude-standard -- crates/strassen/src crates/strassen-{model,media,components}/src \
+    crates/{cozy-runtime,cozy-wasm-host}/src 'crates/models/*/src' 'crates/workflows/*/src' \
+    | grep -E '\.rs$' | grep -vE '(^|/)tests?(/|\.rs$|_)|_tests?\.rs$' | while IFS= read -r file; do
+      awk -v file="$file" '/^[[:space:]]*#\[cfg\((all\()?test/ { exit }
+        /temp_dir\(\)|tempfile::(tempdir|tempfile)\(|TempDir::new\(|NamedTempFile::new\(/ { print file ":" FNR ": " $0 }' "$file"
+    done
+)"
+if [[ -n "$shared_temp" ]]; then
+  fail "A call's files belong in its own folder, not in a shared temporary one:"
+  echo "$shared_temp" >&2
+fi
+
 if [[ "$failures" -ne 0 ]]; then
   echo "Repository invariants FAILED ($failures violation(s))." >&2
   exit 1
 fi
 
-echo "Repository invariants OK (0 faer/pulp in cozytensors, 100% #![forbid(unsafe_code)] on safe crates/plugins, 0 strassen::internal in models, shrink-only .py allowlist intact)."
+echo "Repository invariants OK (0 faer/pulp in cozytensors, 100% #![forbid(unsafe_code)] on safe crates/plugins, 0 strassen::internal in models, no shared temporary folder in a call, shrink-only .py allowlist intact)."
