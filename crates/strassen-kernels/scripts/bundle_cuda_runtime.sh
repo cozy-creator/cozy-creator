@@ -102,6 +102,14 @@ fetch cublas "${cublas[@]}"
 fetch nvrtc "${nvrtc[@]}"
 fetch cudnn "${cudnn[@]}"
 
+# cuDNN opens its parts by the names in its own files, so a part missing from the list above would only show on a card.
+opened="$(cd "$stage" && LC_ALL=C grep -aohE 'libcudnn[a-z0-9_]*\.so|cudnn[a-z0-9_]*\.dll' "${cudnn[@]}" | sort -u || true)"
+[[ "$opened" == *cudnn_graph* ]] || { echo "error: cuDNN's files don't name their parts any more" >&2; exit 1; }
+for part in $opened; do
+    case "$part" in *cudnn_adv* | *cudnn_ext*) continue ;; esac
+    [[ " ${cudnn[*]} " == *" $part"[.\ ]* ]] || { echo "error: cuDNN opens $part, which isn't packed" >&2; exit 1; }
+done
+
 if [[ "$platform" == linux-* ]]; then
     # The files stay as NVIDIA made them: its licence allows passing them on only unmodified, and patchelf 0.18 misaligned
     # two of them (cr-538).
