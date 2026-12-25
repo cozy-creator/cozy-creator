@@ -718,6 +718,9 @@ fn readable(rows: Vec<String>) -> Vec<Execution> {
 }
 
 pub(crate) fn db_error(error: impl std::fmt::Display + 'static) -> io::Error {
+    if let Some(error) = (&error as &dyn std::any::Any).downcast_ref::<serde_json::Error>() {
+        return io::Error::other(executor_api::misread(error));
+    }
     use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, DiskFull, FileLockingProtocolFailed, SystemIoFailure};
     let code = (&error as &dyn std::any::Any).downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code);
     match code {

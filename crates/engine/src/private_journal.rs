@@ -179,7 +179,7 @@ fn earlier_payload(path: &Path) -> io::Result<(String, Vec<u8>)> {
         context: String,
         payload: String,
     }
-    let blob: Blob = serde_json::from_slice(&fs::read(path)?)?;
+    let blob: Blob = serde_json::from_slice(&fs::read(path)?).map_err(|_| invalid())?;
     Ok((blob.context, STANDARD.decode(blob.payload).map_err(|_| invalid())?))
 }
 
