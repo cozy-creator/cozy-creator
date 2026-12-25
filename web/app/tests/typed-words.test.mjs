@@ -13,18 +13,16 @@ for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTM
 Object.defineProperty(globalThis, "localStorage", { value: storage(), configurable: true })
 Object.defineProperty(globalThis, "sessionStorage", { value: storage(), configurable: true })
 
-let vite, CanvasStore, ApiError, transitionOverlay, merge, nextProjectOrder
+let vite, CanvasStore, ApiError, merge, nextProjectOrder
 before(async () => {
   vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
   ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
   ;({ merge } = await vite.ssrLoadModule("/src/canvas/words.ts"))
   ;({ nextProjectOrder } = await vite.ssrLoadModule("/src/api/projectOrder.ts"))
   ;({ ApiError } = await vite.ssrLoadModule("/src/api/client.ts"))
-  ;({ transitionOverlay } = await vite.ssrLoadModule("/src/canvas/state/nodeOverlay.ts"))
 })
 after(() => vite.close())
 
-const ID = "e1"
 let chosen = 0
 
 /** Calcifer with one box, `hero`: it knows a row by its id, so what's typed goes to its row, or the whole request is refused. A choice is refused the first time. */
@@ -83,22 +81,16 @@ const page = (calcifer) => {
   }
   const store = new CanvasStore(client, { add: (action) => queue.push(action) }, "p")
   store.note = (text, error) => notes.push(error?.body?.code ?? text)
+  store.attach(new Proxy({}, { get: () => () => undefined }))
   store.ports = { ...store.ports, readAgain() { news.push({ row: calcifer.said(), began: nextProjectOrder() }) }, readWhole() {}, onFirstRead() {} }
-  const first = calcifer.said()
-  store.commitRecord({ id: ID, localName: "hero", serverName: "hero", asset: first.asset, serverAsset: first.asset, overlay: { kind: "idle" }, pose: { kind: "synced", card: { x: 0, y: 0 } }, render: { kind: "quiet", takes: [], suppressedTakes: new Set() }, ui: { hereWords: true } })
-  store.state = { heads: first.heads, assets: [first.asset] }
+  store.applyCanvas({ hero: { x: 0, y: 0 } })
   const hear = () => {
     if (!news.length) return
-    const { row: { heads, asset: read }, began = nextProjectOrder() } = news.shift()
-    const prev = store.getById(ID)
-    const now = prev.serverAsset.etag === read.etag ? prev.serverAsset : read
-    store.state = { heads, assets: [now] }
-    const { overlay, effects } = transitionOverlay(ID, prev.overlay, { type: "server_snapshot", present: true, asset: now, prevAssetEtag: prev.serverAsset.etag, snapshotSeq: began, rowSeq: began })
-    store.commitRecord({ ...prev, overlay, serverAsset: now, asset: now })
-    for (const { type, asset, mine, runTypedOver } of effects) {
-      if (type === "reconcile_asset") store.applyReconciledAsset(ID, prev, asset, mine, runTypedOver, { began, wholeBegan: began, queued: new Set(), noRoom: new Map(), noGpu: new Map(), warnings: new Map() })
-    }
+    const { row: { heads, asset }, began = nextProjectOrder() } = news.shift()
+    store.applyState({ id: "p", name: "p", assets: [asset], queue: [], entities: [], heads, began, wholeBegan: began })
   }
+  news.push({ row: calcifer.said() })
+  hear()
   const go = () => {
     if (going || !queue.length) return
     const action = queue.shift()
@@ -123,7 +115,7 @@ const page = (calcifer) => {
   const rows = () => store.valueOf("hero", "shots").map(({ prompt }) => prompt)
   const typeRow = (at, prompt) => type("shots", store.valueOf("hero", "shots").map((row, i) => (i === at ? { ...row, prompt } : row)))
   calcifer.pages.push(own)
-  return { own, notes, news, hear, go, take, answer, settle, type, typeRow, rows, prompt: () => store.valueOf("hero", "prompt"), choose: () => void store.setField("hero", "choice", `c${++chosen}`) }
+  return { store, own, notes, news, hear, go, take, answer, settle, type, typeRow, rows, prompt: () => store.valueOf("hero", "prompt"), choose: () => void store.setField("hero", "choice", `c${++chosen}`) }
 }
 
 const standing = ({ now }) => [now.prompt, now.rows.map(([, prompt]) => prompt)]
@@ -202,6 +194,23 @@ it("saves another window's words once when they come while a save is on its way"
   await a.settle()
   while (a.news.length) a.hear()
   assert.deepEqual([...standing(calcifer), a.prompt()], ["p one, from B!", ["a fox", "it rains hard", "the end"], "p one, from B!"])
+})
+
+it("puts what's typed where it was typed when another window's words are held back", async () => {
+  const calcifer = serving(), a = page(calcifer), b = page(calcifer)
+  a.type("prompt", "p one")
+  await a.settle()
+  for (const one of [a, b]) one.hear()
+  a.store.pinAutoSetup("hero", { tool: "a/other", fields: { steps: 8 } })
+  a.go()
+  b.type("prompt", "From B: p one")
+  await b.settle()
+  a.hear()
+  assert.equal(a.prompt(), "p one")
+  a.type("prompt", "p one!")
+  await a.settle()
+  while (a.news.length) a.hear()
+  assert.deepEqual([calcifer.now.prompt, a.prompt()], ["From B: p one!", "From B: p one!"])
 })
 
 it("keeps what's typed when the box can't be read after a refusal", async () => {
