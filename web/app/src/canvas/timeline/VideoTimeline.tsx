@@ -153,6 +153,7 @@ function Timeline({ view, plan, direct, take }: { view: NodeRecord; plan: VideoP
   const canRender = selectedSpan && src && s && !blocked && selectedSpan.cut && plan.generate.length === 1
     && selectedSpan.prompt.trim() && fps === 24 && s.at === 0 && s.out - s.in === plan.frames
     && selectedSpan.end - selectedSpan.start >= fps * 5 && selectedSpan.end - selectedSpan.start <= fps * 15
+  const submit = canRender && selectedSpan ? () => store.run(name, { videoSpan: selectedSpan.id }) : undefined
   return (
     <>
       {!direct && (
@@ -165,11 +166,23 @@ function Timeline({ view, plan, direct, take }: { view: NodeRecord; plan: VideoP
       )}
       <div className="tl canvas-control video-plan" aria-label="Video timeline" data-expanded={expanded} tabIndex={0}
         onKeyDown={(e) => {
-          if ((e.target as Element).closest("button, input, select, textarea, [contenteditable]") || e.altKey || e.metaKey || e.ctrlKey) return
+          const target = e.target as Element
+          if (target.closest("input, select, textarea, [contenteditable]")) return
+          // A track or its buttons own Delete, even with no edit selected.
+          // Keep focus here after removal so key repeat cannot reach the whole node.
+          if (e.key === "Delete" || e.key === "Backspace") {
+            e.preventDefault()
+            e.stopPropagation()
+            if (expanded && selectedSpan && !e.repeat) {
+              e.currentTarget.focus()
+              remove()
+            }
+            return
+          }
+          if (target.closest("button") || e.altKey || e.metaKey || e.ctrlKey) return
           if (e.key === " ") playback.toggle()
           else if (e.key === "ArrowLeft" || e.key === "ArrowRight") playback.seek(Math.max(0, Math.min(plan.frames - 1, playback.frame.get() + (e.key === "ArrowLeft" ? -1 : 1))))
           else if (expanded && e.key.toLowerCase() === "s") add(true)
-          else if (expanded && selectedSpan && (e.key === "Delete" || e.key === "Backspace")) remove()
           else return
           e.preventDefault()
           e.stopPropagation()
@@ -194,12 +207,12 @@ function Timeline({ view, plan, direct, take }: { view: NodeRecord; plan: VideoP
                 <div key={selectedSpan.id} className="plan-prompt">
                   <MentionText key={selectedSpan.id} asset={name} place="video-span" label="Span prompt" value={selectedSpan.prompt}
                     placeholder={selectedSpan.cut ? "Describe this shot…" : "What changes in the same shot?"}
-                    missing={[]} thumbs={false}
+                    missing={[]} thumbs={false} onSubmit={submit}
                     onDraft={(prompt) => adjust(selectedSpan, { prompt }, true)} onSave={() => void store.save(name)} />
                 </div>
-                <button type="button" className="tb primary" disabled={!canRender}
-                  title={canRender ? "Render a new take with this edit" : "Describe a single 5–15 second cut on a 24 fps source without gaps."}
-                  onClick={() => store.run(name, { videoSpan: selectedSpan.id })}>Render interval</button>
+                <button type="button" className="tb primary" disabled={!submit}
+                  title={submit ? "Render a new take with this edit" : "Describe a single 5–15 second cut on a 24 fps source without gaps."}
+                  onClick={submit}>Render interval</button>
               </>
             ) : (
               <>
