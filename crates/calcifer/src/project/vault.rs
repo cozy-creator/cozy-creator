@@ -2778,7 +2778,8 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
     // and what local ran in its view is owed a clean-up for when it answers.
     let unanswered = settle_unanswered(api, root, Some(transition))?;
     // Existing accepted work may drain while the key is retained, but no new viewing stream can read it.
-    forget(api, root, transition).or_else(|error| match stays_shut(api, root, &error) {
+    // It also locks while the disk refuses what it saved last: whoever opens it next takes from its log what is there.
+    forget(api, root, transition).or_else(|error| match error.code == super::folder::DISK_FAILED || stays_shut(api, root, &error) {
         true => forget_with(api, root, transition, false),
         false => Err(error),
     })?;
