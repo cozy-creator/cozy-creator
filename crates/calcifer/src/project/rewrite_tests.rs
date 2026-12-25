@@ -4,8 +4,9 @@ use std::{sync::Arc, time::Duration};
 use api::machine as v1;
 use axum::{body::Bytes, extract::{Path, Query, State}};
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 
-use super::{Project, apply, assets, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, stage}, vlm_routes};
+use super::{Project, apply, assets, db, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, stage}, vlm_routes};
 use crate::{api::Api, store::{RunFilter, RunJournal as _}};
 
 const TOOL: &str = "minimax-h3/generate";
@@ -292,24 +293,7 @@ fn what_a_stopped_walk_owes_goes_on_as_its_box_is_asked_again() {
                 let again = asked(&api, &project, json!({})).await.unwrap();
                 assert_eq!((again.added, &again.takes), (0, &first.takes));
             }
-            let store = api.projects.store(&api, &project.id).await.unwrap();
-            let mut ended = std::collections::HashSet::new();
-            let made = async {
-                while !project.folder.walk_now().unwrap().pending.get(&first.takes[0]).is_some_and(|pending| pending.run > 0) {
-                    let (runs, ..) = store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap();
-                    for run in runs.into_iter().filter(|run| run.status.is_none() && run.target.contains("prompt-enhancer")) {
-                        if ended.insert(run.number) {
-                            store.place(run.id.as_str(), "rental").unwrap();
-                            store.mark_sent(run.id.as_str(), "rental").unwrap();
-                            let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
-                            store.accept(run.id.as_str(), "rental", &running).unwrap();
-                            api.calcifer.ended_here(&run.id, Ok(json!({"text": REWRITTEN})));
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            };
-            tokio::time::timeout(Duration::from_secs(60), made).await.expect("nobody makes the take");
+            sent_rewritten(&api, &project, &first.takes[0]).await;
             api.down().await.unwrap();
         }
     });
@@ -661,6 +645,258 @@ fn a_shot_of_a_picture_described_anew_is_another() {
         let again = asked(&api, &project, both).await.unwrap();
         let shot = again.board.jobs.iter().filter(|job| job.asset == "shot").count();
         assert_eq!((again.added, shot), (1, 2), "{again:?}");
+        api.down().await.unwrap();
+    });
+}
+
+/// Waits for what becomes of `take`: what was sent, or nothing when it isn't needed or was canceled.
+async fn decided(project: &Project, take: &str) -> Option<folder::Pending> {
+    let decided = async {
+        loop {
+            let mut walk = project.folder.walk_now().unwrap();
+            let owed = walk.walk.asks.iter().flat_map(|ask| &ask.takes).any(|owed| owed.key == take);
+            let pending = walk.pending.remove(take);
+            if !owed && pending.as_ref().is_none_or(|pending| pending.run > 0) {
+                return pending;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), decided).await.expect("the take was neither sent nor dropped")
+}
+
+/// Waits until `take` had its turn: those of one turn are sent together, so one that comes with it would wait for its rewrite too.
+async fn had_its_turn(project: &Project, take: &str) {
+    let turn = async {
+        while !project.walker.lock().unwrap().graph.job(take).is_some_and(|job| job.state == super::walker::State::Going) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), turn).await.expect("the take has no turn")
+}
+
+async fn sent(project: &Project, take: &str) -> folder::Pending {
+    decided(project, take).await.expect("the take wasn't sent")
+}
+
+/// Ends each rewrite that is asked for until `take` is sent.
+async fn sent_rewritten(api: &Arc<Api>, project: &Project, take: &str) -> folder::Pending {
+    let store = api.projects.store(api, &project.id).await.unwrap();
+    let mut ended = std::collections::HashSet::new();
+    let made = async {
+        while !project.folder.walk_now().unwrap().pending.get(take).is_some_and(|pending| pending.run > 0) {
+            let (runs, ..) = store.runs(&RunFilter { limit: 9, ..Default::default() }).unwrap();
+            for run in runs.into_iter().filter(|run| run.status.is_none() && run.target.contains("prompt-enhancer")) {
+                if ended.insert(run.number) {
+                    store.place(run.id.as_str(), "rental").unwrap();
+                    store.mark_sent(run.id.as_str(), "rental").unwrap();
+                    let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
+                    store.accept(run.id.as_str(), "rental", &running).unwrap();
+                    api.calcifer.ended_here(&run.id, Ok(json!({"text": REWRITTEN})));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), made).await.expect("nobody makes the take");
+    sent(project, take).await
+}
+
+/// Its run ends on its machine, and that reaches its box: the run's number.
+async fn ends(api: &Arc<Api>, project: &Project, take: &str, outcome: v1::Outcome) -> u64 {
+    let store = api.projects.store(api, &project.id).await.unwrap();
+    let run = store.run_by_number(sent(project, take).await.run).unwrap().unwrap();
+    let (id, machine) = (run.id.as_str(), run.machine.as_deref().unwrap());
+    assert!(store.mark_sent(id, machine).unwrap());
+    store.accept(id, machine, &v1::RunState { id: id.to_owned(), number: run.number, state: "running".into(), ..Default::default() }).unwrap();
+    api.calcifer.publish(&run.id, store.settle(id, &outcome, 1).unwrap());
+    let ended = async {
+        while project.folder.walk_now().unwrap().pending.contains_key(take) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), ended).await.expect("the ended run is still going");
+    run.number
+}
+
+async fn fails(api: &Arc<Api>, project: &Project, take: &str) -> u64 {
+    ends(api, project, take, v1::Outcome { status: "failed".into(), ..Default::default() }).await
+}
+
+async fn lands(api: &Arc<Api>, project: &Project, take: &str) {
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(take)));
+    let video = v1::Product { output: "video".into(), rev: 1, length: 42, digest, media_type: "video/mp4".into(), ..Default::default() };
+    ends(api, project, take, v1::Outcome { status: "succeeded".into(), outputs: vec![video], ..Default::default() }).await;
+}
+
+/// Takes are numbered in the order asked, whichever is sent and lands first. A canceled one's number is no other's, also in a later render
+/// (cl-1573).
+#[test]
+fn takes_are_numbered_in_the_order_asked() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
+        // Two wait for a rewrite nobody makes. The third skips it.
+        let waiting = asked(&api, &project, json!({"seeds": [101, 102]})).await.unwrap().takes;
+        for take in &waiting {
+            had_its_turn(&project, take).await;
+        }
+        let ahead = asked(&api, &project, json!({"seeds": [103], "no_enhance": true})).await.unwrap().takes.remove(0);
+        let pending = sent(&project, &ahead).await;
+        assert_eq!((pending.version.number, pending.version.seed), (3, Some(103)));
+        let read = Query(super::Read { assets: true });
+        let read = super::state(State(api.clone()), Path(project.id.clone()), read).await.unwrap().0;
+        let row = read.assets.iter().find(|row| row.name == "shot").unwrap();
+        let mut said: Vec<_> = row.takes.iter().map(|take| (take.id.as_str(), take.number)).collect();
+        said.sort_by_key(|(_, number)| *number);
+        assert_eq!((said, row.last_number), (vec![(waiting[0].as_str(), Some(1)), (waiting[1].as_str(), Some(2)), (ahead.as_str(), Some(3))], 3));
+
+        lands(&api, &project, &ahead).await;
+        super::stop_jobs(&api, &project, &|name, _| name == "shot", &|_| "canceled".into()).unwrap();
+        for take in &waiting {
+            assert!(decided(&project, take).await.is_none());
+        }
+        let next = asked(&api, &project, json!({"seeds": [104], "no_enhance": true})).await.unwrap().takes.remove(0);
+        sent(&project, &next).await;
+        lands(&api, &project, &next).await;
+        let lock = project.folder.lock().unwrap();
+        let listed: Vec<_> = lock.asset("shot").unwrap().versions.iter().map(|version| (version.number, version.seed)).collect();
+        assert_eq!(listed, [(3, Some(103)), (4, Some(104))]);
+        api.down().await.unwrap();
+    });
+}
+
+/// A box with a seed of its own renders with that one after a render with another, while that one goes and once it's made. What it has made
+/// isn't made again.
+#[test]
+fn a_box_renders_with_its_own_seed_after_another() {
+    deep(async {
+        for landed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            applied(&api, &project, json!({TOOL: {"prompt": WORDS, "seed": 5}, "rewriter": "off"})).await;
+            let other = asked(&api, &project, json!({"seeds": [101]})).await.unwrap().takes.remove(0);
+            sent(&project, &other).await;
+            if landed {
+                lands(&api, &project, &other).await;
+            }
+            let own = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+            let run = sent(&project, &own).await.run;
+            let run = api.projects.store(&api, &project.id).await.unwrap().run_by_number(run).unwrap().unwrap();
+            let payload: Value = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
+            assert_eq!(payload["seed"], json!(5), "landed: {landed}");
+            if !landed {
+                lands(&api, &project, &other).await;
+            }
+            lands(&api, &project, &own).await;
+            for made in [json!({}), json!({"seeds": [5]}), json!({"seeds": [101]})] {
+                for take in asked(&api, &project, made.clone()).await.unwrap().takes {
+                    assert!(decided(&project, &take).await.is_none(), "{made}");
+                }
+            }
+            let lock = project.folder.lock().unwrap();
+            let shot = lock.asset("shot").unwrap();
+            assert_eq!((shot.versions.len(), shot.last_number()), (2, 2), "what isn't needed takes no number");
+            // Asked together with one it already has, whichever comes first, a take keeps its number, and the next one gets another.
+            let mut numbers = std::collections::BTreeSet::new();
+            for (one, other) in [(5, 102), (103, 5), (104, 5)] {
+                let (one, other) = tokio::join!(asked(&api, &project, json!({"seeds": [one]})), asked(&api, &project, json!({"seeds": [other]})));
+                for take in one.unwrap().takes.iter().chain(&other.unwrap().takes) {
+                    numbers.extend(decided(&project, take).await.map(|sent| sent.version.number));
+                }
+            }
+            assert!(numbers.len() == 3 && numbers.iter().all(|number| *number > 2), "{numbers:?}");
+            api.down().await.unwrap();
+        }
+    });
+}
+
+/// A failed take asked again has its own seed, though another of its box failed after it, and no other take gets that one. `cozy render`
+/// joins the one with the seed it would go on with.
+#[test]
+fn a_take_asked_again_has_its_own_seed() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        let mut runs = vec![];
+        for take in asked(&api, &project, json!({"seeds": [101, 102]})).await.unwrap().takes {
+            runs.push(fails(&api, &project, &take).await);
+        }
+        for run in runs.into_iter().rev() {
+            let (id, key) = (Path((project.id.clone(), run.to_string())), crate::api::IdempotencyKey(format!("again {run}")));
+            let _ = super::retry(State(api.clone()), id, key).await.map_err(|refusal| refusal.0).unwrap();
+            assert_eq!(asked(&api, &project, json!({"on": []})).await.unwrap().added, 0, "run {run}");
+        }
+        for _ in 0..2 {
+            asked(&api, &project, json!({"join": false})).await.unwrap();
+        }
+        all_sent(&project).await;
+        let walk = project.folder.walk_now().unwrap();
+        let seeds: std::collections::BTreeSet<_> = walk.pending.values().filter_map(|pending| pending.version.seed).collect();
+        assert!(walk.pending.len() == 4 && seeds.len() == 4 && seeds.contains(&101) && seeds.contains(&102), "{seeds:?}");
+        api.down().await.unwrap();
+    });
+}
+
+/// `cozy render` of a box with a seed of its own joins a retry of that seed, and of no other.
+#[test]
+fn a_box_with_its_own_seed_joins_only_a_retry_of_that_one() {
+    deep(async {
+        for (seed, added) in [(101, 1), (5, 0)] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            project.folder.set_machines(&["rental".into()]).unwrap();
+            applied(&api, &project, json!({TOOL: {"prompt": WORDS, "seed": 5}, "rewriter": "off"})).await;
+            let take = asked(&api, &project, json!({"seeds": [seed]})).await.unwrap().takes.remove(0);
+            let run = fails(&api, &project, &take).await;
+            let (id, key) = (Path((project.id.clone(), run.to_string())), crate::api::IdempotencyKey("again".into()));
+            let _ = super::retry(State(api.clone()), id, key).await.map_err(|refusal| refusal.0).unwrap();
+            assert_eq!(asked(&api, &project, json!({"on": []})).await.unwrap().added, added, "a retry with seed {seed}");
+            api.down().await.unwrap();
+        }
+    });
+}
+
+/// An older build numbered a take as it was sent, in its walk alone. What it left on its way or queued has a number no other take gets.
+#[test]
+fn takes_an_older_build_left_have_numbers_of_their_own() {
+    let (root, dir, queued, going) = deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
+        let queued = asked(&api, &project, json!({"seeds": [101]})).await.unwrap().takes.remove(0);
+        // It waits for its rewrite.
+        had_its_turn(&project, &queued).await;
+        assert!(first_run(&api, &project).await.0.contains("prompt-enhancer"));
+        let going = asked(&api, &project, json!({"seeds": [102], "no_enhance": true})).await.unwrap().takes.remove(0);
+        sent(&project, &going).await;
+        project.folder.update_lock(|lock| lock.asset_mut("shot", "video").numbered = 0).unwrap();
+        (root, project.folder.dir.clone(), queued, going)
+    });
+    deep(async move {
+        let written = db::open(&dir.join(db::DB)).unwrap();
+        let text: String = written.query_row("SELECT record FROM walk WHERE id = 1", [], |row| row.get(0)).unwrap();
+        let mut record: Value = serde_json::from_str(&text).unwrap();
+        let unnumbered = |take: &mut Value| assert!(take.as_object_mut().unwrap().remove("number").is_some());
+        unnumbered(&mut record["pending"][&going]["take"]);
+        record["pending"][&going]["version"]["number"] = json!(1);
+        record["walk"]["asks"].as_array_mut().unwrap().iter_mut().filter_map(|ask| ask.get_mut("takes")?.as_array_mut()).flatten().for_each(unnumbered);
+        record["walk"]["numbered"] = json!({"shot": 1});
+        assert_eq!(written.execute("UPDATE walk SET record = ?1 WHERE id = 1", [record.to_string()]).unwrap(), 1);
+        drop(written);
+
+        let api = build_test_api(root.path());
+        let project = api.projects.open(&api, &dir).unwrap();
+        let next = asked(&api, &project, json!({"seeds": [103], "no_enhance": true})).await.unwrap().takes.remove(0);
+        let numbers = [sent(&project, &going).await, sent_rewritten(&api, &project, &queued).await, sent(&project, &next).await].map(|sent| sent.version.number);
+        assert_eq!(numbers, [1, 3, 2]);
+        fails(&api, &project, &queued).await;
+        let lock = project.folder.lock().unwrap();
+        let listed: Vec<_> = lock.asset("shot").unwrap().versions.iter().map(|version| (version.number, version.seed, version.is_failed())).collect();
+        assert_eq!(listed, [(3, Some(101), true)]);
         api.down().await.unwrap();
     });
 }

@@ -181,25 +181,24 @@ describe("Audit #7 — consolidated projectNodeTakes numbering and visibility", 
         tool: "pkg/video",
         version: 2,
         making: [42, 43],
-        takes: [{ id: "take-a", run: 42 }],
+        takes: [{ id: "take-a", run: 42, number: 3 }],
+        last_number: 3,
         prefixes: [
           { number: 1, prefix: "aaa", main: { output: "video", path: "files/a", sha256: "a".repeat(64), field: "video" }, run: 40 },
           { number: 2, prefix: "bbb", failure: { code: "oom", message: "OOM" }, run: 41 },
         ],
       },
-      { maxVersionSeen: 2, takeSlots: { "take-a": 3 } },
     )
     const drafts = [{ id: "d1", number: 5, createdAt: 100 }]
     const proj = projectNodeTakes(node, drafts)
     assert.equal(proj.hasTakes, true)
-    assert.equal(proj.minNumber, 2)
     assert.deepEqual(proj.making, [43])
     assert.equal(proj.highestNumber, 5)
     assert.deepEqual(
       proj.items.map((item) => [item.kind, item.number]),
       [
         ["draft", 5],
-        ["making", 3],
+        ["making", 4],
         ["pending", 3],
         ["version", 2],
         ["version", 1],
@@ -208,7 +207,7 @@ describe("Audit #7 — consolidated projectNodeTakes numbering and visibility", 
 
     // Deleting the draft keeps highestNumber anchored to the remaining takes without renumbering landed/failed takes.
     const afterDelete = projectNodeTakes(node, [])
-    assert.equal(afterDelete.highestNumber, 3)
+    assert.equal(afterDelete.highestNumber, 4)
     assert.deepEqual(
       afterDelete.items.filter((i) => i.kind === "version").map((i) => i.number),
       [2, 1],

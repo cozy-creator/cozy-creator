@@ -2641,9 +2641,11 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
     let queued = questions(project, walk);
     let mut takes: HashMap<String, Vec<TakeNow>> = HashMap::new();
     let mut listed = HashSet::new();
+    let numbers: HashMap<&str, u32> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| (take.key.as_str(), take.number)).collect();
     let mut list = |asset: &str, id: &str| {
         if listed.insert(id.to_owned()) {
             let pending = sent.get(id);
+            let number = pending.map(|pending| pending.version.number).or_else(|| numbers.get(id).copied());
             let turn = match pending {
                 Some(pending) => chat::asked(&pending.version).map(|asked| (asked, pending.version.turn.as_ref().and_then(|turn| turn.after.clone()))),
                 None => queued.get(id).cloned(),
@@ -2654,6 +2656,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
                 .or_else(|| look_by_key.get(id).map(|look| (*look).to_owned()));
             takes.entry(name_key(asset)).or_default().push(TakeNow {
                 id: id.to_owned(),
+                number: number.filter(|number| *number > 0),
                 queued: pending.is_none(),
                 run: pending.map(|pending| pending.run).filter(|run| *run > 0),
                 asked: asked.map(chat::shown),
@@ -2727,6 +2730,7 @@ fn row(reading: &Reading, i: usize) -> Row {
         noun: noun.into(),
         tool: doc.makes(i).then(|| doc.target(i)),
         versions: held.map_or(0, |held| held.versions.len() as u32),
+        last_number: held.map_or(0, folder::Asset::last_number),
         prefixes: (held.into_iter().flat_map(|held| &held.versions))
             .filter_map(|version| {
                 let prefix = match version.main() {
@@ -3194,7 +3198,6 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
         let from_key = name_key(&from);
         let has_lock_row = back.assets.contains_key(&from_key)
             || lock.pending.values().any(|pending| name_key(&pending.asset) == from_key)
-            || lock.walk.numbered.contains_key(&from_key)
             || !lock.walk.works.is_empty();
         let saved_reads = lock.assets.values().flat_map(|held| held.on_record())
             .chain(lock.pending.values().map(|pending| &pending.version)).filter_map(|version| version.fields.as_ref())
@@ -3333,9 +3336,6 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
     }
     for work in lock.walk.works.values_mut() {
         work.renamed(from, to);
-    }
-    if let Some(number) = lock.walk.numbered.remove(&key) {
-        lock.walk.numbered.insert(name_key(to), number);
     }
     lock.walk.runs.values_mut().flatten().filter(|coming| name_key(&coming.name) == key).for_each(|coming| to.clone_into(&mut coming.name));
 }
@@ -3752,7 +3752,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         takes.is_empty()
     };
     let mut ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes, order: None };
-    actions::answers(&mut ask, &doc, vec![]);
+    actions::answers(&mut ask, &doc, &lock, vec![]);
     Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, stood, ask, resent, join: asked.join && asked.video_span.is_none(), lines: lines.into_inner() })
 }
 
@@ -3807,8 +3807,8 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
             }
         }
         takes = match receipt {
-            true => actions::bind(&mut ask, &doc, &board, &walk, &mut lines).map_err(Refusal)?,
-            false => actions::join(&mut ask, &doc, &board, &walk, &mut lines),
+            true => actions::bind(&mut ask, &doc, &lock, &board, &walk, &mut lines).map_err(Refusal)?,
+            false => actions::join(&mut ask, &doc, &lock, &board, &walk, &mut lines),
         };
     }
     takes.extend(ask.takes.iter().map(|take| take.key.clone()).filter(|id| !takes.contains(id)).collect::<Vec<_>>());
@@ -3836,17 +3836,20 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
             next.after.as_ref().map(|after| chat_work::halted(&project.folder, after, "the person wrote instead", "")).transpose()?;
         }
         project.folder.keep_snapshot(&digest, &snapshot)?;
-        project.folder.update_walk(|walk| {
-            if begun.is_some() {
-                walk.walk.asks.push(ask.clone());
-            }
-        })?;
         project.folder.update_lock(|lock| {
             lost.set(lock.tombstone(|key| doc.find(key).is_some()));
-            for take in &ask.takes {
+            let mut ask = ask.clone();
+            for take in &mut ask.takes {
                 if let Some(held) = lock.assets.get_mut(&name_key(&take.asset)) {
                     held.failed = None;
                 }
+                // In the order asked, whichever is sent or lands first: `--seed 101,102` makes 101 the first of the two (cl-1573).
+                if let Some(i) = doc.find(&take.asset).filter(|&i| begun.is_some() && doc.tool(i).is_none()) {
+                    take.number = lock.number(&take.asset, &doc.assets[i].kind);
+                }
+            }
+            if begun.is_some() {
+                lock.walk.asks.push(ask);
             }
         })?;
         // Its answer is kept with it, in its transaction (cl-885), its board as the transaction knows it: what's going, and each take it
@@ -3883,7 +3886,7 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
 
 /// `POST /v1/projects/{id}/runs/{run}/retry` (cl-1085): a run that ended without its result asked again, placed as a run naming no machine
 /// is (the project's machines, else where it finishes soonest), so never on one that ended. A box's take renders again, on its inputs and
-/// the seed it failed with (`tried`), answered as a render is, and a chat's asks its own question again after the same answer; any other
+/// the seed it failed with, answered as a render is, and a chat's asks its own question again after the same answer; any other
 /// call is sent again with its own input and seed.
 async fn retry(
     State(api): State<Arc<Api>>,
@@ -3918,7 +3921,9 @@ async fn retry(
         if video_span.is_some() {
             return Err(Refusal(Error::new(Kind::Validation, "video_span", "Review the current timeline and render the interval again. The saved span may have moved.")));
         }
-        let asked = Runs { character_look, video_span: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds: vec![], takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
+        // Its own: another take of its box may have failed since, with another.
+        let seeds = version.and_then(|version| version.seed).into_iter().collect();
+        let asked = Runs { character_look, video_span: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -6287,22 +6292,18 @@ impl Walk {
         Ok(moved)
     }
 
-    /// `asset` was tried by render `ask`, whichever way it went: it isn't owed again, a restart too.
     fn settled(&self, ask: &str, asset: &str, key: &str) -> Result<(), Error> {
-        let name = name_key(asset);
-        self.folder().update_walk(|walk| {
-            for mine in walk.walk.asks.iter_mut().filter(|mine| mine.id == ask) {
-                mine.sent.insert(name.clone());
-                mine.takes.retain(|take| take.key != key);
-            }
-        })
+        self.folder().update_walk(|walk| walk.walk.settled(ask, asset, key))
     }
 
     fn act<'a>(&'a self, act: Act, together: &mut HashMap<String, Arc<host::Together>>, work: &mut FuturesUnordered<BoxFuture<'a, Done>>, first: &mut Option<Error>) -> Result<(), Error> {
         let end = |id: usize, how: End| self.project.walker.lock().expect("walker lock").graph.end(id, how);
         match act {
             Act::Stands { id, ask, key, asset, noun, number } => {
-                self.settled(&ask, &asset, &key)?;
+                self.folder().update_lock(|lock| {
+                    lock.unneeded(&key);
+                    lock.walk.settled(&ask, &asset, &key);
+                })?;
                 match number {
                     Some(number) => self.stands(&key, &asset, noun, number, jobs::STANDS.into()),
                     None => keep_job(
@@ -6585,7 +6586,6 @@ impl Walk {
         self.folder().update_walk(|walk| {
             walk.walk.runs.clear();
             walk.walk.landing.clear();
-            walk.walk.numbered.clear();
         })?;
         *self.project.walker.lock().expect("walker lock") = Walker::default();
         self.folder().drop_snapshots();
@@ -6634,6 +6634,7 @@ impl Walk {
         let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default(), returned: next.returned.clone(), again: next.again, ..Default::default() };
         let version = Version {
             id: key.to_owned(),
+            number: take.number,
             inputs: inputs.unwrap_or_default().to_owned(),
             tool: Some(doc.target(i)),
             turn: Some(turn),
@@ -6645,7 +6646,7 @@ impl Walk {
         self.folder().act(|| match self.gone(name) {
             true => Ok(()),
             false => self.folder().update_lock(|lock| {
-                let number = lock.next_number(name);
+                let number = lock.number_for(name, &doc.assets[i].kind, &version);
                 let held = lock.asset_mut(name, &doc.assets[i].kind);
                 held.numbered = held.numbered.max(number);
                 held.list(Version { number, ..version.clone() });
@@ -7039,6 +7040,8 @@ impl Walk {
                 }
                 None => None,
             };
+            // The box's own seed, or its tool's.
+            let own_seed = input.get("seed").and_then(Value::as_u64);
             if let Some(seed) = explicit_seed {
                 if maker.accepts.contains("seed") {
                     input.insert("seed".into(), json!(seed));
@@ -7046,22 +7049,19 @@ impl Walk {
                     warnings.push(format!("{name}: {} takes no seed, so --seed {seed} was ignored.", package.name));
                 }
             }
+            let seed = input.get("seed").and_then(Value::as_u64);
             warnings.dedup();
             // A function with no seed has one result per inputs, as has an asset that names one.
             let fixed = input.contains_key("seed");
             let seeded = !fixed && maker.accepts.contains("seed");
-            let seed_matches = |ver_seed: Option<u64>| match explicit_seed {
-                Some(seed) => ver_seed == Some(seed),
-                None => true,
-            };
             let holds = now
                 .asset(&name)
-                .and_then(|held| held.made_of(&inputs, explicit_seed))
+                .and_then(|held| held.made_of(&inputs, seed, own_seed))
                 .map(|version| version.number);
             let going = now
                 .pending
                 .values()
-                .any(|pending| name_key(&pending.asset) == name_key(&name) && pending.version.inputs == inputs && seed_matches(pending.version.seed) && !pending.version.goes_on());
+                .any(|pending| name_key(&pending.asset) == name_key(&name) && pending.version.inputs == inputs && pending.version.seed.or(own_seed) == seed && !pending.version.goes_on());
             if !seeded && !picks_up && (holds.is_some() || going) {
                 // A fixed seed is the box's (or its tool's), never the package's.
                 let why = if fixed { "its seed is fixed".to_owned() } else { format!("{} takes no seed", package.name) };
@@ -7087,7 +7087,10 @@ impl Walk {
                         );
                     }
                 }
-                return self.folder().update_walk(|walk| settle(&mut walk.walk));
+                return self.folder().update_lock(|lock| {
+                    lock.unneeded(&key);
+                    settle(&mut lock.walk);
+                });
             }
             // Canceled meanwhile: not sent. `submit` asks again as it records its run on its way, in the same write a cancel makes.
             let stands = |owed: &folder::Owed| owed.asks.iter().find(|mine| mine.id == ask.id).is_some_and(|mine| match &next.take {
@@ -7155,19 +7158,22 @@ impl Walk {
             }
             let version_text = doc.text(i, false);
             // Its id is its take's, from the render that asked it (cl-945).
-            let mut version = Version { id: key.clone(), inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, ..Default::default() };
+            let mut number = next.take.as_ref().map_or(0, |take| take.number);
+            if number == 0 {
+                // Asked of an older build, which numbered a take as it was sent (cl-1573).
+                self.folder().update_lock(|lock| number = lock.number(&name, &asset.kind))?;
+            }
+            let mut version = Version { id: key.clone(), number, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
                 version.seed = Some(seed);
             } else if seeded {
-                // A failed run's seed is kept for the next try on these inputs, so finished segments aren't paid twice.
                 // Consume it once so `-n N` never hands the same failed seed to multiple concurrent takes.
                 let mut tried = None;
-                if now.asset(&name).and_then(|held| held.tried.as_ref()).is_some_and(|held| held.inputs == inputs) {
+                if now.seed_again(&name, &inputs).is_some() {
                     let _ = self.folder().update_lock(|lock| {
-                        if let Some(held) = lock.assets.get_mut(&name_key(&name))
-                            && held.tried.as_ref().is_some_and(|held| held.inputs == inputs)
-                        {
-                            tried = held.tried.take().map(|held| held.seed);
+                        tried = lock.seed_again(&name, &inputs);
+                        if let Some(held) = lock.assets.get_mut(&name_key(&name)).filter(|_| tried.is_some()) {
+                            held.tried = None;
                         }
                     });
                 }
@@ -7181,7 +7187,7 @@ impl Walk {
             version.pickup = pickup;
             version.turn = turn;
             let words = (asset.kind == format::TEXT).then(|| api::calcifer::tool::text_field(&callable).map(str::to_owned)).flatten();
-            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, take: next.take.clone().map(Box::new), words, target: send_target, stopped: false };
+            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, take: next.take.clone().map(|take| Box::new(folder::Take { number, ..take })), words, target: send_target, stopped: false };
             let settling = |walk: &mut folder::WalkFile| settle(&mut walk.walk);
             if now.asset(&name).is_some_and(|held| held.failed.is_some()) {
                 self.folder().update_lock(|lock| {
@@ -7433,17 +7439,12 @@ impl Walk {
             placed: pending.target.any,
         };
         let _on_the_way = OnTheWay::new(&self.on_the_way, key);
-        // Canceled while it was made ready: nothing is sent and no version number is burned.
-        // Its number now, whichever of several lands first, in the same write that records it pending.
-        let listed = self.folder().lock()?.listed_number(&self.called(&job, &name));
+        // Canceled while it was made ready: nothing is sent.
         let mut stopped = false;
         self.folder().note_walk(|walk| match stands(&walk.walk) {
             true => {
                 pending.asset = self.called(&job, &name);
                 pending.take.iter_mut().for_each(|take| take.asset.clone_from(&pending.asset));
-                let last = walk.walk.numbered.entry(name_key(&pending.asset)).or_default();
-                *last = (*last).max(listed) + 1;
-                pending.version.number = *last;
                 walk.pending.insert(key.into(), pending.clone());
                 settle(walk);
             }
@@ -7735,7 +7736,7 @@ impl Walk {
                     return Ok(false);
                 }
                 folder.update_lock(|lock| {
-                    let number = failed_version.as_ref().map_or(pending.version.number, |version| lock.number_for(&name, version));
+                    let number = failed_version.as_ref().map_or(pending.version.number, |version| lock.number_for(&name, &pending.kind, version));
                     let held = lock.asset_mut(&name, &pending.kind);
                     held.numbered = held.numbered.max(number);
                     if tried.is_some() {
@@ -7853,7 +7854,7 @@ impl Walk {
                         return Ok(());
                     }
                     folder.update_lock(|lock| {
-                        let number = lock.number_for(&name, &failed_version);
+                        let number = lock.number_for(&name, &pending.kind, &failed_version);
                         let held = lock.asset_mut(&name, &pending.kind);
                         held.numbered = held.numbered.max(number);
                         held.list(Version { number, ..failed_version.clone() });
@@ -8288,7 +8289,7 @@ impl Walk {
             self.folder().update_lock(|lock| {
                 let sent = key.and_then(|key| lock.pending.remove(key));
                 character_look = sent.as_ref().and_then(|p| p.take.as_ref()?.character_look.clone());
-                let given = if version.number == 0 { lock.number(name, kind) } else { lock.number_for(name, &version) };
+                let given = lock.number_for(name, kind, &version);
                 let mut listed = version.clone();
                 listed.number = given;
                 settle(lock, &mut listed, sent.as_ref());

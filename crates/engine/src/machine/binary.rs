@@ -54,7 +54,7 @@ pub(crate) fn keep(launch: &Path, release: bool) -> io::Result<()> {
 /// Puts `staged` at the launch path, by the path and never `current_exe`, which names
 /// `<path> (deleted)` once something replaced the launch path.
 pub(crate) fn swap(launch: &Path, staged: &Path) -> io::Result<()> {
-    platform::durable::replace_program(launch, staged)
+    platform::durable::place_program(launch, staged)
 }
 
 /// The release `path` says it is, once this machine can run it: its header's OS and arch are

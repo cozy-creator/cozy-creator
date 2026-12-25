@@ -332,14 +332,6 @@ export interface PlaceSpec {
   viewed?: number
 }
 
-const highestVersionIn = (asset: Asset | undefined): number => {
-  let max = Math.max(asset?.version ?? 0, asset?.approved ?? 0)
-  for (const version of asset?.prefixes ?? []) {
-    if (version.number > max) max = version.number
-  }
-  return max
-}
-
 const ROWED = ["tool", "fields", "timeline", "pinned", "approved", "version", "versions", "prefixes", "sha256"] as const
 const rowOf = (asset: Asset): Partial<Asset> => Object.fromEntries(ROWED.map((field) => [field, asset[field]]))
 
@@ -2395,13 +2387,11 @@ export class CanvasStore {
       nextHereWords = undefined
     }
 
-    const nextMaxVersionSeen = Math.max(cur.ui.maxVersionSeen ?? 0, highestVersionIn(asset))
     const nextQueued = snapshot.queued.has(asset.name)
     const nextNoRoom = snapshot.noRoom.get(asset.name)
     const nextNoGpu = snapshot.noGpu.get(asset.name)
     // A take this page showed before Calcifer had it (a crop) is there already.
     const nextSlid = renderRes.slid !== undefined && !prev.asset?.prefixes?.some((held) => held.number === renderRes.slid) ? renderRes.slid : cur.ui.slid
-    const nextMaxVersion = nextMaxVersionSeen > 0 ? nextMaxVersionSeen : cur.ui.maxVersionSeen
     let nextTakeSlots = cur.ui.takeSlots
     if (cur.ui.takeSlots) {
       const landedIds = new Set<string>(
@@ -2431,7 +2421,6 @@ export class CanvasStore {
       cur.ui.continuing !== nextContinuing ||
       cur.ui.continuingFps !== nextContinuingFps ||
       cur.ui.slid !== nextSlid ||
-      cur.ui.maxVersionSeen !== nextMaxVersion ||
       cur.ui.takeSlots !== nextTakeSlots
     const nextAsset =
       asset === cur.serverAsset && nextOverlay === cur.overlay
@@ -2458,7 +2447,6 @@ export class CanvasStore {
             continuing: nextContinuing,
             continuingFps: nextContinuingFps,
             slid: nextSlid,
-            ...(nextMaxVersionSeen > 0 ? { maxVersionSeen: nextMaxVersionSeen } : {}),
             takeSlots: nextTakeSlots,
           }
         : cur.ui
@@ -3050,13 +3038,13 @@ export class CanvasStore {
     const versions = asset.prefixes?.length ? asset.prefixes : [{ number: 1, prefix: "", main: from }]
     const key = rec.localName
     const { viewed } = rec.ui
-    const next = Math.max(rec.ui.maxVersionSeen ?? 0, highestVersionIn(asset), 1) + 1
+    const next = Math.max(projectNodeTakes(rec).highestNumber, 1) + 1
     const cut: Cut = { of: number ?? shownOf(rec)?.number ?? 1, path: from.path, rect }
     const main = { ...from, ...size, display_aspect: undefined, run: undefined, absent: true, cut }
     const edit = this.step(`Cropped ${key}`, [key])
     this.over<CropAssetResponse>(
       key,
-      { prefixes: [...versions, { number: next, prefix: "", main }], versions: versions.length + 1, version: next, approved: next, pinned: true },
+      { prefixes: [...versions, { number: next, prefix: "", main }], versions: versions.length + 1, last_number: next, version: next, approved: next, pinned: true },
       (served, write) => this.client.cropAsset(this.projectId!, served, { ...(number === undefined ? {} : { version: number }), ...rect }, write),
       "crop",
       edit,
@@ -3730,12 +3718,10 @@ export class CanvasStore {
     const wasViewed = rec.ui.viewed === number
     const wasPreview = Boolean(targetVersion?.id && rec.ui.characterPreview === targetVersion.id)
     const backToDraft = wasViewed && !nextStanding && !asset.sha256 && Boolean(asset.tool) && !asset.timeline
-    const nextMaxVersionSeen = Math.max(rec.ui.maxVersionSeen ?? 0, highestVersionIn(asset), number)
     this.patchUiById(rec.id, {
       viewed: wasViewed ? undefined : rec.ui.viewed,
       ...(wasPreview ? { characterPreview: undefined } : {}),
       ...(backToDraft ? { hereWords: true, timelineOpen: undefined } : {}),
-      ...(nextMaxVersionSeen > 0 ? { maxVersionSeen: nextMaxVersionSeen } : {}),
     })
     if (backToDraft && canDraftNewTake(asset)) {
       this.ensureDraftForId(rec.id, true)
@@ -3996,6 +3982,7 @@ export class CanvasStore {
       noun: tool.makes === "video" ? "take" : "version",
       tool: tool.id,
       versions: 0,
+      last_number: 0,
       status: "",
       fields,
       chosen: [],
