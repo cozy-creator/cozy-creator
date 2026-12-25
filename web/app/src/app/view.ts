@@ -16,7 +16,16 @@ export function forgetProjectView(id: string) {
 }
 export function protectProjectView(id: string, encrypted: boolean) {
   if (encrypted) { privateProjects.add(id); plainProjects.delete(id); forgetLastWords(id) }
-  else { privateProjects.delete(id); plainProjects.add(id) }
+  else { privateProjects.delete(id); plainProjects.add(id); try { localStorage.removeItem(CLEARED + id) } catch { /* read as never cleared at worst */ } }
+}
+
+const CLEARED = "cozy.cache-cleared:"
+/** The browser keeps an unencrypted project's pictures and videos in its cache. Once the project is encrypted, `clear` empties that, once in
+ *  each browser; one that fails is made up for when the project is next seen. */
+export async function clearKeptMedia(id: string, clear: () => Promise<unknown>) {
+  if (read<boolean>(CLEARED + id)) return
+  await clear()
+  if (privateProject(id)) write(CLEARED + id, true)
 }
 
 /** Called only after a successful, un-aborted read under this project's current viewing lease. */

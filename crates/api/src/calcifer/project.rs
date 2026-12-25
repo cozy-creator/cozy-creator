@@ -932,6 +932,9 @@ pub enum Standing {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Asset {
     pub name: String,
+    /// Its box's own id, which a rename keeps and which says nothing of it: what an address names it by.
+    #[serde(default)]
+    pub id: String,
     #[serde(default)]
     pub standing: Standing,
     /// The runs making a version of it now (`GET /v1/runs/{id}` says how far).

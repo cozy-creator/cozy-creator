@@ -68,7 +68,6 @@ export interface FocusCameraController {
   homing: boolean
   isHoming: () => boolean
   isInVisit: () => boolean
-  pendingRenameTo: { current: string | null }
   onCameraMoveStart: () => void
   onCameraMoveEnd: () => void
   writeHere: (name: string, options?: { immediate?: boolean }) => void
@@ -103,7 +102,6 @@ export function useFocusCameraController({
   const fallbackRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const unmountedRef = useRef(false)
   const closingAddress = useRef<string | null>(null)
-  const pendingRenameTo = useRef<string | null>(null)
   const openedNow = useRef(opened)
   openedNow.current = opened
   const shutNow = useRef(shut)
@@ -358,7 +356,7 @@ export function useFocusCameraController({
       const view = store.get(name)
       if (!view?.asset || placingOf(view) || view.ui.draftName !== undefined) return
       writeHere(name)
-      navigate(to(focusedAssetPath(name)))
+      navigate(to(focusedAssetPath(store.addressOf(name))))
     },
     [store, writeHere, navigate, to],
   )
@@ -384,7 +382,6 @@ export function useFocusCameraController({
     const name = store.inPlace?.name ?? store.focusedName.get()
     if (!name) return
     closingAddress.current = name
-    pendingRenameTo.current = null
     stopWriting()
     navigate(to())
   }, [store, navigate, stopWriting, to])
@@ -392,10 +389,8 @@ export function useFocusCameraController({
   const hereRenamed = useCallback(
     (name: string) => {
       dispatch({ type: "rename_focused", to: name })
-      pendingRenameTo.current = name
-      navigate(to(focusedAssetPath(name)), { replace: true })
     },
-    [dispatch, navigate, to],
+    [dispatch],
   )
 
   const enterAddressed = useCallback(
@@ -427,7 +422,6 @@ export function useFocusCameraController({
     if (previous !== null && projectId !== previous) {
       tokenRef.current += 1
       closingAddress.current = null
-      pendingRenameTo.current = null
       aim.current = null
       travelRef.current = null
       dispatch({ type: "reset" })
@@ -558,7 +552,6 @@ export function useFocusCameraController({
     homing,
     isHoming,
     isInVisit,
-    pendingRenameTo,
     onCameraMoveStart,
     onCameraMoveEnd,
     writeHere,

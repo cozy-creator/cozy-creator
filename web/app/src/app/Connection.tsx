@@ -13,7 +13,7 @@ import { revokeProjectMedia } from "../canvas/Media"
 import { clearSteady } from "../canvas/RunFace"
 import type { CanvasStore } from "../canvas/CanvasStore"
 import { signal } from "../ui/signal"
-import { forgetProjectView, protectProjectView } from "./view"
+import { clearKeptMedia, forgetProjectView, protectProjectView } from "./view"
 import { purgeProjectNotes } from "../ui/notes"
 
 const READ_GAP_MS = 250
@@ -680,7 +680,11 @@ export async function connect(): Promise<Boot> {
     privateViewEpoch.set(privateViewEpoch.get() + 1)
   }
   const bridge = new Bridge(queries, client, stream, canvases, (id, state) => {
-    if (id) { protectProjectView(id, true); canvases.get(id)?.storeDraftTakes() }
+    if (id) {
+      protectProjectView(id, true)
+      canvases.get(id)?.storeDraftTakes()
+      void clearKeptMedia(id, () => client.clearBrowserCache()).catch(() => {})
+    }
     if (state === "unlocked") { outbox.allowProject(id); return }
     if (id) retireProject(id)
     else privateViewEpoch.set(privateViewEpoch.get() + 1)

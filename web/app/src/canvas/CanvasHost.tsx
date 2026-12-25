@@ -177,30 +177,29 @@ function Unread({ error, gone }: { error?: unknown; gone?: string }) {
 /** The box the address names is the one worked on, however the page got there. Gone from under it, by anyone, there's nothing to look at. */
 function Addressed({
   name,
+  address,
   enter,
   leave,
-  pendingRenameTo,
+  readdress,
 }: {
   name: string
+  address: string
   enter: (name: string) => void
   leave: () => void
-  pendingRenameTo: { current: string | null }
+  readdress: (name: string) => void
 }) {
   const store = useCanvasStore()
   const there = Boolean(useElement(name))
+  const called = there ? store.addressOf(name) : address
   const names = useSignal(store.names)
   // biome-ignore lint/correctness/useExhaustiveDependencies: names tells it the project has been read
   useEffect(() => {
-    if (there) {
-      if (pendingRenameTo.current === name) pendingRenameTo.current = null
-      enter(name)
-    } else if (store.hasRead) {
-      // Wait only while an active in-Focus rename just navigated to `pendingRenameTo.current`.
-      const pendingTo = pendingRenameTo.current
-      if (pendingTo && store.focusedName.get() === pendingTo && Boolean(store.get(pendingTo))) return
-      leave()
-    }
-  }, [there, name, names, store, enter, leave, pendingRenameTo])
+    if (there) enter(name)
+    else if (store.hasRead) leave()
+  }, [there, name, names, store, enter, leave])
+  useEffect(() => {
+    if (called !== address) readdress(name)
+  }, [called, address, name, readdress])
   return null
 }
 
@@ -315,7 +314,8 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
   useEffect(() => () => { if (creating.current && asked.get() === creating.current) giveUp() }, [])
 
   const [shut, setShut] = useState(loadToolsShut)
-  const opened = useMatch("/p/:code/nodes/:name")?.params.name
+  const address = useMatch("/p/:code/nodes/:card")?.params.card
+  const opened = useSyncExternalStore(store.names.subscribe, () => address && store.nameAt(address))
   const stage = useRef<HTMLDivElement>(null)
   const pointer = useRef<{ x: number; y: number } | null>(null)
   const copyVersionRaf = useRef(0)
@@ -413,10 +413,11 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
       if (store.focusedName.get() === name) return
       flow.replaceNodes(flow.getNodes().map((held) => (held.selected ? { ...held, selected: false } : held)))
       camera.writeHere(name, options)
-      navigate(to(focusedAssetPath(name)))
+      navigate(to(focusedAssetPath(store.addressOf(name))))
     },
     [store, flow, camera.writeHere, navigate, to],
   )
+  const readdress = useCallback((name: string) => navigate(to(focusedAssetPath(store.addressOf(name))), { replace: true }), [store, navigate, to])
   const nodeDoubleClicked = useCallback((event: MouseEvent, node: ElementNode) => {
     if (node.type !== "element" || event.shiftKey || event.metaKey || event.ctrlKey || isControl(event.target)) return
     focusNode(node.data.name)
@@ -522,7 +523,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
           }} />
         </Suspense>
       )}
-      {opened && <Addressed name={opened} enter={camera.enterAddressed} leave={camera.leaveHere} pendingRenameTo={camera.pendingRenameTo} />}
+      {address && opened && <Addressed name={opened} address={address} enter={camera.enterAddressed} leave={camera.leaveHere} readdress={readdress} />}
       {active && <AssetMenu />}
       {comparing && readable && read?.assets && (
         <Suspense fallback={null}>

@@ -1,6 +1,6 @@
-/** Relative route path for a focused node (`nodes/<encoded>`). */
-export function focusedAssetPath(name: string): string {
-  return `nodes/${encodeURIComponent(name)}`
+/** Relative route path for a focused node. By its id, never its name: the browser keeps addresses in its history. */
+export function focusedAssetPath(id: string): string {
+  return `nodes/${encodeURIComponent(id)}`
 }
 
 /** Plain F2 starts inline rename for the focused node. */

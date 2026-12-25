@@ -308,6 +308,7 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         .route("/v1/sidecars/provision", post(provision_sidecars))
         .route("/v1/settings", get(crate::reports::show).put(crate::reports::change).patch(crate::reports::patch))
         .route("/v1/appearance", get(appearance).put(set_appearance))
+        .route("/v1/browser-cache", delete(clear_browser_cache))
         .route("/v1/activity", get(activity))
         .route("/v1/machines", get(machines::list).post(machines::create))
         .route("/v1/machines/share", post(machines::share))
@@ -845,6 +846,12 @@ async fn set_appearance(State(api): State<Arc<Api>>, body: Result<axum::body::By
     api.calcifer.store().set_appearance(&asked).map_err(|e| Refusal(Error::internal("calcifer_store", e.to_string())))?;
     crate::events::appearance(&asked);
     Ok(Json(asked))
+}
+
+/// `DELETE /v1/browser-cache`: has the browser that asks drop what it kept of this Calcifer. An unencrypted project's files are kept there
+/// (`files::IMMUTABLE`), and only the browser itself can remove them once the project is encrypted.
+async fn clear_browser_cache() -> impl IntoResponse {
+    ([("clear-site-data", "\"cache\"")], StatusCode::NO_CONTENT)
 }
 
 /// Stops Calcifer after its encrypted mounts close. Busy views refuse without losing custody.

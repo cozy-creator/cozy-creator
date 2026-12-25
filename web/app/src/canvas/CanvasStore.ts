@@ -712,6 +712,18 @@ export class CanvasStore {
     return out[Symbol.iterator]()
   }
 
+  /** What an address calls card `name`: its id, or this page's own until Calcifer has given it one. */
+  addressOf(name: string): string {
+    const rec = this.activeRecordByName(name)
+    return rec?.asset?.id || rec?.id || ""
+  }
+
+  /** The card an address means. One that says a name, as a person types it, means that name. */
+  nameAt(address: string): string {
+    for (const rec of this.activeRecords()) if (address === (rec.asset?.id || rec.id)) return rec.localName
+    return address
+  }
+
   private activeRecordByName(name: string): NodeRecord | undefined {
     const id = this.byLocalName.get(name)
     return id ? this.records.get(id) : undefined
@@ -3771,6 +3783,7 @@ export class CanvasStore {
     const fields = { ...starting, ...linked }
     const row: Asset = {
       name: "",
+      id: "",
       standing: "missing",
       kind: tool.makes,
       noun: tool.makes === "video" ? "take" : "version",
@@ -4308,6 +4321,7 @@ export class CanvasStore {
     }
     if (this.focusedName.get() === from) this.focusedName.set(to)
     this.keepWords(id)
+    this.names.set(this.names.get() + 1)
     this.notify(from)
     this.notify(to)
     this.viewport?.updateNode(id, (node) => ({ data: { ...node.data, name: to } }))

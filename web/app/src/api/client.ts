@@ -420,6 +420,11 @@ export class Client {
     return this.write("PUT", "/v1/appearance", appearance)
   }
 
+  /** Has this browser drop everything it kept of Calcifer's answers in its cache. */
+  async clearBrowserCache(): Promise<void> {
+    await this.send("/v1/browser-cache", { method: "DELETE" })
+  }
+
   /** The one stream, opened once: `EventStream` does its own reconnecting. */
   events(signal: AbortSignal): Promise<Response> {
     return this.transport.fetch("/v1/events", { signal, headers: { Accept: "text/event-stream" } })

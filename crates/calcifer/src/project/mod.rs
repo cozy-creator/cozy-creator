@@ -2620,6 +2620,7 @@ fn row(reading: &Reading, i: usize) -> Row {
     };
     Row {
         name: asset.name.clone(),
+        id: asset.id.clone(),
         standing: row_standing,
         making: vec![],
         takes: vec![],

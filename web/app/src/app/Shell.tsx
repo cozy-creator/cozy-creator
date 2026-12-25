@@ -6,7 +6,7 @@ import { Link, useLocation, useMatches, useNavigate, useOutlet } from "react-rou
 import { TRIES } from "../api/client"
 import { DrawerFrame } from "../panels/Drawer"
 import { applyVaultLock, beginProjectLock, canLockVault, endProjectLock, isProjectLocking, lockingProjects, ProjectLocked, vaultKey, vaultQuery } from "../panels/ProjectVault"
-import { protectProjectView, privateProject } from "./view"
+import { clearKeptMedia, protectProjectView, privateProject } from "./view"
 import { say, setNoteProject } from "../ui/notes"
 import { appearanceQuery, projectQuery, projectsQuery, projectViewQuery } from "../api/queries"
 import { CanvasHost } from "../canvas/CanvasHost"
@@ -604,7 +604,10 @@ export function Shell() {
 
   useLayoutEffect(() => {
     if (!id || !vault.data) { if (id) setVerified(null); return }
-    if (vault.data.encrypted) protectProjectView(id, true)
+    if (vault.data.encrypted) {
+      protectProjectView(id, true)
+      void clearKeptMedia(id, () => client.clearBrowserCache()).catch(() => {})
+    }
     else if (freshChecked && vault.data.encrypted === false && vault.data.state === "plain") protectProjectView(id, false)
     if (checked && allowed && !checking && !uncertain) {
       bridge.allowProject(id)
@@ -624,7 +627,7 @@ export function Shell() {
       image.removeAttribute("src")
     }
 
-  }, [id, vault.data, freshChecked, checked, allowed, checking, uncertain, revoked, bridge, outbox, canvases, queries, retireProject])
+  }, [id, vault.data, freshChecked, checked, allowed, checking, uncertain, revoked, bridge, outbox, canvases, client, queries, retireProject])
 
   useEffect(() => {
     if (!id || !vault.data?.encrypted) return

@@ -29,7 +29,7 @@ function Row({ id, asset, waiting }: { id: string; asset: Asset; waiting: boolea
   const saves = file && downloadable(file)
   return (
     <li className={`assetrow ${asset.starred ? "starred" : ""}`} data-asset={asset.name} onContextMenu={saves ? menu.open : undefined}>
-      <Link to={to(focusedAssetPath(asset.name))}>
+      <Link to={to(focusedAssetPath(asset.id))}>
         <span className="asset-thumb">{asset.sha256 && pictured(asset.field) && !asset.absent && <Picture id={id} sha256={asset.sha256} />}</span>
         <StateDot state={nodeState(asset, { waiting, failureShown: !asset.pinned })} unseen={asset.unseen?.length ?? 0} noun={asset.noun} />
         <span className="nm">{asset.name}</span>

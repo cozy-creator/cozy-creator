@@ -827,6 +827,8 @@ No route asks for it.
 - `GET|PUT /v1/appearance` `{theme, options?}` (cl-1097): how the page looks everywhere, in `state.db`, for every page of this Calcifer: a
   theme and that theme's own options by name (Paper's `landscape`: `shown` or `hidden`); a project's own (`PUT
   /v1/projects/{id}/appearance`) is over it. `null` until it's set. Every stream hears `appearance`. `400 appearance_invalid`.
+- `DELETE /v1/browser-cache`: `204` with `Clear-Site-Data: "cache"`, so the browser that asks drops what it kept of this Calcifer. The page asks
+  once for each project it finds encrypted: an unencrypted project's files and thumbnails are `immutable`, and the browser may hold them.
 - `POST /v1/down`: `{stopping: true, owed}`. Admission closes, mutations in flight finish, every stream ends,
   then the server. Machines keep what they accepted; the next Calcifer resumes `owed`. Never refused.
 

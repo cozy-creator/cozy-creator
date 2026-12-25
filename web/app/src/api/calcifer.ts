@@ -174,7 +174,11 @@ board: Board, };
 /**
  * An asset: a stable name holding a set of files.
  */
-export type Asset = { name: string, standing: Standing,
+export type Asset = { name: string,
+/**
+ * Its box's own id, which a rename keeps and which says nothing of it: what an address names it by.
+ */
+id: string, standing: Standing,
 /**
  * The runs making a version of it now (`GET /v1/runs/{id}` says how far).
  */
