@@ -4941,6 +4941,14 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
+
+        /// The marker is a file with `held` from here on, for whoever looks next; the one who waits reads the same.
+        fn answers(&self, mut waiting: fs::File, held: &[u8]) {
+            let next = self.0.with_extension("next");
+            fs::write(&next, held).unwrap();
+            fs::rename(&next, &self.0).unwrap();
+            io::Write::write_all(&mut waiting, held).unwrap();
+        }
     }
 
     /// A check failed: whoever still waits is let go, so that the test ends.
@@ -5006,16 +5014,12 @@ mod tests {
                     silent.again();
                     drop(unread);
                 }
-                let mut answer = silent.looked();
+                let waiting = silent.looked();
                 let in_time = others_go_on(threads, &engine, &theirs, &other);
-                io::Write::write_all(&mut answer, &held).unwrap();
-                drop(answer);
+                silent.answers(waiting, &held);
                 assert!(!going.join().unwrap());
                 assert!(in_time, "open: {open}, ending: {ending}, answered: {answered}");
             });
-            let marker = folder.join(api::machine::LOCAL_PRIVATE_MARKER);
-            fs::remove_file(&marker).unwrap();
-            fs::write(&marker, &held).unwrap();
             assert_eq!(engine.get(&run).unwrap().state, State::Failed);
         }
     }
@@ -5032,9 +5036,9 @@ mod tests {
         std::thread::scope(|threads| {
             let silent = Silent::at(&was);
             let opening = threads.spawn(|| project_open(&project, &now, 1));
-            let answer = silent.looked();
+            let waiting = silent.looked();
             let in_time = others_go_on(threads, &engine, &theirs, &other);
-            drop(answer);
+            silent.answers(waiting, b"");
             opening.join().unwrap();
             assert!(in_time);
         });

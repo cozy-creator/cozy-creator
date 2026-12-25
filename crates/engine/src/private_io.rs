@@ -211,8 +211,10 @@ pub(crate) fn register(
         return Err(denied());
     }
     let project = &descriptor.project_id;
+    let mut earlier: Option<Looked> = None;
     loop {
-        if let Some(old) = VERIFIED.lock().unwrap().get(project) {
+        let mut all = VERIFIED.lock().unwrap();
+        if let Some(old) = all.get(project) {
             if old.actor != actor {
                 return Err(denied());
             }
@@ -220,11 +222,12 @@ pub(crate) fn register(
                 return Ok(false);
             }
         }
-        let earlier = look(project);
-        let mut all = VERIFIED.lock().unwrap();
-        if !earlier.current(&all, project) {
+        // Its earlier folder may never answer: looked at with the list free, and again if the project was opened or closed since.
+        let Some(earlier) = earlier.take().filter(|earlier| earlier.current(&all, project)) else {
+            drop(all);
+            earlier = Some(look(project));
             continue;
-        }
+        };
         if earlier.held {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
