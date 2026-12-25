@@ -359,7 +359,7 @@ const CardBody = memo(function CardBody({
     void store.setField(name, "edit_frame", null)
   }
   const toggleCrop = () => {
-    if (!vm.canCrop) return
+    if (!vm.canCrop || vm.savingCrop) return
     if (!vm.isCropping) store.ports.focusFit?.()
     setCropping((was) => !was)
   }
@@ -412,6 +412,7 @@ const CardBody = memo(function CardBody({
           view={view}
           name={name}
           canCrop={vm.canCrop}
+          savingCrop={vm.savingCrop}
           cropping={vm.isCropping}
           editMode={vm.editMode}
           onToggleCrop={toggleCrop}

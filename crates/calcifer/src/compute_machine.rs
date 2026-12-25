@@ -578,7 +578,7 @@ async fn put(
             Ok(())
         }
         Err(e) => match LinkError::from(e) {
-            LinkError::Unreachable(message) | LinkError::Unanswered(message) => {
+            LinkError::Unreachable(message) | LinkError::Unanswered(message) | LinkError::Held(message) => {
                 Err(Ranged::Again(message))
             }
             e => Err(Ranged::Stop(e)),

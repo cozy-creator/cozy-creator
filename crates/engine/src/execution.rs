@@ -1674,7 +1674,18 @@ impl Engine {
         }
         let record = self.with_journal(|j| j.redeliver(id))?;
         self.notify_activity();
+        self.ended(&record);
         Ok(record.state == State::Starting)
+    }
+    pub(crate) fn wait_for_vram(&self, id: &str, needs: u64) -> io::Result<()> {
+        if let Some(((), waiters)) = self.run_table.mutate(&self.run_key(id), |live| live.record.wait_for_vram(needs))? {
+            waiters.fire();
+        } else {
+            let record = self.with_journal(|j| j.wait_for_vram(id, needs))?;
+            self.ended(&record);
+        }
+        self.notify_activity();
+        Ok(())
     }
     pub(crate) fn public_terminal(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
         self.read_journal(|j| j.public_terminal(id))
@@ -2110,6 +2121,9 @@ impl Engine {
         drop((progress, owned));
         flush.wait_or_say("what a run was bound to");
         self.notify_activity();
+        if let Ok(record) = &record {
+            self.ended(record);
+        }
         record
     }
 
@@ -2194,6 +2208,9 @@ impl Engine {
         }
         let record = self.write_preparation_end(id, outcome);
         self.end_observation(id);
+        if let Ok(record) = &record {
+            self.ended(record);
+        }
         record
     }
 
@@ -2304,6 +2321,7 @@ impl Engine {
             self.run_table.evict_flushed_top_level(&key);
         }
         self.notify_activity();
+        self.ended(&record);
         flushed.map(|()| record)
     }
 
@@ -2731,6 +2749,7 @@ impl Engine {
                 self.prune_if_parent_terminal(id);
             } else {
                 self.run_table.evict_flushed_top_level(&key);
+                self.ended(&record);
             }
         }
         flushed.map(|()| record)
@@ -2785,6 +2804,7 @@ impl Engine {
         }
         if record.state.terminal() {
             self.run_table.evict_flushed_top_level(&prior_key);
+            self.ended(&record);
         }
         flushed.map(|()| record)
     }
@@ -3527,9 +3547,7 @@ impl Engine {
         }
         crate::held_models::changed();
         self.notify_activity();
-        if let Some(settled) = self.settled.get().filter(|_| record.state.terminal() && record.invocation.parent.is_empty()) {
-            settled(&record);
-        }
+        self.ended(&record);
         // Owner decision (2026-12-16): All inputs, outputs, and prompts stay encrypted on disk on
         // the worker until explicitly deleted or evicted under disk pressure (never unlinked
         // immediately on terminal completion and never expired by a TTL timer).
@@ -3538,6 +3556,23 @@ impl Engine {
             if let Err(error) = self.erase_project(&scope.project_id, None, false) { tracing::warn!("a project whose folder is gone keeps its records here: {error}"); }
         }
         Ok(record)
+    }
+
+    /// `record` as written, the caller holding no lock of the engine's. If it ended and is a root, its outcome is made now, from what
+    /// this machine holds now, before other programs may write to its project's records (`Journal::said`). The scheduler's own thread does
+    /// this for a run it refuses, so the outcome of a run without a result may wait neither for that thread nor for another run.
+    fn ended(&self, record: &Execution) {
+        if !record.state.terminal() {
+            return;
+        }
+        if let Some(settled) = self.settled.get().filter(|_| record.invocation.parent.is_empty()) {
+            settled(record);
+        }
+        if record.invocation.local_private.is_some() {
+            if let Err(error) = self.with_journal_coalesced(|journal| Ok(journal.said(record))) {
+                tracing::warn!("other programs still can't write to a project's records: {error}");
+            }
+        }
     }
 
     /// Custody is durable before post-response cleanup; no terminal or public result yet. The dispatch loop finishes it once
@@ -4132,6 +4167,7 @@ impl Engine {
         self.flush_journal();
         let scope = self.current_vault_scope();
         let (mut changed, mut failed) = self.write_ends(true);
+        let mut settled = vec![];
         let owned = self.owned.lock();
         let mut remaining_unowned = 0usize;
         for record in self.read_journal(|journal| journal.active(usize::MAX))? {
@@ -4140,14 +4176,14 @@ impl Engine {
                 continue;
             }
             match self.with_journal_deferred(|journal| Self::settle_orphan(journal, &record.id)) {
-                Ok((true, flush)) => {
-                    changed = true;
+                Ok((Some(record), flush)) => {
                     if let Err(error) = flush.wait() {
                         remaining_unowned += 1;
                         crate::journal::missed(&mut failed, &record.id, &error);
                     }
+                    settled.push(record);
                 }
-                Ok((false, _)) => remaining_unowned += 1,
+                Ok((None, _)) => remaining_unowned += 1,
                 Err(error) => {
                     remaining_unowned += 1;
                     crate::journal::missed(&mut failed, &record.id, &error);
@@ -4158,7 +4194,8 @@ impl Engine {
             self.has_unowned_orphans.store(false, Ordering::Release);
         }
         drop(owned);
-        if changed {
+        settled.iter().for_each(|record| self.ended(record));
+        if changed || !settled.is_empty() {
             self.active.lock().unwrap().retain(|key, _| {
                 if key.scope != scope {
                     return true;
@@ -4188,7 +4225,7 @@ impl Engine {
                 continue;
             }
             let written = record.and_then(|record| match record.state {
-                State::Queued => self.write_preparation_end(&key.id, outcome).map(|_| true),
+                State::Queued => self.write_preparation_end(&key.id, outcome).map(|record| { self.ended(&record); true }),
                 // One stuck in the kernel runs nothing again (`settle`).
                 _ if all_ended(&processes) || platform::contain::all_stuck(&processes) => self.finish(&key.id, outcome).map(|_| {
                     self.prune_if_parent_terminal(&key.id);
@@ -4220,20 +4257,21 @@ impl Engine {
         }
     }
 
-    /// Ends or requeues active run `id`, which no process of this incarnation runs, once its own process has ended.
-    fn settle_orphan(journal: &mut Journal, id: &str) -> io::Result<bool> {
+    /// Ends or requeues active run `id`, which no process of this incarnation runs, once its own process has ended. Answers its record
+    /// if it did.
+    fn settle_orphan(journal: &mut Journal, id: &str) -> io::Result<Option<Execution>> {
         let record = journal.get(id)?;
         if !matches!(record.state, State::Starting | State::Running) {
-            return Ok(false);
+            return Ok(None);
         }
         if let Some(pending) = record.pending_completion {
             // A known outcome is never requeued or replaced by owner loss.
             return match pending.exited() {
-                Ok(true) => journal.finish(id, pending.outcome).map(|_| true),
-                Ok(false) => Ok(false),
+                Ok(true) => journal.finish(id, pending.outcome).map(Some),
+                Ok(false) => Ok(None),
                 Err(error) => {
                     tracing::warn!("execution {id}: pending exit unproven: {error}");
-                    Ok(false)
+                    Ok(None)
                 }
             };
         }
@@ -4242,18 +4280,18 @@ impl Engine {
             Some(birth) if is_own_birth(birth) => (),
             Some(birth) => match birth.ended() {
                 Ok(true) => (),
-                Ok(false) => return Ok(false),
+                Ok(false) => return Ok(None),
                 Err(error) => {
                     tracing::warn!("execution {id}: cannot prove executor termination: {error}");
-                    return Ok(false);
+                    return Ok(None);
                 }
             },
         }
-        if record.state == State::Starting {
-            journal.requeue_unstarted(id)?;
+        let settled = if record.state == State::Starting {
+            journal.requeue_unstarted(id)?
         } else if record.cancel_actor.is_some() {
             // A journaled cancel ends it CANCELED, however it stopped.
-            journal.finish(id, Outcome::Canceled)?;
+            journal.finish(id, Outcome::Canceled)?
         } else {
             // One plain line for its user (cl-1268); how this incarnation knows, in its log.
             let failure = if record.process.is_none() {
@@ -4263,9 +4301,9 @@ impl Engine {
                 tracing::warn!(execution = %id, "owner lost before durable result custody; exact executor birth has ended; started work will not be replayed");
                 crate::journal::Failure::machine("machine_stopped", "<machine>'s worker stopped while this run was going, so the run did not finish. Run it again.")
             };
-            journal.finish(id, Outcome::Failed(failure))?;
-        }
-        Ok(true)
+            journal.finish(id, Outcome::Failed(failure))?
+        };
+        Ok(Some(settled))
     }
 
     fn bound_custody_inline(

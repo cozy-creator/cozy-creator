@@ -15,9 +15,8 @@ use serde_json::Value;
 use crate::hub::Client;
 
 /// What a card kept now holds that one kept before may not (`Card::current`): 2, every field of its benchmarks (cl-1279: a card kept by
-/// 0.26 lost `lane`, `budget_bytes`, the CPU and memory fields as its cozy read them); 3, release card revision and timestamp metadata
-/// (`revision`, `created_at`, `committed_at`, `updated_at`) used for offline-first built-in card ordering. Raised whenever a kept card would lose more.
-const KEPT: u64 = 3;
+/// 0.26 lost `lane`, `budget_bytes`, the CPU and memory fields as its cozy read them). Raised whenever a kept card would lose more.
+const KEPT: u64 = 2;
 
 /// A release's card: its release and package interface, read from the Hub's answer.
 #[derive(Debug)]
@@ -46,39 +45,6 @@ impl Card {
     /// The release's digest (`types::release_digest`), as its Hub served it: none from a Hub before it, or a card kept before.
     pub fn digest(&self) -> Option<&str> {
         self.document["release"]["digest"].as_str().filter(|digest| !digest.is_empty())
-    }
-
-    /// Monotonic card revision, when declared on `release.revision` or top-level `revision`.
-    pub fn revision(&self) -> Option<u64> {
-        self.document
-            .get("release")
-            .and_then(|r| r.get("revision"))
-            .and_then(Value::as_u64)
-            .or_else(|| self.document.get("revision").and_then(Value::as_u64))
-    }
-
-    /// Best-available RFC 3339 timestamp for this card (`release.updated_at`, top-level `updated_at`,
-    /// `release.committed_at`, or `release.created_at`).
-    pub fn updated_at(&self) -> Option<jiff::Timestamp> {
-        let candidates = [
-            self.document
-                .get("release")
-                .and_then(|r| r.get("updated_at"))
-                .and_then(Value::as_str),
-            self.document.get("updated_at").and_then(Value::as_str),
-            self.document
-                .get("release")
-                .and_then(|r| r.get("committed_at"))
-                .and_then(Value::as_str),
-            self.document
-                .get("release")
-                .and_then(|r| r.get("created_at"))
-                .and_then(Value::as_str),
-        ];
-        candidates
-            .into_iter()
-            .flatten()
-            .find_map(|raw| raw.trim().parse::<jiff::Timestamp>().ok())
     }
 
     /// The package manifest/interface document, as the Hub answered it.
@@ -190,13 +156,9 @@ impl Card {
         let interface_doc = builtin.interface_value();
         let interface = Interface::parse(&interface_doc)
             .expect("built-in package manifest must parse as cozy.package/1");
-        let release = builtin.release.to_owned();
+        let release = crate::RELEASE.to_owned();
         let document = serde_json::json!({
-            "release": {
-                "release": release,
-                "revision": builtin.revision,
-                "updated_at": builtin.updated_at,
-            },
+            "release": { "release": release },
             "summary": builtin.summary,
             "package_interface": interface_doc,
         });
@@ -205,105 +167,6 @@ impl Card {
             interface,
             document,
         }
-    }
-}
-
-/// Which card won offline-first built-in card resolution (`pick_newest_builtin_card`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BuiltinCardSource {
-    /// The embedded manifest projected from `cozy_model_catalog::CATALOG`.
-    Embedded,
-    /// A newer locally cached TensorHub release card (`~/.cozy/cache/hub-cards/`).
-    CachedHub,
-}
-
-/// Parse a release string (stripping an optional leading `'v'` / `'V'`) as a PEP 440 / semver version.
-fn parse_release_version(raw: &str) -> Option<pep440_rs::Version> {
-    let trimmed = raw.trim();
-    let bare = trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed);
-    bare.parse::<pep440_rs::Version>().ok()
-}
-
-/// Compare two release strings using PEP 440 / semver ordering (stripping optional leading `'v'`).
-/// Returns `None` if either string fails to parse.
-pub fn compare_release_versions(left: &str, right: &str) -> Option<std::cmp::Ordering> {
-    let left = parse_release_version(left)?;
-    let right = parse_release_version(right)?;
-    Some(left.cmp(&right))
-}
-
-/// Returns `true` iff `candidate` is strictly newer than `embedded` under version-ordered built-in
-/// resolution:
-/// 1. Schema guard (`P1-2`, `xs-247`/`xs-251`/`xs-253`): any non-`cozy.package/1`
-///    candidate (e.g. from an outdated local cache) NEVER overrides an
-///    embedded `cozy.package/1` builtin, because legacy cards lack `PromptSpec` label rules,
-///    `promote_edit_to_front`, `prompting` profiles, and `retired_fields`.
-/// 2. Release version (`pep440_rs::Version`, optional leading `'v'` stripped): strictly newer wins;
-///    malformed/missing versions fail safe (`false`, preferring `embedded`).
-/// 3. A prerelease `candidate` never overrides a final `embedded` release on an unpinned run.
-/// 4. Equal release version: strictly higher `revision` (when both declare one) wins; otherwise
-///    strictly newer `updated_at` / `committed_at` / `created_at` timestamp (when both declare one)
-///    wins.
-/// 5. Ties or missing tie-breaker metadata return `false` so `embedded` wins deterministically.
-fn candidate_is_newer_than_embedded(embedded: &Card, candidate: &Card) -> bool {
-    let embedded_is_v1 = crate::interface::format(embedded.interface_document())
-        == crate::package_manifest::FORMAT;
-    let candidate_is_v1 = crate::interface::format(candidate.interface_document())
-        == crate::package_manifest::FORMAT;
-    if embedded_is_v1 && !candidate_is_v1 {
-        return false;
-    }
-    let (Some(emb_ver), Some(cand_ver)) = (
-        parse_release_version(&embedded.release),
-        parse_release_version(&candidate.release),
-    ) else {
-        return false;
-    };
-    if !emb_ver.any_prerelease() && cand_ver.any_prerelease() {
-        return false;
-    }
-    match cand_ver.cmp(&emb_ver) {
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Equal => {
-            if let (Some(emb_rev), Some(cand_rev)) = (embedded.revision(), candidate.revision()) {
-                match cand_rev.cmp(&emb_rev) {
-                    std::cmp::Ordering::Greater => return true,
-                    std::cmp::Ordering::Less => return false,
-                    std::cmp::Ordering::Equal => {}
-                }
-            }
-            if let (Some(emb_ts), Some(cand_ts)) = (embedded.updated_at(), candidate.updated_at()) {
-                return cand_ts > emb_ts;
-            }
-            false
-        }
-    }
-}
-
-/// Returns `true` iff `card` is strictly newer than `builtin`'s embedded manifest.
-pub fn card_is_newer_than_builtin(
-    card: &Card,
-    builtin: &crate::builtins::BuiltinPackage,
-) -> bool {
-    let embedded = Card::from_builtin(builtin);
-    candidate_is_newer_than_embedded(&embedded, card)
-}
-
-/// Choose between an embedded built-in card and an optional locally cached TensorHub card
-/// completely offline (zero network I/O).
-pub fn pick_newest_builtin_card(
-    embedded: Card,
-    cached: Option<Card>,
-) -> (Card, BuiltinCardSource) {
-    match cached {
-        Some(candidate) if candidate_is_newer_than_embedded(&embedded, &candidate) => {
-            (candidate, BuiltinCardSource::CachedHub)
-        }
-        _ => (embedded, BuiltinCardSource::Embedded),
     }
 }
 
@@ -473,15 +336,6 @@ pub fn kept_releases(root: &Path, hub: &str, package: &str) -> Vec<String> {
     cards.filter_map(|card| Some(Path::new(&card.file_name()).file_stem()?.to_str()?.to_owned())).collect()
 }
 
-/// The newest locally cached Hub release card for `package` on disk (zero network I/O).
-/// Prefers final releases over prereleases (`crate::release::candidates`) and skips corrupt files.
-pub fn newest_kept_card(root: &Path, hub: &str, package: &str) -> Option<Card> {
-    let releases = kept_releases(root, hub, package);
-    crate::release::candidates(releases.iter().map(String::as_str))
-        .into_iter()
-        .find_map(|release| kept(root, hub, package, release))
-}
-
 /// Keeps a release card as the Hub answered it, marked as kept by this cozy (`KEPT`).
 pub(crate) fn keep(root: &Path, hub: &str, package: &str, document: &Value) -> Result<Card, Error> {
     let mut document = document.clone();
@@ -600,255 +454,5 @@ mod tests {
         let card = keep(dir.path(), hub, "acme/legacy", &serde_json::to_value(&parsed).unwrap()).unwrap();
         assert!(!card.has_wasm_artifact());
         assert!(card.wasm_artifact().is_none());
-    }
-
-    fn test_card(
-        release: &str,
-        revision: Option<u64>,
-        updated_at: Option<&str>,
-        committed_at: Option<&str>,
-    ) -> Card {
-        let mut rel = json!({ "release": release });
-        if let Some(rev) = revision {
-            rel["revision"] = json!(rev);
-        }
-        if let Some(ts) = updated_at {
-            rel["updated_at"] = json!(ts);
-        }
-        if let Some(ts) = committed_at {
-            rel["committed_at"] = json!(ts);
-        }
-        let doc = json!({
-            "release": rel,
-            "summary": format!("card-{release}"),
-            "package_interface": sample_interface_doc(),
-        });
-        let interface = Interface::parse(&doc["package_interface"]).unwrap();
-        Card {
-            release: release.to_owned(),
-            interface,
-            document: doc,
-        }
-    }
-
-    #[test]
-    fn pick_newest_builtin_card_orders_semver_revision_timestamp_and_fails_safe() {
-        // 1. No cached card -> embedded wins.
-        let (chosen, source) = pick_newest_builtin_card(
-            test_card("0.17.0", Some(1), Some("2026-12-17T00:00:00Z"), None),
-            None,
-        );
-        assert_eq!(source, BuiltinCardSource::Embedded);
-        assert_eq!(chosen.release, "0.17.0");
-
-        // 2. Embedded newer than stale cached Hub card -> embedded wins (even if cached has newer ts/rev).
-        let (chosen, source) = pick_newest_builtin_card(
-            test_card("0.17.0", Some(1), Some("2026-12-16T00:00:00Z"), None),
-            Some(test_card("0.16.9", Some(9), Some("2026-12-18T00:00:00Z"), None)),
-        );
-        assert_eq!(source, BuiltinCardSource::Embedded);
-        assert_eq!(chosen.release, "0.17.0");
-
-        // 3. Cached Hub card newer semver (with or without leading 'v') -> cached wins.
-        let (chosen, source) = pick_newest_builtin_card(
-            test_card("0.17.0", Some(1), Some("2026-12-17T00:00:00Z"), None),
-            Some(test_card("0.17.1", None, None, None)),
-        );
-        assert_eq!(source, BuiltinCardSource::CachedHub);
-        assert_eq!(chosen.release, "0.17.1");
-
-        let (chosen, source) = pick_newest_builtin_card(
-            test_card("0.17.0", Some(1), Some("2026-12-17T00:00:00Z"), None),
-            Some(test_card("v0.18.0", None, None, None)),
-        );
-        assert_eq!(source, BuiltinCardSource::CachedHub);
-        assert_eq!(chosen.release, "v0.18.0");
-
-        // 4. Equal semver: higher revision wins; lower revision loses to embedded.
-        let (chosen, source) = pick_newest_builtin_card(
-            test_card("0.17.0", Some(1), Some("2026-12-17T00:00:00Z"), None),
-            Some(test_card("0.17.0", Some(2), Some("2026-12-17T00:00:00Z"), None)),
-        );
-        assert_eq!(source, BuiltinCardSource::CachedHub);
-        assert_eq!(chosen.revision(), Some(2));
-
-        let (chosen, source) = pick_newest_builtin_card(
-            test_card("0.17.0", Some(2), Some("2026-12-17T00:00:00Z"), None),
-            Some(test_card("0.17.0", Some(1), Some("2026-12-18T00:00:00Z"), None)),
-        );
-        assert_eq!(source, BuiltinCardSource::Embedded);
-        assert_eq!(chosen.revision(), Some(2));
-
-        // 5. Equal semver & missing/equal revision: newer committed_at / updated_at wins; older loses.
-        let (_, source) = pick_newest_builtin_card(
-            test_card("0.17.0", Some(1), Some("2026-12-17T00:00:00Z"), None),
-            Some(test_card("0.17.0", None, None, Some("2026-12-18T00:00:00Z"))),
-        );
-        assert_eq!(source, BuiltinCardSource::CachedHub);
-
-        let (_, source) = pick_newest_builtin_card(
-            test_card("0.17.0", Some(1), Some("2026-12-17T00:00:00Z"), None),
-            Some(test_card("0.17.0", None, None, Some("2026-12-16T00:00:00Z"))),
-        );
-        assert_eq!(source, BuiltinCardSource::Embedded);
-
-        // 6. Exact tie or legacy cached card with equal semver and no tie-breaker -> embedded wins.
-        let (_, source) = pick_newest_builtin_card(
-            test_card("0.17.0", Some(1), Some("2026-12-17T00:00:00Z"), None),
-            Some(test_card("0.17.0", Some(1), Some("2026-12-17T00:00:00Z"), None)),
-        );
-        assert_eq!(source, BuiltinCardSource::Embedded);
-
-        let (_, source) = pick_newest_builtin_card(
-            test_card("0.17.0", Some(1), Some("2026-12-17T00:00:00Z"), None),
-            Some(test_card("0.17.0", None, None, None)),
-        );
-        assert_eq!(source, BuiltinCardSource::Embedded);
-
-        // 7. Malformed or empty cached release version fails safe to embedded.
-        for bad in ["", "not-a-version", "???", "latest"] {
-            let (chosen, source) = pick_newest_builtin_card(
-                test_card("0.17.0", Some(1), Some("2026-12-17T00:00:00Z"), None),
-                Some(test_card(bad, Some(99), Some("2099-01-01T00:00:00Z"), None)),
-            );
-            assert_eq!(source, BuiltinCardSource::Embedded, "bad version {bad:?} must fail safe");
-            assert_eq!(chosen.release, "0.17.0");
-        }
-
-        // 8. Prerelease cached card never overrides a final embedded release unpinned.
-        let (chosen, source) = pick_newest_builtin_card(
-            test_card("0.17.0", Some(1), Some("2026-12-17T00:00:00Z"), None),
-            Some(test_card("0.18.0rc1", Some(1), Some("2026-12-18T00:00:00Z"), None)),
-        );
-        assert_eq!(source, BuiltinCardSource::Embedded);
-        assert_eq!(chosen.release, "0.17.0");
-    }
-
-    #[test]
-    fn newest_kept_card_and_release_metadata_round_trip_offline() {
-        let dir = tempfile::tempdir().unwrap();
-        let hub = "https://tensorhub.com";
-        let pkg = "_/qwen-image-2";
-
-        let old_raw = json!({
-            "release": {
-                "release": "0.16.0",
-                "digest": "sha256:old",
-                "committed_at": "2026-12-10T00:00:00Z"
-            },
-            "manifest": {
-                "format": "cozy.package/1",
-                "package": "_/qwen-image-2",
-                "release": "0.16.0",
-                "functions": [{
-                    "name": "generate",
-                    "request": { "fields": [] },
-                    "result": { "fields": [{ "name": "image", "type": { "asset": "image" } }] }
-                }]
-            },
-            "summary": "Old release"
-        });
-        let new_raw = json!({
-            "release": {
-                "release": "0.17.1",
-                "digest": "sha256:new",
-                "revision": 3,
-                "committed_at": "2026-12-18T12:00:00Z"
-            },
-            "manifest": {
-                "format": "cozy.package/1",
-                "package": "_/qwen-image-2",
-                "release": "0.17.1",
-                "functions": [{
-                    "name": "generate",
-                    "request": { "fields": [] },
-                    "result": { "fields": [{ "name": "image", "type": { "asset": "image" } }] }
-                }]
-            },
-            "summary": "New release"
-        });
-
-        let old_parsed: PackageRelease = serde_json::from_value(old_raw).unwrap();
-        let new_parsed: PackageRelease = serde_json::from_value(new_raw).unwrap();
-        keep(dir.path(), hub, pkg, &serde_json::to_value(&old_parsed).unwrap()).unwrap();
-        keep(dir.path(), hub, pkg, &serde_json::to_value(&new_parsed).unwrap()).unwrap();
-
-        // Write a corrupt higher-version file to confirm offline reader skips it cleanly.
-        let corrupt_path = super::file(&super::dir(dir.path(), hub, pkg), "9.9.9");
-        std::fs::write(corrupt_path, b"{not valid json").unwrap();
-
-        let newest = newest_kept_card(dir.path(), hub, pkg).expect("valid cached card found");
-        assert_eq!(newest.release, "0.17.1");
-        assert_eq!(newest.revision(), Some(3));
-        assert_eq!(
-            newest.updated_at(),
-            Some("2026-12-18T12:00:00Z".parse::<jiff::Timestamp>().unwrap())
-        );
-
-        let builtin = crate::builtins::find("qwen-image-2").expect("qwen-image-2 builtin");
-        assert!(card_is_newer_than_builtin(&newest, builtin));
-        let (chosen, source) = pick_newest_builtin_card(Card::from_builtin(builtin), Some(newest));
-        assert_eq!(source, BuiltinCardSource::CachedHub);
-        assert_eq!(chosen.release, "0.17.1");
-    }
-
-    #[test]
-    fn non_package_v1_card_never_clobbers_embedded_package_v1_builtin() {
-        let builtin = crate::builtins::find("_/flux.3-klein").expect("flux.3-klein builtin");
-        let embedded = Card::from_builtin(builtin);
-        let embedded_prompt_spec = embedded
-            .interface
-            .callables
-            .iter()
-            .find(|c| c.name == "generate")
-            .and_then(|c| c.field("prompt"))
-            .and_then(|f| match f.ty.plain() {
-                crate::interface::Type::Prompt(spec) => Some(spec.clone()),
-                _ => None,
-            })
-            .expect("embedded flux.3-klein must declare PromptSpec");
-        assert!(
-            !embedded_prompt_spec.labels.is_empty(),
-            "embedded flux.3-klein PromptSpec must have label rules"
-        );
-        assert!(
-            !embedded.interface.prompting.is_empty(),
-            "embedded flux.3-klein must declare prompting metadata"
-        );
-
-        // Even a much higher version non-`cozy.package/1` card must NOT override the embedded
-        // `cozy.package/1` builtin (`cr-405` Wave 3: legacy format constant removed).
-        let legacy_doc = json!({
-            "format": "cozy.package.interface/1",
-            "application": "demo:app",
-            "entrypoints": [{
-                "name": "apply",
-                "tool": { "label": "Demo" },
-                "request": { "fields": [] },
-                "result": { "fields": [{ "name": "image", "type": { "asset": "image" } }] },
-                "invocable": { "module": "demo", "export": "apply" }
-            }]
-        });
-        let legacy_higher = Card {
-            release: "9.9.9".to_owned(),
-            interface: Interface::parse(&legacy_doc).expect("legacy doc parses for schema-guard check"),
-            document: json!({
-                "release": { "release": "9.9.9", "revision": 99, "updated_at": "2099-01-01T00:00:00Z" },
-                "package_interface": legacy_doc,
-                "summary": "Legacy"
-            }),
-        };
-        assert_ne!(
-            crate::interface::format(legacy_higher.interface_document()),
-            crate::package_manifest::FORMAT
-        );
-        assert!(
-            !card_is_newer_than_builtin(&legacy_higher, builtin),
-            "non-cozy.package/1 card must not override cozy.package/1 builtin"
-        );
-        let (chosen, source) = pick_newest_builtin_card(embedded, Some(legacy_higher));
-        assert_eq!(source, BuiltinCardSource::Embedded);
-        assert_eq!(chosen.release, builtin.release);
-        assert!(!chosen.interface.prompting.is_empty());
     }
 }

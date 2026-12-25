@@ -37,6 +37,10 @@ pub(in crate::exec) fn late_reads(graph: &OpGraph) -> Vec<(ValId, usize)> {
             OpKind::Elementwise(ElementwiseOp::Mul) => {
                 late.extend(made_by.sigmoid_gate(node).map(|v| (v, at)));
             }
+            // Pass F5: the norm of one row may land on another that is still to be added.
+            OpKind::RmsNorm { .. } => {
+                late.extend(made_by.added_rows(node).iter().map(|&v| (v, at)));
+            }
             // `fused_gdn_decay_beta` runs where the graph has the gate.
             OpKind::DeltaNet { .. } => late.extend(made_by.decay_and_beta(node)),
             _ => {}
@@ -101,6 +105,17 @@ impl<'a> MadeBy<'a> {
             };
             let (_, rows) = self.behind(*conv.inputs.first()?, moved)?;
             (in_channels == groups && matches!(rows.op, OpKind::Concat { .. })).then_some(&rows.inputs[..])
+        };
+        inputs().unwrap_or_default()
+    }
+
+    fn added_rows(&self, norm: &OpNode) -> &'a [ValId] {
+        let inputs = || {
+            let (_, add) = self.behind(*norm.inputs.first()?, reshaped)?;
+            let shape = &self.graph.value_desc(add.outputs[0])?.shape;
+            let several = shape.iter().rev().skip(1).any(|&rows| rows > 1);
+            (several && matches!(add.op, OpKind::Elementwise(ElementwiseOp::Add)))
+                .then_some(&add.inputs[..])
         };
         inputs().unwrap_or_default()
     }

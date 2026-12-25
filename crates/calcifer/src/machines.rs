@@ -1095,11 +1095,18 @@ impl Machines {
             return Ok(());
         }
         let key = self.owner_key()?;
+        let machines = Arc::downgrade(self);
+        let downloads = Arc::new(move |words| {
+            if let Some(me) = machines.upgrade() {
+                me.local.downloads.send_replace(words);
+                me.calcifer.machine_changed();
+            }
+        });
         let started = self
             .local
             .start_or_attach(key, |generation| {
                 (self.local_restart_hook(generation), self.local_idle_hook(generation))
-            })
+            }, downloads)
             .await
             .inspect_err(|refusal| {
                 if refusal.code == "machine_not_answering" {
@@ -1804,6 +1811,11 @@ impl Machines {
             machine.unreachable_since_ms = seen.since;
             machine.boot = seen.boot;
             machine.attempt = seen.attempt;
+        }
+        if row.kind == MachineKind::Local
+            && let Some(words) = self.local.downloads.borrow().clone()
+        {
+            (machine.state, machine.boot) = (MachineState::Booting, Some(words));
         }
         if let Some(status) = &mut machine.status {
             let listed: HashSet<String> = held.iter().map(|run| crate::store::calcifer_id(&run.id).to_owned()).collect();
@@ -3871,6 +3883,7 @@ pub(crate) fn refusal(name: &str, e: LinkError) -> Error {
             format!("{name}: {message}"),
         )
         .next(format!("cozy machine show {name}")),
+        LinkError::Held(message) => Error::new(Kind::Unavailable, "file_held", message),
         LinkError::Broken { code, message } => Error::new(Kind::Unavailable, "machine_failed", format!("{name}: {message}"))
             .cause(code)
             .next(format!("cozy machine logs {name}")),

@@ -23,17 +23,15 @@
 //!    - NEVER touches `libstrassen_kernels_sm*` or `strassen_kernels_apple.metallib`.
 //!
 //! - CPU-only hosts: zero downloads and zero network traffic.
-//! - Always fail-open on offline / rate-limit / verification failure at boot: logs a clear
-//!   actionable warning and lets the machine continue booting.
+//! - Offline / rate-limit / verification failure at boot: logs a clear actionable warning and lets the
+//!   machine continue booting. No executor starts on kernels or a cuDNN that then can't work.
 
 use std::{
     collections::BTreeMap,
-    fmt,
-    fs::{self, File},
-    io::{self, Write as _},
+    fmt, fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -53,12 +51,10 @@ pub(crate) fn allow_unpinned_kernels_for_executors() -> bool {
     ALLOW_UNPINNED_KERNELS_FOR_EXECUTORS.load(Ordering::Acquire)
 }
 
-use futures_util::StreamExt as _;
 use platform::{
     paths::Home,
     release::{self, StrassenFileKind, STRASSEN_APPLE_METALLIB},
 };
-use sha2::{Digest as _, Sha256};
 
 use super::{
     rc_autoupdate::file_sha256,
@@ -75,23 +71,18 @@ const CUDA_RUNTIME_PIN_SM: &str = "cuda-runtime";
 /// Stamp in `lib_dir` naming the SHA-256 of the installed [`CUDA_RUNTIME_PIN_SM`] bundle.
 const CUDA_RUNTIME_STAMP: &str = ".cuda-runtime.sha256";
 
-/// Short TCP/TLS connect timeout so offline or firewalled machines fail open quickly (category a).
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
-/// Per-read silence bound for binary downloads (category a, design/liveness.md §4 a):
-/// resets on every received byte so slow links never fail whole transfers.
-const READ_SILENCE: Duration = tensorfs::fetch::STALL;
 /// Maximum size of a single archive or sidecar download (2 GiB safety cap).
 const MAX_DOWNLOAD_BYTES: u64 = 2 << 30;
 
 pub(crate) use ::api::sidecars::{CompletenessReport, GpuBackend, SidecarDirs};
 use ::api::sidecars::{
     ProvisionOptions, ProvisionOutcome, ProvisionStatus, classify_gpu_capabilities,
-    has_versioned_so_major, kernel_pin_targets_for_backend, parse_schema_hash_hex,
+    has_versioned_so_major, kernel_pin_targets_for_backend, missing_cudnn_part, parse_schema_hash_hex,
     resolve_pin_download_url, sidecar_asset_and_local_name, system_cuda_lib_dirs,
 };
 #[cfg(test)]
 use ::api::sidecars::parse_sm_arch;
-use strassen_kernels::pins::{KernelPinsReport, current_pins_report, is_valid_sha256_hex};
+use strassen_kernels::pins::{KernelPinsReport, OwnedKernelPin, current_pins_report, is_valid_sha256_hex};
 
 /// Acquires the single cross-process exclusive file lock (`~/.cozy/sidecars/.install.lock`)
 /// serializing all GPU sidecar installs across Engine boot, `SidecarHealer`,
@@ -104,7 +95,7 @@ pub(crate) fn acquire_sidecars_lock(home: &Home) -> io::Result<platform::lock::H
         .map_err(io::Error::from)
 }
 
-/// Machine-readable error returned by local sidecar provisioning (handled fail-open at boot).
+/// Machine-readable error returned by local sidecar provisioning.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProvisionError {
     pub(crate) code: &'static str,
@@ -257,28 +248,23 @@ impl ActiveSidecarCache {
     }
 }
 
+/// Told, in words a person reads, what is downloaded for the graphics card, how far that is and why; None once it's over.
+pub(crate) type Downloads = Arc<dyn Fn(Option<String>) + Send + Sync>;
+
 /// Abstraction over HTTP fetching for deterministic offline unit tests.
 pub(crate) trait Transport {
-    /// Streams `url` into `dest`, returning the lowercase hex SHA-256 digest of the written bytes.
+    /// Brings `url` into `dest`, from the bytes it holds, returning the lowercase hex SHA-256 digest of the whole file.
     fn download_to_file(&self, url: &str, dest: &Path) -> Result<String, ProvisionError>;
 }
 
-/// Production HTTP transport backed by `tensorfs::fetch::http` and Engine's tokio runtime handle.
-struct HttpTransport {
+/// Production HTTP transport: `tensorfs::fetch` on Engine's tokio runtime handle.
+struct HttpTransport<'a> {
     runtime: tokio::runtime::Handle,
+    /// Told the bytes that are here, of how many, each twentieth of them.
+    moved: &'a (dyn Fn(u64, u64) + Sync),
 }
 
-impl HttpTransport {
-    fn client(&self, read_silence: Duration) -> Result<reqwest::Client, ProvisionError> {
-        let builder = tensorfs::fetch::http(&[])
-            .map_err(|e| ProvisionError::new("http_client_error", e.to_string()))?;
-        builder
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(read_silence)
-            .build()
-            .map_err(|e| ProvisionError::new("http_client_error", e.to_string()))
-    }
-
+impl HttpTransport<'_> {
     fn run_async<F, T>(&self, fut: F) -> Result<T, ProvisionError>
     where
         F: std::future::Future<Output = Result<T, ProvisionError>> + Send,
@@ -323,56 +309,88 @@ impl HttpTransport {
     }
 }
 
-impl Transport for HttpTransport {
+impl Transport for HttpTransport<'_> {
     fn download_to_file(&self, url: &str, dest: &Path) -> Result<String, ProvisionError> {
-        let client = self.client(READ_SILENCE)?;
-        let url_owned = url.to_owned();
-        let dest_owned = dest.to_path_buf();
+        let moved = self.moved;
         self.run_async(async move {
-            let response = client
-                .get(&url_owned)
-                .send()
-                .await
-                .map_err(|e| ProvisionError::new("network_error", format!("{url_owned}: {e}")))?;
-            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || response.status() == reqwest::StatusCode::FORBIDDEN
-            {
-                return Err(ProvisionError::new(
-                    "rate_limited",
-                    format!("{url_owned}: HTTP {}", response.status().as_u16()),
-                ));
+            let network = |why: String| ProvisionError::new("network_error", why);
+            // Asked once: without a network the machine starts on what it has. The download itself is asked again.
+            let total = tensorfs::fetch::length_pinned_now(url).await.map_err(|e| network(e.to_string()))?;
+            if total > MAX_DOWNLOAD_BYTES {
+                return Err(ProvisionError::new("download_too_large", format!("{url}: {total} of at most {MAX_DOWNLOAD_BYTES} bytes")));
             }
-            let response = response
-                .error_for_status()
-                .map_err(|e| ProvisionError::new("http_error", format!("{url_owned}: {e}")))?;
-            let mut file = File::create(&dest_owned).map_err(|e| {
-                ProvisionError::new("io_error", format!("{}: {e}", dest_owned.display()))
-            })?;
-            let mut hash = Sha256::new();
-            let mut written = 0u64;
-            let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| {
-                    ProvisionError::new("network_error", format!("{url_owned}: {e}"))
-                })?;
-                written = written.saturating_add(chunk.len() as u64);
-                if written > MAX_DOWNLOAD_BYTES {
-                    return Err(ProvisionError::new(
-                        "download_too_large",
-                        format!("{url_owned}: exceeds {MAX_DOWNLOAD_BYTES} bytes"),
-                    ));
+            room(dest, total)?;
+            let (step, mut told) = (total.div_ceil(20).max(1), None);
+            let (file, sha256) = tensorfs::fetch::get_pinned_into(url, dest, &mut |at| {
+                if told.replace(at / step) != Some(at / step) {
+                    moved(at, total);
                 }
-                hash.update(&chunk);
-                file.write_all(&chunk).map_err(|e| {
-                    ProvisionError::new("io_error", format!("{}: {e}", dest_owned.display()))
-                })?;
-            }
-            file.sync_all().map_err(|e| {
-                ProvisionError::new("io_error", format!("{}: {e}", dest_owned.display()))
-            })?;
-            Ok(hex_lower(&hash.finalize()))
+            })
+            .await
+            .map_err(|why| room(dest, total).err().unwrap_or_else(|| network(why)))?;
+            moved(total, total);
+            file.sync_all().map_err(|e| ProvisionError::new("io_error", format!("{}: {e}", dest.display())))?;
+            Ok(sha256)
         })
     }
+}
+
+/// Refuses a file of `total` bytes that this disk has no room to install: packed, then unpacked and copied into place, each
+/// at most 1.75 times that. What is here of it goes, so a full disk isn't kept full.
+fn room(part: &Path, total: u64) -> Result<(), ProvisionError> {
+    let here = fs::metadata(part).map_or(0, |file| file.len());
+    let Some(space) = part.parent().and_then(|dir| platform::durable::space(dir).ok()) else { return Ok(()) };
+    let (needed, free) = (total.saturating_mul(9) / 2, space.free.saturating_add(here));
+    if free >= needed {
+        return Ok(());
+    }
+    let _ = fs::remove_file(part);
+    let gb = |bytes: u64| bytes as f64 / 1e9;
+    Err(ProvisionError::new(
+        "machine_disk_full",
+        format!("this needs {:.1} GB of free disk, and {:.1} GB are free", gb(needed), gb(free)),
+    ))
+}
+
+/// `pin`'s file, held to its digest. What arrives is kept in `staging_parent` under that digest, so the next try, after a
+/// restart too, asks for the rest only.
+fn fetch_pin(
+    transport: &dyn Transport,
+    url: &str,
+    pin: &OwnedKernelPin,
+    staging_parent: &Path,
+) -> Result<PathBuf, ProvisionError> {
+    fs::create_dir_all(staging_parent)
+        .map_err(|e| ProvisionError::new("io_error", format!("cannot create {}: {e}", staging_parent.display())))?;
+    let part = staging_parent.join(part_name(pin));
+    let actual_sha = transport.download_to_file(url, &part)?;
+    if actual_sha.eq_ignore_ascii_case(&pin.sha256) {
+        return Ok(part);
+    }
+    let _ = fs::remove_file(&part);
+    Err(ProvisionError::new(
+        "sha256_mismatch",
+        format!("{}: downloaded sha256 {actual_sha} does not match compiled-in pin {}", pin.local_name, pin.sha256),
+    ))
+}
+
+fn part_name(pin: &OwnedKernelPin) -> String {
+    format!("{}.part", pin.sha256)
+}
+
+/// Where the engine and the doctor stage, each holding the sidecars lock. What a killed start left there goes, but for the
+/// bytes of a download this build wants. A build without pins wants none and leaves them to the next one with pins.
+fn staging_parent(home: &Home, pins: &KernelPinsReport) -> PathBuf {
+    let parent = home.tmp_dir().join("sidecars");
+    let pinned: Vec<_> = pins.pins.iter().filter(|pin| is_valid_sha256_hex(&pin.sha256)).map(part_name).collect();
+    for entry in fs::read_dir(&parent).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !pinned.contains(&name) && !(pinned.is_empty() && name.ends_with(".part")) {
+            let path = entry.path();
+            let _ = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+        }
+    }
+    parent
 }
 
 /// Use the same published targets as manual provisioning.
@@ -497,6 +515,7 @@ where
         }
         _ => {}
     }
+    missing_runtime.extend(missing_cudnn_part(&lib_dirs, target).map(str::to_owned));
 
     // Kernel Sidecars Track (CUDA `.so`/`.dll` + macOS `.metallib`), driven by `KERNEL_PINS`.
     let expected_schema_hash = parse_schema_hash_hex(&pins.schema_hash);
@@ -565,6 +584,19 @@ where
         missing_runtime_items: missing_runtime,
         missing_sm_arches: missing_sm,
     }
+}
+
+/// Whether the installed CUDA runtime is an earlier bundle of ours. One with all its parts works, so it counts as complete and no job
+/// waits for its successor's 0.8 GB: [`provision_local`] replaces it, and the start of a machine without jobs. One that lacks a part
+/// ([`missing_cudnn_part`]) counts as missing.
+fn is_earlier_cuda_runtime(dirs: &SidecarDirs, target: &str, pins: &KernelPinsReport) -> bool {
+    let installed = fs::read_to_string(dirs.lib_dir.join(CUDA_RUNTIME_STAMP));
+    matches!((cuda_runtime_pin(pins, target), installed), (Some(pin), Ok(installed)) if !installed.trim().eq_ignore_ascii_case(&pin.sha256))
+}
+
+/// The CUDA runtime this build downloads. A build without pins has none.
+fn cuda_runtime_pin<'a>(pins: &'a KernelPinsReport, target: &str) -> Option<&'a strassen_kernels::pins::OwnedKernelPin> {
+    pins.pins.iter().find(|p| p.target == target && p.sm == CUDA_RUNTIME_PIN_SM && is_valid_sha256_hex(&p.sha256))
 }
 
 fn find_existing_file(dirs: &[&Path], name: &str) -> Option<PathBuf> {
@@ -640,7 +672,7 @@ where
         }
     };
 
-    let mut pending_downloads: Vec<&strassen_kernels::pins::OwnedKernelPin> = Vec::new();
+    let mut pending_downloads: Vec<&OwnedKernelPin> = Vec::new();
     for sm in &required_sms {
         let pin = pins.pins.iter().find(|p| p.target == target && p.sm == *sm);
         let local_name = pin
@@ -777,17 +809,10 @@ where
             ));
         }
 
+        let part = fetch_pin(transport, &url, pin, staging_parent)?;
         let staged = staging_dir.join(&pin.local_name);
-        let actual_sha = transport.download_to_file(&url, &staged)?;
-        if !actual_sha.eq_ignore_ascii_case(&pin.sha256) {
-            return Err(ProvisionError::new(
-                "sha256_mismatch",
-                format!(
-                    "{}: downloaded sha256 {actual_sha} does not match compiled-in pin {}",
-                    pin.local_name, pin.sha256
-                ),
-            ));
-        }
+        fs::rename(&part, &staged)
+            .map_err(|e| ProvisionError::new("io_error", format!("{}: {e}", staged.display())))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -1045,7 +1070,7 @@ where
         }
         return Err(ProvisionError::new(
             "unpinned_kernel_missing",
-            "unpinned local build: install CUDA 13 runtime, cuBLAS, NVRTC and cuDNN 9 on the loader path, or install a release `cozy` binary",
+            "unpinned local build, which downloads none: install a build of GitHub's (`cozy update --rc`), or CUDA 13 runtime, cuBLAS, NVRTC and cuDNN 9 on the loader path",
         ));
     }
     let stamp = dirs.lib_dir.join(CUDA_RUNTIME_STAMP);
@@ -1070,27 +1095,17 @@ where
         ));
     }
 
+    let archive = fetch_pin(transport, &url, pin, staging_parent)?;
     let staging_dir = create_staging_dir(staging_parent, "cuda-runtime")?;
     let _cleanup = StagingCleanup(staging_dir.clone());
     let extract_dir = staging_dir.join("extracted");
-    let staged_archive = staging_dir.join(&pin.local_name);
-    let actual_sha = transport.download_to_file(&url, &staged_archive)?;
-    if !actual_sha.eq_ignore_ascii_case(&pin.sha256) {
-        return Err(ProvisionError::new(
-            "sha256_mismatch",
-            format!(
-                "{}: downloaded sha256 {actual_sha} does not match compiled-in pin {}",
-                pin.local_name, pin.sha256
-            ),
-        ));
-    }
-    let extracted = release::extract_strassen_archive(&staged_archive, &extract_dir, true)
+    let extracted = release::extract_strassen_archive(&archive, &extract_dir, true)
         .map_err(|e| ProvisionError::new(e.code, e.message))?;
     let mut runtime_items: Vec<StrassenSwapItem> = Vec::new();
     for entry in extracted {
         // Kernel sidecars / `.metallib` are owned exclusively by Track 1 (`cr-404`); the bundle
-        // holds only shared libraries.
-        if entry.kind != StrassenFileKind::Library
+        // holds only shared libraries and their licences.
+        if entry.kind == StrassenFileKind::Executable
             || entry.name == STRASSEN_APPLE_METALLIB
             || release::is_strassen_sidecar_name(&entry.name)
         {
@@ -1133,7 +1148,14 @@ where
         ProvisionError::new("swap_failed", format!("atomic swap failed (rolled back): {e}"))
     })?;
     cleanup_strassen_backups(&backups);
-    let _ = platform::durable::replace(&stamp, pin.sha256.as_bytes(), 0o644);
+    let _ = fs::remove_file(&archive);
+    if let Err(err) = platform::durable::replace(&stamp, pin.sha256.as_bytes(), 0o644) {
+        tracing::warn!(
+            target: crate::config::MACHINE,
+            "the CUDA runtime is installed but not its digest, so the next start installs it again: {}: {err}",
+            stamp.display()
+        );
+    }
 
     Ok(runtime_items.into_iter().map(|i| i.name).collect())
 }
@@ -1144,6 +1166,7 @@ fn validate_staged_item(
     lib_dirs: &[&Path],
 ) -> Result<(), ProvisionError> {
     match item.kind {
+        StrassenFileKind::License => Ok(()),
         StrassenFileKind::Executable => super::binary::check_strassen_executable(&item.staged, lib_dirs)
             .map(drop)
             .map_err(|why| ProvisionError::new("binary_incompatible", format!("{}: {why}", item.name))),
@@ -1303,6 +1326,29 @@ fn resolve_active_lib_dir(dirs: &SidecarDirs, target: &str, backend: &GpuBackend
     dirs.lib_dir.clone()
 }
 
+/// `312 of 858 MB`.
+fn megabytes(done: u64, total: u64) -> String {
+    format!("{} of {} MB", done / 1_000_000, total / 1_000_000)
+}
+
+/// Why NVIDIA's libraries are downloaded.
+fn why_runtime(missing: &[String]) -> String {
+    match missing {
+        [] => "there are newer ones".into(),
+        [one] => format!("{one} is missing here"),
+        [one, rest @ ..] => format!("{one} and {} more are missing here", rest.len()),
+    }
+}
+
+/// Why no executor may start on the CUDA runtime that is here, in words a person reads: cuDNN lacks a part and what this build
+/// would download didn't arrive. A build without pins has nothing to download, so it goes on with what is here.
+fn refused_runtime(dirs: &SidecarDirs, target: &str, pins: &KernelPinsReport, failed: Option<&ProvisionError>) -> Option<String> {
+    cuda_runtime_pin(pins, target)?;
+    let part = missing_cudnn_part(&dirs.all_lib_dirs(), target)?;
+    let failed = failed.map(|err| format!(", and downloading them failed ({err})")).unwrap_or_default();
+    Some(format!("NVIDIA's libraries on this machine are incomplete: {part} is missing{failed}. Run `cozy doctor --install-gpu`."))
+}
+
 /// Entrypoint called during Engine boot after GPU discovery (both local machines and remote rentals).
 ///
 /// - CPU-only hosts (`gpus.is_empty()`): immediate no-op returning `None`.
@@ -1313,8 +1359,11 @@ fn resolve_active_lib_dir(dirs: &SidecarDirs, target: &str, backend: &GpuBackend
 ///   returns immediately with zero network calls.
 /// - Cold boot or ABI-mismatched boot (missing or ABI-stale per-SM sidecar on local OR rental):
 ///   downloads, verifies (Sigstore + SHA-256 + `check_strassen_sidecar_abi`),
-///   and atomically swaps ONLY missing/incompatible items fail-open, invalidating `updates`'s
+///   and atomically swaps ONLY missing/incompatible items, invalidating `updates`'s
 ///   Strassen digest cache on swap.
+/// - With `replace_earlier_runtime` an earlier CUDA runtime of ours is replaced too. If that fails it stays, and the next
+///   start tries again.
+/// - Refuses when the runtime lacks a part attention needs and its download failed ([`refused_runtime`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_on_boot(
     paths: &Paths,
@@ -1324,8 +1373,12 @@ pub(crate) fn ensure_on_boot(
     runtime: &tokio::runtime::Handle,
     rental: bool,
     allow_unpinned_kernels: bool,
-) -> Option<ProvisionedEnv> {
-    let backend = detect_gpu_backend(gpus, std::env::consts::OS)?;
+    replace_earlier_runtime: bool,
+    downloads: &Downloads,
+) -> Result<Option<ProvisionedEnv>, String> {
+    let Some(backend) = detect_gpu_backend(gpus, std::env::consts::OS) else {
+        return Ok(None);
+    };
     let dirs = match resolve_dirs(paths, home) {
         Ok(dirs) => dirs,
         Err(err) => {
@@ -1333,7 +1386,7 @@ pub(crate) fn ensure_on_boot(
                 target: crate::config::MACHINE,
                 "GPU sidecar provisioning skipped (cannot prepare sidecar directory): {err}"
             );
-            return None;
+            return Ok(None);
         }
     };
 
@@ -1361,30 +1414,40 @@ pub(crate) fn ensure_on_boot(
                     target: crate::config::MACHINE,
                     "failing closed on GPU sidecars after lock failure: {verify_err}"
                 );
-                return None;
+                return Ok(None);
             }
             let lib_dir = resolve_active_lib_dir(&dirs, release::TARGET, &backend);
-            return Some(ProvisionedEnv {
+            return Ok(Some(ProvisionedEnv {
                 lib_dir,
                 backend,
                 target_os: std::env::consts::OS,
-            });
+            }));
         }
     };
 
-    let staging_parent = paths.update("local-sidecars");
+    // Staged there up to 25 December 2026, and what a killed start left stayed.
+    let _ = fs::remove_dir_all(paths.update("local-sidecars"));
+    let staging_parent = staging_parent(home, &pins);
     let download_url_override = ::api::env::environment()
         .get("COZY_DOWNLOAD_URL")
         .map(String::as_str);
 
     let initial = check_completeness_for_host(&dirs, release::TARGET, &backend, manual_override);
-    if initial.is_complete() {
+    let earlier_runtime = is_earlier_cuda_runtime(&dirs, release::TARGET, &pins);
+    let replace_runtime = earlier_runtime && replace_earlier_runtime;
+    if initial.is_complete() && !replace_runtime {
+        if earlier_runtime {
+            tracing::info!(
+                target: crate::config::MACHINE,
+                "an earlier CUDA runtime stays, since a job may wait; `cozy doctor --install-gpu` replaces it"
+            );
+        }
         let lib_dir = resolve_active_lib_dir(&dirs, release::TARGET, &backend);
-        return Some(ProvisionedEnv {
+        return Ok(Some(ProvisionedEnv {
             lib_dir,
             backend,
             target_os: std::env::consts::OS,
-        });
+        }));
     }
 
     tracing::info!(
@@ -1392,17 +1455,20 @@ pub(crate) fn ensure_on_boot(
         rental,
         missing_runtime = ?initial.missing_runtime_items,
         missing_sm = ?initial.missing_sm_arches,
+        replace_runtime,
         "provisioning missing or incompatible GPU sidecars on demand"
     );
 
-    let transport = HttpTransport {
-        runtime: runtime.clone(),
-    };
     let mut swapped_any = false;
     let mut kernel_provision_err: Option<ProvisionError> = None;
+    let mut runtime_err: Option<ProvisionError> = None;
 
     // Track 1: Kernel Sidecars (CUDA `.so`/`.dll` + macOS `.metallib`), 100% `KERNEL_PINS`-driven.
     if !initial.missing_sm_arches.is_empty() {
+        let transport = HttpTransport {
+            runtime: runtime.clone(),
+            moved: &|done, total| downloads(Some(format!("downloading Cozy's kernels, {}", megabytes(done, total)))),
+        };
         match provision_pinned_kernels_with(
             release::TARGET,
             &backend,
@@ -1438,12 +1504,19 @@ pub(crate) fn ensure_on_boot(
     }
 
     // Track 2: CUDA runtime libraries from the pinned `cuda-runtime` bundle.
-    if !initial.missing_runtime_items.is_empty() {
+    if !initial.missing_runtime_items.is_empty() || replace_runtime {
+        let why = why_runtime(&initial.missing_runtime_items);
+        let transport = HttpTransport {
+            runtime: runtime.clone(),
+            moved: &|done, total| {
+                downloads(Some(format!("downloading NVIDIA's libraries, {}, because {why}", megabytes(done, total))));
+            },
+        };
         match provision_cuda_runtime(
             release::TARGET,
             &backend,
             &pins,
-            false,
+            replace_runtime,
             download_url_override,
             false,
             &dirs,
@@ -1461,17 +1534,30 @@ pub(crate) fn ensure_on_boot(
                 );
             }
             Ok(_) => {}
+            Err(err) if initial.missing_runtime_items.is_empty() => {
+                tracing::warn!(
+                    target: crate::config::MACHINE,
+                    "keeping the earlier CUDA runtime until the next start: {err}"
+                );
+            }
             Err(err) => {
                 tracing::warn!(
                     target: crate::config::MACHINE,
-                    "CUDA runtime provisioning skipped (offline or unavailable): {err}"
+                    "CUDA runtime provisioning skipped (offline or unavailable), {}: {err}",
+                    why_runtime(&initial.missing_runtime_items)
                 );
+                runtime_err = Some(err);
             }
         }
     }
+    downloads(None);
 
     if swapped_any {
         updates.invalidate_strassen_sha256();
+    }
+
+    if let Some(why) = refused_runtime(&dirs, release::TARGET, &pins, runtime_err.as_ref()) {
+        return Err(why);
     }
 
     // Fail closed: NEVER return a sidecar directory containing a missing, digest-mismatched,
@@ -1482,7 +1568,7 @@ pub(crate) fn ensure_on_boot(
             "refusing to expose unverified GPU sidecar directory {}: {err}",
             dirs.lib_dir.display()
         );
-        return None;
+        return Ok(None);
     }
     if let Err(err) = verify_pinned_kernels_on_disk_with(
         &dirs,
@@ -1498,15 +1584,15 @@ pub(crate) fn ensure_on_boot(
             "refusing to expose unverified GPU sidecar directory {}: {err}",
             dirs.lib_dir.display()
         );
-        return None;
+        return Ok(None);
     }
 
     let lib_dir = resolve_active_lib_dir(&dirs, release::TARGET, &backend);
-    Some(ProvisionedEnv {
+    Ok(Some(ProvisionedEnv {
         lib_dir,
         backend,
         target_os: std::env::consts::OS,
-    })
+    }))
 }
 
 /// Explicit on-demand GPU sidecar installer entrypoint called by Calcifer (`POST /v1/sidecars/provision`)
@@ -1591,8 +1677,10 @@ fn provision_local_blocking(
         )
     })?;
 
+    let pins = current_pins_report();
     let completeness = check_completeness(&dirs, release::TARGET, &backend);
-    if completeness.is_complete() && !opts.force {
+    let replace_runtime = opts.force || is_earlier_cuda_runtime(&dirs, release::TARGET, &pins);
+    if completeness.is_complete() && !replace_runtime {
         return Ok(ProvisionOutcome {
             status: ProvisionStatus::UpToDate,
             backend: Some(backend),
@@ -1605,14 +1693,13 @@ fn provision_local_blocking(
         });
     }
 
-    let staging_parent = home.tmp_dir();
-    let transport = HttpTransport { runtime };
+    let staging_parent = staging_parent(home, &pins);
+    let transport = HttpTransport { runtime, moved: &|_, _| {} };
     let download_url_override = ::api::env::environment()
         .get("COZY_DOWNLOAD_URL")
         .map(String::as_str);
 
     // Track 1: Kernel Sidecars (100% `KERNEL_PINS`-driven).
-    let pins = current_pins_report();
     let kernel_installed = provision_pinned_kernels_with(
         release::TARGET,
         &backend,
@@ -1633,7 +1720,7 @@ fn provision_local_blocking(
         release::TARGET,
         &backend,
         &pins,
-        opts.force,
+        replace_runtime,
         download_url_override,
         false,
         &dirs,
@@ -1674,6 +1761,7 @@ fn provision_error_to_api(err: ProvisionError) -> ::api::error::Error {
         | "strassen_sidecar_protected"
         | "strassen_file_refused" => Kind::Validation,
         "io_error" | "swap_backup_failed" | "swap_failed" | "local_hash_error" => Kind::Internal,
+        "machine_disk_full" => Kind::Capacity,
         _ => Kind::Unavailable,
     };
     let mut out = Error::new(kind, err.code, err.message);
@@ -1718,6 +1806,8 @@ struct HealerState {
     verified_stamps: Vec<FileStamp>,
     last_failed: Option<Instant>,
     last_env: Option<ProvisionedEnv>,
+    /// Why the last attempt left nothing an executor can start on ([`ensure_on_boot`]).
+    refused: Option<String>,
 }
 
 /// Single-flight on-demand / JIT sidecar self-healer used by `gpu_service::Pool` right before
@@ -1731,6 +1821,7 @@ pub(crate) struct SidecarHealer {
     runtime: tokio::runtime::Handle,
     rental: bool,
     allow_unpinned_kernels: bool,
+    downloads: Downloads,
     state: Mutex<HealerState>,
 }
 
@@ -1744,6 +1835,8 @@ impl SidecarHealer {
         runtime: tokio::runtime::Handle,
         rental: bool,
         allow_unpinned_kernels: bool,
+        downloads: Downloads,
+        refused: Option<String>,
     ) -> Option<Self> {
         let backend = detect_gpu_backend(&gpus, std::env::consts::OS)?;
         Some(Self {
@@ -1755,13 +1848,19 @@ impl SidecarHealer {
             runtime,
             rental,
             allow_unpinned_kernels,
-            state: Mutex::new(HealerState::default()),
+            downloads,
+            // What the boot just failed to download isn't fetched again at once.
+            state: Mutex::new(HealerState { last_failed: refused.as_ref().map(|_| Instant::now()), refused, ..Default::default() }),
         })
     }
 
-    /// Non-blocking read of the last verified sidecar library directory, if any.
+    /// Non-blocking read of the last verified sidecar library directory, if any: None while a download holds the state.
     pub(crate) fn cached_lib_dir(&self) -> Option<PathBuf> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = match self.state.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
         guard.last_env.as_ref().map(|env| env.lib_dir.clone())
     }
 
@@ -1769,7 +1868,9 @@ impl SidecarHealer {
     /// a native executor. Fast-paths via `fs::metadata` (~10 µs) when the previously verified
     /// sidecar files on disk are unchanged; otherwise acquires the single-flight lock to probe
     /// and heal on demand.
-    pub(crate) fn ensure_ready(&self) -> Option<ProvisionedEnv> {
+    ///
+    /// Refuses, saying why to the person, where [`ensure_on_boot`] does.
+    pub(crate) fn ensure_ready(&self) -> Result<Option<ProvisionedEnv>, String> {
         self.ensure_ready_inner(false).0
     }
 
@@ -1789,13 +1890,13 @@ impl SidecarHealer {
         self.ensure_ready_inner(true).1
     }
 
-    fn ensure_ready_inner(&self, force: bool) -> (Option<ProvisionedEnv>, bool) {
+    fn ensure_ready_inner(&self, force: bool) -> (Result<Option<ProvisionedEnv>, String>, bool) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let manual_override =
             self.updates.has_manual_strassen_override() || self.allow_unpinned_kernels;
         set_allow_unpinned_kernels_for_executors(manual_override);
         let Ok(dirs) = resolve_dirs(&self.paths, &self.home) else {
-            return (None, false);
+            return (Ok(None), false);
         };
         let current_stamps = collect_sidecar_stamps(&dirs, release::TARGET, &self.backend);
 
@@ -1804,16 +1905,12 @@ impl SidecarHealer {
             && !guard.verified_stamps.is_empty()
             && current_stamps.as_deref() == Some(guard.verified_stamps.as_slice())
         {
-            return (guard.last_env.clone(), false);
+            return (Ok(guard.last_env.clone()), false);
         }
 
         if force {
             guard.verified_stamps.clear();
             guard.last_failed = None;
-        } else if let Some(failed_at) = guard.last_failed {
-            if failed_at.elapsed() < ON_DEMAND_FAILURE_COOLDOWN {
-                return (guard.last_env.clone(), false);
-            }
         }
 
         // Fast check without network if completeness + ABI probe already pass.
@@ -1830,7 +1927,11 @@ impl SidecarHealer {
                 target_os: std::env::consts::OS,
             };
             guard.last_env = Some(env.clone());
-            return (Some(env), false);
+            return (Ok(Some(env)), false);
+        }
+
+        if guard.last_failed.is_some_and(|failed_at| failed_at.elapsed() < ON_DEMAND_FAILURE_COOLDOWN) {
+            return (guard.refused.clone().map_or_else(|| Ok(guard.last_env.clone()), Err), false);
         }
 
         // Missing or ABI-mismatched: run full verified download + atomic swap on demand.
@@ -1842,6 +1943,8 @@ impl SidecarHealer {
             &self.runtime,
             self.rental,
             self.allow_unpinned_kernels,
+            false,
+            &self.downloads,
         );
         let post = check_completeness_for_host(
             &dirs,
@@ -1860,14 +1963,15 @@ impl SidecarHealer {
             guard.last_failed = Some(Instant::now());
             false
         };
+        guard.refused = env.as_ref().err().cloned();
         let safe_env = if post.missing_sm_arches.is_empty() {
             env
         } else {
             // Fail closed: never return or cache a sidecar directory containing a missing,
             // digest-mismatched, or ABI-mismatched kernel sidecar.
-            None
+            env.map(|_| None)
         };
-        guard.last_env = safe_env.clone();
+        guard.last_env = safe_env.clone().ok().flatten();
         (safe_env, healed)
     }
 }
@@ -2023,6 +2127,8 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest as _, Sha256};
+    use std::io::{BufRead as _, Write as _};
     use std::sync::Mutex;
 
     fn sha256_bytes(data: &[u8]) -> String {
@@ -2201,6 +2307,27 @@ mod tests {
         );
     }
 
+    fn runtime_pins(target: &str, url: &str, sha256: String) -> KernelPinsReport {
+        KernelPinsReport {
+            abi_version: 3,
+            schema_hash: "0x00000000000000aa".into(),
+            kernel_input_hash: "1234".into(),
+            strict: true,
+            pins: vec![strassen_kernels::pins::OwnedKernelPin {
+                target: target.into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                sm: CUDA_RUNTIME_PIN_SM.into(),
+                local_name: "cuda-runtime.tar.gz".into(),
+                asset_name: "cuda-runtime-1234.tar.gz".into(),
+                sha256,
+                schema_hash: 0xaa,
+                kernel_input_hash: "1234".into(),
+                url: url.into(),
+            }],
+        }
+    }
+
     #[test]
     fn cuda_runtime_pin_installs_verifies_and_never_touches_kernel_sidecars() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2222,26 +2349,11 @@ mod tests {
             ("libcublas.so.13", b"new-libcublas"),
             ("libcublasLt.so.13", b"new-libcublasLt"),
             ("libcudnn.so.9", b"new-libcudnn"),
+            ("libcudnn_engines_tensor_ir.so.9", b"new-tensor-ir"),
+            ("LICENSE-cudnn.txt", b"NVIDIA's terms"),
         ]);
         let url = "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-1234/cuda-runtime-1234.tar.gz";
-        let pins_for = |sha256: String| KernelPinsReport {
-            abi_version: 3,
-            schema_hash: "0x00000000000000aa".into(),
-            kernel_input_hash: "1234".into(),
-            strict: true,
-            pins: vec![strassen_kernels::pins::OwnedKernelPin {
-                target: target.into(),
-                os: "linux".into(),
-                arch: "x86_64".into(),
-                sm: CUDA_RUNTIME_PIN_SM.into(),
-                local_name: "cuda-runtime.tar.gz".into(),
-                asset_name: "cuda-runtime-1234.tar.gz".into(),
-                sha256,
-                schema_hash: 0xaa,
-                kernel_input_hash: "1234".into(),
-                url: url.into(),
-            }],
-        };
+        let pins_for = |sha256: String| runtime_pins(target, url, sha256);
         let pins = pins_for(sha256_bytes(&bundle));
         fs::write(lib_dir.join("libvarena.so"), b"existing-varena").unwrap();
         fs::write(lib_dir.join("libstrassen_kernels_sm89.so"), b"pinned-sm89-untouched").unwrap();
@@ -2294,15 +2406,17 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "binary_incompatible");
         assert!(!lib_dir.join("libcudart.so.13").exists());
-        let leftover: Vec<_> = fs::read_dir(&staging_parent).unwrap().flatten().collect();
-        assert!(leftover.is_empty(), "expected empty staging dir, found {leftover:?}");
+        // Only the verified bundle stays, so the next try doesn't download it again.
+        let left: Vec<_> = fs::read_dir(&staging_parent).unwrap().flatten().map(|entry| entry.file_name()).collect();
+        assert_eq!(left, [part_name(&pins.pins[0]).as_str()]);
 
-        // 4. The verified bundle installs only runtime libraries and stamps its digest.
+        // 4. The verified bundle installs only runtime libraries with their licences, and stamps its digest.
         let ok = MockTransport::new();
         ok.set_blob(url, bundle.clone());
         let installed = run(&pins, false, &ok).unwrap();
         assert!(installed.contains(&"libcudart.so.13".to_owned()));
         assert_eq!(fs::read(lib_dir.join("libcudart.so.13")).unwrap(), b"new-libcudart");
+        assert_eq!(fs::read(lib_dir.join("LICENSE-cudnn.txt")).unwrap(), b"NVIDIA's terms");
         assert_eq!(fs::read(lib_dir.join("libvarena.so")).unwrap(), b"existing-varena");
         assert_eq!(
             fs::read(lib_dir.join("libstrassen_kernels_sm89.so")).unwrap(),
@@ -2317,18 +2431,211 @@ mod tests {
         assert!(run(&pins, true, &quiet).unwrap().is_empty());
         assert!(quiet.downloads().is_empty());
 
-        // 6. Forced against a newer pin upgrades by digest.
+        // 6. Against a newer pin the bundle still counts as complete, so no executor's start downloads the newer one.
         let newer = make_zip(&[
             ("libcudart.so.13", b"newer-libcudart"),
             ("libcublas.so.13", b"newer-libcublas"),
             ("libcublasLt.so.13", b"newer-libcublasLt"),
             ("libcudnn.so.9", b"newer-libcudnn"),
+            ("libcudnn_engines_tensor_ir.so.9", b"newer-tensor-ir"),
         ]);
+        let newer_pins = pins_for(sha256_bytes(&newer));
         let upgrade = MockTransport::new();
         upgrade.set_blob(url, newer.clone());
-        let installed = run(&pins_for(sha256_bytes(&newer)), true, &upgrade).unwrap();
+        assert!(!is_earlier_cuda_runtime(&dirs, target, &pins));
+        assert!(is_earlier_cuda_runtime(&dirs, target, &newer_pins));
+        let report = check_completeness_with_pins(&dirs, target, &backend, &newer_pins, false, |_, _| Ok(()), |_| Ok(()));
+        assert!(report.missing_runtime_items.is_empty());
+        assert!(run(&newer_pins, false, &upgrade).unwrap().is_empty());
+        assert!(upgrade.downloads().is_empty());
+
+        // 7. Replaced when asked to; offline it stays.
+        assert_eq!(run(&newer_pins, true, &MockTransport::new()).unwrap_err().code, "http_error");
+        assert_eq!(fs::read(lib_dir.join("libcudart.so.13")).unwrap(), b"new-libcudart");
+        let installed = run(&newer_pins, true, &upgrade).unwrap();
         assert!(installed.contains(&"libcudnn.so.9".to_owned()));
         assert_eq!(fs::read(lib_dir.join("libcudart.so.13")).unwrap(), b"newer-libcudart");
+        assert!(!is_earlier_cuda_runtime(&dirs, target, &newer_pins));
+    }
+
+    /// The process is killed with half of the bundle here. The next one asks for the rest, holds the whole to its pin and installs it.
+    #[test]
+    fn a_killed_download_goes_on_at_the_next_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::under(tmp.path());
+        let noise: Vec<u8> = (0..40_000_u32).flat_map(|n| Sha256::digest(n.to_le_bytes())).collect();
+        let bundle = make_zip(&[
+            ("libcudart.so.13", &noise),
+            ("libcublas.so.13", b"new"),
+            ("libcublasLt.so.13", b"new"),
+            ("libcudnn.so.9", b"new"),
+            ("libcudnn_engines_tensor_ir.so.9", b"new"),
+        ]);
+        let (total, half, sha256) = (bundle.len(), bundle.len() / 2, sha256_bytes(&bundle));
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let ranges = Arc::new(Mutex::new(Vec::<String>::new()));
+        let asked = ranges.clone();
+        std::thread::spawn(move || {
+            for socket in server.incoming() {
+                let (mut socket, asked, bundle) = (socket.unwrap(), asked.clone(), bundle.clone());
+                std::thread::spawn(move || {
+                    let head: Vec<String> = io::BufReader::new(&socket).lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
+                    let range = head.iter().find_map(|line| line.to_ascii_lowercase().strip_prefix("range: bytes=").map(str::to_owned)).unwrap_or_default();
+                    asked.lock().unwrap().push(range.clone());
+                    let (from, through) = range.split_once('-').unwrap_or(("0", ""));
+                    let from: usize = from.parse().unwrap();
+                    let end = through.parse::<usize>().map_or(total, |through| through + 1);
+                    let status = if range.is_empty() { "200 OK".into() } else { format!("206 Partial Content\r\nContent-Range: bytes {from}-{}/{total}", end - 1) };
+                    let _ = write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", end - from);
+                    let sent = if range.is_empty() { half } else { end };
+                    let _ = socket.write_all(&bundle[from..sent]);
+                    // The first one gets half and then nothing, until it's killed.
+                    let _ = io::Read::read(&mut socket, &mut [0]);
+                });
+            }
+        });
+        let start = || {
+            let mut start = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "machine::local_sidecars::tests::a_start_that_downloads", "--ignored", "--nocapture"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            serde_json::to_writer(start.stdin.take().unwrap(), &(tmp.path(), &origin, &sha256)).unwrap();
+            start
+        };
+
+        let staging = home.tmp_dir().join("sidecars");
+        let part = staging.join(format!("{sha256}.part"));
+        let mut first = start();
+        while fs::metadata(&part).map_or(0, |part| part.len()) < half as u64 {
+            assert_eq!(first.try_wait().unwrap(), None, "it ended by itself");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        first.kill().unwrap();
+        first.wait().unwrap();
+        assert_eq!(std::mem::take(&mut *ranges.lock().unwrap()), ["0-0", ""]);
+        // A start killed while it unpacked leaves this.
+        fs::create_dir_all(staging.join("cuda-runtime-0123456789abcdef/extracted")).unwrap();
+
+        let second = start().wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&second.stdout).into_owned();
+        assert!(second.status.success() && said.contains("1 passed"), "{said}");
+        assert!(said.contains(&format!("first {half} of {total}")), "{said}");
+        assert_eq!(*ranges.lock().unwrap(), ["0-0".to_owned(), format!("{half}-")]);
+        assert_eq!(fs::read(tmp.path().join("own/libcudart.so.13")).unwrap(), noise);
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
+    /// A part that can't be finished would keep a full disk full at every start.
+    #[test]
+    fn a_part_goes_when_the_disk_has_no_room_for_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("some.part");
+        fs::write(&part, b"some").unwrap();
+        room(&part, 1000).unwrap();
+        assert!(part.exists());
+        let why = room(&part, platform::durable::space(tmp.path()).unwrap().total).unwrap_err();
+        assert_eq!(why.code, "machine_disk_full");
+        assert!(!part.exists());
+    }
+
+    #[ignore = "run by a_killed_download_goes_on_at_the_next_start"]
+    #[test]
+    fn a_start_that_downloads() {
+        let (dir, origin, sha256): (PathBuf, String, String) = serde_json::from_reader(io::stdin()).unwrap();
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        let (own, target) = (dir.join("own"), "x86_64-unknown-linux-gnu");
+        fs::create_dir_all(&own).unwrap();
+        let dirs = SidecarDirs { bin_dir: own.clone(), lib_dir: own, extra_bin_dirs: vec![], extra_lib_dirs: vec![] };
+        let pins = runtime_pins(target, &format!("{origin}/cuda-runtime.tar.gz"), sha256);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let first = std::sync::Once::new();
+        let transport = HttpTransport {
+            runtime: runtime.handle().clone(),
+            moved: &|done, total| first.call_once(|| println!("first {done} of {total}")),
+        };
+        let staging = staging_parent(&Home::under(&dir), &pins);
+        let backend = GpuBackend::Cuda(vec!["sm89".into()]);
+        provision_cuda_runtime(target, &backend, &pins, false, None, true, &dirs, &staging, &transport, |_, _| Ok(())).unwrap();
+    }
+
+    /// The packages up to 25 December 2026 lack one of cuDNN's parts (cr-538). A computer with one gets the next without being asked.
+    #[test]
+    fn a_runtime_without_cudnns_part_is_replaced_at_the_next_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (own, system) = (tmp.path().join("own"), tmp.path().join("system"));
+        for dir in [&own, &system] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let (target, part) = ("x86_64-unknown-linux-gnu", "libcudnn_engines_tensor_ir.so.9");
+        let backend = GpuBackend::Cuda(vec!["sm89".into()]);
+        let dirs = SidecarDirs { bin_dir: own.clone(), lib_dir: own.clone(), extra_bin_dirs: vec![], extra_lib_dirs: vec![system.clone()] };
+        for file in ["libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13", "libcudnn.so.9"] {
+            fs::write(own.join(file), b"earlier").unwrap();
+        }
+        let missing = || check_completeness_with(&dirs, target, &backend).missing_runtime_items;
+        assert_eq!(missing(), [part]);
+        // Another cuDNN's part doesn't help: the kernels open the cuDNN beside them.
+        fs::write(system.join("libcudnn.so.9"), b"system").unwrap();
+        fs::write(system.join(part), b"system").unwrap();
+        assert_eq!(missing(), [part]);
+
+        let bundle = make_zip(&[
+            ("libcudart.so.13", b"new"),
+            ("libcublas.so.13", b"new"),
+            ("libcublasLt.so.13", b"new"),
+            ("libcudnn.so.9", b"new"),
+            (part, b"new"),
+        ]);
+        let url = "https://github.com/cozy-creator/cozy-creator/releases/download/kernel-blobs-1234/cuda-runtime-1234.tar.gz";
+        let pins = runtime_pins(target, url, sha256_bytes(&bundle));
+        let run = |transport: &MockTransport| {
+            provision_cuda_runtime(target, &backend, &pins, false, None, false, &dirs, &tmp.path().join("staging"), transport, |_, _| Ok(()))
+        };
+        let offline = run(&MockTransport::new()).unwrap_err();
+        let refused = refused_runtime(&dirs, target, &pins, Some(&offline)).unwrap();
+        assert!(refused.contains(part) && refused.contains(&offline.to_string()) && refused.contains("cozy doctor --install-gpu"), "{refused}");
+        let online = MockTransport::new();
+        online.set_blob(url, bundle);
+        run(&online).unwrap();
+        assert!(missing().is_empty());
+        assert_eq!(refused_runtime(&dirs, target, &pins, None), None);
+        assert_eq!(fs::read(own.join("libcudnn.so.9")).unwrap(), b"new");
+        // With none in Cozy's own folders the system's counts, as before.
+        assert_eq!(missing_cudnn_part(&[tmp.path()], target), None);
+    }
+
+    /// A test's build has no pins, like one compiled on a developer's computer: the start goes on with the earlier package. What a
+    /// start with pins refuses, the executor's own check refuses too, until the part is there.
+    #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn a_start_refuses_a_runtime_only_if_it_has_a_better_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (engine_dir, own) = (tmp.path().join("engine"), tmp.path().join("own"));
+        for dir in [&engine_dir.join("update"), &own] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(own.join(if cfg!(windows) { "cudnn64_9.dll" } else { "libcudnn.so.9" }), b"earlier").unwrap();
+        let engine = crate::execution::Engine::open(&engine_dir, crate::storage::open(&tmp.path().join("store")).unwrap()).unwrap();
+        let paths = Paths::new(&engine_dir, tmp.path()).with_strassen_dirs(own.clone(), own.clone());
+        let updates = Updates::open(paths.clone(), engine, None, None).unwrap();
+        let (home, gpus) = (Home::at(tmp.path().join("home")), vec![fake_gpu("8.9")]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let downloads: Downloads = Arc::new(|_| {});
+
+        assert!(ensure_on_boot(&paths, &home, &updates, &gpus, runtime.handle(), false, false, false, &downloads).is_ok());
+        let refused = "NVIDIA's libraries on this machine are incomplete".to_owned();
+        let healer = SidecarHealer::new(paths, home, updates, gpus, runtime.handle().clone(), false, false, downloads, Some(refused.clone())).unwrap();
+        assert_eq!(healer.ensure_ready().unwrap_err(), refused);
+        // A machine's status asks this while a download holds the state.
+        let downloading = healer.state.lock().unwrap();
+        assert_eq!(healer.cached_lib_dir(), None);
+        drop(downloading);
+        // Its next attempt decides anew. The card's kernels are missing here still.
+        assert!(!healer.heal_after_error("libstrassen_kernels_sm89: missing"));
+        assert_eq!(healer.ensure_ready(), Ok(None));
     }
 
     #[test]
@@ -2414,6 +2721,7 @@ mod tests {
             "cublas64_13.dll",
             "cudart64_13.dll",
             "cudnn64_9.dll",
+            "cudnn_engines_tensor_ir64_9.dll",
             "strassen_kernels_sm120.dll",
         ] {
             fs::write(tmp.path().join(file), b"MZ").unwrap();
@@ -2455,6 +2763,7 @@ mod tests {
         fs::write(linux_lib.join("libcublas.so.13"), b"cublas").unwrap();
         fs::write(linux_lib.join("libcublasLt.so.13"), b"cublasLt").unwrap();
         fs::write(linux_lib.join("libcudnn.so.9"), b"cudnn").unwrap();
+        fs::write(linux_lib.join("libcudnn_engines_tensor_ir.so.9"), b"cudnn").unwrap();
         fs::write(linux_lib.join("libstrassen_kernels_sm89.so"), b"sm89").unwrap();
 
         let mc_linux = check_completeness_with(&linux_dirs, "x86_64-unknown-linux-gnu", &sm89);
@@ -2480,6 +2789,7 @@ mod tests {
             "cublas64_13.dll",
             "cudart64_13.dll",
             "cudnn64_9.dll",
+            "cudnn_engines_tensor_ir64_9.dll",
             "strassen_kernels_sm120.dll",
         ] {
             fs::write(win_tmp.path().join(file), b"MZ").unwrap();

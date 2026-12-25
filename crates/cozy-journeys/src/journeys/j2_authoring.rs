@@ -10,9 +10,10 @@
 //! 7. `cozy place --grid` and `cozy place --json` coordinate verification.
 //! 8. `cozy plan cut --offline --json` blocker detection (exit 1 because upstream has no takes).
 //! 9. `cozy delete cut` + verify removal + re-apply clean restoration.
+//! 10. A box with a built-in's old number plans on the built-in there is now, without the Hub (cl-1546).
 use serde_json::{Value, json};
 
-use crate::harness::{CozyRunner, HarnessConfig, JourneyError, ScratchProject, random_hex};
+use crate::harness::{CozyRunner, HarnessConfig, JourneyError, ScratchProject, parse_last_json, random_hex};
 
 pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, JourneyError> {
     let mut scratch = ScratchProject::allocate("j2_authoring", runner.env().clone(), config.keep_on_failure)?;
@@ -345,6 +346,20 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         .is_none()
     {
         return Err(JourneyError::Assertion("cut node missing after re-apply".into()));
+    }
+
+    // 10. A built-in is Cozy's own: a number saved in a box looks nothing up.
+    let tool = config.image_tool.split('@').next().unwrap_or_default();
+    runner.run_ok_stdin(
+        "apply a box with an old number",
+        &["apply", "-f", "-"],
+        &scratch.path,
+        &format!("aged:\n  kind: image\n  {tool}@0.0.1:\n    prompt: \"a red fox\"\n"),
+    )?;
+    let plan = runner.run_raw("plan a box with an old number", &["plan", "aged", "--offline", "--json"], &scratch.path)?;
+    let plan = parse_last_json(&plan.stdout)?;
+    if plan.pointer("/targets/0/package/source").and_then(Value::as_str) != Some("bundled") {
+        return Err(JourneyError::Assertion(format!("{tool}@0.0.1 isn't Cozy's own: {plan}")));
     }
 
     scratch.mark_succeeded();
