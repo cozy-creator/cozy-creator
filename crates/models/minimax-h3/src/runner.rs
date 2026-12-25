@@ -4330,4 +4330,190 @@ mod tests {
                 .any(|k| k.kernel_id == "block_sparse_attention_int8_mma")
         );
     }
+
+    #[test]
+    fn cond_audio_with_zero_target_audio_runs_cleanly_in_both_kv_cache_and_sample_streams() {
+        use crate::ref2va::RefLayoutEntry;
+
+        let cfg = tiny_dit_cfg_for_kv_tests();
+        let v_dim = cfg.video_patch_dim() as usize;
+        let a_dim = cfg.audio_in_channels as usize;
+        let t_dim = cfg.text_dim as usize;
+        let patch = [
+            cfg.patch_size[0] as u32,
+            cfg.patch_size[1] as u32,
+            cfg.patch_size[2] as u32,
+        ];
+        let schedule = H3DualSchedule::build(2, false).unwrap();
+
+        // Q1 (`hear_source_audio = true, generate_audio = false`):
+        // `num_condition_audio_rows > 0` (clean `t = 1.0` audio inside `P`), `target_audio_rows == 0`,
+        // unprotected conditioning video `U` (12 rows), and target video `TV`.
+        let text_tags = vec![H3_TEXT_TAG; 4];
+        let refs = vec![
+            RefLayoutEntry::image(2, 2),       // 1 protected image row
+            RefLayoutEntry::video(3, 4, 4, 4), // 12 unprotected `<Video 1>` rows + 4 protected cond audio rows
+        ];
+        let mut plan = Ref2VaPackedPlan::build_with_audio(
+            &text_tags, &refs, 64, 64, 5, patch, v_dim, a_dim, false,
+        )
+        .unwrap();
+        assert_eq!(plan.num_condition_audio_rows, 4);
+        assert_eq!(plan.target_audio_rows(), 0);
+        let init_v = det_vec(plan.video_indices.len() * v_dim, 501, 0.5);
+        let init_a = det_vec(plan.audio_indices.len() * a_dim, 502, 0.5);
+        plan.set_latents(init_v.clone(), init_a.clone()).unwrap();
+        assert_eq!(plan.unprotect_reference_videos(&refs, 0).unwrap(), 12);
+        plan.build_timestep_plan(&schedule).unwrap();
+        assert!(plan.audio_indices.iter().all(|&i| i < plan.protected_prefix()));
+
+        let text_ht = HostTensor::from_f32_as(
+            &det_vec(text_tags.len() * t_dim, 503, 0.5),
+            vec![text_tags.len(), t_dim],
+            DType::Bf16,
+        )
+        .unwrap();
+        let text_bytes = text_ht.bytes().to_vec();
+        let adaln_src = build_synthetic_adaln_source(&cfg, &plan, &schedule);
+        let attn_policy = AttentionPolicy::auto();
+        let outliers = vec![false; cfg.num_layers];
+
+        let mut host = build_tiny_dit_host(&cfg);
+        let norm_weights = load_h3_block_norm_weights_from_store(
+            host.store(),
+            "model",
+            cfg.num_layers,
+            cfg.hidden_size as usize,
+        )
+        .unwrap();
+        let mut harness = LocalRunHarness::new();
+
+        let run_q1 = |host: &mut HostAuthorSession,
+                      harness: &mut LocalRunHarness,
+                      p: &Ref2VaPackedPlan,
+                      fold: bool,
+                      opt: &H3CondOptConfig|
+         -> H3DenoiseOutput {
+            let nw = fold.then_some(norm_weights.as_slice());
+            let mut env = harness.env();
+            let arg = (
+                &cfg,
+                p,
+                &schedule,
+                text_bytes.as_slice(),
+                &adaln_src,
+                &attn_policy,
+                &outliers,
+                nw,
+                opt,
+            );
+            let out = host
+                .run_request_with(&mut env, 1, &arg, |r, (c, p, s, tb, ad, ap, ol, nw_opt, co)| {
+                    Box::pin(async move {
+                        let out = denoise_h3_ref2va_resumable_on_request(
+                            r,
+                            c,
+                            p,
+                            s,
+                            H3TextCondInput::HostBf16(tb),
+                            None,
+                            ad,
+                            ap,
+                            ol,
+                            *nw_opt,
+                            co,
+                            true,
+                            0,
+                            true,
+                        )
+                        .await?;
+                        let H3DenoiseOutcome::Completed(out) = out else {
+                            panic!("expected Completed")
+                        };
+                        Ok(out)
+                    })
+                })
+                .unwrap();
+            assert_eq!(out.target_audio_rows, 0);
+            assert!(out.target_audio_f32.is_empty());
+            assert!(!out.target_video_f32.is_empty());
+            assert!(out.target_video_f32.iter().all(|v| v.is_finite()));
+            out
+        };
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            assert_eq!(a.len(), b.len());
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f32, f32::max)
+        };
+
+        for fold in [false, true] {
+            // 1. MultiStreamSampler 1-stream fallback (`cond_audio` packed into `static_dev`).
+            let fallback = run_q1(&mut host, &mut harness, &plan, fold, &H3CondOptConfig::disabled());
+
+            // 2. KvCache path with refresh on step 1 -> must match MultiStreamSampler bit-for-bit!
+            let kv_refresh = run_q1(
+                &mut host,
+                &mut harness,
+                &plan,
+                fold,
+                &H3CondOptConfig {
+                    pcrg: None,
+                    kv_cache_enabled: true,
+                    kv_storage_dtype: KvStorageDType::Bf16,
+                    kv_policy: KvResidencyPolicy::ForceVram,
+                    kv_encrypt_disk: false,
+                    kv_refresh_step: Some(1),
+                    kv_min_cond_tokens: 1,
+                },
+            );
+            assert_eq!(
+                max_diff(&fallback.target_video_f32, &kv_refresh.target_video_f32),
+                0.0,
+                "fold={fold}: Q1 KvCache refresh must match MultiStreamSampler bit-for-bit"
+            );
+
+            // 3. KvCache path with Step-0 capture + Step-1 reuse (`cond_audio` inside P).
+            let kv_reuse = run_q1(
+                &mut host,
+                &mut harness,
+                &plan,
+                fold,
+                &H3CondOptConfig {
+                    pcrg: None,
+                    kv_cache_enabled: true,
+                    kv_storage_dtype: KvStorageDType::Bf16,
+                    kv_policy: KvResidencyPolicy::ForceVram,
+                    kv_encrypt_disk: false,
+                    kv_refresh_step: None,
+                    kv_min_cond_tokens: 1,
+                },
+            );
+            let reuse_err = max_diff(&fallback.target_video_f32, &kv_reuse.target_video_f32);
+            assert!(
+                reuse_err < 5e-2,
+                "fold={fold}: Q1 KvCache reuse drifted excessively ({reuse_err})"
+            );
+        }
+
+        // 4. Perturbing `cond_audio` must measurably change `target_video_f32`, proving video
+        //    tokens genuinely attend to clean `t = 1.0` conditioning audio when target_audio == 0.
+        let mut plan_alt_audio = plan.clone();
+        let alt_a: Vec<f32> = init_a.iter().map(|v| -2.0 * v + 0.3).collect();
+        plan_alt_audio.set_latents(init_v, alt_a).unwrap();
+        let out_a = run_q1(&mut host, &mut harness, &plan, true, &H3CondOptConfig::disabled());
+        let out_b = run_q1(
+            &mut host,
+            &mut harness,
+            &plan_alt_audio,
+            true,
+            &H3CondOptConfig::disabled(),
+        );
+        assert!(
+            max_diff(&out_a.target_video_f32, &out_b.target_video_f32) > 1e-4,
+            "target video must attend to conditioning audio even when target_audio_rows == 0"
+        );
+    }
 }
