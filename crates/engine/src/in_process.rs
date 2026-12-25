@@ -2848,6 +2848,39 @@ mod tests {
         InProcessMachine::boot_local(options()).await.unwrap().shutdown();
     }
 
+    /// On a thread of its own: a stop that never ends fails its test instead of hanging it. A call to a Hub gives up after 30 s.
+    fn stop(host: Arc<InProcessHost>) {
+        let (stopped, stop) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            host.shutdown();
+            let _ = stopped.send(());
+        });
+        stop.recv_timeout(Duration::from_secs(20)).expect("the stop still waits");
+    }
+
+    /// The machine's list keeps an ended download until Status has shown it, and here nobody reads Status.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_download_that_ends_unseen_does_not_hold_up_the_stop() {
+        struct Nowhere;
+        impl tensorfs::fetch::Origin for Nowhere {
+            fn locate<'a>(&'a self, _: &'a [tensorfs::format::ObjectRef]) -> tensorfs::fetch::Boxed<'a, tensorfs::err::Result<Vec<tensorfs::fetch::Location>>> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let host = InProcessMachine::boot_local(local_options(dir.path(), 17)).await.unwrap();
+        let machine = host.live().unwrap().runs.publisher.machine().clone();
+        let download = crate::activity::wait(crate::activity::Kind::Download, "author/unseen", "unseen");
+        let remote = crate::origin::Remote { origin: Arc::new(Nowhere), trust: None };
+        download.objects(&machine, &remote, &[tensorfs::format::ObjectRef::of(b"never here")]);
+        std::thread::spawn(move || {
+            while machine.ended().sleep(Duration::from_secs(1)) {}
+            drop(download);
+        });
+        stop(host);
+        InProcessMachine::boot_local(local_options(dir.path(), 17)).await.expect("the next start").shutdown();
+    }
+
     /// In a process of its own: a process declares its local origins once.
     #[test]
     fn a_stop_ends_runs_whose_hub_does_not_answer_and_the_next_start_prepares_them() {
@@ -2926,15 +2959,6 @@ mod tests {
         let batch = |runs: Vec<(&str, v1::RunSpec)>| v1::RunBatch {
             runs: runs.into_iter().map(|(id, spec)| v1::RunRequest { id: id.into(), spec }).collect(),
             ..Default::default()
-        };
-        // Its own thread: a stop that never ends fails this test instead of hanging it. A call to a Hub gives up after 30 s.
-        let stop = |host: Arc<InProcessHost>| {
-            let (stopped, stop) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                host.shutdown();
-                let _ = stopped.send(());
-            });
-            stop.recv_timeout(Duration::from_secs(20)).expect("the stop still waits for the Hub");
         };
 
         let host = InProcessMachine::boot_local(options()).await.unwrap();
