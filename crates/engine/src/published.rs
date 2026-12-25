@@ -527,7 +527,7 @@ impl Publisher {
             ));
         }
         let import = crate::activity::Import::new(&choice.source, &job.caller);
-        let made = self.make(ModelSource::Named(&choice.source), choice, providers, job.ends(&self.machine), &|stage, moved, total| {
+        let made = self.make(ModelSource::Named(&choice.source), choice, providers, true, job.ends(&self.machine), &|stage, moved, total| {
             import.moved(stage, moved, total);
             job.set(format!("{stage} for {path}"), moved, total)
         })?;
@@ -564,14 +564,12 @@ impl Publisher {
         if !lane.is_empty() {
             named = format!("{named} in {lane}");
         }
-        let stored = |(part, encodings): (String, BTreeSet<String>)| format!("its {part} is stored as {}", encodings.into_iter().collect::<Vec<_>>().join(" and "));
-        let foreign: Vec<String> = tensorfs::ExecLayout::foreign(read).into_iter().map(stored).collect();
+        let foreign = tensorfs::ExecLayout::foreign(read);
         let why = match foreign.is_empty() {
-            true => why.to_string(),
-            false => format!("{}, which this version of Cozy can't compute with", foreign.join(", ")),
+            true => format!("{why}."),
+            false => tensorfs::ExecLayout::cant_run(&foreign, read.components().len()),
         };
-        let whole = if read.components().len() > 1 { "A model opens only when all its parts can run, also those this run doesn't use. " } else { "" };
-        Err(("model_encoding_unsupported", format!("{named} can't run: {why}. {whole}{}", instead(published.as_ref(), lane))))
+        Err(cant_run(&named, &why, &instead(published.as_ref(), lane)))
     }
 
     /// The component names a held checkpoint's header declares.
@@ -635,13 +633,14 @@ impl Publisher {
         stop: &Stop,
         progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Refused> {
-        self.make(source, choice, providers, stop, progress)
+        self.make(source, choice, providers, false, stop, progress)
             .map_err(|(code, message)| Refused { code, message, locked: None })
     }
 
-    /// A provider source or a written file made into a local model as `choice` asks (`make_source`), one maker per source.
+    /// A provider source or a written file made into a local model as `choice` asks (`make_source`), one maker per source; `to_run`: one
+    /// that can't run is refused before its weights are downloaded.
     fn make(&self, source: ModelSource<'_>, choice: &stored::ModelChoice, providers: &Providers,
-        stop: &Stop, progress: &(dyn Fn(&str, u64, u64) + Sync),
+        to_run: bool, stop: &Stop, progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Failure> {
         let _inventory = crate::held_models::ModelChange;
         let (source, written) = match source {
@@ -656,7 +655,7 @@ impl Publisher {
         let mut sorted = choice.profiles.clone();
         sorted.sort();
         let key = json!([source, sorted, choice.trained_on, choice.archs]).to_string();
-        self.making.at(&key, || make_source(&self.store, (source, written), choice, providers, stop, progress))
+        self.making.at(&key, || make_source(&self.store, (source, written), choice, providers, to_run, stop, progress))
     }
 
     /// `named` from its Hub into the store, its ref recording the pull: its tree and header (now: a
@@ -2175,7 +2174,11 @@ impl Publisher {
             }
             let (_, read) = storage::structure(&self.store, &grant.manifest)
                 .map_err(|e| ("checkpoint_absent", format!("{}: {e}", grant.manifest)))?;
-            self.runnable(request.source.as_ref(), (&grant.model, &grant.release, &grant.lane), &read)?;
+            // A model made from its source is called by that, as its person wrote it.
+            match imported.get(&grant.manifest) {
+                Some(source) => self.runnable(None, (tensorfs::fetch::shown(source), "", ""), &read)?,
+                None => self.runnable(request.source.as_ref(), (&grant.model, &grant.release, &grant.lane), &read)?,
+            }
             if let Some(free) = free_vram.filter(|_| !warnings.is_empty()) {
                 filter_cpu_resident_fit_warnings(&mut warnings, &crate::precision::Profile::of(&read), free);
             }
@@ -2365,6 +2368,11 @@ fn gpu_bytes(store: &Store, id: &str) -> Option<u64> {
     Some(crate::precision::Profile::of(&header).gpu_bytes)
 }
 
+/// The refusal of the model `named` so.
+fn cant_run(named: &str, why: &str, instead: &str) -> Failure {
+    ("model_encoding_unsupported", format!("{named} can't run: {why} {instead}"))
+}
+
 /// What to run instead of the lane `refused`, of the release it is `published` in.
 fn instead(published: Option<&api::hub::types::ModelRelease>, refused: &str) -> String {
     let Some(published) = published else {
@@ -2492,6 +2500,7 @@ fn make_source(
     (source, written): (&str, Option<&str>),
     choice: &stored::ModelChoice,
     providers: &Providers,
+    to_run: bool,
     stop: &Stop,
     progress: &(dyn Fn(&str, u64, u64) + Sync),
 ) -> Result<Made, Failure> {
@@ -2546,6 +2555,7 @@ fn make_source(
         converter,
         source_variant: None,
         trained_on: Some(choice.trained_on.as_str()).filter(|on| !on.is_empty()),
+        to_run,
         archs: &choice.archs,
         access: &access,
         tmp: &store.root().join("tmp"),
@@ -2556,7 +2566,10 @@ fn make_source(
     let started = Instant::now();
     let (header, files) = tensorfs_tools::import::into_store(store, &request, Some(&name)).map_err(|e| {
         crate::storage::transport(store, "import-failed", tensorfs::fetch::shown(source), &e.to_string());
-        failed(e)
+        match e.code {
+            tensorfs::err::Code::ENCODING_CANT_RUN => cant_run(tensorfs::fetch::shown(source), &e.detail, &instead(None, "")),
+            _ => failed(e),
+        }
     })?;
     let closure = store.closure(&header).unwrap_or_default();
     let detail = format!(
@@ -3426,7 +3439,7 @@ fn apply_adapters(
             // A provider-source LoRA (civitai://, hf://) is made here, normalized at ingest.
             let import = crate::activity::Import::new(&adapter.source, &job.caller);
             let asked = stored::ModelChoice { profiles: adapter.profiles.clone(), ..Default::default() };
-            let made = publisher.make(ModelSource::Named(&adapter.source), &asked, providers, job.ends(&publisher.machine), &|stage, moved, total| {
+            let made = publisher.make(ModelSource::Named(&adapter.source), &asked, providers, false, job.ends(&publisher.machine), &|stage, moved, total| {
                 import.moved(stage, moved, total);
                 job.set(format!("{stage} for an adapter of {}", grant.slot), moved, total)
             })?;

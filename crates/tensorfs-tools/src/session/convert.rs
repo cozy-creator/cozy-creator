@@ -197,6 +197,7 @@ pub async fn convert_to_cozytensors(
             converter: converter.as_deref(),
             source_variant: source_variant.as_deref(),
             trained_on: None,
+            to_run: false,
             archs: &archs,
             access: &access,
             tmp: &tmp,

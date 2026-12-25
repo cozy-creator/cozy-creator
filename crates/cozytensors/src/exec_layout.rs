@@ -297,6 +297,16 @@ impl ExecLayout {
         foreign
     }
 
+    /// Why a model of `parts` parts can't run, `foreign` (as [`Self::foreign`]) being in it.
+    pub fn cant_run(foreign: &BTreeMap<String, BTreeSet<String>>, parts: usize) -> String {
+        let stored = |(part, encodings): (&String, &BTreeSet<String>)| {
+            format!("its {part} is stored as {}", encodings.iter().map(String::as_str).collect::<Vec<_>>().join(" and "))
+        };
+        let stored: Vec<String> = foreign.iter().map(stored).collect();
+        let whole = if parts > 1 { " A model opens only when all its parts can run, also those this run doesn't use." } else { "" };
+        format!("{}, which this version of Cozy can't compute with.{whole}", stored.join(", "))
+    }
+
     /// `scheme` as a person knows it.
     pub fn shown(scheme: &str) -> String {
         scheme.strip_prefix("ggml.").map_or_else(|| scheme.to_owned(), str::to_uppercase)

@@ -4451,6 +4451,57 @@ mod model_need_tests {
         assert_eq!(said.matches("acme/encoder@1.0 in q3_k can't run").count(), 1, "{said}");
     }
 
+    /// In a process of its own: a process declares its local origins once.
+    #[test]
+    fn a_file_that_cant_run_is_refused_by_the_address_its_person_wrote() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runs::model_need_tests::a_file_in_q3_k", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[ignore = "run by a_file_that_cant_run_is_refused_by_the_address_its_person_wrote"]
+    #[test]
+    fn a_file_in_q3_k() {
+        use std::io::{BufRead as _, Write as _};
+        // One tensor of 2 × 256 in ggml's type 11, Q3_K: 110 bytes a row.
+        let mut file = b"GGUF".to_vec();
+        file.extend(3u32.to_le_bytes());
+        [1u64, 0, 8].iter().for_each(|n| file.extend(n.to_le_bytes()));
+        file.extend(b"w.weight");
+        file.extend(2u32.to_le_bytes());
+        [256u64, 2].iter().for_each(|n| file.extend(n.to_le_bytes()));
+        file.extend(11u32.to_le_bytes());
+        file.extend(0u64.to_le_bytes());
+        file.resize(file.len().next_multiple_of(32) + 220, 0);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        std::thread::spawn(move || for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let asked = std::io::BufReader::new(stream.try_clone().unwrap()).lines().map_while(|line| line.ok());
+            asked.take_while(|line| !line.is_empty()).for_each(drop);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len());
+            let _ = stream.write_all(&file);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let chosen = stored::ModelChoice { source: format!("{origin}/toy.gguf?token=secret"), ..local_choice("text_encoder", "", &[]) };
+        let refused = || prepare(&runs, asked_of("generate", json!({}), &with_encoder(chosen.clone()), (true, ""))).map_err(|refused| (refused.code, refused.message)).unwrap_err();
+        let says = format!("{origin}/toy.gguf can't run: its model is stored as Q3_K, which this version of Cozy can't compute with. Take the model in another precision; of GGUF files, Q8_0, Q6_K, Q5_K and Q4_K run");
+        let made = || runs.publisher.store().refs().unwrap().iter().filter(|model| model.name.starts_with("local/source-")).count();
+        assert_eq!(refused(), ("model_encoding_unsupported", says.clone()));
+        assert_eq!(made(), 0);
+
+        // A plain download stores it as it is. A run that finds it here says the same.
+        let run = read::lease_tests::accept_claimed(&runs, "actor", "download", 1 << 20, "", 0).id;
+        runs.warm_models("actor", &run, &asked_of("", json!({}), std::slice::from_ref(&chosen), (true, "")), &|_, _, _| {}, &runs.service.engine.stoppable(&run)).unwrap();
+        assert_eq!(made(), 1);
+        assert_eq!(refused(), ("model_encoding_unsupported", says));
+    }
+
     #[test]
     fn a_choice_reaches_its_slot_under_every_name_or_is_refused() {
         let shared = ["text_encoder", "turbo_lora"].map(|slot| local_choice(slot, "other", &[]));

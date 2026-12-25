@@ -135,19 +135,24 @@ impl Held<'_> {
             .collect()
     }
 
+    /// Its tensors' encodings that no kernel computes with, one a tensor.
+    fn foreign(&self) -> impl Iterator<Item = &str> {
+        self.plan.tensors.iter().filter_map(|out| match &out.make {
+            Make::Parts(_, encoding, _) if !ExecLayout::computes(&encoding.scheme) => Some(encoding.scheme.as_str()),
+            _ => None,
+        })
+    }
+
     /// What storing it changes that its owner would want to know, a line each.
     pub(crate) fn notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
-        let (mut kept, mut decoded) = (Vec::new(), Vec::new());
+        let kept: Vec<&str> = self.foreign().collect();
+        let mut decoded = Vec::new();
         for out in &self.plan.tensors {
-            match &out.make {
-                Make::Parts(_, encoding, _) if !ExecLayout::computes(&encoding.scheme) => kept.push(encoding.scheme.as_str()),
-                Make::Decode(i) => {
-                    if let Body::Encoded { encoding, .. } = &self.comp.tensors[*i].body {
-                        decoded.push(encoding.scheme.as_str());
-                    }
+            if let Make::Decode(i) = &out.make {
+                if let Body::Encoded { encoding, .. } = &self.comp.tensors[*i].body {
+                    decoded.push(encoding.scheme.as_str());
                 }
-                _ => {}
             }
         }
         let (name, all) = (&self.comp.name, self.plan.tensors.len());
@@ -175,6 +180,16 @@ impl Held<'_> {
             notes.push(format!("{}: left out {} tensors that only training reads ({first}, …)", self.comp.name, self.plan.dropped.len()));
         }
         notes
+    }
+}
+
+/// Refuses a model some of whose parts are in encodings no kernel computes with.
+pub(crate) fn runnable(held: &[Held]) -> crate::err::Result<()> {
+    let foreign = held.iter().map(|h| (h.comp.name.clone(), h.foreign().map(ExecLayout::shown).collect::<BTreeSet<_>>()));
+    let foreign: BTreeMap<_, _> = foreign.filter(|(_, encodings)| !encodings.is_empty()).collect();
+    match foreign.is_empty() {
+        true => Ok(()),
+        false => crate::err::refuse(crate::err::Code::ENCODING_CANT_RUN, ExecLayout::cant_run(&foreign, held.len())),
     }
 }
 
