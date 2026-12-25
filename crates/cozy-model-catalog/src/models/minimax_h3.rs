@@ -1,5 +1,7 @@
 //! Built-in model specification for `_/minimax-h3`.
 
+pub mod subjects;
+
 use cozy_plugin_spec::{
     AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, InputFieldSchema, MediaKind, ModelInputs,
     ModelSpec, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec,

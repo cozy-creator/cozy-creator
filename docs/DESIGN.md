@@ -854,3 +854,7 @@ For contributors consulting older tracker issues or commit messages, the followi
 | `docs/VERSIONING.md` | Section 9.2 of this document |
 | `docs/canvas-migration.md`, `docs/external-agent-trial.md` | PixiJS canvas live in `web/app`; agent journeys live in `crates/cozy-journeys` (`J2`) & `web/journeys` (`UI-1`–`UI-5`) |
 | `e2e/`, `release-gate/`, `web/app/tests/`, 10 legacy `.github/workflows/*` | `crates/cozy-journeys` (`J1`–`J7b`, `M01`–`M17`), `web/journeys` (`UI-1`–`UI-5`), `crates/cozy-eval`, `ci.yaml` (incl. D5 unit tests), `journeys.yaml`, `docs/benchmarks/`, `scripts/ci/errexit-lint.sh` |
+
+### Character references
+
+A Character mention resolves one approved Look. The take ID, face and body sheet digests and effective description form its input signature. The raw photos, other Looks and previews do not travel with it. Repeated mentions in one prompt reuse the pair. The project binds the sheets in order, promotes any edit plate and preserves the group. The H3 catalog supplies the subject definitions and checks the same picture, video, audio and total limits as the model. A rewrite that no longer identifies the two sheets together falls back to the authored text.

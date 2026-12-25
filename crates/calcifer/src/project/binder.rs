@@ -4,6 +4,8 @@
 //! written in it; a box's pickup comes only from the gesture, a run's as it writes it. What's past a bound is clamped and said. It knows
 //! no model. A mention its tool can't use where it's written is never sent: `unusable` is the one rule, and the page strikes it through
 //! with the same reason (cl-944).
+mod character;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -124,6 +126,7 @@ struct SlotBinding {
 
 /// Accumulated reference/warning state while binding mentions across Original carry-over and active prompt text.
 struct PromptBindState {
+    characters: Vec<character::Subject>,
     references: Vec<Value>,
     keys: HashMap<String, usize>,
     names: HashMap<String, String>,
@@ -170,6 +173,9 @@ struct Binder<'a> {
     used_inline: BTreeSet<String>,
     /// A named run must fail if the prompt's limit would discard an attachment.
     inline_overflow: Option<String>,
+    /// A bad Character selection is never silently omitted from a shot.
+    character_error: Option<String>,
+    selected_looks: HashMap<usize, String>,
 }
 
 impl<'a> Binder<'a> {
@@ -194,6 +200,8 @@ impl<'a> Binder<'a> {
             foreseen,
             used_inline: BTreeSet::new(),
             inline_overflow: None,
+            character_error: None,
+            selected_looks: HashMap::new(),
         }
     }
 }
@@ -279,6 +287,9 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
     let mut binder = Binder::new(call, false);
     binder.scan_edited();
     binder.fields()?;
+    if let Some(message) = binder.character_error {
+        return Err(Error::new(Kind::Validation, "character_reference", message));
+    }
     binder.apply_slot_bindings();
     let declared = &call.callable.request;
     if call.pickup.is_some() && !declared.fields.iter().any(|field| matches!(field.ty.plain(), Type::Pickup(_))) {
@@ -958,6 +969,12 @@ impl<'a> Binder<'a> {
             let Some(mention) = self.mention_of(inner) else {
                 return PromptAction::Keep;
             };
+            if self.box_of(&mention).is_some_and(|j| self.call.doc.assets[j].character().is_some()) {
+                self.character_error.get_or_insert_with(|| format!(
+                    "<{inner}> needs an image-capable prompt. {at} takes text only."
+                ));
+                return PromptAction::Strip;
+            }
             let Some(kind) = self.kind_of(&mention) else {
                 if self.call.own.is_none() {
                     return PromptAction::Keep;
@@ -1002,6 +1019,14 @@ impl<'a> Binder<'a> {
 
     fn check_malformed_prompt_roles(&mut self, text: &str) {
         for raw in graph::bracketed(text) {
+            let (_, stripped) = graph::strip_role(raw);
+            if graph::mention(raw).is_none()
+                && let Some((name, _)) = stripped.split_once('.')
+                && self.call.doc.dotted_box(stripped).is_none()
+                && self.call.doc.find(name).is_some_and(|j| self.call.doc.assets[j].character().is_some())
+            {
+                self.character_error.get_or_insert_with(|| format!("<{raw}> is not a valid Character Look."));
+            }
             match graph::malformed_role(raw) {
                 Some(MentionRole::Edit) => {
                     if !self.malformed_edits.iter().any(|held| held == raw) {
@@ -1036,6 +1061,18 @@ impl<'a> Binder<'a> {
         let Some(mention) = self.mention_of(inner) else {
             return PromptAction::Keep;
         };
+        if let Some(j) = self.box_of(&mention)
+            && self.call.doc.assets[j].character().is_some()
+        {
+            return match self.bind_character(j, &mention, takes, state) {
+                Ok(key) => PromptAction::BoundRef { key },
+                Err(why) => {
+                    self.character_error.get_or_insert_with(|| format!("<{inner}>: {why}."));
+                    self.left_out(at, inner, why);
+                    PromptAction::Strip
+                }
+            };
+        }
         if let MentionRole::Slot(raw_prefix) = mention.role {
             let slot_key = graph::slot_field_key(raw_prefix);
             let Some(slot) = self.declared_slot(&slot_key) else {
@@ -1307,6 +1344,7 @@ impl<'a> Binder<'a> {
         // Only Original can bind, reorder or promote an attachment.
         self.check_malformed_prompt_roles(carried.unwrap_or(text));
         let mut state = PromptBindState {
+            characters: vec![],
             references: vec![],
             keys: HashMap::new(),
             names: HashMap::new(),
@@ -1314,10 +1352,11 @@ impl<'a> Binder<'a> {
             nothing: vec![],
             missing_keys: BTreeSet::new(),
         };
+        let mut original_tokens = None;
         let segments = if let Some(original) = carried {
-            for inner in mentions(original) {
-                let _ = self.bind_prompt_mention(at, ptr, &takes, inner, true, &mut state);
-            }
+            original_tokens = Some(tokenize_prompt_mentions(original, &mut |inner| {
+                self.bind_prompt_mention(at, ptr, &takes, inner, true, &mut state)
+            }));
             // Previously saved rewrites can still contain the author's aliases.
             // Resolve only those already bound by Original. A native positional
             // label must survive even if a box happens to have that name.
@@ -1378,6 +1417,12 @@ impl<'a> Binder<'a> {
         if let Some(max_refs) = spec.max
             && state.references.len() > max_refs
         {
+            if !state.characters.is_empty() {
+                self.character_error.get_or_insert_with(|| format!(
+                    "{}: the selected Looks need more than {max_refs} references.", self.call.name
+                ));
+                return Value::Null;
+            }
             let dropped = state.references.split_off(max_refs);
             let dropped_keys: Vec<&str> = dropped.iter().filter_map(|r| r.get("key").and_then(Value::as_str)).collect();
             if !self.call.inline.is_empty() {
@@ -1395,6 +1440,13 @@ impl<'a> Binder<'a> {
             }
         }
 
+        let six_section = !state.characters.is_empty()
+            && api::guides::for_tool(self.call.package.rsplit('/').next().unwrap_or(self.call.package), None, None)
+                .is_some_and(|g| g.prompting.dialect == "six_section");
+        if six_section && let Err(why) = state.number_character_images() {
+            self.character_error.get_or_insert_with(|| why.to_owned());
+            return Value::Null;
+        }
         // 3. Record cut slots against the final post-promotion, post-truncation reference indices.
         for (idx, r) in state.references.iter().enumerate() {
             if let Some(file) = r.get("file").and_then(Value::as_str) {
@@ -1420,7 +1472,11 @@ impl<'a> Binder<'a> {
         }
 
         // 5. Render final prompt text from tokenized segments.
-        let mut rendered_text = render_tokenized_prompt(segments, &label_by_key);
+        let mut rendered_text = if state.characters.is_empty() {
+            render_tokenized_prompt(segments, &label_by_key)
+        } else {
+            state.character_text(segments, original_tokens, label_by_key, six_section, spec.renders_description())
+        };
         if spec.renders_description() && !state.references.is_empty() {
             // Collapse extra spaces left by empty `{description}` substitutions (matching SDXL),
             // while preserving intentional line breaks.
@@ -1482,6 +1538,12 @@ impl<'a> Binder<'a> {
 
     /// What `mention` sends, a part of it cut. None: it names nothing; Some(None): its box has no file.
     fn named(&mut self, mention: &graph::Mention) -> Option<Option<Named>> {
+        if self.box_of(mention).is_some_and(|j| self.call.doc.assets[j].character().is_some()) {
+            self.character_error.get_or_insert_with(|| format!(
+                "<{}> is a Character. Use it in a prompt or select a concrete file for this field.", mention.name
+            ));
+            return None;
+        }
         let Some(mut named) = self.found(mention)? else { return Some(None) };
         let cut = match mention.span {
             None => return Some(Some(named)),
@@ -2518,6 +2580,61 @@ mod tests {
         assert_eq!(payload["prompt"]["references"][0]["file"], json!(digest));
         assert_eq!(payload["prompt"]["text"], json!("Keep literal cut:0 and reference <clip:0-24>"));
         assert_eq!(payload["caption"], json!("cut:0"));
+    }
+
+    #[test]
+    fn character_sheet_pairs_follow_edit_promotion_and_survive_a_bad_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut lock = Lock::default();
+        for c in 'a'..='f' {
+            lock.files.insert(hash(c), folder::File {
+                sha256: hash(c), path: format!("files/{c}.png"), here: true, ..Default::default()
+            });
+        }
+        let person = |name: &str, face, body| Boxed {
+            name: name.into(), id: format!("{name}-id"), at: None,
+            fields: vec![("node_kind".into(), json!("image")), ("character".into(), json!({
+                "raws":[], "looks":[
+                    {"id":"default","name":"Default","approved":"first","description":"distinct coat",
+                     "takes":[{"id":"first","face":hash(face),"body":hash(body),
+                               "identity":hash('f'),"description":"old coat"}]},
+                    {"id":"winter","name":"Winter","approved":"second",
+                     "takes":[{"id":"second","face":hash(face),"body":hash('e'),"description":"blue coat"}]}
+                ]
+            }))],
+        };
+        let written = Written { head: vec![], boxes: vec![
+            person("Alice", 'a','b'), person("Bob",'c','d'),
+            Boxed { id:"plate".into(), name:"Plate".into(), at:None,
+                fields: vec![("node_kind".into(), json!("image"))] },
+        ]};
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = vec![Standing::default(), Standing::default(), Standing {
+            state: AssetState::Current(1), files: Some(Files::from([("image".into(),hash('e'))])),
+            ..Default::default()
+        }];
+        let iface = api::builtins::find("minimax-h3").unwrap().interface();
+        let callable = iface.callables.iter().find(|c| c.name=="generate").unwrap();
+        let run = |prompt: &str, rewrite: Option<&str>, gone: BTreeSet<String>| {
+            let fields = Map::from_iter([("prompt".to_owned(),json!(prompt))]);
+            let enhanced = rewrite.map(|s| EnhancedPrompt { prompt:Some(s.into()),..Default::default() });
+            bind(&Call {name:"shot", tool:"minimax-h3/generate",package:"_/minimax-h3",title:"H3",
+                callable,fields:&fields,reserved:&[],doc:&doc,own:None,lock:&lock,stand:&stand,
+                gone:&gone,pickup:None,inline:&[],enhanced:enhanced.as_ref()})
+        };
+        let text = "<Alice> greets <Bob> in <edit:Plate>. <Alice> smiles.";
+        let bound = run(text, Some("Two people in a park"), BTreeSet::new()).unwrap();
+        let wire = &bound.payload["prompt"];
+        let ordered = wire["references"].as_array().unwrap().iter().map(|r| r["file"].clone()).collect::<Vec<_>>();
+        assert_eq!(ordered, ['e','a','b','c','d'].map(|c| json!(hash(c))));
+        let prompt = wire["text"].as_str().unwrap();
+        assert!(prompt.contains("<Subject 1> greets <Subject 2>"), "{prompt}");
+        assert!(prompt.contains("distinct coat") && !prompt.contains("old coat"));
+        assert!(prompt.lines().any(|l| l.starts_with("<Subject 1>") && l.contains("<Picture 2>") && l.contains("<Picture 3>")));
+        assert!(prompt.lines().any(|l| l.starts_with("<Subject 2>") && l.contains("<Picture 4>") && l.contains("<Picture 5>")));
+        assert!(run("<Alice> meets <Alice.Winter>", None, BTreeSet::new()).is_err());
+        assert!(run("<Bob>", None, BTreeSet::from([hash('d')])).is_err());
     }
 
     #[test]
