@@ -1751,3 +1751,6 @@ mod keybag;
 
 #[path = "vault_sync_names_tests.rs"]
 mod names;
+
+#[path = "vault_sync_values_tests.rs"]
+mod values;

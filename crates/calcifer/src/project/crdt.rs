@@ -1389,7 +1389,7 @@ fn reconcile_projection(doc: &mut AutoCommit, before: &Projection, after: &Proje
     Ok(())
 }
 
-/// A record of `namespace`. A box's words are Automerge text, each change to them a splice, so concurrent typing merges by character;
+/// A record of `namespace`. A box's prose is Automerge text, each change to it a splice, so concurrent typing merges by character;
 /// an asset diffs per `version_id` and per field so adding a take or toggling `discarded` is O(1); every other record is a value (cl-904, cl-1386).
 fn put_record(doc: &mut AutoCommit, namespace: &str, records: &ObjId, id: &str, before: Option<&Value>, after: &Value) -> Result<(), Error> {
     if namespace == "assets"
@@ -1431,8 +1431,16 @@ fn put_record(doc: &mut AutoCommit, namespace: &str, records: &ObjId, id: &str, 
     Ok(())
 }
 
-/// A box's field, or what's in it: its words, at any depth, are Automerge text, each change to them the one splice that makes it; the maps
-/// and lists holding them stay the same objects, so what's typed in one row merges with what's typed in another.
+/// The keys of what a person writes, in a box's fields at any depth: the only words of a box that merge by character. Any other is a choice,
+/// a name or a hash, and half of each of two makes neither (cl-1618).
+const PROSE: [&str; 5] = ["prompt", format::NEGATIVE_PROMPT_FIELD, "description", format::TEXT, "thinking"];
+
+fn is_prose(key: &str) -> bool {
+    PROSE.contains(&key)
+}
+
+/// A box's field, or what's in it: prose, at any depth, is Automerge text, each change to it the one splice that makes it, and every other
+/// value is put whole; the maps and lists holding them stay the same objects, so what's typed in one row merges with what's typed in another.
 fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Value>, after: &Value, insert: bool) -> Result<(), Error> {
     let found = if insert { None } else { doc.get(parent, prop.clone()).map_err(invalid)? };
     let made = |doc: &mut AutoCommit, kind: ObjType| -> Result<ObjId, Error> {
@@ -1443,7 +1451,7 @@ fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Va
         .map_err(invalid)
     };
     match after {
-        Value::String(words) => {
+        Value::String(words) if matches!(&prop, Prop::Map(key) if is_prose(key)) => {
             let Some((AmValue::Object(ObjType::Text), text)) = found else {
                 let text = made(doc, ObjType::Text)?;
                 return doc.splice_text(&text, 0, 0, words).map_err(invalid);
@@ -1474,16 +1482,74 @@ fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Va
                 Some((AmValue::Object(ObjType::List), list)) => (list, true),
                 _ => (made(doc, ObjType::List)?, false),
             };
-            let length = doc.length(&list);
+            let held = match before.filter(|_| reused) {
+                Some(Value::Array(held)) if held.len() == doc.length(&list) => held.clone(),
+                _ => match materialize(doc, &list, AmValue::Object(ObjType::List), "", None)? {
+                    Value::Array(held) => held,
+                    _ => unreachable!("a list"),
+                },
+            };
+            let pairs = same_items(&held, items);
+            let (mut at, mut from) = (0, 0);
             for (index, value) in items.iter().enumerate() {
-                put_node(doc, &list, Prop::Seq(index), before.filter(|_| reused).and_then(|before| before.get(index)), value, index >= length)?;
+                let kept = pairs[index];
+                for _ in from..kept.unwrap_or(from) {
+                    doc.delete(&list, at).map_err(invalid)?;
+                }
+                put_node(doc, &list, Prop::Seq(at), kept.map(|kept| &held[kept]), value, kept.is_none())?;
+                from = kept.map_or(from, |kept| kept + 1);
+                at += 1;
             }
-            for index in (items.len()..length).rev() {
-                doc.delete(&list, index).map_err(invalid)?;
+            for _ in from..held.len() {
+                doc.delete(&list, at).map_err(invalid)?;
             }
             Ok(())
         }
         _ => put(doc, parent, prop, before.filter(|_| found.is_some()), after, insert),
+    }
+}
+
+/// For each of `items`, the place in `held` of the one it was: an equal one, else, between two such, one it can have been made from.
+fn same_items(held: &[Value], items: &[Value]) -> Vec<Option<usize>> {
+    let head = held.iter().zip(items).take_while(|(was, is)| was == is).count();
+    let tail = held[head..].iter().rev().zip(items[head..].iter().rev()).take_while(|(was, is)| was == is).count();
+    let (held_end, end) = (held.len() - tail, items.len() - tail);
+    let mut found: Vec<_> = (0..items.len()).map(|at| if at < head { Some(at) } else { at.checked_sub(end).map(|at| held_end + at) }).collect();
+    pair(&held[head..held_end], &items[head..end], head, &mut found[head..end], &|was, is| was == is);
+    let (mut start, mut from) = (0, 0);
+    for end in 0..=items.len() {
+        let stop = if end == items.len() { held.len() } else { match found[end] { Some(stop) => stop, None => continue } };
+        pair(&held[from..stop], &items[start..end], from, &mut found[start..end], &alike);
+        (start, from) = (end + 1, stop + 1);
+    }
+    found
+}
+
+/// The longest run of pairs that are `same`, in the order of both; `held` begins at `from`.
+fn pair(held: &[Value], items: &[Value], from: usize, found: &mut [Option<usize>], same: &dyn Fn(&Value, &Value) -> bool) {
+    let mut longest = vec![vec![0usize; items.len() + 1]; held.len() + 1];
+    for (was, is) in (0..held.len()).rev().flat_map(|was| (0..items.len()).rev().map(move |is| (was, is))) {
+        longest[was][is] = if same(&held[was], &items[is]) { longest[was + 1][is + 1] + 1 } else { longest[was + 1][is].max(longest[was][is + 1]) };
+    }
+    let (mut was, mut is) = (0, 0);
+    while was < held.len() && is < items.len() {
+        if same(&held[was], &items[is]) {
+            found[is] = Some(from + was);
+            (was, is) = (was + 1, is + 1);
+        } else if longest[was + 1][is] >= longest[was][is + 1] {
+            was += 1;
+        } else {
+            is += 1;
+        }
+    }
+}
+
+/// Whether `is` can be `was` with a change in it. Another `id` or `ref` is another item, and so are other words.
+fn alike(was: &Value, is: &Value) -> bool {
+    match (was, is) {
+        (Value::Object(was), Value::Object(is)) => ["id", "ref"].iter().all(|key| was.get(*key) == is.get(*key)),
+        (Value::String(_), _) | (_, Value::String(_)) => false,
+        _ => std::mem::discriminant(was) == std::mem::discriminant(is),
     }
 }
 
@@ -2620,5 +2686,55 @@ mod tests {
             )
             .unwrap();
         assert_eq!(merged_neg, "watermark, blurry, lowres");
+    }
+
+    /// Earlier builds kept every word of a box as text. Such a project opens as it is, a choice in it is whole from its next change on, and a
+    /// computer that still runs such a build can't cut it any more.
+    #[test]
+    fn a_choice_from_an_earlier_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = |ratio: &str| Stored {
+            written: Arc::new(Written {
+                head: vec![],
+                boxes: vec![Boxed { id: "shot-id".into(), name: "shot".into(), fields: vec![("aspect_ratio".into(), json!(ratio))], at: None }],
+            }),
+            ..Default::default()
+        };
+        let fields = |doc: &AutoCommit| ["boxes", "shot-id", "fields"].iter().fold(ROOT, |at, key| doc.get(&at, *key).unwrap().unwrap().1);
+        let as_text = |doc: &mut AutoCommit, words: &str| {
+            let fields = fields(doc);
+            let text = match doc.get(&fields, "aspect_ratio").unwrap() {
+                Some((AmValue::Object(ObjType::Text), text)) => text,
+                _ => doc.put_object(&fields, "aspect_ratio", ObjType::Text).unwrap(),
+            };
+            let held = doc.text(&text).unwrap();
+            let (at, delete, insert) = splice_between(&held, words);
+            doc.splice_text(&text, at, delete as isize, insert).unwrap();
+            doc.commit();
+        };
+        let reads = |doc: &Document| written_of(&doc.projection).boxes[0].get("aspect_ratio").cloned().unwrap();
+        let mut first = Document::new(dir.path());
+        first.initialize(value(&said("16:9"), &[], &Value::Null, Some(("proj-1".into(), "Test".into())))).unwrap();
+        as_text(&mut first.doc, "16:9");
+        let mut first = Document::from_automerge(first.doc, dir.path()).unwrap();
+        assert_eq!(reads(&first), "16:9");
+        for other_is_earlier in [false, true] {
+            let mut one = Document::from_automerge(first.doc.fork(), dir.path()).unwrap();
+            let mut other = Document::from_automerge(first.doc.fork(), dir.path()).unwrap();
+            one.update_stored(&said("16:9"), &said("4:3"), &[]).unwrap();
+            if other_is_earlier {
+                as_text(&mut other.doc, "1:1");
+            } else {
+                other.update_stored(&said("16:9"), &said("1:1"), &[]).unwrap();
+            }
+            let (of_one, of_other) = (one.doc.save(), other.doc.save());
+            one.merge_incremental(&[of_other]).unwrap();
+            other.merge_incremental(&[of_one]).unwrap();
+            assert_eq!(reads(&one), reads(&other));
+            assert!([json!("4:3"), json!("1:1")].contains(&reads(&one)), "{}", reads(&one));
+            as_text(&mut other.doc, "9:16");
+            one.merge_incremental(&[other.doc.save()]).unwrap();
+            assert_eq!(reads(&one), "9:16");
+        }
     }
 }

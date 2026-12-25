@@ -4567,7 +4567,7 @@ export class CanvasStore {
       const local = sent && field in sent ? sent[field] : value
       const changed =
         base && base.sent === undefined && (!heads || heads.join() === base.heads.join())
-          ? wordsChanged(base.value, local)
+          ? wordsChanged(field, base.value, local)
           : null
       if (base && asking) base.sent = changed ? local : value
       if (!base || !changed) {
@@ -4609,7 +4609,7 @@ export class CanvasStore {
       const rec = this.getById(id)
       const kept = endTrimmed(base.sent)
       if (rec && !same(merged, kept)) {
-        const onto = (local: unknown) => mergeValue(kept, local, merged)
+        const onto = (local: unknown) => mergeValue(field, kept, local, merged)
         const w = writeStateOf(rec.overlay)
         if (w) {
           const nextSent = field in w.sentFields ? { ...w.sentFields, [field]: onto(w.sentFields[field]) } : w.sentFields
@@ -4648,7 +4648,7 @@ export class CanvasStore {
       if (same(said, base.value) || !heads.length) continue
       if (curDrafts && field in curDrafts) {
         nextDrafts ??= { ...curDrafts }
-        nextDrafts[field] = mergeValue(base.value, nextDrafts[field], said)
+        nextDrafts[field] = mergeValue(field, base.value, nextDrafts[field], said)
       }
       Object.assign(base, { value: said, heads })
     }
