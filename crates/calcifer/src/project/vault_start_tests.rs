@@ -102,6 +102,7 @@ async fn a_start_opens_no_project_and_a_kept_reference_only_its_own() {
     let base = platform::durable::canonical(temp.path()).unwrap();
     let api = locking_tests::make_api(&base);
     let mut folders: Vec<PathBuf> = (0..30).map(|n| base.join(format!("film-{n}"))).collect();
+    folders.push(base.join("drive").join("film"));
     let ids = made(&api, &folders).await;
     // One moved by hand, and opened where it is now, before the restart.
     let was = std::mem::replace(&mut folders[7], base.join("moved"));
@@ -114,9 +115,15 @@ async fn a_start_opens_no_project_and_a_kept_reference_only_its_own() {
     }).unwrap();
 
     let api = restarted(api, &base, &ids).await;
+    // One whose folder's folder moved, a link left in its place: a look at it would have the index name it where it is. Moved only now,
+    // as the Calcifer that had it open may look at it until it has stopped.
+    fs::rename(base.join("drive"), base.join("renamed")).unwrap();
+    std::os::unix::fs::symlink(base.join("renamed"), base.join("drive")).unwrap();
     let opens = Opens::of(&folders);
     let api = restarted(api, &base, &ids).await;
     assert_eq!(opens.since(), BTreeSet::new(), "the start opened these");
+    let indexed: BTreeMap<_, _> = api.calcifer.store().project_roots().unwrap().into_iter().collect();
+    assert_eq!(indexed.get(&ids[30]), folders.last(), "the start looked at it");
     assert_eq!(api.calcifer.store().answer("kept").unwrap().unwrap().body, b"what the write answered");
     assert_eq!(payload_root(&body).unwrap().as_ref(), Some(&folders[7]));
     assert_eq!(opens.since(), BTreeSet::from([folders[7].clone()]));
