@@ -115,12 +115,25 @@ impl ExecError {
 
     /// Where it happened, unless the error knows that already.
     pub(crate) fn at(mut self, place: ShortAt) -> Self {
-        if let Self::OutOfMemory { short, .. } = &mut self
-            && short.at == ShortAt::Other
-        {
+        if let Some(short) = self.short_mut().filter(|short| short.at == ShortAt::Other) {
             short.at = place;
         }
         self
+    }
+
+    /// With what `backend` has to say of the memory that was short.
+    pub(crate) fn measured_by(mut self, backend: &impl ExecBackend) -> Self {
+        if let Some(short) = self.short_mut() {
+            *short = backend.measured(*short);
+        }
+        self
+    }
+
+    fn short_mut(&mut self) -> Option<&mut Shortage> {
+        match self {
+            Self::OutOfMemory { short, .. } | Self::OutOfPinnedRam { short, .. } | Self::LadderExhausted { short, .. } => Some(short),
+            _ => None,
+        }
     }
 
     pub fn out_of_memory(&self) -> Option<crate::OutOfMemory> {
@@ -143,7 +156,7 @@ pub(crate) fn map_strassen_err(location: &str, requested_bytes: u64, err: crate:
         }
         crate::Error::ForeignMemoryPressure { requested_bytes, available_driver_bytes, .. } => {
             let (asked, free) = (requested_bytes as u64, available_driver_bytes as u64);
-            let short = Shortage { asked: Some(asked), free: Some(free), ..Shortage::of(Memory::Gpu, ShortAt::Other) };
+            let short = Shortage { asked: Some(asked), free: Some(free), others: true, ..Shortage::of(Memory::Gpu, ShortAt::Other) };
             (location.to_owned(), asked, free, short)
         }
         other => return ExecError::Backend { context: location.to_owned(), detail: other.to_string() },
@@ -152,11 +165,14 @@ pub(crate) fn map_strassen_err(location: &str, requested_bytes: u64, err: crate:
 }
 
 pub(crate) fn short_of_ram(at: ShortAt, bytes: usize, budget: &varena::PinnedHostBudget) -> Shortage {
+    let most = varena::compute_host_cache_limit_bytes(varena::detect_total_host_ram_bytes(), None);
+    let limit = budget.limit_bytes();
     Shortage {
         asked: Some(bytes as u64),
         free: Some(budget.remaining_bytes() as u64),
         reserved: Some(budget.used_bytes() as u64),
-        limit: Some(budget.limit_bytes() as u64),
+        limit: (limit >= most).then_some(limit as u64),
+        share: (limit < most).then_some(limit as u64),
         ..Shortage::of(Memory::Ram, at)
     }
 }
@@ -547,7 +563,7 @@ pub trait ExecBackend {
         0
     }
 
-    /// `short` with what this backend's GPU has free, holds and may hold, where the error didn't say.
+    /// `short` with what this backend's GPU has free, holds and may hold, where `short` doesn't say.
     fn measured(&self, short: Shortage) -> Shortage {
         short
     }
@@ -1476,6 +1492,7 @@ impl OomStepDownRunner {
                     }
                 }
                 Err(non_oom) => {
+                    let non_oom = non_oom.measured_by(backend);
                     backend.drain_ephemeral_keep_pinned();
                     return Err(non_oom);
                 }

@@ -294,6 +294,18 @@ fn experts_that_ram_has_no_room_for_are_not_taken_off_the_card() {
     assert_eq!(again.unwrap(), want);
 }
 
+/// The machine's RAM and the run's share of it can each refuse; the numbers are of the one that did.
+#[test]
+fn a_refusal_names_what_had_no_room() {
+    let budget = varena::PinnedHostBudget::with_limit(40);
+    let _held = budget.try_reserve(4).unwrap();
+    let said = |bytes, left| refused_by(bytes, left, &budget);
+    let of = |asked, free, share| Shortage { asked: Some(asked), free: Some(free), reserved: Some(4), share, ..Shortage::of(Memory::Ram, ShortAt::Experts) };
+    assert_eq!(said(20, 18), of(20, 18, None), "other programs hold the machine's RAM");
+    assert_eq!(said(20, -3), of(20, 0, None));
+    assert_eq!(said(50, 60), of(50, 36, Some(40)));
+}
+
 #[test]
 fn the_kernel_places_experts_by_the_same_rule_as_the_host() {
     let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

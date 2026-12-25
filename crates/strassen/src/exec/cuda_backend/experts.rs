@@ -119,8 +119,17 @@ pub(super) fn room_in_ram(bytes: usize) -> Result<(), ExecError> {
 }
 
 fn no_ram(bytes: usize) -> ExecError {
-    let short = short_of_ram(ShortAt::Experts, bytes, varena::global_pinned_host_budget());
-    ExecError::OutOfPinnedRam { context: "a mixture's experts".into(), short }
+    let left = varena::ledger::host::admission(&varena::ledger::host::budget());
+    ExecError::OutOfPinnedRam { context: "a mixture's experts".into(), short: refused_by(bytes, left, varena::global_pinned_host_budget()) }
+}
+
+/// What refused: the RAM that the machine has `left` now, which is asked first, or else `budget`'s limit.
+fn refused_by(bytes: usize, left: i64, budget: &varena::PinnedHostBudget) -> Shortage {
+    let short = short_of_ram(ShortAt::Experts, bytes, budget);
+    match u64::try_from(left).unwrap_or(0) {
+        left if left < bytes as u64 => Shortage { free: short.free.map(|free| free.min(left)), limit: None, share: None, ..short },
+        _ => short,
+    }
 }
 
 /// Page-locked RAM for all experts of a layer, with `parts` in it, or zeros if there are none. It is filled before it is

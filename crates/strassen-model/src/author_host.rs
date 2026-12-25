@@ -2767,7 +2767,7 @@ mod tests {
     fn only_a_want_of_memory_is_told_as_one() {
         use strassen::{Memory, ShortAt, Shortage, exec::ExecError};
         let lost = map_author_error(AuthorError::ResourceExhausted("gpu_release_refused".into()));
-        assert!(matches!(&lost, ModelError::Strassen(strassen::Error::Runtime(why)) if why == "gpu_release_refused"), "{lost}");
+        assert!(matches!(&lost, ModelError::Strassen(strassen::Error::GpuHandover(why)) if why == "gpu_release_refused"), "{lost}");
         for memory in [Memory::Gpu, Memory::Ram] {
             let short = Shortage { asked: Some(5), limit: Some(4), ..Shortage::of(memory, ShortAt::HostRamTier) };
             let (location, last_error) = (String::from("tensor 7"), String::from("OOM"));

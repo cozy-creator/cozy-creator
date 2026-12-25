@@ -154,7 +154,7 @@ pub(crate) fn map_author_error(err: AuthorError) -> ModelError {
         AuthorError::ChildCancelled { call_index } => {
             ModelError::Execution(format!("child operation {call_index} cancelled"))
         }
-        AuthorError::ResourceExhausted(msg) => ModelError::Strassen(strassen::Error::Runtime(msg)),
+        AuthorError::ResourceExhausted(msg) => ModelError::Strassen(strassen::Error::GpuHandover(msg)),
         AuthorError::Exec(ExecError::Backend { context, detail }) => {
             ModelError::Strassen(strassen::Error::Kernel(format!("{context}: {detail}")))
         }

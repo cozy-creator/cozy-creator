@@ -247,6 +247,9 @@ pub enum Error {
     Media(String),
     #[error("runtime error: {0}")]
     Runtime(String),
+    /// A run gives its GPU to one it calls while it waits, and it went wrong on the way there or back.
+    #[error("the GPU wasn't handed over: {0}")]
+    GpuHandover(String),
     #[error("unsupported: {0}")]
     Unsupported(String),
     #[error("cancelled")]
@@ -298,6 +301,7 @@ impl Error {
                 short: Shortage {
                     asked: Some(requested_bytes as u64),
                     free: Some(available_driver_bytes as u64),
+                    others: true,
                     ..Shortage::of(Memory::Gpu, ShortAt::Other)
                 },
                 detail: self.to_string(),

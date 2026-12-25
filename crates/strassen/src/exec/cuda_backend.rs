@@ -1932,7 +1932,17 @@ impl LiveExecBackend {
             Ok(())
         });
         self.sync_tensor_store_stats();
-        done
+        done.map_err(|err: ExecError| err.measured_by(self))
+    }
+
+    /// Keeps a new tensor in RAM, as the GPU has no room for it.
+    fn keep_in_ram(&mut self, desc: TensorDesc, bytes: Vec<u8>) -> Result<DeviceTensorId, ExecError> {
+        let len = bytes.len() as u64;
+        let kept = self.tensor_store.insert_host_ram_tier(desc, bytes).map_err(|err| err.measured_by(self))?;
+        self.stats.host_ram_evictions_total = self.stats.host_ram_evictions_total.saturating_add(1);
+        self.stats.host_ram_evicted_bytes_total = self.stats.host_ram_evicted_bytes_total.saturating_add(len);
+        self.sync_tensor_store_stats();
+        Ok(kept)
     }
 
     fn move_to_host(&mut self, handle: &DeviceTensorId) -> Result<u64, ExecError> {
@@ -9902,16 +9912,18 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn measured(&self, short: Shortage) -> Shortage {
-        if short.memory != Memory::Gpu {
-            return short;
-        }
-        let short = Shortage { limit: short.limit.or(self.memory_limit()), ..short };
+        let of_gpu = short.memory == Memory::Gpu;
+        let limit = if of_gpu { short.limit.or(self.memory_limit()) } else { short.limit };
+        let short = Shortage { limit, weights: Some(self.resident_pinned_bytes()), ..short };
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda()
             && let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal())
         {
-            let free = short.free.or(Some(pool.free_bytes() as u64));
-            return Shortage { free, reserved: Some(pool.tracked_resident_bytes() as u64), ..short };
+            let free = Some(pool.free_bytes() as u64);
+            return match of_gpu {
+                true => Shortage { free: short.free.or(free), reserved: Some(pool.tracked_resident_bytes() as u64), ..short },
+                false => Shortage { gpu_free: free, ..short },
+            };
         }
         short
     }
@@ -10249,17 +10261,7 @@ impl ExecBackend for LiveExecBackend {
         // into the planner-owned, PinnedHostBudget-charged host-RAM tier (zero disk I/O).
         if let Some(limit) = self.memory_limit() {
             if declared > limit {
-                let handle = self
-                    .tensor_store
-                    .insert_host_ram_tier(desc, bytes.to_vec())?;
-                self.stats.host_ram_evictions_total =
-                    self.stats.host_ram_evictions_total.saturating_add(1);
-                self.stats.host_ram_evicted_bytes_total = self
-                    .stats
-                    .host_ram_evicted_bytes_total
-                    .saturating_add(declared);
-                self.sync_tensor_store_stats();
-                return Ok(handle);
+                return self.keep_in_ram(desc, bytes.to_vec());
             }
             if self
                 .tensor_store
@@ -10355,17 +10357,7 @@ impl ExecBackend for LiveExecBackend {
                     return Ok(handle);
                 }
                 Err(Error::OutOfMemory(_)) | Err(Error::ForeignMemoryPressure { .. }) => {
-                    let handle = self
-                        .tensor_store
-                        .insert_host_ram_tier(desc, bytes.to_vec())?;
-                    self.stats.host_ram_evictions_total =
-                        self.stats.host_ram_evictions_total.saturating_add(1);
-                    self.stats.host_ram_evicted_bytes_total = self
-                        .stats
-                        .host_ram_evicted_bytes_total
-                        .saturating_add(declared);
-                    self.sync_tensor_store_stats();
-                    return Ok(handle);
+                    return self.keep_in_ram(desc, bytes.to_vec());
                 }
                 Err(e) => return Err(map_strassen_err("import_tensor_alloc", alloc_len as u64, e)),
             }
@@ -10477,17 +10469,7 @@ impl LiveExecBackend {
         })?;
         if let Some(limit) = self.memory_limit() {
             if declared > limit {
-                let handle = self
-                    .tensor_store
-                    .insert_host_ram_tier(desc, vec![0u8; byte_len])?;
-                self.stats.host_ram_evictions_total =
-                    self.stats.host_ram_evictions_total.saturating_add(1);
-                self.stats.host_ram_evicted_bytes_total = self
-                    .stats
-                    .host_ram_evicted_bytes_total
-                    .saturating_add(declared);
-                self.sync_tensor_store_stats();
-                return Ok(handle);
+                return self.keep_in_ram(desc, vec![0u8; byte_len]);
             }
             if self
                 .tensor_store
@@ -10523,17 +10505,7 @@ impl LiveExecBackend {
                     return Ok(handle);
                 }
                 Err(Error::OutOfMemory(_)) | Err(Error::ForeignMemoryPressure { .. }) => {
-                    let handle = self
-                        .tensor_store
-                        .insert_host_ram_tier(desc, vec![0u8; byte_len])?;
-                    self.stats.host_ram_evictions_total =
-                        self.stats.host_ram_evictions_total.saturating_add(1);
-                    self.stats.host_ram_evicted_bytes_total = self
-                        .stats
-                        .host_ram_evicted_bytes_total
-                        .saturating_add(declared);
-                    self.sync_tensor_store_stats();
-                    return Ok(handle);
+                    return self.keep_in_ram(desc, vec![0u8; byte_len]);
                 }
                 Err(e) => {
                     return Err(map_strassen_err(

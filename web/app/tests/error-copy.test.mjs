@@ -14,13 +14,16 @@ it("says whether the GPU's or the machine's memory ran out", async () => {
   try {
     const { formatErrorNotice, formatRenderFailure } = await vite.ssrLoadModule("/src/ui/errorCopy.ts")
     const failure = (code, message) => ({ kind: "internal", code: "version_failed", cause: code, message })
-    const ram = "The machine ran out of RAM (8.00 GiB is Cozy's limit): use a smaller size, close other programs, or use a machine with more RAM."
-    const gpu = "The GPU ran out of memory (12.00 GiB asked for, 300 MiB free): use a smaller size or a larger GPU."
+    const ram = "The run ran out of RAM (12.00 GiB asked for, 300 MiB free, 44.80 GiB is Cozy's limit on this machine): use a smaller size, a larger GPU or a machine with more RAM."
+    const gpu = "GPU 1 ran out of memory (12.00 GiB asked for, 300 MiB free), as other programs hold much of it: close them, leave out the LoRA, or use a smaller size or a larger GPU."
+    const handover = "This run gives its GPU to a run it calls, and it didn't get there or didn't come back: start it again."
     const technical = "GPU out of memory: cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY"
     const headline = (code, message) => formatRenderFailure("Shot 1", failure(code, message)).headline
 
     assert.equal(headline("host_out_of_memory", ram), `Shot 1 didn't render — ${ram}`)
     assert.equal(headline("device_out_of_memory", gpu), `Shot 1 didn't render — ${gpu}`)
+    assert.equal(headline("gpu_handover_failed", handover), `Shot 1 didn't render — ${handover}`)
+    assert.equal(headline("execution_failed", handover), "Shot 1 didn't render — the model failed while generating.")
     assert.equal(headline("host_out_of_memory", technical), "Shot 1 didn't render — the machine ran out of RAM.")
     assert.equal(headline("device_out_of_memory", technical), "Shot 1 didn't render — the GPU ran out of memory.")
     assert.equal(formatErrorNotice("Couldn't render", new Error(technical)).headline, "Couldn't render — the GPU ran out of memory.")

@@ -499,6 +499,7 @@ impl DeviceTensorStore {
     fn try_reserve_host_ram_tier(
         &self,
         len: usize,
+        at: ShortAt,
         location: &'static str,
     ) -> Result<varena::PinnedHostReservation, ExecError> {
         if let Some(res) = self.host_ram_budget.try_reserve(len) {
@@ -530,7 +531,7 @@ impl DeviceTensorStore {
                 }
             }
         }
-        Err(ExecError::out_of_ram(ShortAt::HostRamTier, location, len, &self.host_ram_budget))
+        Err(ExecError::out_of_ram(at, location, len, &self.host_ram_budget))
     }
 
     #[inline]
@@ -793,7 +794,7 @@ impl DeviceTensorStore {
         bytes: Vec<u8>,
     ) -> Result<DeviceTensorId, ExecError> {
         let len = bytes.len();
-        let res = self.try_reserve_host_ram_tier(len, "host_ram_tier_insert")?;
+        let res = self.try_reserve_host_ram_tier(len, ShortAt::GpuFull, "host_ram_tier_insert")?;
         self.insert_resident(
             desc,
             len as u64,
@@ -973,7 +974,7 @@ impl DeviceTensorStore {
             context: "evict_to_host_ram_cpu".to_owned(),
             detail: "tensor length exceeds usize".to_owned(),
         })?;
-        let res = self.try_reserve_host_ram_tier(len, "evict_to_host_ram_cpu")?;
+        let res = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, "evict_to_host_ram_cpu")?;
         let entry = self.entries.get_mut(&handle.id).expect("validated");
         let bytes = match &entry.backing {
             TensorBacking::CpuResident(arc) => Arc::clone(arc),
@@ -1040,7 +1041,7 @@ impl DeviceTensorStore {
             context: "evict_to_host_ram_cuda".to_owned(),
             detail: "tensor length exceeds usize".to_owned(),
         })?;
-        let res = self.try_reserve_host_ram_tier(len, "evict_to_host_ram_cuda")?;
+        let res = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, "evict_to_host_ram_cuda")?;
         let mut host_bytes = vec![0u8; len];
         {
             let entry = self.entries.get(&handle.id).expect("validated");
@@ -2946,7 +2947,7 @@ mod tests {
         // Budget is now full (32/32 B) -> evicting `a` refuses honestly with OutOfMemory!
         let refused = store.evict_to_host_ram_cpu(&a).unwrap_err();
         assert!(matches!(refused, ExecError::OutOfMemory { .. }));
-        let numbers = Shortage { asked: Some(16), free: Some(0), reserved: Some(32), limit: Some(32), ..Shortage::of(Memory::Ram, ShortAt::HostRamTier) };
+        let numbers = Shortage { asked: Some(16), free: Some(0), reserved: Some(32), share: Some(32), ..Shortage::of(Memory::Ram, ShortAt::HostRamTier) };
         assert_eq!(refused.out_of_memory().unwrap().short, numbers);
 
         // Restoring `b` returns it to resident storage and immediately credits HostMemoryBudget!

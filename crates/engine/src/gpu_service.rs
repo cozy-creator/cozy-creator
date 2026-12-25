@@ -4492,10 +4492,12 @@ impl Pool {
             // more than a run usually asks can come back.
             Some(needs) => Some(needs.saturating_add(beside).max(last.saturating_add(MORE)))
                 .filter(|&needs| needs <= usual || gpus().all(|gpu| gpu.others_told)),
-            // It ran on less than a run usually asks, and that was too little, or what the GPU had no room for was too much for the
-            // RAM: once more, with that.
+            // It ran on less than a run usually asks, and that was too little: once more, with that.
             None if last < usual
-                && reply.outcome.as_ref().is_some_and(|outcome| matches!(outcome.code.as_str(), "device_out_of_memory" | "host_out_of_memory")) =>
+                && reply.short.map_or_else(
+                    || reply.outcome.as_ref().is_some_and(|outcome| outcome.code == "device_out_of_memory"),
+                    |short| short.spared_by_gpu_memory(),
+                ) =>
             {
                 let has = gpus().filter(|gpu| gpu.telemetry_reported).map(|gpu| gpu.nvml_free_bytes.saturating_add(gpu.varena_reclaimable_bytes)).min();
                 has.filter(|&has| has < usual).map(|_| usual)
@@ -5532,7 +5534,7 @@ impl Pool {
                 || f.outcome.as_ref().is_some_and(|o| matches!(o.terminal.as_str(), "failed" | "canceled"))
         });
         // P1-1: NEVER call `returned_managed` before checking `reply` (avoids `result_custody_failed`).
-        let (reply, primary_stderr_end) = match reply {
+        let (mut reply, primary_stderr_end) = match reply {
             Ok(pair) => pair,
             Err(err) => {
                 let mapped_werr = if let Some(werr) = err.get_ref().and_then(|i| i.downcast_ref::<crate::scheduler::shell::WorkerCallError>()) {
@@ -5558,6 +5560,11 @@ impl Pool {
                 return Err(mapped);
             }
         };
+        // Of several GPUs the person reads which one was short.
+        if let (Some(short @ executor_api::Shortage { gpu: Some(_), .. }), Some(outcome)) = (&mut reply.short, &mut reply.outcome) {
+            short.gpu = short.gpu.map(|ordinal| self.index(ordinal as usize));
+            outcome.message = short.in_words();
+        }
         let stderr_tail = || {
             if primary_root.as_os_str().is_empty() {
                 return String::new();
@@ -6492,7 +6499,7 @@ impl Pool {
         engine.watch_previews(id, None);
         let reply = reply?;
         if let Some(short) = &reply.short {
-            crate::private_io::out_of_memory(id, short);
+            crate::private_io::out_of_memory(id, self.gpu_ids.get(start).filter(|_| degree > 0), short);
         }
         dispatched.record(&reply, &self.config.inventory);
         if let Some(snapshot) = reply.resident_models.as_deref() {
@@ -10679,6 +10686,10 @@ mod option_b_pool_tests {
         let (pool, engine) = (machine.service.pool().unwrap(), &machine.service.engine);
         let outcome = |code: &str| executor_api::Outcome { terminal: "failed".into(), origin: "runtime".into(), code: code.into(), message: "it ended".into(), traceback: String::new(), paused_checkpoint: None };
         let ends = |id: &str, code: &str| pool.waits_for_vram(engine, id, 8 * GIB, &[0], 0, &Frame { ok: true, quiescent: true, outcome: Some(outcome(code)), ..Default::default() }).unwrap();
+        let lacks_ram = |id: &str, at| {
+            let short = executor_api::Shortage::of(executor_api::Memory::Ram, at);
+            pool.waits_for_vram(engine, id, 8 * GIB, &[0], 0, &Frame { ok: true, quiescent: true, outcome: Some(outcome(short.code())), short: Some(short), ..Default::default() }).unwrap()
+        };
         // Its worker reports what is free, and 5 GiB that it can give back.
         let after = |id: &str, free: u64| {
             machine.answers.lock().unwrap().insert(PhysicalGpuId::new("GPU-one"), free);
@@ -10688,7 +10699,8 @@ mod option_b_pool_tests {
         };
         let run = after("little", 2 * GIB);
         assert_eq!(ends(&run, "device_out_of_memory"), Some(8 * GIB));
-        assert_eq!(ends(&run, "host_out_of_memory"), Some(8 * GIB), "what the GPU has no room for goes to RAM");
+        assert_eq!(lacks_ram(&run, executor_api::ShortAt::GpuFull), Some(8 * GIB), "it asked for RAM as the GPU was full");
+        assert_eq!(lacks_ram(&run, executor_api::ShortAt::Frames), None, "a video's frames are in RAM however much the GPU has");
         assert_eq!(ends(&run, "execution_failed"), None, "it ended for another reason");
         let run = after("enough", 4 * GIB);
         assert_eq!(ends(&run, "device_out_of_memory"), None, "it had what runs usually ask");

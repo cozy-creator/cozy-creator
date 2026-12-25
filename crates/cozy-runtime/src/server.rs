@@ -6009,13 +6009,12 @@ impl ExecutorSession {
                         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                         let (outcome, short, needs, extra_fields) = match refusal_err {
                             LiveAdmissionRefusal::UnknownDeviceCapacity { gpu_id } => (
-                                Outcome {
-                                    terminal: "refused".into(),
-                                    origin: "runtime".into(),
-                                    code: "unknown_device_capacity".into(),
-                                    message: format!("unknown device VRAM capacity on gpu={gpu_id}"),
-                                    ..Outcome::default()
-                                },
+                                runtime_outcome(
+                                    "refused",
+                                    "unknown_device_capacity",
+                                    format!("unknown device VRAM capacity on gpu={gpu_id}"),
+                                    String::new(),
+                                ),
                                 None,
                                 None,
                                 json!({
@@ -6037,7 +6036,7 @@ impl ExecutorSession {
                                     "infeasible minimum memory floor on gpu={gpu_id}: required {required_bytes} B > available {available_bytes} B (shortfall {shortfall_bytes} B; pinned={pinned_bytes} B, largest_block={largest_block_bytes} B, min_activation={min_activation_bytes} B)"
                                 );
                                 (
-                                    out_of_memory_outcome("refused", &short, detail),
+                                    runtime_outcome("refused", short.code(), short.in_words(), detail),
                                     Some(short),
                                     needs_free_bytes(&self.worker_state, gpu_id, shortfall_bytes),
                                     json!({
@@ -6099,7 +6098,7 @@ impl ExecutorSession {
                             ok: true,
                             request_id: invoke.request_id,
                             quiescent: true,
-                            outcome: Some(out_of_memory_outcome("refused", &short, detail)),
+                            outcome: Some(runtime_outcome("refused", short.code(), short.in_words(), detail)),
                             short: Some(short),
                             metrics: Some(Metrics {
                                 handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -7216,13 +7215,19 @@ enum InvokeError {
         code: &'static str,
         message: String,
     },
-    OutOfMemory(OutOfMemory),
+    /// `message` is all that a person needs to read, `detail` for who looks closer.
+    InWords {
+        code: &'static str,
+        message: String,
+        detail: String,
+        short: Option<Shortage>,
+    },
     ExecutionFailed(String),
 }
 
 impl std::fmt::Display for InvokeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self { Self::Io(e) => write!(f, "I/O error: {e}"), Self::Cancelled => f.write_str("cancelled"), Self::CudaUnavailable(m) | Self::ExecutionFailed(m) => f.write_str(m), Self::OutOfMemory(full) => write!(f, "{full}"), Self::Categorized { code, message } => write!(f, "{code}: {message}") }
+        match self { Self::Io(e) => write!(f, "I/O error: {e}"), Self::Cancelled => f.write_str("cancelled"), Self::CudaUnavailable(m) | Self::ExecutionFailed(m) => f.write_str(m), Self::InWords { detail, .. } => f.write_str(detail), Self::Categorized { code, message } => write!(f, "{code}: {message}") }
     }
 }
 
@@ -7233,10 +7238,16 @@ fn map_strassen_invoke_err(err: Error) -> InvokeError {
     // Reserve `InvokeError::Io` strictly for outer IPC socket writer failures so clients always
     // receive an explicit error frame instead of raw EOF when an internal call hits an I/O error.
     if let Some(full) = err.out_of_memory() {
-        return InvokeError::OutOfMemory(full);
+        return out_of_memory(full);
     }
     match err {
         Error::Cancelled => InvokeError::Cancelled,
+        Error::GpuHandover(detail) if !is_sticky_cuda_fault(&detail) => InvokeError::InWords {
+            code: "gpu_handover_failed",
+            message: "This run gives its GPU to a run it calls, and it didn't get there or didn't come back: start it again.".into(),
+            detail,
+            short: None,
+        },
         Error::TextEncoder(ref msg) if msg.starts_with(LlmUnavailable::CODE) => {
             InvokeError::Categorized {
                 code: LlmUnavailable::CODE,
@@ -7315,7 +7326,7 @@ fn map_varena_reclaim_invoke_err(err: varena::Error) -> InvokeError {
             };
             let [asked, free] = [asked, free].map(|bytes| bytes.map(|bytes| bytes as u64));
             let short = Shortage { asked, free, ..Shortage::of(Memory::Gpu, ShortAt::Admission) };
-            InvokeError::OutOfMemory(OutOfMemory { short, detail: message })
+            out_of_memory(OutOfMemory { short, detail: message })
         }
         _ => map_strassen_invoke_err(Error::Kernel(message)),
     }
@@ -7325,13 +7336,16 @@ fn short_at_admission(asked: u64, free: u64) -> Shortage {
     Shortage { asked: Some(asked), free: Some(free), ..Shortage::of(Memory::Gpu, ShortAt::Admission) }
 }
 
-/// How a run ends that lacked memory: in the person's words, with `detail` for who looks closer.
-fn out_of_memory_outcome(terminal: &str, short: &Shortage, detail: String) -> Outcome {
+fn out_of_memory(OutOfMemory { short, detail }: OutOfMemory) -> InvokeError {
+    InvokeError::InWords { code: short.code(), message: short.in_words(), detail, short: Some(short) }
+}
+
+fn runtime_outcome(terminal: &str, code: &str, message: String, detail: String) -> Outcome {
     Outcome {
         terminal: terminal.into(),
         origin: "runtime".into(),
-        code: short.code().into(),
-        message: short.in_words(),
+        code: code.into(),
+        message,
         traceback: detail,
         paused_checkpoint: None,
     }
@@ -7421,17 +7435,17 @@ fn invoke_error_to_frame(
                 ..Frame::default()
             })
         }
-        InvokeError::OutOfMemory(OutOfMemory { short, detail }) => Ok(Frame {
+        InvokeError::InWords { code, message, detail, short } => Ok(Frame {
             reply: "invoke".into(),
             ok: true,
             request_id,
             quiescent: true,
-            outcome: Some(out_of_memory_outcome("failed", &short, format!("{variant_name} ({block_count} blocks): {detail}"))),
+            outcome: Some(runtime_outcome("failed", code, message, format!("{variant_name} ({block_count} blocks): {detail}"))),
             metrics: Some(Metrics {
                 handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
                 ..Default::default()
             }),
-            short: Some(short),
+            short,
             ..Frame::default()
         }),
         InvokeError::ExecutionFailed(msg) => {
@@ -13721,7 +13735,20 @@ mod tests {
         assert_eq!(ram.short, Some(short));
         let ram = ram.outcome.unwrap();
         assert_eq!((ram.terminal.as_str(), ram.code.as_str()), ("failed", "host_out_of_memory"));
-        assert!(ram.message.starts_with("The machine ran out of RAM (3.00 GiB asked for, 1.00 GiB is Cozy's limit)"), "{}", ram.message);
+        assert!(ram.message.starts_with("The run ran out of RAM (3.00 GiB asked for, 1.00 GiB is Cozy's limit on this machine)"), "{}", ram.message);
+
+        // A GPU that wasn't given back: what to do, and the reason beside it. One that broke on the way still ends its worker.
+        let handover = |why: &str| {
+            let err = map_strassen_invoke_err(Error::GpuHandover(why.into()));
+            invoke_error_to_frame(err, "req-call".into(), "fibo-2-dev", 46, 0, t0).unwrap()
+        };
+        let lost = handover("gpu_reacquire IPC demux closed");
+        assert!(lost.quiescent && lost.short.is_none());
+        let lost = lost.outcome.unwrap();
+        assert_eq!(lost.code, "gpu_handover_failed");
+        assert!(lost.message.ends_with("start it again.") && lost.traceback.ends_with("IPC demux closed"), "{lost:?}");
+        let broken = handover("CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)");
+        assert!(!broken.quiescent && broken.outcome.unwrap().code == CUDA_CONTEXT_POISONED_CODE);
 
         let te_frame = invoke_error_to_frame(
             map_strassen_invoke_err(Error::TextEncoder("failed to prepare text encoder metadata/tokenizer".into())),
