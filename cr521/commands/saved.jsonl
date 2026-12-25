@@ -1,0 +1,10 @@
+{"from": "pictures", "args": ["run", "flux.3-klein/image", "--no-enhance", "prompt=A red lighthouse on black rock at dusk, waves below, every stone sharp.", "megapixels=4", "aspect_ratio=3:2", "seed=100", "--on", "local", "--json"]}
+{"from": "pictures", "args": ["run", "flux.3-klein/image", "--no-enhance", "prompt:={\"text\": \"The same lighthouse in thick fog, at night, its light on.\", \"references\": [{\"key\": \"a\", \"type\": \"image\", \"role\": \"edit\"}]}", "--file", "prompt.references.0.file=PICTURE", "megapixels=4", "aspect_ratio=3:2", "seed=200", "--on", "local", "--json"]}
+{"from": "pictures", "args": ["run", "ls", "--limit", "0", "--json"]}
+{"from": "videos", "args": ["run", "minimax-h3/generate", "--lane", "int8", "--no-enhance", "duration_s=5", "quality=draft", "prompt=A snowy owl gliding silently over a moonlit pine forest in winter, soft wind.", "aspect_ratio=16:9", "seed=1", "--on", "local", "--json"]}
+{"from": "enlarge", "args": ["run", "seedvr2/upscale", "--file", "video=VIDEO", "resolution=1080p", "seed=1", "--on", "local", "--json"]}
+{"from": "ahead", "args": ["machine", "evict", "local"]}
+{"from": "ahead", "args": ["machine", "evict", "local", "--resume"]}
+{"from": "ahead", "args": ["run", "flux.3-klein/image", "--no-enhance", "prompt=A red lighthouse on black rock at dusk, waves below.", "megapixels=1", "seed=0", "--on", "local", "--json"]}
+{"from": "ahead", "args": ["run", "qwen-image-2/image", "--lane", "int8", "--no-enhance", "prompt=A red lighthouse on black rock at dusk, waves below.", "megapixels=1", "seed=0", "--on", "local", "--json"]}
+{"from": "ahead", "args": ["machine", "show", "local", "--json"]}

@@ -1,6 +1,6 @@
 """commands.py <cozy> <commands.jsonl>...: does the real build take each command's input? On a machine without a card, so a run is stopped once it fetches weights: its target, fields, models and lanes are settled by then.
 A model checks a value's limits only when it runs, so they are held against what this build says of itself (`--describe`).
-A line: {"from": …, "args": ["run", …], "input": {…}, "bad": true}; `bad` ones have to be refused, or this check says nothing. INPUT, OUT, PICTURE and PROJECT (a new folder) in args stand for paths, RUN for the last run. What isn't an endpoint's run has to end without an error. `limits` as first argument: only the limits, nothing is run."""
+A line: {"from": …, "args": ["run", …], "input": {…}, "bad": true}; `bad` ones have to be refused, or this check says nothing. INPUT, OUT, PICTURE, VIDEO (17 frames with sound) and PROJECT (a new folder) in args stand for paths, RUN for the last run. What isn't an endpoint's run has to end without an error. `limits` as first argument: only the limits, nothing is run."""
 import json, os, pathlib, re, select, shutil, signal, struct, subprocess, sys, tempfile, time, zlib
 ONLY = sys.argv[1] == "limits"; ARGS = sys.argv[1 + ONLY:]
 COZY, W, MOST = ARGS[0], pathlib.Path(tempfile.mkdtemp()), 60
@@ -69,7 +69,7 @@ wrong = []; count = 0; last = "RUN"
 if not ONLY: print(cozy("--version")[1].strip()); print(cozy("new", "p", "--unencrypted", "--no-open", most=120)); P = W / "p"
 for f in ARGS[1:]:
     for n, line in enumerate(l for l in open(f) if l.strip()):
-        c = json.loads(line); count += 1; (W / "in.json").write_text(json.dumps(c.get("input") or {})); a = [str(W / "in.json") if x == "INPUT" else str(W / f"out{count}") if x == "OUT" else str(W / f"p{count}") if x == "PROJECT" else last if x == "RUN" else x.replace("PICTURE", str(W / "picture.png")) for x in c["args"]]
+        c = json.loads(line); count += 1; (W / "in.json").write_text(json.dumps(c.get("input") or {})); a = [str(W / "in.json") if x == "INPUT" else str(W / f"out{count}") if x == "OUT" else str(W / f"p{count}") if x == "PROJECT" else last if x == "RUN" else x.replace("PICTURE", str(W / "picture.png")).replace("VIDEO", str(pathlib.Path(__file__).resolve().with_name("clip.mp4"))) for x in c["args"]]
         if a[0] != "run" or a[1] in ("show", "watch", "wait", "ls"):
             if ONLY: continue
             how, out, took = until(a, P, re.compile(r"(?!)")); ok = how in ("exit 0", "still running"); ok or wrong.append(f"{pathlib.Path(f).stem} {n} ({c['from']})")
