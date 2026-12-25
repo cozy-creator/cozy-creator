@@ -1351,7 +1351,6 @@ pub enum OpTag {
     L2NormalizeRows,
     BmmNT,
     ScaleSoftmaxRows,
-    AimGateFuse,
     QuickGelu,
     Expand,
     ScaleBy,
@@ -1423,7 +1422,6 @@ impl OpTag {
         Self::L2NormalizeRows,
         Self::BmmNT,
         Self::ScaleSoftmaxRows,
-        Self::AimGateFuse,
         Self::QuickGelu,
         Self::Expand,
         Self::ScaleBy,
@@ -1495,7 +1493,6 @@ impl OpTag {
             Self::L2NormalizeRows => "l2_normalize_rows",
             Self::BmmNT => "bmm_nt",
             Self::ScaleSoftmaxRows => "scale_softmax_rows",
-            Self::AimGateFuse => "aim_gate_fuse",
             Self::QuickGelu => "quick_gelu",
             Self::Expand => "expand",
             Self::ScaleBy => "scale_by",
@@ -1807,10 +1804,6 @@ pub enum OpKind {
     ScaleSoftmaxRows {
         scales: Option<WeightRef>,
     },
-    /// Fused DAT2 AIM dual-gate merge (`attened_blc`, `conv_nchw`, `c_map`, `s_map`).
-    AimGateFuse {
-        swapped: bool,
-    },
     /// Fused OpenAI CLIP QuickGELU (`x * sigmoid(1.702 * x)` without intermediate BF16 sigmoid store).
     QuickGelu,
     /// Explicit broadcast expansion (`A16`, replaces implicit cyclic broadcasts).
@@ -2049,7 +2042,6 @@ impl OpKind {
             Self::L2NormalizeRows { .. } => OpTag::L2NormalizeRows,
             Self::BmmNT => OpTag::BmmNT,
             Self::ScaleSoftmaxRows { .. } => OpTag::ScaleSoftmaxRows,
-            Self::AimGateFuse { .. } => OpTag::AimGateFuse,
             Self::QuickGelu => OpTag::QuickGelu,
             Self::Expand { .. } => OpTag::Expand,
             Self::ScaleBy => OpTag::ScaleBy,
@@ -2141,7 +2133,6 @@ impl OpKind {
             | Self::MulSpatialGate
             | Self::L2NormalizeRows { .. }
             | Self::BmmNT
-            | Self::AimGateFuse { .. }
             | Self::QuickGelu
             | Self::Expand { .. }
             | Self::ScaleBy
@@ -2306,7 +2297,6 @@ impl OpKind {
             | Self::MulSpatialGate
             | Self::L2NormalizeRows { .. }
             | Self::BmmNT
-            | Self::AimGateFuse { .. }
             | Self::QuickGelu
             | Self::Expand { .. }
             | Self::ScaleBy
@@ -2387,7 +2377,6 @@ impl OpKind {
             | Self::MulSpatialGate
             | Self::BmmNT
             | Self::ScaleSoftmaxRows { .. }
-            | Self::AimGateFuse { .. }
             | Self::Embedding { .. }
             | Self::GatherRows { .. }
             | Self::Argmax
@@ -3117,7 +3106,6 @@ impl CanonicalHasher {
             }
             OpKind::L2NormalizeRows { eps } => self.write_u32(eps.to_bits()),
             OpKind::ScaleSoftmaxRows { scales } => self.write_opt_weight(scales.as_ref()),
-            OpKind::AimGateFuse { swapped } => self.write_u8(u8::from(*swapped)),
             OpKind::QuickGelu | OpKind::ScaleBy => {}
             OpKind::Expand { target_shape } => {
                 self.write_usize(target_shape.len());

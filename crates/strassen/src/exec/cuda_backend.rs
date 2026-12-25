@@ -18070,25 +18070,6 @@ impl LiveExecBackend {
                 )
                 .map_err(|e| map_strassen_err(&node.name, 0, e))
             }
-            OpKind::AimGateFuse { swapped } => {
-                let att_desc = input_descs[0];
-                let [batch, hw, channels] =
-                    [att_desc.shape[0], att_desc.shape[1], att_desc.shape[2]];
-                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
-                    context: node.name.clone(),
-                    detail: "CUDA AimGateFuse requires conv_vae sidecar ops".to_owned(),
-                })?;
-                let att_ptr = ptr_of(&input_slices[0].1)?;
-                let conv_ptr = ptr_of(&input_slices[1].1)?;
-                let cmap_ptr = ptr_of(&input_slices[2].1)?;
-                let smap_ptr = ptr_of(&input_slices[3].1)?;
-                let out_ptr = ptr_of(&output_slices[0].1)?;
-                cv.aim_gate_fuse_f32(
-                    att_ptr, conv_ptr, cmap_ptr, smap_ptr, out_ptr, batch, channels, hw, *swapped,
-                    stream,
-                )
-                .map_err(|e| map_strassen_err(&node.name, 0, e))
-            }
             OpKind::Conv1d {
                 in_channels,
                 out_channels,
@@ -26823,66 +26804,6 @@ impl LiveExecBackend {
                             out_desc.dtype,
                             (v * inv) as f32,
                         )?;
-                    }
-                }
-                Ok(())
-            }
-            OpKind::AimGateFuse { swapped } => {
-                let att_desc = input_descs[0];
-                let conv_desc = input_descs[1];
-                let cmap_desc = input_descs[2];
-                let smap_desc = input_descs[3];
-                let out_desc = output_descs[0];
-                let [batch, hw, channels] =
-                    [att_desc.shape[0], att_desc.shape[1], att_desc.shape[2]];
-                let att_off = input_slices[0].1.offset as usize;
-                let conv_off = input_slices[1].1.offset as usize;
-                let cmap_off = input_slices[2].1.offset as usize;
-                let smap_off = input_slices[3].1.offset as usize;
-                let out_off = output_slices[0].1.offset as usize;
-                for bi in 0..batch {
-                    for pos in 0..hw {
-                        let sm = read_elem_f32(
-                            &self.cpu_arena,
-                            smap_off,
-                            bi * hw + pos,
-                            smap_desc.dtype,
-                        )?;
-                        let s_gate = exec_sigmoid_f64(f64::from(sm)) as f32;
-                        let row_off = (bi * hw + pos) * channels;
-                        for ci in 0..channels {
-                            let cm = read_elem_f32(
-                                &self.cpu_arena,
-                                cmap_off,
-                                bi * channels + ci,
-                                cmap_desc.dtype,
-                            )?;
-                            let c_gate = exec_sigmoid_f64(f64::from(cm)) as f32;
-                            let a_val = read_elem_f32(
-                                &self.cpu_arena,
-                                att_off,
-                                row_off + ci,
-                                att_desc.dtype,
-                            )?;
-                            let c_val = read_elem_f32(
-                                &self.cpu_arena,
-                                conv_off,
-                                (bi * channels + ci) * hw + pos,
-                                conv_desc.dtype,
-                            )?;
-                            let out_v = if !*swapped {
-                                a_val * c_gate + c_val * s_gate
-                            } else {
-                                a_val * s_gate + c_val * c_gate
-                            };
-                            write_elem_f32(
-                                &mut self.cpu_arena,
-                                out_off,
-                                row_off + ci,
-                                out_desc.dtype,
-                                out_v,
-                            )?;
-                        }
                     }
                 }
                 Ok(())
