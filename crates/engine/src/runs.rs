@@ -4467,10 +4467,10 @@ mod model_need_tests {
         let hub = writer.store().clone();
         let mut model = Model::new("acme/chat");
         let (other, runs_here) = ("cozy.qwen4_hf.mm/1", "cozy.qwen4.lm/1");
-        let releases: [(&str, &[(&str, &str, bool)]); 6] = [
+        let releases: [(&str, &[(&str, &str, bool)]); 7] = [
             ("1.0", &[("model", other, true)]), ("2.0", &[("model", runs_here, true)]), ("3.0", &[("model", "cozy.unrecognized/1", true)]),
             ("4.0", &[("model", "cozy.metadata/1", false), ("text_encoder", runs_here, true)]), ("5.0", &[("model", other, true), ("text_encoder", runs_here, true)]),
-            ("6.0", &[("model", other, true), ("mmproj", "cozy.qwen3_vl.vision/1", true)]),
+            ("6.0", &[("model", other, true), ("mmproj", "cozy.qwen3_vl.vision/1", true)]), ("7.0", &[("model", other, true), ("text_encoder", runs_here, true)]),
         ];
         let [(header, weights), ..] = releases.map(|(release, parts)| {
             let weights = hub.put_bytes(release.repeat(4096).get(..4096).unwrap().as_bytes()).unwrap();
@@ -4508,7 +4508,7 @@ mod model_need_tests {
         ask("4.0", &[]).unwrap();
         ask("5.0", &[]).unwrap();
         assert!(ask("6.0", &[]).unwrap_err().message.contains("can't run: none of its parts is of a kind that this version of Cozy can run here."));
-        assert_eq!(ask("5.0", &["model"]).unwrap_err().code, "model_arch_unsupported");
+        assert_eq!(ask("7.0", &["model"]).unwrap_err().code, "model_arch_unsupported");
         assert_eq!(ask_of(&names_a_part, "5.0", &[]).unwrap_err().code, "model_arch_unsupported");
         ask_of(&names_a_part, "2.0", &[]).unwrap();
     }
