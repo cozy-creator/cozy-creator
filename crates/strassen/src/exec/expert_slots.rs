@@ -913,7 +913,7 @@ pub(crate) mod tests {
         let most = card.held - with_head().with_fewest(with_head().taken() + with_head().bytes(None), 32 * GIB);
         assert!((17 * GIB..19 * GIB).contains(&most), "{most}");
         let limits = ExpertLimits { held: card.held - BESIDE_BYTES, ..card };
-        for (state, stay) in [(most, true), (most + SPARE_BYTES + 1, false)] {
+        for (state, stay) in [(most, true), (most + SPARE_BYTES, true), (most + SPARE_BYTES + 1, false)] {
             let mut fit = with_head();
             fit.choose(limits, state, ram_for(40));
             assert_eq!(fit.resident, stay, "with {state} for the chat; otherwise its layers are streamed");
