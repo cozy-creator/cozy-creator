@@ -2560,8 +2560,12 @@ pub(crate) mod tests {
             };
             let run = super::request_vlm(&api, "cat", ask, api::machine::RequestPriority::Interactive, true).await.unwrap().run.id;
             let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await.id;
-            let moved = api.calcifer.machine_ended("rental", "its host is gone").unwrap();
-            assert!(moved.contains(&run) && moved.contains(&rewrite), "{moved:?}");
+            api.calcifer.machine_ended("rental", "its host is gone").unwrap();
+            // Their drivers see the rental's end too, so either puts them back.
+            for left in [&run, &rewrite] {
+                let left = run_that(&api, &id, "left the rental", |row| row.id == *left && row.machine.is_none()).await;
+                assert_eq!(left.state, crate::store::State::Queued);
+            }
 
             up(&api, dir.path(), "second");
             let store = api.calcifer.project_store(&id).unwrap();
