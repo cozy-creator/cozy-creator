@@ -36,7 +36,7 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
                 let fact = part.split(['.', '\\n']).next().unwrap_or_default().trim();
                 if !kept.contains(&fact) { kept.push(fact); }
             }
-            for part in all.split("[End of your summary.]").flat_map(|part| part.split(['.', '?', '\\n'])) {
+            for part in all.split("[End of your summary").flat_map(|part| part.split(['.', '?', '\\n'])) {
                 let part = part.trim().trim_start_matches("- Remember: ");
                 if part.split_whitespace().count() < 40 && MARKS.iter().any(|mark| part.contains(mark)) && !kept.contains(&part) { kept.push(part); }
             }
