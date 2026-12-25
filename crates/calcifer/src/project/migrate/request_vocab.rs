@@ -53,15 +53,9 @@ static RENAMED: [(u64, &str, &[&str]); 6] = [
 ];
 
 /// Where the old word was the declared field itself, so its value ran. Elsewhere it was an alias the binder never read.
-static RAN: [(&str, &str, &str); 8] = [
-    ("_/kandinsky-6", "generate", "guidance_scale"),
-    ("_/anima", "generate", "strength"),
-    ("_/anima", "image", "strength"),
+static RAN: [(&str, &str, &str); 2] = [
     ("_/minimax-h3", "regenerate_shot", "strength"),
     ("_/minimax-h3", "upscale", "strength"),
-    ("_/moss-image", "image_to_image", "strength"),
-    ("_/sdxl", "generate", "strength"),
-    ("_/sdxl", "image", "strength"),
 ];
 
 struct Word {

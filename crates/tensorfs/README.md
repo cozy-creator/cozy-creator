@@ -334,7 +334,7 @@ operations are optional compatibility tools.
 ## Convert, write and share
 
 `convert_to_cozytensors` (in `crates/tensorfs-tools`) accepts files, directories, `hf://`, `civitai://` and HTTPS sources. It pins upstream revisions and records
-source metadata. Recognized source layouts use converter tables. A table whose layout headers cannot tell from
+source metadata: a local file by its name, or its path inside the imported folder, never where it was. Recognized source layouts use converter tables. A table whose layout headers cannot tell from
 another's (H3's fused Q/K/V LoRA rows) is chosen only for a file that declares a producer the table lists, by the
 keys and `__metadata__` that producer's code writes; `Convert.converter` names it for any other. A layout no table
 recognizes keeps its keys unconverted, for code that reads them raw, and the import warns (`converter: Some("as-is".into())`

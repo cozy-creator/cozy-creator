@@ -15,7 +15,6 @@ use cozy_model_catalog::models::minimax_h3::{
     RetakeInput, SPEC as MINIMAX_H3_SPEC, UpscaleInput,
 };
 use cozy_model_catalog::models::orbit::{OrbitInput, SPEC as ORBIT_SPEC};
-use cozy_plugin_spec::ModelSpec;
 use strassen::adapter::{InferenceProfile, ModelWorkload};
 use strassen::prelude::*;
 use strassen_model::entrypoint_pkg::{
@@ -24,12 +23,11 @@ use strassen_model::entrypoint_pkg::{
 };
 use strassen_model::{
     BoundaryWirePolicy, ModelError, Result as ModelResult, TextEncodeRequest, TypedPrepareCtx,
-    WeightSlots,
+    WeightSlots, resolve_prepared_or,
 };
 
 use crate::audio_vae::H3_AUDIO_VAE_SLOT;
 use crate::checkpoints::{minimax_h3_active_variant_name, resolve_effective_trunk};
-use crate::plates::H3AdapterKind;
 use crate::plugin_video_exec::{
     H3_VIDEO_META_RESOURCE_KEY, H3VideoSessionMeta, LATENT_UPSCALER_SLOT, TE_SLOT,
     VAE_DECODER_SLOT, VAE_ENCODER_SLOT, emit_minimax_h3_video_on_request,
@@ -46,20 +44,11 @@ use crate::plugin_video_req::{
 };
 use crate::{H3_AUDIO_SAMPLING_RATE, MinimaxH3Variant};
 
-pub use cozy_model_catalog::models::minimax_h3::{
-    GenerateInput as MinimaxH3Inputs, GenerateInputFields as MinimaxH3InputsFields,
-};
-
 pub const TAP_TEXT_HIDDEN: &str = "text.hidden";
-pub const TAP_V_STEP0: &str = "v.step0";
-pub const TAP_V_STEP4_SPARSE: &str = "v.step4_sparse";
 pub const TAP_LATENT_FINAL: &str = "latent.final";
 pub const TAP_AUDIO_LATENT_FINAL: &str = "audio.latent.final";
 pub const TAP_VIDEO_FRAMES: &str = "video.frames";
 pub const TAP_AUDIO_WAV: &str = "audio.wav";
-
-pub const MINIMAX_H3_PLUGIN_SPEC: ModelSpec = MINIMAX_H3_SPEC;
-pub const H3_PLUGIN_AUDIO_SAMPLE_RATE: u32 = H3_AUDIO_SAMPLING_RATE;
 
 // ============================================================================
 // Pure Typed `#[entrypoint]` Functions (All 7 `_/minimax-h3` + `_/orbit`)
@@ -70,13 +59,7 @@ fn resolve_h3_prepared(
     entrypoint: &str,
     fallback: impl FnOnce() -> ModelResult<MinimaxH3PreparedRequest>,
 ) -> AuthorResult<Arc<MinimaxH3PreparedRequest>> {
-    if let Some(prepared) = req.prepared::<MinimaxH3PreparedRequest>() {
-        return Ok(prepared);
-    }
-    fallback().map(Arc::new).map_err(|e| AuthorError::InvalidOp {
-        op: format!("minimax_h3::{entrypoint}"),
-        detail: e.to_string(),
-    })
+    resolve_prepared_or(req, &format!("minimax_h3::{entrypoint}"), fallback)
 }
 
 async fn dispatch_h3_prepared_request(
@@ -107,7 +90,7 @@ async fn dispatch_h3_prepared_request(
     }
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn generate(req: &mut Request<'_>, input: GenerateInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "generate", || {
         prepare_generate_request(&input, (None, None))
@@ -115,14 +98,14 @@ async fn generate(req: &mut Request<'_>, input: GenerateInput) -> AuthorResult<V
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn edit(req: &mut Request<'_>, input: EditInput) -> AuthorResult<Video> {
     let prepared =
         resolve_h3_prepared(req, "edit", || prepare_edit_request(&input, (None, None)))?;
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn retake(req: &mut Request<'_>, input: RetakeInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "retake", || {
         prepare_retake_request(&input, (None, None))
@@ -130,13 +113,13 @@ async fn retake(req: &mut Request<'_>, input: RetakeInput) -> AuthorResult<Video
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "upscale", || prepare_upscale_request(&input))?;
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn fl2va_segment(req: &mut Request<'_>, input: Fl2vaSegmentInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "fl2va_segment", || {
         prepare_fl2va_segment_request(&input, (None, None))
@@ -144,7 +127,7 @@ async fn fl2va_segment(req: &mut Request<'_>, input: Fl2vaSegmentInput) -> Autho
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn ref2va_segment(req: &mut Request<'_>, input: Ref2vaSegmentInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "ref2va_segment", || {
         prepare_ref2va_segment_request(&input, (None, None))
@@ -152,7 +135,7 @@ async fn ref2va_segment(req: &mut Request<'_>, input: Ref2vaSegmentInput) -> Aut
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn regenerate_shot(
     req: &mut Request<'_>,
     input: RegenerateShotInput,
@@ -163,7 +146,7 @@ async fn regenerate_shot(
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/orbit")]
+#[entrypoint(package = "_/orbit", ranks = [1, 2, 4, 7, 8])]
 async fn orbit(req: &mut Request<'_>, input: OrbitInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "orbit", || {
         prepare_orbit_request(&input, (None, None))
@@ -255,80 +238,6 @@ fn finalize_h3_hints(
     Ok(hints)
 }
 
-fn prepare_generate_hints(
-    input: &GenerateInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(
-        prepare_generate_request(input, (ctx.overrides.width, ctx.overrides.height))?,
-        ctx,
-    )
-}
-
-fn prepare_edit_hints(
-    input: &EditInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(
-        prepare_edit_request(input, (ctx.overrides.width, ctx.overrides.height))?,
-        ctx,
-    )
-}
-
-fn prepare_retake_hints(
-    input: &RetakeInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(
-        prepare_retake_request(input, (ctx.overrides.width, ctx.overrides.height))?,
-        ctx,
-    )
-}
-
-fn prepare_upscale_hints(
-    input: &UpscaleInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(prepare_upscale_request(input)?, ctx)
-}
-
-fn prepare_fl2va_segment_hints(
-    input: &Fl2vaSegmentInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(
-        prepare_fl2va_segment_request(input, (ctx.overrides.width, ctx.overrides.height))?,
-        ctx,
-    )
-}
-
-fn prepare_ref2va_segment_hints(
-    input: &Ref2vaSegmentInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(
-        prepare_ref2va_segment_request(input, (ctx.overrides.width, ctx.overrides.height))?,
-        ctx,
-    )
-}
-
-fn prepare_regenerate_shot_hints(
-    input: &RegenerateShotInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(prepare_regenerate_shot_request(input)?, ctx)
-}
-
-fn prepare_orbit_hints(
-    input: &OrbitInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(
-        prepare_orbit_request(input, (ctx.overrides.width, ctx.overrides.height))?,
-        ctx,
-    )
-}
-
 fn prepared_from_hints(hints: &EntrypointPrepareHints) -> ModelResult<Arc<MinimaxH3PreparedRequest>> {
     hints
         .prepared_state::<MinimaxH3PreparedRequest>()
@@ -346,25 +255,14 @@ fn validate_h3_before_load(
         MinimaxH3PreparedRequest::Standard(h3_req) => {
             let checkpoints =
                 select_minimax_h3_checkpoints_from_weights(weights, h3_req.target_trunk());
-            ensure_h3_turbo_overlay_present(
-                h3_req,
-                checkpoints.pdd8_overlay_bytes.is_some(),
-                checkpoints.pdd8_checkpoint.is_some(),
-            )?;
-            let has_explicit_plate = h3_req
-                .plate
-                .is_some_and(|m| h3_req.loras.iter().any(|l| l.kind == H3AdapterKind::Plate(m)));
-            let _ = resolve_h3_plate_lora_from_weights(weights, h3_req.plate, has_explicit_plate)?;
+            ensure_h3_turbo_overlay_present(h3_req.turbo, checkpoints.pdd8_checkpoint.is_some())?;
+            let _ = resolve_h3_plate_lora_from_weights(weights, h3_req.plate)?;
             Ok(())
         }
         MinimaxH3PreparedRequest::Orbit(orbit_req) => {
             let checkpoints =
                 select_minimax_h3_checkpoints_from_weights(weights, MinimaxH3Variant::Ref2va);
-            if orbit_req.turbo && checkpoints.pdd8_checkpoint.is_none() {
-                return Err(ModelError::InvalidInput(
-                    "minimax-h3 turbo mode requires a bound turbo_lora / PDD-8 overlay".into(),
-                ));
-            }
+            ensure_h3_turbo_overlay_present(orbit_req.turbo, checkpoints.pdd8_checkpoint.is_some())?;
             let _ = resolve_orbit_orb360_lora_from_weights(weights)?;
             Ok(())
         }
@@ -472,7 +370,6 @@ fn h3_video_mount_plan(
         primary_quant_slot: Some(("transformer".into(), Some(trunk_name))),
         text_encode_template: Some(
             TextEncodeRequest::new("", 0)
-                .with_qwen3vl_mode("preformatted")
                 .with_layer_indices(vec![49])
                 .with_max_layer(50)
                 .with_hf_hidden_state_index(false)
@@ -485,18 +382,37 @@ fn h3_video_mount_plan(
 /// Declarative pure typed `#[entrypoint]` package for **MiniMax-H3** (`_/minimax-h3`) and
 /// companion **Orbit** (`_/orbit`) with ZERO raw request JSON parsing.
 pub fn video_package() -> TypedEntrypointPackage {
+    fn dims(ctx: &TypedPrepareCtx<'_>) -> (Option<u32>, Option<u32>) {
+        (ctx.overrides.width, ctx.overrides.height)
+    }
     TypedEntrypointPackage::new(&MINIMAX_H3_SPEC)
         .with_companion_specs(&[&ORBIT_SPEC])
         .with_companion_slots(H3_COMPANION_SLOTS)
-        .with_entrypoint(&GENERATE_REGISTRATION, prepare_generate_hints)
-        .with_entrypoint(&EDIT_REGISTRATION, prepare_edit_hints)
-        .with_entrypoint(&RETAKE_REGISTRATION, prepare_retake_hints)
-        .with_entrypoint(&UPSCALE_REGISTRATION, prepare_upscale_hints)
-        .with_entrypoint(&FL2VA_SEGMENT_REGISTRATION, prepare_fl2va_segment_hints)
-        .with_entrypoint(&REF2VA_SEGMENT_REGISTRATION, prepare_ref2va_segment_hints)
-        .with_entrypoint(&REGENERATE_SHOT_REGISTRATION, prepare_regenerate_shot_hints)
-        .with_entrypoint(&ORBIT_REGISTRATION, prepare_orbit_hints)
-        .with_workload(ModelWorkload::H3Turbo)
+        .with_entrypoint(&GENERATE_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_generate_request(i, dims(ctx))?, ctx)
+        })
+        .with_entrypoint(&EDIT_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_edit_request(i, dims(ctx))?, ctx)
+        })
+        .with_entrypoint(&RETAKE_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_retake_request(i, dims(ctx))?, ctx)
+        })
+        .with_entrypoint(&UPSCALE_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_upscale_request(i)?, ctx)
+        })
+        .with_entrypoint(&FL2VA_SEGMENT_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_fl2va_segment_request(i, dims(ctx))?, ctx)
+        })
+        .with_entrypoint(&REF2VA_SEGMENT_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_ref2va_segment_request(i, dims(ctx))?, ctx)
+        })
+        .with_entrypoint(&REGENERATE_SHOT_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_regenerate_shot_request(i)?, ctx)
+        })
+        .with_entrypoint(&ORBIT_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_orbit_request(i, dims(ctx))?, ctx)
+        })
+        .with_workload(ModelWorkload::VideoDit)
         .with_wire_policy(BoundaryWirePolicy {
             allow_dimensions: true,
             allow_turbo_steps_override: false,
@@ -858,5 +774,70 @@ mod tests {
             Err(ModelError::Schema(SchemaError::UnresolvedStagedMedia { ref field, ref id, .. }))
                 if field == "image" && id == "/etc/passwd"
         ));
+    }
+
+    #[test]
+    fn h3_image_and_ph3_mount_plans_route_te_through_host_adapter_without_spurious_vae_role() {
+        let weights = WeightSlots::new();
+        let hints = EntrypointPrepareHints::typed("generate");
+
+        let img_plan = crate::image_package()
+            .build_mount_plan(&weights, &hints)
+            .unwrap()
+            .expect("minimax-h3-image mount plan");
+        assert!(
+            img_plan
+                .slots
+                .iter()
+                .all(|s| !matches!(s.kind, SlotMountKind::NativeTextEncoder { .. })),
+            "minimax-h3-image must route 32B Qwen3-VL through host NativeTeAdapter, not SlotMountKind::NativeTextEncoder"
+        );
+        let img_tpl = img_plan
+            .text_encode_template
+            .as_ref()
+            .expect("minimax-h3-image must set text_encode_template");
+        assert_eq!(img_tpl.layer_indices, vec![49]);
+        assert_eq!(img_tpl.max_layer, Some(50));
+        assert!(img_tpl.concat_layers);
+        assert!(!img_tpl.add_special_tokens && img_tpl.parse_special);
+        assert!(
+            !img_plan.declared_roles.iter().any(|r| r == "vae")
+                && img_plan.slots.iter().all(|s| s.slot_name != "vae"),
+            "minimax-h3-image mount plan must not declare spurious `vae` role: {:?}",
+            img_plan.declared_roles
+        );
+        assert!(img_plan.declared_roles.iter().any(|r| r == "text_encoder"));
+        assert!(img_plan.declared_roles.iter().any(|r| r == VAE_DECODER_SLOT));
+        assert!(img_plan.declared_roles.iter().any(|r| r == VAE_ENCODER_SLOT));
+
+        let ph3_plan = crate::p_h3_image_package()
+            .build_mount_plan(&weights, &hints)
+            .unwrap()
+            .expect("p-h3-image mount plan");
+        assert!(
+            ph3_plan
+                .slots
+                .iter()
+                .all(|s| !matches!(s.kind, SlotMountKind::NativeTextEncoder { .. })),
+            "p-h3-image must route Qwen3-VL through host NativeTeAdapter, not SlotMountKind::NativeTextEncoder"
+        );
+        let ph3_tpl = ph3_plan
+            .text_encode_template
+            .as_ref()
+            .expect("p-h3-image must set text_encode_template");
+        assert_eq!(ph3_tpl.layer_indices, vec![12, 18, 24, 30]);
+        assert!(ph3_tpl.include_final_norm);
+        assert!(ph3_tpl.concat_layers);
+        assert!(!ph3_tpl.add_special_tokens && ph3_tpl.parse_special);
+        assert!(
+            !ph3_plan.declared_roles.iter().any(|r| r == "vae")
+                && ph3_plan.slots.iter().all(|s| s.slot_name != "vae"),
+            "p-h3-image mount plan must not declare spurious `vae` role: {:?}",
+            ph3_plan.declared_roles
+        );
+        assert!(ph3_plan.declared_roles.iter().any(|r| r == "text_encoder"));
+        assert!(ph3_plan.declared_roles.iter().any(|r| r == "text_connector"));
+        assert!(ph3_plan.declared_roles.iter().any(|r| r == VAE_DECODER_SLOT));
+        assert!(ph3_plan.declared_roles.iter().any(|r| r == VAE_ENCODER_SLOT));
     }
 }

@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strassen::adapter::{
     LokrFactor, LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole,
-    SafetensorsArchive, canonicalize_module_key, f16_bits_to_f32, parse_lora_key,
+    SafetensorsArchive, canonicalize_module_key, canonicalize_module_key_with_prefixes,
+    f16_bits_to_f32, parse_lora_key_with_prefixes,
 };
 use strassen::author::HostTensor;
 use strassen::diffusion::bf16_bits_to_f32;
@@ -118,6 +119,7 @@ fn floats(dtype: &str, raw: &[u8]) -> Result<Vec<f32>> {
 pub struct PeftParseOptions<'a> {
     pub component: Option<&'a str>,
     pub exclude_targets: &'a [&'a str],
+    pub strip_prefixes: &'a [&'a str],
     pub qualify_text_encoders: bool,
     pub checkpoint_wide_alpha_only: bool,
     pub label: &'a str,
@@ -128,6 +130,7 @@ impl Default for PeftParseOptions<'_> {
         Self {
             component: None,
             exclude_targets: &[],
+            strip_prefixes: &[],
             qualify_text_encoders: false,
             checkpoint_wide_alpha_only: false,
             label: "LoRA",
@@ -156,7 +159,6 @@ const ADAPTER_CONFIG_ASSETS: &[&str] = &[
 fn merge_lora_format(cur: LoraFormat, next: LoraFormat) -> LoraFormat {
     match (cur, next) {
         (LoraFormat::Dora, _) | (_, LoraFormat::Dora) => LoraFormat::Dora,
-        (LoraFormat::MiniMaxPlate, _) | (_, LoraFormat::MiniMaxPlate) => LoraFormat::MiniMaxPlate,
         (LoraFormat::StandardLora, other) => other,
         (other, _) => other,
     }
@@ -202,6 +204,7 @@ fn component_config_alpha(ck: &Checkpoint, comp: &tensorfs::format::Component) -
 
 fn collect_component_module_alphas(
     comp: &tensorfs::format::Component,
+    strip_prefixes: &[&str],
     normalize: &impl Fn(&str, &str) -> String,
     per_comp: &mut BTreeMap<String, f32>,
     fallback: &mut BTreeMap<String, f32>,
@@ -226,7 +229,10 @@ fn collect_component_module_alphas(
             && let Some(alpha) =
                 parse_json_alpha(raw, &format!("{}.config.modules.{mod_name}.alpha", comp.name))?
         {
-            let norm = normalize(&comp.name, &canonicalize_module_key(mod_name));
+            let norm = normalize(
+                &comp.name,
+                &canonicalize_module_key_with_prefixes(mod_name, strip_prefixes),
+            );
             per_comp.entry(norm.clone()).or_insert(alpha);
             if mod_name != &norm {
                 per_comp.entry(mod_name.clone()).or_insert(alpha);
@@ -262,7 +268,10 @@ pub fn parse_checkpoint_peft_lora(
         None => ck.components().iter().collect(),
     };
     let normalize_for_comp = |comp_name: &str, raw_target: &str| -> String {
-        let target = canonicalize_module_key(&normalize_target(raw_target));
+        let target = canonicalize_module_key_with_prefixes(
+            &normalize_target(raw_target),
+            opts.strip_prefixes,
+        );
         if opts.qualify_text_encoders && matches!(comp_name, "text_encoder" | "text_encoder_2") {
             let prefix = format!("{comp_name}.");
             if !target.starts_with(&prefix) {
@@ -274,7 +283,7 @@ pub fn parse_checkpoint_peft_lora(
 
     let has_any_lora = components.iter().any(|comp| {
         comp.tensors.iter().any(|t| {
-            parse_lora_key(&t.key).is_some_and(|p| {
+            parse_lora_key_with_prefixes(&t.key, opts.strip_prefixes).is_some_and(|p| {
                 !opts
                     .exclude_targets
                     .contains(&normalize_for_comp(&comp.name, &p.target_module).as_str())
@@ -296,6 +305,7 @@ pub fn parse_checkpoint_peft_lora(
         let mut per_comp = BTreeMap::new();
         collect_component_module_alphas(
             comp,
+            opts.strip_prefixes,
             &normalize_for_comp,
             &mut per_comp,
             &mut fallback_module_alphas,
@@ -310,7 +320,8 @@ pub fn parse_checkpoint_peft_lora(
         .zip(comp_module_alphas.iter())
     {
         for tensor in &comp.tensors {
-            let Some(parsed) = parse_lora_key(&tensor.key) else {
+            let Some(parsed) = parse_lora_key_with_prefixes(&tensor.key, opts.strip_prefixes)
+            else {
                 continue;
             };
             let target = normalize_for_comp(&comp.name, &parsed.target_module);
@@ -1203,16 +1214,6 @@ mod tests {
             &crate::load_checkpoint_tokenizer(&ck, &weights, "model", Some("required")).unwrap()
         ));
         assert!(crate::load_checkpoint_tokenizer(&ck, &weights, "model", Some("absent")).is_err());
-        let harness = crate::LocalRunHarness::new();
-        assert!(
-            crate::open_component_loader(
-                &harness.engine,
-                &ck,
-                "absent",
-                strassen::adapter::QuantPolicy::auto()
-            )
-            .is_err()
-        );
     }
 
     #[test]

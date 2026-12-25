@@ -15,7 +15,7 @@ use crate::{
 
 /// A project with a text box called Slogan and a picture called Performer (answered with its file's hash), and a machine still
 /// booting: a run is recorded and waits for it.
-async fn stage(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, String) {
+pub(super) async fn stage(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, String) {
     let api = build_test_api(root);
     let dir = root.join("project");
     std::fs::create_dir(&dir).unwrap();
@@ -35,38 +35,49 @@ async fn stage(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, String) {
         lock.files.insert(sha.clone(), File { sha256: sha.clone(), path, here: true, ..Default::default() });
         lock.asset_mut("Performer", "image").versions.push(Version { number: 1, files: Files::from([("image".into(), sha.clone())]), ..Default::default() });
     }).unwrap();
+    rental(&api, root);
+    (api, project, sha)
+}
+
+/// A machine still booting, called rental: a run on it is recorded and waits. One on this computer's machine would start that, and it
+/// takes the one store of whoever runs the tests from every other test.
+pub(super) fn rental(api: &Api, root: &std::path::Path) {
     api.calcifer.maintenance_store().put_machine(&MachineRow {
         name: "rental".into(), kind: MachineKind::Rental, trust: Trust::Own, hub: String::new(), rental_id: None, endpoint: None,
         key: root.join("pod.key"), state: MachineState::Booting, served: true, reason: None, tier: None,
     }).unwrap();
-    (api, project, sha)
+}
+
+/// The first run of `project` to be recorded: what it runs, and its payload.
+pub(super) async fn first_run(api: &Arc<Api>, project: &Project) -> (String, Value) {
+    loop {
+        let store = api.projects.store(api, &project.id).await.unwrap();
+        let (rows, ..) = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap();
+        if let Some(row) = rows.into_iter().next() {
+            return (row.target, serde_json::from_str(row.spec.payload.as_ref().unwrap().get()).unwrap());
+        }
+        if let Some(error) = project.jobs.board().ended.and_then(|ended| ended.error) {
+            panic!("the render ended without a run: {}", error.message);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The payload of the run `asked` records.
 async fn sent(api: &Arc<Api>, project: &Project, asked: impl Future<Output = String> + Send + 'static) -> Value {
     let mut asking = tokio::spawn(asked);
-    let recorded = async {
-        loop {
-            let store = api.projects.store(api, &project.id).await.unwrap();
-            let (rows, ..) = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap();
-            if let Some(row) = rows.into_iter().next() {
-                return row;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    let row = tokio::select! {
-        row = recorded => row,
+    let (target, payload) = tokio::select! {
+        ran = first_run(api, project) => ran,
         ended = &mut asking => panic!("no run was recorded: {}", ended.unwrap()),
         () = tokio::time::sleep(Duration::from_secs(60)) => panic!("no run was recorded"),
     };
     asking.abort();
-    assert!(row.target.contains("qwen4/ask"), "{}", row.target);
-    serde_json::from_str(row.spec.payload.as_ref().unwrap().get()).unwrap()
+    assert!(target.contains("qwen4/ask"), "{target}");
+    payload
 }
 
 /// Runs `test` on Calcifer's own stack size, which submitting a run needs in a debug build (`serve::runtime`, cl-1069).
-fn deep(test: impl Future<Output = ()> + Send + 'static) {
+pub(super) fn deep(test: impl Future<Output = ()> + Send + 'static) {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(32 << 20).enable_all().build().unwrap();
     runtime.block_on(async { tokio::spawn(test).await.unwrap() });
 }
@@ -96,6 +107,24 @@ fn a_compiled_prompt_keeps_its_labels_beside_boxes_of_the_same_name() {
         }).await;
         assert_eq!(payload["prompt"], json!(compiled));
         assert_eq!(payload["images"], json!([sha]));
+    });
+}
+
+/// A box's rewrite runs on the machine its request names, and nowhere else.
+#[test]
+fn a_rewrite_runs_on_the_machine_it_is_asked_for() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let made = json!({"name": "Shot", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street at night."}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let asked = super::vlm_routes::enhance_asset(
+            State(api.clone()), Path((project.id.clone(), "Shot".into())), Ok(Bytes::from(json!({"mode": "qwen4", "on": ["rental"]}).to_string())),
+        );
+        sent(&api, &project, async move { asked.await.map_or_else(|refusal| format!("{:?}", refusal.0), |said| said.0.to_string()) }).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let (rows, ..) = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap();
+        assert_eq!((rows[0].machine.as_deref(), rows[0].pinned), (Some("rental"), true));
     });
 }
 

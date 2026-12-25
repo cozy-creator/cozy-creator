@@ -2,17 +2,21 @@
 //! machine journal keeps an unscoped run's; a project's own are in `objects.sqlite3` in its machine area, opened only
 //! under its verified scope, so no digest of a project's inputs, sources or outputs is the machine's.
 use api::machine::LocalPrivateStorage;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use platform::durable::{sealed, Durable};
 use std::{
+    cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet},
     io,
+    path::Path,
+    sync::{Arc, Mutex},
 };
 use tensorfs::format::ObjectRef;
 
 use crate::journal::{ArtifactLeaseRow, HeldMemo};
 
 fn failed(error: rusqlite::Error) -> io::Error {
-    io::Error::other(format!("object bookkeeping: {error}"))
+    crate::journal::said_of("object bookkeeping", &crate::journal::db_error(error))
 }
 
 fn now_ms() -> i64 {
@@ -21,16 +25,28 @@ fn now_ms() -> i64 {
         .map_or(0, |since| since.as_millis() as i64)
 }
 
-/// The project's bookkeeping. A rollback journal, not WAL: an encrypted view may not map a shared-memory file.
-pub(crate) fn open(scope: &LocalPrivateStorage) -> io::Result<Connection> {
-    let connection = Connection::open(crate::private_io::root(scope)?.join("objects.sqlite3"))
-        .map_err(failed)?;
-    connection
-        .busy_timeout(std::time::Duration::from_secs(30))
-        .map_err(failed)?;
-    connection
-        .execute_batch(
-            "PRAGMA journal_mode=DELETE;
+/// A project's own database, `objects.sqlite3` in its machine area: the object bookkeeping and the payloads its runs' rows in the
+/// machine journal name (`private_journal`). Its verified scope keeps the one connection (`private_io::records`), which locks the
+/// file for itself: WAL then needs no shared memory, which an encrypted view may not map.
+pub(crate) struct Records {
+    /// None once its scope closed.
+    connection: Mutex<Option<Connection>>,
+    durable: Durable,
+}
+
+impl Records {
+    pub(crate) fn open(area: &Path) -> io::Result<Self> {
+        let path = area.join("objects.sqlite3");
+        let mut connection = sealed::open(&path, OpenFlags::default()).map_err(failed)?;
+        let durable = Durable::on_disk(path);
+        connection
+            .busy_timeout(std::time::Duration::from_secs(30))
+            .map_err(failed)?;
+        connection
+            .execute_batch(
+                "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS payloads(sequence INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,context TEXT NOT NULL,body BLOB NOT NULL);
+        CREATE INDEX IF NOT EXISTS payloads_context ON payloads(context);
         CREATE TABLE IF NOT EXISTS objects(actor TEXT NOT NULL,sha256 TEXT NOT NULL,length INTEGER NOT NULL,client_sealed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(actor,sha256));
         CREATE TABLE IF NOT EXISTS object_uses(sha256 TEXT PRIMARY KEY,length INTEGER NOT NULL,used_ms INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS run_objects(execution INTEGER NOT NULL,sha256 TEXT NOT NULL,length INTEGER NOT NULL,PRIMARY KEY(execution,sha256));
@@ -41,10 +57,91 @@ pub(crate) fn open(scope: &LocalPrivateStorage) -> io::Result<Connection> {
         CREATE TABLE IF NOT EXISTS artifact_leases(id TEXT PRIMARY KEY,actor TEXT NOT NULL,sha256 TEXT NOT NULL,length INTEGER NOT NULL,expires_at_ms INTEGER NOT NULL,created_at_ms INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS artifact_leases_sha256 ON artifact_leases(sha256);
         CREATE INDEX IF NOT EXISTS artifact_leases_expires ON artifact_leases(expires_at_ms);",
-        )
-        .map_err(failed)?;
-    ensure_objects_client_sealed_column(&connection)?;
-    Ok(connection)
+            )
+            .map_err(failed)?;
+        connection.pragma_update(None, "synchronous", durable.synchronous()).map_err(failed)?;
+        ensure_objects_client_sealed_column(&connection)?;
+        crate::private_journal::adopt_files(&mut connection, area)?;
+        Ok(Self { connection: Mutex::new(Some(connection)), durable })
+    }
+
+    /// Leaves its file no room to grow, or gives it room again.
+    #[cfg(test)]
+    pub(crate) fn full(&self, full: bool) {
+        let held = self.connection.lock().unwrap();
+        let connection = held.as_ref().unwrap();
+        let pages: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
+        let most = if full { pages } else { 1 << 30 };
+        let _: i64 = connection.query_row(&format!("PRAGMA max_page_count={most}"), [], |row| row.get(0)).unwrap();
+    }
+
+    /// After the work in hand: everything on disk and the file let go, so its folder can be unmounted, copied or moved.
+    pub(crate) fn close(&self) -> io::Result<()> {
+        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+        let flushed = self.durable.wait(self.durable.committed());
+        *connection = None;
+        flushed
+    }
+}
+
+/// `work` on the project's database, under its verified scope. What it wrote is on disk when this returns, or once the unit it is
+/// part of is (`together`).
+pub(crate) fn on<T>(scope: &LocalPrivateStorage, work: impl FnOnce(&mut Connection) -> io::Result<T>) -> io::Result<T> {
+    let records = crate::private_io::records(scope)?;
+    let (done, commit) = {
+        let mut open = records.connection.lock().unwrap_or_else(|e| e.into_inner());
+        let connection = open.as_mut().ok_or_else(|| io::Error::other("the project is closed"))?;
+        let before = connection.total_changes();
+        let done = work(connection);
+        (done, (connection.total_changes() != before).then(|| records.durable.committed()))
+    };
+    let done = done?;
+    if let Some(commit) = commit {
+        settle(records, commit)?;
+    }
+    Ok(done)
+}
+
+thread_local! {
+    /// The project commits the unit running on this thread still has to flush (`together`).
+    static OWED: RefCell<Option<Vec<(Arc<Records>, u64)>>> = const { RefCell::new(None) };
+}
+
+fn settle(records: Arc<Records>, commit: u64) -> io::Result<()> {
+    let alone = OWED.with_borrow_mut(|owed| match owed {
+        Some(owed) => {
+            owed.push((records, commit));
+            None
+        }
+        None => Some(records),
+    });
+    alone.map_or(Ok(()), |records| records.durable.wait(commit).map_err(|error| crate::journal::not_written(&error)))
+}
+
+/// The project writes of a unit, not flushed yet. Dropped, they are kept by the project's next flush.
+pub(crate) struct Owed(Vec<(Arc<Records>, u64)>);
+
+impl Owed {
+    /// Returns once they are on disk; inside another unit, they are that one's.
+    pub(crate) fn wait(self) -> io::Result<()> {
+        self.0.into_iter().try_for_each(|(records, commit)| settle(records, commit))
+    }
+}
+
+/// `work`, its project writes flushed at once by the caller: before the machine journal commits what names them, so a power loss
+/// leaves no row without its payload.
+pub(crate) fn together<T>(work: impl FnOnce() -> T) -> (T, Owed) {
+    struct Outer(Option<Vec<(Arc<Records>, u64)>>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            OWED.set(self.0.take());
+        }
+    }
+    let outer = Outer(OWED.replace(Some(vec![])));
+    let done = work();
+    let owed = OWED.take().unwrap_or_default();
+    drop(outer);
+    (done, Owed(owed))
 }
 
 /// Ensures pre-existing `objects` tables carry the additive `client_sealed` column.

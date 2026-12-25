@@ -27,20 +27,20 @@ wasm = ["cozy-wasm-host/wasm"]
 cuda = [
     "varena/cuda",
     "strassen/cuda",
-    "strassen-components/cuda",
     "strassen-model/cuda",
     "birefnet/cuda",
     "flux-3-klein/cuda",
     "minimax-h3/cuda",
     "qwen-image-2/cuda",
     "qwen-lm/cuda",
+    "relayvsr/cuda",
+    "seedvr2/cuda",
     "upscale-dat2/cuda",
 ]
 # Real Apple Silicon Metal / MPS GPU execution.
 metal = [
     "varena/metal",
     "strassen/metal",
-    "strassen-components/metal",
     "strassen-model/metal",
     "qwen-lm/metal",
 ]
@@ -52,9 +52,8 @@ clap.workspace = true
 cozy-model-catalog.workspace = true
 cozy-plugin-spec.workspace = true
 cozy-wasm-host = { workspace = true }
-platform = { workspace = true, features = ["seams-core"] }
+platform = { workspace = true, features = ["allocator"] }
 strassen = { path = "../strassen" }
-strassen-components.workspace = true
 strassen-media.workspace = true
 strassen-model.workspace = true
 executor-api.workspace = true
@@ -64,6 +63,8 @@ flux-3-klein = { path = "../models/flux-3-klein" }
 minimax-h3 = { path = "../models/minimax-h3" }
 qwen-image-2 = { path = "../models/qwen-image-2" }
 qwen-lm = { path = "../models/qwen-lm" }
+relayvsr = { path = "../models/relayvsr" }
+seedvr2 = { path = "../models/seedvr2" }
 upscale-dat2 = { path = "../models/upscale-dat2" }
 serde.workspace = true
 serde_json.workspace = true

@@ -56,7 +56,7 @@ const fn call(package: &'static str, function: &'static str, gpu: bool) -> CallS
 }
 const ASK: CallSpec = call("qwen4", "ask", true);
 const IMAGE: CallSpec = call("qwen-image-2", "image", true);
-const SHEETS: &str = r#"{"fields":[{"name":"body","type":{"asset":"image"}},{"name":"face","type":{"asset":"image"}},{"name":"identity","type":{"asset":"image"}},{"name":"description","type":"str"},{"name":"neutral_generated","type":"bool"},{"name":"smile_generated","type":"bool"}]}"#;
+const SHEETS: &str = r#"{"fields":[{"name":"body","type":{"asset":"image"}},{"name":"face","type":{"asset":"image"}},{"name":"description","type":"str"}]}"#;
 const PICTURE: &str = r#"{"fields":[{"name":"image","type":{"asset":"image"}}]}"#;
 const ENTRIES: &[EntrypointSpec] = &[
     entrypoint_spec::<PrepareInput>(OutputKind::Multi)
@@ -66,7 +66,6 @@ const ENTRIES: &[EntrypointSpec] = &[
             ASK,
             IMAGE,
             call("character", "crop", false),
-            call("birefnet", "remove_background", true),
         ])
         .with_result_json(SHEETS),
     entrypoint_spec::<LookInput>(OutputKind::Image)
@@ -97,8 +96,8 @@ pub const SPEC: ModelSpec = ModelSpec {
     parallel_degrees: &[1],
     canvas: None,
     prompting: PromptingSpec::NONE,
-    prompting_profiles: &[],
     prompt_guide: None,
     recipes: &[],
     retired_fields: &[],
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::UTILITY,
 };

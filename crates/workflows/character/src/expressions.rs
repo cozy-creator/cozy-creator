@@ -1,68 +1,70 @@
-//! A photograph always takes precedence over a generated expression.
-//! One edit can only fill one panel, never replace both halves of a sheet.
+//! Both panels are inferred portraits. A matching expression in the sources
+//! guides the edit, but no raw pixels are copied into the published sheet.
 
 use super::{draw, invalid, photos::Views};
 use strassen::prelude::*;
 use strassen_media::{RoundingMode, resize_lanczos_rgba8_premultiplied};
 
 const SIDE: usize = 1024;
-const REST: &str = "Edit <image1>. Give the person a neutral resting expression. Relax the mouth corners, lower the cheeks and let the eyes open naturally. The lips rest together. Preserve the individual’s distinctive face, facial proportions, skin texture, hair, gaze, camera angle and surroundings. Keep every unrelated detail unchanged. Make this a clear photograph without retouching.";
-const SMILE: &str = "Edit <image1>. Give the person a broad, genuine smile with their upper teeth visible. The mouth corners lift, cheeks rise, and the eyes narrow naturally. Preserve the individual’s distinctive face, facial proportions, skin texture, hair, gaze, camera angle and surroundings. Keep every unrelated detail unchanged. Make this a clear photograph without retouching.";
 
 pub(super) async fn sheet(
     req: &mut Request<'_>,
     views: &Views,
     seed: Option<u64>,
-) -> Result<Image> {
-    let mut sheet = vec![255u8; 2 * SIDE * SIDE * 4];
-    let panels = [
-        (
-            views.neutral.as_ref(),
-            REST,
-            "Inferring a neutral expression",
-        ),
-        (views.smile.as_ref(), SMILE, "Inferring a smile"),
-    ];
-    for (index, (observed, prompt, stage)) in panels.into_iter().enumerate() {
+) -> Result<(Image, Image)> {
+    req.stage("Generating the neutral portrait");
+    let neutral = portrait(req, views, false, seed).await?;
+    req.stage("Generating the smiling portrait");
+    let smile = portrait(req, views, true, seed).await?;
+    let mut pixels = vec![0; 2 * SIDE * SIDE * 4];
+    for (index, panel) in [&neutral, &smile].into_iter().enumerate() {
         req.check_cancelled()?;
-        let edit;
-        let image = if let Some(original) = observed {
-            original
-        } else {
-            req.stage(stage);
-            // Even when both expressions are missing, start each from the original head.
-            edit = draw(req, &[views.head.staged_ref()], prompt, seed, 1.0, true).await?;
-            &edit
-        };
-        let photo = req.open_image(image).await?;
-        let (w, h) = (photo.width() as usize, photo.height() as usize);
-        if w == 0 || h == 0 {
-            return Err(invalid("Empty expression panel."));
+        let image = req.open_image(panel).await?;
+        let (w, h) = (image.width() as usize, image.height() as usize);
+        if w == 0 || w != h {
+            return Err(invalid("Expected a square generated portrait."));
         }
-        // Fit by the longer edge. Never stretch the face or crop away hair or chin.
-        let scale = SIDE as f64 / w.max(h) as f64;
-        let width = ((w as f64 * scale).round() as usize).clamp(1, SIDE);
-        let height = ((h as f64 * scale).round() as usize).clamp(1, SIDE);
-        let pixels = photo.to_rgba8()?;
-        let fitted = if (w, h) == (width, height) {
-            pixels
+        let rgba = image.to_rgba8()?;
+        let rgba = if w == SIDE {
+            rgba
         } else {
-            resize_lanczos_rgba8_premultiplied(
-                &pixels,
-                w,
-                h,
-                width,
-                height,
-                RoundingMode::TiesToEven,
-            )
-            .map_err(invalid)?
+            resize_lanczos_rgba8_premultiplied(&rgba, w, h, SIDE, SIDE, RoundingMode::TiesToEven)
+                .map_err(invalid)?
         };
-        let left = index * SIDE + (SIDE - width) / 2;
-        let top = (SIDE - height) / 2;
-        for (row, data) in fitted.chunks_exact(width * 4).enumerate() {
-            let offset = ((top + row) * 2 * SIDE + left) * 4;
-            sheet[offset..offset + data.len()].copy_from_slice(data);
+        for (row, data) in rgba.chunks_exact(SIDE * 4).enumerate() {
+            let start = (2 * row + index) * SIDE * 4;
+            pixels[start..start + data.len()].copy_from_slice(data);
         }
     }
-    req.register_image_rgba8((2 * SIDE) as u32, SIDE as u32, sheet)
+    let sheet = req.register_image_rgba8((2 * SIDE) as u32, SIDE as u32, pixels)?;
+    Ok((sheet, neutral))
+}
+
+async fn portrait(
+    req: &mut Request<'_>,
+    views: &Views,
+    smiling: bool,
+    seed: Option<u64>,
+) -> Result<Image> {
+    req.check_cancelled()?;
+    let photo = if smiling {
+        &views.smile
+    } else {
+        &views.neutral
+    };
+    let expression = match (smiling, photo.is_some()) {
+        (true, true) => "Keep this person's own smile, tooth visibility, cheek lift and eye shape.",
+        (false, true) => "Keep this person's neutral resting expression.",
+        (true, false) => {
+            "Give the person a broad, genuine smile with their upper teeth visible. The mouth corners lift, cheeks rise and the eyes narrow naturally."
+        }
+        (false, false) => {
+            "Relax the mouth corners and cheeks for a neutral resting expression. Let the eyes open naturally and the lips rest together."
+        }
+    };
+    let prompt = format!(
+        "Edit <image1>. Make a single clear studio headshot of this same person. {expression} Preserve the distinctive facial proportions, natural asymmetries, age, skin tone, hair and hairline. Front-facing, eyes toward camera, full head including hair and chin, neck and clothed shoulders. Even light on a plain light gray background. Remove any props and scenery. No other people, panels or text."
+    );
+    let source = photo.as_ref().unwrap_or(&views.head);
+    draw(req, &[source.staged_ref()], &prompt, seed, 1.0, true).await
 }

@@ -14,6 +14,7 @@ pub mod face_id;
 pub mod similarity;
 pub mod ssim;
 pub mod video;
+pub(crate) mod vit;
 pub mod vlm_judge;
 
 use std::collections::BTreeMap;

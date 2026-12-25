@@ -1033,7 +1033,10 @@ impl Machines {
                     return Ok(ask);
                 }
                 let hub = run.hub.as_deref().unwrap_or_default();
-                let placed = me.placed_for(hub, &[Placing::of(&run.spec)], sku.as_deref()).await?;
+                // An auto request's routing run rents for the tool it chooses too (cl-1467).
+                let kept = me.calcifer.run_store(run.id.as_str()).and_then(|runs| crate::runs::kept_auto_jobs(&runs, run.id.as_str()));
+                let jobs = kept.map_err(internal)?.unwrap_or_else(|| vec![Placing::of(&run.spec)]);
+                let placed = me.placed_for(hub, &jobs, sku.as_deref()).await?;
                 // The Hub's placement is kept on the run as a warning naming the product, its price and why.
                 if !placed.why.is_empty() {
                     let warning = Warning { code: "placement".into(), message: placed.why.clone() };
@@ -2046,7 +2049,7 @@ impl EndBody {
 
 /// One job a rental is placed for, as its Hub places it: a published function's `(package, release)` (none: local code, which the Hub
 /// can't place), its lane and GPUs (0: the Hub's pick). A run is one; a render sends several (cl-1066).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Placing {
     pub release: Option<(String, String)>,
     pub function: String,

@@ -22,6 +22,13 @@
 use serde::{Deserialize, Serialize};
 use strassen::prelude::*;
 
+use crate::common::{
+    default_eps, default_true, embed_3d, final_norm_with_taps, hf_text_obj, opt_f32, opt_u32,
+    opt_usize, opt_usize_vec, parse_hf_json_root, parse_max_position_embeddings,
+    parse_mrope_sections, parse_rope_theta, parse_tie_word_embeddings, qkv_proj, req_usize,
+    resolve_lm_head_key, rope_is_interleaved, swiglu,
+};
+
 /// Default Qwen3-VL special vision boundary and placeholder token IDs.
 pub const DEFAULT_VISION_START_ID: u32 = 151_652;
 pub const DEFAULT_VISION_END_ID: u32 = 151_653;
@@ -257,89 +264,47 @@ impl Qwen3VlVisionConfig {
         root_obj: &serde_json::Map<String, serde_json::Value>,
         text_hidden_size: usize,
     ) -> AuthorResult<Option<Self>> {
+        const OP: &str = "Qwen3VlVisionConfig::from_hf_root_json";
         let Some(v_obj) = root_obj
             .get("vision_config")
             .and_then(serde_json::Value::as_object)
         else {
             return Ok(None);
         };
-        let req_usize = |key: &str| -> AuthorResult<usize> {
-            let v = v_obj
-                .get(key)
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| AuthorError::InvalidOp {
-                    op: "Qwen3VlVisionConfig::from_hf_root_json".into(),
-                    detail: format!("HF vision_config missing integer '{key}'"),
-                })?;
-            usize::try_from(v).map_err(|_| AuthorError::InvalidOp {
-                op: "Qwen3VlVisionConfig::from_hf_root_json".into(),
-                detail: format!("HF vision_config '{key}'={v} overflows usize"),
-            })
-        };
-        let opt_usize = |key: &str| -> Option<usize> {
-            v_obj
-                .get(key)
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-        };
-        let deepstack_visual_indexes: Vec<usize> = v_obj
-            .get("deepstack_visual_indexes")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_u64().and_then(|u| usize::try_from(u).ok()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let use_gelu_erf = v_obj
-            .get("hidden_act")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|s| s == "gelu");
         let v_cfg = Self {
-            in_channels: opt_usize("in_channels")
-                .or_else(|| opt_usize("in_chans"))
+            in_channels: opt_usize(v_obj, "in_channels")
+                .or_else(|| opt_usize(v_obj, "in_chans"))
                 .unwrap_or(3),
-            patch_size: opt_usize("patch_size").unwrap_or(16),
-            temporal_patch_size: opt_usize("temporal_patch_size").unwrap_or(2),
-            spatial_merge_size: opt_usize("spatial_merge_size").unwrap_or(2),
-            hidden_size: req_usize("hidden_size")?,
-            out_hidden_size: opt_usize("out_hidden_size").unwrap_or(text_hidden_size),
-            depth: req_usize("depth")?,
-            num_heads: req_usize("num_heads")?,
-            intermediate_size: req_usize("intermediate_size")?,
-            num_position_embeddings: opt_usize("num_position_embeddings").unwrap_or(2304),
-            layer_norm_eps: v_obj
-                .get("layer_norm_eps")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(1e-6) as f32,
-            rope_theta: v_obj
-                .get("rope_theta")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(10_000.0) as f32,
+            patch_size: opt_usize(v_obj, "patch_size").unwrap_or(16),
+            temporal_patch_size: opt_usize(v_obj, "temporal_patch_size").unwrap_or(2),
+            spatial_merge_size: opt_usize(v_obj, "spatial_merge_size").unwrap_or(2),
+            hidden_size: req_usize(v_obj, "hidden_size", OP)?,
+            out_hidden_size: opt_usize(v_obj, "out_hidden_size").unwrap_or(text_hidden_size),
+            depth: req_usize(v_obj, "depth", OP)?,
+            num_heads: req_usize(v_obj, "num_heads", OP)?,
+            intermediate_size: req_usize(v_obj, "intermediate_size", OP)?,
+            num_position_embeddings: opt_usize(v_obj, "num_position_embeddings").unwrap_or(2304),
+            layer_norm_eps: opt_f32(v_obj, "layer_norm_eps").unwrap_or(1e-6),
+            rope_theta: opt_f32(v_obj, "rope_theta").unwrap_or(10_000.0),
             rope_sections: None,
-            deepstack_visual_indexes,
+            deepstack_visual_indexes: opt_usize_vec(v_obj, "deepstack_visual_indexes"),
             min_pixels: default_min_pixels(),
             max_pixels: default_max_pixels(),
             image_mean: default_image_mean(),
             image_std: default_image_std(),
-            vision_start_token_id: root_obj
-                .get("vision_start_token_id")
-                .and_then(serde_json::Value::as_u64)
-                .map_or(DEFAULT_VISION_START_ID, |v| v as u32),
-            vision_end_token_id: root_obj
-                .get("vision_end_token_id")
-                .and_then(serde_json::Value::as_u64)
-                .map_or(DEFAULT_VISION_END_ID, |v| v as u32),
-            image_pad_token_id: root_obj
-                .get("image_token_id")
-                .and_then(serde_json::Value::as_u64)
-                .map_or(DEFAULT_IMAGE_PAD_ID, |v| v as u32),
-            video_pad_token_id: root_obj
-                .get("video_token_id")
-                .and_then(serde_json::Value::as_u64)
-                .map_or(DEFAULT_VIDEO_PAD_ID, |v| v as u32),
+            vision_start_token_id: opt_u32(root_obj, "vision_start_token_id")
+                .unwrap_or(DEFAULT_VISION_START_ID),
+            vision_end_token_id: opt_u32(root_obj, "vision_end_token_id")
+                .unwrap_or(DEFAULT_VISION_END_ID),
+            image_pad_token_id: opt_u32(root_obj, "image_token_id")
+                .unwrap_or(DEFAULT_IMAGE_PAD_ID),
+            video_pad_token_id: opt_u32(root_obj, "video_token_id")
+                .unwrap_or(DEFAULT_VIDEO_PAD_ID),
             video_sample_fps: Some(DEFAULT_VIDEO_SAMPLE_FPS),
-            use_gelu_erf,
+            use_gelu_erf: v_obj
+                .get("hidden_act")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s == "gelu"),
             has_pre_ln: false,
             has_post_ln: true,
         };
@@ -391,122 +356,36 @@ impl Qwen3VlConfig {
     /// Parse a standard HuggingFace Qwen3-VL `config.json` (nested `text_config` + `vision_config`
     /// or flat text config) into a validated [`Qwen3VlConfig`].
     pub fn from_hf_config_json(bytes: &[u8]) -> AuthorResult<Self> {
-        let root: serde_json::Value =
-            serde_json::from_slice(bytes).map_err(|e| AuthorError::InvalidOp {
-                op: "qwen3_vl::Qwen3VlConfig::from_hf_config_json".into(),
-                detail: format!("invalid HF config.json: {e}"),
-            })?;
-        let root_obj = root.as_object().ok_or_else(|| AuthorError::InvalidOp {
-            op: "qwen3_vl::Qwen3VlConfig::from_hf_config_json".into(),
-            detail: "HF config.json root must be a JSON object".into(),
-        })?;
-        let text_obj = root_obj
-            .get("text_config")
-            .and_then(serde_json::Value::as_object)
-            .unwrap_or(root_obj);
+        const OP: &str = "qwen3_vl::Qwen3VlConfig::from_hf_config_json";
+        let root = parse_hf_json_root(bytes, OP)?;
+        let root_obj = root.as_object().expect("validated object");
+        let text_obj = hf_text_obj(root_obj, false);
 
-        let req_usize = |obj: &serde_json::Map<String, serde_json::Value>, key: &str| -> AuthorResult<usize> {
-            let v = obj
-                .get(key)
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| AuthorError::InvalidOp {
-                    op: "qwen3_vl::Qwen3VlConfig::from_hf_config_json".into(),
-                    detail: format!("HF config.json missing integer '{key}'"),
-                })?;
-            usize::try_from(v).map_err(|_| AuthorError::InvalidOp {
-                op: "qwen3_vl::Qwen3VlConfig::from_hf_config_json".into(),
-                detail: format!("HF config.json '{key}'={v} overflows usize"),
-            })
-        };
-        let opt_usize = |obj: &serde_json::Map<String, serde_json::Value>, key: &str| -> Option<usize> {
-            obj.get(key)
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-        };
-
-        let vocab_size = req_usize(text_obj, "vocab_size")?;
-        let hidden_size = req_usize(text_obj, "hidden_size")?;
-        let layers = req_usize(text_obj, "num_hidden_layers")?;
-        let heads = req_usize(text_obj, "num_attention_heads")?;
-        let kv_heads = opt_usize(text_obj, "num_key_value_heads").unwrap_or(heads);
+        let hidden_size = req_usize(text_obj, "hidden_size", OP)?;
+        let heads = req_usize(text_obj, "num_attention_heads", OP)?;
         let head_dim = opt_usize(text_obj, "head_dim").unwrap_or_else(|| {
             if heads > 0 { hidden_size / heads } else { 0 }
         });
-        let intermediate_size = req_usize(text_obj, "intermediate_size")?;
-        let rms_norm_eps = text_obj
-            .get("rms_norm_eps")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(1e-6) as f32;
-        let rope_theta = text_obj
-            .get("rope_theta")
-            .and_then(serde_json::Value::as_f64)
-            .or_else(|| {
-                text_obj
-                    .get("rope_parameters")
-                    .and_then(|v| v.get("rope_theta"))
-                    .and_then(serde_json::Value::as_f64)
-            })
-            .or_else(|| {
-                text_obj
-                    .get("rope_scaling")
-                    .and_then(|v| v.get("rope_theta"))
-                    .and_then(serde_json::Value::as_f64)
-            })
-            .unwrap_or(5_000_000.0) as f32;
-
-        let mut mrope_sections = default_mrope_sections();
-        let mrope_arr = text_obj
-            .get("rope_scaling")
-            .and_then(|v| v.get("mrope_section"))
-            .or_else(|| {
-                text_obj
-                    .get("rope_parameters")
-                    .and_then(|v| v.get("mrope_section"))
-            })
-            .and_then(serde_json::Value::as_array);
-        if let Some(arr) = mrope_arr {
-            mrope_sections = [0, 0, 0, 0];
-            for (i, v) in arr.iter().take(4).enumerate() {
-                mrope_sections[i] = v.as_i64().unwrap_or(0) as i32;
-            }
-        }
-
-        let tie_word_embeddings = text_obj
-            .get("tie_word_embeddings")
-            .and_then(serde_json::Value::as_bool)
-            .or_else(|| {
-                root_obj
-                    .get("tie_word_embeddings")
-                    .and_then(serde_json::Value::as_bool)
-            })
-            .unwrap_or(false);
-
         let vision = Qwen3VlVisionConfig::from_hf_root_json(root_obj, hidden_size)?;
-
         let deepstack_layers = vision
             .as_ref()
             .map_or(0, |v| v.deepstack_visual_indexes.len());
-        let max_position_embeddings = opt_usize(text_obj, "max_position_embeddings")
-            .or_else(|| opt_usize(root_obj, "max_position_embeddings"))
-            .or_else(|| opt_usize(text_obj, "context_length"))
-            .or_else(|| opt_usize(text_obj, "max_seq_len"))
-            .filter(|&n| n > 0);
         let cfg = Self {
-            vocab_size,
+            vocab_size: req_usize(text_obj, "vocab_size", OP)?,
             output_vocab_size: None,
             missing_low_vocab_ids: 0,
             hidden_size,
-            layers,
+            layers: req_usize(text_obj, "num_hidden_layers", OP)?,
             heads,
-            kv_heads,
+            kv_heads: opt_usize(text_obj, "num_key_value_heads").unwrap_or(heads),
             head_dim,
-            intermediate_size,
-            rms_norm_eps,
-            rope_theta,
-            mrope_sections,
-            tie_word_embeddings,
+            intermediate_size: req_usize(text_obj, "intermediate_size", OP)?,
+            rms_norm_eps: opt_f32(text_obj, "rms_norm_eps").unwrap_or(1e-6),
+            rope_theta: parse_rope_theta(text_obj, root_obj, 5_000_000.0),
+            mrope_sections: parse_mrope_sections(text_obj, default_mrope_sections()),
+            tie_word_embeddings: parse_tie_word_embeddings(text_obj, root_obj),
             deepstack_layers,
-            max_position_embeddings,
+            max_position_embeddings: parse_max_position_embeddings(text_obj, root_obj),
             vision,
         };
         cfg.validate()?;
@@ -872,113 +751,74 @@ pub fn vl_layout(f: &SlotFacts, m: &MediaInfo) -> AuthorResult<MediaLayout> {
 ///   vision delimiters and timestamps, exact merged row counts, and 3D M-RoPE coordinates!
 pub fn vl_layout_with_config(c: &Qwen3VlVisionConfig, m: &MediaInfo) -> AuthorResult<MediaLayout> {
     c.validate()?;
-    match m.kind {
-        MediaKind::Audio => Err(AuthorError::Unsupported {
+    if matches!(m.kind, MediaKind::Audio) {
+        return Err(AuthorError::Unsupported {
             op: "qwen3_vl::vl_layout".into(),
             detail: "Qwen3-VL vision tower supports Image and Video media, not Audio".into(),
-        }),
-        MediaKind::Image => {
-            let (out_h, out_w) = smart_resize(
-                m.height,
-                m.width,
-                c.resize_factor(),
-                c.min_pixels,
-                c.max_pixels,
-            )?;
-            let grid_h = out_h / (c.patch_size as u32);
-            let grid_w = out_w / (c.patch_size as u32);
-            let merged_h = grid_h / (c.spatial_merge_size as u32);
-            let merged_w = grid_w / (c.spatial_merge_size as u32);
-            let rows = merged_h * merged_w;
+        });
+    }
+    let (out_h, out_w) = smart_resize(
+        m.height,
+        m.width,
+        c.resize_factor(),
+        c.min_pixels,
+        c.max_pixels,
+    )?;
+    let merged_h = (out_h / (c.patch_size as u32)) / (c.spatial_merge_size as u32);
+    let merged_w = (out_w / (c.patch_size as u32)) / (c.spatial_merge_size as u32);
+    let rows = merged_h * merged_w;
+    let transform = MediaTransform {
+        width: out_w,
+        height: out_h,
+        mean: c.image_mean,
+        std: c.image_std,
+        patch_size: c.patch_size as u32,
+        temporal_patch_size: c.temporal_patch_size as u32,
+        merge_size: c.spatial_merge_size as u32,
+    };
 
-            let transform = MediaTransform {
-                width: out_w,
-                height: out_h,
-                mean: c.image_mean,
-                std: c.image_std,
-                patch_size: c.patch_size as u32,
-                temporal_patch_size: c.temporal_patch_size as u32,
-                merge_size: c.spatial_merge_size as u32,
-            };
+    let sources: Vec<SourceRange> = match m.kind {
+        MediaKind::Image => {
             let t0 = m.frame_times.first().copied().unwrap_or(0.0);
             // Still image duplicates `(f0, f1) = (0, 0)` across both patch conv kernels!
-            let source = SourceRange {
+            vec![SourceRange {
                 start: 0,
                 end: 1,
                 times: vec![t0, t0],
-            };
-            let positions = build_group_mrope_positions(0, merged_h, merged_w);
-
-            Ok(MediaLayout {
-                pieces: vec![
-                    MediaPiece::Delimiter(vec![c.vision_start_token_id]),
-                    MediaPiece::Span {
-                        source,
-                        transform,
-                        positions,
-                        rows,
-                    },
-                    MediaPiece::Delimiter(vec![c.vision_end_token_id]),
-                ],
-            })
+            }]
         }
         MediaKind::Video => {
-            let (out_h, out_w) = smart_resize(
-                m.height,
-                m.width,
-                c.resize_factor(),
-                c.min_pixels,
-                c.max_pixels,
-            )?;
-            let grid_h = out_h / (c.patch_size as u32);
-            let grid_w = out_w / (c.patch_size as u32);
-            let merged_h = grid_h / (c.spatial_merge_size as u32);
-            let merged_w = grid_w / (c.spatial_merge_size as u32);
-            let rows_per_pair = merged_h * merged_w;
-
             let target_sample_fps = m
                 .sample_fps
                 .map(f64::from)
                 .filter(|fps| fps.is_finite() && *fps > 0.0)
                 .unwrap_or_else(|| c.effective_video_fps());
-            let pairs = sample_video_pairs(m, target_sample_fps)?;
-            let transform = MediaTransform {
-                width: out_w,
-                height: out_h,
-                mean: c.image_mean,
-                std: c.image_std,
-                patch_size: c.patch_size as u32,
-                temporal_patch_size: c.temporal_patch_size as u32,
-                merge_size: c.spatial_merge_size as u32,
-            };
-
-            // Each temporal pair is wrapped in its own `<t seconds><|vision_start|>...<|vision_end|>`
-            // block (`grid_thw = [1, grid_h, grid_w]`), so its relative temporal offset inside the
-            // block is always `0` (matching HF Qwen3-VL `get_rope_index`; outer `next_pos` already
-            // advances across pairs and timestamp tokens).
-            let mut pieces = Vec::with_capacity(pairs.len() * 3);
-            for pair in &pairs {
-                pieces.push(MediaPiece::Delimiter(vec![c.vision_start_token_id]));
-                // Each video temporal pair is emitted as its own delimited chunk whose `next_pos`
-                // in the host template ALREADY advances past prior pairs and `<X.X seconds>`
-                // timestamps (`cr-445`), so `t_index` within each 1-pair chunk is 0 (zero extra
-                // `+g_idx` M-RoPE offset!).
-                pieces.push(MediaPiece::Span {
-                    source: SourceRange {
-                        start: u64::from(pair.frame_0),
-                        end: u64::from(pair.frame_1) + 1,
-                        times: vec![pair.time_0, pair.time_1],
-                    },
-                    transform: transform.clone(),
-                    positions: build_group_mrope_positions(0, merged_h, merged_w),
-                    rows: rows_per_pair,
-                });
-                pieces.push(MediaPiece::Delimiter(vec![c.vision_end_token_id]));
-            }
-
-            Ok(MediaLayout { pieces })
+            sample_video_pairs(m, target_sample_fps)?
+                .into_iter()
+                .map(|pair| SourceRange {
+                    start: u64::from(pair.frame_0),
+                    end: u64::from(pair.frame_1) + 1,
+                    times: vec![pair.time_0, pair.time_1],
+                })
+                .collect()
         }
+        MediaKind::Audio => unreachable!(),
+    };
+
+    // Each image or temporal video pair is emitted as its own delimited block (`t_index = 0`
+    // inside each block; outer `next_pos` advances across pairs and `<X.X seconds>` timestamps).
+    let mut pieces = Vec::with_capacity(sources.len() * 3);
+    for source in sources {
+        pieces.push(MediaPiece::Delimiter(vec![c.vision_start_token_id]));
+        pieces.push(MediaPiece::Span {
+            source,
+            transform: transform.clone(),
+            positions: build_group_mrope_positions(0, merged_h, merged_w),
+            rows,
+        });
+        pieces.push(MediaPiece::Delimiter(vec![c.vision_end_token_id]));
     }
+    Ok(MediaLayout { pieces })
 }
 
 // ============================================================================
@@ -1368,48 +1208,21 @@ pub fn forward<'g>(
     let c = o.config::<Qwen3VlConfig>()?;
     c.validate()?;
 
-    let emb = t.embed(o, "token_embd", 1.0)?;
-    let emb_shape = o.shape(emb)?;
-    let (batch, seq_len, x0) = match emb_shape.as_slice() {
-        &[s, d] if d == c.hidden_size => (1usize, s, o.reshape(emb, [1, s, c.hidden_size])?),
-        &[b, s, d] if d == c.hidden_size => (b, s, emb),
-        other => {
-            return Err(AuthorError::InvalidShape {
-                op: "qwen3_vl::forward".into(),
-                detail: format!(
-                    "expected embedding [S, {}] or [B, S, {}], got {other:?}",
-                    c.hidden_size, c.hidden_size
-                ),
-            });
-        }
-    };
+    let (batch, seq_len, x0) =
+        embed_3d(o, t, "token_embd", c.hidden_size, false, "qwen3_vl::forward")?;
     let mut x = o.tap_layer("embedding", None, x0);
     let q_dim = c.heads * c.head_dim;
     let kv_dim = c.kv_heads * c.head_dim;
     let scale = 1.0_f32 / (c.head_dim as f32).sqrt();
     let causal_seq = p.seq(MediaAttention::Causal);
-    let pos_shape = o.shape(p.ids())?;
     // Use IM-RoPE (`interleaved = true`) for `[4, seq]` M-RoPE positions and NeoX split-half
     // (`interleaved = false`) for 1D `[seq]` pure-text positions (identical when t == h == w).
-    let rope_interleaved = pos_shape.len() == 2 && pos_shape[0] == 4;
+    let rope_interleaved = rope_is_interleaved(o, p)?;
 
     for i in 0..c.layers {
         x = o.block(i, "blk", |b| {
             let n = b.rms_norm_weighted("attn_norm", x, c.rms_norm_eps)?;
-
-            // Support fused `attn_qkv` or split `attn_q`/`attn_k`/`attn_v` with optional bias.
-            let (q, k, v) = if b.has_weight("attn_qkv.weight") {
-                let qkv = b.linear_opt_bias("attn_qkv", n, q_dim + 2 * kv_dim)?;
-                let q = b.slice(qkv, 2, 0, q_dim)?;
-                let k = b.slice(qkv, 2, q_dim, kv_dim)?;
-                let v = b.slice(qkv, 2, q_dim + kv_dim, kv_dim)?;
-                (q, k, v)
-            } else {
-                let q = b.linear_opt_bias("attn_q", n, q_dim)?;
-                let k = b.linear_opt_bias("attn_k", n, kv_dim)?;
-                let v = b.linear_opt_bias("attn_v", n, kv_dim)?;
-                (q, k, v)
-            };
+            let (q, k, v) = qkv_proj(b, n, q_dim, kv_dim, b.has_weight("attn_qkv.weight"), true)?;
 
             let q = b.reshape(q, [batch, seq_len, c.heads, c.head_dim])?;
             let k = b.reshape(k, [batch, seq_len, c.kv_heads, c.head_dim])?;
@@ -1444,11 +1257,8 @@ pub fn forward<'g>(
             let y_flat = b.reshape(y, [batch, seq_len, q_dim])?;
             let u = b.add(x, b.linear_opt_bias("attn_output", y_flat, c.hidden_size)?)?;
 
-            // SwiGLU FFN: `down(silu(gate(n)) * up(n))`.
             let fn_in = b.rms_norm_weighted("ffn_norm", u, c.rms_norm_eps)?;
-            let gate = b.linear("ffn_gate", fn_in, c.intermediate_size)?;
-            let up = b.linear("ffn_up", fn_in, c.intermediate_size)?;
-            let down = b.linear("ffn_down", b.silu_mul(gate, up)?, c.hidden_size)?;
+            let down = swiglu(b, fn_in, c.intermediate_size, c.hidden_size)?;
             b.add(u, down)
         })?;
 
@@ -1468,27 +1278,12 @@ pub fn forward<'g>(
         }
     }
 
-    let x = o.tap_layer("result_pre_norm", None, x);
-    let z = if o.has_weight("output_norm.weight") || p.needs_logits() {
-        o.tap_layer(
-            "result_norm",
-            None,
-            o.rms_norm_weighted("output_norm", x, c.rms_norm_eps)?,
-        )
-    } else {
-        x
-    };
+    let z = final_norm_with_taps(o, p, x, c.rms_norm_eps, false)?;
 
     // Headless encoders and nonterminal prefill chunks NEVER touch output-head weights!
     let logits = if p.needs_logits() {
         let selected = o.gather_rows(z, p.outputs(), 1)?;
-        let head_key = if o.has_weight("output.weight") {
-            "output"
-        } else if c.tie_word_embeddings {
-            "token_embd"
-        } else {
-            "output"
-        };
+        let head_key = resolve_lm_head_key(o, "output", c.tie_word_embeddings);
         let raw = o.linear(head_key, selected, c.effective_output_vocab())?;
         Some(prepend_mask_for_missing_ids(
             o,
@@ -1511,8 +1306,10 @@ pub const MODEL: Lm = Lm {
     media: Some(MediaModel {
         layout: vl_layout,
         encode: vision_tower,
+        positions: Some(build_tower_positions_4d),
     }),
     draft: None,
+    chat_dialect: Some(crate::chat_dialect::QWEN_CHAT_DIALECT),
 };
 
 // ============================================================================
@@ -1534,60 +1331,22 @@ pub const fn hf_hidden_state_to_tap(hf_index: u32) -> Tap {
 // Serde Defaults
 // ============================================================================
 
-const fn default_in_channels() -> usize {
-    3
-}
-const fn default_patch_size() -> usize {
-    16
-}
-const fn default_temporal_patch_size() -> usize {
-    2
-}
-const fn default_spatial_merge_size() -> usize {
-    2
-}
-const fn default_num_position_embeddings() -> usize {
-    2304
-}
-const fn default_eps() -> f32 {
-    1e-6
-}
-const fn default_vision_rope_theta() -> f32 {
-    10_000.0
-}
-const fn default_text_rope_theta() -> f32 {
-    5_000_000.0
-}
-const fn default_mrope_sections() -> [i32; 4] {
-    [24, 20, 20, 0]
-}
-const fn default_min_pixels() -> u64 {
-    65_536
-}
-const fn default_max_pixels() -> u64 {
-    16_777_216
-}
-const fn default_image_mean() -> [f32; 3] {
-    [0.5, 0.5, 0.5]
-}
-const fn default_image_std() -> [f32; 3] {
-    [0.5, 0.5, 0.5]
-}
-const fn default_vision_start_id() -> u32 {
-    DEFAULT_VISION_START_ID
-}
-const fn default_vision_end_id() -> u32 {
-    DEFAULT_VISION_END_ID
-}
-const fn default_image_pad_id() -> u32 {
-    DEFAULT_IMAGE_PAD_ID
-}
-const fn default_video_pad_id() -> u32 {
-    DEFAULT_VIDEO_PAD_ID
-}
-const fn default_true() -> bool {
-    true
-}
+const fn default_in_channels() -> usize { 3 }
+const fn default_patch_size() -> usize { 16 }
+const fn default_temporal_patch_size() -> usize { 2 }
+const fn default_spatial_merge_size() -> usize { 2 }
+const fn default_num_position_embeddings() -> usize { 2304 }
+const fn default_vision_rope_theta() -> f32 { 10_000.0 }
+const fn default_text_rope_theta() -> f32 { 5_000_000.0 }
+const fn default_mrope_sections() -> [i32; 4] { [24, 20, 20, 0] }
+const fn default_min_pixels() -> u64 { 65_536 }
+const fn default_max_pixels() -> u64 { 16_777_216 }
+const fn default_image_mean() -> [f32; 3] { [0.5, 0.5, 0.5] }
+const fn default_image_std() -> [f32; 3] { [0.5, 0.5, 0.5] }
+const fn default_vision_start_id() -> u32 { DEFAULT_VISION_START_ID }
+const fn default_vision_end_id() -> u32 { DEFAULT_VISION_END_ID }
+const fn default_image_pad_id() -> u32 { DEFAULT_IMAGE_PAD_ID }
+const fn default_video_pad_id() -> u32 { DEFAULT_VIDEO_PAD_ID }
 
 #[cfg(test)]
 mod tests {

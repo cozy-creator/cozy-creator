@@ -157,9 +157,14 @@ pub(crate) async fn request(api: &Arc<Api>, key: &str, digest: &str, mut ask: Ru
         Some(project) => calcifer.project_store(project).map_err(store)?.recorded(key),
         None => calcifer.maintenance_store().recorded(key),
     }.map_err(store)?;
-    if let Some((row, _)) = recorded.filter(|(_, recorded)| recorded == digest) {
-        let run = calcifer.record(&row).map_err(crate::runs::refused)?;
-        return Ok(Job::Done(Submitted { run, replay: true, notes: vec![], preparing: false }));
+    match recorded {
+        Some((row, recorded)) if recorded == digest => {
+            let run = calcifer.record(&row).map_err(crate::runs::refused)?;
+            return Ok(Job::Done(Submitted { run, replay: true, notes: vec![], preparing: false }));
+        }
+        // Another job's key: refused before planning, which would replace the step that job keeps for its end.
+        Some(_) if ask.target != job::MODEL_QUANTIZE => return Err(crate::api::conflict(key)),
+        _ => {}
     }
     let hub = origin(api, Some(&ask.hub)).map_err(|Refusal(e)| e)?;
     let submitted = match plan(api, key, &hub, &ask).await.map_err(|Refusal(e)| e)? {

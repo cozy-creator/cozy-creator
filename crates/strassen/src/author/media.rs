@@ -336,6 +336,7 @@ impl From<&AuthorError> for ErrorInfo {
             AuthorError::Check(_) => "schedule_check_error",
             AuthorError::Exec(_) => "exec_error",
             AuthorError::Cancelled => "cancelled",
+            AuthorError::Paused { .. } => "paused",
             AuthorError::ChildCancelled { .. } => "child_cancelled",
             AuthorError::ContextLengthExceeded { .. } => "context_length_exceeded",
             AuthorError::ResourceExhausted(_) => "resource_exhausted",
@@ -2620,6 +2621,47 @@ pub struct SidecarArtifactSpec {
     pub extra_fields: BTreeMap<String, serde_json::Value>,
 }
 
+/// Host-side in-memory multimodal reference payload staged via [`crate::author::Request::stage_media`]
+/// into a [`crate::author::Media`] handle for multimodal [`crate::author::Request::encode_text`].
+#[derive(Debug, Clone)]
+pub enum HostMedia {
+    /// Raw in-memory host image (`RGB8`/`RGBA8`).
+    Image(HostImage),
+    /// Decoded RGB8 video frames with source/sample FPS and per-frame timestamps (seconds).
+    VideoRgb8 {
+        width: u32,
+        height: u32,
+        source_fps: RationalFps,
+        sample_fps: f32,
+        frames: Vec<Vec<u8>>,
+        frame_times: Vec<f64>,
+        has_audio: bool,
+    },
+    /// Lightweight audio reference placeholder marker (sample rate + channel count).
+    AudioPlaceholder {
+        sample_rate: u32,
+        channels: u16,
+    },
+}
+
+/// Complete pre-encoded video output bundle emitted via [`crate::author::Request::emit_encoded_video`],
+/// consolidating encoded container bytes, video/output receipt metadata, optional active variant
+/// override, and companion binary sidecars (e.g. `AVContext` v3 `.safetensors`) in one call.
+#[derive(Debug, Clone)]
+pub struct EncodedVideoOutput {
+    pub bytes: Vec<u8>,
+    pub media_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: RationalFps,
+    pub frame_count: u32,
+    pub has_audio: bool,
+    pub video_meta: BTreeMap<String, serde_json::Value>,
+    pub output_meta: BTreeMap<String, serde_json::Value>,
+    pub model_override: Option<String>,
+    pub sidecars: Vec<SidecarArtifactSpec>,
+}
+
 // ============================================================================
 // Host-Side Immutable Artifact Store (NEVER exported in `strassen::prelude`)
 // ============================================================================
@@ -2627,7 +2669,7 @@ pub struct SidecarArtifactSpec {
 #[derive(Debug, Clone)]
 enum StoredPayload {
     GrantedImage {
-        grant: super::child::ChildByteGrant,
+        grant: Box<super::child::ChildByteGrant>,
         encoded: OnceLock<Vec<u8>>,
     },
     Image {
@@ -2737,7 +2779,9 @@ impl ArtifactStore {
             .values()
             .map(|e| match &e.payload {
                 StoredPayload::Image { host, encoded } => host.bytes().len() + encoded.len(),
-                StoredPayload::GrantedImage { encoded, .. } => encoded.get().map_or(0, Vec::len),
+                StoredPayload::GrantedImage { grant, encoded } => grant
+                    .as_bytes()
+                    .map_or_else(|| encoded.get().map_or(0, Vec::len), <[u8]>::len),
                 StoredPayload::Tensor(t) | StoredPayload::Audio(t) => t.bytes().len(),
                 StoredPayload::Text(s) => s.len(),
                 StoredPayload::EncodedVideo { bytes, .. } => bytes.len(),
@@ -3572,7 +3616,10 @@ impl ArtifactStore {
                 .map_err(|e| AuthorError::ChildSerialization(e.to_string()))?;
             validate_artifact_id("child image", image.artifact_id())?;
             if image.staged_ref() != grant.digest || image.byte_len() != grant.length
-                || image.media_type() != grant.media_type || grant.local.is_empty()
+                || image.media_type() != grant.media_type
+                || (!grant.blob_id.is_empty() && grant.blob_id != grant.digest)
+                || (grant.local.is_empty() && grant.bytes.is_none())
+                || grant.length > strassen_media::MAX_IMAGE_FILE_BYTES
             {
                 return Err(AuthorError::ChildSerialization("child image does not match byte grant".into()));
             }
@@ -3584,7 +3631,7 @@ impl ArtifactStore {
                 media_type: image.media_type,
                 content_digest: image.content_digest,
                 byte_grant: image.byte_grant.unwrap_or_else(|| grant.digest.clone()),
-                payload: StoredPayload::GrantedImage { grant, encoded: OnceLock::new() },
+                payload: StoredPayload::GrantedImage { grant: Box::new(grant), encoded: OnceLock::new() },
             });
         }
         Ok(())
@@ -3630,7 +3677,16 @@ impl ArtifactStore {
                 {
                     return Err(invalid());
                 }
-                if encoded.get().is_none() {
+                // Inline bytes and shared slabs are already pinned by the grant.
+                // A spilled file is opened once and bounded by its declared size.
+                let bytes = if let Some(bytes) = grant.as_bytes() {
+                    if bytes.len() as u64 != grant.length || sha256_digest(bytes) != entry.content_digest {
+                        return Err(invalid());
+                    }
+                    bytes
+                } else if let Some(bytes) = encoded.get() {
+                    bytes.as_slice()
+                } else {
                     let file = File::open(&grant.local).map_err(|_| invalid())?;
                     let meta = file.metadata().map_err(|_| invalid())?;
                     if !meta.is_file() || meta.len() != grant.length {
@@ -3641,9 +3697,8 @@ impl ArtifactStore {
                     if bytes.len() as u64 != grant.length || sha256_digest(&bytes) != entry.content_digest {
                         return Err(invalid());
                     }
-                    let _ = encoded.set(bytes);
-                }
-                let bytes = encoded.get().ok_or_else(invalid)?;
+                    encoded.get_or_init(|| bytes).as_slice()
+                };
                 let info = strassen_media::probe_bytes(bytes).ok_or_else(invalid)?;
                 if image.size() != [info.width, info.height] {
                     return Err(invalid());
@@ -3941,6 +3996,43 @@ fn encode_host_image(host: &HostImage, enc: &ImageEncode) -> AuthorResult<Vec<u8
 mod tests {
     use super::*;
     use crate::author::pending::block_on;
+
+    #[test]
+    fn child_images_require_verified_grants_and_keep_shared_bytes() {
+        use crate::author::child::{ChildByteGrant, ChildGrantBytes};
+        let mut child = ArtifactStore::new();
+        let image = child.register_image_rgba8(1, 1, vec![1, 2, 3, 255]).unwrap();
+        let json = serde_json::json!({"face": image}).to_string();
+        let bytes = child.resolve_image_encoded_bytes(&image).unwrap().to_vec();
+        let grant = ChildByteGrant {
+            output_id: "face".into(),
+            kind: "image".into(),
+            digest: image.staged_ref(),
+            blob_id: image.staged_ref(),
+            media_type: "image/png".into(),
+            length: image.byte_len(),
+            content_bytes: image.byte_len(),
+            bytes: Some(ChildGrantBytes::from_vec(bytes)),
+            local: String::new(),
+        };
+        let mut parent = ArtifactStore::new();
+        parent.adopt_child_images(&json, vec![]).unwrap();
+        assert!(parent.resolve_image(&image).is_err());
+        let mut wrong = grant.clone();
+        wrong.length += 1;
+        assert!(parent.adopt_child_images(&json, vec![wrong]).is_err());
+        let mut corrupt = grant.clone();
+        corrupt.bytes = Some(ChildGrantBytes::from_vec(vec![0; image.byte_len() as usize]));
+        let mut broken = ArtifactStore::new();
+        broken.adopt_child_images(&json, vec![corrupt]).unwrap();
+        assert!(broken.resolve_image(&image).is_err());
+        parent.adopt_child_images(&json, vec![grant.clone()]).unwrap();
+        assert!(std::ptr::eq(
+            parent.resolve_image_encoded_bytes(&image).unwrap(),
+            grant.as_bytes().unwrap(),
+        ));
+        assert_eq!(parent.resolve_image(&image).unwrap().bytes(), &[1, 2, 3, 255]);
+    }
 
     #[test]
     fn artifact_handles_serialize_content_digest_as_64_lowercase_hex_string() {

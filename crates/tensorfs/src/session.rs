@@ -407,7 +407,8 @@ impl Client {
     }
 
     /// Publish an already-admitted commit `tree` (header + repository side-files such as
-    /// `tables/index.json`) as a new commit of `reference` without modifying `model.cozytensors`.
+    /// `tables/index.json`) as a new commit of `reference`. `model.cozytensors` changes only
+    /// where it holds paths of the computer that made it ([`crate::fetch::upload_checkpoint`]).
     pub async fn publish_tree(
         &self,
         reference: &Ref,

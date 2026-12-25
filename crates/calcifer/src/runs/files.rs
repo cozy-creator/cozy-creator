@@ -76,7 +76,7 @@ fn writing() -> std::sync::MutexGuard<'static, Writing> { WRITING.lock().unwrap_
 
 pub(crate) fn attach_shared_writer(writer: engine::in_process::SharedStoreWriter) {
     let mut now = writing();
-    (now.machine, now.standalone) = (Some(writer), None);
+    (now.machine, now.leaving, now.standalone) = (Some(writer), Weak::new(), None);
     now.moves(false);
 }
 
@@ -105,7 +105,9 @@ impl Handover {
 
 impl Drop for Handover {
     fn drop(&mut self) {
-        writing().moves(false);
+        let mut now = writing();
+        now.leaving = Weak::new();
+        now.moves(false);
     }
 }
 
@@ -232,12 +234,43 @@ type Ranges = Vec<(u64, u64)>;
 static UPLOADS: LazyLock<Mutex<HashMap<(PathBuf, Digest), Begun>>> = LazyLock::new(Mutex::default);
 type Begun = (u64, Weak<Upload>);
 
+/// This computer's TensorFS store.
+#[cfg(not(test))]
+fn store_root() -> tensorfs::err::Result<PathBuf> {
+    tensorfs::home::resolve(None)
+}
+/// This computer's store is the user's, and one process has it at a time. So a test process uses the one in its own home if it was given
+/// one, else an empty one beside its binary, kept from other test processes by a lock.
+#[cfg(test)]
+fn store_root() -> tensorfs::err::Result<PathBuf> {
+    static OWN: LazyLock<(std::fs::File, PathBuf)> = LazyLock::new(|| {
+        let binary = std::env::current_exe().unwrap();
+        (0..).find_map(|n| {
+            let dir = binary.with_extension(format!("store-{n}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let lock = std::fs::File::create(dir.join("lock")).unwrap();
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return None,
+                Err(std::fs::TryLockError::Error(error)) => panic!("{}: {error}", dir.display()),
+            }
+            let store = dir.join("store");
+            if store.exists() {
+                std::fs::remove_dir_all(&store).unwrap();
+            }
+            Some((lock, store))
+        }).unwrap()
+    });
+    let root = tensorfs::home::resolve(None)?;
+    Ok(if root.starts_with(std::env::temp_dir()) { root } else { OWN.1.clone() })
+}
+
 /// This computer's TensorFS store, routed through the shared Engine [`StoreWriter`] when active,
 /// or a standalone active [`StoreWriter`] kept alive for the lifetime of the returned handle. Waits while a machine
 /// that starts or stops takes the store or gives it back.
 pub(crate) fn store() -> Result<StoreHandle, Error> {
     if let Some(w) = shared_writer() { return Ok(StoreHandle::from_shared(w)); }
-    let root = tensorfs::home::resolve(None).map_err(|e| {
+    let root = store_root().map_err(|e| {
         Error::new(Kind::Unavailable, "file_store_unusable", format!("Cozy can't use this computer's file store: {e}."))
     })?;
     let threaded = tokio::runtime::Handle::try_current()
@@ -256,16 +289,26 @@ fn store_at(root: PathBuf) -> Result<StoreHandle, Error> {
             drop(now);
             return Ok(StoreHandle::from_shared(shared));
         }
-        if let Some(standalone) = now.standalone.as_ref().filter(|(at, ..)| *at == root).and_then(|(_, open, _)| open.upgrade()) {
-            drop(now);
-            return Ok(StoreHandle::from_standalone(standalone));
+        if let Some((at, open, closed)) = now.standalone.as_ref()
+            && *at == root
+        {
+            if let Some(standalone) = open.upgrade() {
+                drop(now);
+                return Ok(StoreHandle::from_standalone(standalone));
+            }
+            if !*closed.0.lock().unwrap_or_else(|e| e.into_inner()) {
+                let closed = Arc::clone(closed);
+                drop(now);
+                wait_closed(&closed);
+                now = writing();
+                continue;
+            }
         }
         if !*now.moving.borrow() {
             break;
         }
         now = MOVED.wait(now).unwrap_or_else(|e| e.into_inner());
     }
-    if let Some((at, _, closed)) = now.standalone.as_ref() && *at == root { wait_closed(closed); }
     let handle = open_active_writer(root.clone())?;
     let closed = Arc::new((Mutex::new(false), Condvar::new()));
     let standalone = Arc::new(StandaloneWriter { writer: Arc::clone(&handle.writer), _signal: StandaloneDropSignal(Arc::clone(&closed)) });
@@ -360,7 +403,7 @@ pub(crate) fn held(digest: &Digest) -> Option<PathBuf> {
         if let Some(path) = held_in(&store, digest) {
             return Some(path);
         }
-        let default_root = tensorfs::home::resolve(None).ok()?;
+        let default_root = store_root().ok()?;
         let same_root = platform::durable::canonical(&default_root)
             .map_or_else(|_| store.root() == default_root.as_path(), |canon| store.root() == canon.as_path());
         if !same_root {
@@ -368,7 +411,7 @@ pub(crate) fn held(digest: &Digest) -> Option<PathBuf> {
         }
         return None;
     }
-    read_only_held(&tensorfs::home::resolve(None).ok()?, digest)
+    read_only_held(&store_root().ok()?, digest)
 }
 
 fn hold_with(handle: &StoreHandle, bytes: &[u8]) -> Result<Digest, Error> {
@@ -1044,5 +1087,92 @@ mod writer_ownership_tests {
         assert_eq!(freed.objects, 1);
         assert_eq!(freed.bytes, upload_payload.len() as u64);
         assert!(held_in(handle.store(), &upload_digest).is_none());
+    }
+
+    #[test]
+    fn handover_drop_and_reattach_clear_leaving_so_store_never_hands_out_stopped_writer() {
+        let home = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runs::files::writer_ownership_tests::handover_clears_leaving_fixture",
+                "--nocapture",
+            ])
+            .env("COZY_HANDOVER_LEAVING_FIXTURE", home.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .output()
+            .unwrap();
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "handover_clears_leaving_fixture failed: {}",
+            output.status
+        );
+    }
+
+    #[test]
+    fn handover_clears_leaving_fixture() {
+        if std::env::var_os("COZY_HANDOVER_LEAVING_FIXTURE").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Separate-root old writer still alive after Handover drops (e.g. timed-out
+        //    InProcessHost::shutdown()): store() must NOT hand out the stopped writer.
+        let mut old_raw = StoreWriter::open_exclusive(dir.path().join("old-machine-store")).unwrap();
+        old_raw.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let old_writer: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(old_raw));
+        attach_shared_writer(Arc::clone(&old_writer));
+
+        let handover = Handover::begin(Some(Arc::clone(&old_writer)));
+        // While handover is in flight, callers holding work for the stopping machine still share it.
+        let during = store().expect("in-flight handover shares leaving writer");
+        assert!(Arc::ptr_eq(&during.writer, &old_writer));
+        drop(during);
+
+        // Once Handover drops — even if a stray clone of `old_writer` is still alive — `leaving`
+        // must be cleared so subsequent `store()` calls never receive the stopped writer.
+        drop(handover);
+        let after = store().expect("store() after Handover drop opens fresh standalone store");
+        assert!(
+            !Arc::ptr_eq(&after.writer, &old_writer),
+            "store() must never hand out a stopped machine's leaving writer after Handover drops"
+        );
+        drop(after);
+        drop(old_writer);
+
+        // 2. Same-root old writer still alive after Handover drops: store() fails closed with
+        //    STORE_BUSY instead of handing out the old writer, and succeeds once it drops.
+        let default_root = store_root().unwrap();
+        let mut same_raw = StoreWriter::open_exclusive(&default_root).unwrap();
+        same_raw.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let same_writer: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(same_raw));
+        attach_shared_writer(Arc::clone(&same_writer));
+        let handover = Handover::begin(Some(Arc::clone(&same_writer)));
+        drop(handover);
+        let busy = store().err().expect("same-root store() must not hand out cleared leaving writer");
+        assert_eq!(busy.code, "file_store_unusable");
+        assert!(busy.message.contains("STORE_BUSY"), "unexpected error: {busy:?}");
+        drop(same_writer);
+        let recovered = store().expect("store() must succeed once old writer drops");
+        drop(recovered);
+
+        // 3. attach_shared_writer() also clears `leaving` immediately.
+        let mut w_a = StoreWriter::open_exclusive(dir.path().join("writer-a")).unwrap();
+        w_a.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let w_a: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(w_a));
+        let mut w_b = StoreWriter::open_exclusive(dir.path().join("writer-b")).unwrap();
+        w_b.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let w_b: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(w_b));
+
+        attach_shared_writer(Arc::clone(&w_a));
+        let _handover = Handover::begin(Some(Arc::clone(&w_a)));
+        attach_shared_writer(Arc::clone(&w_b));
+        assert!(writing().leaving.upgrade().is_none(), "attach_shared_writer must clear leaving");
+        let attached = store().expect("store() returns newly attached writer");
+        assert!(Arc::ptr_eq(&attached.writer, &w_b));
+        drop((attached, _handover, w_a, w_b));
     }
 }

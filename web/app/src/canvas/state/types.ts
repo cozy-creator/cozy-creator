@@ -1,5 +1,5 @@
 import type { ChatUi } from "../chat"
-import type { Agreed, Asset, Card, NoGpu, NoRoom, Pickup, Run, Standing } from "../../api/calcifer"
+import type { Agreed, Asset, Card, JsonValue, NoGpu, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
 import type { Entity } from "../../types"
 
 /** Stable per-store canonical node identity, invariant across renames and name reuse. */
@@ -44,6 +44,8 @@ export interface Also {
   readonly agreed?: Agreed
   /** What a chat is asked: its prompt field is only the composer. */
   readonly question?: string
+  /** What the calls of the answer in `pickup` returned. */
+  readonly returned?: Returned[]
 }
 
 /** One optimistic row-level overlay patch (tool switch, approve/unpin, discardTake, joinVersion, Undo). */
@@ -193,6 +195,8 @@ export interface NodeUiState {
   readonly here?: boolean
   readonly hereWords?: boolean
   readonly chat?: ChatUi
+  /** A chat's `tools` as they were when it was last kept from working on the project (cl-1486). */
+  readonly hadTools?: { readonly [setting: string]: JsonValue }
   readonly continuing?: Pickup
   readonly continuingFps?: number
   readonly waiting?: Also

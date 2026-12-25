@@ -13,6 +13,7 @@ function said(by?: By): string {
   if (!by) return "this tab"
   if (by.via === "page") return by.client === TAB ? "this tab" : "another tab"
   if (by.via === "cli") return "the CLI"
+  if (by.via === "chat") return `the chat ${by.client}`
   return by.client ?? "the API"
 }
 

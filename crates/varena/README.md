@@ -18,7 +18,7 @@ every byte held on the card:
 - **`WeightRegion` (`src/weights.rs`):** 3-state weight regions (`Unmapped | Mapped | Pinned`) filled
   through `Source` / `FillDestination` with Belady lookahead (`LoopPlan`) and async `FillSession`s.
 - **`ScratchArena` (`src/scratch.rs`):** Fixed-VA virtual address windows backed by 2 MiB VMM pages.
-  `ScratchFreezeGuard` / `ScratchUseGuard` keep `base_device_ptr` invariant during CUDA graph capture
+  `ScratchFreezeGuard` / `ScratchUseGuard` keep `base_va` invariant during CUDA graph capture
   and replay while permitting idle tail pages to be unmapped between invocations.
 - **`PersistentPool` (`src/persistent.rs`):** Size-classed and dedicated persistent allocations (KV
   caches, persistent LoRA deltas, cached embeddings) with stream-fenced `drop_on_stream`. Any driver
@@ -49,7 +49,7 @@ ever calling `cuCtxSynchronize()`:
    plan first (Belady `LoopPlan`, fallback LRU), with active-loop fence pacing before disturbing
    caches.
 3. **`Rung3IdleScratchAndEphemera`:** Trim idle unprotected `ScratchArena` tails and invoke
-   `HookPriority::WarmCache` hooks registered by `cozy-runtime` (`GraphCache`, cuDNN scratch, cuBLAS
+   `HookPriority::WarmCache` hooks registered by `cozy-runtime` (captured graphs, cuDNN scratch, cuBLAS
    workspace, LoRA caches, shared VAE).
 4. **`Rung4FenceWaitAndRetry`:** Wait on individual in-flight retirement fences (quarantining on any
    driver event error) and invoke `HookPriority::LastResort` hooks.

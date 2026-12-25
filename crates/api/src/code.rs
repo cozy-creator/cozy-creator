@@ -37,8 +37,6 @@ pub struct Staged {
     pub document: Vec<u8>,
     pub files: Vec<StagedInput>,
     pub at: String,
-    /// What never goes, as people read it (`source_files`).
-    pub left: Vec<String>,
 }
 
 /// Source ownership can be checked before hashing, a digest memo, or any upload.
@@ -54,6 +52,11 @@ impl SourcePlan {
     /// The canonical package root.
     pub fn roots(&self) -> impl Iterator<Item = &Path> {
         self.roots.iter().map(PathBuf::as_path)
+    }
+
+    /// What never goes, as people read it (`source_files`).
+    pub fn left(&self) -> &[String] {
+        &self.left
     }
 
     /// Every file that would be sent, without reading or hashing its content.
@@ -138,7 +141,6 @@ impl SourcePlan {
             document,
             files,
             at,
-            left: self.left,
         })
     }
 }
@@ -159,39 +161,69 @@ fn refuse(code: &str, detail: impl std::fmt::Display) -> Error {
 /// Whether `path` names a credential/key file or directory that must never leave a package or
 /// source checkout (CL-5: single shared filter used by both local-code staging and `--source`).
 pub fn is_sensitive_path(path: &str) -> bool {
-    path.split(['/', '\\']).any(|part| {
+    let mut parts = path.split(['/', '\\']).peekable();
+    while let Some(part) = parts.next() {
+        let is_last = parts.peek().is_none();
         let lower = part.to_ascii_lowercase();
         let stem = lower
             .trim_start_matches('.')
             .split('.')
             .next()
             .unwrap_or_default();
-        matches!(
-            stem,
-            "env"
-                | "envrc"
-                | "credentials"
-                | "credential"
-                | "secrets"
-                | "secret"
-                | "password"
-                | "passwd"
-                | "id_rsa"
-                | "id_dsa"
-                | "id_ed25519"
-                | "id_ecdsa"
-                | "netrc"
-                | "npmrc"
-                | "pypirc"
-                | "dockerconfigjson"
-                | "git-credentials"
-                | "kubeconfig"
-                | "service-account"
-                | "service_account"
-        ) || matches!(
-            lower.as_str(),
-            ".ssh" | ".aws" | ".direnv" | ".docker" | ".kube" | ".env"
-        ) || lower.starts_with(".env.")
+        // Refuse bare leaf `env` files and non-dot `env.*` config files (e.g. `env.local`,
+        // `env.prod`, `env.json`, `env.yaml`, `env.toml`, `env.sh`, `env.ini`) while allowing
+        // source/doc modules such as `crates/api/src/env.rs`, `env/mod.rs`, `env.ts`, `env.md`.
+        let is_env_config = (is_last && lower == "env")
+            || (lower.starts_with("env.")
+                && !lower.rsplit_once('.').is_some_and(|(_, ext)| {
+                    matches!(
+                        ext,
+                        "rs" | "ts"
+                            | "tsx"
+                            | "js"
+                            | "jsx"
+                            | "mjs"
+                            | "cjs"
+                            | "py"
+                            | "go"
+                            | "c"
+                            | "h"
+                            | "cc"
+                            | "cpp"
+                            | "hpp"
+                            | "cu"
+                            | "cuh"
+                            | "md"
+                    )
+                }));
+        let blocked = is_env_config
+            || matches!(
+                stem,
+                "envrc"
+                    | "credentials"
+                    | "credential"
+                    | "secrets"
+                    | "secret"
+                    | "password"
+                    | "passwd"
+                    | "id_rsa"
+                    | "id_dsa"
+                    | "id_ed25519"
+                    | "id_ecdsa"
+                    | "netrc"
+                    | "npmrc"
+                    | "pypirc"
+                    | "dockerconfigjson"
+                    | "git-credentials"
+                    | "kubeconfig"
+                    | "service-account"
+                    | "service_account"
+            )
+            || matches!(
+                lower.as_str(),
+                ".ssh" | ".aws" | ".direnv" | ".docker" | ".kube" | ".env"
+            )
+            || lower.starts_with(".env.")
             || lower.ends_with(".env")
             || lower.starts_with("id_rsa")
             || lower.starts_with("id_dsa")
@@ -199,8 +231,12 @@ pub fn is_sensitive_path(path: &str) -> bool {
             || lower.starts_with("id_ecdsa")
             || lower.rsplit_once('.').is_some_and(|(_, ext)| {
                 matches!(ext, "pem" | "key" | "p12" | "pfx" | "jks" | "kdbx")
-            })
-    })
+            });
+        if blocked {
+            return true;
+        }
+    }
+    false
 }
 
 /// Catch embedded private keys and provider tokens without including their value in refusals.
@@ -377,7 +413,7 @@ pub fn plan(path: &Path) -> Result<SourcePlan, Error> {
 }
 
 /// The files a package's source is, relative to `root`, sorted: what publication and local code send.
-/// Cozy-owned project storage, credentials, keys, weights, bytecode and symlinks stay out and are said in `left`.
+/// Projects, Cozy-owned project storage, credentials, keys, weights, bytecode and symlinks stay out and are said in `left`.
 pub fn source_files(root: &Path, left: &mut Vec<String>) -> Result<Vec<PathBuf>, Error> {
     let mut files = vec![];
     walk(root, Path::new(""), &mut files, left)?;
@@ -394,15 +430,19 @@ fn walk(
     const SKIP: &str = ".git .hg .svn .jj __pycache__ .mypy_cache .ruff_cache .pytest_cache .tox";
     const SKIP_AT_ROOT: &str = ".venv venv node_modules .idea .vscode build dist";
     const PROJECT_DIRS: &str = ".cozy .vault-machine .vault-calcifer .vault-inputs .vault-journal .vault-runtime project.vault.data";
-    const PROJECT_FILES: &str = ".vault-local-execution.json .cozy-apfs-v1 project.vault.keys.json project.vault.journal-pending";
+    const PROJECT_FILES: &str = ".vault-local-execution.json .cozy-apfs-v1 project.vault.keys.json project.vault.journal-pending .vault-transition.json .vault-transition.verify.json .vault-kept.json";
     const REFUSED_SUFFIXES: &str = ".pyc .pyo .pickle .pkl .pt .ckpt .safetensors .onnx .gguf";
     let listed = |list: &str, name: &str| list.split(' ').any(|item| item == name);
     let unreadable = |e: std::io::Error| refuse("project_unreadable", e);
     let directory = root.join(rel);
-    let project = directory.join("project.db").is_file()
-        || directory.join("project.vault.keys.json").is_file()
-        || directory.join(crate::machine::LOCAL_PRIVATE_MARKER).is_file()
-        || (directory.join("project.yaml").is_file() && directory.join("project.lock").is_file());
+    let native = ["project.db", "project.vault.keys.json", ".vault-transition.json", crate::machine::LOCAL_PRIVATE_MARKER]
+        .iter().any(|name| directory.join(name).is_file());
+    // A project in the package's folder, or a copy of one, is no part of its source. A package that is itself a project's folder is.
+    if native && !rel.as_os_str().is_empty() {
+        left.push(format!("{} (a Cozy project)", rel.display()));
+        return Ok(());
+    }
+    let project = native || (directory.join("project.yaml").is_file() && directory.join("project.lock").is_file());
     for entry in fs::read_dir(&directory).map_err(unreadable)? {
         let entry = entry.map_err(unreadable)?;
         let name = entry.file_name().to_string_lossy().to_lowercase();
@@ -433,7 +473,9 @@ fn walk(
             continue;
         }
         if kind.is_dir() {
-            if is_sensitive_path(&name) {
+            // Pass trailing `/` so directory names like `src/env/` are treated as directories
+            // rather than bare leaf `env` files, while `.ssh/`, `.aws/`, `secrets/` stay blocked.
+            if is_sensitive_path(&format!("{name}/")) {
                 left.push(format!("{} (holds credentials)", path.display()));
                 continue;
             }
@@ -475,4 +517,56 @@ fn executable(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn executable(_path: &Path) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_path_allows_rust_env_source_and_refuses_dotenv_and_keys() {
+        // cl-1472: source/doc modules named `env.<code_ext>` or under `env/` are code, not secrets.
+        for allowed in [
+            "crates/api/src/env.rs",
+            "crates/api/src/env/mod.rs",
+            "src/env.rs",
+            "web/app/src/env.ts",
+            "web/app/src/env.d.ts",
+            "scripts/env.js",
+            "tools/env.py",
+            "pkg/env.go",
+            "docs/env.md",
+            "env/",
+        ] {
+            assert!(!is_sensitive_path(allowed), "expected {allowed} to be allowed");
+        }
+
+        // Actual dotenv, non-dot env config files, keys, and credential files stay refused.
+        for blocked in [
+            ".env",
+            "crates/.env",
+            ".env.local",
+            "deploy/.env.production",
+            "local.env",
+            ".envrc",
+            "env",
+            "deploy/env",
+            "env.local",
+            "deploy/env.prod",
+            "config/env.json",
+            "config/env.yaml",
+            "config/env.yml",
+            "config/env.toml",
+            "scripts/env.sh",
+            "config/env.ini",
+            "crates/credentials.rs",
+            ".ssh/id_rsa",
+            "certs/server.pem",
+            "certs/private.key",
+            ".aws/credentials",
+            "service_account.json",
+        ] {
+            assert!(is_sensitive_path(blocked), "expected {blocked} to be refused");
+        }
+    }
 }

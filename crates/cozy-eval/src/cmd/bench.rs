@@ -607,7 +607,7 @@ impl BenchRcArgs {
                 Ok(rw) => Some(rw),
                 Err(err) => {
                     eprintln!(
-                        "warning: Calcifer rewriter unavailable ({err}); proceeding with raw prompts"
+                        "warning: Calcifer rewriter unavailable ({err}); the arms with rewritten prompts will fail"
                     );
                     None
                 }
@@ -652,7 +652,7 @@ impl BenchRcArgs {
             for model in &comfy_models {
                 let mut ran_model_cell = false;
                 for case in &cases {
-                    if !model.supports_case(&case.id) {
+                    if !model.supports_comfyui_case(&case.id) {
                         continue;
                     }
                     ran_model_cell = true;
@@ -726,7 +726,7 @@ impl BenchRcArgs {
                     continue;
                 }
                 for arm in &arms {
-                    if arm == "official" && !model.supports_official_pe {
+                    if arm == "official" && !model.has_official_pe(case) {
                         continue;
                     }
                     if arm == "qwen4" && !model.supports_qwen4_pe {
@@ -930,7 +930,7 @@ impl BenchRunArgs {
                 match PromptRewriter::connect(self.calcifer_url.clone(), None, self.timeout_secs) {
                     Ok(rw) => Some(rw),
                     Err(err) => {
-                        eprintln!("warning: Calcifer rewriter unavailable ({err}); proceeding with raw prompts");
+                        eprintln!("warning: Calcifer rewriter unavailable ({err}); the arms with rewritten prompts will fail");
                         None
                     }
                 }
@@ -962,7 +962,7 @@ impl BenchRunArgs {
                         continue;
                     }
                     for arm in &arms {
-                        if arm == "official" && !model.supports_official_pe {
+                        if arm == "official" && !model.has_official_pe(case) {
                             continue;
                         }
                         if arm == "qwen4" && !model.supports_qwen4_pe {
@@ -1069,7 +1069,7 @@ impl BenchRunArgs {
                 for model in &comfy_models {
                     let mut ran_model_cell = false;
                     for case in &cases {
-                        if !model.supports_case(&case.id) {
+                        if !model.supports_comfyui_case(&case.id) {
                             continue;
                         }
                         ran_model_cell = true;

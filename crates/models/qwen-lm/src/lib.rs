@@ -10,9 +10,11 @@
 #![forbid(unsafe_code)]
 
 mod aliases;
+mod common;
 pub use aliases::hf_llm_to_gguf_key;
 
 pub mod arch;
+pub mod chat_dialect;
 pub mod entrypoints;
 pub mod qwen3;
 pub mod qwen3_5;

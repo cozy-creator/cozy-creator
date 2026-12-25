@@ -176,7 +176,7 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
     let (descriptor, token, actor) = match proof { Ok(value) => value, Err(error) => return Refusal::from(error).into_response() };
     let selected = async {
         let checked = descriptor.clone();
-        let fresh = tokio::task::spawn_blocking(move || crate::private_io::register(&checked, &token, &actor)).await
+        let fresh = tokio::task::spawn_blocking(move || crate::private_io::admit(&checked, &token, &actor)).await
             .map_err(|_| Error::internal("private_storage_stopped", "private workspace verification stopped"))?
             .map_err(|_| Error::forbidden("private_storage_proof", "the private workspace is locked or its proof is invalid"))?;
         if fresh {
@@ -761,7 +761,7 @@ async fn pair_offer(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -
                 if let Some(ctrl) = m.identity.remote_pair_listener.as_ref() {
                     let mut handle = ctrl.handle.lock().unwrap_or_else(|e| e.into_inner());
                     if !m.identity.pairing.has_active()
-                        && !crate::machine::grant::authorized(&m.identity.home)
+                        && crate::machine::grant::unshared(&m.identity.home)
                     {
                         if let Some(h) = handle.take() {
                             h.abort();
@@ -781,7 +781,7 @@ async fn pair_offer(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(ttl_secs) + Duration::from_millis(250)).await;
             let mut handle = ctrl.handle.lock().unwrap_or_else(|e| e.into_inner());
-            if !pairing.has_active() && !crate::machine::grant::authorized(&home) {
+            if !pairing.has_active() && crate::machine::grant::unshared(&home) {
                 if let Some(h) = handle.take() {
                     h.abort();
                 }

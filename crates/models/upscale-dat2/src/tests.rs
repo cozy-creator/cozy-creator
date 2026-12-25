@@ -12,7 +12,7 @@ use strassen::exec::{
 use strassen::prelude::{Accum, DType, HostTensor, Image, Layout, TensorDesc, plan_tile_axis};
 use strassen::SmArch;
 use strassen_model::{
-    HostAuthorSession, LocalRunHarness, ModelError, NullTextEncoder, PrepareMeta, RunCtx,
+    HostAuthorSession, InvocationEnv, LocalRunHarness, ModelError, NullTextEncoder, PrepareMeta,
     RunProgressSink, WeightSlots,
 };
 
@@ -131,9 +131,9 @@ fn tile_grid_seam_ramp_multitile_parity_and_cancellation() {
     assert_eq!(plan.tiles.len(), 4);
 
     let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-    let mut ctx = harness.ctx().unwrap();
+    let mut env = harness.env();
     let (untiled, tiled) = host
-        .run_request(&mut ctx, 1, |req| {
+        .run_request(&mut env, 1, |req| {
             let cfg_c = cfg.clone();
             let plan_c = plan.clone();
             let x_c = x_vals.clone();
@@ -183,18 +183,16 @@ fn tile_grid_seam_ramp_multitile_parity_and_cancellation() {
     };
     let weights = WeightSlots::new();
     let text_enc = NullTextEncoder;
-    let staged = StagedInputs::default();
-    let mut cancel_ctx = RunCtx::new(
+    let mut cancel_env = InvocationEnv::new(
         Arc::clone(&engine),
         &weights,
         &text_enc,
-        &staged,
         &mut sink,
         None,
         Arc::clone(&cancel),
     );
     let err = host
-        .run_request(&mut cancel_ctx, 1, |req| {
+        .run_request(&mut cancel_env, 1, |req| {
             let cfg_c = cfg.clone();
             let plan_c = plan.clone();
             let x_c = x_vals.clone();
@@ -212,7 +210,7 @@ fn tile_grid_seam_ramp_multitile_parity_and_cancellation() {
         matches!(err, ModelError::Cancelled),
         "expected Cancelled, got {err:?}"
     );
-    drop(cancel_ctx);
+    drop(cancel_env);
     assert_eq!(sink.events, vec![(1, 4)]);
 }
 
@@ -296,10 +294,10 @@ fn alpha_preservation_entrypoint_contract_and_checkpoint_mount() {
         )
         .unwrap();
     let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-    let mut ctx = harness.ctx().unwrap();
-    let (raw_semi, _) = host
+    let mut env = harness.env();
+    let out_semi = host
         .run_entrypoint(
-            &mut ctx,
+            &mut env,
             &reg,
             "_/upscale-models",
             &hints_semi.canonical_entrypoint,
@@ -308,12 +306,12 @@ fn alpha_preservation_entrypoint_contract_and_checkpoint_mount() {
             Default::default(),
         )
         .unwrap();
-    let img_semi: Image = serde_json::from_value(raw_semi).unwrap();
+    let img_semi: Image = serde_json::from_value(out_semi.value).unwrap();
     assert_eq!((img_semi.width(), img_semi.height()), (1920, 1080));
-    assert!(ctx.run_meta().has_alpha);
-    assert_eq!(ctx.run_meta().extra_doc_fields["resolution"], json!("1080p"));
-    assert_eq!(ctx.run_meta().extra_doc_fields["passes"], json!(0));
-    let emitted = ctx.emitted_images();
+    assert!(out_semi.meta.has_alpha);
+    assert_eq!(out_semi.meta.extra_doc_fields["resolution"], json!("1080p"));
+    assert_eq!(out_semi.meta.extra_doc_fields["passes"], json!(0));
+    let emitted = &out_semi.emitted_images;
     assert_eq!(emitted.len(), 1);
     assert_eq!(emitted[0].artifact.format, ImageFormat::Webp);
     let hdr = strassen_media::image::decode_webp_lossless_header(&emitted[0].bytes).unwrap();
@@ -350,10 +348,10 @@ fn alpha_preservation_entrypoint_contract_and_checkpoint_mount() {
         )
         .unwrap();
     let mut harness_op = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-    let mut ctx_op = harness_op.ctx().unwrap();
-    let _ = host
+    let mut env_op = harness_op.env();
+    let out_op = host
         .run_entrypoint(
-            &mut ctx_op,
+            &mut env_op,
             &reg,
             "_/upscale-models",
             &hints_op.canonical_entrypoint,
@@ -362,9 +360,9 @@ fn alpha_preservation_entrypoint_contract_and_checkpoint_mount() {
             Default::default(),
         )
         .unwrap();
-    assert!(ctx_op.run_meta().has_alpha);
+    assert!(out_op.meta.has_alpha);
     let (op_rgba, ow, oh) =
-        strassen_media::image::decode_webp_lossless_rgba(&ctx_op.emitted_images()[0].bytes)
+        strassen_media::image::decode_webp_lossless_rgba(&out_op.emitted_images[0].bytes)
             .unwrap();
     assert_eq!((ow, oh), (1920, 1080));
     assert_eq!(&op_rgba[..4], &[45, 120, 215, 255]);
@@ -381,10 +379,10 @@ fn alpha_preservation_entrypoint_contract_and_checkpoint_mount() {
     assert_eq!(picture_size(16, 9, Resolution::R1080p).unwrap(), (1920, 1080));
     assert_eq!(passes(225, 225, (2160, 2160), 4).unwrap(), 2);
     let mut pass_harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-    let mut pass_ctx = pass_harness.ctx().unwrap();
+    let mut pass_env = pass_harness.env();
     let (rgb_in, alpha_in) = semi_img.split_rgb_alpha();
     let up_rgb = host
-        .run_request(&mut pass_ctx, 1, |req| {
+        .run_request(&mut pass_env, 1, |req| {
             let cfg_c = cfg.clone();
             let rgb_c = rgb_in.clone();
             Box::pin(async move {
@@ -583,10 +581,10 @@ fn tiny_synthetic_cpu_warm_zero_movement_and_direct_3conv() {
 
     let mut run_pass = |h: &mut HostAuthorSession| {
         let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
-        let mut ctx = harness.ctx().unwrap();
+        let mut env = harness.env();
         let cfg_c = cfg.clone();
         let img_c = img_small.clone();
-        h.run_request(&mut ctx, 1, |req| {
+        h.run_request(&mut env, 1, |req| {
             Box::pin(async move {
                 dat2_upscale_pass_rgb8(req, &img_c, &cfg_c, TILE, OVERLAP, true).await
             })
@@ -626,10 +624,10 @@ fn tiny_synthetic_cpu_warm_zero_movement_and_direct_3conv() {
     };
     let (eng_d, mut host_d) = build_synthetic_dat2_host(&direct_cfg, 77, None);
     let mut harness_d = LocalRunHarness::new().with_engine(eng_d);
-    let mut ctx_d = harness_d.ctx().unwrap();
+    let mut env_d = harness_d.env();
     let img_d = RgbImage::new(8, 6, vec![128u8; 8 * 6 * 3]).unwrap();
     let out_d = host_d
-        .run_request(&mut ctx_d, 1, |req| {
+        .run_request(&mut env_d, 1, |req| {
             Box::pin(async move {
                 dat2_upscale_pass_rgb8(req, &img_d, &direct_cfg, TILE, OVERLAP, true).await
             })

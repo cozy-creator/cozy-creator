@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
 
@@ -290,12 +291,13 @@ fn check_slice_in_backing(
     Ok((start, end))
 }
 
+/// The labels are written out only for an error: every output is compared with every live value.
 fn check_no_overlap(
     hazard: AliasHazard,
     context: &str,
-    a_label: &str,
+    a_label: impl Display,
     a: &ArenaSlice,
-    b_label: &str,
+    b_label: impl Display,
     b: &ArenaSlice,
 ) -> Result<(), CheckError> {
     let (a_start, a_end) = slice_range(a, context)?;
@@ -307,10 +309,10 @@ fn check_no_overlap(
         return Err(CheckError::OverlappingArenaSlice {
             hazard,
             context: context.to_owned(),
-            a_label: a_label.to_owned(),
+            a_label: a_label.to_string(),
             a_start,
             a_end,
-            b_label: b_label.to_owned(),
+            b_label: b_label.to_string(),
             b_start,
             b_end,
         });
@@ -1000,9 +1002,9 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 check_no_overlap(
                     AliasHazard::InputAlias,
                     "graph inputs",
-                    &inp_val.to_string(),
+                    inp_val,
                     &slice,
-                    &other_val.to_string(),
+                    other_val,
                     other_slice,
                 )?;
             }
@@ -1146,9 +1148,9 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                     check_no_overlap(
                         AliasHazard::InputAlias,
                         &format!("tile {} inputs", tile.tile_index),
-                        &val_id.to_string(),
+                        val_id,
                         slice,
-                        &other_val.to_string(),
+                        other_val,
                         other_slice,
                     )?;
                 }
@@ -1680,9 +1682,9 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                         check_no_overlap(
                             AliasHazard::War,
                             &ctx,
-                            &format!("output {out_val}"),
+                            format_args!("output {out_val}"),
                             &out_slice,
-                            &format!("live {live_val}"),
+                            format_args!("live {live_val}"),
                             live_slice,
                         )?;
                     }
@@ -1690,9 +1692,9 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                         check_no_overlap(
                             AliasHazard::Waw,
                             &ctx,
-                            &format!("output {out_val}"),
+                            format_args!("output {out_val}"),
                             &out_slice,
-                            &format!("output {other_out}"),
+                            format_args!("output {other_out}"),
                             &other_slice,
                         )?;
                     }
@@ -1710,7 +1712,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                             &ctx,
                             "workspace",
                             ws,
-                            &format!("live {live_val}"),
+                            format_args!("live {live_val}"),
                             live_slice,
                         )?;
                     }
@@ -1720,7 +1722,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                             &ctx,
                             "workspace",
                             ws,
-                            &format!("output {out_val}"),
+                            format_args!("output {out_val}"),
                             &out_slice,
                         )?;
                     }
@@ -3497,17 +3499,38 @@ fn verify_decode_fusions(
         if gdn.op_gdn != op_gdn {
             return Err(err(&sub, "key != op_gdn".to_owned()));
         }
-        let Some(sib) = df.fused_sibling_linear.get(&gdn.op_sib) else {
-            return Err(err(
-                &sub,
-                "op_sib missing from fused_sibling_linear".to_owned(),
-            ));
-        };
-        if !sib.keep_f32 || !matches!(sib.members.len(), 2 | 4) {
-            return Err(err(
-                &sub,
-                "op_sib must be 2- or 4-way sibling linear with keep_f32".to_owned(),
-            ));
+        if let Some(sib) = df.fused_sibling_linear.get(&gdn.op_sib) {
+            if !sib.keep_f32 || !matches!(sib.members.len(), 2 | 4) {
+                return Err(err(
+                    &sub,
+                    "op_sib must be 2- or 4-way sibling linear with keep_f32".to_owned(),
+                ));
+            }
+            for m in &sib.members {
+                if !gdn.f32_val_slots.iter().any(|&(v, _)| v == m.out_val) {
+                    return Err(err(
+                        &sub,
+                        format!(
+                            "sibling output {} is kept in F32 but has no slot",
+                            m.out_val
+                        ),
+                    ));
+                }
+            }
+        } else {
+            if df.skip_ops.contains(&gdn.op_sib) {
+                return Err(err(&sub, "op_sib runs in another launch".to_owned()));
+            }
+            let (n_lin, _, _, outs_lin, _, _) = compute_at(gdn.op_sib, &sub)?;
+            let wide = (outs_lin[0].0, F32DecodeSlot::Lin(0));
+            if !matches!(&n_lin.op, OpKind::Linear { weight, bias: None, .. } if weight.encoding.is_ggml())
+                || !gdn.f32_val_slots.contains(&wide)
+            {
+                return Err(err(
+                    &sub,
+                    "op_sib must be a sibling slab or one GGML Linear held at Lin(0)".to_owned(),
+                ));
+            }
         }
         let Some(cp) = df.fused_ssm_conv.get(&gdn.op_conv_silu) else {
             return Err(err(
@@ -3517,6 +3540,12 @@ fn verify_decode_fusions(
         };
         if cp.seq_len != 1 {
             return Err(err(&sub, "F_GDN_F32 requires conv seq_len == 1".to_owned()));
+        }
+        if cp.snap_out.is_some() {
+            return Err(err(
+                &sub,
+                "the step must leave a copy of the convolution's history, which F_GDN_F32 doesn't write".to_owned(),
+            ));
         }
         let Some(dp) = df.fused_gdn_decay_beta.get(&gdn.op_decay) else {
             return Err(err(
@@ -3570,7 +3599,10 @@ fn verify_decode_fusions(
                 OpKind::Slice { .. }
                     | OpKind::RmsNorm { .. }
                     | OpKind::Elementwise(
-                        ElementwiseOp::Scale(_) | ElementwiseOp::Silu | ElementwiseOp::Mul
+                        ElementwiseOp::Scale(_)
+                            | ElementwiseOp::Silu
+                            | ElementwiseOp::Sigmoid
+                            | ElementwiseOp::Mul
                     )
                     | OpKind::WeightConst { .. }
                     | OpKind::Expand { .. }

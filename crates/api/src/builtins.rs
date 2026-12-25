@@ -7,7 +7,8 @@
 //! zero static JSON copies.
 
 use std::collections::BTreeMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use cozy_model_catalog::CATALOG;
 use cozy_plugin_spec::{LlmUnavailable, ModelSpec, RuntimeKind};
@@ -56,6 +57,8 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/orbit",
     "_/minimax-h3-image",
     "_/p-h3-image",
+    "_/relayvsr",
+    "_/seedvr2",
     "_/upscale-models",
 ];
 
@@ -211,10 +214,11 @@ impl BuiltinPackage {
         shown(self.package)
     }
 
-    /// Human-readable package title (`FLUX.2 Klein`, `MiniMax H3`, `Qwen Image 2.1`).
+    /// Human-readable package title (`FLUX.3 Klein`, `MiniMax H3`, `Qwen Image 2.1`),
+    /// read directly from [`ModelSpec::title`] when declared.
     pub fn title(&self) -> String {
-        if self.package == "_/flux-2" {
-            return "FLUX.2 Klein".to_owned();
+        if !self.spec.title.trim().is_empty() {
+            return self.spec.title.trim().to_owned();
         }
         tool::title(&self.shown(), self.summary)
     }
@@ -228,10 +232,30 @@ impl BuiltinPackage {
         doc
     }
 
+    /// Return this built-in package's pre-cached normalized descriptor (`cl-1495`), performing
+    /// zero per-call JSON projection or serialization after first initialization per
+    /// [`schema_hash_epoch`].
+    pub fn cached_descriptor(&self) -> Arc<CachedBuiltinDescriptor> {
+        let all = cached_descriptors();
+        all.iter()
+            .find(|d| d.package == self.package)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(build_cached_descriptor(self)))
+    }
+
     /// Look up the verified runtime `OperationDescriptor::schema_hash` (16 lowercase hex chars)
     /// published for `entrypoint` on this built-in package, if registered.
     pub fn schema_hash(&self, entrypoint: &str) -> Option<String> {
         schema_hash(self.package, entrypoint)
+    }
+
+    /// Resolve the declarative [`cozy_plugin_spec::EntrypointCapabilities`] for `entrypoint` on
+    /// this built-in package (`cl-1499`).
+    pub fn entrypoint_capabilities(
+        &self,
+        entrypoint: &str,
+    ) -> cozy_plugin_spec::EntrypointCapabilities {
+        self.spec.entrypoint_capabilities(entrypoint)
     }
 
     /// Parse the projected `cozy.package/1` JSON into a typed [`Interface`].
@@ -292,9 +316,98 @@ fn canonical_schema_package(raw: &str) -> String {
         .unwrap_or_else(|| normalize_package(raw))
 }
 
-fn runtime_schema_hashes() -> &'static RwLock<BTreeMap<(String, String), String>> {
-    static HASHES: OnceLock<RwLock<BTreeMap<(String, String), String>>> = OnceLock::new();
-    HASHES.get_or_init(|| RwLock::new(BTreeMap::new()))
+type SchemaHashes = BTreeMap<(String, String), String>;
+
+static BUILT_IN: OnceLock<fn() -> Vec<(String, String, String)>> = OnceLock::new();
+static RUNTIME_SCHEMA_HASHES: OnceLock<RwLock<SchemaHashes>> = OnceLock::new();
+
+/// Where the hashes of the runtime built into this program come from: read at the first look-up, since building its registry takes
+/// tens of milliseconds and most commands look none up.
+pub fn schema_hashes_from(built_in: fn() -> Vec<(String, String, String)>) {
+    if BUILT_IN.set(built_in).is_ok() {
+        if let Some(lock) = RUNTIME_SCHEMA_HASHES.get() {
+            let mut map = lock.write().unwrap_or_else(|e| e.into_inner());
+            let (_, changed) = insert_schema_hashes(&mut map, built_in());
+            drop(map);
+            if changed {
+                SCHEMA_HASH_EPOCH.fetch_add(1, Ordering::AcqRel);
+            }
+        } else {
+            // Bump epoch so any early `cached_descriptors()` snapshot taken before registration
+            // refreshes on next read (triggering lazy `BUILT_IN` initialization).
+            SCHEMA_HASH_EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Pre-cached normalized descriptor for a built-in package (`cl-1495`).
+///
+/// Built once per [`schema_hash_epoch`] so child dispatch and Wasm invocable discovery incur
+/// zero per-call `to_package_manifest_json()` / `serde_json::to_vec` / `serde_json::from_slice`
+/// overhead.
+#[derive(Debug)]
+pub struct CachedBuiltinDescriptor {
+    pub package: &'static str,
+    pub application: &'static str,
+    pub interface: Arc<Value>,
+    pub interface_bytes: Arc<[u8]>,
+}
+
+fn build_cached_descriptor(builtin: &BuiltinPackage) -> CachedBuiltinDescriptor {
+    let value = builtin.interface_value();
+    let bytes = serde_json::to_vec(&value).unwrap_or_default();
+    CachedBuiltinDescriptor {
+        package: builtin.package,
+        application: builtin.application,
+        interface: Arc::new(value),
+        interface_bytes: Arc::from(bytes),
+    }
+}
+
+static SCHEMA_HASH_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic epoch bumped whenever [`register_schema_hashes`] changes any built-in schema hash.
+pub fn schema_hash_epoch() -> u64 {
+    SCHEMA_HASH_EPOCH.load(Ordering::Acquire)
+}
+
+/// Pre-cached descriptors for every built-in package (`cl-1495`), refreshed automatically if
+/// [`register_schema_hashes`] updates any schema hash.
+pub fn cached_descriptors() -> Arc<Vec<Arc<CachedBuiltinDescriptor>>> {
+    static CACHE: OnceLock<RwLock<(u64, Arc<Vec<Arc<CachedBuiltinDescriptor>>>)>> = OnceLock::new();
+    let epoch = schema_hash_epoch();
+    let lock = CACHE.get_or_init(|| {
+        let built: Vec<_> = BUILTINS
+            .iter()
+            .map(|b| Arc::new(build_cached_descriptor(b)))
+            .collect();
+        RwLock::new((epoch, Arc::new(built)))
+    });
+    if let Ok(guard) = lock.read()
+        && guard.0 == epoch
+    {
+        return Arc::clone(&guard.1);
+    }
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    let fresh_epoch = schema_hash_epoch();
+    if guard.0 != fresh_epoch {
+        let built: Vec<_> = BUILTINS
+            .iter()
+            .map(|b| Arc::new(build_cached_descriptor(b)))
+            .collect();
+        *guard = (fresh_epoch, Arc::new(built));
+    }
+    Arc::clone(&guard.1)
+}
+
+fn runtime_schema_hashes() -> &'static RwLock<SchemaHashes> {
+    RUNTIME_SCHEMA_HASHES.get_or_init(|| {
+        let mut hashes = SchemaHashes::new();
+        if let Some(built_in) = BUILT_IN.get() {
+            let _ = insert_schema_hashes(&mut hashes, built_in());
+        }
+        RwLock::new(hashes)
+    })
 }
 
 /// Register verified runtime `OperationDescriptor::schema_hash` values (`(package, entrypoint,
@@ -304,10 +417,24 @@ pub fn register_schema_hashes<I>(entries: I) -> usize
 where
     I: IntoIterator<Item = (String, String, String)>,
 {
-    let mut map = runtime_schema_hashes()
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
+    let (inserted, changed) = {
+        let mut map = runtime_schema_hashes()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        insert_schema_hashes(&mut map, entries)
+    };
+    if changed {
+        SCHEMA_HASH_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+    inserted
+}
+
+fn insert_schema_hashes(
+    map: &mut SchemaHashes,
+    entries: impl IntoIterator<Item = (String, String, String)>,
+) -> (usize, bool) {
     let mut inserted = 0usize;
+    let mut changed = false;
     for (pkg, ep, hash) in entries {
         let canonical = canonical_schema_package(&pkg);
         let ep_trimmed = ep.trim();
@@ -317,10 +444,13 @@ where
         if canonical.is_empty() || ep_trimmed.is_empty() {
             continue;
         }
-        map.insert((canonical, ep_trimmed.to_owned()), norm_hash);
+        let prev = map.insert((canonical, ep_trimmed.to_owned()), norm_hash.clone());
+        if prev.as_deref() != Some(norm_hash.as_str()) {
+            changed = true;
+        }
         inserted += 1;
     }
-    inserted
+    (inserted, changed)
 }
 
 /// Number of built-in `(package, entrypoint)` schema hashes currently published in-process.
@@ -442,6 +572,15 @@ pub fn is_builtin(package: &str) -> bool {
     find(package).is_some()
 }
 
+/// Resolve declarative [`cozy_plugin_spec::EntrypointCapabilities`] for a built-in
+/// `(package, entrypoint)` pair (`cl-1499`).
+pub fn entrypoint_capabilities(
+    package: &str,
+    entrypoint: &str,
+) -> Option<cozy_plugin_spec::EntrypointCapabilities> {
+    find(package).map(|b| b.entrypoint_capabilities(entrypoint))
+}
+
 /// All canvas tools across every built-in Strassen and LLM package.
 pub fn tools() -> Vec<Tool> {
     BUILTINS.iter().flat_map(BuiltinPackage::tools).collect()
@@ -486,26 +625,51 @@ pub fn retired_field_reason(tool_or_pkg: &str, field: &str) -> Option<String> {
     }
 }
 
-/// Fills what `input` leaves out of a Qwen `ask` with plain settings (cr-445). Unset, they mean the model's own published sampling, which
-/// suits a chat; a judge, a router or an enhancer needs the same answer to the same question, and its seed so that answer is reused.
-pub fn plain_sampling(target: &str, input: &mut serde_json::Map<String, Value>) {
-    let name = target.split('@').next().unwrap_or(target);
-    let has_top_k = match name.strip_prefix("_/").unwrap_or(name) {
-        "qwen3/ask" | "qwen3.5/ask" | "qwen4/ask" => true,
-        "qwen3.6/ask" => false,
-        _ => return,
-    };
+/// Fills what `input` leaves out of a sampling callable with deterministic plain settings (cr-445),
+/// strictly driven by the callable's declared request schema (`max_tokens`, `temperature`, `top_p`,
+/// `presence_penalty`, `seed`, and optional `top_k`).
+pub fn plain_sampling_for_callable(
+    callable: &crate::interface::Callable,
+    input: &mut serde_json::Map<String, Value>,
+) {
+    if !callable.has_field("temperature") || !callable.has_field("max_tokens") {
+        return;
+    }
     let mut plain = |field: &str, value: Value| {
-        input.entry(field).or_insert(value);
+        if callable.has_field(field) {
+            input.entry(field).or_insert(value);
+        }
     };
     plain("max_tokens", 1024.into());
     plain("temperature", 0.0.into());
     plain("top_p", 1.0.into());
     plain("presence_penalty", 0.0.into());
     plain("seed", 0.into());
-    if has_top_k {
-        plain("top_k", 0.into());
+    plain("top_k", 0.into());
+}
+
+/// Fills what `input` leaves out of a built-in LLM `ask` target with deterministic plain settings
+/// (cr-445), driven by the target callable's declared `cozy.package/1` schema (including `top_k`
+/// only when declared by that callable). Unset, they mean the model's own published sampling, which
+/// suits a chat; a judge, a router or an enhancer needs the same answer to the same question, and
+/// its seed so that answer is reused.
+pub fn plain_sampling(target: &str, input: &mut serde_json::Map<String, Value>) {
+    let plain_target = node::plain(target.trim());
+    let Ok(parsed) = Published::parse(plain_target) else {
+        return;
+    };
+    let Some(builtin) = find(&parsed.package) else {
+        return;
+    };
+    let ep_name = parsed.function.as_deref().unwrap_or("ask");
+    let iface = builtin.interface();
+    let Some(callable) = iface.callables.iter().find(|c| c.name == ep_name) else {
+        return;
+    };
+    if callable.effective_role() != crate::interface::ToolRole::Llm {
+        return;
     }
+    plain_sampling_for_callable(callable, input);
 }
 
 #[cfg(test)]
@@ -515,7 +679,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 27);
+        assert_eq!(BUILTINS.len(), 14);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -583,11 +747,12 @@ mod tests {
                 interface.unavailable
             );
             let tools = builtin.tools();
-            assert!(
-                !tools.is_empty(),
-                "{} must expose at least one canvas tool",
-                builtin.package
-            );
+            if builtin.spec.slots.is_empty() && builtin.spec.canvas.is_none() {
+                // Workflow entrypoints are callable without pretending to be a single model tool.
+                assert!(interface.callables.iter().any(|c| !c.internal && !c.calls.is_empty()));
+            } else {
+                assert!(!tools.is_empty(), "{} must expose at least one canvas tool", builtin.package);
+            }
             for tool in &tools {
                 assert!(!tool.id.is_empty());
                 assert!(!tool.makes.is_empty());
@@ -598,18 +763,12 @@ mod tests {
 
     #[test]
     fn lookup_by_package_alias_and_application() {
-        assert_eq!(find("flux-2").map(|b| b.package), Some("_/flux-2"));
-        assert_eq!(find("ideogram-4-6").map(|b| b.package), Some("_/ideogram-4-6"));
-        assert_eq!(find("ideogram-4.6").map(|b| b.package), Some("_/ideogram-4-6"));
-        assert_eq!(find("hy-nomas").map(|b| b.package), Some("_/hy-nomas"));
-        assert_eq!(find("hynomas").map(|b| b.package), Some("_/hy-nomas"));
-        assert_eq!(
-            find_by_application("hy_nomas:app").map(|b| b.package),
-            Some("_/hy-nomas")
-        );
-        assert_eq!(find("_/flux-2@0.13.2").map(|b| b.package), Some("_/flux-2"));
         assert_eq!(
             find("flux-3-klein").map(|b| b.package),
+            Some("_/flux.3-klein")
+        );
+        assert_eq!(
+            find("_/flux.3-klein@0.13.2").map(|b| b.package),
             Some("_/flux.3-klein")
         );
         assert_eq!(
@@ -628,14 +787,6 @@ mod tests {
             find_by_application("qwen_image_2:app").map(|b| b.package),
             Some("_/qwen-image-2")
         );
-        assert_eq!(
-            find("hidream-o1").map(|b| b.package),
-            Some("_/hidream-o1")
-        );
-        assert_eq!(
-            find_by_application("hidream_o1:app").map(|b| b.package),
-            Some("_/hidream-o1")
-        );
         assert_eq!(find("qwen4").map(|b| b.package), Some("_/qwen4"));
         assert_eq!(find("_/qwen4").map(|b| b.package), Some("_/qwen4"));
         assert_eq!(find("qwen-4").map(|b| b.package), Some("_/qwen4"));
@@ -647,9 +798,8 @@ mod tests {
             find("qwen4").map(|b| b.runtime),
             Some(BuiltinRuntime::Llm)
         );
-        assert!(tool_of("flux-2/image").is_some());
+        assert!(tool_of("flux.3-klein/image").is_some());
         assert!(tool_of("qwen4/write").is_some());
-        assert!(tool_of("hidream-o1/generate").is_some());
         assert!(tool_of("_/minimax-h3/generate").is_some());
         assert!(tool_of("orbit").is_some());
     }
@@ -684,124 +834,22 @@ mod tests {
         check_default("qwen-image-2", "image", serde_json::json!(4));
         check_default("qwen-image-2", "upscale", serde_json::json!(4));
 
-        check_default("flux-2", "image", serde_json::json!(4));
-        check_default("flux-2", "upscale", serde_json::json!(4));
-
         check_default("flux.3-klein", "image", serde_json::json!(4));
         check_default("flux.3-klein", "upscale", serde_json::json!(4));
-
-        check_default("krea-2", "image", serde_json::json!(4));
-
-        check_default("ideogram-4-6", "generate", serde_json::Value::Null);
-        check_default("ideogram-4-6", "image", serde_json::json!(4));
-
-        check_default("moss-image", "image", serde_json::json!(4));
-        check_default("moss-image", "upscale", serde_json::json!(4));
 
         check_default("p-h3-image", "generate", serde_json::Value::Null);
         check_default("p-h3-image", "upscale", serde_json::json!(8));
 
         check_default("minimax-h3-image", "generate", serde_json::Value::Null);
-        check_default("hidream-o1", "generate", serde_json::Value::Null);
-
-        check_default("fibo-2", "image", serde_json::json!(4));
-        check_default("hunyuan-image-3", "image", serde_json::json!(4));
-        check_default("anima", "image", serde_json::json!("4"));
-        check_default("sdxl", "image", serde_json::json!(4));
-        check_default("sdxl", "upscale", serde_json::json!(8));
     }
 
     #[test]
-    fn flux_2_builtin_declares_on_demand_turbo_lora_slot_gated_on_request_turbo() {
-        let builtin = find("flux-2").expect("flux-2 builtin");
-        let parsed = builtin.interface_value();
-        let entrypoints = parsed["functions"].as_array().expect("functions");
-        let image = entrypoints
-            .iter()
-            .find(|e| e["name"] == "image")
-            .expect("flux-2/image");
-        let turbo_slot = image["models"]
-            .as_array()
-            .expect("image.models")
-            .iter()
-            .find(|m| m["path"] == "image.models.turbo_lora")
-            .expect("flux-2/image missing turbo_lora slot");
-        assert_eq!(turbo_slot["default"], "fal/flux-2-dev-turbo@0.2.0");
-        assert_eq!(turbo_slot["class"], "Flux2TurboLoRA");
-        assert_eq!(turbo_slot["on_demand"], true);
-        assert_eq!(turbo_slot["needs"], "request.turbo");
-        for ep_name in ["generate", "generate_turbo"] {
-            let ep = entrypoints
-                .iter()
-                .find(|e| e["name"] == ep_name)
-                .unwrap_or_else(|| panic!("flux-2/{ep_name}"));
-            let slot = ep["models"]
-                .as_array()
-                .expect("models")
-                .iter()
-                .find(|m| m["path"] == format!("{ep_name}.models.turbo_lora"))
-                .unwrap_or_else(|| panic!("flux-2/{ep_name} missing turbo_lora slot"));
-            assert_eq!(slot["default"], "fal/flux-2-dev-turbo@0.2.0");
-            assert_eq!(slot["on_demand"], true);
-        }
-    }
-
-    #[test]
-    fn sdxl_builtin_defaults_image_to_4mp_keeps_upscale_at_8mp_and_exposes_hidiffusion() {
-        let builtin = find("sdxl").expect("sdxl builtin");
-        let parsed = builtin.interface_value();
-        let entrypoints = parsed["functions"].as_array().expect("functions array");
-
-        let generate = entrypoints
-            .iter()
-            .find(|e| e["name"] == "generate")
-            .expect("sdxl/generate entrypoint");
-        let hi_field = generate["request"]["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"] == "hidiffusion")
-            .expect("sdxl/generate missing hidiffusion field");
-        assert_eq!(hi_field["default"], serde_json::Value::Null);
-        assert_eq!(hi_field["type"], serde_json::json!({ "union": ["bool", "null"] }));
-        assert_eq!(hi_field["wire"], "optional");
-
-        // Owner decision (2026-12-18): SDXL image box defaults to 4 MP (upscale stays 8 MP).
-        let image = entrypoints
-            .iter()
-            .find(|e| e["name"] == "image")
-            .expect("sdxl/image entrypoint");
-        let img_mp = image["request"]["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"] == "megapixels")
-            .expect("sdxl/image missing megapixels field");
-        assert_eq!(img_mp["default"], 4);
-        assert_eq!(img_mp["type"], serde_json::json!({ "literal": [1, 2, 4, 8, 16] }));
-
-        let upscale = entrypoints
-            .iter()
-            .find(|e| e["name"] == "upscale")
-            .expect("sdxl/upscale entrypoint");
-        let up_mp = upscale["request"]["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"] == "megapixels")
-            .expect("sdxl/upscale missing megapixels field");
-        assert_eq!(up_mp["default"], 8);
-    }
-
-    #[test]
-    fn qwen_image_2_and_ideogram_4_6_builtins_omit_retired_preserve_toggles() {
-        // Owner decision (2026-12-13): hard-cut raw `keep_unchanged` (qwen-image-2) and `snapback`
-        // (ideogram-4-6) toggles in favor of `<edit:name>` automatic smart pixel preservation.
+    fn qwen_image_2_builtin_omits_retired_preserve_and_transparent_toggles() {
+        // Owner decision (2026-12-13): hard-cut raw `keep_unchanged` in favor of `<edit:name>`.
         // Owner decision (2026-12-23): remove the `transparent` toggle on qwen-image-2 and retire loudly.
         for (pkg, eps, retired_key) in [
             ("qwen-image-2", &["generate", "generate_turbo", "image"][..], "keep_unchanged"),
             ("qwen-image-2", &["generate", "generate_turbo", "image"][..], "transparent"),
-            ("ideogram-4-6", &["generate", "image"][..], "snapback"),
         ] {
             let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
             let parsed = builtin.interface_value();
@@ -828,90 +876,12 @@ mod tests {
     }
 
     #[test]
-    fn face_identity_builtin_exposes_refine_faces_and_swap_face_tools() {
-        let builtin = find("face-identity").expect("face-identity builtin");
-        assert_eq!(builtin.package, "_/face-identity");
-        assert_eq!(builtin.application, "face_identity:app");
-        assert_eq!(builtin.runtime, BuiltinRuntime::Strassen);
-        assert_eq!(builtin.model_family, Some("face-identity"));
-        for alias in ["face-detailer", "face-swap", "refine-faces", "swap-face"] {
-            assert_eq!(
-                find(alias).map(|b| b.package),
-                Some("_/face-identity"),
-                "alias {alias} must resolve to _/face-identity"
-            );
-        }
-        assert_eq!(
-            find_by_application("face_identity:app").map(|b| b.package),
-            Some("_/face-identity")
-        );
-
-        let extract = tool_of("face-identity/extract_faces").expect("extract_faces tool");
-        assert_eq!(extract.id, "face-identity/extract_faces");
-        assert_eq!(extract.label, "Extract faces");
-        assert!(extract.fields.iter().any(|f| f.field == "references"));
-
-        let refine = tool_of("face-identity/refine_faces").expect("refine_faces tool");
-        assert_eq!(refine.id, "face-identity/refine_faces");
-        assert_eq!(refine.label, "Refine faces");
-        assert!(refine.fields.iter().any(|f| f.field == "image"));
-        assert!(refine.fields.iter().any(|f| f.field == "references"));
-        assert!(refine.fields.iter().any(|f| f.field == "strength"));
-
-        let swap = tool_of("face-identity/swap_face").expect("swap_face tool");
-        assert_eq!(swap.id, "face-identity/swap_face");
-        assert_eq!(swap.label, "Swap face");
-        assert!(swap.fields.iter().any(|f| f.field == "image"));
-        assert!(swap.fields.iter().any(|f| f.field == "references"));
-        assert!(swap.fields.iter().any(|f| f.field == "strength"));
-
-        let parsed = builtin.interface_value();
-        let entrypoints = parsed["functions"].as_array().expect("functions array");
-        assert_eq!(entrypoints.len(), 3);
-        let extract_ep = entrypoints
-            .iter()
-            .find(|e| e["name"] == "extract_faces")
-            .expect("extract_faces entrypoint");
-        assert_eq!(
-            extract_ep["models"].as_array().unwrap().len(),
-            1,
-            "extract_faces must declare only face_detector"
-        );
-        let refine_ep = entrypoints
-            .iter()
-            .find(|e| e["name"] == "refine_faces")
-            .expect("refine_faces entrypoint");
-        let refine_strength = refine_ep["request"]["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"] == "strength")
-            .unwrap();
-        assert_eq!(refine_strength["default"], 0.45);
-        let swap_ep = entrypoints
-            .iter()
-            .find(|e| e["name"] == "swap_face")
-            .expect("swap_face entrypoint");
-        let swap_strength = swap_ep["request"]["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"] == "strength")
-            .unwrap();
-        assert_eq!(swap_strength["default"], 1.0);
-    }
-
-    #[test]
-    fn edit_capable_builtins_declare_edit_frame_and_hunyuan_declares_megapixels() {
+    fn edit_capable_builtins_declare_edit_frame() {
         for (pkg, eps) in [
             ("qwen-image-2", &["generate", "generate_turbo", "image"][..]),
-            ("ideogram-4-6", &["generate", "image"][..]),
-            ("flux-2", &["generate", "generate_turbo", "image"][..]),
             ("flux.3-klein", &["generate", "generate_turbo", "image"][..]),
             ("minimax-h3-image", &["generate"][..]),
             ("p-h3-image", &["generate"][..]),
-            ("sdxl", &["generate", "image"][..]),
-            ("fibo-2", &["generate", "generate_turbo", "image"][..]),
         ] {
             let builtin = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
             let parsed = builtin.interface_value();
@@ -945,21 +915,6 @@ mod tests {
                 );
             }
         }
-
-        let hunyuan = find("hunyuan-image-3").expect("hunyuan-image-3 builtin");
-        assert_eq!(hunyuan.release, "0.13.2");
-        let iface = hunyuan.interface();
-        for ep_name in ["generate", "generate_turbo", "image"] {
-            let callable = iface
-                .callables
-                .iter()
-                .find(|c| c.name == ep_name)
-                .unwrap_or_else(|| panic!("hunyuan-image-3 missing {ep_name}"));
-            assert!(
-                callable.field("megapixels").is_some(),
-                "hunyuan-image-3/{ep_name} must declare megapixels"
-            );
-        }
     }
 
     #[test]
@@ -967,7 +922,6 @@ mod tests {
         for legacy in [
             "ideogram-4",
             "qwen-image",
-            "seedvr2",
             "pan2",
             "minimax-h3-tools",
         ] {
@@ -1007,7 +961,7 @@ mod tests {
             }
         }
 
-        for pkg in ["qwen3", "qwen3.5", "qwen3.6"] {
+        for pkg in ["qwen3", "qwen3.5"] {
             let doc = find(pkg).expect("qwen builtin").interface_value();
             let lanes: HashSet<&str> = doc["recipes"]
                 .as_array()
@@ -1022,10 +976,10 @@ mod tests {
             );
         }
         for (pkg, expected_lanes) in [
-            ("hidream-o1", &["bf16", "int8"][..]),
-            ("hunyuan-image-3", &["int8", "nvfp4", "w4a8"][..]),
-            ("ideogram-4-6", &["int8", "fp8"][..]),
-            ("sdxl", &["fp8", "int8", "w4a8"][..]),
+            ("flux.3-klein", &["fp8", "int8", "nvfp4", "w4a8"][..]),
+            ("qwen-image-2", &["int8", "svdq-nvfp4", "w4a8"][..]),
+            ("p-h3-image", &["fp8", "int8", "nvfp4"][..]),
+            ("minimax-h3", &["bf16", "fp8", "int8", "nvfp4"][..]),
         ] {
             let doc = find(pkg).expect("strassen builtin").interface_value();
             let lanes: HashSet<&str> = doc["recipes"]
@@ -1087,33 +1041,6 @@ mod tests {
             );
         }
 
-        let k6 = find("kandinsky-6").expect("kandinsky-6 builtin");
-        let k6_doc = k6.interface_value();
-        let k6_gen = k6_doc["functions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["name"] == "generate")
-            .expect("kandinsky-6/generate");
-        assert_eq!(k6_gen["models"][0]["loras"], serde_json::json!(["transformer"]));
-        let k6_up = k6_doc["functions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["name"] == "upscale")
-            .expect("kandinsky-6/upscale");
-        assert_eq!(
-            k6_up["models"][0]["default"],
-            "kandinskylab/kandinsky-6.0-vsr-2.0-distilled2steps@0.1.0"
-        );
-        let k6_scale = k6_up["request"]["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"] == "resolution_scale")
-            .expect("kandinsky-6/upscale missing resolution_scale");
-        assert_eq!(k6_scale["default"], 2.25);
-
         for recipe in ph3_doc["recipes"].as_array().expect("recipes array") {
             let comps = recipe["plan"]["components"]
                 .as_array()
@@ -1136,31 +1063,6 @@ mod tests {
         }
         assert_eq!(ph3.interface().recipes.len(), 3);
 
-        let sdxl = find("sdxl").expect("sdxl builtin");
-        let sdxl_doc = sdxl.interface_value();
-        for recipe in sdxl_doc["recipes"].as_array().expect("recipes array") {
-            let comps = recipe["plan"]["components"]
-                .as_array()
-                .expect("plan.components");
-            assert!(
-                !comps
-                    .iter()
-                    .any(|c| c == "text_encoder" || c == "text_encoder_2"),
-                "sdxl recipe {} must not quantize force_bf16 CLIP encoders",
-                recipe["name"]
-            );
-            if let Some(include) = recipe["plan"]["include"].as_array() {
-                assert!(
-                    !include.iter().filter_map(|p| p.as_str()).any(|p| {
-                        p.starts_with("text_encoder.") || p.starts_with("text_encoder_2.")
-                    }),
-                    "sdxl recipe {} must not include CLIP patterns",
-                    recipe["name"]
-                );
-            }
-        }
-        assert_eq!(sdxl.interface().recipes.len(), 3);
-
         let h3 = find("minimax-h3").expect("minimax-h3 builtin");
         let h3_doc = h3.interface_value();
         assert!(
@@ -1176,7 +1078,7 @@ mod tests {
 
     #[test]
     fn qwen_llm_builtins_expose_optional_schema_field_on_ask() {
-        for pkg in ["qwen4", "qwen3.6", "qwen3.5", "qwen3"] {
+        for pkg in ["qwen4", "qwen3.5", "qwen3"] {
             let builtin = find(pkg).expect("qwen builtin");
             let interface = builtin.interface();
             let ask = interface
@@ -1197,46 +1099,8 @@ mod tests {
     }
 
     #[test]
-    fn runtime_wiring_audit_builtins_expose_loras_masks_regions_camera_and_relayvsr_ratios() {
-        // 1. FLUX.2 enables `transformer` LoRAs on all generation/edit/upscale entrypoints.
-        let flux2 = find("flux-2").expect("flux-2 builtin");
-        let flux2_iface = flux2.interface();
-        assert!(flux2_iface.unavailable.is_empty());
-        for ep_name in ["generate", "generate_turbo", "image", "upscale"] {
-            let c = flux2_iface
-                .callables
-                .iter()
-                .find(|c| c.name == ep_name)
-                .unwrap_or_else(|| panic!("flux-2 missing {ep_name}"));
-            let slot = c
-                .models
-                .iter()
-                .find(|s| s.class == "Flux2")
-                .unwrap_or_else(|| panic!("flux-2/{ep_name} missing Flux2 slot"));
-            assert_eq!(
-                slot.loras.as_deref(),
-                Some(&["transformer".to_owned()][..]),
-                "flux-2/{ep_name} must declare transformer LoRA support"
-            );
-        }
-
-        // 2. Hy-Nomas exposes `camera_extrinsics` and `camera_wasd` alongside `transformer` LoRAs.
-        let nomas = find("hy-nomas").expect("hy-nomas builtin");
-        let nomas_iface = nomas.interface();
-        assert!(nomas_iface.unavailable.is_empty());
-        let nomas_gen = nomas_iface
-            .callables
-            .iter()
-            .find(|c| c.name == "generate")
-            .expect("hy-nomas/generate");
-        assert!(nomas_gen.field("camera_extrinsics").is_some());
-        assert!(nomas_gen.field("camera_wasd").is_some());
-        assert_eq!(
-            nomas_gen.models[0].loras.as_deref(),
-            Some(&["transformer".to_owned()][..])
-        );
-
-        // 3. FLUX.3 Klein exposes `boxes`, `regions`, and `prompt_drafting` on generate/turbo/image.
+    fn runtime_wiring_audit_builtins_expose_regions_and_prompt_drafting() {
+        // FLUX.3 Klein exposes `boxes`, `regions`, and `prompt_drafting` on generate/turbo/image.
         let klein = find("flux.3-klein").expect("flux.3-klein builtin");
         let klein_iface = klein.interface();
         assert!(klein_iface.unavailable.is_empty());
@@ -1253,177 +1117,6 @@ mod tests {
                 "flux.3-klein/{ep_name} missing prompt_drafting"
             );
         }
-
-        // 4. Fibo 2, Ideogram 4.6, Anima, Krea 2 expose optional `mask`.
-        for (pkg, eps) in [
-            ("fibo-2", &["generate", "generate_turbo", "image"][..]),
-            ("ideogram-4-6", &["generate", "image"][..]),
-            ("anima", &["generate", "image"][..]),
-            ("krea-2", &["generate", "generate_turbo", "image"][..]),
-        ] {
-            let b = find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}"));
-            let iface = b.interface();
-            assert!(iface.unavailable.is_empty(), "{pkg} has unavailable callables");
-            for ep_name in eps {
-                let c = iface
-                    .callables
-                    .iter()
-                    .find(|c| c.name == *ep_name)
-                    .unwrap_or_else(|| panic!("{pkg} missing {ep_name}"));
-                let mask = c
-                    .field("mask")
-                    .unwrap_or_else(|| panic!("{pkg}/{ep_name} missing mask field"));
-                assert_eq!(mask.wire, crate::interface::Wire::Optional);
-                assert_eq!(mask.default, Some(serde_json::Value::Null));
-            }
-        }
-
-        // 5. Ideogram 4.6 `image` supports up to 16 MP; MOSS-Image `image` exposes `regions` + 4 MP;
-        //    Krea 2 `image` exposes `control` with active CEL `needs`.
-        let ideo_doc = find("ideogram-4-6").unwrap().interface_value();
-        let ideo_img = ideo_doc["functions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["name"] == "image")
-            .unwrap();
-        let ideo_mp = ideo_img["request"]["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"] == "megapixels")
-            .unwrap();
-        assert_eq!(
-            ideo_mp["type"],
-            serde_json::json!({ "literal": [1, 2, 4, 8, 16] })
-        );
-
-        let moss_doc = find("moss-image").unwrap().interface_value();
-        let moss_img = moss_doc["functions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["name"] == "image")
-            .unwrap();
-        let moss_mp = moss_img["request"]["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"] == "megapixels")
-            .unwrap();
-        assert_eq!(moss_mp["type"], serde_json::json!({ "literal": [1, 2, 4] }));
-        assert!(
-            moss_img["request"]["fields"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|f| f["name"] == "regions")
-        );
-
-        let krea_doc = find("krea-2").unwrap().interface_value();
-        let krea_img = krea_doc["functions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["name"] == "image")
-            .unwrap();
-        for fname in ["image", "denoise", "control", "mask"] {
-            assert!(
-                krea_img["request"]["fields"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|f| f["name"] == fname),
-                "krea-2/image missing {fname}"
-            );
-        }
-        for kind in ["depth", "pose", "lineart", "inpaint"] {
-            let slot = krea_img["models"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|m| m["path"] == format!("image.models.{kind}"))
-                .unwrap();
-            assert_ne!(
-                slot["needs"].as_str(),
-                Some("false"),
-                "krea-2/image {kind} slot must have active CEL needs"
-            );
-        }
-
-        // 6. RelayVSR relaxes `aspect_ratio` from `allowed: ["16:9"]` to range 0.25..=4.
-        let rvsr_doc = find("relayvsr").unwrap().interface_value();
-        let rvsr_up = rvsr_doc["functions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["name"] == "upscale")
-            .unwrap();
-        let ar = rvsr_up["request"]["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"] == "aspect_ratio")
-            .unwrap();
-        assert!(ar["extra"]["ratios"].get("allowed").is_none());
-        assert_eq!(ar["extra"]["ratios"]["min"], serde_json::json!(0.25));
-        assert_eq!(ar["extra"]["ratios"]["max"], serde_json::json!(4));
-    }
-
-    #[test]
-    fn ltx25_builtin_exposes_loras_keyframes_a2vid_ic_lora_4k_dfr() {
-        let builtin = find("ltx-2.5").expect("ltx-2.5 builtin");
-        let parsed = builtin.interface_value();
-        let entrypoints = parsed["functions"].as_array().expect("functions array");
-
-        for ep_name in ["generate", "retake"] {
-            let ep = entrypoints
-                .iter()
-                .find(|e| e["name"] == ep_name)
-                .unwrap_or_else(|| panic!("missing entrypoint {ep_name}"));
-            let models = ep["models"].as_array().unwrap();
-            let model = models
-                .iter()
-                .find(|m| m["class"] == "Ltx25")
-                .unwrap_or_else(|| panic!("{ep_name} missing Ltx25 model slot"));
-            assert_eq!(model["loras"], serde_json::json!(["transformer"]));
-            for companion in ["face_detector", "face_embedder", "face_swapper"] {
-                let forbidden_path = format!("{ep_name}.models.{companion}");
-                assert!(
-                    !models.iter().any(|m| m["path"] == forbidden_path),
-                    "{ep_name} must not duplicate face_identity slot {forbidden_path}"
-                );
-            }
-        }
-
-        let generate_ep = entrypoints
-            .iter()
-            .find(|e| e["name"] == "generate")
-            .expect("generate entrypoint");
-        let fields = generate_ep["request"]["fields"]
-            .as_array()
-            .expect("fields array");
-        for name in ["last_frame", "audio_input", "video_input", "dfr"] {
-            assert!(
-                fields.iter().any(|f| f["name"] == name),
-                "ltx-2.5 generate missing field {name}"
-            );
-        }
-        let res_field = fields
-            .iter()
-            .find(|f| f["name"] == "resolution")
-            .expect("resolution field");
-        assert_eq!(
-            res_field["type"]["literal"],
-            serde_json::json!(["720p", "1080p", "4k"])
-        );
-        let dfr_field = fields
-            .iter()
-            .find(|f| f["name"] == "dfr")
-            .expect("dfr field");
-        assert_eq!(dfr_field["default"], false);
-        let iface = builtin.interface();
-        assert!(iface.callables.iter().any(|c| c.name == "generate"));
     }
 
     #[test]
@@ -1467,23 +1160,6 @@ mod tests {
                 "qwen-image-2/{ep_name} must register retired transparent field"
             );
         }
-
-        // 3. rmbg-3 builtin resolves by name/aliases/app and shares Fibo-2 family.
-        let rmbg3 = find("rmbg-3").expect("rmbg-3 builtin");
-        assert_eq!(rmbg3.package, "_/rmbg-3");
-        assert_eq!(rmbg3.application, "rmbg_3:app");
-        assert_eq!(rmbg3.model_family, Some("fibo-2"));
-        for alias in ["rmbg3", "rmbg-3.0", "fibo-edit-rmbg"] {
-            assert_eq!(find(alias).map(|b| b.package), Some("_/rmbg-3"));
-        }
-        assert_eq!(
-            find_by_application("rmbg_3:app").map(|b| b.package),
-            Some("_/rmbg-3")
-        );
-        let rmbg3_tool = tool_of("rmbg-3/remove_background").expect("rmbg-3 tool");
-        assert!(rmbg3_tool.fields.iter().any(|f| f.field == "image"));
-        assert!(rmbg3_tool.fields.iter().any(|f| f.field == "output_mode"));
-        assert!(rmbg3_tool.fields.iter().any(|f| f.field == "output_format"));
     }
 
     #[test]
@@ -1553,7 +1229,7 @@ mod tests {
                 );
             }
         }
-        assert!(prompt_bearing_count >= 22, "expected >=22 prompt-bearing builtins, got {prompt_bearing_count}");
+        assert!(prompt_bearing_count >= 9, "expected >=9 prompt-bearing builtins, got {prompt_bearing_count}");
 
         // MiniMax-H3 hard-cut: single `prompt` + `duration_s` and all 5 retired keys refused loudly.
         let h3 = find("minimax-h3").expect("minimax-h3 builtin");
@@ -1594,11 +1270,18 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 11);
+        assert_eq!(actual_servable.len(), 14);
 
         for target in [
             "_/birefnet",
             "birefnet/remove_background",
+            "_/relayvsr",
+            "relayvsr/upscale",
+            "relay-vsr/upscale",
+            "_/seedvr2",
+            "seedvr2/upscale",
+            "seedvr2/upscale_image",
+            "seedvr2-7b/upscale",
             "_/upscale-models",
             "upscale-dat2/upscale",
             "upscale-models/upscale_image",
@@ -1626,34 +1309,6 @@ mod tests {
             "acme/custom-wasm/run",
         ] {
             assert_eq!(servable(target), Ok(()), "expected `{target}` to be servable");
-        }
-
-        // Unmigrated Strassen models removed during `#5423` (`cr-446` / GEMINI-NEXT-11) must
-        // refuse upfront with `model_unmigrated` before renting a GPU or downloading weights.
-        for (target, expected_pkg) in [
-            ("_/sdxl", "_/sdxl"),
-            ("sdxl/image", "_/sdxl"),
-            ("_/flux-2", "_/flux-2"),
-            ("flux-2/image", "_/flux-2"),
-            ("_/ltx-2.5", "_/ltx-2.5"),
-            ("ltx-2.5/generate", "_/ltx-2.5"),
-            ("rmbg3/remove_background", "_/rmbg-3"),
-        ] {
-            let err = servable(target).expect_err(&format!("expected `{target}` to refuse"));
-            assert_eq!(
-                err,
-                BuiltinUnavailable::Unmigrated {
-                    package: expected_pkg,
-                }
-            );
-            assert_eq!(err.code(), BuiltinUnavailable::UNMIGRATED_CODE);
-        }
-
-        // Unimplemented native LLMs keep refusing upfront with `llm_unavailable`.
-        for target in ["_/qwen3.6", "qwen3.6/ask"] {
-            let err = servable(target).expect_err(&format!("expected `{target}` to refuse"));
-            assert_eq!(err, BuiltinUnavailable::Llm(LlmUnavailable));
-            assert_eq!(err.code(), LlmUnavailable::CODE);
         }
     }
 
