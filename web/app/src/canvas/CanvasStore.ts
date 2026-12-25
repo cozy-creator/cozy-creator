@@ -4552,8 +4552,10 @@ export class CanvasStore {
 
   private begin(id: NodeId, field: string) {
     const rec = this.getById(id)
-    if (!rec || this.typedFrom.get(id)?.has(field)) return
+    if (!rec) return
     const sent = sentFieldsOf(rec)
+    // With nothing typed in it, a field starts from what's shown: its last start is behind news that came while a save was on its way.
+    if (this.typedFrom.get(id)?.has(field) && field in { ...draftsOf(rec), ...sent }) return
     if (rec.overlay.kind === "creating" || (sent && field in sent)) return
     const heads = this.headsOf(rec.serverName ?? rec.localName)
     if (!heads.length) return
@@ -4847,10 +4849,8 @@ export class CanvasStore {
         refused: (error) => {
           this.going.delete(id)
           const from = this.typedFrom.get(id)
+          for (const [field, base] of from ?? []) if (now || field in fields) base.sent = now ? base.value : undefined
           const cur = this.getById(id)
-          // The page still shows the old words of a field with nothing typed in it, until its news comes.
-          const typed = { ...draftsOf(cur), ...sentFieldsOf(cur) }
-          for (const [field, base] of from ?? []) if (field in fields || (now && field in typed)) base.sent = now ? base.value : undefined
           if (cur) {
             this.applyOverlayEvent(id, {
               type: "server_error",

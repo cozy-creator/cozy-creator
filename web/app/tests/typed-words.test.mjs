@@ -188,6 +188,22 @@ it("keeps another window's words in a field with nothing typed in it, though the
   assert.deepEqual([...standing(calcifer), a.prompt(), a.notes], ["p one!, from B", ["a fox", "it rains hard", "the end"], "p one!, from B", ["words_moved"]])
 })
 
+it("saves another window's words once when they come while a save is on its way", async () => {
+  const calcifer = serving(), a = page(calcifer), b = page(calcifer)
+  a.type("prompt", "p one")
+  await a.settle()
+  for (const one of [a, b]) one.hear()
+  a.typeRow(1, "it rains hard")
+  a.go()
+  b.type("prompt", "p one, from B")
+  await b.settle()
+  a.hear()
+  a.type("prompt", `${a.prompt()}!`)
+  await a.settle()
+  while (a.news.length) a.hear()
+  assert.deepEqual([...standing(calcifer), a.prompt()], ["p one, from B!", ["a fox", "it rains hard", "the end"], "p one, from B!"])
+})
+
 it("keeps what's typed when the box can't be read after a refusal", async () => {
   const calcifer = serving(), { own, notes, hear, settle, type, typeRow, rows } = page(calcifer)
   own.unread = true
@@ -215,9 +231,10 @@ it("saves each letter once, in any order of typing, saving, refusals and news in
     const calcifer = serving(), windows = [page(calcifer), page(calcifer)]
     const log = [], typed = [], saved = new Set(), removed = new Set()
     const look = () => { for (const [letter] of JSON.stringify(standing(calcifer)).matchAll(/[A-Z]/g)) saved.add(letter) }
-    // In every other run the news comes late, to windows that have typed in both fields before: all at once at the end, as when a laptop wakes.
-    const late = seed % 2 === 0, next = [...steps, ...(late ? ["go", "take", "answer"] : ["hear", "hear", "hear", "choose"])]
-    const hearAll = () => { for (const one of windows) for (one.news.splice(0, late ? one.news.length - 1 : 0); one.news.length;) one.hear() }
+    // In every other run news is rare and only the newest is heard, as when a laptop wakes, in windows that have typed in both fields before.
+    const late = seed % 2 === 0, next = [...steps, ...(late ? ["go", "take", "answer", "hear"] : ["hear", "hear", "hear", "choose"])]
+    const skip = ({ news }) => { if (late) news.splice(0, news.length - 1) }
+    const hearAll = () => { for (const one of windows) for (skip(one); one.news.length;) one.hear() }
     if (late) {
       windows[0].typeRow(0, "a fox.")
       for (const one of windows) {
@@ -247,7 +264,10 @@ it("saves each letter once, in any order of typing, saving, refusals and news in
         more = calcifer.now.rows[at][1]
         for (const [letter] of more.matchAll(/[A-Z]/g)) removed.add(letter)
         calcifer.remove(at)
-      } else await one[what]()
+      } else {
+        if (what === "hear") skip(one)
+        await one[what]()
+      }
       look()
       log.push(`${w} ${what} ${more}`.trim())
     }
