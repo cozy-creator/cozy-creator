@@ -25,7 +25,11 @@ class Page:
     def turns(s): return s.chat.locator(".chat-turn")
     @property
     def lines(s): return s.chat.locator(".chat-thoughts[data-summary]")
-    def shot(s, name): s.shots += 1; s.page.screenshot(path=str(SHOTS / f"{s.p.dir.name}-{s.shots:02}-{name}.png"))
+    def shot(s, name): s.shots += 1; s.page.screenshot(path=str(SHOTS / f"{s.p.dir.name}-{s.shots:02}-{name}.png")); s.boxes(name)
+    def boxes(s, name):
+        """What the canvas says it draws, beside each picture: a box seen behind the chat at opacity 0 is an old picture on the screen (cl-1602)."""
+        say(f"{s.p.dir.name}-{s.shots:02}-{name}: " + s.page.evaluate("""() => { const canvas = document.querySelector('.canvas-root').canvasInspection
+            return JSON.stringify({ zoom: canvas.camera().zoom, boxes: canvas.names().map((name) => { const at = canvas.card(name)?.rendered?.transform; return [name, at?.alpha ?? null, at?.visible ?? null] }) }) }"""))
     def press(s, target):
         target.scroll_into_view_if_needed(); at = target.bounding_box(); s.page.mouse.click(at["x"] + at["width"] / 2, at["y"] + at["height"] / 2)
     def click(s, button): s.press(s.chat.get_by_role("button", name=button, exact=True).last)
