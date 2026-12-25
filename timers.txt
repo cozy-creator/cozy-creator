@@ -36,7 +36,7 @@ crates/calcifer/src/machines.rs | Machines::cut_off | elapsed_cmp | CUT_OFF | n 
 crates/calcifer/src/machines.rs | Machines::follow_status | instant_deadline | hub_pause | n | next Hub refresh wake target
 crates/calcifer/src/machines.rs | Machines::follow_status | tokio::sleep_until | hub_at | n | sleep until next Hub refresh cadence
 crates/calcifer/src/machines.rs | Machines::leave_peer | tokio::timeout | 3s | e | best-effort peer departure notification grace
-crates/calcifer/src/machines.rs | Machines::lock_project_scopes | tokio::timeout | timeout | e | best-effort per-worker remote project vault lock fan-out bound
+crates/calcifer/src/machines.rs | Machines::lock_scopes | tokio::timeout | timeout | e | best-effort per-worker remote project vault lock fan-out bound
 crates/calcifer/src/outputs.rs | Calcifer::export_run | elapsed_cmp | 200ms | n | UI progress emission throttle interval
 crates/calcifer/src/outputs.rs | fetch_file_single_shot | elapsed_cmp | WRITE_FLUSH_INTERVAL | n | periodic progress flush cadence during output download
 crates/calcifer/src/outputs.rs | read_range | elapsed_cmp | WRITE_FLUSH_INTERVAL | n | periodic progress flush cadence during ranged output download

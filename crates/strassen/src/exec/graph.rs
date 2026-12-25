@@ -1543,6 +1543,10 @@ impl fmt::Display for OpTag {
     }
 }
 
+fn one() -> usize {
+    1
+}
+
 /// Strongly-typed operation descriptor (zero string parsing, explicit composites per D17).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1552,6 +1556,9 @@ pub enum OpKind {
         weight: Option<WeightRef>,
         #[serde(default)]
         zero_centered: bool,
+        /// How many rows in turn have a part of the weight of their own; 1 where all rows share it.
+        #[serde(default = "one")]
+        streams: usize,
     },
     LayerNorm {
         eps: CanonicalF32,
@@ -2342,8 +2349,8 @@ impl OpKind {
     /// Whether this op supports token/spatial activation striping without altering semantics.
     pub const fn is_stripeable(&self) -> bool {
         match self {
-            Self::RmsNorm { .. }
-            | Self::LayerNorm { .. }
+            Self::RmsNorm { streams, .. } => *streams == 1,
+            Self::LayerNorm { .. }
             | Self::Linear { .. }
             | Self::RoPE { .. }
             | Self::QkNormRope { .. }
@@ -2625,11 +2632,16 @@ impl CanonicalHasher {
                 eps,
                 weight,
                 zero_centered,
+                streams,
             } => {
                 self.write_u32(eps.to_bits());
                 self.write_opt_weight(weight.as_ref());
                 if *zero_centered {
                     self.write_u8(1);
+                }
+                if *streams != 1 {
+                    self.write_u8(2);
+                    self.write_usize(*streams);
                 }
             }
             OpKind::LayerNorm {
@@ -4142,6 +4154,7 @@ impl GraphBuilder {
                 eps: CanonicalF32::new(eps),
                 weight,
                 zero_centered: false,
+                streams: 1,
             },
             vec![input],
             vec![(format!("{name}.out"), out_desc)],

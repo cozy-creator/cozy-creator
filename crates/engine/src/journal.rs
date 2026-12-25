@@ -290,7 +290,7 @@ pub(crate) struct Execution {
     /// When the attempt started running (wall clock), and on which executor.
     #[serde(default)]
     pub started_at_ms: u64,
-    /// The run's own time running its callable, every ended attempt summed.
+    /// The run's own time running its callable, every ended attempt summed; none of one that went back before it computed anything.
     #[serde(default)]
     pub executed_ms: u64,
     /// The GPUs it took as it started: its plan's degree, or a deviceless root's lane.
@@ -2952,6 +2952,29 @@ impl Journal {
         rows.collect::<Result<_, _>>().map_err(db_error)
     }
 
+    /// A run that computed nothing prepares again, as what it was bound to and its models' fetch ended with the engine that had them:
+    /// whether it does. It needs its kept spec, which a child has none of, and no cancel.
+    pub(crate) fn prepare_again(&mut self, id: &str) -> io::Result<bool> {
+        let kept: bool = (self.connection)
+            .query_row("SELECT EXISTS(SELECT 1 FROM run_specs WHERE execution=?1)", [id], |row| row.get(0))
+            .map_err(db_error)?;
+        let mut again = false;
+        if !kept {
+            return Ok(again);
+        }
+        self.update_with(id, None, |record| {
+            again = !record.state.terminal() && !unprepared(record) && record.cancel_actor.is_none() && record.pending_completion.is_none();
+            if again {
+                (record.process, record.executor, record.progress) = (None, None, None);
+                (record.running_revision, record.starting_at_ms, record.started_at_ms) = (0, 0, 0);
+                record.state = State::Queued;
+                record.waiting_reason = Some(PREPARING.into());
+            }
+            Ok(again)
+        }, |tx, _| tx.execute("DELETE FROM triage WHERE execution=?1", [id]).map(drop).map_err(db_error))?;
+        Ok(again)
+    }
+
     /// A preparing run waits for its access, kept with its spec.
     pub(crate) fn park(&mut self, id: &str) -> io::Result<Execution> {
         self.update(id, |record| {
@@ -3301,7 +3324,7 @@ pub(crate) const PREPARING: &str = "preparing";
 /// with the access that stays off disk.
 pub(crate) const NEEDS_ACCESS: &str = "needs_access";
 
-/// Not yet prepared: its spec is kept.
+/// Not yet prepared.
 fn unprepared(record: &Execution) -> bool {
     record.state == State::Queued && matches!(record.waiting_reason.as_deref(), Some(PREPARING | NEEDS_ACCESS))
 }
@@ -3864,10 +3887,9 @@ impl Journal {
             ));
         }
         let was_terminal = record.state.terminal();
-        let was_unprepared = unprepared(&record);
         let running_since = (record.state == State::Running).then_some(record.started_at_ms);
         let changed = change(&mut record)?;
-        if let Some(since) = running_since.filter(|&s| s > 0 && record.state != State::Running) {
+        if let Some(since) = running_since.filter(|&s| s > 0 && record.state != State::Running && record.started_at_ms > 0) {
             let now = timestamp().max(0) as u64;
             record.executed_ms += now.saturating_sub(since);
         }
@@ -3897,7 +3919,7 @@ impl Journal {
                 params![encoded_execution(&record)?, record.state.name(), timestamp(), id],
             )
             .map_err(db_error)?;
-            if was_unprepared && !unprepared(&record) {
+            if !was_terminal && record.state.terminal() {
                 tx.execute("DELETE FROM run_specs WHERE execution=?1", [id]).map_err(db_error)?;
             }
             // Its time is for later quotes: one that can't be kept never fails the run.

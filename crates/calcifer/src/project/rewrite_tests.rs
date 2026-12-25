@@ -194,14 +194,11 @@ fn a_render_asked_again_joins_a_take_the_board_lacks() {
         applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
         let first = asked(&api, &project, json!({})).await.unwrap();
         all_sent(&project).await;
-        let lacks = || {
-            project.jobs.sync(project.jobs.active().unwrap(), vec![], vec![], vec![], |_| None);
-            assert!(project.jobs.board().jobs.is_empty());
-        };
-        lacks();
+        // Ended, the board takes no row any more. The walk goes on, and would draw the take's again at any moment.
+        project.jobs.end(0, Default::default());
+        assert!(project.jobs.board().jobs.is_empty());
         let again = asked(&api, &project, json!({})).await.unwrap();
         assert_eq!((again.added, &again.takes), (0, &first.takes));
-        lacks();
         let how = super::Terms { receipt: true, ..Default::default() };
         let action = serde_json::from_value(json!({"names": ["shot"], "on": ["rental"]})).unwrap();
         let bound = super::render_scoped(&api, &project.id, action, how).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));

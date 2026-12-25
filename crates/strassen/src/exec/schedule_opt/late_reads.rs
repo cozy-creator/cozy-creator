@@ -38,7 +38,7 @@ pub(in crate::exec) fn late_reads(graph: &OpGraph) -> Vec<(ValId, usize)> {
                 late.extend(made_by.sigmoid_gate(node).map(|v| (v, at)));
             }
             // Pass F5: the norm of one row may land on another that is still to be added.
-            OpKind::RmsNorm { .. } => {
+            OpKind::RmsNorm { streams: 1, .. } => {
                 late.extend(made_by.added_rows(node).iter().map(|&v| (v, at)));
             }
             // `fused_gdn_decay_beta` runs where the graph has the gate.

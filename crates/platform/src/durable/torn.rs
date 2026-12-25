@@ -4,9 +4,12 @@
 //!
 //! That is done only where it is shown that nothing else is wrong: the disk has every byte of the encrypted log, every save before the
 //! first torn block is whole by its checksums, no later one is behind it, and the database is as one of the saves left it, with no part
-//! of a lost one. In every other case nothing is changed, and the error says what is wrong with which file. One case is left out: a block
-//! that goes bad after it was flushed, in a log whose last checkpoint didn't finish, can hide that the database has only the later of two
-//! lost saves (`Log::cut`).
+//! of a lost one. In every other case nothing is changed, and the error says what is wrong with which file. Two cases are left out, and
+//! open as a mix that no save left (`Log::cut`):
+//! - A block that goes bad after it was flushed, in a log whose last checkpoint didn't finish, can hide that the database has only the
+//!   later of two lost saves. So can two in a row, in a log that an earlier build wrote, if fewer than two whole saves are left in it.
+//! - The disk refused a write, the next flush succeeded (cl-1631), and a checkpoint copied the save from memory: a middle that was never
+//!   written then looks as a power loss leaves it, if the pages around it are torn as well.
 use super::{FileAt as _, Mode as _, replace, sealed::Alone, space, sync_file};
 use rusqlite::ffi;
 use std::{
@@ -282,16 +285,27 @@ impl Log {
 
         // The pages up to the first that isn't whole, and how many of them are of saves that ended.
         let (mut pages, mut saved, mut ends) = (vec![], 0, 0);
+        // Whether saves write their last page twice here, so that none ends within a block, as they do since `flushed_by`: none has
+        // shown it yet, or the last that did. And whether the page before is such a last one, written once so far.
+        let (mut twice, mut once) = (None, false);
+        let step = PAGE_HEADER + page;
         let mut at = HEADER;
         while begins && self.whole(at, page, &pages, &there)? {
             pages.push((self.word(at), at + PAGE_HEADER));
             let end = self.word(at + 4) != 0;
-            at += PAGE_HEADER + page;
+            let again = once
+                && self.words(at) == self.words(at - step)
+                && self.bytes[at + PAGE_HEADER..at + step] == self.bytes[at - page..at];
+            if once {
+                twice = Some(again);
+            }
+            at += step;
+            once = end && !again && !at.is_multiple_of(BLOCK);
             if end {
                 (saved, ends) = (pages.len(), at);
             }
         }
-        let first = at..at + PAGE_HEADER + page;
+        let first = at..at + step;
         // SQLite reads all of them, and that one if the log doesn't end in it. It stops at one that was given its end back just as well.
         let read = match first.end > self.bytes.len() {
             true => first.start,
@@ -309,23 +323,73 @@ impl Log {
         let (mut most, mut lost) = (0, pages.split_off(saved));
         // Whether all pages so far are of one save, so that the first end is its own.
         let (mut one, mut hidden) = (true, false);
-        for at in (at..self.bytes.len()).step_by(PAGE_HEADER + page) {
-            let header = at..at + PAGE_HEADER;
+        let own = |at: usize| {
+            self.word(at) != 0 && (!begins || self.bytes[at + 8..at + 16] == self.bytes[16..24])
+        };
+        // Whether nothing of this log is there from `at` on, and nothing that can't be read.
+        let empty = |at: usize| {
+            let mut headers = (at..self.bytes.len())
+                .step_by(step)
+                .map(|at| at..at + PAGE_HEADER);
+            headers.all(|header| {
+                header.end > self.bytes.len() || !self.is_torn(&header) && !own(header.start)
+            })
+        };
+        // Whether the page before was never written, and whether it was surely a save's last one for the second time.
+        let (mut absent, mut copied) = (false, false);
+        for at in (at..self.bytes.len()).step_by(step) {
+            let (header, next) = (at..at + PAGE_HEADER, at + step);
             if header.end > self.bytes.len() {
                 break;
             }
-            if self.is_torn(&header) {
-                if hidden {
+            let torn_here = self.is_torn(&header);
+            // A save's last page once more is no other save, and no other page. Before any save has shown whether they do that here, it
+            // may still be another.
+            let end = torn_here || own(at) && self.word(at + 4) != 0;
+            let torn_before = once && self.is_torn(&(at - step..at - page));
+            if once && twice.is_none() && !torn_here && !torn_before {
+                twice = Some(end && self.alike(at, step));
+            }
+            // With both torn, and this one's end that of a block, it may as well be the save's last page, which then isn't there twice.
+            let either = torn_here && torn_before && next.is_multiple_of(BLOCK);
+            let same = !either
+                && (torn_before
+                    || twice == Some(true)
+                        && (torn_here || self.words(at) == self.words(at - step)));
+            // Nor is it if that page was never written the first time, and the log ends with this one. Behind any other page that was
+            // never written, whole saves may have been: after a flush that failed, the next one says nothing of what it lost.
+            let last = self.is_torn(&(next..(next + PAGE_HEADER).min(self.bytes.len())));
+            let alone = absent
+                && end
+                && !at.is_multiple_of(BLOCK)
+                && empty(if last { next + step } else { next });
+            let again = twice != Some(false) && (alone || once && end && same);
+            once = end && !again && !next.is_multiple_of(BLOCK);
+            absent = !torn_here && !own(at);
+            let after_copy = std::mem::replace(&mut copied, again && !(torn_here && torn_before));
+            if again {
+                most += u32::from(twice.is_none() || alone && most == 0);
+                // Behind a torn page nothing shows that this one is its copy (`whole` asks the checksums): it may be the save's next.
+                if (alone || torn_before) && !torn_here {
+                    lost.push((self.word(at), header.end));
+                }
+                continue;
+            }
+            if torn_here {
+                // The first page of a save whose last one isn't there twice, so it never ended. Or no page at all: the log takes its
+                // room by whole blocks.
+                let unended = once && after_copy && empty(next);
+                if hidden && !unended {
                     return refused(torn, "more than one of its pages can't be identified");
                 }
                 (most, one, hidden) = (most + 1, false, true);
                 continue;
             }
-            if self.word(at) == 0 || begins && self.bytes[at + 8..at + 16] != self.bytes[16..24] {
+            if absent {
                 one = false;
                 continue;
             }
-            if self.word(at + 4) != 0 {
+            if end {
                 if !one {
                     return refused(torn, "more than the last save may be damaged");
                 }
@@ -359,9 +423,42 @@ impl Log {
         Ok(Some((ends, most)))
     }
 
-    /// Whether the page at `at` is of this log and whole. One that lost its end is given it back, if an older one in the log, or the one in
-    /// the database, has it: the checksum says so. A block tears as the next save is written behind the last one's end, and SQLite puts
-    /// what is new in a page before what was there. So that save, which was whole, is mostly not lost.
+    /// Whether the page at `at` begins as the one before it, as far as its first block goes and both can be read.
+    fn alike(&self, at: usize, step: usize) -> bool {
+        let same = |at: usize| {
+            let either = [at - step, at].map(|at| (self.bytes[at], self.is_torn(&(at..at + 1))));
+            either[0].0 == either[1].0 || either.iter().any(|(_, torn)| *torn)
+        };
+        let end = (at + step).min((at + 1).next_multiple_of(BLOCK));
+        (at..at + 8).chain(at + PAGE_HEADER..end).all(same)
+    }
+
+    /// Whether the page behind the one at `at` is the same once more, which then takes its place. Its checksum follows from the one
+    /// `before` them both only if that page was added to it twice.
+    fn has_copy(&mut self, at: usize, page: usize, before: [u32; 2]) -> bool {
+        let copy = at + PAGE_HEADER + page..at + 2 * (PAGE_HEADER + page);
+        if copy.end > self.bytes.len()
+            || self.is_torn(&copy)
+            || self.bytes[copy.start + 8..copy.start + 16] != self.bytes[16..24]
+        {
+            return false;
+        }
+        let (header, content) = self.bytes[copy.clone()].split_at(PAGE_HEADER);
+        let add = |to| sum(&self.bytes, sum(&self.bytes, to, &header[..8]), content);
+        let first = add(before);
+        if add(first) != self.words(copy.start + 16) {
+            return false;
+        }
+        self.bytes.copy_within(copy, at);
+        for (word, to) in first.into_iter().zip([at + 16, at + 20]) {
+            self.bytes[to..to + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        true
+    }
+
+    /// Whether the page at `at` is of this log and whole. One that lost a part is given it back, if its copy behind it, an older one in the
+    /// log, or the one in the database, has it: the checksum says so. A block tears as the next save is written behind the last one's end,
+    /// and SQLite puts what is new in a page before what was there. So that save, which was whole, is mostly not lost.
     fn whole(
         &mut self,
         at: usize,
@@ -370,17 +467,22 @@ impl Log {
         there: &impl Fn(u32) -> rusqlite::Result<Option<Vec<u8>>>,
     ) -> rusqlite::Result<bool> {
         let content = at + PAGE_HEADER..at + PAGE_HEADER + page;
-        if content.end > self.bytes.len()
-            || self.is_torn(&(at..content.start))
-            || self.bytes[at + 8..at + 16] != self.bytes[16..24]
-            || self.word(at) == 0
-        {
+        if content.end > self.bytes.len() {
             return Ok(false);
         }
         let before = match at {
             HEADER => 24,
             at => at - page - 8,
         };
+        if self.is_torn(&(at..content.end)) && self.has_copy(at, page, self.words(before)) {
+            return Ok(true);
+        }
+        if self.is_torn(&(at..content.start))
+            || self.bytes[at + 8..at + 16] != self.bytes[16..24]
+            || self.word(at) == 0
+        {
+            return Ok(false);
+        }
         let is = |log: &Self| {
             let bytes = &log.bytes;
             let header = sum(bytes, log.words(before), &bytes[at..at + 8]);

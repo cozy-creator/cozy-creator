@@ -100,7 +100,7 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
     )
     .map_err(media_author_err)?;
 
-    let (work_dir, _tmp_dir) = resolve_work_dir(req)?;
+    let work_dir = resolve_work_dir(req)?;
     let mp4_path = work_dir.join("seedvr2_out.mp4");
     let mut muxer = ThreadedMp4Muxer::start(
         &mp4_path,

@@ -1198,7 +1198,6 @@ mod tests {
                     store: Some(store_dir.clone()),
                     target_devices: Vec::new(),
                     project_scope: None,
-                    job_id: None,
                     attempt_id: None,
                     scope_id: None,
                     worker_incarnation: 0,

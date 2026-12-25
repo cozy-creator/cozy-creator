@@ -2,7 +2,7 @@
 use super::*;
 use super::super::{db, written};
 
-pub(in crate::project) static VAULT_TEST_SERIAL: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+pub(crate) static VAULT_TEST_SERIAL: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[derive(Clone)]
 pub(super) struct FakeMount {
@@ -68,9 +68,9 @@ impl MountHandle for FakeMount {
     }
 }
 
-pub(in crate::project) struct TestVault {
+pub(crate) struct TestVault {
     pub(in crate::project) id: String,
-    pub(in crate::project) root: PathBuf,
+    pub(crate) root: PathBuf,
     passphrase: String,
     mount: FakeMount,
     _guard: CleanupRoot,
@@ -159,7 +159,7 @@ pub(super) fn hold(root: &FsPath, view: &FsPath, keybag: Keybag, secret: Project
     mount
 }
 
-pub(in crate::project) fn open_test_vault(api: &Arc<Api>, base: &FsPath, name: &str, passphrase: &str) -> TestVault {
+pub(crate) fn open_test_vault(api: &Arc<Api>, base: &FsPath, name: &str, passphrase: &str) -> TestVault {
     let root = platform::durable::canonical(base).unwrap().join(name);
     fs::create_dir_all(root.join(BACKING)).unwrap();
     let id = format!("vault-test-{name}-{}", fresh());

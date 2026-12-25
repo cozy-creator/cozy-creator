@@ -2260,13 +2260,13 @@ impl Folder {
                 .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't configure {}: {e}.", self.db().display())))?;
             let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap_or_default();
             let wal = mode.eq_ignore_ascii_case("wal");
+            self.shared.durable.set_wal(wal);
             if wal {
                 // In WAL mode commits append to the WAL without inline fdatasync; durable writes
                 // flush via `self.shared.durable.wait(commit)` outside `writing` and `held`.
-                conn.pragma_update(None, "synchronous", "NORMAL")
+                platform::durable::sealed::flushed_by(&conn, &self.shared.durable)
                     .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't configure {}: {e}.", self.db().display())))?;
             }
-            self.shared.durable.set_wal(wal);
             *turn = Some(conn);
         }
         Ok(turn.as_mut().expect("opened"))

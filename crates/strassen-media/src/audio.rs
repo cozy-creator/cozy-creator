@@ -1,16 +1,12 @@
-//! Pure-Rust audio DSP & decoding shared across `minimax-h3`, `ltx-2.5`, and `kandinsky-6`.
+//! Pure-Rust audio DSP shared across `minimax-h3`, `ltx-2.5`, and `kandinsky-6`.
 
 use std::f64::consts::PI;
-use std::path::Path;
 use serde::{Deserialize, Serialize};
-use crate::mux::{DecodedAudioStereoF32, try_decode_wav_stereo_f32};
 use crate::{MediaError, Result};
 
 pub const DEFAULT_RESAMPLE_LOWPASS_FILTER_WIDTH: usize = 6;
 pub const DEFAULT_RESAMPLE_ROLLOFF: f64 = 0.99;
 pub const KAISER_DEFAULT_BETA: f64 = 14.769_656_459_379_492;
-#[cfg(feature = "ffmpeg")]
-const MAX_DECODED_AUDIO_PCM_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -259,68 +255,11 @@ pub fn waveform_to_log_mel_f32(waveform: &[f32], in_channels: usize, in_sample_r
     Ok((out, [1, config.channels, n_frames, config.n_mels]))
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum AudioInput<'a> { Path(&'a Path), Bytes(&'a [u8]) }
-impl<'a> From<&'a Path> for AudioInput<'a> { fn from(p: &'a Path) -> Self { Self::Path(p) } }
-impl<'a> From<&'a [u8]> for AudioInput<'a> { fn from(b: &'a [u8]) -> Self { Self::Bytes(b) } }
-
-/// Extract sample rate (Hz) from an uncompressed RIFF/WAVE header.
-pub fn parse_wav_sample_rate(bytes: &[u8]) -> Option<u32> {
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" { return None; }
-    let mut pos = 12usize;
-    while pos + 8 <= bytes.len() {
-        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
-        let end = pos.checked_add(8)?.checked_add(size)?;
-        if end > bytes.len() { return None; }
-        if &bytes[pos..pos + 4] == b"fmt " && size >= 16 { return Some(u32::from_le_bytes(bytes[pos + 12..pos + 16].try_into().ok()?)); }
-        pos = end.checked_add(size & 1)?;
-    }
-    None
-}
-
-/// Decode stereo F32 PCM from path or bytes at `target_sample_rate` Hz (`0` keeps native WAV rate).
-pub fn decode_audio_stereo_f32<'a>(input: impl Into<AudioInput<'a>>, target_sample_rate: u32) -> Result<DecodedAudioStereoF32> {
-    let source = input.into();
-    let owned;
-    let raw: &[u8] = match source {
-        AudioInput::Bytes(b) => b,
-        AudioInput::Path(p) => {
-            #[cfg(feature = "ffmpeg")] { crate::mux::validate_local_path_no_nul(p)?; crate::mux::reject_if_symlink(p)?; }
-            owned = std::fs::read(p)?; &owned
-        }
-    };
-    if let (Some(sr), Some((left, right))) = (parse_wav_sample_rate(raw), try_decode_wav_stereo_f32(raw)) && sr > 0 {
-        if target_sample_rate == 0 || sr == target_sample_rate { return Ok(DecodedAudioStereoF32 { sample_rate: sr, left, right }); }
-        let (left, right) = resample_stereo_planar(&left, &right, sr, target_sample_rate)?;
-        return Ok(DecodedAudioStereoF32 { sample_rate: target_sample_rate, left, right });
-    }
-    #[cfg(feature = "ffmpeg")] {
-        use std::io::Write as _;
-        if target_sample_rate == 0 { return Err(MediaError::Config("non-WAV audio requires target_sample_rate > 0".into())); }
-        let (_guard, path_buf);
-        let path: &Path = match source {
-            AudioInput::Path(p) => p,
-            AudioInput::Bytes(bytes) => {
-                _guard = crate::mux::TempDirGuard::create_private(&std::env::temp_dir(), "aud")?;
-                path_buf = _guard.path().join("input.bin");
-                crate::mux::create_new_file_no_follow(&path_buf)?.write_all(bytes)?; &path_buf
-            }
-        };
-        let mut cmd = std::process::Command::new("ffmpeg");
-        cmd.args(["-loglevel", "error", "-nostdin"]).args(crate::mux::ffmpeg_input_args(path, true, true)?).args(["-vn", "-ar", &target_sample_rate.to_string(), "-ac", "2", "-f", "f32le", "pipe:1"]);
-        let pcm = crate::mux::run_ffmpeg_stdout_bounded(cmd, MAX_DECODED_AUDIO_PCM_BYTES, "ffmpeg audio decode")?;
-        let (mut left, mut right) = (Vec::with_capacity(pcm.len() / 8), Vec::with_capacity(pcm.len() / 8));
-        for ch in pcm.as_chunks::<8>().0 { left.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]])); right.push(f32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]])); }
-        Ok(DecodedAudioStereoF32 { sample_rate: target_sample_rate, left, right })
-    }
-    #[cfg(not(feature = "ffmpeg"))] Err(MediaError::Codec("non-WAV audio requires feature = \"ffmpeg\"".into()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn bessel_kaiser_fft_stft_mel_resample_and_decode_parity() {
+    fn bessel_kaiser_fft_stft_mel_and_resample_parity() {
         assert!((bessel_i0(0.0) - 1.0).abs() < 1e-14 && (bessel_i0(1.0) - 1.266_065_877_752_008_4).abs() < 1e-14 && (bessel_i0(5.0) - 27.239_871_823_604_442).abs() < 1e-13 && (bessel_i0(10.0) - 2_815.716_628_466_254_4).abs() < 1e-11);
         let f = kaiser_sinc_filter1d(0.25, 0.3, 12).unwrap();
         let exp_k = [0.002_029_0f32, 0.009_389_5, -0.025_543_5, -0.057_657_4, 0.128_572_6, 0.443_209_8, 0.443_209_8, 0.128_572_6, -0.057_657_4, -0.025_543_5, 0.009_389_5, 0.002_029_0];
@@ -343,9 +282,5 @@ mod tests {
             let (y, n_out) = resample_waveform(&x48, 1, 48_000, 16_000, win).unwrap();
             assert!(n_out == 1600 && y[64..1536].iter().enumerate().all(|(k, &v)| (v - (0.3 + 0.5 * (2.0 * PI * 440.0 * (k + 64) as f64 / 16_000.0).sin()) as f32).abs() < 1e-2));
         }
-        let mut wav = b"RIFF\x24\x05\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00\x80\x3e\x00\x00\x00\xfa\x00\x00\x04\x00\x10\x00data\x00\x05\x00\x00".to_vec();
-        for _ in 0..320 { wav.extend_from_slice(&16384i16.to_le_bytes()); wav.extend_from_slice(&(-16384i16).to_le_bytes()); }
-        let dec = decode_audio_stereo_f32(wav.as_slice(), 16_000).unwrap();
-        assert!((dec.left[0] - 0.5).abs() < 1e-4 && (dec.right[0] + 0.5).abs() < 1e-4 && decode_audio_stereo_f32(wav.as_slice(), 8_000).unwrap().left.len() == 160);
     }
 }
