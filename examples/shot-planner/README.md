@@ -1,20 +1,45 @@
-# Review a character swap shot by shot
+# Plan per-shot Character edits onto a Cozy `video_timeline`
 
-This native Rust example runs from a Cozy project. Give it an edited video and one to four assignments. It writes a JSON proposal. It never starts H3, modifies the video or changes a Character. You only need the existing Cozy CLI, Rust, FFmpeg and FFprobe. Use an existing machine with Qwen4 available. The source file can stay on the workstation.
+This native Rust example turns one natural-language editing instruction (or explicit `--replace` assignments) into an editable Cozy `video_timeline` v1 draft with per-shot H3 prompts. It never submits H3 renders, modifies source footage, or changes Characters. You only need the existing Cozy CLI, Rust, FFmpeg, and FFprobe, plus one existing machine with Qwen4 (`_/qwen4/ask`) available.
 
-From the repository, build the example. Then run it in a scratch project so that the vision calls and sampled frame uploads belong to that project.
+From the repository, build the example, then run it inside a scratch Cozy project so the Qwen4 calls and sampled frame uploads belong to that project.
+
+## Natural-language brief mode
 
 ```sh
 cargo build --locked -p shot-planner
 planner="$PWD/target/debug/shot-planner"
 cd /path/to/scratch-project
-"$planner" /path/to/edit.mp4 --on my-gpu \
-  --replace 'man in the teal shirt=Jay' \
-  --replace 'woman in the silver jacket=Eve.Winter' > plan.json
+
+# Review-only JSON output (modifies nothing):
+"$planner" --on my-gpu \
+  --brief '<Edit:Video1> replace the woman with sunglasses with <Character1> and the blue-haired woman with <Face:Character2>, keeping her outfit.' \
+  > plan.json
+
+# Opt-in: save the validated video_timeline v1 draft onto Video1 (still never renders):
+"$planner" --on my-gpu \
+  --brief '<Edit:Video1> replace the woman with sunglasses with <Character1> and the blue-haired woman with <Face:Character2>, keeping her outfit.' \
+  --apply Video1 > plan.json
 ```
 
-Add `--cuts-only` to check the intervals without submitting any model calls. The example reads up to 60 seconds and 3,600 frames, with at most twelve shots. It uses the existing `strassen-media` detector on low-resolution pictures, then picks three frames per shot at approximately 15%, 50% and 85%. Short shots may have fewer distinct frames. Frame indices start at zero and the end is exclusive. Seconds follow the source timestamps. One shot can require several H3 calls. These boundaries are editorial suggestions, not H3 render windows.
+Code parses and locks every `<Edit:VideoNode>`, `<Character>`, `<Character.Look>`, `<Face:Character>`, and `<Face:Character.Look>` tag before any model call, rejecting duplicate Characters, conflicting scopes/Looks, or invalid names. Qwen4 extracts structured `source_cue`, per-person `exceptions`, and optional `global_edit` via a strict JSON schema. Code validates distinct non-empty cues (flagging ambiguity for review instead of guessing).
 
-Each shot costs one `_/qwen4/ask` request on the selected machine. The VLM sees the ordered sampled frames and original performer cues. It does not choose replacement identities. The example preserves the supplied mapping, retains only visible roles in the proposed edit instruction and suppresses that instruction when the report is ambiguous or two matches share the same cue. The instruction omits the video itself. If approved, use the selected shot as the source in H3 Edit with Character Swap.
+## Explicit `--replace` mode
 
-Check every `replace`, `review` and `keep_source` proposal against the original clip. A performer can enter and leave between samples. A single view cannot establish identity through an occlusion. Cuts, fades and camera flashes can also confuse the detector. No unattended rendering or automatic shot skipping is justified by this report.
+```sh
+"$planner" /path/to/edit.mp4 --on my-gpu \
+  --replace 'man in the teal shirt=Jay' \
+  --replace 'woman in the silver jacket=Face:Eve.Winter' > plan.json
+```
+
+Add `--global-edit '...'` for a video-wide style/background/lighting edit that applies even to shots where named performers are absent. Add `--cuts-only` to inspect cut intervals and rational frame rate without submitting any Qwen4 calls.
+
+## How `video_timeline` v1 mapping works
+
+- Code owns cuts, rational `fps`, exact half-open frame ranges `[first, end)`, and total frame count (up to 60 s, 3,600 frames, 12 shots). Shots up to 4 s sample 3 stills (15%, 50%, 85%); longer shots sample up to 5 evenly-spaced stills (10%, 30%, 50%, 70%, 90%).
+- **`replace`**: emits a `video_timeline.generate` span (`{ id, start, end, cut: true, prompt }`) with a self-contained H3 prompt containing only the visible actors' verified `<Character>` / `<Face:Character>` tags, scope rules, exceptions, global edit, and shot visual context.
+- **`keep_source`**: omitted from `video_timeline.generate`, leaving a gap over `source` so zero H3 work runs on untouched footage. Sampled absence is always marked provisional in `review_notes` so the editor can verify brief entrances before rendering.
+- **`review`**: emitted as an empty-prompt draft span (`shot-N-review`, `prompt: ""`) so it is visible on the timeline, passes `Timeline::validate()`, and is blocked by `Timeline::plan()` from silently skipping or executing until the editor edits or deletes it.
+- Mixed-scope shots (full + `Face:` in the same shot) keep both assignments intact and record an explicit review warning.
+
+After inspecting or editing the draft in Canvas or YAML, preview and render individual spans explicitly via `cozy plan <VideoNode>` and `cozy render <VideoNode> --video-span <span-id> --on <machine>`.
