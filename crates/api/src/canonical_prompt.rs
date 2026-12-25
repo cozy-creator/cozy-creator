@@ -242,6 +242,67 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Returns `true` when `haystack` preserves a model media reference `label`:
+/// - Bracketed labels (`<Picture 1>`, `<image2>`, `<image_1>`) use exact substring matching.
+/// - Plain labels (`image 1`) use ASCII word-boundary case-insensitive matching (so `"image 1"`
+///   never falsely matches `"image 10"`) and also accept natural English ordinal aliases
+///   (`"first image"` .. `"tenth image"`, as emitted by FLUX.3 Klein's official upsampler).
+pub fn contains_media_label(haystack: &str, label: &str) -> bool {
+    let label = label.trim();
+    if label.is_empty() {
+        return false;
+    }
+    if label.starts_with('<') && label.ends_with('>') {
+        return haystack.contains(label);
+    }
+    if contains_word_ci(haystack, label) {
+        return true;
+    }
+    ordinal_image_alias(label).is_some_and(|alias| contains_word_ci(haystack, alias))
+}
+
+fn contains_word_ci(haystack: &str, needle: &str) -> bool {
+    let hay_bytes = haystack.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() || needle_bytes.len() > hay_bytes.len() {
+        return false;
+    }
+    for start in 0..=hay_bytes.len() - needle_bytes.len() {
+        let end = start + needle_bytes.len();
+        if !hay_bytes[start..end].eq_ignore_ascii_case(needle_bytes) {
+            continue;
+        }
+        let left_ok = start == 0 || !hay_bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == hay_bytes.len() || !hay_bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn ordinal_image_alias(label: &str) -> Option<&'static str> {
+    let mut parts = label.split_ascii_whitespace();
+    let prefix = parts.next()?;
+    let num = parts.next()?;
+    if parts.next().is_some() || !prefix.eq_ignore_ascii_case("image") {
+        return None;
+    }
+    match num {
+        "1" => Some("first image"),
+        "2" => Some("second image"),
+        "3" => Some("third image"),
+        "4" => Some("fourth image"),
+        "5" => Some("fifth image"),
+        "6" => Some("sixth image"),
+        "7" => Some("seventh image"),
+        "8" => Some("eighth image"),
+        "9" => Some("ninth image"),
+        "10" => Some("tenth image"),
+        _ => None,
+    }
+}
+
 /// Resolve the effective Markdown prompting style guide for `package`:
 /// 1. TensorHub / loaded release `cozy.package/1` manifest `prompt_guide` override (if non-empty),
 /// 2. Built-in `ModelSpec.prompt_guide` (`PROMPT_GUIDE.md`),

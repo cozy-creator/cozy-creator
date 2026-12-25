@@ -20,7 +20,10 @@ use strassen_components::vae::autoencoder_kl_net::{
     AutoencoderKlConfig, decode_flux2_tokens_adaptive, encode_flux2_rgb_adaptive,
     mount_autoencoder_kl_slot,
 };
-use strassen_media::edit_frame::{OutpaintBlendMode, OutpaintFill, OutpaintStrategy};
+use strassen_media::edit_frame::{
+    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, is_blank_edit_prompt,
+    is_pure_outpaint,
+};
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
@@ -93,14 +96,23 @@ pub fn flux3_klein_latent_noise_spec(
     )
 }
 
-fn klein_ref_prep_policy(patch_px: u32, vae_in_channels: usize) -> ImageRefPrepPolicy<'static> {
+fn klein_ref_prep_policy(
+    patch_px: u32,
+    vae_in_channels: usize,
+    allow_interior_preserve: bool,
+) -> ImageRefPrepPolicy<'static> {
     ImageRefPrepPolicy {
         op_prefix: "flux3_klein",
         vae_in_channels,
         patch_px,
         outpaint_fill: FLUX3_KLEIN_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
-        outpaint_blend: FLUX3_KLEIN_OUTPAINT_BLEND,
-        allow_pixel_preserve: true,
+        outpaint_blend: if allow_interior_preserve {
+            FLUX3_KLEIN_OUTPAINT_BLEND
+        } else {
+            OutpaintBlendMode::None
+        },
+        allow_outpaint_padding: allow_interior_preserve,
+        allow_pixel_preserve: allow_interior_preserve,
         stage_vlm_media: false,
     }
 }
@@ -419,10 +431,12 @@ async fn run_klein_entrypoint<'r>(
         };
 
         // 2. Unified `AutoencoderKLFlux2` encoding for references & optional upscale/img2img start.
+        let interior_preserve = !layout.upscale
+            && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs);
         let prep_refs = prepare_staged_image_references(
             req,
             layout,
-            klein_ref_prep_policy(patch_px, vae_cfg.in_channels),
+            klein_ref_prep_policy(patch_px, vae_cfg.in_channels, interior_preserve),
             |_, canvas_dims| {
                 if patch_px == FLUX3_PATCH_PX {
                     Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, total_cond_refs)?)
@@ -511,7 +525,7 @@ async fn run_klein_entrypoint<'r>(
             ))?,
         };
 
-        let (sampler, latent_blend) = if !layout.upscale
+        let (sampler, latent_blend) = if interior_preserve
             && FLUX3_KLEIN_OUTPAINT_BLEND == OutpaintBlendMode::LatentEarly
             && let Some(rect) = prep_refs.overlap_tok_rect
             && let Some((ref ref0_t, rr, rc)) = primary_ref_latent
@@ -688,7 +702,10 @@ async fn run_klein_entrypoint<'r>(
     let rgba_full = decoded_host_tensor_to_rgba8(
         &rgb_host, vae_cfg.out_channels, layout.width, layout.height, "flux3_klein::decode",
     )?;
-    let rgba_full = if !layout.upscale && !layout.references.is_empty() && layout.edit_frame.is_some() {
+    let rgba_full = if !layout.upscale
+        && !layout.references.is_empty()
+        && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs)
+    {
         preserve_outpaint_rgba8(
             rgba_full, layout.width, layout.height, outpaint_mask.as_deref(),
             raw_edit_source.as_ref(), "flux3_klein::edit_preserve",
@@ -726,18 +743,22 @@ impl KleinPlanInput {
         Ok(Self { common, boxes: boxes.clone(), regions })
     }
 
+    fn catalog_edit_frame(f: &CatalogEditFrame) -> EditFrame {
+        EditFrame::rect(f.x, f.y, f.w, f.h).with_preserve_interior(f.preserve_interior)
+    }
+
     fn from_generate(i: &GenerateInput) -> strassen_model::Result<Self> {
-        let mut c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), i.megapixels, i.seed, false, i.edit_frame.as_ref().map(CatalogEditFrame::to_rect));
+        let mut c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), i.megapixels, i.seed, false, i.edit_frame.as_ref().map(Self::catalog_edit_frame));
         (c.steps, c.guidance, c.negative_prompt) = (i.steps, i.guidance, i.negative_prompt.clone());
         Self::build(c, i.prompt_drafting, &i.boxes, i.regions.as_deref())
     }
     fn from_turbo(i: &GenerateTurboInput) -> strassen_model::Result<Self> {
-        let mut c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), i.megapixels, i.seed, true, i.edit_frame.as_ref().map(CatalogEditFrame::to_rect));
+        let mut c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), i.megapixels, i.seed, true, i.edit_frame.as_ref().map(Self::catalog_edit_frame));
         c.steps = i.steps;
         Self::build(c, i.prompt_drafting, &i.boxes, i.regions.as_deref())
     }
     fn from_image(i: &ImageInput) -> strassen_model::Result<Self> {
-        let c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels as f64), i.seed, i.turbo, i.edit_frame.as_ref().map(CatalogEditFrame::to_rect));
+        let c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels as f64), i.seed, i.turbo, i.edit_frame.as_ref().map(Self::catalog_edit_frame));
         Self::build(c, i.prompt_drafting, &i.boxes, i.regions.as_deref())
     }
     fn from_upscale(i: &UpscaleInput) -> Self {
@@ -787,6 +808,8 @@ fn build_klein_layout(
     let is_single_upscale_canvas = spec.common.upscale && ref_media.is_empty() && spec.common.init_image.is_some();
     let total_cond_refs = ref_media.len() + usize::from(is_single_upscale_canvas);
 
+    let interior_preserve = !spec.common.upscale
+        && is_pure_outpaint(spec.common.edit_frame, &effective_prompt, total_cond_refs);
     let mut planned = plan_image_dit_geometry(
         ImageDitGeometryPolicy {
             model_name: "FLUX.3 Klein", ref_id_prefix: "klein_ref", init_id_prefix: "klein_init",
@@ -796,8 +819,12 @@ fn build_klein_layout(
         },
         &spec.common, &ref_media, dim_overrides, is_staged,
         |idx, sw, sh, ew, eh, ef| {
-            let (rw, rh) = if active_primary_edit_frame(idx, spec.common.upscale, has_edit_target, ef, (sw, sh), (ew, eh)).is_some() {
-                (ew, eh)
+            let (rw, rh) = if let Some(active_ef) = active_primary_edit_frame(idx, spec.common.upscale, has_edit_target, ef, (sw, sh), (ew, eh)) {
+                if active_ef.has_outpaint() && !interior_preserve {
+                    active_ef.overlap_dimensions(sw, sh)
+                } else {
+                    (ew, eh)
+                }
             } else { (sw, sh) };
             prepared_reference_dims(rw, rh, total_cond_refs).map_err(|e| ModelError::InvalidInput(e.to_string()))
         },
@@ -816,7 +843,13 @@ fn build_klein_layout(
         (planned.width == cw && planned.height == ch && (fw != cw || fh != ch)).then(|| ((cw - fw) / 2, (ch - fh) / 2, fw, fh))
     } else { None };
 
-    let edit_preserve = !spec.common.upscale && planned.edit_frame.is_some_and(|ef| ef.has_outpaint());
+    let edit_preserve = !spec.common.upscale
+        && (interior_preserve
+            || (total_cond_refs == 0
+                && planned.edit_frame.is_some_and(|ef| {
+                    ef.has_outpaint()
+                        && (ef.preserve_interior || is_blank_edit_prompt(&effective_prompt))
+                })));
     let steps = bounded_steps(spec.common.steps, default_steps(&meta.variant_name, spec.common.turbo), FLUX3_BASE_MAX_STEPS as i64)?;
     let guidance_scale = image_guidance(spec.common.guidance, default_guidance(&meta.variant_name, spec.common.turbo))?;
     let upscale_denoise = spec.common.upscale.then_some(denoise);
@@ -901,13 +934,15 @@ mod tests {
         total_cond_refs: usize,
         patch_px: u32,
     ) -> Result<PreparedImageRefRgba> {
+        let interior_preserve = !layout.upscale
+            && is_pure_outpaint(edit_frame, &layout.effective_prompt, total_cond_refs);
         prepare_image_reference_rgba(
             rgba,
             src_dims,
             idx,
             layout,
             edit_frame,
-            klein_ref_prep_policy(patch_px, 4),
+            klein_ref_prep_policy(patch_px, 4, interior_preserve),
             |canvas_dims| {
                 if patch_px == FLUX3_PATCH_PX {
                     Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, total_cond_refs)?)
@@ -1202,20 +1237,31 @@ mod tests {
             .unwrap_or_else(|e| panic!("{ep} must accept valid edit_frame under strict policy: {e}"));
             assert_eq!(strict_state.canonical_entrypoint, ep);
 
-            // Outpaint sets `edit_preserve` feature; pure crop and omitted `edit_frame` do not.
+            // Workflow (1) Pure Outpainting (`preserve_interior: true`) sets `edit_preserve`;
+            // Workflow (2) edit-with-outpainting (`preserve_interior: false` + non-empty prompt)
+            // and pure crop do not.
+            let pure_outpaint = json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0, "preserve_interior": true});
             let outpaint_hints = pkg
-                .prepare_invocation(ep, json!({"prompt": "extend sky", "edit_frame": &outpaint}), &meta, None)
+                .prepare_invocation(ep, json!({"prompt": "extend sky", "edit_frame": &pure_outpaint}), &meta, None)
                 .unwrap();
             assert_eq!(outpaint_hints.features.get("edit_preserve"), Some(&json!(true)));
             let outpaint_layout = outpaint_hints.prepared_state::<KleinResolvedLayout>().unwrap();
-            assert_eq!(outpaint_layout.edit_frame, Some([-0.5, 0.0, 2.0, 1.0]));
+            assert_eq!(
+                outpaint_layout.edit_frame,
+                Some(EditFrame::rect(-0.5, 0.0, 2.0, 1.0).with_preserve_interior(true))
+            );
+
+            let edit_outpaint_hints = pkg
+                .prepare_invocation(ep, json!({"prompt": "replace studio with dungeon", "edit_frame": &outpaint}), &meta, None)
+                .unwrap();
+            assert!(edit_outpaint_hints.features.get("edit_preserve").is_none());
 
             let crop_hints = pkg
                 .prepare_invocation(ep, json!({"prompt": "tight crop", "edit_frame": &crop}), &meta, None)
                 .unwrap();
             assert!(crop_hints.features.get("edit_preserve").is_none());
             let crop_layout = crop_hints.prepared_state::<KleinResolvedLayout>().unwrap();
-            assert_eq!(crop_layout.edit_frame, Some([0.25, 0.25, 0.5, 0.5]));
+            assert_eq!(crop_layout.edit_frame, Some(EditFrame::rect(0.25, 0.25, 0.5, 0.5)));
 
             // Invalid frames (non-overlapping, non-positive width/height, >8x span) fail cleanly.
             for bad_frame in [
@@ -1274,7 +1320,8 @@ mod tests {
             staged
         };
 
-        // 1. Outpaint `edit_frame` inherits 2:1 framed aspect ratio and sets `edit_preserve`.
+        // 1. Workflow (1) Pure Outpainting (`preserve_interior: true`) inherits 2:1 framed aspect
+        //    ratio and sets `edit_preserve`.
         let staged_single = make_staged(&[("img0", 1024, 1024)]);
         let outpaint_hints = pkg
             .prepare_invocation(
@@ -1285,7 +1332,7 @@ mod tests {
                         "references": [{"key": "ref0", "type": "image", "file": "img0", "role": "edit"}]
                     },
                     "megapixels": 1,
-                    "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
+                    "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0, "preserve_interior": true}
                 }),
                 &meta,
                 Some(&staged_single),
@@ -1353,8 +1400,10 @@ mod tests {
         let multi_layout = multi_hints.prepared_state::<KleinResolvedLayout>().unwrap();
         let expected_4mp_wide = resolve_flux3_klein_size(2048, 1024, 4.0).unwrap();
         assert_eq!((multi_layout.width, multi_layout.height), expected_4mp_wide);
-        let expected_multi_prep =
-            prepared_reference_dims(expected_4mp_wide.0, expected_4mp_wide.1, 2).unwrap();
+        // Under `cr-584`, multi-ref edits keep reference 0 clean & unpadded (overlap 1024x1024)
+        // and disable `edit_preserve` interior locking/pasting.
+        assert!(multi_hints.features.get("edit_preserve").is_none());
+        let expected_multi_prep = prepared_reference_dims(1024, 1024, 2).unwrap();
         assert_eq!(
             (multi_layout.references[0].prep_width, multi_layout.references[0].prep_height),
             expected_multi_prep
@@ -1382,7 +1431,8 @@ mod tests {
         test_layout.height = 64;
         test_layout.rows = 4;
         test_layout.cols = 8;
-        let ef_outpaint = EditFrame { x: -0.5, y: 0.0, w: 2.0, h: 1.0 };
+        let ef_outpaint = EditFrame::rect(-0.5, 0.0, 2.0, 1.0).with_preserve_interior(true);
+        let ef_edit_outpaint = EditFrame::rect(-0.5, 0.0, 2.0, 1.0);
         let prep_out = prepare_klein_reference_rgba(
             &striped, (sw, sh), 0, &test_layout, Some(ef_outpaint), 1, FLUX3_PATCH_PX,
         )
@@ -1393,23 +1443,38 @@ mod tests {
         assert_eq!(mask[32 * 128 + 4], 255, "left outpaint margin must be 255");
         assert_eq!(mask[32 * 128 + 123], 255, "right outpaint margin must be 255");
         assert_eq!(mask[32 * 128 + 64], 0, "center source overlap must be 0");
-        // Under `cl-1463`, single-ref 1x FLUX.3 Klein outpaint uses rectified-flow `LatentEarly`
-        // (`overlap_tok_rect`) instead of pixel paste (`edit_source`), eliminating studio-backdrop
-        // paste halos; multi-ref downscaled outpaint falls back to masked `edit_preserve`.
+        // Under `cl-1463` + `cr-584`:
+        // - Workflow (1) single-ref pure outpaint (`preserve_interior: true` or blank prompt) uses
+        //   rectified-flow `LatentEarly` (`overlap_tok_rect`) instead of pixel paste (`edit_source`).
+        // - Workflow (2) multi-ref edits AND prompt-driven edits (`preserve_interior: false`)
+        //   disable BOTH `LatentEarly` and `PixelPaste` and keep reference 0 cleanly unpadded.
         assert_eq!(prep_out.overlap_tok_rect, Some((2, 0, 4, 4)));
         assert!(prep_out.edit_source.is_none(), "single-ref LatentEarly must not double-apply edit_preserve");
-        let mut multi_fallback_layout = (*out_layout).clone();
-        multi_fallback_layout.width = 2048;
-        multi_fallback_layout.height = 1024;
-        multi_fallback_layout.rows = 64;
-        multi_fallback_layout.cols = 128;
-        let big_src = [120u8, 120, 120, 255].repeat(1024 * 1024);
-        let prep_multi_fallback = prepare_klein_reference_rgba(
-            &big_src, (1024, 1024), 0, &multi_fallback_layout, Some(ef_outpaint), 2, FLUX3_PATCH_PX,
+        let mut blank_prompt_layout = test_layout.clone();
+        blank_prompt_layout.effective_prompt = String::new();
+        let prep_blank = prepare_klein_reference_rgba(
+            &striped, (sw, sh), 0, &blank_prompt_layout, Some(ef_edit_outpaint), 1, FLUX3_PATCH_PX,
         )
         .unwrap();
-        assert_ne!((prep_multi_fallback.width, prep_multi_fallback.height), (2048, 1024));
-        assert!(prep_multi_fallback.edit_source.is_some(), "multi-ref 1x downscaled outpaint must fall back to edit_preserve");
+        assert_eq!(prep_blank.overlap_tok_rect, Some((2, 0, 4, 4)), "blank single-ref outpaint uses Workflow (1) LatentEarly");
+
+        let prep_multi = prepare_klein_reference_rgba(
+            &striped, (sw, sh), 0, &test_layout, Some(ef_outpaint), 2, FLUX3_PATCH_PX,
+        )
+        .unwrap();
+        assert!(prep_multi.overlap_tok_rect.is_none(), "multi-ref must disable LatentEarly");
+        assert!(prep_multi.edit_source.is_none(), "multi-ref must disable PixelPaste");
+        assert!(prep_multi.outpaint_mask.is_none(), "multi-ref must not pad/mask reference 0");
+        let mut interior_layout = test_layout.clone();
+        interior_layout.effective_prompt =
+            "Replace the grey studio background with a dark stone dungeon and remove watermarks".into();
+        let prep_interior = prepare_klein_reference_rgba(
+            &striped, (sw, sh), 0, &interior_layout, Some(ef_edit_outpaint), 1, FLUX3_PATCH_PX,
+        )
+        .unwrap();
+        assert!(prep_interior.overlap_tok_rect.is_none(), "Workflow (2) interior edit must disable LatentEarly");
+        assert!(prep_interior.edit_source.is_none(), "Workflow (2) interior edit must disable PixelPaste");
+        assert!(prep_interior.outpaint_mask.is_none(), "Workflow (2) interior edit must not pad reference 0");
         let center_px = &prep_out.rgba[(32 * 128 + 64) * 4..(32 * 128 + 64) * 4 + 4];
         assert!(center_px[1] > 200 && center_px[0] < 40 && center_px[2] < 40 && center_px[3] == 255, "center overlap should stay opaque green: {center_px:?}");
 
@@ -1417,7 +1482,7 @@ mod tests {
         test_layout.height = 128;
         test_layout.rows = 8;
         test_layout.cols = 4;
-        let ef_crop = EditFrame { x: 0.25, y: 0.0, w: 0.5, h: 1.0 };
+        let ef_crop = EditFrame::rect(0.25, 0.0, 0.5, 1.0);
         let prep_crop = prepare_klein_reference_rgba(
             &striped, (sw, sh), 0, &test_layout, Some(ef_crop), 1, FLUX3_PATCH_PX,
         )
