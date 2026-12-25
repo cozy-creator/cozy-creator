@@ -83,6 +83,11 @@ fn hub_update_components(
     }
 }
 
+/// `pod runs Cozy 0.29.0, and this computer 0.30.0`.
+pub(crate) fn both_versions(name: &str, version: &str) -> String {
+    format!("{name} runs Cozy {version}, and this computer {}", this_release())
+}
+
 /// What work for a machine waits for ([`Machines::current`]).
 pub(crate) enum Before {
     Nothing,
@@ -100,13 +105,13 @@ impl Before {
     }
 
     pub(crate) fn as_it_is(name: &str, version: &str, why: &str) -> Self {
-        let own = this_release();
         tracing::warn!(machine = name, "work goes to it as it is, on cozy {version}: {why}");
-        if same_minor(version, own) {
+        if same_minor(version, this_release()) {
             return Self::Nothing;
         }
         let why = why.trim_end_matches('.');
-        Self::AsItIs(format!("{name} runs Cozy {version}, and this computer {own}: {why}. If the run fails, update it with `cozy machine update {name}`."))
+        let versions = both_versions(name, version);
+        Self::AsItIs(format!("{versions}: {why}. If the run fails, update it with `cozy machine update {name}`."))
     }
 }
 

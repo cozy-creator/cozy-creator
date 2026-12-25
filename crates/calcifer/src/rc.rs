@@ -937,6 +937,7 @@ mod tests {
         })
         .await
         .expect("the job says that its machine is on an older cozy");
+        machines.store().fail(job.as_str(), api::calcifer::Reason { code: "canceled".into(), ..Default::default() }).unwrap();
 
         // A new `boot_id` retries cleanly.
         machines.record_test_frame(name, ready_frame(&open(), "boot-2", "linux/x86_64"));
