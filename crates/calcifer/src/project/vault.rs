@@ -3784,11 +3784,18 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             if opened.id != id { return Err(error("vault_identity", "the unlocked project does not match its keybag")); }
             let store = api.projects.transition_store(api, &id, transition)?;
             drop(opened);
-            progress.admit_receipt(&store)?;
+            // What a disk that refuses each save has of the project can still be read.
+            let saves = match progress.admit_receipt(&store) {
+                Err(why) if why.code == super::folder::DISK_FAILED => {
+                    unfinished.get_or_insert_with(|| format!("The project is unlocked, but it can't save anything now: {}", why.message));
+                    false
+                }
+                admitted => admitted.map(|()| true)?,
+            };
             if unfinished.is_none() && receipt_path(root).is_file() { opens_all_the_same(finish_conversion(root), &mut unfinished)?; }
             let _ = fs::remove_file(root.join(JOURNAL_CLEANUP_FILE));
             if let Some(session) = held(root) { crate::events::project_vault(session.lock().expect("vault session").keybag.project_id(), "unlocked"); }
-            progress.finish_receipt(&store, "completed")?;
+            if saves { progress.finish_receipt(&store, "completed")?; }
         }
         "lock" => {
             if !encrypted(root) { return Err(Error::new(Kind::Usage, "project_plain", "unencrypted projects cannot be locked")); }
