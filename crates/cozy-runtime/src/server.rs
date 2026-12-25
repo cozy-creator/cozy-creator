@@ -6541,14 +6541,23 @@ impl ExecutorSession {
             )
             .with_scratch_base(work_base);
             if let Some(ref dispatcher) = self.child_dispatcher {
-                run_ctx = run_ctx.with_child_dispatcher(Arc::clone(dispatcher));
-                if let Some(permit) = dispatcher.wait_permit() {
-                    run_ctx = run_ctx.with_wait_permit(permit);
-                }
+                // Weightless packages run deviceless (`degree == 0`, 0 GPU lease): wrap the
+                // dispatcher to suppress `wait_permit()` so `spawn_via_dispatcher` cannot fall
+                // back to `IpcGpuReleasePermit` and emit spurious `gpu-0` `ResidencyReport` /
+                // `gpu_release` (`no_grant_held`) IPC round-trips.
+                run_ctx = run_ctx.with_child_dispatcher(Arc::new(
+                    crate::child_dispatch::WeightlessChildDispatcher(Arc::clone(dispatcher)),
+                ));
             }
             let app_res = self
                 .plugin_host
-                .execute_weightless(&pkg_id, plugin_call, &mut run_ctx)
+                .execute_weightless(
+                    &pkg_id,
+                    plugin_call,
+                    &invoke.inputs,
+                    Some(&invoke.spool),
+                    &mut run_ctx,
+                )
                 .map_err(map_strassen_invoke_err);
             adjustments.extend(run_ctx.take_warnings());
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);

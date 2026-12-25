@@ -232,6 +232,9 @@ pub struct RunRequest {
     /// Keep all outputs of this run on its executing machine without downloading them locally (`--stays`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stays: bool,
+    /// Prompt enhancer choice (`"auto"`, `"native"`, `"official"`, `"qwen4"`, `"off"`, or `<org>/<pkg>/<fn>`; Owner decision 2026-12-24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewriter: Option<String>,
     /// Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,

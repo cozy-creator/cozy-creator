@@ -32,6 +32,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_priority_class(cozy_plugin_spec::PriorityClass::Interactive)
         .with_ephemeral_outputs(true)
         .with_ephemeral(true)
+        .with_no_enhance(true)
         .with_result_json(TEXTS_RESULT_JSON),
     entrypoint_spec::<CaptionInput>(OutputKind::Text)
         .with_slots(SLOTS)
@@ -39,12 +40,14 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &[])
         .with_priority_class(cozy_plugin_spec::PriorityClass::Interactive)
         .with_ephemeral_outputs(true)
+        .with_no_enhance(true)
         .with_result_json(TEXTS_RESULT_JSON),
     quantize_entrypoint(&[]),
     entrypoint_spec::<WriteInput>(OutputKind::Text)
         .with_slots(SLOTS)
         .with_module("qwen4")
         .with_memoize(true, &["seed"])
+        .with_no_enhance(true)
         .with_tool("Chat", "chat")
         .with_result_json(TEXT_RESULT_JSON),
 ];
