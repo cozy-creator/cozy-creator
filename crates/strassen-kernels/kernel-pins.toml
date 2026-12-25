@@ -105,6 +105,16 @@ asset_name = ""
 sha256 = ""
 url = ""
 
+[[pin]]
+target = "x86_64-unknown-linux-gnu"
+os = "linux"
+arch = "x86_64"
+sm = "cpu-avx2"
+local_name = "libstrassen_kernels_cpu.so"
+asset_name = ""
+sha256 = ""
+url = ""
+
 # Linux aarch64 CUDA per-SM sidecars (`ARCH_SPECS.ship_linux_aarch64`) and CUDA runtime bundle
 
 [[pin]]
@@ -235,6 +245,16 @@ os = "windows"
 arch = "x86_64"
 sm = "cuda-runtime"
 local_name = "cuda-runtime.tar.gz"
+asset_name = ""
+sha256 = ""
+url = ""
+
+[[pin]]
+target = "x86_64-pc-windows-msvc"
+os = "windows"
+arch = "x86_64"
+sm = "cpu-avx2"
+local_name = "strassen_kernels_cpu.dll"
 asset_name = ""
 sha256 = ""
 url = ""

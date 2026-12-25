@@ -7,6 +7,8 @@ schema_version = 1
 [linux]
 cuda_version = "13.2.0"
 cuda_container_image = "nvidia/cuda:13.2.0-devel-ubuntu24.04@sha256:f9492f2eea77fbc3d0c14fa8738f35946b42da72917bf5959d284ca39b4f209a"
+# For the processor's kernels: the image cozy itself is built in (dist-workspace.toml), so they load wherever it runs.
+cpu_container_image = "quay.io/pypa/manylinux_2_28_x86_64:2026.10.03-1@sha256:39df0042d5cc900b085aa25a0659368b42a0006c54c474299b785b44c1b4ff82"
 cudnn_version = "9.29.0.40"
 
 [windows]

@@ -5,7 +5,7 @@
 //! - Strict zero-Python, zero-PyTorch, zero-Triton C-ABI boundary.
 //! - Ships per-SM C-ABI sidecar shared libraries (`libstrassen_kernels_sm*.so` / `.dll`) loaded
 //!   at runtime via `libloading` — never embedded into Rust `.rodata` via `include_bytes!`.
-//! - All `unsafe` dynamic symbol-loading FFI is confined strictly to [`abi`].
+//! - All `unsafe` dynamic symbol-loading FFI is confined strictly to [`abi`] and `cpu`.
 
 #![deny(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -14,6 +14,8 @@
 #[doc(hidden)]
 pub mod abi;
 pub mod catalog;
+#[cfg(feature = "cuda")]
+pub mod cpu;
 #[cfg(test)]
 mod kernel_conventions_test;
 pub mod pins;
