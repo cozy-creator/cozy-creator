@@ -3566,6 +3566,7 @@ fn full_resident_32_blocks_zero_evictions_cold_and_warm_even_after_external_vram
     backend.set_extra_driver_used_bytes(56 * MIB);
     assert_eq!(mgr.free_bytes(), 40 * MIB);
     assert_eq!(mgr.usable_capacity_bytes(), 40 * MIB);
+    assert_eq!(mgr.model_ceiling_bytes(), total_vram, "it can leave again");
 
     // 2. External consumer exits (frees 56 MiB in CUDA) without explicitly notifying `varena`.
     backend.set_extra_driver_used_bytes(0);

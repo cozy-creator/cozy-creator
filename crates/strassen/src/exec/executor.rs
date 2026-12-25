@@ -564,6 +564,11 @@ pub trait ExecBackend {
         None
     }
 
+    /// What the model could hold at most, whatever holds it now. `None`: no limit.
+    fn limit(&self) -> Option<u64> {
+        None
+    }
+
     /// Whether `bytes`, `kept` of them tensors, may have room although [`Self::room`] is less, as that counts whole pages of
     /// idle tensors as taken. Not where something of another model, chat or program could have to make way.
     fn may_fit(&self, _bytes: u64, _kept: u64, _in_use: &BTreeSet<u64>) -> bool {
@@ -1527,6 +1532,12 @@ impl OomStepDownRunner {
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
         let in_use = tensors_of(inputs);
         let surviving = surviving_bytes(graph, output_bindings);
+        // Outputs lie beside the plan. If they don't fit with the smallest, no weight is loaded, or leaves, to find out.
+        let least = ladder.peak(ladder.last()).saturating_add(surviving);
+        if let Some(limit) = backend.limit().filter(|&limit| least > limit) {
+            let err = ExecError::past_limit("the smallest plan with its outputs".to_owned(), least, limit);
+            return Err(err.measured_by(backend));
+        }
         let kept_by = |backend: &B| backend.kept_bytes(&in_use).saturating_add(surviving).saturating_add(self.keep_free);
         let (room, kept) = self.count(ladder, backend, &in_use, surviving);
         let (counted, lacked_bytes) = self.start(ladder, room, kept);
