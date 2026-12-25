@@ -369,7 +369,7 @@ The machine owns its GPU width (cl-816): a lone job runs wide, several queued jo
   and is never chosen. Of the rest the soonest finish wins; within 2% (or 1 s), a machine that serves before one on its way, one whose
   quote stands on its own measured runs before one that doesn't, then a rental before `local`. `local` takes nothing that needs a GPU it lacks while another can, unless its
   quote stands on its own measured runs.
-- Only a machine on this cozy's minor quotes ("Machines on this minor"); one on another is updated first and quotes on the next turn.
+- A machine on an older minor that is being updated quotes once that's done ("Machines on another version").
 - With several machines, a job a machine would start more than a second after its preparation waits here, quoted again as the render
   moves or every 10 s, so it commits to no queue early. A quote reserves nothing: two clients picking one machine are settled by its queue.
   A run sent that waits there (in its queue, or started on its CPU alone while its GPU work waits) is quoted again at each report of a
@@ -392,16 +392,13 @@ on another card scaled as their benchmarks compare, never in a run that warned o
 1.4× its bar and 20 s more, its record gets one `slow_run` warning naming the likely cause (heat, missing kernels, Sol dense while its
 kernel built, kernels compiled, another degree): as soon as its time so far is and a cause is known, else at its end, before it settles. A machine's Status says `heat` and `runtime_kernels` while either holds; the page marks it red.
 
-### Machines on this minor
+### Machines on another version
 
-Work goes only to a machine whose Engine is on this cozy's major and minor (Paul, 11-07: pre-launch, no support for older
-machines). Before a run is sent, and before a machine is quoted for work going now, one on another minor is updated to this cozy,
-the update `POST /v1/machines/{name}/update` makes with `engine` (once per boot of it, for all that send there): `local` to the cozy
-installed here, another to this release, or a dev build's own binary on a machine of this computer's platform. What is
-sent there waits, saying `updating <name> to cozy <release> first`, and `cozy run` follows the update (`preparing`), then asks again.
-A rental boots its image's Engine, so one on an older minor is updated before its first run. One added from another computer, or
-with runs going, is left as it is: the run fails `409 machine_other_minor`, its `next` `cozy machine update <name> --engine
-<release or this binary>`; so does a failed update. Every run goes in one admission, `POST /v1/runs/batch` (one run is a batch of one); an update
+Work goes to a machine of any version (Paul, 11-16: "It should be a standing rule that we allow version skew"; cl-1069). Before a run is sent, and before a machine is quoted for work going now, one on an older minor is updated to this cozy first, once per boot of it for all that send there: `local` to the cozy installed here, another to this release, or a dev build's own binary on a machine of this computer's platform. What is sent there waits, saying `updating <name> first`, and `cozy run` follows the update (`preparing`), then asks again. A rental boots its image's Engine, so this is what happens before its first run.
+
+If that update fails, is refused or has to wait for the machine's other work, the run goes there anyway, with a `warning` in its log that names both versions, the reason and `cozy machine update <name>` (th-479). Nothing is updated or said on a machine added from another computer, held at its version by hand, or newer than this cozy.
+
+Every run goes in one admission, `POST /v1/runs/batch` (one run is a batch of one); an update
 alone goes by `POST /v1/runs`, which every Engine takes.
 
 ### Machines and rentals
