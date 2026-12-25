@@ -13,50 +13,12 @@ pub struct TargetSpec {
 
 /// Every canonical `package/function` target string across all built-in models (sorted).
 pub const ALL_TARGETS: &[&str] = &[
-    "anima/generate",
-    "anima/image",
-    "anima/quantize",
     "birefnet/remove_background",
-    "face-identity/extract_faces",
-    "face-identity/refine_faces",
-    "face-identity/swap_face",
-    "fibo-2/generate",
-    "fibo-2/generate_turbo",
-    "fibo-2/image",
-    "fibo-2/quantize",
-    "flux-2/generate",
-    "flux-2/generate_turbo",
-    "flux-2/image",
-    "flux-2/quantize",
-    "flux-2/upscale",
     "flux.3-klein/generate",
     "flux.3-klein/generate_turbo",
     "flux.3-klein/image",
     "flux.3-klein/quantize",
     "flux.3-klein/upscale",
-    "hidream-o1/generate",
-    "hidream-o1/generate_turbo",
-    "hidream-o1/quantize",
-    "hunyuan-image-3/generate",
-    "hunyuan-image-3/generate_turbo",
-    "hunyuan-image-3/image",
-    "hunyuan-image-3/quantize",
-    "hunyuan-image-3/think",
-    "hy-nomas/generate",
-    "hy-nomas/quantize",
-    "ideogram-4-6/generate",
-    "ideogram-4-6/image",
-    "ideogram-4-6/quantize",
-    "kandinsky-6/generate",
-    "kandinsky-6/quantize",
-    "kandinsky-6/upscale",
-    "krea-2/generate",
-    "krea-2/generate_turbo",
-    "krea-2/image",
-    "krea-2/quantize",
-    "ltx-2.5/generate",
-    "ltx-2.5/quantize",
-    "ltx-2.5/retake",
     "minimax-h3-image/generate",
     "minimax-h3-image/quantize",
     "minimax-h3/edit",
@@ -67,14 +29,6 @@ pub const ALL_TARGETS: &[&str] = &[
     "minimax-h3/regenerate_shot",
     "minimax-h3/retake",
     "minimax-h3/upscale",
-    "moss-image/control",
-    "moss-image/edit",
-    "moss-image/generate",
-    "moss-image/image",
-    "moss-image/image_to_image",
-    "moss-image/quantize",
-    "moss-image/text_to_image",
-    "moss-image/upscale",
     "orbit/orbit",
     "p-h3-image/generate",
     "p-h3-image/quantize",
@@ -88,10 +42,6 @@ pub const ALL_TARGETS: &[&str] = &[
     "qwen3.5/caption",
     "qwen3.5/quantize",
     "qwen3.5/write",
-    "qwen3.6/ask",
-    "qwen3.6/caption",
-    "qwen3.6/quantize",
-    "qwen3.6/write",
     "qwen3/ask",
     "qwen3/caption",
     "qwen3/quantize",
@@ -101,109 +51,16 @@ pub const ALL_TARGETS: &[&str] = &[
     "qwen4/quantize",
     "qwen4/write",
     "relayvsr/upscale",
-    "rmbg-3/remove_background",
-    "sdxl/generate",
-    "sdxl/image",
-    "sdxl/quantize",
-    "sdxl/upscale",
+    "seedvr2/upscale",
+    "seedvr2/upscale_image",
 ];
 
 /// Every canonical target with package/function/internal metadata (sorted).
 pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
     TargetSpec {
-        target: "anima/generate",
-        package: "anima",
-        function: "generate",
-        internal: false,
-    },
-    TargetSpec {
-        target: "anima/image",
-        package: "anima",
-        function: "image",
-        internal: false,
-    },
-    TargetSpec {
-        target: "anima/quantize",
-        package: "anima",
-        function: "quantize",
-        internal: false,
-    },
-    TargetSpec {
         target: "birefnet/remove_background",
         package: "birefnet",
         function: "remove_background",
-        internal: false,
-    },
-    TargetSpec {
-        target: "face-identity/extract_faces",
-        package: "face-identity",
-        function: "extract_faces",
-        internal: false,
-    },
-    TargetSpec {
-        target: "face-identity/refine_faces",
-        package: "face-identity",
-        function: "refine_faces",
-        internal: false,
-    },
-    TargetSpec {
-        target: "face-identity/swap_face",
-        package: "face-identity",
-        function: "swap_face",
-        internal: false,
-    },
-    TargetSpec {
-        target: "fibo-2/generate",
-        package: "fibo-2",
-        function: "generate",
-        internal: false,
-    },
-    TargetSpec {
-        target: "fibo-2/generate_turbo",
-        package: "fibo-2",
-        function: "generate_turbo",
-        internal: false,
-    },
-    TargetSpec {
-        target: "fibo-2/image",
-        package: "fibo-2",
-        function: "image",
-        internal: false,
-    },
-    TargetSpec {
-        target: "fibo-2/quantize",
-        package: "fibo-2",
-        function: "quantize",
-        internal: false,
-    },
-    TargetSpec {
-        target: "flux-2/generate",
-        package: "flux-2",
-        function: "generate",
-        internal: false,
-    },
-    TargetSpec {
-        target: "flux-2/generate_turbo",
-        package: "flux-2",
-        function: "generate_turbo",
-        internal: false,
-    },
-    TargetSpec {
-        target: "flux-2/image",
-        package: "flux-2",
-        function: "image",
-        internal: false,
-    },
-    TargetSpec {
-        target: "flux-2/quantize",
-        package: "flux-2",
-        function: "quantize",
-        internal: false,
-    },
-    TargetSpec {
-        target: "flux-2/upscale",
-        package: "flux-2",
-        function: "upscale",
         internal: false,
     },
     TargetSpec {
@@ -234,144 +91,6 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         target: "flux.3-klein/upscale",
         package: "flux.3-klein",
         function: "upscale",
-        internal: false,
-    },
-    TargetSpec {
-        target: "hidream-o1/generate",
-        package: "hidream-o1",
-        function: "generate",
-        internal: false,
-    },
-    TargetSpec {
-        target: "hidream-o1/generate_turbo",
-        package: "hidream-o1",
-        function: "generate_turbo",
-        internal: false,
-    },
-    TargetSpec {
-        target: "hidream-o1/quantize",
-        package: "hidream-o1",
-        function: "quantize",
-        internal: false,
-    },
-    TargetSpec {
-        target: "hunyuan-image-3/generate",
-        package: "hunyuan-image-3",
-        function: "generate",
-        internal: false,
-    },
-    TargetSpec {
-        target: "hunyuan-image-3/generate_turbo",
-        package: "hunyuan-image-3",
-        function: "generate_turbo",
-        internal: false,
-    },
-    TargetSpec {
-        target: "hunyuan-image-3/image",
-        package: "hunyuan-image-3",
-        function: "image",
-        internal: false,
-    },
-    TargetSpec {
-        target: "hunyuan-image-3/quantize",
-        package: "hunyuan-image-3",
-        function: "quantize",
-        internal: false,
-    },
-    TargetSpec {
-        target: "hunyuan-image-3/think",
-        package: "hunyuan-image-3",
-        function: "think",
-        internal: false,
-    },
-    TargetSpec {
-        target: "hy-nomas/generate",
-        package: "hy-nomas",
-        function: "generate",
-        internal: false,
-    },
-    TargetSpec {
-        target: "hy-nomas/quantize",
-        package: "hy-nomas",
-        function: "quantize",
-        internal: false,
-    },
-    TargetSpec {
-        target: "ideogram-4-6/generate",
-        package: "ideogram-4-6",
-        function: "generate",
-        internal: false,
-    },
-    TargetSpec {
-        target: "ideogram-4-6/image",
-        package: "ideogram-4-6",
-        function: "image",
-        internal: false,
-    },
-    TargetSpec {
-        target: "ideogram-4-6/quantize",
-        package: "ideogram-4-6",
-        function: "quantize",
-        internal: false,
-    },
-    TargetSpec {
-        target: "kandinsky-6/generate",
-        package: "kandinsky-6",
-        function: "generate",
-        internal: false,
-    },
-    TargetSpec {
-        target: "kandinsky-6/quantize",
-        package: "kandinsky-6",
-        function: "quantize",
-        internal: false,
-    },
-    TargetSpec {
-        target: "kandinsky-6/upscale",
-        package: "kandinsky-6",
-        function: "upscale",
-        internal: false,
-    },
-    TargetSpec {
-        target: "krea-2/generate",
-        package: "krea-2",
-        function: "generate",
-        internal: false,
-    },
-    TargetSpec {
-        target: "krea-2/generate_turbo",
-        package: "krea-2",
-        function: "generate_turbo",
-        internal: false,
-    },
-    TargetSpec {
-        target: "krea-2/image",
-        package: "krea-2",
-        function: "image",
-        internal: false,
-    },
-    TargetSpec {
-        target: "krea-2/quantize",
-        package: "krea-2",
-        function: "quantize",
-        internal: false,
-    },
-    TargetSpec {
-        target: "ltx-2.5/generate",
-        package: "ltx-2.5",
-        function: "generate",
-        internal: false,
-    },
-    TargetSpec {
-        target: "ltx-2.5/quantize",
-        package: "ltx-2.5",
-        function: "quantize",
-        internal: false,
-    },
-    TargetSpec {
-        target: "ltx-2.5/retake",
-        package: "ltx-2.5",
-        function: "retake",
         internal: false,
     },
     TargetSpec {
@@ -431,54 +150,6 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
     TargetSpec {
         target: "minimax-h3/upscale",
         package: "minimax-h3",
-        function: "upscale",
-        internal: false,
-    },
-    TargetSpec {
-        target: "moss-image/control",
-        package: "moss-image",
-        function: "control",
-        internal: true,
-    },
-    TargetSpec {
-        target: "moss-image/edit",
-        package: "moss-image",
-        function: "edit",
-        internal: true,
-    },
-    TargetSpec {
-        target: "moss-image/generate",
-        package: "moss-image",
-        function: "generate",
-        internal: false,
-    },
-    TargetSpec {
-        target: "moss-image/image",
-        package: "moss-image",
-        function: "image",
-        internal: false,
-    },
-    TargetSpec {
-        target: "moss-image/image_to_image",
-        package: "moss-image",
-        function: "image_to_image",
-        internal: false,
-    },
-    TargetSpec {
-        target: "moss-image/quantize",
-        package: "moss-image",
-        function: "quantize",
-        internal: false,
-    },
-    TargetSpec {
-        target: "moss-image/text_to_image",
-        package: "moss-image",
-        function: "text_to_image",
-        internal: true,
-    },
-    TargetSpec {
-        target: "moss-image/upscale",
-        package: "moss-image",
         function: "upscale",
         internal: false,
     },
@@ -561,30 +232,6 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         internal: false,
     },
     TargetSpec {
-        target: "qwen3.6/ask",
-        package: "qwen3.6",
-        function: "ask",
-        internal: false,
-    },
-    TargetSpec {
-        target: "qwen3.6/caption",
-        package: "qwen3.6",
-        function: "caption",
-        internal: false,
-    },
-    TargetSpec {
-        target: "qwen3.6/quantize",
-        package: "qwen3.6",
-        function: "quantize",
-        internal: false,
-    },
-    TargetSpec {
-        target: "qwen3.6/write",
-        package: "qwen3.6",
-        function: "write",
-        internal: false,
-    },
-    TargetSpec {
         target: "qwen3/ask",
         package: "qwen3",
         function: "ask",
@@ -639,33 +286,15 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         internal: false,
     },
     TargetSpec {
-        target: "rmbg-3/remove_background",
-        package: "rmbg-3",
-        function: "remove_background",
-        internal: false,
-    },
-    TargetSpec {
-        target: "sdxl/generate",
-        package: "sdxl",
-        function: "generate",
-        internal: false,
-    },
-    TargetSpec {
-        target: "sdxl/image",
-        package: "sdxl",
-        function: "image",
-        internal: false,
-    },
-    TargetSpec {
-        target: "sdxl/quantize",
-        package: "sdxl",
-        function: "quantize",
-        internal: false,
-    },
-    TargetSpec {
-        target: "sdxl/upscale",
-        package: "sdxl",
+        target: "seedvr2/upscale",
+        package: "seedvr2",
         function: "upscale",
+        internal: false,
+    },
+    TargetSpec {
+        target: "seedvr2/upscale_image",
+        package: "seedvr2",
+        function: "upscale_image",
         internal: false,
     },
 ];
@@ -683,45 +312,10 @@ pub fn is_known_target(target: &str) -> bool {
     ALL_TARGETS.binary_search(&target).is_ok()
 }
 
-/// Canonical endpoint targets for `_/anima`.
-pub mod anima {
-    pub const PACKAGE: &str = "anima";
-    pub const GENERATE: &str = "anima/generate";
-    pub const IMAGE: &str = "anima/image";
-    pub const QUANTIZE: &str = "anima/quantize";
-}
-
 /// Canonical endpoint targets for `_/birefnet`.
 pub mod birefnet {
     pub const PACKAGE: &str = "birefnet";
     pub const REMOVE_BACKGROUND: &str = "birefnet/remove_background";
-}
-
-/// Canonical endpoint targets for `_/face-identity`.
-pub mod face_identity {
-    pub const PACKAGE: &str = "face-identity";
-    pub const EXTRACT_FACES: &str = "face-identity/extract_faces";
-    pub const REFINE_FACES: &str = "face-identity/refine_faces";
-    pub const SWAP_FACE: &str = "face-identity/swap_face";
-}
-
-/// Canonical endpoint targets for `_/fibo-2`.
-pub mod fibo_2 {
-    pub const PACKAGE: &str = "fibo-2";
-    pub const GENERATE: &str = "fibo-2/generate";
-    pub const GENERATE_TURBO: &str = "fibo-2/generate_turbo";
-    pub const IMAGE: &str = "fibo-2/image";
-    pub const QUANTIZE: &str = "fibo-2/quantize";
-}
-
-/// Canonical endpoint targets for `_/flux-2`.
-pub mod flux_2 {
-    pub const PACKAGE: &str = "flux-2";
-    pub const GENERATE: &str = "flux-2/generate";
-    pub const GENERATE_TURBO: &str = "flux-2/generate_turbo";
-    pub const IMAGE: &str = "flux-2/image";
-    pub const QUANTIZE: &str = "flux-2/quantize";
-    pub const UPSCALE: &str = "flux-2/upscale";
 }
 
 /// Canonical endpoint targets for `_/flux.3-klein`.
@@ -732,64 +326,6 @@ pub mod flux_3_klein {
     pub const IMAGE: &str = "flux.3-klein/image";
     pub const QUANTIZE: &str = "flux.3-klein/quantize";
     pub const UPSCALE: &str = "flux.3-klein/upscale";
-}
-
-/// Canonical endpoint targets for `_/hidream-o1`.
-pub mod hidream_o1 {
-    pub const PACKAGE: &str = "hidream-o1";
-    pub const GENERATE: &str = "hidream-o1/generate";
-    pub const GENERATE_TURBO: &str = "hidream-o1/generate_turbo";
-    pub const QUANTIZE: &str = "hidream-o1/quantize";
-}
-
-/// Canonical endpoint targets for `_/hunyuan-image-3`.
-pub mod hunyuan_image_3 {
-    pub const PACKAGE: &str = "hunyuan-image-3";
-    pub const GENERATE: &str = "hunyuan-image-3/generate";
-    pub const GENERATE_TURBO: &str = "hunyuan-image-3/generate_turbo";
-    pub const IMAGE: &str = "hunyuan-image-3/image";
-    pub const QUANTIZE: &str = "hunyuan-image-3/quantize";
-    pub const THINK: &str = "hunyuan-image-3/think";
-}
-
-/// Canonical endpoint targets for `_/hy-nomas`.
-pub mod hy_nomas {
-    pub const PACKAGE: &str = "hy-nomas";
-    pub const GENERATE: &str = "hy-nomas/generate";
-    pub const QUANTIZE: &str = "hy-nomas/quantize";
-}
-
-/// Canonical endpoint targets for `_/ideogram-4-6`.
-pub mod ideogram_4_6 {
-    pub const PACKAGE: &str = "ideogram-4-6";
-    pub const GENERATE: &str = "ideogram-4-6/generate";
-    pub const IMAGE: &str = "ideogram-4-6/image";
-    pub const QUANTIZE: &str = "ideogram-4-6/quantize";
-}
-
-/// Canonical endpoint targets for `_/kandinsky-6`.
-pub mod kandinsky_6 {
-    pub const PACKAGE: &str = "kandinsky-6";
-    pub const GENERATE: &str = "kandinsky-6/generate";
-    pub const QUANTIZE: &str = "kandinsky-6/quantize";
-    pub const UPSCALE: &str = "kandinsky-6/upscale";
-}
-
-/// Canonical endpoint targets for `_/krea-2`.
-pub mod krea_2 {
-    pub const PACKAGE: &str = "krea-2";
-    pub const GENERATE: &str = "krea-2/generate";
-    pub const GENERATE_TURBO: &str = "krea-2/generate_turbo";
-    pub const IMAGE: &str = "krea-2/image";
-    pub const QUANTIZE: &str = "krea-2/quantize";
-}
-
-/// Canonical endpoint targets for `_/ltx-2.5`.
-pub mod ltx_2_5 {
-    pub const PACKAGE: &str = "ltx-2.5";
-    pub const GENERATE: &str = "ltx-2.5/generate";
-    pub const QUANTIZE: &str = "ltx-2.5/quantize";
-    pub const RETAKE: &str = "ltx-2.5/retake";
 }
 
 /// Canonical endpoint targets for `_/minimax-h3`.
@@ -810,19 +346,6 @@ pub mod minimax_h3_image {
     pub const PACKAGE: &str = "minimax-h3-image";
     pub const GENERATE: &str = "minimax-h3-image/generate";
     pub const QUANTIZE: &str = "minimax-h3-image/quantize";
-}
-
-/// Canonical endpoint targets for `_/moss-image`.
-pub mod moss_image {
-    pub const PACKAGE: &str = "moss-image";
-    pub const CONTROL: &str = "moss-image/control";
-    pub const EDIT: &str = "moss-image/edit";
-    pub const GENERATE: &str = "moss-image/generate";
-    pub const IMAGE: &str = "moss-image/image";
-    pub const IMAGE_TO_IMAGE: &str = "moss-image/image_to_image";
-    pub const QUANTIZE: &str = "moss-image/quantize";
-    pub const TEXT_TO_IMAGE: &str = "moss-image/text_to_image";
-    pub const UPSCALE: &str = "moss-image/upscale";
 }
 
 /// Canonical endpoint targets for `_/orbit`.
@@ -867,15 +390,6 @@ pub mod qwen3_5 {
     pub const WRITE: &str = "qwen3.5/write";
 }
 
-/// Canonical endpoint targets for `_/qwen3.6`.
-pub mod qwen3_6 {
-    pub const PACKAGE: &str = "qwen3.6";
-    pub const ASK: &str = "qwen3.6/ask";
-    pub const CAPTION: &str = "qwen3.6/caption";
-    pub const QUANTIZE: &str = "qwen3.6/quantize";
-    pub const WRITE: &str = "qwen3.6/write";
-}
-
 /// Canonical endpoint targets for `_/qwen4`.
 pub mod qwen4 {
     pub const PACKAGE: &str = "qwen4";
@@ -891,17 +405,9 @@ pub mod relayvsr {
     pub const UPSCALE: &str = "relayvsr/upscale";
 }
 
-/// Canonical endpoint targets for `_/rmbg-3`.
-pub mod rmbg_3 {
-    pub const PACKAGE: &str = "rmbg-3";
-    pub const REMOVE_BACKGROUND: &str = "rmbg-3/remove_background";
-}
-
-/// Canonical endpoint targets for `_/sdxl`.
-pub mod sdxl {
-    pub const PACKAGE: &str = "sdxl";
-    pub const GENERATE: &str = "sdxl/generate";
-    pub const IMAGE: &str = "sdxl/image";
-    pub const QUANTIZE: &str = "sdxl/quantize";
-    pub const UPSCALE: &str = "sdxl/upscale";
+/// Canonical endpoint targets for `_/seedvr2`.
+pub mod seedvr2 {
+    pub const PACKAGE: &str = "seedvr2";
+    pub const UPSCALE: &str = "seedvr2/upscale";
+    pub const UPSCALE_IMAGE: &str = "seedvr2/upscale_image";
 }

@@ -2703,7 +2703,7 @@ esac
         };
 
         let specs = default_model_specs();
-        assert_eq!(specs.len(), 10, "expected all 10 active servable models");
+        assert_eq!(specs.len(), 12, "expected all 12 active servable models");
 
         for spec in specs {
             // 1. Every declared target (`cozy_target` and optional `cozy_edit_target`) must map

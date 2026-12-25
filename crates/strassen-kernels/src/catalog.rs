@@ -19,7 +19,7 @@
 //!   neighborhood attention (`shims/comfy_kitchen.cu`).
 //! - Norms, modulation, RoPE, residuals, activations, sampling, and LoRA baking
 //!   (`csrc/custom/{norm,adaln,rope,residual,activation,sampling,qkv_norm_rope_quantize,residual_rms_norm_adaln_quantize,lora_bake}.cu`).
-//! - 1D/2D/3D Conv & VAE ops (`csrc/custom/{conv1d,conv2d,conv3d,conv3d_int8_mma,resample,elementwise,layout}.cu`).
+//! - 1D/2D/3D Conv & VAE ops (`csrc/custom/{conv1d,conv2d,conv3d,conv3d_int8_mma,resample,elementwise,layout,dat2}.cu`).
 
 use std::path::{Path, PathBuf};
 

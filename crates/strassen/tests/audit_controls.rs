@@ -118,11 +118,11 @@ fn p0_1_in_place_write_slice_clears_stale_lineage() {
 }
 
 // ============================================================================
-// P0-2: tile_map lineage must incorporate the tile computation, accum, & window
+// P0-2: tile_map lineage must incorporate the tile computation & window
 // ============================================================================
 
 #[test]
-fn p0_2_tile_map_lineage_includes_computation_and_accum() {
+fn p0_2_tile_map_lineage_includes_computation() {
     let mut session = cpu_session();
     let mut host = SessionRequestHost::new(&mut session);
     with_request(&mut host, |req| {
@@ -132,22 +132,19 @@ fn p0_2_tile_map_lineage_includes_computation_and_accum() {
             extent: vec![2, 2],
         };
         let tile = Tile::new(region.clone(), region, Window::Ramp);
-        for accum in [Accum::F32, Accum::F64] {
-            let plan = TilePlan::approximate("t", vec![tile.clone()], accum);
-            let t2 = ready(req.tile_map(&x, &plan, |ops, v| ops.scale(v, 2.0))).unwrap();
-            let y2 = ready(req.reusable().compute(&t2, |ops, v| ops.scale(v, 1.0))).unwrap();
-            let v2 = ready(req.readback(&y2)).unwrap().to_f32().unwrap();
-            assert_eq!(v2, vec![2.0, 4.0, 6.0, 8.0]);
-
-            let t3 = ready(req.tile_map(&x, &plan, |ops, v| ops.scale(v, 3.0))).unwrap();
-            let y3 = ready(req.reusable().compute(&t3, |ops, v| ops.scale(v, 1.0))).unwrap();
-            let v3 = ready(req.readback(&y3)).unwrap().to_f32().unwrap();
-            assert_eq!(
-                v3,
-                vec![3.0, 6.0, 9.0, 12.0],
-                "tile_map({accum:?}) with distinct closure MUST NOT collide in .reusable() cache"
-            );
-        }
+        let plan = TilePlan::approximate("t", vec![tile]);
+        let t2 = ready(req.tile_map(&x, &plan, |ops, v| ops.scale(v, 2.0))).unwrap();
+        let y2 = ready(req.reusable().compute(&t2, |ops, v| ops.scale(v, 1.0))).unwrap();
+        let v2 = ready(req.readback(&y2)).unwrap().to_f32().unwrap();
+        assert_eq!(v2, vec![2.0, 4.0, 6.0, 8.0]);
+        let t3 = ready(req.tile_map(&x, &plan, |ops, v| ops.scale(v, 3.0))).unwrap();
+        let y3 = ready(req.reusable().compute(&t3, |ops, v| ops.scale(v, 1.0))).unwrap();
+        let v3 = ready(req.readback(&y3)).unwrap().to_f32().unwrap();
+        assert_eq!(
+            v3,
+            vec![3.0, 6.0, 9.0, 12.0],
+            "tile_map with distinct closure MUST NOT collide in .reusable() cache"
+        );
     });
 }
 
@@ -1518,8 +1515,8 @@ fn int8_convrot_dora_strength_blending_matches_formula() {
         0.0,
         vec![delta.clone()],
     ));
-    let (baked0, _) =
-        bake_int8_convrot_weight_bytes(&zero_set, "proj", &base_packed, n, k, None, None).unwrap();
+    let baked0 =
+        bake_int8_convrot_weight_bytes(&zero_set, "proj", &base_packed, n, k).unwrap();
     assert_eq!(baked0, base_packed, "DoRA with strength == 0.0 must leave base weight identical");
 
     // Strength 0.5 must differ smoothly from both base (0.0) and full (1.0).
@@ -1535,10 +1532,10 @@ fn int8_convrot_dora_strength_blending_matches_formula() {
         1.0,
         vec![delta],
     ));
-    let (baked05, _) =
-        bake_int8_convrot_weight_bytes(&half_set, "proj", &base_packed, n, k, None, None).unwrap();
-    let (baked10, _) =
-        bake_int8_convrot_weight_bytes(&full_set, "proj", &base_packed, n, k, None, None).unwrap();
+    let baked05 =
+        bake_int8_convrot_weight_bytes(&half_set, "proj", &base_packed, n, k).unwrap();
+    let baked10 =
+        bake_int8_convrot_weight_bytes(&full_set, "proj", &base_packed, n, k).unwrap();
     assert_ne!(baked05, base_packed);
     assert_ne!(baked05, baked10);
 }
@@ -1765,6 +1762,7 @@ const TINY_ENCODE_LM: Lm = Lm {
     forward: tiny_encode_lm_forward,
     media: None,
     draft: None,
+    chat_dialect: None,
 };
 
 #[test]

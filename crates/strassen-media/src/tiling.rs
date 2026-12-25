@@ -1,14 +1,11 @@
-//! Shared 2D/3D spatial tiling planners, two overlap ramp formulas, causal temporal VAE
-//! decode/encode window planners, normalized temporal window blending, generic N-D axis
-//! slice/concat/linear-blend/stitch helpers (FP32 and zero-copy batched 16-bit), per-channel
+//! Shared 1-D spatial tile range helpers, endpoint-ramp round-robin aligned tiling, causal
+//! temporal VAE decode/encode window planners, normalized temporal window blending, generic N-D
+//! axis slice/concat/linear-blend/stitch helpers (FP32 and zero-copy batched 16-bit), per-channel
 //! latent statistics, NCTHW pixel normalization/denormalization, IEEE-754 FP16 round-trip, and
 //! deterministic posterior sampling.
 //!
-//! Blend ramp conventions (tiles through `strassen::author::run_tiled_2d`):
-//! 1. **Centered ramp** (`(pos + 0.5) / ov`, [`centered_linear_ramp_weight`] + [`compute_tile_ranges`]):
-//!    SDXL / FLUX.2 Conv2d tiled VAE decoder.
-//! 2. **Endpoint ramp** (`i / extent`, [`linear_blend_weights`] + [`split_tiles_aligned`]):
-//!    MiniMax-H3 & LTX-2.5 3D/2D video/image VAEs.
+//! Endpoint ramp (`i / extent`, [`linear_blend_weights`] + [`split_tiles_aligned`]):
+//! MiniMax-H3 & LTX-2.5 3D/2D video/image VAEs.
 
 use std::sync::OnceLock;
 
@@ -18,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::{MediaError, Result};
 
 // ============================================================================
-// 1. Centered Ramp Tiling, 2D/3D Tile Grids & NCHW Seam Blending
+// 1. 1-D Overlapping Span Ranges (Shared MultiDiffusion / Adaptive VAE)
 // ============================================================================
 
 /// Partition `[0..total)` into overlapping 1D spans `(start, len)` with `len <= tile`.
@@ -60,394 +57,13 @@ pub fn compute_tile_ranges(total: usize, tile: usize, overlap: usize) -> Vec<(us
         .collect()
 }
 
-/// Smooth 1D centered linear ramp weight in `(0, 1]` for local pixel `pos` inside a tile of width
-/// `len` that overlaps its previous tile by `left_ov` pixels and its next tile by `right_ov`
-/// pixels: `(pos + 0.5) / left_ov` and `(len - 1 - pos + 0.5) / right_ov`.
-///
-/// Adjacent tiles' complementary ramps sum identically to `1.0` across their overlap.
-#[inline]
-pub fn centered_linear_ramp_weight(pos: usize, len: usize, left_ov: usize, right_ov: usize) -> f64 {
-    let mut w = 1.0_f64;
-    if left_ov > 0 && pos < left_ov {
-        w = w.min((pos as f64 + 0.5) / (left_ov as f64));
-    }
-    if right_ov > 0 && pos >= len.saturating_sub(right_ov) {
-        let dist_from_end = len - 1 - pos;
-        w = w.min((dist_from_end as f64 + 0.5) / (right_ov as f64));
-    }
-    w
-}
-
-/// Inclusive-start, concrete-size 2D tile rectangle inside an `[H, W]` spatial plane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct TileRect2d {
-    pub y: usize,
-    pub x: usize,
-    pub height: usize,
-    pub width: usize,
-}
-
-impl TileRect2d {
-    /// Exclusive bottom row (`y + height`).
-    #[inline]
-    pub const fn y_end(self) -> usize {
-        self.y + self.height
-    }
-
-    /// Exclusive right column (`x + width`).
-    #[inline]
-    pub const fn x_end(self) -> usize {
-        self.x + self.width
-    }
-
-    /// Scale this rectangle by an integer spatial upscaling factor (e.g. `4x` for super-resolution).
-    #[inline]
-    pub const fn scale(self, factor: usize) -> Self {
-        Self {
-            y: self.y * factor,
-            x: self.x * factor,
-            height: self.height * factor,
-            width: self.width * factor,
-        }
-    }
-}
-
-/// Complete 2D overlapping tile cover for an `[image_height, image_width]` spatial plane.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TileGrid2d {
-    pub image_height: usize,
-    pub image_width: usize,
-    pub tile_height: usize,
-    pub tile_width: usize,
-    pub overlap_y: usize,
-    pub overlap_x: usize,
-    tiles: Vec<TileRect2d>,
-}
-
-fn clamp_tile_axis(total: usize, tile: usize, overlap: usize) -> (usize, usize) {
-    let eff_tile = tile.min(total);
-    let eff_ov = if eff_tile >= total { 0 } else { overlap.min(eff_tile.saturating_sub(1)) };
-    (eff_tile, eff_ov)
-}
-
-impl TileGrid2d {
-    /// Construct a deterministic 2D tile grid covering every pixel of `[image_height, image_width]`.
-    pub fn new(
-        image_height: usize,
-        image_width: usize,
-        tile_height: usize,
-        tile_width: usize,
-        overlap_y: usize,
-        overlap_x: usize,
-    ) -> Result<Self> {
-        if image_height == 0 || image_width == 0 || tile_height == 0 || tile_width == 0 {
-            return Err(MediaError::Geometry(format!(
-                "TileGrid2d requires non-zero dimensions, got image={image_height}x{image_width}, tile={tile_height}x{tile_width}"
-            )));
-        }
-        let (eff_th, eff_oy) = clamp_tile_axis(image_height, tile_height, overlap_y);
-        let (eff_tw, eff_ox) = clamp_tile_axis(image_width, tile_width, overlap_x);
-        let y_spans = tile_spans_1d(image_height, eff_th, eff_oy);
-        let x_spans = tile_spans_1d(image_width, eff_tw, eff_ox);
-        let mut tiles = Vec::with_capacity(y_spans.len() * x_spans.len());
-        for &(y, height) in &y_spans {
-            for &(x, width) in &x_spans {
-                tiles.push(TileRect2d { y, x, height, width });
-            }
-        }
-        Ok(Self {
-            image_height,
-            image_width,
-            tile_height: eff_th,
-            tile_width: eff_tw,
-            overlap_y: eff_oy,
-            overlap_x: eff_ox,
-            tiles,
-        })
-    }
-
-    #[inline]
-    pub fn tiles(&self) -> &[TileRect2d] {
-        &self.tiles
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.tiles.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.tiles.is_empty()
-    }
-
-    /// OOM-step-down tile halving down toward `min_tile_size`; returns `None` once neither
-    /// dimension can shrink further.
-    pub fn halve_tile_size(&self, min_tile_size: usize) -> Option<Self> {
-        let floor = min_tile_size.max(1);
-        let next_th = (self.tile_height / 2).max(floor).min(self.tile_height);
-        let next_tw = (self.tile_width / 2).max(floor).min(self.tile_width);
-        if next_th == self.tile_height && next_tw == self.tile_width {
-            return None;
-        }
-        Self::new(
-            self.image_height,
-            self.image_width,
-            next_th,
-            next_tw,
-            self.overlap_y.min(next_th / 2),
-            self.overlap_x.min(next_tw / 2),
-        )
-        .ok()
-    }
-}
-
-/// Inclusive-start, concrete-size 3D spatio-temporal tile box inside `[T, H, W]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct TileRect3d {
-    pub t: usize,
-    pub y: usize,
-    pub x: usize,
-    pub depth: usize,
-    pub height: usize,
-    pub width: usize,
-}
-
-impl TileRect3d {
-    #[inline]
-    pub const fn t_end(self) -> usize {
-        self.t + self.depth
-    }
-
-    #[inline]
-    pub const fn y_end(self) -> usize {
-        self.y + self.height
-    }
-
-    #[inline]
-    pub const fn x_end(self) -> usize {
-        self.x + self.width
-    }
-}
-
-/// Complete 3D overlapping spatio-temporal tile cover for a `[T, H, W]` video volume.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TileGrid3d {
-    pub frames: usize,
-    pub height: usize,
-    pub width: usize,
-    pub tile_frames: usize,
-    pub tile_height: usize,
-    pub tile_width: usize,
-    pub overlap_t: usize,
-    pub overlap_y: usize,
-    pub overlap_x: usize,
-    tiles: Vec<TileRect3d>,
-}
-
-impl TileGrid3d {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        frames: usize,
-        height: usize,
-        width: usize,
-        tile_frames: usize,
-        tile_height: usize,
-        tile_width: usize,
-        overlap_t: usize,
-        overlap_y: usize,
-        overlap_x: usize,
-    ) -> Result<Self> {
-        if frames == 0 || height == 0 || width == 0 || tile_frames == 0 || tile_height == 0 || tile_width == 0 {
-            return Err(MediaError::Geometry(format!(
-                "TileGrid3d requires non-zero dimensions, got vol={frames}x{height}x{width}, tile={tile_frames}x{tile_height}x{tile_width}"
-            )));
-        }
-        let (eff_tt, eff_ot) = clamp_tile_axis(frames, tile_frames, overlap_t);
-        let (eff_th, eff_oy) = clamp_tile_axis(height, tile_height, overlap_y);
-        let (eff_tw, eff_ox) = clamp_tile_axis(width, tile_width, overlap_x);
-        let t_spans = tile_spans_1d(frames, eff_tt, eff_ot);
-        let y_spans = tile_spans_1d(height, eff_th, eff_oy);
-        let x_spans = tile_spans_1d(width, eff_tw, eff_ox);
-        let mut tiles = Vec::with_capacity(t_spans.len() * y_spans.len() * x_spans.len());
-        for &(t, depth) in &t_spans {
-            for &(y, h) in &y_spans {
-                for &(x, w) in &x_spans {
-                    tiles.push(TileRect3d { t, y, x, depth, height: h, width: w });
-                }
-            }
-        }
-        Ok(Self {
-            frames,
-            height,
-            width,
-            tile_frames: eff_tt,
-            tile_height: eff_th,
-            tile_width: eff_tw,
-            overlap_t: eff_ot,
-            overlap_y: eff_oy,
-            overlap_x: eff_ox,
-            tiles,
-        })
-    }
-
-    #[inline]
-    pub fn tiles(&self) -> &[TileRect3d] {
-        &self.tiles
-    }
-
-    /// Halve spatial tile dimensions `(tile_height, tile_width)` down toward `min_spatial_tile`.
-    pub fn halve_spatial(&self, min_spatial_tile: usize) -> Option<Self> {
-        let floor = min_spatial_tile.max(1);
-        let next_th = (self.tile_height / 2).max(floor).min(self.tile_height);
-        let next_tw = (self.tile_width / 2).max(floor).min(self.tile_width);
-        if next_th == self.tile_height && next_tw == self.tile_width {
-            return None;
-        }
-        Self::new(
-            self.frames,
-            self.height,
-            self.width,
-            self.tile_frames,
-            next_th,
-            next_tw,
-            self.overlap_t,
-            self.overlap_y.min(next_th / 2),
-            self.overlap_x.min(next_tw / 2),
-        )
-        .ok()
-    }
-}
-
-/// 1D centered linear feather ramp of length `len` for `[start..start + len)` inside `[0..total)`:
-/// exterior boundaries stay at `1.0`, interior overlap edges ramp smoothly via
-/// [`centered_linear_ramp_weight`].
-pub fn feather_ramp_1d(start: usize, len: usize, total: usize, overlap: usize) -> Vec<f32> {
-    let ramp = overlap.min(len);
-    let left_ov = if start > 0 { ramp } else { 0 };
-    let right_ov = if start + len < total { ramp } else { 0 };
-    (0..len)
-        .map(|pos| centered_linear_ramp_weight(pos, len, left_ov, right_ov) as f32)
-        .collect()
-}
-
-/// Separable 2D linear feather weight mask (`[tile.height * tile.width]`, row-major).
-pub fn feather_weights_2d(
-    tile: TileRect2d,
-    image_height: usize,
-    image_width: usize,
-    overlap_y: usize,
-    overlap_x: usize,
-) -> Vec<f32> {
-    let wy = feather_ramp_1d(tile.y, tile.height, image_height, overlap_y);
-    let wx = feather_ramp_1d(tile.x, tile.width, image_width, overlap_x);
-    let mut out = Vec::with_capacity(tile.height * tile.width);
-    for &fy in &wy {
-        for &fx in &wx {
-            out.push(fy * fx);
-        }
-    }
-    out
-}
-
-/// Separable 3D linear feather weight mask (`[depth * height * width]`, T-H-W row-major).
-pub fn feather_weights_3d(
-    tile: TileRect3d,
-    frames: usize,
-    height: usize,
-    width: usize,
-    overlap_t: usize,
-    overlap_y: usize,
-    overlap_x: usize,
-) -> Vec<f32> {
-    let wt = feather_ramp_1d(tile.t, tile.depth, frames, overlap_t);
-    let wy = feather_ramp_1d(tile.y, tile.height, height, overlap_y);
-    let wx = feather_ramp_1d(tile.x, tile.width, width, overlap_x);
-    let mut out = Vec::with_capacity(tile.depth * tile.height * tile.width);
-    for &ft in &wt {
-        for &fy in &wy {
-            for &fx in &wx {
-                out.push(ft * fy * fx);
-            }
-        }
-    }
-    out
-}
-
-/// Extract one `[C, rect.height, rect.width]` NCHW `f32` tile from `[C, image_h, image_w]`.
-pub fn extract_tile_nchw_f32(
-    image: &[f32],
-    channels: usize,
-    image_h: usize,
-    image_w: usize,
-    rect: TileRect2d,
-) -> Vec<f32> {
-    let mut out = Vec::with_capacity(channels * rect.height * rect.width);
-    for c in 0..channels {
-        let ch_base = c * image_h * image_w;
-        for dy in 0..rect.height {
-            let row_base = ch_base + (rect.y + dy) * image_w + rect.x;
-            out.extend_from_slice(&image[row_base..row_base + rect.width]);
-        }
-    }
-    out
-}
-
-/// Accumulate a feathered `[C, out_rect.height, out_rect.width]` tile into `[C, out_h, out_w]`
-/// `acc` and `[out_h, out_w]` `weight_sum`.
-#[allow(clippy::too_many_arguments)]
-pub fn accumulate_tile_nchw_f32(
-    acc: &mut [f32],
-    weight_sum: &mut [f32],
-    tile: &[f32],
-    channels: usize,
-    out_h: usize,
-    out_w: usize,
-    out_rect: TileRect2d,
-    feather: &[f32],
-) {
-    let tile_hw = out_rect.height * out_rect.width;
-    let out_hw = out_h * out_w;
-    for dy in 0..out_rect.height {
-        let dst_y = out_rect.y + dy;
-        for dx in 0..out_rect.width {
-            let dst_x = out_rect.x + dx;
-            let f_idx = dy * out_rect.width + dx;
-            let w = feather[f_idx];
-            weight_sum[dst_y * out_w + dst_x] += w;
-            for c in 0..channels {
-                acc[c * out_hw + dst_y * out_w + dst_x] += tile[c * tile_hw + f_idx] * w;
-            }
-        }
-    }
-}
-
-/// Normalize feathered NCHW tile accumulator in-place by `weight_sum`.
-pub fn normalize_accumulated_nchw_f32(
-    acc: &mut [f32],
-    weight_sum: &[f32],
-    channels: usize,
-    out_h: usize,
-    out_w: usize,
-) {
-    let out_hw = out_h * out_w;
-    for c in 0..channels {
-        let ch = &mut acc[c * out_hw..(c + 1) * out_hw];
-        for (dst, &w) in ch.iter_mut().zip(weight_sum.iter()) {
-            if w > 0.0 {
-                *dst /= w;
-            }
-        }
-    }
-}
-
 // ============================================================================
 // 2. Endpoint Ramp & Round-Robin Aligned Tiling (MiniMax-H3 & LTX-2.5 VAEs)
 // ============================================================================
 
 /// 1-D spatial tile decomposition returned by [`split_tiles_aligned`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TilePlan {
+pub struct AxisTilePlan {
     /// Start coordinate (in pixels) of each tile along the axis.
     pub starts: Vec<usize>,
     /// Length (in pixels) of each tile along the axis.
@@ -456,7 +72,7 @@ pub struct TilePlan {
     pub overlaps: Vec<usize>,
 }
 
-impl TilePlan {
+impl AxisTilePlan {
     #[inline]
     pub fn num_tiles(&self) -> usize {
         self.starts.len()
@@ -491,8 +107,8 @@ impl TilePlan {
 /// 2-D spatial tile grid plan across height and width.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TileGridPlan {
-    pub y: TilePlan,
-    pub x: TilePlan,
+    pub y: AxisTilePlan,
+    pub x: AxisTilePlan,
 }
 
 impl TileGridPlan {
@@ -537,7 +153,7 @@ pub fn split_tiles_aligned(
     tile_size: usize,
     min_overlap: usize,
     align: usize,
-) -> Result<TilePlan> {
+) -> Result<AxisTilePlan> {
     if length == 0 {
         return Err(MediaError::Geometry(
             "split_tiles length must be positive".into(),
@@ -559,7 +175,7 @@ pub fn split_tiles_aligned(
         )));
     }
     if tile_size >= length {
-        return Ok(TilePlan {
+        return Ok(AxisTilePlan {
             starts: vec![0],
             lengths: vec![length],
             overlaps: Vec::new(),
@@ -592,7 +208,7 @@ pub fn split_tiles_aligned(
         starts.push(prev + tile_size - ov);
     }
 
-    Ok(TilePlan {
+    Ok(AxisTilePlan {
         starts,
         lengths: vec![tile_size; num_tiles],
         overlaps,
@@ -1993,16 +1609,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn two_distinct_tile_ramps_preserve_exact_formulas() {
-        // 1. Centered ramp: (pos + 0.5) / ov
+    fn tile_ranges_and_endpoint_ramp_preserve_exact_formulas() {
+        // 1. Overlapping 1-D ranges clamp final span flush to total
         let ranges = compute_tile_ranges(100, 64, 32);
         assert_eq!(ranges, vec![(0, 64), (32, 96), (36, 100)]);
-        for pos in 0..8 {
-            let w_left = centered_linear_ramp_weight(pos, 16, 8, 0);
-            let w_right = centered_linear_ramp_weight(8 + pos, 16, 0, 8);
-            assert!((w_left + w_right - 1.0).abs() < 1e-12);
-            assert!((w_left - (pos as f64 + 0.5) / 8.0).abs() < 1e-12);
-        }
 
         // 2. Endpoint ramp: i / extent
         let plan = split_tiles_aligned(512, 256, 64, 16).unwrap();

@@ -598,6 +598,129 @@ fn build_bicubic_axis_weights(in_len: usize, out_len: usize) -> IndexedAxisWeigh
     }
 }
 
+/// Catmull-Rom cubic kernel (`a = -0.5`, matching `PIL.Image.BICUBIC` / PyTorch bicubic).
+#[inline]
+fn cubic_weight_pillow(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1.0 {
+        (1.5 * ax - 2.5) * ax * ax + 1.0
+    } else if ax < 2.0 {
+        ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// Separable bicubic RGB8 resize + `(px / 255.0 - mean) / std` normalization into `[3, dst_h, dst_w]`
+/// `f32`, preserving bit-for-bit Pillow `ImagingResample` semantics:
+/// - Filter support truncated to `[0, src_len)` with in-bounds weight renormalization.
+/// - Intermediate horizontal pass clamped to `[0.0, 255.0]` before the vertical pass.
+/// - Final vertical pass rescaled by `/ 255.0`, clamped to `[0.0, 1.0]`, cast to `f32`, and
+///   normalized by `(px - mean[c]) / std[c]`.
+pub fn resize_rgb8_bicubic_pillow_nchw_f32(
+    rgb8: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> Result<Vec<f32>> {
+    let expected = src_w
+        .checked_mul(src_h)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| MediaError::Geometry("resize_rgb8_bicubic_pillow src size overflow".into()))?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgb8.len() < expected {
+        return Err(MediaError::Geometry(format!(
+            "resize_rgb8_bicubic_pillow invalid dims src={src_w}x{src_h} dst={dst_w}x{dst_h} bytes={}",
+            rgb8.len()
+        )));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        let plane = dst_h * dst_w;
+        let mut out = vec![0.0_f32; 3 * plane];
+        for idx in 0..plane {
+            let p = idx * 3;
+            for c in 0..3 {
+                let px = f32::from(rgb8[p + c]) / 255.0;
+                out[c * plane + idx] = (px - mean[c]) / std[c];
+            }
+        }
+        return Ok(out);
+    }
+
+    let sample_1d = |src_len: usize, dst_len: usize| -> Vec<Vec<(usize, f64)>> {
+        let scale = (src_len as f64) / (dst_len as f64);
+        let support = if scale > 1.0 { 2.0 * scale } else { 2.0 };
+        let inv_scale = if scale > 1.0 { 1.0 / scale } else { 1.0 };
+        let mut table = Vec::with_capacity(dst_len);
+        for d in 0..dst_len {
+            let center = (d as f64 + 0.5) * scale - 0.5;
+            let lo = ((center - support).floor() as isize).max(0);
+            let hi = ((center + support).ceil() as isize).min((src_len as isize) - 1);
+            let mut taps = Vec::new();
+            let mut sum = 0.0_f64;
+            for i in lo..=hi {
+                let w = cubic_weight_pillow((i as f64 - center) * inv_scale);
+                if w != 0.0 {
+                    taps.push((i as usize, w));
+                    sum += w;
+                }
+            }
+            if sum != 0.0 {
+                for (_, w) in &mut taps {
+                    *w /= sum;
+                }
+            }
+            table.push(taps);
+        }
+        table
+    };
+
+    let x_taps = sample_1d(src_w, dst_w);
+    let y_taps = sample_1d(src_h, dst_h);
+
+    // Horizontal pass: [src_h, dst_w, 3]
+    let mut tmp = vec![0.0_f64; src_h * dst_w * 3];
+    for sy in 0..src_h {
+        let row_base = sy * src_w * 3;
+        for (dx, taps) in x_taps.iter().enumerate() {
+            let mut acc = [0.0_f64; 3];
+            for &(sx, w) in taps {
+                let p = row_base + sx * 3;
+                acc[0] += f64::from(rgb8[p]) * w;
+                acc[1] += f64::from(rgb8[p + 1]) * w;
+                acc[2] += f64::from(rgb8[p + 2]) * w;
+            }
+            let out_p = (sy * dst_w + dx) * 3;
+            tmp[out_p] = acc[0].clamp(0.0, 255.0);
+            tmp[out_p + 1] = acc[1].clamp(0.0, 255.0);
+            tmp[out_p + 2] = acc[2].clamp(0.0, 255.0);
+        }
+    }
+
+    // Vertical pass + rescale/normalize into NCHW [3, dst_h, dst_w]
+    let plane = dst_h * dst_w;
+    let mut out = vec![0.0_f32; 3 * plane];
+    for (dy, taps) in y_taps.iter().enumerate() {
+        for dx in 0..dst_w {
+            let mut acc = [0.0_f64; 3];
+            for &(sy, w) in taps {
+                let p = (sy * dst_w + dx) * 3;
+                acc[0] += tmp[p] * w;
+                acc[1] += tmp[p + 1] * w;
+                acc[2] += tmp[p + 2] * w;
+            }
+            let dst_idx = dy * dst_w + dx;
+            for c in 0..3 {
+                let px = (acc[c] / 255.0).clamp(0.0, 1.0) as f32;
+                out[c * plane + dst_idx] = (px - mean[c]) / std[c];
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Separable 2-pass Catmull-Rom / Keys (`a = -0.5`) bicubic resize of interleaved `[H, W, C]`
 /// `f32` pixels in `[0.0, 1.0]` (matching Pillow `Resampling.BICUBIC`, output clamped to `[0, 1]`).
 pub fn resize_bicubic_interleaved_f32(
@@ -1883,5 +2006,31 @@ mod tests {
         assert!(fit_cropped_grid_dims(8, 8, 16, 4096).is_err());
         assert_eq!(fit_padded_grid_dims(40, 36, 16, 64, 4096, 4 * 1024 * 1024).unwrap(), ((40, 36), (64, 64)));
         assert_eq!(fit_cropped_grid_dims(40, 36, 16, 1024 * 1024).unwrap(), ((40, 36), (32, 32)));
+    }
+
+    #[test]
+    fn resize_rgb8_bicubic_pillow_nchw_f32_preserves_horizontal_clamp_and_normalization() {
+        // High-contrast step edge causes Catmull-Rom bicubic overshoot (>255 and <0) in the
+        // horizontal pass; Pillow clamps the horizontal pass to [0, 255] before vertical filtering.
+        let mut rgb = vec![0u8; 4 * 4 * 3];
+        for y in 0..4 {
+            for x in 2..4 {
+                let p = (y * 4 + x) * 3;
+                rgb[p] = 255;
+                rgb[p + 1] = 128;
+                rgb[p + 2] = 64;
+            }
+        }
+        let mean = [0.5, 0.5, 0.5];
+        let std = [0.5, 0.5, 0.5];
+        let out = resize_rgb8_bicubic_pillow_nchw_f32(&rgb, 4, 4, 8, 6, mean, std).unwrap();
+        assert_eq!(out.len(), 3 * 6 * 8);
+        assert!(out.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
+
+        // Identity dims fast path applies exact (px / 255.0 - mean) / std into NCHW.
+        let same = resize_rgb8_bicubic_pillow_nchw_f32(&rgb, 4, 4, 4, 4, mean, std).unwrap();
+        assert_eq!(same[0], -1.0); // (0 / 255 - 0.5) / 0.5
+        assert_eq!(same[2], 1.0);  // (255 / 255 - 0.5) / 0.5
+        assert!(resize_rgb8_bicubic_pillow_nchw_f32(&rgb[..3], 4, 4, 4, 4, mean, std).is_err());
     }
 }

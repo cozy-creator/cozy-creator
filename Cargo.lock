@@ -903,6 +903,8 @@ dependencies = [
  "platform",
  "qwen-image-2",
  "qwen-lm",
+ "relayvsr",
+ "seedvr2",
  "serde",
  "serde_json",
  "strassen",
@@ -3109,6 +3111,7 @@ dependencies = [
  "strassen-model",
  "tempfile",
  "tensorfs",
+ "tensorfs-tools",
  "tracing",
  "varena",
 ]
@@ -3301,6 +3304,22 @@ dependencies = [
  "rustc-hash",
  "serde",
  "smallvec",
+]
+
+[[package]]
+name = "relayvsr"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "rayon",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tempfile",
+ "tensorfs",
 ]
 
 [[package]]
@@ -3623,6 +3642,22 @@ checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
 dependencies = [
  "core-foundation-sys",
  "libc",
+]
+
+[[package]]
+name = "seedvr2"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "rayon",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tempfile",
+ "tensorfs",
 ]
 
 [[package]]
@@ -4075,6 +4110,7 @@ dependencies = [
  "cozy-plugin-spec",
  "cozytensors",
  "libloading 0.9.0",
+ "platform",
  "serde",
  "serde_json",
  "strassen-kernels",

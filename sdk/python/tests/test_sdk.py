@@ -344,13 +344,13 @@ class CozyClientIntegrationTests(unittest.TestCase):
             self.assertEqual(verdict, {"passed": True, "score": 9.3, "feedback": "sharp"})
             self.assertEqual(client.run("qwen3.5/ask", {"prompt": "Grade it"}).streamed_text, ASKED)
 
-            # 5. Typed qwen_image_2 + RAII context manager release behavior
+            # 5. Typed seedvr2 + RAII context manager release behavior
             self.assertEqual(
-                cozy.models.QWEN_IMAGE_2_UPSCALE,
-                "qwen-image-2/upscale",
+                cozy.models.SEEDVR2_UPSCALE_IMAGE,
+                "seedvr2/upscale_image",
             )
-            with client.models.qwen_image_2.upscale(
-                {"image": runs[0].artifact, "megapixels": 8}
+            with client.models.seedvr2.upscale_image(
+                {"image": runs[0].artifact, "resolution": "2160p"}
             ).artifact as upscaled:
                 upscaled.persist()
 

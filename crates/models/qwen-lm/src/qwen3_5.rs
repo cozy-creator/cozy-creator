@@ -33,7 +33,7 @@ use crate::common::{
     hf_text_obj, opt_f32, opt_usize, parse_hf_json_root, parse_max_position_embeddings,
     parse_mrope_sections, parse_mtp_draft_flag, parse_partial_rotary_dim, parse_rope_theta,
     parse_tie_word_embeddings, post_attn_norm_key, req_usize, resolve_lm_head_key, rms_norm_qwen,
-    rope_is_interleaved, swiglu,
+    rope_is_interleaved, says_gguf_values, swiglu,
 };
 
 /// Optional NextN / MTP draft-head weight-table and reduced-vocabulary (`d2t`) overrides.
@@ -42,9 +42,6 @@ pub struct Qwen35NextnConfig {
     /// Draft token embedding table key (defaults to target `"token_embd"` when `None`).
     #[serde(default)]
     pub embed_table: Option<String>,
-    /// Draft output RMSNorm key (defaults to target `"output_norm"` when `None`).
-    #[serde(default)]
-    pub shared_head_norm: Option<String>,
     /// Draft language-model head key (defaults to target `"output"` when `None`).
     #[serde(default)]
     pub shared_head: Option<String>,
@@ -131,7 +128,8 @@ pub struct Qwen35Config {
 
 impl Qwen35Config {
     /// Parse a standard HuggingFace Qwen3.5 `config.json` (nested `text_config` or flat root)
-    /// into a validated [`Qwen35Config`] with `zero_centered_rmsnorm = true`.
+    /// into a validated [`Qwen35Config`]. Its `cozy_gguf_canonical` says which form the weights' values have (absent:
+    /// Hugging Face's).
     pub fn from_hf_config_json(bytes: &[u8]) -> AuthorResult<Self> {
         const OP: &str = "qwen3_5::Qwen35Config::from_hf_config_json";
         let root = parse_hf_json_root(bytes, OP)?;
@@ -151,6 +149,7 @@ impl Qwen35Config {
             })
             .unwrap_or_default();
         let delta_net_k_heads = opt_usize(text_obj, "linear_num_key_heads").unwrap_or(heads);
+        let gguf_values = says_gguf_values(root_obj);
 
         let cfg = Self {
             vocab_size: req_usize(text_obj, "vocab_size", OP)?,
@@ -166,8 +165,8 @@ impl Qwen35Config {
             rope_theta: parse_rope_theta(text_obj, root_obj, 10_000_000.0),
             intermediate_size: req_usize(text_obj, "intermediate_size", OP)?,
             rms_norm_eps: opt_f32(text_obj, "rms_norm_eps").unwrap_or(1e-6),
-            zero_centered_rmsnorm: true,
-            gdn_repeat_interleave: true,
+            zero_centered_rmsnorm: !gguf_values,
+            gdn_repeat_interleave: !gguf_values,
             conv_kernel: opt_usize(text_obj, "linear_conv_kernel_dim").unwrap_or(4),
             delta_net_k_heads,
             delta_net_v_heads: opt_usize(text_obj, "linear_num_value_heads")
@@ -323,15 +322,6 @@ impl Qwen35Config {
             .as_ref()
             .and_then(|n| n.embed_table.as_deref())
             .unwrap_or("token_embd")
-    }
-
-    /// NextN shared output RMSNorm name (falls back to target `"output_norm"`).
-    #[inline]
-    pub fn shared_head_norm_or_target(&self) -> &str {
-        self.nextn
-            .as_ref()
-            .and_then(|n| n.shared_head_norm.as_deref())
-            .unwrap_or("output_norm")
     }
 
     /// NextN shared language-head name (falls back to target `"output"`).
@@ -870,27 +860,25 @@ pub fn draft_forward<'g>(
             b.add(u, swiglu(b, ffn_in, c.intermediate_size, c.hidden_size)?)
         };
 
-    let use_hf_mtp = o.has_weight("mtp.eh_proj.weight");
-    let y = if use_hf_mtp {
-        run_mtp_block(&o.sub("mtp"), kv, "enorm", "hnorm", "eh_proj")?
+    let norm = |b: &Ops<'g>, key: &str, y| rms_norm_qwen(b, key, y, c.rms_norm_eps, c.zero_centered_rmsnorm);
+    // The head's own final norm, where the checkpoint has one.
+    let own_norm = |b: &Ops<'g>, key: &str, y| {
+        b.has_weight(&format!("{key}.weight")).then(|| norm(b, key, y)).transpose()
+    };
+    let (y, normed) = if o.has_weight("mtp.eh_proj.weight") {
+        let b = o.sub("mtp");
+        let y = run_mtp_block(&b, kv, "enorm", "hnorm", "eh_proj")?;
+        (y, own_norm(&b, "shared_head_norm", y)?)
     } else {
         o.block(c.trunk_layers, "blk", |b| {
-            run_mtp_block(b, kv, "nextn.enorm", "nextn.hnorm", "nextn.eh_proj")
+            let y = run_mtp_block(b, kv, "nextn.enorm", "nextn.hnorm", "nextn.eh_proj")?;
+            Ok((y, own_norm(b, "nextn.shared_head_norm", y)?))
         })?
     };
-
-    let head_norm_key = if use_hf_mtp && o.has_weight("mtp.shared_head_norm.weight") {
-        "mtp.shared_head_norm"
-    } else {
-        c.shared_head_norm_or_target()
+    let h = match normed {
+        Some(h) => h,
+        None => norm(o, "output_norm", y)?,
     };
-    let h = rms_norm_qwen(
-        o,
-        head_norm_key,
-        y,
-        c.rms_norm_eps,
-        c.zero_centered_rmsnorm,
-    )?;
 
     let logits = if p.needs_logits() {
         let z = requested_projection(
@@ -919,11 +907,13 @@ pub const MODEL: Lm = Lm {
     media: Some(MediaModel {
         layout: crate::qwen3_vl::vl_layout,
         encode: crate::qwen3_vl::vision_tower,
+        positions: Some(crate::qwen3_vl::build_tower_positions_4d),
     }),
     draft: Some(Draft {
         run: draft_forward,
         mode: DraftMode::ShiftedOwnKv,
     }),
+    chat_dialect: Some(crate::chat_dialect::QWEN_CHAT_DIALECT),
 };
 
 #[cfg(test)]
@@ -955,7 +945,6 @@ mod tests {
             has_mtp_draft: true,
             nextn: Some(Qwen35NextnConfig {
                 embed_table: None,
-                shared_head_norm: Some("nextn.shared_head_norm".into()),
                 shared_head: None,
                 draft_vocab_size: None,
                 d2t_key: None,
@@ -984,7 +973,6 @@ mod tests {
             .collect();
         assert_eq!(full_layers, vec![3, 7, 11, 15, 19, 23]);
         assert_eq!(cfg.nextn_table_or_target(), "token_embd");
-        assert_eq!(cfg.shared_head_norm_or_target(), "nextn.shared_head_norm");
         assert_eq!(cfg.shared_head_or_target(), "output");
         assert!(!cfg.uses_d2t_scatter());
 

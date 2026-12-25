@@ -147,7 +147,7 @@ pub enum SlotMountKind {
     /// from either TensorFS `.cozytensors` or standalone `.gguf` (+ sibling `mmproj*.gguf`).
     /// When `max_layers` is set, clamps the mounted slot config depth (`config_json_for_depth`).
     /// When no native TE is present and `fallback_template` is set, configures the fallback
-    /// `RunCtx::text_encoder()` bridge template cleanly.
+    /// `InvocationEnv::text_encoder()` bridge template cleanly.
     NativeTextEncoder {
         max_layers: Option<usize>,
         fallback_template: Option<fn() -> TextEncodeRequest>,
@@ -191,7 +191,7 @@ pub struct EntrypointMountPlan {
     pub warm_key: Option<WarmSessionKeySpec>,
     /// Optional `(weight_slot, preferred_component)` checked for quant policy validation (`S4`).
     pub primary_quant_slot: Option<(String, Option<String>)>,
-    /// Optional `TextEncodeRequest` template applied to `RunCtx::text_encoder()` bridge calls
+    /// Optional `TextEncodeRequest` template applied to `InvocationEnv::text_encoder()` bridge calls
     /// (for models using host-managed `NativeTeAdapter` with VRAM-hygienic eviction).
     pub text_encode_template: Option<TextEncodeRequest>,
     /// When `true`, host this package on a cooperative single-worker multi-request
@@ -270,6 +270,20 @@ impl EntrypointMountPlan {
         self
     }
 
+    /// Route the `"text_encoder"` role through the host-managed `NativeTeAdapter` bridge using
+    /// `template` instead of mounting an in-session [`SlotMountKind::NativeTextEncoder`]
+    /// (preserving host-side large-TE streaming, post-encode VRAM hygiene under tight VRAM caps,
+    /// and `StageMemoHandle` reuse).
+    pub fn with_host_text_encoder_template(mut self, template: TextEncodeRequest) -> Self {
+        self.slots
+            .retain(|s| !matches!(s.kind, SlotMountKind::NativeTextEncoder { .. }));
+        self.text_encode_template = Some(template);
+        if !self.declared_roles.iter().any(|r| r == "text_encoder") {
+            self.declared_roles.push("text_encoder".into());
+        }
+        self
+    }
+
     /// Declarative single-slot `"model"` mount plan with fallback slots (`primary`, `transformer`)
     /// and automatic warm-session primary SHA key for single-component vision/utility packages.
     pub fn single_slot_custom(weights: &WeightSlots, mount: CustomSlotMountFn) -> Self {
@@ -300,7 +314,7 @@ pub struct ResolvedRequestAdapters {
     pub fingerprint: Vec<String>,
     /// Combined [`LoraSet`] synced atomically onto the warm session's single weight store.
     pub loras: Arc<LoraSet>,
-    /// Companion immutable resources (e.g. `PddOutputHeads`, `AdalnPrunedHostTables`, receipts)
+    /// Companion immutable resources (e.g. model-specific adapter heads, baked tables, receipts)
     /// exposed to the `#[entrypoint]` via `req.host_resource::<T>(key)`.
     pub resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
 }
@@ -812,6 +826,26 @@ impl TypedEntrypointPackage {
             + 'static,
     {
         self.mount_plan = Some(Arc::new(f));
+        self
+    }
+
+    /// Transform the already-configured [`EntrypointMountPlan`] (e.g. adding extra declared roles
+    /// or companion-aware warm keys onto [`crate::image_dit_package`]).
+    pub fn map_mount_plan<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&WeightSlots, &EntrypointPrepareHints, EntrypointMountPlan) -> Result<EntrypointMountPlan>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let prev = self.mount_plan.take();
+        self.mount_plan = Some(Arc::new(move |weights, hints| {
+            let base = match prev.as_ref() {
+                Some(p) => p(weights, hints)?,
+                None => EntrypointMountPlan::default(),
+            };
+            f(weights, hints, base)
+        }));
         self
     }
 

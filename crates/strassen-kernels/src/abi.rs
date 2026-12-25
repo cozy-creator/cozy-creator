@@ -255,8 +255,8 @@ include!(concat!(env!("OUT_DIR"), "/abi_generated.rs"));
 const _: () = assert!(SIDECAR_ABI_VERSION == 4);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0x62b371fdd186e5fc);
-const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 247);
-const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 247);
+const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 249);
+const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 249);
 const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT as usize == KERNEL_TABLE_SLOT_COUNT);
 
 /// Safe owned capability record for one kernel entry parsed from a loaded sidecar's
@@ -1168,21 +1168,6 @@ impl KernelSidecarBundle {
     }
 
     #[inline]
-    pub fn has_lora_bake_fp8_rowwise(&self) -> bool {
-        self.quant.lora_bake_fp8_rowwise.is_some()
-    }
-
-    #[inline]
-    pub fn has_lora_bake_int8_convrot(&self) -> bool {
-        self.quant.lora_bake_int8_convrot.is_some()
-    }
-
-    #[inline]
-    pub fn has_lora_bake_nvfp4(&self) -> bool {
-        self.quant.lora_bake_nvfp4.is_some()
-    }
-
-    #[inline]
     pub fn has_lokr_expand_chunk(&self) -> bool {
         self.quant.lokr_expand_chunk.is_some()
     }
@@ -1663,7 +1648,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
     fn generated_kernel_table_and_abi_structs_match_v4_layout() {
         assert_eq!(SIDECAR_ABI_VERSION, 4);
         assert_ne!(SIDECAR_SCHEMA_HASH, 0);
-        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 247);
+        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 249);
         assert_eq!(
             size_of::<RawKernelTable>(),
             24 + size_of::<*const StrassenKernelManifest>()
@@ -1753,7 +1738,6 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
         assert!(missing_slots.contains(&"strassen_gdn_decay_gate"));
         assert!(missing_slots.contains(&"strassen_ggml_add_rms_norm_q8_1"));
         assert!(missing_slots.contains(&"strassen_ggml_kv_scatter"));
-        assert!(missing_slots.contains(&"strassen_ggml_qsa_sparse_mask"));
         assert!(missing_slots.contains(&"strassen_ggml_rms_norm_q8_1"));
         assert!(missing_slots.contains(&"strassen_moe_weighted_sum_f32"));
         assert!(missing_slots.contains(&"strassen_ple_gather_conv_f32"));
@@ -1904,7 +1888,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             kernels: entries.as_ptr(),
         };
 
-        // 1. Valid in-memory sm89 table with all 247 manifest entries and sm100+ NVFP4 inactive:
+        // 1. Valid in-memory sm89 table with all 249 manifest entries and sm100+ NVFP4 inactive:
         let valid_table =
             make_table_for_arch(crate::SmArch::Sm89, SIDECAR_TARGET_OS_LINUX, &manifest);
         // SAFETY: `valid_table`, `manifest`, `entries`, and `strings` stay alive for this call.
@@ -2143,7 +2127,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             bad_manifest_count.kernel_count = wrong_count;
             bad_manifest_table.manifest = &bad_manifest_count;
             // SAFETY: `bad_manifest_table` and `bad_manifest_count` live on the stack;
-            // `read_and_validate_manifest` rejects `kernel_count != 247` before reading `kernels`.
+            // `read_and_validate_manifest` rejects `kernel_count != 249` before reading `kernels`.
             let err = unsafe {
                 validate_and_load_kernel_table(
                     &bad_manifest_table,

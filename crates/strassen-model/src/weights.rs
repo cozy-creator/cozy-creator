@@ -1,4 +1,4 @@
-//! Named weight-slot & shared-resource container exposed on [`crate::RunCtx::weights`].
+//! Named weight-slot & shared-resource container exposed on [`crate::InvocationEnv::weights`].
 
 #![forbid(unsafe_code)]
 
@@ -36,6 +36,9 @@ pub const VRAM_BUDGET_BYTES_RESOURCE_KEY: &str = "vram_budget_bytes";
 
 /// Host-attached resource key storing the optional explicit software VRAM cap in bytes (`u64`).
 pub const VRAM_CAP_BYTES_RESOURCE_KEY: &str = "vram_cap_bytes";
+
+/// Host-attached resource key storing the optional request-scoped scratch working directory (`PathBuf`).
+pub const WORK_DIR_RESOURCE_KEY: &str = "work_dir";
 
 /// One active bound adapter/overlay checkpoint passed from the host into a [`crate::ModelPlugin`].
 #[derive(Clone)]
@@ -492,12 +495,13 @@ pub fn serialize_component_tensors_to_safetensors(
     Ok(out)
 }
 
-/// Batch-read selected plain (`Body::Data`) tensors from `comp_name` in ONE parallel
-/// `read_targets_host` call and insert them into `store` under `slot` converted to each tensor's
-/// requested target dtype (`F32`, `F16`, or `BF16`).
+/// Batch-read selected plain (`Body::Data`) tensors from `comp_name` in bounded parallel
+/// `read_targets_host` batches and insert them into `store` under `slot` converted to each
+/// tensor's requested target dtype (`F32`, `F16`, or `BF16`).
 ///
-/// Used after `store.mount_checkpoint(slot, ck, comp_name)` to align small 1D norms/biases or
-/// boundary tensors without bulk host-side weight conversion.
+/// Bounding each batch by both tensor count (`<= 64`, avoiding `EMFILE` on multi-chunk checkpoints
+/// under default `ulimit -n = 1024`) and raw byte budget (`<= 256 MiB`, avoiding multi-GiB
+/// duplicate host RAM spikes when aligning large BF16/F16 components) keeps mount fast and safe.
 pub fn align_checkpoint_tensors_on_store(
     store: &strassen::author::CheckpointWeightStore,
     slot: &str,
@@ -505,15 +509,14 @@ pub fn align_checkpoint_tensors_on_store(
     comp_name: &str,
     target_dtype: impl Fn(&tensorfs::format::Tensor) -> Option<tensorfs::format::Dtype>,
 ) -> strassen::Result<usize> {
+    const MAX_BATCH_TENSORS: usize = 64;
+    const MAX_BATCH_BYTES: usize = 256 * 1024 * 1024;
+
     let comp = ck
         .component(comp_name)
         .map_err(|e| strassen::Error::Weights(e.to_string()))?;
-    let mut batch: Vec<(
-        &tensorfs::format::Tensor,
-        tensorfs::format::Dtype,
-        tensorfs::format::Location,
-        Vec<u8>,
-    )> = Vec::new();
+    let mut selected: Vec<(&tensorfs::format::Tensor, tensorfs::format::Dtype, tensorfs::format::Location, usize)> =
+        Vec::new();
     for meta in &comp.tensors {
         let tensorfs::format::Body::Data(loc) = meta.body else {
             continue;
@@ -524,29 +527,57 @@ pub fn align_checkpoint_tensors_on_store(
         let byte_len = usize::try_from(loc.length).map_err(|_| {
             strassen::Error::Weights(format!("tensor {} byte len overflow", meta.key))
         })?;
-        batch.push((meta, desired_tfs, loc, vec![0u8; byte_len]));
+        selected.push((meta, desired_tfs, loc, byte_len));
     }
-    if batch.is_empty() {
+    if selected.is_empty() {
         return Ok(0);
     }
-    let mut targets: Vec<(&tensorfs::format::Location, &mut [u8])> = batch
-        .iter_mut()
-        .map(|(_, _, loc, buf)| (&*loc, buf.as_mut_slice()))
-        .collect();
-    ck.read_targets_host(&mut targets).map_err(|e| {
-        strassen::Error::Weights(format!("batch read {comp_name} aligned tensors: {e}"))
-    })?;
-    for (meta, desired_tfs, _, raw) in &batch {
-        let (shape, vals) =
-            crate::adapters::decode_checkpoint_tensor_f32(&meta.key, &meta.dtype, &meta.shape, raw)?;
-        match desired_tfs {
-            tensorfs::format::Dtype::F32 => store.insert_f32(slot, &meta.key, shape, &vals),
-            tensorfs::format::Dtype::F16 => store.insert_f16(slot, &meta.key, shape, &vals),
-            _ => store.insert_bf16(slot, &meta.key, shape, &vals),
+
+    let total = selected.len();
+    let mut idx = 0usize;
+    while idx < total {
+        let mut batch: Vec<(
+            &tensorfs::format::Tensor,
+            tensorfs::format::Dtype,
+            tensorfs::format::Location,
+            Vec<u8>,
+        )> = Vec::new();
+        let mut batch_bytes = 0usize;
+        while idx < total {
+            let (meta, ref desired_tfs, loc, byte_len) = selected[idx];
+            if !batch.is_empty()
+                && (batch.len() >= MAX_BATCH_TENSORS
+                    || batch_bytes.saturating_add(byte_len) > MAX_BATCH_BYTES)
+            {
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(byte_len);
+            batch.push((meta, desired_tfs.clone(), loc, vec![0u8; byte_len]));
+            idx += 1;
         }
-        .map_err(|e| strassen::Error::Weights(e.to_string()))?;
+        let mut targets: Vec<(&tensorfs::format::Location, &mut [u8])> = batch
+            .iter_mut()
+            .map(|(_, _, loc, buf)| (&*loc, buf.as_mut_slice()))
+            .collect();
+        ck.read_targets_host(&mut targets).map_err(|e| {
+            strassen::Error::Weights(format!("batch read {comp_name} aligned tensors: {e}"))
+        })?;
+        for (meta, desired_tfs, _, raw) in &batch {
+            let (shape, vals) = crate::adapters::decode_checkpoint_tensor_f32(
+                &meta.key,
+                &meta.dtype,
+                &meta.shape,
+                raw,
+            )?;
+            match desired_tfs {
+                tensorfs::format::Dtype::F32 => store.insert_f32(slot, &meta.key, shape, &vals),
+                tensorfs::format::Dtype::F16 => store.insert_f16(slot, &meta.key, shape, &vals),
+                _ => store.insert_bf16(slot, &meta.key, shape, &vals),
+            }
+            .map_err(|e| strassen::Error::Weights(e.to_string()))?;
+        }
     }
-    Ok(batch.len())
+    Ok(total)
 }
 
 /// Mount a TensorFS checkpoint component into `store` under `slot`, stripping an optional

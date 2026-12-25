@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/p-h3-image`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
     EDIT_FRAME_TYPE_JSON, EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON,
@@ -51,6 +51,7 @@ const MODEL_SLOT: SlotSpec = SlotSpec {
     lora_target: Some("transformer"),
     loras: Some(&["transformer"]),
     encoded_leaves: Some("accept"),
+    primary: Some(true),
     ..SlotSpec::EMPTY
 };
 
@@ -69,6 +70,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         phase: Some("decode"),
         min_bits: Some(4),
         encoded_leaves: Some("accept"),
+        label: Some("Prompt helper"),
         ..SlotSpec::EMPTY
     },
 ];
@@ -87,7 +89,6 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("p_h3_image")
         .with_memoize(true, &["seed"])
         .with_step_yieldable(true)
-        .with_prompting("image")
         .with_tool("P-H3-Image", "image")
         .with_result_json(IMAGE_RESULT_JSON),
     quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
@@ -96,53 +97,9 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("p_h3_image")
         .with_memoize(true, &["seed"])
         .with_step_yieldable(true)
-        .with_prompting("image")
         .with_tool("Upscale", "image")
+        .with_role(ToolRole::Upscale)
         .with_result_json(IMAGE_RESULT_JSON),
-];
-
-const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
-    PromptProfileSetSpec {
-        set: "image",
-        dialects: &[
-            PromptDialectSpec {
-                key: "default",
-                id: "p-h3-image",
-                label: "P-H3-Image",
-                edit_id: Some("p-h3-image-edit"),
-                edit_label: Some("P-H3-Image (Edit)"),
-                dialect: "natural",
-                summary: Some("Ultra-fast 8-step high-resolution text-to-image and multi-reference editing (up to 8 pictures, 4-8 MP) with P-H3-Image."),
-                capabilities: &["t2i", "edit", "ref"],
-                styles: &["realistic", "cinematic", "illustration"],
-                rules: "You are a prompt writer for P-Image-OSS (P-H3-Image) following its official prompting guide:\n1. Say what the image is: open with one sentence naming the real artifact/object the image is (e.g. 'a photograph by an experienced street photographer', 'a frame from a Japanese anime TV series', 'a two-color risograph print', 'a flat scan of a handwritten recipe card'). Never force outdoor or multi-element scenes into a staged still life.\n2. Describe one scene: give a viewpoint, one main subject caught in a moment, a few supporting elements (never unrequested clutter), and light with a source and direction.\n3. Spell out every word: put each requested text string in quotes verbatim, keep strings short, state where each sits, and end with 'no other text'. If no text was requested, do NOT mention signs or labels at all.\n4. Leave out hype words: NEVER use 'stunning', 'epic', 'cinematic', 'vibrant', 'hyper-detailed', '8k', or 'masterpiece'.\nWhen reference images are attached, refer to EVERY attached picture explicitly as `<Picture 1>`, `<Picture 2>`, ... (never raw Cozy `<name>` tokens, and NEVER drop `<Picture 2>`, `<Picture 3>`, etc.). Visually compare attached pictures FIRST: if multiple pictures show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across <Picture 1>, <Picture 2>, and <Picture 3>`) rather than splitting into multiple people or fabricating separate roles/transfers; only assign distinct roles when pictures genuinely depict different entities. Preserve the referenced subject's identity/appearance ONLY without carrying over the reference's original background, room, props, or pose into a new scene, and NEVER invent unrequested clothing, outfits, props, or unsolicited text labels/captions. Output only the prompt text.",
-                edit_rules: Some("You are an image-editing prompt writer for P-Image-OSS (P-H3-Image) following its official editing guide.\nUse this exact form (referring to attached images as `<Picture 1>` for the image to edit and `<Picture 2>`, `<Picture 3>`, ... for references — never raw Cozy `<name>` or `<edit:name>` tokens):\nEdit <Picture 1>. <The change, described as the finished result>. Keep <everything that must stay> exactly as it is.\nRules:\n1. Point to the exact thing by concrete description and location (e.g. 'the old man's faded blue cap', not 'his hat').\n2. Describe the finished result (not the editing action), giving new items a relative size next to something already present.\n3. Explicitly list what must stay unchanged (faces, poses, clothing, background, lighting — never the source medium/style itself when a medium conversion is requested) so untouched regions are not redrawn.\n4. Put any new text in exact quotes verbatim and name surrounding text that must stay; leave out hype words ('stunning', 'epic', 'cinematic', 'vibrant', 'hyper-detailed', '8k', 'masterpiece').\n5. Cite EVERY attached picture (NEVER drop `<Picture 2>`, `<Picture 3>`, etc.) and visually compare them FIRST: if multiple reference pictures show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across <Picture 2> and <Picture 3>`) rather than separate people or fabricated attribute transfers. NEVER invent or substitute unrequested clothing, outfits, accessories, props, or unsolicited text labels/captions (keep clothing faithful to the reference picture(s) unless changed).\n6. Medium / style conversion & pose-only references: when changing the visual medium (e.g., realistic, real photo, live action, or the reverse), describe the finished result explicitly in the new medium (for photorealism: a candid real-world camera photograph with natural skin texture, authentic fabrics, and physical lighting — not anime, an illustration, a 3D render, or CGI), list what stays (subject, pose, expression, clothing, framing, setting), and never carry the source medium over. When a picture is used solely as a pose or composition guide, explicitly say `<Picture N>` is used ONLY as a pose guide and forbid copying its drawing/rendering style, clothing, or face. Output only the prompt text."),
-                ref_template: None,
-                t2v_template: None,
-                output: "text",
-                json_schema_hint: None,
-                supports_negative_prompt: false,
-                default_negative_prompt: None,
-                avoid: &["hype words such as stunning, epic, cinematic, vibrant, hyper-detailed, 8k, or masterpiece", "describing edits as actions without explicitly listing what must stay unchanged", "mentioning signs or labels when no text was requested"],
-                rewriter: RewriterSamplingSpec {
-                    temperature: 0.4,
-                    edit_temperature: Some(0.35),
-                    max_tokens: 768,
-                    edit_max_tokens: Some(768),
-                    top_p: Some(0.9),
-                    top_k: Some(40),
-                    thinking: Some(false),
-                },
-                recommended: Some(RecommendedDefaultsSpec {
-                    cfg: None,
-                    steps: Some(8),
-                    megapixels: Some(4.0),
-                    aspect_ratios: &["1:1", "3:4", "4:3", "16:9", "9:16"],
-                }),
-                ..PromptDialectSpec::DEFAULTS
-            },
-        ],
-    },
 ];
 
 const PH3_RECIPE_INCLUDE: &[&str] = &[
@@ -217,6 +174,15 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting: PromptingSpec {
         dialect: "natural",
         edit_first: true,
+        capabilities: &["t2i", "edit", "ref"],
+        styles: &["realistic", "cinematic", "illustration"],
+        supports_negative: false,
+        recommended: Some(RecommendedDefaultsSpec {
+            cfg: None,
+            steps: Some(8),
+            megapixels: Some(4.0),
+            aspect_ratios: &["1:1", "3:4", "4:3", "16:9", "9:16"],
+        }),
         native_rewriter: Some(NativeRewriterSpec {
             label: "P-H3-Image Upsampler",
             description: "P-H3-Image native Qwen3.5-9B prompt upsampler",
@@ -240,9 +206,7 @@ pub const SPEC: ModelSpec = ModelSpec {
             unwrap: NativeOutputUnwrapSpec::None,
             ..NativeRewriterSpec::DEFAULT
         }),
-        supports_negative: false,
     },
-    prompting_profiles: PROMPTING_PROFILES,
     prompt_guide: Some(include_str!("../../../models/minimax-h3/PROMPT_GUIDE_PH3.md")),
     recipes: RECIPES,
     retired_fields: RETIRED_FIELDS,

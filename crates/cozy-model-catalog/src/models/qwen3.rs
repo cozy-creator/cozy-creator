@@ -184,7 +184,6 @@ pub const SPEC: ModelSpec = ModelSpec {
     parallel_degrees: &[1],
     canvas: None,
     prompting: PromptingSpec::NONE,
-    prompting_profiles: &[],
     prompt_guide: None,
     recipes: RECIPES,
     retired_fields: RETIRED_INSTRUCTIONS,

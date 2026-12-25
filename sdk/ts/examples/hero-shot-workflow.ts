@@ -7,14 +7,12 @@
  * 3. Parallel candidate fan-out with `joinAll` + typed `models().flux_3_klein.image(...)`
  * 4. Structured-JSON VLM judging (`askJson<JudgeVerdict>`)
  * 5. Automatic RAII cleanup via `ScopedArtifact` + `await using` (host owns final cleanup)
- * 6. Optional face refinement (`face-identity/refine_faces`) + 8 MP upscale (`qwen-image-2/upscale`)
+ * 6. Final 4K upscale (`seedvr2/upscale_image`)
  */
 
 import {
   CozyClient,
   MODEL_TARGETS,
-  fromFile,
-  type FaceIdentityRefineFacesRequest,
   type JsonObject,
 } from "../src/index.ts";
 
@@ -36,7 +34,6 @@ const JUDGE_SCHEMA: JsonObject = {
 
 export async function generateHeroShot(options: {
   concept: string;
-  referenceFacePath?: string;
   outputPath?: string;
   candidates?: number;
   project?: string;
@@ -49,8 +46,7 @@ export async function generateHeroShot(options: {
   await client.prefetch([
     MODEL_TARGETS.flux_3_klein.image,
     MODEL_TARGETS.qwen4.ask,
-    MODEL_TARGETS.face_identity.refine_faces,
-    MODEL_TARGETS.qwen_image_2.upscale,
+    MODEL_TARGETS.seedvr2.upscale_image,
   ]);
 
   const prompt = await client.memo(`hero-shot:rewrite:${options.concept.slice(0, 64)}`, async () => {
@@ -101,22 +97,8 @@ export async function generateHeroShot(options: {
     throw new Error("Hero shot workflow produced no candidate images.");
   }
 
-  let preUpscaleInput = winningRef;
-  if (options.referenceFacePath) {
-    const refineInput: FaceIdentityRefineFacesRequest = {
-      image: winningRef,
-      references: [fromFile(options.referenceFacePath)],
-    };
-    await using refined = (
-      await client.models.face_identity.refine_faces(refineInput, {
-        project: options.project,
-      })
-    ).artifact;
-    preUpscaleInput = refined.takeHandle();
-  }
-
-  await using finalRun = await client.models.qwen_image_2.upscale(
-    { image: preUpscaleInput, megapixels: 8 },
+  await using finalRun = await client.models.seedvr2.upscale_image(
+    { image: winningRef, resolution: "2160p" },
     { project: options.project },
   );
   await finalRun.download({ dest: outputPath });

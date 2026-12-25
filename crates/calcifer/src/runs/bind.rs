@@ -1783,7 +1783,7 @@ fn set_path(
 /// A scalar spelled for `ty`; None when the type has no such spelling.
 pub(super) fn scalar(ty: &Type, raw: &str) -> Option<Value> {
     match ty {
-        Type::Str | Type::Tree | Type::Unknown | Type::Prompt(_) | Type::Shape => Some(Value::String(raw.to_owned())),
+        Type::Str | Type::Tree | Type::Json | Type::Unknown | Type::Prompt(_) | Type::Shape => Some(Value::String(raw.to_owned())),
         Type::Int | Type::Seed => integer(raw),
         Type::Float => raw
             .parse::<f64>()
@@ -2056,11 +2056,11 @@ fn validate_with_dropped(
     let package = target
         .rsplit_once('/')
         .map_or(target, |(package, _)| package);
-    if !api::calcifer::tool::supports_instruction_edit(package) && document_has_edit_role(document) {
+    if !callable.supports_instruction_edit() && document_has_edit_role(document) {
         return Err(Error::new(
             Kind::Validation,
             "edit_unsupported",
-            format!("{target}: base SDXL models do not support instruction-based image editing."),
+            format!("{target}: this model does not support instruction-based image editing."),
         )
         .remedy(api::calcifer::tool::INSTRUCTION_EDIT_UNSUPPORTED_REMEDY));
     }
@@ -2304,7 +2304,7 @@ fn non_file_branch_matches_staged(ty: &Type, value: &Value) -> bool {
         (Type::Literal(members), value) => members.iter().any(|m| same(m, value)),
         (Type::List(_), Value::Array(_)) => true,
         (Type::Map(_) | Type::Struct(_) | Type::Pickup(_), Value::Object(_)) => true,
-        (Type::Model | Type::Unknown, _) => true,
+        (Type::Model | Type::Json | Type::Unknown, _) => true,
         _ => false,
     }
 }
@@ -2428,6 +2428,7 @@ fn check_staged_value(
         | Type::Shape
         | Type::Seed
         | Type::Model
+        | Type::Json
         | Type::Unknown => Ok(()),
     }
 }
@@ -2530,7 +2531,7 @@ fn check(ty: &Type, value: &mut Value, path: &str) -> Vec<String> {
         *value = spelled;
     }
     match (ty, &mut *value) {
-        (Type::Unknown | Type::Model, _)
+        (Type::Json | Type::Unknown | Type::Model, _)
         | (Type::Str, Value::String(_))
         | (Type::Bool, Value::Bool(_))
         | (Type::Null, Value::Null)

@@ -11,6 +11,32 @@ use crate::{
     interface::{Callable, Constraints, Field, Interface, Snap, Struct, Type, When, Wire},
     names::shown,
 };
+pub use crate::interface::ToolRole;
+
+fn is_zero_i32(n: &i32) -> bool {
+    *n == 0
+}
+
+/// Semantic UI role of a [`ToolField`] emitted from `cozy.package/1` metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum FieldRole {
+    /// Primary prompt text field.
+    Prompt,
+    /// Negative prompt text field.
+    NegativePrompt,
+    /// Multi-turn chat conversation history (`messages`).
+    ChatHistory,
+    /// Output resolution / megapixels selector.
+    Resolution,
+    /// Clip duration / length selector.
+    Duration,
+    /// Output aspect ratio / canvas shape.
+    Shape,
+    /// Random seed.
+    Seed,
+}
 
 /// The kinds of file a box can be.
 pub const MEDIA: [&str; 3] = ["image", "video", "audio"];
@@ -72,6 +98,15 @@ pub struct CatalogTool {
     pub fields: Vec<CatalogToolField>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert: Option<super::hub::ModelExpert>,
+    /// Declarative functional role (`generate`, `edit`, `upscale`, `remove_background`, `face`, `orbit`, `post_process`, `utility`, `llm`).
+    #[serde(default, skip_serializing_if = "ToolRole::is_default")]
+    pub role: ToolRole,
+    /// Explicit instruction-edit capability (`<edit:...>`), when declared by the package manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_edit: Option<bool>,
+    /// Deterministic fallback priority for `cozy/auto` routing (higher wins ties).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub router_priority: i32,
 }
 
 /// One model slot summary on a [`CatalogTool`].
@@ -329,6 +364,31 @@ pub struct Tool {
     /// Optional native prompt rewriter / expander exposed by this tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_rewriter: Option<ToolRewriter>,
+    /// Declarative functional role (`generate`, `edit`, `upscale`, `remove_background`, `face`, `orbit`, `post_process`, `utility`, `llm`).
+    #[serde(default, skip_serializing_if = "ToolRole::is_default")]
+    pub role: ToolRole,
+    /// Canvas palette category (`image`, `upscale_image`, `video`, `upscale_video`, `audio`, `timeline`, `chat`, `llm`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
+    /// Omit this tool from the Canvas palette and node switcher (e.g. workflow-only utilities or `cozy/auto`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden_in_palette: bool,
+    /// Disable automatic prompt enhancement for this tool.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_enhance: bool,
+    /// Ephemeral / lightweight tool execution hint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral: bool,
+    /// Explicit instruction-edit capability (`<edit:...>`), derived from `cozy.package/1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_edit: Option<bool>,
+    /// Deterministic fallback priority for `cozy/auto` routing (higher wins ties).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub router_priority: i32,
+    /// Optional per-media-kind field lists for multi-kind tools (`cozy/auto`: `"image"`, `"video"`, `"audio"`),
+    /// allowing `GET /v1/tools` to emit a single unique `cozy/auto` descriptor without colliding IDs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kind_fields: BTreeMap<String, Vec<ToolField>>,
 }
 
 impl Tool {
@@ -363,6 +423,21 @@ pub struct ToolModel {
     /// This slot reads raw weights rather than constructing a model.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub weights: bool,
+    /// Human-readable label for Canvas `ModelPicker` (computed from manifest metadata).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Primary slot promoted out of "More components" in Canvas `ModelPicker` and preferred by Auto routing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary: bool,
+    /// Hide this slot from the Canvas `ModelPicker` UI.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// Checkpoint or LoRA identities (`org/name`) incompatible with this slot in Canvas `ModelPicker`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incompatible_models: Vec<String>,
+    /// Declarative visibility predicate for Canvas `ModelPicker` (`"has_image_refs"`, `"!has_image_refs"`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<String>,
 }
 
 /// A tool's native prompt rewriter / expander that can replace Cozy's default Qwen-4 rewriter.
@@ -485,6 +560,15 @@ pub struct ToolField {
     pub min_items: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_items: Option<u64>,
+    /// Semantic UI role (`prompt`, `negative_prompt`, `chat_history`, `resolution`, `duration`, `shape`, `seed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<FieldRole>,
+    /// Promote this control into the Focus model bar (e.g. `megapixels`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub promoted: bool,
+    /// Declarative visibility predicate evaluated by Canvas UI (`"has_image_refs"`, `"!has_image_refs"`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<String>,
 }
 
 /// An Edit's frame rate when its box sets none: what its points count in.
@@ -534,6 +618,14 @@ pub fn edit() -> Tool {
         model: None,
         models: vec![],
         native_rewriter: None,
+        role: ToolRole::Generate,
+        category: "timeline".to_owned(),
+        hidden_in_palette: false,
+        no_enhance: true,
+        ephemeral: false,
+        supports_edit: None,
+        router_priority: 0,
+        kind_fields: BTreeMap::new(),
         fields: vec![
             ToolField { field: "timeline".to_owned(), ty: FieldType::Timeline, label: "Video Timeline".to_owned(), ..ToolField::default() },
             edit_rates(),
@@ -561,6 +653,7 @@ pub fn auto_tool(kind: &str) -> Tool {
         label: "Prompt".to_owned(),
         required: true,
         placeholder: Some("Describe what you want to create...".to_owned()),
+        role: Some(FieldRole::Prompt),
         ..ToolField::default()
     }];
     match makes {
@@ -570,6 +663,7 @@ pub fn auto_tool(kind: &str) -> Tool {
                 ty: FieldType::Shape,
                 label: "Aspect ratio".to_owned(),
                 auto: true,
+                role: Some(FieldRole::Shape),
                 ..ToolField::default()
             });
             fields.push(ToolField {
@@ -581,6 +675,8 @@ pub fn auto_tool(kind: &str) -> Tool {
                 max: Some(4.0),
                 step: Some(0.25),
                 unit: Some("MP".to_owned()),
+                role: Some(FieldRole::Resolution),
+                promoted: true,
                 ..ToolField::default()
             });
         }
@@ -590,6 +686,7 @@ pub fn auto_tool(kind: &str) -> Tool {
                 ty: FieldType::Shape,
                 label: "Aspect ratio".to_owned(),
                 auto: true,
+                role: Some(FieldRole::Shape),
                 ..ToolField::default()
             });
             fields.push(ToolField {
@@ -601,6 +698,7 @@ pub fn auto_tool(kind: &str) -> Tool {
                 max: Some(20.0),
                 step: Some(1.0),
                 unit: Some("s".to_owned()),
+                role: Some(FieldRole::Duration),
                 ..ToolField::default()
             });
         }
@@ -614,6 +712,7 @@ pub fn auto_tool(kind: &str) -> Tool {
                 max: Some(120.0),
                 step: Some(1.0),
                 unit: Some("s".to_owned()),
+                role: Some(FieldRole::Duration),
                 ..ToolField::default()
             });
         }
@@ -625,6 +724,7 @@ pub fn auto_tool(kind: &str) -> Tool {
         label: "Seed".to_owned(),
         auto: true,
         advanced: true,
+        role: Some(FieldRole::Seed),
         ..ToolField::default()
     });
     Tool {
@@ -644,7 +744,89 @@ pub fn auto_tool(kind: &str) -> Tool {
         model: None,
         models: vec![],
         native_rewriter: None,
+        role: ToolRole::Generate,
+        category: String::new(),
+        hidden_in_palette: true,
+        no_enhance: true,
+        ephemeral: false,
+        supports_edit: Some(true),
+        router_priority: 0,
+        kind_fields: BTreeMap::new(),
         fields,
+    }
+}
+
+/// Single unified descriptor for `GET /v1/tools` representing the multi-kind opt-in `cozy/auto`
+/// router without emitting duplicate `"cozy/auto"` tool IDs:
+/// - `fields` exposes the union (`prompt`, `aspect_ratio`, `megapixels`, `duration`, `seed`) so
+///   JSON Schema (`cozy explain --schema`) and agent tools (`explain_tool`) validate every kind cleanly.
+/// - `kind_fields` maps `"image"`, `"video"`, and `"audio"` to their exact kind-scoped UI fields.
+pub fn auto_tool_unified() -> Tool {
+    let image = auto_tool("image");
+    let video = auto_tool("video");
+    let audio = auto_tool("audio");
+    let fields = vec![
+        ToolField {
+            field: "prompt".to_owned(),
+            ty: FieldType::Prompt,
+            label: "Prompt".to_owned(),
+            required: true,
+            placeholder: Some("Describe what you want to create...".to_owned()),
+            role: Some(FieldRole::Prompt),
+            ..ToolField::default()
+        },
+        ToolField {
+            field: "aspect_ratio".to_owned(),
+            ty: FieldType::Shape,
+            label: "Aspect ratio".to_owned(),
+            auto: true,
+            role: Some(FieldRole::Shape),
+            ..ToolField::default()
+        },
+        ToolField {
+            field: "megapixels".to_owned(),
+            ty: FieldType::Number,
+            label: "Megapixels".to_owned(),
+            auto: true,
+            min: Some(1.0),
+            max: Some(4.0),
+            step: Some(0.25),
+            unit: Some("MP".to_owned()),
+            role: Some(FieldRole::Resolution),
+            promoted: true,
+            ..ToolField::default()
+        },
+        ToolField {
+            field: "duration".to_owned(),
+            ty: FieldType::Number,
+            label: "Duration".to_owned(),
+            auto: true,
+            min: Some(1.0),
+            max: Some(120.0),
+            step: Some(1.0),
+            unit: Some("s".to_owned()),
+            role: Some(FieldRole::Duration),
+            ..ToolField::default()
+        },
+        ToolField {
+            field: "seed".to_owned(),
+            ty: FieldType::Seed,
+            label: "Seed".to_owned(),
+            auto: true,
+            advanced: true,
+            role: Some(FieldRole::Seed),
+            ..ToolField::default()
+        },
+    ];
+    let kind_fields = BTreeMap::from([
+        ("image".to_owned(), image.fields),
+        ("video".to_owned(), video.fields),
+        ("audio".to_owned(), audio.fields),
+    ]);
+    Tool {
+        fields,
+        kind_fields,
+        ..image
     }
 }
 
@@ -703,63 +885,71 @@ fn canonical_package_name(package_or_tool: &str) -> &str {
 
 /// Actionable user-facing remedy when instruction-based editing (`<edit:name>`) is requested on a
 /// model family that does not support it (such as base SDXL / Pony / Illustrious checkpoints).
-pub const INSTRUCTION_EDIT_UNSUPPORTED_REMEDY: &str = "Use an instruction-editing model such as Qwen-Image 2.1, Fibo-2, MiniMax H3 Image, or P-Image instead, or pass a reference with `<name>` or an explicit `image` / ControlNet `inpaint` input on SDXL.";
+pub const INSTRUCTION_EDIT_UNSUPPORTED_REMEDY: &str = "Use an instruction-editing model such as Qwen-Image 2.1, FLUX.3 Klein, MiniMax H3 Image, or P-H3-Image instead, or pass a reference with `<name>` or an explicit `image` / ControlNet `inpaint` input on SDXL.";
 
-/// Whether `package_or_tool` supports instruction-based image editing (`<edit:name>` / `role: "edit"`).
-/// Base SDXL checkpoints (including Pony, Illustrious, and NoobAI) do not support instruction-based
-/// editing and only accept plain `<name>` references, explicit `image` img2img inputs, or ControlNet
-/// `inpaint` masks.
+/// Whether `package_or_tool` supports instruction-based image editing (`<edit:name>` / `role: "edit"`),
+/// derived declaratively from the package's `cozy.package/1` manifest (`Callable::supports_instruction_edit`).
+/// Callers that already hold a parsed [`Callable`] should call [`Callable::supports_instruction_edit`] directly.
 pub fn supports_instruction_edit(package_or_tool: &str) -> bool {
-    !canonical_package_name(package_or_tool).eq_ignore_ascii_case("sdxl")
+    let pkg = canonical_package_name(package_or_tool);
+    let Some(builtin) = crate::builtins::find(pkg) else {
+        return true;
+    };
+    let iface = builtin.interface();
+    let target_fn = package_or_tool
+        .trim()
+        .split('@')
+        .next()
+        .unwrap_or_default()
+        .strip_prefix("_/")
+        .unwrap_or_else(|| package_or_tool.trim().split('@').next().unwrap_or_default())
+        .split_once('/')
+        .map(|(_, f)| f);
+    if let Some(ep) = target_fn
+        && let Some(callable) = iface.callables.iter().find(|c| c.name == ep)
+    {
+        return callable.supports_instruction_edit();
+    }
+    iface
+        .callables
+        .iter()
+        .filter(|c| c.tool.is_some() || c.request.fields.iter().any(|f| matches!(f.ty.plain(), Type::Prompt(_))))
+        .all(Callable::supports_instruction_edit)
 }
 
-/// Retired request options that are no longer exposed or accepted (pixel-preservation toggles
-/// replaced by `<edit:name>` in the prompt, and the universal `face_identity` option replaced by
-/// explicit `_/face-identity` calls in client workflow scripts).
+/// Retired universal or package-declared request options that are no longer exposed or accepted
+/// (universal `face_identity` plus any `retired_fields` declared on a built-in [`cozy_plugin_spec::ModelSpec`]).
+/// Callers with a parsed [`Interface`] / [`Callable`] also consult its manifest `retired_fields` directly.
 pub fn retired_option_reason(package_or_tool: &str, field: &str) -> Option<String> {
     if field == "face_identity" {
         return Some(
             "The universal `face_identity` option has been removed. \
-             Call `_/face-identity` (`extract_faces`, `refine_faces`, or `swap_face`) \
-             explicitly in a client workflow script instead."
+             Pass portrait references directly in `prompt` (e.g. `<portrait>`) on a \
+             reference-capable model such as Qwen-Image 2.1, FLUX.3 Klein, MiniMax H3 Image, or P-H3-Image instead."
                 .to_owned(),
         );
     }
-    let pkg = canonical_package_name(package_or_tool);
-    if matches!(
-        pkg.to_ascii_lowercase().as_str(),
-        "qwen-image-2"
-            | "qwen_image_2"
+    let trimmed = package_or_tool.trim();
+    if !trimmed.is_empty() {
+        if let Some(reason) = crate::builtins::retired_field_reason(trimmed, field) {
+            return Some(reason);
+        }
+        // Preserve legacy underscore/turbo package aliases used in older saved projects/CLI calls.
+        let pkg = canonical_package_name(trimmed).to_ascii_lowercase();
+        let canonical_alias = match pkg.as_str() {
+            "qwen_image_2"
             | "qwen-image2"
             | "qwen_image2"
             | "qwen-image-2-turbo"
-            | "qwen_image_2_turbo"
-    ) {
-        if field == "keep_unchanged" {
-            return Some(
-                "The `keep_unchanged` option is no longer needed on Qwen-Image 2.1. \
-                 Use `<edit:name>` in your prompt to edit an image in place with automatic detail \
-                 preservation, or `<name>` to use it as a reference."
-                    .to_owned(),
-            );
+            | "qwen_image_2_turbo" => Some("qwen-image-2"),
+            "flux_3_klein" | "flux3_klein" => Some("flux.3-klein"),
+            _ => None,
+        };
+        if let Some(alias) = canonical_alias
+            && let Some(reason) = crate::builtins::retired_field_reason(alias, field)
+        {
+            return Some(reason);
         }
-        if field == "transparent" {
-            return Some(
-                "The `transparent` toggle has been removed; use `_/birefnet/remove_background` for transparent cutouts."
-                    .to_owned(),
-            );
-        }
-    }
-    if matches!(
-        pkg.to_ascii_lowercase().as_str(),
-        "ideogram-4-6" | "ideogram-4.6" | "ideogram_4_6"
-    ) && matches!(field, "snapback" | "diff_snapback")
-    {
-        return Some(format!(
-            "The `{field}` option is no longer needed on Ideogram 4.6. \
-             Use `<edit:name>` in your prompt to edit an image in place with automatic detail \
-             preservation, or `<name>` to use it as a reference."
-        ));
     }
     None
 }
@@ -768,7 +958,7 @@ pub fn retired_option_reason(package_or_tool: &str, field: &str) -> Option<Strin
 pub fn retired_option_remedy(field: &str) -> &'static str {
     match field {
         "face_identity" => {
-            "Remove `face_identity` and call `_/face-identity` (`extract_faces`, `refine_faces`, or `swap_face`) explicitly in a client workflow script."
+            "Remove `face_identity` and pass portrait references directly in `prompt` (e.g. `<portrait>`) on a reference-capable model."
         }
         "transparent" => {
             "Remove `transparent` and use `_/birefnet/remove_background` for transparent cutouts."
@@ -916,22 +1106,66 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
     let makes = makes(callable)?;
     let package = shown(package);
     let default = |field: &Field| callable.invocable.defaults.get(&format!("request/{}", field.name)).cloned().or_else(|| field.default.clone());
+    let is_retired = |name: &str| {
+        interface.retired_fields.contains_key(name)
+            || callable.retired_fields.contains_key(name)
+            || retired_option_reason(&package, name).is_some()
+    };
     let fields: Vec<ToolField> = callable
         .request
         .fields
         .iter()
-        .filter(|field| !PLATFORM.contains(&field.name.as_str()) && retired_option_reason(&package, &field.name).is_none())
+        .filter(|field| !PLATFORM.contains(&field.name.as_str()) && !is_retired(&field.name))
         .filter_map(|field| field_of(field, default(field)))
         .collect();
     let called = interface.call_slots(callable);
+    let main_slot = choices::main_model(&callable.models, &called);
     let mut seen = std::collections::BTreeSet::new();
-    let models: Vec<ToolModel> = callable.models.iter().map(|slot| (&slot.param, slot))
+    let raw_slots: Vec<(&String, &crate::interface::Slot)> = callable
+        .models
+        .iter()
+        .map(|slot| (&slot.param, slot))
         .chain(called.iter().map(|slot| (&slot.path, *slot)))
         .filter(|(key, _)| seen.insert((*key).clone()))
-        .map(|(key, slot)| model_slot(key, slot)).collect();
+        .collect();
+    // When a package omits explicit `slot.primary`, prefer a well-known/non-auxiliary checkpoint
+    // slot (skipping text_encoder/vae/lora/upscaler regardless of declaration order) before
+    // falling back to `choices::main_model`.
+    let has_explicit_primary = raw_slots.iter().any(|(_, s)| s.primary == Some(true));
+    let fallback_primary_param: Option<&str> = if has_explicit_primary {
+        None
+    } else {
+        crate::model_ref::find_primary_slot(&raw_slots, |(_, s)| s.param.as_str())
+            .map(|(_, s)| s.param.as_str())
+            .or_else(|| main_slot.map(|slot| slot.param.as_str()))
+    };
+    let has_full = raw_slots.iter().any(|(_, s)| s.param == "full");
+    let has_edit_upsampler = raw_slots.iter().any(|(_, s)| s.param == "edit_upsampler");
+    let models: Vec<ToolModel> = raw_slots
+        .iter()
+        .map(|(key, slot)| {
+            model_slot(key, slot, fallback_primary_param, has_full, has_edit_upsampler)
+        })
+        .collect();
     let package_title = title(&package, summary);
     let native_rewriter =
         native_rewriter_for_callable(&package, &package_title, interface, callable, &models);
+    let role = callable.effective_role();
+    let category = declared
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_tool_category(makes, role, &fields));
+    let hidden_in_palette = declared.hidden_in_palette || role == ToolRole::Face;
+    let no_enhance = !callable.allows_prompt_enhancement();
+    let supports_edit = derive_supports_edit(callable, makes, role);
+    let router_priority = if crate::builtins::is_builtin(&package) {
+        declared.router_priority
+    } else {
+        0
+    };
     Some(Tool {
         id: format!("{package}/{}", callable.name),
         name: box_name(&package, callable),
@@ -947,10 +1181,77 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
         source: None,
         fields,
         pickup: pickup(&callable.request),
-        model: choices::main_model(&callable.models, &called).map(|slot| model_slot(&slot.param, slot)),
+        model: main_slot.map(|slot| {
+            model_slot(&slot.param, slot, fallback_primary_param, has_full, has_edit_upsampler)
+        }),
         models,
         native_rewriter,
+        role,
+        category,
+        hidden_in_palette,
+        no_enhance,
+        ephemeral: callable.ephemeral,
+        supports_edit,
+        router_priority,
+        kind_fields: BTreeMap::new(),
     })
+}
+
+fn default_tool_category(makes: &str, role: ToolRole, fields: &[ToolField]) -> String {
+    match makes {
+        "text" => {
+            if fields.iter().any(|f| f.role == Some(FieldRole::ChatHistory)) {
+                "chat".to_owned()
+            } else {
+                "llm".to_owned()
+            }
+        }
+        "image" => {
+            if role == ToolRole::Upscale {
+                "upscale_image".to_owned()
+            } else {
+                "image".to_owned()
+            }
+        }
+        "video" => {
+            if role == ToolRole::Upscale {
+                "upscale_video".to_owned()
+            } else {
+                "video".to_owned()
+            }
+        }
+        "audio" => "audio".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn derive_supports_edit(callable: &Callable, makes: &str, role: ToolRole) -> Option<bool> {
+    if let Some(explicit) = callable.supports_edit {
+        return Some(explicit);
+    }
+    if role == ToolRole::Edit {
+        return Some(true);
+    }
+    if role != ToolRole::Generate || !matches!(makes, "image" | "video") {
+        return None;
+    }
+    if let Some(spec) = callable.request.fields.iter().find_map(|f| match f.ty.plain() {
+        Type::Prompt(spec) => Some(spec),
+        _ => None,
+    }) {
+        if !spec.supports_edit {
+            return Some(false);
+        }
+        if makes == "video" {
+            let takes_video = spec.kinds.iter().any(|k| k == "video")
+                || callable.request.fields.iter().any(|f| {
+                    matches!(f.name.as_str(), "plate" | "video" | "video_input")
+                });
+            return Some(takes_video);
+        }
+        return Some(spec.kinds.iter().any(|k| k == "image"));
+    }
+    None
 }
 
 pub fn resolve_native_rewriter_config(
@@ -1061,95 +1362,65 @@ pub fn native_rewriter_for_callable(
     })
 }
 
-/// Declarative single source of truth for whether a tool callable is eligible for automatic
-/// prompt enhancement (Owner decision 2026-12-18, `cl-1425` / `cl-1428`).
-///
-/// Eligible tools are generative image/video/audio callables that declare a prompt-bearing field
-/// (`Type::Prompt(_)` or primary `prompt`). Utility/helper callables
-/// (`quantize`, `upscale`, `think`, `retake`, `cozy/*`, VLM `ask`/`caption`/`write`, background
-/// removers, face extractors) are excluded so they never run through prompt enhancement.
-pub fn callable_enhancement_eligible(
-    package: &str,
-    callable_name: &str,
-    has_prompt_field: bool,
-) -> bool {
-    if !has_prompt_field {
-        return false;
-    }
-    let pkg = canonical_package_name(package).to_ascii_lowercase();
-    let func = callable_name.trim().to_ascii_lowercase();
-    if pkg.is_empty() || pkg == "cozy" || pkg == "auto" {
-        return false;
-    }
-    // Never recursively enhance VLM/LLM packages or utility/non-generative packages.
-    if matches!(
-        pkg.as_str(),
-        "qwen3"
-            | "qwen3.5"
-            | "qwen3.6"
-            | "qwen4"
-            | "gemma"
-            | "gemma-3"
-            | "gemma-4"
-            | "birefnet"
-            | "rmbg"
-            | "rmbg-3"
-            | "face-identity"
-            | "realesrgan"
-            | "seedvr2"
-            | "upscaler"
-            | "relayvsr"
-            | "orbit"
-    ) {
-        return false;
-    }
-    // Exclude non-generative or pure utility entrypoints.
-    if matches!(
-        func.as_str(),
-        "quantize"
-            | "think"
-            | "ask"
-            | "caption"
-            | "write"
-            | "upscale"
-            | "retake"
-            | "segment"
-            | "fl2va_segment"
-            | "encode"
-            | "decode"
-            | "detect"
-            | "extract"
-    ) {
-        return false;
-    }
-    true
-}
-
-/// Whether `tool` is eligible for automatic prompt enhancement (native enhancer or Qwen-4 fallback).
+/// Whether `tool` is eligible for automatic prompt enhancement (native enhancer or Qwen-4 fallback),
+/// driven strictly by declarative `cozy.package/1` capability flags (`no_enhance`, `role`, and prompt field).
 pub fn enhancement_eligible(tool: &Tool) -> bool {
-    if tool.local || is_auto(&tool.id) {
+    if tool.local || is_auto(&tool.id) || tool.package == "cozy" || tool.no_enhance {
         return false;
     }
-    let has_prompt = tool.fields.iter().any(|f| {
+    if !matches!(tool.role, ToolRole::Generate | ToolRole::Edit) {
+        return false;
+    }
+    tool.fields.iter().any(|f| {
         f.field != "negative_prompt"
             && (matches!(f.ty, FieldType::Prompt) || f.field == "prompt")
-    });
-    if !has_prompt {
-        return false;
-    }
-    let trimmed = tool.id.trim();
-    let without_ver = trimmed.split('@').next().unwrap_or(trimmed);
-    let without_scope = without_ver
-        .strip_prefix("_/")
-        .or_else(|| without_ver.strip_prefix("local/"))
-        .unwrap_or(without_ver);
-    let (pkg, func) = without_scope
-        .split_once('/')
-        .unwrap_or((without_scope, ""));
-    callable_enhancement_eligible(pkg, func, true)
+    })
 }
 
-fn model_slot(key: &str, slot: &crate::interface::Slot) -> ToolModel {
+fn default_slot_label(param: &str, has_full: bool, has_edit_upsampler: bool) -> String {
+    match param {
+        "model" | "base_model" => {
+            if has_full { "Fast model".to_owned() } else { "Model".to_owned() }
+        }
+        "full" => "Full model".to_owned(),
+        "turbo_lora" => "Speed-up LoRA".to_owned(),
+        "text_encoder" => "Text encoder".to_owned(),
+        "upsampler" => {
+            if has_edit_upsampler {
+                "Prompt helper (Text-to-Image)".to_owned()
+            } else {
+                "Prompt helper".to_owned()
+            }
+        }
+        "edit_upsampler" => "Prompt helper (Image Edit)".to_owned(),
+        "expander" => "Prompt helper".to_owned(),
+        "expander_t2i" => "Prompt helper (Text-to-Image)".to_owned(),
+        "expander_i2i" => "Prompt helper (Image Edit)".to_owned(),
+        "drafter" => "Draft helper".to_owned(),
+        "vae" => "VAE".to_owned(),
+        "vae_decoder" => "VAE decoder".to_owned(),
+        "vae_encoder" => "VAE encoder".to_owned(),
+        other => capitalized(&words(other)),
+    }
+}
+
+fn model_slot(
+    key: &str,
+    slot: &crate::interface::Slot,
+    main_param: Option<&str>,
+    has_full: bool,
+    has_edit_upsampler: bool,
+) -> ToolModel {
+    let primary = slot
+        .primary
+        .unwrap_or_else(|| main_param == Some(slot.param.as_str()));
+    let label = slot
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| Some(default_slot_label(&slot.param, has_full, has_edit_upsampler)));
     ToolModel {
         slot: key.to_owned(),
         default: slot.default.clone(),
@@ -1157,6 +1428,11 @@ fn model_slot(key: &str, slot: &crate::interface::Slot) -> ToolModel {
         kind: None,
         class: (!slot.class.is_empty()).then(|| slot.class.clone()),
         weights: slot.weights,
+        label,
+        primary,
+        hidden: slot.hidden,
+        incompatible_models: slot.incompatible_models.clone(),
+        visible_when: slot.visible_when.clone(),
     }
 }
 
@@ -1294,6 +1570,9 @@ fn field_of(field: &Field, default: Option<Value>) -> Option<ToolField> {
         advanced: extra("advanced").and_then(Value::as_bool) == Some(true),
         hidden: extra("hidden").and_then(Value::as_bool) == Some(true),
         when: field.when(),
+        role: extra("role").and_then(|v| serde_json::from_value::<FieldRole>(v.clone()).ok()),
+        promoted: extra("promoted").and_then(Value::as_bool) == Some(true),
+        visible_when: text("visible_when"),
         ..ToolField::default()
     };
     let slot = |out: &mut ToolField, kind: &str, described: bool, multiple: bool| {
@@ -1371,6 +1650,28 @@ fn field_of(field: &Field, default: Option<Value>) -> Option<ToolField> {
         }
         Type::Map(_) if out.hidden => out.ty = FieldType::Mapping,
         _ => return None,
+    }
+    if out.role.is_none() {
+        out.role = match out.ty {
+            FieldType::Prompt => Some(FieldRole::Prompt),
+            FieldType::Shape => Some(FieldRole::Shape),
+            FieldType::Seed => Some(FieldRole::Seed),
+            FieldType::Group if out.list && out.field == "messages" => Some(FieldRole::ChatHistory),
+            _ if out.field == "negative_prompt" => Some(FieldRole::NegativePrompt),
+            _ if out.field == "megapixels" => Some(FieldRole::Resolution),
+            _ if matches!(out.field.as_str(), "duration" | "duration_s") => Some(FieldRole::Duration),
+            _ => None,
+        };
+    }
+    if extra("promoted").is_none()
+        && !out.hidden
+        && out.role == Some(FieldRole::Resolution)
+        && (out.ty == FieldType::Number
+            || (out.ty == FieldType::Choice
+                && out.descriptions.is_none()
+                && out.options.as_ref().is_some_and(|opts| !opts.is_empty())))
+    {
+        out.promoted = true;
     }
     Some(out)
 }
@@ -1517,14 +1818,9 @@ mod tests {
     fn native_rewriter_metadata_derives_declaratively_from_builtin_manifests() {
         for (tool_id, expected_label, expected_slot) in [
             ("minimax-h3-image/generate", "MiniMax-H3-Image PE", "expander"),
-            ("fibo-2/image", "Fibo-2 VLM", "upsampler"),
             ("qwen-image-2/image", "Qwen-Image 2.1 Enhancer", "expander_t2i"),
             ("flux.3-klein/image", "FLUX.3 Klein Upsampler", "expander"),
             ("p-h3-image/generate", "P-H3-Image Upsampler", "expander"),
-            ("ideogram-4-6/image", "Ideogram 4.6 Magic Prompt", "magic_prompt_lora"),
-            ("ltx-2.5/generate", "LTX-2.5 Gemma-4 Upsampler", "expander"),
-            ("kandinsky-6/generate", "Kandinsky 6.0 Expander", "text_encoder"),
-            ("hunyuan-image-3/image", "HunyuanImage 3.0 Think", "model"),
         ] {
             let tool = crate::builtins::tool_of(tool_id)
                 .unwrap_or_else(|| panic!("expected built-in tool {tool_id}"));
@@ -1542,12 +1838,10 @@ mod tests {
         }
 
         for tool_id in [
-            "sdxl/image",
-            "anima/image",
-            "flux-2/image",
+            "minimax-h3/generate",
             "qwen-image-2/upscale",
             "flux.3-klein/upscale",
-            "ltx-2.5/retake",
+            "birefnet/remove_background",
         ] {
             let tool = crate::builtins::tool_of(tool_id)
                 .unwrap_or_else(|| panic!("expected built-in tool {tool_id}"));
@@ -1560,5 +1854,92 @@ mod tests {
 
         assert!(edit().native_rewriter.is_none());
         assert!(auto_tool("image").native_rewriter.is_none());
+    }
+
+    #[test]
+    fn auto_tool_unified_preserves_unique_id_union_fields_and_kind_fields() {
+        let unified = auto_tool_unified();
+        assert_eq!(unified.id, AUTO);
+        assert_eq!(unified.makes, "image");
+        for field in ["prompt", "aspect_ratio", "megapixels", "duration", "seed"] {
+            assert!(
+                unified.fields.iter().any(|f| f.field == field),
+                "unified cozy/auto must expose {field}"
+            );
+        }
+        assert!(unified.kind_fields.contains_key("image"));
+        assert!(unified.kind_fields.contains_key("video"));
+        assert!(unified.kind_fields.contains_key("audio"));
+        assert!(unified.kind_fields["image"].iter().any(|f| f.field == "megapixels"));
+        assert!(!unified.kind_fields["image"].iter().any(|f| f.field == "duration"));
+        assert!(unified.kind_fields["video"].iter().any(|f| f.field == "duration" && f.max == Some(20.0)));
+        assert!(unified.kind_fields["audio"].iter().any(|f| f.field == "duration" && f.max == Some(120.0)));
+        assert!(!unified.kind_fields["audio"].iter().any(|f| f.field == "aspect_ratio"));
+    }
+
+    #[test]
+    fn retired_aliases_supports_edit_primary_fallback_and_untrusted_priority_invariants() {
+        // Legacy underscore/turbo aliases retain retired-option rejection.
+        assert!(retired_option_reason("qwen_image_2", "keep_unchanged").is_some());
+        assert!(retired_option_reason("qwen-image-2-turbo", "transparent").is_some());
+        assert!(retired_option_reason("flux_3_klein", "keep_unchanged").is_some());
+
+        // Non-generation/non-edit tools (Upscale, PostProcess, LLM) do not advertise supports_edit = Some(true).
+        for tool_id in ["qwen-image-2/upscale", "minimax-h3/upscale", "minimax-h3/retake", "qwen4/write"] {
+            let tool = crate::builtins::tool_of(tool_id)
+                .unwrap_or_else(|| panic!("expected built-in tool {tool_id}"));
+            assert_ne!(
+                tool.supports_edit,
+                Some(true),
+                "{tool_id} ({:?}) must not falsely derive supports_edit = Some(true)",
+                tool.role
+            );
+        }
+
+        // NativeLlm quantize entrypoints emit ToolRole::Utility (not Llm), and caption is never ephemeral.
+        for pkg in ["qwen3", "qwen3.5", "qwen4"] {
+            let iface = crate::builtins::find(pkg).expect(pkg).interface();
+            let quantize = iface.callables.iter().find(|c| c.name == "quantize").expect("quantize");
+            assert_eq!(quantize.effective_role(), ToolRole::Utility, "{pkg}/quantize role");
+            assert!(!quantize.ephemeral, "{pkg}/quantize must not be ephemeral");
+            let caption = iface.callables.iter().find(|c| c.name == "caption").expect("caption");
+            assert!(!caption.ephemeral, "{pkg}/caption must not be ephemeral");
+        }
+        assert!(
+            crate::builtins::find("qwen4")
+                .unwrap()
+                .interface()
+                .callables
+                .iter()
+                .find(|c| c.name == "ask")
+                .unwrap()
+                .ephemeral
+        );
+
+        // Third-party .wasm omitting `primary` with `text_encoder` before `model` promotes `model`
+        // (not `text_encoder`), and untrusted `router_priority` is clamped to 0.
+        let doc = serde_json::json!({
+            "format": "cozy.package/1",
+            "package": "acme/order-test",
+            "release": "1.0.0",
+            "functions": [{
+                "name": "render",
+                "tool": { "label": "Render", "named": "frame", "router_priority": 999999 },
+                "request": { "fields": [{ "name": "prompt", "type": "str" }] },
+                "result": { "fields": [{ "name": "image", "type": { "asset": "image" } }] },
+                "models": [
+                    { "parameter": "text_encoder", "path": "render.models.text_encoder", "default": "acme/te@1.0.0" },
+                    { "parameter": "model", "path": "render.models.model", "default": "acme/dit@1.0.0" }
+                ]
+            }]
+        });
+        let iface = Interface::parse(&doc).expect("valid interface");
+        let tools = tools_of("acme/order-test", "1.0.0", &iface, "Order Test");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].router_priority, 0);
+        let te = tools[0].models.iter().find(|m| m.slot == "text_encoder").unwrap();
+        let dit = tools[0].models.iter().find(|m| m.slot == "model").unwrap();
+        assert!(!te.primary, "text_encoder must not become primary merely by being listed first");
+        assert!(dit.primary, "model slot must be selected as primary fallback");
     }
 }

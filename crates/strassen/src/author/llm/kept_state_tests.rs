@@ -74,36 +74,94 @@ fn block<'g>(
     let last = last(o, x, kv)?;
     let x = o.add(x, o.add(o.scale(lagged, 0.4)?, o.scale(last, 0.3)?)?)?;
 
-    let mask = kv.qsa_mask(
-        o,
-        0,
-        &QsaSpec {
-            idx_q: o.reshape(x, [1, n, 1, D])?,
-            idx_k_raw: x,
-            pos_ids: p.ids(),
-            k_norm_weight: "idx_norm.weight",
-            n_idx_heads: 1,
-            idx_dim: D,
-            kpool: POOL,
-            top_k_blocks: 1,
-            rope_dim: 0,
-            rope_interleaved: false,
-            rope_theta: 10_000.0,
-            mrope_sections: [0; 4],
-            eps: 1e-6,
-            zero_centered_k_norm: false,
-            mask_dtype: DType::Fp16,
-        },
-    )?;
-    let q = o.reshape(o.cast(x, DType::Bf16)?, [1, n, 1, D])?;
+    let cursor = kv.step_cursor();
+    let mask = if cursor.stateless {
+        o.qsa_index_mask(
+            "qsa_mask",
+            o.reshape(x, [1, n, 1, D])?,
+            x,
+            p.ids(),
+            None,
+            cursor.valid_q_len,
+            None,
+            None,
+            None,
+            "idx_norm.weight",
+            1,
+            D,
+            POOL,
+            1,
+            0,
+            false,
+            10_000.0,
+            [0; 4],
+            1e-6,
+            false,
+            false,
+            DType::Fp16,
+        )?
+        .0
+    } else {
+        let max_pools = (cursor.kv_cap / POOL).max(1);
+        let rows_desc = |r| TensorDesc::contiguous(vec![r, D], DType::F32);
+        let kc_in = kv.declare_in_place_rows(0, "qsa_keys", rows_desc(cursor.kv_cap))?;
+        let pk_in = kv.declare_in_place_rows(0, "qsa_pools", rows_desc(max_pools))?;
+        let (mask, updated) = o.qsa_index_mask(
+            "qsa_mask",
+            o.reshape(x, [1, n, 1, D])?,
+            x,
+            p.ids(),
+            cursor.prefix_len,
+            cursor.valid_q_len,
+            Some(kc_in),
+            Some(pk_in),
+            cursor.scatter_pos,
+            "idx_norm.weight",
+            1,
+            D,
+            POOL,
+            1,
+            0,
+            false,
+            10_000.0,
+            [0; 4],
+            1e-6,
+            false,
+            cursor.scatter_into_prefix,
+            DType::Fp16,
+        )?;
+        if let Some((keys, pools)) = updated.filter(|_| !cursor.scatter_into_prefix) {
+            kv.commit_in_place_rows(o, 0, "qsa_keys", keys)?;
+            kv.commit_in_place_rows(o, 0, "qsa_pools", pools)?;
+        }
+        mask
+    };
+    // Two query heads, of which one asks for the opposite, share each of two heads of keys and values.
+    let (minus, other) = (o.scale(x, -1.0)?, o.scale(x, -0.7)?);
+    let heads = |rows: &[Value<'g>]| {
+        let all = o.cast(o.concat(rows, 1)?, DType::Bf16)?;
+        o.reshape(all, [1, n, rows.len(), D])
+    };
+    let (q, kv_rows) = (heads(&[x, minus, x, minus])?, heads(&[x, other])?);
     let attn = Attn {
         causal: Causal::BottomRight,
         bias: Some(Bias::Key(mask)),
-        ..Attn::new(1, 1, D)
+        ..Attn::new(4, 2, D)
     };
-    let y =
-        kv.attend_with_dense_threshold(o, 0, Cache::Full, q, Some((q, q)), &attn, 2 * POOL - 1)?;
-    let y = o.add(x, o.reshape(o.cast(y, DType::F32)?, [n, D])?)?;
+    let y = kv.attend_with_dense_threshold(
+        o,
+        0,
+        Cache::Full,
+        q,
+        Some((kv_rows, kv_rows)),
+        &attn,
+        2 * POOL - 1,
+    )?;
+    let said = o.reshape(o.cast(y, DType::F32)?, [n, 4 * D])?;
+    let mut y = x;
+    for (head, weight) in [1.0, 0.1, 0.5, 0.5].into_iter().enumerate() {
+        y = o.add(y, o.scale(o.slice(said, 1, head * D, D)?, weight)?)?;
+    }
     o.reshape(y, [1, n, D])
 }
 
@@ -130,6 +188,7 @@ macro_rules! model {
             media: Some(MediaModel {
                 layout: picture_layout,
                 encode: picture_rows,
+                positions: None,
             }),
             draft: Some(Draft {
                 run: |o, t, target, p, kv| {
@@ -139,6 +198,7 @@ macro_rules! model {
                 },
                 mode: DraftMode::ShiftedOwnKv,
             }),
+            chat_dialect: None,
         }
     };
 }
@@ -395,6 +455,21 @@ fn a_rejected_draft_leaves_nothing_behind() {
     });
 }
 
+/// A masked prompt is attended to 512 rows at a time.
+#[test]
+fn a_prompt_of_more_rows_than_a_mask_is_copied_in_is_read_right() {
+    everywhere(|host, model| {
+        with_request(host, |req| {
+            let words: Vec<u32> = (0..700).map(|i| 2 + (i * 5) % 29).collect();
+            let mut s = req.session("m");
+            for read in [300, 700] {
+                say(model, req, &mut s, &words[..read], 0, DraftPolicy::Force(1)).unwrap();
+            }
+            assert_as_if_read_once(model, req, &s, "300 rows and 400, against 700");
+        });
+    });
+}
+
 #[test]
 fn forks_of_one_prefix_go_their_own_ways() {
     everywhere(|host, model| {
@@ -610,6 +685,7 @@ fn state_of_ones_own_cannot_take_the_names_of_attends_rows() {
         },
         media: None,
         draft: None,
+        chat_dialect: None,
     };
     everywhere(|host, _| {
         with_request(host, |req| {

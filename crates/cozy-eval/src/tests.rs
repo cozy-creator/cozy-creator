@@ -428,13 +428,13 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
         "default_model_catalog primaries must match active servable api::builtins packages 1-to-1"
     );
     assert_eq!(primary_images.len(), 5, "expected 5 primary Cozy image models");
-    assert_eq!(primary_videos.len(), 2, "expected 2 primary Cozy video models (minimax-h3, orbit)");
+    assert_eq!(primary_videos.len(), 4, "expected 4 primary Cozy video models (minimax-h3, orbit, relayvsr, seedvr2)");
     assert_eq!(primary_texts.len(), 3, "expected 3 primary Cozy text/LLM models (qwen3, qwen3.5, qwen4)");
-    assert_eq!(primaries.len(), 10, "expected 10 total active servable Cozy models");
+    assert_eq!(primaries.len(), 12, "expected 12 total active servable Cozy models");
     assert_eq!(
         catalog.len(),
-        12,
-        "expected 10 primary active models + 2 variants (qwen-image-2-turbo, flux.3-klein-base)"
+        14,
+        "expected 12 primary active models + 2 variants (qwen-image-2-turbo, flux.3-klein-base)"
     );
 
     let klein = catalog
@@ -525,16 +525,16 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     assert!(verify_file_sha256(&manifest_path, "deadbeef").is_err());
 
     // Model selector resolution: generative `all` / `all-image` exclude promptless utility tools
-    // (`birefnet`), while explicit selection by name/alias and `all-utility` work.
+    // (`birefnet`, `relayvsr`, `seedvr2`), while explicit selection by name/alias and `all-utility` work.
     let all_models = resolve_models("all", &catalog).unwrap();
     assert_eq!(all_models.len(), 9);
     assert!(!all_models.iter().any(|m| m.name == "birefnet"));
     let all_images = resolve_models("all-image", &catalog).unwrap();
     assert_eq!(all_images.len(), 4);
     assert!(!all_images.iter().any(|m| m.name == "birefnet"));
-    assert_eq!(resolve_models("all-video", &catalog).unwrap().len(), 2);
+    assert_eq!(resolve_models("all-video", &catalog).unwrap().len(), 4);
     assert_eq!(resolve_models("all-text", &catalog).unwrap().len(), 3);
-    assert_eq!(resolve_models("all-utility", &catalog).unwrap().len(), 1);
+    assert_eq!(resolve_models("all-utility", &catalog).unwrap().len(), 3);
     assert_eq!(resolve_models("all-variants", &catalog).unwrap().len(), catalog.len());
     let aliased =
         resolve_models("qwen-image-2,flux-3-klein,birefnet,qwen-4", &catalog).unwrap();

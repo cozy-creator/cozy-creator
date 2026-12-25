@@ -148,6 +148,7 @@ foreach(_req
     "${GGML_CUDA_DIR}/ssm-conv.cu"
     "${GGML_CUDA_DIR}/topk-moe.cu"
     "${GGML_CUDA_DIR}/argsort.cu"
+    "${GGML_CUDA_DIR}/top-k.cu"
     "${GGML_CUDA_DIR}/getrows.cu"
     "${GGML_CUDA_DIR}/rope.cu"
     "${GGML_CUDA_DIR}/dsv4-hc.cu"
@@ -228,8 +229,8 @@ set(TABLE_DEFINES "")
 # 1. sk_exact: IEEE-754 exact custom kernels (NEVER pass --use_fast_math)
 set(EXACT_SOURCES "")
 foreach(_u norm adaln rope residual activation sampling flash_attention window_attention
-    conv1d conv2d conv3d resample elementwise layout
-    gemm_nvfp4 moe lora_bake qkv_norm_rope_quantize residual_rms_norm_adaln_quantize
+    conv1d conv2d conv3d resample elementwise layout dat2
+    gemm_nvfp4 moe moe_expert_slots lora_bake qkv_norm_rope_quantize residual_rms_norm_adaln_quantize
     flash_attention_fp16acc attention_quantize block_sparse_select block_sparse_merge
     attention_int8_mma attention_int8_fp8_wgmma attention_fp8_tcgen05 quantize_activations)
     list(APPEND EXACT_SOURCES "${CSRC_DIR}/custom/${_u}.cu")
@@ -364,7 +365,7 @@ sk_apply_common(sk_upstream 17 FALSE)
 # Compiled with ggml's exact flags (`-use_fast_math -extended-lambda`, C++17, `/Zc:preprocessor` on MSVC),
 # cleanly isolated from Cozy's IEEE/C++20/spill gates (`sk_exact`, `sk_adapted`).
 # Each unmodified upstream `.cu` with `static` launchers (`mmvq.cu`, `gated_delta_net.cu`, `ssm-conv.cu`,
-# `topk-moe.cu`, `rope.cu`) is `#include`d ONCE inside its dedicated Cozy wrapper TU under `csrc/shims/ggml/`;
+# `topk-moe.cu`, `rope.cu`, `top-k.cu`) is `#include`d ONCE inside its dedicated Cozy wrapper TU under `csrc/shims/ggml/`;
 # standalone upstream `.cu` files are compiled directly from `${GGML_CUDA_DIR}` preserving upstream's directory layout.
 set(GGML_CUDA_SOURCES
     "${GGML_CUDA_DIR}/quantize.cu"
@@ -389,6 +390,7 @@ set(GGML_CUDA_SOURCES
     "${CSRC_DIR}/shims/ggml/fattn_vec_d256.cu"
     "${CSRC_DIR}/shims/ggml/gdn_ssm_inst.cu"
     "${CSRC_DIR}/shims/ggml/moe_rope_inst.cu"
+    "${CSRC_DIR}/shims/ggml/top_k_inst.cu"
 )
 add_library(sk_ggml_cuda OBJECT ${GGML_CUDA_SOURCES})
 sk_apply_common(sk_ggml_cuda 17 FALSE)

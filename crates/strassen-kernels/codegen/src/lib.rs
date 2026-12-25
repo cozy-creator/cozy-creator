@@ -3161,12 +3161,12 @@ STRASSEN_BUNDLE_END()
 
         // Verify the real repository `strassen_kernels_abi.h` passes strict validation and
         // produces a non-zero v4 schema hash distinct from the retired pre-manifest v3 hash,
-        // 247 per-kernel C++20 `static_assert`s, and SM-gated NVFP4 entries in `kernel_table.cu`.
+        // 249 per-kernel C++20 `static_assert`s, and SM-gated NVFP4 entries in `kernel_table.cu`.
         let real_spec = parse_spec(include_str!("../../csrc/include/strassen_kernels_abi.h"))
             .expect("crates/strassen-kernels/csrc/include/strassen_kernels_abi.h must parse cleanly");
         assert_eq!(real_spec.abi_version, 4);
         assert_eq!(real_spec.structs.len(), 12);
-        assert_eq!(real_spec.kernels.len(), 247);
+        assert_eq!(real_spec.kernels.len(), 249);
         assert_eq!(real_spec.bundles.len(), 8);
         let real_hash = compute_schema_hash(&real_spec);
         assert_ne!(real_hash, 0);
@@ -3180,8 +3180,8 @@ STRASSEN_BUNDLE_END()
             .filter(|l| l.starts_with("static_assert(std::is_same_v<decltype(&::"))
             .count();
         assert_eq!(
-            sig_assert_count, 247,
-            "kernel_table.hpp must emit one C++20 signature static_assert per kernel slot (247)"
+            sig_assert_count, 249,
+            "kernel_table.hpp must emit one C++20 signature static_assert per kernel slot (249)"
         );
         let real_cu_sm89 =
             generate_cpp_source(&real_spec, "sm89", "linux").expect("generate sm89 kernel_table.cu");
