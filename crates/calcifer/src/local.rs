@@ -18,7 +18,7 @@ use api::{
     error::{Error, Kind},
 };
 use platform::{
-    lock::{Kind as LockKind, LockFile},
+    lock::LockFile,
     paths::Home,
     watch::{Watcher, Writes},
 };
@@ -545,7 +545,7 @@ fn stuck_now(root: PathBuf, log: PathBuf, pid: Option<u32>) -> String {
 
 /// Whether an engine holds the machine root whose lock is at `lock`.
 fn held(lock: &Path) -> bool {
-    lock.exists() && matches!(LockFile::new(lock).try_lock(LockKind::Exclusive), Ok(None))
+    LockFile::new(lock).taken().unwrap_or(false)
 }
 
 /// The engines before this one that can't exit, as their stable parent recorded them (`engine::machine::stuck`), each still there.
@@ -589,6 +589,7 @@ mod tests {
     use super::*;
     use crate::{Calcifer, machines::Machines, store::{RunJournal as _, Sent}};
     use api::{ids::Digest, machine as v1};
+    use platform::lock::Kind as LockKind;
     use sha2::{Digest as _, Sha256};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

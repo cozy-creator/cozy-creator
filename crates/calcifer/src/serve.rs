@@ -15,7 +15,7 @@ use std::{
 
 use platform::{
     durable,
-    lock::{Kind as LockKind, LockFile},
+    lock::LockFile,
     paths::Home,
     process,
     service::Services,
@@ -318,7 +318,7 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
         .open()
         .and_then(|()| durable::private_dir(&home.calcifer()))
         .and_then(|()| durable::private_dir(&home.runtime_dir()))
-        .and_then(|()| lock.try_lock(LockKind::Exclusive))
+        .and_then(|()| lock.claim())
         .map_err(|e| failed(Error::new(Kind::Internal, "calcifer_home", e.to_string())))?;
     let Some(held) = held else {
         info!("another Calcifer holds this home");
