@@ -167,13 +167,22 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
         if descriptor.project_id != project { return Err(Error::forbidden("private_storage_scope", "the private workspace names another project")); }
         let token = request.headers().get(v1::LOCAL_PRIVATE_TOKEN).and_then(|value| value.to_str().ok())
             .ok_or_else(|| Error::forbidden("private_storage_proof", "the private workspace proof is absent"))?.to_owned();
-        Ok::<_, Error>((descriptor, token, actor_id(caller.actor)))
+        Ok::<_, Error>((descriptor, token, caller.actor))
     })();
     let (descriptor, token, actor) = match proof { Ok(value) => value, Err(error) => return Refusal::from(error).into_response() };
+    let cancels = rest.strip_prefix("runs/").and_then(|rest| rest.strip_suffix("/cancel")).filter(|_| request.method() == axum::http::Method::POST).map(str::to_owned);
     let (runs, project, vault_scope) = (m.runs.clone(), descriptor.clone(), crate::sealed_vault::current_scope());
-    let opened = tokio::task::spawn_blocking(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::runs::open_private(&runs, &project, &token, &actor))).await
-        .unwrap_or_else(|_| Err(Error::internal("private_storage_stopped", "opening the private workspace stopped")));
-    if let Err(error) = opened { return Refusal::from(error).into_response(); }
+    let opened = tokio::task::spawn_blocking(move || crate::sealed_vault::within_optional_scope(vault_scope, || {
+        if let Some(canceled) = cancels.map(|id| runs.cancel_unread(actor, &project, &token, &id)).transpose()?.flatten() {
+            return Ok(Some(canceled));
+        }
+        crate::runs::open_private(&runs, &project, &token, &actor_id(actor)).map(|()| None)
+    })).await.unwrap_or_else(|_| Err(Error::internal("private_storage_stopped", "opening the private workspace stopped")));
+    match opened {
+        Ok(None) => (),
+        Ok(Some(canceled)) => return json(StatusCode::OK, &canceled),
+        Err(error) => return Refusal::from(error).into_response(),
+    }
     if rest == "health" && request.method() == axum::http::Method::GET {
         return Json(v1::ProjectExecutionCapabilities { protected_journal: true, protected_objects_and_scratch: true,
             filesystem_write_confinement: false, quiescent_seal: true }).into_response();
@@ -211,8 +220,8 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
     }).await
 }
 
-/// Calcifer found project `project`'s folder gone (cl-1031): its runs here end, and its executors, memo tier, scope and journal
-/// rows go, now or as the last of its runs settles.
+/// Calcifer found project `project`'s folder gone (cl-1031): its journal rows, scope, executors and memo tier go, now or as the last of
+/// its runs here ends.
 async fn project_gone(State(m): State<Machine>, Path(project): Path<String>, headers: HeaderMap) -> Answer {
     if !m.identity.lifecycle.is_local() {
         return Err(Error::forbidden("local_private_only", "only this computer's local machine runs its projects").into());
@@ -220,17 +229,11 @@ async fn project_gone(State(m): State<Machine>, Path(project): Path<String>, hea
     let caller = m.caller(&headers)?;
     caller.machine()?;
     m.require_owner(&caller, "project_owner_only", "only this machine's owner may manage its project storage")?;
-    let actor = actor_id(caller.actor);
     m.call(move |runs| {
-        runs.service.engine.forget_project(&project, &actor).map_err(|error| match error.kind() {
+        runs.service.engine.forget_project(&project).map(drop).map_err(|error| match error.kind() {
             std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
             _ => Error::conflict("private_storage_busy", error.to_string()),
-        })?;
-        if let Some(pool) = runs.service.pool() {
-            if let Err(error) = pool.close_project_namespace(&project) { tracing::warn!("a project whose folder is gone: its executors: {}", crate::private_io::kind(&error)); }
-        }
-        runs.purge_private_wasm_memo(&project);
-        Ok(())
+        })
     }).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -245,22 +248,15 @@ async fn project_gone_at(State(m): State<Machine>, headers: HeaderMap, body: Byt
     caller.machine()?;
     m.require_owner(&caller, "project_owner_only", "only this machine's owner may manage its project storage")?;
     let gone: v1::ViewGone = serde_json::from_slice(&body).map_err(|_| Error::validation("view_gone_invalid", "a view gone names its path"))?;
-    let actor = actor_id(caller.actor);
     m.call(move |runs| {
         let projects = runs.service.engine.projects_at(&gone.view).map_err(|error| Error::conflict("private_storage_busy", error.to_string()))?;
         for project in projects {
-            // Its executors go first, so its stopped runs end; while they don't close, the clean-up isn't done and Calcifer asks again.
-            if let Some(pool) = runs.service.pool() {
-                pool.close_project_namespace(&project).map_err(|error| {
-                    tracing::warn!("a vault view a lock ended: its executors: {}", crate::private_io::kind(&error));
-                    Error::conflict("private_storage_busy", "the project's executors there didn't close; asked again")
-                })?;
-            }
-            runs.service.engine.end_project(&project, &actor, &gone.view).map_err(|error| match error.kind() {
+            // Now too, however long its runs take to stop.
+            runs.drop_caches(&project);
+            runs.service.engine.end_project(&project, &gone.view).map_err(|error| match error.kind() {
                 std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
                 _ => Error::conflict("private_storage_busy", error.to_string()),
             })?;
-            runs.purge_private_wasm_memo(&project);
         }
         // Done: the births kept for the view go with it.
         crate::private_io::forget_births(&gone.view);
@@ -2503,6 +2499,49 @@ mod tests {
             let answer = String::from_utf8(answer.to_vec()).unwrap();
             assert!(answer.contains("expected") && answer.contains(field) && !answer.contains("fox"), "{answer}");
         }
+    }
+
+    /// cl-1650: a cancel stops a run whose project's folder is away, if it comes from who opened the project, with its proof.
+    #[tokio::test]
+    async fn a_cancel_reaches_a_run_whose_projects_folder_is_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let [owner, another] = [0x54u8, 0x55].map(|seed| api::machine::capability::MlDsa65Keypair::from_seed(&[seed; 32]).unwrap());
+        let worker_id = "worker-away-1";
+        let keys = crate::api::auth::Keys::fixed(vec![owner.verifying_key(), another.verifying_key()]);
+        let (mut app, runs) = test_router(dir.path(), worker_id, keys, api::config::EncryptObjects::Off);
+        std::fs::create_dir(dir.path().join("project")).unwrap();
+        let view = platform::durable::canonical(&dir.path().join("project")).unwrap();
+        let storage = v1::LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: view.clone(), ordinary: true };
+        let marker = v1::LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "a".repeat(64) };
+        std::fs::write(view.join(v1::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        let ask = |key: &api::machine::capability::MlDsa65Keypair, method: &str, rest: &str, token: &str| {
+            Request::builder()
+                .method(method)
+                .uri(format!("/v1/project-execution/{}/{rest}", storage.project_id))
+                .header(header::AUTHORIZATION, machine_cap(key, worker_id))
+                .header(v1::LOCAL_PRIVATE_DESCRIPTOR, URL_SAFE_NO_PAD.encode(serde_json::to_vec(&storage).unwrap()))
+                .header(v1::LOCAL_PRIVATE_TOKEN, token)
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(send(&mut app, ask(&owner, "GET", "health", &marker.token)).await.status(), StatusCode::OK);
+        let engine = &runs.service.engine;
+        let invocation = crate::journal::Invocation { local_private: Some(storage.clone()), ..Default::default() };
+        let accepting = crate::journal::Accepting { id: "mine", digest: "sha256:a", invocation, objects: &[], spec: b"{}" };
+        let actor = tensorfs::sha256::hex(&owner.verifying_key().actor_bytes());
+        let run = engine.accept_runs(&actor, vec![accepting], true).unwrap().remove(0).unwrap().0.id;
+        let preparation = engine.stoppable(&run);
+
+        std::fs::rename(&view, dir.path().join("away")).unwrap();
+        for (key, token) in [(&owner, "b".repeat(64)), (&another, marker.token.clone())] {
+            assert_eq!(send(&mut app, ask(key, "POST", "runs/mine/cancel", &token)).await.status(), StatusCode::FORBIDDEN);
+        }
+        assert!(!preparation.stop.is_cancelled());
+        let answer = send(&mut app, ask(&owner, "POST", "runs/mine/cancel", &marker.token)).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let canceled: v1::RunState = serde_json::from_slice(&axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!((canceled.id.as_str(), canceled.number.to_string()), ("mine", run));
+        assert!(preparation.stop.is_cancelled());
     }
 
     /// A paired peer's run may upload what its own run made; `local/` stays its machine owner's to name and to copy.

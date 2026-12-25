@@ -1278,19 +1278,11 @@ impl InProcessMachine {
             .into());
         }
         let project = project.to_owned();
-        let actor = actor_id(self.actor);
         blocking(&live.runs, move |runs| {
-            runs.service.engine.forget_project(&project, &actor).map_err(|error| match error.kind() {
+            runs.service.engine.forget_project(&project).map(drop).map_err(|error| match error.kind() {
                 std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
                 _ => Error::conflict("private_storage_busy", error.to_string()),
-            })?;
-            if let Some(pool) = runs.service.pool() {
-                if let Err(error) = pool.close_project_namespace(&project) {
-                    tracing::warn!("a project whose folder is gone: its executors: {}", crate::private_io::kind(&error));
-                }
-            }
-            runs.purge_private_wasm_memo(&project);
-            Ok(())
+            })
         })
         .await?;
         Ok(())
@@ -1307,7 +1299,6 @@ impl InProcessMachine {
             .into());
         }
         let view = view.to_owned();
-        let actor = actor_id(self.actor);
         blocking(&live.runs, move |runs| {
             let projects = runs
                 .service
@@ -1315,20 +1306,12 @@ impl InProcessMachine {
                 .projects_at(&view)
                 .map_err(|error| Error::conflict("private_storage_busy", error.to_string()))?;
             for project in projects {
-                if let Some(pool) = runs.service.pool() {
-                    pool.close_project_namespace(&project).map_err(|error| {
-                        tracing::warn!("a vault view a lock ended: its executors: {}", crate::private_io::kind(&error));
-                        Error::conflict(
-                            "private_storage_busy",
-                            "the project's executors there didn't close; asked again",
-                        )
-                    })?;
-                }
-                runs.service.engine.end_project(&project, &actor, &view).map_err(|error| match error.kind() {
+                // Now too, however long its runs take to stop.
+                runs.drop_caches(&project);
+                runs.service.engine.end_project(&project, &view).map_err(|error| match error.kind() {
                     std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
                     _ => Error::conflict("private_storage_busy", error.to_string()),
                 })?;
-                runs.purge_private_wasm_memo(&project);
             }
             crate::private_io::forget_births(&view);
             Ok(())
@@ -1760,6 +1743,12 @@ impl InProcessMachine {
     /// Cancels a run (tombstoning an unknown id as canceled).
     pub async fn cancel(&self, id: &str) -> Result<v1::RunState, InProcessError> {
         let (id, actor) = (id.to_owned(), self.actor);
+        if let Some((project, token)) = self.private.clone() {
+            let (live, id) = (self.live()?, id.clone());
+            if let Some(canceled) = blocking(&live.runs, move |runs| runs.cancel_unread(actor, &project, &token, &id)).await? {
+                return Ok(canceled);
+            }
+        }
         self.scoped(move |live| async move {
             run_id(&id)?;
             let (identity, owned) = (live.identity.clone(), id.clone());
@@ -3193,21 +3182,33 @@ mod tests {
         stop(next);
     }
 
-    /// A package whose one function runs `body`.
+    /// A package whose log says that it computes, before it does `body`.
     fn build_pkg(body: &str) -> Vec<u8> {
         wat::parse_str(format!(
             r#"(component
               (import "cozy:package/host@0.3.0" (instance $host
                 (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
-                (export "error" (type $err (eq $err_t)))))
+                (export "error" (type $err (eq $err_t)))
+                (type $lvl_t (enum "debug" "info" "warn" "error"))
+                (export "log-level" (type $lvl (eq $lvl_t)))
+                (export "log" (func (param "level" $lvl) (param "msg" string)))))
               (alias export $host "error" (type $herr))
-              (core module $m
+              (alias export $host "log" (func $log))
+              (core module $memory
                 (memory (export "memory") 1)
-                (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
-                (func (export "invoke") (param i32 i32 i32 i32) (result i32) {body} (i32.const 0)))
-              (core instance $i (instantiate $m))
-              (alias core export $i "memory" (core memory $mem))
-              (alias core export $i "cabi_realloc" (core func $realloc))
+                (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024)))
+              (core instance $held (instantiate $memory))
+              (alias core export $held "memory" (core memory $mem))
+              (alias core export $held "cabi_realloc" (core func $realloc))
+              (core func $says (canon lower (func $log) (memory $mem)))
+              (core instance $h (export "log" (func $says)))
+              (core module $m
+                (import "held" "memory" (memory 1))
+                (import "h" "log" (func $log (param i32 i32 i32)))
+                (data (i32.const 16) "it computes")
+                (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+                  (call $log (i32.const 1) (i32.const 16) (i32.const 11)) {body} (i32.const 0)))
+              (core instance $i (instantiate $m (with "held" (instance $held)) (with "h" (instance $h))))
               (alias core export $i "invoke" (core func $invoke))
               (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
                 (canon lift (core func $invoke) (memory $mem) (realloc $realloc))))"#
@@ -3315,6 +3316,57 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         machine.cancel("held").await.unwrap();
+        stop(host);
+    }
+
+    /// cl-1650: a project's folder is deleted while a package computes in it. The run goes on, a person's cancel still stops it, and as it
+    /// ends the project's records go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deleted_projects_run_goes_on_until_a_cancel_stops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = InProcessMachine::boot_local(local_options(dir.path(), 18)).await.unwrap();
+        let (project, token, _) = project(dir.path());
+        let machine = host.machine().with_private(project.clone(), token);
+        let (sha, wasm, card_digest, card) = stage_pkg("acme/endless", build_pkg("(loop $s (br $s))"));
+        let (wasm_path, card_path) = (dir.path().join("endless.wasm"), dir.path().join("endless.card.json"));
+        std::fs::write(&wasm_path, &wasm).unwrap();
+        std::fs::write(&card_path, &card).unwrap();
+        machine.put_objects(vec![(sha, wasm.len() as u64, wasm_path), (card_digest.clone(), card.len() as u64, card_path)]).await.unwrap();
+        let spec = v1::RunSpec {
+            kind: v1::RunKind::Call,
+            source: Some(v1::Source::Release(v1::Release { package: "acme/endless".into(), release: "0.1.0".into(), card: card_digest, ..Default::default() })),
+            entrypoint: "run".into(),
+            payload: Some(v1::Json::parse("{}").unwrap()),
+            ..Default::default()
+        };
+        machine.submit_batch(v1::RunBatch { runs: vec![v1::RunRequest { id: "endless".into(), spec }], ..Default::default() }).await.unwrap();
+        let engine = host.live().unwrap().runs.service.engine.clone();
+        let number = engine.read_journal(|journal| journal.private_active_ids(&project.project_id)).unwrap().remove(0);
+        let told_to_stop = engine.run_stop(&number);
+        let goes = || engine.owns_key(&engine.run_key(&number)) && !told_to_stop.is_cancelled();
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let said = engine.logs(&number).unwrap().iter().map(|line| String::from_utf8_lossy(&line.product).into_owned()).collect::<String>();
+            if said.contains("it computes") { break; }
+            let run = engine.get(&number).unwrap();
+            assert!(!run.state.terminal() && std::time::Instant::now() < until, "it doesn't compute: {:?}, {:?}, {said}", run.state, run.failure);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        std::fs::remove_dir_all(&project.view_root).unwrap();
+        host.machine().project_gone(&project.project_id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(goes(), "it goes on");
+        assert!(host.machine().with_private(project.clone(), "b".repeat(64)).cancel("endless").await.is_err());
+        assert!(goes(), "another proof stops nothing");
+        let canceled = machine.cancel("endless").await.unwrap();
+        assert_eq!((canceled.id.as_str(), canceled.state.as_str()), ("endless", "running"));
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !engine.get(&number).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            assert!(std::time::Instant::now() < until, "its records are still here");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(engine);
         stop(host);
     }
 

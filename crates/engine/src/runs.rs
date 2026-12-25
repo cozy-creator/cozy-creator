@@ -174,6 +174,27 @@ pub(crate) struct Runs {
 }
 
 impl Runs {
+    /// Project `project_id`'s records went, with those of its unfinished `runs`: so does what this machine holds of it beside them.
+    pub(crate) fn erased(&self, project_id: &str, runs: &[RunKey]) {
+        if let Some(calls) = self.service.calls() {
+            for run in runs {
+                calls.end_fetches(&run.id);
+                calls.ended(&run.id);
+            }
+        }
+        self.drop_caches(project_id);
+    }
+
+    /// Project `project_id`'s idle CPU workers end, and the GPU workers and memos keep nothing of it.
+    pub(crate) fn drop_caches(&self, project_id: &str) {
+        if let Some(pool) = self.service.pool() {
+            if let Err(error) = pool.close_project_namespace(project_id) {
+                tracing::warn!("a project whose folder is gone: its executors: {}", crate::private_io::kind(&error));
+            }
+        }
+        self.purge_private_wasm_memo(project_id);
+    }
+
     /// Purge all `.wasm` memo entries for local private project `project_id` and release their
     /// memo-owned `wasm-memo:*` artifact leases.
     pub(crate) fn purge_private_wasm_memo(&self, project_id: &str) -> usize {

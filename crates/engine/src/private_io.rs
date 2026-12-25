@@ -473,6 +473,22 @@ pub(crate) fn admit(engine: &Arc<Engine>, descriptor: &LocalPrivateStorage, toke
     }
 }
 
+/// `project_id` is new to `engine` for who next asks for something of it (`admit`).
+pub(crate) fn opens_anew(engine: &Engine, project_id: &str) {
+    let scope = VERIFIED.lock().unwrap().get(project_id).cloned();
+    if let Some(scope) = scope {
+        scope.open.lock().unwrap().retain(|by| !std::ptr::eq(by.as_ptr(), engine));
+    }
+}
+
+/// Whether `actor` opened the project here with this very proof and only its folder can't say so any more: its marker can't be read.
+pub(crate) fn unreadable(descriptor: &LocalPrivateStorage, token: &str, actor: &str) -> bool {
+    let opened = VERIFIED.lock().unwrap().get(&descriptor.project_id).cloned();
+    // It may never answer, so the list is free by now.
+    opened.is_some_and(|scope| scope.descriptor == *descriptor && scope.actor == actor && scope.token_hash == digest(token))
+        && fs::read(descriptor.view_root.join(LOCAL_PRIVATE_MARKER)).is_err()
+}
+
 /// The project has no unfinished run here any more (`Journal::rested`).
 pub(crate) fn let_go(project_id: &str) {
     let scope = VERIFIED.lock().unwrap().get(project_id).cloned();

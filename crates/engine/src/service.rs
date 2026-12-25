@@ -154,8 +154,6 @@ impl Service {
             encrypt_objects,
             register_global_ephemeral,
         )?;
-        // A project whose folder went while this machine wasn't running leaves nothing here (cl-1031).
-        engine.forget_gone_projects();
         // A completed request does not prove its retained CUDA context ended. A prior
         // machine's executor cannot be adopted (nothing can reach it), so it is ended now
         // and GPU admission stays fenced until its exit is observed.
@@ -201,6 +199,9 @@ impl Service {
             Err(error) if error.is_unsupported() => (),
             Err(error) => return Err(io::Error::other(error)),
         }
+        // A project whose folder went while this machine wasn't running leaves nothing here (cl-1031). Its records said which processes
+        // to end.
+        engine.forget_gone_projects();
         let service = Arc::new(Self {
             catalog: Catalog::new(generations)?.with_private(engine.memory_root().map(|root| root.join("generations"))),
             engine,
@@ -967,7 +968,11 @@ impl Service {
                             }
                         }
                     }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => to_remove.push(key),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        // Erased with its project: nothing is loaded for it any more.
+                        pool.scheduler().cancel_job(sent.job, "canceled");
+                        to_remove.push(key);
+                    }
                     Err(_) => {}
                 }
             }

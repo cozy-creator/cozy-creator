@@ -751,14 +751,18 @@ impl Calls {
         if record.cancel_actor.is_none() {
             return;
         }
-        let key = self.run_key(&record.id);
-        for fetch in self.fetches.lock().unwrap().remove(&key).into_iter().flatten() {
+        self.end_fetches(&record.id);
+        if record.state.terminal() {
+            self.ended(&record.id);
+        }
+    }
+
+    /// What run `id` still fetches is stopped.
+    pub(crate) fn end_fetches(&self, id: &str) {
+        for fetch in self.fetches.lock().unwrap().remove(&self.run_key(id)).into_iter().flatten() {
             if let Some(fetch) = fetch.upgrade() {
                 fetch.end();
             }
-        }
-        if record.state.terminal() {
-            self.ended(&record.id);
         }
     }
 

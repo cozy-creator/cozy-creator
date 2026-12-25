@@ -146,7 +146,7 @@ impl State {
     pub(crate) fn terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Canceled)
     }
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Queued => "queued",
             Self::Starting => "starting",
@@ -769,9 +769,12 @@ fn encoded(value: &impl Serialize) -> io::Result<String> {
 /// never holds a project's run identities; an unscoped run's is its own.
 pub(crate) fn stored_id(scope: Option<&api::machine::LocalPrivateStorage>, id: &str) -> String {
     match scope {
-        Some(scope) => format!("p:{}", tensorfs::sha256::hex_digest(format!("{}\0{id}", scope.project_id).as_bytes())),
+        Some(scope) => project_stored_id(&scope.project_id, id),
         None => id.to_owned(),
     }
+}
+fn project_stored_id(project_id: &str, id: &str) -> String {
+    format!("p:{}", tensorfs::sha256::hex_digest(format!("{project_id}\0{id}").as_bytes()))
 }
 fn invocation_index(invocation: &Invocation) -> io::Result<String> {
     if invocation.local_private.is_none() { return encoded(invocation); }
@@ -1566,6 +1569,14 @@ impl Journal {
     /// Public scheduler metadata only: locking does not need to deserialize private requests.
     pub(crate) fn private_descriptor(&self, id: &str) -> io::Result<Option<api::machine::LocalPrivateStorage>> {
         private_scope(&self.connection, id)
+    }
+
+    /// `actor`'s run `request_id` of project `project_id` and its state, by the journal's own columns: its record is in the project.
+    pub(crate) fn unread(&self, actor: &str, project_id: &str, request_id: &str) -> io::Result<(String, State)> {
+        let found: Option<(i64, String)> = self.connection.query_row("SELECT id,state FROM executions WHERE actor=?1 AND request_id=?2", params![actor, project_stored_id(project_id, request_id)],
+            |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(db_error)?;
+        let (id, state) = found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "public execution does not exist for this actor"))?;
+        Ok((id.to_string(), serde_json::from_value(state.into()).map_err(db_error)?))
     }
 
     /// Project `project_id`'s runs not settled.

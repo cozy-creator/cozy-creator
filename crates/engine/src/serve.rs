@@ -710,6 +710,14 @@ pub(crate) fn wire_runs(
             }
         }
     }));
+    service.engine.on_erased(Box::new({
+        let runs = Arc::downgrade(&runs);
+        move |project, left| {
+            if let Some(runs) = runs.upgrade() {
+                runs.erased(project, left);
+            }
+        }
+    }));
     crate::calls::Calls::configure(service, machine.clone(), Some(&runs))?;
     if let Some(pool) = service.pool() {
         if let Err(error) = pool.wasm_packages().sweep_stale_leases(&service.engine) {
