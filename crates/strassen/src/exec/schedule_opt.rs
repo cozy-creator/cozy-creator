@@ -2349,6 +2349,22 @@ mod tests {
         assert!(matches!(err2, CheckError::InvalidScheduleOpt { .. }), "got {err2:?}");
     }
 
+    #[test]
+    fn only_a_step_of_one_row_reserves_room_for_merged_outputs() {
+        const D: usize = 256;
+        let room = |rows: usize| {
+            let mut gb = GraphBuilder::new();
+            let x = gb.input("x", TensorDesc::contiguous(vec![rows, D], DType::Bf16));
+            let weight = ggml_q8_0_weight("llm", "ffn_down.weight", D, D);
+            let precision = PrecisionReq::for_weight_encoding(WeightEncoding::GgmlQ8_0);
+            let y = gb.linear("ffn_down", x, D, D, weight, None, precision);
+            gb.mark_output(y);
+            let graph = gb.finish().unwrap();
+            reserved_decode_scratch(&graph, &compile_cuda_plan(&graph).arena).fused_out_bytes
+        };
+        assert_eq!([1, 2, 512].map(room), [1024, 0, 0]);
+    }
+
     /// `GEMINI-NEXT-11` §2 #2: Planner plans decode fusions (Pass F1 sibling Linear, Pass F3/F3b
     /// GGML SwiGLU, Pass F0 Linear->Argmax, Pass F5 BF16 Add+RmsNorm, Pass F_SIGMOID_GATE)
     /// BEFORE `verify_schedule`, and `check.rs::verify_schedule` explicitly rejects tampered
