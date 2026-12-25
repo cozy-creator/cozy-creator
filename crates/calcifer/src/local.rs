@@ -154,10 +154,9 @@ impl Local {
     /// Whether an external `cozy machine serve` process (not this Calcifer's booting, live, or
     /// shutting-down in-process host) currently holds this computer's machine root.
     pub(crate) fn external_running(&self) -> bool {
-        // The lock first: a start of our own sets `booting` before it takes it.
-        held(&self.lock())
-            && !self.booting.load(Ordering::Acquire)
-            && self.hosted.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        let ours = || self.booting.load(Ordering::Acquire) || self.host_generation().is_some();
+        // Asked on both sides of the look: a start or a stop of our own may begin or end at that moment.
+        !ours() && held(&self.lock()) && !ours()
     }
 
     /// Whether this computer's machine is currently running (either hosted live in-process inside
