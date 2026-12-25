@@ -1,8 +1,8 @@
 //! Built-in weightless composable package specification for `_/prompt-enhancer` (`cl-1496`).
 
 use cozy_plugin_spec::{
-    CallSpec, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec, RuntimeKind,
-    StagedMedia, entrypoint_spec,
+    CallSpec, EntrypointSpec, ModelChoice, ModelInputs, ModelSpec, OutputKind, PromptingSpec,
+    RuntimeKind, StagedMedia, entrypoint_spec,
 };
 use serde_json::Value;
 
@@ -13,6 +13,16 @@ pub const ENHANCE_MEDIA_TYPE_JSON: &str = r#"{"list":{"fields":[{"default":1,"na
 
 /// Typed JSON output schema for `_/prompt-enhancer/enhance`.
 pub const ENHANCE_RESULT_JSON: &str = r#"{"fields":[{"name":"prompt","type":"str"},{"name":"rewriter","type":"str"},{"name":"checkpoint","type":"str"},{"name":"rewriter_label","type":"str","wire":"optional"}]}"#;
+
+/// Execution mode for `_/prompt-enhancer/enhance` (`"qwen4"` or `"official"`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
+pub enum EnhancerMode {
+    /// Enhance using Qwen-4 with the target model's `PROMPT_GUIDE.md` (default).
+    #[default]
+    Qwen4,
+    /// Enhance using the target model's declared official upsampler (falls back to Qwen-4).
+    Official,
+}
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
@@ -34,8 +44,8 @@ pub struct EnhanceInput {
     #[cozy(max_length = 1048576, prose)]
     pub guide: Option<String>,
     /// Enhancer mode: `"qwen4"` (default) or `"official"` (uses the target model's declared official upsampler).
-    #[cozy(default = "qwen4", choices("qwen4", "official"))]
-    pub mode: String,
+    #[cozy(choice, default)]
+    pub mode: EnhancerMode,
     /// Target generative model (`"minimax-h3-image/generate"`, `"flux.3-klein/image"`, `"qwen-image-2/image"`, etc.) used to resolve `PROMPT_GUIDE.md` or official rewriter config.
     pub target_model: Option<String>,
     /// Optional target aspect ratio (e.g. `"16:9"`, `"1:1"`).

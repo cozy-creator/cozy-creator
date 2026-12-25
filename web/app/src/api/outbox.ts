@@ -54,7 +54,8 @@ const FIRST_PAUSE_MS = 250
 const LONGEST_PAUSE_MS = 5000
 /** Waiting this long on one is worth a word. */
 const SLOW_MS = 2000
-const HELD = "file_held"
+/** What keeps it from saving that a person can do something about. */
+const HELD = new Set(["file_held", "disk_failed", "project_shut"])
 /** Why a render or a question wasn't sent: a file before it isn't with Calcifer. */
 export const FILE_NOT_SAVED = "file_not_saved"
 
@@ -297,7 +298,7 @@ export class Outbox {
       } catch (error) {
         if (this.cancelled.has(action)) return
         if (lost(error)) {
-          this.tell({ slow: true, held: error instanceof ApiError && error.body.code === HELD ? error.message : undefined })
+          this.tell({ slow: true, held: error instanceof ApiError && HELD.has(error.body.code) ? error.message : undefined })
           if (!trying.signal.aborted) await this.wait(tries)
           continue
         }

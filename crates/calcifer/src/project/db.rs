@@ -176,13 +176,22 @@ fn err(at: &Path, e: impl std::fmt::Display) -> Error {
 
 /// A SQLite error at `at`. Its write lock held past the busy timeout is another program's open transaction: `file_held`, which the page says
 /// and waits out, and a landing is owed.
-fn sql(at: &Path, e: rusqlite::Error) -> Error {
+pub(super) fn sql(at: &Path, e: rusqlite::Error) -> Error {
     match e.sqlite_error_code() {
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => held(at),
         Some(rusqlite::ErrorCode::DatabaseCorrupt) => err(at, format_args!("it's damaged, or its disk can't read it, which Cozy can't put right ({e}). Nothing was changed")),
         Some(rusqlite::ErrorCode::DiskFull) => err(at, e).remedy("Make room on its disk, then try again."),
         _ => err(at, e),
     }
+}
+
+pub(super) const SHUT: &str = "project_shut";
+
+/// The log of a project's saves can't be read, nor put right without a guess (`platform::durable::torn`).
+fn shut(why: &rusqlite::Error) -> Error {
+    Error::new(Kind::Unavailable, SHUT, "This project can't be opened: its last saves can't be read.")
+        .cause(why.to_string())
+        .remedy("This computer's disk refused a save, or the power went in the middle of one. Cozy deleted nothing. Copy the project's folder to another disk now and keep that copy, and delete nothing in either of them.")
 }
 
 /// `at` held by another program: its write lock past the busy timeout.
@@ -210,7 +219,10 @@ pub(crate) fn connect(path: &Path, read_only: bool) -> Result<Connection, Error>
     if read_only && path.with_extension("db-journal").exists() {
         connect(path, false)?.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(())).map_err(|error| sql(path, error))?;
     }
-    platform::durable::sealed::open(path, flags, WAIT).map_err(|error| sql(path, error))
+    platform::durable::sealed::open(path, flags, WAIT).map_err(|error| match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::SystemIoFailure) => shut(&error),
+        _ => sql(path, error),
+    })
 }
 
 /// A connection that only reads a project.db already opened (and so migrated) here: a run journal's (`Folder::journal_read`), with
@@ -1589,7 +1601,7 @@ pub(super) fn apply_synced_merge(
         false
     };
     let parted = doc.settle_names(&sides)?;
-    let settled = parted.is_some();
+    let settled = doc.part_words(&sides)? || parted.is_some();
     let after = doc.names();
     let held: BTreeSet<String> = after.values().map(|name| name_key(name)).collect();
     // A box whose name another has now: what mentions it is worth a look.

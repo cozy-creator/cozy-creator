@@ -817,7 +817,7 @@ pub struct ModelDownload {
     /// The source's convention, a reviewed TensorFS format (`h3.lora`); usually detected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_format: Option<String>,
-    /// What its components are, by name (`*`: every one with weights), in place of what they're detected as: `cozy.qwen3.lm/1`,
+    /// What its components are, by name (`*`: the only one with weights), in place of what they're detected as: `cozy.qwen3.lm/1`,
     /// or anyone's `alice/my_dit/1`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub archs: std::collections::BTreeMap<String, String>,
@@ -844,7 +844,7 @@ pub struct ModelUpload {
     pub lane: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_format: Option<String>,
-    /// What its components are, by name (`*`: every one with weights), in place of what they're detected as: `cozy.qwen3.lm/1`,
+    /// What its components are, by name (`*`: the only one with weights), in place of what they're detected as: `cozy.qwen3.lm/1`,
     /// or anyone's `alice/my_dit/1`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub archs: std::collections::BTreeMap<String, String>,

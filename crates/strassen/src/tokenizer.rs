@@ -22,6 +22,7 @@ use std::sync::Arc;
 use serde::de::DeserializeSeed;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tensorfs::format::GgufWords;
 
 use crate::tokenizer_regex::{
     TokenizerRegex, is_unicode_letter, is_unicode_number, is_unicode_punct,
@@ -45,50 +46,16 @@ pub const QWEN35_PRE_REGEX: &str =
 pub const LLAMA3_PRE_REGEX: &str =
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-/// Canonical DeepSeek-LLM / DeepSeek-R1 / DeepSeek-V3 `Split` pre-tokenizer regex.
-pub const DEEPSEEK_LLM_PRE_REGEX: &str =
-    r"[\r\n]|\s?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s+(?!\S)|\s+";
-
-/// Canonical DeepSeek-Coder `Split` pre-tokenizer regex.
-pub const DEEPSEEK_CODER_PRE_REGEX: &str =
-    r"[\r\n]|\s?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s+(?!\S)|\s+";
-
 /// Canonical Mistral3 Tekken `Split` pre-tokenizer regex (`cr-418`).
 pub const MISTRAL3_TEKKEN_PRE_REGEX: &str =
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-
-/// Map a GGUF `tokenizer.ggml.pre` identifier (`"qwen2"`, `"qwen35"`, `"llama-bpe"`,
-/// `"deepseek-llm"`, `"tekken"`, `"gpt-2"`, etc.) to its canonical `cr-418` `Split` regex.
-///
-/// Returns `None` for SentencePiece/Metaspace families (e.g. `"gemma"`, `"gemma4"`) which use
-/// `▁` Metaspace splitting + `<0xNN>` byte fallback rather than byte-level regex splitting.
-pub fn gguf_pre_tokenizer_regex(pre: &str) -> Option<&'static str> {
-    match pre.to_ascii_lowercase().as_str() {
-        "qwen2" | "qwen3" => Some(QWEN2_PRE_REGEX),
-        "qwen35" | "qwen3.5" | "qwen4" | "qwen4exp" => Some(QWEN35_PRE_REGEX),
-        "llama-bpe" | "llama3" | "llama-v3" | "llama3-bpe" | "falcon3" | "smollm" => {
-            Some(LLAMA3_PRE_REGEX)
-        }
-        "deepseek-llm" | "deepseek-v3" | "deepseek-r1" => Some(DEEPSEEK_LLM_PRE_REGEX),
-        "deepseek-coder" => Some(DEEPSEEK_CODER_PRE_REGEX),
-        "tekken" | "mistral" | "mistral3" => Some(MISTRAL3_TEKKEN_PRE_REGEX),
-        "gemma" | "gemma2" | "gemma3" | "gemma4" => None,
-        "gpt-2" | "gpt2" | "default" | "" => Some(GPT2_BYTE_LEVEL_REGEX),
-        other if other.contains("qwen4") || other.contains("qwen35") => Some(QWEN35_PRE_REGEX),
-        other if other.contains("qwen") => Some(QWEN2_PRE_REGEX),
-        other if other.contains("llama") => Some(LLAMA3_PRE_REGEX),
-        other if other.contains("deepseek") => Some(DEEPSEEK_LLM_PRE_REGEX),
-        other if other.contains("gemma") => None,
-        _ => Some(GPT2_BYTE_LEVEL_REGEX),
-    }
-}
 
 /// Embedded GGUF v2/v3 tokenizer metadata (`tokenizer.ggml.*` and `tokenizer.chat_template`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GgufTokenizerMetadata {
     /// `tokenizer.ggml.model` (e.g. `"gpt2"`, `"gemma4"`, `"llama"`).
     pub model: String,
-    /// `tokenizer.ggml.pre` (e.g. `"qwen2"`, `"qwen35"`, `"llama-bpe"`, `"deepseek-llm"`, `"gemma"`).
+    /// `tokenizer.ggml.pre`: how a text is cut ([`GgufWords`]).
     pub pre: Option<String>,
     /// `tokenizer.ggml.tokens` (indexed by token ID `0..vocab_size`).
     pub tokens: Vec<String>,
@@ -350,6 +317,8 @@ pub struct Tokenizer {
     special: SpecialTokens,
     continuing_subword_prefix: String,
     end_of_word_suffix: Option<String>,
+    /// A word that is a token is taken whole, before any merge (`ignore_merges`): not every token comes out of the merges.
+    whole_words: bool,
     max_input_chars_per_word: usize,
     byte_fallback: bool,
     default_max_length: Option<usize>,
@@ -719,6 +688,8 @@ impl Tokenizer {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
+        let whole_words = model.get("ignore_merges").and_then(Value::as_bool).unwrap_or(false);
+
         let max_input_chars_per_word = model
             .get("max_input_chars_per_word")
             .and_then(Value::as_u64)
@@ -792,6 +763,7 @@ impl Tokenizer {
             special,
             continuing_subword_prefix,
             end_of_word_suffix,
+            whole_words,
             max_input_chars_per_word,
             byte_fallback,
             default_max_length,
@@ -944,7 +916,6 @@ impl Tokenizer {
         let unk = resolve_id_pair(meta.unk_token_id, &["<unk>", "[UNK]"]);
         let add_bos_default = meta.add_bos_token.unwrap_or_else(|| {
             model_lc == "llama"
-                || pre_lc.starts_with("mistral")
                 || pre_lc.starts_with("gemma")
         });
         let add_eos_default = meta.add_eos_token.unwrap_or(false);
@@ -979,6 +950,7 @@ impl Tokenizer {
 
         let byte_fallback = has_byte_type || vocabulary.id("<0x00>").is_some();
 
+        let mut whole_words = false;
         let (kind, normalizer, pre_tokenizer, decoder_mode, unigram) = if is_gemma_or_spm {
             let prepend_space = meta.add_space_prefix.unwrap_or(model_lc == "llama");
             let norm = if prepend_space {
@@ -1051,13 +1023,25 @@ impl Tokenizer {
                 (TokenizerKind::ByteLevelBpe, norm, pre_tok, decoder, None)
             }
         } else {
-            let pat = gguf_pre_tokenizer_regex(pre_str).unwrap_or(GPT2_BYTE_LEVEL_REGEX);
-            let re = TokenizerRegex::compile(pat)?;
-            let norm = if pre_lc.starts_with("qwen") {
-                Some(NormalizerStep::Nfc)
-            } else {
-                None
+            let Some(words) = GgufWords::named(pre_str) else {
+                return Err(Error::Unsupported(format!(
+                    "this GGUF's tokenizer is of a kind this version of Cozy doesn't know ({pre_str:?}), so the model would read \
+                     a text wrongly. Take the model from the repository the GGUF was made from, which has its tokenizer.json"
+                )));
             };
+            // As the models' own tokenizer.json has it: the rule, whether a text is put into Unicode's composed form first
+            // (llama.cpp never does), and whether a word that is a token is taken whole.
+            let (pat, composed, whole) = match words {
+                GgufWords::Gpt2 => (GPT2_BYTE_LEVEL_REGEX, false, false),
+                GgufWords::Llama3 => (LLAMA3_PRE_REGEX, false, true),
+                GgufWords::Qwen2 => (QWEN2_PRE_REGEX, true, false),
+                GgufWords::Qwen35 => (QWEN35_PRE_REGEX, true, false),
+                GgufWords::Qwen4 => (QWEN35_PRE_REGEX, false, true),
+                GgufWords::Tekken => (MISTRAL3_TEKKEN_PRE_REGEX, false, true),
+            };
+            whole_words = whole;
+            let re = TokenizerRegex::compile(pat)?;
+            let norm = composed.then_some(NormalizerStep::Nfc);
             let pre_tok = PreTokenizerStep::Sequence(vec![
                 PreTokenizerStep::Split {
                     pattern: SplitPattern::Regex(re),
@@ -1095,6 +1079,7 @@ impl Tokenizer {
             special,
             continuing_subword_prefix: String::new(),
             end_of_word_suffix: None,
+            whole_words,
             max_input_chars_per_word: DEFAULT_MAX_INPUT_CHARS_PER_WORD,
             byte_fallback,
             default_max_length: None,
@@ -1140,6 +1125,7 @@ impl Tokenizer {
             special,
             continuing_subword_prefix: String::new(),
             end_of_word_suffix: None,
+            whole_words: false,
             max_input_chars_per_word: DEFAULT_MAX_INPUT_CHARS_PER_WORD,
             byte_fallback: false,
             default_max_length: None,
@@ -1388,6 +1374,10 @@ impl Tokenizer {
             self.end_of_word_suffix.is_some(),
         );
         for piece in pieces {
+            if self.whole_words && let Some(id) = self.vocabulary.id(&piece) {
+                out.push(id);
+                continue;
+            }
             let mut symbols: Vec<String> = piece.chars().map(|c| c.to_string()).collect();
             if let Some(ref suffix) = self.end_of_word_suffix
                 && let Some(last) = symbols.last_mut()
@@ -4361,6 +4351,38 @@ mod tests {
         })
         .unwrap();
         assert_eq!(tok_all_normal.encode(chat), expected_chat);
+    }
+
+    /// "Canada" in Chinese is a token of Qwen4's that no merges make, as 201 of its tokens are (cr-593).
+    #[test]
+    fn a_gguf_is_cut_as_its_kind_of_tokenizer_says() {
+        let bytes = build_gpt2_byte_tables().0;
+        let spelled = |text: &str| text.bytes().map(|b| bytes[b as usize]).collect::<String>();
+        let mut tokens: Vec<String> = bytes.iter().map(char::to_string).collect();
+        tokens.push(spelled("加拿大"));
+        let canada = 256;
+        let gguf = |pre: Option<&str>| Tokenizer::from_gguf_metadata(&GgufTokenizerMetadata {
+            model: "gpt2".into(), pre: pre.map(str::to_owned), tokens: tokens.clone(), ..GgufTokenizerMetadata::default()
+        });
+        for whole in ["qwen4", "llama-bpe", "tekken"] {
+            assert_eq!(gguf(Some(whole)).unwrap().encode("加拿大"), [canada], "{whole}");
+        }
+        for merged in [Some("qwen2"), Some("qwen35"), Some("gpt-2"), Some("default"), None] {
+            assert_eq!(gguf(merged).unwrap().encode("加拿大").len(), 9, "{merged:?}");
+        }
+        // An accent that stands apart: Qwen4's tokenizer leaves it there, Qwen2's composes it.
+        assert_eq!(["qwen4", "qwen2"].map(|kind| gguf(Some(kind)).unwrap().encode("e\u{301}").len()), [3, 2]);
+        let refused = gguf(Some("glm4")).unwrap_err().to_string();
+        assert!(refused.contains("doesn't know (\"glm4\")"), "{refused}");
+
+        let vocab: serde_json::Map<String, Value> = tokens.iter().zip(0..).map(|(t, id)| (t.clone(), Value::from(id))).collect();
+        for (ignore_merges, tokens) in [(true, 1), (false, 9)] {
+            let own = Tokenizer::from_json_value(&serde_json::json!({
+                "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+                "model": {"type": "BPE", "vocab": vocab, "merges": [], "ignore_merges": ignore_merges}
+            })).unwrap();
+            assert_eq!(own.encode("加拿大").len(), tokens);
+        }
     }
 
     #[test]

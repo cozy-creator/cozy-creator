@@ -454,15 +454,12 @@ impl DenseAttention {
         Self(policy)
     }
 
-    /// Record dense attention over BSHD inputs with matching query and KV head counts.
-    /// A precomputed reference prefix can precede the latent KV in the same operation.
-    pub fn apply<'g>(
+    fn resolve_params<'g>(
         &self,
         ops: &Ops<'g>,
         layer: usize,
         q: Value<'g>,
-        kv: &[(Value<'g>, Value<'g>)],
-    ) -> AuthorResult<Value<'g>> {
+    ) -> AuthorResult<(Attn<'g>, bool)> {
         use crate::adapter::AttentionBackend;
         let shape = ops.shape(q)?;
         let &[_, seq, heads, dim] = shape.as_slice() else {
@@ -490,12 +487,49 @@ impl DenseAttention {
                 protect_layers: false,
                 protect_steps: false,
             };
+        }
+        Ok((params, int8))
+    }
+
+    /// Record dense attention over BSHD inputs with matching query and KV head counts.
+    /// A precomputed reference prefix can precede the latent KV in the same operation.
+    pub fn apply<'g>(
+        &self,
+        ops: &Ops<'g>,
+        layer: usize,
+        q: Value<'g>,
+        kv: &[(Value<'g>, Value<'g>)],
+    ) -> AuthorResult<Value<'g>> {
+        let (params, int8) = self.resolve_params(ops, layer, q)?;
+        if int8 {
             ops.with_precision(
                 PrecisionReq::exact_dense().with_operand_quant(crate::exec::OperandQuantMask::INT8),
             )
             .attention(q, kv, &params)
         } else {
             ops.attention(q, kv, &params)
+        }
+    }
+
+    /// Record dense attention over live `(q, k_live, v_live)` optionally prepended with a cached
+    /// `(k_prefix, v_prefix)` pair from [`crate::author::KvCache`], enforcing the request's
+    /// [`crate::adapter::AttentionPolicy`].
+    pub fn apply_with_kv_prefix<'g>(
+        &self,
+        ops: &Ops<'g>,
+        layer: usize,
+        q: Value<'g>,
+        kv_prefix: Option<(Value<'g>, Value<'g>)>,
+        kv_live: (Value<'g>, Value<'g>),
+    ) -> AuthorResult<Value<'g>> {
+        let (params, int8) = self.resolve_params(ops, layer, q)?;
+        if int8 {
+            ops.with_precision(
+                PrecisionReq::exact_dense().with_operand_quant(crate::exec::OperandQuantMask::INT8),
+            )
+            .sdpa_with_kv_prefix(q, kv_prefix, kv_live, &params)
+        } else {
+            ops.sdpa_with_kv_prefix(q, kv_prefix, kv_live, &params)
         }
     }
 }

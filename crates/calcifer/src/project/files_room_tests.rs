@@ -132,7 +132,7 @@ fn a_render_its_files_are_too_large_for_waits_unsent() {
             assert_eq!((sent, held.is_some_and(|held| held.memory_small())), (fits, !fits));
             let count = project.walker.lock().unwrap().quotables.values().next().unwrap().files_bytes;
             assert_eq!(count / MIB, 100 + 2 * (400 + 256));
-            assert!(fits || api.projects.store(&api, &project.id).await.unwrap().runs(&Default::default()).unwrap().0.is_empty());
+            assert!(fits || api.projects.store(&api, &project.id).await.unwrap().runs(&RunFilter { limit: 9, ..Default::default() }).unwrap().0.is_empty());
             api.down().await.unwrap();
         }
     });
@@ -179,9 +179,10 @@ fn a_render_behind_those_that_are_planned_has_its_turn_once_more() {
             store.place(run.id.as_str(), "rental").unwrap();
             store.mark_sent(run.id.as_str(), "rental").unwrap();
             store.accept(run.id.as_str(), "rental", &running).unwrap();
-            api.calcifer.ended_here(&run.id, Ok(json!({"text": format!("The rewriter's words, {}.", run.number)})));
+            api.calcifer.ended_here(&run.id, Ok(json!({"prompt": format!("The rewriter's words, {}.", run.number)})));
             until("a rewritten one is held or sent", done).await;
         }
+        assert_eq!(rewrites().len(), 2, "each is rewritten once, whatever turns it has");
         api.down().await.unwrap();
     });
 }

@@ -2504,6 +2504,67 @@ pub(crate) mod tests {
         });
     }
 
+    /// An answer comes though its run's end was among the events its reader fell behind, and nothing else has the project open: for a question
+    /// Cozy asks itself and at the Responses endpoint, also if the project was moved meanwhile. If the run was deleted, it ends too.
+    #[test]
+    fn an_answer_comes_though_its_runs_end_was_missed() {
+        use axum::{body::Bytes, extract::{Path, State}, response::IntoResponse as _};
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
+            up_with(&api, rented(dir.path(), "rental", ::api::calcifer::MachineState::Ready), crate::compute_machine::tests::FakeMachine::serving);
+            api.machines.watch(&api.calcifer.maintenance_store().machine("rental").unwrap().unwrap());
+            let keep = reqwest::Client::new().put(format!("{base}/v1/projects/{id}/machines")).header("idempotency-key", "kept").json(&serde_json::json!({"machines": ["rental"]}));
+            assert!(keep.send().await.unwrap().status().is_success());
+            let mut film = dir.path().join("film");
+            for (asks_itself, meanwhile) in [(true, ""), (true, "deleted"), (true, "moved"), (false, ""), (false, "deleted"), (false, "moved")] {
+                let (asking, project, on) = (api.clone(), id.clone(), vec![super::On::Machine("rental".into())]);
+                let mut answer = Box::pin(async move {
+                    if asks_itself {
+                        let backend = crate::vlm::VlmBackend::CalciferRun { api: asking, project_id: Some(project), on, hub: String::new(), agreed: None, target: "qwen4/ask".into(), checkpoint: crate::vlm::default_qwen4_checkpoint().into(), loras: vec![] };
+                        let question = crate::vlm::ChatRequest {
+                            system: String::new(), user: "a cat".into(), plain: true, images: vec![], max_edge: None, max_tokens: 64, temperature: 0.0, top_p: None, top_k: None, presence_penalty: None,
+                            thinking: false, stop: vec![], priority: ::api::machine::RequestPriority::Interactive, allow_rent: false, cancel: None,
+                        };
+                        return format!("{:?}", crate::vlm::complete_chat_with_execution(&backend, question).await);
+                    }
+                    let body = Bytes::from(serde_json::json!({"model": "qwen3/write", "input": "a cat"}).to_string());
+                    let reply = crate::responses::create(State(asking), Path(project), Ok(body)).await.into_response();
+                    String::from_utf8(axum::body::to_bytes(reply.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap()
+                });
+                let run = tokio::select! {
+                    said = &mut answer => panic!("answered before its run ended: {said}"),
+                    run = run_that(&api, &id, "is asked", |row| row.state == crate::store::State::Accepted) => run,
+                };
+                // Not asked for its next event from here on.
+                if meanwhile == "moved" {
+                    let next = film.with_file_name(format!("moved_{asks_itself}"));
+                    std::fs::rename(&film, &next).unwrap();
+                    assert_eq!(api.projects.store(&api, next.to_str().unwrap()).await.unwrap().project_id(), id);
+                    film = next;
+                }
+                api.calcifer.ended_here(&run.id, Ok(serde_json::json!({"text": REWRITTEN})));
+                while crate::lock(&api.calcifer.run_owners).contains_key(run.id.as_str()) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let deleted = meanwhile == "deleted";
+                if deleted {
+                    let records = rusqlite::Connection::open(film.join("project.db")).unwrap();
+                    assert_eq!(records.execute("DELETE FROM runs WHERE id = ?1", [run.id.as_str()]).unwrap(), 1);
+                }
+                let other = ::api::ids::RunId::mint([0; 12]);
+                for _ in 0..5000 {
+                    let _ = api.calcifer.events.send((other.clone(), ::api::calcifer::Event::Waiting { reason: String::new(), gpus: None }));
+                }
+                api.projects.close_lingering(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                let said = tokio::time::timeout(std::time::Duration::from_secs(20), answer).await.expect("it waits for an end that came");
+                assert!(said.contains(if deleted { "run_not_found" } else { REWRITTEN }), "{meanwhile}: {said}");
+                assert!(deleted || !asks_itself || said.contains("rental"), "where it ran, {meanwhile}: {said}");
+            }
+            api.down().await.unwrap();
+        });
+    }
+
     /// The rewriter is given the run's picture also when what was uploaded is gone by then: the run has its own.
     #[test]
     fn a_rewrite_reads_the_picture_its_run_was_given() {

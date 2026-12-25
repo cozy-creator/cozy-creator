@@ -751,6 +751,7 @@ export interface Flux3KleinUpscaleRequest {
 export interface MinimaxH3EditRequest {
   plate: ModelMediaInput;
   edit?: "character_swap" | "head_swap" | "motion_transfer" | "style_transfer" | "vfx_edit";
+  audio?: "original" | "generate" | "mute";
   prompt?: ModelPromptInput;
   duration_s?: number | null;
   turbo?: boolean;
@@ -782,6 +783,7 @@ export interface MinimaxH3GenerateRequest {
   first_frame?: ModelMediaInput | null;
   last_frame?: ModelMediaInput | null;
   turbo?: boolean;
+  audio?: "generate" | "original" | "mute";
   quality?: "draft" | "standard" | "full";
   steps?: number | null;
   carried_frames?: 22 | 39 | 56;

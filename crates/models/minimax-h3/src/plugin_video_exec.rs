@@ -30,7 +30,8 @@ use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_media::fit::{FrameFit, cover_within_aspect, fit_resampled_rgb8_frames};
 use strassen_media::mux::{
-    Mp4Probe, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, ffmpeg_available,
+    Mp4Probe, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary,
+    ffmpeg_available, mux_video_with_source_audio,
 };
 use strassen_media::splice::{SpliceAt, splice_video};
 use strassen_media::video::{
@@ -75,7 +76,7 @@ use crate::plugin::{
     TAP_AUDIO_LATENT_FINAL, TAP_AUDIO_WAV, TAP_LATENT_FINAL, TAP_TEXT_HIDDEN, TAP_VIDEO_FRAMES,
 };
 use crate::plugin_video_req::{
-    H3_DEFAULT_REF_IMAGE_SHORT_EDGE, H3GuideWindow, H3ReferenceInput, MediaSource,
+    H3_DEFAULT_REF_IMAGE_SHORT_EDGE, H3AudioMode, H3GuideWindow, H3ReferenceInput, MediaSource,
     MinimaxH3PreparedRequest, MinimaxH3Request, MinimaxH3UpscaleRequest, OrbitRequest,
     build_orbit_h3_request, h3_regular_sparse_schedule, h3_turbo_sparse_schedule,
     h3_upscale_sparse_schedule, prepare_orbit_plan,
@@ -2053,6 +2054,7 @@ pub struct MinimaxH3ExecOutput {
     pub plate_mode: Option<PlateMode>,
     pub plate_adapter: Option<Value>,
     pub turbo: bool,
+    pub audio_mode: H3AudioMode,
     pub steps: usize,
     pub seed: u64,
     pub adapter_names: Vec<String>,
@@ -2211,7 +2213,7 @@ fn prepare_or_resume_h3_inputs<'r>(
             decode_video_source(
                 src,
                 VideoFor::Guide(eff_req.width, eff_req.height),
-                true,
+                eff_req.audio_mode.generates_audio(),
                 0.0,
                 frame_cap as usize,
             )
@@ -2494,7 +2496,7 @@ async fn prepare_and_encode_h3_conditions(
                 decode_video_source(
                     src,
                     VideoFor::Guide(eff_req.width, eff_req.height),
-                    true,
+                    eff_req.audio_mode.generates_audio(),
                     0.0,
                     frame_cap as usize,
                 )
@@ -2505,7 +2507,7 @@ async fn prepare_and_encode_h3_conditions(
         H3GuideWindow::resolve(
             eff_req.num_frames,
             Some(g.num_frames),
-            g.audio_stereo.is_some(),
+            eff_req.audio_mode.generates_audio() && g.audio_stereo.is_some(),
         )
     });
     let effective_num_frames = if let Some(ref rexec) = retake_exec {
@@ -2532,9 +2534,13 @@ async fn prepare_and_encode_h3_conditions(
 
         let (carried_context, carried_video) = if let Some(ref cont) = eff_req.continuation {
             let bytes = read_media_raw_bytes(&cont.source)?;
-            let ctx_v3 = AVContext::decode_safetensors(&bytes)
+            let mut ctx_v3 = AVContext::decode_safetensors(&bytes)
                 .map_err(|e| Error::Config(format!("invalid AVContext v3: {e}")))?;
-            (Some(ctx_v3), None)
+            if !eff_req.audio_mode.generates_audio() {
+                ctx_v3.audio = None;
+                ctx_v3.audio_offset = Rational::new(0, 1).expect("0/1 rational");
+            }
+            ((ctx_v3.video.is_some() || ctx_v3.audio.is_some()).then_some(ctx_v3), None)
         } else if let Some(ref rexec) = retake_exec {
             let p_end = rexec.plan.start as usize - rexec.source_from;
             let p_start = p_end.saturating_sub(rexec.prefix_frames as usize);
@@ -2573,7 +2579,7 @@ async fn prepare_and_encode_h3_conditions(
             let decoded = decode_video_source(
                 take_video,
                 VideoFor::Take(eff_req.width, eff_req.height),
-                true,
+                eff_req.audio_mode.generates_audio(),
                 (pick.start_s - before as f64 / f64::from(H3_FPS)).max(0.0),
                 before,
             )?;
@@ -2614,7 +2620,11 @@ async fn prepare_and_encode_h3_conditions(
                 None,
                 Some(PreparedContextVideo {
                     visual,
-                    audio_pcm: extract_h3_audio_window_at_frame(&decoded.audio_stereo, end, true),
+                    audio_pcm: if eff_req.audio_mode.generates_audio() {
+                        extract_h3_audio_window_at_frame(&decoded.audio_stereo, end, true)
+                    } else {
+                        None
+                    },
                     provenance: "pickup_video",
                 }),
             )
@@ -2926,7 +2936,7 @@ fn assemble_h3_denoise_plan<'r>(
         cfg.patch_size[2] as u32,
     ];
 
-    let mut plan = Ref2VaPackedPlan::build(
+    let mut plan = Ref2VaPackedPlan::build_with_audio(
         &prompt.token_tags,
         &conds.ref_entries,
         eff_req.width,
@@ -2935,8 +2945,9 @@ fn assemble_h3_denoise_plan<'r>(
         patch_u32,
         cfg.video_patch_dim() as usize,
         a_channels,
+        eff_req.audio_mode.generates_audio(),
     )
-    .map_err(|e| invalid_op("Ref2VaPackedPlan::build", e))?;
+    .map_err(|e| invalid_op("Ref2VaPackedPlan::build_with_audio", e))?;
 
     let vis_views: Vec<VisualConditionLatent<'_>> = conds
         .owned_vis_conds
@@ -3130,28 +3141,33 @@ async fn decode_and_mux_h3_video_audio(
     }
 
     req.stage("decoding");
-    if !meta.has_audio_vae {
-        return Err(AuthorError::MissingWeight {
-            slot: H3_AUDIO_VAE_SLOT.into(),
-            key: "audio_vae".into(),
-        });
-    }
-    let (audio_left, audio_right) = decode_audio_stereo_on_request(
-        req,
-        &meta.audio_cfg,
-        &denoise_out.target_audio_f32,
-        denoise_out.target_audio_rows,
-        denoise_out.target_audio_cols,
-    )
-    .await?;
+    let generated_audio = if eff_req.audio_mode.generates_audio() && denoise_out.target_audio_rows > 0 {
+        if !meta.has_audio_vae {
+            return Err(AuthorError::MissingWeight {
+                slot: H3_AUDIO_VAE_SLOT.into(),
+                key: "audio_vae".into(),
+            });
+        }
+        let (audio_left, audio_right) = decode_audio_stereo_on_request(
+            req,
+            &meta.audio_cfg,
+            &denoise_out.target_audio_f32,
+            denoise_out.target_audio_rows,
+            denoise_out.target_audio_cols,
+        )
+        .await?;
 
-    if req.tap_enabled() {
-        let n = audio_left.len().min(audio_right.len()).min(4096);
-        let mut wav_probe = Vec::with_capacity(n * 2);
-        wav_probe.extend_from_slice(&audio_left[..n]);
-        wav_probe.extend_from_slice(&audio_right[..n]);
-        req.tap_host_f32(TAP_AUDIO_WAV, None, vec![2, n], &wav_probe);
-    }
+        if req.tap_enabled() {
+            let n = audio_left.len().min(audio_right.len()).min(4096);
+            let mut wav_probe = Vec::with_capacity(n * 2);
+            wav_probe.extend_from_slice(&audio_left[..n]);
+            wav_probe.extend_from_slice(&audio_right[..n]);
+            req.tap_host_f32(TAP_AUDIO_WAV, None, vec![2, n], &wav_probe);
+        }
+        Some((audio_left, audio_right))
+    } else {
+        None
+    };
 
     let raw_mp4_path = work_dir.join("minimax-h3-out.mp4");
     let mut mp4_cfg = Mp4StreamWriterConfig::new(&raw_mp4_path, eff_req.width, eff_req.height)
@@ -3161,11 +3177,14 @@ async fn decode_and_mux_h3_video_audio(
     if post_meta.splice.is_some() {
         mp4_cfg = mp4_cfg.for_splicing();
     }
+    if generated_audio.is_none() {
+        mp4_cfg = mp4_cfg.with_audio(None);
+    }
 
     let delivered_video_frames = deliver_end_frame.saturating_sub(deliver_start_frame) as u32;
-    let audio_slice: (&[f32], &[f32]) =
+    let audio_slice: Option<(&[f32], &[f32])> = generated_audio.as_ref().map(|(audio_left, audio_right)| {
         if deliver_start_frame == 0 && deliver_end_frame == effective_num_frames as usize {
-            (&audio_left, &audio_right)
+            (audio_left.as_slice(), audio_right.as_slice())
         } else {
             let max_len = audio_left.len().min(audio_right.len());
             let a_start = (((deliver_start_frame as f64) / f64::from(H3_FPS))
@@ -3177,7 +3196,8 @@ async fn decode_and_mux_h3_video_audio(
             let lo = a_start.min(max_len);
             let hi = a_end.min(max_len).max(lo);
             (&audio_left[lo..hi], &audio_right[lo..hi])
-        };
+        }
+    });
 
     let latent_shape = [1, v_channels, f_lat, h_lat, w_lat];
     let mut decode_state: (usize, Option<(usize, usize, Vec<f32>)>) = (0, None);
@@ -3188,7 +3208,7 @@ async fn decode_and_mux_h3_video_audio(
         &video_ncthw_f32,
         latent_shape,
         &mp4_cfg,
-        Some(audio_slice),
+        audio_slice,
         delivered_video_frames as usize,
         &mut decode_state,
         |state| {
@@ -3228,19 +3248,43 @@ async fn decode_and_mux_h3_video_audio(
         req.tap_host_f32(TAP_VIDEO_FRAMES, None, vec![1, th, tw, 3], &frame_f32);
     }
 
+    let prepared_mp4_path = if eff_req.audio_mode.preserves_original_audio()
+        && let Some(src_audio_path) = eff_req.original_audio_source()
+    {
+        let with_audio_path = work_dir.join("minimax-h3-original-audio.mp4");
+        let dur_s = f64::from(delivered_video_frames) / f64::from(H3_FPS);
+        let attached = mux_video_with_source_audio(
+            &raw_mp4_path,
+            src_audio_path,
+            &with_audio_path,
+            0.0,
+            dur_s,
+            post_meta.splice.is_some(),
+            &mp4_cfg.metadata,
+        )
+        .map_err(|e| invalid_op("mux_video_with_source_audio", e))?;
+        if attached {
+            with_audio_path
+        } else {
+            raw_mp4_path
+        }
+    } else {
+        raw_mp4_path
+    };
+
     let (mp4_path, video, seams) = match post_meta.splice {
         Some(at) => {
             let source = eff_req
                 .spliced_into()
                 .ok_or_else(|| invalid_op("splice_video", "the video to put the new part into is gone"))?;
             let path = work_dir.join("minimax-h3-spliced.mp4");
-            let spliced = splice_video(source, &raw_mp4_path, &path, at)
+            let spliced = splice_video(source, &prepared_mp4_path, &path, at)
                 .map_err(|e| invalid_op("splice_video", e))?;
             (path, spliced.video, spliced.seams)
         }
         None => {
-            let probe = Mp4Reader::probe(&raw_mp4_path).map_err(|e| invalid_op("probe", e))?;
-            (raw_mp4_path, probe, Vec::new())
+            let probe = Mp4Reader::probe(&prepared_mp4_path).map_err(|e| invalid_op("probe", e))?;
+            (prepared_mp4_path, probe, Vec::new())
         }
     };
     let mp4_bytes = fs::read(&mp4_path).map_err(|e| invalid_op("read_mp4", e))?;
@@ -3290,7 +3334,8 @@ fn export_h3_av_context_sidecar(
     } else {
         Carry::NONE
     };
-    let successor = Carry::new(eff_req.successor_carry_frames, eff_req.successor_carry_audio)
+    let carry_audio = eff_req.successor_carry_audio && !denoise_out.target_audio_f32.is_empty();
+    let successor = Carry::new(eff_req.successor_carry_frames, carry_audio)
         .map_err(|e| invalid_op("Carry::new", e))?;
     let delivered_frames = effective_num_frames.saturating_sub(carried_in.frames);
     let Ok(cont_plan) =
@@ -3570,12 +3615,14 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                         vec![denoise_out.target_video_f32.len()],
                         &denoise_out.target_video_f32,
                     );
-                    req.tap_host_f32(
-                        TAP_AUDIO_LATENT_FINAL,
-                        None,
-                        vec![denoise_out.target_audio_rows, denoise_out.target_audio_cols],
-                        &denoise_out.target_audio_f32,
-                    );
+                    if denoise_out.target_audio_rows > 0 {
+                        req.tap_host_f32(
+                            TAP_AUDIO_LATENT_FINAL,
+                            None,
+                            vec![denoise_out.target_audio_rows, denoise_out.target_audio_cols],
+                            &denoise_out.target_audio_f32,
+                        );
+                    }
                 }
 
                 // Stage 6: Decode 32 kHz stereo audio + canonical tiled video, mux MP4, splice retakes.
@@ -3621,6 +3668,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     plate_mode: local.h3_req.plate,
                     plate_adapter: adapters.plate_adapter_receipt.clone(),
                     turbo: local.h3_req.turbo,
+                    audio_mode: local.h3_req.audio_mode,
                     steps: schedule.num_evaluations(),
                     seed: local.h3_req.seed,
                     adapter_names: adapters.applied_names.clone(),
@@ -3671,7 +3719,9 @@ pub fn emit_minimax_h3_video_on_request(
         video_meta.extend(ov);
     } else {
         video_meta.insert("duration_s".into(), json!(out.duration_s));
-        video_meta.insert("audio_sample_rate".into(), json!(out.audio_sample_rate));
+        if out.has_audio {
+            video_meta.insert("audio_sample_rate".into(), json!(out.audio_sample_rate));
+        }
     }
 
     let sidecars: Vec<_> = out
@@ -3703,6 +3753,7 @@ pub fn emit_minimax_h3_video_on_request(
             ("num_frames".into(), json!(out.num_frames)),
             ("fps".into(), fps),
             ("turbo".into(), json!(out.turbo)),
+            ("audio".into(), json!(out.audio_mode.as_str())),
             ("steps".into(), json!(out.steps)),
         ]);
         if !out.seams.is_empty() { output_meta.insert("seams".into(), json!(out.seams)); }

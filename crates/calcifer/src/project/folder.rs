@@ -1310,6 +1310,8 @@ struct Shared {
     /// run outside `writing` and `held` so readers never stall on `fdatasync` and concurrent
     /// writers share a flush.
     durable: platform::durable::Durable,
+    /// Whether whoever has the project open was told that the disk refuses it (`Folder::refusal`).
+    refused: std::sync::atomic::AtomicBool,
     /// Durable flushes in flight outside `writing` (while still holding the vault read lease):
     /// `close_connections` waits for this to hit 0 before checkpointing or unmounting.
     flushing: AtomicUsize,
@@ -1436,6 +1438,15 @@ impl Drop for FlushGuard<'_> {
         self.0.flushing.fetch_sub(1, Ordering::AcqRel);
         self.0.ended.ring();
     }
+}
+
+pub(super) const DISK_FAILED: &str = "disk_failed";
+
+/// What a person reads of a project whose log the disk refused (`platform::durable`).
+fn disk_failed(why: &std::io::Error) -> Error {
+    Error::new(Kind::Unavailable, DISK_FAILED, "This computer's disk refused a save.")
+        .cause(why.to_string())
+        .remedy("What this project saved last is lost if the computer goes off. Make room on the disk. If it goes on, restart Cozy, or copy the project's folder to another disk and open it there.")
 }
 
 /// A refusal of the writer's turn, as the run journal says it.
@@ -1619,6 +1630,7 @@ fn shared(dir: &Path) -> Arc<Shared> {
         logged: Arc::default(),
         checkpointing: std::sync::atomic::AtomicBool::default(),
         durable,
+        refused: std::sync::atomic::AtomicBool::default(),
         flushing: AtomicUsize::new(0),
         ended,
         book: Mutex::default(),
@@ -1766,7 +1778,7 @@ impl Folder {
                 }
             };
             let occupied: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-                .map_err(|e| Error::new(api::error::Kind::Unavailable, "vault_database", format!("Cozy couldn't save the project before closing it: {e}.")))?;
+                .map_err(|e| self.refusal().unwrap_or_else(|| Error::new(api::error::Kind::Unavailable, "vault_database", format!("Cozy couldn't save the project before closing it: {e}."))))?;
             if occupied != 0 { return Err(busy()); }
         }
         let writing = writer.take();
@@ -1871,12 +1883,10 @@ impl Folder {
     pub(crate) fn set_identity(&self, id: &str, name: &str, code: &str) -> Result<(), Error> {
         crate::store::blocking(|| {
             let mut turn = self.writer_turn()?;
-            db::set_identity(self.writer(&mut turn)?, &self.db(), id, name, Some(code))?;
+            db::set_identity(self.writer(&mut turn)?, &self.db(), id, name, Some(code)).map_err(|error| self.said_of_disk(error))?;
             *self.shared.held.lock() = None;
             let commit = self.shared.durable.committed();
-            self.flush_turn(turn, commit)
-                .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't save {}: {e}.", self.db().display())))?;
-            Ok(())
+            self.flush_turn(turn, commit).map_err(|why| disk_failed(&why))
         })
     }
 
@@ -2024,7 +2034,11 @@ impl Folder {
         let mut reading = self.shared.reading.lock();
         let conn = match &mut *reading {
             Some(conn) => conn,
-            none => none.insert(db::open(&self.db())?),
+            none => {
+                let conn = db::open(&self.db())?;
+                platform::durable::sealed::watched_by(&conn, &self.shared.durable).map_err(|error| db::sql(&self.db(), error))?;
+                none.insert(conn)
+            }
         };
         if held.as_ref().is_none_or(|held| db::data_version(conn) != held.seen) {
             let (seen, mut stored) = db::read(conn, &self.db())?;
@@ -2163,7 +2177,7 @@ impl Folder {
         // never see our committed data_version with the cache still on the old view.
         let mut publication = None;
         let seq = db::commit(conn, &self.db(), &act.base, &mut after, &extra, joined, || current = self.version() == seen,
-            || publication = Some(self.shared.held.lock()))?;
+            || publication = Some(self.shared.held.lock())).map_err(|error| self.said_of_disk(error))?;
         let commit = seq.map(|_| self.shared.durable.committed()).filter(|_| synced);
         let (seq, shown) = {
             // A no-op rollback does not call before_commit; local-only file facts
@@ -2186,12 +2200,14 @@ impl Folder {
         // Update the in-memory history cache while `writing` is still held so concurrent acts
         // never reorder `book.entries`, then release `writing` before group-commit `fdatasync`.
         super::history::committed(self, entry);
-        if let Some(commit) = commit {
-            self.flush_turn(turn, commit)
-                .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't save {}: {e}.", self.db().display())))?;
-        } else {
-            drop(turn);
-        }
+        let saved = match commit {
+            Some(commit) => self.flush_turn(turn, commit),
+            None => {
+                drop(turn);
+                Ok(())
+            }
+        };
+        // It's committed and everyone sees it, on the disk or not.
         let now = seq.unwrap_or(act.base.seq);
         for told in act.after.into_inner() {
             told(now);
@@ -2203,7 +2219,7 @@ impl Folder {
         if wait_ms + held_ms >= SLOW_MS {
             info!(phase = "project_write", seq = seq.unwrap_or_default(), wait_ms, held_ms);
         }
-        Ok(answer)
+        saved.map(|()| answer).map_err(|why| disk_failed(&why))
     }
 
     part!(reading_written, writing_written, written, Written);
@@ -2284,10 +2300,43 @@ impl Folder {
 
     /// Flushes `commit` durably outside `self.shared.writing` while keeping `turn`'s vault read
     /// lease and an active `flushing` count until `fdatasync` completes.
-    fn flush_turn(&self, mut turn: WriterTurn<'_>, commit: u64) -> crate::store::Result<()> {
+    fn flush_turn(&self, mut turn: WriterTurn<'_>, commit: u64) -> std::io::Result<()> {
         let _flushing = FlushGuard::begin(&self.shared);
         turn.release_writer();
-        crate::store::flushed(&self.shared.durable, commit)
+        let flushed = crate::store::blocking(|| self.shared.durable.wait(commit));
+        self.tell_refusal();
+        flushed
+    }
+
+    /// Returns once all that was committed here is on the disk: an answer given again says that what it answers is saved. So may one that an
+    /// earlier Calcifer gave, whose log the disk refuses since the project was opened.
+    pub(super) fn settled(&self) -> Result<(), Error> {
+        crate::store::blocking(|| {
+            drop(self.held()?);
+            let Some(commit) = self.shared.durable.owes() else { return self.refusal().map_or(Ok(()), Err) };
+            let mut turn = self.writer_turn()?;
+            self.writer(&mut turn)?;
+            self.flush_turn(turn, commit).map_err(|why| disk_failed(&why))
+        })
+    }
+
+    /// What a person reads while the disk refuses what this project saves.
+    pub(super) fn refusal(&self) -> Option<Error> {
+        self.shared.durable.refused().map(|why| disk_failed(&why))
+    }
+
+    /// Tells whoever has the project open once `refusal` begins or ends.
+    fn tell_refusal(&self) {
+        let refused = self.shared.durable.refused().is_some();
+        if self.shared.refused.swap(refused, Ordering::AcqRel) != refused {
+            crate::events::project_settled(&self.dir);
+        }
+    }
+
+    /// `error` of a write: SQLite only says that it failed, not that the disk refused what came before it.
+    fn said_of_disk(&self, error: Error) -> Error {
+        self.tell_refusal();
+        self.refusal().filter(|_| error.code == "project_db").unwrap_or(error)
     }
 
     #[cfg(test)]
@@ -2320,10 +2369,9 @@ impl Folder {
                 held.seen = self.version();
             }
             drop(held);
-            let value = done?;
+            let value = done.map_err(|error| self.said_of_disk(error))?;
             let commit = self.shared.durable.committed();
-            self.flush_turn(turn, commit)
-                .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't save {}: {e}.", self.db().display())))?;
+            self.flush_turn(turn, commit).map_err(|why| disk_failed(&why))?;
             Ok(value)
         })
     }
@@ -2507,7 +2555,7 @@ impl Folder {
             let value = write(&tx)?;
             tx.commit()?;
             let commit = self.shared.durable.committed();
-            self.flush_turn(turn, commit)?;
+            self.flush_turn(turn, commit).map_err(crate::store::StoreError::Flush)?;
             Ok(value)
         })
     }
@@ -2542,7 +2590,7 @@ impl Folder {
             self.checkpoint_beside();
             if durable {
                 let commit = self.shared.durable.committed();
-                self.flush_turn(turn, commit)?;
+                self.flush_turn(turn, commit).map_err(crate::store::StoreError::Flush)?;
             }
             Ok(value)
         })
@@ -3931,6 +3979,36 @@ mod audit_tests {
         db::create(&db_path, &db::Stored::default(), &[], &[]).unwrap();
         db::set_identity(&mut db::open(&db_path).unwrap(), &db_path, "audit-test-id", "Audit Test", None).unwrap();
         Folder::at(dir)
+    }
+
+    /// An earlier Calcifer left an answer in the log, and the disk still refuses to have that written anew: the answer isn't given again, and
+    /// the project says why. Opened once the disk takes it, it is.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_that_an_earlier_calcifer_left_waits_for_the_disk() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if rustix::process::geteuid().is_root() {
+            return eprintln!("skipped: root writes to every folder");
+        }
+        let (dir, left) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let folder = init_project(dir.path());
+        folder.keep_answer("key", "asked", 200, "application/json", b"{}").unwrap();
+        for name in ["project.db", "project.db-wal", "project.db-shm"] {
+            std::fs::copy(dir.path().join(name), left.path().join(name)).unwrap();
+        }
+        // No new file in it, as on a full disk.
+        let mode = |mode| std::fs::set_permissions(left.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        let folder = Folder::at(left.path());
+        assert!(folder.keyed("key").unwrap().is_some());
+        assert_eq!(folder.settled().unwrap_err().code, DISK_FAILED);
+        assert_eq!(folder.refusal().unwrap().code, DISK_FAILED);
+        mode(0o755);
+        assert_eq!(folder.settled().unwrap_err().code, DISK_FAILED);
+        folder.close_connections(false, Instant::now()).unwrap();
+        folder.settled().unwrap();
+        assert!(folder.refusal().is_none() && folder.keyed("key").unwrap().is_some());
+        folder.keep_answer("other", "asked", 200, "application/json", b"{}").unwrap();
     }
 
     /// Another connection's write beside the document (its log folded in, a key kept) leaves the decoded one held; one of the document

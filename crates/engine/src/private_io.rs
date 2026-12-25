@@ -473,6 +473,14 @@ pub(crate) fn admit(engine: &Arc<Engine>, descriptor: &LocalPrivateStorage, toke
     }
 }
 
+/// `project_id` is new to `engine` for who next asks for something of it (`admit`).
+pub(crate) fn opens_anew(engine: &Engine, project_id: &str) {
+    let scope = VERIFIED.lock().unwrap().get(project_id).cloned();
+    if let Some(scope) = scope {
+        scope.open.lock().unwrap().retain(|by| !std::ptr::eq(by.as_ptr(), engine));
+    }
+}
+
 /// The project has no unfinished run here any more (`Journal::rested`).
 pub(crate) fn let_go(project_id: &str) {
     let scope = VERIFIED.lock().unwrap().get(project_id).cloned();

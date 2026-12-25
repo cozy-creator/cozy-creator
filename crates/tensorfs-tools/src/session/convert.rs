@@ -29,7 +29,7 @@ pub struct Convert<'a> {
     pub converter: Option<&'a str>,
     /// The source's Diffusers weights variant (`fp16`), when a folder has several.
     pub source_variant: Option<&'a str>,
-    /// Components' architectures by name (`*`: every one with weights), in place of what they are detected as.
+    /// Components' architectures by name (`*`: the only one with weights), in place of what they are detected as.
     pub archs: std::collections::BTreeMap<String, String>,
     pub progress: Option<&'a ConvertProgress<'a>>,
 }
