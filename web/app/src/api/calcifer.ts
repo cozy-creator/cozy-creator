@@ -2734,7 +2734,11 @@ export type ProjectViewport = { x: number, y: number, zoom: number, };
 /**
  * What reading a project said: of the asset or entity `name`, or of the project as a whole.
  */
-export type ProjectWarning = { name?: string | null, message: string, };
+export type ProjectWarning = { name?: string | null, message: string,
+/**
+ * What dismisses it (`DELETE /v1/projects/{id}/warnings/{warning}`), of one that stays until its person has seen it.
+ */
+id?: string | null, };
 
 /**
  * `GET /v1/projects`: the projects this computer's Calcifer has opened, last used first.

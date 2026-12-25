@@ -705,6 +705,11 @@ export class Client {
     return this.write("PUT", `${project(id)}/appearance`, { appearance })
   }
 
+  /** A warning its person has seen, by its `id`. No file goes with it. */
+  dismissWarning(id: string, warning: string): Promise<unknown> {
+    return this.write("DELETE", `${project(id)}/warnings/${encodeURIComponent(warning)}`, {})
+  }
+
   /** The project called `name`: its folder renamed where it is (cl-1097). */
   renameProject(id: string, name: string): Promise<ProjectMoved> {
     return this.write("PUT", `${project(id)}/name`, { name })
