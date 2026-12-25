@@ -395,6 +395,7 @@ impl Calcifer {
                             let dest = out_dir.join(file_name(run.number, name, index, &item.media_type));
                             remove(&suffixed(&dest, ".part"));
                             remove(&suffixed(&dest, HELD));
+                            remove(&suffixed(&dest, LINKED));
                             remove(&suffixed(&dest, ".manifest.part"));
                         }
                         match self.with_run_store(id.as_str(), |store| store.export_failed(id.as_str(), name, index, rev, &reason)) {
