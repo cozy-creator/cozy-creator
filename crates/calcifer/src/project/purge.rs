@@ -286,6 +286,7 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
                     held.versions.clear();
                     held.discarded.clear();
                     held.held = None;
+                    held.held_media.clear();
                     held.deleted_ms.get_or_insert(now);
                 }
             }
@@ -336,6 +337,7 @@ fn kept(doc: &Doc, lock: &Lock, gone: &[String], stray: &BTreeSet<RowKey>, now: 
     let live = |key: &str| doc.find(key).is_some();
     let mut kept: BTreeSet<String> = lock.named(live).into_iter().map(str::to_owned).collect();
     kept.extend(doc.assets.iter().filter_map(|asset| asset.pin.clone()));
+    super::media_refs::retain(doc, lock, &mut kept);
     for (key, held) in &lock.assets {
         let undoable = key.contains(TOMBSTONE) && !gone.contains(key) && !held.lapsed(now);
         if live(key) || undoable {

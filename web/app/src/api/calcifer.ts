@@ -3490,6 +3490,10 @@ pickup?: Pickup | null,
  */
 question?: string | null,
 /**
+ * Prepare one Character Look in the project walker using this stable Look id.
+ */
+character_look?: string | null,
+/**
  * What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
  */
 returned?: Array<Returned>,

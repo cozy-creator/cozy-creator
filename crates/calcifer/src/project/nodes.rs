@@ -259,6 +259,8 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
     }
     if let Some(id) = &view.tool {
         node.insert(id.clone(), Value::Object(block(&view.fields, tool)));
+    } else if view.kind == "image" && let Some(value) = view.fields.get("character") {
+        node.insert("character".to_owned(), value.clone());
     }
     if let Some(rewriter) = &view.rewriter {
         node.insert(REWRITER.to_owned(), json!(rewriter));

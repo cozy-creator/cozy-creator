@@ -170,9 +170,15 @@ Keep public package identity, the chosen callable, stored weights and binary ide
 
 For a composed adapter view, resolve the exact canonical tensor first. Use a base-layer alias only where the composition declares that convention. Read shape, encoding, payload and planning data from the same physical key. Record incomplete or ambiguous target coverage. Two explicitly different adapter identities cannot supply opposite factors of a single update. External format names and configuration are useful for import and faithful export. Keep model semantics such as RoPE, normalization and tokenizer choices even when the original framework is absent.
 
-A native package runs its child functions in its own process, so Engine binds their slots on the parent. It binds only those whose `needs` rule holds for the request: H3 `generate` gets one of its two trunks, never both. A model choice may name a slot, its path, the child's path, or that path behind the child's package, and Engine resolves each to one bound slot. It refuses two different choices for one slot, an unknown slot name, and a model or LoRA for a child's slot the request doesn't run, unless a bound slot takes the same one. It does not refuse or report a choice for one of the function's own slots that the request doesn't need: `_/fibo-2/image` with `turbo` on runs without a LoRA chosen for `full` (cr-485). A caller's LoRAs are appended to the package's own adapters on the mounted trunk.
+When a weightless native entrypoint delegates work to public functions in other packages, Engine schedules each call separately. Only the calling entrypoint's compiled declarations authorize external calls. An installed manifest cannot add targets or substitute an installation for that built-in. Children open their own weights and inherit only model choices addressed to their own package and function. Typed media IDs can name original inputs and granted results. A digest alone grants no access.
+
+When a native wrapper runs segment functions inside the parent process, Engine binds those functions' slots on the parent. It binds only those whose `needs` rule holds for the request: H3 `generate` gets one of its two trunks, never both. A model choice may name a slot, its path, the child's path, or that path behind the child's package, and Engine resolves each to one bound slot. It refuses two different choices for one slot, an unknown slot name, and a model or LoRA for a child's slot the request doesn't run, unless a bound slot takes the same one. It does not refuse or report a choice for one of the function's own slots that the request doesn't need: `_/fibo-2/image` with `turbo` on runs without a LoRA chosen for `full` (cr-485). A caller's LoRAs are appended to the package's own adapters on the mounted trunk.
 
 The output lane identifies a representation. A named recipe identifies the caller's conversion choice within that lane. A release can provide conversion data via the existing manifest, and a model remains usable without it. Preserve exact pins, defaults, declared conversion outputs, supported kinds and runtime refusals. Test changes against the actual published interface and resolved canonical names.
+
+### Character preparation
+
+The Character workflow accepts original stills of one subject. It crops the head without upscaling, generates front and back views from the wide original and the crop, and draws neutral and smiling portraits independently from the best corresponding crops. The two inferred portraits occupy fixed panels. The description refers to the generated appearance. The only published assets are the two sheets. A new Look changes the body sheet while reusing the selected face sheet.
 
 ### Reusable results
 
@@ -208,6 +214,8 @@ The [Klein package](../crates/cozy-model-catalog/src/packages/flux_3_klein.rs) i
 
 [`RunCtx`](../crates/strassen-model/src/ctx.rs) carries what the host supplies to a run: weights (`WeightSlots`), text encoding (`TextEncoderService`), progress (`RunProgressSink`), VRAM relief (`VramReliever`) and the multi-GPU group (`UlyssesContext`).
 
+A weightless entrypoint can stage an image with `hints.stage_image` during resolved preparation. A successful child hands back image handles and Engine grants. The parent can pass a handle's `staged_ref()` to a sibling by digest, open verified PNG or lossless WebP bytes, or return a typed record with named top-level image fields and ordinary metadata. A path in result JSON never authorizes a read. Inline bytes and mapped slabs remain shared, while spilled files are read on demand.
+
 ### 2.3 `strassen::toolkit` & CUDA graph replay
 
 [`crates/strassen/src/toolkit/`](../crates/strassen/src/toolkit/) holds shared diffusion math and noise:
@@ -221,8 +229,8 @@ The execution engine captures and replays CUDA graphs itself ([`exec/graphlets.r
 
 A model's `forward()` is recorded into an `OpGraph`, and everything after that works from the recording:
 
-1. **Plan** ([`exec/planner.rs`](../crates/strassen/src/exec/planner.rs)): a liveness allocator places every activation and workspace in one arena, and the planner emits a `PlanLadder` of residency tiers, fastest first: `FullResident`, `PartialResidentPin`, `FullDoubleBuffered`, `SingleSlot`, `ActivationStriped`. It refuses upfront only when the smallest workable plan does not fit the cap.
-2. **Check** ([`exec/check.rs`](../crates/strassen/src/exec/check.rs)): `verify_schedule` checks weight bindings, kernel choices, arena overlap and the events between the compute and copy streams before anything runs.
+1. **Plan** ([`exec/planner.rs`](../crates/strassen/src/exec/planner.rs)): a liveness allocator places every activation and workspace in one arena (a value of up to 64 KiB stays until the last reader of its slices, so that they are read where they lie), and the planner emits a `PlanLadder` of residency tiers, fastest first: `FullResident`, `PartialResidentPin`, `FullDoubleBuffered`, `SingleSlot`, `ActivationStriped`. It refuses upfront only when the smallest workable plan does not fit the cap.
+2. **Check** ([`exec/check.rs`](../crates/strassen/src/exec/check.rs)): `verify_schedule` checks weight bindings, kernel choices, arena overlap and the events between the compute and copy streams before anything runs. Operations merged into one step read some values later than the recording does: [`schedule_opt/late_reads.rs`](../crates/strassen/src/exec/schedule_opt/late_reads.rs) names them, the arena keeps them until then, and the check refuses a merged step that writes over what it has yet to read. The one-row sources of segmented modulation, whose last reader depends on the arena's own aliases, are kept in `planner.rs`.
 3. **Run** ([`exec/executor.rs`](../crates/strassen/src/exec/executor.rs)): `OomStepDownRunner` starts at the fastest tier and moves to the next one only on out-of-memory. Nothing is allocated between `Ready` and `TerminalJoin`.
 
 [CUDA schedule analysis](../crates/strassen/src/exec/schedule_opt.rs) runs once per concrete, untiled schedule before verification (cr-488). All compute segments and decode fusion passes read the same producer, consumer, last-use and original slice information. That keeps readers across copy boundaries visible. Alias and fusion decisions belong to each segment. The analysis is dropped after planning each residency tier. A graph's tiers are chosen first, then planned side by side. A plan is verified the first time it runs and keeps that receipt; a clone of it starts unverified (cl-1481).
@@ -236,7 +244,7 @@ A model's `forward()` is recorded into an `OpGraph`, and everything after that w
 | `_/birefnet` | `birefnet` | Foreground matting |
 | `_/flux.3-klein` | `flux-3-klein` | Rectified-flow image, turbo and full, with LoRAs |
 | `_/qwen-image-2` | `qwen-image-2` | Qwen-VL conditioned image generation and multi-reference edit |
-| `_/minimax-h3`, companion `_/orbit` | `minimax-h3` | Joint video and stereo audio, upscale, 360° orbit |
+| `_/minimax-h3`, companion `_/orbit` | `minimax-h3` | Joint video and stereo audio, upscale, 360° orbit around one source picture |
 | `_/minimax-h3-image` | `minimax-h3` | Still images from H3 |
 | `_/p-h3-image` | `minimax-h3` | P-H3 image generation and adapter stack |
 | `_/upscale-models` | `upscale-dat2` | Tiled 4× image upscaling that keeps RGBA |
@@ -244,7 +252,7 @@ A model's `forward()` is recorded into an `OpGraph`, and everything after that w
 | `_/seedvr2` | `seedvr2` | One-step 7B NaDiT + 3D Causal VAE video & RGBA image restoration (`bytedance-seed/seedvr2-7b`) |
 | `_/qwen3`, `_/qwen3.5`, `_/qwen4` | `qwen-lm` | LLM and VLM chat, prompt rewriting |
 
-*(Note: On `rc/0.30.0`, **13 built-in packages** are migrated to pure `#[entrypoint]` + `TypedEntrypointPackage` and active in `PluginRegistry::default_builtin()`: `_/birefnet`, `_/flux.3-klein`, `_/qwen-image-2`, `_/minimax-h3` (+ companion `_/orbit`), `_/minimax-h3-image` (explicit companion BF16 VAE precedence in `cr-477` `#5517`), `_/p-h3-image`, `_/upscale-models` (`cr-479` `#5524`), `_/relayvsr` (`#5689`), `_/seedvr2`, and `qwen-lm`'s 3 independent packages `_/qwen3`, `_/qwen3.5`, `_/qwen4` (`cr-470` `#5520`). PEFT LoRA loading is consolidated onto one strict `parse_checkpoint_peft_lora` loader enforcing `adapter_slot` pairing, duplicate refusal, and scalar `.alpha` (`cr-476` `#5522`). Remaining unmigrated legacy plugins stay excluded from workspace `Cargo.toml` until ported onto `#[entrypoint]`.)*
+*(Note: On `rc/0.30.0`, **14 built-in packages** are migrated to pure `#[entrypoint]` + `TypedEntrypointPackage` and active in `PluginRegistry::default_builtin()`: `_/character`, `_/birefnet`, `_/flux.3-klein`, `_/qwen-image-2`, `_/minimax-h3` (+ companion `_/orbit`), `_/minimax-h3-image` (explicit companion BF16 VAE precedence in `cr-477` `#5517`), `_/p-h3-image`, `_/upscale-models` (`cr-479` `#5524`), `_/relayvsr` (`#5689`), `_/seedvr2`, and `qwen-lm`'s 3 independent packages `_/qwen3`, `_/qwen3.5`, `_/qwen4` (`cr-470` `#5520`). PEFT LoRA loading is consolidated onto one strict `parse_checkpoint_peft_lora` loader enforcing `adapter_slot` pairing, duplicate refusal, and scalar `.alpha` (`cr-476` `#5522`). Remaining unmigrated legacy plugins stay excluded from workspace `Cargo.toml` until ported onto `#[entrypoint]`.)*
 
 **Parked:** the crates `anima`, `fibo-2` (and its companion `_/rmbg-3`), `flux-2`, `hidream-o1`, `hunyuan-image-3`, `hy-nomas`, `ideogram-4-6`, `kandinsky-6`, `krea-2`, `ltx-2.5`, `moss-image` and `sdxl` are outside the workspace. They were written for the engine that has been removed, so they don't build until they are ported to `Net` and `#[entrypoint]`.
 
@@ -566,7 +574,11 @@ let y = kv.recurrent(o, layer, "average", desc, |last| {
 })?;
 ```
 
+On a card the kernels read and write these buffers where they are. The recorded graph names them (`OpGraph::in_place`), and its plan has no room for them: bound any other way, a step is refused (`cr-529`).
+
 A buffer that a fork or a saved prompt also holds is copied before the next write. When part of a draft is rejected, a `recurrent` value is put back and the kept tokens are read again: right for any step, but slower than a kernel that leaves a copy after each token, as those of `history` and `delta_net` do.
+
+**A prompt is read in pieces (`cr-523`)** of `PROMPT_PIECE` tokens, for every language model, in the loop of `generate`; a model's crate has no part in it. All that a step computes has a row for each of its tokens, and a sparse attention's mask one for each pair, so a prompt read at once would take a card's memory by its length. A piece ends at a multiple of its size, so prompts of any length share their shapes, and never inside a picture; a video is one span, so it is still read in one step. The state gets its room up to the next place where it is saved, or to the prompt's end, before the first piece on the way there. A cancelled or failed prompt leaves the session as it was. cuDNN wants a plan for each number of tokens read so far: the next piece's is built while this one runs, since the loop knows how many tokens that will read. Text encoders don't go through this loop.
 
 - [Shared LLM entrypoints](../crates/strassen-model/src/llm_entrypoint.rs) handle conversations, interleaved media, video sampling, draft policy, streaming and completion metadata. Changes to chat preparation and streaming belong here.
 - [Qwen LM](../crates/models/qwen-lm/src/) owns Qwen3, Qwen3-VL, Qwen3.5 and Qwen4 architectures, checkpoint key mappings, reasoning defaults and three typed package registrations. Architecture tests and benchmarks live in that crate’s `tests/` and `examples/` directories. The former `strassen-llm` crate was removed. Its name remains in the response backend field for wire compatibility.
@@ -608,7 +620,7 @@ Batch-1 LLM decode is strictly HBM memory-bandwidth bound. `qwen-lm` eliminates 
 | **Prefill GEMM (batch > 1)** | `mmq` | `sk_ggml_cuda` | Unmodified MIT `ggml-cuda` tiled quantized matrix-matrix multiply (`1,794 tok/s`) |
 | **Positional Encoding** | In-place `rope` | `sk_ggml_cuda` | Eliminates intermediate Q/K copy before KV write |
 | **KV Cache Write & Attention** | `kv_scatter` + `fattn-vec` | `sk_exact` + `sk_ggml_cuda` | Zero-spill scatter into fixed-VA VMM `PersistentPool` + vectorized FlashAttention |
-| **Qwen4 Hybrid Recurrence** | `strassen_ggml_gdn` + `strassen_gdn_decay_gate` | `sk_ggml_cuda` + `sk_exact` | Gated DeltaNet linear recurrence + exact FP32 decay gate; a one-token step of a GGUF layer stays in F32 from its projection to `ssm_out` |
+| **Qwen4 Hybrid Recurrence** | `strassen_ggml_gdn` + `strassen_gdn_decay_gate` | `sk_ggml_cuda` + `sk_exact` | Gated DeltaNet linear recurrence + exact FP32 decay gate; a GGUF layer in a step of one to eight tokens stays in F32 from its projection to `ssm_out`, also when it leaves copies to go back to |
 | **Hyper-Connections** | `strassen_ggml_hc_pre_gated` + `strassen_ggml_hc_post_add` (`gated_stream_sum`, `gated_stream_add`) | `sk_ggml_cuda` | Parallel streams to one and back, each one kernel that rounds once (cr-515) |
 | **Qwen4 Sparse Attention** | `lightning-indexer` + `top-k` + `qsa_build_mask_from_topk` | `sk_ggml_cuda` + `sk_exact` | Scores every pool of 4 tokens, picks the 512 best of each row and opens them in the mask. The pick is ggml's radix selection, not a sort: it takes rows of any length, its scratch is planned, and of equal scores the first pools win, as on the reference |
 | **Qwen4 MoE & PLE** | `topk-moe` + `moe_weighted_sum` + `strassen_ple_gather_conv_f32` | `sk_ggml_cuda` + `sk_exact` | Top-K expert routing, zero-spill weighted combine, per-layer embedding conv |
@@ -665,6 +677,8 @@ Every journey executes the **real installed `cozy` binary**, live Calcifer/Engin
 | **`UI-5`** | Playwright CPU | Machines Drawer telemetry stability, Library pages, Vault lock/unlock texture cleanup, NoteList. |
 | **`UI-6`** | Playwright `@gpu` | A chat box on a real model: streamed, stopped, asked again, a question edited, a new conversation, a reload (`cl-1462`), functions called and what they returned (`cl-1480`). Not yet run by `journeys.yaml`. |
 | **`UI-7`** | Playwright `@gpu` | A chat box that works on its project (`cl-1486`): turned on in Settings, it changes a box, asks before it renders, looks at the take, and is undone, refused, stopped, let go on and reloaded halfway, with two conversations waiting for a yes at once. Not yet run by `journeys.yaml`. |
+
+**Character takes (`cl-1479`).** Submit one image box and `character_look` to the ordinary project render route. Calcifer snapshots exact raw photo digests for the default Look, or generated body and face sheets for an alternative Look, calls the corresponding Character package entrypoint, then saves a version and attaches the result to the Look in one project transaction. The first successful take selects itself. Later takes leave the selection alone. Closing Canvas does not cancel the request. Keep raw references and take files through the project undo window.
 
 **Chat (Owner decision 2026-12-23, `cl-1462`):** people chat in a box on the web canvas, and programs through the project's address for apps (`/v1/projects/<id>/openai`, no key, `cl-1485`) or `cozy run`; the CLI has no chat command. A box whose tool reads `messages` is a chat, and each of its versions is one turn: the question, the answer, and the version it goes on from (`Version.turn`), so asking again or editing a question makes a branch and nothing is stored twice. The box's prompt field is only its composer: a render carries its own `question`, put into the snapshot it's planned on. Every turn sends the whole conversation, spelled as it was first asked, so the model goes on from its saved K/V. A stopped answer is kept as far as it got, marked `cut_short`. An answer that calls functions keeps its calls, and what was thought before them, in `Version.turn`; the turn after it holds what each returned (`Runs.returned`), which the person writes in the box.
 
@@ -848,3 +862,7 @@ For contributors consulting older tracker issues or commit messages, the followi
 | `docs/VERSIONING.md` | Section 9.2 of this document |
 | `docs/canvas-migration.md`, `docs/external-agent-trial.md` | PixiJS canvas live in `web/app`; agent journeys live in `crates/cozy-journeys` (`J2`) & `web/journeys` (`UI-1`–`UI-5`) |
 | `e2e/`, `release-gate/`, `web/app/tests/`, 10 legacy `.github/workflows/*` | `crates/cozy-journeys` (`J1`–`J7b`, `M01`–`M17`), `web/journeys` (`UI-1`–`UI-5`), `crates/cozy-eval`, `ci.yaml` (incl. D5 unit tests), `journeys.yaml`, `docs/benchmarks/`, `scripts/ci/errexit-lint.sh` |
+
+### Character references
+
+A Character mention resolves one approved Look. The take ID, face and body sheet digests and effective description form its input signature. The raw photos, other Looks and previews do not travel with it. Repeated mentions in one prompt reuse the pair. The project binds the sheets in order, promotes any edit plate and preserves the group. The H3 catalog supplies the subject definitions and checks the same picture, video, audio and total limits as the model. A rewrite that no longer identifies the two sheets together falls back to the authored text.

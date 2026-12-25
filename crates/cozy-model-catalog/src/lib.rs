@@ -96,10 +96,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_all_13_unique_builtin_models() {
-        assert_eq!(CATALOG.len(), 13);
-        assert_eq!(ALL_SPECS.len(), 13);
-        assert_eq!(strassen_specs().count(), 10);
+    fn catalog_contains_all_14_unique_builtin_models() {
+        assert_eq!(CATALOG.len(), 14);
+        assert_eq!(ALL_SPECS.len(), 14);
+        assert_eq!(strassen_specs().count(), 11);
         assert_eq!(llm_specs().count(), 3);
 
         let mut ids = HashSet::new();

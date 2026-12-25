@@ -2180,6 +2180,7 @@ impl CalciferRewriteHttpClient {
                 join: false,
                 pickup: None,
                 question: None,
+                character_look: None,
                 seeds: Vec::new(),
                 takes: Vec::new(),
                 agreed: None,

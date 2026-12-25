@@ -40,7 +40,7 @@ use crate::exec::kernels::{
     ExecTarget, KernelChoice, PlanError, resolve_workspaces, select_kernels_for_graph,
 };
 use crate::exec::schedule_opt::{
-    ScheduleAnalysis, ScheduleOptPlan, SegmentOptEntry, full_resident_decode_scratch, plan_analyzed_range,
+    ScheduleAnalysis, ScheduleOptPlan, SegmentOptEntry, full_resident_decode_scratch, late_reads, plan_analyzed_range,
     required_quant_act_scratch_bytes,
 };
 use crate::exec::ulysses::{UlyssesGraphPlan, plan_graph_ulysses};
@@ -99,6 +99,14 @@ pub struct ArenaSlice {
 }
 
 impl ArenaSlice {
+    /// Where the slices of a graph's `in_place` inputs start: past any arena, each with bytes of its own.
+    const OUTSIDE: u64 = 1 << 60;
+
+    /// Whether this isn't in the arena, but where the owner of an `in_place` input holds it.
+    pub const fn is_outside(&self) -> bool {
+        self.offset >= Self::OUTSIDE
+    }
+
     /// Checked exclusive end offset (`offset + len`).
     pub fn end(&self) -> Result<u64, PlanError> {
         self.offset
@@ -153,6 +161,29 @@ struct AllocItem {
     last_use: usize,
 }
 
+/// The largest value kept for its views: a copy of so little costs its launch, not its bytes.
+const KEPT_FOR_VIEWS_BYTES: u64 = 64 << 10;
+
+/// How many bytes into its input the output of `node` already lies: a `Slice` in one piece, or an
+/// `Expand` that repeats nothing. (`Expand` to two axes is how modulation reaches its segments.)
+pub(crate) fn view_offset(graph: &OpGraph, node: &OpNode) -> Option<u64> {
+    let input = graph.value_desc(*node.inputs.first()?)?;
+    let output = graph.value_desc(*node.outputs.first()?)?;
+    match &node.op {
+        OpKind::Expand { target_shape } => (target_shape.len() != 2
+            && input.dtype == output.dtype
+            && input.numel().ok()? == output.numel().ok()?)
+        .then_some(0),
+        OpKind::Slice { axis, start, .. } => {
+            let row: usize = input.shape[*axis + 1..].iter().product();
+            let offset = (start * row * input.dtype.byte_size()) as u64;
+            (input.shape[..*axis].iter().all(|&n| n == 1) && offset.is_multiple_of(256))
+                .then_some(offset)
+        }
+        _ => None,
+    }
+}
+
 /// Allocate checked, aligned, non-overlapping static arena offsets for every value and per-op
 /// workspace slice in `graph` (`ggml_gallocr`-style liveness pass with D2 checked alignment).
 pub fn allocate_arena(graph: &OpGraph, choices: &[KernelChoice]) -> Result<ArenaLayout, PlanError> {
@@ -166,21 +197,30 @@ pub fn allocate_arena_with_base(
     base_va: u64,
     align_bytes: u64,
 ) -> Result<ArenaLayout, PlanError> {
-    let mut value_byte_lens = BTreeMap::new();
-    for val in &graph.values {
-        let len = val
-            .desc
-            .byte_len()
-            .map_err(|e| PlanError::InvalidGraph(e.to_string()))?;
-        value_byte_lens.insert(val.id, len);
-    }
-    allocate_arena_from_byte_lens(graph, choices, &value_byte_lens, base_va, align_bytes)
+    let lens = value_byte_lens(graph)?;
+    allocate_arena_from_byte_lens(graph, choices, &lens, &late_reads(graph), base_va, align_bytes)
+}
+
+/// The arena as it would be if every value were done with when the graph is done with it: what
+/// tests of merged steps compare with.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn allocate_arena_without_late_reads(graph: &OpGraph, choices: &[KernelChoice]) -> Result<ArenaLayout, PlanError> {
+    allocate_arena_from_byte_lens(graph, choices, &value_byte_lens(graph)?, &[], 0, DEFAULT_TENSOR_ALIGN_BYTES)
+}
+
+fn value_byte_lens(graph: &OpGraph) -> Result<BTreeMap<ValId, u64>, PlanError> {
+    graph
+        .values
+        .iter()
+        .map(|val| Ok((val.id, val.desc.byte_len().map_err(|e| PlanError::InvalidGraph(e.to_string()))?)))
+        .collect()
 }
 
 fn allocate_arena_from_byte_lens(
     graph: &OpGraph,
     choices: &[KernelChoice],
     value_byte_lens: &BTreeMap<ValId, u64>,
+    late_reads: &[(ValId, usize)],
     base_va: u64,
     align_bytes: u64,
 ) -> Result<ArenaLayout, PlanError> {
@@ -255,6 +295,13 @@ fn allocate_arena_from_byte_lens(
                         root_iv.1 = root_iv.1.max(out_end);
                     }
                 }
+            }
+        }
+        // Merged steps read some values later than the graph does; the arena keeps those until then.
+        for &(val, until) in late_reads {
+            let root = resolve_alias_root(val, &alias_of);
+            if let Some(iv) = intervals.get_mut(&root) {
+                iv.1 = iv.1.max(until);
             }
         }
         // Pass 2: Last-use in-place `QkNormRope` aliases (safe iff root and all its Reshape views
@@ -338,72 +385,23 @@ fn allocate_arena_from_byte_lens(
                 }
             }
         }
-        // Preserve `h` (`[rows, 2*ff]`) liveness through `mlp_out` for Pass A fused SwiGLU
-        // (`Linear(Int8, 2*ff) -> Slice(0..ff) + Slice(ff..2*ff) -> SiluMul -> Linear(Int8, ff)`)
-        // so decreasing-size interval packing never aliases `mlp_out`'s output onto `h`.
-        let mut val_producer_idx: std::collections::BTreeMap<ValId, usize> =
-            std::collections::BTreeMap::new();
-        for (idx, node) in graph.nodes.iter().enumerate() {
-            for &out in &node.outputs {
-                val_producer_idx.insert(out, idx);
-            }
-        }
-        for (idx, node) in graph.nodes.iter().enumerate() {
-            let OpKind::Linear {
-                in_features: ff,
-                weight: w_out,
-                ..
-            } = &node.op
-            else {
+        // A small value stays until the last reader of what is cut out of it, so that Pass D of
+        // `schedule_opt` can have that read where it lies. Backwards, for a view of a view.
+        for node in graph.nodes.iter().rev() {
+            if view_offset(graph, node).is_none() {
                 continue;
-            };
-            let ff = *ff;
-            if ff == 0
-                || !ff.is_multiple_of(256)
-                || ff > 32_768
-                || w_out.encoding != crate::exec::graph::WeightEncoding::Int8
+            }
+            let root = resolve_alias_root(node.inputs[0], &alias_of);
+            if value_byte_lens
+                .get(&root)
+                .is_none_or(|&len| len > KEPT_FOR_VIEWS_BYTES)
             {
                 continue;
             }
-            let Some(&act_val) = node.inputs.first() else {
-                continue;
-            };
-            let Some(&silu_idx) = val_producer_idx.get(&act_val) else {
-                continue;
-            };
-            let silu_node = &graph.nodes[silu_idx];
-            if !matches!(silu_node.op, OpKind::SiluMul) || silu_node.inputs.len() != 2 {
-                continue;
-            }
-            let (Some(&s0_idx), Some(&s1_idx)) = (
-                val_producer_idx.get(&silu_node.inputs[0]),
-                val_producer_idx.get(&silu_node.inputs[1]),
-            ) else {
-                continue;
-            };
-            let (n0, n1) = (&graph.nodes[s0_idx], &graph.nodes[s1_idx]);
-            if let (
-                OpKind::Slice {
-                    axis: 1,
-                    start: 0,
-                    len: l0,
-                },
-                OpKind::Slice {
-                    axis: 1,
-                    start: s1,
-                    len: l1,
-                },
-            ) = (&n0.op, &n1.op)
-                && *l0 == ff
-                && *s1 == ff
-                && *l1 == ff
-                && n0.inputs.first() == n1.inputs.first()
-                && let Some(&h_val) = n0.inputs.first()
+            if let Some(&(_, out_end)) = intervals.get(&node.outputs[0])
+                && let Some(root_iv) = intervals.get_mut(&root)
             {
-                let root = resolve_alias_root(h_val, &alias_of);
-                if let Some(iv) = intervals.get_mut(&root) {
-                    iv.1 = iv.1.max(idx);
-                }
+                root_iv.1 = root_iv.1.max(out_end);
             }
         }
     }
@@ -413,7 +411,7 @@ fn allocate_arena_from_byte_lens(
     let mut peak_workspace_bytes: u64 = 0;
 
     for val in &graph.values {
-        if alias_of.contains_key(&val.id) {
+        if alias_of.contains_key(&val.id) || graph.in_place.contains(&val.id) {
             continue;
         }
         let len = value_byte_lens.get(&val.id).copied().ok_or_else(|| {
@@ -569,6 +567,17 @@ fn allocate_arena_from_byte_lens(
         }
         ws.offset = best.1;
         ws.len *= (best.0 / ws.len).min(rows.unwrap_or(1).max(1) as u64);
+    }
+
+    let mut outside = ArenaSlice::OUTSIDE;
+    for &val in &graph.in_place {
+        let len = value_byte_lens.get(&val).copied().ok_or_else(|| {
+            PlanError::InvalidGraph(format!("missing byte length for value {val}"))
+        })?;
+        let (first_def, last_use) = intervals.get(&val).copied().unwrap_or((0, 0));
+        let slice = ArenaSlice { offset: outside, len, align: align_bytes, first_def, last_use };
+        outside = align_up_checked(slice.end()?, align_bytes)?;
+        value_slices.insert(val, slice);
     }
 
     // Materialize exact `(offset, len)` slices for zero-byte aliased `Reshape` / in-place
@@ -1056,6 +1065,7 @@ fn allocate_tiled_arena(
         graph,
         &tiled_choices,
         &tiled_byte_lens,
+        &late_reads(graph),
         untiled_arena.base_va,
         untiled_arena.align_bytes,
     )?;
