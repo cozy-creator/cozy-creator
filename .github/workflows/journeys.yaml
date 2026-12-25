@@ -9,6 +9,7 @@ on:
         default: "[]"
 permissions:
   contents: read
+  actions: read
 jobs:
   build:
     strategy:
@@ -33,6 +34,14 @@ jobs:
         with:
           package-json-file: web/app/package.json
           install: false
+      # 'pinned': with the RC's published pins, as its own builds have them
+      - if: ${{ matrix.build.extra == 'pinned' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: kernel-pins-dd74182c6c29-linux-x86_64
+          run-id: 51757742167
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/pins
       - name: Build
         env:
           EXTRA: ${{ matrix.build.extra }}
@@ -47,7 +56,10 @@ jobs:
           set -a; . "$GITHUB_ENV"; set +a
           pnpm --dir web/app install --frozen-lockfile
           pnpm --dir web/app build
-          cargo build --locked --profile rc-dev -p cozy --bin cozy --features dev-unpinned-kernels
+          features=dev-unpinned-kernels
+          if [ "$EXTRA" = pinned ]; then features=strict-kernel-pins-linux-x86_64; export COZY_KERNEL_PINS_FILE="$RUNNER_TEMP/pins/kernel-pins.toml"; fi
+          cargo build --locked --profile rc-dev -p cozy --bin cozy --features "$features"
+          if [ "$EXTRA" = pinned ]; then target/rc-dev/cozy __cozy_runtime --print-kernel-pins | jq -e '.strict == true and (.pins | length) >= 8' > /dev/null; fi
           cp target/rc-dev/cozy "$RUNNER_TEMP/out/cozy"
           if [ "$EXTRA" = tests ]; then
             cargo test --locked --profile rc-dev -p strassen --lib --features cuda --no-run --message-format=json | jq -r 'select(.executable != null and .profile.test)|.executable' > tests.txt
