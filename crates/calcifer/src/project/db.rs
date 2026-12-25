@@ -1301,9 +1301,11 @@ pub(super) fn create_with_key(path:&Path,stored:&Stored,ops:&[OpRow],asked:&[(St
     Ok(conn)
 }
 
-/// The database `create_with_key` made at `path`, closed: all in its one file, and that on the disk.
+/// The database `create_with_key` made at `path`, closed: all in its one file, and that on the disk. It may get another name now, so
+/// no log stays under this one.
 pub(super) fn whole(conn: Connection, path: &Path) -> Result<(), Error> {
     let occupied: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).map_err(|e| sql(path, e))?;
+    conn.file_control(None::<&str>, rusqlite::FileControl::PersistWal(&mut 0)).map_err(|e| sql(path, e))?;
     conn.close().map_err(|(_, e)| sql(path, e))?;
     if occupied != 0 {
         return Err(Error::new(Kind::Unavailable, "project_db", format!("{} is held by another program.", path.display())));
@@ -1505,8 +1507,8 @@ fn walk_renamed(tx: &Transaction<'_>, names: Vec<(String, String)>, held: &BTree
 }
 
 /// Merges remote Automerge change chunks and file metadata atomically into `project.db`,
-/// projecting `ROOT["assets"]` and SQLite read rows so `integrity` holds cleanly. The walk goes on by the names the merge gave:
-/// `follow` commits the merge, and tells it in memory.
+/// projecting `ROOT["assets"]` and SQLite read rows so `integrity` holds cleanly. The chunks go on from `began`, so a project that lacks
+/// those heads is refused. The walk goes on by the names the merge gave: `follow` commits the merge, and tells it in memory.
 pub(super) fn apply_synced_merge(
     path: &Path,
     automerge_chunks: &[Vec<u8>],
@@ -1514,6 +1516,7 @@ pub(super) fn apply_synced_merge(
     remote_files: &BTreeMap<String, File>,
     project_code: Option<&str>,
     project_key: Option<&str>,
+    began: &[String],
     cursor: &super::vault_sync::PeerSyncCursor,
     follow: &mut Follow<'_>,
 ) -> Result<(SyncDbSnapshot, bool, Vec<VaultRenamed>), Error> {
@@ -1523,6 +1526,9 @@ pub(super) fn apply_synced_merge(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(e)?;
     let mut doc = read_document(&tx, path)?;
+    if !doc.has(began) {
+        return Err(Error::conflict("vault_project_replaced", "An earlier version of this project was put back while it was being synced. Nothing was merged into it.").remedy("Sync again."));
+    }
     let before_lock = read_lock(&tx, path)?;
     let seq = meta(&tx, "seq")
         .and_then(|value| value.parse::<u64>().ok())

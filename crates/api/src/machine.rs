@@ -2547,8 +2547,8 @@ pub struct VaultLogEnvelope {
 /// The peer can verify completeness of the opaque manifest without the project keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultRotation {
-    /// Last sequence applied by the rotating client before it changed keys.
-    pub expected_seq: u64,
+    /// The id of the last entry of the log it replaces. None: that log has no entry.
+    pub last_entry: Option<String>,
     /// The encrypted portable keybag, preserving its exact JSON bytes.
     pub keybag: String,
     /// The `ETag` of the keybag it replaces.

@@ -104,6 +104,8 @@ pub struct RunnableJob {
     pub paused_state_bytes: u64,
     pub shared_slab_key: Option<String>,
     pub shared_slab_bytes: u64,
+    /// What its files take of the computer's RAM once it starts, whatever its width.
+    pub files_bytes: u64,
     pub preferred_gpus: Vec<PhysicalGpuId>,
     pub total_steps: Option<u32>,
     /// What it last cost to give a job of this model GPUs that had the model loaded, and GPUs of which one had to load it.
@@ -125,6 +127,8 @@ pub struct AllocationContext {
     pub fixed_host_ram_bytes: u64,
     /// Shared slabs already accounted for in `fixed_host_ram_bytes`.
     pub fixed_slabs: BTreeSet<String>,
+    /// What the folder of runs' files still has room for.
+    pub files_room_bytes: u64,
     pub ready_comms: BTreeSet<CommKey>,
     pub aborting_comms: BTreeSet<CommKey>,
     pub last_non_interactive_model: Option<String>,
@@ -867,6 +871,8 @@ struct HostAccounting {
     /// What each job without a GPU takes, or would take. It's never written out, so whoever displaces a job must leave room for it.
     paused_states: Vec<PausedState>,
     refused: RefCell<BTreeSet<JobId>>,
+    files_room: u64,
+    assigned_files: BTreeMap<JobId, u64>,
 }
 
 impl HostAccounting {
@@ -899,7 +905,13 @@ impl HostAccounting {
                 })
                 .collect(),
             refused: RefCell::default(),
+            files_room: ctx.files_room_bytes,
+            assigned_files: BTreeMap::new(),
         }
+    }
+
+    fn files(&self) -> u64 {
+        self.assigned_files.values().copied().fold(0, u64::saturating_add)
     }
 
     fn current_committed(&self, job: JobId, target: &[PhysicalGpuId]) -> u64 {
@@ -920,7 +932,7 @@ impl HostAccounting {
                 _ => state.bytes,
             })
             .fold(0, u64::saturating_add);
-        self.fixed.saturating_add(assigned).saturating_add(slabs).saturating_add(unclaimed_idle).saturating_add(paused)
+        self.fixed.saturating_add(assigned).saturating_add(slabs).saturating_add(self.files()).saturating_add(unclaimed_idle).saturating_add(paused)
     }
 
     fn slab_delta(&self, job: &RunnableJob) -> u64 {
@@ -933,13 +945,17 @@ impl HostAccounting {
     }
 
     fn fits(&self, job: &RunnableJob, target: &[PhysicalGpuId]) -> bool {
+        if job.files_bytes > 0 && self.files().saturating_add(job.files_bytes) > self.files_room {
+            return false;
+        }
         if self.limit == 0 {
             return true;
         }
         let need = job
             .per_rank_host_ram_bytes
             .saturating_mul(target.len() as u64)
-            .saturating_add(self.slab_delta(job));
+            .saturating_add(self.slab_delta(job))
+            .saturating_add(job.files_bytes);
         let fits = self.current_committed(job.id, target).saturating_add(need) <= self.limit;
         if !fits {
             self.refused.borrow_mut().insert(job.id);
@@ -961,6 +977,7 @@ impl HostAccounting {
             job.id,
             job.per_rank_host_ram_bytes.saturating_mul(target.len() as u64),
         );
+        self.assigned_files.insert(job.id, job.files_bytes);
         if let Some(ref k) = job.shared_slab_key {
             if job.shared_slab_bytes > 0 && !self.fixed_slabs.contains(k) {
                 self.assigned_slabs.entry(k.clone()).or_insert(job.shared_slab_bytes);
@@ -1042,6 +1059,7 @@ fn feasible_widths(
                     .per_rank_host_ram_bytes
                     .saturating_mul(u64::from(w))
                     .saturating_add(job.shared_slab_bytes)
+                    .saturating_add(job.files_bytes)
                     <= ctx.host_budget_limit_bytes)
                 && has_topology_subset(
                     &ctx.topology,
@@ -1669,6 +1687,7 @@ mod tests {
             paused_state_bytes: 0,
             shared_slab_key: None,
             shared_slab_bytes: 0,
+            files_bytes: 0,
             preferred_gpus: Vec::new(),
             total_steps: Some(20),
             join_ms: [None; 2],

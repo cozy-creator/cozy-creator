@@ -491,10 +491,14 @@ impl IpcObjectFetcher {
         if !objects.is_empty() {
             req["objects"] = json!(objects);
         }
-        if let Some((request_id, _)) = self.served.read().unwrap_or_else(|e| e.into_inner()).first() {
+        // Held until the request is out, so the call it names ends after it.
+        let served = self.served.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((request_id, _)) = served.first() {
             req["request_id"] = json!(request_id);
         }
-        if let Err(err) = self.sink.send_frame(&req) {
+        let sent = self.sink.send_frame(&req);
+        drop(served);
+        if let Err(err) = sent {
             self.demux.cancel_waiter(seq);
             return Err(FetchError::Io {
                 checkpoint_id: checkpoint_id.to_owned(),
@@ -1095,6 +1099,44 @@ mod tests {
         drop(shared_writer);
         engine_thread.join().unwrap();
         reader_thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_read_is_sent_before_the_call_it_names_can_end() {
+        struct EndsTheCallMeanwhile {
+            serving: Mutex<Option<ServingGuard>>,
+            sent: Mutex<Option<(Value, bool)>>,
+        }
+        impl FrameSink for EndsTheCallMeanwhile {
+            fn send_frame(&self, value: &Value) -> io::Result<()> {
+                let serving = self.serving.lock().unwrap().take();
+                let (ended_tx, ended) = mpsc::channel();
+                std::thread::spawn(move || {
+                    drop(serving);
+                    let _ = ended_tx.send(());
+                });
+                let ended_first = ended.recv_timeout(Duration::from_millis(200)).is_ok();
+                *self.sent.lock().unwrap() = Some((value.clone(), ended_first));
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        let swappable = SwappableObjectFetcher::new();
+        let sink = Arc::new(EndsTheCallMeanwhile {
+            serving: Mutex::new(Some(swappable.serving("job-1", None))),
+            sent: Mutex::new(None),
+        });
+        let fetcher = IpcObjectFetcher::for_served(
+            Arc::clone(&sink) as Arc<dyn FrameSink>,
+            Arc::new(AnswerDemux::new(None)),
+            Arc::new(AtomicU64::new(1)),
+            swappable.served(),
+        );
+        fetcher.ensure_component("deadbeef", Some("transformer"), "obj").unwrap_err();
+
+        let (request, ended_first) = sink.sent.lock().unwrap().take().unwrap();
+        assert_eq!(request["request_id"], "job-1");
+        assert!(!ended_first, "the call ended while its read was being sent");
     }
 
     #[test]

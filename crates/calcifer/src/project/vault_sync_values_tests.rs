@@ -87,7 +87,7 @@ fn as_text(dir: &FsPath, ratio: &str) {
     let length = doc.length(&text) as isize;
     doc.splice_text(&text, 0, length, ratio).unwrap();
     doc.commit();
-    db::apply_synced_merge(&at, &[doc.save()], &[], &BTreeMap::new(), None, None, &crate::project::vault_sync::PeerSyncCursor::default(), &mut |_, commit| commit()).unwrap();
+    db::apply_synced_merge(&at, &[doc.save()], &[], &BTreeMap::new(), None, None, &[], &crate::project::vault_sync::PeerSyncCursor::default(), &mut |_, commit| commit()).unwrap();
 }
 
 /// One computer still runs a build that keeps a choice as text, and both change it at once: no sync fails, the box keeps what else was

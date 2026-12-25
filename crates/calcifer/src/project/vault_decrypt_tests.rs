@@ -1328,6 +1328,43 @@ async fn an_encrypted_copy_with_an_older_log_has_its_last_edits() {
     }
 }
 
+/// The copying read an encrypted project's log and its index while the project was open, and the database once it was closed. The change's
+/// list has what a close leaves.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_encrypted_copy_with_the_log_of_an_open_project_has_its_last_edits() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let sealed = |held: &[u8]| [&b"sixteen bytes..."[..], held].concat();
+    let names = [(db::DB, "k3v9"), ("project.db-wal", "p8d2"), ("project.db-shm", "x5s1")].map(|(name, stored)| (name, FsPath::new(BACKING).join(stored)));
+    let view = tempfile::tempdir().unwrap();
+    let conn = platform::durable::sealed::open(&view.path().join(db::DB), rusqlite::OpenFlags::default(), std::time::Duration::ZERO).unwrap();
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE edits (n INTEGER PRIMARY KEY, text TEXT)").unwrap();
+    let edit = |rows: std::ops::Range<i32>, text: &str| for n in rows { conn.execute("INSERT OR REPLACE INTO edits VALUES (?1, ?2)", rusqlite::params![n, text.repeat(30)]).unwrap(); };
+    edit(0..200, "early");
+    let open: Vec<_> = names[1..].iter().map(|(name, stored)| (stored, sealed(&fs::read(view.path().join(name)).unwrap()))).collect();
+    edit(100..2000, "late");
+    drop(conn);
+    let changing = Changing::new("decrypt");
+    let mut record = changing.record.clone();
+    for (name, stored) in &names {
+        let Ok(held) = fs::read(view.path().join(name)) else { continue };
+        fs::write(record.root.join(stored), sealed(&held)).unwrap();
+        record.source_files.push((stored.clone(), hash(&record.root.join(stored)).unwrap()));
+    }
+    save_conversion(&Conversion { ready: false, verified: false, target_files: vec![], ..record.clone() }).unwrap();
+    let root = changing.home.path().join("copy/film");
+    copy_all(&record.root, &root, FsPath::new(""));
+    let root = platform::durable::canonical(&root).unwrap();
+    for (stored, held) in &open { fs::write(root.join(stored), held).unwrap(); }
+    recover_opening(&root).unwrap();
+    // As its provider would show them.
+    let read = tempfile::tempdir().unwrap();
+    for (name, stored) in &names { if let Ok(held) = fs::read(root.join(stored)) { fs::write(read.path().join(name), &held[16..]).unwrap(); } }
+    let conn = rusqlite::Connection::open(read.path().join(db::DB)).unwrap();
+    let late: i64 = conn.query_row("SELECT COUNT(*) FROM edits WHERE text LIKE 'late%'", [], |row| row.get(0)).unwrap();
+    assert_eq!(late, 1900, "{:?}", kept_copies(&root));
+}
+
 /// A program that keeps the folder on two computers may still be at it, and would take what a start moved for deleted.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

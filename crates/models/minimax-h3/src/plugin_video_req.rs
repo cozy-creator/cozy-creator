@@ -35,7 +35,7 @@ use crate::orbit::{
     OrbitOrchestrationPlan, orbit_metadata_json, plan_orbit_turn,
 };
 use crate::plates::{PlateMode, inject_plate_trigger};
-use crate::ref2va::{RefKind, validate_reference_policy, within_ratio};
+use crate::ref2va::{RefKind, clip_canvas_size, validate_reference_policy, within_ratio};
 use crate::regenerate::{H3_REGENERATE_STARTS, RegeneratePreset, RegenerateResolution};
 use crate::story::{self as h3_story, SegmentCallOptions, StoryReference, StoryReferenceKind};
 use crate::{
@@ -1320,10 +1320,10 @@ impl MinimaxH3Request {
     pub fn refresh_canvas_from_media(&mut self) {
         let holder = self.take().or(self.guide_video.as_ref());
         if let Some((vw, vh)) = holder.and_then(MediaSource::probe_video_dimensions)
-            && let Some((w, h)) = resolve_canvas_from_media_dims(vw, vh)
+            && let Ok(c) = clip_canvas_size(vw, vh)
         {
-            self.width = w;
-            self.height = h;
+            self.width = c.width;
+            self.height = c.height;
             return;
         }
         if self.explicit_dimensions {

@@ -3113,6 +3113,131 @@ mod tests {
         stop(next);
     }
 
+    /// A package whose one function runs `body`.
+    fn build_pkg(body: &str) -> Vec<u8> {
+        wat::parse_str(format!(
+            r#"(component
+              (import "cozy:package/host@0.3.0" (instance $host
+                (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+                (export "error" (type $err (eq $err_t)))))
+              (alias export $host "error" (type $herr))
+              (core module $m
+                (memory (export "memory") 1)
+                (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+                (func (export "invoke") (param i32 i32 i32 i32) (result i32) {body} (i32.const 0)))
+              (core instance $i (instantiate $m))
+              (alias core export $i "memory" (core memory $mem))
+              (alias core export $i "cabi_realloc" (core func $realloc))
+              (alias core export $i "invoke" (core func $invoke))
+              (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
+                (canon lift (core func $invoke) (memory $mem) (realloc $realloc))))"#
+        ))
+        .unwrap()
+    }
+
+    /// The module's digest, the module, its card's digest and the card.
+    fn stage_pkg(pkg_name: &str, wasm: Vec<u8>) -> (String, Vec<u8>, String, Vec<u8>) {
+        let sha = tensorfs::sha256::hex_digest(&wasm);
+        let iface = serde_json::json!({
+            "format": "cozy.package/1",
+            "package": pkg_name,
+            "release": "0.1.0",
+            "module": { "sha256": sha, "length": wasm.len(), "world": "cozy:package@0.3.0" },
+            "functions": [{
+                "name": "run",
+                "accelerator": false,
+                "request": { "fields": [] },
+                "result": { "fields": [] },
+                "models": []
+            }]
+        });
+        let card = serde_json::to_vec(&serde_json::json!({
+            "interface": iface,
+            "digest": format!("sha256:{sha}"),
+            "wasm": { "sha256": sha, "length": wasm.len(), "wit_version": "cozy:package@0.3.0", "url": "" }
+        }))
+        .unwrap();
+        let card_digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&card));
+        (format!("sha256:{sha}"), wasm, card_digest, card)
+    }
+
+    /// This computer's machine is only asked to restart, and goes on until Calcifer stops it: a run the update held waits for the next
+    /// start meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_held_by_an_update_starts_after_the_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let mut config = ::api::config::Config::default();
+        config.machine.root = Some(dir.path().join("machine-root"));
+        config.machine.store = Some(dir.path().join("tensorfs-store"));
+        config.machine.visible_devices = Some(String::new());
+        let actor_public_key = MlDsa65Keypair::from_seed(&[14_u8; 32]).unwrap().verifying_key().actor_bytes();
+        let (asked, restart) = std::sync::mpsc::channel();
+        let asked = Mutex::new(asked);
+        let on_restart: Arc<dyn Fn(i32) + Send + Sync> = Arc::new(move |code| asked.lock().unwrap().send(code).unwrap());
+        let opts = || LocalBootOptions {
+            home: home.clone(),
+            config: config.clone(),
+            actor_public_key,
+            enable_webrtc: false,
+            enable_remote_listener: false,
+            on_restart: Some(on_restart.clone()),
+            on_idle_stop: None,
+        };
+        let host = InProcessMachine::boot_local(opts()).await.unwrap();
+        let machine = host.machine();
+        let (sha, wasm, card_digest, card) = stage_pkg("acme/spins", build_pkg("(loop $s (br $s))"));
+        let (wasm_path, card_path) = (dir.path().join("spins.wasm"), dir.path().join("spins.card.json"));
+        std::fs::write(&wasm_path, &wasm).unwrap();
+        std::fs::write(&card_path, &card).unwrap();
+        machine.put_objects(vec![(sha, wasm.len() as u64, wasm_path), (card_digest.clone(), card.len() as u64, card_path)]).await.unwrap();
+        let batch = |id: &str| {
+            let spec = v1::RunSpec {
+                kind: v1::RunKind::Call,
+                source: Some(v1::Source::Release(v1::Release { package: "acme/spins".into(), release: "0.1.0".into(), card: card_digest.clone(), ..Default::default() })),
+                entrypoint: "run".into(),
+                payload: Some(v1::Json::parse("{}").unwrap()),
+                ..Default::default()
+            };
+            v1::RunBatch { runs: vec![v1::RunRequest { id: id.into(), spec }], ..Default::default() }
+        };
+        async fn until(machine: &InProcessMachine, id: &str, there: fn(&v1::RunState) -> bool) {
+            let mut events = machine.events(id, 0).await.unwrap();
+            while !matches!(events.next().await.unwrap().unwrap().event, v1::Event::State(run) if there(&run)) {}
+        }
+        machine.submit_batch(batch("going")).await.unwrap();
+        until(&machine, "going", |run| run.state == "running").await;
+
+        let updates = host.live().unwrap().identity.updates.clone();
+        updates.request(serde_json::from_value(serde_json::json!({"operation": "op", "gpu_memory_limit": 0})).unwrap(), |_| {}).unwrap();
+        while updates.update("op").unwrap().state != "waiting_activation" {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        machine.submit_batch(batch("held")).await.unwrap();
+        until(&machine, "held", |run| run.waiting == "waiting for this machine to finish updating").await;
+        machine.cancel("going").await.unwrap();
+        restart.recv_timeout(Duration::from_secs(20)).expect("the update asks for a restart");
+        // The machine goes on for a moment, long enough for a run to start.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(updates);
+        stop(host);
+
+        let host = InProcessMachine::boot_local(opts()).await.unwrap();
+        let machine = host.machine();
+        // As it is now: its events would say all it was before the restart too.
+        loop {
+            let held = machine.runs(0, 10).await.unwrap().runs.into_iter().find(|run| run.id == "held").unwrap();
+            assert_eq!(held.finished_at_ms, 0, "it ended as {}", held.state);
+            if held.state == "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        machine.cancel("held").await.unwrap();
+        stop(host);
+    }
+
     /// One weightless `.wasm` run ended and one still runs; neither may keep the store from the next boot.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_machine_that_ran_wasm_packages_stops_and_boots_again() {
@@ -3133,54 +3258,8 @@ mod tests {
             on_restart: None,
             on_idle_stop: None,
         };
-        let build_pkg = |body: &str| {
-            wat::parse_str(format!(
-                r#"(component
-                  (import "cozy:package/host@0.3.0" (instance $host
-                    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
-                    (export "error" (type $err (eq $err_t)))))
-                  (alias export $host "error" (type $herr))
-                  (core module $m
-                    (memory (export "memory") 1)
-                    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
-                    (func (export "invoke") (param i32 i32 i32 i32) (result i32) {body} (i32.const 0)))
-                  (core instance $i (instantiate $m))
-                  (alias core export $i "memory" (core memory $mem))
-                  (alias core export $i "cabi_realloc" (core func $realloc))
-                  (alias core export $i "invoke" (core func $invoke))
-                  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
-                    (canon lift (core func $invoke) (memory $mem) (realloc $realloc))))"#
-            ))
-            .unwrap()
-        };
-
         let host = InProcessMachine::boot_local(opts()).await.unwrap();
         let machine = host.machine();
-        let stage_pkg = |pkg_name: &str, wasm: Vec<u8>| {
-            let sha = tensorfs::sha256::hex_digest(&wasm);
-            let iface = serde_json::json!({
-                "format": "cozy.package/1",
-                "package": pkg_name,
-                "release": "0.1.0",
-                "module": { "sha256": sha, "length": wasm.len(), "world": "cozy:package@0.3.0" },
-                "functions": [{
-                    "name": "run",
-                    "accelerator": false,
-                    "request": { "fields": [] },
-                    "result": { "fields": [] },
-                    "models": []
-                }]
-            });
-            let card = serde_json::to_vec(&serde_json::json!({
-                "interface": iface,
-                "digest": format!("sha256:{sha}"),
-                "wasm": { "sha256": sha, "length": wasm.len(), "wit_version": "cozy:package@0.3.0", "url": "" }
-            }))
-            .unwrap();
-            let card_digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&card));
-            (format!("sha256:{sha}"), wasm, card_digest, card)
-        };
-
         let (sha1, wasm1, card1_digest, card1) = stage_pkg("acme/ended", build_pkg("(unreachable)"));
         let w1_path = dir.path().join("ended.wasm");
         let c1_path = dir.path().join("ended.card.json");
