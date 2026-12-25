@@ -588,21 +588,28 @@ fn a_restart_goes_on_with_the_summary_under_way() {
     });
 }
 
-/// Two takes of one question go on from one summary. A copy of the box goes on from it too.
+/// Two takes of one question go on from one summary. A copy of the box goes on from it too, also one made before any question did.
 #[test]
 fn takes_and_copies_share_a_summary() {
     deep(async {
         let chat = Chat::new(SMALL, 8_192).await;
+        let copied = async || {
+            let (_, Json(copied)) = assets::copy(State(chat.api.clone()), Path(chat.project.id.clone()), Ok(Bytes::from(json!({"boxes": [{"from": "chat"}]}).to_string()))).await.unwrap();
+            copied.made[0].name.clone()
+        };
         chat.talks(6).await;
-        let newest = chat.newest("chat");
+        let (newest, early) = (chat.newest("chat"), copied().await);
         chat.sends("chat", &long("RECALL"), Some(newest), 2).await;
         chat.till("both", |chat| chat.newest("chat") == newest + 2 && chat.idle()).await;
         let shown = chat.shown("chat").await;
         assert!(shown[newest as usize..].iter().all(|(_, _, answer, summary, _)| answer == FACTS && summary.is_some()));
         assert_eq!(chat.model.summaries(), 1);
+        let take = chat.model.heard().pop().unwrap().all();
+        chat.sends(&early, &long("RECALL"), Some(newest), 1).await;
+        chat.till("the early copy", |chat| chat.newest(&early) > newest && chat.idle()).await;
+        assert_eq!((chat.model.heard().pop().unwrap().all(), chat.model.summaries()), (take, 1));
 
-        let (_, Json(copied)) = assets::copy(State(chat.api.clone()), Path(chat.project.id.clone()), Ok(Bytes::from(json!({"boxes": [{"from": "chat"}]}).to_string()))).await.unwrap();
-        let copy = copied.made[0].name.clone();
+        let copy = copied().await;
         let mut asked = vec![];
         for name in ["chat", copy.as_str()] {
             let newest = chat.newest(name);
