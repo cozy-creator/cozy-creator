@@ -595,9 +595,12 @@ fn cudnn_check(ctx: &Context) -> Option<Check> {
         Some((major, minor, patch)) => {
             Some(Check::ok("cudnn", format!("cuDNN {major}.{minor}.{patch}")))
         }
+        // Only that file: the folder may hold other programs' too, and without it the package counts as missing.
         None => Some(Check::bad("cudnn", {
-            let dir = status.dirs.as_ref().map(|dirs| dirs.lib_dir.display().to_string()).unwrap_or_default();
-            format!("cuDNN 9 can't be opened: delete {dir}, then run `cozy doctor --install-gpu`")
+            let name = if cfg!(windows) { "cudnn64_9.dll" } else { "libcudnn.so.9" };
+            let files = lib_dirs.iter().map(|dir| dir.join(name)).filter(|file| file.is_file());
+            let files = files.map(|file| file.display().to_string()).collect::<Vec<_>>().join(" and ");
+            format!("cuDNN 9 can't be opened: delete {files}, then run `cozy doctor --install-gpu`")
         })),
     }
 }
