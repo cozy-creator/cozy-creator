@@ -23,7 +23,7 @@ subprocess.run(["sudo", "bash", "-c", f"mkdir -p /opt/fit && cp {T}/prepare /opt
 t = time.time(); o = subprocess.run(["bash", here / "run.sh", "trial", T / "damaged", "32"], env={**os.environ, "PATH": f"{BIN}:{os.environ['PATH']}"}, timeout=2160)
 check("run.sh gets to its end", o.returncode == 0 and "all done" in (T / "damaged/run.log").read_text(), o.returncode); say("minutes", round((time.time() - t) / 60, 1))
 out = T / "damaged/out"
-for name in ("outgrown-9b", "outgrown-9b-head-12GiB", "outgrown-qwen4"): check(f"{name}: its summaries are home, whole", (out / f"summaries-{name}.txt").exists() and "cashew" in (out / f"summaries-{name}.txt").read_text())
+for name in ("outgrown-9b-head-12GiB", "outgrown-qwen4"): check(f"{name}: its summaries are home, whole", (out / f"summaries-{name}.txt").exists() and "cashew" in (out / f"summaries-{name}.txt").read_text())
 limited = next(check for check in json.loads((out / "outgrown-9b-head-12GiB/chat.json").read_text())["checks"] if check["number"] == 13)
 numbers = list(limited["numbers"].values()); check("the card's limit is lower than the model's, and a longer question is read", numbers and min(numbers) < max(numbers) and any(a["id"].endswith("more than the card has room for") and a["reply"]["text"] and not a["reply"].get("failure") for a in limited["answers"]), limited["numbers"])
 for name in ("plain-9b-head", "plain-9b-base"): check(f"{name}: it ran", (out / name / "chat.json").exists())

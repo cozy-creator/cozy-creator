@@ -1,9 +1,9 @@
 #!/bin/bash
-# run.sh <rental> <results folder> [minutes, 60]: all of cl-1543 on a card, from a computer that is signed in to GitHub and has rented the
+# run.sh <rental> <results folder> [minutes, 45]: all of cl-1543 on a card, from a computer that is signed in to GitHub and has rented the
 # machine (RTX 5090, 90 GB of free disk, rented with --ssh). Results come home after every phase. It begins nothing it hasn't the time
 # for, and never ends the rental: do that yourself. PHASES="setup models …" does only those.
 set -euo pipefail
-M=$1; mkdir -p "$2"; HOMEWARD=$(cd "$2" && pwd); END=$(($(date +%s) + ${3:-60} * 60)); cd "$(dirname "$0")"; R=cozy-creator/cozy-creator
+M=$1; mkdir -p "$2"; HOMEWARD=$(cd "$2" && pwd); END=$(($(date +%s) + ${3:-45} * 60)); cd "$(dirname "$0")"; R=cozy-creator/cozy-creator
 on() { cozy machine ssh "$M" -- "$@"; }
 say() { echo "$(date -u +%T) $*" | tee -a "$HOMEWARD/run.log"; }
 # A rental ends after 15 minutes without a job, and forgets the pause of its own preloading when Calcifer restarts here.

@@ -1,8 +1,8 @@
 """cl-1543: what a chat of an encrypted project that is summed up leaves on the disk outside that project, the browser's own profile included. Its words hold markers that are nowhere else; each file written since the start is searched for them while a summary is written, with all open, after a kill, after a lock and with the browser closed."""
 import re, stat
 from fit_page import *
-asked, typed = f"zq{os.urandom(8).hex()}", f"zq{os.urandom(8).hex()}"
-WHAT = {"asked, and in the summary": asked, "typed and not sent": typed}
+asked, typed, control = (f"zq{os.urandom(8).hex()}" for _ in range(3))
+WHAT = {"asked, and in the summary": asked, "typed and not sent": typed, "control": control}
 def forms(text):
     raw = text.encode(); yield raw; yield text.encode("utf-16-le")
     for skip in range(3): b = base64.b64encode(raw[skip:]); yield b[: len(b) // 4 * 4 - 4]
@@ -34,6 +34,7 @@ def search(when, view):
         except OSError: continue
         seen += 1
         if found := holds(data): hits[name.replace(str(T), "")] = found
+    if when == "control": return hits
     mine = {at: found for at, found in hits.items() if not at.startswith("/profile/")}; its = {at: found for at, found in hits.items() if at.startswith("/profile/")}
     check(f"{when}: nothing of it on the disk outside the project", not mine, mine); check(f"{when}: nor in the browser's profile", not its, its); say(f"{seen} files in {time.time() - t:.1f} s")
 STORED = """async () => { const out = {}; for (const [name, kept] of [['localStorage', localStorage], ['sessionStorage', sessionStorage]]) for (let i = 0; i < kept.length; i++) out[name + ' ' + kept.key(i).replace(/[0-9a-f-]{20,}/, '…')] = kept.getItem(kept.key(i))
@@ -61,4 +62,9 @@ with sync_playwright() as pw:
         say("answers without no-store:", lax)
     except Exception as e: g.shot("broke"); check("got to the end", False, f"{type(e).__name__}: {e} {g.bad}")
     finally: g.b.close()
-time.sleep(1); search("with the browser closed", None); finish()
+time.sleep(1); search("with the browser closed", None)
+# That it finds what is there: a file, and the browser's storage in its profile.
+(T / "control.txt").write_text(f"{control} compact-{'0' * 32}-1")
+with sync_playwright() as pw:
+    b = pw.chromium.launch_persistent_context(str(T / "profile"), **CHROME); b.pages[0].goto(f"http://127.0.0.1:{h.port}/"); b.pages[0].evaluate("(it) => localStorage.setItem('control', it)", control); b.pages[0].wait_for_timeout(500); b.close()
+hits = search("control", None); check("the search finds a file, a summary's key and the browser's storage", hits.get("/control.txt") == ["control", "a summary's key"] and any(at.startswith("/profile/") for at in hits), hits); finish()
