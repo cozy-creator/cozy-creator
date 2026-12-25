@@ -2,14 +2,14 @@
 //! atomically with local execution bookkeeping and disposable query projections. Media stays outside.
 use std::{
     cell::OnceCell,
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{Arc, OnceLock},
 };
 
 use api::{builtins, calcifer::tool::{FieldType, ToolField}, error::{Error, Kind}};
 use automerge::{
-    ActorId, AutoCommit, ChangeHash, ObjId, ObjType, Prop, ROOT, ReadDoc, ScalarValue, Value as AmValue, ValueRef, transaction::Transactable,
+    ActorId, AutoCommit, ChangeHash, ObjId, ObjType, PatchAction, Prop, ROOT, ReadDoc, ScalarValue, Value as AmValue, ValueRef, transaction::Transactable,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -378,23 +378,14 @@ impl Document {
     pub(super) fn part_words(&mut self, sides: &[ChangeHash]) -> Result<bool, Error> {
         let Some((_, boxes)) = self.doc.get(ROOT, "boxes").map_err(invalid)?.filter(|_| sides.len() > 1) else { return Ok(false) };
         let sides: Vec<_> = sides.iter().map(|side| vec![*side]).collect();
-        let mut texts = Vec::new();
-        texts_under(&self.doc, &boxes, &mut texts);
-        let mut found = Vec::new();
-        for text in texts {
-            let places = joined(&self.doc, &text, &sides)?;
-            if !places.is_empty() {
-                found.push((text, places));
-            }
-        }
+        let found = joined(&mut self.doc, &boxes, &sides)?;
         if found.is_empty() {
             return Ok(false);
         }
-        self.alike(&format!("{found:?}"), |held| {
-            for (text, places) in &found {
-                for at in places.iter().rev() {
-                    held.doc.splice_text(text, *at, 0, " ").map_err(invalid)?;
-                }
+        let leaves: String = found.iter().map(|(text, at)| format!("{text} {at} ")).collect();
+        self.alike(&leaves, |held| {
+            for (text, at) in found.iter().rev() {
+                held.doc.splice_text(text, *at, 0, " ").map_err(invalid)?;
             }
             held.doc.commit();
             held.read_again()
@@ -1775,48 +1766,52 @@ fn words_of(doc: &AutoCommit, id: &str, steps: &[String]) -> Result<String, Erro
 pub(super) fn together(mut one: AutoCommit, mut other: AutoCommit, text: &ObjId) -> Result<String, Error> {
     let sides = [one.get_heads(), other.get_heads()];
     one.merge(&mut other).map_err(invalid)?;
-    for at in joined(&one, text, &sides)?.into_iter().rev() {
-        one.splice_text(text, at, 0, " ").map_err(invalid)?;
+    for (text, at) in joined(&mut one, text, &sides)?.iter().rev() {
+        one.splice_text(text, *at, 0, " ").map_err(invalid)?;
     }
     one.text(text).map_err(invalid)
 }
 
-/// Every text in `object`.
-fn texts_under(doc: &AutoCommit, object: &ObjId, found: &mut Vec<ObjId>) {
-    match doc.object_type(object) {
-        Ok(ObjType::Text) => found.push(object.clone()),
-        Ok(ObjType::List) => doc.list_range(object, ..).filter(|item| matches!(item.value, ValueRef::Object(_))).for_each(|item| texts_under(doc, &item.id(), found)),
-        Ok(_) => doc.map_range(object, ..).filter(|item| matches!(item.value, ValueRef::Object(_))).for_each(|item| texts_under(doc, &item.id(), found)),
-        Err(_) => {}
-    }
-}
-
-/// Where in `text`, after a merge of `sides`, a space is missing between two words that ran together: one ended and the next began there on
-/// every side that had them. That happens if one side puts a word where another takes out what stood between, or both write in an empty text.
-fn joined(doc: &AutoCommit, text: &ObjId, sides: &[Vec<ChangeHash>]) -> Result<Vec<usize>, Error> {
-    let now = doc.text(text).map_err(invalid)?;
-    let sides: Vec<(String, &[ChangeHash])> = sides.iter().filter_map(|side| Some((doc.text_at(text, side).ok()?, &side[..]))).collect();
-    let written: HashSet<&str> = sides.iter().flat_map(|(was, _)| was.split_whitespace()).collect();
-    let sides: Vec<(Vec<char>, &[ChangeHash])> = sides.iter().map(|(was, side)| (was.chars().collect(), *side)).collect();
-    // Where `side` has the letter that's at `at` now.
-    let place = |at: usize, side: &[ChangeHash]| {
-        let letter = doc.get_cursor(text, at, None).ok()?;
-        let was = doc.get_cursor_position(text, &letter, Some(side)).ok()?;
-        (doc.get_cursor(text, was, Some(side)).ok()? == letter).then_some(was)
-    };
-    let edge = |beside: Option<&char>| beside.is_none_or(|letter| !letter.is_alphanumeric());
-    let (mut found, mut start) = (vec![], 0);
-    for word in now.split_inclusive(char::is_whitespace) {
-        let letters: Vec<char> = word.trim_end().chars().collect();
-        if !written.contains(word.trim_end()) {
-            found.extend((1..letters.len()).filter(|&at| !alone(letters[at - 1]) && !alone(letters[at])).map(|at| start + at).filter(|&at| {
-                let on: Vec<_> = sides.iter().map(|(was, side)| (was, place(at - 1, side), place(at, side))).collect();
-                on.iter().any(|(_, end, _)| end.is_some()) && on.iter().any(|(.., start)| start.is_some()) && on.iter().all(|(was, end, start)| {
-                    end.is_none_or(|end| edge(was.get(end + 1))) && start.is_none_or(|start| edge(start.checked_sub(1).and_then(|before| was.get(before))))
-                })
-            }));
+/// Where in the texts in `object`, after a merge of `sides`, a space is missing between two words that ran together: one ended and the next began
+/// there on every side that had them, a sign only after a space. That happens if one side puts a word where another takes out what stood between,
+/// or both write in an empty text.
+fn joined(doc: &mut AutoCommit, object: &ObjId, sides: &[Vec<ChangeHash>]) -> Result<Vec<(ObjId, usize)>, Error> {
+    let heads = doc.get_heads();
+    // What each side says in a text, and for each letter there now, its place in that. Only of texts that no side has as they are.
+    let mut texts: BTreeMap<ObjId, Vec<(Vec<char>, Vec<Option<usize>>)>> = BTreeMap::new();
+    for (nth, side) in sides.iter().enumerate() {
+        for patch in doc.diff_obj(object, side, &heads, true).map_err(invalid)? {
+            if !matches!(doc.object_type(&patch.obj), Ok(ObjType::Text)) {
+                continue;
+            }
+            let on = texts.entry(patch.obj.clone()).or_default();
+            if on.len() == nth {
+                let was: Vec<char> = doc.text_at(&patch.obj, side).map_err(invalid)?.chars().collect();
+                let places = (0..was.len()).map(Some).collect();
+                on.push((was, places));
+            }
+            let Some((_, places)) = on.get_mut(nth) else { continue };
+            match patch.action {
+                PatchAction::SpliceText { index, value, .. } => drop(places.splice(index..index, value.make_string().chars().map(|_| None))),
+                PatchAction::DeleteSeq { index, length } => drop(places.drain(index..index + length)),
+                _ => {}
+            }
         }
-        start += word.chars().count();
+    }
+    let mut found = vec![];
+    for (text, on) in texts.into_iter().filter(|(_, on)| on.len() == sides.len()) {
+        let now: Vec<char> = doc.text(&text).map_err(invalid)?.chars().collect();
+        found.extend((1..now.len()).filter(|&at| {
+            let (last, next) = (now[at - 1], now[at]);
+            let ends = |after: &char| !after.is_alphanumeric();
+            let starts = |before: &char| if next.is_alphanumeric() { !before.is_alphanumeric() } else { before.is_whitespace() };
+            ![last, next].iter().any(|letter| letter.is_whitespace() || alone(*letter))
+                && [at - 1, at].iter().all(|at| on.iter().any(|(_, places)| places[*at].is_some()))
+                && on.iter().all(|(was, places)| {
+                    places[at - 1].is_none_or(|end| was.get(end + 1).is_none_or(ends))
+                        && places[at].is_none_or(|start| start.checked_sub(1).is_none_or(|before| starts(&was[before])))
+                })
+        }).map(|at| (text.clone(), at)));
     }
     Ok(found)
 }

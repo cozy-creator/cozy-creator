@@ -97,7 +97,8 @@ export function carried(from: string, to: string, at: number): number {
 }
 
 /** `ours` and `theirs`, each made from `base`, as one: what either took out is gone and what each put in is there, as Automerge merges text.
- *  A word that ended where the next one began, on each side that has them, gets a space, as Calcifer puts it (crdt.rs `joined`). */
+ *  A word that ended where the next one began, on each side that has them, gets a space, as Calcifer puts it (crdt.rs `joined`); a sign only
+ *  if there was one before it. */
 export function merge(base: string, ours: string, theirs: string): string {
   if (ours === base) return theirs
   if (theirs === base || theirs === ours) return ours
@@ -113,10 +114,12 @@ export function merge(base: string, ours: string, theirs: string): string {
     const on = sides.map((side) => (side.edits.some((edit) => edit.at <= at && at < edit.at + edit.delete) ? undefined : side.next++))
     if (!on.includes(undefined)) found.push({ letter, on })
   })
-  const ends = (side: number, at: number | undefined, step: number) => at === undefined || !sides[side].text[at + step]?.match(WORDS)
+  const beside = (side: number, at: number | undefined, step: number) => (at === undefined ? undefined : sides[side].text[at + step]) ?? " "
   return found.map(({ letter, on }, at) => {
     const last = found[at - 1]
-    const joined = last && !APART.test(last.letter) && !APART.test(letter) && sides.every((_, side) => ends(side, last.on[side], 1) && ends(side, on[side], -1))
+    if (!last || APART.test(last.letter) || APART.test(letter)) return letter
+    const starts = (before: string) => (letter.match(WORDS) ? !before.match(WORDS) : /\p{White_Space}/u.test(before))
+    const joined = sides.every((_, side) => !beside(side, last.on[side], 1).match(WORDS) && starts(beside(side, on[side], -1)))
     return joined ? ` ${letter}` : letter
   }).join("")
 }

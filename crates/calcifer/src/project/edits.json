@@ -28,6 +28,15 @@
     {"from":"a fox on a pier","one":"a fox on a long pier","other":"a fox on a","merged":"a fox on a long "},
     {"from":"a fox on a pier","one":"a fox by a pier","other":"a fox","merged":"a fox by"},
     {"from":"a fox, red","one":"a cat, red","other":"a red","merged":"a cat red"},
-    {"from":"一, 二","one":"一三, 二","other":"一二","merged":"一三二"}
+    {"from":"一, 二","one":"一三, 二","other":"一二","merged":"一三二"},
+    {"from":"a (red fox:1.2), pier","one":"a (red fox:1.3), pier","other":"a (red cat:1.2), pier","merged":"a (red cat:1.3), pier"},
+    {"from":"see https://a.b/v1/fox now","one":"see https://a.b/v2/fox now","other":"see https://a.b/v1/cat now","merged":"see https://a.b/v2/cat now"},
+    {"from":"<hero>, a fox (near <pier>)!","one":"<hero_2>, a fox (near <pier>)!","other":"<hero>, a cat (near <boat>)!","merged":"<hero_2>, a cat (near <boat>)!"},
+    {"from":"wait... a (fox), pier","one":"so wait... a (fox)!, pier","other":"wait... a cat, pier","merged":"so wait... a cat!, pier"},
+    {"from":"the flag 🇫🇷 and 👩‍🚀 ❤️ wave","one":"the flag 🇫🇷 and 👩‍🚀 ❤️ wave back","other":"all the flag 🇫🇷 and 👩‍🚀 ❤️ wave","merged":"all the flag 🇫🇷 and 👩‍🚀 ❤️ wave back"},
+    {"from":"（红色），狐狸在码头","one":"（红色），大狐狸在码头","other":"（红色），狐狸在码头！","merged":"（红色），大狐狸在码头！"},
+    {"from":"{\"a\":\"fox\",\"b\":\"pier\"}","one":"{\"b\":\"pier\"}","other":"{\"a\":\"fox\",\"c\":\"red\",\"b\":\"boat\"}","merged":"{\"c\":\"red\",\"b\":\"boat\"}"},
+    {"from":"we walk along a pier","one":"we walk along a long pier","other":"we walk along a","merged":"we walk along a long "},
+    {"from":"<hero>, <pier>","one":"<hero>, red <pier>","other":"<hero>","merged":"<hero> red "}
   ]
 }

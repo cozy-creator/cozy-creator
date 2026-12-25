@@ -19,6 +19,8 @@ fn words(of: &Computer, name: &str) -> String {
 async fn two_saves_of_a_text_merge() {
     let long = (0..3000).map(|n| format!("word{n}")).collect::<Vec<_>>().join(" ");
     let around = |text: &str| format!("at dusk, {text}, in rain");
+    let keys: String = (0..1000).map(|n| format!("\"key{n}\":\"v{n}\",")).collect();
+    let row = |first: &str, last: &str| format!("{{\"first\":\"{first}\",{keys}\"last\":\"{last}\"}}");
     let cases = [
         ("both_ends", "a fox on a pier".into(), "a red fox on a pier".into(), "at dusk, a fox on a pier, in rain".into(), vec!["at dusk, a red fox on a pier, in rain".into()]),
         ("around", "a fox".into(), "at dusk, a fox, in rain".into(), "wide shot: a fox".into(), vec!["at dusk, wide shot: a fox, in rain".into(), "wide shot: at dusk, a fox, in rain".into()]),
@@ -32,6 +34,7 @@ async fn two_saves_of_a_text_merge() {
         ("comma_cut", "a fox, red".into(), "a cat, red".into(), "a red".into(), vec!["a cat red".into()]),
         ("both_anew", "a fox".into(), "red boat".into(), "blue car".into(), vec!["red boat blue car".into(), "blue car red boat".into()]),
         ("long", long.clone(), around(&long), long.replace("word1500 ", ""), vec![around(&long.replace("word1500 ", ""))]),
+        ("no_spaces", row("one", "fox"), row("two", "fox"), row("one", "cat"), vec![row("two", "cat")]),
     ];
     let f = Fixture::new().await;
     for (name, from, ..) in &cases {
@@ -52,6 +55,28 @@ async fn two_saves_of_a_text_merge() {
     let wrong: Vec<_> = cases.iter().flat_map(|(name, .., wanted)| [&a, &b].map(|of| (name, words(of, name), wanted)))
         .filter(|(_, is, wanted)| !wanted.contains(is)).map(|(name, is, _)| (name, said(is))).collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Each made a box of one name: in the words of the one renamed, its mentions change and nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_renamed_by_a_merge_changes_only_its_mentions() {
+    let f = Fixture::new().await;
+    f.replicas().await;
+    for (dir, shot) in [(&f.a, "shot_a"), (&f.b, "shot_b")] {
+        add_box(dir, "hero", "a person");
+        add_box(dir, shot, "<hero>, a fox (near <hero>:1.3), <hero>!");
+    }
+    for dir in [&f.a, &f.b, &f.a] {
+        f.sync(dir).await;
+    }
+    let said = [&f.a, &f.b].map(|dir| {
+        let held = names::opened(dir);
+        ["shot_a", "shot_b"].map(|shot| held.written.get(shot).unwrap().get("prompt").unwrap().as_str().unwrap().to_owned())
+    });
+    let mut one = said[0].clone();
+    one.sort();
+    assert_eq!(one, ["<hero>, a fox (near <hero>:1.3), <hero>!", "<hero_2>, a fox (near <hero_2>:1.3), <hero_2>!"]);
+    assert_eq!(said[0], said[1]);
 }
 
 /// The words of a text: each is a letter that no other word has.
