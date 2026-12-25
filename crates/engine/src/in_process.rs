@@ -2904,6 +2904,86 @@ mod tests {
         InProcessMachine::boot_local(local_options(dir.path(), 17)).await.expect("the next start").shutdown();
     }
 
+    /// In a process of its own: its lines go where a machine's do, whichever thread says them.
+    #[test]
+    fn the_log_says_a_run_by_the_machines_own_number() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "in_process::tests::runs_to_look_for", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[ignore = "run by the_log_says_a_run_by_the_machines_own_number"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runs_to_look_for() {
+        use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
+        const MARK: &str = "qz7sunflower";
+        const LENGTH: usize = 1_234_567;
+        let dir = tempfile::tempdir().unwrap();
+        let options = || local_options(dir.path(), 18);
+        let logs = [dir.path().join("logs"), dir.path().join("tensorfs-store/logs"), dir.path().join("machine-root/var/lib/cozy/machine/logs")];
+        tracing_subscriber::registry().with(crate::config::log_layer(&logs[0]).unwrap()).init();
+        let log = || -> String {
+            let files = logs.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flatten();
+            files.map(|file| String::from_utf8_lossy(&std::fs::read(file.unwrap().path()).unwrap()).into_owned()).collect()
+        };
+        let says = |what: &'static str, of: String| {
+            let log = &log;
+            async move {
+                let until = std::time::Instant::now() + Duration::from_secs(60);
+                while !log().lines().any(|line| line.contains(what) && line.ends_with(&of)) {
+                    assert!(std::time::Instant::now() < until, "never said: {what} {of}\n{}", log());
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+
+        // Nothing answers there: a run says so, and asks again.
+        let origin = format!("http://{}", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        let picture = dir.path().join(format!("{MARK}.png"));
+        std::fs::write(&picture, vec![7; LENGTH]).unwrap();
+        let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&vec![7; LENGTH]));
+        let call = |prompt: &str| v1::RunSpec {
+            kind: v1::RunKind::Call,
+            source: Some(v1::Source::Release(v1::Release { package: "author/package".into(), ..Default::default() })),
+            entrypoint: "run".into(),
+            payload: Some(v1::Json::parse(&serde_json::json!({"prompt": format!("{MARK} {prompt}"), "picture": format!("{MARK}.png")}).to_string()).unwrap()),
+            inputs: vec![v1::InputFile { field: "picture".into(), digest: digest.clone(), length: LENGTH as u64, media_type: "image/png".into(), order: 0 }],
+            hub: Some(v1::HubAccess { origin: origin.clone(), ..Default::default() }),
+            ..Default::default()
+        };
+        let key = format!("{MARK}-item");
+        let predicted = |spec| v1::RunSpec { predicted: Some(key.clone()), ..spec };
+        let with_token = v1::RunSpec { providers: Some(v1::ProviderAccess { huggingface: MARK.into(), ..Default::default() }), ..call("a field") };
+
+        let host = InProcessMachine::boot_local(options()).await.unwrap();
+        let machine = host.machine();
+        machine.put_objects(vec![(digest.clone(), LENGTH as u64, picture)]).await.unwrap();
+        machine.prepare(v1::Prepare { items: vec![v1::Predicted { key: key.clone(), spec: call("a field"), interface: None }] }).await.unwrap();
+        says("can't connect", String::new()).await;
+        let runs = [("same", predicted(call("a field"))), ("other", predicted(call("a forest"))), ("with-token", with_token)];
+        let runs = runs.map(|(id, spec)| v1::RunRequest { id: format!("{MARK}-{id}"), spec }).to_vec();
+        let sent = machine.submit_batch(v1::RunBatch { runs, ..Default::default() }).await.unwrap().0;
+        let numbers: Vec<u64> = sent.into_iter().map(|run| run.unwrap().number).collect();
+        for number in &numbers {
+            says("can't connect", format!(" run={number}")).await;
+        }
+        machine.prepare(v1::Prepare::default()).await.unwrap();
+        says("dropped", String::new()).await;
+        stop(host);
+        let next = InProcessMachine::boot_local(options()).await.unwrap();
+        says("needs_access", format!(" run={}", numbers[2])).await;
+        stop(next);
+
+        let log = log();
+        assert!(log.contains(&format!("run {} is the request list item ", numbers[0])) && log.contains(&format!("run {} names list item ", numbers[1])), "{log}");
+        let found: Vec<&str> = log.lines().filter(|line| [MARK, &LENGTH.to_string()].iter().any(|told| line.contains(told))).collect();
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
     /// In a process of its own: a process declares its local origins once.
     #[test]
     fn a_stop_ends_runs_whose_hub_does_not_answer_and_the_next_start_prepares_them() {

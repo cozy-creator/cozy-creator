@@ -131,9 +131,7 @@ impl Pool {
             return;
         }
 
-        let caller = crate::sealed_vault::within_scope_opt(next_key.scope.as_deref(), || {
-            engine.caller_id(&record.id)
-        });
+        let run = record.id.clone();
         let construction = plan.construction.clone();
         let room = |cached: u64| {
             varena::ledger::host::budget()
@@ -149,7 +147,7 @@ impl Pool {
                     .get_in_scope(&live_key)
                     .is_ok_and(|now| now.state == State::Queued && now.cancel_actor.is_none())
         };
-        let (pool_end, caller_end, construction_end) = (Arc::downgrade(self), caller.clone(), construction.clone());
+        let (pool_end, run_end, construction_end) = (Arc::downgrade(self), run.clone(), construction.clone());
         let ended = move |stage: &crate::stage::Stage| {
             let (read, ms) = (stage.read(), stage.took_ms());
             let why = match (stage.stopped(), stage.short()) {
@@ -158,7 +156,7 @@ impl Pool {
                 _ => "",
             };
             tracing::info!(
-                run = %caller_end,
+                run = %run_end,
                 construction = %construction_end,
                 "stage queued next: {} of {} in RAM in {ms} ms ({} cached, {} read from disk at {:.2} GB/s){why}",
                 load_ahead::gib(stage.done()),
@@ -170,11 +168,11 @@ impl Pool {
             if let Some(pool) = pool_end.upgrade() {
                 pool.notes.note(serde_json::json!({
                     "event": "stage_queued_next",
-                    "run": caller_end,
+                    "run": run_end,
                     "plan": construction_end,
-                    "total": stage.total(),
-                    "cached": stage.cached(),
-                    "read": read,
+                    "total_mib": stage.total() >> 20,
+                    "cached_mib": stage.cached() >> 20,
+                    "read_mib": read >> 20,
                     "ms": ms,
                     "stopped": stage.stopped(),
                     "short": stage.short(),
@@ -183,7 +181,7 @@ impl Pool {
         };
 
         tracing::info!(
-            run = %caller,
+            run = %run,
             construction = %construction,
             chunks = chunks.len(),
             "stage queued next: pre-staging next model weights into host RAM while active GPU job steps"

@@ -4811,8 +4811,9 @@ impl Pool {
                         g.finish(false, "claim declined");
                     }
                     if let Err(error) = claimed {
-                        // One the journal couldn't take now is sent again once it can (`Submitted::left`). One it won't take fails the run.
-                        if !crate::journal::unwritten(&error) && crate::sealed_vault::downcast_locked(&error).is_none() {
+                        // One the journal couldn't take now, or whose project's folder is gone, is sent again once it can (`Submitted::left`).
+                        // One it won't take fails the run.
+                        if !crate::journal::unwritten(&error) && crate::sealed_vault::downcast_locked(&error).is_none() && !engine_cb.folder_gone(&run_id, &error) {
                             let _ = crate::sealed_vault::within_optional_scope(scope, || {
                                 let failed = engine_cb.fail_unstarted(&run_id, "scheduler_failed", format!("Couldn't record that this run started: {error}"));
                                 if let Some(calls) = &calls_cb { calls.ended(&run_id); }
@@ -5369,7 +5370,7 @@ impl Pool {
 
         // Build progress, request, and `cl-1435` liveness callbacks for permanent workers.
         let caller = calls.map(|c| Arc::new(c.caller(&record, held, document, &spool)));
-        let seen = Arc::new(Mutex::new(crate::calls::Seen::default()));
+        let seen = Arc::new(Mutex::new(crate::calls::Seen::beginning(engine, id)));
         let on_progress: crate::scheduler::shell::ProgressFn = {
             let engine = Arc::clone(engine);
             let pool = Arc::clone(self);
@@ -6086,7 +6087,7 @@ impl Pool {
             engine,
             pool: self,
             id,
-            seen: Default::default(),
+            seen: crate::calls::Seen::beginning(engine, id),
             generation: &held.record,
             spool: None,
             caller: None,
@@ -10604,7 +10605,10 @@ mod option_b_pool_tests {
         }
         /// A run of a project. Its record takes several pages, so writing its end needs new ones.
         fn asks_in(&self, storage: &LocalPrivateStorage, id: &str) -> io::Result<String> {
-            let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: Self::GENERATION.into(), gpus: 1, degree: 1, local_private: Some(storage.clone()), lane: "l".repeat(60_000), ..Default::default() };
+            self.asks_with(storage, id, 1)
+        }
+        fn asks_with(&self, storage: &LocalPrivateStorage, id: &str, gpus: u32) -> io::Result<String> {
+            let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: Self::GENERATION.into(), gpus, degree: gpus, local_private: Some(storage.clone()), lane: "l".repeat(60_000), ..Default::default() };
             let engine = &self.service.engine;
             let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation, objects: &[], spec: &[] }], false)?.remove(0)?.0;
             Ok(engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None)?.id)
@@ -11242,6 +11246,52 @@ mod option_b_pool_tests {
         machine.comes_to(&run, State::Completed);
     }
 
+    /// cl-1529: a project's folder goes as its run renders, or while its run waits in line, for a GPU or without one. Other runs get the
+    /// GPU all the same, and nothing is tried over and over. Once the folder is back, and nothing else happens on the machine, the run that
+    /// rendered ends as failed, since its outputs had nowhere to go, and the one that waited goes.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_gone_with_a_run_keeps_no_other_off_the_gpu() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for (renders, gpus) in [(true, 1), (false, 1), (false, 0)] {
+            let case = format!("renders: {renders}, GPUs: {gpus}");
+            let machine = OneGpu::new();
+            let engine = &machine.service.engine;
+            let held = Arc::new(AtomicBool::new(!renders));
+            let holds = held.clone();
+            machine.service.hold_while(move || holds.load(Ordering::Relaxed));
+            let answers = machine.answers.clone();
+            let answer = answers.lock().unwrap();
+            let storage = machine.project("project");
+            let run = machine.asks_with(&storage, "private", gpus).unwrap();
+            if renders { machine.comes_to(&run, State::Running); }
+            let elsewhere = machine.dir.path().join("elsewhere");
+            fs::rename(&storage.view_root, &elsewhere).unwrap();
+            drop(answer);
+            held.store(false, Ordering::Relaxed);
+            let next = machine.asks("next", OneGpu::GENERATION);
+            machine.comes_to(&next, State::Completed);
+            let passes = engine.activity_epoch();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let passes = engine.activity_epoch() - passes;
+            assert!(passes < 5, "{case}: dispatch was woken {passes} times in 300 ms");
+            let waits = crate::private_journal::for_all(|| engine.get(&run)).unwrap();
+            assert_eq!((waits.state == State::Queued, waits.waiting.is_some_and(|why| why.contains("folder"))), (!renders, !renders), "{case}");
+            fs::rename(&elsewhere, &storage.view_root).unwrap();
+            if gpus > 0 {
+                machine.comes_to(&run, if renders { State::Failed } else { State::Completed });
+                let why = engine.get(&run).unwrap().failure.unwrap_or_default();
+                assert_eq!(why.contains("project_folder_gone"), renders, "{case}: {why}");
+                continue;
+            }
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while engine.get(&run).unwrap().state == State::Queued {
+                assert!(Instant::now() < until, "{case}: it still waits");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
     #[cfg(unix)]
     fn private_run(machine: &OneGpu) -> (LocalPrivateStorage, String) {
         let storage = machine.project("project");
@@ -11353,6 +11403,30 @@ mod option_b_pool_tests {
             let recorded = || engine.calls(&run).unwrap().len() == 1;
             assert!((0..100).any(|_| recorded() || { std::thread::sleep(std::time::Duration::from_millis(10)); false }));
         }
+    }
+
+    /// cr-592: the worker a paused run goes on with counts from 0, and nothing of it showed until it had counted as much as the first.
+    #[cfg(unix)]
+    #[test]
+    fn a_paused_runs_progress_goes_on_where_it_stopped() {
+        let machine = OneGpu::new();
+        let engine = &machine.service.engine;
+        let answers = machine.answers.clone();
+        let _answer = answers.lock().unwrap();
+        let run = machine.asks("run", OneGpu::GENERATION);
+        machine.comes_to(&run, State::Running);
+        let pool = machine.service.pool().unwrap();
+        let shows = |worker: &mut crate::calls::Seen, stage: &str, advance: u64| {
+            crate::calls::observe(engine, &pool, &run, worker, &Frame { stage: stage.into(), advance, ..Default::default() }, None);
+            let shown = engine.get(&run).unwrap();
+            let progress: serde_json::Value = serde_json::from_str(shown.progress.as_deref().unwrap()).unwrap();
+            (progress["stage"].as_str().unwrap().to_owned(), shown.completed_units)
+        };
+        let mut first = crate::calls::Seen::beginning(engine, &run);
+        assert_eq!(shows(&mut first, "encoding", 3), ("encoding".to_owned(), 3));
+        let mut next = crate::calls::Seen::beginning(engine, &run);
+        assert_eq!(shows(&mut next, "denoising", 0), ("denoising".to_owned(), 3));
+        assert_eq!(shows(&mut next, "decoding", 1), ("decoding".to_owned(), 4));
     }
 
     /// cl-1518: the scheduler's own thread ends a run that it refuses, and waits there for no other run's outcome, whose maker may be waiting

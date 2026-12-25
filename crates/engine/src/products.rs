@@ -75,7 +75,7 @@ fn retain_with_hooks(
         retention_id: owner.into(),
     };
     {
-        let _custody = engine.object_custody.lock().unwrap();
+        let _custody = crate::private_io::within(scope.clone(), || engine.hold_objects());
         crate::private_io::within(scope, || {
             engine.bind_native_output_for(run, actor, owner, &crate::stored::encode(&native))
         })?;

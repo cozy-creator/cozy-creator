@@ -1498,7 +1498,9 @@ fn cancel(engine: &Engine, child: &Execution) {
 /// that began, and the overall share shown.
 #[derive(Default)]
 pub(crate) struct Seen {
-    pub completed: u64,
+    completed: u64,
+    /// What the run had counted before this attempt.
+    before: u64,
     steps: (String, u64, Vec<f64>),
     timed: Option<Option<(u64, f64)>>,
     stage: (String, u64),
@@ -1515,6 +1517,13 @@ pub(crate) struct Seen {
 const OVERALL_UNDER: f64 = 0.99;
 
 impl Seen {
+    /// Of an attempt of run `id` that begins now. Its worker counts from 0, and the run's count never goes back: one that was paused
+    /// goes on from what it had.
+    pub(crate) fn beginning(engine: &Engine, id: &str) -> Self {
+        let before = engine.get(id).map_or(0, |record| record.completed_units);
+        Self { completed: before, before, ..Self::default() }
+    }
+
     /// Run `id`'s overall share (Paul 11-09, 2a): its time running over its whole time here
     /// (`estimate::whole_ms`, worked out once under the active VRAM limit regime), never falling
     /// while the prior holds; None without an applicable estimate. When elapsed time or live
@@ -1652,7 +1661,7 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
     }
     // `advance` is the attempt's monotone position in completed units (Runtime
     // `Telemetry`); a zero one is telemetry, not work.
-    seen.completed = seen.completed.max(frame.advance);
+    seen.completed = seen.completed.max(seen.before.saturating_add(frame.advance));
     let mut payload = json!({"stage": frame.stage.chars().take(STAGE_CHARS).collect::<String>(), "step_ms": frame.step_ms.unwrap_or(0.0)});
     // A count of bytes (the Runtime's `loading <component>`) is bytes: a rate and a time left, never steps (cl-921).
     let bytes = frame.unit == BYTES;

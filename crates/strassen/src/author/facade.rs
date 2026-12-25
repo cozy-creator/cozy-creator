@@ -2900,6 +2900,17 @@ impl<'r> Request<'r> {
         self.host.borrow_mut().on_progress(step, total, message);
     }
 
+    /// Reports a step of a sampling loop. `can_pause`: the loop checks [`Self::check_yield_at_step`] after it. A machine's scheduler asks a run to pause
+    /// only at such steps, so a loop that checks without saying so here is never asked.
+    pub fn sampled(&mut self, step: usize, total: usize, message: &str, can_pause: bool) {
+        let mut host = self.host.borrow_mut();
+        if can_pause {
+            host.on_step(step, total, message);
+        } else {
+            host.on_progress(step, total, message);
+        }
+    }
+
     /// Cooperative cancellation + optional Tier-2 [`StepYieldGate`] boundary check between steps.
     pub fn maybe_yield(&mut self, step_idx: usize, total_steps: usize) -> AuthorResult<bool> {
         self.check_cancelled()?;
@@ -5311,12 +5322,7 @@ impl<'r> Request<'r> {
                     let global_step = base.global_step_index(step_pos);
                     let global_total = base.global_total_steps();
                     if let Some(stage) = base.progress_stage() {
-                        let (mut host, done) = (self.host.borrow_mut(), global_step.saturating_add(1));
-                        if resumable {
-                            host.on_step(done, global_total, stage);
-                        } else {
-                            host.on_progress(done, global_total, stage);
-                        }
+                        self.sampled(global_step.saturating_add(1), global_total, stage, resumable);
                     }
                     if resumable
                         && self.check_yield_at_step(global_step, global_total)?

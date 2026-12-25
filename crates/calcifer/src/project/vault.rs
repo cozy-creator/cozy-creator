@@ -984,10 +984,18 @@ pub(crate) fn keep_code(root: &FsPath, code: &str) -> Result<(), Error> {
 }
 
 pub(crate) fn plain_project_id(root: &FsPath) -> Option<String> {
+    super::db::identity(&plain_database(root)?).map(|(id, _)| id)
+}
+
+/// A plain project's id and code (`db::address`).
+pub(super) fn plain_address(root: &FsPath) -> Option<(String, Option<String>)> { super::db::address(&plain_database(root)?) }
+
+fn plain_database(root: &FsPath) -> Option<rusqlite::Connection> {
     if encrypted(root) { return None; }
-    let metadata = fs::symlink_metadata(root.join(super::db::DB)).ok()?;
+    let path = root.join(super::db::DB);
+    let metadata = fs::symlink_metadata(&path).ok()?;
     if !metadata.is_file() || metadata.file_type().is_symlink() { return None; }
-    super::kept_identity(root).map(|(id, _)| id)
+    super::db::connect(&path, true).ok()
 }
 
 /// The index's folders, for [`known_root`].
