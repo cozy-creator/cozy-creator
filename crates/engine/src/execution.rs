@@ -2046,15 +2046,12 @@ impl Engine {
             waiters.fire();
             return Ok(bound);
         }
-        let result = self.with_journal_deferred(|j| j.bind_prepared(id, invocation, preparation, memo, answer));
+        // Other runs need these locks, so this waits for no other program with them.
+        let result = self.with_journal_deferred(|j| j.at_once(|j| j.bind_prepared(id, invocation, preparation, memo, answer)));
         let (record, flush) = match result {
             Ok((bound, token)) => (Ok(bound), token),
-            // Its preparation goes on, and asks again (`Service::bind_prepared`).
-            Err(err) if crate::journal::unwritten(&err) => {
-                drop((progress, owned));
-                self.notify_activity();
-                return Err(err);
-            }
+            // Its preparation goes on, and asks again (`Service::bind_prepared`). Nothing changed, so nobody is woken.
+            Err(err) if crate::journal::unwritten(&err) => return Err(err),
             Err(err) => (Err(err), JournalFlush::Done),
         };
         let held = progress.remove(&key);
@@ -2846,15 +2843,20 @@ impl Engine {
     /// once it no longer does. Shown in the run's state while it is queued; nothing durable is
     /// written.
     pub(crate) fn waiting(&self, id: &str, reason: Option<String>) -> io::Result<()> {
-        self.set_waiting(id, reason, None)
+        self.set_waiting(id, reason, None, false)
+    }
+
+    /// `waiting`, for a run that the journal refused with `error`: without waiting for the journal.
+    pub(crate) fn waiting_to_write(&self, id: &str, error: &io::Error) -> io::Result<()> {
+        self.set_waiting(id, crate::journal::waits_for(error).map(str::to_owned), None, true)
     }
 
     /// Queued run `id` waits `reason` at `place` in this machine's line (1 is next), as `waiting`.
     pub(crate) fn in_line(&self, id: &str, place: u32, reason: String) -> io::Result<()> {
-        self.set_waiting(id, Some(reason), Some(place))
+        self.set_waiting(id, Some(reason), Some(place), false)
     }
 
-    fn set_waiting(&self, id: &str, reason: Option<String>, place: Option<u32>) -> io::Result<()> {
+    fn set_waiting(&self, id: &str, reason: Option<String>, place: Option<u32>, at_once: bool) -> io::Result<()> {
         let key = self.run_key(id);
         let mut progress = self.progress.lock();
         if progress.get(&key).map_or(reason.is_none(), |held| held.waiting == reason && held.place == place) {
@@ -2881,7 +2883,8 @@ impl Engine {
                     pending_waiters = waiters;
                 }
             } else {
-                record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(&key)))?;
+                let reserve = |j: &mut Journal| j.reserve_observations(id, progress.get(&key));
+                record = self.with_journal_coalesced(|j| if at_once { j.at_once(reserve) } else { reserve(j) })?;
             }
         }
         let waits = progress.get(&key).and_then(|held| held.waits.clone());

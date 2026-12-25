@@ -705,25 +705,44 @@ pub(crate) fn db_error(error: impl std::fmt::Display + 'static) -> io::Error {
     use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, DiskFull, FileLockingProtocolFailed, SystemIoFailure};
     let code = (&error as &dyn std::any::Any).downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code);
     match code {
-        Some(CannotOpen | DatabaseBusy | DatabaseLocked | DiskFull | FileLockingProtocolFailed | SystemIoFailure) => io::Error::other(Unwritten(error.to_string())),
+        Some(CannotOpen | DatabaseBusy | DatabaseLocked | DiskFull | FileLockingProtocolFailed | SystemIoFailure) => {
+            let why = match code {
+                Some(DiskFull) => FULL,
+                Some(DatabaseBusy | DatabaseLocked | FileLockingProtocolFailed) => HELD,
+                _ => FAILING,
+            };
+            io::Error::other(Unwritten { said: error.to_string(), why })
+        }
         _ => io::Error::other(error.to_string()),
     }
 }
 /// The journal takes no write now: another program holds it, or its disk is full or failing. The same write may work later.
 #[derive(Debug)]
-pub(crate) struct Unwritten(String);
+pub(crate) struct Unwritten {
+    said: String,
+    /// What a run that waits for it waits for, in a person's words.
+    why: &'static str,
+}
+const HELD: &str = "waiting for another program, which has this machine's records open";
+const FULL: &str = "waiting for room: the disk is full";
+const FAILING: &str = "waiting for the disk, which can't be written to now";
 impl std::fmt::Display for Unwritten {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.said)
     }
 }
 impl std::error::Error for Unwritten {}
 pub(crate) fn unwritten(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|inner| inner.is::<Unwritten>())
+    waits_for(error).is_some()
+}
+/// What a run waits for whose write was refused with `error`, if the same write may work later.
+pub(crate) fn waits_for(error: &io::Error) -> Option<&'static str> {
+    error.get_ref()?.downcast_ref::<Unwritten>().map(|unwritten| unwritten.why)
 }
 /// The error of a write that did not reach the journal's file.
 pub(crate) fn not_written(error: &io::Error) -> io::Error {
-    io::Error::other(Unwritten(error.to_string()))
+    let why = if error.kind() == io::ErrorKind::StorageFull { FULL } else { FAILING };
+    io::Error::other(Unwritten { said: error.to_string(), why })
 }
 /// Keeps the first error of a pass that goes on past it, naming the run; one that may pass by itself goes before one that won't.
 pub(crate) fn missed(first: &mut Option<io::Error>, id: &str, error: &io::Error) {
@@ -734,7 +753,10 @@ pub(crate) fn missed(first: &mut Option<io::Error>, id: &str, error: &io::Error)
 /// `error`, said of `what`: [`Unwritten`] still, if it was.
 pub(crate) fn said_of(what: impl std::fmt::Display, error: &io::Error) -> io::Error {
     let said = format!("{what}: {error}");
-    if unwritten(error) { io::Error::other(Unwritten(said)) } else { io::Error::other(said) }
+    match waits_for(error) {
+        Some(why) => io::Error::other(Unwritten { said, why }),
+        None => io::Error::other(said),
+    }
 }
 fn encoded(value: &impl Serialize) -> io::Result<String> {
     serde_json::to_string(value).map_err(db_error)
@@ -2677,9 +2699,8 @@ impl Journal {
                 })
                 .collect::<io::Result<Vec<_>>>()
         });
-        let (accepted, committing) = (accepted?, std::time::Instant::now());
-        payloads.wait()?;
-        tx.commit().map_err(db_error)?;
+        let committing = std::time::Instant::now();
+        let accepted = Self::commit_naming(tx, accepted, payloads)?;
         // A slow acceptance, said by its parts (cl-1123): the database's write lock, its writes, or its payloads' wait for the disk.
         if began.elapsed() > std::time::Duration::from_millis(100) {
             tracing::info!(
@@ -3725,18 +3746,31 @@ impl Journal {
         progress: Option<&ProgressSnapshot>,
         change: impl FnOnce(&mut Execution) -> io::Result<bool>,
         also: impl FnOnce(&rusqlite::Transaction<'_>, &Execution) -> io::Result<()>,
-        owed: crate::project_objects::Owed,
+        mut owed: crate::project_objects::Owed,
     ) -> io::Result<Execution> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         let (record, payloads) = crate::project_objects::together(|| Self::transition(&tx, id, progress, change, also));
-        let record = record?;
-        payloads.wait()?;
-        owed.wait()?;
-        tx.commit().map_err(db_error)?;
-        Ok(record)
+        Self::commit_naming(tx, record.and_then(|record| owed.wait().map(|()| record)), payloads)
+    }
+    /// `done`, once `tx` is committed. Its rows name `payloads`, which are on disk before them, and go again if the journal took no row.
+    fn commit_naming<T>(tx: rusqlite::Transaction<'_>, done: io::Result<T>, mut payloads: crate::project_objects::Owed) -> io::Result<T> {
+        let error = match done.and_then(|done| payloads.wait().map(|()| done)) {
+            Ok(done) => match tx.commit().map_err(db_error) {
+                Ok(()) => return Ok(done),
+                // A failing disk may have the rows all the same, and the next start would read them: their payloads stay.
+                Err(error) if !matches!(waits_for(&error), Some(HELD | FULL)) => return Err(error),
+                Err(error) => error,
+            },
+            Err(error) => {
+                drop(tx);
+                error
+            }
+        };
+        payloads.take_back();
+        Err(error)
     }
     fn transition(
         tx: &rusqlite::Transaction<'_>,

@@ -103,14 +103,14 @@ pub(crate) fn on<T>(scope: &LocalPrivateStorage, work: impl FnOnce(&mut Connecti
 }
 
 thread_local! {
-    /// The project commits the unit running on this thread still has to flush (`together`).
-    static OWED: RefCell<Option<Vec<(Arc<Records>, u64)>>> = const { RefCell::new(None) };
+    /// What the unit running on this thread wrote to projects (`together`).
+    static OWED: RefCell<Option<Owed>> = const { RefCell::new(None) };
 }
 
 fn settle(records: Arc<Records>, commit: u64) -> io::Result<()> {
     let alone = OWED.with_borrow_mut(|owed| match owed {
         Some(owed) => {
-            owed.push((records, commit));
+            owed.commits.push((records, commit));
             None
         }
         None => Some(records),
@@ -118,30 +118,51 @@ fn settle(records: Arc<Records>, commit: u64) -> io::Result<()> {
     alone.map_or(Ok(()), |records| records.durable.wait(commit).map_err(|error| crate::journal::not_written(&error)))
 }
 
+/// The payload `id` is the running unit's.
+pub(crate) fn wrote(scope: &LocalPrivateStorage, id: &str) {
+    OWED.with_borrow_mut(|owed| {
+        if let Some(owed) = owed {
+            owed.payloads.push((scope.clone(), id.to_owned()));
+        }
+    });
+}
+
 /// The project writes of a unit, not flushed yet. Dropped, they are kept by the project's next flush.
-pub(crate) struct Owed(Vec<(Arc<Records>, u64)>);
+#[derive(Default)]
+pub(crate) struct Owed {
+    commits: Vec<(Arc<Records>, u64)>,
+    payloads: Vec<(LocalPrivateStorage, String)>,
+}
 
 impl Owed {
     /// Returns once they are on disk; inside another unit, they are that one's.
-    pub(crate) fn wait(self) -> io::Result<()> {
-        self.0.into_iter().try_for_each(|(records, commit)| settle(records, commit))
+    pub(crate) fn wait(&mut self) -> io::Result<()> {
+        std::mem::take(&mut self.commits).into_iter().try_for_each(|(records, commit)| settle(records, commit))
+    }
+    /// Its payloads, which no row names, go again. One that can't go now stays, and nothing reads it.
+    pub(crate) fn take_back(self) {
+        drop(together(|| {
+            for (scope, id) in &self.payloads {
+                let _ = on(scope, |project| project.execute("DELETE FROM payloads WHERE id=?1", [id]).map_err(failed));
+            }
+        }));
     }
 }
 
 /// `work`, its project writes flushed at once by the caller: before the machine journal commits what names them, so a power loss
 /// leaves no row without its payload.
 pub(crate) fn together<T>(work: impl FnOnce() -> T) -> (T, Owed) {
-    struct Outer(Option<Vec<(Arc<Records>, u64)>>);
+    struct Outer(Option<Owed>);
     impl Drop for Outer {
         fn drop(&mut self) {
             OWED.set(self.0.take());
         }
     }
-    let outer = Outer(OWED.replace(Some(vec![])));
+    let outer = Outer(OWED.replace(Some(Owed::default())));
     let done = work();
     let owed = OWED.take().unwrap_or_default();
     drop(outer);
-    (done, Owed(owed))
+    (done, owed)
 }
 
 /// Ensures pre-existing `objects` tables carry the additive `client_sealed` column.

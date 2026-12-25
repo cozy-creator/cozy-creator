@@ -69,6 +69,7 @@ pub(crate) fn write(scope: Option<&LocalPrivateStorage>, context: &str, value: &
             .and_then(|mut insert| insert.execute(params![file, context, value]))
             .map_err(failed)
     })?;
+    crate::project_objects::wrote(scope, &file);
     let mut encoded = PREFIX.to_vec();
     serde_json::to_writer(&mut encoded, &Reference { format: 1, storage: scope.clone(), context: context.into(), file })?;
     Ok(encoded)

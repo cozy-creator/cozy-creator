@@ -10575,9 +10575,8 @@ mod option_b_pool_tests {
         machine.comes_to(&run, State::Completed);
     }
 
-    /// A run of a project, on the GPU until `answers` is free.
     #[cfg(unix)]
-    fn private_run(machine: &OneGpu) -> (api::machine::LocalPrivateStorage, String) {
+    fn private_project(machine: &OneGpu) -> api::machine::LocalPrivateStorage {
         use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
         let view = machine.dir.path().join("project");
         fs::create_dir(&view).unwrap();
@@ -10585,6 +10584,13 @@ mod option_b_pool_tests {
         let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "a".repeat(64) };
         fs::write(view.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
         assert!(crate::private_io::register(&storage, &marker.token, "u").unwrap());
+        storage
+    }
+
+    /// A run of a project, on the GPU until `answers` is free.
+    #[cfg(unix)]
+    fn private_run(machine: &OneGpu) -> (api::machine::LocalPrivateStorage, String) {
+        let storage = private_project(machine);
         let engine = &machine.service.engine;
         let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, local_private: Some(storage.clone()), ..Default::default() };
         let run = engine.accept_runs("u", vec![crate::journal::Accepting { id: "private", digest: "sha256:private", invocation, objects: &[], spec: b"{}" }], false).unwrap().remove(0).unwrap().0;
@@ -10649,6 +10655,30 @@ mod option_b_pool_tests {
         assert!(said[512].contains("were dropped"), "{}", said[512]);
         let lines: Vec<usize> = said.iter().filter_map(|line| line.parse().ok()).collect();
         assert!(lines.len() > 500 && lines.iter().copied().eq(0..lines.len()), "{lines:?}");
+    }
+
+    /// cl-1564: what the journal refused leaves nothing in the run's project, however often it's asked for.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_write_leaves_nothing_in_its_project() {
+        let machine = OneGpu::new();
+        machine.service.hold_while(|| true);
+        let engine = &machine.service.engine;
+        let storage = private_project(&machine);
+        let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, local_private: Some(storage.clone()), ..Default::default() };
+        let accept = |id: &str| engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: "sha256:private", invocation: invocation.clone(), objects: &[], spec: b"{}" }], false);
+        let run = accept("private").unwrap().remove(0).unwrap().0;
+        let kept = || crate::project_objects::on(&storage, |project| Ok(project.query_row("SELECT COUNT(*) FROM payloads", [], |row| row.get::<_, i64>(0)).unwrap())).unwrap();
+        let before = kept();
+        let bind = || engine.bind_prepared(&run.id, run.invocation.clone(), "", Default::default(), None);
+        for change in ["INSERT", "UPDATE"] {
+            machine.journal().execute_batch(&format!("CREATE TRIGGER refuses_{change} BEFORE {change} ON executions BEGIN SELECT RAISE(ABORT,'refused'); END")).unwrap();
+        }
+        assert!(accept("another").is_err() && bind().is_err());
+        assert_eq!(kept(), before);
+        machine.journal().execute_batch("DROP TRIGGER refuses_UPDATE").unwrap();
+        bind().unwrap();
+        assert!(kept() > before);
     }
 
     /// cl-1564: a call of a run is recorded though another program holds the journal as it's asked for.
@@ -10718,14 +10748,23 @@ mod option_b_pool_tests {
         let engine = &machine.service.engine;
         let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, ..Default::default() };
         let run = engine.accept_runs("u", vec![crate::journal::Accepting { id: "run", digest: "sha256:run", invocation, objects: &[], spec: b"{}" }], false).unwrap().remove(0).unwrap().0.id;
+        // As its preparation begins (`Runs::prepare`).
+        engine.observe_progress(&run, 0, "{}".into()).unwrap();
         engine.with_journal(|journal| journal.full(true)).unwrap();
         let answer = crate::journal::ResultRecord { value: serde_json::json!("x".repeat(1 << 20)), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
         let call = crate::service::Call { entrypoint: "generate".into(), gpus: 1, degree: 1, ..Default::default() };
-        let epoch = engine.activity_epoch();
+        // A refused try wakes nobody, who may wait for the same.
+        let (epoch, invocation) = (engine.activity_epoch(), engine.get(&run).unwrap().invocation);
+        assert!(crate::journal::unwritten(&engine.bind_prepared(&run, invocation, "", Default::default(), Some(answer.clone())).unwrap_err()));
+        assert_eq!(engine.activity_epoch(), epoch);
         std::thread::scope(|threads| {
             let bound = threads.spawn(|| machine.service.bind_prepared(&run, OneGpu::GENERATION, call, "", Default::default(), Some(answer)));
-            // Refused once.
-            engine.wait_activity(epoch, None);
+            // It says why it waits.
+            let mut seen = engine.observed_epoch();
+            while engine.get(&run).unwrap().waiting.is_none_or(|why| !why.contains("disk is full")) {
+                assert!(!bound.is_finished());
+                seen = engine.wait_observed(seen, None);
+            }
             engine.with_journal(|journal| journal.full(false)).unwrap();
             assert_eq!(bound.join().unwrap().unwrap().state, State::Completed);
         });

@@ -399,16 +399,23 @@ impl Service {
         invocation.degree = call.degree;
         invocation.widths = call.widths;
         invocation.parent = call.parent;
-        // A run doesn't fail because the journal can't take what it's bound to, or its known answer, just now: it's asked again, as a pass
-        // of `dispatch_loop` does.
-        let record = loop {
-            match self.engine.bind_prepared(id, invocation.clone(), preparation, memo.clone(), answer.clone()) {
-                Err(error) if crate::journal::unwritten(&error) && !self.stopping() => {
-                    self.engine.wait_activity(self.engine.activity_epoch(), Some(std::time::Duration::from_secs(1)));
-                }
-                bound => break bound?,
+        // A run doesn't fail because the journal can't take what it's bound to, or its known answer, just now: it says what it waits for,
+        // and goes on once the journal takes a write. What other runs do meanwhile changes nothing, so it isn't woken by that.
+        let bind = || self.engine.bind_prepared(id, invocation.clone(), preparation, memo.clone(), answer.clone());
+        let (mut bound, mut said) = (bind(), None);
+        while let Err(error) = &bound {
+            let why = crate::journal::waits_for(error);
+            if why.is_none() || self.stopping() { break; }
+            if said != why {
+                tracing::warn!(run = id, "a run that is ready to start is {}", why.unwrap_or_default());
+                said = why;
             }
-        };
+            // Refused too if the run was never observed: showing it takes a write then.
+            let _ = self.engine.waiting_to_write(id, error);
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            bound = self.engine.writable(id).and_then(|()| bind());
+        }
+        let record = bound?;
         self.retain(&record, held.retention());
         Ok(record)
     }
