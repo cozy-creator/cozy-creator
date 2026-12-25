@@ -860,7 +860,9 @@ impl Updates {
         Ok(())
     }
 
-    fn restart(&self, code: i32, exit: fn(i32)) {
+    /// `held` stays held: this computer's machine is only asked to restart (`on_restart`), and goes on until it is stopped.
+    fn restart(&self, held: Option<super::lifecycle::Activation>, code: i32, exit: fn(i32)) {
+        held.into_iter().for_each(super::lifecycle::Activation::until_restart);
         if let Some(hook) = self.on_restart.get() {
             hook(code);
         } else {
@@ -1489,7 +1491,7 @@ impl Updates {
                 let _ = fs::remove_dir_all(&ps.staging_dir);
             }
         }
-        let (to, _activation) = prepared?;
+        let (to, activation) = prepared?;
         let staged = binary.as_ref().and_then(|b| b.staged.as_ref());
         if let (Some(b), Some(_)) = (&binary, staged) {
             // Kept before the record names it: a rollback renames `.cozy-previous` back. Over a
@@ -1576,7 +1578,7 @@ impl Updates {
                     if let Some(lifecycle) = &self.lifecycle {
                         lifecycle.update_ended();
                     }
-                    self.restart(REPLACE_EXIT, exit);
+                    self.restart(activation, REPLACE_EXIT, exit);
                 }
             }
             return Err(error);
@@ -1605,6 +1607,7 @@ impl Updates {
             lifecycle.update_ended();
         }
         self.restart(
+            activation,
             if binary.is_some() { super::binary::EXEC_EXIT } else { REPLACE_EXIT },
             exit,
         );

@@ -4628,7 +4628,6 @@ fn digest_of(submit: &SubmitRun) -> String {
 mod tests {
     use super::*;
 
-    /// A machine that says one output both whole and as a list is wrong, and a canceled run of it still keeps its words.
     /// What a machine names no run of is one "other work", however many they are.
     #[tokio::test]
     async fn runs_a_machine_does_not_name_are_other_work() {
@@ -4641,6 +4640,7 @@ mod tests {
         }
     }
 
+    /// A machine that says one output both whole and as a list is wrong, and a canceled run of it still keeps its words.
     #[test]
     fn an_output_said_whole_and_as_a_list_stays_whole() {
         let said = [(0, "The fox"), (1, "A cat")].map(|(index, words)| v1::OutputTextDelta::new("text", index, words.into(), 0));
