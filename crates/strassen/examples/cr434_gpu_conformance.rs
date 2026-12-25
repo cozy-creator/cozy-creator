@@ -991,8 +991,25 @@ fn verify_unsupported_encoded_checkpoint_refused(
         tensors: vec![tensor],
         ..Default::default()
     };
-    let header = Header::new(vec![chunk_ref], None, vec![comp], BTreeMap::new())
-        .map_err(|e| format!("header ({scheme}): {e}"))?;
+    let groups = BTreeMap::from([(
+        tensorfs::format::GROUP_PINNED_SHARED,
+        tensorfs::format::GroupMeta {
+            kind: tensorfs::format::GroupKind::PinnedShared,
+            aligned_bytes: chunk_ref.length,
+        },
+    )]);
+    let header = Header::new_v2(
+        vec![chunk_ref],
+        None,
+        vec![tensorfs::format::ComponentV2 {
+            component: comp,
+            arch: "cozy.test.linear/1".into(),
+            groups,
+            tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED],
+        }],
+        BTreeMap::new(),
+    )
+    .map_err(|e| format!("header ({scheme}): {e}"))?;
     let cbor = header
         .to_cbor()
         .map_err(|e| format!("header cbor ({scheme}): {e}"))?;

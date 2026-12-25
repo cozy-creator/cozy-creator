@@ -15,5 +15,6 @@ pub mod entrypoints;
 pub mod layout;
 pub mod model;
 
-pub use config::{Flux3KleinModel, looks_like_flux3_klein_component};
+pub use config::Flux3KleinConfig;
 pub use entrypoints::{GENERATE, GENERATE_TURBO, IMAGE, UPSCALE, package};
+pub use model::derive_manifest_from_author_forward;

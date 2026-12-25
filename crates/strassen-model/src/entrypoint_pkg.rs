@@ -214,6 +214,11 @@ impl EntrypointMountPlan {
         E: std::fmt::Display + 'static,
     {
         let extract_slot_config: SlotConfigExtractFn = Arc::new(move |ckpt, comp_name| {
+            if !ckpt.header().is_v2() {
+                return Err(ModelError::Weights(
+                    tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+                ));
+            }
             let comp = ckpt.component(comp_name).map_err(|e| {
                 ModelError::Weights(format!("missing `{comp_name}` component: {e}"))
             })?;

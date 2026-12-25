@@ -513,6 +513,11 @@ pub fn mount_h3_dit_on_store(
     ck: Arc<Checkpoint>,
     comp_name: &str,
 ) -> Result<()> {
+    if !ck.header().is_v2() {
+        return Err(Error::Weights(
+            tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+        ));
+    }
     store
         .mount_checkpoint(slot, Arc::clone(&ck), comp_name)
         .map_err(|e| Error::Weights(format!("mount H3 DiT {comp_name}: {e}")))?;
@@ -530,6 +535,11 @@ pub fn mount_h3_vae_on_store(
     ck: Arc<Checkpoint>,
     comp_name: &str,
 ) -> Result<strassen::DType> {
+    if !ck.header().is_v2() {
+        return Err(Error::Weights(
+            tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+        ));
+    }
     store
         .mount_checkpoint(slot, Arc::clone(&ck), comp_name)
         .map_err(|e| Error::Weights(format!("mount H3 VAE {comp_name}: {e}")))?;

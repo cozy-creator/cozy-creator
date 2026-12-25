@@ -168,3 +168,82 @@ fn sm89_and_sm120_plan_and_bind_covers_wan_and_flash_na3d_and_bicubic() {
         }
     }
 }
+
+#[test]
+fn v2_header_config_deserializes_and_refuses_legacy_v1_loudly() {
+    use std::collections::BTreeMap;
+    use tensorfs::format::{
+        COZY_ARCH_RELAYVSR_FLASH, COZY_ARCH_RELAYVSR_WAN, ClassRef, Component, ComponentV2, Header,
+        Metadata, V2_REQUIRED_ERROR,
+    };
+
+    let wan_cfg = crate::config::WanVsrConfig::canonical();
+    let flash_cfg = crate::config::FlashVsrConfig::canonical();
+    let wan_comp = Component {
+        name: crate::config::WAN_COMPONENT_NAME.into(),
+        class: ClassRef::default(),
+        config: serde_json::to_value(&wan_cfg)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+        tensors: Vec::new(),
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+    let flash_comp = Component {
+        name: crate::config::FLASH_COMPONENT_NAME.into(),
+        class: ClassRef::default(),
+        config: serde_json::to_value(&flash_cfg)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+        tensors: Vec::new(),
+        assets: BTreeMap::new(),
+        config_file: None,
+    };
+
+    let v1 = Header::new(
+        Vec::new(),
+        None,
+        vec![wan_comp.clone(), flash_comp.clone()],
+        Metadata::new(),
+    )
+    .unwrap();
+    let wan_err = crate::config::WanVsrConfig::from_v2_header(&v1)
+        .unwrap_err()
+        .to_string();
+    assert!(wan_err.contains(V2_REQUIRED_ERROR), "{wan_err}");
+    let flash_err = crate::config::FlashVsrConfig::from_v2_header(&v1)
+        .unwrap_err()
+        .to_string();
+    assert!(flash_err.contains(V2_REQUIRED_ERROR), "{flash_err}");
+
+    let v2 = Header::new_v2(
+        Vec::new(),
+        None,
+        vec![
+            ComponentV2 {
+                component: wan_comp,
+                arch: COZY_ARCH_RELAYVSR_WAN.into(),
+                groups: BTreeMap::new(),
+                tensor_groups: Vec::new(),
+            },
+            ComponentV2 {
+                component: flash_comp,
+                arch: COZY_ARCH_RELAYVSR_FLASH.into(),
+                groups: BTreeMap::new(),
+                tensor_groups: Vec::new(),
+            },
+        ],
+        Metadata::new(),
+    )
+    .unwrap();
+    let (wan_name, parsed_wan) = crate::config::WanVsrConfig::from_v2_header(&v2).unwrap();
+    assert_eq!(wan_name, crate::config::WAN_COMPONENT_NAME);
+    assert_eq!(parsed_wan, wan_cfg);
+    let (flash_name, parsed_flash) = crate::config::FlashVsrConfig::from_v2_header(&v2).unwrap();
+    assert_eq!(flash_name, crate::config::FLASH_COMPONENT_NAME);
+    assert_eq!(parsed_flash, flash_cfg);
+}

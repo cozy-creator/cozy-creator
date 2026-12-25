@@ -565,9 +565,16 @@ fn plan(
                 if is_pdd_overlay && selection.strength != 0.0 {
                     if let Some(heads_key) = pdd_heads_key {
                         let heads_tensor = &factors[heads_key];
-                        if plain(heads_tensor) {
-                            validate(adapter, source_component, heads_key, heads_tensor)?;
+                        if !plain(heads_tensor) {
+                            return Err(refuse(
+                                "dtype",
+                                format!(
+                                    "{source_component}.{heads_key}: PDD heads overlay must be a plain F16/BF16/F32 tensor (got {})",
+                                    heads_tensor.dtype.name()
+                                ),
+                            ));
                         }
+                        validate(adapter, source_component, heads_key, heads_tensor)?;
                         grafts.entry(component.clone()).or_default().push((
                             component.clone(),
                             "proj_out.heads".to_owned(),
@@ -691,13 +698,18 @@ fn first_location(tensor: &Tensor) -> (u64, u64) {
         .map_or((u64::MAX, u64::MAX), |(_, at)| (at.chunk, at.offset))
 }
 
-/// A `cozytensors/2` adapter on a `cozytensors/1` base: no view holds both. `published::outdated` says what to do about the base.
+/// A legacy `cozytensors/1` base checkpoint refused during adapter composition; `published::outdated`
+/// tells the user how to re-import or refresh the base.
 #[derive(Debug)]
 pub(crate) struct OldBase;
 
 impl std::fmt::Display for OldBase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the base is cozytensors/1, and its adapter is cozytensors/2")
+        write!(
+            f,
+            "{}: legacy cozytensors/1 base cannot be composed",
+            tensorfs::format::V2_REQUIRED_ERROR
+        )
     }
 }
 
@@ -708,12 +720,12 @@ impl std::error::Error for OldBase {}
 /// on into the next chunk); no byte is read. The base's components, its pipeline and metadata
 /// (less the recipe that wrote its lane), and `graph` as each adapted component's asset.
 ///
-/// When `base` is `cozytensors/2`, constructs a validated `cozytensors/2` header via
+/// Requires a `cozytensors/2` base (refusing legacy `cozytensors/1` base checkpoints loudly with
+/// [`tensorfs::format::V2_REQUIRED_ERROR`]), and constructs a validated `cozytensors/2` header via
 /// [`Header::new_v2`] preserving every base component's `arch`, `groups`, `config_file`, `config`,
 /// `assets`, and per-tensor `group_id` (across `.base_layer.` renames), while assigning grafted
 /// adapter tensors per `(target_component, source, source_component)` to dedicated non-colliding
-/// [`GroupKind::StageOnly`] groups with disjoint contiguous chunk slices. When `base` is
-/// `cozytensors/1`, preserves legacy [`Header::new`] behavior.
+/// [`GroupKind::StageOnly`] groups with disjoint contiguous chunk slices.
 fn by_reference(
     sources: &[&Header],
     takes: &[Take],
@@ -722,6 +734,9 @@ fn by_reference(
     extra_assets: &ExtraAssets,
 ) -> io::Result<Header> {
     let base = sources[0];
+    if !base.is_v2() {
+        return Err(io::Error::other(OldBase));
+    }
     let found = |(component, key, source, from_component, from_key): &Take| -> io::Result<Tensor> {
         let tensor = sources[*source].tensor(from_component, from_key)
             .ok_or_else(|| io::Error::other(format!("{component}.{key}: its source has no {from_component}.{from_key}")))?;
@@ -731,64 +746,8 @@ fn by_reference(
     // A composition is not the lane its base's recipe wrote.
     let mut metadata = base.metadata.clone();
     metadata.remove(tensorfs::format::Provenance::KEY);
-
-    if base.is_v2() {
-        metadata.remove("native_quantization");
-        return by_reference_v2(sources, takes, tensors, adapted, graph, extra_assets, metadata);
-    }
-    if sources.iter().any(|source| source.is_v2()) {
-        return Err(io::Error::other(OldBase));
-    }
-
-    let mut touched = vec![BTreeSet::new(); sources.len()];
-    for (take, tensor) in takes.iter().zip(&tensors) {
-        for (_, at) in tensor.locations() {
-            touched[take.2].extend(sources[take.2].spans(&at).into_iter().map(|s| s.chunk as u64));
-        }
-    }
-    let (mut chunks, mut index) = (vec![], vec![BTreeMap::new(); sources.len()]);
-    for (source, used) in touched.iter().enumerate() {
-        for chunk in used {
-            index[source].insert(*chunk, chunks.len() as u64);
-            chunks.push(sources[source].chunks[*chunk as usize].clone());
-        }
-    }
-    // Each component's base tensors in the base's own order (a renamed layer keeps its place),
-    // then the factors: the order their bytes lie in, so a block reads as contiguously as the
-    // base does. The writer this replaced re-packed small parts in header order instead.
-    let place: BTreeMap<(&str, &str), usize> = (base.components().iter())
-        .flat_map(|c| c.tensors.iter().enumerate().map(move |(i, t)| ((c.name.as_str(), t.key.as_str()), i)))
-        .collect();
-    let mut ordered: Vec<(usize, &Take, Tensor)> = takes.iter().zip(tensors).enumerate().map(|(i, (take, tensor))| (i, take, tensor)).collect();
-    ordered.sort_by_key(|(i, take, _)| match take.2 {
-        0 => (0, place.get(&(take.3.as_str(), take.4.as_str())).copied().unwrap_or(usize::MAX), *i),
-        _ => (1, 0, *i),
-    });
-    let mut by_component: BTreeMap<&str, Vec<Tensor>> = BTreeMap::new();
-    for (_, take, mut tensor) in ordered {
-        // An empty range touches no chunk and keeps any index.
-        let moved = |chunk: u64| index[take.2].get(&chunk).copied().unwrap_or_default();
-        match &mut tensor.body {
-            Body::Data(at) => at.chunk = moved(at.chunk),
-            Body::Encoded { parts, .. } => parts.iter_mut().for_each(|p| p.chunk = moved(p.chunk)),
-        }
-        by_component.entry(&take.0).or_default().push(tensor);
-    }
-    let components = (base.components().iter())
-        .map(|c| {
-            let mut component = Component { tensors: by_component.remove(c.name.as_str()).unwrap_or_default(), ..c.clone() };
-            if adapted.contains(c.name.as_str()) {
-                component.assets.insert(GRAPH_FILE.into(), graph.clone());
-            }
-            if let Some(assets) = extra_assets.get(c.name.as_str()) {
-                for (name, obj) in assets {
-                    component.assets.insert(name.clone(), obj.clone());
-                }
-            }
-            component
-        })
-        .collect();
-    Header::new(chunks, base.pipeline().cloned(), components, metadata).map_err(io::Error::other)
+    metadata.remove("native_quantization");
+    by_reference_v2(sources, takes, tensors, adapted, graph, extra_assets, metadata)
 }
 
 /// Construct a validated `cozytensors/2` composed view header over a `cozytensors/2` base.
@@ -968,7 +927,7 @@ mod pdd_compose_tests {
         let heads_bytes = vec![0u8; 4 * 4 * 4 * 2];
         let pdd_cfg = br#"{"pdd_num_steps":4,"pdd_block_size":1,"pdd_sigmas":[1.0,0.75,0.5,0.25,0.0]}"#;
 
-        let w_obj = store.put_bytes(&w_bytes).unwrap();
+        let w_obj = store.put_bytes(&finish_slab_256(w_bytes.clone())).unwrap();
         let mut lora_blob = Vec::new();
         let mut push_aligned = |bytes: &[u8]| -> u64 {
             let rem = lora_blob.len() % 4096;
@@ -997,7 +956,23 @@ mod pdd_compose_tests {
             }],
             ..Component::default()
         };
-        let base_hdr = Header::new(vec![w_obj], None, vec![base_comp], Metadata::new()).unwrap();
+        let v1_base_hdr = Header::new(vec![w_obj.clone()], None, vec![base_comp.clone()], Metadata::new()).unwrap();
+        let v1_base_ref = store.put_bytes(&v1_base_hdr.to_cbor().unwrap()).unwrap();
+        let base_hdr = Header::new_v2(
+            vec![w_obj.clone()],
+            None,
+            vec![ComponentV2 {
+                component: base_comp,
+                arch: tensorfs::format::COZY_ARCH_MINIMAX_H3_IMAGE_DIT.into(),
+                groups: BTreeMap::from([(
+                    tensorfs::format::GROUP_PINNED_SHARED,
+                    GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: w_obj.length },
+                )]),
+                tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED],
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
         let base_ref = store.put_bytes(&base_hdr.to_cbor().unwrap()).unwrap();
 
         let mut adapter_assets = BTreeMap::new();
@@ -1032,6 +1007,26 @@ mod pdd_compose_tests {
         let adapter_hdr = Header::new(vec![lora_obj], None, vec![adapter_comp], Metadata::new()).unwrap();
         let adapter_ref = store.put_bytes(&adapter_hdr.to_cbor().unwrap()).unwrap();
 
+        // Legacy cozytensors/1 base must be refused loudly (`tfs-324` Phase 3).
+        let v1_err = compose(
+            &store,
+            &v1_base_ref,
+            &[Selection {
+                checkpoint: adapter_ref.clone(),
+                component: String::new(),
+                source_component: String::new(),
+                strength: 1.0,
+                runs: vec!["transformer".into()],
+            }],
+        )
+        .err()
+        .expect("composing over legacy cozytensors/1 base must fail loudly")
+        .to_string();
+        assert!(
+            v1_err.contains(tensorfs::format::V2_REQUIRED_ERROR),
+            "expected V2_REQUIRED_ERROR, got: {v1_err}"
+        );
+
         let composed = compose(
             &store,
             &base_ref,
@@ -1046,7 +1041,7 @@ mod pdd_compose_tests {
         .expect("compose PDD LoRA overlay must succeed");
 
         let tf = composed.checkpoint.header().component("transformer").unwrap();
-        assert!(!composed.checkpoint.header().is_v2(), "v1 base must preserve cozytensors/1 behavior");
+        assert!(composed.checkpoint.header().is_v2(), "composed view over v2 base must be cozytensors/2");
         assert!(tf.tensors.iter().any(|t| t.key == "img_in.base_layer.weight"));
         assert!(tf.tensors.iter().any(|t| t.key == "img_in.lora_A.adapter_0.weight"));
         assert!(tf.tensors.iter().any(|t| t.key == "img_in.lora_B.adapter_0.weight"));
@@ -1061,6 +1056,78 @@ mod pdd_compose_tests {
         let graph_bytes = composed.checkpoint.asset("transformer", GRAPH_FILE).unwrap();
         let graph_val: serde_json::Value = serde_json::from_slice(&graph_bytes).unwrap();
         assert_eq!(graph_val["adapters"][0]["pdd"], serde_json::Value::Bool(true));
+
+        // Non-plain `proj_out.heads` overlay (e.g. quantized/integer dtype) MUST be refused loudly
+        // instead of bypassing validation and being grafted.
+        let mut bad_lora_chunk = Vec::new();
+        let bad_a_off = push_slab_256(&mut bad_lora_chunk, &a_bytes);
+        let bad_b_off = push_slab_256(&mut bad_lora_chunk, &b_bytes);
+        let bad_heads_off = push_slab_256(&mut bad_lora_chunk, &[1u8; 8]);
+        let bad_lora_obj = store.put_bytes(&finish_slab_256(bad_lora_chunk)).unwrap();
+        let bad_adapter_comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("peft", "1", "Adapter"),
+            config: Config::new(),
+            tensors: vec![
+                Tensor {
+                    key: "img_in.lora_A.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![2, 4],
+                    body: Body::Data(Location { chunk: 0, offset: bad_a_off, length: a_bytes.len() as u64 }),
+                },
+                Tensor {
+                    key: "img_in.lora_B.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![4, 2],
+                    body: Body::Data(Location { chunk: 0, offset: bad_b_off, length: b_bytes.len() as u64 }),
+                },
+                Tensor {
+                    key: "proj_out.heads".into(),
+                    dtype: Dtype::I8,
+                    shape: vec![2, 4],
+                    body: Body::Data(Location { chunk: 0, offset: bad_heads_off, length: 8 }),
+                },
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let bad_adapter_hdr = Header::new_v2(
+            vec![bad_lora_obj.clone()],
+            None,
+            vec![ComponentV2 {
+                component: bad_adapter_comp,
+                arch: tensorfs::format::COZY_ARCH_LORA.into(),
+                groups: BTreeMap::from([(
+                    tensorfs::format::GROUP_PINNED_SHARED,
+                    GroupMeta {
+                        kind: GroupKind::PinnedShared,
+                        aligned_bytes: bad_lora_obj.length,
+                    },
+                )]),
+                tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED; 3],
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let bad_adapter_ref = store.put_bytes(&bad_adapter_hdr.to_cbor().unwrap()).unwrap();
+        let bad_err = compose(
+            &store,
+            &base_ref,
+            &[Selection {
+                checkpoint: bad_adapter_ref,
+                component: String::new(),
+                source_component: String::new(),
+                strength: 1.0,
+                runs: vec!["transformer".into()],
+            }],
+        )
+        .err()
+        .expect("non-plain proj_out.heads overlay must be refused loudly")
+        .to_string();
+        assert!(
+            bad_err.contains("adapter_dtype") && bad_err.contains("proj_out.heads"),
+            "expected adapter_dtype refusal for non-plain proj_out.heads, got: {bad_err}"
+        );
     }
 
     fn push_slab_256(buf: &mut Vec<u8>, bytes: &[u8]) -> u64 {

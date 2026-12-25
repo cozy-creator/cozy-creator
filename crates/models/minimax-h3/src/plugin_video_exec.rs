@@ -307,6 +307,9 @@ pub fn resolve_minimax_h3_vaes(
     let primary_ck = checkpoints.primary.as_ref().ok_or_else(|| {
         Error::Config("MiniMax-H3 GPU invoke missing primary DiT checkpoint".into())
     })?;
+    if !primary_ck.header().is_v2() {
+        return Err(Error::Weights(tensorfs::format::V2_REQUIRED_ERROR.into()));
+    }
     let vae_ck = checkpoints
         .video_vae
         .as_ref()
@@ -320,6 +323,9 @@ pub fn resolve_minimax_h3_vaes(
                 "MiniMax-H3 GPU invoke missing required Video VAE checkpoint (`video_vae` / `vae` component)".into(),
             )
         })?;
+    if !vae_ck.header().is_v2() {
+        return Err(Error::Weights(tensorfs::format::V2_REQUIRED_ERROR.into()));
+    }
     let vae_comp_name = if vae_ck.header().component("video_vae").is_some() {
         "video_vae"
     } else {
@@ -332,6 +338,11 @@ pub fn resolve_minimax_h3_vaes(
             .is_some()
             .then_some(primary_ck)
     });
+    if let Some(ck) = audio_vae_ck
+        && !ck.header().is_v2()
+    {
+        return Err(Error::Weights(tensorfs::format::V2_REQUIRED_ERROR.into()));
+    }
     if require_audio_vae && audio_vae_ck.is_none() {
         return Err(Error::Config(
             "MiniMax-H3 GPU invoke missing required `audio_vae` checkpoint component; refusing silent zero-audio fallback".into(),
@@ -432,10 +443,15 @@ fn load_h3_trunk_config(
     trunk_name: &str,
     prefetch: bool,
 ) -> ModelResult<MinimaxH3Config> {
+    if !primary_ck.header().is_v2() {
+        return Err(ModelError::Weights(
+            tensorfs::format::V2_REQUIRED_ERROR.into(),
+        ));
+    }
     let comp = primary_ck
         .component(trunk_name)
         .map_err(|e| ModelError::Weights(e.to_string()))?;
-    let mut cfg = MinimaxH3Config::from_component(comp)
+    let mut cfg = MinimaxH3Config::from_config(comp)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
     if let Some(needs) = h3_trunk_need_set(primary_ck, trunk_name)? {
         if prefetch {
@@ -606,23 +622,32 @@ pub(crate) fn mount_h3_video_slots(
         mount_h3_vae_on_store(store, VAE_DECODER_SLOT, Arc::clone(vae_ck), vae_comp_name)
             .map_err(|e| ModelError::Weights(format!("mount H3ViTDecoder: {e}")))?;
     let has_decoder_proj_in = store.contains(VAE_DECODER_SLOT, "decoder.proj_in.weight");
-    let video_dec_cfg = vae_ck
+    let video_dec_comp = vae_ck
         .component(vae_comp_name)
-        .ok()
-        .and_then(|c| H3ViTDecoderConfig::from_component(c, H3DecoderMode::Video3d).ok())
-        .unwrap_or_else(H3ViTDecoderConfig::video_3d);
+        .map_err(|e| ModelError::Weights(e.to_string()))?;
+    let video_dec_cfg = H3ViTDecoderConfig::from_config(video_dec_comp, H3DecoderMode::Video3d)
+        .map_err(|e| ModelError::InvalidInput(format!("H3ViTDecoder config: {e}")))?;
 
-    let audio_cfg = H3AudioVaeConfig::canonical();
-    let has_audio_vae = if let Some(ck) = audio_vae_ck {
+    let (audio_cfg, has_audio_vae) = if let Some(ck) = audio_vae_ck {
+        let audio_comp = ck
+            .component("audio_vae")
+            .map_err(|e| ModelError::Weights(e.to_string()))?;
+        let audio_cfg = H3AudioVaeConfig::from_config(audio_comp)
+            .map_err(|e| ModelError::InvalidInput(format!("H3AudioVae config: {e}")))?;
         mount_h3_audio_vae_checkpoint(&audio_cfg, ck, store, H3_AUDIO_VAE_SLOT)
             .map_err(|e| ModelError::Weights(format!("mount H3AudioVae: {e}")))?;
-        true
+        (audio_cfg, true)
     } else {
-        false
+        (H3AudioVaeConfig::canonical(), false)
     };
 
     let mut latent_resizer = None;
     if let Some(ref up_ck) = checkpoints.latent_upscaler {
+        if !up_ck.header().is_v2() {
+            return Err(ModelError::Weights(
+                tensorfs::format::V2_REQUIRED_ERROR.into(),
+            ));
+        }
         if let Some(up_comp_name) = ["upscaler", "latent_upsampler", "upsampler"]
             .into_iter()
             .find(|c| up_ck.header().component(c).is_some())
@@ -4767,42 +4792,92 @@ mod tests {
         use cozy_model_catalog::models::minimax_h3::GenerateInput;
         use cozy_plugin_spec::ModelInputs as _;
         use strassen_model::EntrypointPrepareHints;
-        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor};
+        use tensorfs::format::{
+            Body, COZY_ARCH_LORA, COZY_ARCH_MINIMAX_H3_DIT, ClassRef, Component, ComponentV2,
+            Config, Dtype, GROUP_PINNED_SHARED, GroupKind, GroupMeta, Header, Location, Metadata,
+            Tensor,
+        };
         use tensorfs::store::Store;
 
         use crate::plugin_video_req::prepare_generate_request;
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::shared(dir.path().join("store")).unwrap();
-        let checkpoint = |name: &str, config: Value, tensors: &[(&str, &[u64])]| {
+        let checkpoint = |name: &str, arch: &str, config: Value, tensors: &[(&str, &[u64])]| {
             let config: Config = serde_json::from_value(config).unwrap();
+            let mut sorted_tensors: Vec<(&str, &[u64])> = tensors.to_vec();
+            sorted_tensors.sort_by(|a, b| a.0.cmp(b.0));
             let (mut bytes, mut listed) = (Vec::new(), Vec::new());
-            for &(key, shape) in tensors {
+            for (key, shape) in sorted_tensors {
                 let length = 4 * shape.iter().product::<u64>();
                 let at = Location { chunk: 0, offset: bytes.len() as u64, length };
                 bytes.resize(bytes.len() + (length as usize).next_multiple_of(4096), 0u8);
                 listed.push(Tensor { key: key.into(), dtype: Dtype::F32, shape: shape.to_vec(), body: Body::Data(at) });
             }
-            listed.sort_by(|a, b| a.key.cmp(&b.key));
+            let n_tensors = listed.len();
             let class = ClassRef::new("test", "1", name);
             let component = Component { name: name.into(), class, config, tensors: listed, ..Default::default() };
             let chunk = store.put_bytes(&bytes).unwrap();
-            let header = Header::new(vec![chunk], None, vec![component], Metadata::new()).unwrap();
+            let groups = BTreeMap::from([(
+                GROUP_PINNED_SHARED,
+                GroupMeta {
+                    kind: GroupKind::PinnedShared,
+                    aligned_bytes: chunk.length,
+                },
+            )]);
+            let header = Header::new_v2(
+                vec![chunk],
+                None,
+                vec![ComponentV2 {
+                    component,
+                    arch: arch.into(),
+                    groups,
+                    tensor_groups: vec![GROUP_PINNED_SHARED; n_tensors],
+                }],
+                Metadata::new(),
+            )
+            .unwrap();
             let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
             Arc::new(store.checkpoint_by_digest(&header.sha256).unwrap())
         };
         // One block of width 4, with tables for the first timestep only.
         let first = crate::pdd::format_f32_hex(1.0).unwrap();
-        let config = serde_json::json!({"num_layers": 1, "hidden_size": 4, "attention_head_dim": 8,
-            "num_attention_heads": 1, "rope_freq_dim": 1, "table_keys": {
-                "final_normalization": [{"index": 0, "timestep": first}],
-                "block_modulation": [{"index": 0, "timestep": first, "modality": "video"}]}});
+        let make_cfg = |modulation: MinimaxH3Modulation| {
+            let mut val = serde_json::to_value(MinimaxH3Config {
+                num_layers: 1,
+                hidden_size: 4,
+                attention_head_dim: 8,
+                num_attention_heads: 1,
+                rope_freq_dim: 1,
+                modulation,
+                ..MinimaxH3Config::fl2va()
+            })
+            .unwrap();
+            val.as_object_mut().unwrap().insert(
+                "table_keys".into(),
+                serde_json::json!({
+                    "final_normalization": [{"index": 0, "timestep": first}],
+                    "block_modulation": [{"index": 0, "timestep": first, "modality": "video"}],
+                }),
+            );
+            val
+        };
         let weights: (&str, &[u64]) = ("transformer_blocks.0.adaln_proj.linear.weight", &[24, 4]);
         let tables: [(&str, &[u64]); 2] =
             [("transformer_blocks.0.adaln_proj.table", &[1, 6, 4]), ("norm_out.table", &[1, 2, 4])];
-        let whole = checkpoint("transformer", config.clone(), &[weights, tables[0], tables[1]]);
-        let pruned = checkpoint("transformer", config, &tables);
-        let turbo = checkpoint("fl2va_turbo", serde_json::json!({}), &[
+        let whole = checkpoint(
+            "transformer",
+            COZY_ARCH_MINIMAX_H3_DIT,
+            make_cfg(MinimaxH3Modulation::Full),
+            &[weights, tables[0], tables[1]],
+        );
+        let pruned = checkpoint(
+            "transformer",
+            COZY_ARCH_MINIMAX_H3_DIT,
+            make_cfg(MinimaxH3Modulation::AdalnPruned),
+            &tables,
+        );
+        let turbo = checkpoint("fl2va_turbo", COZY_ARCH_LORA, serde_json::json!({}), &[
             ("proj_out.weight", &[8, 2, 4]),
             ("proj_out.bias", &[8, 2]),
             ("audio_proj_out.weight", &[8, 2, 4]),
