@@ -491,26 +491,7 @@ impl Calcifer {
         let Ok(record) = self.record(&row) else {
             return;
         };
-        let sent_id = row.sent_id().as_str().to_owned();
-        let ephemeral = row.project_root.is_none() || is_ephemeral_target(&row.target);
-        let marks: Vec<v1::SavedOutputMark> = record
-            .output
-            .into_iter()
-            .filter_map(|o| {
-                let sha256 = o.sha256?;
-                if !ephemeral {
-                    let path = o.path?;
-                    if !path.exists() {
-                        return None;
-                    }
-                }
-                Some(v1::SavedOutputMark {
-                    digest: sha256.to_string(),
-                    run_id: sent_id.clone(),
-                    output: o.name,
-                })
-            })
-            .collect();
+        let marks = saved_marks(&row, record);
         if marks.is_empty() {
             return;
         }
@@ -965,6 +946,18 @@ pub(crate) struct OutputPath {
     #[serde(default)]
     run: Option<String>,
     name: String,
+}
+
+/// The outputs of run `row` that its machine may delete: those whose newest revision is whole in the project, read in the unlocked view of an
+/// encrypted one. An internal run's are nobody's to keep.
+pub(crate) fn saved_marks(row: &RunRow, record: ::api::calcifer::Run) -> Vec<v1::SavedOutputMark> {
+    let ephemeral = row.project_root.is_none() || is_ephemeral_target(&row.target);
+    let here = |path: PathBuf| crate::project::vault::resolve_path(&path).is_ok_and(|path| path.exists());
+    let saved = record.output.into_iter().filter_map(|output| {
+        let digest = output.sha256?.to_string();
+        (ephemeral || here(output.path?)).then(|| v1::SavedOutputMark { digest, run_id: row.sent_id().as_str().to_owned(), output: output.name })
+    });
+    saved.collect()
 }
 
 /// `GET /v1/runs/{id|number}/outputs/{name}[?index=i]`: the output's exported file, whole or one

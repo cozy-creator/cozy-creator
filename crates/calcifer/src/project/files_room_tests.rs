@@ -6,7 +6,7 @@ use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Value, json};
 
 use super::{Placed, Project, Said, Walk, apply, folder::{self, File, Files, Version}, migrate_tests::build_test_api, plain_tests::deep, vault::locking_tests::{TestVault, VAULT_TEST_SERIAL, open_test_vault}};
-use crate::{api::Api, placement, store::{Endpoint, MachineRow, RunFilter, RunJournal as _, Trust}};
+use crate::{api::{Api, follow_tests::accept_run}, outputs::saved_marks, placement, store::{Endpoint, MachineRow, RunFilter, RunJournal as _, Trust}};
 
 const MIB: u64 = 1 << 20;
 const TOOL: &str = "minimax-h3/generate";
@@ -279,5 +279,47 @@ fn a_render_behind_those_that_are_planned_has_its_turn_once_more() {
         }
         assert_eq!(rewrites().len(), 2, "each is rewritten once, whatever turns it has");
         api.down().await.unwrap();
+    });
+}
+
+/// A rental may delete an output once it's whole in the encrypted project (cl-1695): not while it's still coming, after its save failed, for a
+/// newer one than the one here, or while the project is locked.
+#[test]
+fn a_rental_hears_of_an_output_once_its_whole_in_the_project() {
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, vault) = stage(root.path(), MIB);
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let id = accept_run(&api.calcifer, &store, Some(project.id.clone()), Default::default(), &project.root, 9, "k-saved");
+        let id = id.as_str();
+        let digest = format!("sha256:{}", "e".repeat(64));
+        let product = json!({"output": "image", "index": 0, "rev": 2, "length": 9, "digest": digest, "media_type": "image/png"});
+        store.settle(id, &serde_json::from_value(json!({"status": "succeeded", "outputs": [product]})).unwrap(), 1).unwrap();
+        let recorded = || {
+            let row = store.run(id).unwrap().unwrap();
+            (api.calcifer.record(&row).unwrap(), row)
+        };
+        let saved = || {
+            let (run, row) = recorded();
+            saved_marks(&row, run).into_iter().map(|mark| mark.digest).collect::<Vec<_>>()
+        };
+        let at = super::vault::resolve_path(&super::landing(&project.root)).unwrap().join("1-image.png");
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at.with_extension("png.part"), "a pic").unwrap();
+        assert!(saved().is_empty(), "half of it is here");
+        store.export_failed(id, "image", 0, 2, "the disk is full").unwrap();
+        assert!(saved().is_empty(), "its save failed");
+        std::fs::write(&at, "a picture").unwrap();
+        store.exported(id, "image", 0, 1, &at, Default::default()).unwrap();
+        assert!(saved().is_empty(), "the one here is older");
+        store.exported(id, "image", 0, 2, &at, Default::default()).unwrap();
+        assert_eq!(saved(), [digest]);
+
+        let (run, row) = recorded();
+        api.down().await.unwrap();
+        drop(vault);
+        assert!(super::vault::require_path(&project.root).is_err(), "it's locked");
+        assert!(saved_marks(&row, run).is_empty(), "nobody can say that it's here");
     });
 }
