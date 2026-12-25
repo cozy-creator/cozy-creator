@@ -703,13 +703,12 @@ pub struct RunAsked {
 /// How a person asked for a prompt, where the run's input doesn't say: what asking it again starts from (cl-1648).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(default)]
 pub struct AskedPrompt {
     /// The words they typed, by field, where the input holds a rewriter's. Empty for a field they left out.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub typed: BTreeMap<String, String>,
     /// The rewriter they chose for this run, as `RunRequest.rewriter` takes it; `off` for none.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewriter: Option<String>,
 }
 

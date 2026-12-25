@@ -166,6 +166,19 @@ next?: Array<string>,
 board: Board, };
 
 /**
+ * How a person asked for a prompt, where the run's input doesn't say: what asking it again starts from (cl-1648).
+ */
+export type AskedPrompt = {
+/**
+ * The words they typed, by field, where the input holds a rewriter's. Empty for a field they left out.
+ */
+typed?: { [key in string]: string },
+/**
+ * The rewriter they chose for this run, as `RunRequest.rewriter` takes it; `off` for none.
+ */
+rewriter?: string | null, };
+
+/**
  * An asset: a stable name holding a set of files.
  */
 export type Asset = { name: string, standing: Standing,
