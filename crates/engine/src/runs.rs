@@ -173,6 +173,32 @@ pub(crate) struct Runs {
     pub(crate) need_fetches: NeedFetchCoordinator,
 }
 
+impl Runs {
+    /// Purge all `.wasm` memo entries for local private project `project_id` and release their
+    /// memo-owned `wasm-memo:*` artifact leases.
+    pub(crate) fn purge_private_wasm_memo(&self, project_id: &str) -> usize {
+        let (purged, leases) = self
+            .wasm_memo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .purge_private_project(project_id);
+        crate::memo::release_memo_leases(&self.service.engine, leases);
+        purged
+    }
+
+    /// Purge all `.wasm` memo entries for sealed vault scope `vault_scope` and release any
+    /// accessible `wasm-memo:*` artifact leases.
+    pub(crate) fn purge_vault_wasm_memo(&self, vault_scope: &str) -> usize {
+        let (purged, leases) = self
+            .wasm_memo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .purge_vault_scope(vault_scope);
+        crate::memo::release_memo_leases(&self.service.engine, leases);
+        purged
+    }
+}
+
 /// Ref-counted coordinator for shared on-demand `model_need` fetches (`cr-358`).
 ///
 /// Multiple runs waiting on the same missing objects share one underlying fetch whose `Stop` is

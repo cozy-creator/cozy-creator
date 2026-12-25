@@ -250,10 +250,7 @@ async fn project_gone(State(m): State<Machine>, Path(project): Path<String>, hea
         if let Some(pool) = runs.service.pool() {
             if let Err(error) = pool.close_project_namespace(&project) { tracing::warn!("a project whose folder is gone: its executors: {error}"); }
         }
-        runs.wasm_memo
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .purge_private_project(&project);
+        runs.purge_private_wasm_memo(&project);
         Ok(())
     }).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -284,10 +281,7 @@ async fn project_gone_at(State(m): State<Machine>, headers: HeaderMap, body: Byt
                 std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
                 _ => Error::conflict("private_storage_busy", error.to_string()),
             })?;
-            runs.wasm_memo
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .purge_private_project(&project);
+            runs.purge_private_wasm_memo(&project);
         }
         // Done: the births kept for the view go with it.
         crate::private_io::forget_births(&gone.view);
@@ -305,11 +299,8 @@ async fn close_private(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     m.call(move |runs| {
         runs.service.engine.assert_private_idle(&descriptor.project_id).map_err(|_| Error::conflict("private_storage_busy", "private execution or output finalization is still active"))?;
         if let Some(pool) = runs.service.pool() { pool.close_private_namespace(&descriptor).map_err(|_| Error::conflict("private_storage_busy", "a private executor is still exiting"))?; }
+        runs.purge_private_wasm_memo(&descriptor.project_id);
         runs.service.engine.close_private_storage(&descriptor.project_id).map_err(|_| Error::conflict("private_storage_busy", "private output custody is still active"))?;
-        runs.wasm_memo
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .purge_private_project(&descriptor.project_id);
         crate::private_io::close(&descriptor, &actor).map_err(|_| Error::conflict("private_storage_busy", "private input/output handles are still in use"))
     }).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -1368,10 +1359,7 @@ async fn lock_vault_scope(
                         Error::internal("vault_lock_failed", e.to_string())
                     }
                 })?;
-            runs.wasm_memo
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .purge_vault_scope(&scope);
+            runs.purge_vault_wasm_memo(&scope);
             runs.service.engine.notify_activity();
             crate::activity::status_changed();
             Ok(resp)

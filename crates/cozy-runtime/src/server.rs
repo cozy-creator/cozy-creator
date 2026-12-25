@@ -4669,6 +4669,7 @@ impl ExecutorSession {
                         };
                         let sz = bytes.len() as u64;
                         let inline = if bytes.len() < executor_api::INLINE_RESULT_MAX_BYTES {
+                            use base64::Engine as _;
                             Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
                         } else {
                             None

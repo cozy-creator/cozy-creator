@@ -284,12 +284,12 @@ impl Stoppable {
     /// Stop it from inside the machine (a prefetch whose owner ended): its bound executor is
     /// killed now, or at bind when none is bound yet.
     pub(crate) fn halt(&self) {
-        let halt = {
+        let (stop, halt) = {
             let mut preparations = self.engine.preparations.lock().unwrap();
             let Some(preparation) = preparations.get_mut(&self.key) else { return };
-            preparation.stop.cancel();
-            preparation.halt.clone()
+            (preparation.stop.clone(), preparation.halt.clone())
         };
+        stop.cancel();
         if let Some(halt) = halt { let _ = halt(); }
     }
 
@@ -342,11 +342,14 @@ fn all_ended(processes: &[Birth]) -> bool {
 }
 
 /// A cancel of a preparing run past its point of no return is refused; any other stops it.
+/// Returns the preparation's [`Cancel`] token and [`Halt`] callback so the caller invokes both
+/// AFTER releasing `preparations`, `owned`, and `progress` locks (preventing self-thread
+/// re-entrant lock deadlocks when a cancel callback cancels child runs).
 fn stop_preparation(
     preparations: &HashMap<RunKey, Preparation>,
     key: &RunKey,
     journal: impl FnOnce() -> io::Result<Execution>,
-) -> io::Result<(Execution, Option<Halt>)> {
+) -> io::Result<(Execution, Option<Cancel>, Option<Halt>)> {
     if preparations.get(key).is_some_and(|preparation| preparation.committed) {
         return Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
@@ -354,11 +357,12 @@ fn stop_preparation(
         ));
     }
     let record = journal()?;
-    let halt = preparations.get(key).and_then(|preparation| {
-        preparation.stop.cancel();
-        preparation.halt.clone()
-    });
-    Ok((record, halt))
+    let (prep_stop, halt) = preparations
+        .get(key)
+        .map_or((None, None), |preparation| {
+            (Some(preparation.stop.clone()), preparation.halt.clone())
+        });
+    Ok((record, prep_stop, halt))
 }
 
 type Halt = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
@@ -2694,13 +2698,13 @@ impl Engine {
         if !self.run_table.is_ephemeral_child(&key) {
             let _ = self.flush_journal();
         }
-        let (record, halt, flush, pending_waiters) = {
+        let (record, prep_stop, halt, flush, pending_waiters) = {
             let preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
             let mut flush = JournalFlush::Done;
             let mut pending_waiters = crate::run_table::PendingWaiters::empty();
-            let (mut record, halt) = stop_preparation(&preparations, &key, || {
+            let (mut record, prep_stop, halt) = stop_preparation(&preparations, &key, || {
                 if let Some((rec, waiters)) = self.run_table.mutate(&key, |live| {
                     let record = &mut live.record;
                     if record.state.terminal() || record.cancel_actor.is_some() {
@@ -2726,9 +2730,10 @@ impl Engine {
             })?;
             progress.remove(&key);
             overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
-            (record, halt, flush, pending_waiters)
+            (record, prep_stop, halt, flush, pending_waiters)
         };
         let flushed = flush.wait();
+        if let Some(stop) = prep_stop { stop.cancel(); }
         if let Some(halt) = halt { let _ = halt(); }
         self.deliver_cancellation(&key, &record);
         // Immediately propagate parent cancellation to all active in-memory children (`cl-1495`).
@@ -2761,18 +2766,18 @@ impl Engine {
             return self.cancel(&live.id, actor);
         }
         let _ = self.flush_journal();
-        let (record, prior_key, halt, flush) = {
+        let (record, prior_key, prep_stop, halt, flush) = {
             let preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
-            let ((mut record, halt, prior_key), flush) =
+            let ((mut record, prep_stop, halt, prior_key), flush) =
                 self.with_journal_deferred(|journal| {
                     let prior = journal.reserve_run_cancellation(actor, id)?;
                     let prior_key = RunKey::new(scope.clone(), &prior.id);
-                    let (record, halt) = stop_preparation(&preparations, &prior_key, || {
+                    let (record, prep_stop, halt) = stop_preparation(&preparations, &prior_key, || {
                         journal.cancel_observed(&prior.id, actor, progress.get(&prior_key))
                     })?;
-                    Ok((record, halt, prior_key))
+                    Ok((record, prep_stop, halt, prior_key))
                 })?;
             if let Some(vault) = &self.backend.sealed_vault {
                 if let Some(scope_id) = scope.as_deref() {
@@ -2787,9 +2792,10 @@ impl Engine {
             }
             progress.remove(&prior_key);
             overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
-            (record, prior_key, halt, flush)
+            (record, prior_key, prep_stop, halt, flush)
         };
         let flushed = flush.wait();
+        if let Some(stop) = prep_stop { stop.cancel(); }
         if let Some(halt) = halt { let _ = halt(); }
         self.deliver_cancellation(&prior_key, &record);
         for child_id in self.run_table.all_child_ids(&prior_key) {
@@ -2826,7 +2832,10 @@ impl Engine {
     }
 
     fn cancel_run_stop_key(&self, key: &RunKey) {
-        if let Some(stop) = self.run_stops.lock().unwrap().get(key).cloned() {
+        // Bind outside `if let` so the `run_stops` MutexGuard drops BEFORE invoking `stop.cancel()`
+        // callbacks (which may re-enter Engine::cancel on child runs).
+        let stop = self.run_stops.lock().unwrap().get(key).cloned();
+        if let Some(stop) = stop {
             stop.cancel();
         }
     }
@@ -3415,15 +3424,20 @@ impl Engine {
                     format!("execution {id} not found"),
                 ));
             };
-            if record.state.terminal() {
+            let cancel_stop = if record.state.terminal() {
                 progress.remove(&key);
-                if let Some(stop) = self.run_stops.lock().unwrap().remove(&key) {
-                    if matches!(record.state, State::Canceled | State::Failed) {
-                        stop.cancel();
-                    }
-                }
-            }
+                self.run_stops
+                    .lock()
+                    .unwrap()
+                    .remove(&key)
+                    .filter(|_| matches!(record.state, State::Canceled | State::Failed))
+            } else {
+                None
+            };
             drop(progress);
+            if let Some(stop) = cancel_stop {
+                stop.cancel();
+            }
             // Dekker release-check barrier for pre-pinned parent blobs: if the child did NOT end
             // in `Completed` (e.g. canceled in output_phase) OR its parent is already terminal/gone,
             // immediately undo the parent pin so zero `memfd` FDs can ever leak!
@@ -3486,17 +3500,25 @@ impl Engine {
         });
         let (record, flush) = match written {
             Ok(written) => written,
-            Err(error) => return self.keep_end(&key, outcome, vec![], Err(error)),
-        };
-        if record.state.terminal() {
-            progress.remove(&key);
-            if let Some(stop) = self.run_stops.lock().unwrap().remove(&key) {
-                if matches!(record.state, State::Canceled | State::Failed) {
-                    stop.cancel();
-                }
+            Err(error) => {
+                drop(progress);
+                return self.keep_end(&key, outcome, vec![], Err(error));
             }
-        }
+        };
+        let cancel_stop = if record.state.terminal() {
+            progress.remove(&key);
+            self.run_stops
+                .lock()
+                .unwrap()
+                .remove(&key)
+                .filter(|_| matches!(record.state, State::Canceled | State::Failed))
+        } else {
+            None
+        };
         drop(progress);
+        if let Some(stop) = cancel_stop {
+            stop.cancel();
+        }
         self.keep_end(&key, outcome, vec![], flush.wait())?;
         if record.state.terminal() {
             self.run_table.evict_flushed_top_level(&key);

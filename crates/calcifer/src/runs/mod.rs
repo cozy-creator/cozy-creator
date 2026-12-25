@@ -3136,7 +3136,7 @@ mod tests {
                                 "format": "cozy.package/1",
                                 "package": pkg,
                                 "release": release,
-                                "module": { "world": "cozy:plugin@0.2.0" },
+                                "module": { "world": "cozy:package@0.3.0" },
                                 "functions": [{
                                     "name": "speak",
                                     "request": { "fields": [{ "name": "prompt", "type": "str" }] },

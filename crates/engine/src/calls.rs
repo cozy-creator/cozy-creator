@@ -495,6 +495,9 @@ impl Calls {
             gpu_grants_cv: Condvar::new(),
             stopped: Arc::new(AtomicBool::new(false)),
         });
+        if let (Some(runs), Some(pool)) = (runs, service.pool()) {
+            pool.wasm_packages().attach_memo_store(&runs.wasm_memo);
+        }
         service.configure_calls(calls.clone());
         Ok(calls)
     }
@@ -3435,7 +3438,7 @@ mod cl1495_fast_package_calls_tests {
                 own_hub: None,
                 contexts: Default::default(),
                 projection: Default::default(),
-                workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+                wasm_memo: Default::default(),
                 need_fetches: Default::default(),
             });
             let calls = Calls::configure(&service, machine, Some(&runs)).unwrap();

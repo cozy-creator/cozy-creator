@@ -21,7 +21,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use api::machine as v1;
@@ -62,6 +62,8 @@ pub(crate) struct CompiledPackageCache {
     active_cancels: Mutex<HashMap<u64, CancelSignal>>,
     active_runs: Mutex<HashMap<u64, RunKey>>,
     cancel_seq: AtomicU64,
+    memo_lease_gen: AtomicU64,
+    memo_store: Mutex<Option<Weak<Mutex<crate::memo::MemoStore>>>>,
 }
 
 impl Default for CompiledPackageCache {
@@ -73,14 +75,26 @@ impl Default for CompiledPackageCache {
             active_cancels: Mutex::new(HashMap::new()),
             active_runs: Mutex::new(HashMap::new()),
             cancel_seq: AtomicU64::new(0),
+            memo_lease_gen: AtomicU64::new(0),
+            memo_store: Mutex::new(None),
         }
     }
 }
 
 impl CompiledPackageCache {
-    /// Per-process boot identifier embedded into `wasm-pin:<boot>:<exec_id>:<nonce>:<hex>` leases.
+    /// Per-process boot identifier embedded into `wasm-pin:*` and `wasm-memo:*` leases.
     pub(crate) fn boot_id(&self) -> &str {
         &self.boot_id
+    }
+
+    /// Attach Engine's live [`crate::memo::MemoStore`] so [`Self::sweep_stale_leases`] preserves
+    /// live same-boot `wasm-memo:*` leases while sweeping prior-boot and purged memo leases.
+    pub(crate) fn attach_memo_store(&self, store: &Arc<Mutex<crate::memo::MemoStore>>) {
+        *self.memo_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(store));
+    }
+
+    fn next_memo_lease_gen(&self) -> u64 {
+        self.memo_lease_gen.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Fetch a cached [`CompiledPackage`] for `wasm_sha256` or compile it safely from `wasm_path`.
@@ -183,52 +197,89 @@ impl CompiledPackageCache {
         Ok(total)
     }
 
-    /// Sweeps orphaned `wasm-pin:*` leases inside the currently active vault/private scope.
+    /// Sweeps orphaned `wasm-pin:*` and `wasm-memo:*` leases inside the currently active
+    /// vault/private scope.
     pub(crate) fn sweep_stale_leases_in_current_scope(
         &self,
         engine: &Engine,
         vault_scope: Option<&str>,
     ) -> io::Result<usize> {
-        let candidates = engine.read_journal(|j| j.list_artifact_leases_by_prefix("wasm-pin:"))?;
-        if candidates.is_empty() {
-            return Ok(0);
-        }
-        let active_keys: HashSet<RunKey> = self
-            .active_runs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
         let mut swept = 0usize;
-        for (lease_id, actor_key) in candidates {
-            let mut parts = lease_id.splitn(5, ':');
-            let is_stale = match (parts.next(), parts.next(), parts.next()) {
-                (Some("wasm-pin"), Some(boot), Some(exec_id)) => {
-                    if boot != self.boot_id {
-                        true
-                    } else {
-                        let key = RunKey::new(vault_scope.map(str::to_owned), exec_id);
-                        if active_keys.contains(&key) {
-                            false
+        let pin_candidates =
+            engine.read_journal(|j| j.list_artifact_leases_by_prefix("wasm-pin:"))?;
+        if !pin_candidates.is_empty() {
+            let active_keys: HashSet<RunKey> = self
+                .active_runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            for (lease_id, actor_key) in pin_candidates {
+                let mut parts = lease_id.splitn(5, ':');
+                let is_stale = match (parts.next(), parts.next(), parts.next()) {
+                    (Some("wasm-pin"), Some(boot), Some(exec_id)) => {
+                        if boot != self.boot_id {
+                            true
                         } else {
-                            match engine.get(exec_id) {
-                                Ok(rec) => rec.state.terminal(),
-                                Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-                                Err(_) => false,
+                            let key = RunKey::new(vault_scope.map(str::to_owned), exec_id);
+                            if active_keys.contains(&key) {
+                                false
+                            } else {
+                                match engine.get(exec_id) {
+                                    Ok(rec) => rec.state.terminal(),
+                                    Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+                                    Err(_) => false,
+                                }
                             }
                         }
                     }
+                    _ => true,
+                };
+                if !is_stale {
+                    continue;
                 }
-                _ => true,
-            };
-            if !is_stale {
-                continue;
+                if let Ok(crate::journal::DeleteLeaseOutcome::Deleted { .. }) =
+                    engine.release_artifact_lease(&actor_key, &lease_id)
+                {
+                    swept += 1;
+                }
             }
-            if let Ok(crate::journal::DeleteLeaseOutcome::Deleted { .. }) =
-                engine.release_artifact_lease(&actor_key, &lease_id)
-            {
-                swept += 1;
+        }
+        let memo_candidates =
+            engine.read_journal(|j| j.list_artifact_leases_by_prefix("wasm-memo:"))?;
+        if !memo_candidates.is_empty() {
+            let live_memo = self
+                .memo_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(Weak::upgrade);
+            for (lease_id, actor_key) in memo_candidates {
+                let mut parts = lease_id.splitn(4, ':');
+                let is_stale = match (parts.next(), parts.next()) {
+                    (Some("wasm-memo"), Some(boot)) => {
+                        if boot != self.boot_id {
+                            true
+                        } else if let Some(ref store) = live_memo {
+                            !store
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_live_lease(&lease_id)
+                        } else {
+                            false
+                        }
+                    }
+                    _ => true,
+                };
+                if !is_stale {
+                    continue;
+                }
+                if let Ok(crate::journal::DeleteLeaseOutcome::Deleted { .. }) =
+                    engine.release_artifact_lease(&actor_key, &lease_id)
+                {
+                    swept += 1;
+                }
             }
         }
         if swept > 0 {
@@ -293,6 +344,17 @@ fn canonical_run_output_ref(child_id: &str, output: &str, index: u32) -> String 
     } else {
         format!("run:{child_id}/outputs/{output}")
     }
+}
+
+/// Build a child run `request_id` guaranteed free of `'/'`, `'\\'`, `'?'`, and `".."` so
+/// `canonical_run_output_ref` always round-trips through [`parse_artifact_ref`].
+fn format_child_request_id(parent_request_id: &str, step: u32, rand8: &str) -> String {
+    let prefix = parent_request_id
+        .trim()
+        .replace(['/', '\\', '?'], "-")
+        .replace("..", "_");
+    let prefix = if prefix.is_empty() { "run" } else { prefix.as_str() };
+    format!("{prefix}-wasm-{step}-{rand8}")
 }
 
 #[derive(Clone, Debug)]
@@ -594,6 +656,7 @@ impl EventSink for EngineEventSink {
 /// Shared state backing [`EnginePackageBackend`] across bounded parallel `call-batch` worker threads.
 struct SharedBackendState {
     engine: Arc<Engine>,
+    cache: Arc<CompiledPackageCache>,
     runs: Option<Arc<Runs>>,
     calls: Option<Arc<Calls>>,
     parent_record: Execution,
@@ -743,6 +806,15 @@ impl SharedBackendState {
     }
 
     fn memo_put_inner(&self, key: &str, value: &[u8]) -> Result<(), HostError> {
+        self.memo_put_with_extra_objects(key, value, &[])
+    }
+
+    fn memo_put_with_extra_objects(
+        &self,
+        key: &str,
+        value: &[u8],
+        extra_objects: &[ObjectRef],
+    ) -> Result<(), HostError> {
         let Some(runs) = &self.runs else {
             return Ok(());
         };
@@ -757,12 +829,63 @@ impl SharedBackendState {
                     true,
                 )
             })?;
-        self.pin_active_object(&hex, value.len() as u64);
         let scope = crate::memo::MemoScope::current();
-        runs.wasm_memo
+        let mut leases = Vec::new();
+        if self.engine.is_zero_trace() {
+            let actor_key = self.actor_lease_key();
+            let scope_seed = format!(
+                "{}|{}|{}",
+                scope.vault_scope.as_deref().unwrap_or(""),
+                scope.private_project_id.as_deref().unwrap_or(""),
+                actor_key
+            );
+            let scope_hash = &sha256::hex_digest(scope_seed.as_bytes())[..16];
+            let key_hash = &sha256::hex_digest(key.as_bytes())[..16];
+            let gen = self.cache.next_memo_lease_gen();
+            let now = now_ms();
+            let mut objects_to_pin: Vec<ObjectRef> = Vec::with_capacity(1 + extra_objects.len());
+            objects_to_pin.push(ObjectRef {
+                sha256: hex,
+                length: value.len() as u64,
+            });
+            for extra in extra_objects {
+                if !objects_to_pin.iter().any(|o| o.sha256 == extra.sha256) {
+                    objects_to_pin.push(extra.clone());
+                }
+            }
+            let pin_res: io::Result<()> = (|| {
+                let _custody = runs.objects.guard();
+                for (idx, obj) in objects_to_pin.iter().enumerate() {
+                    let lease_id = format!(
+                        "wasm-memo:{}:{scope_hash}:{key_hash}:{gen}:{idx}",
+                        self.boot_id
+                    );
+                    self.engine.with_journal(|j| {
+                        j.create_artifact_lease(&lease_id, &actor_key, obj, i64::MAX, now)
+                    })?;
+                    leases.push(crate::memo::MemoLease {
+                        lease_id,
+                        actor_key: actor_key.clone(),
+                        scope: scope.clone(),
+                    });
+                }
+                Ok(())
+            })();
+            if let Err(err) = pin_res {
+                crate::memo::release_memo_leases(&self.engine, leases);
+                return Err(HostError::new(
+                    "memo_pin_failed",
+                    format!("failed to pin memo object: {err}"),
+                    true,
+                ));
+            }
+        }
+        let displaced = runs
+            .wasm_memo
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .put(scope, &self.actor, key, digest);
+            .put(scope, &self.actor, key, digest, leases);
+        crate::memo::release_memo_leases(&self.engine, displaced);
         Ok(())
     }
 
@@ -1023,11 +1146,8 @@ impl SharedBackendState {
         }
 
         let step = self.step_seq.fetch_add(1, Ordering::Relaxed);
-        let child_request_id = format!(
-            "{}/wasm-{step}-{}",
-            self.request_id,
-            &crate::uuid::simple()[..8]
-        );
+        let child_request_id =
+            format_child_request_id(&self.request_id, step, &crate::uuid::simple()[..8]);
         let intent = format!(
             "sha256:{}",
             sha256::hex_digest(
@@ -1188,7 +1308,22 @@ impl SharedBackendState {
                             "media_type": a.media_type,
                         })).collect::<Vec<_>>(),
                     });
-                    let _ = self.memo_put_inner(key, memo_doc.to_string().as_bytes());
+                    let child_objects: Vec<ObjectRef> = outcome
+                        .outputs
+                        .iter()
+                        .filter(|p| p.checkpoint.is_none())
+                        .filter_map(|p| {
+                            parse_sha256_hex(&p.digest).map(|hex| ObjectRef {
+                                sha256: hex.to_owned(),
+                                length: p.length,
+                            })
+                        })
+                        .collect();
+                    let _ = self.memo_put_with_extra_objects(
+                        key,
+                        memo_doc.to_string().as_bytes(),
+                        &child_objects,
+                    );
                 }
                 Ok(output)
             }
@@ -1733,6 +1868,7 @@ fn execute_in_process_scoped(
 
     let shared = Arc::new(SharedBackendState {
         engine: Arc::clone(engine),
+        cache: Arc::clone(pool.wasm_packages()),
         runs: calls.and_then(|c| c.runs()),
         calls: calls.cloned(),
         parent_record: record.clone(),
@@ -2082,7 +2218,7 @@ mod tests {
     (data (i32.const 220) "image/png")
     (data (i32.const 240) "\89PNG\0d\0a\1a\0aHERO")
     (data (i32.const 260) "{}")
-    (data (i32.const 280) "flux-2")
+    (data (i32.const 280) "flux.3-klein")
     (data (i32.const 300) "{\"status\":\"ok\",\"cached\":true}")
     (data (i32.const 360) "{\"status\":\"ok\",\"cached\":false}")
     (data (i32.const 420) "err")
@@ -2108,7 +2244,7 @@ mod tests {
       ;; discover + guide
       (call $disc (i32.const 260) (i32.const 2) (i32.const 2040))
       (if (i32.ne (i32.load8_u (i32.const 2040)) (i32.const 0)) (then (return (call $fail))))
-      (call $guide (i32.const 280) (i32.const 6) (i32.const 2080))
+      (call $guide (i32.const 280) (i32.const 12) (i32.const 2080))
       (if (i32.ne (i32.load8_u (i32.const 2080)) (i32.const 0)) (then (return (call $fail))))
 
       ;; memo-get -> if None (byte at +4 == 0), memo-put
@@ -2704,11 +2840,7 @@ mod tests {
 
         // 5. Purging Project A's memo (as `close_private` does) evicts Project A's entries cleanly
         //    without affecting Project B.
-        let purged = runs
-            .wasm_memo
-            .lock()
-            .unwrap()
-            .purge_private_project(&proj_a.project_id);
+        let purged = runs.purge_private_wasm_memo(&proj_a.project_id);
         assert!(purged >= 1, "expected Project A memo entries to be purged");
         let oa3 = run_in_scope(&proj_a, "priv-a-3");
         let ra3: Value = serde_json::from_str(oa3.result.as_ref().unwrap().get()).unwrap();
@@ -2772,6 +2904,398 @@ mod tests {
         assert_eq!(swept2, 1);
         assert!(engine.read_journal(|j| j.get_artifact_lease(&active_id)).unwrap().is_none());
         assert!(engine.read_journal(|j| j.get_artifact_lease(&client_id)).unwrap().is_some());
+
+        let _ = service.stop();
+    }
+
+    #[test]
+    fn child_request_id_round_trips_through_parse_artifact_ref() {
+        for (parent_req, step, rand8) in [
+            ("req-abc-123", 0, "deadbeef"),
+            ("nested/parent/req?x=1", 2, "01234567"),
+            ("../escape", 1, "89abcdef"),
+            ("", 0, "cafebabe"),
+        ] {
+            let child_id = format_child_request_id(parent_req, step, rand8);
+            assert!(
+                !child_id.contains(['/', '\\', '?']) && !child_id.contains(".."),
+                "child_id {child_id:?} must never contain path/query separators"
+            );
+            let single_ref = canonical_run_output_ref(&child_id, "image", 0);
+            match parse_artifact_ref(&single_ref).expect("single output ref must parse") {
+                Some(ParsedRef::RunOutput {
+                    child_id: parsed_child,
+                    output,
+                    index,
+                }) => {
+                    assert_eq!(parsed_child, child_id);
+                    assert_eq!(output, "image");
+                    assert_eq!(index, None);
+                }
+                other => panic!("unexpected parsed ref: {other:?}"),
+            }
+            let indexed_ref = canonical_run_output_ref(&child_id, "image", 2);
+            match parse_artifact_ref(&indexed_ref).expect("indexed output ref must parse") {
+                Some(ParsedRef::RunOutput {
+                    child_id: parsed_child,
+                    output,
+                    index,
+                }) => {
+                    assert_eq!(parsed_child, child_id);
+                    assert_eq!(output, "image");
+                    assert_eq!(index, Some(2));
+                }
+                other => panic!("unexpected parsed ref: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn canceling_in_process_wasm_parent_with_active_child_never_deadlocks() {
+        use std::sync::mpsc;
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let gens_dir = engine_dir.join("generations");
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let service = Service::open(&engine_dir, &gens_dir, 2, store).unwrap();
+        let engine = service.engine.clone();
+        let actor = "actor-cancel-test";
+
+        let make_running = |req_id: &str| {
+            let acc = crate::journal::Accepting {
+                id: req_id,
+                digest: &format!("sha256:{req_id}"),
+                invocation: crate::journal::Invocation {
+                    package: "acme/parent".into(),
+                    entrypoint: "run".into(),
+                    ..Default::default()
+                },
+                objects: &[],
+                spec: b"{}",
+            };
+            let (rec, _) = engine
+                .accept_runs(actor, vec![acc], false)
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap();
+            let birth = platform::process::Birth::own().unwrap();
+            engine
+                .with_journal(|j| {
+                    assert!(j.claim(&rec.id, 0)?);
+                    j.register_process(&rec.id, birth)?;
+                    j.running(&rec.id, None)?;
+                    Ok(())
+                })
+                .unwrap();
+            rec.id
+        };
+
+        // Case 1: `Engine::cancel(parent)` triggers `run_stop.on_cancel` -> `Engine::cancel(child)`
+        // synchronously on the same thread (previously deadlocked on `self.run_stops`).
+        let parent_id = make_running("p-cancel-1");
+        let child_id = make_running("c-cancel-1");
+        let parent_stop = engine.run_stop(&parent_id);
+        let eng_cb = Arc::clone(&engine);
+        let child_cb = child_id.clone();
+        let _guard1 = parent_stop.on_cancel(move || {
+            let _ = eng_cb.cancel(&child_cb, actor);
+        });
+
+        let (tx1, rx1) = mpsc::channel();
+        let eng_t1 = Arc::clone(&engine);
+        let pid1 = parent_id.clone();
+        std::thread::spawn(move || {
+            let res = eng_t1.cancel(&pid1, actor);
+            let _ = tx1.send(res);
+        });
+        let res1 = rx1
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Engine::cancel(parent) with synchronous child cancel must not deadlock");
+        assert!(res1.is_ok(), "parent cancel failed: {res1:?}");
+        assert!(engine.get(&parent_id).unwrap().cancel_actor.is_some());
+        assert!(
+            engine.get(&child_id).unwrap().cancel_actor.is_some(),
+            "child must be canceled via parent's on_cancel callback"
+        );
+
+        // Case 2: `Engine::finish(parent2, Outcome::Failed)` triggers `run_stop.on_cancel` ->
+        // `Engine::cancel(child2)` synchronously on the same thread (previously deadlocked on
+        // `self.progress` + `self.run_stops`).
+        let parent2_id = make_running("p-finish-2");
+        let child2_id = make_running("c-finish-2");
+        let parent2_stop = engine.run_stop(&parent2_id);
+        let eng_cb2 = Arc::clone(&engine);
+        let child2_cb = child2_id.clone();
+        let _guard2 = parent2_stop.on_cancel(move || {
+            let _ = eng_cb2.cancel(&child2_cb, actor);
+        });
+
+        let (tx2, rx2) = mpsc::channel();
+        let eng_t2 = Arc::clone(&engine);
+        let pid2 = parent2_id.clone();
+        std::thread::spawn(move || {
+            let res = eng_t2.finish(
+                &pid2,
+                Outcome::Failed(Failure::machine("test_fail", "boom")),
+            );
+            let _ = tx2.send(res);
+        });
+        let res2 = rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Engine::finish(parent2) with synchronous child cancel must not deadlock");
+        assert!(res2.is_ok(), "parent2 finish failed: {res2:?}");
+        assert_eq!(engine.get(&parent2_id).unwrap().state, State::Failed);
+        assert!(
+            engine.get(&child2_id).unwrap().cancel_actor.is_some(),
+            "child2 must be canceled via parent2's finish->on_cancel callback"
+        );
+
+        let _ = service.stop();
+    }
+
+    #[test]
+    fn zero_trace_memo_persists_across_runs_and_releases_on_overwrite_and_purge() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let gens_dir = engine_dir.join("generations");
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let machine = Machine::new(store.clone(), None).unwrap();
+        // Enable `zero_trace = true` (matching rented pods / sealed-vault rentals).
+        let service = Service::open_with_zero_trace(
+            &engine_dir,
+            &gens_dir,
+            2,
+            store.clone(),
+            true,
+            false,
+        )
+        .unwrap();
+        let cfg: GpuConfig = serde_json::from_value(json!({ "devices": "" })).unwrap();
+        let pool = Pool::new(&engine_dir.join("pool"), cfg.checked().unwrap(), store).unwrap();
+        service.configure_pool(pool.clone()).unwrap();
+        let publisher = Publisher::new(machine.clone());
+        service.configure_publisher(publisher.clone());
+        let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));
+        let runs = Arc::new(Runs {
+            service: service.clone(),
+            objects: objects.clone(),
+            publisher,
+            own_hub: None,
+            contexts: Default::default(),
+            projection: Default::default(),
+            wasm_memo: Default::default(),
+            need_fetches: Default::default(),
+        });
+        let _calls = Calls::configure(&service, machine, Some(&runs)).unwrap();
+        let actor = VerifiedActor {
+            public_key: [19u8; 32],
+            owner: true,
+            owns_machine: true,
+        };
+        let actor_str = crate::runs::actor_id(actor);
+        let vault_scope = "project:zt-wasm-memo";
+        service
+            .engine
+            .sealed_vault()
+            .expect("zero_trace enables sealed_vault")
+            .unlock_scope(vault_scope, [0x42; 32], &actor_str)
+            .unwrap();
+
+        let wasm_bytes = build_in_process_demo_wasm();
+        let wasm_sha = sha256::hex_digest(&wasm_bytes);
+        let iface = json!({
+            "format": "cozy.package/1",
+            "package": "acme/zt-demo",
+            "release": "0.1.0",
+            "module": { "sha256": wasm_sha, "length": wasm_bytes.len(), "world": "cozy:package@0.3.0" },
+            "functions": [{
+                "name": "run",
+                "accelerator": false,
+                "request": { "fields": [] },
+                "result": { "fields": [] },
+                "models": []
+            }]
+        });
+        let card_doc = json!({
+            "interface": iface,
+            "digest": format!("sha256:{wasm_sha}"),
+            "wasm": { "sha256": wasm_sha, "length": wasm_bytes.len(), "wit_version": "cozy:package@0.3.0", "url": "" }
+        });
+        let card_bytes = serde_json::to_vec(&card_doc).unwrap();
+        let card_digest = format!("sha256:{}", sha256::hex_digest(&card_bytes));
+
+        crate::sealed_vault::within_scope(vault_scope.into(), || {
+            let run_once = |req_id: &str| {
+                objects.carried(&actor_str, &card_digest, &card_bytes).unwrap();
+                objects
+                    .carried(&actor_str, &format!("sha256:{wasm_sha}"), &wasm_bytes)
+                    .unwrap();
+                let req = v1::RunRequest {
+                    id: req_id.into(),
+                    spec: v1::RunSpec {
+                        kind: v1::RunKind::Call,
+                        source: Some(v1::Source::Release(v1::Release {
+                            package: "acme/zt-demo".into(),
+                            release: "0.1.0".into(),
+                            card: card_digest.clone(),
+                            ..Default::default()
+                        })),
+                        entrypoint: "run".into(),
+                        payload: Some(v1::Json::parse("{}").unwrap()),
+                        ..Default::default()
+                    },
+                };
+                assert!(runs.accept(actor, vec![req]).unwrap()[0].is_ok());
+                let mut log = RunLog::default();
+                let deadline = Instant::now() + Duration::from_secs(60);
+                'wait: loop {
+                    assert!(Instant::now() < deadline, "timed out waiting for {req_id}");
+                    for ev in runs.read(actor, req_id, &mut log).unwrap() {
+                        if let v1::Event::Outcome(o) = ev.event {
+                            break 'wait o;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+
+            // 1. Run 1 misses memo and stores `memo-val` under a memo-owned `wasm-memo:*` lease.
+            let o1 = run_once("zt-memo-1");
+            assert_eq!(o1.status, "succeeded", "zero_trace run 1 failed: {o1:?}");
+            let r1: Value = serde_json::from_str(o1.result.as_ref().unwrap().get()).unwrap();
+            assert_eq!(r1["cached"], false);
+
+            // After Run 1 exits: per-run `wasm-pin:*` leases are all released, while `wasm-memo:*`
+            // lease stays alive and keeps the memo blob pinned in Objects.
+            let pin_leases = service
+                .engine
+                .read_journal(|j| j.list_artifact_leases_by_prefix("wasm-pin:"))
+                .unwrap();
+            assert!(pin_leases.is_empty(), "per-run wasm-pin leases must be released on exit");
+            let memo_leases = service
+                .engine
+                .read_journal(|j| j.list_artifact_leases_by_prefix("wasm-memo:"))
+                .unwrap();
+            assert_eq!(
+                memo_leases.len(),
+                1,
+                "memo-owned wasm-memo:* lease must survive Run 1 exit on zero_trace"
+            );
+            let original_lease_id = memo_leases[0].0.clone();
+
+            // Sweep must NOT delete live same-boot `wasm-memo:*` leases, while it MUST sweep
+            // prior-boot `wasm-memo:deadboot:*` leases.
+            let stale_memo_obj = ObjectRef {
+                sha256: "b".repeat(64),
+                length: 16,
+            };
+            let stale_memo_id = "wasm-memo:deadboot:0000000000000000:1111111111111111:1:0".to_owned();
+            service
+                .engine
+                .with_journal(|j| {
+                    j.create_artifact_lease(
+                        &stale_memo_id,
+                        &actor_str,
+                        &stale_memo_obj,
+                        i64::MAX,
+                        now_ms(),
+                    )
+                })
+                .unwrap();
+            let swept = pool.wasm_packages().sweep_stale_leases(&service.engine).unwrap();
+            assert_eq!(swept, 1, "only stale prior-boot wasm-memo lease should be swept");
+            assert!(
+                service
+                    .engine
+                    .read_journal(|j| j.get_artifact_lease(&original_lease_id))
+                    .unwrap()
+                    .is_some(),
+                "live wasm-memo lease must survive periodic sweep"
+            );
+
+            // 2. Run 2 gets a real `memo_get` HIT (`cached: true`) on `zero_trace = true`!
+            let o2 = run_once("zt-memo-2");
+            assert_eq!(o2.status, "succeeded", "zero_trace run 2 failed: {o2:?}");
+            let r2: Value = serde_json::from_str(o2.result.as_ref().unwrap().get()).unwrap();
+            assert_eq!(
+                r2["cached"], true,
+                "Run 2 must hit memo_get on zero_trace rental after Run 1 exits"
+            );
+
+            // 3. Overwriting the memo key releases the old `wasm-memo:*` lease immediately.
+            let new_val = b"memo-val-v2";
+            let new_hex = sha256::hex_digest(new_val);
+            let new_digest = format!("sha256:{new_hex}");
+            objects.carried(&actor_str, &new_digest, new_val).unwrap();
+            let new_lease_id = format!(
+                "wasm-memo:{}:overwrite:key:999:0",
+                pool.wasm_packages().boot_id()
+            );
+            service
+                .engine
+                .with_journal(|j| {
+                    j.create_artifact_lease(
+                        &new_lease_id,
+                        &actor_str,
+                        &ObjectRef {
+                            sha256: new_hex.clone(),
+                            length: new_val.len() as u64,
+                        },
+                        i64::MAX,
+                        now_ms(),
+                    )
+                })
+                .unwrap();
+            let memo_scope = crate::memo::MemoScope {
+                vault_scope: Some(vault_scope.to_owned()),
+                private_project_id: None,
+            };
+            let displaced = runs.wasm_memo.lock().unwrap().put(
+                memo_scope.clone(),
+                &actor_str,
+                "memo-k1",
+                new_digest,
+                vec![crate::memo::MemoLease {
+                    lease_id: new_lease_id.clone(),
+                    actor_key: actor_str.clone(),
+                    scope: memo_scope,
+                }],
+            );
+            assert_eq!(displaced.len(), 1);
+            assert_eq!(displaced[0].lease_id, original_lease_id);
+            crate::memo::release_memo_leases(&service.engine, displaced);
+            assert!(
+                service
+                    .engine
+                    .read_journal(|j| j.get_artifact_lease(&original_lease_id))
+                    .unwrap()
+                    .is_none(),
+                "overwritten wasm-memo lease must be released immediately"
+            );
+            assert!(
+                service
+                    .engine
+                    .read_journal(|j| j.get_artifact_lease(&new_lease_id))
+                    .unwrap()
+                    .is_some(),
+                "replacement wasm-memo lease must remain active"
+            );
+
+            // 4. Purging the vault scope releases its `wasm-memo:*` lease cleanly.
+            let purged = runs.purge_vault_wasm_memo(vault_scope);
+            assert_eq!(purged, 1);
+            assert!(
+                service
+                    .engine
+                    .read_journal(|j| j.get_artifact_lease(&new_lease_id))
+                    .unwrap()
+                    .is_none(),
+                "purge_vault_wasm_memo must release vault wasm-memo:* leases"
+            );
+        });
 
         let _ = service.stop();
     }

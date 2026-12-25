@@ -587,6 +587,7 @@ fn package_0_3_0_exercises_all_unified_host_imports_raii_artifacts_media_and_des
             media_type: "text/plain".into(),
             length: 23,
             order: 0,
+            ..InputFile::default()
         },
     );
     let allowed_inputs = StagedInputs::from_invoke(&input_map);
