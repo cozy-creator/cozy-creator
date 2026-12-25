@@ -9,6 +9,7 @@ asks() {
     fit "timeout -k 10 ${minutes}m /opt/fit/head/bin/cozy-journeys chat --on local --function $(of 2) --check $1 --artifacts ~/out/$name"; rc=$?
     [ "$rc" != 124 ] || { mkdir -p "$O/$name-left" && cp -r /tmp/cozy-journeys/* "$O/$name-left/"; }
 }
+logs() { find /home/fit/.cozy /tmp/cozy-journeys -name '*.log*' -size +0 2>/dev/null | while read -r at; do echo "--- $at"; tail -c 30000 "$at"; done > "$O/$name.logs.txt"; }
 # Nothing of the arm before stays: one Calcifer, one machine, one build.
 [ "$(cat arm 2>/dev/null)" = "$arm" ] || { pkill -u fit; sleep 2; pkill -9 -u fit; echo "$arm" > arm; }
 pkill -u fit -x cozy-journeys; rm -rf /tmp/cozy-journeys
@@ -16,7 +17,8 @@ nvidia-smi --query-gpu=timestamp,memory.used,utilization.gpu --format=csv,nohead
 date -u +"%T $1"
 case $what in
 models)
-    fit "cozy machine ls" > /dev/null
+    # Without it nothing runs: 3 says so.
+    fit "timeout 120 cozy machine ls" > /dev/null || { kill $G; echo "Calcifer doesn't start"; logs; exit 3; }
     [ ! -x prepare ] || su - fit -c "export PATH=/opt/fit/$arm/bin:\$PATH; /opt/fit/prepare"
     # Its first answer installs a model.
     echo '{"messages": [{"role": "user", "text": "Say hello in one word."}], "thinking": false, "max_tokens": 16}' > "$O/hello.json"
@@ -30,4 +32,5 @@ esac
 kill $G; date -u +"%T ended"
 echo "Most memory in use: $(cut -d, -f2 "$O/$name.gpu.csv" | sort -n | tail -1) MiB"
 find /home/fit/.cozy -name '*.log*' -newer arm -size +0 -print0 | xargs -0 -r grep -hE 'a conversation can get this long|how long a conversation fits|out of memory|OutOfMemory|panicked' | sort -u | tail -20 | tee "$O/$name.log.txt"
+[ "$rc" = 0 ] || logs
 exit $rc

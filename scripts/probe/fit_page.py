@@ -1,4 +1,5 @@
 """cl-1543 in the page, as a person uses it: a chat that passes what its model reads twice and still knows how it began, summed up after an answer while they go on. Real mouse and keys, a screenshot of each step, and no error in the console."""
+import re
 from fit_lib import *
 
 class Page:
@@ -126,6 +127,8 @@ def talk(pw, p):
 
         # The GPU ran out of memory in the middle of a short chat.
         g.click("New conversation"); g.ask("NOMEMORY, please."); text, note = g.answer(); g.page.wait_for_timeout(400); note = g.last()[2]; g.shot("no-memory"); check(f"{tag}: an answer the GPU had no room for says so, and nothing of the conversation's length", text == "No room for more" and "The GPU ran out of memory here" in note and "as long as" not in note, (text, note))
+
+        views = g.page.get_by_role("button", name=re.compile(r"^View v\d+$")).all_inner_texts(); check(f"{tag}: a failure is told once", len(views) == len(set(views)) and views, views)
 
         # A picture its model no longer sees.
         g.page.keyboard.press("Escape"); g.page.wait_for_timeout(800)

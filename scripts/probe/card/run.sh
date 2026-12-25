@@ -36,7 +36,7 @@ S
 }
 # It runs on the machine by itself, so that a broken line here doesn't stop it.
 phase() {
-    local left=$(((END - $(date +%s)) / 60)) most=$2 rc="" last; [ "$left" -ge "${3:-2}" ] || { say "$1 left out: $left minutes left"; return 0; }
+    local left=$(((END - $(date +%s)) / 60)) most=$2 last; rc=""; [ "$left" -ge "${3:-2}" ] || { say "$1 left out: $left minutes left"; return 0; }
     most=$((most < left ? most : left)); last=$(($(date +%s) + most * 60 + 60))
     on "cd /opt/fit; rm -f rc; setsid bash -c 'bash card.sh $1 $most > /home/fit/out/${1//:/-}.txt 2>&1; echo \$? > rc' > /dev/null 2>&1 < /dev/null &"
     while [ -z "$rc" ]; do sleep 5; rc=$(on "cat /opt/fit/rc 2>/dev/null" 2>/dev/null || true); [ "$(date +%s)" -lt "$last" ] || rc=${rc:-"nothing: it hangs"}; done
@@ -47,6 +47,6 @@ alive & A=$!; trap 'kill $A 2>/dev/null || true' EXIT
 # A phase, the most minutes it takes, and the fewest it's worth beginning with. What matters most comes first.
 while read -r name most least; do
     case " ${PHASES:-$name} " in *" $name "*) ;; *) continue;; esac
-    say "$name"; case $name in setup) setup 2>&1 | tee -a "$HOMEWARD/run.log";; *) phase "$name" "$most" "$least" < /dev/null;; esac
+    say "$name"; case $name in setup) setup 2>&1 | tee -a "$HOMEWARD/run.log";; *) phase "$name" "$most" "$least" < /dev/null; [ "$rc" != 3 ] || break;; esac
 done < phases.txt
 python3 -I read.py "$HOMEWARD/out" | tee "$HOMEWARD/found.txt"; say "all done; the rental is still running"

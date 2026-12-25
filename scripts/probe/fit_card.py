@@ -5,6 +5,8 @@ def script(path, text): path.write_text("#!/bin/bash\n" + text); path.chmod(0o75
 script(BIN / "cozy", 'case "$1 $2" in "machine ssh") shift 3; [ "$1" = -- ] && shift; exec sudo bash -c "$*";; *) echo "$@" >> ' + str(T / "shim.log") + ";; esac\n")
 script(T / "nvidia-smi", 'case "$*" in *"-l 1"*) while :; do echo "now, 1234, 50"; sleep 1; done;; *) echo "Stand-in, 0, 32000 MiB, 400 W";; esac\n')
 subprocess.run(["sudo", "install", "-m755", T / "nvidia-smi", "/usr/local/bin/nvidia-smi"], check=True)
+# A rental has no systemd, whose service would end with each login here.
+script(T / "systemctl", "exit 1\n"); subprocess.run(["sudo", "install", "-m755", T / "systemctl", "/usr/local/bin/systemctl"], check=True)
 subprocess.run(["sudo", "bash", "-c", "mkdir -p /usr/local/lib/cozy/strassen && touch /usr/local/lib/cozy/strassen/libstrassen_kernels_sm120.so && echo x > /usr/local/lib/cozy/strassen/other.so"], check=True)
 builds = (here / "builds.txt").read_text().replace(" run 0 ", f" run {run} "); (here / "builds.txt").write_text(builds); say(builds)
 (here / "models.txt").write_text("9b journeys/small/ask\nqwen4 journeys/small/ask\n")
