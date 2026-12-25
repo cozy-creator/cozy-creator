@@ -1586,11 +1586,11 @@ impl<'p> Net<'p> {
                 detail: "rms_norm_with_weight requires rank >= 1 input".to_owned(),
             })?;
         let w_numel = checked_shape_numel(weight_shape, &op_name)?;
-        let covers = x_desc.shape.iter().rev().scan(1, |n: &mut usize, d| {
+        let mut covers = x_desc.shape.iter().rev().scan(1, |n: &mut usize, d| {
             *n = n.saturating_mul(*d);
             Some(*n)
         });
-        if dim == 0 || !covers.into_iter().any(|n| n == w_numel) {
+        if dim == 0 || !covers.any(|n| n == w_numel) {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
                 detail: format!(
