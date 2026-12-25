@@ -208,6 +208,7 @@ fn sanitize(event: &mut VaultEvent, operation: &Operation) {
             ("project_busy", None) => "Close applications using the project, then retry the storage change.".into(),
             ("project_locked", _) => "The project is locked or locking.".into(),
             ("project_unlocked" | "project_storage_pending", _) => std::mem::take(&mut error.message),
+            ("vault_verify" | "vault_copy_mismatch", _) => "The copy doesn't hold what the project does, so Cozy kept the original. This computer's disk may have failed: check it, then try again.".into(),
             _ => "The vault operation could not finish after project access changed; check its protection state before retrying.".into(),
         };
         error.remedy = None;
