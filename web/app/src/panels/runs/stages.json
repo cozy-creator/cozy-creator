@@ -57,6 +57,7 @@
     { "match": "seedvr2 vae encode", "says": "Reading the video", "phase": "working" },
     { "match": "seedvr2 denoise", "says": "Restoring the video", "phase": "working" },
     { "match": "seedvr2 vae decode", "says": "Decoding the video", "phase": "working" },
+    { "match": "matching colors", "says": "Matching the colors", "phase": "working", "counts": "frame" },
     { "match": "restoring {what}", "says": "Restoring {what}", "phase": "working" },
     { "match": "writing the turn", "says": "Saving the reply", "phase": "saving" },
     { "match": "calibrating", "says": "Calibrating", "phase": "working", "counts": "item" },

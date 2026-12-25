@@ -1836,6 +1836,7 @@ impl Runs {
                         .and_then(|w| u32::try_from(w).ok())
                 });
                 outcome.measurements = measured.and_then(raw);
+                outcome.priority = Some(record.invocation.priority());
                 // Its own time running its callable, every attempt summed (0: unknown).
                 outcome.execution_ms = record.executed_ms;
                 let memo = record.memo;

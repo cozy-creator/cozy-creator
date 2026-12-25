@@ -754,9 +754,11 @@ pub struct WarmSet {
 #[serde(rename_all = "snake_case")]
 pub enum Priority {
     /// Work nobody asked for yet, or that can wait: it gives way to any other.
+    #[serde(alias = "speculative")]
     Batch,
     /// A render.
     #[default]
+    #[serde(alias = "background")]
     Normal,
     /// Someone waits for the answer: it goes first, and a render on its GPU pauses at its next step. Only the machine's owner may ask
     /// for it; anyone else's run is `Normal`.
@@ -1345,6 +1347,14 @@ pub struct Outcome {
     /// Number of GPUs allocated to execute this run (`1` for single-GPU, `>= 2` for multi-GPU gang); none when CPU-only or unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_width: Option<u32>,
+    /// The priority it was scheduled at, whatever it asked for. None: nobody said it, or by a word only a newer cozy knows.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "known_priority")]
+    pub priority: Option<Priority>,
+}
+
+/// A run's record is read whole though a newer cozy stored a priority this one has no word for.
+fn known_priority<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Priority>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
 /// One request field served other than as sent.
@@ -2725,6 +2735,12 @@ mod tests {
         assert_eq!(said(Priority::Batch), Some("batch".into()));
         assert_eq!(serde_json::from_str::<RunSpec>("{}").unwrap().priority, Priority::Normal);
         assert!(Priority::Batch < Priority::Normal && Priority::Normal < Priority::Interactive);
+        // A run's record is read whole, whatever word it has: release candidates of 0.30.0 had two others, and a newer cozy may have more.
+        assert!(serde_json::from_value::<RunSpec>(serde_json::json!({"priority": "later"})).is_err());
+        let read = |word: &str| serde_json::from_value::<Outcome>(serde_json::json!({"status": "succeeded", "gpu_width": 2, "priority": word})).unwrap();
+        for (word, priority) in [("later", None), ("speculative", Some(Priority::Batch)), ("batch", Some(Priority::Batch)), ("background", Some(Priority::Normal)), ("normal", Some(Priority::Normal)), ("interactive", Some(Priority::Interactive))] {
+            assert_eq!(read(word), Outcome { status: "succeeded".into(), gpu_width: Some(2), priority, ..Default::default() });
+        }
     }
 
     #[test]

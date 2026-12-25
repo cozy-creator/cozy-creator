@@ -649,3 +649,49 @@ async fn follow_up_asked_again() {
     assert_eq!((question.as_ref().unwrap().text.as_str(), after.as_deref()), ("Who are you?", Some(id_of(1).as_str())));
     api.down().await.unwrap();
 }
+
+/// What a run says it ran at is what its machine scheduled it at, whether its project is encrypted or not: here this computer's own machine
+/// runs a small module.
+#[test]
+fn a_projects_run_says_the_priority_its_machine_gave_it() {
+    use std::collections::BTreeMap;
+    use api::{calcifer::{On, RunRequest}, code::LocalCode, machine::Priority, tree};
+    super::plain_tests::deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let home = tempfile::tempdir().unwrap();
+        let api = build_test_api(home.path());
+        let vault = open_test_vault(&api, home.path(), "film", "a passphrase");
+        let plain = home.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        made_new(&api, &plain, "Plain", false).unwrap();
+        let plain = api.projects.open(&api, &plain).unwrap();
+        let module = wat::parse_str(include_str!("../../../cozy-journeys/src/journeys/echo.wat")).unwrap();
+        api.machines.local_up().await.unwrap();
+        for project in [&plain.id, &vault.id] {
+            let hold = |bytes: &[u8]| crate::runs::files::hold_in(&api, project, bytes).unwrap();
+            let member = tree::Member { length: module.len() as u64, sha256: hold(&module).to_string().replace("sha256:", ""), executable: false };
+            let code = LocalCode { tree: hold(&tree::document(&BTreeMap::from([("echo.wasm".to_owned(), member)]))), at: "echo.wasm".into() };
+            for asked in [Priority::Batch, Priority::Normal] {
+                let ask = RunRequest {
+                    target: "echo".into(), code: Some(code.clone()), on: vec![On::Machine("local".into())], project: Some(project.clone()),
+                    input: json!({"prompt": "a paper boat"}).as_object().cloned(), hub: "https://hub.invalid".into(), priority: asked, ..Default::default()
+                };
+                let run = crate::runs::request(&api, &format!("{project}-{asked:?}"), ask).await.unwrap().run.id;
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                let row = loop {
+                    let row = api.projects.store(&api, project).await.unwrap().run(run.as_str()).unwrap().unwrap();
+                    if row.state == crate::store::State::Settled {
+                        break row;
+                    }
+                    assert!(std::time::Instant::now() < until, "it goes on: {row:?}");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                };
+                let outcome = row.outcome.as_ref().unwrap_or_else(|| panic!("it never ran: {:?}", row.reason));
+                let said = crate::vlm::ChatExecution::of(row.machine.clone().unwrap(), outcome);
+                let expected = crate::vlm::ChatExecution { executed_machine: Some("local".into()), effective_priority: Some(asked) };
+                assert_eq!(said, expected, "{:?}", row.reason);
+            }
+        }
+        api.down().await.unwrap();
+    });
+}
