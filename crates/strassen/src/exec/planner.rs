@@ -43,6 +43,7 @@ use crate::exec::schedule_opt::{
     ScheduleAnalysis, ScheduleOptPlan, SegmentOptEntry, full_resident_decode_scratch, late_reads, plan_analyzed_range,
     required_quant_act_scratch_bytes,
 };
+use crate::exec::signs::SignPlan;
 use crate::exec::ulysses::{UlyssesGraphPlan, plan_graph_ulysses};
 
 /// Default byte alignment for activation and workspace slices inside the arena (CUDA 256-byte).
@@ -823,6 +824,9 @@ pub struct CompiledPlan {
     #[serde(default)]
     pub segment_opts: Vec<SegmentOptEntry>,
     pub schedule: Vec<ScheduleOp>,
+    /// Where the graph says that it goes on.
+    #[serde(default)]
+    pub signs: SignPlan,
     #[serde(skip)]
     pub verified: Verified,
 }
@@ -2235,6 +2239,7 @@ fn build_compiled_plan(
         ulysses_plan: (!ulysses_plan.is_empty()).then_some(ulysses_plan.clone()),
         quant_act_scratch_bytes,
         segment_opts,
+        signs: SignPlan::of(graph, &schedule),
         schedule,
         verified: Verified::default(),
     })

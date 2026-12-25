@@ -7,16 +7,15 @@ use cozy_plugin_spec::{
 use serde_json::Value;
 
 use crate::shared::{
-    GGML_DEFAULT_EXCLUDES, LLM_MESSAGES_TYPE_JSON, LLM_PROMPTS_TYPE_JSON,
-    LLM_WRITE_MESSAGES_TYPE_JSON, OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON, OPT_JSON_MAP_TYPE_JSON,
-    Q4K_Q80_WEIGHTS_OUTPUTS, RETIRED_INSTRUCTIONS, TEXT_RESULT_JSON, TEXTS_RESULT_JSON,
-    quantize_entrypoint,
+    LANGUAGE_MODELS, LLM_MESSAGES_TYPE_JSON, LLM_PROMPTS_TYPE_JSON, LLM_WRITE_MESSAGES_TYPE_JSON,
+    OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON, OPT_JSON_MAP_TYPE_JSON, Q4K_Q80_WEIGHTS_OUTPUTS,
+    RETIRED_INSTRUCTIONS, TEXT_RESULT_JSON, TEXTS_RESULT_JSON, quantize_entrypoint,
 };
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "ask", summary = "Answer a prompt, a batch of prompts, or the next turn of a conversation, about text, images and videos.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct AskInput {
-    #[cozy(default = "", max_length = 1048576)]
+    #[cozy(default = "", max_length = 1048576, prose)]
     pub prompt: String,
     #[cozy(staged_media(image), default, max_items = 16)]
     pub images: Vec<StagedMedia>,
@@ -30,7 +29,7 @@ pub struct AskInput {
     /// Its `calls` are those in the result's `items`; a `tool` turn's `text` is what the one whose id is `call` returned.
     #[cozy(default, max_length = 4096, type_json = LLM_MESSAGES_TYPE_JSON)]
     pub messages: Vec<Value>,
-    #[cozy(default = "", max_length = 1048576)]
+    #[cozy(default = "", max_length = 1048576, prose)]
     pub system: String,
     #[cozy(default = false)]
     pub thinking: bool,
@@ -73,7 +72,7 @@ pub struct AskInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "caption", summary = "What a picture or a video shows, in this package's own question: `images` or `videos`, and nothing to ask.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct CaptionInput {
-    #[cozy(default = "", max_length = 1048576)]
+    #[cozy(default = "", max_length = 1048576, prose)]
     pub prompt: String,
     #[cozy(staged_media(image), default, max_items = 16)]
     pub images: Vec<StagedMedia>,
@@ -81,7 +80,7 @@ pub struct CaptionInput {
     pub videos: Vec<StagedMedia>,
     #[cozy(default, max_length = 64, type_json = LLM_PROMPTS_TYPE_JSON)]
     pub prompts: Vec<Value>,
-    #[cozy(default = "", max_length = 1048576)]
+    #[cozy(default = "", max_length = 1048576, prose)]
     pub system: String,
     #[cozy(default = false)]
     pub thinking: bool,
@@ -128,7 +127,7 @@ pub struct WriteInput {
     /// How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`.
     #[cozy(choices("minimal", "low", "medium", "high", "xhigh"), advanced)]
     pub reasoning_effort: Option<String>,
-    #[cozy(default = "", max_length = 1048576, advanced)]
+    #[cozy(default = "", max_length = 1048576, prose, advanced)]
     pub system: String,
     #[cozy(range(1..=32768), advanced, type_json = OPT_INT_TYPE_JSON)]
     pub max_tokens: Option<i64>,
@@ -161,6 +160,7 @@ const SLOTS: &[SlotSpec] = &[SlotSpec {
     phase: Some("decode"),
     min_bits: Some(4),
     encoded_leaves: Some("accept"),
+    archs: &[("model", LANGUAGE_MODELS)],
     ..SlotSpec::EMPTY
 }];
 
@@ -193,10 +193,10 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
 ];
 
 const INCLUDE: &[&str] = &[
-    "model.model.language_model.layers.*.linear_attn.in_proj_[qz]*.weight",
-    "model.model.language_model.layers.*.linear_attn.out_proj.weight",
-    "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight",
-    "model.model.language_model.layers.*.mlp.*_proj.weight",
+    "model.blk.*.attn_[qkvog]*.weight",
+    "model.blk.*.ssm_out.weight",
+    "model.blk.*.ffn_[gud]*.weight",
+    "model.layers.*.mlp.experts.*_proj.weight",
 ];
 
 const fn qwen35_recipe(
@@ -218,7 +218,7 @@ const fn qwen35_recipe(
             encoding: "ggml.q8_0",
             components: &["model"],
             include: INCLUDE,
-            exclude: GGML_DEFAULT_EXCLUDES,
+            exclude: &[],
             encodings,
             output_precision: Some("preserve"),
             hook: None,
@@ -228,7 +228,7 @@ const fn qwen35_recipe(
 
 const RECIPES: &[RecipeSpec] = &[
     qwen35_recipe("q8_0", "Q8_0", "sha256:3a9434f0ef680e7c4b3ff5774d885292137bc1b9ad7aaf126e22227147ff05d9", &[]),
-    qwen35_recipe("q4_k", "Q4_K", "sha256:a5716e2d88870c425238cd2b42245976924049757f7f0106b7d9a9128a8c4700", &[("model.model.language_model.layers.*.mlp.*", "ggml.q4_k")]),
+    qwen35_recipe("q4_k", "Q4_K", "sha256:a5716e2d88870c425238cd2b42245976924049757f7f0106b7d9a9128a8c4700", &[("model.blk.*.ffn_*", "ggml.q4_k"), ("model.layers.*.mlp.*", "ggml.q4_k")]),
 ];
 
 /// Canonical specification for `_/qwen3.5`.

@@ -1,59 +1,34 @@
 //! J5 (`gpu`) — Real Video Generation, Local Inspection & `cozy/edit` Timeline Render.
 //!
 //! Exercises:
-//! 1. Real video+audio generation (`ltx-2.5/generate` or `--video-tool`).
+//! 1. Real video+audio generation (`--video-tool`).
 //! 2. `cozy inspect shot.1 --frames 8 --audio --motion --json` + exact frame extraction (`--frame 0`)
 //!    verifying the extracted frame image is a real non-blank still.
 //! 3. `strassen-media::Mp4Reader` full-clip decode verifying non-blank frames across start/middle/end
 //!    (median & min stddev), positive duration, inter-frame motion, and required non-silent audio on AV output.
 //! 4. Local `cozy/edit` timeline cut verifying tight output `.mp4` frame count + duration parity
 //!    with requested frames/FPS AND verifying companion `.otio` OpenTimelineIO artifact presence & validity.
-//! 5. When `--verify-graph` is requested, inspects real run telemetry and machine logs for CUDA graph
-//!    parity verification evidence and fails closed if absent or mismatched.
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
 use crate::{
-    harness::{
-        CozyRunner, HarnessConfig, JourneyError, ScratchProject, random_hex,
-        verify_graph_parity_evidence, verify_plan_evidence,
-    },
+    harness::{CozyRunner, HarnessConfig, JourneyError, ScratchProject, random_hex},
     journeys::{require_gpu_machine, resolve_take_details},
     media::{VideoMetrics, VideoVerifyOptions, verify_image, verify_mp4},
 };
 
 const EDIT_FPS: f64 = 24.0;
 
-/// Build canvas YAML for a video generation node using single-field `prompt` + `duration_s`.
-/// For `minimax-h3/*`, clamps `duration_s` to `[5, 15]` and emits `turbo: true` (never retired
-/// `beats`, `summary`, `soundscape`, `music`, or `instructions`).
-pub(crate) fn build_video_shot_yaml(
-    node_name: &str,
-    video_tool: &str,
-    prompt: &str,
-    duration_s: u32,
-    seed: u64,
-    with_audio_flag: bool,
-) -> String {
-    let escaped = serde_json::to_string(prompt).unwrap_or_else(|_| format!("\"{prompt}\""));
-    if video_tool.starts_with("minimax-h3/") {
-        let clamped_s = duration_s.clamp(5, 15);
-        format!(
-            "{node_name}:\n  kind: video\n  {video_tool}:\n    prompt: {escaped}\n    duration_s: {clamped_s}\n    aspect_ratio: \"16:9\"\n    turbo: true\n    seed: {seed}\n"
-        )
-    } else if with_audio_flag {
-        format!(
-            "{node_name}:\n  kind: video\n  {video_tool}:\n    prompt: {escaped}\n    duration_s: {duration_s}\n    resolution: 720p\n    aspect_ratio: \"16:9\"\n    audio: true\n    seed: {seed}\n"
-        )
-    } else {
-        format!(
-            "{node_name}:\n  kind: video\n  {video_tool}:\n    prompt: {escaped}\n    duration_s: {duration_s}\n    resolution: 720p\n    aspect_ratio: \"16:9\"\n    seed: {seed}\n"
-        )
-    }
+/// A box for one shot of 5 seconds, the shortest that `minimax-h3/generate` makes.
+pub(crate) fn build_video_shot_yaml(node_name: &str, video_tool: &str, prompt: &str, seed: u64) -> String {
+    format!(
+        "{node_name}:\n  kind: video\n  {video_tool}:\n    prompt: {}\n    duration_s: 5\n    aspect_ratio: \"16:9\"\n    turbo: true\n    seed: {seed}\n",
+        json!(prompt)
+    )
 }
 
-/// Verified companion `.otio` OpenTimelineIO timeline artifact (`M12`).
+/// Verified companion `.otio` OpenTimelineIO timeline artifact.
 #[derive(Clone, Debug)]
 pub struct ValidatedOtio {
     pub path: PathBuf,
@@ -62,7 +37,7 @@ pub struct ValidatedOtio {
     pub doc: Value,
 }
 
-/// Validate that a `cozy/edit` output's duration matches the requested frame count and FPS (`M11`).
+/// Validate that a `cozy/edit` output's duration matches the requested frame count and FPS.
 pub fn validate_cut_duration_parity(
     metrics: &VideoMetrics,
     requested_frames: usize,
@@ -85,7 +60,7 @@ pub fn validate_cut_duration_parity(
 }
 
 /// Validate companion `.otio` OpenTimelineIO artifact presence, JSON parseability, `OTIO_SCHEMA`
-/// (`Timeline.*`), and non-empty tracks stack (`M12`).
+/// (`Timeline.*`), and non-empty tracks stack.
 pub fn validate_otio_companion(candidates: &[PathBuf]) -> Result<ValidatedOtio, JourneyError> {
     let otio_path = candidates
         .iter()
@@ -178,9 +153,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         "shot",
         &config.video_tool,
         "A sunlit coastal lighthouse while rolling ocean waves crash steadily against the cliff rocks, smooth drone tracking right, natural crashing surf sound",
-        3,
         501,
-        true,
     );
     runner.run_ok_stdin(
         "apply J5 video node",
@@ -190,11 +163,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     )?;
 
     // 1. Render real video+audio take and inspect full clip + non-silent audio track.
-    let mut shot_render_args = vec!["render", "shot", "--on", &machine, "--json"];
-    if config.verify_plan {
-        shot_render_args.push("--verify-plan");
-    }
-    runner.run_ok("render shot.1", &shot_render_args, &scratch.path)?;
+    runner.run_ok("render shot.1", &["render", "shot", "--on", &machine, "--json"], &scratch.path)?;
     let shot1 = resolve_take_details(runner, &scratch.path, "shot", 1)?;
     let shot_metrics = verify_mp4(
         &shot1.path,
@@ -279,28 +248,9 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     ];
     let otio = validate_otio_companion(&otio_candidates)?;
 
-    // 4. Real CUDA graph parity verification (fails closed when requested without real telemetry).
-    let run_numbers: Vec<u64> = shot1.run_number.into_iter().collect();
-    let graph_parity = verify_graph_parity_evidence(
-        runner,
-        &scratch.path,
-        &machine,
-        &run_numbers,
-        config.verify_graph,
-    )?;
-    let plan_verification = verify_plan_evidence(
-        runner,
-        &scratch.path,
-        &machine,
-        &run_numbers,
-        config.verify_plan,
-    )?;
-
     scratch.mark_succeeded();
     Ok(json!({
         "machine": machine,
-        "verify_graph": graph_parity,
-        "verify_plan": plan_verification,
         "shot_sha256": shot1.sha256,
         "shot_metrics": shot_metrics,
         "inspect_frames": inspected.get("frames"),
@@ -314,46 +264,4 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         "otio_schema": otio.schema,
         "otio_track_count": otio.track_count,
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::build_video_shot_yaml;
-
-    #[test]
-    fn minimax_h3_video_yaml_uses_single_prompt_and_duration_s() {
-        let yaml = build_video_shot_yaml(
-            "shot",
-            "minimax-h3/generate",
-            "Waves crashing against a sunlit cliff lighthouse",
-            3,
-            501,
-            true,
-        );
-        assert!(yaml.contains("prompt: \"Waves crashing against a sunlit cliff lighthouse\""));
-        assert!(yaml.contains("duration_s: 5"));
-        assert!(yaml.contains("turbo: true"));
-        for retired in ["instructions:", "summary:", "beats:", "soundscape:", "music:"] {
-            assert!(
-                !yaml.contains(retired),
-                "minimax-h3 YAML must not emit retired key `{retired}`:\n{yaml}"
-            );
-        }
-    }
-
-    #[test]
-    fn ltx_video_yaml_preserves_prompt_duration_resolution_and_audio() {
-        let yaml = build_video_shot_yaml(
-            "shot",
-            "ltx-2.5/generate",
-            "Coastal lighthouse in surf",
-            3,
-            501,
-            true,
-        );
-        assert!(yaml.contains("prompt: \"Coastal lighthouse in surf\""));
-        assert!(yaml.contains("duration_s: 3"));
-        assert!(yaml.contains("resolution: 720p"));
-        assert!(yaml.contains("audio: true"));
-    }
 }

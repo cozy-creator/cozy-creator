@@ -58,7 +58,7 @@ impl Error {
             Error::Io { source, .. } if source.kind() == io::ErrorKind::WouldBlock => {
                 Code::STORE_BUSY
             }
-            Error::Io { .. } => Code::IO_FAILED,
+            Error::Io { source, .. } => crate::err::io_code(source),
             Error::Absent(_) => Code::OBJECT_ABSENT,
             Error::Mismatch { .. } => Code::OBJECT_ID_MISMATCH,
             Error::Invalid { .. } => Code::UNKNOWN_FORMAT,

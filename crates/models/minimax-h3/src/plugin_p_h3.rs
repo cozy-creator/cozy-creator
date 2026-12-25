@@ -17,8 +17,8 @@ use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
-    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, outpaint_paste_allowed,
-    resolve_inherited_canvas_aspect,
+    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, is_blank_edit_prompt,
+    is_pure_outpaint, outpaint_paste_allowed, resolve_inherited_canvas_aspect,
 };
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen_model::entrypoint_pkg::{
@@ -40,8 +40,8 @@ use crate::p_h3_image::{
     PH3_IMAGE_TEXT_LAYERS, PH3_IMAGE_UPSCALE_PROMPT, PH3_IMAGE_VISION_PIXELS,
     PH3_TEXT_CONNECTOR_SLOT, PH3ImageConfig, TextConnector, TextConnectorConfig,
     build_ph3_image_packed_layout, draw_ph3_image_rng, encode_ph3_picture_rgb8,
-    looks_like_ph3_text_connector_component, ph3_image_sigmas_f32, ph3_image_timesteps,
-    ph3_upscale_first_step, ph3_upscale_noise_start, size_at_area, size_in_range,
+    ph3_image_sigmas_f32, ph3_image_timesteps, ph3_upscale_first_step, ph3_upscale_noise_start,
+    size_at_area, size_in_range,
 };
 use crate::plugin_image_shared::{
     H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageResumeExpect, H3ImageResumeMeta,
@@ -187,7 +187,9 @@ fn build_normalized_ph3(
         aspect_ratio,
         references,
         has_edit_target: !upscale && found_edit,
-        edit_frame: validated_edit_frame(edit_frame_opt.map(|f| f.to_rect()))?,
+        edit_frame: validated_edit_frame(edit_frame_opt.map(|f| {
+            EditFrame::rect(f.x, f.y, f.w, f.h).with_preserve_interior(f.preserve_interior)
+        }))?,
         upscale,
         denoise,
         seed: seed_opt.unwrap_or(42),
@@ -257,21 +259,34 @@ pub fn resolve_p_h3_image_components_from_weights(
     let primary_ck = weights
         .checkpoint("transformer")
         .ok_or_else(|| Error::Weights("p-h3-image missing primary `transformer` checkpoint".into()))?;
-    let find_tc = |ck: &Arc<Checkpoint>| {
-        ck.header()
-            .component("text_connector")
-            .filter(|c| looks_like_ph3_text_connector_component(c))
-            .or_else(|| ck.header().components().iter().find(|c| looks_like_ph3_text_connector_component(c)))
-            .map(|c| c.name.clone())
+    if !primary_ck.header().is_v2() {
+        return Err(Error::Weights(tensorfs::format::V2_REQUIRED_ERROR.into()));
+    }
+    let find_tc = |ck: &Arc<Checkpoint>| -> strassen::Result<Option<String>> {
+        if !ck.header().is_v2() {
+            return Err(Error::Weights(tensorfs::format::V2_REQUIRED_ERROR.into()));
+        }
+        Ok(ck
+            .header()
+            .components()
+            .iter()
+            .find(|c| {
+                ck.header().component_arch(&c.name)
+                    == Some(tensorfs::format::COZY_ARCH_P_H3_TEXT_CONNECTOR)
+            })
+            .map(|c| c.name.clone()))
     };
     let (conn_ck, conn_name) = if let Some(tck) = weights.checkpoint("text_connector") {
-        (Arc::clone(tck), find_tc(tck).ok_or_else(|| Error::Config("invalid text_connector component".into()))?)
-    } else if let Some(name) = find_tc(primary_ck) {
+        (Arc::clone(tck), find_tc(tck)?.ok_or_else(|| Error::Config("invalid text_connector component".into()))?)
+    } else if let Some(name) = find_tc(primary_ck)? {
         (Arc::clone(primary_ck), name)
     } else {
         return Err(Error::Config("p-h3-image missing required `text_connector` component".into()));
     };
     let (vae_ck, vae_comp) = if let Some(vck) = weights.checkpoint("vae") {
+        if !vck.header().is_v2() {
+            return Err(Error::Weights(tensorfs::format::V2_REQUIRED_ERROR.into()));
+        }
         (Arc::clone(vck), if vck.header().component("vae").is_some() { "vae" } else { "video_vae" })
     } else if primary_ck.header().component("vae").is_some() {
         (Arc::clone(primary_ck), "vae")
@@ -413,7 +428,8 @@ async fn run_ph3_entrypoint<'r>(
                     audio_dim: PH3_IMAGE_AUDIO_DIM,
                 },
                 allow_latent_blend: false,
-                allow_outpaint_artifacts: !norm.upscale && norm.edit_frame.is_some(),
+                allow_outpaint_artifacts: !norm.upscale
+                    && is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len()),
             },
         )?;
         let refined_text = req.import(ckpt.refined_text).await?;
@@ -443,20 +459,24 @@ async fn run_ph3_entrypoint<'r>(
         let (target_width, target_height) =
             resolve_ph3_target_canvas(norm, ref_decoded.first().map(|&(w, h, _)| (w, h)), vae_grid)?;
         let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
+        let interior_preserve =
+            !norm.upscale && is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len());
         let (outpaint_mask, _) = if norm.upscale {
             (None, None)
         } else {
             apply_h3_edit_frame(
                 norm.edit_frame, &mut ref_decoded, target_width, target_height, vae_grid,
                 PH3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+                interior_preserve,
             )?
         };
-        let paste_allowed = match (norm.edit_frame, picture1_dims) {
-            (Some(frame), Some((w, h))) if !norm.upscale => {
-                outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, target_width, target_height)
-            }
-            _ => false,
-        };
+        let paste_allowed = interior_preserve
+            && match (norm.edit_frame, picture1_dims) {
+                (Some(frame), Some((w, h))) if !norm.upscale => {
+                    outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, target_width, target_height)
+                }
+                _ => false,
+            };
         let raw_edit_source = build_edit_preserve_source(paste_allowed, &ref_decoded)?;
         req.check_cancelled()?;
 
@@ -691,7 +711,12 @@ fn finalize_ph3_hints(
     let (planned_steps, is_upscale) = (req.planned_steps(), req.upscale);
     let refs = std::mem::take(&mut req.references);
     let encoded_prompt = ph3_encoded_prompt(&req.prompt, (req.has_edit_target || is_upscale) && !refs.is_empty());
-    let edit_preserve = !is_upscale && req.edit_frame.as_ref().is_some_and(EditFrame::has_outpaint);
+    let edit_preserve = !is_upscale
+        && (is_pure_outpaint(req.edit_frame, &req.prompt, refs.len())
+            || (refs.is_empty()
+                && req.edit_frame.is_some_and(|ef| {
+                    ef.has_outpaint() && (ef.preserve_interior || is_blank_edit_prompt(&req.prompt))
+                })));
     let mut hints = build_h3_image_prepare_hints(
         ctx, encoded_prompt, req.width, req.height, planned_steps, req.seed, req.megapixels,
         req.aspect_ratio.clone(), is_upscale.then_some(req.denoise), edit_preserve, "ph3_ref",
@@ -738,12 +763,12 @@ fn mount_ph3_vae_and_meta(
     let primary_ck = weights.require_checkpoint("transformer")?;
     let (conn_ck, conn_name, vae_ck, vae_comp_name) = resolve_p_h3_image_components_from_weights(weights)?;
     let dit_comp = primary_ck.component("transformer").map_err(|e| ModelError::Weights(e.to_string()))?;
-    let mut dit_cfg = MinimaxH3Config::from_component(dit_comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    let mut dit_cfg = MinimaxH3Config::from_config(dit_comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
     let vae_comp = vae_ck.component(vae_comp_name).map_err(|e| ModelError::Weights(e.to_string()))?;
-    let dec_cfg = H3ViTDecoderConfig::from_component(vae_comp, H3DecoderMode::PH3Image3d)
+    let dec_cfg = H3ViTDecoderConfig::from_config(vae_comp, H3DecoderMode::PH3Image3d)
         .map_err(|e| ModelError::InvalidInput(format!("p-h3-image VAE config: {e}")))?;
     let conn_comp = conn_ck.component(&conn_name).map_err(|e| ModelError::Weights(e.to_string()))?;
-    let _ = TextConnectorConfig::from_component(conn_comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    let _ = TextConnectorConfig::from_config(conn_comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
     let (dit_lane, static_adaln_source, outlier_key_blocks, block_norm_weights) =
         mount_h3_image_dit_trunk(store, primary_ck, &mut dit_cfg, None)?;
@@ -822,7 +847,7 @@ pub fn p_h3_image_package() -> TypedEntrypointPackage {
             Arc::new(|engine, store, w, _slot_cfgs, resources| {
                 mount_ph3_vae_and_meta(engine, store, w, resources)
             }),
-            MinimaxH3Config::from_component,
+            MinimaxH3Config::from_config,
             None,
             None,
             false,

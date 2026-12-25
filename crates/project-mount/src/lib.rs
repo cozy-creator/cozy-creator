@@ -104,11 +104,13 @@ fn transition(view: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
 }
 
 impl Error {
-    /// What a failed provider said on stderr, for a log: never shown whole to a person.
-    pub fn provider_detail(&self) -> Option<&str> {
+    /// What went wrong, without a path or the provider's own words: for a log that may not name the project.
+    pub fn cause(&self) -> String {
         match self {
-            Error::Provider { detail, .. } if !detail.is_empty() => Some(detail),
-            _ => None,
+            Self::Provider { operation, code, .. } => format!("{operation} failed ({code:?})"),
+            Self::Busy(_) => "in use".into(),
+            Self::Platform(error) => error.cause(),
+            other => other.to_string(),
         }
     }
 }
@@ -149,8 +151,6 @@ pub enum Error {
         code: Option<i32>,
         /// Its last line on stderr, the cause in its words; empty when it said nothing.
         said: String,
-        /// Everything it said on stderr before it failed, its last `TAIL` bytes: for Calcifer's log.
-        detail: String,
         requirements: &'static str,
     },
     #[error(
@@ -708,7 +708,7 @@ impl Provider {
         self.failure_said(operation, status, &[])
     }
 
-    /// A provider's failure with what it said on stderr: its last line in the error, all of it (its tail) for the log.
+    /// A provider's failure with what it said on stderr: its last line in the error.
     pub(crate) fn failure_said(
         &self,
         operation: &'static str,
@@ -716,8 +716,7 @@ impl Provider {
         stderr: &[u8],
     ) -> Error {
         let text = String::from_utf8_lossy(stderr);
-        let detail = text.trim().to_owned();
-        let said = detail
+        let said = text
             .lines()
             .rev()
             .map(str::trim)
@@ -732,17 +731,8 @@ impl Provider {
             operation,
             code: status.code(),
             said,
-            detail,
             requirements: requirements(),
         }
-    }
-
-    pub(crate) fn unmount(&self, view: &Path) -> Result<()> {
-        self.unmount_with_budget(view, CONTROL_ACK)
-    }
-
-    pub(crate) fn unmount_with_budget(&self, view: &Path, budget: Duration) -> Result<()> {
-        sys::unmount_with_budget(self, view, budget)
     }
 
     /// Check native driver prerequisites without creating backing storage, mounts or provider processes.
@@ -778,6 +768,16 @@ pub struct Mounted {
     retired: bool,
 }
 
+/// Whether what serves a view is held up in the kernel, as by a slow disk: until that's over it can't end, not even if killed.
+fn held_up(helpers: &[platform::process::Exact]) -> bool {
+    helpers
+        .iter()
+        .any(|helper| platform::process::in_kernel(helper.birth().pid).is_some())
+}
+
+/// How long an unmount waits for a provider that's held up. A lock past its deadline has no longer.
+const HELD_UP: Duration = Duration::from_secs(60);
+
 impl Mounted {
     pub fn view(&self) -> &Path {
         &self.view
@@ -793,9 +793,13 @@ impl Mounted {
     pub fn view_now(&self) -> Option<PathBuf> {
         self.state.view_now(self.guard.as_ref())
     }
-    /// The supervisor, whose exit is the mount's end: a lock, its provider dying, an unmount from outside.
-    pub fn supervisor(&self) -> Result<platform::process::Exact> {
-        Ok(self.owner.try_clone()?)
+    /// What serves the view: the supervisor, whose exit is the mount's end (a lock, its provider dying, an unmount from outside), then
+    /// what it runs, which may end a little after it.
+    pub fn serving(&self) -> Result<Vec<platform::process::Exact>> {
+        Ok(std::iter::once(&self.owner)
+            .chain(&self.helpers)
+            .map(platform::process::Exact::try_clone)
+            .collect::<std::result::Result<_, _>>()?)
     }
     /// What ends this mount from outside its owner, which a step that never returns may hold.
     pub fn ender(&self) -> Result<Ender> {
@@ -907,11 +911,13 @@ impl Mounted {
             return Ok(());
         }
         let acknowledgement = sys::shutdown_ack(&self.provider.ext);
+        let began = Instant::now();
+        let going = || began.elapsed() < HELD_UP && held_up(&self.helpers);
         if let Some(control) = &self.control {
             let lock_timeout = acknowledgement
                 .saturating_mul(2)
                 .saturating_add(Duration::from_secs(3));
-            match control.lock(&self.view, lock_timeout) {
+            match control.lock(&self.view, lock_timeout, going) {
                 Ok(()) => {}
                 Err(Error::Busy(view)) => return Err(Error::Busy(view)),
                 Err(error) => {
@@ -922,12 +928,14 @@ impl Mounted {
             }
         } else {
             if self.is_mounted()? {
-                self.provider.unmount(&self.view)?;
+                sys::unmount_live(&self.provider, &self.view, None)?;
             }
             self.input.take();
         }
-        if !self.owner.wait_for(acknowledgement)? {
-            return Err(Error::StillRunning);
+        while !self.owner.wait_for(acknowledgement)? {
+            if !going() {
+                return Err(Error::StillRunning);
+            }
         }
         if let Some(child) = &mut self.child {
             child
@@ -1112,6 +1120,12 @@ pub fn detach_moved(view: &Path) {
     sys::detach_moved(view);
 }
 
+/// Takes away the view at `view`, which an ended process's supervisor still serves: [`Error::Busy`] if a program has a file open in it.
+/// What serves it ends with it.
+pub fn end_left(view: &Path) -> Result<()> {
+    sys::end_left(view)
+}
+
 /// A Unix private directory view, or an unused Windows drive root. Drive mounts disappear on
 /// lock and can never fall through into an ordinary writable directory.
 pub fn view_path(runtime: &Path) -> Result<PathBuf> {
@@ -1130,7 +1144,7 @@ pub fn run_supervisor() -> Option<i32> {
     };
     Some(match outcome {
         Ok(()) => 0,
-        // Its stderr is read by the mount that started it, and only when it fails: securefs's words, then the cause on one line.
+        // Its stderr is read by the mount that started it, and only when it fails: the cause on one line.
         // Written, never `eprintln!`: once its mount has returned no one reads this pipe, and a closed one must not panic.
         Err(error) => {
             let mut stderr = io::stderr().lock();
@@ -1139,17 +1153,11 @@ pub fn run_supervisor() -> Option<i32> {
                     operation,
                     code,
                     said,
-                    detail,
                     ..
-                } => {
-                    if !detail.is_empty() {
-                        let _ = writeln!(stderr, "{detail}");
-                    }
-                    match said.is_empty() {
-                        true => writeln!(stderr, "securefs {operation} failed ({code:?})"),
-                        false => writeln!(stderr, "securefs {operation} failed ({code:?}): {said}"),
-                    }
-                }
+                } => match said.is_empty() {
+                    true => writeln!(stderr, "securefs {operation} failed ({code:?})"),
+                    false => writeln!(stderr, "securefs {operation} failed ({code:?}): {said}"),
+                },
                 other => writeln!(stderr, "{other}"),
             };
             1
@@ -1458,6 +1466,7 @@ impl Words {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn control_status(
     mut command: Command,
     operation: &'static str,

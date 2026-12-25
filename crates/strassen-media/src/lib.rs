@@ -80,7 +80,8 @@ pub use color::{ColorCorrection, correct_frame_chw_f32};
 pub use edit_frame::{
     DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy,
     PreparedEditFrame, PreparedUnpaddedOutpaint, aspect_ratio_mismatches,
-    build_latent_keep_weights_f32, outpaint_paste_allowed, prepare_edit_frame,
+    build_latent_keep_weights_f32, crop_edit_frame_overlap_rgb8, crop_edit_frame_overlap_rgba8,
+    is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
     prepare_edit_frame_rgba8, prepare_edit_frame_rgba8_with_fill, prepare_edit_frame_with_feather,
     prepare_edit_frame_with_options, prepare_unpadded_outpaint_rgb,
     prepare_unpadded_outpaint_rgba8, resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
@@ -94,9 +95,10 @@ pub use edit_preserve::{
     preserve_unchanged_rgba8_masked,
 };
 pub use fit::{
-    DeliveredFrameSlicer, FrameFit, FrameGrid, SizeRule, VideoCanvasRule, clamp_aspect_dims, cover,
-    cover_within_aspect, fit_resampled_rgb8_frames, resample_frame_count_at_fps,
-    sample_uniform_video_frames, scaled_grid_size, video_canvas,
+    DeliveredFrameSlicer, FrameFit, FrameGrid, SizeRule, VideoCanvasRule, cap_reference_video_size,
+    clamp_aspect_dims, cover, cover_within_aspect, fit_capped_reference_rgb8_frames,
+    fit_resampled_rgb8_frames, resample_frame_count_at_fps, sample_uniform_video_frames,
+    video_canvas,
 };
 pub use image::{
     ImageFormat, ImageHeader, ImageOutputFormat, MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS,
@@ -141,6 +143,7 @@ pub use mux::{
     Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange,
     apply_image_conditioning_crf_rgb8, ffmpeg_available, ffmpeg_input_args,
     ffmpeg_passthrough_args, ffmpeg_picture_demuxer, ffmpeg_supports_fps_mode, ffmpeg_vfr_args,
+    mux_video_with_source_audio,
     ffprobe_available,
 };
 #[cfg(feature = "ffmpeg")]

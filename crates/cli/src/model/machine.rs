@@ -67,7 +67,7 @@ fn made(ctx: &Context, run: &Run, show_next: bool) {
 
 pub(crate) async fn download(ctx: &Context, args: Download) -> Result<ExitCode, Error> {
     let on = args.placement.on()?;
-    let ask = ModelDownload { model: args.model.clone(), name: None, alias: args.alias, lane: args.lane, source_format: args.format };
+    let ask = ModelDownload { model: args.model.clone(), name: None, alias: args.alias, lane: args.lane, source_format: args.format, archs: args.archs.into_iter().collect() };
     download_to(ctx, ask, on).await
 }
 
@@ -187,6 +187,7 @@ pub(crate) async fn upload(ctx: &Context, args: Upload, noun: &str) -> Result<Ex
         destination: args.destination,
         lane: args.lane,
         source_format: args.format,
+        archs: args.archs.into_iter().collect(),
         mirror: args.mirror,
         trained_on: args.trained_on,
         triggers: args.triggers,
@@ -431,6 +432,7 @@ mod tests {
             destination: destination.into(),
             lane: lane.into(),
             format: None,
+            archs: vec![],
             mirror: None,
             trained_on: None,
             triggers: None,

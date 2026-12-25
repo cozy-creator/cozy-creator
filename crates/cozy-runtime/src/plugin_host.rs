@@ -24,8 +24,7 @@ use strassen::author::CheckpointWeightStore;
 use strassen::engine::Engine;
 use strassen::internal::kernels::QuantLane;
 use strassen::{
-    DenoiseGeometry, DitArchitecture, Error, InspectPlanReport, Result, SmArch,
-    inspect_header_with_architecture,
+    DenoiseGeometry, Error, InspectPlanReport, Result, SmArch, inspect_v2_header,
 };
 use strassen_model::{
     EmittedImage, EmittedSidecar, EmittedVideo, EntrypointPrepareHints, ExecOutcome,
@@ -34,7 +33,11 @@ use strassen_model::{
     TextEncoderService, UlyssesContext, VramReliever, detect_component_quant_lane,
     validate_author_request_policy, validate_quant_policy,
 };
-use tensorfs::format::{Component, Header};
+use tensorfs::format::{
+    COZY_ARCH_BIREFNET, COZY_ARCH_FLUX3_KLEIN_DIT, COZY_ARCH_MINIMAX_H3_DIT,
+    COZY_ARCH_MINIMAX_H3_IMAGE_DIT, COZY_ARCH_P_H3_IMAGE_DIT, COZY_ARCH_QWEN_IMAGE_2_DIT,
+    COZY_ARCH_RELAYVSR_WAN, COZY_ARCH_SEEDVR2_DIT, Component, Header, V2_REQUIRED_ERROR,
+};
 use thiserror::Error;
 
 use crate::host_binding::{
@@ -48,7 +51,7 @@ use crate::media_io::{
 };
 use crate::server::{
     GeneratedImage, OutputSchema, send_committed_text_delta, send_progress_frame,
-    send_stage_frame, send_stage_frame_with_phase, send_text_delta,
+    send_sign_frame, send_stage_frame, send_stage_frame_with_phase, send_text_delta,
 };
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -65,7 +68,8 @@ pub use native_te_adapter::{
     StrassenNativeTeService, TeBinding, TeLayerParityMetrics, TeParityMetrics,
     TeParityQualification, TeParityQualifyConfig, check_te_binding_servable,
     evaluate_native_te_eligibility, evaluate_native_te_eligibility_with_predicate,
-    is_native_te_arch_eligible, resolve_native_te_source, te_parity_diff, te_parity_qualify,
+    evaluate_te_binding_load, is_native_te_arch_eligible, resolve_native_te_source, te_parity_diff,
+    te_parity_qualify,
 };
 
 /// Typed errors returned by [`PluginRegistry`] and [`PluginHost`].
@@ -507,30 +511,16 @@ impl PluginRegistry {
 // Checkpoint Architecture Identification & Offline VMM Plan Inspection
 // ============================================================================
 
-/// Identified model metadata from a `cozytensors/1` [`Header`]: canonical [`ModelSpec::family`]
-/// slug, variant name, primary component name, and optional [`DitArchitecture`] for VMM schedule
-/// planning.
+/// Identified model metadata from a `cozytensors/2` [`Header`]: canonical [`ModelSpec::family`]
+/// slug, variant name, and primary component name.
 pub struct ResolvedCheckpoint {
     family: &'static str,
     variant: String,
     component: String,
-    dit: Option<Box<dyn DitArchitecture>>,
 }
 
 impl ResolvedCheckpoint {
-    pub fn from_dit(arch: Box<dyn DitArchitecture>) -> Self {
-        let family = arch.family();
-        let variant = arch.variant_name();
-        let component = arch.component_name().to_owned();
-        Self {
-            family,
-            variant,
-            component,
-            dit: Some(arch),
-        }
-    }
-
-    pub fn non_dit(
+    pub fn new(
         family: &'static str,
         variant: impl Into<String>,
         component: impl Into<String>,
@@ -539,8 +529,15 @@ impl ResolvedCheckpoint {
             family,
             variant: variant.into(),
             component: component.into(),
-            dit: None,
         }
+    }
+
+    pub fn non_dit(
+        family: &'static str,
+        variant: impl Into<String>,
+        component: impl Into<String>,
+    ) -> Self {
+        Self::new(family, variant, component)
     }
 
     #[inline]
@@ -557,76 +554,87 @@ impl ResolvedCheckpoint {
     pub fn component_name(&self) -> &str {
         &self.component
     }
+}
 
-    #[inline]
-    pub fn as_dit(&self) -> Option<&dyn DitArchitecture> {
-        self.dit.as_deref()
+fn require_v2_header(header: &Header) -> Result<()> {
+    if !header.is_v2() {
+        return Err(Error::Weights(V2_REQUIRED_ERROR.into()));
     }
+    Ok(())
 }
 
-enum TransformerSource<'a> {
-    Package(&'a ModelSpec),
-    Inspect(&'a Component),
-}
-
-type TransformerLoader = fn(&Component) -> Result<Box<dyn DitArchitecture>>;
-
-fn transformer_loader(source: TransformerSource<'_>) -> Option<TransformerLoader> {
+fn expected_v2_dit_arch(spec: &ModelSpec) -> Option<&'static str> {
     use cozy_model_catalog::models;
-    macro_rules! candidate {
-        ($package:ident, $detect:path, $model:ty) => {
-            if match source {
-                TransformerSource::Package(spec) => spec.id == models::$package::SPEC.id,
-                TransformerSource::Inspect(comp) => $detect(comp),
-            } {
-                return Some(|comp| {
-                    let model = <$model>::from_component(comp)
-                        .map_err(|e| Error::Config(e.to_string()))?;
-                    Ok(Box::new(model))
-                });
-            }
-        };
+    if spec.id == models::flux_3_klein::SPEC.id {
+        Some(COZY_ARCH_FLUX3_KLEIN_DIT)
+    } else if spec.id == models::qwen_image_2::SPEC.id {
+        Some(COZY_ARCH_QWEN_IMAGE_2_DIT)
+    } else if spec.id == models::minimax_h3::SPEC.id {
+        Some(COZY_ARCH_MINIMAX_H3_DIT)
+    } else if spec.id == models::minimax_h3_image::SPEC.id {
+        Some(COZY_ARCH_MINIMAX_H3_IMAGE_DIT)
+    } else if spec.id == models::p_h3_image::SPEC.id {
+        Some(COZY_ARCH_P_H3_IMAGE_DIT)
+    } else {
+        None
     }
-    candidate!(
-        flux_3_klein,
-        flux_3_klein::looks_like_flux3_klein_component,
-        flux_3_klein::Flux3KleinModel
-    );
-    candidate!(
-        qwen_image_2,
-        qwen_image_2::looks_like_qwen_image_2_component,
-        qwen_image_2::QwenImage2Model
-    );
-    if let TransformerSource::Package(spec) = source {
-        if spec.id == models::minimax_h3::SPEC.id {
-            return Some(|comp| {
-                let model = minimax_h3::MinimaxH3Model::from_component(comp)
-                    .map_err(|e| Error::Config(e.to_string()))?;
-                Ok(Box::new(model))
-            });
+}
+
+fn resolve_v2_component(header: &Header, comp: &Component) -> Result<Option<ResolvedCheckpoint>> {
+    let Some(arch) = header.component_arch(&comp.name) else {
+        return Ok(None);
+    };
+    let resolved = match arch {
+        COZY_ARCH_FLUX3_KLEIN_DIT => {
+            let cfg = flux_3_klein::Flux3KleinConfig::from_config(comp)?;
+            ResolvedCheckpoint::new("flux3-klein", cfg.variant_name(), comp.name.clone())
         }
-        if spec.id == models::minimax_h3_image::SPEC.id {
-            return Some(|comp| {
-                let model = minimax_h3::MinimaxH3ImageModel::from_component(comp)
-                    .map_err(|e| Error::Config(e.to_string()))?;
-                Ok(Box::new(model))
-            });
+        COZY_ARCH_QWEN_IMAGE_2_DIT => {
+            let cfg = qwen_image_2::QwenImage2Config::from_config(comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            ResolvedCheckpoint::new("qwen-image-2", cfg.variant_name(), comp.name.clone())
         }
-        if spec.id == models::p_h3_image::SPEC.id {
-            return Some(|comp| {
-                let model = minimax_h3::PH3ImageModel::from_component(comp)
-                    .map_err(|e| Error::Config(e.to_string()))?;
-                Ok(Box::new(model))
-            });
+        COZY_ARCH_MINIMAX_H3_DIT => {
+            let cfg = minimax_h3::MinimaxH3Config::from_config(comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            ResolvedCheckpoint::new("minimax-h3", cfg.variant_name(), comp.name.clone())
         }
-    }
-    None
+        COZY_ARCH_MINIMAX_H3_IMAGE_DIT => {
+            let cfg = minimax_h3::MinimaxH3ImageConfig::from_config(comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            ResolvedCheckpoint::new("minimax-h3-image", cfg.variant_name(), comp.name.clone())
+        }
+        COZY_ARCH_P_H3_IMAGE_DIT => {
+            let cfg = minimax_h3::PH3ImageConfig::from_dit_component(comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            ResolvedCheckpoint::new("p-h3-image", cfg.variant_name(), comp.name.clone())
+        }
+        COZY_ARCH_BIREFNET => {
+            let cfg = birefnet::BiRefNetConfig::from_config(comp)?;
+            let variant = if cfg.embed_dim == 192 && cfg.depths == [2, 2, 18, 2] {
+                "birefnet-swin-l"
+            } else {
+                "birefnet"
+            };
+            ResolvedCheckpoint::new("bi-ref-net", variant, comp.name.clone())
+        }
+        COZY_ARCH_RELAYVSR_WAN => {
+            let _ = relayvsr::WanVsrConfig::from_config(comp)?;
+            ResolvedCheckpoint::new("relay-vsr", "relayvsr-wan5b-flash-s", comp.name.clone())
+        }
+        COZY_ARCH_SEEDVR2_DIT => {
+            let _ = seedvr2::SeedVr2DitConfig::from_config(comp)?;
+            ResolvedCheckpoint::new("seedvr2", "seedvr2-7b", comp.name.clone())
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(resolved))
 }
 
 /// Bind declared primary transformer slots at load.
 pub(crate) struct DeclaredTransformer {
     spec: &'static ModelSpec,
-    load: TransformerLoader,
+    expected_arch: &'static str,
     components: Vec<&'static str>,
 }
 
@@ -646,7 +654,7 @@ impl DeclaredTransformer {
                     &binding.application
                 };
                 let spec = cozy_model_catalog::find_spec_by_application(app)?;
-                let load = transformer_loader(TransformerSource::Package(spec))?;
+                let expected_arch = expected_v2_dit_arch(spec)?;
                 let (function, name) = binding.model_binding_path.rsplit_once(".models.")?;
                 let entry = spec.entrypoint(function)?;
                 let direct_slots = entry.slots.unwrap_or(spec.slots);
@@ -689,7 +697,7 @@ impl DeclaredTransformer {
                     index,
                     Self {
                         spec,
-                        load,
+                        expected_arch,
                         components,
                     },
                 ))
@@ -713,10 +721,10 @@ impl DeclaredTransformer {
     ) -> Result<Option<ResolvedCheckpoint>> {
         let resolved = self.resolve(header, components)?;
         if have_primary {
-            let arch = resolved
-                .as_dit()
-                .ok_or_else(|| Error::Weights(format!("{} requires a transformer", self.spec.id)))?;
-            strassen::weights::CheckpointResolver::resolve(header, arch)?;
+            strassen::internal::weights::ResolvedModelWeights::from_v2_header(
+                header,
+                resolved.component_name(),
+            )?;
             Ok(None)
         } else {
             Ok(Some(resolved))
@@ -728,6 +736,7 @@ impl DeclaredTransformer {
         header: &Header,
         components: &[String],
     ) -> Result<ResolvedCheckpoint> {
+        require_v2_header(header)?;
         let selected = self
             .components
             .iter()
@@ -759,162 +768,88 @@ impl DeclaredTransformer {
                 self.spec.id, comp_name
             ))
         })?;
-        let model = (self.load)(component)?;
-        if model.family() != self.spec.family || model.component_name() != component.name {
+        let found_arch = header.component_arch(comp_name);
+        if found_arch != Some(self.expected_arch) {
+            return Err(Error::Config(format!(
+                "package {} requires {} {} (arch {:?}), got arch {:?}",
+                self.spec.id, self.spec.family, comp_name, self.expected_arch, found_arch
+            )));
+        }
+        let resolved = resolve_v2_component(header, component)?.ok_or_else(|| {
+            Error::Config(format!(
+                "package {} failed to resolve {} {} (arch {:?})",
+                self.spec.id, self.spec.family, comp_name, self.expected_arch
+            ))
+        })?;
+        if resolved.family() != self.spec.family || resolved.component_name() != component.name {
             return Err(Error::Config(format!(
                 "package {} requires {} {}, resolved {} {}",
                 self.spec.id,
                 self.spec.family,
                 comp_name,
-                model.family(),
-                model.component_name()
+                resolved.family(),
+                resolved.component_name()
             )));
         }
-        Ok(ResolvedCheckpoint::from_dit(model))
+        Ok(resolved)
     }
 }
 
-fn try_resolve_dit_component(
-    comp: &Component,
-    header: &Header,
-) -> Result<Option<Box<dyn DitArchitecture>>> {
-    if let Some(load) = transformer_loader(TransformerSource::Inspect(comp)) {
-        return load(comp).map(Some);
-    }
-    if minimax_h3::looks_like_minimax_h3_component(comp) {
-        let has_ph3_connector = header
-            .components()
-            .iter()
-            .any(minimax_h3::looks_like_ph3_text_connector_component);
-        let has_audio_vae = header.component("audio_vae").is_some();
-        if has_ph3_connector && !has_audio_vae {
-            let model = minimax_h3::PH3ImageModel::from_component(comp)
-                .map_err(|e| Error::Config(e.to_string()))?;
-            return Ok(Some(Box::new(model)));
-        }
-        let model = minimax_h3::MinimaxH3Model::from_component(comp)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    if minimax_h3::looks_like_minimax_h3_image_component(comp) {
-        let model = minimax_h3::MinimaxH3ImageModel::from_component(comp)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        return Ok(Some(Box::new(model)));
-    }
-    Ok(None)
-}
-
-/// Identify the migrated DiT [`DitArchitecture`] described by a `cozytensors/1` [`Header`].
-pub fn resolve_architecture(header: &Header) -> Result<Box<dyn DitArchitecture>> {
-    for name in ["transformer", "model"] {
-        if let Some(comp) = header.component(name)
-            && let Some(arch) = try_resolve_dit_component(comp, header)?
-        {
-            return Ok(arch);
-        }
-    }
-    for comp in header.components() {
-        if let Some(arch) = try_resolve_dit_component(comp, header)? {
-            return Ok(arch);
-        }
-    }
-    let names: Vec<String> = header
-        .components()
-        .iter()
-        .map(|c| format!("{}:{}", c.name, c.class.name))
-        .collect();
-    Err(Error::UnsupportedArchitecture(format!(
-        "model_unmigrated: no migrated #[entrypoint] diffusion architecture found in this checkpoint (components: {})",
-        names.join(", ")
-    )))
-}
-
-fn try_resolve_non_dit_component(comp: &Component) -> Result<Option<ResolvedCheckpoint>> {
-    if birefnet::looks_like_birefnet_component(comp) {
-        let (cfg, _) = birefnet::infer_birefnet_config_from_component(comp)?;
-        let variant = if cfg.embed_dim == 192 && cfg.depths == [2, 2, 18, 2] {
-            "birefnet-swin-l"
-        } else {
-            "birefnet"
-        };
-        return Ok(Some(ResolvedCheckpoint::non_dit(
-            "bi-ref-net",
-            variant,
-            comp.name.clone(),
-        )));
-    }
-    if relayvsr::looks_like_wan_vsr_component(comp) {
-        let _ = relayvsr::WanVsrConfig::from_component(comp)?;
-        return Ok(Some(ResolvedCheckpoint::non_dit(
-            "relay-vsr",
-            "relayvsr-wan5b-flash-s",
-            comp.name.clone(),
-        )));
-    }
-    if seedvr2::config::looks_like_seedvr2_dit_component(comp) {
-        let _ = seedvr2::SeedVr2DitConfig::from_component(comp, None)?;
-        return Ok(Some(ResolvedCheckpoint::non_dit(
-            "seedvr2",
-            "seedvr2-7b",
-            comp.name.clone(),
-        )));
-    }
-    Ok(None)
-}
-
-fn try_resolve_non_dit_header(
-    header: &Header,
-    requested: &[&str],
-) -> Result<Option<ResolvedCheckpoint>> {
+fn resolve_v2_within(header: &Header, requested: &[&str]) -> Result<ResolvedCheckpoint> {
+    require_v2_header(header)?;
     if requested.is_empty() {
-        for comp in header.components() {
-            if let Some(resolved) = try_resolve_non_dit_component(comp)? {
-                return Ok(Some(resolved));
+        for preferred in ["transformer", "model"] {
+            if let Some(comp) = header.component(preferred)
+                && let Some(resolved) = resolve_v2_component(header, comp)?
+            {
+                return Ok(resolved);
             }
         }
-        return Ok(None);
-    }
-    for &name in requested {
-        if let Some(comp) = header.component(name)
-            && let Some(resolved) = try_resolve_non_dit_component(comp)?
-        {
-            return Ok(Some(resolved));
+        for comp in header.components() {
+            if let Some(resolved) = resolve_v2_component(header, comp)? {
+                return Ok(resolved);
+            }
         }
-    }
-    Ok(None)
-}
-
-/// Identify any migrated Strassen model from a `cozytensors/1` [`Header`].
-pub fn resolve_checkpoint(header: &Header) -> Result<ResolvedCheckpoint> {
-    if let Some(resolved) = try_resolve_non_dit_header(header, &[])? {
-        return Ok(resolved);
-    }
-    resolve_architecture(header).map(ResolvedCheckpoint::from_dit)
-}
-
-fn resolve_dit_within(header: &Header, requested: &[&str]) -> Result<Box<dyn DitArchitecture>> {
-    if requested.is_empty() {
-        return resolve_architecture(header);
+        let names: Vec<String> = header
+            .components()
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}:{}",
+                    c.name,
+                    header.component_arch(&c.name).unwrap_or(&c.class.name)
+                )
+            })
+            .collect();
+        return Err(Error::UnsupportedArchitecture(format!(
+            "model_unmigrated: no migrated #[entrypoint] architecture found in this checkpoint (components: {})",
+            names.join(", ")
+        )));
     }
     for preferred in ["transformer", "model"] {
         if requested.contains(&preferred)
             && let Some(comp) = header.component(preferred)
-            && let Some(arch) = try_resolve_dit_component(comp, header)?
+            && let Some(resolved) = resolve_v2_component(header, comp)?
         {
-            return Ok(arch);
+            return Ok(resolved);
         }
     }
     for &name in requested {
         if let Some(comp) = header.component(name)
-            && let Some(arch) = try_resolve_dit_component(comp, header)?
+            && let Some(resolved) = resolve_v2_component(header, comp)?
         {
-            return Ok(arch);
+            return Ok(resolved);
         }
     }
     Err(Error::UnsupportedArchitecture(format!(
-        "model_unmigrated: no migrated #[entrypoint] diffusion architecture found in requested component(s) {}",
+        "model_unmigrated: no migrated #[entrypoint] architecture found in requested component(s) {}",
         requested.join(", ")
     )))
+}
+
+/// Identify any migrated Strassen model from a `cozytensors/2` [`Header`].
+pub fn resolve_checkpoint(header: &Header) -> Result<ResolvedCheckpoint> {
+    resolve_v2_within(header, &[])
 }
 
 enum LlmResolveOutcome {
@@ -931,13 +866,13 @@ fn resolve_llm_within(
     if requested.is_empty() {
         return match strassen_model::native_llm::check_generative_llm_checkpoint_header(ckpt, None)
         {
-            Ok((spec, comp_name)) => LlmResolveOutcome::Matched(ResolvedCheckpoint::non_dit(
+            Ok((spec, comp_name)) => LlmResolveOutcome::Matched(ResolvedCheckpoint::new(
                 "llm",
                 format!("{}:{comp_name}", spec.id()),
                 comp_name,
             )),
             Err(llm_err) => {
-                if strassen_model::native_llm::inspect_cozytensors_llm_arch(ckpt, None).is_ok() {
+                if strassen_model::native_llm::names_language_model(ckpt, None) {
                     LlmResolveOutcome::ValidationError(llm_err)
                 } else {
                     LlmResolveOutcome::NotLlm
@@ -950,7 +885,7 @@ fn resolve_llm_within(
     for &name in requested {
         match strassen_model::native_llm::check_generative_llm_checkpoint_header(ckpt, Some(name)) {
             Ok((spec, comp_name)) => {
-                return LlmResolveOutcome::Matched(ResolvedCheckpoint::non_dit(
+                return LlmResolveOutcome::Matched(ResolvedCheckpoint::new(
                     "llm",
                     format!("{}:{comp_name}", spec.id()),
                     comp_name,
@@ -958,8 +893,7 @@ fn resolve_llm_within(
             }
             Err(llm_err) => {
                 if first_llm_err.is_none()
-                    && strassen_model::native_llm::inspect_cozytensors_llm_arch(ckpt, Some(name))
-                        .is_ok()
+                    && strassen_model::native_llm::names_language_model(ckpt, Some(name))
                 {
                     first_llm_err = Some(llm_err);
                 }
@@ -973,24 +907,15 @@ fn resolve_llm_within(
 }
 
 /// Identify any migrated Strassen model (DiT, vision, OR generative native LLM/VLM) from an opened
-/// TensorFS [`tensorfs::store::Checkpoint`] with awareness of the binding's application family
-/// (`prefer_llm`) and explicit component selector (`components`, e.g. `["prompt_upsampler"]` on
-/// `prunaai/p-h3-image@0.2.1:prompt_upsampler`).
-///
-/// - When `prefer_llm` is `true` AND `components` is non-empty, validates ONLY the requested
-///   component(s) as a generative LLM first (never shadowing `:prompt_upsampler` behind a sibling
-///   diffusion `transformer`, and never falling back from an encode-only `text_encoder` to a
-///   sibling component). If the requested component is a DiT (e.g. `["transformer"]`) or non-DiT
-///   vision model (e.g. BiRefNet), resolves it as that family so `foreign_weights_detail` refuses
-///   with `weight_validation_failed`.
-/// - When `components` is empty, a checkpoint carrying a diffusion `transformer` still resolves to
-///   its DiT family so foreign diffusion checkpoints passed to LLM packages without an explicit
-///   generative component selector continue to refuse cleanly with `weight_validation_failed`.
+/// `cozytensors/2` [`tensorfs::store::Checkpoint`] with awareness of the binding's application
+/// family (`prefer_llm`) and explicit component selector (`components`, e.g. `["prompt_upsampler"]`
+/// on `prunaai/p-h3-image@0.2.1:prompt_upsampler`).
 pub fn resolve_checkpoint_for_binding(
     ckpt: &tensorfs::store::Checkpoint,
     prefer_llm: bool,
     components: &[String],
 ) -> Result<ResolvedCheckpoint> {
+    require_v2_header(ckpt.header())?;
     let requested: Vec<&str> = components
         .iter()
         .map(String::as_str)
@@ -1002,38 +927,30 @@ pub fn resolve_checkpoint_for_binding(
         return match resolve_llm_within(ckpt, &requested) {
             LlmResolveOutcome::Matched(res) => Ok(res),
             LlmResolveOutcome::ValidationError(err) => Err(err),
-            LlmResolveOutcome::NotLlm => {
-                if let Some(resolved) = try_resolve_non_dit_header(ckpt.header(), &requested)? {
-                    return Ok(resolved);
-                }
-                resolve_dit_within(ckpt.header(), &requested).map(ResolvedCheckpoint::from_dit)
-            }
+            LlmResolveOutcome::NotLlm => resolve_v2_within(ckpt.header(), &requested),
         };
     }
 
-    if let Ok(arch) = resolve_dit_within(ckpt.header(), &requested) {
-        return Ok(ResolvedCheckpoint::from_dit(arch));
-    }
-    if let Some(resolved) = try_resolve_non_dit_header(ckpt.header(), &requested)? {
-        return Ok(resolved);
+    match resolve_v2_within(ckpt.header(), &requested) {
+        Ok(res) => return Ok(res),
+        Err(Error::UnsupportedArchitecture(_)) => {}
+        Err(err) => return Err(err),
     }
     match resolve_llm_within(ckpt, &requested) {
         LlmResolveOutcome::Matched(res) => Ok(res),
         LlmResolveOutcome::ValidationError(err) => Err(err),
-        LlmResolveOutcome::NotLlm => {
-            resolve_dit_within(ckpt.header(), &requested).map(ResolvedCheckpoint::from_dit)
-        }
+        LlmResolveOutcome::NotLlm => resolve_v2_within(ckpt.header(), &requested),
     }
 }
 
 /// Identify any migrated Strassen model (DiT, vision, OR generative native LLM/VLM) from an opened
-/// TensorFS [`tensorfs::store::Checkpoint`], validating headers upfront before GPU work with real
-/// user-facing error reasons.
+/// `cozytensors/2` [`tensorfs::store::Checkpoint`], validating headers upfront before GPU work
+/// with real user-facing error reasons.
 pub fn resolve_checkpoint_for_ckpt(ckpt: &tensorfs::store::Checkpoint) -> Result<ResolvedCheckpoint> {
     resolve_checkpoint_for_binding(ckpt, false, &[])
 }
 
-/// Load a `.cozytensors` header file or folder on disk and inspect its model weight geometry
+/// Load a `cozytensors/2` header file or folder on disk and inspect its model weight geometry
 /// and recommended `varena` lookahead depth.
 pub fn inspect_checkpoint(
     path: &Path,
@@ -1045,10 +962,12 @@ pub fn inspect_checkpoint(
 ) -> Result<InspectPlanReport> {
     let checkpoint = Arc::new(tensorfs::store::Checkpoint::folder(path, None)?);
     let header = checkpoint.header();
-    let arch = resolve_architecture(header)?;
-    inspect_header_with_architecture(
+    let resolved = resolve_checkpoint(header)?;
+    inspect_v2_header(
         header,
-        arch.as_ref(),
+        resolved.family(),
+        resolved.variant_name(),
+        resolved.component_name(),
         vram_budget_bytes,
         geom,
         steps,
@@ -1189,6 +1108,7 @@ pub struct IpcRunProgressSink<'a> {
     last_at: Instant,
     io_error: Option<std::io::Error>,
     previews_enabled: bool,
+    signs: u64,
 }
 
 impl<'a> IpcRunProgressSink<'a> {
@@ -1206,11 +1126,38 @@ impl<'a> IpcRunProgressSink<'a> {
             last_at: Instant::now(),
             io_error: None,
             previews_enabled: false,
+            signs: 0,
         }
     }
 
     pub fn take_io_error(&mut self) -> Option<std::io::Error> {
         self.io_error.take()
+    }
+
+    /// `unit` is empty for steps (`Frame::unit`); `phase` marks those a run can pause after.
+    fn report(&mut self, done: usize, total: usize, unit: &str, phase: Option<executor_api::StagePhase>) {
+        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
+            return;
+        }
+        let elapsed_ms = self.last_at.elapsed().as_secs_f64() * 1000.0;
+        self.last_at = Instant::now();
+        self.global_step = self.global_step.saturating_add(1);
+        let one_based_done = (done as u64).max(1);
+        let one_based_total = (total as u64).max(one_based_done);
+        if let Err(err) = send_progress_frame(
+            &mut self.writer,
+            &self.request_id,
+            &self.stage,
+            phase,
+            one_based_done,
+            one_based_total,
+            unit,
+            elapsed_ms,
+            self.global_step,
+        ) {
+            self.cancel.store(true, Ordering::Release);
+            self.io_error = Some(err);
+        }
     }
 }
 
@@ -1249,23 +1196,23 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
     }
 
     fn on_progress(&mut self, step: usize, total: usize, _sigma: Option<f64>) {
+        self.report(step, total, "", None);
+    }
+
+    fn on_step(&mut self, step: usize, total: usize) {
+        self.report(step, total, "", Some(executor_api::StagePhase::Denoise));
+    }
+
+    fn on_count(&mut self, done: usize, total: usize, unit: &str) {
+        self.report(done, total, unit, None);
+    }
+
+    fn on_sign(&mut self) {
         if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
             return;
         }
-        let elapsed_ms = self.last_at.elapsed().as_secs_f64() * 1000.0;
-        self.last_at = Instant::now();
-        self.global_step = self.global_step.saturating_add(1);
-        let one_based_done = (step as u64).max(1);
-        let one_based_total = (total as u64).max(one_based_done);
-        if let Err(err) = send_progress_frame(
-            &mut self.writer,
-            &self.request_id,
-            &self.stage,
-            one_based_done,
-            one_based_total,
-            elapsed_ms,
-            self.global_step,
-        ) {
+        self.signs += 1;
+        if let Err(err) = send_sign_frame(&mut self.writer, &self.request_id, self.signs) {
             self.cancel.store(true, Ordering::Release);
             self.io_error = Some(err);
         }
@@ -1704,7 +1651,6 @@ impl PluginHost {
             operation_package: Some(target_pkg.to_owned()),
             operation_name: Some(call.hints.canonical_entrypoint.clone()),
             resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
-            pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
         };
         let work_dir = run_ctx.create_optional_work_dir()?;
         let cancel_token = run_ctx.cancel_token();
@@ -1779,13 +1725,13 @@ impl PluginHost {
             return Ok(AppOutputs::Cancelled { peak_vram_bytes: 0 });
         }
         if let Err(ModelError::Paused {
-            checkpoint_path,
+            state,
             next_step,
             total_steps,
         }) = run_res
         {
             return Ok(AppOutputs::Paused {
-                checkpoint_path,
+                state,
                 next_step: next_step as u32,
                 total_steps: total_steps as u32,
                 peak_vram_bytes: 0,
@@ -2389,7 +2335,6 @@ impl PluginHost {
                 operation_package: Some(target_pkg.to_owned()),
                 operation_name: Some(call.hints.canonical_entrypoint.clone()),
                 resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
-                pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
             };
             let work_dir = run_ctx.create_optional_work_dir()?;
             let cancel_token = run_ctx.cancel_token();
@@ -2512,13 +2457,13 @@ impl PluginHost {
                         peak_vram_bytes: fallback_peak_vram,
                     })
                 } else if let Err(ModelError::Paused {
-                    checkpoint_path,
+                    state,
                     next_step,
                     total_steps,
                 }) = run_res
                 {
                     Ok(AppOutputs::Paused {
-                        checkpoint_path,
+                        state,
                         next_step: next_step as u32,
                         total_steps: total_steps as u32,
                         peak_vram_bytes: fallback_peak_vram,
@@ -2954,7 +2899,9 @@ mod tests {
     use cozy_plugin_spec::{ModelSpec, OutputKind, PromptingSpec, RuntimeKind, entrypoint_spec};
     use cozy_plugin_spec::ModelInputs as _;
     use serde_json::json;
-    use strassen::prelude::{HostImage, Image, ImageEncode, ModelInputs, Request, entrypoint};
+    use strassen::prelude::{
+        Grid, HostImage, HostTensor, Image, ImageEncode, ModelInputs, PredictionKind, Request, Sampler, SamplerKind, SigmaSpace, entrypoint,
+    };
     use strassen_model::{EntrypointPrepareHints, LocalRunHarness, TypedEntrypointPackage};
 
     use super::*;
@@ -2976,6 +2923,15 @@ mod tests {
         let SyntheticInputsFields { prompt, steps } = args.into_fields();
         req.set_output_meta("prompt", json!(prompt));
         req.set_output_meta("steps", json!(steps));
+        for clip in 1..=3 {
+            req.progress(clip, 3, "encoding reference video");
+        }
+        let sigmas = (0..=steps).map(|i| 1.0 - i as f32 / steps as f32).collect();
+        let sampler = Sampler::new(SamplerKind::Euler, Grid::Sigmas { sigmas, space: SigmaSpace::Flow }, PredictionKind::Velocity)?
+            .with_progress_stage(Some("denoising"));
+        let x = req.import(HostTensor::from_f32(&[0.5; 4], [1, 4])?).await?;
+        req.sample_resumable(x, 0, &sampler, &(), |ops, cur, _st, ()| ops.scale(cur, 0.0)).await?;
+        req.progress(1, 1, "decoding");
         let img = HostImage::from_rgb8(8, 8, vec![64u8; 8 * 8 * 3])?;
         req.image_from_host(img, &ImageEncode::png()).await
     }
@@ -3052,6 +3008,60 @@ mod tests {
         assert_eq!((img.width(), img.height()), (8, 8));
         assert_eq!(outcome.meta.extra_doc_fields["steps"], json!(6));
         assert_eq!(outcome.emitted_images.len(), 1);
+    }
+
+    /// cr-592: the scheduler took a reference clip's three pieces for 6, 7 and 8 of the run's 8 steps, and a chat waited for the whole video.
+    #[test]
+    fn only_the_steps_a_run_can_pause_after_are_marked_as_such() {
+        let mut reg = PluginRegistry::new();
+        reg.register_package(synthetic_package()).unwrap();
+        let (engine, weights) = (Engine::cpu(SmArch::Sm120), strassen_model::WeightSlots::default());
+        let mut host = HostAuthorSession::open_cpu(Arc::clone(&engine), Arc::new(CheckpointWeightStore::new())).unwrap();
+        let mut wire = Vec::<u8>::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut sink = IpcRunProgressSink::new("r1", &mut wire, Arc::clone(&cancel));
+        let mut env = InvocationEnv::new(engine, &weights, &strassen_model::NullTextEncoder, &mut sink, None, cancel);
+        let payload = json!({ "prompt": "a red kite", "steps": 8 });
+        PluginHost::new(reg).invoke_entrypoint(&mut host, "_/synthetic-migrated", "generate", payload, None, &mut env).unwrap();
+
+        let mut wire = std::io::Cursor::new(wire);
+        let mut counted = Vec::new();
+        while let Some(bytes) = executor_api::read_frame(&mut wire).unwrap() {
+            let frame: executor_api::Frame = serde_json::from_slice(&bytes).unwrap();
+            if let (Some(at), Some(of)) = (frame.position, frame.total) {
+                counted.push((frame.stage, at, of, frame.phase));
+            }
+        }
+        let mut expected: Vec<_> = (1..=3).map(|n| ("encoding reference video".to_owned(), n, 3, None)).collect();
+        expected.extend((1..=8).map(|n| ("denoising".to_owned(), n, 8, Some(executor_api::StagePhase::Denoise))));
+        expected.push(("decoding".to_owned(), 1, 1, None));
+        assert_eq!(counted, expected);
+    }
+
+    /// cr-596: the engine takes 240 s without a frame for a hang.
+    #[test]
+    fn a_sign_within_a_step_is_a_frame_that_names_no_stage_and_no_step() {
+        let mut wire = Vec::<u8>::new();
+        let mut sink = IpcRunProgressSink::new("r1", &mut wire, Arc::new(AtomicBool::new(false)));
+        sink.on_stage("denoising");
+        sink.on_sign();
+        sink.on_sign();
+        sink.on_step(1, 4);
+
+        let mut wire = std::io::Cursor::new(wire);
+        let mut frames = Vec::new();
+        while let Some(bytes) = executor_api::read_frame(&mut wire).unwrap() {
+            let frame: executor_api::Frame = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!((frame.event, frame.request_id.as_str()), (Some(executor_api::Event::Progress), "r1"));
+            frames.push((frame.stage, frame.phase, frame.position, frame.total, frame.substep.map(|sign| sign.done)));
+        }
+        let expected = [
+            ("denoising".to_owned(), None, None, None, None),
+            (String::new(), None, None, None, Some(1)),
+            (String::new(), None, None, None, Some(2)),
+            ("denoising".to_owned(), Some(executor_api::StagePhase::Denoise), Some(1), Some(4), None),
+        ];
+        assert_eq!(frames, expected);
     }
 
     #[test]
@@ -3201,8 +3211,24 @@ mod tests {
 
     #[test]
     fn resolve_checkpoint_identifies_birefnet_and_refuses_truncated_checkpoint() {
-        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Metadata, ObjectRef, Tensor};
+        use tensorfs::format::{
+            Body, ClassRef, Component, ComponentV2, Dtype, GROUP_PINNED_SHARED, GroupKind,
+            GroupMeta, Location, Metadata, ObjectRef, Tensor,
+        };
 
+        let biref_cfg = birefnet::BiRefNetConfig {
+            embed_dim: 16,
+            depths: [2, 2, 2, 2],
+            num_heads: [2, 4, 4, 8],
+            window_size: 2,
+            mlp_ratio: 2.0,
+            dec_inter_channels: 8,
+            aspp_mid_channels: 8,
+            ipt_inter_channels: 8,
+            gdt_channels: 4,
+            input_size: 32,
+            ..birefnet::BiRefNetConfig::default()
+        };
         let make_header = |specs: &[(String, Vec<usize>, strassen::DType)]| {
             let mut cursor = 0u64;
             let align = tensorfs::format::ALIGN;
@@ -3232,23 +3258,80 @@ mod tests {
                 sha256: "b".repeat(64),
                 length: cursor,
             };
+            let n = tensors.len();
             let comp = Component {
                 name: "model".into(),
                 class: ClassRef::new("cozy", "0.30.0", "BiRefNet"),
-                config: Config::new(),
+                config: serde_json::to_value(&biref_cfg)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .clone(),
                 tensors,
                 assets: BTreeMap::new(),
                 config_file: None,
             };
-            Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap()
+            Header::new_v2(
+                vec![chunk],
+                None,
+                vec![ComponentV2 {
+                    component: comp,
+                    arch: COZY_ARCH_BIREFNET.into(),
+                    groups: BTreeMap::from([(
+                        GROUP_PINNED_SHARED,
+                        GroupMeta {
+                            kind: GroupKind::PinnedShared,
+                            aligned_bytes: cursor,
+                        },
+                    )]),
+                    tensor_groups: vec![GROUP_PINNED_SHARED; n],
+                }],
+                Metadata::new(),
+            )
+            .unwrap()
         };
 
-        let specs = birefnet::BiRefNetConfig::tiny_test().weight_specs().unwrap();
+        let in_desc = strassen::prelude::TensorDesc::new(
+            vec![1, biref_cfg.in_channels, biref_cfg.input_size, biref_cfg.input_size],
+            strassen::DType::Bf16,
+            strassen::prelude::Layout::Nchw,
+        );
+        let graph = strassen::prelude::Ops::record(
+            &[("image", in_desc)],
+            &strassen::author::ProbeWeightResolver,
+            |ops, ins| birefnet::birefnet_logits_forward(ops, ins[0], &biref_cfg, false),
+        )
+        .unwrap();
+        let specs: Vec<(String, Vec<usize>, strassen::DType)> =
+            strassen::author::derive_manifest_from_graph(&graph, |_| false)
+                .unwrap()
+                .weights
+                .into_iter()
+                .map(|w| {
+                    let dt = birefnet::BiRefNetConfig::dense_weight_dtype(&w.key);
+                    (w.key, w.shape.as_slice().to_vec(), dt)
+                })
+                .collect();
         let valid_header = make_header(&specs);
         let resolved = resolve_checkpoint(&valid_header).expect("resolve valid BiRefNet header");
         assert_eq!(resolved.family(), "bi-ref-net");
         assert_eq!(resolved.component_name(), "model");
-        assert!(resolved.as_dit().is_none());
+
+        // Legacy v1 header must be refused loudly (`tfs-324` Phase 3).
+        let v1_header = Header::new(
+            valid_header.chunks.clone(),
+            None,
+            valid_header.components().to_vec(),
+            Metadata::new(),
+        )
+        .unwrap();
+        let v1_err = resolve_checkpoint(&v1_header)
+            .err()
+            .expect("legacy v1 header must be refused");
+        assert!(
+            v1_err.to_string().contains(V2_REQUIRED_ERROR),
+            "expected v2 required error, got: {v1_err}"
+        );
 
         // Dropping a required non-sentinel eval tensor must fail loudly instead of silently loading.
         let truncated_specs: Vec<_> = specs
@@ -3565,70 +3648,84 @@ mod tests {
     #[test]
     fn resolve_checkpoint_for_binding_and_weight_slots_select_prompt_upsampler_and_guard_negatives() {
         use tensorfs::format::{
-            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor,
+            Body, COZY_ARCH_P_H3_TEXT_CONNECTOR, COZY_ARCH_QWEN3_5_LM, COZY_ARCH_QWEN3_VL_LM,
+            ClassRef, Component, ComponentV2, Dtype, GROUP_PINNED_SHARED, GroupKind, GroupMeta,
+            Header, Location, Metadata, Tensor,
         };
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::shared(dir.path()).unwrap();
         let align = tensorfs::format::ALIGN;
-        let mut cursor = 0u64;
-        let mut alloc_tensor = |key: &str, dtype: Dtype, shape: Vec<u64>| {
-            cursor = (cursor + align - 1) & !(align - 1);
-            let length = dtype.byte_len(&shape).unwrap();
-            let offset = cursor;
-            cursor += length;
-            Tensor {
-                key: key.to_owned(),
-                dtype,
-                shape,
-                body: Body::Data(Location {
-                    chunk: 0,
-                    offset,
-                    length,
-                }),
-            }
-        };
+        let mut chunks = Vec::new();
+        let mut build_comp_tensors =
+            |specs: &[(&str, Dtype, Vec<u64>)]| -> (Vec<Tensor>, BTreeMap<u32, GroupMeta>, Vec<u32>) {
+                let chunk_idx = chunks.len() as u32;
+                let mut cursor = 0u64;
+                let mut tensors = Vec::with_capacity(specs.len());
+                for (key, dtype, shape) in specs {
+                    cursor = (cursor + align - 1) & !(align - 1);
+                    let length = dtype.byte_len(shape).unwrap();
+                    tensors.push(Tensor {
+                        key: (*key).to_owned(),
+                        dtype: dtype.clone(),
+                        shape: shape.clone(),
+                        body: Body::Data(Location {
+                            chunk: u64::from(chunk_idx),
+                            offset: cursor,
+                            length,
+                        }),
+                    });
+                    cursor += length;
+                }
+                cursor = (cursor + align - 1) & !(align - 1);
+                let chunk_ref = store.put_bytes(&vec![0u8; cursor as usize]).unwrap();
+                chunks.push(chunk_ref);
+                let n = tensors.len();
+                let groups = BTreeMap::from([(
+                    GROUP_PINNED_SHARED,
+                    GroupMeta {
+                        kind: GroupKind::PinnedShared,
+                        aligned_bytes: cursor,
+                    },
+                )]);
+                (tensors, groups, vec![GROUP_PINNED_SHARED; n])
+            };
 
-        let transformer_tensors = vec![
-            alloc_tensor("audio_proj_in.weight", Dtype::BF16, vec![64, 32]),
-            alloc_tensor("token_refiner.final_norm.weight", Dtype::BF16, vec![64]),
-            alloc_tensor(
-                "transformer_blocks.0.adaln_proj.table",
-                Dtype::BF16,
-                vec![1, 6, 64],
-            ),
-        ];
-        let connector_tensors = vec![
-            alloc_tensor("input_mean", Dtype::F32, vec![4]),
-            alloc_tensor("input_std", Dtype::F32, vec![4]),
-            alloc_tensor("proj.weight", Dtype::F32, vec![4, 4]),
-            alloc_tensor("output_mean", Dtype::F32, vec![4]),
-            alloc_tensor("output_std", Dtype::F32, vec![4]),
-            alloc_tensor("sink_embedding", Dtype::F32, vec![4]),
-        ];
-        let te_tensors = vec![alloc_tensor(
-            "model.language_model.embed_tokens.weight",
-            Dtype::BF16,
-            vec![16, 16],
-        )];
-        let pup_tensors = vec![
-            alloc_tensor(
-                "model.language_model.embed_tokens.weight",
-                Dtype::BF16,
-                vec![16, 16],
-            ),
-            alloc_tensor(
-                "model.language_model.layers.0.mlp.gate_proj.weight",
-                Dtype::BF16,
-                vec![16, 16],
-            ),
-            alloc_tensor("lm_head.weight", Dtype::BF16, vec![16, 16]),
-        ];
+        let (transformer_tensors, transformer_groups, transformer_tg) = build_comp_tensors(&[
+            ("audio_proj_in.weight", Dtype::BF16, vec![64, 32]),
+            ("token_refiner.final_norm.weight", Dtype::BF16, vec![64]),
+            ("transformer_blocks.0.adaln_proj.table", Dtype::BF16, vec![1, 6, 64]),
+        ]);
+        let (connector_tensors, connector_groups, connector_tg) = build_comp_tensors(&[
+            ("input_mean", Dtype::F32, vec![4]),
+            ("input_std", Dtype::F32, vec![4]),
+            ("proj.weight", Dtype::F32, vec![4, 4]),
+            ("output_mean", Dtype::F32, vec![4]),
+            ("output_std", Dtype::F32, vec![4]),
+            ("sink_embedding", Dtype::F32, vec![4]),
+        ]);
+        let (te_tensors, te_groups, te_tg) = build_comp_tensors(&[
+            ("token_embd.weight", Dtype::BF16, vec![16, 16]),
+        ]);
+        let (pup_tensors, pup_groups, pup_tg) = build_comp_tensors(&[
+            ("token_embd.weight", Dtype::BF16, vec![16, 16]),
+            ("blk.0.ffn_gate.weight", Dtype::BF16, vec![16, 16]),
+            ("output.weight", Dtype::BF16, vec![16, 16]),
+        ]);
 
-        cursor = (cursor + align - 1) & !(align - 1);
-        let chunk_ref = store.put_bytes(&vec![0u8; cursor as usize]).unwrap();
-
+        let mut dit_cfg = minimax_h3::MinimaxH3Config::fl2va();
+        dit_cfg.modulation = minimax_h3::MinimaxH3Modulation::AdalnPruned;
+        let dit_cfg_map = serde_json::to_value(&dit_cfg)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+        let conn_cfg_map = serde_json::to_value(&minimax_h3::TextConnectorConfig::canonical())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
         let te_cfg = json!({ "model_type": "qwen3_vl", "tie_word_embeddings": false })
             .as_object()
             .unwrap()
@@ -3638,41 +3735,61 @@ mod tests {
             .unwrap()
             .clone();
 
-        let hdr = Header::new(
-            vec![chunk_ref],
+        let hdr = Header::new_v2(
+            chunks,
             None,
             vec![
-                Component {
-                    name: "transformer".into(),
-                    class: ClassRef::new("diffusers", "0.36.0", "PH3Image"),
-                    config: Config::new(),
-                    tensors: transformer_tensors,
-                    assets: BTreeMap::new(),
-                    config_file: None,
+                ComponentV2 {
+                    component: Component {
+                        name: "transformer".into(),
+                        class: ClassRef::new("diffusers", "0.36.0", "PH3Image"),
+                        config: dit_cfg_map,
+                        tensors: transformer_tensors,
+                        assets: BTreeMap::new(),
+                        config_file: None,
+                    },
+                    arch: COZY_ARCH_P_H3_IMAGE_DIT.into(),
+                    groups: transformer_groups,
+                    tensor_groups: transformer_tg,
                 },
-                Component {
-                    name: "text_connector".into(),
-                    class: ClassRef::new("cozy", "0.30.0", "TextConnector"),
-                    config: Config::new(),
-                    tensors: connector_tensors,
-                    assets: BTreeMap::new(),
-                    config_file: None,
+                ComponentV2 {
+                    component: Component {
+                        name: "text_connector".into(),
+                        class: ClassRef::new("cozy", "0.30.0", "TextConnector"),
+                        config: conn_cfg_map,
+                        tensors: connector_tensors,
+                        assets: BTreeMap::new(),
+                        config_file: None,
+                    },
+                    arch: COZY_ARCH_P_H3_TEXT_CONNECTOR.into(),
+                    groups: connector_groups,
+                    tensor_groups: connector_tg,
                 },
-                Component {
-                    name: "text_encoder".into(),
-                    class: ClassRef::new("transformers", "5", "Qwen3VLModel"),
-                    config: te_cfg,
-                    tensors: te_tensors,
-                    assets: BTreeMap::new(),
-                    config_file: None,
+                ComponentV2 {
+                    component: Component {
+                        name: "text_encoder".into(),
+                        class: ClassRef::new("transformers", "5", "Qwen3VLModel"),
+                        config: te_cfg,
+                        tensors: te_tensors,
+                        assets: BTreeMap::new(),
+                        config_file: None,
+                    },
+                    arch: COZY_ARCH_QWEN3_VL_LM.into(),
+                    groups: te_groups,
+                    tensor_groups: te_tg,
                 },
-                Component {
-                    name: "prompt_upsampler".into(),
-                    class: ClassRef::new("transformers", "5", "Qwen3_5ForConditionalGeneration"),
-                    config: pup_cfg,
-                    tensors: pup_tensors,
-                    assets: BTreeMap::new(),
-                    config_file: None,
+                ComponentV2 {
+                    component: Component {
+                        name: "prompt_upsampler".into(),
+                        class: ClassRef::new("transformers", "5", "Qwen3_5ForConditionalGeneration"),
+                        config: pup_cfg,
+                        tensors: pup_tensors,
+                        assets: BTreeMap::new(),
+                        config_file: None,
+                    },
+                    arch: COZY_ARCH_QWEN3_5_LM.into(),
+                    groups: pup_groups,
+                    tensor_groups: pup_tg,
                 },
             ],
             Metadata::new(),

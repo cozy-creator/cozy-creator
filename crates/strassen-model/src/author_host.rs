@@ -932,41 +932,17 @@ impl HostAuthorSession {
             };
             match &slot.kind {
                 SlotMountKind::CheckpointComponent {
-                    preferred_components,
-                    allow_fallback_component,
+                    align_dense_float_to,
+                    key_filter,
                     validate_config_json,
                     extract_slot_config,
+                    ..
                 } => {
-                    let Some(ckpt) = resolve_ckpt() else {
-                        if slot.required {
-                            return Err(ModelError::Weights(format!(
-                                "missing required checkpoint slot `{}` (mapped to `{}`)",
-                                slot.weight_slot, slot.slot_name
-                            )));
-                        }
+                    let Some((ckpt, comp_name)) =
+                        crate::entrypoint_pkg::resolve_checkpoint_component_slot(weights, slot)?
+                    else {
                         continue;
                     };
-                    let comp_name = preferred_components
-                        .iter()
-                        .find(|c| ckpt.header().component(c).is_some())
-                        .cloned()
-                        .or_else(|| {
-                            weights
-                                .component_name(&slot.weight_slot)
-                                .filter(|c| ckpt.header().component(c).is_some())
-                                .map(str::to_owned)
-                        })
-                        .or_else(|| {
-                            (*allow_fallback_component)
-                                .then(|| ckpt.components().first().map(|c| c.name.clone()))
-                                .flatten()
-                        })
-                        .ok_or_else(|| {
-                            ModelError::Weights(format!(
-                                "slot `{}` checkpoint has none of expected components {:?}",
-                                slot.slot_name, preferred_components
-                            ))
-                        })?;
                     let comp = ckpt.header().component(&comp_name).ok_or_else(|| {
                         ModelError::Weights(format!(
                             "component `{comp_name}` missing in slot `{}`",
@@ -974,7 +950,7 @@ impl HostAuthorSession {
                         ))
                     })?;
                     let cfg_json = match extract_slot_config {
-                        Some(f) => f(ckpt, &comp_name)?,
+                        Some(f) => f(&ckpt, &comp_name)?,
                         None => serde_json::to_value(&comp.config).map_err(|e| {
                             ModelError::Weights(format!(
                                 "slot `{}` config json failed: {e}",
@@ -985,14 +961,61 @@ impl HostAuthorSession {
                     if let Some(validate) = validate_config_json {
                         validate(&cfg_json)?;
                     }
-                    self.core
-                        .store
-                        .mount(CheckpointMount::new(
+                    let mut mount =
+                        CheckpointMount::new(&slot.slot_name, Arc::clone(&ckpt), &comp_name);
+                    if let Some(filter) = *key_filter {
+                        mount = mount.with_key_filter(filter);
+                    }
+                    self.core.store.mount(mount).map_err(map_author_error)?;
+                    if let Some(target_fn) = *align_dense_float_to {
+                        let filter = *key_filter;
+                        for meta in &comp.tensors {
+                            if !matches!(meta.body, tensorfs::format::Body::Data(_))
+                                || !matches!(
+                                    meta.dtype,
+                                    tensorfs::format::Dtype::F32
+                                        | tensorfs::format::Dtype::F16
+                                        | tensorfs::format::Dtype::BF16
+                                )
+                                || !filter.is_none_or(|f| f(&meta.key))
+                            {
+                                continue;
+                            }
+                            let target_dt = target_fn(&meta.key);
+                            if !matches!(target_dt, DType::Bf16 | DType::Fp16 | DType::F32) {
+                                return Err(ModelError::Weights(format!(
+                                    "slot `{}` unsupported align_dense_float_to dtype {target_dt} for `{}`",
+                                    slot.slot_name, meta.key
+                                )));
+                            }
+                        }
+                        crate::weights::align_checkpoint_tensors_on_store(
+                            &self.core.store,
                             &slot.slot_name,
-                            Arc::clone(ckpt),
+                            &ckpt,
                             &comp_name,
-                        ))
-                        .map_err(map_author_error)?;
+                            |meta| {
+                                if !filter.is_none_or(|f| f(&meta.key)) {
+                                    return None;
+                                }
+                                if !matches!(
+                                    meta.dtype,
+                                    tensorfs::format::Dtype::F32
+                                        | tensorfs::format::Dtype::F16
+                                        | tensorfs::format::Dtype::BF16
+                                ) {
+                                    return None;
+                                }
+                                let desired = match target_fn(&meta.key) {
+                                    DType::Bf16 => tensorfs::format::Dtype::BF16,
+                                    DType::Fp16 => tensorfs::format::Dtype::F16,
+                                    DType::F32 => tensorfs::format::Dtype::F32,
+                                    _ => return None,
+                                };
+                                (meta.dtype != desired).then_some(desired)
+                            },
+                        )?;
+                    }
                     self.core.declared_roles.insert(slot.slot_name.clone());
                     self.core.slot_configs.insert(slot.slot_name.clone(), cfg_json);
                 }
@@ -1002,6 +1025,11 @@ impl HostAuthorSession {
                 } => {
                     let mut mounted_info: Option<MountedNativeLlm> = None;
                     if let Some(ckpt) = resolve_ckpt() {
+                        if !ckpt.header().is_v2() {
+                            return Err(ModelError::Weights(
+                                tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+                            ));
+                        }
                         let comp = weights.component_name(&slot.weight_slot);
                         if inspect_cozytensors_te_arch(ckpt, comp)
                             .is_ok_and(|probe| probe.is_registered())
@@ -1036,17 +1064,23 @@ impl HostAuthorSession {
                     }
                     if mounted_info.is_none() {
                         for (_, ckpt) in weights.checkpoints() {
-                            if ckpt.header().component("text_encoder").is_some()
-                                && inspect_cozytensors_te_arch(ckpt, Some("text_encoder"))
+                            if ckpt.header().component("text_encoder").is_some() {
+                                if !ckpt.header().is_v2() {
+                                    return Err(ModelError::Weights(
+                                        tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+                                    ));
+                                }
+                                if inspect_cozytensors_te_arch(ckpt, Some("text_encoder"))
                                     .is_ok_and(|probe| probe.is_registered())
-                            {
-                                let m = self.mount_native_text_encoder_checkpoint(
-                                    &slot.slot_name,
-                                    Arc::clone(ckpt),
-                                    Some("text_encoder"),
-                                )?;
-                                mounted_info = Some(m);
-                                break;
+                                {
+                                    let m = self.mount_native_text_encoder_checkpoint(
+                                        &slot.slot_name,
+                                        Arc::clone(ckpt),
+                                        Some("text_encoder"),
+                                    )?;
+                                    mounted_info = Some(m);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1800,7 +1834,6 @@ impl HostAuthorSession {
         let raw_request_id = env.invoke_meta().request_id.clone();
         let authority_scope = env.invoke_meta().authority_scope.clone();
         let resume_checkpoint = env.invoke_meta().resume_checkpoint.clone();
-        let pause_checkpoint_path = env.invoke_meta().pause_checkpoint_path.clone();
         let text_output_field = text_output_field.unwrap_or("text").to_owned();
         let op_label = operation_label_from_env(env);
         let profile = env.profile();
@@ -1857,12 +1890,35 @@ impl HostAuthorSession {
             sess_guard.clear_peak_plan_vram_bytes();
             sess_guard.clear_executed_kernels();
             sess_guard.set_request_spec(spec);
+            let signs = sess_guard.backend().engine().signs();
 
             let (text_encoder, sink) = env.text_encoder_and_sink_mut();
             let wants_previews = sink.wants_previews();
             let sink_mutex: Mutex<SharedSinkState<'_>> =
                 Mutex::new((sink, 0usize, 0usize, String::new()));
             let sink_ref = &sink_mutex;
+
+            let progress = |pausable: bool| {
+                move |step: usize, total: usize, msg: &str| {
+                    vram_monitor.sample_now();
+                    if let Ok(mut guard) = sink_ref.lock() {
+                        if !msg.is_empty() && guard.3 != msg {
+                            guard.0.on_stage(msg);
+                            guard.3.clear();
+                            guard.3.push_str(msg);
+                        }
+                        if total > 0 || step > 0 {
+                            guard.1 = step;
+                            guard.2 = total;
+                            if pausable {
+                                guard.0.on_step(step, total);
+                            } else {
+                                guard.0.on_progress(step, total, None);
+                            }
+                        }
+                    }
+                }
+            };
 
             let mut host = self
                 .core
@@ -1910,19 +1966,12 @@ impl HostAuthorSession {
                         guard.3.push_str(stage);
                     }
                 })
-                .with_progress_cb(move |step, total, msg| {
+                .with_progress_cb(progress(false))
+                .with_step_cb(progress(true))
+                .with_count_cb(move |done, total, unit| {
                     vram_monitor.sample_now();
                     if let Ok(mut guard) = sink_ref.lock() {
-                        if !msg.is_empty() && guard.3 != msg {
-                            guard.0.on_stage(msg);
-                            guard.3.clear();
-                            guard.3.push_str(msg);
-                        }
-                        if total > 0 || step > 0 {
-                            guard.1 = step;
-                            guard.2 = total;
-                            guard.0.on_progress(step, total, None);
-                        }
+                        guard.0.on_count(done, total, unit);
                     }
                 });
             if let Some(dir) = work_dir {
@@ -1958,9 +2007,6 @@ impl HostAuthorSession {
             }
             if let Some(ckpt) = resume_checkpoint {
                 host = host.with_resume_checkpoint(ckpt);
-            }
-            if let Some(path) = pause_checkpoint_path {
-                host = host.with_pause_checkpoint_path(path);
             }
 
             if wants_previews {
@@ -2014,8 +2060,15 @@ impl HostAuthorSession {
                 host = host.with_wait_permit(permit);
             }
 
-            let out = strassen::exec::with_request_cancellation(cancel_flag, || {
-                with_request(&mut host, |req| block_on(f(req, arg)))
+            let goes_on = || {
+                if let Ok(mut guard) = sink_ref.lock() {
+                    guard.0.on_sign();
+                }
+            };
+            let out = signs.with(goes_on, || {
+                strassen::exec::with_request_cancellation(cancel_flag, || {
+                    with_request(&mut host, |req| block_on(f(req, arg)))
+                })
             });
             vram_monitor.sample_now();
             let collected = RequestCollectedMeta {
@@ -2447,7 +2500,6 @@ mod tests {
             operation_name: Some("generate".into()),
             authority_scope: None,
             resume_checkpoint: None,
-            pause_checkpoint_path: None,
         });
         let mut host = HostAuthorSession::open_inner(&env, Arc::clone(&store), false).unwrap();
 
@@ -2899,6 +2951,9 @@ mod tests {
             fn id(&self) -> &'static str {
                 "tiny_test_te"
             }
+            fn arch(&self) -> &'static str {
+                "test.tiny_te/1"
+            }
             fn matches_tag(&self, raw_tag: &str) -> bool {
                 compact_arch_tag(raw_tag) == "tinytestte"
             }
@@ -3001,7 +3056,26 @@ mod tests {
             assets,
             config_file: None,
         };
-        let hdr = Header::new(vec![chunk_ref], None, vec![te_comp], Metadata::new()).unwrap();
+        let tensor_groups = vec![tensorfs::format::GROUP_PINNED_SHARED; te_comp.tensors.len()];
+        let groups = BTreeMap::from([(
+            tensorfs::format::GROUP_PINNED_SHARED,
+            tensorfs::format::GroupMeta {
+                kind: tensorfs::format::GroupKind::PinnedShared,
+                aligned_bytes: chunk_ref.length,
+            },
+        )]);
+        let hdr = Header::new_v2(
+            vec![chunk_ref],
+            None,
+            vec![tensorfs::format::ComponentV2 {
+                component: te_comp,
+                arch: "test.tiny_te/1".into(),
+                groups,
+                tensor_groups,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
         let href = store_fs.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
         let ckpt = Arc::new(store_fs.checkpoint(&href).unwrap());
 
@@ -3191,5 +3265,221 @@ mod tests {
         let said = stage(&staged(&[2, 5]), false).err().unwrap().to_string();
         assert!(said.contains("img2") && !said.contains("img5"), "{said}");
         assert!(matches!(stage(&staged(&[]), true), Err(ModelError::Cancelled)));
+    }
+
+    #[test]
+    fn declarative_checkpoint_component_resolves_arch_aligns_per_key_filters_and_refuses_v1() {
+        use strassen::author::WeightResolver as _;
+        use strassen::exec::graph::WeightEncoding;
+        use tensorfs::format::{
+            Body, ClassRef, Component, ComponentV2, Config, Dtype, GROUP_PINNED_SHARED, GroupKind,
+            GroupMeta, Header, Location, Metadata, Tensor, V2_REQUIRED_ERROR,
+        };
+        use crate::entrypoint_pkg::{EntrypointMountPlan, EntrypointSlotMount, SlotMountKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tfs = tensorfs::store::Store::shared(dir.path()).unwrap();
+
+        let make_ckpt = |v2: bool, comp_name: &str, arch: &str, entries: &[(&str, Dtype, &[f32])]| {
+            let align = tensorfs::format::ALIGN as usize;
+            let mut chunk = Vec::new();
+            let mut tensors = Vec::new();
+            for &(key, ref dt, vals) in entries {
+                let rem = chunk.len() % align;
+                if rem != 0 {
+                    chunk.resize(chunk.len() + (align - rem), 0);
+                }
+                let offset = chunk.len() as u64;
+                let s_dt = match dt {
+                    Dtype::F32 => DType::F32,
+                    Dtype::F16 => DType::Fp16,
+                    Dtype::BF16 => DType::Bf16,
+                    _ => unreachable!(),
+                };
+                let raw = strassen::author::encode_f32_slice(vals, s_dt).unwrap();
+                let len = raw.len() as u64;
+                chunk.extend_from_slice(&raw);
+                tensors.push(Tensor {
+                    key: key.into(),
+                    dtype: dt.clone(),
+                    shape: vec![vals.len() as u64],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset,
+                        length: len,
+                    }),
+                });
+            }
+            let rem = chunk.len() % align;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (align - rem), 0);
+            }
+            let obj = tfs.put_bytes(&chunk).unwrap();
+            let n = tensors.len();
+            let comp = Component {
+                name: comp_name.into(),
+                class: ClassRef::default(),
+                config: Config::new(),
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            };
+            let hdr = if v2 {
+                Header::new_v2(
+                    vec![obj.clone()],
+                    None,
+                    vec![ComponentV2 {
+                        component: comp,
+                        arch: arch.into(),
+                        groups: BTreeMap::from([(
+                            GROUP_PINNED_SHARED,
+                            GroupMeta {
+                                kind: GroupKind::PinnedShared,
+                                aligned_bytes: obj.length,
+                            },
+                        )]),
+                        tensor_groups: vec![GROUP_PINNED_SHARED; n],
+                    }],
+                    Metadata::new(),
+                )
+                .unwrap()
+            } else {
+                Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap()
+            };
+            let href = tfs.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            Arc::new(tfs.checkpoint(&href).unwrap())
+        };
+
+        let primary_ck = make_ckpt(
+            true,
+            "main",
+            "cozy.test.primary/1",
+            &[
+                ("conv.weight", Dtype::F16, &[1.0, -2.0]),
+                ("rpb.table", Dtype::F16, &[0.25, 0.75]),
+                ("train.unused", Dtype::F16, &[9.0, 9.0]),
+            ],
+        );
+        let companion_ck = make_ckpt(
+            true,
+            "sidecar_vae",
+            "cozy.test.vae/1",
+            &[("vae.weight", Dtype::BF16, &[0.5, 1.5])],
+        );
+
+        let mut weights = WeightSlots::new();
+        weights.insert_checkpoint("primary", Arc::clone(&primary_ck), Some("main".into()));
+        weights.insert_checkpoint("aux.bundle", Arc::clone(&companion_ck), None);
+
+        let plan = EntrypointMountPlan {
+            default_slot: "model".into(),
+            slots: vec![
+                EntrypointSlotMount {
+                    slot_name: "model".into(),
+                    weight_slot: "model".into(),
+                    fallback_weight_slots: vec!["primary".into()],
+                    required: true,
+                    kind: SlotMountKind::CheckpointComponent {
+                        preferred_components: vec!["model".into()],
+                        expected_arch: Some("cozy.test.primary/1"),
+                        allow_fallback_component: false,
+                        align_dense_float_to: Some(|k| {
+                            if k.ends_with(".table") {
+                                DType::F32
+                            } else {
+                                DType::Bf16
+                            }
+                        }),
+                        key_filter: Some(|k| !k.starts_with("train.")),
+                        validate_config_json: None,
+                        extract_slot_config: None,
+                    },
+                },
+                EntrypointSlotMount {
+                    slot_name: "vae".into(),
+                    weight_slot: "vae".into(),
+                    fallback_weight_slots: vec!["model".into()],
+                    required: true,
+                    kind: SlotMountKind::CheckpointComponent {
+                        preferred_components: vec!["vae".into()],
+                        expected_arch: Some("cozy.test.vae/1"),
+                        allow_fallback_component: false,
+                        align_dense_float_to: Some(|_| DType::Fp16),
+                        key_filter: None,
+                        validate_config_json: None,
+                        extract_slot_config: None,
+                    },
+                },
+            ],
+            declared_roles: vec!["model".into(), "vae".into()],
+            ..EntrypointMountPlan::default()
+        }
+        .with_warm_key_from_slots(&weights);
+
+        let wk = plan.warm_key.as_ref().expect("warm_key populated");
+        assert_eq!(wk.primary_sha.as_deref(), Some(primary_ck.id().sha256.as_str()));
+        assert_eq!(
+            wk.vae_tag.as_deref(),
+            Some(format!("{}:sidecar_vae", companion_ck.id().sha256).as_str())
+        );
+
+        let ws = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
+        let mut host = HostAuthorSession::open_cpu(
+            strassen::Engine::cpu(strassen::SmArch::Sm89),
+            Arc::clone(&ws),
+        )
+        .unwrap();
+        host.mount_plan(&weights, &plan).unwrap();
+
+        assert_eq!(ws.resolve("model", "conv.weight").unwrap().encoding, WeightEncoding::Bf16);
+        assert_eq!(ws.resolve("model", "rpb.table").unwrap().encoding, WeightEncoding::F32);
+        assert!(ws.resolve("model", "train.unused").is_err());
+        assert_eq!(ws.resolve("vae", "vae.weight").unwrap().encoding, WeightEncoding::F16);
+
+        // Fallback slot honors its bound component hint even when `expected_arch` is None.
+        let mut hint_weights = WeightSlots::new();
+        hint_weights.insert_checkpoint("fallback.leaf", Arc::clone(&primary_ck), Some("main".into()));
+        let hint_plan = EntrypointMountPlan {
+            default_slot: "model".into(),
+            slots: vec![EntrypointSlotMount {
+                slot_name: "model".into(),
+                weight_slot: "model".into(),
+                fallback_weight_slots: vec!["leaf".into()],
+                required: true,
+                kind: SlotMountKind::CheckpointComponent {
+                    preferred_components: vec!["absent".into()],
+                    expected_arch: None,
+                    allow_fallback_component: false,
+                    align_dense_float_to: None,
+                    key_filter: None,
+                    validate_config_json: None,
+                    extract_slot_config: None,
+                },
+            }],
+            ..EntrypointMountPlan::default()
+        };
+        let mut host_hint = HostAuthorSession::open_cpu(
+            strassen::Engine::cpu(strassen::SmArch::Sm89),
+            Arc::new(CheckpointWeightStore::new().with_strict_slots(true)),
+        )
+        .unwrap();
+        host_hint.mount_plan(&hint_weights, &hint_plan).unwrap();
+
+        // Wrong v2 arch is refused loudly.
+        let mut wrong_arch_plan = plan.clone();
+        if let SlotMountKind::CheckpointComponent { expected_arch, .. } =
+            &mut wrong_arch_plan.slots[0].kind
+        {
+            *expected_arch = Some("cozy.test.nonexistent/1");
+        }
+        let err = host.mount_plan(&weights, &wrong_arch_plan).unwrap_err();
+        assert!(err.to_string().contains("cozy.test.nonexistent/1"), "{err}");
+
+        // Legacy v1 checkpoint is refused loudly with V2_REQUIRED_ERROR.
+        let v1_ck = make_ckpt(false, "main", "", &[("conv.weight", Dtype::F16, &[1.0])]);
+        let mut v1_weights = WeightSlots::new();
+        v1_weights.insert_checkpoint("model", v1_ck, None);
+        let v1_err = host.mount_plan(&v1_weights, &plan).unwrap_err();
+        assert!(v1_err.to_string().contains(V2_REQUIRED_ERROR), "{v1_err}");
     }
 }

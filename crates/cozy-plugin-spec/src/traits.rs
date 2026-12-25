@@ -1,10 +1,125 @@
-//! Core traits (`ModelInputs`, `FlattenInputs`, `InputFieldSchema`) and private proc-macro runtime helpers.
+//! Core traits (`ModelInputs`, `ModelChoice`, `FlattenInputs`, `InputFieldSchema`) and private proc-macro runtime helpers.
 
 use std::collections::{BTreeMap, HashMap};
 
 use crate::error::SchemaError;
-use crate::spec::{CanvasPolicy, FieldType, InputFieldSpec, RetiredFieldSpec};
+use crate::spec::{CanvasPolicy, ChoiceOptionSpec, FieldType, InputFieldSpec, RetiredFieldSpec};
 use crate::types::{AspectRatio, ImageFormat, MediaKind, PromptInput, StagedInputs, StagedMedia};
+
+/// Single-source-of-truth contract for a typed unit Rust `enum` choice field on [`ModelInputs`]
+/// (`xs-292`).
+///
+/// Implemented automatically by `#[derive(ModelChoice)]`, which also generates:
+/// - an inherent `const fn as_wire_str(self) -> &'static str` (enabling `const` defaults like
+///   `#[cozy(choice, default = Mode::Fast)]`),
+/// - [`InputFieldSchema`] (with `IS_MODEL_CHOICE = true`), and
+/// - canonical wire `serde::Serialize` and zero-copy `serde::Deserialize` implementations
+///   (do not also derive `Serialize` or `Deserialize` on the enum).
+///
+/// Compiles to the exact same `FieldType::String` + `FieldConstraint::ChoicesStr(Self::CHOICES)`
+/// (`{"literal": [...]}`) wire format as string `#[cozy(choices(...))]`, with zero wire breaking
+/// change.
+///
+/// A typo in `#[cozy(choice, default = "...")]` is caught at compile time:
+///
+/// ```compile_fail
+/// use cozy_plugin_spec::{ModelChoice, ModelInputs};
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq, ModelChoice)]
+/// enum Mode {
+///     Fast,
+///     Full,
+/// }
+///
+/// #[derive(ModelInputs)]
+/// #[cozy(entrypoint = "run")]
+/// struct BadDefault {
+///     #[cozy(choice, default = "ultra")]
+///     mode: Mode,
+/// }
+/// ```
+///
+/// Forgetting `#[cozy(choice)]` on a `ModelChoice` field is also caught at compile time:
+///
+/// ```compile_fail
+/// use cozy_plugin_spec::{ModelChoice, ModelInputs};
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq, ModelChoice)]
+/// enum Mode {
+///     Fast,
+///     Full,
+/// }
+///
+/// #[derive(ModelInputs)]
+/// #[cozy(entrypoint = "run")]
+/// struct MissingChoiceAttr {
+///     mode: Mode,
+/// }
+/// ```
+///
+/// Using bare `#[cozy(choice, default)]` on a `ModelChoice` enum without a `#[default]` variant
+/// fails at compile time so `"default"` is never silently omitted from `cozy.package/1`:
+///
+/// ```compile_fail
+/// use cozy_plugin_spec::{ModelChoice, ModelInputs};
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq, ModelChoice)]
+/// enum Mode {
+///     Fast,
+///     Full,
+/// }
+///
+/// impl Default for Mode {
+///     fn default() -> Self {
+///         Self::Fast
+///     }
+/// }
+///
+/// #[derive(ModelInputs)]
+/// #[cozy(entrypoint = "run")]
+/// struct MissingDefaultAttr {
+///     #[cozy(choice, default)]
+///     mode: Mode,
+/// }
+/// ```
+///
+/// Non-null defaults on `Option<T>` `#[cozy(choice)]` fields are rejected at compile time (use a
+/// non-`Option` field when a non-null default variant is desired):
+///
+/// ```compile_fail
+/// use cozy_plugin_spec::{ModelChoice, ModelInputs};
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq, ModelChoice)]
+/// enum Mode {
+///     Fast,
+///     Full,
+/// }
+///
+/// #[derive(ModelInputs)]
+/// #[cozy(entrypoint = "run")]
+/// struct OptionWithNonNullDefault {
+///     #[cozy(choice, default = "fast")]
+///     mode: Option<Mode>,
+/// }
+/// ```
+pub trait ModelChoice: Copy + Sized + 'static {
+    /// Allowed canonical wire strings in variant declaration order.
+    const CHOICES: &'static [&'static str];
+
+    /// Canonical wire string of the `#[default]` variant, when declared.
+    const DEFAULT_WIRE: Option<&'static str> = None;
+
+    /// Optional per-variant UI display metadata projected into `extra.options`
+    /// (`label` -> `words`, `description` -> `description`).
+    const OPTION_META: &'static [ChoiceOptionSpec] = &[];
+
+    /// Canonical wire string representation of `self`.
+    fn as_wire_str(self) -> &'static str;
+
+    /// Strictly parse a canonical wire string for `field`, returning
+    /// [`SchemaError::InvalidChoiceStr`] when `raw` is not in [`Self::CHOICES`].
+    fn from_wire_str(field: &str, raw: &str) -> Result<Self, SchemaError>;
+}
 
 /// Runtime field schema descriptor derived via [`InputFieldSchema`] trait classification
 /// (`API-REVISION.md` A8 — never by fragile syntactic type-name matching alone).
@@ -20,6 +135,7 @@ pub struct RuntimeFieldSpec {
     pub is_prompt: bool,
     pub is_list: bool,
     pub advanced: bool,
+    pub prose: bool,
     pub hidden: bool,
 }
 
@@ -30,6 +146,9 @@ pub struct RuntimeFieldSpec {
 /// wire schema, parsing, validation, and staged-media resolution through this trait rather than
 /// syntactic type-name matching in `cozy-inputs-derive`.
 pub trait InputFieldSchema: Sized {
+    /// Whether this type is a [`ModelChoice`] enum (set to `true` by `#[derive(ModelChoice)]`).
+    const IS_MODEL_CHOICE: bool = false;
+
     /// Canonical JSON wire type descriptor for this field type.
     fn field_type_json() -> serde_json::Value;
 
@@ -139,6 +258,7 @@ fn runtime_spec_from_static(f: &InputFieldSpec) -> RuntimeFieldSpec {
         is_prompt: matches!(f.ty, FieldType::Prompt),
         is_list: matches!(f.ty, FieldType::List(_)),
         advanced: f.advanced,
+        prose: f.prose,
         hidden: f.hidden,
     }
 }
@@ -541,6 +661,9 @@ pub trait ModelInputs: Sized {
                 if f.advanced {
                     m.insert("advanced".into(), serde_json::Value::Bool(true));
                 }
+                if f.prose {
+                    m.insert("prose".into(), serde_json::Value::Bool(true));
+                }
                 if f.hidden {
                     m.insert("hidden".into(), serde_json::Value::Bool(true));
                 }
@@ -622,10 +745,11 @@ pub trait FlattenInputs: Sized {
     }
 }
 
-/// Private runtime helpers invoked by code generated by `#[derive(ModelInputs)]`.
-/// Not part of the public semver API.
+/// Private runtime helpers invoked by code generated by `#[derive(ModelInputs)]` and
+/// `#[derive(ModelChoice)]`. Not part of the public semver API.
 #[doc(hidden)]
 pub mod __private {
+    pub use serde;
     pub use serde_json;
 
     use std::marker::PhantomData;
@@ -634,11 +758,147 @@ pub mod __private {
     use serde::de::DeserializeOwned;
     use serde_json::{Map, Value};
 
-    use super::InputFieldSchema;
+    use super::{InputFieldSchema, ModelChoice};
     use crate::error::SchemaError;
     use crate::types::{
         AspectRatio, MediaKind, PromptInput, StagedInputs, StagedMedia, json_type_name,
     };
+
+    /// Compile-time string equality check used for `const` validation of string defaults on
+    /// `#[cozy(choice)]` fields.
+    pub const fn const_str_eq(a: &str, b: &str) -> bool {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        if ab.len() != bb.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < ab.len() {
+            if ab[i] != bb[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Compile-time membership test for `#[cozy(choice, default = "...")]` string literals.
+    pub const fn const_choices_contain(choices: &[&str], value: &str) -> bool {
+        let mut i = 0;
+        while i < choices.len() {
+            if const_str_eq(choices[i], value) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Encode one [`ModelChoice`] enum value into its canonical JSON wire string.
+    pub fn encode_model_choice<T: ModelChoice>(val: T) -> Value {
+        Value::String(val.as_wire_str().to_owned())
+    }
+
+    /// Encode a slice of [`ModelChoice`] enum values into a JSON array of wire strings.
+    pub fn encode_vec_model_choice<T: ModelChoice>(vals: &[T]) -> Value {
+        Value::Array(vals.iter().copied().map(encode_model_choice).collect())
+    }
+
+    /// Parse one wire JSON string into a [`ModelChoice`] enum, returning
+    /// [`SchemaError::InvalidChoiceStr`] on unrecognized choices and [`SchemaError::InvalidType`]
+    /// on non-string values.
+    pub fn parse_model_choice<T: ModelChoice>(
+        field: &str,
+        value: Value,
+    ) -> Result<T, SchemaError> {
+        match value {
+            Value::String(s) => T::from_wire_str(field, &s),
+            other => Err(SchemaError::InvalidType {
+                field: field.to_owned(),
+                message: format!("expected string, got {}", json_type_name(&other)),
+            }),
+        }
+    }
+
+    /// Parse an optional wire JSON string (`null` or string) into `Option<T: ModelChoice>`.
+    pub fn parse_opt_model_choice<T: ModelChoice>(
+        field: &str,
+        value: Value,
+    ) -> Result<Option<T>, SchemaError> {
+        match value {
+            Value::Null => Ok(None),
+            other => parse_model_choice::<T>(field, other).map(Some),
+        }
+    }
+
+    /// Parse a wire JSON array of strings into `Vec<T: ModelChoice>`.
+    pub fn parse_vec_model_choice<T: ModelChoice>(
+        field: &str,
+        value: Value,
+    ) -> Result<Vec<T>, SchemaError> {
+        match value {
+            Value::Array(items) => items
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| parse_model_choice::<T>(&format!("{field}[{i}]"), v))
+                .collect(),
+            other => Err(SchemaError::InvalidType {
+                field: field.to_owned(),
+                message: format!("expected array, got {}", json_type_name(&other)),
+            }),
+        }
+    }
+
+    /// Parse an optional wire JSON array (`null` or array) into `Option<Vec<T: ModelChoice>>`.
+    pub fn parse_opt_vec_model_choice<T: ModelChoice>(
+        field: &str,
+        value: Value,
+    ) -> Result<Option<Vec<T>>, SchemaError> {
+        match value {
+            Value::Null => Ok(None),
+            other => parse_vec_model_choice::<T>(field, other).map(Some),
+        }
+    }
+
+    /// Compile-time autoref guard catching `ModelInputs` fields whose leaf type implements
+    /// [`ModelChoice`] without `#[cozy(choice)]`, while allowing arbitrary non-`InputFieldSchema`
+    /// `DeserializeOwned` structs (e.g. `EditFrame`) cleanly.
+    pub struct NotModelChoiceProbe<T>(pub PhantomData<fn() -> T>);
+
+    /// Sentinel returned when a `ModelChoice` enum is used in `#[derive(ModelInputs)]` without
+    /// `#[cozy(choice)]`.
+    pub struct MissingCozyChoiceAttr;
+
+    #[diagnostic::on_unimplemented(
+        message = "field uses a `#[derive(ModelChoice)]` enum without `#[cozy(choice)]`",
+        note = "add `#[cozy(choice)]` so choices and schema metadata are emitted"
+    )]
+    pub trait RequiresCozyChoiceAttr {}
+
+    impl RequiresCozyChoiceAttr for () {}
+
+    #[inline(always)]
+    pub fn require_not_unannotated_model_choice<T: RequiresCozyChoiceAttr>(_: T) {}
+
+    pub trait RejectUnannotatedModelChoice {
+        fn check_not_model_choice(&self) -> MissingCozyChoiceAttr;
+    }
+
+    impl<T: ModelChoice> RejectUnannotatedModelChoice for &NotModelChoiceProbe<T> {
+        #[inline(always)]
+        fn check_not_model_choice(&self) -> MissingCozyChoiceAttr {
+            MissingCozyChoiceAttr
+        }
+    }
+
+    pub trait AllowNonModelChoice {
+        fn check_not_model_choice(&self);
+    }
+
+    impl<T> AllowNonModelChoice for NotModelChoiceProbe<T> {
+        #[inline(always)]
+        fn check_not_model_choice(&self) {}
+    }
 
     /// Encode one typed input field into wire JSON (used by generated `ModelInputs::to_wire_value`).
     pub fn encode_wire_field<T: Serialize>(field: &str, val: &T) -> Result<Value, SchemaError> {

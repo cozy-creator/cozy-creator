@@ -493,6 +493,61 @@ impl DeviceTensorStore {
         }
     }
 
+    /// Reserve `bytes` of pinned host RAM for a Tier 1 `KvCache` slab against the single
+    /// authoritative `varena::PinnedHostBudget` (plus cross-process `RS-10` host ledger admission
+    /// when live admission is enabled, and optional host-RAM reclaim hook on contention).
+    pub(crate) fn reserve_kv_host_budget(
+        &self,
+        bytes: usize,
+    ) -> Option<(
+        varena::PinnedHostReservation,
+        Option<varena::ledger::host::HostPinReservation>,
+    )> {
+        let try_once = || {
+            if self.use_live_host_admission {
+                self.host_ram_budget
+                    .try_reserve_live_for_alloc(bytes)
+                    .map(|(res, pin)| (res, Some(pin)))
+            } else {
+                self.host_ram_budget
+                    .try_reserve(bytes)
+                    .map(|res| (res, None))
+            }
+        };
+        if let Some(got) = try_once() {
+            return Some(got);
+        }
+        if let Some(reclaim) = self.host_ram_reclaim.as_ref() {
+            loop {
+                let limit = self.host_ram_budget.limit_bytes();
+                if bytes > limit {
+                    break;
+                }
+                let budget_deficit = self
+                    .host_ram_budget
+                    .used_bytes()
+                    .saturating_add(bytes)
+                    .saturating_sub(limit);
+                // When live RS-10 admission rejects while `budget_deficit == 0` (system RAM below
+                // the safety floor despite local budget headroom), still ask the reclaim hook to
+                // evict `bytes.max(1)` of idle/reclaimable host pages before giving up.
+                let ask = if budget_deficit > 0 {
+                    budget_deficit
+                } else {
+                    bytes.max(1)
+                };
+                let freed = reclaim(ask);
+                if let Some(got) = try_once() {
+                    return Some(got);
+                }
+                if freed == 0 {
+                    break;
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn snapshot_admission_allows(&self, bytes: usize) -> bool {
         !self.use_live_host_admission || varena::live_host_admission_allows(bytes)
     }
@@ -1152,6 +1207,28 @@ impl DeviceTensorStore {
             TensorBacking::CudaDevice(_) => Err(ExecError::Backend {
                 context: "read_cpu_resident".to_owned(),
                 detail: "CUDA device tensor cannot be consumed on CPU path".to_owned(),
+            }),
+        }
+    }
+
+    /// Borrow the live resident CUDA [`DeviceBuf`] of `handle` with zero copy.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn cuda_device_buf(
+        &self,
+        handle: &DeviceTensorId,
+        context: &str,
+    ) -> Result<&DeviceBuf, ExecError> {
+        self.validate_handle(handle, None, None, context)?;
+        let entry = self.entries.get(&handle.id).expect("validated");
+        match &entry.backing {
+            TensorBacking::CudaDevice(buf) => Ok(buf),
+            TensorBacking::HostRamTier { .. } => Err(ExecError::Backend {
+                context: context.to_owned(),
+                detail: "HostRamTier tensor has no live CUDA DeviceBuf".to_owned(),
+            }),
+            TensorBacking::CpuResident(_) => Err(ExecError::Unsupported {
+                context: context.to_owned(),
+                detail: "CPU-resident tensor has no live CUDA DeviceBuf".to_owned(),
             }),
         }
     }

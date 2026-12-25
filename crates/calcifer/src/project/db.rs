@@ -14,6 +14,7 @@ use api::{calcifer::project::VaultRenamed, error::{Error, Kind}};
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params, types::Value as Sql};
 use sha2::{Digest as _, Sha256};
 
+use crate::packages_store::PackagesStore;
 use super::{
     crdt,
     folder::{Asset, Ask, File, Lock, Measured, TOMBSTONE, Version, WalkFile},
@@ -153,6 +154,8 @@ pub(crate) struct Extra {
     pub answer: Option<(String, Said)>,
     /// `meta` rows set, or with none gone.
     pub meta: Vec<(String, Option<String>)>,
+    /// Whose tools mark which fields are prose (`crdt::Prose`).
+    pub packages: Option<Arc<PackagesStore>>,
 }
 
 /// A request's answer as its act says it: its status, and its JSON made at the revision and heads the act's commit leaves it at.
@@ -173,13 +176,22 @@ fn err(at: &Path, e: impl std::fmt::Display) -> Error {
 
 /// A SQLite error at `at`. Its write lock held past the busy timeout is another program's open transaction: `file_held`, which the page says
 /// and waits out, and a landing is owed.
-fn sql(at: &Path, e: rusqlite::Error) -> Error {
+pub(super) fn sql(at: &Path, e: rusqlite::Error) -> Error {
     match e.sqlite_error_code() {
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => held(at),
         Some(rusqlite::ErrorCode::DatabaseCorrupt) => err(at, format_args!("it's damaged, or its disk can't read it, which Cozy can't put right ({e}). Nothing was changed")),
         Some(rusqlite::ErrorCode::DiskFull) => err(at, e).remedy("Make room on its disk, then try again."),
         _ => err(at, e),
     }
+}
+
+pub(super) const SHUT: &str = "project_shut";
+
+/// The log of a project's saves can't be read, nor put right without a guess (`platform::durable::torn`).
+fn shut(why: &rusqlite::Error) -> Error {
+    Error::new(Kind::Unavailable, SHUT, "This project can't be opened: its last saves can't be read.")
+        .cause(why.to_string())
+        .remedy("This computer's disk refused a save, or the power went in the middle of one. Cozy deleted nothing. Copy the project's folder to another disk now and keep that copy, and delete nothing in either of them.")
 }
 
 /// `at` held by another program: its write lock past the busy timeout.
@@ -207,7 +219,10 @@ pub(crate) fn connect(path: &Path, read_only: bool) -> Result<Connection, Error>
     if read_only && path.with_extension("db-journal").exists() {
         connect(path, false)?.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(())).map_err(|error| sql(path, error))?;
     }
-    platform::durable::sealed::open(path, flags, WAIT).map_err(|error| sql(path, error))
+    platform::durable::sealed::open(path, flags, WAIT).map_err(|error| match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::SystemIoFailure) => shut(&error),
+        _ => sql(path, error),
+    })
 }
 
 /// A connection that only reads a project.db already opened (and so migrated) here: a run journal's (`Folder::journal_read`), with
@@ -425,6 +440,12 @@ pub(crate) fn identity(conn: &Connection) -> Option<(String, String)> {
     crdt::identity_bytes(&bytes, &heads)
 }
 
+/// The project's id, and its public code if it holds one. None while either can't be read.
+pub(crate) fn address(conn: &Connection) -> Option<(String, Option<String>)> {
+    let (id, _) = identity(conn)?;
+    Some((id, conn.query_row("SELECT value FROM meta WHERE key = 'code'", [], |row| row.get(0)).optional().ok()?))
+}
+
 /// Keeps the project's identity and optional public code in one transaction.
 pub(crate) fn set_identity(conn: &mut Connection, at: &Path, id: &str, name: &str, code: Option<&str>) -> Result<(), Error> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| sql(at, e))?;
@@ -523,15 +544,11 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
         Some(kept) => match read_rows(conn, at) {
             Ok((rows, read)) if read == kept => (rows, false),
             Ok(_) => {
-                tracing::warn!("{}: its rows aren't as its last commit left them; it's read from its document, and its next write writes them again", at.display());
+                tracing::warn!("a project: its rows aren't as its last commit left them; it's read from its document, and its next write writes them again");
                 (from_document(read_document(conn, at)?)?, true)
             }
             Err(error) => {
-                tracing::warn!(
-                    "{}: its cached rows couldn't be read ({}); rebuilding from its document",
-                    at.display(),
-                    error.message
-                );
+                crate::private_io::warn_of(at.parent().unwrap_or(at), &format!("its cached rows couldn't be read ({}); rebuilding from its document", error.code), || error.message.clone());
                 (from_document(read_document(conn, at)?)?, true)
             }
         },
@@ -556,10 +573,7 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
                 measured.insert(hash, entry);
             }
             Err(error) => {
-                tracing::warn!(
-                    "{}: skipping undecodable cached measurement for {hash} ({error})",
-                    at.display()
-                );
+                crate::private_io::warn_of(at.parent().unwrap_or(at), "skipping an undecodable cached measurement", || format!("{hash} ({error})"));
             }
         }
     }
@@ -1021,6 +1035,7 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
     let mut ops = doc.ops()?;
     ops.retain(|row| !extra.ops_gone.iter().any(|(uid, _)| uid == &row.uid) && !extra.ops.iter().any(|next| next.uid == row.uid));
     ops.extend(extra.ops.iter().cloned());
+    doc.packages = extra.packages.clone();
     doc.update_stored(before, after, &ops)?;
     if doc.doc.get_heads() != old_heads {
         // A fresh staged store's first populated document is its full baseline, not
@@ -1297,9 +1312,11 @@ pub(super) fn create_with_key(path:&Path,stored:&Stored,ops:&[OpRow],asked:&[(St
     Ok(conn)
 }
 
-/// The database `create_with_key` made at `path`, closed: all in its one file, and that on the disk.
+/// The database `create_with_key` made at `path`, closed: all in its one file, and that on the disk. It may get another name now, so
+/// no log stays under this one.
 pub(super) fn whole(conn: Connection, path: &Path) -> Result<(), Error> {
     let occupied: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).map_err(|e| sql(path, e))?;
+    conn.file_control(None::<&str>, rusqlite::FileControl::PersistWal(&mut 0)).map_err(|e| sql(path, e))?;
     conn.close().map_err(|(_, e)| sql(path, e))?;
     if occupied != 0 {
         return Err(Error::new(Kind::Unavailable, "project_db", format!("{} is held by another program.", path.display())));
@@ -1311,7 +1328,7 @@ pub(super) fn whole(conn: Connection, path: &Path) -> Result<(), Error> {
 pub(crate) fn checkpoint(path: &Path) {
     let done = open(path).and_then(|conn| conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())).map_err(|error| sql(path, error)));
     if let Err(error) = done {
-        tracing::warn!("{}: checkpoint: {error}", path.display());
+        tracing::warn!("a project: checkpoint: {}", error.code);
     }
 }
 
@@ -1501,8 +1518,8 @@ fn walk_renamed(tx: &Transaction<'_>, names: Vec<(String, String)>, held: &BTree
 }
 
 /// Merges remote Automerge change chunks and file metadata atomically into `project.db`,
-/// projecting `ROOT["assets"]` and SQLite read rows so `integrity` holds cleanly. The walk goes on by the names the merge gave:
-/// `follow` commits the merge, and tells it in memory.
+/// projecting `ROOT["assets"]` and SQLite read rows so `integrity` holds cleanly. The chunks go on from `began`, so a project that lacks
+/// those heads is refused. The walk goes on by the names the merge gave: `follow` commits the merge, and tells it in memory.
 pub(super) fn apply_synced_merge(
     path: &Path,
     automerge_chunks: &[Vec<u8>],
@@ -1510,6 +1527,7 @@ pub(super) fn apply_synced_merge(
     remote_files: &BTreeMap<String, File>,
     project_code: Option<&str>,
     project_key: Option<&str>,
+    began: &[String],
     cursor: &super::vault_sync::PeerSyncCursor,
     follow: &mut Follow<'_>,
 ) -> Result<(SyncDbSnapshot, bool, Vec<VaultRenamed>), Error> {
@@ -1519,6 +1537,9 @@ pub(super) fn apply_synced_merge(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(e)?;
     let mut doc = read_document(&tx, path)?;
+    if !doc.has(began) {
+        return Err(Error::conflict("vault_project_replaced", "An earlier version of this project was put back while it was being synced. Nothing was merged into it.").remedy("Sync again."));
+    }
     let before_lock = read_lock(&tx, path)?;
     let seq = meta(&tx, "seq")
         .and_then(|value| value.parse::<u64>().ok())
@@ -1573,7 +1594,7 @@ pub(super) fn apply_synced_merge(
         false
     };
     let parted = doc.settle_names(&sides)?;
-    let settled = parted.is_some();
+    let settled = doc.part_words(&sides)? || parted.is_some();
     let after = doc.names();
     let held: BTreeSet<String> = after.values().map(|name| name_key(name)).collect();
     // A box whose name another has now: what mentions it is worth a look.

@@ -18,8 +18,13 @@ pub use report::write_report;
 
 /// Default tensor key globs excluded whenever quantizing with any `ggml.*` scheme so vision/audio
 /// encoders & projectors (synthesized separately into `mmproj`) and MoE router/shared-expert
-/// gates (required in F32 by `llama.cpp`) stay plain BF16/F32.
+/// gates (required in F32 by `llama.cpp`) stay plain BF16/F32. First by the names every import stores
+/// (`canonical::keys`), then by those of models it doesn't rename.
 pub const GGML_DEFAULT_EXCLUDES: &[&str] = &[
+    "v.*",
+    "mm.*",
+    "*ffn_gate_inp.weight",
+    "*ffn_gate_inp_shexp.weight",
     "*visual.*",
     "*vision_tower.*",
     "*vision_model.*",
@@ -381,6 +386,8 @@ pub struct SelectionOptions<'a> {
 pub struct SelectedTensors {
     pub tensors: Vec<QuantizeTensor>,
     pub covered_components: BTreeSet<String>,
+    /// Those with a tensor the globs name, whether or not it can be quantized.
+    pub named_components: BTreeSet<String>,
 }
 
 /// Select quantizable tensors from `source` according to `opts`.
@@ -422,6 +429,7 @@ pub fn select_with_observer(
 
     let mut tensors = Vec::new();
     let mut covered_components = BTreeSet::new();
+    let mut named_components = BTreeSet::new();
 
     for comp in source.components() {
         if let Some(filter) = &component_filter {
@@ -466,6 +474,7 @@ pub fn select_with_observer(
                 continue;
             }
 
+            named_components.insert(comp.name().to_owned());
             if !matches!(tensor.body, Body::Data(_)) {
                 if opts.strict_includes && !opts.includes.is_empty() {
                     return fail(
@@ -539,5 +548,6 @@ pub fn select_with_observer(
     Ok(SelectedTensors {
         tensors,
         covered_components,
+        named_components,
     })
 }

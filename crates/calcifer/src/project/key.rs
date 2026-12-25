@@ -20,7 +20,7 @@ use crate::api::{Api, Refusal};
 /// letters (`Marketing` is `MAR`), each followed by the name's digits (`lab2` is `LAB2`, `lab3_2` is `LAB32`); then a letter more of its
 /// last word each (`TISP`, `MARK`), then letters after it (`LAB32A`, `LAB32B`, … `LAB32AA`). Never a digit more than the name has, so a
 /// key taken twice never reads as another name.
-pub(crate) fn proposed(name: &str) -> impl Iterator<Item = String> {
+pub(crate) fn proposed(name: &str) -> impl Iterator<Item = String> + Clone {
     let words: Vec<Vec<u8>> = name.split(|c: char| !c.is_ascii_alphabetic()).filter(|word| !word.is_empty()).map(|word| word.to_ascii_uppercase().into_bytes()).collect();
     let digits: Vec<u8> = name.bytes().filter(u8::is_ascii_digit).collect();
     let (mut base, more): (Vec<u8>, Vec<u8>) = match words.as_slice() {

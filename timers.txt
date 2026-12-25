@@ -61,6 +61,7 @@ crates/calcifer/src/project/host.rs | Host::online | tokio::timeout | CONNECT | 
 crates/calcifer/src/project/mod.rs | Projects::linger | instant_deadline | LINGER | d | project handle linger window after last subscriber leaves
 crates/calcifer/src/project/mod.rs | Projects::linger | tokio::sleep_until | dyn | d | sleep until project linger deadline or wake
 crates/calcifer/src/project/mod.rs | heard_of | elapsed_cmp | HEARD_FOR | n | cache TTL for recently seen project metadata
+crates/calcifer/src/project/mod.rs | stop | instant_deadline | LOCK_DRAIN | e | a moved project's opening waits for its database's uses where it was, or is refused; ends none
 crates/calcifer/src/project/purge.rs | start | tokio::timeout | wait | d | wake purge loop when next undo/retention deadline arrives
 crates/calcifer/src/project/vault.rs | create_new | instant_deadline | LOCK_DRAIN | e | vault transition drain bound before locking new vault
 crates/calcifer/src/project/vault.rs | end_if_gone | elapsed_cmp | 30s | e | post-unmount retry window to clean up runtime folder
@@ -73,6 +74,7 @@ crates/calcifer/src/project/vault.rs | look | elapsed_cmp | ASKED_AGAIN | n | de
 crates/calcifer/src/project/vault.rs | look | systemtime_deadline | AGAIN | b | next scheduled check for user-configured vault lock timer
 crates/calcifer/src/project/vault.rs | look#2 | systemtime_deadline | ASKED_AGAIN | b | next scheduled check after user vault lock prompt
 crates/calcifer/src/project/vault.rs | mounted | elapsed_cmp | 60s | n | periodic mount health check cadence
+crates/calcifer/src/project/vault.rs | once_locked | instant_deadline | dyn | e | a lock's answer waits for its drain, then for the forced lock (LOCK_FORCE + LOCK_DRAIN)
 crates/calcifer/src/project/vault.rs | open_cloned_mount | instant_deadline | LOCK_DRAIN | e | vault transition drain bound while opening cloned mount
 crates/calcifer/src/project/vault.rs | operate | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault operation
 crates/calcifer/src/project/vault.rs | operate#2 | instant_deadline | LOCK_DRAIN | e | vault transition drain bound for vault operation
@@ -173,6 +175,9 @@ crates/engine/src/machine/receipt.rs | opened#2 | recv_timeout | 250ms | e | pos
 crates/engine/src/machine/speed.rs | first_download | tokio::timeout | GAP | d | link-speed floor observation window (owner ruling)
 crates/engine/src/machine/ssh.rs | sessions | elapsed_cmp | 10s | n | SSH session status cache TTL
 crates/engine/src/memory.rs | Running::wait_interval_or_stopped | wait_timeout_while | duration | n | interruptible sleep slice for memory monitor
+crates/engine/src/private_io.rs | taken | elapsed_cmp | 20ms | e | a run gives its GPU back once the thread that takes its files from its project's folder hasn't moved for platform::contain::STALL; one that moves is waited for
+crates/engine/src/private_io.rs | taken | wait_timeout | 20ms | n | how often that thread is looked at
+crates/engine/src/private_io.rs | wait_out | elapsed_cmp | 20ms | e | a machine that stops leaves threads in projects' folders once none has moved for platform::contain::STALL; as long as one moves it waits
 crates/engine/src/process.rs | reap | elapsed_cmp | 1s | e | TERM-to-KILL grace while reaping stopped child process
 crates/engine/src/project_objects.rs | Records::open | busy_timeout | ZERO | a | a write to a project's records is one try: the machine's journal is locked meanwhile
 crates/engine/src/published.rs | Publisher::resolve_by | elapsed_cmp | ASKED_FOR | n | published release resolution cache TTL
@@ -195,6 +200,8 @@ crates/platform/src/contain/scope.rs | end_members | elapsed_cmp | dyn | e | TER
 crates/platform/src/contain/scope.rs | wait_empty | elapsed_cmp | SAMPLE | n | sampling cadence while monitoring exiting scope members
 crates/platform/src/contain/scope.rs | wait_empty#2 | elapsed_cmp | dyn | e | D-state stillness confirmation window (platform::contain::STALL)
 crates/platform/src/durable/sealed.rs | open | busy_timeout | wait | a | per-statement SQLite lock contention bound for a project's databases, its caller's
+crates/platform/src/durable/sealed.rs | open | instant_deadline | wait | a | the same bound for those who only read a log that is to be written anew
+crates/platform/src/durable/sealed.rs | settle | busy_timeout | 10s | a | per-statement SQLite lock contention bound for the first read of a repair's own connection
 crates/platform/src/durable/sys/windows.rs | rename_over | elapsed_cmp | 250ms | e | brief Windows AV/indexer sharing-violation retry window on atomic rename
 crates/platform/src/durable/wal.rs | truncate | busy_timeout | ZERO | a | disable SQLite busy_timeout for non-blocking WAL truncate
 crates/platform/src/durable/wal.rs | truncate#2 | busy_timeout | wait | a | restore SQLite busy_timeout after WAL truncate
@@ -209,8 +216,8 @@ crates/platform/src/process/windows.rs | wait_session_exit::handler | instant_de
 crates/platform/src/process/windows.rs | wait_session_exit::handler | wait_timeout | remaining | e | wait for shutdown signal within Windows console-close handler grace
 crates/platform/src/signal/unix.rs | wait_any_for | instant_deadline | timeout | b | caller-supplied signal wait bound
 crates/project-mount/src/detached.rs | SecurefsBackend::try_unmount | elapsed_cmp | 50ms | n | short poll cadence during unmount check
-crates/project-mount/src/detached.rs | rpc_call | set_read_timeout | read_timeout | a | single-call mount supervisor IPC read bound
-crates/project-mount/src/detached.rs | rpc_call | set_write_timeout | RPC_TIMEOUT | a | single-call mount supervisor IPC write bound
+crates/project-mount/src/detached.rs | rpc_call_while | set_read_timeout | read_timeout | a | single-call mount supervisor IPC read bound
+crates/project-mount/src/detached.rs | rpc_call_while | set_write_timeout | RPC_TIMEOUT | a | single-call mount supervisor IPC write bound
 crates/project-mount/src/detached.rs | run_detached_loop | elapsed_cmp | dyn | n | supervisor liveness/idle check cadence
 crates/project-mount/src/detached.rs | run_detached_loop | recv_timeout | 1s | n | supervisor control loop poll cadence
 crates/project-mount/src/detached.rs | run_detached_loop | set_read_timeout | RPC_TIMEOUT | a | single-call supervisor control socket read bound
@@ -223,13 +230,19 @@ crates/project-mount/src/detached.rs | run_detached_loop#3 | systemtime_deadline
 crates/project-mount/src/detached.rs | run_detached_loop#4 | systemtime_deadline | WORK_IN_USE_RECHECK | n | periodic recheck cadence while open files keep mount active
 crates/project-mount/src/detached.rs | supervise_detached | recv_timeout | STARTUP_SAMPLE | n | liveness sampling cadence while detached mount supervisor starts
 crates/project-mount/src/lib.rs | Mounted::drop | elapsed_cmp | 100ms | e | brief unmount settle grace on Mounted handle drop
+crates/project-mount/src/lib.rs | Mounted::try_unmount | elapsed_cmp | HELD_UP | e | longest wait for a provider seen held up in the kernel
 crates/project-mount/src/lib.rs | Provider::mount | recv_timeout | SAMPLE_INTERVAL | n | liveness sampling cadence while mount child attaches
 crates/project-mount/src/lib.rs | Words::said | recv_timeout | CONTROL_ACK | a | single-call control pipe ack read bound
 crates/project-mount/src/lib.rs | said_within | recv_timeout | budget | b | caller-specified control pipe read bound
 crates/project-mount/src/lib.rs | supervise | recv_timeout | STARTUP_SAMPLE | n | liveness sampling cadence while mount supervisor starts
+crates/project-mount/src/sys/linux.rs | detach | elapsed_cmp | 20ms | e | wait for the mount table to lose a view nothing serves any more
+crates/project-mount/src/sys/linux.rs | end_unused | recv_timeout | LATE | a | bounded look through /proc for a file open in the view
+crates/project-mount/src/sys/linux.rs | unmount | elapsed_cmp | LATE | a | single unmount call's bound before what serves an unused view is ended
+crates/project-mount/src/sys/linux.rs | unmount#2 | elapsed_cmp | dyn | n | liveness sampling cadence while an unmount goes on
 crates/project-vault/src/lib.rs | keybag_impl::SessionTimer::expired | elapsed_cmp | limit | b | user-configured vault idle session lock timeout
 crates/project-vault/src/lib.rs | keybag_impl::SessionTimer::expired#2 | elapsed_cmp | limit | b | user-configured vault maximum session lock timeout
 crates/strassen-model/src/author_host.rs | VramHighWaterMonitor::start | wait_timeout | dur | n | periodic VRAM high-water sampling cadence (50 ms cuMemGetInfo) during active request execution
+crates/strassen/src/exec/signs.rs | Signs::with | wait_timeout_while | LOOK_EVERY | n | how often a run looks for new signs from its card
 crates/strassen/src/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_slow | wait_timeout | 50ms | n | condvar wake slice awaiting single-rank yield resume or cancellation
 crates/tensorfs-tools/src/bin/tfs/main.rs | run | elapsed_cmp | 2s | n | tfs CLI transfer progress display throttle
 crates/tensorfs-tools/src/bin/tfs/repack.rs | run | elapsed_cmp | 2s | n | tfs repack CLI progress display throttle

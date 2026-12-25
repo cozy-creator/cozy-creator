@@ -170,10 +170,6 @@ struct Cli {
     #[arg(long = "allow-unpinned-kernels", hide = true)]
     allow_unpinned_kernels: bool,
 
-    /// Enable strict live `StepVerifier` qualification mode for all invocations served by this
-    /// worker (fails on any plan drift or verifier build failure instead of `ObserveOnly`).
-    #[arg(long = "verify-plan")]
-    verify_plan: bool,
 
     /// Emit machine-readable JSON output.
     #[arg(long)]
@@ -195,8 +191,10 @@ fn run_entry(
     args: impl IntoIterator<Item = OsString>,
     force_isolated_custom_gpu_worker: bool,
 ) -> ExitCode {
+    // Else a log line that can't be written, as its folder is full, ends the thread that says it.
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        .log_internal_errors(false)
         .try_init();
 
     let argv = std::iter::once(OsString::from(program_name)).chain(args);
@@ -439,7 +437,6 @@ fn run(cli: Cli) -> strassen::Result<()> {
 
     let sidecar_override = cli.sidecar.or(cli.metallib);
     let isolated_custom_gpu_kernel_worker = cli.isolated_custom_gpu_worker;
-    let verify_plan = cli.verify_plan;
     let build_cfg = |challenge: String,
                      root: Option<PathBuf>,
                      tensorfs_store: Option<PathBuf>,
@@ -460,7 +457,6 @@ fn run(cli: Cli) -> strassen::Result<()> {
         wasm_module,
         wasm_sha256,
         isolated_custom_gpu_kernel_worker,
-        verify_plan,
         ..ServerConfig::default()
     };
 

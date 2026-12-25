@@ -1,4 +1,4 @@
-//! Pure-Rust typed request normalization, story/prompt assembly, and canvas/frame geometry for
+//! Pure-Rust typed request normalization, prompt formatting, and canvas/frame geometry for
 //! **MiniMax-H3** (`_/minimax-h3`: `generate`, `edit`, `retake`, `upscale`, `fl2va_segment`,
 //! `ref2va_segment`, `regenerate_shot`) and **Orbit** (`_/orbit`: `orbit`).
 //!
@@ -13,12 +13,14 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use cozy_model_catalog::models::minimax_h3::{
     EditInput, Fl2vaSegmentInput, GenerateInput, Ref2vaSegmentInput, RegenerateShotInput,
     RetakeInput, UpscaleInput,
 };
 use cozy_model_catalog::models::orbit::OrbitInput;
-use cozy_plugin_spec::{AspectRatio, MediaKind, PromptReference, StagedMedia};
+use cozy_plugin_spec::{AspectRatio, MediaKind, StagedMedia};
 use strassen::adapter::{AttentionBackend, InferenceProfile, SparseAttentionSchedule};
 use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::fit::{FrameGrid, SizeRule, resample_frame_count_at_fps};
@@ -35,9 +37,11 @@ use crate::orbit::{
     OrbitOrchestrationPlan, orbit_metadata_json, plan_orbit_turn,
 };
 use crate::plates::{PlateMode, inject_plate_trigger};
-use crate::ref2va::{RefKind, validate_reference_policy, within_ratio};
-use crate::regenerate::{H3_REGENERATE_STARTS, RegeneratePreset, RegenerateResolution};
-use crate::story::{self as h3_story, SegmentCallOptions, StoryReference, StoryReferenceKind};
+use crate::prompt_format::{
+    self as h3_prompt, PromptReference, PromptReferenceKind, SegmentCallOptions,
+};
+use crate::ref2va::{RefKind, clip_canvas_size, validate_reference_policy, within_ratio};
+use crate::upscale::{H3_UPSCALE_STARTS, UpscalePreset, UpscaleResolution};
 use crate::{
     CanvasSize, H3_AUDIO_CHANNELS, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH,
     H3_FPS, H3_FRAMES_PER_CHUNK, H3_LATENTS_PER_CHUNK, H3_MAX_DURATION_S, H3_MAX_FRAMES,
@@ -78,8 +82,8 @@ pub const fn h3_regular_sparse_schedule(profile: InferenceProfile) -> SparseAtte
     }
 }
 
-/// Canonical MiniMax-H3 Regenerate-2K Sol sparse schedule (`1+rest` Fast / `0+all tau=1.75` Aggressive).
-pub const fn h3_regenerate_sparse_schedule(profile: InferenceProfile) -> SparseAttentionSchedule {
+/// Canonical MiniMax-H3 2K upscale Sol sparse schedule (`1+rest` Fast / `0+all tau=1.75` Aggressive).
+pub const fn h3_upscale_sparse_schedule(profile: InferenceProfile) -> SparseAttentionSchedule {
     let (dense_first_steps, tau_x100) = match profile {
         InferenceProfile::Aggressive => (0, 175),
         _ => (1, 100),
@@ -241,6 +245,52 @@ impl PickupRequest {
     }
 }
 
+/// Audio handling policy for MiniMax-H3 video generation and editing (`cr-609`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum H3AudioMode {
+    /// Synthesize synchronized audio through the joint A/V DiT and Audio VAE.
+    #[default]
+    Generate,
+    /// Skip audio generation and Audio VAE completely; preserve the source/reference video's
+    /// original soundtrack verbatim (or emit video-only when the source has no audio track).
+    Original,
+    /// Skip audio generation and Audio VAE completely; emit a video-only MP4 with no audio track.
+    Mute,
+}
+
+impl H3AudioMode {
+    pub fn parse(raw: &str) -> ModelResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "generate" => Ok(Self::Generate),
+            "original" => Ok(Self::Original),
+            "mute" | "none" | "off" => Ok(Self::Mute),
+            other => Err(ModelError::InvalidInput(format!(
+                "invalid `audio` mode {other:?}; expected `original`, `generate`, or `mute`"
+            ))),
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generate => "generate",
+            Self::Original => "original",
+            Self::Mute => "mute",
+        }
+    }
+
+    #[inline]
+    pub const fn generates_audio(self) -> bool {
+        matches!(self, Self::Generate)
+    }
+
+    #[inline]
+    pub const fn preserves_original_audio(self) -> bool {
+        matches!(self, Self::Original)
+    }
+}
+
 /// Normalized, validated MiniMax-H3 video+audio generation request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MinimaxH3Request {
@@ -256,6 +306,7 @@ pub struct MinimaxH3Request {
     pub pickup: Option<PickupRequest>,
     pub retake: Option<RetakeRequest>,
     pub turbo: bool,
+    pub audio_mode: H3AudioMode,
     pub duration_s: u32,
     pub num_frames: u32,
     pub explicit_duration: bool,
@@ -407,15 +458,15 @@ pub(crate) fn resolve_canvas_from_media_dims(raw_w: u32, raw_h: u32) -> Option<(
         .map(|c| (c.width, c.height))
 }
 
-struct ParsedStoryRef {
+struct ParsedPromptRef {
     input: H3ReferenceInput,
-    story: StoryReference,
+    prompt_ref: PromptReference,
     always_include: bool,
 }
 
 fn inject_plate_trigger_preserving_sections(prompt: &str, mode: PlateMode) -> String {
     let trimmed = prompt.trim();
-    if h3_story::starts_with_section_header(trimmed) {
+    if h3_prompt::starts_with_section_header(trimmed) {
         let injected = inject_plate_trigger(trimmed, mode);
         if injected == trimmed {
             trimmed.to_owned()
@@ -429,23 +480,23 @@ fn inject_plate_trigger_preserving_sections(prompt: &str, mode: PlateMode) -> St
 
 fn classify_media_kind(
     media_kind: MediaKind,
-    image_story_kind: StoryReferenceKind,
+    image_ref_kind: PromptReferenceKind,
     is_anchor_video: bool,
-) -> (RefKind, StoryReferenceKind, usize, &'static str, Option<bool>) {
+) -> (RefKind, PromptReferenceKind, usize, &'static str, Option<bool>) {
     match media_kind {
-        MediaKind::Image => (RefKind::Image, image_story_kind, 0, "Image", Some(false)),
+        MediaKind::Image => (RefKind::Image, image_ref_kind, 0, "Image", Some(false)),
         MediaKind::Video => (
             RefKind::Video,
             if is_anchor_video {
-                StoryReferenceKind::AnchorVideo
+                PromptReferenceKind::AnchorVideo
             } else {
-                StoryReferenceKind::Video
+                PromptReferenceKind::Video
             },
             1,
             "Video",
             None,
         ),
-        MediaKind::Audio => (RefKind::Audio, StoryReferenceKind::Audio, 2, "Audio", Some(true)),
+        MediaKind::Audio => (RefKind::Audio, PromptReferenceKind::Audio, 2, "Audio", Some(true)),
     }
 }
 
@@ -457,7 +508,9 @@ fn resolved_media_kind(media: &StagedMedia) -> MediaKind {
         .unwrap_or(MediaKind::Image)
 }
 
-fn parse_typed_prompt_references(refs: &[PromptReference]) -> Vec<ParsedStoryRef> {
+fn parse_typed_prompt_references(
+    refs: &[cozy_plugin_spec::PromptReference],
+) -> Vec<ParsedPromptRef> {
     let mut out = Vec::with_capacity(refs.len());
     let mut dedup: BTreeSet<(String, u8, String)> = BTreeSet::new();
     let mut anon_counts = [0usize; 3];
@@ -466,13 +519,13 @@ fn parse_typed_prompt_references(refs: &[PromptReference]) -> Vec<ParsedStoryRef
             .role
             .as_deref()
             .is_some_and(|s| s.trim().eq_ignore_ascii_case("edit"));
-        let image_story = if is_edit {
-            StoryReferenceKind::EditImage
+        let image_kind = if is_edit {
+            PromptReferenceKind::EditImage
         } else {
-            StoryReferenceKind::from_image_asset_type(r.asset_type.as_deref().unwrap_or(""), false)
+            PromptReferenceKind::from_image_asset_type(r.asset_type.as_deref().unwrap_or(""), false)
         };
-        let (ref_kind, story_kind, slot_idx, prefix, has_audio) =
-            classify_media_kind(resolved_media_kind(&r.media), image_story, is_edit);
+        let (ref_kind, prompt_kind, slot_idx, prefix, has_audio) =
+            classify_media_kind(resolved_media_kind(&r.media), image_kind, is_edit);
         let trimmed_name = r.name.trim();
         let (name, always_include) = if !trimmed_name.is_empty() {
             (trimmed_name.to_owned(), false)
@@ -480,19 +533,19 @@ fn parse_typed_prompt_references(refs: &[PromptReference]) -> Vec<ParsedStoryRef
             anon_counts[slot_idx] += 1;
             (format!("{prefix} {}", anon_counts[slot_idx]), true)
         };
-        if !dedup.insert((h3_story::name_key(&name), slot_idx as u8, r.media.id().to_owned())) {
+        if !dedup.insert((h3_prompt::name_key(&name), slot_idx as u8, r.media.id().to_owned())) {
             continue;
         }
         let source = MediaSource::from_staged_media(&format!("prompt.references.{idx}.file"), &r.media);
-        let story = StoryReference::new(name, story_kind)
+        let prompt_ref = PromptReference::new(name, prompt_kind)
             .with_description(r.description.as_deref().unwrap_or("").trim().to_owned());
-        out.push(ParsedStoryRef {
+        out.push(ParsedPromptRef {
             input: H3ReferenceInput {
                 kind: ref_kind,
                 source,
                 has_audio,
             },
-            story,
+            prompt_ref,
             always_include,
         });
     }
@@ -639,7 +692,7 @@ fn resolve_duration_and_frames(
 
 struct StandardH3Plan {
     prompt: String,
-    parsed_refs: Vec<ParsedStoryRef>,
+    parsed_refs: Vec<ParsedPromptRef>,
     bound_count: usize,
     first_frame: Option<MediaSource>,
     last_frame: Option<MediaSource>,
@@ -655,6 +708,7 @@ struct StandardH3Plan {
     dim_overrides: (Option<u32>, Option<u32>),
     requested_turbo: bool,
     explicit_steps: Option<i64>,
+    audio_mode: H3AudioMode,
     quality: String,
     seed: u64,
     export_av_context: bool,
@@ -682,6 +736,7 @@ impl Default for StandardH3Plan {
             dim_overrides: (None, None),
             requested_turbo: true,
             explicit_steps: None,
+            audio_mode: H3AudioMode::Generate,
             quality: String::new(),
             seed: 42,
             export_av_context: true,
@@ -698,7 +753,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         .parsed_refs
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.story.kind == StoryReferenceKind::AnchorVideo)
+        .filter(|(_, r)| r.prompt_ref.kind == PromptReferenceKind::AnchorVideo)
         .map(|(i, _)| i)
         .collect();
     if anchor_ref_indices.len() > 1 || (!anchor_ref_indices.is_empty() && guide_video.is_some()) {
@@ -713,7 +768,9 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
     let has_ref_anchor = !anchor_ref_indices.is_empty();
     let is_plate_edit =
         plan.plate.is_some() || has_ref_anchor || (guide_video.is_some() && plan.retake.is_none());
-    if !plan.parsed_refs.is_empty()
+    let generate_audio = plan.audio_mode.generates_audio();
+    if generate_audio
+        && !plan.parsed_refs.is_empty()
         && !is_plate_edit
         && plan.parsed_refs.iter().all(|r| r.input.kind == RefKind::Audio)
     {
@@ -731,66 +788,108 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
     )?;
 
     let (references, call_prompt_opt) = if !plan.parsed_refs.is_empty() || is_plate_edit {
-        let mut story_refs: Vec<StoryReference> = plan
-            .parsed_refs
-            .iter()
-            .enumerate()
-            .map(|(idx, r)| r.story.clone().with_source_index(idx))
-            .collect();
-        if is_plate_edit && !has_ref_anchor {
-            story_refs.push(StoryReference::new("Plate", StoryReferenceKind::AnchorVideo));
-        }
-        warnings.extend(h3_story::unique_names(&mut story_refs));
-
-        let mut forced = BTreeSet::new();
-        for sref in &story_refs {
-            if sref.kind == StoryReferenceKind::AnchorVideo {
-                forced.insert(sref.name.clone());
-            } else if let Some(idx) = sref.source_index
-                && (idx < plan.bound_count || plan.parsed_refs[idx].always_include)
-            {
-                forced.insert(sref.name.clone());
+        let mut ignored_audio_names: Vec<String> = Vec::new();
+        let mut prompt_refs: Vec<PromptReference> = Vec::with_capacity(plan.parsed_refs.len() + 1);
+        for (idx, r) in plan.parsed_refs.iter().enumerate() {
+            if !generate_audio && r.prompt_ref.kind == PromptReferenceKind::Audio {
+                ignored_audio_names.push(format!("<{}>", r.prompt_ref.name));
+                continue;
             }
+            let mut pr = r.prompt_ref.clone().with_source_index(idx);
+            if !generate_audio {
+                pr.use_audio = false;
+                pr.has_voice = false;
+            }
+            prompt_refs.push(pr);
         }
-        let call = h3_story::segment_call(
-            &plan.prompt,
-            &story_refs,
-            &SegmentCallOptions {
-                forced,
-                keyframes: plan.first_frame.is_some() || plan.last_frame.is_some(),
-                continues: plan.continuation.is_some() || plan.pickup.is_some(),
-            },
-        );
-        warnings.extend(call.warnings);
+        if !ignored_audio_names.is_empty() {
+            warnings.push(format!(
+                "audio=\"{}\" ignores supplied audio reference(s) ({}); pass audio=\"generate\" to condition on them",
+                plan.audio_mode.as_str(),
+                ignored_audio_names.join(", "),
+            ));
+        }
+        if is_plate_edit && !has_ref_anchor {
+            prompt_refs.push(PromptReference::new("Plate", PromptReferenceKind::AnchorVideo));
+        }
+        if prompt_refs.is_empty() {
+            (Vec::new(), None)
+        } else {
+            warnings.extend(h3_prompt::unique_names(&mut prompt_refs));
 
-        for (idx, bound) in story_refs.iter().take(plan.bound_count).enumerate() {
-            let selected = call
+            let mut forced = BTreeSet::new();
+            for pref in &prompt_refs {
+                if pref.kind == PromptReferenceKind::AnchorVideo {
+                    forced.insert(pref.name.clone());
+                } else if let Some(idx) = pref.source_index
+                    && (idx < plan.bound_count || plan.parsed_refs[idx].always_include)
+                {
+                    forced.insert(pref.name.clone());
+                }
+            }
+            let call = h3_prompt::segment_call(
+                &plan.prompt,
+                &prompt_refs,
+                &SegmentCallOptions {
+                    forced,
+                    keyframes: plan.first_frame.is_some() || plan.last_frame.is_some(),
+                    continues: plan.continuation.is_some() || plan.pickup.is_some(),
+                    generate_audio,
+                },
+            );
+            warnings.extend(call.warnings);
+
+            for bound in prompt_refs
+                .iter()
+                .filter(|p| p.source_index.is_some_and(|i| i < plan.bound_count))
+            {
+                let selected = call
+                    .references
+                    .iter()
+                    .any(|r| r.source_index == bound.source_index && r.voice_owner.is_none());
+                if !selected {
+                    return Err(ModelError::InvalidInput(format!(
+                        "H3 could not include all media bound to <{}>. Check the reference limits and include a visual reference with audio.",
+                        bound.name
+                    )));
+                }
+            }
+            let final_refs: Vec<H3ReferenceInput> = call
                 .references
                 .iter()
-                .any(|r| r.source_index == Some(idx) && r.voice_owner.is_none());
-            if !selected {
-                return Err(ModelError::InvalidInput(format!(
-                    "H3 could not include all media bound to <{}>. Check the reference limits and include a visual reference with audio.",
-                    bound.name
-                )));
+                .filter(|pref| pref.kind != PromptReferenceKind::AnchorVideo)
+                .filter(|pref| generate_audio || pref.kind != PromptReferenceKind::Audio)
+                .filter_map(|pref| {
+                    pref.source_index.map(|i| {
+                        let mut input_ref = plan.parsed_refs[i].input.clone();
+                        if !generate_audio && input_ref.kind == RefKind::Video {
+                            input_ref.has_audio = Some(false);
+                        }
+                        input_ref
+                    })
+                })
+                .collect();
+            if !final_refs.is_empty() {
+                let kinds: Vec<RefKind> = final_refs.iter().map(|r| r.kind).collect();
+                validate_reference_policy(&kinds)
+                    .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
             }
+            let active_call_prompt = (!call.references.is_empty()).then_some(call.prompt);
+            (final_refs, active_call_prompt)
         }
-        let final_refs: Vec<H3ReferenceInput> = call
-            .references
-            .iter()
-            .filter(|sref| sref.kind != StoryReferenceKind::AnchorVideo)
-            .filter_map(|sref| sref.source_index.map(|i| plan.parsed_refs[i].input.clone()))
-            .collect();
-        if !final_refs.is_empty() {
-            let kinds: Vec<RefKind> = final_refs.iter().map(|r| r.kind).collect();
-            validate_reference_policy(&kinds)
-                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-        }
-        let active_call_prompt = (!call.references.is_empty()).then_some(call.prompt);
-        (final_refs, active_call_prompt)
     } else {
         (Vec::new(), None)
     };
+
+    if plan.audio_mode.preserves_original_audio()
+        && guide_video.is_none()
+        && !references.iter().any(|r| r.kind == RefKind::Video)
+    {
+        warnings.push(
+            "audio=\"original\" requires a source or reference video; rendering silent video"
+                .into(),
+        );
+    }
 
     let execution_mode = H3ExecutionMode::resolve(
         !references.is_empty(),
@@ -802,18 +901,26 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         plan.first_frame.is_some(),
         plan.last_frame.is_some(),
     );
-    let synthesized_prompt = if execution_mode.is_base_mode() {
-        h3_story::fl2va_prompt(
+    let raw_synthesized_prompt = if execution_mode.is_base_mode() {
+        h3_prompt::fl2va_prompt(
             &plan.prompt,
             plan.first_frame.is_some(),
             plan.last_frame.is_some(),
             f64::from(duration_s),
         )
     } else if let Some(call_prompt) = call_prompt_opt {
-        h3_story::encoder_prompt(false, &call_prompt)
+        h3_prompt::encoder_prompt(false, &call_prompt)
     } else {
-        let normalized = h3_story::normalize_prompt_headers(&plan.prompt);
-        h3_story::encoder_prompt(false, &normalized)
+        let normalized = h3_prompt::normalize_prompt_headers(&plan.prompt);
+        h3_prompt::encoder_prompt(false, &normalized)
+    };
+    let synthesized_prompt = if generate_audio {
+        raw_synthesized_prompt
+    } else {
+        h3_prompt::enforce_silent_audio_sections(
+            execution_mode.is_base_mode(),
+            &raw_synthesized_prompt,
+        )
     };
     let effective_prompt = match plan.plate {
         Some(mode) => inject_plate_trigger_preserving_sections(&synthesized_prompt, mode),
@@ -830,20 +937,28 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         Some(&mut warnings),
     )?;
 
-    let turbo = plan.requested_turbo && plan.explicit_steps.is_none();
-    let default_steps = if turbo {
+    // Owner decision (2026-12-25, cr-609): `turbo` is authoritative (`default = true`).
+    // PDD-8 Turbo always runs its fixed 8-step distilled schedule; explicit `steps` is ignored
+    // with a warning rather than silently flipping `turbo` off.
+    let turbo = plan.requested_turbo;
+    let steps = if turbo {
+        if let Some(s) = plan.explicit_steps {
+            warnings.push(format!(
+                "parameter `steps` ({s}) is not used when `turbo` is true (PDD-8 Turbo always runs {H3_DEFAULT_TURBO_STEPS} steps); set `turbo=false` to customize steps"
+            ));
+        }
         H3_DEFAULT_TURBO_STEPS
     } else {
-        H3_DEFAULT_FULL_STEPS
-    };
-    let steps = match plan.explicit_steps {
-        None => default_steps,
-        Some(s) if (1..=200).contains(&s) => s as usize,
-        Some(_) => return Err(ModelError::InvalidInput("`steps` must be in 1..=200".into())),
+        match plan.explicit_steps {
+            None => H3_DEFAULT_FULL_STEPS,
+            Some(s) if (1..=200).contains(&s) => s as usize,
+            Some(_) => return Err(ModelError::InvalidInput("`steps` must be in 1..=200".into())),
+        }
     };
 
+    let successor_carry_audio = plan.successor_carry_audio && generate_audio;
     if plan.export_av_context {
-        Carry::new(plan.successor_carry_frames, plan.successor_carry_audio)
+        Carry::new(plan.successor_carry_frames, successor_carry_audio)
             .map_err(|e| ModelError::InvalidInput(format!("invalid carry config: {e}")))?;
     }
     let profile = parse_quality_profile("minimax-h3", &plan.quality)?;
@@ -861,6 +976,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         pickup: plan.pickup,
         retake: plan.retake,
         turbo,
+        audio_mode: plan.audio_mode,
         duration_s,
         num_frames,
         explicit_duration,
@@ -872,7 +988,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         seed: plan.seed,
         export_av_context: plan.export_av_context,
         successor_carry_frames: plan.successor_carry_frames,
-        successor_carry_audio: plan.successor_carry_audio,
+        successor_carry_audio,
         profile,
         attention_backend: None,
         warnings,
@@ -906,11 +1022,12 @@ pub fn prepare_generate_request(
     let carry_frames = u32::try_from(input.carried_frames).map_err(|_| {
         ModelError::InvalidInput(format!("invalid `carried_frames`: {}", input.carried_frames))
     })?;
+    let audio_mode = H3AudioMode::parse(&input.audio)?;
     let mut continuation = None;
     let mut pickup = None;
     let mut pickup_frames = None;
     if let Some(ref p) = input.pickup {
-        let carry = Carry::new(carry_frames, true)
+        let carry = Carry::new(carry_frames, audio_mode.generates_audio())
             .map_err(|e| ModelError::InvalidInput(format!("invalid pickup carry_frames: {e}")))?;
         let (asked, carried) = PickupRequest::new(
             MediaSource::from_opt_staged("pickup.take.file", p.take.video.as_ref()),
@@ -937,6 +1054,7 @@ pub fn prepare_generate_request(
         dim_overrides,
         requested_turbo: input.turbo,
         explicit_steps: input.steps,
+        audio_mode,
         quality: input.quality.clone(),
         seed: input.seed.unwrap_or(42),
         successor_carry_frames: carry_frames,
@@ -969,16 +1087,17 @@ pub fn prepare_edit_request(
     // A plate supplies motion privately. Without a separate picture, make its
     // opening visible to both encoders as a scene, never a fixed keyframe (#5492).
     if !parsed_refs.iter().any(|r| r.input.kind == RefKind::Image) {
-        parsed_refs.push(ParsedStoryRef {
+        parsed_refs.push(ParsedPromptRef {
             input: H3ReferenceInput {
                 kind: RefKind::Image,
                 source: MediaSource::PlateOpening,
                 has_audio: Some(false),
             },
-            story: StoryReference::new("Plate opening", StoryReferenceKind::WorldState),
+            prompt_ref: PromptReference::new("Plate opening", PromptReferenceKind::WorldState),
             always_include: true,
         });
     }
+    let audio_mode = H3AudioMode::parse(&input.audio)?;
     let bound_count = parsed_refs.len();
     let req = build_standard_h3_request(StandardH3Plan {
         prompt: input.prompt.text.clone(),
@@ -989,6 +1108,7 @@ pub fn prepare_edit_request(
         explicit_duration_s: input.duration_s,
         dim_overrides,
         requested_turbo: input.turbo,
+        audio_mode,
         quality: input.quality.clone(),
         seed: input.seed.unwrap_or(42),
         ..Default::default()
@@ -1073,8 +1193,8 @@ pub fn prepare_ref2va_segment_request(
         } else {
             false
         };
-        let (ref_kind, story_kind, slot_idx, prefix, has_audio) =
-            classify_media_kind(kind, StoryReferenceKind::Character, is_anchor);
+        let (ref_kind, prompt_kind, slot_idx, prefix, has_audio) =
+            classify_media_kind(kind, PromptReferenceKind::Character, is_anchor);
         let name = match item
             .label
             .as_deref()
@@ -1087,13 +1207,13 @@ pub fn prepare_ref2va_segment_request(
                 format!("{prefix} {}", anon_counts[slot_idx])
             }
         };
-        parsed_refs.push(ParsedStoryRef {
+        parsed_refs.push(ParsedPromptRef {
             input: H3ReferenceInput {
                 kind: ref_kind,
                 source: MediaSource::from_staged_media(&format!("assets[{idx}].asset"), &item.asset),
                 has_audio,
             },
-            story: StoryReference::new(name, story_kind),
+            prompt_ref: PromptReference::new(name, prompt_kind),
             always_include: true,
         });
     }
@@ -1176,21 +1296,22 @@ impl MinimaxH3Request {
         } else {
             H3_DEFAULT_FULL_STEPS
         };
-        let story_refs = vec![
-            StoryReference::new("Image 1", StoryReferenceKind::Character).with_source_index(0),
+        let prompt_refs = vec![
+            PromptReference::new("Image 1", PromptReferenceKind::Character).with_source_index(0),
         ];
         let mut forced = BTreeSet::new();
         forced.insert("Image 1".to_owned());
-        let call = h3_story::segment_call(
+        let call = h3_prompt::segment_call(
             caption,
-            &story_refs,
+            &prompt_refs,
             &SegmentCallOptions {
                 forced,
                 keyframes: true,
                 continues: false,
+                generate_audio: true,
             },
         );
-        let effective_prompt = h3_story::encoder_prompt(false, &call.prompt);
+        let effective_prompt = h3_prompt::encoder_prompt(false, &call.prompt);
         let first_frame = Some(MediaSource::InlineRgb {
             width,
             height,
@@ -1223,6 +1344,7 @@ impl MinimaxH3Request {
             pickup: None,
             retake: None,
             turbo,
+            audio_mode: H3AudioMode::Generate,
             duration_s,
             num_frames,
             explicit_duration: true,
@@ -1270,6 +1392,7 @@ impl MinimaxH3Request {
         hints.set_feature("steps", self.steps);
         hints.set_feature("seed", self.seed);
         hints.set_feature("turbo", self.turbo);
+        hints.set_feature("audio_mode", self.audio_mode.as_str());
         hints.set_feature("profile", self.profile.as_str());
         if let Some(backend) = self.attention_backend {
             hints.set_feature("attention_backend", backend.as_str());
@@ -1317,13 +1440,29 @@ impl MinimaxH3Request {
         }
     }
 
+    /// Source video whose original audio track is preserved when `audio_mode == H3AudioMode::Original`.
+    pub(crate) fn original_audio_source(&self) -> Option<&Path> {
+        if let Some(MediaSource::Staged(path)) = self.guide_video.as_ref() {
+            return Some(path);
+        }
+        self.references.iter().find_map(|r| {
+            if r.kind == RefKind::Video
+                && let MediaSource::Staged(path) = &r.source
+            {
+                Some(path.as_path())
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn refresh_canvas_from_media(&mut self) {
         let holder = self.take().or(self.guide_video.as_ref());
         if let Some((vw, vh)) = holder.and_then(MediaSource::probe_video_dimensions)
-            && let Some((w, h)) = resolve_canvas_from_media_dims(vw, vh)
+            && let Ok(c) = clip_canvas_size(vw, vh)
         {
-            self.width = w;
-            self.height = h;
+            self.width = c.width;
+            self.height = c.height;
             return;
         }
         if self.explicit_dimensions {
@@ -1350,14 +1489,14 @@ impl MinimaxH3Request {
 // Open-H3-Regenerate-2K (`minimax-h3/upscale` & `regenerate_shot`) Request
 // ============================================================================
 
-/// Snap a requested Regenerate-2K strength onto the nearest served start sigma.
-pub fn snap_regenerate_strength(raw: f64) -> std::result::Result<(f64, Option<String>), String> {
+/// Snap a requested 2K upscale strength onto the nearest served start sigma.
+pub fn snap_upscale_strength(raw: f64) -> std::result::Result<(f64, Option<String>), String> {
     if !raw.is_finite() || raw <= 0.0 || raw >= 1.0 {
         return Err(format!(
             "minimax-h3/upscale `denoise` ({raw}) must be finite and in (0, 1) (supported: 0.7, 0.8, 0.909375)"
         ));
     }
-    let nearest = H3_REGENERATE_STARTS
+    let nearest = H3_UPSCALE_STARTS
         .iter()
         .copied()
         .min_by(|a, b| (a - raw).abs().total_cmp(&(b - raw).abs()))
@@ -1367,20 +1506,20 @@ pub fn snap_regenerate_strength(raw: f64) -> std::result::Result<(f64, Option<St
     Ok((nearest, warn))
 }
 
-fn regenerate_resolution_str(res: RegenerateResolution) -> &'static str {
+fn upscale_resolution_str(res: UpscaleResolution) -> &'static str {
     match res {
-        RegenerateResolution::R768p => "768p",
-        RegenerateResolution::R1080p => "1080p",
-        RegenerateResolution::R1440p => "1440p",
-        RegenerateResolution::R2160p => "2160p",
+        UpscaleResolution::R768p => "768p",
+        UpscaleResolution::R1080p => "1080p",
+        UpscaleResolution::R1440p => "1440p",
+        UpscaleResolution::R2160p => "2160p",
     }
 }
 
-fn regenerate_preset_str(preset: RegeneratePreset) -> &'static str {
+fn upscale_preset_str(preset: UpscalePreset) -> &'static str {
     match preset {
-        RegeneratePreset::Full => "full",
-        RegeneratePreset::Standard => "standard",
-        RegeneratePreset::Draft => "draft",
+        UpscalePreset::Full => "full",
+        UpscalePreset::Standard => "standard",
+        UpscalePreset::Draft => "draft",
     }
 }
 
@@ -1389,9 +1528,9 @@ pub struct MinimaxH3UpscaleRequest {
     pub video: MediaSource,
     pub latents: Option<MediaSource>,
     pub prompt: String,
-    pub resolution: RegenerateResolution,
+    pub resolution: UpscaleResolution,
     pub strength: f64,
-    pub preset: RegeneratePreset,
+    pub preset: UpscalePreset,
     pub seed: Option<u64>,
     pub warnings: Vec<String>,
     pub profile: InferenceProfile,
@@ -1419,19 +1558,19 @@ fn build_upscale_request(
     if prompt.is_empty() && latents.is_none() {
         warnings.push("no text to guide this upscale; add a prompt for a closer result".to_owned());
     }
-    let resolution = RegenerateResolution::parse(resolution_raw)
+    let resolution = UpscaleResolution::parse(resolution_raw)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
     let (strength, strength_warn) =
-        snap_regenerate_strength(raw_strength).map_err(ModelError::InvalidInput)?;
+        snap_upscale_strength(raw_strength).map_err(ModelError::InvalidInput)?;
     if let Some(w) = strength_warn {
         warnings.push(w);
     }
-    let preset = RegeneratePreset::parse(quality_raw)
+    let preset = UpscalePreset::parse(quality_raw)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
     let profile = match preset {
-        RegeneratePreset::Full => InferenceProfile::Quality,
-        RegeneratePreset::Standard => InferenceProfile::Fast,
-        RegeneratePreset::Draft => InferenceProfile::Aggressive,
+        UpscalePreset::Full => InferenceProfile::Quality,
+        UpscalePreset::Standard => InferenceProfile::Fast,
+        UpscalePreset::Draft => InferenceProfile::Aggressive,
     };
     Ok(MinimaxH3PreparedRequest::Upscale(Box::new(
         MinimaxH3UpscaleRequest {
@@ -1502,9 +1641,9 @@ impl MinimaxH3UpscaleRequest {
     pub fn populate_hints_features(&self, hints: &mut EntrypointPrepareHints) {
         let (comp_h, comp_w, kept_h) = self.resolution.canonical_16_9();
         hints.set_feature("entrypoint", "upscale");
-        hints.set_feature("resolution", regenerate_resolution_str(self.resolution));
+        hints.set_feature("resolution", upscale_resolution_str(self.resolution));
         hints.set_feature("strength", self.strength);
-        hints.set_feature("preset", regenerate_preset_str(self.preset));
+        hints.set_feature("preset", upscale_preset_str(self.preset));
         hints.set_feature("target_width", comp_w);
         hints.set_feature("target_height", kept_h);
         hints.set_feature("computed_height", comp_h);
@@ -1796,8 +1935,8 @@ mod tests {
         assert!(!p.contains("<Scene>: fully_preserved"));
         assert!(p.contains("<Woman1> is the character shown in <Picture 2>."));
         assert!(p.contains("<Person2> is the character shown in <Picture 3>."));
-        assert!(p.contains(&format!("<Woman1>: {}", h3_story::KEEP_LOOK_RETENTION)));
-        assert!(p.contains(&format!("<Person2>: {}", h3_story::KEEP_LOOK_RETENTION)));
+        assert!(p.contains(&format!("<Woman1>: {}", h3_prompt::KEEP_LOOK_RETENTION)));
+        assert!(p.contains(&format!("<Person2>: {}", h3_prompt::KEEP_LOOK_RETENTION)));
         assert!(p.contains("[reference generation]"));
         assert!(!p.contains("[video editing"));
     }
@@ -1889,7 +2028,7 @@ mod tests {
         assert!(
             authored_req
                 .effective_prompt
-                .contains(&format!("<Woman1>: {}", h3_story::KEEP_LOOK_RETENTION))
+                .contains(&format!("<Woman1>: {}", h3_prompt::KEEP_LOOK_RETENTION))
         );
 
         let donor_only = GenerateInput::from_wire_value(json!({
@@ -1920,9 +2059,125 @@ mod tests {
         assert!(
             donor_req
                 .effective_prompt
-                .contains(&format!("<Woman1>: {}", h3_story::KEEP_LOOK_RETENTION))
+                .contains(&format!("<Woman1>: {}", h3_prompt::KEEP_LOOK_RETENTION))
         );
         assert!(!donor_req.effective_prompt.contains("base image to edit"));
         assert!(!donor_req.effective_prompt.contains("partially_preserved"));
+    }
+
+    #[test]
+    fn turbo_locks_steps_to_8_with_warning_and_non_turbo_honors_custom_steps() {
+        let turbo_with_steps = GenerateInput::from_wire_value(json!({
+            "prompt": { "text": "A sailboat crossing calm turquoise water." },
+            "turbo": true,
+            "steps": 12
+        }))
+        .expect("parse turbo + steps");
+        let MinimaxH3PreparedRequest::Standard(req) =
+            prepare_generate_request(&turbo_with_steps, (None, None)).expect("prepare")
+        else {
+            panic!("expected Standard");
+        };
+        assert!(req.turbo, "turbo must stay true when steps is passed alongside turbo=true");
+        assert_eq!(req.steps, H3_DEFAULT_TURBO_STEPS);
+        assert!(
+            req.warnings.iter().any(|w| w.contains("steps") && w.contains("not used")),
+            "expected ignored-steps warning, got: {:?}",
+            req.warnings
+        );
+
+        let full_with_steps = GenerateInput::from_wire_value(json!({
+            "prompt": { "text": "A sailboat crossing calm turquoise water." },
+            "turbo": false,
+            "steps": 20
+        }))
+        .expect("parse turbo=false + steps");
+        let MinimaxH3PreparedRequest::Standard(req_full) =
+            prepare_generate_request(&full_with_steps, (None, None)).expect("prepare")
+        else {
+            panic!("expected Standard");
+        };
+        assert!(!req_full.turbo);
+        assert_eq!(req_full.steps, 20);
+        assert!(req_full.warnings.is_empty(), "warnings: {:?}", req_full.warnings);
+    }
+
+    #[test]
+    fn edit_defaults_to_original_audio_and_enforces_silent_prompt_sections() {
+        let edit_in = EditInput::from_wire_value(json!({
+            "plate": "plate_vid",
+            "edit": "character_swap",
+            "prompt": {
+                "text": "subject_definitions:\n<Subject 1> is the person from <Picture 1>.\nThe synchronized soundtrack of the guide plate is reused unchanged.\n\nsummary:\n[video editing + reference generation + audio reuse] Replace the dancer.\n\nretention_analysis:\nSoundtrack of the guide plate: fully_copy - reused.\n\ndetailed_description:\n[Shot 1] <Subject 1> dances.\n\noverall_soundscape:\nPreserve the original soundtrack.\n\nnon_diegetic_music:\nUpbeat pop music.",
+                "references": [
+                    { "key": "Picture 1", "type": "image", "file": "eve_face" }
+                ]
+            }
+        }))
+        .expect("parse EditInput");
+        let MinimaxH3PreparedRequest::Standard(req) =
+            prepare_edit_request(&edit_in, (None, None)).expect("prepare edit")
+        else {
+            panic!("expected Standard");
+        };
+        assert_eq!(req.audio_mode, H3AudioMode::Original);
+        assert!(!req.successor_carry_audio);
+        assert!(req.effective_prompt.starts_with("body_swap:\n\n"));
+        assert!(req.effective_prompt.contains("overall_soundscape:\nN/A"));
+        assert!(req.effective_prompt.contains("non_diegetic_music:\nN/A"));
+        assert!(!req.effective_prompt.contains("Upbeat pop music"));
+        assert!(!req.effective_prompt.contains("audio reuse"));
+        assert!(!req.effective_prompt.contains("Soundtrack of the guide plate"));
+
+        // Generate with `audio: "original"` + `<Video 1>` (Akatz flow) disables video ref audio
+        // conditioning and suppresses dangling `<Audio 1>` warnings.
+        let akatz_in = GenerateInput::from_wire_value(json!({
+            "audio": "original",
+            "prompt": {
+                "text": "subject_definitions:\n<Subject 1> is from <Picture 1>.\n<Video 1> is the source clip.\n<Audio 1> is copied.\n\nsummary:\n[video editing + reference generation + audio reuse] Swap subject.\n\ndetailed_description:\n[Shot 1] <Subject 1> dances.\n\noverall_soundscape:\nThe soundtrack <Audio 1> is copied in full.\n\nnon_diegetic_music:\nN/A",
+                "references": [
+                    { "key": "Picture 1", "type": "image", "file": "eve_face" },
+                    { "key": "Video 1", "type": "video", "file": "studio_vid" }
+                ]
+            }
+        }))
+        .expect("parse GenerateInput audio=original");
+        let MinimaxH3PreparedRequest::Standard(akatz_req) =
+            prepare_generate_request(&akatz_in, (None, None)).expect("prepare akatz")
+        else {
+            panic!("expected Standard");
+        };
+        assert_eq!(akatz_req.audio_mode, H3AudioMode::Original);
+        assert!(akatz_req.warnings.is_empty(), "warnings: {:?}", akatz_req.warnings);
+        assert_eq!(akatz_req.references[1].has_audio, Some(false));
+        assert!(akatz_req.effective_prompt.contains("overall_soundscape:\nN/A"));
+        assert!(akatz_req.effective_prompt.contains("non_diegetic_music:\nN/A"));
+        assert!(!akatz_req.effective_prompt.contains("<Audio 1>"));
+
+        // Explicit audio reference under `audio: "mute"` is dropped before `segment_call` with a
+        // clear warning and leaves no dangling `<Audio 1>` tag in the prompt.
+        let mute_with_audio_ref = GenerateInput::from_wire_value(json!({
+            "audio": "mute",
+            "prompt": {
+                "text": "<Hero> dances to <BGM>.",
+                "references": [
+                    { "key": "Hero", "type": "image", "file": "eve_face" },
+                    { "key": "BGM", "type": "audio", "file": "song_wav" }
+                ]
+            }
+        }))
+        .expect("parse GenerateInput mute + audio ref");
+        let MinimaxH3PreparedRequest::Standard(mute_req) =
+            prepare_generate_request(&mute_with_audio_ref, (None, None)).expect("prepare mute")
+        else {
+            panic!("expected Standard");
+        };
+        assert_eq!(mute_req.references.len(), 1);
+        assert!(
+            mute_req.warnings.iter().any(|w| w.contains("<BGM>") && w.contains("ignores supplied audio")),
+            "expected ignored audio ref warning, got: {:?}",
+            mute_req.warnings
+        );
+        assert!(!mute_req.effective_prompt.contains("<Audio 1>"));
     }
 }

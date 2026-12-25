@@ -4,10 +4,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
-
 use cozy_model_catalog::models::birefnet::{
-    RemoveBackgroundInput, RemoveBackgroundInputFields, SPEC as BIREFNET_SPEC,
+    RemoveBackgroundInput, RemoveBackgroundInputFields, RemoveBackgroundMode, SPEC as BIREFNET_SPEC,
 };
 use cozy_plugin_spec::{ImageFormat, ModelInputs as _};
 use strassen::adapter::ModelWorkload;
@@ -19,15 +17,13 @@ use strassen_media::mask::{
 };
 use strassen_media::resize::bilinear_interpolate_planes_f32;
 use strassen_model::{
-    BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, ModelError,
-    TypedEntrypointPackage, TypedPrepareCtx, WeightSlots, resolve_prepared_or,
+    BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount,
+    SlotMountKind, TypedEntrypointPackage, TypedPrepareCtx, WeightSlots, resolve_prepared_or,
+    slot_config_extractor,
 };
 
-use crate::config::{
-    BiRefNetConfig, COMPONENT_NAME, infer_birefnet_config_from_component,
-    looks_like_birefnet_component,
-};
-use crate::model::{birefnet_alpha_forward, mount_birefnet_checkpoint, preprocess_rgb_imagenet};
+use crate::config::BiRefNetConfig;
+use crate::model::{birefnet_alpha_forward, preprocess_rgb_imagenet};
 
 fn media_author_err(err: strassen_media::MediaError) -> AuthorError {
     AuthorError::Strassen(strassen::Error::Config(err.to_string()))
@@ -67,6 +63,17 @@ impl BiRefNetOutputMode {
     }
 }
 
+impl From<RemoveBackgroundMode> for BiRefNetOutputMode {
+    #[inline]
+    fn from(mode: RemoveBackgroundMode) -> Self {
+        match mode {
+            RemoveBackgroundMode::Rgba => Self::RgbaCutout,
+            RemoveBackgroundMode::White => Self::WhiteBackground,
+            RemoveBackgroundMode::Mask => Self::AlphaMask,
+        }
+    }
+}
+
 /// Immutable resolved request parameters computed once in the typed prepare hook and passed
 /// directly via `req.prepared::<BiRefNetResolvedRequest>()` with zero JSON round-trip (`cr-455`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,27 +84,6 @@ pub struct BiRefNetResolvedRequest {
     pub output_format: ImageFormat,
     pub width: Option<u32>,
     pub height: Option<u32>,
-}
-
-fn parse_output_mode(raw: &str) -> strassen_model::Result<BiRefNetOutputMode> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "white" | "white_background" => Ok(BiRefNetOutputMode::WhiteBackground),
-        "rgba" | "cutout" | "transparent" => Ok(BiRefNetOutputMode::RgbaCutout),
-        "mask" | "alpha" => Ok(BiRefNetOutputMode::AlphaMask),
-        other => Err(ModelError::InvalidInput(format!(
-            "unsupported birefnet `output_mode` {other:?} (expected `white`, `rgba`, or `mask`)"
-        ))),
-    }
-}
-
-fn parse_output_format(raw: &str) -> strassen_model::Result<ImageFormat> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "webp" => Ok(ImageFormat::Webp),
-        "png" => Ok(ImageFormat::Png),
-        other => Err(ModelError::InvalidInput(format!(
-            "unsupported birefnet `output_format` {other:?} (expected `webp` or `png`)"
-        ))),
-    }
 }
 
 fn image_encode_for(mode: BiRefNetOutputMode, format: ImageFormat) -> Result<ImageEncode> {
@@ -137,8 +123,8 @@ async fn remove_background(
         Ok(BiRefNetResolvedRequest {
             artifact_id,
             digest: String::new(),
-            output_mode: parse_output_mode(&output_mode)?,
-            output_format: parse_output_format(&output_format)?,
+            output_mode: output_mode.into(),
+            output_format: output_format.into(),
             width: None,
             height: None,
         })
@@ -240,8 +226,8 @@ fn prepare_remove_background(
     input: &RemoveBackgroundInput,
     ctx: &TypedPrepareCtx<'_>,
 ) -> strassen_model::Result<EntrypointPrepareHints> {
-    let output_mode = parse_output_mode(&input.output_mode)?;
-    let output_format = parse_output_format(&input.output_format)?;
+    let output_mode: BiRefNetOutputMode = input.output_mode.into();
+    let output_format: ImageFormat = input.output_format.into();
 
     let mut hints = EntrypointPrepareHints::typed(ctx.entrypoint);
     let (probed_dims, digest) =
@@ -272,31 +258,27 @@ fn prepare_remove_background(
 }
 
 fn birefnet_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
-    EntrypointMountPlan::single_slot_custom(
-        weights,
-        Arc::new(|_engine, store, slots, slot_configs, _resources| {
-            let ckpt = slots.primary_model_checkpoint().ok_or_else(|| {
-                ModelError::Weights("birefnet requires a bound `model` checkpoint".into())
-            })?;
-            let comp = ckpt
-                .header()
-                .components()
-                .iter()
-                .find(|c| looks_like_birefnet_component(c))
-                .or_else(|| ckpt.header().component(COMPONENT_NAME))
-                .ok_or_else(|| {
-                    ModelError::Weights(
-                        "birefnet checkpoint does not contain a BiRefNet model component".into(),
-                    )
-                })?;
-            let (cfg, key_prefix) = infer_birefnet_config_from_component(comp)?;
-            mount_birefnet_checkpoint(store, MODEL_SLOT, Arc::clone(ckpt), &comp.name, &key_prefix, &cfg)?;
-            let cfg_json = serde_json::to_value(&cfg)
-                .map_err(|e| ModelError::Weights(format!("serialize BiRefNetConfig: {e}")))?;
-            slot_configs.insert(MODEL_SLOT.to_owned(), cfg_json);
-            Ok(())
-        }),
-    )
+    EntrypointMountPlan {
+        default_slot: MODEL_SLOT.into(),
+        slots: vec![EntrypointSlotMount {
+            slot_name: MODEL_SLOT.into(),
+            weight_slot: MODEL_SLOT.into(),
+            fallback_weight_slots: vec!["primary".into(), "transformer".into()],
+            required: true,
+            kind: SlotMountKind::CheckpointComponent {
+                preferred_components: vec![MODEL_SLOT.into()],
+                expected_arch: Some(tensorfs::format::COZY_ARCH_BIREFNET),
+                allow_fallback_component: false,
+                align_dense_float_to: Some(BiRefNetConfig::dense_weight_dtype),
+                key_filter: Some(|k| !BiRefNetConfig::is_eval_unused_key(k)),
+                validate_config_json: None,
+                extract_slot_config: Some(slot_config_extractor(BiRefNetConfig::from_config)),
+            },
+        }],
+        declared_roles: vec![MODEL_SLOT.into()],
+        ..EntrypointMountPlan::default()
+    }
+    .with_warm_key_from_slots(weights)
 }
 
 /// Declarative typed [`TypedEntrypointPackage`] registering BiRefNet's `#[entrypoint]`

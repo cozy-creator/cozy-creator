@@ -11,24 +11,28 @@
 //!   compatible third-party `.wasm` package).
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     future::Future,
     sync::{Arc, Mutex},
 };
 
 use ::api::{
-    calcifer::{Agreed, On},
+    calcifer::On,
     canonical_prompt::{
         CanonicalMedia, CanonicalPrompt, EnhancerMode, guide_sha256, resolve_prompt_guide,
     },
     error::{Error, Kind},
     interface::{Callable, Interface, Type},
-    machine::RequestPriority,
+    param_inference::{
+        InferableParamSpec, collect_explicit_fields, collect_inferable_params,
+        sanitize_param_value,
+    },
 };
 use futures_util::{
     FutureExt as _,
     future::{BoxFuture, Shared, WeakShared},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
@@ -50,10 +54,8 @@ pub(crate) struct EnhancedResult {
     pub checkpoint: String,
     pub reused: bool,
     pub timing_ms: u64,
-    /// Machine that executed this enhancement run (`None` on cache hits or unknown).
-    pub executed_machine: Option<String>,
-    /// Whether this enhancement call itself provisioned a new rental (`wants == "new..."`).
-    pub rented_new: bool,
+    /// Sanitized invocation parameters inferred for user-unset inferable fields (`xs-291`).
+    pub params: BTreeMap<String, Value>,
 }
 
 impl EnhancedResult {
@@ -69,46 +71,24 @@ impl EnhancedResult {
             checkpoint: (!self.checkpoint.is_empty()).then(|| self.checkpoint.clone()),
             reused: Some(self.reused),
             timing_ms: Some(self.timing_ms),
+            inferred_params: self.params.clone(),
         }
     }
 }
 
 /// Decoded payload returned by `_/prompt-enhancer/enhance` or any compatible drop-in `.wasm`
-/// prompt-enhancer package (`{ prompt, rewriter?, checkpoint?, rewriter_label? }`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// prompt-enhancer package (`{ prompt, rewriter?, checkpoint?, rewriter_label?, params? }`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EnhancerPackageReply {
     pub prompt: String,
     pub rewriter: Option<String>,
     pub rewriter_label: Option<String>,
     pub checkpoint: String,
-    pub executed_machine: Option<String>,
-    pub rented_new: bool,
-}
-
-/// Failure from invoking the enhancer package, preserving any newly rented machine so
-/// callers that rent still reuse that pod instead of double-renting (`cl-1496`).
-pub(crate) struct EnhanceCallFailure {
-    pub error: Error,
-    pub executed_machine: Option<String>,
-    pub rented_new: bool,
-}
-
-impl From<Error> for EnhanceCallFailure {
-    fn from(error: Error) -> Self {
-        Self {
-            error,
-            executed_machine: None,
-            rented_new: false,
-        }
-    }
+    pub params: BTreeMap<String, Value>,
 }
 
 impl EnhancerPackageReply {
-    pub(crate) fn from_result_value(
-        val: &Value,
-        executed_machine: Option<String>,
-        rented_new: bool,
-    ) -> Result<Self, Error> {
+    pub(crate) fn from_result_value(val: &Value) -> Result<Self, Error> {
         let Some(obj) = val.as_object() else {
             return Err(Error::new(
                 Kind::Unavailable,
@@ -147,13 +127,20 @@ impl EnhancerPackageReply {
             .map(str::trim)
             .unwrap_or_default()
             .to_owned();
+        let mut params = BTreeMap::new();
+        if let Some(Value::Object(raw_params)) = obj.get("params") {
+            for (k, v) in raw_params {
+                if !k.trim().is_empty() && !v.is_null() {
+                    params.insert(k.clone(), v.clone());
+                }
+            }
+        }
         Ok(Self {
             prompt,
             rewriter,
             rewriter_label,
             checkpoint,
-            executed_machine,
-            rented_new,
+            params,
         })
     }
 }
@@ -162,18 +149,12 @@ impl EnhancerPackageReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EnhanceOutcome {
     Enhanced(EnhancedResult),
-    Skipped {
-        note: String,
-        /// Machine that ran a failed/empty enhancement attempt, when executed live.
-        executed_machine: Option<String>,
-        /// Whether that machine was newly rented for this call (`wants == "new..."`).
-        rented_new: bool,
-    },
+    Skipped { note: String },
     Off,
 }
 
-/// Parameters for one Layer 2 enhancement call.
-pub(crate) struct EnhanceRequest<'a> {
+/// A prompt to rewrite, for the function it goes to.
+pub(crate) struct PromptFor<'a> {
     pub package: &'a str,
     pub entrypoint: &'a str,
     pub model_target: &'a str,
@@ -181,16 +162,38 @@ pub(crate) struct EnhanceRequest<'a> {
     pub interface: Option<&'a Interface>,
     pub made: &'a Map<String, Value>,
     pub canonical: &'a CanonicalPrompt,
+    /// Raw inputs for this call (used to detect active nested containers like `edit_frame` and
+    /// derive explicit user-locked keys when `explicit_fields` is `None`).
+    pub explicit_inputs: &'a Map<String, Value>,
+    /// Optional pre-captured set of user-explicit fields (taken before schema defaults or
+    /// normalization, e.g. on direct `cozy run`). When `None`, derived from `explicit_inputs`.
+    pub explicit_fields: Option<&'a BTreeSet<String>>,
     pub mode: EnhancerMode,
-    pub project_id: Option<&'a str>,
+}
+
+/// A rewrite as its package is asked for it: all it takes, so a run that waits for its own keeps it (cl-1578).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Rewriting {
+    target: String,
+    pub(crate) input: Map<String, Value>,
+    cache_key: String,
+    pub(crate) mode: EnhancerMode,
+    pub(crate) label: String,
+    /// Exact user-unset inferable parameter specs sent to the enhancer (strict allowlist for
+    /// validating returned `reply.params`, `xs-291`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) inferable_params: Vec<InferableParamSpec>,
+}
+
+/// Where a rewrite's run goes, and who waits for it.
+#[derive(Default)]
+pub(crate) struct Place {
+    pub project: Option<String>,
     pub on: Vec<On>,
+    /// Nobody named the machine in `on` for it: were that one lost, the rewrite is placed again.
+    pub placed: bool,
     pub hub: String,
-    pub agreed: Option<Agreed>,
-    /// The GPU count of the one rental the enhancement and the target run share (`cl-1496`).
-    pub gpus: Option<u32>,
     pub speculative: bool,
-    pub force: bool,
-    pub hard_fail: bool,
     pub cancel: Option<watch::Receiver<bool>>,
 }
 
@@ -220,6 +223,24 @@ impl CacheState {
     }
 }
 
+/// Resolves the effective prompt enhancer mode for `(package, entrypoint)` (Owner decision
+/// 2026-12-25 / `cl-1629`): `Official` uses the pipeline's declared native rewriter when present
+/// and falls back cleanly to `Qwen4` otherwise.
+pub(crate) fn effective_enhancer_mode(
+    mode: &EnhancerMode,
+    package: &str,
+    interface: Option<&Interface>,
+    entrypoint: &str,
+) -> EnhancerMode {
+    if *mode == EnhancerMode::Official
+        && ::api::calcifer::tool::resolve_native_rewriter_config(package, interface, entrypoint)
+            .is_none()
+    {
+        return EnhancerMode::Qwen4;
+    }
+    mode.clone()
+}
+
 /// Built-in LLM and enhancer packages that must never recursively enhance their own prompts.
 pub(crate) fn is_non_enhanced_package(package: &str) -> bool {
     let short = package.trim().strip_prefix("_/").unwrap_or(package.trim());
@@ -229,16 +250,22 @@ pub(crate) fn is_non_enhanced_package(package: &str) -> bool {
     )
 }
 
+/// Whether a run of `callable` has its prompt rewritten first, where neither Settings nor the run turn that off. A package Cozy has no
+/// prompt guide for is only rewritten by a rewriter the run names.
+pub(crate) fn rewrites(package: &str, interface: &Interface, callable: &Callable) -> bool {
+    callable.allows_prompt_enhancement()
+        && !is_non_enhanced_package(package)
+        && (::api::builtins::find(package).is_some() || interface.prompt_guide.is_some())
+}
+
 #[derive(Clone)]
 struct RewriteError {
     error: Error,
     note: String,
-    executed_machine: Option<String>,
-    rented_new: bool,
 }
 
 /// A rewrite under way, `Shared` by all who wait for it: it goes on while one of them does, and is dropped, its run canceled, with the
-/// last. Failed, it says why, what a render that goes on without it says, and any rented pod for the initiator.
+/// last. Failed, it says why, and what a render that goes on without it says.
 type Rewrite = BoxFuture<'static, Result<EnhancedResult, RewriteError>>;
 /// Memoized, in-flight coalesced prompt enhancement service owned by [`Api`].
 #[derive(Clone, Default)]
@@ -270,7 +297,36 @@ impl EnhancerService {
     ) -> Result<EnhanceOutcome, Error>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<EnhancerPackageReply, EnhanceCallFailure>> + Send + 'static,
+        Fut: Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
+    {
+        self.enhance_with_params(
+            cache_key,
+            mode,
+            fallback_label,
+            Vec::new(),
+            force,
+            hard_fail,
+            run_enhancer,
+        )
+        .await
+    }
+
+    /// Memoized + in-flight coalesced execution core with strict validation of returned `params`
+    /// against `allowed_params` (`xs-291`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn enhance_with_params<F, Fut>(
+        &self,
+        cache_key: String,
+        mode: &EnhancerMode,
+        fallback_label: String,
+        allowed_params: Vec<InferableParamSpec>,
+        force: bool,
+        hard_fail: bool,
+        run_enhancer: F,
+    ) -> Result<EnhanceOutcome, Error>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     {
         if *mode == EnhancerMode::Off {
             return Ok(EnhanceOutcome::Off);
@@ -280,8 +336,6 @@ impl EnhancerService {
             EnhanceOutcome::Enhanced(EnhancedResult {
                 reused: true,
                 timing_ms: 0,
-                executed_machine: None,
-                rented_new: false,
                 ..hit
             })
         };
@@ -302,6 +356,7 @@ impl EnhancerService {
                         cache_key.clone(),
                         mode.clone(),
                         fallback_label,
+                        allowed_params,
                         run_enhancer(),
                     );
                     in_flight.insert(cache_key, rewrite.downgrade().expect("not polled yet"));
@@ -312,12 +367,9 @@ impl EnhancerService {
         match rewrite.await {
             Ok(done) if joined => Ok(reused(done)),
             Ok(done) => Ok(EnhanceOutcome::Enhanced(done)),
-            Err(fail) if hard_fail => Err(fail.error),
-            Err(fail) => Ok(EnhanceOutcome::Skipped {
-                note: fail.note,
-                executed_machine: if joined { None } else { fail.executed_machine },
-                rented_new: if joined { false } else { fail.rented_new },
-            }),
+            // Cut off by Calcifer's stop, it's no failed rewrite: what waits for it asks again after the start (cl-1628).
+            Err(fail) if hard_fail || fail.error.code == vlm::STOPPING => Err(fail.error),
+            Err(fail) => Ok(EnhanceOutcome::Skipped { note: fail.note }),
         }
     }
 
@@ -327,24 +379,20 @@ impl EnhancerService {
         key: String,
         mode: EnhancerMode,
         fallback_label: String,
-        run_enhancer: impl Future<Output = Result<EnhancerPackageReply, EnhanceCallFailure>> + Send + 'static,
+        allowed_params: Vec<InferableParamSpec>,
+        run_enhancer: impl Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     ) -> Shared<Rewrite> {
         let place = InFlight(self.clone(), key);
         let scope = crate::private_io::current();
         crate::private_io::context(scope, async move {
             let InFlight(service, key) = &place;
             let started_ms = crate::store::now_ms();
-            let reply = run_enhancer.await.map_err(|fail| {
+            let reply = run_enhancer.await.map_err(|error| {
                 let note = format!(
                     "Prompt enhancement ({fallback_label}) skipped ({}); using raw prompt.",
-                    fail.error.message
+                    error.message
                 );
-                RewriteError {
-                    error: fail.error,
-                    note,
-                    executed_machine: fail.executed_machine,
-                    rented_new: fail.rented_new,
-                }
+                RewriteError { error, note }
             })?;
             let timing_ms = crate::store::now_ms().saturating_sub(started_ms).max(0) as u64;
             let prompt = reply.prompt.trim().to_owned();
@@ -358,8 +406,6 @@ impl EnhancerService {
                     note: format!(
                         "Prompt enhancement ({fallback_label}) returned empty output; using raw prompt."
                     ),
-                    executed_machine: reply.executed_machine,
-                    rented_new: reply.rented_new,
                 });
             }
             let rewriter = match &mode {
@@ -373,6 +419,14 @@ impl EnhancerService {
                     .unwrap_or(fallback_label),
                 _ => reply.rewriter_label.unwrap_or(fallback_label),
             };
+            let mut validated_params = BTreeMap::new();
+            for (k, v) in reply.params {
+                if let Some(spec) = allowed_params.iter().find(|s| s.name == k)
+                    && let Some(clean) = sanitize_param_value(&v, spec)
+                {
+                    validated_params.insert(k, clean);
+                }
+            }
             let done = EnhancedResult {
                 prompt,
                 rewriter,
@@ -380,92 +434,91 @@ impl EnhancerService {
                 checkpoint: reply.checkpoint,
                 reused: false,
                 timing_ms,
-                executed_machine: reply.executed_machine,
-                rented_new: reply.rented_new,
+                params: validated_params,
             };
-            service.cache.lock().expect("enhancer cache lock").insert(
-                key.clone(),
-                EnhancedResult {
-                    executed_machine: None,
-                    rented_new: false,
-                    ..done.clone()
-                },
-            );
+            service.cache.lock().expect("enhancer cache lock").insert(key.clone(), done.clone());
             Ok(done)
         })
         .boxed()
         .shared()
     }
 
-    /// Invokes the configured composable enhancer package (default `_/prompt-enhancer/enhance`,
-    /// or any custom `<org>/<pkg>/<fn>` `.wasm` package) with memoization and in-flight coalescing.
-    pub(crate) fn enhance_canonical(
+    /// Has `prompt` rewritten in a run at `place`, or by one that's under way for the same words, or as it was rewritten before.
+    pub(crate) async fn enhance(
         &self,
         api: &Arc<Api>,
-        req: EnhanceRequest<'_>,
-    ) -> BoxFuture<'static, Result<EnhanceOutcome, Error>> {
-        if req.mode == EnhancerMode::Off
-            || req.canonical.prompt.trim().is_empty()
-            || !req.callable.allows_prompt_enhancement()
-            || req.callable.no_enhance
-            || is_non_enhanced_package(req.package)
-        {
-            return std::future::ready(Ok(EnhanceOutcome::Off)).boxed();
+        prompt: PromptFor<'_>,
+        place: Place,
+        force: bool,
+        hard_fail: bool,
+    ) -> Result<EnhanceOutcome, Error> {
+        match prompt.rewriting() {
+            None => Ok(EnhanceOutcome::Off),
+            Some(rewriting) => self.rewritten(api, rewriting, place, force, hard_fail).await,
         }
-        let Some(enhancer_target) = req.mode.target().map(str::to_owned) else {
-            return std::future::ready(Ok(EnhanceOutcome::Off)).boxed();
-        };
-        let pkg_mode = req.mode.package_mode().unwrap_or("qwen4");
+    }
+
+    /// What `rewriting` comes to ([`Self::enhance`]).
+    pub(crate) async fn rewritten(
+        &self,
+        api: &Arc<Api>,
+        rewriting: Rewriting,
+        place: Place,
+        force: bool,
+        hard_fail: bool,
+    ) -> Result<EnhanceOutcome, Error> {
+        let Rewriting { target, input, cache_key, mode, label, inferable_params } = rewriting;
+        let api = api.clone();
+        self.enhance_with_params(cache_key, &mode, label, inferable_params, force, hard_fail, || async move {
+            EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, place, &target, input).await?)
+        })
+        .await
+    }
+}
+
+impl PromptFor<'_> {
+    /// The configured composable enhancer package's call for this prompt (default `_/prompt-enhancer/enhance`, or any custom
+    /// `<org>/<pkg>/<fn>` `.wasm` package). None: it isn't rewritten.
+    pub(crate) fn rewriting(&self) -> Option<Rewriting> {
+        if self.mode == EnhancerMode::Off
+            || self.canonical.prompt.trim().is_empty()
+            || !self.callable.allows_prompt_enhancement()
+            || self.callable.no_enhance
+            || is_non_enhanced_package(self.package)
+        {
+            return None;
+        }
+        let mode = effective_enhancer_mode(&self.mode, self.package, self.interface, self.entrypoint);
+        let enhancer_target = mode.target()?.to_owned();
+        let pkg_mode = mode.package_mode().unwrap_or("qwen4");
 
         // Resolve guide for the target model:
         // - Third-party `.wasm` enhancers (`EnhancerMode::Custom`) do not embed `cozy-model-catalog`,
         //   so always forward the full resolved `PROMPT_GUIDE.md` (TensorHub override or built-in).
         // - Built-in `_/prompt-enhancer/enhance` embeds the catalog, so only forward an override
         //   when TensorHub overrides the built-in guide or the target is a non-built-in model.
-        let guide_override = resolve_guide_for_mode(&req.mode, req.package, req.interface);
+        let guide_override = resolve_guide_for_mode(&mode, self.package, self.interface);
         let guide_sig = guide_override
             .as_deref()
             .map(guide_sha256)
-            .or_else(|| resolve_prompt_guide(req.package, req.interface).map(|g| guide_sha256(&g)))
+            .or_else(|| resolve_prompt_guide(self.package, self.interface).map(|g| guide_sha256(&g)))
             .unwrap_or_default();
 
-        // Forward any user-overridden official upsampler slot ref / LoRA from `req.made` when in
+        // Forward any user-overridden official upsampler slot ref / LoRA from `self.made` when in
         // `Official` mode; defaults are resolved declaratively inside `_/prompt-enhancer/enhance`.
-        let has_images = req
+        let has_images = self
             .canonical
             .media
             .iter()
             .any(|m| m.kind.eq_ignore_ascii_case("image") && m.asset.starts_with("sha256:"));
         let (checkpoint_override, loras_override, official_label) =
-            if req.mode == EnhancerMode::Official {
-                let Some(cfg) = ::api::calcifer::tool::resolve_native_rewriter_config(
-                    req.package,
-                    req.interface,
-                    req.entrypoint,
-                ) else {
-                    let msg = format!(
-                        "No official prompt enhancer is declared for {}/{}; using raw prompt.",
-                        req.package, req.entrypoint
-                    );
-                    if req.hard_fail {
-                        return std::future::ready(Err(Error::new(
-                            Kind::Unavailable,
-                            "official_enhancer_missing",
-                            msg,
-                        )))
-                        .boxed();
-                    }
-                    return std::future::ready(Ok(EnhanceOutcome::Skipped {
-                        note: msg,
-                        executed_machine: None,
-                        rented_new: false,
-                    }))
-                    .boxed();
-                };
+            if mode == EnhancerMode::Official
+                && let Some(cfg) = ::api::calcifer::tool::resolve_native_rewriter_config(self.package, self.interface, self.entrypoint)
+            {
                 let ckpt_ov = cfg
                     .slots_for(has_images)
                     .iter()
-                    .find_map(|leaf| slot_override_ref(req.made, leaf));
+                    .find_map(|leaf| slot_override_ref(self.made, leaf));
                 let label = if cfg.label.trim().is_empty() {
                     "Official".to_owned()
                 } else {
@@ -476,97 +529,50 @@ impl EnhancerService {
                 (None, Vec::new(), None)
             };
 
+        let explicit_owned;
+        let explicit_fields = match self.explicit_fields {
+            Some(set) => set,
+            None => {
+                explicit_owned = collect_explicit_fields(self.explicit_inputs);
+                &explicit_owned
+            }
+        };
+        let inferable_params =
+            collect_inferable_params(self.callable, self.explicit_inputs, explicit_fields);
+        let inferable_sig = serde_json::to_string(&inferable_params).unwrap_or_default();
+
         let cache_sig = guide_sha256(&format!(
-            "{enhancer_target}|{guide_sig}|{}|{}",
+            "{enhancer_target}|{guide_sig}|{}|{}|{inferable_sig}",
             checkpoint_override.as_deref().unwrap_or(""),
             loras_override.join(",")
         ));
-        let cache_key = req
+        let cache_key = self
             .canonical
-            .cache_key(req.model_target, &req.mode, &cache_sig);
+            .cache_key(self.model_target, &mode, &cache_sig);
 
-        let fallback_label = official_label.unwrap_or_else(|| req.mode.label().to_owned());
-        let priority = if req.speculative {
-            RequestPriority::Speculative
-        } else {
-            RequestPriority::Interactive
-        };
-        let allow_rent = !req.speculative;
-
+        let label = official_label.unwrap_or_else(|| mode.label().to_owned());
         let target_model = format!(
             "{}/{}",
-            req.package.trim().strip_prefix("_/").unwrap_or(req.package.trim()),
-            req.entrypoint
+            self.package.trim().strip_prefix("_/").unwrap_or(self.package.trim()),
+            self.entrypoint
         );
         let input = build_enhancer_input(
-            req.canonical,
+            self.canonical,
             pkg_mode,
             &target_model,
             guide_override,
             checkpoint_override,
             loras_override,
+            &inferable_params,
         );
-
-        let this = self.clone();
-        let mode = req.mode;
-        let force = req.force;
-        let hard_fail = req.hard_fail;
-        let api_call = api.clone();
-        let project_id = req.project_id.map(str::to_owned);
-        let on = req.on;
-        let hub = req.hub;
-        let agreed = req.agreed;
-        let gpus = req.gpus;
-        let cancel = req.cancel;
-
-        async move {
-            this.enhance_with(
-                cache_key,
-                &mode,
-                fallback_label,
-                force,
-                hard_fail,
-                || async move {
-                    let call = vlm::run_json_call(
-                        &api_call,
-                        project_id.as_deref(),
-                        &on,
-                        &hub,
-                        agreed.as_ref(),
-                        gpus,
-                        &enhancer_target,
-                        input,
-                        priority,
-                        allow_rent,
-                        cancel,
-                    )
-                    .await
-                    .map_err(EnhanceCallFailure::from)?;
-                    let raw = match call.result {
-                        Ok(raw) => raw,
-                        Err(error) => {
-                            return Err(EnhanceCallFailure {
-                                error,
-                                executed_machine: call.executed_machine,
-                                rented_new: call.rented_new,
-                            });
-                        }
-                    };
-                    EnhancerPackageReply::from_result_value(
-                        &raw,
-                        call.executed_machine.clone(),
-                        call.rented_new,
-                    )
-                    .map_err(|error| EnhanceCallFailure {
-                        error,
-                        executed_machine: call.executed_machine,
-                        rented_new: call.rented_new,
-                    })
-                },
-            )
-            .await
-        }
-        .boxed()
+        Some(Rewriting {
+            target: enhancer_target,
+            input,
+            cache_key,
+            mode,
+            label,
+            inferable_params,
+        })
     }
 }
 
@@ -579,6 +585,7 @@ pub(crate) fn build_enhancer_input(
     guide_override: Option<String>,
     checkpoint_override: Option<String>,
     loras_override: Vec<String>,
+    inferable_params: &[InferableParamSpec],
 ) -> Map<String, Value> {
     let mut input = Map::new();
     input.insert("prompt".into(), Value::String(canonical.prompt.clone()));
@@ -637,6 +644,15 @@ pub(crate) fn build_enhancer_input(
             Value::Array(loras_override.into_iter().map(Value::String).collect()),
         );
     }
+    if !inferable_params.is_empty() {
+        let items: Vec<Value> = inferable_params
+            .iter()
+            .filter_map(|p| serde_json::to_value(p).ok())
+            .collect();
+        if !items.is_empty() {
+            input.insert("inferable_params".into(), Value::Array(items));
+        }
+    }
     input
 }
 
@@ -680,6 +696,28 @@ fn resolve_guide_override(package: &str, interface: Option<&Interface>) -> Optio
         return resolve_prompt_guide(package, Some(iface));
     }
     None
+}
+
+/// Returns `true` for Workflow (1) blank-prompt single-image outpaints (`cr-584`): e.g. a box
+/// whose prompt is only `<edit:hold>` / `<image1>` / `<Picture 1>` with an outpainting
+/// `edit_frame`. Skipping prompt enhancement prevents the default rewriter from expanding a
+/// blank pure-outpaint request into prose that would flip runtime `is_blank_edit_prompt` to
+/// `false`.
+fn is_blank_single_image_outpaint(
+    edit_frame_val: Option<&Value>,
+    prompt_text: &str,
+    media: &[CanonicalMedia],
+) -> bool {
+    let Some(ef_val) = edit_frame_val else {
+        return false;
+    };
+    let Ok(Some(ef)) = strassen_media::edit_frame::EditFrame::from_value(ef_val) else {
+        return false;
+    };
+    ef.has_outpaint()
+        && media.len() == 1
+        && media[0].kind.eq_ignore_ascii_case("image")
+        && strassen_media::edit_frame::is_blank_edit_prompt(prompt_text)
 }
 
 /// Layer 1: Deterministically compiles a project box's Cozy canvas prompt (`<Edit:Photo>`,
@@ -844,6 +882,17 @@ pub(crate) fn compile_project_prompt(
                 });
             }
         }
+    }
+
+    if is_blank_single_image_outpaint(
+        bound
+            .payload
+            .get("edit_frame")
+            .or_else(|| call.fields.get("edit_frame")),
+        &prompt_text,
+        &media,
+    ) {
+        return Ok(None);
     }
 
     let negative_prompt = bound
@@ -1056,6 +1105,10 @@ pub(crate) fn compile_bound_prompt(
         }
     }
 
+    if is_blank_single_image_outpaint(payload.get("edit_frame"), &prompt_text, &media) {
+        return None;
+    }
+
     let negative_prompt = payload
         .get("negative_prompt")
         .and_then(Value::as_str)
@@ -1084,16 +1137,13 @@ pub(crate) fn compile_bound_prompt(
     })
 }
 
-/// Writes an enhanced prompt back into an already-bound `cozy run` payload map, preserving any
+/// Writes an enhanced prompt back into the bound payload of a `cozy run`, whose prompt is `primary_field`, preserving any
 /// structured `Prompt` object's `references` array cleanly.
 pub(crate) fn apply_enhanced_prompt_to_payload(
-    callable: &Callable,
+    primary_field: &str,
     payload: &mut Map<String, Value>,
     enhanced_prompt: &str,
 ) -> bool {
-    let Some(primary_field) = binder::primary_prompt_field(callable) else {
-        return false;
-    };
     match payload.get_mut(primary_field) {
         Some(Value::Object(obj)) => {
             obj.insert("text".into(), Value::String(enhanced_prompt.to_owned()));
@@ -1105,6 +1155,57 @@ pub(crate) fn apply_enhanced_prompt_to_payload(
         }
         _ => false,
     }
+}
+
+/// Applies validated inferred parameters returned by `_/prompt-enhancer/enhance` onto a direct
+/// `cozy run` payload, strictly honoring `explicit_fields` precedence and `allowed_specs`
+/// allowlisting (`xs-291`). Returns the exact map of applied parameters for provenance recording.
+pub(crate) fn apply_inferred_params_to_payload(
+    payload: &mut Map<String, Value>,
+    inferred: &BTreeMap<String, Value>,
+    allowed_specs: &[InferableParamSpec],
+    explicit_fields: &BTreeSet<String>,
+) -> BTreeMap<String, Value> {
+    let has_edit_frame = explicit_fields.contains("edit_frame")
+        || payload.get("edit_frame").is_some_and(|v| !v.is_null());
+    let mut applied = BTreeMap::new();
+    for (key, raw_val) in inferred {
+        if explicit_fields.contains(key) || (key == "aspect_ratio" && has_edit_frame) {
+            continue;
+        }
+        let Some(spec) = allowed_specs.iter().find(|s| s.name == *key) else {
+            continue;
+        };
+        let Some(clean) = sanitize_param_value(raw_val, spec) else {
+            continue;
+        };
+        if let Some((parent, child)) = key.split_once('.') {
+            if let Some(Value::Object(obj)) = payload.get_mut(parent)
+                && !obj.get(child).is_some_and(|v| !v.is_null())
+            {
+                obj.insert(child.to_owned(), clean.clone());
+                applied.insert(key.clone(), clean);
+            }
+        } else if !payload.get(key).is_some_and(|v| !v.is_null()) {
+            payload.insert(key.clone(), clean.clone());
+            applied.insert(key.clone(), clean);
+        }
+    }
+    applied
+}
+
+/// The words `payload` holds in `field`, whether that's plain text or a prompt.
+fn words_in<'a>(payload: &'a Map<String, Value>, field: &str) -> &'a str {
+    let held = payload.get(field);
+    held.and_then(Value::as_str).or_else(|| held?.get("text")?.as_str()).unwrap_or_default()
+}
+
+/// The words of `typed` that `sent` holds others for, by field: what a run asked again starts from (cl-1648).
+pub(crate) fn typed_words(typed: &Map<String, Value>, sent: &Map<String, Value>) -> std::collections::BTreeMap<String, String> {
+    (sent.keys().map(|field| (field, words_in(typed, field))))
+        .filter(|&(field, words)| words != words_in(sent, field))
+        .map(|(field, words)| (field.clone(), words.to_owned()))
+        .collect()
 }
 
 fn slot_override_ref(made: &Map<String, Value>, slot_leaf: &str) -> Option<String> {
@@ -1193,8 +1294,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into(),
-                        executed_machine: None,
-                        rented_new: false,
+                        params: BTreeMap::new(),
                     })
                 },
             )
@@ -1327,34 +1427,32 @@ mod tests {
                 false,
                 false,
                 || async {
-                    Err(EnhanceCallFailure {
-                        error: Error::new(
-                            Kind::Unavailable,
-                            "no_machine",
-                            "no GPU machine available for prompt-enhancer/enhance",
-                        ),
-                        executed_machine: Some("pod-a".into()),
-                        rented_new: true,
-                    })
+                    Err(Error::new(
+                        Kind::Unavailable,
+                        "no_machine",
+                        "no GPU machine available for prompt-enhancer/enhance",
+                    ))
                 },
             )
             .await
             .expect("soft fallback must not error");
         match skipped {
-            EnhanceOutcome::Skipped {
-                note,
-                executed_machine,
-                rented_new,
-            } => {
+            EnhanceOutcome::Skipped { note } => {
                 assert!(note.contains("skipped"));
                 assert!(note.contains("using raw prompt"));
-                assert_eq!(executed_machine.as_deref(), Some("pod-a"));
-                assert!(rented_new);
             }
             other => panic!("expected Skipped, got {other:?}"),
         }
 
-        // Empty output from a custom package also falls back softly and preserves rented pod info.
+        // Cut off by Calcifer's stop, it isn't skipped (cl-1628).
+        let stopped = svc
+            .enhance_with(key.clone(), &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, || async {
+                Err(Error::new(Kind::Unavailable, vlm::STOPPING, "Calcifer is stopping."))
+            })
+            .await;
+        assert_eq!(stopped.unwrap_err().code, vlm::STOPPING);
+
+        // Empty output from a custom package also falls back softly.
         let empty = svc
             .enhance_with(
                 key.clone(),
@@ -1368,21 +1466,13 @@ mod tests {
                         rewriter: None,
                         rewriter_label: None,
                         checkpoint: String::new(),
-                        executed_machine: Some("pod-b".into()),
-                        rented_new: true,
+                        params: BTreeMap::new(),
                     })
                 },
             )
             .await
             .expect("empty output must fall back softly");
-        assert!(matches!(
-            empty,
-            EnhanceOutcome::Skipped {
-                executed_machine: Some(ref m),
-                rented_new: true,
-                ..
-            } if m == "pod-b"
-        ));
+        assert!(matches!(empty, EnhanceOutcome::Skipped { .. }));
 
         // Subsequent healthy call succeeds cleanly because failed attempts were not cached.
         let ok = svc
@@ -1398,8 +1488,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "ckpt".into(),
-                        executed_machine: None,
-                        rented_new: false,
+                        params: BTreeMap::new(),
                     })
                 },
             )
@@ -1438,8 +1527,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "ckpt".into(),
-                        executed_machine: Some("pod-a".into()),
-                        rented_new: true,
+                        params: BTreeMap::new(),
                     })
                 },
             )
@@ -1465,8 +1553,7 @@ mod tests {
                         rewriter: None,
                         rewriter_label: None,
                         checkpoint: String::new(),
-                        executed_machine: None,
-                        rented_new: false,
+                        params: BTreeMap::new(),
                     })
                 },
             )
@@ -1482,11 +1569,7 @@ mod tests {
         match (r1.unwrap(), r2.unwrap()) {
             (EnhanceOutcome::Enhanced(a), EnhanceOutcome::Enhanced(b)) => {
                 assert_eq!(a.prompt, b.prompt);
-                assert_eq!(a.executed_machine.as_deref(), Some("pod-a"));
-                assert!(a.rented_new);
-                assert!(b.reused);
-                assert_eq!(b.executed_machine, None);
-                assert!(!b.rented_new);
+                assert!(!a.reused && b.reused);
             }
             other => panic!("expected both callers to receive Enhanced, got {other:?}"),
         }
@@ -1507,8 +1590,7 @@ mod tests {
                     rewriter: Some("qwen4".into()),
                     rewriter_label: Some("Qwen-4".into()),
                     checkpoint: "ckpt".into(),
-                    executed_machine: None,
-                    rented_new: false,
+                    params: BTreeMap::new(),
                 })
             })
         };
@@ -1525,6 +1607,71 @@ mod tests {
             }
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2, "one for each two");
+    }
+
+    #[test]
+    fn official_mode_keeps_declared_native_rewriter_and_falls_back_to_qwen4_otherwise() {
+        let qwen2 = ::api::builtins::find("qwen-image-2").expect("qwen-image-2");
+        let qwen2_iface = qwen2.interface();
+        assert_eq!(
+            effective_enhancer_mode(
+                &EnhancerMode::Official,
+                qwen2.package,
+                Some(&qwen2_iface),
+                "image",
+            ),
+            EnhancerMode::Official
+        );
+
+        let h3_image = ::api::builtins::find("minimax-h3-image").expect("minimax-h3-image");
+        let h3_image_iface = h3_image.interface();
+        assert_eq!(
+            effective_enhancer_mode(
+                &EnhancerMode::Official,
+                h3_image.package,
+                Some(&h3_image_iface),
+                "generate",
+            ),
+            EnhancerMode::Official
+        );
+
+        let klein = ::api::builtins::find("flux.3-klein").expect("flux.3-klein");
+        let klein_iface = klein.interface();
+        assert_eq!(
+            effective_enhancer_mode(
+                &EnhancerMode::Official,
+                klein.package,
+                Some(&klein_iface),
+                "image",
+            ),
+            EnhancerMode::Official
+        );
+
+        assert_eq!(
+            effective_enhancer_mode(&EnhancerMode::Official, "sdxl", None, "generate"),
+            EnhancerMode::Qwen4
+        );
+
+        let h3_video = ::api::builtins::find("minimax-h3").expect("minimax-h3");
+        let h3_video_iface = h3_video.interface();
+        assert_eq!(
+            effective_enhancer_mode(
+                &EnhancerMode::Official,
+                h3_video.package,
+                Some(&h3_video_iface),
+                "generate",
+            ),
+            EnhancerMode::Qwen4
+        );
+        assert_eq!(
+            effective_enhancer_mode(
+                &EnhancerMode::Off,
+                h3_video.package,
+                Some(&h3_video_iface),
+                "generate",
+            ),
+            EnhancerMode::Off
+        );
     }
 
     #[test]
@@ -1639,5 +1786,209 @@ mod tests {
         assert_eq!(plate_canonical.media[0].asset, "sha256:cccc");
         assert_eq!(plate_canonical.media[1].slot, 2);
         assert_eq!(plate_canonical.media[1].asset, "sha256:dddd");
+    }
+
+    #[test]
+    fn blank_single_image_outpaint_skips_enhancement_while_prompted_and_cjk_edits_enhance() {
+        let qwen2 = ::api::builtins::find("qwen-image-2").expect("qwen-image-2");
+        let qwen2_iface = qwen2.interface();
+        let qwen2_call = qwen2_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "image")
+            .expect("qwen-image-2/image");
+        let outpaint = json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0});
+
+        // 1. Bare `<image1>` + single image + outpaint `edit_frame` -> skip enhancement (`None`)
+        //    so default Qwen-4 does not expand a blank pure outpaint into an edit paragraph.
+        let blank_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": {
+                "text": "<image1>",
+                "references": [
+                    {"key": "hold", "type": "image", "role": "edit", "file": "sha256:1111"}
+                ]
+            },
+            "edit_frame": outpaint,
+        }))
+        .unwrap();
+        assert!(compile_bound_prompt(qwen2_call, &blank_payload).is_none());
+
+        // 2. CJK edit prompt + outpaint `edit_frame` -> NOT blank, still enhances.
+        let cjk_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": {
+                "text": "<image1> 把背景换成暗黑地牢",
+                "references": [
+                    {"key": "hold", "type": "image", "role": "edit", "file": "sha256:1111"}
+                ]
+            },
+            "edit_frame": outpaint,
+        }))
+        .unwrap();
+        assert!(compile_bound_prompt(qwen2_call, &cjk_payload).is_some());
+
+        // 3. Prompted pure outpaint (`preserve_interior: true` + extension guidance) -> enhances.
+        let guided_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": {
+                "text": "Extend <image1> into a sunlit courtyard",
+                "references": [
+                    {"key": "hold", "type": "image", "role": "edit", "file": "sha256:1111"}
+                ]
+            },
+            "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0, "preserve_interior": true},
+        }))
+        .unwrap();
+        assert!(compile_bound_prompt(qwen2_call, &guided_payload).is_some());
+
+        // 4. Multi-ref outpaint -> always enhances (Workflow 2).
+        let multi_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": {
+                "text": "<image1> <image2>",
+                "references": [
+                    {"key": "hold", "type": "image", "role": "edit", "file": "sha256:1111"},
+                    {"key": "sophia", "type": "image", "role": "reference", "file": "sha256:2222"}
+                ]
+            },
+            "edit_frame": outpaint,
+        }))
+        .unwrap();
+        assert!(compile_bound_prompt(qwen2_call, &multi_payload).is_some());
+    }
+
+    #[tokio::test]
+    async fn inferable_params_cache_key_validation_and_user_locked_precedence() {
+        let qwen2 = ::api::builtins::find("qwen-image-2").expect("qwen-image-2");
+        let qwen2_iface = qwen2.interface();
+        let qwen2_call = qwen2_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "image")
+            .unwrap();
+        let canonical = CanonicalPrompt {
+            prompt: "a wide panoramic sunset".into(),
+            media: Vec::new(),
+            edit_mode: None,
+            negative_prompt: None,
+            aspect_ratio: None,
+        };
+
+        // 1. Unset aspect_ratio sends `inferable_params: [aspect_ratio]`; locked aspect_ratio omits it
+        //    and produces a distinct cache key.
+        let unset_inputs = Map::from_iter([("prompt".into(), json!("a wide panoramic sunset"))]);
+        let rw_unset = PromptFor {
+            package: qwen2.package,
+            entrypoint: "image",
+            model_target: "qwen-image-2/image",
+            callable: qwen2_call,
+            interface: Some(&qwen2_iface),
+            made: &Map::new(),
+            canonical: &canonical,
+            explicit_inputs: &unset_inputs,
+            explicit_fields: None,
+            mode: EnhancerMode::Qwen4,
+        }
+        .rewriting()
+        .expect("rewriting built");
+        assert_eq!(
+            rw_unset.inferable_params.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["aspect_ratio"]
+        );
+        assert!(rw_unset.input.contains_key("inferable_params"));
+
+        let locked_inputs = Map::from_iter([
+            ("prompt".into(), json!("a wide panoramic sunset")),
+            ("aspect_ratio".into(), json!("1:1")),
+        ]);
+        let rw_locked = PromptFor {
+            package: qwen2.package,
+            entrypoint: "image",
+            model_target: "qwen-image-2/image",
+            callable: qwen2_call,
+            interface: Some(&qwen2_iface),
+            made: &Map::new(),
+            canonical: &canonical,
+            explicit_inputs: &locked_inputs,
+            explicit_fields: None,
+            mode: EnhancerMode::Qwen4,
+        }
+        .rewriting()
+        .expect("rewriting built");
+        assert!(rw_locked.inferable_params.is_empty());
+        assert!(!rw_locked.input.contains_key("inferable_params"));
+        assert_ne!(rw_unset.cache_key, rw_locked.cache_key);
+
+        // 2. Host defense-in-depth drops undeclared or invalid keys from `reply.params`.
+        let svc = EnhancerService::default();
+        let outcome = svc
+            .enhance_with_params(
+                rw_unset.cache_key.clone(),
+                &EnhancerMode::Qwen4,
+                "Qwen-4".into(),
+                rw_unset.inferable_params.clone(),
+                false,
+                false,
+                || async {
+                    Ok(EnhancerPackageReply {
+                        prompt: "A sweeping wide panoramic sunset over ridges.".into(),
+                        rewriter: Some("qwen4".into()),
+                        rewriter_label: Some("Qwen-4".into()),
+                        checkpoint: "ckpt".into(),
+                        params: BTreeMap::from([
+                            ("aspect_ratio".into(), json!("16:9")),
+                            ("turbo".into(), json!(false)),
+                            ("seed".into(), json!(123)),
+                        ]),
+                    })
+                },
+            )
+            .await
+            .unwrap();
+        match outcome {
+            EnhanceOutcome::Enhanced(res) => {
+                assert_eq!(res.params, BTreeMap::from([("aspect_ratio".into(), json!("16:9"))]));
+            }
+            other => panic!("expected Enhanced, got {other:?}"),
+        }
+
+        // 3. `apply_inferred_params_to_payload` strictly respects `explicit_fields`.
+        let mut payload = Map::from_iter([
+            ("prompt".into(), json!("wide sunset")),
+            ("aspect_ratio".into(), json!("1:1")),
+            (
+                "edit_frame".into(),
+                json!({"x": -0.25, "y": 0.0, "w": 1.5, "h": 1.0}),
+            ),
+        ]);
+        let explicit = BTreeSet::from(["aspect_ratio".to_owned()]);
+        let allowed = vec![
+            rw_unset.inferable_params[0].clone(),
+            InferableParamSpec {
+                name: "edit_frame.preserve_interior".into(),
+                ty: "bool".into(),
+                choices: vec![],
+                min: None,
+                min_exclusive: false,
+                max: None,
+                max_exclusive: false,
+                min_ratio: None,
+                max_ratio: None,
+                allowed_ratios: vec![],
+                default: Some(json!(false)),
+            },
+        ];
+        let applied = apply_inferred_params_to_payload(
+            &mut payload,
+            &BTreeMap::from([
+                ("aspect_ratio".into(), json!("16:9")),
+                ("edit_frame.preserve_interior".into(), json!(true)),
+            ]),
+            &allowed,
+            &explicit,
+        );
+        assert_eq!(payload["aspect_ratio"], json!("1:1"));
+        assert_eq!(payload["edit_frame"]["preserve_interior"], json!(true));
+        assert_eq!(
+            applied,
+            BTreeMap::from([("edit_frame.preserve_interior".into(), json!(true))])
+        );
     }
 }

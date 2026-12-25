@@ -499,6 +499,14 @@ impl Calls {
             pool.wasm_packages().attach_memo_store(&runs.wasm_memo);
         }
         service.configure_calls(calls.clone());
+        service.engine.on_canceled(Box::new({
+            let service = Arc::downgrade(service);
+            move |id| {
+                if let Some(calls) = service.upgrade().and_then(|service| service.calls()) {
+                    calls.let_go(id);
+                }
+            }
+        }));
         Ok(calls)
     }
 
@@ -711,9 +719,19 @@ impl Calls {
         let Some(service) = self.service.upgrade() else {
             return;
         };
-        if service.engine.get(id).is_ok_and(|r| r.state == State::Queued) {
+        let key = service.engine.run_key(id);
+        // One that was refused has ended, though its record may not say so yet.
+        if service.engine.state_in_scope(&key).is_ok_and(|state| state == State::Queued) && !service.engine.ended_unwritten(&key) {
             return;
         }
+        self.let_go(id);
+    }
+
+    /// Run `id` computes no more: its children follow and prepare no more, and its access and the models held for it go.
+    pub(crate) fn let_go(&self, id: &str) {
+        let Some(service) = self.service.upgrade() else {
+            return;
+        };
         let key = service.engine.run_key(id);
         let is_ephemeral = service.engine.is_ephemeral_child(id);
         self.fetches.lock().unwrap().remove(&key);
@@ -751,14 +769,18 @@ impl Calls {
         if record.cancel_actor.is_none() {
             return;
         }
-        let key = self.run_key(&record.id);
-        for fetch in self.fetches.lock().unwrap().remove(&key).into_iter().flatten() {
+        self.end_fetches(&record.id);
+        if record.state.terminal() {
+            self.ended(&record.id);
+        }
+    }
+
+    /// What run `id` still fetches is stopped.
+    pub(crate) fn end_fetches(&self, id: &str) {
+        for fetch in self.fetches.lock().unwrap().remove(&self.run_key(id)).into_iter().flatten() {
             if let Some(fetch) = fetch.upgrade() {
                 fetch.end();
             }
-        }
-        if record.state.terminal() {
-            self.ended(&record.id);
         }
     }
 
@@ -1498,7 +1520,9 @@ fn cancel(engine: &Engine, child: &Execution) {
 /// that began, and the overall share shown.
 #[derive(Default)]
 pub(crate) struct Seen {
-    pub completed: u64,
+    completed: u64,
+    /// What the run had counted before this attempt.
+    before: u64,
     steps: (String, u64, Vec<f64>),
     timed: Option<Option<(u64, f64)>>,
     stage: (String, u64),
@@ -1515,6 +1539,13 @@ pub(crate) struct Seen {
 const OVERALL_UNDER: f64 = 0.99;
 
 impl Seen {
+    /// Of an attempt of run `id` that begins now. Its worker counts from 0, and the run's count never goes back: one that was paused
+    /// goes on from what it had.
+    pub(crate) fn beginning(engine: &Engine, id: &str) -> Self {
+        let before = engine.get(id).map_or(0, |record| record.completed_units);
+        Self { completed: before, before, ..Self::default() }
+    }
+
     /// Run `id`'s overall share (Paul 11-09, 2a): its time running over its whole time here
     /// (`estimate::whole_ms`, worked out once under the active VRAM limit regime), never falling
     /// while the prior holds; None without an applicable estimate. When elapsed time or live
@@ -1558,8 +1589,8 @@ impl Seen {
             self.stage = (frame.stage.clone(), now);
         }
         let elapsed = (now - started) as f64;
-        // A decode's tokens are no share of their cap; byte transfers are tracked separately.
-        let counted_units = frame.unit != api::calcifer::TOKENS && frame.unit != BYTES;
+        // Only steps time the run: a decode's tokens are no share of their cap, a load's bytes and a stage's slices only that stage's.
+        let counted_units = frame.unit.is_empty();
         let step_counts = match (frame.position, frame.total) {
             (Some(position), Some(total)) if total > 0 && counted_units => Some((position, total)),
             _ => None,
@@ -1652,7 +1683,7 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
     }
     // `advance` is the attempt's monotone position in completed units (Runtime
     // `Telemetry`); a zero one is telemetry, not work.
-    seen.completed = seen.completed.max(frame.advance);
+    seen.completed = seen.completed.max(seen.before.saturating_add(frame.advance));
     let mut payload = json!({"stage": frame.stage.chars().take(STAGE_CHARS).collect::<String>(), "step_ms": frame.step_ms.unwrap_or(0.0)});
     // A count of bytes (the Runtime's `loading <component>`) is bytes: a rate and a time left, never steps (cl-921).
     let bytes = frame.unit == BYTES;
@@ -1665,8 +1696,8 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
             payload[name] = value;
         }
     }
-    if frame.unit == api::calcifer::TOKENS {
-        payload["unit"] = api::calcifer::TOKENS.into();
+    if !frame.unit.is_empty() && !bytes {
+        payload["unit"] = frame.unit.as_str().into();
     }
     if let Some(phase) = frame.phase.filter(|p| *p != executor_api::StagePhase::Unknown) {
         if let Ok(val) = serde_json::to_value(phase) {
@@ -1690,9 +1721,9 @@ pub(crate) fn observe(engine: &Engine, pool: &crate::gpu_service::Pool, id: &str
                 .filter(|ms| ms.is_finite() && *ms > 0.0);
         }
         (None, Some(position), Some(ms)) => {
-            // A step of its loop, or a token (not a load's bytes, which come timed too): past its loads, so a stage may read beside
+            // A step of its loop, a token or a slice (not a load's bytes, which come timed too): past its loads, so a stage may read beside
             // it now (cl-1318: a load's frame let one restart during SDXL's construction, 44652269206).
-            if frame.total.is_some() && (frame.unit.is_empty() || frame.unit == api::calcifer::TOKENS) {
+            if frame.total.is_some() && !bytes {
                 pool.stepped(engine, id, frame);
             }
             if seen.steps.0 != frame.stage {
@@ -4226,7 +4257,7 @@ mod cl1495_fast_package_calls_tests {
         let scope_id = "project:cl1495-vault-lock";
         vault.unlock_scope(scope_id, [0x77u8; 32], "actor-v").unwrap();
 
-        let (vroot_id, vchild_id) = crate::sealed_vault::within_scope(scope_id.into(), || {
+        let vchild_id = crate::sealed_vault::within_scope(scope_id.into(), || {
             let vroot = vengine
                 .accept_runs(
                     "actor-v",
@@ -4286,23 +4317,18 @@ mod cl1495_fast_package_calls_tests {
                     }),
                 )
                 .unwrap();
-            (vroot.id, vchild.id)
+            vengine.end_observation(&vroot.id);
+            vchild.id
         });
-        let _ = vroot_id;
 
-        // Locking MUST refuse with `Busy` because ephemeral child in `RunTable` is still active!
-        assert!(matches!(
-            vault.lock_scope_for_actor(scope_id, "actor-v"),
-            Err(crate::sealed_vault::LockError::Busy)
-        ));
+        // Not locked while the ephemeral child in `RunTable` is still active!
+        assert!(!vault.lock_scope(scope_id).unwrap());
 
         // Cancel ephemeral child -> lock succeeds AND purges BOTH `RunTable` and `BlobStore`!
         crate::sealed_vault::within_scope(scope_id.into(), || {
             vengine.cancel(&vchild_id, "actor-v").unwrap();
         });
-        vault
-            .lock_scope_for_actor(scope_id, "actor-v")
-            .expect("lock succeeds once ephemeral child is terminal");
+        assert!(vault.lock_scope(scope_id).unwrap(), "lock succeeds once ephemeral child is terminal");
         assert_eq!(
             vengine.blobs().stats().live_blobs,
             0,

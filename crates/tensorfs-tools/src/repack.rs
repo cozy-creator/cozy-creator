@@ -1,10 +1,7 @@
-//! Pure-CPU lossless checkpoint repacking into TensorFS's block-scoped 64 MiB aligned slab layout.
+//! Lays a `cozytensors/2` checkpoint out again by its groups (`format::layout`), without decoding anything.
 //!
-//! Streams raw plain tensor bytes, encoded tensor parts (zero decoding / zero re-quantization),
-//! and companion assets directly from a source [`Checkpoint`] into fresh `<= 64 MiB` block-scoped
-//! chunks in `dst_store` with zero temporary spool file and bounded memory. Before committing the
-//! new header, independently reads back every tensor part and companion asset from the newly
-//! admitted blobs in `dst_store` and verifies 100% bit-exact SHA-256 parity against the source.
+//! Streams every stored part and asset from a source [`Checkpoint`] into fresh chunks in `dst_store`, with no temporary
+//! file, and reads each back and compares it with the source before the new header is committed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -50,9 +47,8 @@ pub struct RepackReport {
 
 struct SourcePart<'a> {
     component: &'a str,
-    key: &'a str,
     loc: Location,
-    group_id: Option<u32>,
+    group_id: u32,
     zeroed_tail_bytes: u64,
 }
 
@@ -63,11 +59,8 @@ struct DestSlice {
     length: u64,
 }
 
-/// Losslessly repack `src` into `dst_store` using TensorFS's block-scoped 64 MiB aligned
-/// chunk layout, verifying bit-exact per-tensor and per-asset SHA-256 parity before
-/// committing the new header into `dst_store`.
-///
-/// Pure CPU, zero GPU, zero decoding or re-quantization.
+/// `src` laid out again into `dst_store`, every tensor and asset compared with the source before the new header is
+/// committed.
 pub fn repack_checkpoint(dst_store: &Store, src: &Checkpoint) -> Result<RepackReport> {
     repack_checkpoint_with_progress(dst_store, src, &|_, _| {})
 }
@@ -79,6 +72,7 @@ pub fn repack_checkpoint_with_progress(
     progress: &dyn Fn(u64, u64),
 ) -> Result<RepackReport> {
     let src_header = src.header();
+    crate::format::current(src_header)?;
     // Do NOT hold a retention acquisition fence across the entire repack: `dst_store.admit(None)`
     // runs `Store::maintain(0)` to evict unheld cache entries under pressure, which would be
     // blocked by a function-wide fence. Instead, acquire the fence tightly around each
@@ -87,36 +81,24 @@ pub fn repack_checkpoint_with_progress(
     let hold = Hold::new(dst_store, std::iter::empty::<String>())?;
 
     // 1. Enumerate every stored part in exact header construction order.
-    let is_v2 = src_header.is_v2();
     let mut parts: Vec<SourcePart<'_>> = Vec::new();
     let mut total_tensors = 0usize;
     for comp in src_header.components() {
         for tensor in &comp.tensors {
             total_tensors += 1;
-            let group_id = src_header.tensor_group_id(&comp.name, &tensor.key);
+            let group_id = group_of(src_header, &comp.name, &tensor.key)?;
             match &tensor.body {
                 Body::Data(loc) => parts.push(SourcePart {
                     component: comp.name.as_str(),
-                    key: tensor.key.as_str(),
                     loc: *loc,
                     group_id,
                     zeroed_tail_bytes: 0,
                 }),
                 Body::Encoded { parts: enc_parts, .. } => {
-                    let ggml_tail = if is_v2
-                        && matches!(
-                            crate::ExecLayout::validate_canonical_v2(tensor)?,
-                            crate::ExecLayout::Ggml(_)
-                        )
-                    {
-                        crate::ExecLayout::ggml_placement(tensor)?.zeroed_tail_bytes
-                    } else {
-                        0
-                    };
+                    let ggml_tail = crate::ExecLayout::reserved_tail_v2(tensor)?;
                     for p in enc_parts {
                         parts.push(SourcePart {
                             component: comp.name.as_str(),
-                            key: tensor.key.as_str(),
                             loc: p.at(),
                             group_id,
                             zeroed_tail_bytes: if p.role == "blocks" { ggml_tail } else { 0 },
@@ -127,40 +109,16 @@ pub fn repack_checkpoint_with_progress(
         }
     }
 
-    let (plan_chunks, plan_places, v2_group_aligned_bytes) = if is_v2 {
-        let items_v2: Vec<layout::ItemV2<'_>> = parts
-            .iter()
-            .map(|p| {
-                let gid = p.group_id.ok_or_else(|| {
-                    crate::format::Error::Invalid(format!(
-                        "{}/{}: cozytensors/2 tensor missing required group_id",
-                        p.component, p.key
-                    ))
-                })?;
-                Ok(layout::ItemV2 {
-                    component: p.component,
-                    group_id: gid,
-                    length: p.loc.length,
-                    zeroed_tail_bytes: p.zeroed_tail_bytes,
-                })
-            })
-            .collect::<crate::format::Result<Vec<_>>>()?;
-        let plan_v2 = layout::plan_v2(&items_v2);
-        (plan_v2.chunks, plan_v2.places, Some(plan_v2.group_aligned_bytes))
-    } else {
-        let items: Vec<layout::Item<'_>> = parts
-            .iter()
-            .map(|p| layout::Item {
-                component: p.component,
-                key: p.key,
-                length: p.loc.length,
-                standalone: false,
-                group_id: p.group_id,
-            })
-            .collect();
-        let plan = layout::plan(&items);
-        (plan.chunks, plan.places, None)
-    };
+    let items: Vec<layout::Item<'_>> = parts
+        .iter()
+        .map(|p| layout::Item {
+            component: p.component,
+            group_id: p.group_id,
+            length: p.loc.length,
+            zeroed_tail_bytes: p.zeroed_tail_bytes,
+        })
+        .collect();
+    let layout::Plan { chunks: plan_chunks, places: plan_places, group_aligned_bytes } = layout::plan(&items);
 
     // 2. Slice each part across its destination chunks in `plan`.
     let mut chunk_slices: Vec<Vec<DestSlice>> = (0..plan_chunks.len()).map(|_| Vec::new()).collect();
@@ -443,85 +401,30 @@ pub fn repack_checkpoint_with_progress(
         })
         .collect();
 
-    let mut new_header = if let Some(ref group_aligned_bytes) = v2_group_aligned_bytes {
-        let components_v2 = new_components
-            .into_iter()
-            .map(|comp| {
-                let arch = src_header
-                    .component_arch(&comp.name)
-                    .ok_or_else(|| {
-                        crate::format::Error::Invalid(format!(
-                            "component {:?}: missing cozytensors/2 arch",
-                            comp.name
-                        ))
-                    })?
-                    .to_owned();
-                let src_groups = src_header.component_groups(&comp.name).ok_or_else(|| {
-                    crate::format::Error::Invalid(format!(
-                        "component {:?}: missing cozytensors/2 groups",
-                        comp.name
-                    ))
-                })?;
-                let groups: BTreeMap<u32, GroupMeta> = src_groups
-                    .iter()
-                    .map(|(&gid, meta)| {
-                        let aligned_bytes = group_aligned_bytes
-                            .get(&(comp.name.clone(), gid))
-                            .copied()
-                            .unwrap_or(0);
-                        (
-                            gid,
-                            GroupMeta {
-                                kind: meta.kind,
-                                aligned_bytes,
-                            },
-                        )
-                    })
-                    .collect();
-                let tensor_groups = comp
-                    .tensors
-                    .iter()
-                    .map(|t| {
-                        src_header
-                            .tensor_group_id(&comp.name, &t.key)
-                            .ok_or_else(|| {
-                                crate::format::Error::Invalid(format!(
-                                    "{}/{}: cozytensors/2 tensor missing required group_id",
-                                    comp.name, t.key
-                                ))
-                            })
-                    })
-                    .collect::<crate::format::Result<Vec<_>>>()?;
-                Ok(ComponentV2 {
-                    component: comp,
-                    arch,
-                    groups,
-                    tensor_groups,
+    let components = new_components
+        .into_iter()
+        .map(|comp| {
+            let what = |part| crate::format::Error::Invalid(format!("component {:?}: no {part}", comp.name));
+            let arch = src_header.component_arch(&comp.name).ok_or_else(|| what("arch"))?.to_owned();
+            let groups = src_header
+                .component_groups(&comp.name)
+                .ok_or_else(|| what("groups"))?
+                .iter()
+                .map(|(&gid, meta)| {
+                    let aligned_bytes = group_aligned_bytes.get(&(comp.name.clone(), gid)).copied().unwrap_or(0);
+                    (gid, GroupMeta { kind: meta.kind, aligned_bytes })
                 })
-            })
-            .collect::<crate::format::Result<Vec<_>>>()?;
-        Header::new_v2(
-            new_chunks,
-            src_header.pipeline().cloned(),
-            components_v2,
-            src_header.metadata.clone(),
-        )?
-    } else {
-        let mut hdr = Header::new(
-            new_chunks,
-            src_header.pipeline().cloned(),
-            new_components,
-            src_header.metadata.clone(),
-        )?;
-        for comp in src_header.components() {
-            for tensor in &comp.tensors {
-                if let Some(gid) = src_header.tensor_group_id(&comp.name, &tensor.key) {
-                    hdr.set_tensor_group_id(&comp.name, &tensor.key, Some(gid))?;
-                }
-            }
-        }
-        hdr
-    };
+                .collect();
+            let tensor_groups = comp
+                .tensors
+                .iter()
+                .map(|t| group_of(src_header, &comp.name, &t.key))
+                .collect::<crate::format::Result<Vec<_>>>()?;
+            Ok(ComponentV2 { component: comp, arch, groups, tensor_groups })
+        })
+        .collect::<crate::format::Result<Vec<_>>>()?;
+    let mut new_header =
+        Header::new_v2(new_chunks, src_header.pipeline().cloned(), components, src_header.metadata.clone())?;
     new_header.forget_paths();
 
     // 6. Pre-commit independent bit-exact SHA-256 verification: read back every tensor part
@@ -1028,6 +931,12 @@ fn read_retry(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
+fn group_of(header: &Header, component: &str, key: &str) -> crate::format::Result<u32> {
+    header
+        .tensor_group_id(component, key)
+        .ok_or_else(|| crate::format::Error::Invalid(format!("{component}/{key}: no group")))
+}
+
 fn hex_digest(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1035,8 +944,8 @@ fn hex_digest(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::layout::{block_of, ALIGN, PACK};
-    use crate::format::{ClassRef, Config, Dtype, Encoding, Pipeline, Value};
+    use crate::format::{ClassRef, Config, Dtype, Encoding};
+    use crate::writer::{Data, PartData, Writer};
 
     fn pattern_bytes(seed: u64, len: usize) -> Vec<u8> {
         let mut out = vec![0u8; len];
@@ -1052,198 +961,34 @@ mod tests {
         out
     }
 
-    /// Build a realistic OLD-layout checkpoint directly:
-    /// - Cross-block packed chunk (mixing `blocks.0` small tensors with `blocks.1` small tensors,
-    ///   as the old `BLOCK_CLOSE = 16 MiB` rule did!)
-    /// - `>= 16 MiB` tensors split out into standalone chunks (as the old `STANDALONE = 16 MiB` rule did!)
-    /// - Encoded multi-part `int8.convrot` tensor (`weight` + `scale`)
-    /// - Shared/non-block tensors (`img_in.weight`, `norm_out.weight`)
-    /// - Companion assets (`tokenizer.json`, `vocab.json`)
-    fn build_legacy_layout_checkpoint(store: &Store) -> (Checkpoint, BTreeMap<String, Vec<u8>>) {
-        let mib = 1usize << 20;
-        let mut expected_raw: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-
-        // Shared prefix tensor (small)
-        let img_in = pattern_bytes(1, 8192);
-        // Block 0: two >= 16 MiB tensors (split out standalone in legacy layout!) + one small norm + one encoded int8.convrot
-        let b0_qkv = pattern_bytes(2, 20 * mib);
-        let b0_mlp = pattern_bytes(3, 18 * mib);
-        let b0_norm = pattern_bytes(4, 4096);
-        let b0_enc_w = pattern_bytes(5, 256 * 256); // i8 [256, 256]
-        let b0_enc_s = pattern_bytes(6, 256 * 4); // f32 [256]
-        // Block 1: one small norm + one >= 16 MiB tensor + one nested ff.net.0 tensor
-        let b1_norm = pattern_bytes(7, 4096);
-        let b1_qkv = pattern_bytes(8, 17 * mib);
-        let b1_ff = pattern_bytes(9, 12 * mib);
-        // Shared suffix tensors
-        let norm_out = pattern_bytes(10, 4096);
-        let proj_out = pattern_bytes(11, 16_384);
-
-        expected_raw.insert("img_in.weight".into(), img_in.clone());
-        expected_raw.insert("blocks.0.attn.qkv.weight".into(), b0_qkv.clone());
-        expected_raw.insert("blocks.0.mlp.fc1.weight".into(), b0_mlp.clone());
-        expected_raw.insert("blocks.0.norm1.weight".into(), b0_norm.clone());
-        expected_raw.insert("blocks.0.attn.out.weight#weight".into(), b0_enc_w.clone());
-        expected_raw.insert("blocks.0.attn.out.weight#scale".into(), b0_enc_s.clone());
-        expected_raw.insert("blocks.1.norm1.weight".into(), b1_norm.clone());
-        expected_raw.insert("blocks.1.attn.qkv.weight".into(), b1_qkv.clone());
-        expected_raw.insert("blocks.1.ff.net.0.proj.weight".into(), b1_ff.clone());
-        expected_raw.insert("norm_out.weight".into(), norm_out.clone());
-        expected_raw.insert("proj_out.weight".into(), proj_out.clone());
-
-        // Legacy chunk 0: mixes img_in, b0_norm, b0_enc_w, b0_enc_s, b1_norm, b1_ff, norm_out, proj_out
-        // (exact behavior of legacy layout with BLOCK_CLOSE = 16 MiB and STANDALONE = 16 MiB!).
-        let mut c0 = Vec::new();
-        let push_aligned = |buf: &mut Vec<u8>, data: &[u8]| -> u64 {
-            let rem = buf.len() % (ALIGN as usize);
-            if rem != 0 {
-                buf.resize(buf.len() + (ALIGN as usize - rem), 0);
-            }
-            let off = buf.len() as u64;
-            buf.extend_from_slice(data);
-            off
-        };
-        let off_img_in = push_aligned(&mut c0, &img_in);
-        let off_b0_norm = push_aligned(&mut c0, &b0_norm);
-        let off_b0_enc_w = push_aligned(&mut c0, &b0_enc_w);
-        let off_b0_enc_s = push_aligned(&mut c0, &b0_enc_s);
-        let off_b1_norm = push_aligned(&mut c0, &b1_norm);
-        let off_b1_ff = push_aligned(&mut c0, &b1_ff);
-        let off_norm_out = push_aligned(&mut c0, &norm_out);
-        let off_proj_out = push_aligned(&mut c0, &proj_out);
-
-        let obj_c0 = store.put_bytes(&c0).unwrap();
-        // Legacy standalone chunks for >= 16 MiB tensors:
-        let obj_c1 = store.put_bytes(&b0_qkv).unwrap();
-        let obj_c2 = store.put_bytes(&b0_mlp).unwrap();
-        let obj_c3 = store.put_bytes(&b1_qkv).unwrap();
-
-        let tok_bytes = br#"{"version":"1.0","model":"test"}"#;
-        let vocab_bytes = br#"{"hello":1,"world":2}"#;
-        let asset_tok = store.put_bytes(tok_bytes).unwrap();
-        let asset_vocab = store.put_bytes(vocab_bytes).unwrap();
-
-        let mut enc_params = BTreeMap::new();
-        enc_params.insert("rotation".into(), Value::Str("kron_regular_h4".into()));
-        enc_params.insert("rotation_size".into(), Value::Int(256));
-        let encoding = Encoding {
-            scheme: "int8.convrot".into(),
-            params: enc_params,
-        };
-
-        let tensors = vec![
-            Tensor {
-                key: "img_in.weight".into(),
-                dtype: Dtype::BF16,
-                shape: vec![(img_in.len() / 2) as u64],
-                body: Body::Data(Location { chunk: 0, offset: off_img_in, length: img_in.len() as u64 }),
+    /// Four groups: the shared one, two blocks (one tensor in two parts) and the head, with two assets.
+    fn checkpoint(store: &Store) -> Checkpoint {
+        let mut w = Writer::open(store, None, None).unwrap();
+        let mut c = w
+            .component("transformer", ClassRef::new("diffusers", "0.35.0", "TestTransformer"), Config::new(), None)
+            .unwrap();
+        c.set_arch("cozy.test/1").unwrap();
+        for (seed, key) in (1u64..).zip(["img_in.weight", "blocks.0.norm1.weight", "blocks.1.norm1.weight", "lm_head.weight"]) {
+            let bytes = pattern_bytes(seed, 8192);
+            c.put(key, &Dtype::BF16, &[4096], Data::Plain(&mut &bytes[..])).unwrap();
+        }
+        let (weight, scale) = (pattern_bytes(5, 256 * 256), 1f32.to_le_bytes().repeat(256));
+        c.put(
+            "blocks.0.attn.out.weight",
+            &Dtype::BF16,
+            &[256, 256],
+            Data::Encoded {
+                encoding: Encoding::fp8_rowwise(),
+                parts: vec![
+                    PartData { role: "weight".into(), dtype: Dtype::F8_E4M3, shape: vec![256, 256], data: &mut &weight[..] },
+                    PartData { role: "scale".into(), dtype: Dtype::F32, shape: vec![256], data: &mut &scale[..] },
+                ],
             },
-            Tensor {
-                key: "blocks.0.attn.qkv.weight".into(),
-                dtype: Dtype::BF16,
-                shape: vec![(b0_qkv.len() / 2) as u64],
-                body: Body::Data(Location { chunk: 1, offset: 0, length: b0_qkv.len() as u64 }),
-            },
-            Tensor {
-                key: "blocks.0.mlp.fc1.weight".into(),
-                dtype: Dtype::BF16,
-                shape: vec![(b0_mlp.len() / 2) as u64],
-                body: Body::Data(Location { chunk: 2, offset: 0, length: b0_mlp.len() as u64 }),
-            },
-            Tensor {
-                key: "blocks.0.norm1.weight".into(),
-                dtype: Dtype::BF16,
-                shape: vec![(b0_norm.len() / 2) as u64],
-                body: Body::Data(Location { chunk: 0, offset: off_b0_norm, length: b0_norm.len() as u64 }),
-            },
-            Tensor {
-                key: "blocks.0.attn.out.weight".into(),
-                dtype: Dtype::BF16,
-                shape: vec![256, 256],
-                body: Body::Encoded {
-                    encoding,
-                    parts: vec![
-                        Part {
-                            role: "weight".into(),
-                            dtype: Dtype::I8,
-                            shape: vec![256, 256],
-                            chunk: 0,
-                            offset: off_b0_enc_w,
-                            length: b0_enc_w.len() as u64,
-                        },
-                        Part {
-                            role: "scale".into(),
-                            dtype: Dtype::F32,
-                            shape: vec![256],
-                            chunk: 0,
-                            offset: off_b0_enc_s,
-                            length: b0_enc_s.len() as u64,
-                        },
-                    ],
-                },
-            },
-            Tensor {
-                key: "blocks.1.norm1.weight".into(),
-                dtype: Dtype::BF16,
-                shape: vec![(b1_norm.len() / 2) as u64],
-                body: Body::Data(Location { chunk: 0, offset: off_b1_norm, length: b1_norm.len() as u64 }),
-            },
-            Tensor {
-                key: "blocks.1.attn.qkv.weight".into(),
-                dtype: Dtype::BF16,
-                shape: vec![(b1_qkv.len() / 2) as u64],
-                body: Body::Data(Location { chunk: 3, offset: 0, length: b1_qkv.len() as u64 }),
-            },
-            Tensor {
-                key: "blocks.1.ff.net.0.proj.weight".into(),
-                dtype: Dtype::BF16,
-                shape: vec![(b1_ff.len() / 2) as u64],
-                body: Body::Data(Location { chunk: 0, offset: off_b1_ff, length: b1_ff.len() as u64 }),
-            },
-            Tensor {
-                key: "norm_out.weight".into(),
-                dtype: Dtype::BF16,
-                shape: vec![(norm_out.len() / 2) as u64],
-                body: Body::Data(Location { chunk: 0, offset: off_norm_out, length: norm_out.len() as u64 }),
-            },
-            Tensor {
-                key: "proj_out.weight".into(),
-                dtype: Dtype::BF16,
-                shape: vec![(proj_out.len() / 2) as u64],
-                body: Body::Data(Location { chunk: 0, offset: off_proj_out, length: proj_out.len() as u64 }),
-            },
-        ];
-
-        let mut assets = BTreeMap::new();
-        assets.insert("tokenizer.json".into(), asset_tok);
-        assets.insert("nested/vocab.json".into(), asset_vocab);
-
-        let mut config = Config::new();
-        config.insert("num_layers".into(), serde_json::json!(2));
-
-        let comp = Component {
-            name: "transformer".into(),
-            class: ClassRef::new("diffusers", "0.35.0", "TestTransformer"),
-            config,
-            tensors,
-            assets,
-            config_file: None,
-        };
-        let mut metadata = BTreeMap::new();
-        metadata.insert("source".into(), Value::Str("legacy-test".into()));
-
-        let header = Header::new(
-            vec![obj_c0, obj_c1, obj_c2, obj_c3],
-            Some(Pipeline {
-                class: ClassRef::new("diffusers", "0.35.0", "TestPipeline"),
-                config: Config::new(),
-            }),
-            vec![comp],
-            metadata,
         )
         .unwrap();
-        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
-        (store.checkpoint(&header_ref).unwrap(), expected_raw)
+        c.asset("tokenizer.json", br#"{"model":"test"}"#).unwrap();
+        c.asset("nested/vocab.json", br#"{"hello":1}"#).unwrap();
+        store.checkpoint(&w.commit().unwrap()).unwrap()
     }
 
     fn open_test_store(path: &std::path::Path) -> (crate::store::StoreWriter, Store) {
@@ -1251,106 +996,6 @@ mod tests {
         w.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
         let store = w.store().clone();
         (w, store)
-    }
-
-    #[test]
-    fn repack_old_layout_to_block_slabs_preserves_bit_exact_parity_and_eliminates_cross_block_chunks() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_w, store) = open_test_store(dir.path());
-        let (legacy_ck, expected_raw) = build_legacy_layout_checkpoint(&store);
-
-        // Sanity-check legacy checkpoint has cross-block chunk 0 and standalone >= 16 MiB chunks.
-        assert_eq!(legacy_ck.header().chunks.len(), 4);
-
-        let report = repack_checkpoint(&store, &legacy_ck).expect("repack must succeed");
-        assert_eq!(report.source_header, *legacy_ck.id());
-        assert_eq!(report.source_chunks, 4);
-        assert_eq!(report.verified_tensors, 10);
-        assert_eq!(report.verified_parts, 11);
-        assert_eq!(report.verified_assets, 2);
-
-        let repacked_ck = store.checkpoint(&report.header).unwrap();
-        let rh = repacked_ck.header();
-
-        // Expected chunks under block-scoped 64 MiB slabs:
-        // - Chunk 0: shared prefix (`img_in.weight`)
-        // - Chunk 1: `blocks.0` (20 + 18 MiB + 4 KiB + 64 KiB + 1 KiB < 64 MiB -> ONE slab!)
-        // - Chunk 2: `blocks.1` (4 KiB + 17 MiB + 12 MiB < 64 MiB -> ONE slab!)
-        // - Chunk 3: shared suffix (`norm_out.weight` + `proj_out.weight`)
-        assert_eq!(rh.chunks.len(), 4);
-        for (i, c) in rh.chunks.iter().enumerate() {
-            assert!(c.length <= PACK, "chunk {i} exceeds 64 MiB: {}", c.length);
-        }
-
-        // Assert ZERO cross-block chunks and ZERO >= 16 MiB split-outs inside any block.
-        let mut chunk_scopes: BTreeMap<usize, BTreeSet<(&str, &str)>> = BTreeMap::new();
-        let mut block_chunks: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
-        for (comp_name, tensor) in rh.tensors() {
-            let blk = block_of(&tensor.key);
-            for (_, loc) in tensor.locations() {
-                assert_eq!(loc.offset % ALIGN, 0, "part offset must be 4 KiB aligned");
-                for span in rh.spans(&loc) {
-                    chunk_scopes
-                        .entry(span.chunk)
-                        .or_default()
-                        .insert((comp_name, blk));
-                    if !blk.is_empty() {
-                        block_chunks.entry(blk).or_default().insert(span.chunk);
-                    }
-                }
-            }
-        }
-        for (chunk_idx, scopes) in &chunk_scopes {
-            assert_eq!(
-                scopes.len(),
-                1,
-                "repacked chunk {chunk_idx} mixes multiple block scopes: {scopes:?}"
-            );
-        }
-        // Every < 64 MiB block (even with multiple >= 16 MiB tensors!) lives in ONE slab!
-        assert_eq!(block_chunks["blocks.0"].len(), 1);
-        assert_eq!(block_chunks["blocks.1"].len(), 1);
-
-        // Both old-layout and repacked checkpoints must read identically for every tensor & asset.
-        for (comp_name, tensor) in legacy_ck.header().tensors() {
-            // Raw stored bytes per part
-            let legacy_locs = tensor.locations();
-            let repacked_tensor = repacked_ck.tensor(comp_name, &tensor.key).unwrap();
-            let repacked_locs = repacked_tensor.locations();
-            assert_eq!(legacy_locs.len(), repacked_locs.len());
-            for ((role_l, loc_l), (role_r, loc_r)) in legacy_locs.iter().zip(&repacked_locs) {
-                assert_eq!(role_l, role_r);
-                assert_eq!(loc_l.length, loc_r.length);
-                let mut raw_l = vec![0u8; loc_l.length as usize];
-                let mut raw_r = vec![0u8; loc_r.length as usize];
-                legacy_ck.bytes_into(loc_l, &mut raw_l).unwrap();
-                repacked_ck.bytes_into(loc_r, &mut raw_r).unwrap();
-                assert_eq!(raw_l, raw_r, "raw byte mismatch for {comp_name}/{}/{}", tensor.key, role_l);
-                let map_key = if role_l.is_empty() {
-                    tensor.key.clone()
-                } else {
-                    format!("{}#{}", tensor.key, role_l)
-                };
-                assert_eq!(raw_r, expected_raw[&map_key]);
-            }
-            // Logical decoded bytes via `decode_checkpoint_tensor`
-            assert_eq!(
-                crate::decode_checkpoint_tensor(&legacy_ck, comp_name, &tensor.key).unwrap(),
-                crate::decode_checkpoint_tensor(&repacked_ck, comp_name, &tensor.key).unwrap(),
-                "decoded read mismatch for {comp_name}/{}",
-                tensor.key
-            );
-        }
-
-        // Assets & metadata & pipeline preserved identically.
-        assert_eq!(repacked_ck.pipeline(), legacy_ck.pipeline());
-        assert_eq!(repacked_ck.header().metadata, legacy_ck.header().metadata);
-        for (comp_name, asset_name, _) in legacy_ck.header().assets() {
-            assert_eq!(
-                legacy_ck.asset(comp_name, asset_name).unwrap(),
-                repacked_ck.asset(comp_name, asset_name).unwrap(),
-            );
-        }
     }
 
     #[test]
@@ -1368,25 +1013,26 @@ mod tests {
             let mut c = w
                 .component("dit", ClassRef::default(), Config::new(), None)
                 .unwrap();
+            c.set_arch("cozy.test/1").unwrap();
             c.put(
                 "blocks.0.a.weight",
                 &Dtype::U8,
                 &[t0.len() as u64],
-                crate::writer::Data::Plain(crate::writer::Source::Read(&mut &t0[..])),
+                crate::writer::Data::Plain(&mut &t0[..]),
             )
             .unwrap();
             c.put(
                 "blocks.0.b.weight",
                 &Dtype::U8,
                 &[t1.len() as u64],
-                crate::writer::Data::Plain(crate::writer::Source::Read(&mut &t1[..])),
+                crate::writer::Data::Plain(&mut &t1[..]),
             )
             .unwrap();
             c.put(
                 "blocks.1.norm.weight",
                 &Dtype::U8,
                 &[t2.len() as u64],
-                crate::writer::Data::Plain(crate::writer::Source::Read(&mut &t2[..])),
+                crate::writer::Data::Plain(&mut &t2[..]),
             )
             .unwrap();
         }
@@ -1419,7 +1065,7 @@ mod tests {
 
         let src_dir = tempfile::tempdir().unwrap();
         let (_src_w, src_store) = open_test_store(src_dir.path());
-        let (legacy_ck, _) = build_legacy_layout_checkpoint(&src_store);
+        let source = checkpoint(&src_store);
 
         let dst_dir = tempfile::tempdir().unwrap();
         let (_dst_w, dst_store) = open_test_store(dst_dir.path());
@@ -1439,7 +1085,7 @@ mod tests {
         };
 
         let report =
-            repack_checkpoint_with_progress(&dst_store, &legacy_ck, &progress).expect("repack must succeed");
+            repack_checkpoint_with_progress(&dst_store, &source, &progress).expect("repack must succeed");
         assert!(
             gc_ran_mid_repack.load(Ordering::Relaxed) >= 1,
             "GC must be able to run between slabs during repack (not blocked by a function-wide read guard)"
@@ -1448,22 +1094,22 @@ mod tests {
 
         // Verify the repacked checkpoint committed cleanly and reads all tensors bit-identically.
         let repacked_ck = dst_store.checkpoint(&report.header).unwrap();
-        assert_eq!(report.verified_tensors, 10);
+        assert_eq!(report.verified_tensors, 5);
         assert_eq!(report.verified_assets, 2);
-        for (comp_name, tensor) in legacy_ck.header().tensors() {
+        for (comp_name, tensor) in source.header().tensors() {
             assert_eq!(
-                crate::decode_checkpoint_tensor(&legacy_ck, comp_name, &tensor.key).unwrap(),
+                crate::decode_checkpoint_tensor(&source, comp_name, &tensor.key).unwrap(),
                 crate::decode_checkpoint_tensor(&repacked_ck, comp_name, &tensor.key).unwrap(),
             );
         }
     }
 
     #[test]
-    fn client_open_and_repack_reads_old_and_repacked_checkpoints_identically() {
+    fn client_open_reads_source_and_repacked_identically() {
         let dir = tempfile::tempdir().unwrap();
         let (_w, store) = open_test_store(dir.path());
-        let (legacy_ck, _) = build_legacy_layout_checkpoint(&store);
-        let legacy_ref = format!("sha256:{}", legacy_ck.id().sha256);
+        let source = checkpoint(&store);
+        let source_ref = format!("sha256:{}", source.id().sha256);
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1474,16 +1120,16 @@ mod tests {
             cfg.cache_dir = dir.path().to_path_buf();
             let client = crate::Client::with_store(cfg, store.clone()).unwrap();
 
-            let opened_legacy = client
-                .open(&legacy_ref, &crate::Open::default())
+            let opened_source = client
+                .open(&source_ref, &crate::Open::default())
                 .await
                 .unwrap();
             let (opened_repacked, report) =
-                crate::repack_checkpoint_session(&client, &opened_legacy, None)
+                crate::repack_checkpoint_session(&client, &opened_source, None)
                     .await
                     .unwrap();
-            assert_eq!(report.verified_tensors, 10);
-            assert_eq!(report.verified_parts, 11);
+            assert_eq!(report.verified_tensors, 5);
+            assert_eq!(report.verified_parts, 6);
             assert_eq!(report.verified_assets, 2);
 
             let published_ref: crate::Ref = "local/repacked-test".parse().unwrap();
@@ -1497,14 +1143,14 @@ mod tests {
                 .unwrap();
             assert_eq!(reopened.id(), opened_repacked.id());
 
-            for comp in opened_legacy.components() {
+            for comp in opened_source.components() {
                 let repacked_comp = reopened.component(comp.name()).unwrap();
                 for tensor in comp.tensors() {
                     let a_raw = comp.read(&tensor.key).unwrap();
                     let b_raw = repacked_comp.read(&tensor.key).unwrap();
                     assert_eq!(
                         a_raw, b_raw,
-                        "Client::open raw read mismatch between legacy and repacked for {}/{}",
+                        "Client::open raw read mismatch between source and repacked for {}/{}",
                         comp.name(),
                         tensor.key
                     );
@@ -1512,7 +1158,7 @@ mod tests {
                     let b_dec = crate::read_decoded(&repacked_comp, &tensor.key).unwrap();
                     assert_eq!(
                         a_dec, b_dec,
-                        "Client::open decoded read mismatch between legacy and repacked for {}/{}",
+                        "Client::open decoded read mismatch between source and repacked for {}/{}",
                         comp.name(),
                         tensor.key
                     );

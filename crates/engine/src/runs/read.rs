@@ -80,7 +80,8 @@ impl Runs {
         };
         let signer = actor_id(actor);
         if let Some(scope) = crate::sealed_vault::current_scope() {
-            if vault.is_scope_accessible(&scope, &signer) {
+            if let Some(used) = vault.enter(&scope, &signer) {
+                crate::sealed_vault::hold(used);
                 return Ok(Some(scope));
             }
             let mut err = Error::conflict(
@@ -96,7 +97,10 @@ impl Runs {
         let private = crate::private_io::current();
         let stored = crate::journal::stored_id(private.as_ref(), request_id);
         if let Some(scope) = vault.scope_for_run(&stored, &signer, actor.owner) {
-            return Ok(Some(scope));
+            if let Some(used) = vault.enter(&scope, &signer) {
+                crate::sealed_vault::hold(used);
+                return Ok(Some(scope));
+            }
         }
         if vault.has_inaccessible_scope(&signer) {
             return Err(Error::conflict(
@@ -162,6 +166,7 @@ impl Runs {
             state: state_name(record).into(),
             sequence,
             attempt: record.attempt.max(1),
+            starting_at_ms: record.starting_at_ms,
             started_at_ms: record.started_at_ms,
             target: [invocation.package.as_str(), invocation.entrypoint.as_str()]
                 .into_iter()
@@ -246,7 +251,7 @@ impl Runs {
             }
             let Some(submission) = record.submission.as_ref().filter(|s| !s.preparation_id.is_empty()) else { continue };
             // A closed project's runs run nothing now.
-            let Ok(scope) = engine.private_storage(&record.id) else { continue };
+            let Ok(scope) = crate::execution::Engine::project_of(&record) else { continue };
             let preparation = crate::private_io::within(scope, || engine.preparation(&submission.actor, &submission.preparation_id))
                 .map_err(problem)?;
             let Some(plan) = preparation.map(|p| crate::gpu_service::Plan::of(&p)).transpose().map_err(problem)? else { continue };
@@ -256,7 +261,7 @@ impl Runs {
             });
             if reads {
                 let root = if record.invocation.root.is_empty() { &record.id } else { &record.invocation.root };
-                runs.push(engine.caller_id(root));
+                runs.push(engine.run_name(root).sent_as().to_owned());
             }
         }
         runs.sort();
@@ -350,7 +355,7 @@ impl Runs {
             let existing = self
                 .service
                 .engine
-                .read_journal(|j| j.get_artifact_lease(lease_id))
+                .artifact_lease(lease_id)
                 .map_err(problem)?;
             let Some(existing) = existing else {
                 return Err(Error::not_found(
@@ -376,7 +381,7 @@ impl Runs {
             let updated = self
                 .service
                 .engine
-                .with_journal(|j| j.extend_artifact_lease(lease_id, &actor_key, expires_at_ms, now_ms))
+                .extend_artifact_lease(lease_id, &actor_key, expires_at_ms, now_ms)
                 .map_err(|err| match err.kind() {
                     io::ErrorKind::PermissionDenied => Error::forbidden(
                         "lease_forbidden",
@@ -458,9 +463,7 @@ impl Runs {
         let row = self
             .service
             .engine
-            .with_journal(|j| {
-                j.create_artifact_lease(&lease_id, &actor_key, &object, expires_at_ms, now_ms)
-            })
+            .create_artifact_lease(&lease_id, &actor_key, &object, expires_at_ms, now_ms)
             .map_err(problem)?;
         crate::reclaim::wake_all();
         Ok((
@@ -688,7 +691,7 @@ impl Runs {
                 attempt_ordinal: record.attempt.max(1) as u64,
                 at_ms: record.started_at_ms,
                 kind: "running".into(),
-                body_canonical_bytes: canonical(&json!({"generation":record.attempt.max(1)}))?,
+                body_canonical_bytes: canonical(&json!({"generation":record.attempt.max(1),"starting_at_ms":record.starting_at_ms}))?,
                 ..Default::default()
             });
             events.sort_by_key(|event| event.sequence);
@@ -778,10 +781,8 @@ impl Runs {
             body["error_code"] = json!(error_code);
         }
         // Observation only: the failed attempt's bundle, written before the run settled.
-        if let Some((_, bundle)) = self.service.engine.triage(&record.id).map_err(problem)? {
-            if let Some(detail) = crate::triage::detail(&bundle) {
-                body["failure_detail"] = json!(detail);
-            }
+        if let Some(detail) = self.service.engine.failure_detail(&record.id).map_err(problem)? {
+            body["failure_detail"] = json!(detail);
         }
         if !output_entries.is_empty() {
             body["output_manifest"] = json!({"outputs":output_entries});
@@ -1028,7 +1029,7 @@ impl Runs {
         let held = self
             .service
             .engine
-            .read_journal(|j| j.object(&crate::private_io::resource_key(&actor_id(actor)), sha256))
+            .object(&crate::private_io::resource_key(&actor_id(actor)), sha256)
             .map_err(problem)?;
         let Some(length) = held else {
             return Err(Error::not_found("object_not_found", "this signer wrote no such object"));
@@ -1050,7 +1051,7 @@ impl Runs {
         let held = self
             .service
             .engine
-            .read_journal(|j| j.object(&crate::private_io::resource_key(actor), sha256_hex))
+            .object(&crate::private_io::resource_key(actor), sha256_hex)
             .map_err(problem)?;
         let Some(length) = held else {
             return Err(Error::not_found(
@@ -1119,7 +1120,6 @@ impl Runs {
                 Err(error) => {
                     tracing::warn!(
                         installation = %installed.alias,
-                        package = %installed.package,
                         %error,
                         "skipping environment with undecodable cached interface"
                     );
@@ -1274,13 +1274,13 @@ impl Runs {
         // Read before the record: what moves meanwhile is read at the next look.
         let mut seen = engine.cursor();
         // Lines asked for by now are of this page too (`log_after`).
-        engine.flush_journal();
+        engine.flush_here();
         let mut record = self.record(actor, id)?;
         let quiet = !record.state.terminal() && record.revision <= log.after && !engine.texts_untold(&record.id, &log.heard);
         if quiet && !waited && !self.service.stopping() {
             engine.wait_told(seen, Some(LOOK_AGAIN));
             seen = engine.cursor();
-            engine.flush_journal();
+            engine.flush_here();
             record = self.record(actor, id)?;
         }
         let (own, terminal) = (record.id.clone(), record.state.terminal());
@@ -1326,7 +1326,7 @@ impl Runs {
             let mut started = event(
                 record.running_revision,
                 "running",
-                &json!({"generation":attempt}),
+                &json!({"generation":attempt,"starting_at_ms":record.starting_at_ms}),
             )?;
             started.at_ms = record.started_at_ms;
             events.push(started);
@@ -1438,7 +1438,7 @@ fn problem(error: io::Error) -> Error {
         }));
         return err;
     }
-    if crate::project_objects::held_open(&error) {
+    if crate::project_objects::held_open(&error) || crate::private_io::silent(&error) {
         return crate::objects::Refused::from(error).into();
     }
     match error.kind() {
@@ -1691,6 +1691,7 @@ impl Log {
             "state" | "running" => {
                 let state = body["state"].as_str().unwrap_or("running").to_owned();
                 v1::Event::State(v1::RunState {
+                    starting_at_ms: body["starting_at_ms"].as_u64().unwrap_or_default(),
                     // Running from this event: its time counts from here.
                     started_at_ms: if state == "running" { event.at_ms } else { 0 },
                     state,
@@ -1863,6 +1864,7 @@ impl Runs {
                         .and_then(|w| u32::try_from(w).ok())
                 });
                 outcome.measurements = measured.and_then(raw);
+                outcome.priority = Some(self.service.engine.priority(&record));
                 // Its own time running its callable, every attempt summed (0: unknown).
                 outcome.execution_ms = record.executed_ms;
                 let memo = record.memo;
@@ -2108,6 +2110,9 @@ pub(super) mod lease_tests {
         let running = place(&|event| matches!(event, v1::Event::State(state) if state.state == "running"));
         let output = place(&|event| matches!(event, v1::Event::Product(product) if product.output == "image"));
         assert!(running.is_some() && running < output, "{told:?}");
+        let left = engine.get(&run).unwrap().starting_at_ms;
+        let says = |events: &[v1::Event]| events.iter().find_map(|event| match event { v1::Event::State(state) if state.state == "running" => Some(state.starting_at_ms), _ => None });
+        assert_eq!((left > 0, says(&told)), (true, Some(left)));
         // How it ended names every output, also to a follower who never got it.
         let mut without = Log { after: log.after, ..Default::default() };
         engine.finish(&run, empty_completed()).unwrap();
@@ -2115,6 +2120,8 @@ pub(super) mod lease_tests {
             let ended = runs.read(actor, "req-image", log).unwrap();
             assert!(matches!(&ended.last().unwrap().event, v1::Event::Outcome(outcome) if outcome.outputs.len() == 1), "{ended:?}");
         }
+        let ended: Vec<_> = runs.read(actor, "req-image", &mut Log::default()).unwrap().into_iter().map(|event| event.event).collect();
+        assert_eq!(says(&ended), Some(left), "told of only once it has ended");
         pool.stop().unwrap();
     }
 

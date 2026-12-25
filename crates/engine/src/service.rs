@@ -25,7 +25,6 @@ pub(crate) struct Call {
     pub input: Value,
     pub attention_kernel: String,
     pub attention_capture: String,
-    pub verify_plan: bool,
     pub project_scope: Option<String>,
     pub gpus: u32,
     pub lane: String,
@@ -62,9 +61,6 @@ pub(crate) struct Service {
     started_ticks: u64,
     /// GPU runs already submitted to `Engine::NodeScheduler` (keyed by scope-qualified `RunKey`).
     submitted_gpu_jobs: Mutex<HashMap<RunKey, crate::gpu_service::Submitted>>,
-    /// While it holds (an update activating), no new root run starts: queued runs are journaled
-    /// and start after the restart.
-    held: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     /// Each run left waiting by a dispatch pass: since when, and what for, as this machine's log said it (cl-1086).
     waits: Mutex<HashMap<RunKey, (std::time::Instant, String)>>,
     /// Join handle for the `machine-dispatch` thread so `force_stop` waits for it to exit before
@@ -157,8 +153,6 @@ impl Service {
             encrypt_objects,
             register_global_ephemeral,
         )?;
-        // A project whose folder went while this machine wasn't running leaves nothing here (cl-1031).
-        engine.forget_gone_projects();
         // A completed request does not prove its retained CUDA context ended. A prior
         // machine's executor cannot be adopted (nothing can reach it), so it is ended now
         // and GPU admission stays fenced until its exit is observed.
@@ -204,9 +198,12 @@ impl Service {
             Err(error) if error.is_unsupported() => (),
             Err(error) => return Err(io::Error::other(error)),
         }
+        // A project whose folder went while this machine wasn't running leaves nothing here (cl-1031). Its records said which processes
+        // to end.
+        engine.forget_gone_projects(None);
         let service = Arc::new(Self {
+            catalog: Catalog::new(generations)?.with_private(engine.memory_root().map(|root| root.join("generations"))),
             engine,
-            catalog: Catalog::new(generations)?,
             builtins: std::sync::RwLock::new(crate::registry::Builtins::shared().clone()),
             parallelism,
             stopped: Mutex::new(false),
@@ -218,7 +215,6 @@ impl Service {
             startup_gpu_births: Mutex::new(startup_gpu_births),
             started_ticks,
             submitted_gpu_jobs: Default::default(),
-            held: Default::default(),
             waits: Default::default(),
             dispatch_thread: Mutex::new(None),
             reclaim_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -236,7 +232,7 @@ impl Service {
                         .unwrap()
                         .insert(service.engine.run_key(&record.id), held.retention());
                 }
-                if let Some(pending) = record.pending_completion {
+                if let Some(pending) = record.held_outcome() {
                     for birth in pending.processes {
                         service.engine.end_orphan(birth)?;
                     }
@@ -390,7 +386,6 @@ impl Service {
         let mut invocation = held.invocation_of(&call.application, &call.entrypoint, call.input)?;
         invocation.attention_kernel = call.attention_kernel;
         invocation.attention_capture = call.attention_capture;
-        invocation.verify_plan = call.verify_plan;
         invocation.project_scope = call.project_scope;
         invocation.gpus = call.gpus;
         invocation.lane = call.lane;
@@ -441,8 +436,9 @@ impl Service {
     pub(crate) fn idle(&self) -> io::Result<bool> {
         Ok(!self.engine.jobs(i64::MAX)?.0)
     }
+    /// While `held` (an update activating), no new root run starts: queued runs are journaled and start after the restart.
     pub(crate) fn hold_while(&self, held: impl Fn() -> bool + Send + Sync + 'static) {
-        let _ = self.held.set(Box::new(held));
+        self.engine.hold_while(held);
     }
     /// This computer's machine idle a while: every idle executor outside the warm sets ends, and
     /// what it held goes back.
@@ -457,7 +453,8 @@ impl Service {
     }
     pub(crate) fn stop(&self) -> io::Result<bool> {
         let mut stopped = self.stopped.lock().unwrap();
-        if !self.idle()? {
+        // Whoever still waits for a project's folder keeps the store open, so the next start would find it taken.
+        if !self.idle()? || crate::private_io::working(&self.engine.projects()) {
             return Ok(false);
         }
         *stopped = true;
@@ -465,7 +462,7 @@ impl Service {
         if let Some(pool) = self.pool() {
             pool.stop()?;
         }
-        self.engine.flush_journal();
+        self.engine.write_last();
         self.engine.flush_and_lock_sealed();
         self.engine.notify_activity();
         crate::reclaim::wake_all();
@@ -519,6 +516,25 @@ impl Service {
         self.store_writer.lock().unwrap().take();
         pool_result
     }
+    /// One pass, for every run: it asks no project's folder, which may never answer.
+    fn dispatch(&self) -> Vec<io::Error> {
+        let scopes = self.engine.dispatch_scopes();
+        let mut errors = vec![];
+        for scope in &scopes {
+            crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
+                errors.extend(self.engine.reconcile_if_needed().err().filter(|error| crate::sealed_vault::downcast_locked(error).is_none()));
+            });
+        }
+        self.retained.lock().unwrap().retain(|key, _| {
+            match self.engine.state_in_scope(key) {
+                Ok(state) => !state.terminal(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            }
+        });
+        errors.extend(self.dispatch_ready(&scopes).err());
+        errors
+    }
     fn dispatch_loop(self: Arc<Self>) {
         let mut said = String::new();
         loop {
@@ -526,21 +542,8 @@ impl Service {
             if *self.stopped.lock().unwrap() {
                 return;
             }
-            let scopes = self.engine.dispatch_scopes();
-            let mut errors = vec![];
-            for scope in &scopes {
-                crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
-                    errors.extend(self.engine.reconcile_if_needed().err().filter(|error| crate::sealed_vault::downcast_locked(error).is_none()));
-                });
-            }
-            self.retained.lock().unwrap().retain(|key, _| {
-                match self.engine.get_in_scope(key) {
-                    Ok(r) => !r.state.terminal(),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                    Err(_) => true,
-                }
-            });
-            errors.extend(self.dispatch_ready(&scopes).err());
+            let errors = crate::private_journal::for_all(|| self.dispatch());
+            self.engine.look_for_folders();
             let says = errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
             if says != said && !says.is_empty() {
                 tracing::warn!("dispatch: {says}");
@@ -649,7 +652,7 @@ impl Service {
             if let Some(gpu) = self.gpu() {
                 gpu.end_generation(generation);
             }
-            match crate::reclaim::remove_generation(self.catalog.root(), generation)? {
+            match crate::reclaim::remove_generation(self.catalog.directory(generation)?)? {
                 Some(bytes) => reclaimed += bytes,
                 None => retained.push(generation.clone()),
             }
@@ -954,7 +957,9 @@ impl Service {
             for (key, sent) in tracked {
                 // Before its record is read: a claim is written before the run leaves the queue.
                 let left = sent.left();
-                match self.engine.get_in_scope(&key) {
+                // An ended one's record may be only in its project's folder, which isn't asked here.
+                let ended = self.engine.state_in_scope(&key).is_ok_and(|state| state.terminal());
+                match if ended { Err(io::ErrorKind::NotFound.into()) } else { self.engine.get_in_scope(&key) } {
                     Ok(rec) => {
                         // Each word to the scheduler wakes dispatch, and an end that is held leaves nothing to cancel.
                         if rec.cancel_actor.is_some() && rec.pending_completion.is_none() {
@@ -962,14 +967,18 @@ impl Service {
                         }
                         if rec.state.terminal() {
                             to_remove.push(key);
-                        } else if left && rec.state == crate::journal::State::Queued {
+                        } else if left && rec.state == crate::journal::State::Queued && !self.engine.is_away(rec.invocation.local_private.as_ref()) {
                             match crate::sealed_vault::within_scope_opt(key.scope.as_deref(), || self.engine.writable(&key.id)) {
                                 Ok(()) => to_remove.push(key),
                                 Err(error) => crate::journal::missed(&mut failed, &key.id, &error),
                             }
                         }
                     }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => to_remove.push(key),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        // Erased with its project: nothing is loaded for it any more.
+                        pool.scheduler().cancel_job(sent.job, "canceled");
+                        to_remove.push(key);
+                    }
                     Err(_) => {}
                 }
             }
@@ -1015,6 +1024,11 @@ impl Service {
         let cpu_active = || cpu_holders().map(|holders| holders.len());
         let mut waiting: HashSet<RunKey> = HashSet::new();
         let mut source_ready: Vec<(Option<String>, Execution)> = vec![];
+        // The calls that don't go this pass, each with its caller; and the runs, without a GPU, whose files the computer's RAM has no
+        // room for now.
+        let (mut calls_left, mut short): (Vec<(RunKey, String)>, Vec<(RunKey, Execution, u64)>) = Default::default();
+        let in_memory = self.engine.memory_root().is_some();
+        let short_jobs = if in_memory { pool.scheduler().short_of_ram().waiting } else { Default::default() };
         for scope in scopes {
             let ready_in_scope = match crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.engine.ready()) {
                 Ok(records) => records,
@@ -1023,7 +1037,14 @@ impl Service {
             };
             for record in ready_in_scope {
                 let key = RunKey::new(scope.clone(), &record.id);
+                let caller = record.invocation.parent.clone();
                 let step = crate::sealed_vault::within_scope_opt(scope.as_deref(), || -> io::Result<bool> {
+                    if self.engine.is_away(record.invocation.local_private.as_ref()) {
+                        let why = "waiting for its project's folder, which isn't there or doesn't answer. Check the drive it's on";
+                        self.waits_for(&key, &record, why, false, &mut waiting);
+                        self.engine.waiting(&record.id, Some(why.into()))?;
+                        return Ok(false);
+                    }
                     let ready = match calls.as_ref().and_then(|calls| calls.source_ready(&key)) {
                         Some(ready) => ready,
                         // An engine before this one prepared it, and what fetched its models ended with that one (cl-1576).
@@ -1046,7 +1067,7 @@ impl Service {
                         }
                         crate::access::Ready::Failed(error) => {
                             let (code, reason) = crate::access::code_of(&error);
-                            let failed = self.engine.fail_unstarted(&record.id, code, reason.to_owned());
+                            let failed = self.engine.refuse(&record.id, code, reason.to_owned());
                             if let Some(calls) = &calls { calls.ended(&record.id); }
                             failed?;
                         }
@@ -1055,9 +1076,13 @@ impl Service {
                 });
                 match step {
                     Ok(true) => source_ready.push((scope.clone(), record)),
+                    Ok(false) if !caller.is_empty() => calls_left.push((key, caller)),
                     Ok(false) => (),
                     Err(error) if crate::sealed_vault::downcast_locked(&error).is_some() => break,
-                    Err(error) => crate::journal::missed(&mut failed, &record.id, &error),
+                    Err(error) => {
+                        self.engine.folder_gone(&record.id, &error);
+                        crate::journal::missed(&mut failed, &record.id, &error);
+                    }
                 }
             }
         }
@@ -1078,7 +1103,7 @@ impl Service {
                 .then_with(|| sa.cmp(sb))
         });
 
-        let (mut place, held) = (0, self.held.get().is_some_and(|held| held()));
+        let (mut place, held) = (0, self.engine.held());
         let mut next_gpu: Option<(RunKey, Execution, Plan)> = None;
         let mut next_gpu_seen = false;
         let mut left_waiting: Vec<(RunKey, Execution)> = vec![];
@@ -1087,14 +1112,30 @@ impl Service {
             let invocation = &record.invocation;
             let root = invocation.parent.is_empty();
             let step = crate::sealed_vault::within_scope_opt(scope.as_deref(), || -> io::Result<()> {
+                let mut no_room = false;
                 if invocation.degree == 0 {
-                    if !(held && root) && cpu_active()? < self.parallelism
-                        && self.offer_cpu(&pool, &record, calls.clone())?
-                    {
-                        self.went(&key, &record);
-                        return Ok(());
+                    // A run doesn't overtake one whose files wait for room.
+                    no_room = root && short.iter().any(|(_, first, _)| first.invocation.parent.is_empty()) && self.files_size(&record)? > 0;
+                    if !(held && root) && !no_room && cpu_active()? < self.parallelism {
+                        match self.offer_cpu(&pool, &record, calls.clone())? {
+                            Offered::Went => {
+                                self.went(&key, &record);
+                                return Ok(());
+                            }
+                            Offered::NoRoom(bytes) => {
+                                no_room = true;
+                                short.push((key.clone(), record.clone(), bytes));
+                            }
+                            Offered::Ended => (),
+                        }
+                    }
+                    if !root {
+                        calls_left.push((key.clone(), invocation.parent.clone()));
                     }
                 } else {
+                    if !root {
+                        calls_left.push((key.clone(), invocation.parent.clone()));
+                    }
                     let already_submitted = self.submitted_gpu_jobs.lock().unwrap().contains_key(&key);
                     if !already_submitted
                         && !(held && root)
@@ -1133,15 +1174,25 @@ impl Service {
                         0 => holders.len() >= self.parallelism,
                         _ => holders.len() > self.parallelism,
                     };
+                    // As the log says it: the runs holding the CPU by their numbers here.
+                    let mut numbered = None;
                     let why = if held {
                         "waiting for this machine to finish updating".to_owned()
                     } else if invocation.degree > 0 && gpu_fenced {
                         "waiting for an earlier process to let go of the GPUs".to_owned()
                     } else if cpu_full {
+                        let runs: Vec<&str> = holders.iter().map(|(_, holder)| holder.id.as_str()).collect();
+                        numbered = Some(format!("waiting for this machine's CPU, held by {}", runs.join(", ")));
                         self.cpu_wait(&scope, &record, &holders)
                     } else if invocation.degree > 0 {
                         let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|sent| sent.job);
-                        sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| "waiting for a free GPU".to_owned())
+                        match sent {
+                            Some(job) if self.engine.files_in_memory() && short_jobs.contains_key(&job) => WAITS_FOR_ROOM.to_owned(),
+                            Some(job) if pool.scheduler().waits_for_ram(job) => "waiting for free RAM".to_owned(),
+                            _ => sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| "waiting for a free GPU".to_owned()),
+                        }
+                    } else if no_room {
+                        WAITS_FOR_ROOM.to_owned()
                     } else {
                         "waiting for its turn".to_owned()
                     };
@@ -1149,7 +1200,7 @@ impl Service {
                         && holders.iter().any(|(hscope, holder)| {
                             hscope != &scope || holder.invocation.local_private.is_some()
                         });
-                    self.waits_for(&key, &record, &why, private, &mut waiting);
+                    self.waits_for(&key, &record, numbered.as_deref().unwrap_or(&why), private, &mut waiting);
                     if let Err(error) = self.engine.in_line(&record.id, place, why) {
                         crate::private_io::failed(&self.engine, &record.id, "its place was not shown", &error);
                     }
@@ -1158,6 +1209,7 @@ impl Service {
             });
             if let Err(error) = step {
                 if crate::sealed_vault::downcast_locked(&error).is_none() {
+                    self.engine.folder_gone(&key.id, &error);
                     crate::journal::missed(&mut failed, &key.id, &error);
                 }
             }
@@ -1175,11 +1227,80 @@ impl Service {
             pool.yield_to(&constructions);
         }
         self.waits.lock().unwrap().retain(|key, _| waiting.contains(key));
+        if in_memory && !gpu_fenced {
+            self.make_room(&pool, short, &calls_left, &all_active()?, &waits)?;
+        }
         pool.lookahead(
             &self.engine,
             next_gpu.as_ref().map(|(key, record, plan)| (key, record, plan)),
         );
         failed.map_or(Ok(()), Err)
+    }
+    /// Has idle GPUs let go of the models they hold in the computer's RAM, one a pass, where that makes room for a waiting job, or for
+    /// the files of a run without a GPU (`short`). Else they wait for a run to end. Where none will, as each (`active`) waits for room
+    /// itself, or only for a call of its own and none of the `calls` left goes otherwise, the last one ends that gives some back: a
+    /// call whose caller holds RAM, or a run that does.
+    fn make_room(
+        &self, pool: &Arc<Pool>, short: Vec<(RunKey, Execution, u64)>, calls: &[(RunKey, String)], active: &[(Option<String>, Execution)],
+        waits: &dyn Fn(&Option<String>, &Execution) -> bool,
+    ) -> io::Result<()> {
+        let files = short.iter().map(|(_, _, bytes)| *bytes).collect();
+        let now = pool.scheduler().short_of_ram();
+        let mut short: Vec<(RunKey, Execution, Result<crate::scheduler::JobId, u64>)> = short.into_iter().map(|(key, record, bytes)| (key, record, Err(bytes))).collect();
+        short.extend(now.waiting.into_iter().filter_map(|(job, key)| {
+            let record = self.engine.get_in_scope(key.as_ref()?).ok()?;
+            Some((key?, record, Ok(job)))
+        }));
+        if short.is_empty() {
+            return Ok(());
+        }
+        if pool.scheduler().make_room(files) {
+            self.engine.notify_activity();
+            return Ok(());
+        }
+        // What holds RAM may be a run that ended a moment ago, or no run's.
+        let held: Vec<_> = pool.files_held().into_iter().map(Some).chain(now.running).collect();
+        let is_short = |key: &RunKey| short.iter().any(|(short, ..)| short == key);
+        // One whose calls have all ended goes on in a moment.
+        let has_call = |caller: &RunKey| calls.iter().any(|(call, of)| call.scope == caller.scope && *of == caller.id)
+            || active.iter().any(|(at, call)| *at == caller.scope && call.invocation.parent == caller.id);
+        let keys: Vec<RunKey> = active.iter().map(|(scope, record)| RunKey::new(scope.clone(), &record.id)).collect();
+        let stuck = active.iter().zip(&keys).all(|((scope, record), key)| is_short(key) || waits(scope, record) && has_call(key))
+            && held.iter().all(|key| key.as_ref().is_some_and(|key| keys.contains(key)))
+            && calls.iter().all(|(call, _)| is_short(call));
+        let gives = |key: &RunKey, record: &Execution| {
+            let caller = RunKey::new(key.scope.clone(), &record.invocation.parent);
+            held.iter().flatten().any(|held| held == key || *held == caller)
+        };
+        let ends = short.iter().filter(|(key, record, _)| stuck && (active.is_empty() || gives(key, record)));
+        let Some((key, record, waiting)) = ends.max_by_key(|(_, record, _)| record.accepted_at_ms) else { return Ok(()) };
+        // What ended since this pass looked at it has made room for it.
+        let bytes = match *waiting {
+            Err(bytes) => bytes,
+            Ok(job) => {
+                if pool.scheduler().short_of_ram().waiting.contains_key(&job) {
+                    pool.scheduler().plan_failed(job, api::output_capacity::NO_ROOM);
+                }
+                return Ok(());
+            }
+        };
+        crate::sealed_vault::within_scope_opt(key.scope.as_deref(), || {
+            if pool.hold_files(&self.engine, key.clone(), bytes).is_some() {
+                return Ok(()); // given back at once, which wakes the next pass
+            }
+            let failed = self.engine.fail_unstarted(&record.id, "machine_memory_small", api::output_capacity::NO_ROOM);
+            if let Some(calls) = self.calls() { calls.ended(&record.id); }
+            failed.map(drop)
+        })
+    }
+    /// About what `record`'s files take in memory (`Engine::files_size`).
+    fn files_size(&self, record: &Execution) -> io::Result<u64> {
+        if !self.engine.files_in_memory() {
+            return Ok(0);
+        }
+        let (held, run) = (self.catalog.resolve(&record.invocation.generation)?, &record.invocation);
+        let function = api::interface::entrypoint(&held.record.interface, &run.entrypoint);
+        function.map_or(Ok(0), |function| self.engine.files_size(&record.id, function, &run.input, &run.inputs))
     }
     /// What deviceless run `record` waits for while this machine's CPU slots are full: the runs holding them as its readers hear them
     /// (`others`, cl-1223), by their callers' ids, which each caller names as people know them (`waiting for LAB2-12 to finish with
@@ -1189,7 +1310,7 @@ impl Service {
             .iter()
             .map(|(scope, holder)| {
                 let caller = if scope == record_scope {
-                    crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.engine.caller_id(&holder.id))
+                    crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.engine.run_name(&holder.id).sent_as().to_owned())
                 } else {
                     format!("{}:{}", scope.as_deref().unwrap_or(""), holder.id)
                 };
@@ -1212,11 +1333,12 @@ impl Service {
             Some(holders) => format!("waiting for {holders} to finish with this machine's CPU"),
         }
     }
-    /// Run `record` left waiting `why` this pass: this machine's log says so when what it waits for changes. A project's run, or a
-    /// wait that names one (`private`), it doesn't say: no log of the machine's names a project's run (cl-1130).
+    /// Run `record` left waiting `why` this pass: this machine's log says so when what it waits for changes. A project's run (each of
+    /// a rental's is), or a wait that names one (`private`), it doesn't say: no log of the machine's names a project's run (cl-1130).
     fn waits_for(&self, key: &RunKey, record: &Execution, why: &str, private: bool, waiting: &mut HashSet<RunKey>) {
         waiting.insert(key.clone());
-        let why = match private || record.invocation.local_private.is_some() { true => "", false => why };
+        let project = key.scope.is_some() || record.invocation.local_private.is_some();
+        let why = match private || project { true => "", false => why };
         let mut waits = self.waits.lock().unwrap();
         let (_, said) = waits.entry(key.clone()).or_insert_with(|| (std::time::Instant::now(), String::new()));
         if said.as_str() != why {
@@ -1224,18 +1346,17 @@ impl Service {
             let moved = gist(said) != gist(why);
             why.clone_into(said);
             drop(waits);
-            if moved && !why.is_empty() { tracing::info!(run = %self.engine.caller_id(&record.id), "queue: {why}"); }
+            if moved && !why.is_empty() { tracing::info!(run = %record.id, "queue: {why}"); }
         }
     }
     /// Run `record` went: if it waited, this machine's log says how long, and for what last.
     fn went(&self, key: &RunKey, record: &Execution) {
         let Some((since, why)) = self.waits.lock().unwrap().remove(key).filter(|(_, why)| !why.is_empty()) else { return };
-        tracing::info!(run = %self.engine.caller_id(&record.id), "queue: goes after {:.1} s {why}", since.elapsed().as_secs_f64());
+        tracing::info!(run = %record.id, "queue: goes after {:.1} s {why}", since.elapsed().as_secs_f64());
     }
     /// The plan `record` runs: its journaled preparation's, else a weightless call's.
     fn plan(&self, pool: &Pool, record: &Execution) -> io::Result<Plan> {
-        let scope = self.engine.private_storage(&record.id)?;
-        crate::private_io::within(scope, || self.plan_scoped(pool, record))
+        crate::private_io::within(Engine::project_of(record)?, || self.plan_scoped(pool, record))
     }
     fn plan_scoped(&self, pool: &Pool, record: &Execution) -> io::Result<Plan> {
         let invocation = &record.invocation;
@@ -1256,35 +1377,42 @@ impl Service {
         pool: &Arc<Pool>,
         record: &Execution,
         calls: Option<Arc<crate::calls::Calls>>,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Offered> {
         let held = match self.catalog.resolve(&record.invocation.generation) {
             Ok(held) => held,
             Err(error) => {
-                self.engine.fail_unstarted(
+                self.engine.refuse(
                     &record.id,
                     "environment_unavailable",
                     format!("The package's install on this machine is gone ({error}). Run it again to reinstall it."),
                 )?;
-                return Ok(false);
+                return Ok(Offered::Ended);
             }
         };
         if !held.record.owns(&record.invocation.module, &record.invocation.package) {
-            self.engine.fail_unstarted(
+            self.engine.refuse(
                 &record.id,
                 "environment_unavailable",
                 "The package installed on this machine isn't the one this run was prepared with. Run it again.",
             )?;
-            return Ok(false);
+            return Ok(Offered::Ended);
         }
         let plan = match self.plan(pool, record) {
             Ok(plan) => plan,
             Err(error) => {
                 let reason = format!("run preparation plan failed: {error}");
-                self.engine.fail_unstarted(&record.id, "plan_failed", reason)?;
-                return Ok(false);
+                self.engine.refuse(&record.id, "plan_failed", reason)?;
+                return Ok(Offered::Ended);
             }
         };
-        pool.dispatch_cpu(&self.engine, record, held.application(&record.invocation.module)?, plan, calls)
+        let held = held.application(&record.invocation.module)?;
+        let bytes = self.files_size(record)?;
+        if bytes > 0 {
+            self.engine.writable(&record.id)?; // else it's given back at once, which wakes the next pass
+        }
+        let Some(files) = pool.hold_files(&self.engine, self.engine.run_key(&record.id), bytes) else { return Ok(Offered::NoRoom(bytes)) };
+        let went = pool.dispatch_cpu(&self.engine, record, held, plan, calls, files)?;
+        Ok(if went { Offered::Went } else { Offered::Ended })
     }
 
     /// Resolve generation & plan for a GPU run and submit it to `Engine::NodeScheduler`.
@@ -1299,7 +1427,7 @@ impl Service {
         let held = match self.catalog.resolve(&record.invocation.generation) {
             Ok(held) => held,
             Err(error) => {
-                self.engine.fail_unstarted(
+                self.engine.refuse(
                     &record.id,
                     "environment_unavailable",
                     format!("The package's install on this machine is gone ({error}). Run it again to reinstall it."),
@@ -1308,7 +1436,7 @@ impl Service {
             }
         };
         if !held.record.owns(&record.invocation.module, &record.invocation.package) {
-            self.engine.fail_unstarted(
+            self.engine.refuse(
                 &record.id,
                 "environment_unavailable",
                 "The package installed on this machine isn't the one this run was prepared with. Run it again.",
@@ -1321,15 +1449,27 @@ impl Service {
                 let reason = format!("run preparation plan failed: {error}");
                 let job_id = pool.host_budget().alloc_job_id();
                 pool.scheduler().plan_failed(job_id, reason.clone());
-                self.engine.fail_unstarted(&record.id, "plan_failed", reason)?;
+                self.engine.refuse(&record.id, "plan_failed", reason)?;
                 return Ok(None);
             }
         };
         let held_app = held.application(&record.invocation.module)?;
-        let spec = pool.build_job_spec(&self.engine, record, &held_app, &plan);
+        let mut spec = pool.build_job_spec(&self.engine, record, &held_app, &plan);
+        spec.files_bytes = self.files_size(record)?;
         pool.submit_gpu_run(&self.engine, record, held_app, plan, spec, calls)
     }
 }
+
+/// What came of offering a run without a GPU to the CPU (`Service::offer_cpu`).
+enum Offered {
+    Went,
+    /// It ended instead, or it had gone.
+    Ended,
+    /// Its files, of so many bytes, don't fit in the computer's RAM now.
+    NoRoom(u64),
+}
+
+const WAITS_FOR_ROOM: &str = "waiting for memory for its files";
 
 /// The most `free_executor_holds` waits for what busy executors let go to leave the store's holds.
 const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1337,4 +1477,35 @@ const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// What a waiting reason says without its counts (`52GB to download`, `215MB of 18GB`, `305 of 484 pieces`): its words.
 fn gist(why: &str) -> String {
     why.chars().filter(|c| !c.is_ascii_digit() && *c != '.').collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rental's runs are all projects', so its log says nothing of what one waits for, or that it goes.
+    #[test]
+    fn a_rentals_log_names_no_run_that_waits() {
+        const WHY: &str = "waiting for a free GPU";
+        for (encrypt, scope, says) in [(api::config::EncryptObjects::Ephemeral, Some("project:a"), ""), (api::config::EncryptObjects::Off, None, WHY)] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = crate::storage::open(&dir.path().join("store")).unwrap();
+            let service = Service::open_with_options(&dir.path().join("engine"), &dir.path().join("generations"), 1, store, false, encrypt, false).unwrap();
+            if let Some(vault) = service.engine.sealed_vault() {
+                vault.unlock_scope("project:a", [1; 32], "actor").unwrap();
+            }
+            // Its own thread looks at the run too.
+            *service.stopped.lock().unwrap() = true;
+            service.engine.notify_activity();
+            service.dispatch_thread.lock().unwrap().take().unwrap().join().unwrap();
+            crate::sealed_vault::within_scope_opt(scope, || {
+                let accepting = crate::journal::Accepting { id: "RUN-1", digest: "sha256:a", invocation: Default::default(), objects: &[], spec: b"{}" };
+                let (run, _) = service.engine.accept_runs("actor", vec![accepting], false).unwrap().remove(0).unwrap();
+                let key = service.engine.run_key(&run.id);
+                service.waits_for(&key, &run, WHY, false, &mut HashSet::new());
+                // What the log says of it, now and when it goes; nothing if empty.
+                assert_eq!(service.waits.lock().unwrap()[&key].1, says);
+            });
+        }
+    }
 }

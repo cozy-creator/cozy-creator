@@ -620,15 +620,15 @@ pub(crate) async fn recommended_groups(
                             guard.insert(format!("{hub} {org}/{name}"), (now, strength));
                         }
                         Err(why) => {
-                            tracing::warn!("{org}/{name}: its recommended strength is unread ({why}); defaulting to 1.0");
+                            tracing::warn!("a LoRA's recommended strength is unread; defaulting to 1.0");
                             unread.insert(format!("{org}/{name}"), why);
                         }
                     }
                 }
             }
             Err(why) => {
+                tracing::warn!("the recommended strength of {} LoRAs is unread ({}); defaulting to 1.0", missing.len(), why.code);
                 for (org, name) in missing {
-                    tracing::warn!("{org}/{name}: its recommended strength is unread ({}); defaulting to 1.0", why.message);
                     unread.insert(format!("{org}/{name}"), why.message.clone());
                 }
             }

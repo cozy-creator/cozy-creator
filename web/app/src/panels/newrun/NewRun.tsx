@@ -4,20 +4,23 @@ import { useNavigate, useSearchParams } from "react-router-dom"
 import { useConnection } from "../../app/Connection"
 import { useReloadHold } from "../../app/reload"
 import { useProjectId, useTo } from "../../app/Shell"
-import type { RunRequest, Submitted, Target } from "../../api/calcifer"
+import { RUNTIME_ENVELOPE_FIELDS, type AskedPrompt, type RunRequest, type Submitted, type Target } from "../../api/calcifer"
 import type { TargetInterface, TargetRequest } from "../../types"
 import { say } from "../../ui/notes"
-import { Failure } from "../common"
+import { AsWritten, Failure, useRewriterSetting } from "../common"
 import { DrawerFrame } from "../Drawer"
 import { DropZone, FileRow, useFiles } from "../FileDrop"
 import { shown } from "../format"
 import { OnMachine } from "../machines/OnMachine"
 import { runName } from "../runs/words"
-import { hideFiles, revealFiles } from "./fields"
+import { hideFiles, revealFiles, typedInput } from "./fields"
 import { RunForm, UNREADABLE } from "./RunForm"
 
 /** Local code names a path on this computer: only a terminal can. */
 const localCode = (target: string) => /^(\.{0,2}[/\\]|~|[A-Za-z]:[/\\])/.test(target) || /\.py(\/|$)/.test(target)
+
+/** The fields of a run whose prompt was rewritten. */
+const typedOf = (asked?: AskedPrompt) => Object.keys(asked?.typed ?? {})
 
 function Picker({ onPick }: { onPick: (target: string) => void }) {
   const { client } = useConnection()
@@ -58,15 +61,16 @@ function Picker({ onPick }: { onPick: (target: string) => void }) {
   )
 }
 
-/** Run any function: a form from its interface, or YAML text. */
-function Asking({ target, resolved, id, startInput }: { target: string; resolved: Target; id: string; startInput?: Record<string, unknown> }) {
+/** Run any function: a form from its interface, or YAML text. `asked`: how the run it's copied from had its prompt. */
+function Asking({ target, resolved, id, startInput, asked }: { target: string; resolved: Target; id: string; startInput?: Record<string, unknown>; asked?: AskedPrompt }) {
   const { client } = useConnection()
   const navigate = useNavigate()
   const to = useTo()
   const files = useFiles([], id)
   const iface = resolved.interface as TargetInterface
   const entry = (iface.functions ?? iface.entrypoints)?.find((candidate) => candidate.name === resolved.function)
-  const fields = useMemo(() => (resolved.request as TargetRequest | null | undefined)?.fields ?? [], [resolved])
+  const request = resolved.request as TargetRequest | null | undefined
+  const fields = useMemo(() => request?.fields ?? [], [request])
   const declared = useMemo(() => new Set(fields.map((field) => field.name)), [fields])
   const [values, setValues] = useState<Record<string, unknown>>(startInput ?? {})
   const [mode, setMode] = useState<"form" | "text">("form")
@@ -75,6 +79,13 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
   const [modelTerms, setModelTerms] = useState<Record<string, string>>({})
   const [loras, setLoras] = useState("")
   const [lane, setLane] = useState("")
+  const wasPlain = asked?.rewriter === "off"
+  const [plain, setPlain] = useState(wasPlain)
+  // One the run named itself: it rewrites with Settings off too, and for a package that has no prompt guide.
+  const own = wasPlain ? undefined : asked?.rewriter
+  const rewritable = resolved.rewrites || typedOf(asked).length > 0
+  const settingsOff = useRewriterSetting() === "off" && rewritable && !own
+  const rewriter = plain || settingsOff ? "off" : own
   const [switchNote, setSwitchNote] = useState("")
   const initialValues = useMemo(() => JSON.stringify(startInput ?? {}), [startInput])
   const hasUnsentInput =
@@ -84,11 +95,12 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
     JSON.stringify(values) !== initialValues ||
     Object.values(modelTerms).some((v) => v.trim() !== "") ||
     loras.trim() !== "" ||
-    lane.trim() !== ""
+    lane.trim() !== "" ||
+    plain !== wasPlain
   useReloadHold(hasUnsentInput)
 
-  // What Run again brought that this release doesn't declare goes on being sent, and says so. `models` is what it chose, which `input` takes.
-  const extra = Object.keys(values).filter((name) => !declared.has(name) && name !== "models")
+  // What Run again brought that this release refuses: the person leaves it out. `models` is what it chose, which `input` takes.
+  const extra = request?.open ? [] : Object.keys(values).filter((name) => !declared.has(name) && name !== "models" && !RUNTIME_ENVELOPE_FIELDS.includes(name))
   const unreadable = Object.values(values).includes(UNREADABLE)
 
   const toText = () => {
@@ -121,8 +133,9 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
       ...(terms.length ? { terms } : {}),
       ...(loraList.length ? { loras: loraList } : {}),
       ...(lane.trim() ? { lane: lane.trim() } : {}),
+      ...(rewriter ? { rewriter } : {}),
     }
-  }, [target, id, mode, values, text, modelTerms, loras, lane])
+  }, [target, id, mode, values, text, modelTerms, loras, lane, rewriter])
 
   const done = ({ run, notes, replay }: Submitted) => {
     // One note for one run, whatever it has to say.
@@ -165,9 +178,12 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
             return next
           })} />
           {extra.length > 0 && (
-            <p className="warn">
-              This release doesn't take {extra.join(", ")}. They're sent anyway, and Cozy drops what it can't use and tells you.
-            </p>
+            <div className="row center">
+              <p className="warn">This release doesn't take {extra.join(", ")}, so it refuses the run.</p>
+              <button type="button" className="tb" onClick={() => setValues((now) => Object.fromEntries(Object.entries(now).filter(([name]) => !extra.includes(name))))}>
+                Leave out
+              </button>
+            </div>
           )}
           {unreadable && <p className="warn">A field above isn't valid yet, so this can't run.</p>}
         </>
@@ -203,9 +219,9 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
                 <code>{label}</code> is a file from the earlier run.
               </p>
             ))}
-          <p className="muted">Fields the function doesn't take are dropped, with a warning on the run.</p>
         </>
       )}
+      {rewritable && <AsWritten checked={rewriter === "off"} fixed={settingsOff} onChange={setPlain} />}
       <details className="sect">
         <summary>Models and precision</summary>
         <div className="stack">
@@ -288,8 +304,8 @@ export function NewRun() {
   }, [only, resolved])
 
   const startInput = useMemo(() => {
-    const input = asked?.request?.input
-    return input && Object.fromEntries(Object.entries(input).filter(([name, value]) => !(name === "seed" && value === undefined)))
+    if (!asked?.request) return undefined
+    return Object.fromEntries(Object.entries(typedInput(asked.request)).filter(([name, value]) => !(name === "seed" && value === undefined)))
   }, [asked])
 
   const title = picked ? `Run ${shown(picked)}` : "New run"
@@ -303,6 +319,7 @@ export function NewRun() {
       <Failure error={askedError} lead={`Couldn't load run ${again}`} />
       {again && asked && !asked.request && <p className="warn">Cozy has no record of what run {again} was asked to do.</p>}
       {again && asked?.request && <p className="muted">Copied from run {again}: its input, models and LoRAs. Its precision, GPUs and attention kernel aren't copied.</p>}
+      {again && typedOf(asked?.request?.prompt).length > 0 && <p className="muted">The prompt is as it was before its rewrite.</p>}
       {!picked && !again && <Picker onPick={setPicked} />}
       {local && picked && (
         <p className="muted">{picked} is a path on this computer, so it can only run from a terminal.</p>
@@ -321,7 +338,7 @@ export function NewRun() {
         </ul>
       )}
       {resolved?.function && picked && (!again || asked) && (
-        <Asking key={`${picked}:${again ?? ""}`} target={picked} resolved={resolved} id={id} startInput={startInput} />
+        <Asking key={`${picked}:${again ?? ""}`} target={picked} resolved={resolved} id={id} startInput={startInput} asked={asked?.request?.prompt} />
       )}
     </DrawerFrame>
   )

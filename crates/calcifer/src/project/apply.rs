@@ -28,6 +28,7 @@ use super::{
     Doc, Project, assets, canvas,
     crdt::Document,
     db::CardRow,
+    edits::edits,
     folder::{self, Folder, Lock},
     format::{self, ASSET_TYPE, VIDEO_TIMELINE, ENHANCED, EnhancedPrompt, NODE_KIND, REWRITER, TEXT, canonical},
     graph::{self, name_key},
@@ -1544,9 +1545,8 @@ impl Planning<'_> {
         if same(theirs, base) || same(mine, theirs) {
             return mine.clone();
         }
-        let ty = field.map(|field| field.ty);
         match (mine, base, theirs) {
-            (Value::String(mine), Value::String(base), Value::String(theirs)) if matches!(ty, Some(FieldType::Words | FieldType::Prompt)) => {
+            (Value::String(mine), Value::String(base), Value::String(theirs)) if field.is_some_and(super::crdt::is_prose) => {
                 json!(self.words(path, text.id, &text.at, text.heads, rev, name, base, mine, theirs).unwrap_or_else(|| theirs.clone()))
             }
             (Value::Object(mine), Value::Object(base), Value::Object(theirs)) => {
@@ -1618,16 +1618,18 @@ impl Planning<'_> {
             return Some(mine.to_owned());
         }
         let (base, mine, theirs) = (base.trim_end(), mine.trim_end(), theirs.trim_end());
-        let (ours, others) = (hunks(base, mine), hunks(base, theirs));
+        let (ours, others) = (edits(base, mine), edits(base, theirs));
         if ours.iter().any(|one| others.iter().any(|other| one != other && overlap(one, other))) {
             self.conflict(path, json!(mine), json!(theirs), name, Some(at.split('.').next().unwrap_or(at)), rev);
             return self.force.then(|| mine.to_owned());
         }
-        // From the last to the first, so each one's place is as the rev had it.
-        let splices: Vec<Splice> = ours.iter().rev().filter(|one| !others.contains(one))
-            .map(|one| Splice { at: one.start as u32, delete: (one.end - one.start) as u32, insert: one.insert.clone() }).collect();
-        match self.document.typed(id, at, heads, &splices) {
-            Ok(words) => Some(words),
+        let splices: Vec<Splice> = ours.into_iter().filter(|one| !others.contains(one)).collect();
+        match self.document.typed(id, at, heads, &splices, None) {
+            Ok(Some((place, words))) if place == super::crdt::split_field_path(at) => Some(words),
+            Ok(_) => {
+                self.conflict(path, json!(mine), json!(theirs), name, Some(at.split('.').next().unwrap_or(at)), rev);
+                self.force.then(|| mine.to_owned())
+            }
             Err(why) => {
                 self.told.error(path, why.into_message());
                 None
@@ -1796,60 +1798,10 @@ fn empty_ask() -> NewAsset {
     NewAsset { tool: String::new(), at: None, name: None, exact: true, fields: Map::new(), kind: None, reads: None, moves: Default::default(), placed: Default::default() }
 }
 
-/// One edit of some words: `start..end` of the old, by character, as `insert`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Hunk {
-    start: usize,
-    end: usize,
-    insert: String,
-}
-
 /// Whether two edits of the same words touch: ranges that overlap, or an insertion at or in the other's range.
-fn overlap(a: &Hunk, b: &Hunk) -> bool {
-    let inside = |point: usize, other: &Hunk| other.start <= point && point <= other.end;
-    (a.start < b.end && b.start < a.end) || (a.start == a.end && inside(a.start, b)) || (b.start == b.end && inside(b.start, a))
-}
-
-/// The edits from `old` to `new`, by character: their common start and end aside, a longest common subsequence of the rest, else one edit.
-fn hunks(old: &str, new: &str) -> Vec<Hunk> {
-    let (a, b): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
-    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    let end = a[start..].iter().rev().zip(b[start..].iter().rev()).take_while(|(x, y)| x == y).count();
-    let (a, b) = (&a[start..a.len() - end], &b[start..b.len() - end]);
-    if a.is_empty() && b.is_empty() {
-        return vec![];
-    }
-    let one = || vec![Hunk { start, end: start + a.len(), insert: b.iter().collect() }];
-    if a.is_empty() || b.is_empty() || a.len() * b.len() > 4_000_000 {
-        return one();
-    }
-    // lengths[i][j]: the longest common subsequence of a[i..] and b[j..].
-    let width = b.len() + 1;
-    let mut lengths = vec![0u16; (a.len() + 1) * width];
-    for i in (0..a.len()).rev() {
-        for j in (0..b.len()).rev() {
-            lengths[i * width + j] = if a[i] == b[j] { lengths[(i + 1) * width + j + 1].saturating_add(1) } else { lengths[(i + 1) * width + j].max(lengths[i * width + j + 1]) };
-        }
-    }
-    let (mut i, mut j, mut found, mut open): (usize, usize, Vec<Hunk>, Option<Hunk>) = (0, 0, vec![], None);
-    while i < a.len() || j < b.len() {
-        if i < a.len() && j < b.len() && a[i] == b[j] {
-            found.extend(open.take());
-            i += 1;
-            j += 1;
-            continue;
-        }
-        let hunk = open.get_or_insert_with(|| Hunk { start: start + i, end: start + i, insert: String::new() });
-        if j < b.len() && (i == a.len() || lengths[i * width + j + 1] >= lengths[(i + 1) * width + j]) {
-            hunk.insert.push(b[j]);
-            j += 1;
-        } else {
-            i += 1;
-            hunk.end = start + i;
-        }
-    }
-    found.extend(open);
-    found
+fn overlap(a: &Splice, b: &Splice) -> bool {
+    let inside = |point: u32, other: &Splice| other.at <= point && point <= other.at + other.delete;
+    (a.at < b.at + b.delete && b.at < a.at + a.delete) || (a.delete == 0 && inside(a.at, b)) || (b.delete == 0 && inside(b.at, a))
 }
 
 /// What a rev of the file names: the heads it stands for and the boxes then, or why not.

@@ -3110,6 +3110,8 @@ pub(crate) mod tests {
         // Signed out of a key the Hub still names, as one from a file is (`cozy login --key`): the machine would still take it.
         let mut open = link.watch().await.unwrap();
         assert!(open.next().await.unwrap().is_ok());
+        // Calcifer follows it too, with a call of its own: answered by now, so none is on its way as the calls are counted.
+        rental.soon("Calcifer doesn't follow it", || machines.live_frame("ryuk").is_some()).await;
         std::fs::remove_file(hub.device_key(&home)).unwrap();
         assert!(machines.account_signed_out(hub).await.is_empty());
         let ends = async { while open.next().await.is_some() {} };

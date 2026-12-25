@@ -33,6 +33,8 @@ mod plain_tests;
 #[cfg(test)]
 mod rewrite_tests;
 #[cfg(test)]
+mod files_room_tests;
+#[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
 mod inspect;
@@ -67,6 +69,7 @@ pub(crate) use binder::Inline;
 mod tools;
 mod unseen;
 mod draft_takes;
+mod edits;
 mod values;
 mod vlm_routes;
 mod walker;
@@ -95,7 +98,7 @@ use axum::{
 };
 use futures_util::{FutureExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use api::{
-    calcifer::{Kind as RunKind, NoteLevel, On, Run, RunQuote, StagedInput, Status as RunStatus, SubmitRun, Warning},
+    calcifer::{AskedPrompt, Kind as RunKind, NoteLevel, On, Run, RunQuote, StagedInput, Status as RunStatus, SubmitRun, Warning},
     choices::{self, Choices},
     config::Origin,
     error::{Error, Kind},
@@ -103,7 +106,7 @@ use api::{
     machine as v1,
     calcifer::project::{
         Approve, Approved, Asked, Asset as Row, Cancel, Cancelled, Cut, File as Listing, Import, Imported, Job, JobState, Known, Machines as ProjectMachines, AppearanceKept as ProjectAppearance, Moved as ProjectMoved, Name as ProjectName, MainFile, Open, Opened,
-        NoGpu, NoRoom, Orphan, Projects as Listed, Queued, QueuedNow, Reclaim, Reclaimed, Rename, Renamed, Rendered, Runs, Said, Standing as RowStanding, State as ProjectState, Unpin, Unpinned,
+        NoMachine, NoRoom, Orphan, Projects as Listed, Queued, QueuedNow, Reclaim, Reclaimed, Rename, Renamed, Rendered, Runs, Said, Standing as RowStanding, State as ProjectState, Unpin, Unpinned,
         TakeNow, Unused, VersionPrefix, Warning as ProjectWarning,
     },
 };
@@ -119,7 +122,7 @@ use crate::{
     placement::{self, Offer},
     plan,
 };
-use folder::{Ask, Coming, Failed, Files, Folder, Lock, Pending, Take, Target, Tried, Version};
+use folder::{Ask, Coming, Failed, Files, Lock, Pending, Take, Target, Tried, Version};
 use format::{ALL, Doc, Standing, State as Stand, Tool};
 use graph::name_key;
 pub(crate) use host::Package;
@@ -139,6 +142,8 @@ pub(crate) struct Projects {
     open: Mutex<HashMap<String, Weak<Project>>>,
     /// Plaintext projects a request used, held until `LINGER` after the last, by id, with their project.db's file as it was then.
     lingering: Mutex<HashMap<String, Lingering>>,
+    /// The projects let go with work going, as their folders were gone (`left`), and from where to where each was moved.
+    left: Mutex<HashMap<String, Option<(PathBuf, PathBuf)>>>,
     /// What was last heard of each published package projects name, by `with`.
     heard: Mutex<HashMap<String, Heard>>,
     /// How many times that changed: what a read said of them is good until then.
@@ -214,6 +219,10 @@ pub(crate) struct Project {
     working: Mutex<HashMap<String, bool>>,
     /// Whether its files are being measured (`measure_soon`), and if so whether more landed meanwhile, measured once it ends.
     measuring: Mutex<Option<bool>>,
+    /// Its walk and its chats' calls as they go, stopped if its folder is opened elsewhere (`stop`).
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// Its folder, open: where that is now tells it, moved, from a copy (`copied_from`). None of an encrypted one's.
+    place: Option<std::fs::File>,
     /// Tells the walker something was asked.
     asked: Notify,
     /// Tells what's being sent that some of it was canceled.
@@ -353,7 +362,7 @@ fn watch(id: &str, dir: &FsPath) -> Option<platform::watch::Watcher> {
     let (stirred, files) = (id.to_owned(), dir.join(folder::FILES));
     let dirs = [(dir, Writes::Named(&[db::DB, db::WAL])), (files.as_path(), Writes::None)];
     Watcher::new("project-watch", &dirs, move || crate::events::project_stirred(&stirred))
-        .inspect_err(|error| warn!("{}: what other programs change in it isn't seen: {error}", dir.display()))
+        .inspect_err(|error| crate::private_io::warn_of(dir, "what other programs change in it isn't seen", || error.to_string()))
         .ok()
 }
 
@@ -394,7 +403,7 @@ impl Projects {
                 chosen(api, folder);
             }
             let asked = renders_follow(api, folder).unwrap_or_else(|e| {
-                warn!("{}: its renders asked of {old} keep that name: {}", folder.dir.display(), e.message);
+                crate::private_io::warn_of(&folder.dir, &format!("its renders asked of {old} keep that name ({})", e.code), || e.message.clone());
                 false
             });
             if chose || asked {
@@ -406,6 +415,11 @@ impl Projects {
     /// Each project open now, held for as long as the caller holds it.
     fn now_open(&self) -> Vec<Arc<Project>> {
         self.open.lock().expect("projects lock").values().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Whether project `id` is open, maybe where it was before it moved, or was let go as it moved, with work going.
+    fn worked_on(&self, id: &str) -> bool {
+        self.left.lock().expect("left lock").contains_key(id) || self.open.lock().expect("projects lock").get(id).is_some_and(|open| open.strong_count() > 0)
     }
 
     /// Project `id` as it's open now, if it is.
@@ -442,15 +456,18 @@ impl Projects {
         Ok(project)
     }
 
-    /// A project lingering in `dir` whose project.db isn't the file it was (its folder deleted and made again), let go: what opens there
-    /// now reads the new file, never the old one's connections and document a lingering project would keep shared.
-    fn let_go_replaced(&self, dir: &FsPath) {
+    /// A plain project open in `dir` whose project.db isn't the file it was (its folder deleted or moved, and another there now), let go:
+    /// what opens there now reads the new file, never the old one's connections and document an open project keeps shared.
+    fn let_go_replaced(&self, api: &Api, dir: &FsPath) -> Result<(), Error> {
         let now = db_file(dir);
-        let mut lingering = self.lingering.lock().expect("lingering lock");
-        let stale: Vec<String> = lingering.iter().filter(|(_, held)| held.project.folder.dir == dir && held.project.db_file != now).map(|(id, _)| id.clone()).collect();
-        let gone: Vec<Lingering> = stale.iter().filter_map(|id| lingering.remove(id)).collect();
-        drop(lingering);
-        drop(gone);
+        for open in self.now_open().into_iter().filter(|open| open.place.is_some() && open.folder.dir == dir && open.db_file != now) {
+            // Its work goes on where it was moved to, and what is here is a copy of it: the index says so to `copied_from`.
+            if let Some(at) = moved_to(api, &open).filter(|at| at != dir) {
+                reserve_code(api.calcifer.store(), &open.id, &unique_name(api, &open.id, &at, folder_name(&at))?, &at, Some(&open.code))?;
+            }
+            stop(api, &open)?;
+        }
+        Ok(())
     }
 
     /// Every currently open project (encrypted or plain) checkpoints and closes its SQLite
@@ -529,18 +546,15 @@ impl Projects {
         let mount_id = vault::mount_identity(&root);
         let physical = current_view(&root)?;
         let dir = physical.as_path();
-        self.let_go_replaced(dir);
+        self.let_go_replaced(api, dir)?;
         let (folder, Identified { id, name, code, key }) = tokio::task::block_in_place(|| Folder::open_with(dir, api.machines.hubs.home(), |folder| {
+            folder.knows(&api.packages);
             let identified = identify_loaded(api, dir, folder)?;
             let id = &identified.id;
-            // Validate a move before inherited local work can be unbound or resumed. A
-            // rendering project keeps its original physical folder until its runs land.
+            // Open somewhere else: its folder was moved here, since a copy has an id of its own by now.
             let moved = self.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade)
                 .filter(|open| open.root != root || open.mount_id != mount_id || open.folder.dir != dir);
-            if let Some(open) = moved {
-                if *open.walking.lock().expect("walking lock") { return Err(moved_busy(&open)); }
-                self.open.lock().expect("projects lock").remove(id);
-            }
+            if let Some(open) = moved && let Err(error) = stop(api, &open) { warn!("a project: its work where it was before its folder moved hasn't stopped: {}", error.code); }
             Ok(identified)
         }))?;
         IDENTITIES.lock().expect("identities lock").insert(dir.to_owned(), (id.clone(), name));
@@ -556,6 +570,7 @@ impl Projects {
             None => {
                 let unseen=unseen::read(&folder,&id)?;
                 let draft_takes = draft_takes::read(&folder)?;
+                let place = (!vault::encrypted(&root)).then(|| std::fs::File::open(dir).ok()).flatten();
                 let watch = (!vault::encrypted(&root)).then(|| watch(&id, dir)).flatten();
                 let project = Arc::new(Project {
                     id: id.clone(),
@@ -572,6 +587,8 @@ impl Projects {
                     walking: Mutex::new(false),
                     working: Mutex::default(),
                     measuring: Mutex::new(None),
+                    tasks: Mutex::default(),
+                    place,
                     asked: Notify::new(),
                     canceled: Notify::new(),
                     cutting: Arc::default(),
@@ -612,12 +629,7 @@ impl Projects {
             }
             Ok(_) => {}
             Err(error) => {
-                warn!(
-                    project = %project.id,
-                    code = %error.code,
-                    "project-open migration deferred: {}",
-                    error.message
-                );
+                crate::private_io::warn_of(&project.folder.dir, &format!("its migration waits for its next open ({})", error.code), || error.message.clone());
             }
         }
         // Told until a reader hears it: a project closes when nothing holds it, so this open may not be the one read.
@@ -626,6 +638,15 @@ impl Projects {
             if !told.contains(&said) { told.push(said); }
         }
         project.require_view()?;
+        // Moved while it worked: that goes on here, whoever opened it.
+        let left = self.left.lock().expect("left lock").remove(&project.id);
+        if let Some(moved) = left {
+            if let Some((from, _)) = moved.filter(|(from, _)| !same_folder(from, &project.root)) { crate::private_io::left_copy(&from, &project.root); }
+            let (api, id) = (api.clone(), project.id.clone());
+            tokio::spawn(async move {
+                if let Err(error) = api.projects.store(&api, &id).await { warn!(code = %error.code, "a moved project's work waits until it's used"); }
+            });
+        }
         Ok(project)
     }
 
@@ -721,12 +742,19 @@ pub(crate) fn gone(api: &Api, id: &str) -> Option<PathBuf> {
     }
 }
 
+/// Whether no folder this computer knows of holds encrypted project `id` any more: a locked one's index row has its folder and not its id,
+/// which its keybag says. One that can't be read may hold it.
+pub(crate) fn nowhere(store: &crate::store::Store, id: &str) -> bool {
+    let another = |path: &FsPath| !vault::keeps_index(path) || !vault::encrypted(path) || vault::project_id(path).is_some_and(|its| its != id);
+    store.project_roots().is_ok_and(|known| known.iter().all(|(its, path)| its != id && another(path)))
+}
+
 /// Projects whose folders are gone (deleted, moved, on a drive that isn't there) leave this computer (cl-1031): Calcifer keeps only
-/// where each was, its runs' routes go, and the local machine retires every record of it, now or, when it isn't running, as it
+/// where each was, its runs' routes go, and the local machine retires every record of it: now, as its last run there ends, or, when it isn't running, as it
 /// starts. Everything of value is in the folder: opened again from it, a project registers again from its own project.db.
 fn let_go(api: &Api, ids: &[String]) -> Result<(), Error> {
     api.calcifer.store().projects_gone(ids).map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
-    for id in ids { api.calcifer.retire_project(id); }
+    for id in ids { left(api, id); }
     if let (Ok(Some(link)), Ok(runtime)) = (api.calcifer.link("local"), tokio::runtime::Handle::try_current()) {
         let ids = ids.to_vec();
         runtime.spawn(async move {
@@ -746,7 +774,7 @@ fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
     let stuck: HashSet<_> = known.iter().filter(|entry| match vault::recover_conversion(&entry.path) {
         Ok(()) => false,
         Err(why) => {
-            vault::once(&entry.path, "conversion", &why.code, || format!("{}: its last storage change isn't finished: {}", entry.path.display(), why.message));
+            vault::once(&entry.path, "conversion", &why.code, || format!("a project's last storage change isn't finished: {}", why.code));
             true
         }
     }).map(|entry| entry.id.clone()).collect();
@@ -757,11 +785,34 @@ fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
     // An earlier Calcifer may have opened one of its own folders: its row stays, unlisted and unopened.
     here.retain(|entry| !own_folder(&entry.path));
     // Every project has a code, its only address (cl-1171): a plain one with none in the index gets one now; an encrypted one's is its
-    // keybag's (`as_named`).
-    for entry in here.iter_mut().filter(|entry| entry.code.is_empty() && !vault::encrypted(&entry.path)) {
-        entry.code = backfill_code(store, entry)?;
+    // keybag's (`as_named`). One whose decryption finished only now has its own.
+    for entry in &mut here {
+        if entry.id.starts_with(LOCKED) {
+            if let Some(plain) = plain_again(store, entry) { *entry = plain; }
+        } else if entry.code.is_empty() && !vault::encrypted(&entry.path) {
+            entry.code = backfill_code(store, entry)?;
+        }
     }
     Ok(here)
+}
+
+/// The project of a row that says only its folder (`Store::project_locked`), if it's encrypted no more: known by the id and code in its
+/// `project.db`, which the index keeps. None while that can't be read, and for a copy of a project in another folder, whose id is that
+/// one's: the row stays as it is, and opening the project says why, or gives it an id.
+pub(crate) fn plain_again(store: &crate::store::Store, entry: &crate::state::KnownProject) -> Option<crate::state::KnownProject> {
+    if !entry.id.starts_with(LOCKED) || vault::encrypted(&entry.path) || vault::changing(&entry.path) { return None; }
+    let (id, kept) = vault::plain_address(&entry.path)?;
+    if original(store, &id, &entry.path).is_some() { return None; }
+    let plain = crate::state::KnownProject { id, ..entry.clone() };
+    let code = match kept.map(|code| reserve_code(store, &plain.id, &plain.name, &plain.path, Some(&code))) {
+        Some(reserved) if !reserved.as_ref().is_err_and(|error| error.code == "project_code_conflict") => reserved,
+        // It holds none, or another project's.
+        _ => backfill_code(store, &plain),
+    };
+    match code {
+        Ok(code) => Some(crate::state::KnownProject { code, ..plain }),
+        Err(error) => { crate::private_io::warn_of(&entry.path, &format!("the index couldn't keep its id ({})", error.code), || error.message.clone()); None }
+    }
 }
 
 /// A plain project's code, for an index from before codes: its `project.db`'s when that's free here, else a new one, kept in the index and,
@@ -776,7 +827,7 @@ fn backfill_code(store: &crate::store::Store, entry: &crate::state::KnownProject
         reserved => reserved?,
     };
     if let Some(conn) = conn.filter(|_| kept.as_deref() != Some(&code)) {
-        if let Err(error) = db::set_meta(&conn, &path, "code", Some(&code)) { warn!("{}: its code is kept at its next open: {}", path.display(), error.message); }
+        if let Err(error) = db::set_meta(&conn, &path, "code", Some(&code)) { crate::private_io::warn_of(&entry.path, &format!("its code is kept at its next open ({})", error.code), || error.message.clone()); }
     }
     Ok(code)
 }
@@ -799,8 +850,8 @@ const LOCKED: &str = "locked-";
 /// The project the index knows by `text`, its id, public code or its name (in any case). A locked one by its keybag's (`as_named`).
 fn known(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
     let mut indexed: Vec<_> = indexed(api)?.into_iter().map(as_named).collect();
-    // Copies of an encrypted project share its id and code: they name the one that's unlocked.
-    indexed.sort_by_key(|entry| !vault::unlocked(&entry.path));
+    // Copies of an encrypted project share its id and code, also with one that was decrypted: they name the one that can be read.
+    indexed.sort_by_key(|entry| vault::locked_now(&entry.path));
     if let Some(at) = indexed.iter().position(|entry| entry.id == text) {
         return Ok(indexed.swap_remove(at));
     }
@@ -810,9 +861,6 @@ fn known(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
         }
     }
     let mut named: Vec<_> = indexed.into_iter().filter(|entry| entry.name.eq_ignore_ascii_case(text)).collect();
-    // Its folder went while it works: where it is now, it's refused too.
-    let is = |open: &Project| open.id == text || code::parse(text).as_ref() == Some(&open.code) || folder_name(&open.root).eq_ignore_ascii_case(text);
-    if named.is_empty() && let Some(open) = api.projects.now_open().into_iter().find(|open| is(open) && at_work(api, open)) { return Err(moved_busy(&open)); }
     match named.len() {
         // One whose folder went is known by its folder alone (cl-1031): opened from it again, it is back as it was.
         0 => Err(Error::new(Kind::NotFound, "project_unknown", format!("There's no project called {text} on this computer."))
@@ -1019,7 +1067,7 @@ pub(crate) struct Landed<'a> {
 }
 
 /// What's measured of a file: a picture's or video's size, a video's rate and frames, a picture's alpha, a sound's length.
-pub(crate) use folder::{File as Facts, sent_here};
+pub(crate) use folder::{File as Facts, Folder, sent_here};
 
 /// What's measured of the picture, video or sound at `path`, as a project measures its files, with ffprobe (and ffmpeg, for a picture's
 /// alpha) from `tools`, else PATH's. None of anything else, or with no ffprobe here.
@@ -1131,16 +1179,44 @@ enum Keep<'a> {
     Key { key: &'a str, fresh: bool },
 }
 
-/// The project another folder in the index still holds by `id`: the one in `dir` is a copy of it. A path that leads to `dir` itself (a
-/// symlink, a second mount, its name in another case) holds no other project.
+/// The project another folder in the index still holds by `id`: the one in `dir` is a copy of it.
 fn original(store: &crate::store::Store, id: &str, dir: &FsPath) -> Option<crate::state::KnownProject> {
+    match store.known_project(id).ok().flatten() {
+        Some(known) if same_folder(&known.path, dir) => return None,
+        Some(known) if holds(&known.path, id) => return Some(known),
+        _ => {}
+    }
+    // A locked project is in the index by its folder alone (cl-1598): the keybag there says its id. Of two encrypted folders with one id,
+    // each opens while the other is locked, and one that's decrypted keeps it, there (`plain_again`) and wherever it's moved.
+    if vault::encrypted(dir) { return None; }
+    let mut locked = store.project_roots().ok()?;
+    locked.retain(|(row, _)| row.starts_with(LOCKED));
+    if locked.iter().any(|(_, path)| same_folder(path, dir)) { return None; }
+    let (row, _) = locked.into_iter().find(|(_, path)| holds(path, id) && !vault::decrypted_since(dir, id, path))?;
+    store.known_project(&row).ok().flatten()
+}
+
+/// `original`, or the project open or let go here by `id` where it is now, which the index may have let go or not have followed: its name and folder.
+/// None for that project itself, moved to `dir`: what lies where it was is the copy.
+fn copied_from(api: &Api, id: &str, dir: &FsPath) -> Option<(String, PathBuf)> {
+    let open = api.projects.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade);
+    let let_go = || api.projects.left.lock().expect("left lock").get(id).cloned().flatten().map(|(_, to)| to);
+    let now = open.as_ref().and_then(|open| moved_to(api, open)).or_else(|| let_go().filter(|at| holds(at, id)));
+    if now.as_ref().is_some_and(|at| same_folder(at, dir)) { return None; }
+    if let Some(known) = original(api.calcifer.store(), id, dir) { return Some((known.name, known.path)); }
+    let at = now.or_else(|| open.map(|open| open.root.clone()))?;
+    (!same_folder(&at, dir) && holds(&at, id)).then(|| (folder_name(&at), at))
+}
+
+/// Whether `at` leads to `dir` itself: a symlink, a second mount, its name in another case.
+fn same_folder(at: &FsPath, dir: &FsPath) -> bool {
     use platform::durable::FileId;
-    let known = store.known_project(id).ok().flatten().filter(|known| known.path != dir)?;
-    if FileId::at(&known.path).is_ok_and(|other| FileId::at(dir).is_ok_and(|here| here == other)) { return None; }
-    let holds = if vault::encrypted(&known.path) {
-        project_vault::Keybag::load(&known.path.join(project_vault::KEYBAG_FILE)).is_ok_and(|keybag| keybag.info().project_id == id)
-    } else { kept_identity(&known.path).is_some_and(|(held, _)| held == id) };
-    holds.then_some(known)
+    at == dir || FileId::at(at).is_ok_and(|other| FileId::at(dir).is_ok_and(|here| here == other))
+}
+
+/// Whether project `id` is in `at`.
+fn holds(at: &FsPath, id: &str) -> bool {
+    if vault::encrypted(at) { vault::kept_in_keybag(at) } else { kept_identity(at) }.is_some_and(|(held, _)| held == id)
 }
 
 /// The turn to give a new copy in `dir` its own id, from before its identity is read until it's written: opened twice at once, it gets
@@ -1151,7 +1227,7 @@ static COPYING: std::sync::LazyLock<(Mutex<HashSet<String>>, std::sync::Condvar)
 
 fn copy_turn(api: &Api, dir: &FsPath, kept: Option<(String, String)>) -> Result<Option<CopyTurn>, Error> {
     let logical = vault::logical(dir);
-    let Some((id, _)) = kept.filter(|(id, _)| original(api.calcifer.store(), id, &logical).is_some()) else { return Ok(None) };
+    let Some((id, _)) = kept.filter(|(id, _)| copied_from(api, id, &logical).is_some()) else { return Ok(None) };
     // Its gate first, which writing the id waits for: what holds the project alone may open it, and would wait for this turn.
     let gate = vault::read_for_writer(&logical)?;
     let (taken, freed) = &*COPYING;
@@ -1207,25 +1283,22 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
         if kept.as_ref().is_none_or(|(id, _)| id != &keybag.info().project_id) {
             return Err(Error::new(Kind::Conflict, "vault_identity", "This locked project's id doesn't match its key file."));
         }
-        if original(store, &keybag.info().project_id, &logical).is_some() {
+        if copied_from(api, &keybag.info().project_id, &logical).is_some() {
             return Err(Error::new(Kind::Conflict, "vault_copy", "Another folder already holds this locked project. Open that one, or move its folder here instead."));
         }
     }
     let (id, copy_of) = match &kept {
-        Some((id, _)) => match original(store, id, &logical) {
+        Some((id, _)) => match copied_from(api, id, &logical) {
             None => (id.clone(), None),
             Some(original) => (fresh_id(), Some(original)),
         },
         None => return Err(Error::new(Kind::Validation, "project_identity", format!("{} has no project id, so Cozy can't open it as a project.", dir.join(db::DB).display()))),
     };
-    let elsewhere = api.projects.open.lock().expect("projects lock").get(&id).and_then(Weak::upgrade).filter(|open| open.root != logical);
-    if let Some(open) = elsewhere
-        && at_work(api, &open) { return Err(moved_busy(&open)); }
     // Its name is its folder's (cl-1097): the index lists it so, and a folder renamed, here or by hand, renames it.
     let name = unique_name(api, &id, dir, folder_name(&logical))?;
-    if let Some(original) = copy_of {
-        let said = format!("{} is a copy of {} ({}), so Cozy opened it as a separate project called {name}.", logical.display(), original.name, original.path.display());
-        tracing::info!("{said}");
+    if let Some((original, at)) = copy_of {
+        let said = format!("{} is a copy of {original} ({}), so Cozy opened it as a separate project called {name}.", logical.display(), at.display());
+        crate::private_io::diagnose(dir, || said.clone());
         COPIES.lock().expect("copies lock").insert(logical.clone(), said);
     }
     let kept_code = kept.as_ref().filter(|(held, _)| held == &id).and(kept_code);
@@ -1250,21 +1323,51 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
     if kept_keys.last() != Some(&key) || review {
         keep(Keep::Key { key: &key, fresh: kept_keys.is_empty() || rekeyed })?;
     }
+    // A copy came with its original's marker, by which this computer's machine would take the original to be here still.
+    if kept.as_ref().is_some_and(|(held, _)| held != &id) && logical.join(::api::machine::LOCAL_PRIVATE_MARKER).exists() {
+        crate::private_io::descriptor_for_mounted(&logical, &id, 1)?;
+    }
     vault::register_plain_root(&logical, &id)?;
     Ok(Identified { id, name, code, key })
 }
 
-/// Whether anything of it goes on where it was opened: a render, a run, or a chat's calls between two answers.
+/// Whether anything of it goes on where it was opened, or did as it was let go (`left`): a render, a run, or a chat's calls between two
+/// answers. Never waits: what holds one of the locks is work too, and may be who asks.
 fn at_work(api: &Api, open: &Project) -> bool {
-    *open.walking.lock().expect("walking lock") || api.calcifer.has_runs(&open.id) || !open.working.lock().expect("working lock").is_empty()
+    api.projects.left.lock().expect("left lock").contains_key(&open.id) || open.walking.try_lock().map_or(true, |walking| *walking) || api.calcifer.has_runs(&open.id) || open.working.try_lock().map_or(true, |working| !working.is_empty())
 }
 
-/// A project moved by hand while it works isn't taken up in its new place: its runs land in the old one.
-fn moved_busy(open: &Project) -> Error {
-    let said = format!("{} was moved out of {} while it had runs going.", folder_name(&open.root), open.root.display());
-    Error::new(Kind::Conflict, "project_busy", said)
-        .remedy("Move it back and they finish, or restart Cozy to open it where it is now. What was running may have to be run again there.")
-        .next("cozy restart")
+/// Where the folder of a project at work is now, wherever it was moved: None if that can't be told.
+fn moved_to(api: &Api, open: &Project) -> Option<PathBuf> {
+    let at = open.place.as_ref().filter(|_| at_work(api, open)).and_then(platform::durable::path_now)?;
+    kept_identity(&at).is_some_and(|(id, _)| id == open.id).then_some(at)
+}
+
+/// Project `id` isn't where it was open any more: Calcifer stops following its runs (`retire_project`), and what opens it where it is now
+/// takes up what went on (`Projects::open`).
+pub(crate) fn left(api: &Api, id: &str) {
+    let open = api.projects.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade);
+    if api.calcifer.has_runs(id) || open.as_ref().is_some_and(|open| at_work(api, open)) {
+        let moved = open.and_then(|open| Some((open.root.clone(), moved_to(api, &open)?)));
+        let mut left = api.projects.left.lock().expect("left lock");
+        let known = left.entry(id.to_owned()).or_default();
+        if moved.is_some() { *known = moved; }
+    }
+    api.calcifer.folder_moved(id);
+    api.calcifer.retire_project(id);
+}
+
+/// `open` is somewhere else now. What goes on for it here stops where it stands, as when Calcifer stops: what drives and exports its runs,
+/// its walk and its chats' calls. Its machines go on with its runs. `project_busy`: its database is still in use where it was.
+fn stop(api: &Api, open: &Project) -> Result<(), Error> {
+    left(api, &open.id);
+    for task in open.tasks.lock().expect("tasks lock").drain(..) { task.abort(); }
+    api.projects.lingering.lock().expect("lingering lock").remove(&open.id);
+    crate::events::release_project_readers(&open.id);
+    crate::events::project_closed(&open.id);
+    open.folder.close_connections(false, Instant::now() + vault::LOCK_DRAIN)?;
+    api.projects.open.lock().expect("projects lock").remove(&open.id);
+    Ok(())
 }
 
 /// What the first open of a folder found to be a copy tells, once: its new identity, and the project it was a copy of.
@@ -1354,12 +1457,17 @@ pub(crate) fn resume(api: &Arc<Api>) {
 }
 
 async fn resume_one(api: &Arc<Api>, entry: &crate::state::KnownProject) {
-    if !tokio::task::block_in_place(|| owes_work(&entry.path)) { return; }
+    let Some(entry) = tokio::task::block_in_place(|| owing(api, entry)) else { return };
     if let Err(error) = api.projects.store(api, &entry.id).await {
-        warn!("resuming {}: {}", entry.path.display(), error.message);
+        crate::private_io::warn_of(&entry.path, &format!("its renders don't go on yet ({})", error.code), || error.message.clone());
     } else if vault::encrypted(&entry.path) {
         vault::stir();
     }
+}
+
+/// `entry` if its project holds work an earlier Calcifer left (`owes_work`), as it's known now that its storage change is finished.
+fn owing(api: &Api, entry: &crate::state::KnownProject) -> Option<crate::state::KnownProject> {
+    owes_work(&entry.path).then(|| api.calcifer.store().settled(entry.clone()))
 }
 
 /// Whether the project at `root` holds work an earlier Calcifer left: a run not settled, an output not exported, or a walk. A storage
@@ -1367,15 +1475,14 @@ async fn resume_one(api: &Arc<Api>, entry: &crate::state::KnownProject) {
 /// open recovers it, or says why not.
 fn owes_work(root: &FsPath) -> bool {
     let Ok(view) = vault::view(root) else { return false };
-    let read = || -> rusqlite::Result<bool> {
-        let conn = rusqlite::Connection::open_with_flags(view.join(db::DB), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.query_row(
-            &format!("SELECT EXISTS (SELECT 1 FROM runs WHERE state <> 'settled') OR EXISTS (SELECT 1 FROM outputs WHERE {}) OR EXISTS (SELECT 1 FROM walk)", crate::store::OWED),
-            [],
-            |row| row.get(0),
-        )
-    };
-    read().unwrap_or_else(|_| view.join(db::DB).exists())
+    let asked = format!("SELECT EXISTS (SELECT 1 FROM runs WHERE state <> 'settled') OR EXISTS (SELECT 1 FROM outputs WHERE {}) OR EXISTS (SELECT 1 FROM walk)", crate::store::OWED);
+    let at = view.join(db::DB);
+    // A stop in the middle of a write left that: `connect` would take the write back, and this only looks.
+    if at.with_extension("db-journal").exists() {
+        return true;
+    }
+    let read = db::connect(&at, true).ok().and_then(|conn| conn.query_row(&asked, [], |row| row.get(0)).ok());
+    read.unwrap_or_else(|| at.exists())
 }
 
 /// Takes up what `store`'s project owed when the Calcifer before this one stopped.
@@ -1423,6 +1530,20 @@ fn owe_unsent(store: &journal::ProjectStore) -> Result<(), Error> {
     }
 }
 
+impl Project {
+    /// Whether its folder is where it's open: not deleted, nor moved, with a copy of it on its way there or not.
+    fn in_place(&self) -> bool { self.root.exists() && (self.place.is_none() || db_file(&self.folder.dir) == self.db_file) }
+
+    /// `task` goes on for the project until it ends or the project is stopped (`stop`).
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> tokio::task::JoinHandle<()> {
+        let task = tokio::spawn(task);
+        let mut tasks = self.tasks.lock().expect("tasks lock");
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(task.abort_handle());
+        task
+    }
+}
+
 /// Starts the project's walker, or tells the one going that something was asked. Its board begins once the last walk's end is told.
 fn walk_under(api: &Arc<Api>, project: &Arc<Project>, walking: &mut bool) {
     if std::mem::replace(walking, true) {
@@ -1431,7 +1552,7 @@ fn walk_under(api: &Arc<Api>, project: &Arc<Project>, walking: &mut bool) {
     let active = project.jobs.begin();
     let walk = Walk::new(api, project);
     let api = api.clone();
-    tokio::spawn(async move {
+    project.spawn(async move {
         let access = match vault::admit_work(&walk.project).await {
             Ok(access) => access,
             Err(error) => {
@@ -1472,8 +1593,8 @@ fn walk_under(api: &Arc<Api>, project: &Arc<Project>, walking: &mut bool) {
 /// Keeps the board as the project's runs go, with the warnings their logs give, each once, as its asset's.
 fn following(api: &Arc<Api>, project: &Arc<Project>, active: u64) -> tokio::task::JoinHandle<()> {
     let mut tail = api.calcifer.subscribe();
-    let project = project.clone();
-    tokio::spawn(async move {
+    let (of, project) = (project, project.clone());
+    of.spawn(async move {
         loop {
             let (id, event) = match tail.recv().await {
                 Ok(heard) => heard,
@@ -1824,6 +1945,7 @@ impl Project {
         drop(walking);
         ended.into_iter().for_each(|job| keep_job(&self.folder, Some(job)));
         self.asked.notify_one();
+        history::tell(&self.folder);
         Ok(merged)
     }
 
@@ -1922,7 +2044,7 @@ async fn open(State(api): State<Arc<Api>>, headers: HeaderMap, retry:Option<axum
     let unread = match dir.join(db::DB).is_file() {
         true => {
             let identified = tokio::task::block_in_place(|| identify(&api, &dir)).map_err(Refusal)?;
-            api.projects.open_now(&identified.id).is_none().then_some(identified)
+            (!api.projects.worked_on(&identified.id)).then_some(identified)
         },
         false => None,
     };
@@ -2372,7 +2494,7 @@ fn read_tags(doc: &Doc, folder: &Folder, lock: &Lock, i: usize, package: &Packag
             lock.makes.extend(makes.clone().map(|makes| (key.clone(), makes)));
         })
     {
-        warn!("{}: {error}", key);
+        crate::private_io::warn_of(&folder.dir, "what a box makes isn't kept", || format!("{key}: {error}"));
     }
     !doc.assets[i].tool_makes && makes.is_some()
 }
@@ -3117,7 +3239,7 @@ async fn name(State(api): State<Arc<Api>>, Path(named): Path<String>, body: Resu
         crate::events::show_again(&api, &streams, &id);
         match api.projects.get(&api, &id) {
             Ok(project) => crate::events::project_settled(&project.folder.dir),
-            Err(e) => warn!("{}: {}", next.display(), e.0.message),
+            Err(e) => crate::private_io::warn_of(&next, &format!("it opens later under its new name ({})", e.0.code), || e.0.message.clone()),
         }
     }
     crate::events::projects_changed();
@@ -3286,7 +3408,7 @@ fn film_renamed(folder: &Folder, from: &str, to: &str) {
             && let Err(error) = std::fs::rename(&from, &to)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            warn!("{}: {error}", from.display());
+            crate::private_io::warn_of(&folder.dir, "a film keeps its old name", || format!("{}: {error}", from.display()));
         }
     }
 }
@@ -3690,7 +3812,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
         }
         if doc.tool(i).is_some() {
             said(&name, format!("{name} is made on this computer, for free"));
-            takes.push(Take { key: new_key(), asset: name.clone(), asked_as: asked_as(i), target: target.clone(), approve, rewriter: asked.rewriter.clone(), no_enhance: asked.no_enhance, verify_plan: asked.verify_plan, ..Take::default() });
+            takes.push(Take { key: new_key(), asset: name.clone(), asked_as: asked_as(i), target: target.clone(), approve, rewriter: asked.rewriter.clone(), no_enhance: asked.no_enhance, ..Take::default() });
             continue;
         }
         if asset.hollow {
@@ -3729,7 +3851,6 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             seed: asked.seeds.get(idx as usize).copied(),
             rewriter: asked.rewriter.clone(),
             no_enhance: asked.no_enhance || asked.character_look.is_some() || asked.video_span.is_some(),
-            verify_plan: asked.verify_plan,
             ..Take::default()
         };
         takes.extend((0..n).map(take));
@@ -3894,6 +4015,7 @@ async fn retry(
     crate::api::IdempotencyKey(key): crate::api::IdempotencyKey,
 ) -> Result<Response, Refusal> {
     let row = crate::api::find_scoped(&api, Some(&id), &run).await?;
+    let project = api.projects.get(&api, &id)?;
     let name = api.calcifer.run_name(&row);
     if row.state != crate::store::State::Settled {
         return Err(Refusal(Error::new(Kind::Conflict, "run_going", format!("{name} hasn't ended: nothing to retry")).next(format!("cozy run watch {name}"))));
@@ -3901,7 +4023,6 @@ async fn retry(
     if row.status == Some(RunStatus::Completed) {
         return Err(Refusal(Error::new(Kind::Conflict, "run_completed", format!("{name} completed: nothing to retry"))));
     }
-    let project = api.projects.get(&api, &id)?;
     let lock = project.folder.lock().map_err(Refusal)?;
     let made = lock.assets.values().find_map(|held| {
         let version = held.versions.iter().find(|version| (version.is_failed() || version.stopped()) && version.run == Some(row.number));
@@ -3923,7 +4044,7 @@ async fn retry(
         }
         // Its own: another take of its box may have failed since, with another.
         let seeds = version.and_then(|version| version.seed).into_iter().collect();
-        let asked = Runs { character_look, video_span: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
+        let asked = Runs { character_look, video_span: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -3933,10 +4054,22 @@ async fn retry(
         let said = format!("{name} ran local code, which goes from its folder");
         return Err(Refusal(Error::new(Kind::Usage, "retry_local_code", said).next(format!("cozy run {} …", row.target))));
     };
+    // One that ended before its prompt was rewritten has that done now.
+    let prompt = api.calcifer.prompt(&row).map_err(|e| Refusal(Error::internal("store_unreadable", e.to_string())))?;
+    let mut retry_input = asked.input;
+    let rewriter = prompt.unwritten.map(|unwritten| {
+        if unwritten.has_explicit_field("edit_frame.preserve_interior")
+            && let Some(serde_json::Value::Object(ef)) = retry_input.get_mut("edit_frame")
+        {
+            ef.entry("preserve_interior".to_owned())
+                .or_insert(serde_json::Value::Bool(false));
+        }
+        unwritten.rewriting.mode.to_string()
+    });
     // Its input as it was bound: what its words named is in it already.
-    let ask = api::calcifer::RunRequest { target: asked.target, input: Some(asked.input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, ..Default::default() };
+    let ask = api::calcifer::RunRequest { target: asked.target, input: Some(retry_input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, rewriter, ..Default::default() };
     vault::project_reply(&api, Some(&id), async {
-        let submitted = crate::runs::request(&api, &key, ask).await.map_err(Refusal)?;
+        let submitted = crate::runs::request_again(&api, &key, ask, prompt.asked).await.map_err(Refusal)?;
         let status = if submitted.replay { StatusCode::OK } else { StatusCode::ACCEPTED };
         Ok((status, Json(submitted)))
     }).await
@@ -3966,9 +4099,9 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
         let job = &graph.jobs[id];
         let run = runs.get(job.key.as_str()).copied();
         let held = walker.unable.get(&job.key);
-        let no_room = held.filter(|offer| !offer.no_gpu()).map(|short| NoRoom { line: placement::no_room_line(short, "render"), short: crate::bytes(short.short_bytes as f64) });
-        let no_gpu = held.filter(|offer| offer.no_gpu()).map(|offer| NoGpu { line: placement::no_gpu_line(offer, "render") });
-        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_gpu }
+        let no_room = held.filter(|offer| offer.short_bytes > 0).map(|short| NoRoom { line: placement::no_room_line(short, "render"), short: crate::bytes(short.short_bytes as f64) });
+        let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: placement::unable_line(offer, "render") });
+        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine }
     };
     graph.open_jobs().into_iter().map(row).collect()
 }
@@ -4275,7 +4408,7 @@ async fn measure_once(host: &Host, project: &Arc<Project>) {
     // ffmpeg first, holding nothing, then its turn, holding nothing of the project, then the project, holding no turn: a lock queued
     // on it waits for none of them, and while it waits no other project's thumbnails or measures wait for it (cl-1025).
     if let Err(error) = host.ffmpeg().await {
-        return warn!("measuring a project's files: {}", error.message);
+        return warn!("measuring a project's files: {}", error.code);
     }
     // Its turn, then the project now or not at all: waiting for the project holding a turn would hold up every other project's
     // measures behind one project's lock (cl-1025). Behind one, it waits its turn on the project holding none, then asks again.
@@ -4302,7 +4435,7 @@ async fn measure_once(host: &Host, project: &Arc<Project>) {
         measured
     });
     if let Ok(Err(error)) = measuring.await {
-        warn!("measuring a project's files: {}", error.message);
+        warn!("measuring a project's files: {}", error.code);
     }
 }
 
@@ -4659,8 +4792,20 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         interface.callables.iter().find(|callable| callable.name == renderer.function).is_some_and(|callable| interface.needs_gpu(callable))
     });
     let scope = crate::private_io::of_path(dir).ok().flatten();
-    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, gpu, on, scope, source: None, cost, preferred_machines: vec![] };
+    // Its outputs at least. Which files it sends is known only as it's sent (`Walk::outgrows`).
+    let files_bytes = match scope.as_ref().is_some_and(|scope| !scope.storage.ordinary) {
+        true => files_bytes(&package, &renderer.function, &Value::Null, []),
+        false => 0,
+    };
+    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, files_bytes, gpu, on, scope, source: None, cost, preferred_machines: vec![] };
     Ok((job, package))
+}
+
+/// `placement::Job::files_bytes` of a run of an encrypted project: `function` of `package` with `request`, whose files are `read` (the
+/// media type and size of each).
+fn files_bytes<'a>(package: &Package, function: &str, request: &Value, read: impl IntoIterator<Item = (&'a str, u64)>) -> u64 {
+    let function = api::interface::entrypoint(package.document(), function);
+    function.and_then(|function| api::output_capacity::files(function, request, read).ok()).unwrap_or(0)
 }
 
 /// A project's boxes as their renders would ask their functions, read once (cl-1103): what each one's needs rules read, so a machine is
@@ -4789,7 +4934,9 @@ pub(super) fn wants(package: &Package, function: &str, request: Option<&Value>) 
 /// Why the plan placed no machine for ready job `key`, said when that changes: it goes to the first of its machines that takes it.
 fn unplanned(walker: &mut Walker, dir: &str, key: &str, why: String) {
     if walker.unplanned.get(key) != Some(&why) {
-        warn!("{dir}: {key} isn't planned: {why}; it goes to the first of its machines that takes it");
+        if crate::prefetch::named(FsPath::new(dir)) {
+            warn!("{dir}: {key} isn't planned: {why}; it goes to the first of its machines that takes it");
+        }
         crate::private_io::diagnose(FsPath::new(dir), || format!("{key} isn't planned: {why}"));
         walker.unplanned.insert(key.to_owned(), why);
     }
@@ -5190,7 +5337,7 @@ impl Walk {
     /// Measure the files the walk made here, or that landed before ffprobe was available.
     fn measure_at_end(&self) {
         if let Err(error) = self.measure() {
-            warn!("measuring a project's files: {}", error.message);
+            warn!("measuring a project's files: {}", error.code);
         }
     }
 
@@ -5201,7 +5348,7 @@ impl Walk {
         let ended = api::calcifer::project::Ended { error, rendered: self.rendered(), asks };
         let board = self.project.jobs.end(self.began.elapsed().as_millis() as u64, ended);
         if let Err(error) = self.folder().keep_board(&board) {
-            warn!("keeping a render's board: {}", error.message);
+            warn!("keeping a render's board: {}", error.code);
         }
         *walking = false;
         // What a delete set aside waited for its renders to read it: looked at now.
@@ -5214,7 +5361,7 @@ impl Walk {
             let walker = self.project.walker.lock().expect("walker lock");
             let open: Vec<&str> = walker.graph.open_jobs().into_iter().map(|job| &walker.graph.jobs[job]).filter(|job| job.ask == id).map(|job| job.asset.as_str()).collect();
             if !open.is_empty() {
-                warn!("a render finishes with {open:?} still open");
+                crate::private_io::warn_of(&self.folder().dir, "a render finishes with jobs still open", || format!("{open:?}"));
             }
         }
         let asks = self.folder().walk_now()?.walk.asks;
@@ -5294,7 +5441,7 @@ impl Walk {
     /// The board as the lock stands now, with the times last quoted.
     fn sync(&self) {
         if let Err(error) = sync_jobs(&self.project, |number| self.host.numbered(number)) {
-            warn!("the board of {}: {}", self.folder().dir.display(), error.message);
+            crate::private_io::warn_of(&self.folder().dir, &format!("its board isn't kept ({})", error.code), || error.message.clone());
         }
         // What's queued is in neither file, so no write says a job left it.
         if std::mem::take(&mut self.project.walker.lock().expect("walker lock").graph.ended) {
@@ -5325,7 +5472,7 @@ impl Walk {
     async fn go(&self, following: &tokio::task::JoinHandle<()>) -> Result<(), Error> {
         // What it was asked of by a rental's handle, renamed while no walk went, goes to the Hub's name for it (cl-1106).
         if let Err(e) = renders_follow(&self.host.api(), self.folder()) {
-            warn!("{}: its renders keep the names they were asked of: {}", self.folder().dir.display(), e.message);
+            crate::private_io::warn_of(&self.folder().dir, &format!("its renders keep the names they were asked of ({})", e.code), || e.message.clone());
         }
         let (mut first, mut followed) = (None, HashSet::new());
         let mut work: FuturesUnordered<BoxFuture<'_, Done>> = FuturesUnordered::new();
@@ -5353,6 +5500,7 @@ impl Walk {
             work.push(async move { Done::Arrived { name, result: self.arrived_owed(&run.id, coming).await } }.boxed());
         }
         loop {
+            self.in_place()?;
             self.deletions()?;
             self.joined(&mut first).await?;
             self.arrivals(&mut first)?;
@@ -5395,7 +5543,7 @@ impl Walk {
                     let item = match made {
                         Ok(item) => item,
                         Err(error) => {
-                            warn!("{}: what {key} needs ahead on {}: {}", self.folder().dir.display(), wanted.machine, error.message);
+                            crate::private_io::warn_of(&self.folder().dir, &format!("what a box needs isn't fetched ahead ({})", error.code), || format!("{key} on {}: {}", wanted.machine, error.message));
                             None
                         }
                     };
@@ -5415,7 +5563,7 @@ impl Walk {
                     let mut walker = self.project.walker.lock().expect("walker lock");
                     let going: Vec<usize> = (0..walker.graph.jobs.len()).filter(|&id| walker.graph.jobs[id].state == walker::State::Going).collect();
                     going.into_iter().for_each(|id| {
-                        warn!("{}: it was going with nothing following it", walker.graph.jobs[id].asset);
+                        crate::private_io::warn_of(&self.folder().dir, "a job was going with nothing following it", || walker.graph.jobs[id].asset.to_string());
                         walker.graph.end(id, End::Done);
                     });
                     // What's ready but held for a machine (its room, cl-1175; its answer) waits below for one to change, never another turn
@@ -5425,7 +5573,7 @@ impl Walk {
                         (true, false) => continue,
                         (false, _) => {
                             for id in walker.graph.open_jobs() {
-                                warn!("{}: nothing is going, and it still waits for {:?}", walker.graph.jobs[id].asset, walker.graph.waits_for(id));
+                                crate::private_io::warn_of(&self.folder().dir, "nothing is going, and a job still waits", || format!("{} for {:?}", walker.graph.jobs[id].asset, walker.graph.waits_for(id)));
                             }
                             Some(walker.joined.clone())
                         }
@@ -5566,8 +5714,7 @@ impl Walk {
                 match job_read(&self.host, &dir, key.clone(), on.clone(), hub, with, made.clone(), asked).await {
                     Err(Unquotable::Again(why)) if attempt < QUOTE_ATTEMPTS => {
                         let wait = std::time::Duration::from_secs(1 << (attempt - 1));
-                        warn!("{}: quote of {job}, attempt {attempt}/{QUOTE_ATTEMPTS}: {why}; again in {} s", dir.display(), wait.as_secs());
-                        crate::private_io::diagnose(&dir, || format!("quote {job} ({with}) attempt {attempt}/{QUOTE_ATTEMPTS}: {why}; again in {} s", wait.as_secs()));
+                        crate::private_io::warn_of(&dir, &format!("a quote's attempt {attempt}/{QUOTE_ATTEMPTS} failed; again in {} s", wait.as_secs()), || format!("{job} ({with}): {why}"));
                         attempt += 1;
                         tokio::time::sleep(wait).await;
                     }
@@ -5588,8 +5735,7 @@ impl Walk {
                 () = &mut long, if !said_long => {
                     said_long = true;
                     let going = stages.lock().expect("stages lock").said();
-                    warn!("{}: quote of {job} still going after {} s: {going}", dir.display(), LONG_QUOTE.as_secs());
-                    crate::private_io::diagnose(&dir, || format!("quote {job} ({with}) still going after {} s: {going}", LONG_QUOTE.as_secs()));
+                    crate::private_io::warn_of(&dir, &format!("a quote is still going after {} s", LONG_QUOTE.as_secs()), || format!("{job} ({with}): {going}"));
                 }
             }
         };
@@ -5695,7 +5841,9 @@ impl Walk {
             }
             moved = true;
             let said = offers.iter().map(|offer| placement::said(offer, now)).collect::<Vec<_>>().join("; ");
-            info!("{}: {key} moves from {held} to {to}: {said}", self.folder().dir.display());
+            if crate::prefetch::named(&self.folder().dir) {
+                info!("{}: {key} moves from {held} to {to}: {said}", self.folder().dir.display());
+            }
             crate::private_io::diagnose(&self.folder().dir, || format!("{key} moves from {held} to {to}: {said}"));
             self.host.placed(&self.project.id, &id, &sooner.placed());
             self.host.quoted(&id, sooner.quoted());
@@ -5719,9 +5867,12 @@ impl Walk {
     async fn plan(&self, update: bool) -> Vec<Unsent> {
         let Ok(walk) = self.folder().walk_now() else { return vec![] };
         let dir = self.folder().dir.display().to_string();
-        let (unsent, ends, foreseen) = {
+        let named = crate::prefetch::named(&self.folder().dir);
+        let (unsent, ends, foreseen, going) = {
             let walker = self.project.walker.lock().expect("walker lock");
             let graph = &walker.graph;
+            // One being sent keeps what it was quoted and where it was placed.
+            let going: HashSet<String> = (graph.open_jobs().into_iter()).filter(|&id| graph.jobs[id].state == walker::State::Going).map(|id| graph.jobs[id].key.clone()).collect();
             let ready: HashSet<usize> = graph.ready(usize::MAX).into_iter().collect();
             let unsent: Vec<Unsent> = (graph.open_jobs().into_iter())
                 .filter(|&id| graph.jobs[id].state == walker::State::Waiting)
@@ -5746,11 +5897,12 @@ impl Walk {
             let ends: HashMap<usize, Option<i64>> = (unsent.iter().flat_map(|unsent| unsent.needs.iter().copied()))
                 .filter_map(|need| Some((need, walker.sent.get(&graph.jobs[need].key)?.finish_at_ms)))
                 .collect();
-            (unsent, ends, walker.foreseen.clone())
+            (unsent, ends, walker.foreseen.clone(), going)
         };
         if unsent.is_empty() {
             return vec![];
         }
+        let kept = |key: &String| going.contains(key) || unsent.iter().any(|unsent| unsent.key == *key);
         // What each asks of a machine, read once, in the walk's work: a ready job's from its package now, a waiting one's statically.
         // None is read on this turn, which would hold every job, landing and arrival of the walk while one read waits (xs-199).
         let (known, foresee): (HashSet<String>, HashSet<String>) = {
@@ -5766,7 +5918,7 @@ impl Walk {
         let quotables = {
             let mut walker = self.project.walker.lock().expect("walker lock");
             let pending: HashSet<&str> = walk.pending.iter().map(|(key, pending)| pending.job_of(key)).collect();
-            walker.quotables.retain(|key, _| pending.contains(key.as_str()) || unsent.iter().any(|unsent| unsent.key == *key));
+            walker.quotables.retain(|key, _| pending.contains(key.as_str()) || kept(key));
             walker.quotables.clone()
         };
         let jobs: Vec<(usize, placement::Job)> = (unsent.iter().enumerate())
@@ -5802,7 +5954,7 @@ impl Walk {
             match pictured {
                 Ok(picture) => pictures.push(placement::scoped_picture(&api, &picture, scope.as_ref()).await),
                 Err(why) => {
-                    warn!("{dir}: {on} isn't planned on: {why}");
+                    crate::private_io::warn_of(&self.folder().dir, "a machine isn't planned on", || format!("{on}: {why}"));
                     let name = on.to_string();
                     let mut walker = self.project.walker.lock().expect("walker lock");
                     if walker.silent.get(&name) != Some(&why) {
@@ -5886,7 +6038,9 @@ impl Walk {
                     let line = placement::unable_line(held, "render");
                     match walker.unable.insert(unsent.key.clone(), held.clone()) {
                         None => {
-                            info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(&placement.offers));
+                            if named {
+                                info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(&placement.offers));
+                            }
                             roomless.push(Told::Warning { message: format!("{}: {line}", unsent.asset), name: Some(unsent.asset.clone()) });
                             rooms = true;
                         }
@@ -5937,7 +6091,9 @@ impl Walk {
             // Where each job goes, said when that changes: what placement weighed, for anyone asking why a job went where it did.
             if walker.placed.get(&unsent.key).is_none_or(|was| was.soonest.machine != chosen.machine) {
                 let quoted = said(&placement.offers);
-                info!("{dir}: {} goes to {}: {quoted}", unsent.key, chosen.machine);
+                if named {
+                    info!("{dir}: {} goes to {}: {quoted}", unsent.key, chosen.machine);
+                }
                 crate::private_io::diagnose(&self.folder().dir, || format!("{} goes to {}: {quoted}", unsent.key, chosen.machine));
             }
             // Elsewhere for a disk without room for it, as its machines quote it now or as it waited for room: said in a line, once.
@@ -5955,7 +6111,7 @@ impl Walk {
                 unplanned(&mut walker, &dir, &unsent.key, why);
             }
         }
-        walker.placed.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
+        walker.placed.retain(|key, _| kept(key));
         walker.unplanned.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.foreseen.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.starts.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
@@ -6016,6 +6172,30 @@ impl Walk {
             self.say(Told::Warning { message, name: Some(asset_name.to_owned()) });
         }
         Ok((chosen, offer))
+    }
+
+    /// Counts what job `key` of an encrypted project needs for its files (`placement::Job::files_bytes`) now that `input` names them all:
+    /// another box's output, a cut range, an interval edit's `plate` (its digest and where it is). Whether that's too much for a machine its plan counted on: then it's
+    /// planned again, with this count.
+    fn outgrows(&self, key: &str, package: &Package, function: &str, input: &Map<String, Value>, plate: Option<(String, PathBuf)>) -> bool {
+        let encrypted = |job: &placement::Job| job.scope.as_ref().is_some_and(|scope| !scope.storage.ordinary);
+        if !self.project.walker.lock().expect("walker lock").quotables.get(key).is_some_and(encrypted) {
+            return false;
+        }
+        let Ok(lock) = self.folder().lock() else { return false };
+        let mut clips = self.clips.lock().expect("clips lock").clone();
+        clips.extend(plate);
+        let input = Value::Object(input.clone());
+        let files = tools::files_in(&input, self.folder(), &lock, &clips);
+        // One that isn't on this computer is as long as the project says.
+        let length = |path: &FsPath, digest: &str| std::fs::metadata(path).map_or_else(|_| lock.files.get(digest).map_or(0, |file| file.length), |file| file.len());
+        let bytes = files_bytes(package, function, &input, files.iter().map(|(_, path, digest)| (media_type(path), length(path, digest))));
+        let mut walker = self.project.walker.lock().expect("walker lock");
+        let Some(job) = walker.quotables.get_mut(key) else { return false };
+        job.files_bytes = bytes;
+        let api = self.host.api();
+        let room = |on: &On| api.machines.frame(&on.to_string()).and_then(|frame| frame.files_memory_bytes);
+        walker.placed.get(key).is_some_and(|placed| placed.offers.iter().any(|offer| offer.fits && room(&offer.machine).is_some_and(|room| bytes > room)))
     }
 
     /// Takes in what was asked since: said once, and what can't be read ends there.
@@ -6173,12 +6353,12 @@ impl Walk {
                     asks.insert(ask_id.clone(), Arc::new(ask.clone()));
                 }
                 let Some(ask) = asks.get(&ask_id).cloned() else {
-                    warn!("{asset}: its render {ask_id} is gone from the walk, so it isn't made");
+                    crate::private_io::warn_of(&self.folder().dir, "a box's render is gone from the walk, so it isn't made", || format!("{asset}: {ask_id}"));
                     graph.end(id, End::Dropped);
                     continue;
                 };
                 let Some(reading) = readings.get_mut(&ask.digest) else {
-                    warn!("{asset}: its render's text is no longer held, so it isn't made");
+                    crate::private_io::warn_of(&self.folder().dir, "a render's text is no longer held, so it isn't made", || asset.to_string());
                     graph.end(id, End::Dropped);
                     continue;
                 };
@@ -6371,6 +6551,7 @@ impl Walk {
 
     /// Takes in what ended: what reads it can have its turn.
     fn done<'a>(&'a self, done: Done, work: &mut FuturesUnordered<BoxFuture<'a, Done>>, followed: &mut HashSet<String>, first: &mut Option<Error>) -> Result<(), Error> {
+        self.in_place()?;
         let ended = |id: usize, how: End, name: &str| {
             let mut walker = self.project.walker.lock().expect("walker lock");
             walker.graph.end(id, how);
@@ -6527,6 +6708,15 @@ impl Walk {
         }
     }
 
+    /// Refused once the project's folder isn't where it's open, before anything fails for that: the walk stops, and what it owes goes on
+    /// where the folder opens next.
+    fn in_place(&self) -> Result<(), Error> {
+        if self.project.in_place() { return Ok(()); }
+        let root = &self.project.root;
+        left(&self.host.api(), &self.project.id);
+        Err(Error::new(Kind::Conflict, "project_moved", format!("{} isn't in {} any more. Its render goes on once you open it where it is now.", folder_name(root), root.parent().unwrap_or(root).display())))
+    }
+
     /// Whether job `key`, whose machine went as it was sent, is placed again: a few times, then it fails as sent.
     fn place_again(&self, key: &str) -> bool {
         let mut replaced = self.replaced.lock().expect("replaced lock");
@@ -6614,7 +6804,7 @@ impl Walk {
                 false => self.folder().update_lock(|lock| lock.asset_mut(name, kind).failed = Some(failed.clone())),
             });
             if let Err(error) = kept {
-                warn!("{name}: {error}");
+                crate::private_io::warn_of(&self.folder().dir, "that a box failed isn't kept", || format!("{name}: {error}"));
             }
         }
         self.say(Told::Failed { error: error.clone(), name: Some(name.to_owned()), run });
@@ -6885,16 +7075,15 @@ impl Walk {
                 None => base_fields,
             };
             let (reserved, title) = (package.reserved(), package.title());
-            // Two-layer memoized prompt enhancement (cl-1454 Phase 1B):
-            // 1. If CRDT already holds a fresh enhanced prompt matching the current basis & mode,
-            //    reuse it immediately (0 ms).
-            // 2. Otherwise run memoized Layer 2 enhancement (joining any in-flight blur/idle
-            //    speculative call), persist to project CRDT state, and fall back cleanly to the
-            //    raw prompt with a brief note if unavailable.
+            // Two-layer memoized prompt enhancement (cl-1454 Phase 1B, cl-1629):
+            // Owner decision (2026-12-25): prompt enhancement is ON by default for all image/video
+            // nodes including `cozy/auto` (after routing resolves the concrete target tool),
+            // controlled by global Settings (`qwen4` / `official` falling back to `qwen4` / `off`)
+            // and per-node `rewriter: off` / `--no-enhance`.
             let take_no_enhance = next.take.as_ref().is_some_and(|t| t.no_enhance);
             let take_rewriter = next.take.as_ref().and_then(|t| t.rewriter.as_deref());
             let api = self.host.api();
-            let enhancer_mode = if take_no_enhance || is_auto || asset.kind == format::TEXT {
+            let enhancer_mode = if take_no_enhance || asset.kind == format::TEXT {
                 ::api::canonical_prompt::EnhancerMode::Off
             } else if let Some(raw) = take_rewriter.or(asset.rewriter.as_deref()) {
                 ::api::canonical_prompt::EnhancerMode::parse_lenient(raw)
@@ -6902,25 +7091,72 @@ impl Walk {
             } else {
                 api.machines.prompt_enhancer()
             };
-            let model_key = asset
-                .active_model_key()
-                .unwrap_or_else(|| format::model_key(&effective_with, asset.made.get("models")));
+            let chosen_rewriter = (take_no_enhance || take_rewriter.is_some() || asset.rewriter.is_some()).then(|| enhancer_mode.to_string());
+            let auto_models = auto_plan.as_ref().and_then(|p| p.models_override.as_ref());
+            let model_key = if is_auto {
+                format::model_key(&effective_with, auto_models.or_else(|| asset.made.get("models")))
+            } else {
+                asset
+                    .active_model_key()
+                    .unwrap_or_else(|| format::model_key(&effective_with, asset.made.get("models")))
+            };
+            let enhance_made = if let Some(models_val) = auto_models {
+                let mut m = asset.made.clone();
+                m.insert("models".to_owned(), models_val.clone());
+                Some(m)
+            } else {
+                None
+            };
             let mut active_enhanced: Option<format::EnhancedPrompt> = None;
             let mut enhance_note: Option<String> = None;
+            let explicit_fields = ::api::param_inference::collect_explicit_fields(&fields);
             if enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
                 && binder::primary_prompt_field(&callable).is_some()
                 && callable.allows_prompt_enhancement()
                 && !crate::enhance::is_non_enhanced_package(&package.name)
             {
                 let iface = package.interface();
+                let effective_mode = crate::enhance::effective_enhancer_mode(
+                    &enhancer_mode,
+                    &package.name,
+                    Some(&iface),
+                    &maker.function,
+                );
                 let eligible = ::api::builtins::find(&package.name).is_some()
                     || iface.prompt_guide.is_some()
                     || take_rewriter.is_some();
                 if eligible {
-                    if let Some(ep) = doc
-                        .enhanced_in_force(i, stand)
-                        .filter(|ep| ep.rewriter.as_deref() == Some(enhancer_mode.as_str()))
-                    {
+                    let cached_ep = if is_auto {
+                        asset
+                            .enhanced
+                            .get(&model_key)
+                            .filter(|ep| {
+                                ep.active
+                                    && !ep.is_empty()
+                                    && ep.basis.as_deref() == standing.basis.as_deref()
+                                    && ep.rewriter.as_deref() == Some(effective_mode.as_str())
+                                    && ep.inferred_params.keys().all(|k| {
+                                        !::api::param_inference::is_param_locked(
+                                            &callable,
+                                            k,
+                                            &explicit_fields,
+                                        )
+                                    })
+                            })
+                    } else {
+                        doc.enhanced_in_force(i, stand)
+                            .filter(|ep| {
+                                ep.rewriter.as_deref() == Some(effective_mode.as_str())
+                                    && ep.inferred_params.keys().all(|k| {
+                                        !::api::param_inference::is_param_locked(
+                                            &callable,
+                                            k,
+                                            &explicit_fields,
+                                        )
+                                    })
+                            })
+                    };
+                    if let Some(ep) = cached_ep {
                         active_enhanced = Some(ep.clone());
                     } else {
                         let raw_call = binder::Call {
@@ -6942,31 +7178,26 @@ impl Walk {
                         };
                         if let Ok(Some(canonical)) = crate::enhance::compile_project_prompt(&raw_call) {
                             let cancel = Some(vlm_routes::project_cancel_signal(&api, &self.project.root));
-                            let outcome = api
-                                .enhancer
-                                .enhance_canonical(
-                                    &api,
-                                    crate::enhance::EnhanceRequest {
-                                        package: &package.name,
-                                        entrypoint: &maker.function,
-                                        model_target: &model_key,
-                                        callable: &callable,
-                                        interface: Some(&iface),
-                                        made: &asset.made,
-                                        canonical: &canonical,
-                                        mode: enhancer_mode,
-                                        project_id: Some(&self.project.id),
-                                        on: target.on.clone(),
-                                        hub: target.hub.clone(),
-                                        agreed: None,
-                                        gpus: None,
-                                        speculative: false,
-                                        force: false,
-                                        hard_fail: false,
-                                        cancel,
-                                    },
-                                )
-                                .await;
+                            let prompt = crate::enhance::PromptFor {
+                                package: &package.name,
+                                entrypoint: &maker.function,
+                                model_target: &model_key,
+                                callable: &callable,
+                                interface: Some(&iface),
+                                made: enhance_made.as_ref().unwrap_or(&asset.made),
+                                canonical: &canonical,
+                                explicit_inputs: &fields,
+                                explicit_fields: Some(&explicit_fields),
+                                mode: enhancer_mode,
+                            };
+                            let place = crate::enhance::Place {
+                                project: Some(self.project.id.clone()),
+                                on: target.on.clone(),
+                                hub: target.hub.clone(),
+                                cancel,
+                                ..Default::default()
+                            };
+                            let outcome = Box::pin(api.enhancer.enhance(&api, prompt, place, false, false)).await;
                             match outcome {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
                                     let ep = res.to_crdt_entry(standing.basis.clone());
@@ -6979,10 +7210,12 @@ impl Walk {
                                     );
                                     active_enhanced = Some(ep);
                                 }
-                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, .. }) => {
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { note }) => {
                                     enhance_note = Some(note);
                                 }
-                                Ok(crate::enhance::EnhanceOutcome::Off) | Err(_) => {}
+                                Ok(crate::enhance::EnhanceOutcome::Off) => {}
+                                // Cut off by Calcifer's stop: the take stays in the queue, for the next one to send (cl-1628).
+                                Err(_) => std::future::pending().await,
                             }
                         }
                     }
@@ -6999,6 +7232,15 @@ impl Walk {
             let (pickup, answered) = if chat.is_some() { (None, pickup) } else { (pickup, None) };
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
+            let inferred_params = std::mem::take(&mut bound.inferred_params);
+            let prompt = AskedPrompt {
+                typed: (active_enhanced.as_ref())
+                    .and_then(|_| binder::bind(&binder::Call { enhanced: None, ..call }).ok())
+                    .map(|typed| crate::enhance::typed_words(&typed.payload, &bound.payload))
+                    .unwrap_or_default(),
+                rewriter: chosen_rewriter,
+                inferred_params: inferred_params.clone(),
+            };
             // Keep the selected plate alive through upload. The project source itself never
             // enters the list of staged media for this request.
             let plate = if let Some(span) = interval {
@@ -7110,6 +7352,10 @@ impl Walk {
                 self.project.walker.lock().expect("walker lock").again.insert(key.clone());
                 return Ok(());
             }
+            if self.outgrows(&key, &package, &maker.function, &input, plate.as_ref().map(|plate| (plate.digest.clone(), plate.file.clone()))) {
+                self.project.walker.lock().expect("walker lock").again.insert(key.clone());
+                return Ok(());
+            }
             // Its machines stopped while it was on its way.
             let mut send_target = target.clone();
             send_target.on = self.sending(&ask.id, &self.wider(&send_target));
@@ -7165,7 +7411,7 @@ impl Walk {
                 // Asked of an older build, which numbered a take as it was sent (cl-1573).
                 self.folder().update_lock(|lock| number = lock.number(&name, &asset.kind))?;
             }
-            let mut version = Version { id: key.clone(), number, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, ..Default::default() };
+            let mut version = Version { id: key.clone(), number, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
                 version.seed = Some(seed);
             } else if seeded {
@@ -7199,7 +7445,7 @@ impl Walk {
                 })?;
             }
             let made_for_submit = effective_made.as_ref().unwrap_or(&asset.made);
-            self.submit(&key, input, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused, plate.as_ref()).await
+            self.submit(&key, input, prompt, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused, plate.as_ref()).await
         };
         let sent = tokio::select! {
             sent = sent => sent,
@@ -7309,7 +7555,7 @@ impl Walk {
     /// (with `settle`: what it settles of the walk) in one write before it is sent. The seed and the asset's `models` and `lora`, as
     /// `cozy run --input` takes them, go on top.
     #[allow(clippy::too_many_arguments)]
-    async fn submit(&self, key: &str, mut payload: Map<String, Value>, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused], plate: Option<&video_timeline::Plate>) -> Result<(), Error> {
+    async fn submit(&self, key: &str, mut payload: Map<String, Value>, prompt: AskedPrompt, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused], plate: Option<&video_timeline::Plate>) -> Result<(), Error> {
         let renderer = package.maker()?.ok_or_else(|| cannot(&asset.name, "its tool has no function to run".into()))?;
         let (on, hub) = (pending.target.on.clone(), pending.target.hub.clone());
         let name = asset.name.clone();
@@ -7416,7 +7662,6 @@ impl Walk {
             payload: Some(v1::Json::parse(payload.to_string()).expect("a payload is JSON")),
             inputs,
             models,
-            verify_plan: pending.take.as_ref().is_some_and(|take| take.verify_plan),
             // Someone reads a message's answer as it's written. A box rendered, a chat's too, is one of what may be many.
             priority: if pending.take.as_ref().and_then(|take| take.chat.as_ref()).is_some_and(|asked| asked.waited) { v1::RequestPriority::Interactive } else { v1::RequestPriority::default() },
             ..Default::default()
@@ -7439,6 +7684,7 @@ impl Walk {
             agreed: None,
             stays: package.callable(&renderer.function).map(|callable| api::calcifer::tool::stays(&callable)).unwrap_or_default(),
             placed: pending.target.any,
+            prompt,
         };
         let _on_the_way = OnTheWay::new(&self.on_the_way, key);
         // Canceled while it was made ready: nothing is sent.
@@ -7460,7 +7706,7 @@ impl Walk {
             true => match member.submit(key, submit.clone()).await {
                 // Its batch never reached Calcifer's record, or met a moment's outage: sent alone, under the same key, as often as that takes.
                 Err(e) if e.transient() || e.code == host::UNSENT => {
-                    warn!("{name}'s run is sent alone, as its batch wasn't: {}", e.message);
+                    crate::private_io::warn_of(&self.folder().dir, &format!("a run is sent alone, as its batch wasn't ({})", e.code), || format!("{name}: {}", e.message));
                     self.send_run(key, submit).await
                 }
                 sent => sent,
@@ -7503,7 +7749,7 @@ impl Walk {
     /// Whether `error` is the project refusing a write it may take later: a run is paid for and its bytes are here, so what's landing
     /// stays owed in `.runs/walk.json`, says so, and nothing runs again. A folder that's gone isn't that.
     fn held_up(&self, error: &Error) -> bool {
-        if !matches!(error.code.as_str(), "file_held" | "project_io") || !self.folder().dir.is_dir() {
+        if !matches!(error.code.as_str(), "file_held" | "project_io" | folder::DISK_FAILED) || !self.folder().dir.is_dir() {
             return false;
         }
         if self.folder().unsaved().is_none() {
@@ -8094,23 +8340,28 @@ impl Walk {
         let access = vault::admit_work(&self.project).await?;
         rendering.lock().expect("rendering lock").insert(rendered.clone(), 0.0);
         crate::events::project_settled(&folder.dir);
+        // Gone with this walk, and the cut with it: the one that takes its place cuts the same film.
+        let walk = Arc::new(());
+        let walking = Arc::downgrade(&walk);
         let cutting_result = tokio::task::spawn_blocking(move || {
             // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
             let _access = access.here();
             let _held = cutting.lock().expect("cutting lock");
             let dir = project.folder.dir.clone();
             // Each twentieth, so a page shows it moving and reads the project a few times, however long the film.
-            let told = move |done: f64| {
+            let told = move |done: f64| -> bool {
                 let mut now = rendering.lock().expect("rendering lock");
                 if now.get(&rendered).is_none_or(|was| done - was >= 0.05) {
                     now.insert(rendered.clone(), done.min(1.0));
                     drop(now);
                     crate::events::project_settled(&dir);
                 }
+                walking.strong_count() > 0
             };
             tools::cut_around(&ffmpeg, &ffprobe, &project.folder, pieces, &canvas, &cutting_name, &cache, &told)
         })
         .await;
+        drop(walk);
         // Its cut ended: a transition waiting on it looks again.
         vault::work_ended(&self.project.root);
         self.project.rendering.lock().expect("rendering lock").remove(&asset.name);
@@ -8344,7 +8595,7 @@ fn keep_job(folder: &Folder, job: Option<Job>) {
     if let Some(job) = job
         && let Err(error) = folder.keep_action_job(&job)
     {
-        warn!("keeping render action job {}: {}", job.id, error.message);
+        warn!("keeping render action job {}: {}", job.id, error.code);
     }
 }
 
@@ -8535,6 +8786,10 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
         models,
         size: cost.as_ref().map_or_else(|| v1::JobSize::of(&payload), |cost| cost.size.clone()),
         gpus: row.spec.gpus,
+        files_bytes: match (&read, row.project_root.as_deref().is_some_and(vault::encrypted)) {
+            (Some(read), true) => files_bytes(read, function, &payload, row.spec.inputs.iter().map(|input| (input.media_type.as_str(), input.length))),
+            _ => 0,
+        },
         gpu,
         on: set.to_vec(),
         scope: None,
@@ -8565,10 +8820,11 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
 }
 
 /// Where `cozy run` of `read`'s `function` goes among `set` (Paul, 11-06): as a render's job does (`pick`), each machine asked once, for `count`
-/// copies of it as if sent at once, each quoted what its needs rules say `request` (its bound payload) needs (cl-1103). Also each copy's
+/// copies of it as if sent at once, each quoted what its needs rules say `request` (its bound payload) needs (cl-1103), and in an
+/// encrypted project what its `files` and outputs take where they're kept in memory (`Job::files_bytes`). Also each copy's
 /// offers, and a line for each machine that didn't answer.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
+pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
     // Its models, for placement, and what its needs rules say `request` needs (cl-1103), as the release the run resolved says them.
     let made = chosen_models(chosen);
     let models = fit::checkpoints(api, hub, read, function, &made, request).await;
@@ -8582,8 +8838,9 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package
         }
         None => None,
     };
+    let files_bytes = files.map_or(0, |files| files_bytes(read, function, request.unwrap_or(&Value::Null), files.iter().map(|file| (file.media_type.as_str(), file.length))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
-        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, gpu, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
+        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, files_bytes, gpu, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
     let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), Some(read), function).await;
@@ -8633,7 +8890,7 @@ pub(crate) fn chosen(api: &Api, folder: &Folder) -> Vec<String> {
     if live != kept
         && let Err(e) = folder.set_machines(&live)
     {
-        warn!("{}: keeping its machines as they're named now: {}", folder.dir.display(), e.message);
+        crate::private_io::warn_of(&folder.dir, &format!("its machines keep their old names ({})", e.code), || e.message.clone());
     }
     live
 }

@@ -1,5 +1,7 @@
 //! What the journal stores as JSON, bytes in base64: a model choice, a run's products and a
 //! finished run's log. Measured on these, JSON is 3–5× protobuf's bytes, a few hundred bytes a record.
+use std::collections::BTreeMap;
+
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub(crate) fn encode<T: Serialize>(value: &T) -> Vec<u8> {
@@ -87,6 +89,9 @@ pub(crate) struct ModelChoice {
     pub profiles: Vec<String>,
     /// The base component a LoRA source was trained on, as its uploader says (`--trained-on`).
     pub trained_on: String,
+    /// What a source's components are, by name, as its uploader says (`--arch`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub archs: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
     pub adapters: Vec<DownloadAdapterRef>,

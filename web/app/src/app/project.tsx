@@ -118,7 +118,7 @@ export function Unopened({ error, gone }: { error?: unknown; gone?: string }) {
   if (gone) return (
     <div>
       <h2>This project's folder is gone: {gone}</h2>
-      <p>Move the folder back, or open another project.</p>
+      <p>Open it where it is now, or move the folder back.</p>
     </div>
   )
   const body = error instanceof ApiError ? error.body : undefined

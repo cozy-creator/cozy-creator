@@ -660,15 +660,7 @@ impl DenseWeightSpec {
             WeightEncoding::Bf16 => Some(DType::Bf16),
             WeightEncoding::F16 => Some(DType::Fp16),
             WeightEncoding::F32 => Some(DType::F32),
-            WeightEncoding::Int8
-            | WeightEncoding::Fp8
-            | WeightEncoding::NvFp4
-            | WeightEncoding::GgmlQ8_0
-            | WeightEncoding::GgmlQ5_0
-            | WeightEncoding::GgmlQ5_1
-            | WeightEncoding::GgmlQ4K
-            | WeightEncoding::GgmlQ5K
-            | WeightEncoding::GgmlQ6K => None,
+            _ => None,
         }
     }
 }

@@ -34,7 +34,7 @@ use super::schema::{
 };
 use crate::calcifer::{CalciferProject, discover_calcifer_holder, run_async};
 use crate::runner::{
-    find_exported_image, find_exported_video, validate_plan_verification_measurements,
+    find_exported_image, find_exported_video,
 };
 use crate::{EvalError, Result};
 
@@ -295,10 +295,6 @@ pub struct CozyRunnerConfig {
     pub timeout_secs: u64,
     pub refresh: bool,
     pub dry_run: bool,
-    /// Enable strict live StepVerifier qualification mode (`cozy run --verify-plan`) and fail
-    /// whenever `plan_verification_mismatches > 0`, `plan_verification_checked_steps == 0`, or
-    /// verification telemetry is absent.
-    pub verify_plan: bool,
 }
 
 impl Default for CozyRunnerConfig {
@@ -315,7 +311,6 @@ impl Default for CozyRunnerConfig {
             timeout_secs: 600,
             refresh: false,
             dry_run: false,
-            verify_plan: false,
         }
     }
 }
@@ -429,7 +424,6 @@ impl CozyRunner {
         let cache_key = super::cache::with_edit_roles(cache_key, &roles)?;
         let expected_steps = model.default_steps;
         if !self.cfg.refresh
-            && !self.cfg.verify_plan
             && let Some(hit) = cache.get_record("cozy", &cache_key)?
             && hit.status == "ok"
             && (roles.is_empty() || hit.metadata.get("edit_roles") == Some(&json!(roles)))
@@ -528,8 +522,6 @@ impl CozyRunner {
             .then(|| "gpu does not support fp8; fell back to bf16".to_owned());
         let mut last_steps: Option<u32> = None;
         let mut observed_steps: Option<u32> = None;
-        let mut last_plan_verification_mismatches: Option<u64> = None;
-        let mut last_plan_verification_checked_steps: Option<u64> = None;
         let mut last_err: Option<String> = None;
 
         let cli_attention_pin: Option<String> = kernel_setting_norm.as_ref().map(|ks| {
@@ -565,9 +557,6 @@ impl CozyRunner {
                 }
                 if let Some(ref pin) = cli_attention_pin {
                     cmd.arg("--attention-kernel").arg(pin);
-                }
-                if self.cfg.verify_plan {
-                    cmd.arg("--verify-plan");
                 }
                 let t0 = Instant::now();
                 let output = cmd.output().map_err(|e| {
@@ -622,7 +611,6 @@ impl CozyRunner {
             }
 
             observed_steps = None;
-            let mut verified_plan_this_iter = false;
             let mut last_show_val: Option<Value> = None;
             if let Some(run_id) = completion_id(&stdout).or_else(|| extract_run_id(&stderr)) {
                 last_run_id = Some(run_id.clone());
@@ -637,31 +625,6 @@ impl CozyRunner {
                         last_steps = observed_steps;
                     }
                     last_telemetry = KernelTelemetry::extract_from_run_show(&show_val);
-                    if let Some(m) = show_val
-                        .pointer("/measurements/plan_verification_mismatches")
-                        .and_then(Value::as_u64)
-                    {
-                        last_plan_verification_mismatches = Some(m);
-                    }
-                    if let Some(c) = show_val
-                        .pointer("/measurements/plan_verification_checked_steps")
-                        .and_then(Value::as_u64)
-                    {
-                        last_plan_verification_checked_steps = Some(c);
-                    }
-                    if self.cfg.verify_plan {
-                        match validate_plan_verification_measurements(&show_val, &run_id) {
-                            Ok((mismatches, checked_steps)) => {
-                                last_plan_verification_mismatches = Some(mismatches);
-                                last_plan_verification_checked_steps = Some(checked_steps);
-                                verified_plan_this_iter = true;
-                            }
-                            Err(err) => {
-                                last_err = Some(err);
-                                break;
-                            }
-                        }
-                    }
                     if let Some(ms) = show_val
                         .get("execution_ms")
                         .and_then(Value::as_f64)
@@ -720,13 +683,6 @@ impl CozyRunner {
                     last_show_val = Some(show_val);
                 }
             }
-            if self.cfg.verify_plan && !verified_plan_this_iter {
-                last_err = Some(format!(
-                    "--verify-plan requested for {}/{}, but run measurements could not be inspected",
-                    model.id, case.id
-                ));
-                break;
-            }
             if let Err(err) = verify_observed_steps(&model.id, expected_steps, observed_steps) {
                 last_err = Some(err);
                 break;
@@ -783,12 +739,6 @@ impl CozyRunner {
         }
         if let Some(steps) = observed_steps {
             metadata.insert("observed_steps".into(), json!(steps));
-        }
-        if let Some(mismatches) = last_plan_verification_mismatches {
-            metadata.insert("plan_verification_mismatches".to_owned(), json!(mismatches));
-        }
-        if let Some(checked_steps) = last_plan_verification_checked_steps {
-            metadata.insert("plan_verification_checked_steps".to_owned(), json!(checked_steps));
         }
         if let Some(ref req_lane) = requested_lane {
             metadata.insert("requested_lane".to_owned(), Value::String(req_lane.clone()));

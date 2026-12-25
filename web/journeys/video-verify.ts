@@ -42,7 +42,7 @@ export interface VideoPlaybackSample {
   src: string; readyState: number; videoWidth: number; videoHeight: number
   duration: number; startTime: number; endTime: number; advancedS: number; errorCode: number | null
 }
-export interface VideoShotPlan { yaml: string; expectedDurationS: number; expectAudio: boolean; normalizedTool: string }
+export interface VideoShotPlan { yaml: string; expectedDurationS: number; expectAudio: boolean }
 export interface PromptMatchResult {
   persistedPrompt: string; submittedPrompt: string; matchedAnchorGroups: string[]
   tokenCount: number; avgTokenLength: number; singleCharTokenRatio: number
@@ -74,19 +74,11 @@ export function toolMatches(actual: string | null | undefined, expected: string)
   return Boolean(a && e) && (a === e || a.endsWith(`/${e}`))
 }
 
-/** Build tool-appropriate video YAML using single-field `prompt` + `duration_s` (never retired keys). */
+/** A box for one shot of 5 seconds with sound, the shortest that `minimax-h3/generate` makes. */
 export function buildVideoShotYaml(nodeName: string, videoTool: string, prompt: string, seed: number): VideoShotPlan {
-  const normalizedTool = normalizeToolId(videoTool), q = JSON.stringify(prompt)
-  if (normalizedTool.startsWith("minimax-h3/") || normalizedTool.endsWith("/minimax-h3/generate")) {
-    return {
-      yaml: `${nodeName}:\n  kind: video\n  ${videoTool}:\n    prompt: ${q}\n    duration_s: 5\n    aspect_ratio: "16:9"\n    turbo: true\n    seed: ${seed}\n`,
-      expectedDurationS: 5, expectAudio: true, normalizedTool,
-    }
-  }
-  const isLtx = normalizedTool.startsWith("ltx-2.5/") || normalizedTool.endsWith("/ltx-2.5/generate")
   return {
-    yaml: `${nodeName}:\n  kind: video\n  ${videoTool}:\n    prompt: ${q}\n    duration_s: 3\n    resolution: 720p\n    aspect_ratio: "16:9"${isLtx ? "\n    audio: true" : ""}\n    seed: ${seed}\n`,
-    expectedDurationS: 3, expectAudio: isLtx, normalizedTool,
+    yaml: `${nodeName}:\n  kind: video\n  ${videoTool}:\n    prompt: ${JSON.stringify(prompt)}\n    duration_s: 5\n    aspect_ratio: "16:9"\n    turbo: true\n    seed: ${seed}\n`,
+    expectedDurationS: 5, expectAudio: true,
   }
 }
 
@@ -211,7 +203,7 @@ export function assertComposedCutTake(params: {
   cutTake: TakeRecord | undefined; shotTakeId: string; shotSha256: string; expectedOutFrames: number
 }): { takeId: string; sha256: string } {
   const { cutTake, shotTakeId, shotSha256, expectedOutFrames } = params
-  if (!cutTake || cutTake.number !== 1 || cutTake.state !== "done" || cutTake.origin !== "composed") {
+  if (!cutTake || cutTake.state !== "done" || cutTake.origin !== "composed") {
     throw new Error(`Invalid composed cut take: ${JSON.stringify(cutTake)}`)
   }
   if (!cutTake.id || cutTake.id === shotTakeId) throw new Error(`Cut take id must differ from shot (${cutTake.id})`)

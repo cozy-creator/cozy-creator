@@ -114,13 +114,13 @@ pub fn resolve_image_overrides(
     Ok(((sw, sh), adjustments))
 }
 
-pub fn validated_edit_frame(rect: Option<[f64; 4]>) -> Result<Option<EditFrame>> {
-    rect.map(|[x, y, w, h]| {
-        let frame = EditFrame { x, y, w, h };
-        frame.validate().map_err(ModelError::InvalidInput)?;
-        Ok(frame)
-    })
-    .transpose()
+pub fn validated_edit_frame(frame: Option<EditFrame>) -> Result<Option<EditFrame>> {
+    frame
+        .map(|ef| {
+            ef.validate().map_err(ModelError::InvalidInput)?;
+            Ok(ef)
+        })
+        .transpose()
 }
 
 pub fn apply_primary_edit_frame_rgb(
@@ -252,17 +252,17 @@ impl ImageCanvasSpec {
     }
 }
 
-/// Validate an optional `[x, y, w, h]` edit-frame rectangle inside a `strassen::prelude` author fn.
+/// Validate an optional [`EditFrame`] inside a `strassen::prelude` author fn.
 pub fn author_edit_frame(
-    rect: Option<[f64; 4]>,
+    frame: Option<EditFrame>,
     op: &str,
 ) -> strassen::prelude::Result<Option<EditFrame>> {
-    rect.map(|[x, y, w, h]| {
-        let frame = EditFrame { x, y, w, h };
-        frame.validate().map_err(|detail| strassen::prelude::AuthorError::InvalidOp { op: op.to_owned(), detail })?;
-        Ok(frame)
-    })
-    .transpose()
+    frame
+        .map(|ef| {
+            ef.validate().map_err(|detail| strassen::prelude::AuthorError::InvalidOp { op: op.to_owned(), detail })?;
+            Ok(ef)
+        })
+        .transpose()
 }
 
 /// Return the active [`EditFrame`] when reference `idx` is the primary non-upscale edit target
@@ -469,7 +469,7 @@ mod tests {
         assert_eq!((w % 16, h), (0, 256));
         assert_eq!(warnings[0]["requested"], "333x256");
         assert!(apply(Some(0)).is_err());
-        assert!(validated_edit_frame(Some([0., 0., 0., 1.])).is_err());
+        assert!(validated_edit_frame(Some(EditFrame::rect(0., 0., 0., 1.))).is_err());
     }
 
     #[test]
@@ -526,7 +526,7 @@ mod tests {
         let base_default = klein.resolve_base_canvas("K", None, Some(1.0), (None, None)).unwrap();
         assert_eq!((base_default.width, base_default.height), (1024, 1024));
         assert!(!base_default.explicit_dimensions);
-        let outpaint = EditFrame { x: -0.5, y: 0.0, w: 2.0, h: 1.0 };
+        let outpaint = EditFrame::rect(-0.5, 0.0, 2.0, 1.0);
         assert_eq!(
             klein.apply_inherited_aspect("K", &base_default, false, true, Some(outpaint), Some((1024, 1024))).unwrap(),
             klein.resolve_aspect_size("K", 2048, 1024, 1.0).unwrap()
@@ -542,8 +542,8 @@ mod tests {
     #[test]
     fn conditioned_edit_frame_helpers_preserve_outpaint_mask_and_source_guards() {
         assert_eq!(author_edit_frame(None, "t").unwrap(), None);
-        assert!(author_edit_frame(Some([2.0, 0.0, 1.0, 1.0]), "t").is_err());
-        let ef = author_edit_frame(Some([-0.5, 0.0, 2.0, 1.0]), "t").unwrap().unwrap();
+        assert!(author_edit_frame(Some(EditFrame::rect(2.0, 0.0, 1.0, 1.0)), "t").is_err());
+        let ef = author_edit_frame(Some(EditFrame::rect(-0.5, 0.0, 2.0, 1.0)), "t").unwrap().unwrap();
         assert!(active_primary_edit_frame(0, false, true, Some(ef), (64, 64), (128, 64)).is_some());
         assert!(active_primary_edit_frame(1, false, true, Some(ef), (64, 64), (128, 64)).is_none());
         assert!(active_primary_edit_frame(0, true, true, Some(ef), (64, 64), (128, 64)).is_none());

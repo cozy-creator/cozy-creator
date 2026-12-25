@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use super::{Doc, binder, folder, format, graph, thumbs, vault};
 use crate::{
     api::{Api, Refusal, parse},
-    enhance::{EnhanceOutcome, EnhanceRequest, compile_project_prompt},
+    enhance::{EnhanceOutcome, Place, PromptFor, compile_project_prompt},
     router::RouteMention,
     vlm::{self, ChatRequest, VlmBackend, VlmImage},
 };
@@ -678,12 +678,19 @@ pub(super) async fn enhance_asset(
             .active_model_key()
             .unwrap_or_else(|| format::model_key(tool_id, asset.made.get("models")));
         let current_basis = stand[i].basis.clone();
+        let effective_mode =
+            crate::enhance::effective_enhancer_mode(&mode, &package, Some(&iface), &entrypoint);
+        let fields = doc.inputs_of(i);
+        let explicit_fields = ::api::param_inference::collect_explicit_fields(&fields);
 
         if !asked.force
             && let Some(existing) = doc.enhanced_in_force(i, &stand)
-            && existing.rewriter.as_deref() == Some(mode.as_str())
+            && existing.rewriter.as_deref() == Some(effective_mode.as_str())
+            && existing.inferred_params.keys().all(|k| {
+                !::api::param_inference::is_param_locked(callable, k, &explicit_fields)
+            })
         {
-            return Ok(Json(json!({
+            let mut reply = json!({
                 "status": "cached",
                 "model_key": model_key,
                 "prompt": existing.prompt_non_empty().unwrap_or_default(),
@@ -691,10 +698,13 @@ pub(super) async fn enhance_asset(
                 "rewriter_label": existing.rewriter_label,
                 "reused": true,
                 "timing_ms": 0,
-            })));
+            });
+            if !existing.inferred_params.is_empty() {
+                reply["inferred_params"] = json!(existing.inferred_params);
+            }
+            return Ok(Json(reply));
         }
 
-        let fields = doc.inputs_of(i);
         let reserved = callable
             .tool
             .as_ref()
@@ -733,6 +743,8 @@ pub(super) async fn enhance_asset(
             current_basis,
             canonical,
             made,
+            fields,
+            explicit_fields,
         )
     };
     let (
@@ -745,6 +757,8 @@ pub(super) async fn enhance_asset(
         current_basis,
         canonical,
         made,
+        fields,
+        explicit_fields,
     ) = prepared;
     let callable = iface
         .callables
@@ -755,36 +769,31 @@ pub(super) async fn enhance_asset(
     let hub = api.machines.hubs.default_origin();
     let cancel = Some(project_cancel_signal(&api, &project.root));
 
-    let outcome = api
-        .enhancer
-        .enhance_canonical(
-            &api,
-            EnhanceRequest {
-                package: &package,
-                entrypoint: &entrypoint,
-                model_target: &model_key,
-                callable,
-                interface: Some(&iface),
-                made: &made,
-                canonical: &canonical,
-                mode,
-                project_id: Some(&project.id),
-                on: asked.on,
-                hub,
-                agreed: None,
-                gpus: None,
-                speculative: asked.speculative,
-                force: asked.force,
-                hard_fail: false,
-                cancel,
-            },
-        )
-        .await
-        .map_err(Refusal)?;
+    let prompt = PromptFor {
+        package: &package,
+        entrypoint: &entrypoint,
+        model_target: &model_key,
+        callable,
+        interface: Some(&iface),
+        made: &made,
+        canonical: &canonical,
+        explicit_inputs: &fields,
+        explicit_fields: Some(&explicit_fields),
+        mode,
+    };
+    let place = Place {
+        project: Some(project.id.clone()),
+        on: asked.on,
+        hub,
+        speculative: asked.speculative,
+        cancel,
+        ..Default::default()
+    };
+    let outcome = Box::pin(api.enhancer.enhance(&api, prompt, place, asked.force, false)).await.map_err(Refusal)?;
 
     match outcome {
         EnhanceOutcome::Off => Ok(Json(json!({ "status": "off" }))),
-        EnhanceOutcome::Skipped { note, .. } => Ok(Json(json!({
+        EnhanceOutcome::Skipped { note } => Ok(Json(json!({
             "status": "skipped",
             "model_key": model_key,
             "note": note,
@@ -800,7 +809,7 @@ pub(super) async fn enhance_asset(
                     entry,
                 );
             }
-            Ok(Json(json!({
+            let mut reply = json!({
                 "status": "enhanced",
                 "model_key": model_key,
                 "prompt": res.prompt,
@@ -808,7 +817,11 @@ pub(super) async fn enhance_asset(
                 "rewriter_label": res.rewriter_label,
                 "reused": res.reused,
                 "timing_ms": res.timing_ms,
-            })))
+            });
+            if !res.params.is_empty() {
+                reply["inferred_params"] = json!(res.params);
+            }
+            Ok(Json(reply))
         }
     }
 }

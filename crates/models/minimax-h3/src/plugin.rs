@@ -219,7 +219,9 @@ fn finalize_h3_hints(
             hints.output_meta.width = r.width;
             hints.output_meta.height = r.height;
             hints.output_meta.seed = r.seed;
-            hints.output_meta.audio_sample_rate = H3_AUDIO_SAMPLING_RATE;
+            if r.audio_mode.generates_audio() {
+                hints.output_meta.audio_sample_rate = H3_AUDIO_SAMPLING_RATE;
+            }
         }
         MinimaxH3PreparedRequest::Orbit(o) => {
             hints.output_meta.prompt = o.prompt.clone();
@@ -289,7 +291,9 @@ fn h3_video_mount_plan(
 ) -> ModelResult<EntrypointMountPlan> {
     let prepared = prepared_from_hints(hints)?;
     let (requested_trunk, require_audio_vae, profile) = match prepared.as_ref() {
-        MinimaxH3PreparedRequest::Standard(r) => (r.target_trunk(), true, r.profile),
+        MinimaxH3PreparedRequest::Standard(r) => {
+            (r.target_trunk(), r.audio_mode.generates_audio(), r.profile)
+        }
         MinimaxH3PreparedRequest::Orbit(_) => (MinimaxH3Variant::Ref2va, true, InferenceProfile::Fast),
         MinimaxH3PreparedRequest::Upscale(u) => (MinimaxH3Variant::Fl2va, false, u.profile),
     };
@@ -442,7 +446,7 @@ mod tests {
     use super::*;
     use crate::plates::PlateMode;
     use crate::plugin_video_req::MediaSource;
-    use crate::regenerate::RegenerateResolution;
+    use crate::upscale::UpscaleResolution;
 
     #[test]
     fn all_three_minimax_h3_packages_register_cleanly_with_valid_schema_hashes() {
@@ -638,7 +642,7 @@ mod tests {
             .as_ref()
         {
             MinimaxH3PreparedRequest::Upscale(u) => {
-                assert_eq!(u.resolution, RegenerateResolution::R1440p);
+                assert_eq!(u.resolution, UpscaleResolution::R1440p);
                 assert_eq!(
                     u.video,
                     MediaSource::Staged(PathBuf::from("/staged/clip.mp4"))

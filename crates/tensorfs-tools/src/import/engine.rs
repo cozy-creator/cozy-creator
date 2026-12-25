@@ -717,11 +717,11 @@ pub(crate) fn tables() -> &'static [Table] {
 }
 
 /// The built-in tables' digest: an import is what its source's bytes, these tables and the rules
-/// beside them (`experts::RULE`) make.
+/// beside them (`experts::RULE`, `canonical::RULE`) make.
 pub fn tables_digest() -> &'static str {
     static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     DIGEST.get_or_init(|| {
-        let tables = TABLES.iter().chain([&super::keep::KEEPS, &super::experts::RULE]).copied();
+        let tables = TABLES.iter().chain([&super::keep::KEEPS, &super::experts::RULE, &crate::canonical::RULE]).copied();
         crate::sha256::hex_digest(tables.collect::<Vec<_>>().join("\0").as_bytes())
     })
 }
@@ -761,7 +761,8 @@ impl Recognized {
     }
 }
 
-/// The format a caller names to keep a source's keys as they are, for code that reads them raw.
+/// The format a caller names to convert with no table. A component still takes its architecture's names, unless the caller
+/// says `cozy.unrecognized/1` too.
 pub(crate) const AS_IS: &str = "as-is";
 
 fn lora_split<'k>(lora: &Lora, key: &'k str) -> Option<(&'k str, Factor)> {
@@ -1707,7 +1708,7 @@ pub(crate) fn plan(
         let (strays, left) = lora_strays(table, lora, group);
         if !strays.is_empty() {
             return refuse(Code::UNPLACED_KEYS, format!(
-                "{}: {} of its {} keys are no module's of {}: {}. Keep it unconverted (--source-format {AS_IS}) to store every key as it is",
+                "{}: {} of its {} keys are no module's of {}: {}. Keep it unconverted with --source-format {AS_IS}",
                 group.label(), strays.len(), group.tensors.len(), table.name, named(&strays)));
         }
         if !left.is_empty() {

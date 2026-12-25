@@ -75,7 +75,7 @@ fn retain_with_hooks(
         retention_id: owner.into(),
     };
     {
-        let _custody = engine.object_custody.lock().unwrap();
+        let _custody = crate::private_io::within(scope.clone(), || engine.hold_objects());
         crate::private_io::within(scope, || {
             engine.bind_native_output_for(run, actor, owner, &crate::stored::encode(&native))
         })?;
@@ -388,7 +388,7 @@ fn commit(
         if let Some(scope) = crate::private_io::current() {
             if let Ok(area) = crate::private_io::root(&scope) {
                 let parts_dir = area.join("parts");
-                if std::fs::create_dir_all(&parts_dir).is_ok() {
+                if platform::durable::create_dir_below(&area, &parts_dir).is_ok() {
                     let _ = platform::durable::set_mode(&parts_dir, 0o700);
                     let whole_hex = sha256::hex(&whole_digest);
                     let entries: Vec<Value> = product
@@ -421,7 +421,7 @@ fn commit(
                 .iter()
                 .filter(|p| p.output == product.output && p.op == op as i32)
                 .count();
-            product.index = items as u32;
+            return Ok(Some(encode(&stored::RunProduct { index: items as u32, ..product.clone() })));
         } else if prior
             .iter()
             .rev()

@@ -87,6 +87,9 @@ pub(crate) struct Bound {
     pub cut_slots: Vec<String>,
     /// The mentions its tool can't use, left out.
     pub unused: Vec<Unused>,
+    /// Invocation parameters actually applied from `enhanced.inferred_params` for user-unset
+    /// inferable fields (`xs-291`).
+    pub inferred_params: BTreeMap<String, Value>,
 }
 
 /// A box a mention names, as a function is sent it.
@@ -239,12 +242,12 @@ pub(crate) fn validate_edit_frame_value(call_name: &str, value: &Value) -> Resul
     let mut unexpected: Vec<&str> = obj
         .keys()
         .map(String::as_str)
-        .filter(|k| !matches!(*k, "x" | "y" | "w" | "h"))
+        .filter(|k| !matches!(*k, "x" | "y" | "w" | "h" | "preserve_interior"))
         .collect();
     unexpected.sort_unstable();
     if !unexpected.is_empty() {
         return Err(invalid(format!(
-            "{call_name}: `edit_frame` has unexpected field(s) {} (valid fields: x, y, w, h).",
+            "{call_name}: `edit_frame` has unexpected field(s) {} (valid fields: x, y, w, h, preserve_interior).",
             unexpected.join(", ")
         )));
     }
@@ -260,6 +263,15 @@ pub(crate) fn validate_edit_frame_value(call_name: &str, value: &Value) -> Resul
     let y = read_num("y")?;
     let w = read_num("w")?;
     let h = read_num("h")?;
+    let preserve_interior = match obj.get("preserve_interior") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(invalid(format!(
+                "{call_name}: `edit_frame.preserve_interior` must be a boolean."
+            )));
+        }
+    };
     if w <= 0.0 || h <= 0.0 || w > EDIT_FRAME_MAX_SPAN || h > EDIT_FRAME_MAX_SPAN {
         return Err(invalid(format!(
             "{call_name}: `edit_frame` `w` and `h` must be greater than 0 and at most {EDIT_FRAME_MAX_SPAN:.0}."
@@ -274,7 +286,11 @@ pub(crate) fn validate_edit_frame_value(call_name: &str, value: &Value) -> Resul
             "{call_name}: `edit_frame` must overlap the source image."
         )));
     }
-    Ok(json!({ "x": x, "y": y, "w": w, "h": h }))
+    if preserve_interior {
+        Ok(json!({ "x": x, "y": y, "w": w, "h": h, "preserve_interior": true }))
+    } else {
+        Ok(json!({ "x": x, "y": y, "w": w, "h": h }))
+    }
 }
 
 /// `call` bound. Err: nothing sensible can be sent, said free before any machine is involved.
@@ -537,6 +553,95 @@ impl<'a> Binder<'a> {
         self.call.fields.get(&field.name).map(Cow::Borrowed)
     }
 
+    /// Resolves a validated inferred top-level parameter from `call.enhanced.inferred_params`
+    /// ONLY when `field` declares `extra.inferable` and the user did NOT explicitly set the field
+    /// (or any alias of it) to a non-null value (`xs-291`).
+    fn inferred_top_level_value(&self, field: &Field) -> Option<Value> {
+        let enhanced = self.call.enhanced?;
+        if !field.is_inferable() {
+            return None;
+        }
+        // Never override an explicit `edit_frame`'s geometry with an inferred `aspect_ratio`.
+        if field.name == "aspect_ratio"
+            && self.call.fields.get(EDIT_FRAME_FIELD).is_some_and(|v| !v.is_null())
+        {
+            return None;
+        }
+        if self.call.fields.get(&field.name).is_some_and(|v| !v.is_null()) {
+            return None;
+        }
+        if field
+            .aliases()
+            .any(|alias| self.call.fields.get(alias).is_some_and(|v| !v.is_null()))
+        {
+            return None;
+        }
+        let raw_val = enhanced.inferred_params.get(&field.name)?;
+        let spec = api::param_inference::InferableParamSpec::from_interface_field(
+            &field.name,
+            field,
+        )?;
+        api::param_inference::sanitize_param_value(raw_val, &spec)
+    }
+
+    /// Applies validated nested inferable sub-fields (e.g. `edit_frame.preserve_interior`) onto
+    /// already-present parent objects in `self.bound.payload`, strictly preserving user-explicit
+    /// sub-field values (`xs-291`).
+    fn apply_nested_inferred_params(&mut self) {
+        let Some(enhanced) = self.call.enhanced else {
+            return;
+        };
+        if enhanced.inferred_params.is_empty() {
+            return;
+        }
+        for field in &self.call.callable.request.fields {
+            let Type::Struct(members) = field.ty.plain() else {
+                continue;
+            };
+            let Some(Value::Object(bound_obj)) = self.bound.payload.get_mut(&field.name) else {
+                continue;
+            };
+            let raw_parent = self
+                .call
+                .fields
+                .get(&field.name)
+                .and_then(Value::as_object);
+            if field.name == EDIT_FRAME_FIELD {
+                let has_outpaint = strassen_media::edit_frame::EditFrame::from_value(
+                    &Value::Object(bound_obj.clone()),
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|ef| ef.has_outpaint());
+                if !has_outpaint {
+                    continue;
+                }
+            }
+            for sub in &members.fields {
+                if !sub.is_inferable() {
+                    continue;
+                }
+                if raw_parent.is_some_and(|obj| obj.get(&sub.name).is_some_and(|v| !v.is_null())) {
+                    continue;
+                }
+                let dotted = format!("{}.{}", field.name, sub.name);
+                let Some(raw_val) = enhanced.inferred_params.get(&dotted) else {
+                    continue;
+                };
+                let Some(spec) =
+                    api::param_inference::InferableParamSpec::from_interface_field(&dotted, sub)
+                else {
+                    continue;
+                };
+                let Some(clean) = api::param_inference::sanitize_param_value(raw_val, &spec) else {
+                    continue;
+                };
+                bound_obj.insert(sub.name.clone(), clean.clone());
+                self.bound.inferred_params.insert(dotted, clean);
+            }
+        }
+    }
+
     /// Returns the original prompt string (with any `<text_box>` wrappers expanded cycle-safely)
     /// when `field` is the primary prompt field currently overridden by a non-empty `enhanced.prompt`,
     /// so Original's media references, `<edit:...>` targets, and `<slot:...>` attachments are always
@@ -776,7 +881,16 @@ impl<'a> Binder<'a> {
                 }
                 continue;
             }
-            let Some(value) = self.effective_value(field) else { continue };
+            let (value, applied_inferred) = match self.effective_value(field) {
+                Some(v) if !v.is_null() => (v, None),
+                other => match self.inferred_top_level_value(field) {
+                    Some(inferred) => (Cow::Owned(inferred.clone()), Some(inferred)),
+                    None => match other {
+                        Some(v) => (v, None),
+                        None => continue,
+                    },
+                },
+            };
             let carried = self.overridden_original_prompt(field);
             let bound = match (field.ty.plain(), value.as_ref(), carried.as_deref()) {
                 (Type::Str, Value::String(_), _) if self.call.enhanced_value(field).is_some() => {
@@ -788,10 +902,16 @@ impl<'a> Binder<'a> {
                 _ => self.typed(at, &ptr, &field.ty, &value)?,
             };
             if let Some(value) = bound {
+                if let Some(inferred_val) = applied_inferred {
+                    self.bound
+                        .inferred_params
+                        .insert(field.name.clone(), inferred_val);
+                }
                 self.bound.payload.insert(at.to_owned(), value);
             }
         }
         self.bind_inline()?;
+        self.apply_nested_inferred_params();
         if let Some(value) = self.bound.payload.get_mut(EDIT_FRAME_FIELD) {
             if !value.is_null() {
                 *value = validate_edit_frame_value(call.name, value)?;
@@ -2681,6 +2801,261 @@ mod tests {
         for prompt in ["<Face:Alice> <Alice>", "<Alice> <Face:Alice.Winter>", "<Face:Plate>", "<Face:Missing>"] {
             assert!(run(prompt, None, BTreeSet::new()).is_err(), "{prompt}");
         }
+    }
+
+    #[test]
+    fn character_prose_rewrites_survive_on_h3_image_qwen2_and_klein_while_dropping_sheets_still_rejects() {
+        // Exact `headlock`-style 4-ref workload (`cl-1629`): `<edit:hold>` + 2-sheet `<Character>`
+        // (face + body) + extra reference `<sophia>` across `minimax-h3-image`, `qwen-image-2`,
+        // and `flux.3-klein`.
+        let dir = tempfile::tempdir().unwrap();
+        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut lock = Lock::default();
+        for c in 'a'..='d' {
+            lock.files.insert(
+                hash(c),
+                folder::File {
+                    sha256: hash(c),
+                    path: format!("files/{c}.png"),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "hold-id".into(),
+                    name: "hold".into(),
+                    at: None,
+                    fields: vec![("node_kind".into(), json!("image"))],
+                },
+                Boxed {
+                    id: "char-id".into(),
+                    name: "Character".into(),
+                    at: None,
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        (
+                            "character".into(),
+                            json!({
+                                "raws": [],
+                                "looks": [{
+                                    "id": "default",
+                                    "name": "Default",
+                                    "approved": "t1",
+                                    "description": "dark-haired warrior in black leather armor",
+                                    "takes": [{
+                                        "id": "t1",
+                                        "face": hash('b'),
+                                        "body": hash('c'),
+                                        "description": "dark-haired warrior in black leather armor"
+                                    }]
+                                }]
+                            }),
+                        ),
+                    ],
+                },
+                Boxed {
+                    id: "sophia-id".into(),
+                    name: "sophia".into(),
+                    at: None,
+                    fields: vec![("node_kind".into(), json!("image"))],
+                },
+            ],
+        };
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = vec![
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), hash('a'))])),
+                ..Default::default()
+            },
+            Standing::default(),
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), hash('d'))])),
+                ..Default::default()
+            },
+        ];
+        let gone = BTreeSet::new();
+        let raw_prompt = "Edit <edit:hold> to replace the seated woman with <Character> and the standing woman with <sophia>, replace the grey studio with a dark stone dungeon, and remove Shutterstock watermarks.";
+        let fields = Map::from_iter([
+            ("prompt".to_owned(), json!(raw_prompt)),
+            (
+                "edit_frame".to_owned(),
+                json!({"x": -0.0954, "y": 0.0, "w": 1.5155, "h": 0.9354}),
+            ),
+        ]);
+
+        let bind_tool = |pkg_slug: &str, fn_name: &str, tool_name: &str, f: &Map<String, Value>, rewrite: Option<&str>| {
+            let builtin = api::builtins::find(pkg_slug).unwrap();
+            let iface = builtin.interface();
+            let callable = iface.callables.iter().find(|c| c.name == fn_name).unwrap();
+            let enhanced = rewrite.map(|s| EnhancedPrompt {
+                prompt: Some(s.to_owned()),
+                ..Default::default()
+            });
+            bind(&Call {
+                name: "headlock",
+                tool: tool_name,
+                package: builtin.package,
+                title: builtin.spec.title,
+                callable,
+                fields: f,
+                reserved: &[],
+                doc: &doc,
+                own: None,
+                lock: &lock,
+                stand: &stand,
+                gone: &gone,
+                pickup: None,
+                inline: &[],
+                enhanced: enhanced.as_ref(),
+            })
+            .unwrap()
+        };
+
+        // 1. MiniMax-H3-Image (`dialect: "natural"`): realistic Qwen-4 prose rewrite survives with
+        //    ZERO warnings and is NOT wrapped in H3 Video 6-section headers.
+        let h3_img_rewrite = "<Picture 1> is <Subject 1>, showing two women in a headlock pose in a studio. The woman shown in <Picture 2> (face) and <Picture 3> (build and black leather armor) is <Subject 2>. The woman shown in <Picture 4> is <Subject 3>. The target image shows <Subject 2> seated in a headlock held by <Subject 3> inside a dimly lit stone dungeon with zero watermarks.";
+        let h3_ok = bind_tool(
+            "minimax-h3-image",
+            "generate",
+            "minimax-h3-image/generate",
+            &fields,
+            Some(h3_img_rewrite),
+        );
+        assert!(
+            h3_ok.warnings.is_empty(),
+            "minimax-h3-image valid prose rewrite must emit zero warnings, got: {:?}",
+            h3_ok.warnings
+        );
+        assert_eq!(h3_ok.payload["prompt"]["text"], json!(h3_img_rewrite));
+        let h3_refs: Vec<_> = h3_ok.payload["prompt"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["file"].clone())
+            .collect();
+        assert_eq!(h3_refs, ['a', 'b', 'c', 'd'].map(|c| json!(hash(c))));
+
+        // Dropping Character's body sheet (`<Picture 3>`) MUST still reject and fall back!
+        let h3_dropped = bind_tool(
+            "minimax-h3-image",
+            "generate",
+            "minimax-h3-image/generate",
+            &fields,
+            Some("<Picture 1> replaced with <Picture 2> and <Picture 4> in a stone dungeon."),
+        );
+        assert!(
+            h3_dropped
+                .warnings
+                .iter()
+                .any(|w| w.contains("The rewrite lost a Character grouping")),
+            "dropping <Picture 3> must warn and fall back, got: {:?}",
+            h3_dropped.warnings
+        );
+        let h3_fallback = h3_dropped.payload["prompt"]["text"].as_str().unwrap();
+        assert!(
+            h3_fallback.contains("<Picture 2>") && h3_fallback.contains("<Picture 3>"),
+            "fallback must restore both Character sheets: {h3_fallback}"
+        );
+        assert!(
+            !h3_fallback.starts_with("subject_definitions:"),
+            "minimax-h3-image fallback must not emit H3 Video six-section headers: {h3_fallback}"
+        );
+
+        // 2. Qwen-Image 2.1: realistic Qwen-4 prose rewrite survives with ZERO warnings.
+        let qwen_rewrite = "Edit <image1> to replace the seated woman with the dark-haired warrior using facial features from <image2> and build and black leather armor from <image3>, and replace the standing woman with the woman from <image4>. Replace the grey studio background with a dimly lit stone dungeon and remove all watermarks.";
+        let qwen_ok = bind_tool(
+            "qwen-image-2",
+            "image",
+            "qwen-image-2/image",
+            &fields,
+            Some(qwen_rewrite),
+        );
+        assert!(
+            qwen_ok.warnings.is_empty(),
+            "qwen-image-2 valid prose rewrite must emit zero warnings, got: {:?}",
+            qwen_ok.warnings
+        );
+        assert_eq!(qwen_ok.payload["prompt"]["text"], json!(qwen_rewrite));
+
+        // Dropping `<image2>` face sheet MUST still reject on Qwen-Image 2.1!
+        let qwen_dropped = bind_tool(
+            "qwen-image-2",
+            "image",
+            "qwen-image-2/image",
+            &fields,
+            Some("Edit <image1> using <image3> and <image4> in a stone dungeon."),
+        );
+        assert!(
+            qwen_dropped
+                .warnings
+                .iter()
+                .any(|w| w.contains("The rewrite lost a Character grouping")),
+            "dropping <image2> must warn and fall back, got: {:?}",
+            qwen_dropped.warnings
+        );
+
+        // Face-only `<Face:Character>` prose rewrite on Qwen-Image 2.1 keeps only `<image2>`
+        // without attaching body sheet `hash('c')`.
+        let face_fields = Map::from_iter([(
+            "prompt".to_owned(),
+            json!("Edit <edit:hold> to put <Face:Character>'s face on the seated woman."),
+        )]);
+        let qwen_face_rewrite = "Edit <image1> to replace only the seated woman's face with the facial features from <image2>, keeping her original outfit and pose.";
+        let qwen_face_ok = bind_tool(
+            "qwen-image-2",
+            "image",
+            "qwen-image-2/image",
+            &face_fields,
+            Some(qwen_face_rewrite),
+        );
+        assert!(qwen_face_ok.warnings.is_empty(), "{:?}", qwen_face_ok.warnings);
+        assert_eq!(qwen_face_ok.payload["prompt"]["text"], json!(qwen_face_rewrite));
+        let face_refs: Vec<_> = qwen_face_ok.payload["prompt"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["file"].clone())
+            .collect();
+        assert_eq!(face_refs, vec![json!(hash('a')), json!(hash('b'))]);
+
+        // 3. FLUX.3 Klein: natural ordinal aliases (`second image`, `third image`) survive cleanly
+        //    while word-boundary check rejects `"image 20"` spoofing `"image 2"`.
+        let klein_rewrite = "In the first image, replace the seated woman with the warrior from the second image and third image, and replace the standing woman with the woman from image 4 in a stone dungeon.";
+        let klein_ok = bind_tool(
+            "flux-3-klein",
+            "image",
+            "flux.3-klein/image",
+            &fields,
+            Some(klein_rewrite),
+        );
+        assert!(
+            klein_ok.warnings.is_empty(),
+            "flux.3-klein valid prose rewrite with ordinal labels must emit zero warnings, got: {:?}",
+            klein_ok.warnings
+        );
+        assert_eq!(klein_ok.payload["prompt"]["text"], json!(klein_rewrite));
+
+        let klein_spoof = bind_tool(
+            "flux-3-klein",
+            "image",
+            "flux.3-klein/image",
+            &fields,
+            Some("Edit image 1 using image 20 and image 3 with image 4."),
+        );
+        assert!(
+            klein_spoof
+                .warnings
+                .iter()
+                .any(|w| w.contains("The rewrite lost a Character grouping")),
+            "image 20 must not satisfy image 2 label check: {:?}",
+            klein_spoof.warnings
+        );
     }
 
     #[test]
@@ -5394,6 +5769,37 @@ mod tests {
         assert!(bound_image.warnings.is_empty(), "unexpected warnings: {:?}", bound_image.warnings);
         assert_eq!(bound_image.payload["edit_frame"], json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}));
 
+        // 1b. Workflow (1) Pure Outpainting `preserve_interior: true` passes through with zero
+        //     warnings and is preserved verbatim in the bound payload (`cr-584`).
+        let pure_fields: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": "<edit:src> extend horizon",
+            "edit_frame": {"x": -0.5, "y": 0, "w": 2, "h": 1, "preserve_interior": true}
+        }))
+        .unwrap();
+        let bound_pure = bind(&Call {
+            name: "edit_box",
+            tool: "flux.3-klein/image",
+            package: "_/flux.3-klein",
+            title: "FLUX.3 Klein",
+            callable: klein_image,
+            fields: &pure_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        })
+        .unwrap();
+        assert!(bound_pure.warnings.is_empty(), "preserve_interior: true must emit zero warnings: {:?}", bound_pure.warnings);
+        assert_eq!(
+            bound_pure.payload["edit_frame"],
+            json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0, "preserve_interior": true})
+        );
+
         // 2. `flux.3-klein/upscale` does NOT declare `edit_frame`: canvas box must not inject it.
         let upscale_fields: Map<String, Value> = serde_json::from_value(json!({
             "image": "<src>",
@@ -5428,5 +5834,192 @@ mod tests {
             "expected warning when ignoring saved edit_frame on non-edit tool: {:?}",
             bound_upscale.warnings
         );
+    }
+
+    #[test]
+    fn inferred_params_apply_only_to_unset_inferable_fields_and_never_override_user_locked_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path());
+        let src_hash = format!("sha256:{}", "a".repeat(64));
+        let mut lock = Lock::default();
+        lock.files.insert(
+            src_hash.clone(),
+            folder::File {
+                sha256: src_hash.clone(),
+                path: "files/src.png".into(),
+                here: true,
+                width: 1024,
+                height: 1024,
+                ..Default::default()
+            },
+        );
+        lock.asset_mut("src", "image").versions.push(folder::Version {
+            number: 1,
+            files: Files::from([("image".into(), src_hash)]),
+            ..Default::default()
+        });
+        let doc = Doc::of(
+            &folder,
+            &super::super::written::Written {
+                head: vec![],
+                boxes: vec![
+                    super::super::written::Boxed {
+                        id: "src".into(),
+                        name: "src".into(),
+                        fields: vec![("node_kind".into(), json!("image"))],
+                        at: None,
+                    },
+                    super::super::written::Boxed {
+                        id: "box".into(),
+                        name: "shot".into(),
+                        fields: vec![
+                            ("node_kind".into(), json!("image")),
+                            ("tool".into(), json!("qwen-image-2/image")),
+                            ("prompt".into(), json!("wide panoramic sunset")),
+                        ],
+                        at: None,
+                    },
+                ],
+            },
+            &lock,
+        )
+        .unwrap();
+        let stand = doc.stand(&lock);
+        let gone = BTreeSet::new();
+        let qwen2 = api::builtins::find("qwen-image-2").expect("qwen-image-2");
+        let qwen2_iface = qwen2.interface();
+        let qwen2_image = qwen2_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "image")
+            .unwrap();
+
+        let enhanced = EnhancedPrompt {
+            prompt: Some("A sweeping wide panoramic golden sunset.".into()),
+            inferred_params: BTreeMap::from([
+                ("aspect_ratio".into(), json!("16:9")),
+                ("edit_frame.preserve_interior".into(), json!(true)),
+                ("turbo".into(), json!(false)),
+            ]),
+            ..Default::default()
+        };
+
+        // 1. Unset `aspect_ratio` receives inferred `"16:9"`; non-inferable `turbo` is ignored;
+        //    `edit_frame.preserve_interior` is ignored when no `edit_frame` is present.
+        let unset_fields: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": "wide panoramic sunset"
+        }))
+        .unwrap();
+        let bound_unset = bind(&Call {
+            name: "shot",
+            tool: "qwen-image-2/image",
+            package: "_/qwen-image-2",
+            title: "Qwen Image 2.1",
+            callable: qwen2_image,
+            fields: &unset_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: Some(&enhanced),
+        })
+        .unwrap();
+        assert_eq!(bound_unset.payload["aspect_ratio"], json!("16:9"));
+        assert!(!bound_unset.payload.contains_key("turbo"));
+        assert_eq!(
+            bound_unset.inferred_params,
+            BTreeMap::from([("aspect_ratio".into(), json!("16:9"))])
+        );
+
+        // 2. Explicit user-locked `aspect_ratio: "1:1"` is NEVER overridden.
+        let locked_fields: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": "wide panoramic sunset",
+            "aspect_ratio": "1:1"
+        }))
+        .unwrap();
+        let bound_locked = bind(&Call {
+            name: "shot",
+            tool: "qwen-image-2/image",
+            package: "_/qwen-image-2",
+            title: "Qwen Image 2.1",
+            callable: qwen2_image,
+            fields: &locked_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: Some(&enhanced),
+        })
+        .unwrap();
+        assert_eq!(bound_locked.payload["aspect_ratio"], json!("1:1"));
+        assert!(bound_locked.inferred_params.is_empty());
+
+        // 3. Outpainting `edit_frame` without explicit `aspect_ratio` or `preserve_interior`:
+        //    must apply inferred `preserve_interior: true` and must NEVER apply inferred `aspect_ratio`
+        //    over an explicit `edit_frame`.
+        let outpaint_unset: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": "Extend <edit:src> into a wide valley",
+            "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
+        }))
+        .unwrap();
+        let bound_outpaint = bind(&Call {
+            name: "shot",
+            tool: "qwen-image-2/image",
+            package: "_/qwen-image-2",
+            title: "Qwen Image 2.1",
+            callable: qwen2_image,
+            fields: &outpaint_unset,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: Some(&enhanced),
+        })
+        .unwrap();
+        assert!(!bound_outpaint.payload.contains_key("aspect_ratio"));
+        assert_eq!(bound_outpaint.payload["edit_frame"]["preserve_interior"], json!(true));
+        assert_eq!(
+            bound_outpaint.inferred_params,
+            BTreeMap::from([("edit_frame.preserve_interior".into(), json!(true))])
+        );
+
+        let outpaint_locked: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": "Extend <edit:src> into a wide valley",
+            "aspect_ratio": "2:1",
+            "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0, "preserve_interior": false}
+        }))
+        .unwrap();
+        let bound_outpaint_locked = bind(&Call {
+            name: "shot",
+            tool: "qwen-image-2/image",
+            package: "_/qwen-image-2",
+            title: "Qwen Image 2.1",
+            callable: qwen2_image,
+            fields: &outpaint_locked,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: Some(&enhanced),
+        })
+        .unwrap();
+        assert!(bound_outpaint_locked.payload["edit_frame"].get("preserve_interior").is_none());
+        assert!(bound_outpaint_locked.inferred_params.is_empty());
     }
 }

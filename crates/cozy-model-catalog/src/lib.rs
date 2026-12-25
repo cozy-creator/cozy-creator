@@ -628,11 +628,6 @@ mod tests {
         }
         assert!(total_recipes >= 20, "expected active catalog recipe coverage, got {total_recipes}");
 
-        // Shared GGML exclude lists stay consistent.
-        assert_eq!(shared::GGML_DEFAULT_EXCLUDES.len(), 10);
-        assert_eq!(shared::GGML_SSM_DEFAULT_EXCLUDES.len(), 12);
-        assert!(shared::GGML_SSM_DEFAULT_EXCLUDES.starts_with(shared::GGML_DEFAULT_EXCLUDES));
-
         // Bidirectional check on all 5 historical spelling pairs.
         for &(catalog_slug, tfs_slug) in shared::FAMILY_SLUG_ALIASES {
             assert_eq!(shared::canonical_tensorfs_family(catalog_slug), tfs_slug);

@@ -19,9 +19,14 @@ pub mod image_cap;
 pub mod official;
 pub mod validate;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use api::canonical_prompt::{CanonicalMedia, CanonicalPrompt};
+use api::param_inference::{
+    InferableParamSpec, extract_json_object_lenient, extract_last_json_object_with_any_key,
+    sanitize_param_value, strip_markdown_fence,
+};
 use cozy_model_catalog::models::{prompt_enhancer, qwen3_5, qwen4};
 use cozy_plugin_spec::StagedInputs;
 use serde::{Deserialize, Serialize};
@@ -35,8 +40,9 @@ use strassen_model::{
 
 pub use image_cap::{CappedImage, ENHANCE_IMAGE_MAX_EDGE, SavedChildFile, cap_image_file};
 pub use official::{
-    DEFAULT_FALLBACK_GUIDE, OfficialPlan, default_qwen4_checkpoint, format_official_prompts,
-    resolve_guide, resolve_official_plan, split_target_model, unwrap_native_output,
+    DEFAULT_FALLBACK_GUIDE, NativeUnwrapResult, OfficialPlan, default_qwen4_checkpoint,
+    format_official_prompts, resolve_guide, resolve_official_plan, split_target_model,
+    unwrap_native_output, unwrap_native_output_structured,
 };
 pub use validate::{ValidationError, validate_enhanced_output};
 
@@ -48,6 +54,8 @@ pub struct EnhanceOutput {
     pub checkpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewriter_label: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Value>,
 }
 
 impl WireSchema for EnhanceOutput {
@@ -59,6 +67,16 @@ impl WireSchema for EnhanceOutput {
                 { "name": "rewriter", "schema": String::wire_schema_json() },
                 { "name": "checkpoint", "schema": String::wire_schema_json() },
                 { "name": "rewriter_label", "schema": Option::<String>::wire_schema_json() },
+                {
+                    "name": "params",
+                    "schema": {
+                        "optional": {
+                            "kind": "map",
+                            "key": String::wire_schema_json(),
+                            "value": Value::wire_schema_json(),
+                        },
+                    },
+                },
             ],
         })
     }
@@ -355,6 +373,112 @@ fn check_finish_reason(finish_reason: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn parse_inferable_params(raw: &[Value]) -> Vec<InferableParamSpec> {
+    raw.iter()
+        .filter_map(|v| serde_json::from_value::<InferableParamSpec>(v.clone()).ok())
+        .filter(|spec| !spec.name.trim().is_empty() && !spec.ty.trim().is_empty())
+        .collect()
+}
+
+/// Append a compact JSON-envelope addendum to the system prompt when user-unset inferable
+/// invocation parameters are present (`xs-291`).
+fn append_inferable_params_addendum(guide: &str, specs: &[InferableParamSpec]) -> String {
+    let mut out = String::from(guide.trim_end());
+    out.push_str(
+        "\n\n## Structured Output & Parameter Inference\n\
+         Because optional invocation parameters are unset, override any plain-text-only output rule above and respond with ONLY a single valid JSON object (no markdown fences, no commentary):\n\
+         {\"prompt\": \"<final enhanced prompt following the guide above>\", \"params\": {<optional key:value overrides>}}\n\n\
+         Rules for `params`:\n\
+         - ONLY include a key from the list below when the user's prompt clearly implies a specific value; omit any parameter not clearly implied (or return `{}` if none apply).\n\
+         - Use exact valid values matching each parameter's type, choices, or bounds.\n\
+         - Never drop any media labels (`<Picture 1>`, `<image1>`, `image 1`) from `prompt`.\n\n\
+         Inferable parameters:\n",
+    );
+    for spec in specs {
+        out.push_str(&spec.format_prompt_line());
+        out.push('\n');
+    }
+    out
+}
+
+/// Returns `true` when `cleaned` / `unfenced` clearly attempted a structured JSON envelope
+/// (e.g. truncated/broken JSON or ```` ```json ```` block) so we fail validation cleanly and fall
+/// back to the user's original prompt rather than leaking malformed JSON as visual prose.
+fn looks_like_broken_json_envelope(cleaned: &str, unfenced: &str) -> bool {
+    let trimmed = cleaned.trim();
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"```json"))
+    {
+        return true;
+    }
+    unfenced.starts_with('{')
+        && (unfenced.contains("\"prompt\"")
+            || unfenced.contains("\"rewritten_prompt\"")
+            || unfenced.contains("\"params\""))
+}
+
+/// Parse a Qwen-4 structured `{"prompt": "...", "params": {...}}` envelope leniently, sanitizing
+/// `params` against `specs` (including 1-level nested objects such as
+/// `{"edit_frame": {"preserve_interior": true}}` -> `"edit_frame.preserve_interior"`).
+///
+/// - Falls back cleanly to plain text with empty `params` when Qwen-4 responds in plain prose
+///   (even if the prose contains incidental braces such as `{x}`).
+/// - Returns empty prompt `""` (triggering clean `ValidationError::Empty` -> raw prompt fallback)
+///   when the reply was clearly a malformed/prompt-less JSON envelope.
+fn parse_qwen4_structured_reply(
+    raw: &str,
+    specs: &[InferableParamSpec],
+) -> (String, BTreeMap<String, Value>) {
+    let cleaned = api::think::strip_think_blocks(raw);
+    let unfenced = strip_markdown_fence(&cleaned);
+    let parsed = extract_json_object_lenient(raw)
+        .filter(|m| m.contains_key("prompt") || m.contains_key("rewritten_prompt"))
+        .or_else(|| {
+            extract_last_json_object_with_any_key(unfenced, &["prompt", "rewritten_prompt"])
+        });
+    let Some(map) = parsed else {
+        let direct_json_obj =
+            serde_json::from_str::<Value>(unfenced).is_ok_and(|v| v.is_object());
+        if direct_json_obj || looks_like_broken_json_envelope(&cleaned, unfenced) {
+            return (String::new(), BTreeMap::new());
+        }
+        return (raw.to_owned(), BTreeMap::new());
+    };
+    let prompt_str = map
+        .get("prompt")
+        .or_else(|| map.get("rewritten_prompt"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut sanitized = BTreeMap::new();
+    if let Some(Value::Object(raw_params)) = map.get("params") {
+        // First handle 1-level nested objects (e.g. `{"edit_frame": {"preserve_interior": true}}`),
+        // then apply flat keys so explicit dotted keys take precedence if both appear.
+        for (key, val) in raw_params {
+            if let Value::Object(nested) = val {
+                for (sub_key, sub_val) in nested {
+                    let dotted = format!("{key}.{sub_key}");
+                    if let Some(spec) = specs.iter().find(|s| s.name == dotted)
+                        && let Some(clean) = sanitize_param_value(sub_val, spec)
+                    {
+                        sanitized.entry(dotted).or_insert(clean);
+                    }
+                }
+            }
+        }
+        for (key, val) in raw_params {
+            if let Some(spec) = specs.iter().find(|s| s.name == *key)
+                && let Some(clean) = sanitize_param_value(val, spec)
+            {
+                sanitized.insert(key.clone(), clean);
+            }
+        }
+    }
+    (prompt_str, sanitized)
+}
+
 /// Pure `#[entrypoint]` operation module for `_/prompt-enhancer`.
 pub mod ops {
     use super::*;
@@ -429,144 +553,169 @@ pub mod ops {
             }
         }
 
-        let mode = input.mode.trim().to_ascii_lowercase();
         let has_images = !capped_images.is_empty();
+        let inferable_specs = parse_inferable_params(&input.inferable_params);
 
-        match mode.as_str() {
-            "official" => {
-                let plan = resolve_official_plan(
-                    input.target_model.as_deref(),
-                    &canonical,
-                    has_images,
-                    input.checkpoint.as_deref(),
-                    &input.loras,
-                )
-                .map_err(|detail| AuthorError::InvalidOp {
-                    op: "official_enhancer_unavailable".into(),
-                    detail,
-                })?;
+        // Owner decision (2026-12-25 / cl-1629): `official` uses the pipeline's declared native
+        // rewriter when present and falls back cleanly to `qwen4` otherwise.
+        let official_plan = match input.mode {
+            prompt_enhancer::EnhancerMode::Official => resolve_official_plan(
+                input.target_model.as_deref(),
+                &canonical,
+                has_images,
+                input.checkpoint.as_deref(),
+                &input.loras,
+            )
+            .ok(),
+            prompt_enhancer::EnhancerMode::Qwen4 => None,
+        };
 
-                let mut payload = Map::new();
-                payload.insert("prompt".into(), Value::String(plan.user));
-                if !plan.system.trim().is_empty() {
-                    payload.insert("system".into(), Value::String(plan.system));
-                }
-                if !capped_images.is_empty() {
-                    payload.insert(
-                        "images".into(),
-                        Value::Array(capped_images.into_iter().map(Value::String).collect()),
-                    );
-                }
-                payload.insert("max_edge".into(), json!(ENHANCE_IMAGE_MAX_EDGE));
-                payload.insert("thinking".into(), Value::Bool(plan.thinking));
-                payload.insert("max_tokens".into(), json!(plan.max_tokens));
-                payload.insert("temperature".into(), json!(f64::from(plan.temperature)));
-                if let Some(top_p) = plan.top_p {
-                    payload.insert("top_p".into(), json!(f64::from(top_p)));
-                }
-                if let Some(top_k) = plan.top_k {
-                    payload.insert("top_k".into(), json!(top_k));
-                }
-                if let Some(pp) = plan.presence_penalty {
-                    payload.insert("presence_penalty".into(), json!(f64::from(pp)));
-                }
-                if !plan.stop.is_empty() {
-                    payload.insert("stop".into(), json!(plan.stop));
-                }
-                api::builtins::plain_sampling(plan.target, &mut payload);
+        if let Some(plan) = official_plan {
+            let mut payload = Map::new();
+            payload.insert("prompt".into(), Value::String(plan.user));
+            if !plan.system.trim().is_empty() {
+                payload.insert("system".into(), Value::String(plan.system));
+            }
+            if !capped_images.is_empty() {
+                payload.insert(
+                    "images".into(),
+                    Value::Array(capped_images.into_iter().map(Value::String).collect()),
+                );
+            }
+            payload.insert("max_edge".into(), json!(ENHANCE_IMAGE_MAX_EDGE));
+            payload.insert("thinking".into(), Value::Bool(plan.thinking));
+            payload.insert("max_tokens".into(), json!(plan.max_tokens));
+            payload.insert("temperature".into(), json!(f64::from(plan.temperature)));
+            if let Some(top_p) = plan.top_p {
+                payload.insert("top_p".into(), json!(f64::from(top_p)));
+            }
+            if let Some(top_k) = plan.top_k {
+                payload.insert("top_k".into(), json!(top_k));
+            }
+            if let Some(pp) = plan.presence_penalty {
+                payload.insert("presence_penalty".into(), json!(f64::from(pp)));
+            }
+            if !plan.stop.is_empty() {
+                payload.insert("stop".into(), json!(plan.stop));
+            }
+            api::builtins::plain_sampling(plan.target, &mut payload);
 
-                let env = ChildAskEnvelope {
-                    envelope: true,
-                    payload: Value::Object(payload),
-                    models: build_models_override(&plan.checkpoint, &plan.loras),
-                    saved: saved_files,
-                };
-                let resp = match plan.target {
-                    "qwen3.5/ask" | "_/qwen3.5/ask" => req.spawn(QWEN3_5_ASK_OP, env).await?,
-                    "qwen4/ask" | "_/qwen4/ask" => req.spawn(QWEN4_ASK_OP, env).await?,
-                    other => {
-                        return Err(AuthorError::InvalidOp {
-                            op: "official_enhancer_unsupported_target".into(),
-                            detail: format!("unsupported official rewriter target {other:?}"),
-                        });
-                    }
-                };
-                check_finish_reason(resp.finish_reason.as_deref())?;
-                let raw = resp.raw_text();
+            let env = ChildAskEnvelope {
+                envelope: true,
+                payload: Value::Object(payload),
+                models: build_models_override(&plan.checkpoint, &plan.loras),
+                saved: saved_files,
+            };
+            let resp = match plan.target {
+                "qwen3.5/ask" | "_/qwen3.5/ask" => req.spawn(QWEN3_5_ASK_OP, env).await?,
+                "qwen4/ask" | "_/qwen4/ask" => req.spawn(QWEN4_ASK_OP, env).await?,
+                other => {
+                    return Err(AuthorError::InvalidOp {
+                        op: "official_enhancer_unsupported_target".into(),
+                        detail: format!("unsupported official rewriter target {other:?}"),
+                    });
+                }
+            };
+            check_finish_reason(resp.finish_reason.as_deref())?;
+            let raw = resp.raw_text();
+            if api::think::has_unclosed_think_block(raw) {
+                return Err(AuthorError::InvalidOp {
+                    op: "enhance_invalid".into(),
+                    detail: "enhancer returned an unclosed <think> block".into(),
+                });
+            }
+            let unwrapped = unwrap_native_output_structured(plan.unwrap, raw);
+            let prompt = validate_enhanced_output(&canonical, &unwrapped.prompt).map_err(|why| {
+                AuthorError::InvalidOp {
+                    op: "enhance_invalid".into(),
+                    detail: why.to_string(),
+                }
+            })?;
+            let mut params = BTreeMap::new();
+            if let Some(ar) = unwrapped.aspect_ratio
+                && let Some(ar_spec) = inferable_specs.iter().find(|s| s.name == "aspect_ratio")
+                && let Some(clean) = sanitize_param_value(&Value::String(ar), ar_spec)
+            {
+                params.insert("aspect_ratio".to_owned(), clean);
+            }
+
+            Ok(EnhanceOutput {
+                prompt,
+                rewriter: "official".to_owned(),
+                checkpoint: plan.checkpoint,
+                rewriter_label: Some(plan.label),
+                params,
+            })
+        } else {
+            // Default `"qwen4"` mode (and fallback when `mode == "official"` targets a model
+            // without a declared native rewriter): resolve `PROMPT_GUIDE.md` -> invoke `_/qwen4/ask` -> validate.
+            let guide = resolve_guide(input.guide.as_deref(), input.target_model.as_deref());
+            let system = if inferable_specs.is_empty() {
+                guide
+            } else {
+                append_inferable_params_addendum(&guide, &inferable_specs)
+            };
+            let user_json = serde_json::to_string_pretty(&canonical)
+                .unwrap_or_else(|_| canonical.prompt.clone());
+            let checkpoint = input
+                .checkpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_qwen4_checkpoint())
+                .to_owned();
+
+            let mut payload = Map::new();
+            payload.insert("prompt".into(), Value::String(user_json));
+            payload.insert("system".into(), Value::String(system));
+            if !capped_images.is_empty() {
+                payload.insert(
+                    "images".into(),
+                    Value::Array(capped_images.into_iter().map(Value::String).collect()),
+                );
+            }
+            payload.insert("max_edge".into(), json!(ENHANCE_IMAGE_MAX_EDGE));
+            payload.insert("thinking".into(), Value::Bool(false));
+            payload.insert("max_tokens".into(), json!(1024));
+            payload.insert("temperature".into(), json!(0.35));
+            payload.insert("top_p".into(), json!(0.9));
+            payload.insert("top_k".into(), json!(40));
+            api::builtins::plain_sampling("qwen4/ask", &mut payload);
+
+            let env = ChildAskEnvelope {
+                envelope: true,
+                payload: Value::Object(payload),
+                models: build_models_override(&checkpoint, &input.loras),
+                saved: saved_files,
+            };
+            let resp = req.spawn(QWEN4_ASK_OP, env).await?;
+            check_finish_reason(resp.finish_reason.as_deref())?;
+            let raw = resp.raw_text();
+            let (prompt_candidate, params) = if inferable_specs.is_empty() {
+                (raw.to_owned(), BTreeMap::new())
+            } else {
                 if api::think::has_unclosed_think_block(raw) {
                     return Err(AuthorError::InvalidOp {
                         op: "enhance_invalid".into(),
                         detail: "enhancer returned an unclosed <think> block".into(),
                     });
                 }
-                let unwrapped = unwrap_native_output(plan.unwrap, raw);
-                let prompt = validate_enhanced_output(&canonical, &unwrapped).map_err(|why| {
-                    AuthorError::InvalidOp {
-                        op: "enhance_invalid".into(),
-                        detail: why.to_string(),
-                    }
-                })?;
-
-                Ok(EnhanceOutput {
-                    prompt,
-                    rewriter: "official".to_owned(),
-                    checkpoint: plan.checkpoint,
-                    rewriter_label: Some(plan.label),
-                })
-            }
-            _ => {
-                // Default `"qwen4"` mode: resolve `PROMPT_GUIDE.md` -> invoke `_/qwen4/ask` -> validate.
-                let guide = resolve_guide(input.guide.as_deref(), input.target_model.as_deref());
-                let user_json = serde_json::to_string_pretty(&canonical)
-                    .unwrap_or_else(|_| canonical.prompt.clone());
-                let checkpoint = input
-                    .checkpoint
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| default_qwen4_checkpoint())
-                    .to_owned();
-
-                let mut payload = Map::new();
-                payload.insert("prompt".into(), Value::String(user_json));
-                payload.insert("system".into(), Value::String(guide));
-                if !capped_images.is_empty() {
-                    payload.insert(
-                        "images".into(),
-                        Value::Array(capped_images.into_iter().map(Value::String).collect()),
-                    );
+                parse_qwen4_structured_reply(raw, &inferable_specs)
+            };
+            let prompt = validate_enhanced_output(&canonical, &prompt_candidate).map_err(|why| {
+                AuthorError::InvalidOp {
+                    op: "enhance_invalid".into(),
+                    detail: why.to_string(),
                 }
-                payload.insert("max_edge".into(), json!(ENHANCE_IMAGE_MAX_EDGE));
-                payload.insert("thinking".into(), Value::Bool(false));
-                payload.insert("max_tokens".into(), json!(1024));
-                payload.insert("temperature".into(), json!(0.35));
-                payload.insert("top_p".into(), json!(0.9));
-                payload.insert("top_k".into(), json!(40));
-                api::builtins::plain_sampling("qwen4/ask", &mut payload);
+            })?;
 
-                let env = ChildAskEnvelope {
-                    envelope: true,
-                    payload: Value::Object(payload),
-                    models: build_models_override(&checkpoint, &input.loras),
-                    saved: saved_files,
-                };
-                let resp = req.spawn(QWEN4_ASK_OP, env).await?;
-                check_finish_reason(resp.finish_reason.as_deref())?;
-                let prompt =
-                    validate_enhanced_output(&canonical, resp.raw_text()).map_err(|why| {
-                        AuthorError::InvalidOp {
-                            op: "enhance_invalid".into(),
-                            detail: why.to_string(),
-                        }
-                    })?;
-
-                Ok(EnhanceOutput {
-                    prompt,
-                    rewriter: "qwen4".to_owned(),
-                    checkpoint,
-                    rewriter_label: Some("Qwen-4".to_owned()),
-                })
-            }
+            Ok(EnhanceOutput {
+                prompt,
+                rewriter: "qwen4".to_owned(),
+                checkpoint,
+                rewriter_label: Some("Qwen-4".to_owned()),
+                params,
+            })
         }
     }
 }
@@ -706,6 +855,7 @@ mod tests {
     fn enhance_strips_markdown_caps_images_to_1024_preserves_labels_and_rejects_tool_calls() {
         let dir = tempfile::tempdir().expect("tempdir");
         let spool = dir.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
 
         // Create a 2048x1024 lossless WebP staged reference image (zero GPU / zero ffmpeg).
         let big_rgba = vec![200u8; 2048 * 1024 * 4];
@@ -854,6 +1004,35 @@ mod tests {
     }
 
     #[test]
+    fn enhance_official_mode_falls_back_to_qwen4_when_pipeline_has_no_native_rewriter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = json!({
+            "prompt": "a lone train crossing a misty bridge at dawn",
+            "mode": "official",
+            "target_model": "minimax-h3/generate"
+        });
+        let (ok, calls) = run_enhance_with_mock(
+            req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["integrated_multimodal_description:\n[Shot 1] Wide tracking shot of a lone train crossing a misty bridge at dawn.\noverall_soundscape:\nRhythmic rail clatter.\nnon_diegetic_music:\nN/A"],
+                "finish_reason": "stop"
+            }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok.expect("official fallback to qwen4 must succeed"))
+                .expect("decode");
+        assert_eq!(out.rewriter, "qwen4");
+        assert_eq!(out.rewriter_label.as_deref(), Some("Qwen-4"));
+        assert_eq!(out.checkpoint, default_qwen4_checkpoint());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].module, "_/qwen4");
+        assert_eq!(calls[0].export, "ask");
+        assert_eq!(calls[0].schema_hash, qwen4_ask_schema_hash());
+    }
+
+    #[test]
     fn build_models_override_preserves_component_qualified_loras() {
         let out = build_models_override(
             "org/base@0.1.0",
@@ -878,5 +1057,203 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn enhance_qwen4_structured_params_parses_leniently_sanitizes_and_falls_back_to_plain_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let inferable = json!([
+            {
+                "name": "aspect_ratio",
+                "type": "aspect_ratio",
+                "min_ratio": 0.0625,
+                "max_ratio": 16.0
+            },
+            {
+                "name": "duration_s",
+                "type": "float",
+                "min": 5.0,
+                "max": 15.0,
+                "default": 5.0
+            }
+        ]);
+        let req = json!({
+            "prompt": "a wide panoramic sunset over alpine peaks",
+            "target_model": "qwen-image-2/image",
+            "inferable_params": inferable,
+        });
+
+        // 1. Lenient fenced JSON envelope + drops unknown/out-of-range keys cleanly.
+        let (ok, calls) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [
+                    "<think>user wants panoramic</think>\n```json\n{\"prompt\":\"A sweeping wide panoramic golden sunset over jagged snow-capped alpine peaks.\",\"params\":{\"aspect_ratio\":\"16:9\",\"duration_s\":999,\"undeclared\":\"evil\"}}\n```"
+                ],
+                "finish_reason": "stop"
+            }),
+        );
+        let out: EnhanceOutput = serde_json::from_value(ok.expect("structured enhance succeeds")).unwrap();
+        assert_eq!(
+            out.prompt,
+            "A sweeping wide panoramic golden sunset over jagged snow-capped alpine peaks."
+        );
+        assert_eq!(out.params.len(), 1);
+        assert_eq!(out.params.get("aspect_ratio"), Some(&json!("16:9")));
+        assert!(!out.params.contains_key("duration_s"));
+        assert!(!out.params.contains_key("undeclared"));
+        assert!(
+            calls[0].payload["payload"]["system"]
+                .as_str()
+                .unwrap()
+                .contains("Structured Output & Parameter Inference")
+        );
+
+        // 2. Falls back cleanly to plain text when Qwen-4 ignores JSON envelope (even with incidental `{x}`).
+        let (plain_ok, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["A sweeping panoramic sunset over snow-dusted alpine ridges with a trail marker reading {x}."],
+                "finish_reason": "stop"
+            }),
+        );
+        let plain_out: EnhanceOutput =
+            serde_json::from_value(plain_ok.expect("plain fallback succeeds")).unwrap();
+        assert_eq!(
+            plain_out.prompt,
+            "A sweeping panoramic sunset over snow-dusted alpine ridges with a trail marker reading {x}."
+        );
+        assert!(plain_out.params.is_empty());
+
+        // 2b. Multi-byte UTF-8 (CJK / leading emoji) plain-text fallback must never panic on prefix check.
+        for utf8_plain in [
+            "夕阳下的雪山全景，金色余晖洒满群峰。",
+            "🌅✨ Golden sunset light over alpine ridges.",
+        ] {
+            let (utf8_ok, _) = run_enhance_with_mock(
+                req.clone(),
+                StagedInputs::new(),
+                dir.path().to_path_buf(),
+                json!({ "texts": [utf8_plain], "finish_reason": "stop" }),
+            );
+            let utf8_out: EnhanceOutput =
+                serde_json::from_value(utf8_ok.expect("UTF-8 plain fallback succeeds")).unwrap();
+            assert_eq!(utf8_out.prompt, utf8_plain);
+            assert!(utf8_out.params.is_empty());
+        }
+
+        // 3. Valid JSON envelope followed by trailing commentary containing `{}` still extracts prompt + params.
+        let (trailing_ok, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["{\"prompt\":\"A wide alpine sunset at dusk.\",\"params\":{\"aspect_ratio\":\"16:9\"}} Note: {chose wide framing}"],
+                "finish_reason": "stop"
+            }),
+        );
+        let trailing_out: EnhanceOutput =
+            serde_json::from_value(trailing_ok.expect("trailing-brace JSON parses")).unwrap();
+        assert_eq!(trailing_out.prompt, "A wide alpine sunset at dusk.");
+        assert_eq!(trailing_out.params.get("aspect_ratio"), Some(&json!("16:9")));
+
+        // 4. Broken/truncated JSON envelope or JSON object missing `"prompt"` fails validation cleanly
+        //    rather than leaking malformed JSON as a visual prompt.
+        for bad_json in [
+            "{\"prompt\":\"A wide sunset.\",\"params\":{\"aspect_ratio\":\"16:9\"",
+            "{\"params\":{\"aspect_ratio\":\"16:9\"}}",
+            "```json\n{\"prompt\": broken}\n```",
+        ] {
+            let (err, _) = run_enhance_with_mock(
+                req.clone(),
+                StagedInputs::new(),
+                dir.path().to_path_buf(),
+                json!({ "texts": [bad_json], "finish_reason": "stop" }),
+            );
+            assert!(
+                err.is_err(),
+                "malformed JSON envelope must fail validation instead of leaking as prose: {bad_json}"
+            );
+        }
+
+        // 5. Flattens 1-level nested objects in `params` onto dotted inferable specs.
+        let nested_req = json!({
+            "prompt": "Extend the sky around the cabin",
+            "target_model": "qwen-image-2/image",
+            "inferable_params": [{
+                "name": "edit_frame.preserve_interior",
+                "type": "bool",
+                "default": false
+            }]
+        });
+        let (nested_ok, _) = run_enhance_with_mock(
+            nested_req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["{\"prompt\":\"Extend the twilight sky around the cabin naturally.\",\"params\":{\"edit_frame\":{\"preserve_interior\":true}}}"],
+                "finish_reason": "stop"
+            }),
+        );
+        let nested_out: EnhanceOutput =
+            serde_json::from_value(nested_ok.expect("nested param flattening succeeds")).unwrap();
+        assert_eq!(
+            nested_out.params.get("edit_frame.preserve_interior"),
+            Some(&json!(true))
+        );
+    }
+
+    #[test]
+    fn enhance_official_mode_extracts_wh_ratio_only_when_aspect_ratio_is_inferable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reply = json!({
+            "texts": ["{\"rewritten_prompt\":\"A sweeping panoramic neon skyline.\",\"wh_ratio\":\"16:9\",\"ratio_follow\":\"1:1\"}"],
+            "finish_reason": "stop"
+        });
+
+        // 1. When `aspect_ratio` is in `inferable_params`, `wh_ratio` is returned in `params`.
+        let req_infer = json!({
+            "prompt": "a wide panoramic neon skyline",
+            "mode": "official",
+            "target_model": "qwen-image-2/image",
+            "inferable_params": [{
+                "name": "aspect_ratio",
+                "type": "aspect_ratio",
+                "min_ratio": 0.0625,
+                "max_ratio": 16.0
+            }]
+        });
+        let (ok_infer, _) = run_enhance_with_mock(
+            req_infer,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            reply.clone(),
+        );
+        let out_infer: EnhanceOutput =
+            serde_json::from_value(ok_infer.expect("official infer succeeds")).unwrap();
+        assert_eq!(out_infer.prompt, "A sweeping panoramic neon skyline.");
+        assert_eq!(out_infer.params.get("aspect_ratio"), Some(&json!("16:9")));
+
+        // 2. When `inferable_params` omits `aspect_ratio` (user-locked), `params` stays empty.
+        let req_locked = json!({
+            "prompt": "a wide panoramic neon skyline",
+            "mode": "official",
+            "target_model": "qwen-image-2/image",
+            "aspect_ratio": "1:1"
+        });
+        let (ok_locked, _) = run_enhance_with_mock(
+            req_locked,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            reply,
+        );
+        let out_locked: EnhanceOutput =
+            serde_json::from_value(ok_locked.expect("official locked succeeds")).unwrap();
+        assert_eq!(out_locked.prompt, "A sweeping panoramic neon skyline.");
+        assert!(out_locked.params.is_empty());
     }
 }

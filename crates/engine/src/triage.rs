@@ -25,6 +25,9 @@ pub(crate) struct TriageRef {
     /// Hex SHA-256 of the bundle's canonical bytes.
     pub sha256: String,
     pub length: u64,
+    /// `detail` of a bundle that is kept in memory only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
 }
 
 /// What the machine knows of one failed attempt.
@@ -135,6 +138,7 @@ pub(crate) fn build(
         subject_id,
         sha256: sha256::hex(&sha256::digest(&bytes)),
         length: bytes.len() as u64,
+        detail: String::new(),
     };
     Ok((triage_ref, bytes))
 }
@@ -148,7 +152,7 @@ pub(crate) fn write(
 ) -> io::Result<TriageRef> {
     let (triage_ref, bytes) = build(facts, executor)?;
     let directory = root.join("triage");
-    fs::create_dir_all(&directory)?;
+    platform::durable::create_dir_below(root, &directory)?;
     let path = directory.join(format!("{}.json", triage_ref.subject_id));
     let pending = directory.join(format!(".{}.pending", triage_ref.subject_id));
     let mut file = OpenOptions::new()
