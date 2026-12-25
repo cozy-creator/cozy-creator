@@ -4,7 +4,7 @@
 //! - **Small allocations (`<= 1 MiB`)**: size-classed 2 MiB VMM slabs (`4 KiB .. 1 MiB`).
 //!   Each slab holds one physical handle and a VA range.
 //! - **Large allocations (`> 1 MiB`, i.e. `>= 2 MiB` physical)**: dedicated VMM VA reservation
-//!   backed by exact 2 MiB physical handles (`align_up(bytes, 2 MiB)`).
+//!   backed by one physical handle (`align_up(bytes, 2 MiB)`).
 //! - A completed retirement may satisfy the next compatible allocation. Empty backing is
 //!   charged until trim, pressure, or a miss returns it to CUDA before expanding the pool.
 //! - **Stream-fenced `drop_on_stream(ptr, stream)`**: records a `CUevent` on `stream` (plus any
@@ -198,7 +198,7 @@ struct LiveLargeAlloc {
     va: u64,
     physical_bytes: usize,
     requested_bytes: usize,
-    handles: Vec<u64>,
+    handle: u64,
     extra_streams: Vec<u64>,
 }
 
@@ -210,8 +210,15 @@ enum PendingKind {
     Large {
         va: u64,
         physical_bytes: usize,
-        handles: Vec<u64>,
+        handle: u64,
     },
+}
+
+/// A fenced range that stays mapped for the next allocation of the same size.
+struct IdleRange {
+    va: u64,
+    physical_bytes: usize,
+    handle: u64,
 }
 
 struct PendingFree {
@@ -256,7 +263,7 @@ pub struct PersistentPoolStats {
     pub idle_mapped_bytes: usize,
     /// Reuses of an empty slab or dedicated range without a new driver mapping.
     pub mapping_reuses: u64,
-    /// Physical handles installed since creation, counting each granule once.
+    /// Physical handles installed since creation, one for each slab and each dedicated range.
     pub maps: u64,
     /// Physical handles unmapped since creation.
     pub unmaps: u64,
@@ -287,8 +294,8 @@ pub(crate) struct PersistentPool {
     slabs_by_class: [Vec<u64>; SIZE_CLASSES.len()],
     live_small: HashMap<u64, LiveSmallAlloc>,
     live_large: HashMap<u64, LiveLargeAlloc>,
-    /// Fenced VA and handles only. Never retain a prior owner's stream set or logical length.
-    idle_large: Vec<(u64, Vec<u64>)>,
+    /// Never retain a prior owner's stream set or logical length.
+    idle_large: Vec<IdleRange>,
     mapping_reuses: u64,
     maps: u64,
     unmaps: u64,
@@ -343,12 +350,12 @@ impl PersistentPool {
                 .values()
                 .filter(|s| s.is_completely_free())
                 .count()
+                * self.granularity)
                 + self
                     .idle_large
                     .iter()
-                    .map(|(_, handles)| handles.len())
-                    .sum::<usize>())
-                * self.granularity,
+                    .map(|r| r.physical_bytes)
+                    .sum::<usize>(),
             mapping_reuses: self.mapping_reuses,
             maps: self.maps,
             unmaps: self.unmaps,
@@ -378,18 +385,17 @@ impl PersistentPool {
                 return None;
             }
             let physical_bytes = align_up(req, self.granularity).ok()?;
-            let i = self.idle_large.iter().rposition(|(va, handles)| {
-                handles.len() * self.granularity == physical_bytes
-                    && !is_nccl_pinned(*va, physical_bytes)
+            let i = self.idle_large.iter().rposition(|r| {
+                r.physical_bytes == physical_bytes && !is_nccl_pinned(r.va, physical_bytes)
             })?;
-            let (va, handles) = self.idle_large.swap_remove(i);
+            let IdleRange { va, handle, .. } = self.idle_large.swap_remove(i);
             self.live_large.insert(
                 va,
                 LiveLargeAlloc {
                     va,
                     physical_bytes,
                     requested_bytes: req,
-                    handles,
+                    handle,
                     extra_streams: Vec::new(),
                 },
             );
@@ -498,29 +504,23 @@ impl PersistentPool {
         Ok(va)
     }
 
-    /// Install a freshly allocated large allocation (`> 1 MiB`) backed by exact 2 MiB physical
-    /// handles mapped contiguously into a dedicated VMM VA reservation.
+    /// Install a freshly allocated large allocation (`> 1 MiB`) backed by ONE physical handle.
+    /// Ranges are only ever reused and released whole, and each driver call costs about as much
+    /// for 2 MiB as for 50 (`cr-519`).
     pub(crate) fn install_large_alloc(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
         bytes: usize,
-        handles: Vec<u64>,
+        physical_bytes: usize,
+        handle: u64,
     ) -> Result<u64> {
-        let gran = self.granularity;
-        let physical_bytes = handles.len() * gran;
         let va = backend.reserve_va(physical_bytes)?;
-        for (idx, &h) in handles.iter().enumerate() {
-            let chunk_va = va + (idx * gran) as u64;
-            if let Err(err) = backend.map(chunk_va, gran, h) {
-                for prev in 0..idx {
-                    let _ = backend.unmap(va + (prev * gran) as u64, gran);
-                }
-                let _ = backend.free_va(va, physical_bytes);
-                return Err(err);
-            }
+        if let Err(err) = backend.map(va, physical_bytes, handle) {
+            let _ = backend.free_va(va, physical_bytes);
+            return Err(err);
         }
         self.mapped_bytes = self.mapped_bytes.saturating_add(physical_bytes);
-        self.maps += handles.len() as u64;
+        self.maps += 1;
         self.live_bytes = self.live_bytes.saturating_add(bytes);
         self.live_large.insert(
             va,
@@ -528,7 +528,7 @@ impl PersistentPool {
                 va,
                 physical_bytes,
                 requested_bytes: bytes,
-                handles,
+                handle,
                 extra_streams: Vec::new(),
             },
         );
@@ -626,7 +626,7 @@ impl PersistentPool {
                 PendingKind::Large {
                     va: alloc.va,
                     physical_bytes: alloc.physical_bytes,
-                    handles: alloc.handles,
+                    handle: alloc.handle,
                 },
                 alloc.extra_streams,
             )
@@ -1023,7 +1023,15 @@ impl PersistentPool {
                     slab.free_slots.push(slot_idx);
                 }
             }
-            PendingKind::Large { va, handles, .. } => self.idle_large.push((va, handles)),
+            PendingKind::Large {
+                va,
+                physical_bytes,
+                handle,
+            } => self.idle_large.push(IdleRange {
+                va,
+                physical_bytes,
+                handle,
+            }),
         }
     }
 
@@ -1031,27 +1039,28 @@ impl PersistentPool {
     fn release_idle_range(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
-        va: u64,
-        handles: Vec<u64>,
+        range: IdleRange,
     ) -> Result<()> {
-        let bytes = handles.len() * self.granularity;
+        let IdleRange {
+            va,
+            physical_bytes,
+            handle,
+        } = range;
         let release = || {
-            for (idx, &h) in handles.iter().enumerate() {
-                backend.unmap(va + (idx * self.granularity) as u64, self.granularity)?;
-                backend.release_physical(h)?;
-            }
-            backend.free_va(va, bytes)
+            backend.unmap(va, physical_bytes)?;
+            backend.release_physical(handle)?;
+            backend.free_va(va, physical_bytes)
         };
         if let Err(err) = release() {
             self.quarantine(PendingKind::Large {
                 va,
-                physical_bytes: bytes,
-                handles,
+                physical_bytes,
+                handle,
             });
             return Err(err);
         }
-        self.mapped_bytes -= bytes;
-        self.unmaps += handles.len() as u64;
+        self.mapped_bytes -= physical_bytes;
+        self.unmaps += 1;
         Ok(())
     }
 
@@ -1075,7 +1084,12 @@ impl PersistentPool {
             }
             if let Some(slab) = self.slabs.remove(&id) {
                 self.slabs_by_class[class_idx].retain(|&sid| sid != id);
-                if let Err(err) = self.release_idle_range(backend, slab.va, vec![slab.handle]) {
+                let range = IdleRange {
+                    va: slab.va,
+                    physical_bytes: slab.physical_bytes,
+                    handle: slab.handle,
+                };
+                if let Err(err) = self.release_idle_range(backend, range) {
                     first_err.get_or_insert(err);
                 }
             }
@@ -1083,18 +1097,18 @@ impl PersistentPool {
         // Prefer smaller ranges for a limited request. Full drains never need sorting.
         if target_bytes < before && before - self.mapped_bytes < target_bytes {
             self.idle_large
-                .sort_unstable_by_key(|(_, handles)| std::cmp::Reverse(handles.len()));
+                .sort_unstable_by_key(|r| std::cmp::Reverse(r.physical_bytes));
         }
         for i in (0..self.idle_large.len()).rev() {
             if before - self.mapped_bytes >= target_bytes {
                 break;
             }
-            let (va, handles) = &self.idle_large[i];
-            if is_nccl_pinned(*va, handles.len() * self.granularity) {
+            let range = &self.idle_large[i];
+            if is_nccl_pinned(range.va, range.physical_bytes) {
                 continue;
             }
-            let (va, handles) = self.idle_large.swap_remove(i);
-            if let Err(err) = self.release_idle_range(backend, va, handles) {
+            let range = self.idle_large.swap_remove(i);
+            if let Err(err) = self.release_idle_range(backend, range) {
                 first_err.get_or_insert(err);
             }
         }
