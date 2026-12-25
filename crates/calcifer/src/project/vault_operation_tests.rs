@@ -212,7 +212,7 @@ async fn an_answer_goes_in_time_though_nothing_else_happens() {
     let api = crate::project::vault::locking_tests::make_api(home.path());
     let folder = home.path().join("nothing").to_str().unwrap().to_owned();
     let id = "p3_an_answer_no_one_reads".to_owned();
-    let lease: crate::api::MutationLease = Arc::new(Arc::new(tokio::sync::RwLock::new(false)).read_owned().await);
+    let lease: crate::api::MutationLease = Arc::new((Arc::new(tokio::sync::RwLock::new(false)).read_owned().await, None));
     let body = Bytes::from(serde_json::to_vec(&VaultAsk { action: "lock".into(), passphrase: None, ..ask("") }).unwrap());
     write(State(api.clone()), Path((folder, id.clone())), Extension(lease), Ok(body)).await.map_err(|why| why.0).unwrap();
     let kept = || OPERATIONS.lock().unwrap().get(&id).cloned();
