@@ -37,6 +37,7 @@ pub mod resize;
 #[cfg(feature = "ffmpeg")]
 pub mod splice;
 pub mod tiling;
+pub mod timeline;
 pub mod video;
 
 use thiserror::Error;

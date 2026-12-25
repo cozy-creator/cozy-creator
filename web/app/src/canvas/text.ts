@@ -77,6 +77,7 @@ export const slotMentionPrefix = (field: ToolField) => isEditPlate(field) ? "Edi
 export function slotDisplayLabel(rawOrKey: string, fields?: readonly ToolField[]): string {
   const declared = slotFieldFor(fields, rawOrKey)
   if (declared && isEditPlate(declared)) return "Edit"
+  if (!declared && slotFieldKey(rawOrKey) === "face") return "Face"
   const key = slotFieldKey(rawOrKey)
   if (key === "first_frame" || key === "last_frame") return slotPrefixOf(key)
   if (declared?.label) return declared.label
