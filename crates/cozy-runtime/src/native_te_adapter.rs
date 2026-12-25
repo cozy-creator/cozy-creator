@@ -24,7 +24,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
 
 use cozy_plugin_spec::LlmUnavailable;
-use strassen::Error;
+use strassen::{Error, ShortAt, Shortage};
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{
     ArtifactStore, AuthorError, AuthorSession, CheckpointWeightStore, HostTensor, LayerPack, Media,
@@ -1189,7 +1189,10 @@ impl StrassenNativeTeService {
                 ModelError::Strassen(Error::Unsupported(detail))
             }
             AuthorError::Strassen(err) => ModelError::Strassen(err),
-            other => ModelError::TextEncoder(other.to_string()),
+            other => match other.out_of_memory() {
+                Some(full) => ModelError::Strassen(Error::OutOfMemory(full)),
+                None => ModelError::TextEncoder(other.to_string()),
+            },
         })?;
 
         let (seq_len, hidden_dim) = match hidden_ht.desc().shape.as_slice() {
@@ -1311,9 +1314,11 @@ fn resolve_scoped_te_budget(
     let live = caller.caller_live_tensor_bytes;
     let usable_after_live = ceiling.saturating_sub(live);
     if usable_after_live == 0 {
-        return Err(ModelError::Strassen(Error::OutOfMemory(format!(
+        let mut full = strassen::OutOfMemory::gpu(format!(
             "live caller tensors ({live} B) exhaust available VRAM budget ({ceiling} B) for native text encoder"
-        ))));
+        ));
+        full.short = Shortage { free: Some(0), reserved: Some(live), limit: Some(ceiling), at: ShortAt::TextEncoder, ..full.short };
+        return Err(ModelError::Strassen(Error::OutOfMemory(full)));
     }
     let cap_after_live = effective_cap.map(|cap| cap.saturating_sub(live).max(usable_after_live));
     let mut budget = base;

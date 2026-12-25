@@ -3039,6 +3039,7 @@ impl Reactor {
                             comm_generation,
                             nccl_bootstrap,
                             host_ram_credit_bytes,
+                            host_ram_most_bytes: self.core.host_budget_limit_bytes / u64::from(world_size.max(1)),
                             vram_budget_bytes,
                             resume_checkpoint,
                         });
@@ -3212,6 +3213,8 @@ struct DispatchedRank {
     comm_generation: Option<u64>,
     nccl_bootstrap: Option<NcclBootstrap>,
     host_ram_credit_bytes: u64,
+    /// What Cozy has of the RAM for each rank.
+    host_ram_most_bytes: u64,
     vram_budget_bytes: u64,
     resume_checkpoint: Option<PathBuf>,
 }
@@ -3351,7 +3354,12 @@ fn run_gang_ranks(
                     let stderr_from = (!r.root_path.as_os_str().is_empty())
                         .then(|| std::fs::metadata(r.root_path.join("stderr.log")).map_or(0, |m| m.len()))
                         .unwrap_or(0);
-                    let res = run_single_rank(r, payload, paused_ref, gang_progress_ref, inbox, leases, stderr_end_out);
+                    let mut res = run_single_rank(r, payload, paused_ref, gang_progress_ref, inbox, leases, stderr_end_out);
+                    if let Ok(Frame { short: Some(short), .. }) = &mut res {
+                        short.gpu = r.ordered_physical_ranks.get(r.rank as usize).copied().filter(|_| r.world_size > 1);
+                        short.tell_share(r.host_ram_credit_bytes, r.host_ram_most_bytes);
+                        crate::private_io::out_of_memory(&payload.request_id, Some(&r.client.gpu), short);
+                    }
                     let failed = match &res {
                         Err(e) => Some(e.to_string()),
                         Ok(f) if !f.ok || !f.quiescent || !f.poisoned.is_empty() => Some(
@@ -3423,16 +3431,21 @@ fn run_gang_ranks(
     let rank0_non_succeeded_frame = rank0
         .as_ref()
         .is_some_and(|r| r.as_ref().is_ok_and(|f| !clean_terminal(f, "succeeded") && !clean_terminal(f, "paused")));
-    let rank0_yields = rank0
-        .as_ref()
-        .is_some_and(|r| r.as_ref().is_ok_and(|f| clean_terminal(f, "canceled") || clean_terminal(f, "refused") && f.needs_free_bytes.is_some()));
-    // The rank furthest short of memory answers for a gang that was stopped for it.
+    let rank0_yields = rank0.as_ref().is_some_and(|r| {
+        r.as_ref().is_ok_and(|f| ["canceled", "refused", "failed"].iter().any(|term| clean_terminal(f, term)))
+    });
+    // The rank furthest short of memory answers for a gang that was stopped for it, before one that only heard of it.
+    let lacked = |f: &Frame| (f.short.is_some_and(|short| short.at != executor_api::ShortAt::OtherGpu), f.needs_free_bytes);
     let mut short: Option<Frame> = None;
     let mut follower_err: Option<io::Error> = None;
     for (rank, stderr_from, res) in followers {
         match res {
-            Ok(f) if rank0_yields && clean_terminal(&f, "refused") && f.needs_free_bytes.is_some() => {
-                if short.as_ref().is_none_or(|s| s.needs_free_bytes < f.needs_free_bytes) {
+            Ok(f)
+                if rank0_yields
+                    && (f.short.is_some() || f.needs_free_bytes.is_some())
+                    && (clean_terminal(&f, "refused") || clean_terminal(&f, "failed")) =>
+            {
+                if short.as_ref().is_none_or(|s| lacked(s) < lacked(&f)) {
                     short = Some(f);
                 }
             }
@@ -3513,7 +3526,7 @@ fn run_gang_ranks(
 
     let (ok, detail, result) = match (rank0, follower_err) {
         (Some(Ok(frame)), None) => {
-            let frame = match short.filter(|s| s.needs_free_bytes > frame.needs_free_bytes) {
+            let frame = match short.filter(|s| lacked(s) > lacked(&frame)) {
                 Some(s) => Frame { resident_models: frame.resident_models, ..s },
                 None => frame,
             };
@@ -4199,7 +4212,7 @@ fn handle_worker_frame(
 mod tests {
     use super::*;
     use crate::scheduler::types::JobPriority;
-    use executor_api::{Outcome, ResidencyTier, ResidentModel, ResultRef};
+    use executor_api::{Memory, Outcome, ResidencyTier, ResidentModel, ResultRef, ShortAt, Shortage};
     use std::sync::atomic::AtomicU64;
     use std::sync::Condvar;
     use std::time::Duration;
@@ -4277,8 +4290,8 @@ mod tests {
         refuse_next_prepare: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         fail_next_invoke_quiescent: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         cancel_next_invoke_quiescent: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
-        /// The bytes it says the refused invoke needs.
-        short_on_next_invoke: Arc<Mutex<BTreeMap<PhysicalGpuId, u64>>>,
+        /// How its next invoke ends for want of memory.
+        short_on_next_invoke: Arc<Mutex<BTreeMap<PhysicalGpuId, Frame>>>,
         before_first_reading: AtomicBool,
         fail_next_invoke_poisoned: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         ignore_release: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
@@ -4581,8 +4594,8 @@ mod tests {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: false, quiescent: false, poisoned: "injected_cuda_poison".into(), code: "cuda_context_poisoned".into(), detail: "injected_cuda_poison".into(), ..Frame::default() })
                             } else if fail_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "failed".into(), origin: "runtime".into(), code: "runtime_error".into(), message: "injected_invoke_failure".into(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
-                            } else if let Some(needs) = short {
-                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, needs_free_bytes: Some(needs), outcome: Some(Outcome { terminal: "refused".into(), origin: "runtime".into(), code: "device_out_of_memory".into(), message: format!("needs {needs}"), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
+                            } else if let Some(short) = short {
+                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, ..short })
                             } else if cancel_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "canceled".into(), origin: "request".into(), code: "canceled".into(), message: "canceled cleanly".into(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
                             } else {
@@ -6271,9 +6284,28 @@ mod tests {
 
         // A follower short of memory, for which rank 0 was canceled, answers for the gang.
         sp.cancel_next_invoke_quiescent.lock().unwrap().insert(gpu_id(0));
-        sp.short_on_next_invoke.lock().unwrap().insert(gpu_id(1), 5 * GIB);
+        let ends = |terminal: &str, short: Shortage, needs_free_bytes: Option<u64>| {
+            let outcome = Outcome { terminal: terminal.into(), origin: "runtime".into(), code: short.code().into(), message: short.in_words(), traceback: format!("what {} lacked", short.at), paused_checkpoint: None };
+            Frame { short: Some(short), needs_free_bytes, outcome: Some(outcome), ..Frame::default() }
+        };
+        sp.short_on_next_invoke.lock().unwrap().insert(gpu_id(1), ends("refused", Shortage::of(Memory::Gpu, ShortAt::Admission), Some(5 * GIB)));
         let short = submit_c2_job(&sched, 5, 2, gang.clone(), make_gang_payload("r0-cancel-r1-short", "minimax-h3"), true).expect("a refusal is an answer");
         assert_eq!((short.outcome.as_ref().map(|o| o.terminal.as_str()), short.needs_free_bytes), (Some("refused"), Some(5 * GIB)));
+
+        // So does one that ran out of it in a step, with all it said, before a rank 0 that only ended with it.
+        sp.short_on_next_invoke.lock().unwrap().insert(gpu_id(0), ends("failed", Shortage::of(Memory::Gpu, ShortAt::OtherGpu), None));
+        sp.short_on_next_invoke.lock().unwrap().insert(gpu_id(1), ends("failed", Shortage::of(Memory::Gpu, ShortAt::Step), None));
+        let short = submit_c2_job(&sched, 6, 2, gang.clone(), make_gang_payload("r1-short-in-a-step", "minimax-h3"), true).expect("so is a failure");
+        assert_eq!(short.short, Some(Shortage { gpu: Some(1), ..Shortage::of(Memory::Gpu, ShortAt::Step) }));
+        assert_eq!(short.outcome.map(|o| (o.code, o.traceback)), Some(("device_out_of_memory".into(), "what step lacked".into())));
+
+        // Each rank was given 2 GiB of the 64 GiB of RAM that Cozy has for it. The machine may have had less by then.
+        for (id, limit, shared) in [(7, 2 * GIB, true), (8, GIB, false)] {
+            sp.short_on_next_invoke.lock().unwrap().insert(gpu_id(0), ends("failed", Shortage { limit: Some(limit), ..Shortage::of(Memory::Ram, ShortAt::GpuFull) }, None));
+            sp.cancel_next_invoke_quiescent.lock().unwrap().insert(gpu_id(1));
+            let short = submit_c2_job(&sched, id, 2, gang.clone(), make_gang_payload("r0-short-of-ram", "minimax-h3"), true).unwrap().short.unwrap();
+            assert_eq!((short.share, short.limit), if shared { (Some(limit), None) } else { (None, Some(limit)) });
+        }
         assert!(wait_until(Duration::from_secs(3), || { let occ = sched.gpu_occupancy(); occ.len() == 2 && occ.iter().all(|o| !o.out_of_service && !o.busy && o.worker_incarnation == 1) }));
 
         // Rank 0 clean cancel + follower poisoned still surfaces the follower error and clears liveness synchronously.

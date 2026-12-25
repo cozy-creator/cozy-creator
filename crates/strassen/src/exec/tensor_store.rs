@@ -22,7 +22,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::exec::check::CheckReceipt;
+use crate::ShortAt;
 use crate::exec::executor::ExecError;
+#[cfg(feature = "cuda")]
+use crate::exec::executor::map_strassen_err;
 use crate::exec::graph::{TensorDesc, ValId};
 use crate::exec::planner::ResidencyMode;
 
@@ -36,31 +39,6 @@ static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 #[inline]
 fn next_store_id() -> u64 {
     NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-#[cfg(feature = "cuda")]
-fn map_cuda_store_err(location: &str, requested_bytes: u64, err: crate::Error) -> ExecError {
-    match err {
-        crate::Error::Cancelled => ExecError::Cancelled,
-        crate::Error::OutOfMemory(msg) => ExecError::OutOfMemory {
-            location: format!("{location}: {msg}"),
-            requested_bytes,
-            available_bytes: 0,
-        },
-        crate::Error::ForeignMemoryPressure {
-            requested_bytes: req,
-            available_driver_bytes,
-            ..
-        } => ExecError::OutOfMemory {
-            location: location.to_owned(),
-            requested_bytes: req as u64,
-            available_bytes: available_driver_bytes as u64,
-        },
-        other => ExecError::Backend {
-            context: location.to_owned(),
-            detail: other.to_string(),
-        },
-    }
 }
 
 /// Opaque, non-serializable handle to a tensor owned by one [`DeviceTensorStore`] instance.
@@ -523,6 +501,7 @@ impl DeviceTensorStore {
     fn try_reserve_host_ram_tier(
         &self,
         len: usize,
+        at: ShortAt,
         location: &'static str,
     ) -> Result<varena::PinnedHostReservation, ExecError> {
         if let Some(res) = self.host_ram_budget.try_reserve(len) {
@@ -554,11 +533,7 @@ impl DeviceTensorStore {
                 }
             }
         }
-        Err(ExecError::OutOfMemory {
-            location: location.to_owned(),
-            requested_bytes: len as u64,
-            available_bytes: self.host_ram_budget.remaining_bytes() as u64,
-        })
+        Err(ExecError::out_of_ram(at, location, len, &self.host_ram_budget))
     }
 
     #[inline]
@@ -822,7 +797,7 @@ impl DeviceTensorStore {
         bytes: Vec<u8>,
     ) -> Result<DeviceTensorId, ExecError> {
         let len = bytes.len();
-        let res = self.try_reserve_host_ram_tier(len, "host_ram_tier_insert")?;
+        let res = self.try_reserve_host_ram_tier(len, ShortAt::GpuFull, "host_ram_tier_insert")?;
         self.insert_resident(
             desc,
             len as u64,
@@ -1002,7 +977,7 @@ impl DeviceTensorStore {
             context: "evict_to_host_ram_cpu".to_owned(),
             detail: "tensor length exceeds usize".to_owned(),
         })?;
-        let res = self.try_reserve_host_ram_tier(len, "evict_to_host_ram_cpu")?;
+        let res = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, "evict_to_host_ram_cpu")?;
         let entry = self.entries.get_mut(&handle.id).expect("validated");
         let bytes = match &entry.backing {
             TensorBacking::CpuResident(arc) => Arc::clone(arc),
@@ -1069,7 +1044,7 @@ impl DeviceTensorStore {
             context: "evict_to_host_ram_cuda".to_owned(),
             detail: "tensor length exceeds usize".to_owned(),
         })?;
-        let res = self.try_reserve_host_ram_tier(len, "evict_to_host_ram_cuda")?;
+        let res = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, "evict_to_host_ram_cuda")?;
         let mut host_bytes = vec![0u8; len];
         {
             let entry = self.entries.get(&handle.id).expect("validated");
@@ -1078,7 +1053,7 @@ impl DeviceTensorStore {
                     if !host_bytes.is_empty() {
                         buf.download_sync(&mut host_bytes, cuda.compute_stream())
                             .map_err(|e| {
-                                map_cuda_store_err("evict_to_host_ram_cuda_dtoh", byte_len, e)
+                                map_strassen_err("evict_to_host_ram_cuda_dtoh", byte_len, e)
                             })?;
                     }
                 }
@@ -1125,10 +1100,10 @@ impl DeviceTensorStore {
             alloc_len,
             cuda.compute_stream(),
         )
-        .map_err(|e| map_cuda_store_err("restore_from_host_ram_cuda_alloc", alloc_len as u64, e))?;
+        .map_err(|e| map_strassen_err("restore_from_host_ram_cuda_alloc", alloc_len as u64, e))?;
         if !bytes.is_empty() {
             buf.upload_sync(&bytes, cuda.compute_stream())
-                .map_err(|e| map_cuda_store_err("restore_from_host_ram_cuda_h2d", byte_len, e))?;
+                .map_err(|e| map_strassen_err("restore_from_host_ram_cuda_h2d", byte_len, e))?;
         }
         let seq = self.next_touch();
         let entry = self.entries.get_mut(&handle.id).expect("validated");
@@ -1237,7 +1212,7 @@ impl DeviceTensorStore {
                 if expected_len > 0 {
                     cuda.dtod_async(dst_ptr, buf.ptr(), expected_len)
                         .map_err(|e| {
-                            map_cuda_store_err(
+                            map_strassen_err(
                                 &format!(
                                     "copy_device_input_dtod(dst=0x{dst_ptr:x},src=0x{:x},buf_bytes={},len={expected_len})",
                                     buf.ptr(),
@@ -1316,7 +1291,7 @@ impl DeviceTensorStore {
                                 let n = (len - off).min(pinned.len());
                                 buf.download_at_sync(off, &mut pinned.as_mut_slice()[..n], stream)
                                     .map_err(|e| {
-                                        map_cuda_store_err("readback_cuda_dtoh_pinned", n as u64, e)
+                                        map_strassen_err("readback_cuda_dtoh_pinned", n as u64, e)
                                     })?;
                                 out[off..off + n].copy_from_slice(&pinned.as_slice()[..n]);
                                 off += n;
@@ -1326,7 +1301,7 @@ impl DeviceTensorStore {
                     }
                     if !used_pinned {
                         buf.download_sync(&mut out, stream).map_err(|e| {
-                            map_cuda_store_err("readback_cuda_dtoh", entry.byte_len, e)
+                            map_strassen_err("readback_cuda_dtoh", entry.byte_len, e)
                         })?;
                     }
                 }
@@ -1815,16 +1790,16 @@ impl DeviceTensorStore {
                             |(), _, undo_off, dst_off, len| {
                                 cuda.dtod_async(undo_ptr + undo_off as u64, base_ptr + dst_off as u64, len)
                                     .map_err(|e| {
-                                        map_cuda_store_err("in_place_write_slice_save_undo", len as u64, e)
+                                        map_strassen_err("in_place_write_slice_save_undo", len as u64, e)
                                     })
                             },
                             |(), _, dst_off, src_off, len| {
                                 cuda.dtod_async(base_ptr + dst_off as u64, upd_ptr + src_off as u64, len)
-                                    .map_err(|e| map_cuda_store_err("in_place_write_slice_apply", len as u64, e))
+                                    .map_err(|e| map_strassen_err("in_place_write_slice_apply", len as u64, e))
                             },
                             |(), dst_off, undo_off, len| {
                                 cuda.dtod_async(base_ptr + dst_off as u64, undo_ptr + undo_off as u64, len)
-                                    .map_err(|e| map_cuda_store_err("in_place_write_slice_rollback", len as u64, e))
+                                    .map_err(|e| map_strassen_err("in_place_write_slice_rollback", len as u64, e))
                             },
                             |original, rollback| failed_slice_restore(&prior.current, original, rollback),
                         )?;
@@ -1850,18 +1825,18 @@ impl DeviceTensorStore {
                                 base_buf
                                     .download_at_sync(dst_off, &mut undo[undo_off..undo_off + len], stream)
                                     .map_err(|e| {
-                                        map_cuda_store_err("in_place_write_slice_save_undo_host", len as u64, e)
+                                        map_strassen_err("in_place_write_slice_save_undo_host", len as u64, e)
                                     })
                             },
                             |_, _, dst_off, src_off, len| {
                                 cuda.dtod_async(base_ptr + dst_off as u64, upd_ptr + src_off as u64, len)
-                                    .map_err(|e| map_cuda_store_err("in_place_write_slice_apply", len as u64, e))
+                                    .map_err(|e| map_strassen_err("in_place_write_slice_apply", len as u64, e))
                             },
                             |undo, dst_off, undo_off, len| {
                                 base_buf
                                     .upload_at_sync(dst_off, &undo[undo_off..undo_off + len], stream)
                                     .map_err(|e| {
-                                        map_cuda_store_err("in_place_write_slice_rollback_host", len as u64, e)
+                                        map_strassen_err("in_place_write_slice_rollback_host", len as u64, e)
                                     })
                             },
                             |original, rollback| failed_slice_restore(&prior.current, original, rollback),
@@ -1874,7 +1849,7 @@ impl DeviceTensorStore {
                             saved_cuda: None,
                         }))
                     }
-                    Err(e) => Err(map_cuda_store_err(
+                    Err(e) => Err(map_strassen_err(
                         "in_place_write_slice_undo_alloc",
                         alloc_len as u64,
                         e,
@@ -1910,21 +1885,21 @@ impl DeviceTensorStore {
                         base_buf
                             .download_at_sync(dst_off, &mut undo[undo_off..undo_off + len], stream)
                             .map_err(|e| {
-                                map_cuda_store_err("in_place_write_slice_save_undo_host", len as u64, e)
+                                map_strassen_err("in_place_write_slice_save_undo_host", len as u64, e)
                             })
                     },
                     |_, _, dst_off, src_off, len| {
                         base_buf
                             .upload_at_sync(dst_off, &upd_bytes[src_off..src_off + len], stream)
                             .map_err(|e| {
-                                map_cuda_store_err("in_place_write_slice_apply_htod", len as u64, e)
+                                map_strassen_err("in_place_write_slice_apply_htod", len as u64, e)
                             })
                     },
                     |undo, dst_off, undo_off, len| {
                         base_buf
                             .upload_at_sync(dst_off, &undo[undo_off..undo_off + len], stream)
                             .map_err(|e| {
-                                map_cuda_store_err("in_place_write_slice_rollback_htod", len as u64, e)
+                                map_strassen_err("in_place_write_slice_rollback_htod", len as u64, e)
                             })
                     },
                     |original, rollback| failed_slice_restore(&prior.current, original, rollback),
@@ -1971,7 +1946,7 @@ impl DeviceTensorStore {
                         upd_buf
                             .download_at_sync(src_off, &mut downloaded[cursor..cursor + len], stream)
                             .map_err(|e| {
-                                map_cuda_store_err("in_place_write_slice_dtoh_src", len as u64, e)
+                                map_strassen_err("in_place_write_slice_dtoh_src", len as u64, e)
                             })?;
                         cursor += len;
                     }
@@ -2043,7 +2018,7 @@ impl DeviceTensorStore {
                     for &(dst_off, _, len) in &undo.runs {
                         cuda.dtod_async(base_ptr + dst_off as u64, undo_buf.ptr() + cursor, len)
                             .map_err(|e| {
-                                map_cuda_store_err("restore_undo_region_cuda", len as u64, e)
+                                map_strassen_err("restore_undo_region_cuda", len as u64, e)
                             })?;
                         cursor += len as u64;
                     }
@@ -2066,7 +2041,7 @@ impl DeviceTensorStore {
                         undo_buf
                             .download_at_sync(cursor, dst, stream)
                             .map_err(|e| {
-                                map_cuda_store_err("restore_undo_region_cuda_dtoh", len as u64, e)
+                                map_strassen_err("restore_undo_region_cuda_dtoh", len as u64, e)
                             })?;
                         cursor += len;
                     }
@@ -2086,7 +2061,7 @@ impl DeviceTensorStore {
                     base_buf
                         .upload_at_sync(dst_off, &saved[cursor..cursor + len], stream)
                         .map_err(|e| {
-                            map_cuda_store_err("restore_undo_region_cuda_htod", len as u64, e)
+                            map_strassen_err("restore_undo_region_cuda_htod", len as u64, e)
                         })?;
                     cursor += len;
                 }
@@ -2277,7 +2252,7 @@ impl DeviceTensorStore {
                 for &(dst_off, src_off, len) in &runs {
                     cuda.dtod_async(dst_ptr + dst_off as u64, src_ptr + src_off as u64, len)
                         .map_err(|e| {
-                            map_cuda_store_err("write_slice_unpublished_dtod", len as u64, e)
+                            map_strassen_err("write_slice_unpublished_dtod", len as u64, e)
                         })?;
                 }
                 Ok(())
@@ -2306,7 +2281,7 @@ impl DeviceTensorStore {
                     dst_buf
                         .upload_at_sync(dst_off, &src_bytes[src_off..src_off + len], stream)
                         .map_err(|e| {
-                            map_cuda_store_err("write_slice_unpublished_htod", len as u64, e)
+                            map_strassen_err("write_slice_unpublished_htod", len as u64, e)
                         })?;
                 }
                 Ok(())
@@ -2348,7 +2323,7 @@ impl DeviceTensorStore {
                         src_buf
                             .download_at_sync(src_off, &mut downloaded[cursor..cursor + len], stream)
                             .map_err(|e| {
-                                map_cuda_store_err("write_slice_unpublished_dtoh", len as u64, e)
+                                map_strassen_err("write_slice_unpublished_dtoh", len as u64, e)
                             })?;
                         cursor += len;
                     }
@@ -2502,7 +2477,7 @@ impl DeviceTensorStore {
                     src_ptr.saturating_add(src_offset as u64),
                     len_bytes,
                 )
-                .map_err(|e| map_cuda_store_err("copy_device_bytes_cuda", len_bytes as u64, e))
+                .map_err(|e| map_strassen_err("copy_device_bytes_cuda", len_bytes as u64, e))
             }
             (true, false) => {
                 let src_bytes = {
@@ -2531,7 +2506,7 @@ impl DeviceTensorStore {
                     unreachable!("verified CudaDevice dst");
                 };
                 db.upload_at_sync(dst_offset, slice, stream)
-                    .map_err(|e| map_cuda_store_err("copy_device_bytes_cuda_htod", len_bytes as u64, e))
+                    .map_err(|e| map_strassen_err("copy_device_bytes_cuda_htod", len_bytes as u64, e))
             }
             (false, true) => {
                 let mut downloaded = vec![0u8; len_bytes];
@@ -2542,7 +2517,7 @@ impl DeviceTensorStore {
                     };
                     sb.download_at_sync(src_offset, &mut downloaded, stream)
                         .map_err(|e| {
-                            map_cuda_store_err("copy_device_bytes_cuda_dtoh", len_bytes as u64, e)
+                            map_strassen_err("copy_device_bytes_cuda_dtoh", len_bytes as u64, e)
                         })?;
                 }
                 let d_entry = self.entries.get_mut(&dst.id).expect("validated");
@@ -2616,8 +2591,8 @@ impl DeviceTensorStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SmArch;
     use crate::exec::cuda_backend::LiveExecBackend;
+    use crate::{Memory, Shortage, SmArch};
     use crate::exec::graph::{DType, ElementwiseOp, GraphBuilder, OpKind, PrecisionReq};
     use crate::exec::kernels::ExecTarget;
     use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
@@ -2993,10 +2968,10 @@ mod tests {
         );
 
         // Budget is now full (32/32 B) -> evicting `a` refuses honestly with OutOfMemory!
-        assert!(matches!(
-            store.evict_to_host_ram_cpu(&a),
-            Err(ExecError::OutOfMemory { .. })
-        ));
+        let refused = store.evict_to_host_ram_cpu(&a).unwrap_err();
+        assert!(matches!(refused, ExecError::OutOfMemory { .. }));
+        let numbers = Shortage { asked: Some(16), free: Some(0), reserved: Some(32), limit: Some(32), ..Shortage::of(Memory::Ram, ShortAt::HostRamTier) };
+        assert_eq!(refused.out_of_memory().unwrap().short, numbers);
 
         // Restoring `b` returns it to resident storage and immediately credits HostMemoryBudget!
         assert_eq!(store.restore_from_host_ram_cpu(&b).unwrap(), 16);

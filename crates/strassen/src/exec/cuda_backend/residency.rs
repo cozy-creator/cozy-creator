@@ -559,6 +559,38 @@ mod tests {
         assert!(be.tensor_store.is_in_host_ram_tier(&kept).unwrap());
     }
 
+    /// The GPU in a step, and RAM where a tensor should have gone there before it.
+    #[test]
+    fn a_run_ends_with_what_its_last_plan_lacked() {
+        use crate::{Memory, ShortAt, Shortage};
+        let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
+        for b in 0..3 {
+            be.insert_weight_f32("model", format!("a.{b}"), &vec![1.0; 256]);
+        }
+        let (graph, ladder, inputs) = three_layers("model", "a", 16);
+        let runner = OomStepDownRunner::new().with_first_plan_only(true);
+        let lacked = |be: &mut LiveExecBackend| match runner.run_host(&graph, &ladder, be, &inputs) {
+            Err(ExecError::LadderExhausted { attempted: 1, short, .. }) => short,
+            other => panic!("{other:?}"),
+        };
+        let limit = ladder.plans[0].peak_total_vram_bytes + 32;
+        be.config.oom_limit_bytes = Some(limit);
+        be.inject_oom_once_at_node = Some(graph.blocks[2].enter_node);
+        let short = lacked(&mut be);
+        let weights = Some(3 * 1024);
+        assert_eq!((short.memory, short.at, short.limit, short.weights), (Memory::Gpu, ShortAt::Step, Some(limit), weights));
+
+        let row = TensorDesc::contiguous([1, 16], DType::F32);
+        let _state = be.import_tensor(row.clone(), &[1; 64]).unwrap();
+        be.set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(8));
+        let ram = Shortage { asked: Some(64), free: Some(8), reserved: Some(0), limit: Some(8), weights, ..Shortage::of(Memory::Ram, ShortAt::HostRamTier) };
+        assert_eq!(lacked(&mut be), ram);
+        // A new tensor goes there too if the GPU has no room for it.
+        be.config.oom_limit_bytes = Some(32);
+        let refused = be.import_tensor(row, &[1; 64]).unwrap_err().out_of_memory().unwrap().short;
+        assert_eq!(refused, Shortage { at: ShortAt::GpuFull, ..ram });
+    }
+
     #[test]
     fn weights_leave_before_live_state_does_and_a_running_models_only_before_an_error() {
         let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));

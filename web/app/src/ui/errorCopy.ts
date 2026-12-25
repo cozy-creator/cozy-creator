@@ -6,6 +6,7 @@ export type FailureCategory =
   | "machine_lost"
   | "missing_weights"
   | "out_of_memory"
+  | "out_of_ram"
   | "download_failed"
   | "disk_full"
   | "access_denied"
@@ -28,6 +29,9 @@ export interface FormattedFailure {
 
 const MISSING_WEIGHTS_CODES = new Set(["missing_weights"])
 const OOM_CODES = new Set(["device_out_of_memory", "cuda_out_of_memory", "out_of_memory"])
+const RAM_CODES = new Set(["host_out_of_memory"])
+/** What these failed of is said in the run's own words, with what helps. */
+const SAID_CODES = new Set(["device_out_of_memory", "host_out_of_memory", "gpu_handover_failed"])
 const DISK_FULL_CODES = new Set(["machine_disk_full", "capacity_exhausted", "disk_full"])
 const DOWNLOAD_CODES = new Set([
   "model_download_failed",
@@ -71,6 +75,8 @@ const MODEL_CONTEXT_CODES = new Set([
   "model_fetch_failed",
   "package_file_download_failed",
   "device_out_of_memory",
+  "host_out_of_memory",
+  "gpu_handover_failed",
   "cuda_out_of_memory",
   "version_failed",
   "execution_failed",
@@ -136,6 +142,8 @@ function classify(body: ErrorBody | undefined, rawMessage: string, mode: "render
 
   if (codes.has("machine_lost")) return "machine_lost"
   if (hasAny(codes, MISSING_WEIGHTS_CODES) || MISSING_WEIGHTS_RE.test(haystack)) return "missing_weights"
+  if (codes.has("gpu_handover_failed")) return "execution_failed"
+  if (hasAny(codes, RAM_CODES)) return "out_of_ram"
   if (hasAny(codes, OOM_CODES) || OOM_RE.test(haystack)) return "out_of_memory"
   if (hasAny(codes, DISK_FULL_CODES) || DISK_FULL_RE.test(haystack)) return "disk_full"
   if (
@@ -159,6 +167,11 @@ function classify(body: ErrorBody | undefined, rawMessage: string, mode: "render
     return "execution_failed"
   }
   return "human"
+}
+
+/** The run's own words, unless they are technical. */
+function said(codes: Set<string>, message: string, otherwise: string): string {
+  return hasAny(codes, SAID_CODES) && message && !looksTechnical(message) ? message : otherwise
 }
 
 /** Translates a render failure (`asset.failure`) into a clean user-facing headline while preserving the complete raw diagnostic text for the collapsible Details drawer and Copy button. */
@@ -187,9 +200,10 @@ export function formatRenderFailure(name: string, failure: ErrorBody): Formatted
         retryable: true,
       }
     case "out_of_memory":
+    case "out_of_ram":
       return {
         category,
-        headline: `${name} didn't render — the GPU ran out of memory.`,
+        headline: `${name} didn't render — ${said(codeSet(failure), stripped, category === "out_of_ram" ? "the machine ran out of RAM." : "the GPU ran out of memory.")}`,
         remedy,
         technical: copy,
         copy,
@@ -225,7 +239,7 @@ export function formatRenderFailure(name: string, failure: ErrorBody): Formatted
     case "execution_failed":
       return {
         category,
-        headline: `${name} didn't render — the model failed while generating.`,
+        headline: `${name} didn't render — ${said(codeSet(failure), stripped, "the model failed while generating.")}`,
         remedy,
         technical: copy,
         copy,
@@ -286,9 +300,10 @@ export function formatErrorNotice(lead: string, error: unknown): FormattedFailur
         retryable: true,
       }
     case "out_of_memory":
+    case "out_of_ram":
       return {
         category,
-        headline: `${cleanLead} — the GPU ran out of memory.`,
+        headline: `${cleanLead} — ${said(codes, inspect, category === "out_of_ram" ? "the machine ran out of RAM." : "the GPU ran out of memory.")}`,
         remedy,
         technical: copy,
         copy,
@@ -329,7 +344,7 @@ export function formatErrorNotice(lead: string, error: unknown): FormattedFailur
       return {
         category,
         headline: modelContext
-          ? `${cleanLead} — the model failed while generating.`
+          ? `${cleanLead} — ${said(codes, inspect, "the model failed while generating.")}`
           : `${cleanLead} — something went wrong.`,
         remedy,
         technical: copy,
