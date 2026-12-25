@@ -1,6 +1,7 @@
 //! Preserve the inputs that ran before each renaming step (xs-282). Step 1 drops Diffusers' words:
 //! Kandinsky-6/generate declared `guidance_scale`; the others were ignored. Step 2 makes re-noising
 //! an existing picture or latent `denoise`, as `strength` is a LoRA's weight (Paul, 2026-12-21).
+//! Step 3 splits H3's `audio`, which some builds of 2026-12-25 had, into its two switches (cr-611).
 //! The stamp counts the steps a document is written after. It travels with the document and
 //! frozen asks, unlike local SQLite metadata or the undo history (evicted after 200 edits).
 use std::collections::{BTreeMap, HashMap};
@@ -16,7 +17,7 @@ use crate::project::{
 
 const TAG: &str = "migration:request_vocab_v1";
 const VOCAB: &str = "request_vocab";
-const CURRENT: u64 = 2;
+const CURRENT: u64 = 3;
 
 impl Written {
     /// How many renaming steps its fields are written after: 0 before xs-282.
@@ -57,6 +58,20 @@ static RAN: [(&str, &str, &str); 2] = [
     ("_/minimax-h3", "regenerate_shot", "strength"),
     ("_/minimax-h3", "upscale", "strength"),
 ];
+
+/// The two switches that H3's `audio` is now: whether it hears its source's sound, and whether it makes new.
+fn audio_switches(tool: &str, after: u64, audio: Option<&Value>) -> Option<[(&'static str, Value); 2]> {
+    if after >= 3 || !matches!(plain(tool), "minimax-h3/generate" | "minimax-h3/edit") {
+        return None;
+    }
+    let (hears, makes) = match audio?.as_str()? {
+        "original" => (true, false),
+        "generate" => (false, true),
+        "mute" => (false, false),
+        _ => return None,
+    };
+    Some([("hear_source_audio", hears.into()), ("generate_audio", makes.into())])
+}
 
 struct Word {
     step: u64,
@@ -127,6 +142,13 @@ fn migrate_boxes(written: &Written, makes: &BTreeMap<String, String>) -> Boxes {
             migrate_box_word(held, &tool, &word, inherited, &mut warnings);
             needs_stamp |= word.ran && held.get(word.new).is_some();
         }
+        if let Some(switches) = audio_switches(&tool, step, held.get("audio")) {
+            held.set("audio", Value::Null);
+            for (switch, on) in switches.into_iter().filter(|(switch, _)| held.get(switch).is_none()).collect::<Vec<_>>() {
+                held.set(switch, on);
+            }
+            needs_stamp = true;
+        }
         if needs_stamp { names.push(held.name.clone()); }
     }
     Boxes { after, names, warnings }
@@ -186,13 +208,17 @@ fn migrate_take(version: &mut Version, box_tool: &str, keys: &Keys, name: &str, 
         }
         if let Some(value) = value { fields.insert(new.to_owned(), value); }
     }
+    if let Some(switches) = audio_switches(tool, step, fields.get("audio")) {
+        fields.remove("audio");
+        fields.extend(switches.map(|(switch, on)| (switch.to_owned(), on)));
+    }
 }
 
 fn take_due(version: &Version, box_tool: &str, step: u64) -> bool {
     let tool = version.tool.as_deref().unwrap_or(box_tool);
     version.fields.as_ref().is_some_and(|fields| words(tool, step).iter().any(|word| {
         fields.contains_key(word.old) || word.ran && fields.contains_key(word.new)
-    }))
+    }) || audio_switches(tool, step, fields.get("audio")).is_some())
 }
 
 fn box_tools(written: &Written) -> HashMap<String, String> {
@@ -300,7 +326,7 @@ pub(super) fn on_open(folder: &Folder) -> Result<Vec<String>, Error> {
             boxes.after.in_stored_order();
             restamps(&mut keys, folder, &before, &boxes, &lock)?;
             let names: Vec<&str> = boxes.names.iter().map(String::as_str).collect();
-            let words = format!("Renamed Diffusers request fields on {}", history::listing(&names));
+            let words = format!("Renamed request fields on {}", history::listing(&names));
             entries = history::prepare_system_entry(folder, words, TAG, &before, &boxes.after)?;
         }
         migrate_asks(folder, &lock, &mut keys)?;

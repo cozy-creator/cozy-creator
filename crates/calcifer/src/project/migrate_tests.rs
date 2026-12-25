@@ -649,7 +649,7 @@ async fn diffusers_words_leave_boxes_running_as_they_did() {
     assert!(project.folder.integrity().unwrap().is_empty());
     let ops = project.folder.ops().unwrap();
     assert_eq!(ops.len(), 1);
-    assert!(ops[0].words.starts_with("Renamed Diffusers request fields on "), "{}", ops[0].words);
+    assert!(ops[0].words.starts_with("Renamed request fields on "), "{}", ops[0].words);
     let seq = project.folder.seq();
     assert!(migrate::on_open(&project.folder).unwrap().is_empty());
     assert_eq!(project.folder.seq(), seq);
@@ -992,7 +992,7 @@ async fn renoise_strength_becomes_denoise_running_as_it_did() {
         assert!(said.iter().any(|w| w.contains(name) && w.contains(words)), "{name}: {words}: {said:?}");
     }
     let migrated = folder.written().unwrap();
-    assert_eq!(migrated.vocab(), 2);
+    assert_eq!(migrated.vocab(), 3);
     let field = |name: &str, key: &str| migrated.get(name).unwrap().get(key).cloned();
     assert_eq!(
         (field("remake", "denoise"), field("both", "denoise"), field("inherits", "denoise")),
@@ -1023,5 +1023,52 @@ async fn renoise_strength_becomes_denoise_running_as_it_did() {
     assert_eq!(folder.seq(), seq);
     assert!(folder.integrity().unwrap().is_empty());
     drop(folder);
+    api.calcifer.close();
+}
+
+/// xs-282 step 3: H3 had one `audio` for some hours of 2026-12-25, and two switches since (cr-611). A box and a take that hold it go on
+/// sounding as they did, a silent one silent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3s_audio_becomes_its_two_switches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let api = build_test_api(tmp.path());
+    let dir = tmp.path().join("vocab_audio");
+    std::fs::create_dir(&dir).unwrap();
+    let (generate, edit) = ("minimax-h3/generate", "minimax-h3/edit");
+    let h3 = |name: &str, tool: &str, fields: Vec<(&str, Value)>| vocab_box(name, [vec![("tool", json!(tool)), ("prompt", json!("A barn")), ("plate", json!(VOCAB_FILE))], fields].concat());
+    let mut saved = Written {
+        head: vec![("request_vocab".into(), json!(2))],
+        boxes: vec![
+            h3("silent", generate, vec![("audio", json!("mute"))]),
+            h3("made", edit, vec![("audio", json!("generate"))]),
+            h3("kept", generate, vec![("audio", json!("original"))]),
+            h3("since", edit, vec![("audio", json!("mute")), ("generate_audio", json!(true))]),
+            h3("unset", generate, vec![]),
+            vocab_box("custom", vec![("tool", json!("acme/custom/run")), ("audio", json!("mute"))]),
+        ],
+    };
+    saved.in_stored_order();
+    legacy_database(&dir, saved.clone());
+    let folder = Folder::open(&dir, &api.machines.home).unwrap();
+    folder.update_lock(|lock| lock.asset_mut("silent", "video").list(Version {
+        id: "barn-1".into(), number: 1, files: std::collections::BTreeMap::from([("video".into(), VOCAB_FILE.into())]),
+        fields: Some(json!({"prompt": "A barn", "audio": "mute"}).as_object().unwrap().clone()), ..Default::default()
+    })).unwrap();
+
+    migrate::on_open(&folder).unwrap();
+    let migrated = folder.written().unwrap();
+    let held = |name: &str| ["audio", "hear_source_audio", "generate_audio"].map(|field| migrated.get(name).unwrap().get(field).cloned());
+    let switches = |hears: bool, makes: bool| [None, Some(json!(hears)), Some(json!(makes))];
+    assert_eq!(held("silent"), switches(false, false));
+    assert_eq!(held("made"), switches(false, true));
+    assert_eq!(held("kept"), switches(true, false));
+    assert_eq!(held("since"), switches(false, true), "what was set since stays");
+    assert_eq!(held("unset"), [None, None, None]);
+    assert_eq!(held("custom")[0], Some(json!("mute")));
+    let (doc, lock) = (Doc::load(&folder).unwrap(), folder.lock().unwrap());
+    assert_eq!(Value::Object(lock.asset("silent").unwrap().versions[0].fields.clone().unwrap()), json!({"prompt": "A barn", "hear_source_audio": false, "generate_audio": false}));
+    let bound = bind_box(&doc, &lock, "silent", "minimax-h3", "generate").unwrap();
+    assert_eq!((&bound.payload["hear_source_audio"], &bound.payload["generate_audio"]), (&json!(false), &json!(false)));
+    assert!(migrate::on_open(&folder).unwrap().is_empty() && folder.written().unwrap() == migrated);
     api.calcifer.close();
 }

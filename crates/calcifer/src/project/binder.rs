@@ -5878,7 +5878,7 @@ mod tests {
         assert!(!framed.payload.contains_key("aspect_ratio") && framed.inferred_params.is_empty());
 
         // As the models are: a box with nothing set sends nothing that the page doesn't show, whatever its saved rewrite chose.
-        let every = json!({"duration_s": 15.0, "audio": "mute", "edit": "head_swap", "aspect_ratio": "16:9", "edit_frame.preserve_interior": true});
+        let every = json!({"duration_s": 15.0, "hear_source_audio": true, "generate_audio": false, "edit": "head_swap", "aspect_ratio": "16:9", "edit_frame.preserve_interior": true});
         for (package, function, fields) in [
             ("minimax-h3", "generate", json!({"prompt": "a silent 15 second sunset"})),
             ("minimax-h3", "edit", json!({"prompt": "swap the head, no sound", "plate": "<clip>"})),
@@ -5888,7 +5888,7 @@ mod tests {
             let callable = model.callables.iter().find(|c| c.name == function).unwrap();
             let sent = bound(callable, fields, every.clone());
             assert!(sent.inferred_params.is_empty(), "{package}/{function}: {:?}", sent.inferred_params);
-            for name in ["duration_s", "audio", "edit", "aspect_ratio"] {
+            for name in ["duration_s", "hear_source_audio", "generate_audio", "edit", "aspect_ratio"] {
                 assert!(!sent.payload.contains_key(name), "{package}/{function} sends {name}, which its box doesn't show");
             }
         }
