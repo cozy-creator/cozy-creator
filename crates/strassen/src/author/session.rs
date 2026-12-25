@@ -1167,8 +1167,8 @@ impl AuthorSession {
         &mut self.lm_rooms
     }
 
-    /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there, and with as few at a time as it can
-    /// run with.
+    /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there, but only the fewest experts that a
+    /// growing chat leaves there, and with as few weights at a time as it can run with.
     pub(crate) fn step_bytes(&self, graph: &OpGraph) -> AuthorResult<(u64, u64)> {
         let open = HardwareBudget {
             usable_vram_bytes: 1 << 50,
@@ -1177,7 +1177,11 @@ impl AuthorSession {
         };
         let first = PlanSearchPolicy { max_candidates: 1, ..PlanSearchPolicy::default() };
         let ladder = compile_plan_for_with_policy(graph, &self.backend, &open, first)?;
-        let whole = ladder.primary().map_or(ladder.min_floor_bytes, |plan| plan.peak_total_vram_bytes);
+        let mut whole = ladder.primary().map_or(ladder.min_floor_bytes, |plan| plan.peak_total_vram_bytes);
+        let fit = &self.expert_fit;
+        if !self.expert_slots_are_fixed() && !fit.layers.is_empty() && fit.layers == graph.expert_layers() {
+            whole = fit.bytes_with_fewest(&graph.weight_bytes(false), whole, self.backend.ram_for_experts());
+        }
         Ok((whole, ladder.min_floor_bytes))
     }
 
