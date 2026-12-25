@@ -1084,6 +1084,12 @@ pub enum AttentionMask {
     SolBlockSparse {
         block_size: usize,
         sink_tokens: usize,
+        /// Optional explicit query sink token count for asymmetric `[P | U_cached | TV]` attention
+        /// where protected query tokens sit at `Q[0..sink_q]` while cached unprotected KV tokens
+        /// are spliced between protected and target keys. When `None`, derived from `sink_tokens`
+        /// assuming cached tokens precede `Q[0]`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sink_q_tokens: Option<usize>,
         tau: CanonicalF32,
     },
     RowBias,
@@ -1097,6 +1103,25 @@ impl AttentionMask {
         Self::SolBlockSparse {
             block_size: 64,
             sink_tokens,
+            sink_q_tokens: None,
+            tau: CanonicalF32::new(tau),
+        }
+    }
+
+    /// Asymmetric NVIDIA Sol 64×64 dynamic block-sparse INT8 attention with separate query and key
+    /// exact sink counts (`sink_q_tokens` for `Q[0..sink_q]`, `sink_k_tokens` for `K[0..sink_k]`),
+    /// preserving exact Sol mask geometry when cached unprotected KV tokens are spliced between
+    /// protected and target tokens (`[P | U_cached | TV]`).
+    #[inline]
+    pub fn sol_block_sparse_asymmetric(
+        sink_q_tokens: usize,
+        sink_k_tokens: usize,
+        tau: f32,
+    ) -> Self {
+        Self::SolBlockSparse {
+            block_size: 64,
+            sink_tokens: sink_k_tokens,
+            sink_q_tokens: Some(sink_q_tokens),
             tau: CanonicalF32::new(tau),
         }
     }
@@ -2692,11 +2717,19 @@ impl CanonicalHasher {
                     AttentionMask::SolBlockSparse {
                         block_size,
                         sink_tokens,
+                        sink_q_tokens,
                         tau,
                     } => {
                         self.write_u8(5);
                         self.write_usize(block_size);
                         self.write_usize(sink_tokens);
+                        match sink_q_tokens {
+                            Some(sq) => {
+                                self.write_u8(1);
+                                self.write_usize(sq);
+                            }
+                            None => self.write_u8(0),
+                        }
                         self.write_u32(tau.to_bits());
                     }
                 }
@@ -2723,11 +2756,19 @@ impl CanonicalHasher {
                     AttentionMask::SolBlockSparse {
                         block_size,
                         sink_tokens,
+                        sink_q_tokens,
                         tau,
                     } => {
                         self.write_u8(5);
                         self.write_usize(block_size);
                         self.write_usize(sink_tokens);
+                        match sink_q_tokens {
+                            Some(sq) => {
+                                self.write_u8(1);
+                                self.write_usize(sq);
+                            }
+                            None => self.write_u8(0),
+                        }
                         self.write_u32(tau.to_bits());
                     }
                 }
@@ -3268,11 +3309,19 @@ impl CanonicalHasher {
                     AttentionMask::SolBlockSparse {
                         block_size,
                         sink_tokens,
+                        sink_q_tokens,
                         tau,
                     } => {
                         self.write_u8(5);
                         self.write_usize(*block_size);
                         self.write_usize(*sink_tokens);
+                        match *sink_q_tokens {
+                            Some(sq) => {
+                                self.write_u8(1);
+                                self.write_usize(sq);
+                            }
+                            None => self.write_u8(0),
+                        }
                         self.write_u32(tau.to_bits());
                     }
                 }

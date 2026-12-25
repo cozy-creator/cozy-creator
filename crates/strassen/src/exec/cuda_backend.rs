@@ -14907,14 +14907,21 @@ impl LiveExecBackend {
                                         .into(),
                                 )
                             })?;
-                            let (sink_tokens, tau) = match params.mask {
+                            let (sink_tokens, explicit_sink_q, tau) = match params.mask {
                                 AttentionMask::SolBlockSparse {
-                                    sink_tokens, tau, ..
-                                } => (sink_tokens, tau.to_f32()),
-                                _ => (0, 1.0_f32),
+                                    sink_tokens,
+                                    sink_q_tokens,
+                                    tau,
+                                    ..
+                                } => (sink_tokens, sink_q_tokens, tau.to_f32()),
+                                _ => (0, None, 1.0_f32),
                             };
-                            let (sink_q_u, sink_k_u) =
-                                sol_asymmetric_sink_tokens(sink_tokens, sq as usize, sk as usize);
+                            let (sink_q_u, sink_k_u) = sol_effective_sink_tokens(
+                                sink_tokens,
+                                explicit_sink_q,
+                                sq as usize,
+                                sk as usize,
+                            );
                             let sink_q = sink_q_u as i32;
                             let sink_k = sink_k_u as i32;
                             cuda.ops()
@@ -33355,6 +33362,31 @@ mod qwen4_primitives_tests {
         assert_eq!(sol_diagonal_key_block_range(0, 256, 356, 64), (0, 3));
         //    qi = 1 covers keys [164..227] -> spans key blocks 2 and 3 -> protects [1, 4].
         assert_eq!(sol_diagonal_key_block_range(1, 256, 356, 64), (1, 4));
+        // 4. Explicit `sink_q_tokens` override for `[P | U_cached | TV]` layout (`P=128`, `U=512`, `TV=256`):
+        //    `sq = 384`, `sk = 896` -> `sink_q = 128`, `sink_k = 128`, while `TV` query block `qi = 2`
+        //    (`q_local = 128..191`) maps to `q_key_offset + 128 = 512 + 128 = 640` (exact `TV` key start)!
+        assert_eq!(sol_effective_sink_tokens(128, Some(128), 384, 896), (128, 128));
+        assert_eq!(sol_effective_sink_tokens(128, Some(500), 384, 896), (384, 128));
+        assert_eq!(sol_diagonal_key_block_range(2, 384, 896, 64), (9, 11));
+    }
+}
+
+/// Resolve effective `(sink_q_tokens, sink_k_tokens)` for `AttentionMask::SolBlockSparse`,
+/// honoring an explicit `sink_q_tokens` override (for `[P | U_cached | TV]` layouts where protected
+/// tokens sit at both `Q[0..P]` and `K[0..P]`) or falling back to [`sol_asymmetric_sink_tokens`].
+#[inline]
+pub(crate) const fn sol_effective_sink_tokens(
+    sink_tokens: usize,
+    explicit_sink_q: Option<usize>,
+    seq_q: usize,
+    seq_k: usize,
+) -> (usize, usize) {
+    match explicit_sink_q {
+        Some(sq_sink) => (
+            if sq_sink < seq_q { sq_sink } else { seq_q },
+            if sink_tokens < seq_k { sink_tokens } else { seq_k },
+        ),
+        None => sol_asymmetric_sink_tokens(sink_tokens, seq_q, seq_k),
     }
 }
 

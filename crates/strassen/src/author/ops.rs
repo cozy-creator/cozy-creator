@@ -410,6 +410,7 @@ pub enum Approx {
     /// NVIDIA Sol 64×64 dynamic block-sparse INT8 attention (`block_sparse_attention_int8_mma`).
     SolBlockSparse {
         sink_tokens: usize,
+        sink_q_tokens: Option<usize>,
         tau_bits: u32,
     },
 }
@@ -420,6 +421,23 @@ impl Approx {
     pub const fn sol_block_sparse(sink_tokens: usize, tau: f32) -> Self {
         Self::SolBlockSparse {
             sink_tokens,
+            sink_q_tokens: None,
+            tau_bits: tau.to_bits(),
+        }
+    }
+
+    /// Construct [`Approx::SolBlockSparse`] with explicit separate exact sink counts for queries
+    /// (`sink_q_tokens`) and keys (`sink_k_tokens`), used when cached unprotected KV tokens are
+    /// spliced between protected and target tokens (`[P | U_cached | TV]`).
+    #[inline]
+    pub const fn sol_block_sparse_asymmetric(
+        sink_q_tokens: usize,
+        sink_k_tokens: usize,
+        tau: f32,
+    ) -> Self {
+        Self::SolBlockSparse {
+            sink_tokens: sink_k_tokens,
+            sink_q_tokens: Some(sink_q_tokens),
             tau_bits: tau.to_bits(),
         }
     }
@@ -1106,9 +1124,26 @@ impl<'g> Ops<'g> {
             bias_input,
         };
         let mask = match (p.causal, p.approx) {
-            (Causal::None, Approx::SolBlockSparse { sink_tokens, tau_bits }) => {
-                AttentionMask::sol_block_sparse(sink_tokens, f32::from_bits(tau_bits))
-            }
+            (
+                Causal::None,
+                Approx::SolBlockSparse {
+                    sink_tokens,
+                    sink_q_tokens: Some(sq_sink),
+                    tau_bits,
+                },
+            ) => AttentionMask::sol_block_sparse_asymmetric(
+                sq_sink,
+                sink_tokens,
+                f32::from_bits(tau_bits),
+            ),
+            (
+                Causal::None,
+                Approx::SolBlockSparse {
+                    sink_tokens,
+                    sink_q_tokens: None,
+                    tau_bits,
+                },
+            ) => AttentionMask::sol_block_sparse(sink_tokens, f32::from_bits(tau_bits)),
             (Causal::None, _) => AttentionMask::Dense,
             (Causal::BottomRight, _) => AttentionMask::Causal,
             (Causal::Block(block_size), _) => AttentionMask::BlockSparse { block_size },
