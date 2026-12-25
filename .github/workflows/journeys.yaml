@@ -123,7 +123,7 @@ jobs:
           retention-days: 5
   probe:
     needs: build
-    if: always() && inputs.check == '' && (inputs.build_run != '' || needs.build.result == 'success')
+    if: always() && inputs.check == '' && inputs.scripts != '[]' && (inputs.build_run != '' || needs.build.result == 'success')
     strategy:
       fail-fast: false
       matrix:
