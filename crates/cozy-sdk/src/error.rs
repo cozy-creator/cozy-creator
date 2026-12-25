@@ -3,7 +3,7 @@
 use serde_json::Value;
 use thiserror::Error;
 
-/// Unified error type returned across both native HTTP/2 and `wasm32-wasip2` targets.
+/// Unified error type returned across both native HTTP/2 and `wasm32-unknown-unknown` targets.
 #[derive(Debug, Error)]
 pub enum CozyError {
     /// Structured error returned across the `cozy:workflow@0.2.0` WIT boundary.

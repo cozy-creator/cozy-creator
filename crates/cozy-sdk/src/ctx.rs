@@ -96,7 +96,7 @@ impl CallOutput {
     }
 }
 
-/// Unified dual-target workflow context (`native` HTTP/2 + `wasm32-wasip2` `cozy:workflow@0.2.0`).
+/// Unified dual-target workflow context (`native` HTTP/2 + `wasm32-unknown-unknown` `cozy:workflow@0.2.0`).
 #[derive(Clone)]
 pub struct CozyCtx {
     #[cfg(not(target_arch = "wasm32"))]
@@ -120,7 +120,7 @@ impl CozyCtx {
         })
     }
 
-    /// Construct a `wasm32-wasip2` [`CozyCtx`] bound to `cozy:workflow/host@0.2.0` imports.
+    /// Construct a `wasm32-unknown-unknown` [`CozyCtx`] bound to `cozy:workflow/host@0.2.0` imports.
     #[cfg(target_arch = "wasm32")]
     pub fn from_wasm_host() -> Self {
         Self {

@@ -1,9 +1,18 @@
 //! Dual-target Rust workflow SDK for Cozy Creator (`cr-405`).
 //!
-//! Write a workflow once against [`CozyCtx`] and run it either:
-//! 1. **Natively** over HTTP/2 (`reqwest` + `tokio`) against Calcifer / Engine, OR
-//! 2. **Sandboxed on Engine** compiled to `wasm32-wasip2` targeting `cozy:workflow@0.2.0`
-//!    (`crates/cozy-wasm-host/wit/cozy.wit`) at 0ms hop latency.
+//! A workflow can run natively over HTTP/2 against Calcifer or as a WebAssembly
+//! component on Engine. The sandbox provides the Cozy workflow interface in
+//! `crates/cozy-wasm-host/wit/cozy.wit`. It has no WASI imports. For example,
+//! build a core module and wrap it with the component metadata emitted by
+//! the SDK. From the workspace root with wasm-tools installed,
+//!
+//! ```sh
+//! rustup target add wasm32-unknown-unknown
+//! cargo build --locked -p cast-video-workflow --target wasm32-unknown-unknown
+//! wasm-tools component new target/wasm32-unknown-unknown/debug/cast_video_workflow.wasm -o cast-video.wasm
+//! ```
+//!
+//! See `examples/cast-video-workflow/README.md` for inputs and a preview invocation.
 //!
 //! ## Host-Owned Lifecycle Invariant (`cr-405` / Codex #28)
 //! [`ScopedArtifact`] RAII drop releases intermediate remote leases early on scope exit, `?`

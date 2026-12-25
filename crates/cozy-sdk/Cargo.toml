@@ -1,6 +1,6 @@
 [package]
 name = "cozy-sdk"
-description = "Dual-target Rust workflow SDK for Cozy Creator (native HTTP/2 + wasm32-wasip2 cozy:workflow@0.2.0)"
+description = "Dual-target Rust workflow SDK for Cozy Creator (native HTTP/2 + wasm32-unknown-unknown cozy:workflow@0.2.0)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
