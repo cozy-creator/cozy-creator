@@ -75,17 +75,21 @@ o = h.cozy("package", "build", d, "--json"); check("the asking package builds", 
 from playwright.sync_api import sync_playwright, expect
 SHOTS = T / "damaged"; SHOTS.mkdir(exist_ok=True)
 
+# The page is told what Calcifer says on a Mac or in Windows, that this computer renders nothing itself, once `renders-nothing` is set. All else is this Calcifer's own.
+ELSEWHERE = """(() => { const real = window.fetch; window.fetch = async (...asked) => {
+  const answer = await real(...asked), url = new URL(asked[0] instanceof Request ? asked[0].url : String(asked[0]), location.href)
+  if (url.pathname !== '/v1/status' || !answer.ok || !sessionStorage.getItem('renders-nothing')) return answer
+  return new Response(JSON.stringify({ ...(await answer.json()), local_usable: false }), { status: answer.status, headers: { 'Content-Type': 'application/json' } })
+} })()"""
+
 class Page:
     """The real page, with a real mouse and keyboard: every step is a screenshot, and everything it says is wrong is kept."""
     def __init__(s, pw, home, tag):
-        s.home, s.tag, s.bad, s.shots, s.here = home, tag, [], 0, True
+        s.home, s.tag, s.bad, s.shots = home, tag, [], 0
         s.b = pw.chromium.launch(channel="chrome", args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]); s.page = page = s.b.new_page(viewport=dict(width=1440, height=1000)); page.set_default_timeout(20000)
-        page.route("**/v1/status", s.status); page.on("console", lambda m: m.type == "error" and s.bad.append(f"console: {m.text[:300]} {(m.location or {}).get('url', '')}"))
+        page.add_init_script(ELSEWHERE); page.on("console", lambda m: m.type == "error" and s.bad.append(f"console: {m.text[:300]} {(m.location or {}).get('url', '')}"))
         page.on("pageerror", lambda e: s.bad.append(f"page: {e}"[:400])); page.on("response", lambda r: r.status >= 400 and s.bad.append(f"{r.status} {r.request.method} {r.url} {(r.request.post_data or '')[:200]}"))
-    def status(s, route):
-        """`here` False: the page is told what Calcifer says on a Mac or in Windows, that this computer renders nothing itself. All else is this Calcifer's own."""
-        answer = route.fetch(); body = answer.json(); body["local_usable"] = s.here and body["local_usable"]; route.fulfill(response=answer, json=body)
-    def renders_here(s, here): s.here = here; s.page.goto(s.url); s.page.locator(".canvas-root").wait_for(timeout=30000); s.ready()
+    def renders_here(s, here): s.page.evaluate("(here) => here ? sessionStorage.removeItem('renders-nothing') : sessionStorage.setItem('renders-nothing', '1')", here); s.page.goto(s.url); s.page.reload(); s.page.locator(".canvas-root").wait_for(timeout=30000); s.ready()
     def open(s, p, at=""):
         url = p.cozy("open", "--json").json()["url"]; s.page.goto(url); s.page.locator(".canvas-root").wait_for(timeout=30000); s.ready(); s.url = s.page.url.split("?")[0].rstrip("/")
     def ready(s):
@@ -140,7 +144,9 @@ def formed(g, p):
     had = len(quotes()); g.choose(pick, f"A new {CARD} "); price = g.page.get_by_role("button", name="Get the price"); g.shot("form-card"); check(f"{where}: a card chosen asks for its price first", price.count() == 1 and len(quotes()) == had, quotes()[had:])
     g.click(price); run = g.page.locator(".onmachine button.primary"); expect(run).to_have_text(f"Run on a new 1× {CARD.upper()} at {money(CARD, 1)}"); g.shot("form-price")
     g.choose(g.page.get_by_label(f"GPUs for {CARD}"), f"{MORE}×"); expect(price).to_be_visible(); check(f"{where}: another count takes the price away", run.count() == 0); g.click(price); expect(run).to_have_text(f"Run on a new {MORE}× {CARD.upper()} at {money(CARD, MORE)}"); g.shot("form-two")
-    g.choose(pick, "Cozy picks"); expect(run).to_have_text("Run"); g.shot("form-backed-out"); check(f"{where}: backed out, nothing is ordered", not ordered(), ordered()); g.clean(where)
+    g.choose(pick, "Cozy picks"); expect(run).to_have_text("Run"); g.shot("form-backed-out")
+    g.click(g.page.get_by_text("Models, precision and GPUs")); g.click(g.page.get_by_label("GPUs", exact=True)); g.page.keyboard.type("4"); g.choose(pick, f"A new {CARD} "); g.click(price); run.wait_for(); g.shot("form-typed-count"); check(f"{where}: the count beside the card is what is priced, whatever was typed under GPUs", run.inner_text() == f"Run on a new 1× {CARD.upper()} at {money(CARD, 1)}", run.inner_text()); g.choose(pick, "Cozy picks")
+    check(f"{where}: backed out, nothing is ordered", not ordered(), ordered()); g.clean(where)
 
 def listed_machines(g, p):
     where = "Machines, a new one"; g.page.goto(g.url); g.ready(); g.click(g.page.get_by_text("Rent", exact=True).first); g.page.locator("li.sku").first.wait_for(); n = g.page.locator("li.sku").count(); g.shot("machines-new"); check(f"{where}: every card for rent is there with its price, and none is chosen", n == len(SKUS) and g.page.locator("li.sku.chosen").count() == 0, n); g.clean(where)
