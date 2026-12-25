@@ -374,6 +374,7 @@ impl NeedFetchCoordinator {
                     Err((code, msg)) => {
                         let err_code = match code {
                             tensorfs::err::Code::CAPACITY_EXHAUSTED => "machine_disk_full",
+                            tensorfs::err::Code::IO_FAILED => "machine_disk_failed",
                             tensorfs::err::Code::CREDENTIAL_REQUIRED => "hub_credential_refused",
                             _ => "model_fetch_failed",
                         };

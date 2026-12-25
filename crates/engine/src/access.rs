@@ -213,17 +213,18 @@ fn clock(unix_ms: u64) -> String {
 pub(crate) fn failed(refusal: Refusal) -> io::Error {
     let failure = match refusal.code {
         Code::CAPACITY_EXHAUSTED => format!("machine_disk_full: This machine's disk is full ({}).", refusal.detail),
+        Code::IO_FAILED => format!("machine_disk_failed: This machine's disk failed ({}).", refusal.detail),
         Code::CREDENTIAL_REQUIRED => format!("hub_credential_refused: The Hub refused access to a private model ({}).", refusal.detail),
         _ => format!("model_fetch_failed: Couldn't download the model ({refusal})."),
     };
     io::Error::other(failure)
 }
 
-/// A failure as `failed` words it: its code (a full disk, else a failed fetch) and what it says.
+/// A failure as `failed` words it: its code (a full disk, one that failed, else a failed fetch) and what it says.
 pub(crate) fn code_of(failure: &str) -> (&'static str, &str) {
     let words = |code: &str| failure.strip_prefix(code).and_then(|rest| rest.strip_prefix(": "));
-    match words("machine_disk_full") {
-        Some(why) => ("machine_disk_full", why),
+    match ["machine_disk_full", "machine_disk_failed"].into_iter().find_map(|code| Some((code, words(code)?))) {
+        Some(disk) => disk,
         None => ("model_fetch_failed", ["model_fetch_failed", "hub_credential_refused"].into_iter().find_map(words).unwrap_or(failure)),
     }
 }

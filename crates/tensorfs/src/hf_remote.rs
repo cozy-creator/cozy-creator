@@ -861,6 +861,11 @@ fn land_in(m: &Member, dest: &Path, access: &Scope<'_>, landed: &mut (dyn FnMut(
         At::Remote { url, provider } => (url, *provider),
     };
     let io = |e| crate::err::classify_io(format!("write {}", dest.display()), e);
+    // What the disk refused looks whole until it leaves memory: nothing of it is kept to resume from.
+    let refused = |e| {
+        let _ = std::fs::remove_file(dest);
+        io(e)
+    };
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(io)?;
     }
@@ -882,13 +887,13 @@ fn land_in(m: &Member, dest: &Path, access: &Scope<'_>, landed: &mut (dyn FnMut(
                 hash = prefix(dest, at, verify, access, landed)?;
             }
             out.write_all(frame).map_err(io)?;
-            paced.wrote(&out, at, frame.len() as u64);
+            paced.wrote(&out, at, frame.len() as u64).map_err(refused)?;
             hash.update(frame);
             end = at + frame.len() as u64;
             landed(end);
             Ok(())
         })?;
-        out.sync_all().map_err(io)?;
+        out.sync_all().map_err(refused)?;
     }
     access.check()?;
     let len = std::fs::metadata(dest).map_err(io)?.len();
@@ -1006,7 +1011,7 @@ pub fn download_verified(
             hash = prefix(dest, at, true, &scope, landed)?;
         }
         out.write_all(frame).map_err(io)?;
-        paced.wrote(&out, at, frame.len() as u64);
+        paced.wrote(&out, at, frame.len() as u64).map_err(io)?;
         hash.update(frame);
         end = at + frame.len() as u64;
         landed(end);

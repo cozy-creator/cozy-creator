@@ -8,6 +8,7 @@ export type FailureCategory =
   | "out_of_memory"
   | "download_failed"
   | "disk_full"
+  | "disk_failed"
   | "access_denied"
   | "execution_failed"
   | "human"
@@ -29,6 +30,7 @@ export interface FormattedFailure {
 const MISSING_WEIGHTS_CODES = new Set(["missing_weights"])
 const OOM_CODES = new Set(["device_out_of_memory", "cuda_out_of_memory", "out_of_memory"])
 const DISK_FULL_CODES = new Set(["machine_disk_full", "capacity_exhausted", "disk_full"])
+const DISK_FAILED_CODES = new Set(["machine_disk_failed"])
 const DOWNLOAD_CODES = new Set([
   "model_download_failed",
   "model_fetch_failed",
@@ -138,6 +140,7 @@ function classify(body: ErrorBody | undefined, rawMessage: string, mode: "render
   if (hasAny(codes, MISSING_WEIGHTS_CODES) || MISSING_WEIGHTS_RE.test(haystack)) return "missing_weights"
   if (hasAny(codes, OOM_CODES) || OOM_RE.test(haystack)) return "out_of_memory"
   if (hasAny(codes, DISK_FULL_CODES) || DISK_FULL_RE.test(haystack)) return "disk_full"
+  if (hasAny(codes, DISK_FAILED_CODES)) return "disk_failed"
   if (
     mode === "render" &&
     (body?.kind === "credential" || body?.kind === "forbidden" || hasAny(codes, ACCESS_DENIED_CODES) || ACCESS_DENIED_RE.test(haystack))
@@ -212,6 +215,15 @@ export function formatRenderFailure(name: string, failure: ErrorBody): Formatted
         technical: copy,
         copy,
         retryable: false,
+      }
+    case "disk_failed":
+      return {
+        category,
+        headline: `${name} didn't render — the machine's disk failed.`,
+        remedy,
+        technical: copy,
+        copy,
+        retryable: true,
       }
     case "access_denied":
       return {
@@ -313,6 +325,15 @@ export function formatErrorNotice(lead: string, error: unknown): FormattedFailur
         technical: copy,
         copy,
         retryable: false,
+      }
+    case "disk_failed":
+      return {
+        category,
+        headline: `${cleanLead} — the machine's disk failed.`,
+        remedy,
+        technical: copy,
+        copy,
+        retryable: true,
       }
     case "access_denied":
       return {

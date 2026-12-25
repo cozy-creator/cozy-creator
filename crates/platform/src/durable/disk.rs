@@ -47,8 +47,19 @@ pub struct Filesystem {
 /// The filesystem holding `path`, from `statfs`; Persistent and `unknown` when that fails.
 #[cfg(target_os = "linux")]
 pub fn filesystem(path: &Path) -> Filesystem {
+    told(rustix::fs::statfs(path))
+}
+
+/// The filesystem holding `file`, as `filesystem` says it.
+#[cfg(target_os = "linux")]
+pub(super) fn filesystem_of(file: &File) -> Filesystem {
+    told(rustix::fs::fstatfs(file))
+}
+
+#[cfg(target_os = "linux")]
+fn told(stat: rustix::io::Result<rustix::fs::StatFs>) -> Filesystem {
     #[allow(clippy::unnecessary_cast)] // f_type's width differs by target
-    let magic = rustix::fs::statfs(path).ok().map(|stat| stat.f_type as u64);
+    let magic = stat.ok().map(|stat| stat.f_type as u64);
     match magic {
         Some(magic) => classify(magic & 0xffff_ffff),
         None => Filesystem {

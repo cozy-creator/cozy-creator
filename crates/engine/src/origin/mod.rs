@@ -203,7 +203,7 @@ impl<F: FnOnce(&Result<Landed>)> Drop for FetchCompletion<F> {
     fn drop(&mut self) {
         if let Some(settled) = self.0.take() {
             settled(&Err(Refusal {
-                code: Code::IO_FAILED,
+                code: Code::TRANSFER_FAILED,
                 detail: "source fetch task ended before reporting completion".into(),
             }));
         }

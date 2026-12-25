@@ -761,7 +761,16 @@ impl Store {
             }
             return Err(fail("size", &temp)(error));
         }
-        Ok(Partial { store: self.clone(), object: object.clone(), temp, file: Arc::new(RwLock::new(Some(file))), journal: journal.map(|j| Arc::new(Mutex::new(j))), held: Arc::new(Mutex::new(held)), keep })
+        Ok(Partial {
+            store: self.clone(),
+            object: object.clone(),
+            temp,
+            file: Arc::new(RwLock::new(Some(file))),
+            journal: journal.map(|j| Arc::new(Mutex::new(j))),
+            held: Arc::new(Mutex::new(held)),
+            refused: Refused::default(),
+            keep,
+        })
     }
 
     /// `length` bytes of `file` (at `temp`), `incoming` of them new, taken on the disk now, so admissions at once never
@@ -1129,7 +1138,7 @@ impl Write for Admission {
         if n > 0 {
             self.synced = false;
         }
-        self.paced.wrote(file, self.length, n as u64);
+        self.paced.wrote(file, self.length, n as u64)?;
         self.hash.update(&bytes[..n]);
         self.length += n as u64;
         Ok(n)
@@ -1151,7 +1160,7 @@ impl Drop for Admission {
 /// An object a fetch or an upload writes at its offsets (`tmp/partial-<sha256>`, as long as the object),
 /// kept across a cut or a kill: `.held` beside it records each stretch once written, so the next asks
 /// only for the rest. Nothing is hashed until commit, which reads the whole file back: only the object's digest
-/// lets it in, and wrong bytes leave nothing kept.
+/// lets it in, and wrong bytes leave nothing kept. Nor does a write that the disk refused.
 pub struct Partial {
     store: Store,
     object: ObjectRef,
@@ -1160,9 +1169,14 @@ pub struct Partial {
     file: Arc<RwLock<Option<File>>>,
     journal: Option<Arc<Mutex<File>>>,
     held: Arc<Mutex<Vec<(u64, u64)>>>,
+    refused: Refused,
     /// Whether what it holds outlives it.
     keep: bool,
 }
+
+/// The first write of a partial that the disk refused. One of its writers hears of it, once, and then the file still reads
+/// whole and its flush succeeds: every later write and the commit fail with this.
+type Refused = Arc<OnceLock<crate::err::Refusal>>;
 
 /// Flush batched `.held` journal stretches every 16 MiB (or on `flush()` / `Drop`).
 const JOURNAL_BATCH: u64 = 16 << 20;
@@ -1172,6 +1186,7 @@ pub struct Stretch {
     file: Arc<RwLock<Option<File>>>,
     journal: Option<Arc<Mutex<File>>>,
     held: Arc<Mutex<Vec<(u64, u64)>>>,
+    refused: Refused,
     path: PathBuf,
     paced: durable::Paced,
     /// Unflushed contiguous stretch pending write to `.held`.
@@ -1185,6 +1200,9 @@ impl Stretch {
         if bytes.is_empty() {
             return Ok(());
         }
+        if let Some(refusal) = self.refused.get() {
+            return Err(refusal.clone());
+        }
         let end = at + bytes.len() as u64;
         {
             let open = self.file.read().unwrap_or_else(PoisonError::into_inner);
@@ -1192,7 +1210,7 @@ impl Stretch {
                 return Ok(());
             };
             write_all_at(file, bytes, at).map_err(|error| fail("write", &self.path)(error).refusal())?;
-            self.paced.wrote(file, at, bytes.len() as u64);
+            self.paced.wrote(file, at, bytes.len() as u64).map_err(|error| self.refuse(error))?;
             let mut held = self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             record_stretch(&mut held, at, end);
         }
@@ -1212,6 +1230,15 @@ impl Stretch {
             }
         }
         Ok(())
+    }
+
+    /// Nothing of the partial is resumed: its files go at once, for a kill that comes before its drop.
+    fn refuse(&self, error: io::Error) -> crate::err::Refusal {
+        let refusal = fail("write", &self.path)(error).refusal();
+        let refusal = self.refused.get_or_init(|| refusal).clone();
+        let _ = fs::remove_file(journal_path(&self.path));
+        let _ = fs::remove_file(&self.path);
+        refusal
     }
 
     /// Writes any batched stretch to the `.held` journal.
@@ -1243,7 +1270,15 @@ impl Partial {
 
     /// A writer of bytes at their offsets, one per request.
     pub fn writer(&self) -> Stretch {
-        Stretch { file: self.file.clone(), journal: self.journal.clone(), held: self.held.clone(), path: self.temp.clone(), paced: durable::Paced::default(), pending: None }
+        Stretch {
+            file: self.file.clone(),
+            journal: self.journal.clone(),
+            held: self.held.clone(),
+            refused: self.refused.clone(),
+            path: self.temp.clone(),
+            paced: durable::Paced::default(),
+            pending: None,
+        }
     }
 
     /// Takes the file from every writer, once the writes under way are done.
@@ -1259,6 +1294,9 @@ impl Partial {
 
     fn prepare_commit(&mut self) -> crate::err::Result<(ObjectRef, PathBuf)> {
         let mut file = self.end().expect("a partial has its file until it commits");
+        if let Some(refusal) = self.refused.get() {
+            return Err(refusal.clone());
+        }
         let hashed = (|| -> io::Result<ObjectRef> {
             file.seek(SeekFrom::Start(0))?;
             let (mut hash, mut length, mut buffer) = (Sha256::new(), 0u64, vec![0; 1 << 20]);
@@ -1783,6 +1821,33 @@ mod tests {
         assert!(p_bad.commit().is_err());
         assert!(!bad_path.exists());
         assert!(!bad_jpath.exists());
+    }
+
+    /// The disk's refusal is told to one writer, once: after it the bytes still read whole, and a flush succeeds.
+    #[test]
+    fn a_partial_the_disk_refused_a_write_of_is_neither_named_nor_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_w, store) = test_store(dir.path());
+        let good = [1u8; 8192];
+        let obj = ObjectRef::of(&good);
+        let partial = store.partial(&obj).unwrap();
+        let (mut told, mut other) = (partial.writer(), partial.writer());
+        told.write_at(0, &good[..4096]).unwrap();
+        told.flush().unwrap();
+        other.write_at(4096, &good[4096..]).unwrap();
+
+        let refusal = told.refuse(io::Error::from_raw_os_error(5));
+        assert_eq!(refusal.code, Code::IO_FAILED);
+        assert_eq!(other.write_at(0, &good).unwrap_err().detail, refusal.detail);
+        drop((told, other));
+        assert_eq!(partial.commit().unwrap_err().detail, refusal.detail);
+        assert!(!store.holds(&obj));
+
+        let again = store.partial(&obj).unwrap();
+        assert!(again.held().is_empty());
+        again.writer().write_at(0, &good).unwrap();
+        again.commit().unwrap();
+        assert_eq!(store.read(&obj).unwrap(), good);
     }
 
     #[test]

@@ -102,6 +102,8 @@ enum Failure {
     Lost { code: &'static str, why: String },
     /// Tried again after a pause, or once the machine changes.
     Again(String),
+    /// This computer's disk refused what was written: tried again from the first byte, and the person is told.
+    Unstored(String),
     /// Read whole, and its bytes are not this revision's. Tried again [`WRONG_READS`] times in all:
     /// a link can spoil one read, not every one.
     Wrong(String),
@@ -309,7 +311,7 @@ impl Calcifer {
                 Ok(()) => return Ok(()),
                 Err(Failure::Superseded) => return Err("a newer version of it was saved".into()),
                 Err(Failure::Lost { why: message, .. } | Failure::Refused(message)) => return Err(message),
-                Err(Failure::Again(message) | Failure::Wrong(message)) => message,
+                Err(Failure::Again(message) | Failure::Unstored(message) | Failure::Wrong(message)) => message,
             };
             let Some((wait, said)) = backoff.again(&why, false, None) else { return Err(why) };
             if !private_run(&run) { info!(run = %run.id, output = %item.name, "bringing it here: {said}"); }
@@ -407,6 +409,15 @@ impl Calcifer {
                         // Its run never reads completed with an output that isn't saved (cl-1060), typed by why.
                         let lost = ::api::calcifer::Reason { code: code.into(), message: format!("output {name} wasn't saved: {reason}"), ..Default::default() };
                         if let Ok(events) = self.with_run_store(id.as_str(), |store| store.outputs_not_saved(id.as_str(), &lost)) { self.publish(id, events); }
+                    }
+                    Err(Failure::Unstored(why)) => {
+                        let message = format!("This computer's disk refused output {name}: {why}. Cozy fetches it again until it's saved.");
+                        export_warning(&run, &message);
+                        if !run.warnings.iter().any(|said| said.message == message) {
+                            let said = ::api::calcifer::Warning { code: crate::slow::UNSTORED.into(), message };
+                            if let Ok(events) = self.with_run_store(id.as_str(), |store| store.warned(id.as_str(), &said)) { self.publish(id, events); }
+                        }
+                        again = true;
                     }
                     Err(Failure::Again(message) | Failure::Refused(message) | Failure::Wrong(message)) => {
                         export_warning(&run, format_args!("output {name} revision {rev} waits: {message}"));
@@ -1632,14 +1643,17 @@ async fn fetch_file_single_shot(
     let sync_began = Instant::now();
     let std_file = file.into_std().await;
     let sync_batch = batch(gate).await.map_err(Failure::Again)?;
-    blocking(move || {
-        // Keep the vault read lease alive for the full duration of the blocking sync even if
-        // the caller cancels the outer future mid-sync.
-        let _sync_batch = sync_batch;
-        platform::durable::ordered(&std_file)
+    blocking({
+        let part = part.to_owned();
+        move || {
+            // Keep the vault read lease alive for the full duration of the blocking sync even if
+            // the caller cancels the outer future mid-sync.
+            let _sync_batch = sync_batch;
+            Ok(stored(&std_file, &part))
+        }
     })
     .await
-    .map_err(unwritable)?;
+    .map_err(unwritable)??;
     if !private {
         info!(
             run = %target.run,
@@ -1794,6 +1808,15 @@ fn merged(mut stretches: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     merged
 }
 
+/// Puts the bytes of `file`, at `path`, on the disk. One that the disk refused reads whole until it leaves memory, so nothing of
+/// it stays to be resumed.
+fn stored(file: &std::fs::File, path: &Path) -> Result<(), Failure> {
+    platform::durable::ordered(file).map_err(|e| {
+        remove(path);
+        Failure::Unstored(e.to_string())
+    })
+}
+
 /// Whether `path` holds exactly `length` bytes with `digest`; they are on the disk if so, before any name is.
 async fn check(path: &Path, length: u64, digest: &str) -> Result<(), Failure> {
     let private = private_path(path);
@@ -1824,7 +1847,9 @@ async fn check(path: &Path, length: u64, digest: &str) -> Result<(), Failure> {
             ))));
         }
         let sync_began = Instant::now();
-        platform::durable::ordered(&file)?;
+        if let Err(refused) = stored(&file, &path) {
+            return Ok(Err(refused));
+        }
         if !private { info!(path = %path.display(), phase = "output_check", bytes = held,
             blocking_queue_ms, hash_ms, sync_ms = sync_began.elapsed().as_secs_f64() * 1000.0); }
         Ok(Ok(()))

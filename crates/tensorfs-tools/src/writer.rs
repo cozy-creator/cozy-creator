@@ -1069,7 +1069,7 @@ impl Writer {
 
     fn live(&mut self) -> Result<()> {
         if self.fence.is_none() {
-            return Err(bad("the writer has committed"));
+            return Err(bad("the writer has ended"));
         }
         if self.spool_reclaimed {
             return Err(bad(
@@ -1286,9 +1286,11 @@ impl Writer {
         }
         let durable = self.dest.flushes();
         if durable {
-            self.spool
-                .sync_data()
-                .map_err(fail("sync", self.dir.join(SPOOL)))?;
+            if let Err(error) = self.spool.sync_data() {
+                // The next flush would succeed and vouch for these bytes too: nothing of the spool is used or resumed.
+                self.close();
+                return Err(fail("sync", self.dir.join(SPOOL))(error));
+            }
         }
         let path = self.dir.join(JOURNAL);
         journal
