@@ -28,7 +28,7 @@ def places(f, begin, end):
     return found
 def drop(): subprocess.run(["sync"]); must(sudo("sh", "-c", "echo 3 > /proc/sys/vm/drop_caches"))
 def lost(): # and which files they were of
-    return [l for l in must(sudo("dmesg")).splitlines() if re.search(r"I/O error|lost async|lost page", l)]
+    return [l for l in must(sudo("dmesg")).splitlines() if re.search(r"writing to inode|lost async page write|lost sync page write", l)]
 def sha(f):
     h = hashlib.sha256()
     with open(f, "rb") as r:
@@ -92,7 +92,9 @@ def refuse(disk, q, root, least, late=60, known=(), hold=None):
         if not on and (new := [f for f in walk(root, lambda f: str(f) not in known and f.stat().st_size >= least)]):
             if hold: os.kill(hold, signal.SIGSTOP); time.sleep(8); subprocess.run(["sync"])
             if hold: new = list(walk(root, lambda f: str(f) not in known and f.name.endswith(".part")))
-            disk.set(joined(disk.free() + [r for f in (new if "view" not in f_parts(root) else backing(disk)) for r in places(f, 0, 1 << 40)])); hold and os.kill(hold, signal.SIGCONT); on = time.time() - t
+            aim = [] if hold or "view" in f_parts(root) else [r for f in new for r in places(f, f.stat().st_size * 3 // 8 >> 16 << 16, (f.stat().st_size * 3 // 8 >> 16 << 16) + (64 << 10))]
+            if aim: say("  64 KB in the middle of", [str(f)[-60:] for f in new], aim)
+            disk.set(aim or joined(disk.free() + [r for f in (new if "view" not in f_parts(root) else backing(disk)) for r in places(f, 0, 1 << 40)])); hold and os.kill(hold, signal.SIGCONT); on = time.time() - t
         if on and not off and len(lost()) > seen: time.sleep(0.2); disk.set([]); off = time.time() - t
         time.sleep(0.004 if not on else 0.05)
     disk.set([]); told = lost()[seen:]; say("  the kernel:", told[:3], {i: must(sudo("find", disk.at, "-xdev", "-inum", i))[-90:] for i in set(re.findall(r"inode (\d+)", " ".join(told)))}); return len(told), on, off
