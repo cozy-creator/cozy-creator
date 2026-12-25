@@ -1448,7 +1448,8 @@ fn chats_that_take_turns_share_a_graph() {
         for (draft, tokens) in [(DraftPolicy::Off, 1), (DraftPolicy::Auto, 4)] {
             let (in_turns, captured, followed) = answer(host, draft, tokens);
             assert_eq!(in_turns, alone);
-            if host.is_cuda_host() {
+            // Steps that read rows of their own aren't captured.
+            if host.is_cuda_host() && std::ptr::eq(model, &NO_ROWS) {
                 assert!(followed > captured, "{captured} captures, {followed} changes");
             }
         }
