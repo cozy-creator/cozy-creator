@@ -1786,7 +1786,7 @@ impl Publisher {
                 crate::reclaim::size(bytes)
             ),
             Ok(_) => {}
-            Err(error) => tracing::warn!("a package's earlier installations stay: {error}"),
+            Err(error) => tracing::warn!("a package's earlier installations stay: {}", crate::private_io::kind(&error)),
         }
         Ok(installed)
     }
@@ -2512,7 +2512,9 @@ fn make_source(
     };
     let started = Instant::now();
     let (header, files) = tensorfs_tools::import::into_store(store, &request, Some(&name)).map_err(|e| {
-        crate::storage::transport(store, "import-failed", named, &e.to_string().replace(source, named));
+        // Of a written file only the code: the error's text calls it by its name.
+        let why = if named == source { e.to_string() } else { e.code.as_str().to_owned() };
+        crate::storage::transport(store, "import-failed", named, &why);
         match e.code {
             tensorfs::err::Code::ENCODING_CANT_RUN => cant_run(tensorfs::fetch::shown(source), &e.detail, &instead(None, "")),
             _ => failed(e),

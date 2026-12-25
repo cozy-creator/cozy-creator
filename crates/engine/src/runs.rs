@@ -208,7 +208,11 @@ impl Runs {
         let (unused, mut waits) = vault.unused_scopes();
         for scope in unused {
             waits |= !self.lock_if_unused(&scope, lifecycle).unwrap_or_else(|error| {
-                tracing::warn!("a project nobody uses here any more couldn't be locked, and is tried again: {error:?}");
+                let why = match &error {
+                    crate::sealed_vault::LockError::Io(error) => crate::private_io::kind(error),
+                    other => format!("{other:?}"),
+                };
+                tracing::warn!("a project nobody uses here any more couldn't be locked, and is tried again: {why}");
                 false
             });
         }
