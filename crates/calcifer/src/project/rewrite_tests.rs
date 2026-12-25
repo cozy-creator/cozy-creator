@@ -624,7 +624,9 @@ fn a_box_renders_with_its_own_seed_after_another() {
                     assert!(decided(&project, &take).await.is_none(), "{made}");
                 }
             }
-            assert_eq!(project.folder.lock().unwrap().asset("shot").unwrap().versions.len(), 2);
+            let lock = project.folder.lock().unwrap();
+            let shot = lock.asset("shot").unwrap();
+            assert_eq!((shot.versions.len(), shot.last_number()), (2, 2), "what isn't needed takes no number");
             api.down().await.unwrap();
         }
     });

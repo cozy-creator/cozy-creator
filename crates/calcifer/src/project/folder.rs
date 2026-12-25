@@ -857,6 +857,14 @@ impl Owed {
     pub(crate) fn is_empty(&self) -> bool {
         self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty()
     }
+
+    /// `asset` was tried by render `ask`, whichever way it went: it isn't owed again, a restart too.
+    pub(crate) fn settled(&mut self, ask: &str, asset: &str, key: &str) {
+        for mine in self.asks.iter_mut().filter(|mine| mine.id == ask) {
+            mine.sent.insert(name_key(asset));
+            mine.takes.retain(|take| take.key != key);
+        }
+    }
 }
 
 /// A version listed before its files have landed.
@@ -940,6 +948,14 @@ impl Lock {
     pub(crate) fn number_for(&mut self, name: &str, kind: &str, version: &Version) -> u32 {
         let taken = self.asset(name).is_some_and(|held| held.on_record().any(|other| other.number == version.number && other.id != version.id));
         if version.number == 0 || taken && !version.id.is_empty() { self.number(name, kind) } else { version.number }
+    }
+
+    /// Take `key` isn't needed, as its box has what it would make: the next one asked gets its number, unless one was asked since.
+    pub(crate) fn unneeded(&mut self, key: &str) {
+        let Some(take) = self.walk.asks.iter().flat_map(|ask| &ask.takes).find(|take| take.key == key) else { return };
+        if let Some(held) = self.assets.get_mut(&name_key(&take.asset)).filter(|held| take.number > 0 && held.numbered == take.number) {
+            held.numbered -= 1;
+        }
     }
 
     pub(crate) fn asset(&self, name: &str) -> Option<&Asset> {

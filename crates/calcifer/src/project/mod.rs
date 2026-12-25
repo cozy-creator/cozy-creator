@@ -3727,7 +3727,7 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
                     held.failed = None;
                 }
                 // In the order asked, whichever is sent or lands first: `--seed 101,102` makes 101 the first of the two (cl-1573).
-                if let Some(i) = doc.find(&take.asset).filter(|&i| doc.tool(i).is_none()) {
+                if let Some(i) = doc.find(&take.asset).filter(|&i| begun.is_some() && doc.tool(i).is_none()) {
                     take.number = lock.number(&take.asset, &doc.assets[i].kind);
                 }
             }
@@ -6195,22 +6195,18 @@ impl Walk {
         Ok(moved)
     }
 
-    /// `asset` was tried by render `ask`, whichever way it went: it isn't owed again, a restart too.
     fn settled(&self, ask: &str, asset: &str, key: &str) -> Result<(), Error> {
-        let name = name_key(asset);
-        self.folder().update_walk(|walk| {
-            for mine in walk.walk.asks.iter_mut().filter(|mine| mine.id == ask) {
-                mine.sent.insert(name.clone());
-                mine.takes.retain(|take| take.key != key);
-            }
-        })
+        self.folder().update_walk(|walk| walk.walk.settled(ask, asset, key))
     }
 
     fn act<'a>(&'a self, act: Act, together: &mut HashMap<String, Arc<host::Together>>, work: &mut FuturesUnordered<BoxFuture<'a, Done>>, first: &mut Option<Error>) -> Result<(), Error> {
         let end = |id: usize, how: End| self.project.walker.lock().expect("walker lock").graph.end(id, how);
         match act {
             Act::Stands { id, ask, key, asset, noun, number } => {
-                self.settled(&ask, &asset, &key)?;
+                self.folder().update_lock(|lock| {
+                    lock.unneeded(&key);
+                    lock.walk.settled(&ask, &asset, &key);
+                })?;
                 match number {
                     Some(number) => self.stands(&key, &asset, noun, number, jobs::STANDS.into()),
                     None => keep_job(
@@ -6980,7 +6976,10 @@ impl Walk {
                         );
                     }
                 }
-                return self.folder().update_walk(|walk| settle(&mut walk.walk));
+                return self.folder().update_lock(|lock| {
+                    lock.unneeded(&key);
+                    settle(&mut lock.walk);
+                });
             }
             // Canceled meanwhile: not sent. `submit` asks again as it records its run on its way, in the same write a cancel makes.
             let stands = |owed: &folder::Owed| owed.asks.iter().find(|mine| mine.id == ask.id).is_some_and(|mine| match &next.take {
