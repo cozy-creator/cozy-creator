@@ -344,13 +344,16 @@ impl LiveExecBackend {
     }
 
     /// Takes experts off the card where `layers` keeps them in another way: in that many slots, or all on the card. What
-    /// new slots need is kept in RAM, copied from the card if it isn't there yet. Nothing had to leave for want of memory,
-    /// so it isn't counted as evicted.
+    /// new slots need is kept in RAM, copied from the card if it isn't there yet. While layers are streamed instead, those
+    /// in RAM stay there for when they come back, but only if as much again is free: streaming wants the files in RAM.
+    /// Nothing had to leave for want of memory, so it isn't counted as evicted.
     pub(crate) fn keep_experts<'a>(
         &mut self,
         layers: impl Iterator<Item = (&'a MoeExpertWeights, usize, Option<&'a ExpertSlots>)>,
     ) {
+        let ram = if self.experts_streamed { self.ram_for_experts() } else { 0 };
         let Some(state) = self.cuda_state.as_mut() else { return };
+        let stay = ram / 2 > in_ram(state).map(|(_, all)| all.bytes()).sum::<u64>();
         let mut leave = BTreeSet::new();
         let rooms = state.pinned.iter().filter_map(|(room, held)| Some((room, held.experts.as_ref()?)));
         let rooms: Vec<_> = rooms.collect();
@@ -362,13 +365,15 @@ impl LiveExecBackend {
             let of_layer = |room: &WeightKey| room.0 == key.0 && room.1.split_once(ROOM).is_some_and(|(of, _)| of == key.1);
             let other = rooms.iter().find(|(room, _)| of_layer(room));
             leave.extend(other.map(|&(room, _)| room.clone()));
-            let Some(slots) = slots else {
-                state.experts_in_ram.remove(&key);
-                continue;
-            };
             if let Some((_, held)) = other {
                 state.experts_in_ram.insert(key.clone(), Arc::clone(&held.all));
             }
+            let Some(slots) = slots else {
+                if !stay {
+                    state.experts_in_ram.remove(&key);
+                }
+                continue;
+            };
             let on_card: Vec<_> = weights.parts().map(WeightRef::scoped_cache_key).collect();
             let held: Option<Vec<_>> = on_card.iter().map(|part| state.pinned.get(part).map(|held| held.ptr())).collect();
             if let Some(held) = held.filter(|_| !state.experts_in_ram.contains_key(&key)) {
