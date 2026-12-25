@@ -3373,6 +3373,11 @@ mod tests {
         assert_eq!(bound.payload["prompt"]["text"], json!("The camera glides smoothly forward."));
         assert_eq!(bound.payload["prompt"]["references"], json!([]));
         assert!(unused(&h3_call!(&fields_fl2va)).is_empty());
+        for (first, last) in [("FirstFrame", "LastFrame"), ("first_frame", "LAST_FRAME")] {
+            let mut aliases = fields_fl2va.clone();
+            aliases.insert("prompt".into(), json!(format!("<{first}:opening> <{last}:ending> The camera glides smoothly forward.")));
+            assert_eq!(bind(&h3_call!(&aliases)).unwrap().payload, bound.payload);
+        }
 
         // 2. Mixed `<first-frame:opening>` + plain `<hero>` + `<last-frame:ending>`:
         //    keyframes and plain `<hero>` keep their original files.
