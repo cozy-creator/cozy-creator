@@ -513,16 +513,15 @@ impl Meta {
         let text = |key: &str| self.kv.iter().find(|(name, ..)| name == key).and_then(|(.., value)| value.as_str());
         text("tokenizer.ggml.model").filter(|model| *model == "gpt2")?;
         let kind = text("tokenizer.ggml.pre").unwrap_or_default();
-        let source = "take the model from the repository the file was made from, which has its tokenizer.json";
         match GgufWords::named(kind) {
             None => Some(format!(
-                "this version of Cozy doesn't know its kind of tokenizer ({kind:?}), so it can't run it as a language model. \
-                 To run it as one, {source}"
+                "this version of Cozy doesn't know its kind of tokenizer ({kind:?}), so it can't run it as a language model"
             )),
-            Some(_) if matches!(kind, "" | "default") => Some(format!(
+            Some(_) if matches!(kind, "" | "default") => Some(
                 "the file doesn't say how its tokenizer cuts a text into words. As a language model it may answer worse than it \
-                 should. If it does, {source}"
-            )),
+                 should. If it does, take the model from the repository the file was made from, which has its tokenizer.json"
+                    .to_owned(),
+            ),
             Some(_) => None,
         }
     }

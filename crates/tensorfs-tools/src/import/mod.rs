@@ -1044,10 +1044,6 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
             let (pin, added) = gguf_documents(reference, into, req, &area, &mut files, &mut versions)?;
             filled.extend((!added.is_empty()).then_some((pin, added)));
         }
-        let another = files.keys().any(|path| matches!(name(path), "tokenizer.json" | "merges.txt"));
-        if let Some(doubt) = plan.meta.tokenizer_doubt().filter(|_| !another) {
-            progress(&format!("warning: {file}: {doubt}"), 0, 0);
-        }
         records.push((component.clone(), record, plan.meta));
         ggufs_planned.push((p.file, component, plan.tensors));
     }
@@ -1129,7 +1125,15 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
         inputs.entry(component).or_default().extend(tensors.iter().map(|t| held::Input::Gguf(*file, t)));
     }
     let held = held::hold(&mut layout.components, inputs, req.archs, &imported.metadata()).map_err(Error::refusal)?;
+    // Where a run looks for a tokenizer before it takes a GGUF's own (strassen-model's `native_llm`).
+    let another = layout.components.iter().any(|folder| {
+        let has = |file: &str| ["", "processor/"].iter().any(|at| folder.assets.contains_key(&format!("{at}{file}")));
+        has("tokenizer.json") || (has("vocab.json") && has("merges.txt"))
+    });
     for (component, record, meta) in records {
+        if let Some(doubt) = meta.tokenizer_doubt().filter(|_| !another) {
+            progress(&format!("warning: {}: {doubt}", record.trim_end_matches(".json")), 0, 0);
+        }
         let kept = held.iter().find(|h| h.comp.name == component).map(held::Held::kept).unwrap_or_default();
         let folder = layout.components.iter_mut().find(|f| f.name == component);
         folder.expect("a GGUF's component").assets.insert(record, meta.stored(&kept).to_bytes());
@@ -1632,6 +1636,7 @@ mod tests {
             std::fs::create_dir_all(&source).unwrap();
             std::fs::write(source.join("model.gguf"), file).unwrap();
             for document in documents {
+                std::fs::create_dir_all(source.join(document).parent().unwrap()).unwrap();
                 std::fs::write(source.join(document), "{}").unwrap();
             }
             let said = std::sync::Mutex::new(Vec::new());
@@ -1648,6 +1653,8 @@ mod tests {
         assert!(unknown.is_some() && unknown < converting && unsaid.is_none(), "{unknown:?} {converting:?}");
         assert!(matches!(said("unsaid", "default", &[]), [None, Some(_), _]));
         assert!(matches!(said("its-own", "glm4", &["tokenizer.json"]), [None, None, _]));
+        assert!(matches!(said("in-two", "glm4", &["vocab.json", "merges.txt"]), [None, None, _]));
+        assert!(matches!(said("where-no-run-looks", "glm4", &["original/tokenizer.json"]), [Some(_), None, _]));
         assert!(matches!(said("known", "qwen2", &[]), [None, None, _]));
     }
 

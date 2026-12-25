@@ -916,7 +916,6 @@ impl Tokenizer {
         let unk = resolve_id_pair(meta.unk_token_id, &["<unk>", "[UNK]"]);
         let add_bos_default = meta.add_bos_token.unwrap_or_else(|| {
             model_lc == "llama"
-                || pre_lc.starts_with("mistral")
                 || pre_lc.starts_with("gemma")
         });
         let add_eos_default = meta.add_eos_token.unwrap_or(false);
@@ -4371,6 +4370,8 @@ mod tests {
         for merged in [Some("qwen2"), Some("qwen35"), Some("gpt-2"), Some("default"), None] {
             assert_eq!(gguf(merged).unwrap().encode("加拿大").len(), 9, "{merged:?}");
         }
+        // An accent that stands apart: Qwen4's tokenizer leaves it there, Qwen2's composes it.
+        assert_eq!(["qwen4", "qwen2"].map(|kind| gguf(Some(kind)).unwrap().encode("e\u{301}").len()), [3, 2]);
         let refused = gguf(Some("glm4")).unwrap_err().to_string();
         assert!(refused.contains("doesn't know (\"glm4\")"), "{refused}");
 

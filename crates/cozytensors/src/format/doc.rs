@@ -319,8 +319,8 @@ pub enum GgufWords {
 
 impl GgufWords {
     /// The rule llama.cpp takes for `name` (b13710, `src/llama-vocab.cpp`). None: one this version doesn't know, as llama.cpp
-    /// refuses one that it doesn't. Only for a file that names none, or `default`, it's another than llama.cpp's: GPT-2's is
-    /// nearer to what such a model was trained with (cr-593).
+    /// refuses one that it doesn't. Two are ours: `gpt2`, as some files spell `gpt-2`, and GPT-2's rule for a file that names
+    /// none or `default`, which is nearer than llama.cpp's to what such a model was trained with (cr-593).
     pub fn named(name: &str) -> Option<Self> {
         Some(match name {
             "" | "default" | "gpt-2" | "gpt2" => Self::Gpt2,
