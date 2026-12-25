@@ -774,10 +774,15 @@ fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
 /// one's: the row stays as it is, and opening the project says why, or gives it an id.
 pub(crate) fn plain_again(store: &crate::store::Store, entry: &crate::state::KnownProject) -> Option<crate::state::KnownProject> {
     if !entry.id.starts_with(LOCKED) || vault::encrypted(&entry.path) || vault::changing(&entry.path) { return None; }
-    let id = vault::plain_project_id(&entry.path)?;
+    let (id, kept) = vault::plain_address(&entry.path)?;
     if original(store, &id, &entry.path).is_some() { return None; }
     let plain = crate::state::KnownProject { id, ..entry.clone() };
-    match backfill_code(store, &plain) {
+    let code = match kept.map(|code| reserve_code(store, &plain.id, &plain.name, &plain.path, Some(&code))) {
+        Some(reserved) if !reserved.as_ref().is_err_and(|error| error.code == "project_code_conflict") => reserved,
+        // It holds none, or another project's.
+        _ => backfill_code(store, &plain),
+    };
+    match code {
         Ok(code) => Some(crate::state::KnownProject { code, ..plain }),
         Err(error) => { warn!("{}: the index couldn't keep its id: {}", entry.path.display(), error.message); None }
     }
