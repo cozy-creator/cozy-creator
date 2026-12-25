@@ -1667,6 +1667,17 @@ impl Pool {
         store: Arc<Store>,
         spawner_override: Option<Arc<dyn WorkerSpawner>>,
     ) -> io::Result<Arc<Self>> {
+        Self::with_ram(root, config, store, spawner_override, crate::scheduler::HostRamBudget::default_node_host_budget_bytes())
+    }
+
+    /// `ram`: the bytes of the computer's RAM its workers and the files kept there share.
+    fn with_ram(
+        root: &Path,
+        config: GpuConfig,
+        store: Arc<Store>,
+        spawner_override: Option<Arc<dyn WorkerSpawner>>,
+        ram: u64,
+    ) -> io::Result<Arc<Self>> {
         fs::create_dir_all(root)?;
         let notes = MemoryLog::at(store.root().join("logs"));
         platform::process::raise_fd_limit();
@@ -1751,9 +1762,7 @@ impl Pool {
             platform::gpu::InterconnectClass::PcieFast => api::machine::InterconnectClass::PcieFast,
             platform::gpu::InterconnectClass::PcieSlow => api::machine::InterconnectClass::PcieSlow,
         };
-        let host_budget = Arc::new(crate::scheduler::HostRamBudget::new(
-            crate::scheduler::HostRamBudget::default_node_host_budget_bytes(),
-        ));
+        let host_budget = Arc::new(crate::scheduler::HostRamBudget::new(ram));
         let mut gpu_ids = Vec::with_capacity(devices.len());
         let mut gpu_infos = Vec::with_capacity(devices.len());
         let mut device_entries = Vec::with_capacity(devices.len());
@@ -10488,10 +10497,12 @@ mod option_b_pool_tests {
     #[cfg(unix)]
     impl OneGpu {
         const GENERATION: &str = "44444444444444444444444444444444";
+        /// Its RAM budget, whatever the computer has that the tests run on.
+        const RAM: u64 = 24 << 30;
         fn new() -> Self { Self::with(std::process::Command::new("sleep").arg("600")) }
         /// `worker` stands in for the worker's process, which takes no part in what it answers.
         fn with(worker: &mut std::process::Command) -> Self { Self::open(worker, None) }
-        /// A rental with an encrypted project open, and functions whose files take a share of the computer's RAM budget (percent).
+        /// A rental with an encrypted project open, and functions whose files take a share of its RAM budget (percent).
         /// A run of one without a GPU starts until it's stopped.
         #[cfg(target_os = "linux")]
         fn rental(takes: &[(&str, u64)]) -> Self {
@@ -10513,7 +10524,7 @@ mod option_b_pool_tests {
             (machine, calls)
         }
         #[cfg(target_os = "linux")]
-        fn ram(percent: u64) -> u64 { crate::scheduler::HostRamBudget::default_node_host_budget_bytes() / 100 * percent }
+        fn ram(percent: u64) -> u64 { Self::RAM / 100 * percent }
         const PROJECT: &str = "project:alpha";
         #[cfg(target_os = "linux")]
         fn in_project<R>(&self, f: impl FnOnce() -> R) -> R { crate::sealed_vault::within_scope(Self::PROJECT.into(), f) }
@@ -10553,7 +10564,7 @@ mod option_b_pool_tests {
             } else {
                 service.engine.with_journal(|j| j.give_up_after(std::time::Duration::from_millis(20))).unwrap();
             }
-            let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store, Some(spawner as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).unwrap();
+            let pool = Pool::with_ram(&dir.path().join("pool"), cfg, store, Some(spawner as Arc<dyn crate::scheduler::shell::WorkerSpawner>), Self::RAM).unwrap();
             // Its worker's start wakes nobody who waits for something else.
             let until = Instant::now() + std::time::Duration::from_secs(10);
             while pool.scheduler().gpu_occupancy().first().is_none_or(|on| on.out_of_service || on.worker_pid.is_none()) {
@@ -10716,7 +10727,7 @@ mod option_b_pool_tests {
     #[test]
     fn an_idle_workers_loaded_models_make_room_for_a_runs_files() {
         let machine = OneGpu::rental(&[("none", 0), ("most", 60)]);
-        *machine.cached.lock().unwrap() = crate::scheduler::HostRamBudget::default_node_host_budget_bytes() / 10 * 7;
+        *machine.cached.lock().unwrap() = OneGpu::ram(70);
         machine.in_project(|| {
             let first = machine.takes("first", "none", 1, None);
             machine.comes_to(&first, State::Completed);

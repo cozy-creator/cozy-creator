@@ -1552,9 +1552,10 @@ async fn a_field_two_computers_set_is_there_once() {
         f.replicas().await;
         let c = f.home.path().join("C");
         f.clone_to(&c).await;
-        for (dir, own) in [(&f.a, "x/a"), (&c, "x/c")] {
+        // The third has a newer build, whose stamp is another: nobody can set that, so no note tells of it.
+        for (dir, own, stamp) in [(&f.a, "x/a", 2), (&c, "x/c", 3)] {
             edit(dir, |_, written| {
-                written.stamp_vocab();
+                written.head.push(("request_vocab".into(), json!(stamp)));
                 written.boxes[0].set("seed", json!(3));
                 written.boxes[0].set("lora", json!([own]));
                 written.boxes[0].set("enhanced", json!({"qwen-image-2/image": {"prompt": own}}));
@@ -1623,6 +1624,152 @@ async fn a_field_two_computers_set_is_there_once() {
         }
         names::settled(&f, &[&a.1, &b.1, &c]).await;
         assert_eq!(alike(&[&a.1, &b.1, &c]).conflicts[..], [] as [String; 0]);
+    }
+}
+
+/// Two computers edit apart and sync: Undo takes back the entry it names on either of them, down to where they parted, and Redo brings
+/// it all back. An edit the sync didn't keep is passed over, and of a text the sync put together from both, each edit takes its own out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_after_a_sync_takes_back_what_it_names() {
+    use api::calcifer::project::{History, HistoryStep, HistoryStepped};
+    use serde_json::json;
+    let f = Fixture::new().await;
+    edit(&f.a, |_, written| {
+        written.stamp_vocab();
+        written.boxes[0].set("tool", json!("qwen-image-2/image"));
+        written.boxes[0].set("seed", json!(9));
+        written.boxes[0].set("description", json!("a red door"));
+    });
+    f.replicas().await;
+    let one = |dir: &FsPath| names::opened(dir).written.boxes[0].map();
+    let start = one(&f.a);
+    let (a, b) = (calcifer(&f, "calcifer-a", &f.a).await, calcifer(&f, "calcifer-b", &f.b).await);
+    let http = reqwest::Client::new();
+    // The numbers are the same on both.
+    for (at, edits) in [
+        (&a.2, [json!({"megapixels": 1}), json!({"seed": 1}), json!({"seed": 3, "description": "a red door over the sea"}), json!({"description": "a red door over the wide sea"})]),
+        (&b.2, [json!({"negative_prompt": "of B"}), json!({"seed": 2}), json!({"description": "one boat, a red door"}), json!({"turbo": true})]),
+    ] {
+        for fields in edits {
+            let said = http.patch(format!("{at}/assets/one")).json(&json!({"fields": fields})).send().await.unwrap();
+            assert!(said.status().is_success(), "{}", said.text().await.unwrap());
+        }
+    }
+    for (project, dir, _) in [&a, &b, &a] {
+        f.sync_open(dir, project).await.unwrap();
+    }
+    let merged = one(&a.1);
+    assert_eq!(one(&b.1), merged);
+
+    for (at, dir, other) in [(&a.2, &a.1, &b.1), (&b.2, &b.1, &a.1)] {
+        let history = async || http.get(format!("{at}/history")).send().await.unwrap().json::<History>().await.unwrap();
+        let step = async |way: &str, asked: &HistoryStep| {
+            let said = http.post(format!("{at}/history/{way}")).json(asked).send().await.unwrap();
+            assert!(said.status().is_success(), "{way} {asked:?}: {}", said.text().await.unwrap());
+            said.json::<HistoryStepped>().await.unwrap()
+        };
+        let listed = history().await;
+        assert_eq!(listed.entries.len(), 8, "{listed:?}");
+        // As the page does it: the entry the answer before named.
+        let (mut next, mut undone) = (listed.undo, vec![]);
+        while let Some(id) = next {
+            let was = one(dir);
+            let done = step("undo", &HistoryStep { entry: Some(id.clone()), ..Default::default() }).await;
+            let [entry] = &done.entries[..] else { panic!("{done:?}") };
+            assert_eq!(entry.id, id);
+            let is = one(dir);
+            let moved: Vec<&str> = ["megapixels", "seed", "description", "negative_prompt", "turbo"].into_iter().filter(|field| was.get(*field) != is.get(*field)).collect();
+            assert!(!moved.is_empty() && moved.iter().all(|field| entry.words.contains(field)), "{}: {moved:?}", entry.words);
+            undone.push(id);
+            next = done.undo;
+        }
+        assert_eq!((undone.len(), one(dir)), (7, start.clone()));
+        let left: Vec<_> = history().await.entries.into_iter().filter(|entry| entry.undone.is_none()).collect();
+        let [lost] = &left[..] else { panic!("{left:?}") };
+        assert_eq!(lost.words, "Set seed on one");
+        let named = http.post(format!("{at}/history/undo")).json(&json!({"entry": lost.id})).send().await.unwrap();
+        let (status, said) = (named.status(), named.text().await.unwrap());
+        assert!(status == 409 && said.contains("one's seed changed since"), "{status}: {said}");
+
+        let mut next = history().await.redo;
+        while let Some(id) = next {
+            assert_eq!(Some(&id), undone.pop().as_ref());
+            next = step("redo", &HistoryStep { entry: Some(id), ..Default::default() }).await.redo;
+        }
+        assert!(undone.is_empty(), "{undone:?}");
+        assert_eq!(one(dir), merged);
+        names::settled(&f, &[dir, other]).await;
+        assert_eq!(one(other), merged);
+    }
+}
+
+/// The other ways a merge keeps one of two edits. On either computer Undo gets past the one it didn't keep, to before the box they both
+/// set was added, and Redo back to what was merged. A box that comes back has what the other computer wrote in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_gets_past_what_a_sync_did_not_keep() {
+    use api::calcifer::project::HistoryStepped;
+    use serde_json::json;
+    let set = ("assets/one", Some(json!({"fields": {"description": "of A"}})));
+    let delete = ("assets/one", None);
+    let rename = |to: &str| ("rename", Some(json!({"from": "one", "to": to})));
+    for (what, of_a, of_b) in [
+        ("both delete it", &delete, &delete),
+        ("one edits it, then the other deletes it", &set, &delete),
+        ("one deletes it, then the other edits it", &delete, &set),
+        ("both rename it", &rename("uno"), &rename("eins")),
+        ("one renames it, then the other deletes it", &rename("uno"), &delete),
+        ("one deletes it, then the other renames it", &delete, &rename("eins")),
+    ] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| written.stamp_vocab());
+        let boxes = |dir: &FsPath| names::opened(dir).written.boxes.iter().map(|held| (held.name.clone(), held.map())).collect::<BTreeMap<_, _>>();
+        let start = boxes(&f.a);
+        let http = reqwest::Client::new();
+        let a = calcifer(&f, "calcifer-a", &f.a).await;
+        let made = http.post(format!("{}/assets", a.2)).json(&json!({"tool": "qwen-image-2/image", "name": "two"})).send().await.unwrap();
+        assert!(made.status().is_success(), "{}", made.text().await.unwrap());
+        f.sync_open(&a.1, &a.0).await.unwrap();
+        f.clone_to(&f.b).await;
+        let b = calcifer(&f, "calcifer-b", &f.b).await;
+        for (at, own, (route, body)) in [(&a.2, json!({"megapixels": 1}), of_a), (&b.2, json!({"megapixels": 4}), of_b)] {
+            let asked = [
+                http.patch(format!("{at}/assets/two")).json(&json!({"fields": own})),
+                match (*route, body) {
+                    ("rename", Some(body)) => http.post(format!("{at}/rename")).json(body),
+                    (route, Some(body)) => http.patch(format!("{at}/{route}")).json(body),
+                    (route, None) => http.delete(format!("{at}/{route}")),
+                },
+            ];
+            for ask in asked {
+                let said = ask.send().await.unwrap();
+                assert!(said.status().is_success(), "{what}: {}", said.text().await.unwrap());
+            }
+        }
+        for (project, dir, _) in [&a, &b, &a] {
+            f.sync_open(dir, project).await.unwrap();
+        }
+        let merged = boxes(&a.1);
+        assert_eq!(boxes(&b.1), merged, "{what}");
+        for (at, dir, other) in [(&a.2, &a.1, &b.1), (&b.2, &b.1, &a.1)] {
+            for (way, back) in [("undo", &start), ("redo", &merged)] {
+                loop {
+                    let said = http.post(format!("{at}/history/{way}")).json(&json!({})).send().await.unwrap();
+                    let (status, said) = (said.status(), said.text().await.unwrap());
+                    if status == 409 && said.contains("history_empty") {
+                        break;
+                    }
+                    assert!(status.is_success(), "{what}, {way}: {said}");
+                    let done: HistoryStepped = serde_json::from_str(&said).unwrap();
+                    assert_eq!(done.entries.len(), 1, "{what}, {way}: {done:?}");
+                    if what.contains("edits it") && way == "undo" && done.entries[0].words == "Deleted one" {
+                        assert_eq!(boxes(dir)["one"]["description"], "of A", "{what}");
+                    }
+                }
+                assert_eq!(&boxes(dir), back, "{what}, {way} on {}", dir.display());
+            }
+            names::settled(&f, &[dir, other]).await;
+            assert_eq!(boxes(other), merged, "{what}");
+        }
     }
 }
 
@@ -1905,3 +2052,6 @@ mod names;
 
 #[path = "vault_sync_values_tests.rs"]
 mod values;
+
+#[path = "vault_sync_undo_tests.rs"]
+mod undo;

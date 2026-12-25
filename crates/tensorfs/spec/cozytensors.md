@@ -747,7 +747,8 @@ immutable tree, header or chunk bytes or identities.
 **Resolution.** A consumer selects a model checkpoint by id, or a release (default: newest public)
 and one lane. The Hub selects a lane by actual stored kinds and byte sizes, hardware support and
 fit (distribution.md §2), following [`selection.json`](selection.json). Its `schemes` are the encodings the
-runtime computes with; a lane that holds another is not selected by itself. A static origin uses its
+runtime computes with; a lane that holds another is not selected by itself. Of lanes that rank alike, one that
+holds an encoding of `last` comes after the others, whatever its size, and by the last one it holds. A static origin uses its
 only offered lane or the caller's explicit lane.
 
 **Closure.** A header's closure is the header and every object it cites, its `chunks` and each component's assets. A
