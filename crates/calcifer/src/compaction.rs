@@ -18,7 +18,7 @@ pub(crate) const TOO_LONG: &str = "context_length_exceeded";
 /// No summary came.
 pub(crate) const FAILED: &str = "summary_failed";
 
-/// Shares of the longest conversation a model holds, `1/n` of it and no more than so many tokens: what the next question and its answer
+/// Shares of the longest that a conversation is to get, `1/n` of it and no more than so many tokens: what the next question and its answer
 /// need, what an answer alone does, the latest messages that stay as they are, a summary, the person's last message beside one, and how
 /// much longer a chat has to be before one that failed is tried again.
 const FREE: (u64, u64) = (3, 32_768);
@@ -73,12 +73,13 @@ const RETURNED: &str = " returned";
 const GOES_ON: &str = ", and it goes on";
 const MARKS: [&str; 8] = ["yourownsummary", "endofyoursummary", "endofpart", "filesoftheoldermessages", "theperson", "partofoldermessages", "youwrote", "youcalled"];
 
-/// How long a conversation is as the next question sends it again, its last answer too, and the longest its model can hold where it ran,
-/// both in tokens as that answer's run said (`context` in its result).
+/// How long a conversation is as the next question sends it again, its last answer too, the longest that can be read where it ran, and the
+/// longest it's best to let it get there, all in tokens as that answer's run said (`context` in its result).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Room {
     pub tokens: u64,
     pub limit: u64,
+    pub target: u64,
 }
 
 fn share(limit: u64, (part, most): (u64, u64)) -> u64 {
@@ -88,29 +89,30 @@ fn share(limit: u64, (part, most): (u64, u64)) -> u64 {
 impl Room {
     /// As the result of the run that answered last says.
     pub(crate) fn left(result: Option<&Value>) -> Option<Self> {
-        Self::deserialize(result?.get("context")?).ok().filter(|room| room.limit > 0)
+        Self::deserialize(result?.get("context")?).ok().filter(|room| room.target > 0)
     }
 
     /// As a refusal `code` says: "the conversation is 50000 tokens and this model reads at most 40960 on this GPU".
     pub(crate) fn refused(code: &str, message: &str) -> Option<Self> {
         let after = |said: &str| -> Option<u64> { message.split_once(said)?.1.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok() };
-        let room = Self { tokens: after("the conversation is ")?, limit: after("at most ")? };
+        let limit = after("at most ")?;
+        let room = Self { tokens: after("the conversation is ")?, limit, target: limit };
         (code == TOO_LONG && room.limit > 0).then_some(room)
     }
 
-    /// Whether the next question and its answer may not fit.
+    /// Whether the next question and its answer may take it past its target.
     pub(crate) fn tight(self) -> bool {
-        self.tokens + share(self.limit, FREE) > self.limit
+        self.tokens + share(self.target, FREE) > self.target
     }
 
-    /// Whether it can be read and answered, in at most `most` tokens if that's said.
+    /// Whether it's within its target once it's answered, in at most `most` tokens if that's said.
     pub(crate) fn answers(self, most: Option<u64>) -> bool {
-        self.tokens + share(self.limit, ANSWER).min(most.unwrap_or(u64::MAX)) <= self.limit
+        self.tokens + share(self.target, ANSWER).min(most.unwrap_or(u64::MAX)) <= self.target
     }
 
     /// Whether it's noticeably longer than when it was `tokens` long.
     pub(crate) fn grown(self, tokens: u64) -> bool {
-        self.tokens >= tokens + share(self.limit, GROWN)
+        self.tokens >= tokens + share(self.target, GROWN)
     }
 }
 
@@ -664,7 +666,7 @@ mod tests {
             let mut messages: Vec<Value> = vec![];
             for n in 0.. {
                 messages.extend(turn(n));
-                if (Room { tokens: all(&messages), limit }).tight() {
+                if (Room { tokens: all(&messages), limit, target: limit }).tight() {
                     break;
                 }
             }
@@ -674,7 +676,7 @@ mod tests {
             let Compacted { summary, from } = model.sums_up(&messages, json!("Question")).await;
 
             let kept: Vec<Value> = std::iter::once(summary.opening("")).chain(messages[from..].iter().cloned()).collect();
-            let now = Room { tokens: all(&kept), limit };
+            let now = Room { tokens: all(&kept), limit, target: limit };
             assert!(!now.tight() && now.answers(None), "{limit}: {now:?} of {}, from {from} of {}", all(&messages), messages.len());
             assert!(all(&messages[from..]) <= limit / 4 && all(&messages[from..]) <= KEPT.1 + size, "{limit}");
             assert!(begins(&messages[from]) && messages.last().unwrap()["role"] == "tool");

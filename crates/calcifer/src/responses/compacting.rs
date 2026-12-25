@@ -83,7 +83,7 @@ async fn summed<'a>(call: &'a Call, turns: &[Turn], room: Option<Room>, next: Op
         Some(room) => Scale::new(&call.input, messages.iter().chain(&next), room.tokens),
         None => Scale::guessed(&call.input, &messages),
     };
-    let limit = room.map_or(compaction::UNKNOWN, |room| room.limit);
+    let (limit, reads) = room.map_or((compaction::UNKNOWN, compaction::UNKNOWN), |room| (room.target, room.limit));
     let talk = Talk {
         input: &call.input,
         prompt: call.prompt.as_deref(),
@@ -94,7 +94,7 @@ async fn summed<'a>(call: &'a Call, turns: &[Turn], room: Option<Room>, next: Op
         scale,
         next: scale.part(&next),
         limit,
-        reads: limit,
+        reads,
     };
     let Some(Compacted { summary, from }) = compaction::compact(talk, run).await? else { return Ok(None) };
     Ok(Some(std::iter::once(opening(&summary)).chain(turns.iter().skip(from).cloned()).collect()))
