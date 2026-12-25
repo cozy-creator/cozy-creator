@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Pack the pinned CUDA runtime, cuBLAS, NVRTC and cuDNN 9 libraries that kernel sidecars load at
 # run time (`[cuda_runtime.<platform>]` in TOOLCHAIN-PINS.toml) into one deterministic `.tar.gz`,
-# published as the platform's `cuda-runtime` KERNEL_PINS blob.
+# published as the platform's `cuda-runtime` KERNEL_PINS blob, each with the licence NVIDIA ships it under.
 #
 # Usage:
 #   crates/strassen-kernels/scripts/bundle_cuda_runtime.sh <linux-x86_64|linux-aarch64|windows-x86_64> <out.tar.gz>
@@ -70,11 +70,11 @@ fetch() {
     case "$pkg" in
         *.tar.xz)
             for lib in "$@"; do patterns+=("*/lib*/${lib}*"); done
-            tar -xJf "$pkg" -C "$dir" --wildcards "${patterns[@]}"
+            tar -xJf "$pkg" -C "$dir" --wildcards "${patterns[@]}" '*/LICENSE'
             ;;
         *.zip)
             for lib in "$@"; do patterns+=("*/bin/x64/${lib}"); done
-            unzip -q -o "$pkg" "${patterns[@]}" -d "$dir"
+            unzip -q -o "$pkg" "${patterns[@]}" '*/LICENSE' -d "$dir"
             ;;
         *) echo "error: unsupported archive $pkg" >&2; exit 1 ;;
     esac
@@ -84,6 +84,7 @@ fetch() {
         cp -L "$src" "$stage/$lib"
         chmod 0755 "$stage/$lib"
     done
+    install -m 0644 "$(find "$dir" -name LICENSE -print -quit)" "$stage/LICENSE-${component}.txt"
     rm -rf "$pkg" "$dir"
 }
 
@@ -95,10 +96,10 @@ fetch cudnn "${cudnn[@]}"
 if [[ "$platform" == linux-* ]]; then
     # The files stay as NVIDIA made them: its licence allows passing them on only unmodified, and patchelf 0.18 misaligned
     # two of them (cr-538).
-    "${crate_dir}/scripts/check_linux_floor.sh" "$stage"/*
+    "${crate_dir}/scripts/check_linux_floor.sh" "$stage"/*.so.*
 
     # Every bundled ELF resolves its CUDA siblings from the bundle and links nothing forbidden.
-    for f in "$stage"/*; do
+    for f in "$stage"/*.so.*; do
         dyn="$(readelf -d "$f")"
         while IFS= read -r needed; do
             case "$needed" in

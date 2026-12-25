@@ -39,7 +39,7 @@ used_by = [
 repo = "https://github.com/NVIDIA/cudnn-frontend"
 tag = "v1.35.1"
 commit = "9fcfa0e86cff618778fcfb9eb0e96b541dcf2cef"
-license = "MIT"
+license = "Apache-2.0 AND MIT"
 used_by = [
     "csrc/shims/cudnn_fe.cpp",
 ]
