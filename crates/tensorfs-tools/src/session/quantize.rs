@@ -1223,7 +1223,7 @@ impl<T: Read + Write + Seek> Stage for T {}
 impl Staged {
     fn io(&mut self) -> &mut dyn Stage {
         match self {
-            Staged::File(scratch) => scratch.file(),
+            Staged::File(scratch) => scratch,
             Staged::Memory(bytes) => bytes,
         }
     }

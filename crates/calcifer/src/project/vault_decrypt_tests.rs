@@ -34,6 +34,12 @@ fn vault_inventory_matches_copied_file_and_byte_totals() {
     assert_eq!(progress.counts(), (3, 3, 13, 13));
     assert!(!target.join("project.db-wal").exists());
     assert!(!target.join("project.db-shm").exists());
+    // What the copy must hold is what was read of the original, not what the disk made of it since.
+    save_snapshot(&target, &progress.read).unwrap();
+    assert!(snapshot_holds(&target, true).unwrap());
+    fs::write(target.join("files/first"), b"lost for").unwrap();
+    save_snapshot(&target, &progress.read).unwrap();
+    assert!(!snapshot_holds(&target, true).unwrap());
 }
 
 #[cfg(unix)]
@@ -85,6 +91,12 @@ fn decrypt_recovery_and_plain_retention() {
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "native decrypt fixture: {}", output.status);
     owned.close().expect("native decrypt fixture cleanup");
+}
+
+fn list_what_it_holds(copy: &FsPath) {
+    let mut files = vec![];
+    snapshot_files(copy, copy, &mut files).unwrap();
+    save_snapshot(copy, &files).unwrap();
 }
 
 fn native_project(path: &FsPath, id: &str) {
@@ -170,7 +182,7 @@ fn staged(root: &FsPath, name: &str, bag: &Keybag) -> Conversion {
     fs::create_dir(&saved).unwrap();
     native_project(&stage, &bag.info().project_id);
     fs::write(stage.join("retained.txt"), b"unchanged retained bytes").unwrap();
-    save_snapshot(&stage).unwrap();
+    list_what_it_holds(&stage);
     Conversion {
         root: directory.clone(),
         staged: stage.clone(),
@@ -257,7 +269,7 @@ async fn native_plain_recovery_fixture() {
     fs::write(ready.staged.join(".vault-machine/objects/source"), b"original immutable source").unwrap();
     fs::create_dir_all(ready.staged.join(".vault-machine/generations")).unwrap();
     fs::write(ready.staged.join(".vault-machine/generations/rebuildable"), b"old physical environment").unwrap();
-    save_snapshot(&ready.staged).unwrap();
+    list_what_it_holds(&ready.staged);
     sync_tree(&ready.staged).unwrap();
     ready.plain.as_mut().unwrap().ready = true;
     save_conversion(&ready).unwrap();
@@ -599,7 +611,7 @@ impl Replacing {
         }
         native_project(&view, &id);
         fs::write(view.join("clip.mp4"), CLIP).unwrap();
-        save_snapshot(&view).unwrap();
+        list_what_it_holds(&view);
         let source_files = if rekeyed { encrypted_files(&root).unwrap() } else { listing(&root) };
         let suffix = fresh();
         let (staged, saved) = (root.join(format!(".cozy-vault-stage-{suffix}")), root.join(format!(".cozy-project-source-{suffix}")));
@@ -803,7 +815,7 @@ async fn a_decryption_left_at_any_step_is_finished_and_its_project_taken_up_afte
         conn.execute("UPDATE meta SET value = ?1 WHERE key = 'code'", [&code]).unwrap();
         conn.execute("INSERT INTO walk (id, record) VALUES (1, '{}')", []).unwrap();
         drop(conn);
-        save_snapshot(&record.staged).unwrap();
+        list_what_it_holds(&record.staged);
         record.plain.as_mut().unwrap().ready = true;
         record.verified = true;
         save_conversion(&record).unwrap();
@@ -1112,7 +1124,7 @@ impl Changing {
             let view = platform::durable::canonical(home.path()).unwrap().join("view");
             copy_all(&project.view, &view, FsPath::new(""));
             fs::write(view.join("clip.mp4"), CLIP).unwrap();
-            save_snapshot(&view).unwrap();
+            list_what_it_holds(&view);
             missing = !replaced;
             if missing { fs::remove_file(view.join("clip.mp4")).unwrap(); }
             locking_tests::hold(root, &view, project.created.keybag.clone(), project.created.secret.duplicate());
