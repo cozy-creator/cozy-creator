@@ -269,6 +269,19 @@ fn experts_on_the_card_are_copied_when_they_get_slots() {
         assert_eq!(run(&mut all, &whole, &x).unwrap(), run(&mut some, &slots, &x).unwrap(), "step {step}");
     }
     assert!(some.keeps_experts_in_ram());
+    // They wait there while their layers are streamed, and need not once all are on the card.
+    for (streamed, left) in [(true, experts), (false, 0)] {
+        some.experts_streamed = streamed;
+        some.keep_experts(whole.expert_weights());
+        assert_eq!((counted(), some.expert_copies().unwrap().len()), (before + left, 0));
+    }
+    // Nor once the model is idle and another needs some of its room.
+    run(&mut some, &slots, &input(4, &mut seed)).unwrap();
+    some.experts_streamed = true;
+    run(&mut some, &whole, &input(4, &mut seed)).unwrap();
+    assert!(some.keeps_experts_in_ram());
+    some.reclaim_idle_storage(1);
+    assert!(!some.keeps_experts_in_ram());
 }
 
 /// Fails if the lack is only noticed when a step loads its weights as if it had what it asked for.
@@ -292,6 +305,18 @@ fn experts_that_ram_has_no_room_for_are_not_taken_off_the_card() {
     assert!(!found && !be.has_experts_in_ram(&whole.expert_layers()[0]));
     assert!(matches!(refused, Err(ExecError::OutOfPinnedRam { .. })), "{refused:?}");
     assert_eq!(again.unwrap(), want);
+}
+
+/// The machine's RAM and the run's limit can each refuse; the numbers are of the one that did.
+#[test]
+fn a_refusal_names_what_had_no_room() {
+    let budget = varena::PinnedHostBudget::with_limit(40);
+    let _held = budget.try_reserve(4).unwrap();
+    let said = |bytes, left| refused_by(bytes, left, &budget);
+    let of = |asked, free, limit| Shortage { asked: Some(asked), free: Some(free), reserved: Some(4), limit, ..Shortage::of(Memory::Ram, ShortAt::Experts) };
+    assert_eq!(said(20, 18), of(20, 18, None), "other programs hold the machine's RAM");
+    assert_eq!(said(20, -3), of(20, 0, None));
+    assert_eq!(said(50, 60), of(50, 36, Some(40)));
 }
 
 #[test]

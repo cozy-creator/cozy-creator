@@ -1007,7 +1007,7 @@ export interface Qwen3AskRequest {
   max_edge?: number | null;
   video_end?: number | null;
   schema?: Record<string, JsonValue> | null;
-  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
   tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
@@ -1052,7 +1052,7 @@ export interface Qwen3WriteRequest {
   presence_penalty?: number | null;
   seed?: number | null;
   schema?: Record<string, JsonValue> | null;
-  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
   tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
@@ -1082,7 +1082,7 @@ export interface Qwen35AskRequest {
   max_edge?: number | null;
   video_end?: number | null;
   schema?: Record<string, JsonValue> | null;
-  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
   tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
@@ -1134,7 +1134,7 @@ export interface Qwen35WriteRequest {
   presence_penalty?: number | null;
   seed?: number | null;
   schema?: Record<string, JsonValue> | null;
-  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
   tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
@@ -1164,7 +1164,7 @@ export interface Qwen4AskRequest {
   max_edge?: number | null;
   video_end?: number | null;
   schema?: Record<string, JsonValue> | null;
-  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
   tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
@@ -1216,7 +1216,7 @@ export interface Qwen4WriteRequest {
   presence_penalty?: number | null;
   seed?: number | null;
   schema?: Record<string, JsonValue> | null;
-  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
   tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }

@@ -45,6 +45,7 @@ aws-lc-rs.workspace = true
 cozy-inputs-derive.workspace = true
 cozy-plugin-spec.workspace = true
 cozytensors.workspace = true
+executor-api.workspace = true
 hashbrown.workspace = true
 platform = { workspace = true, features = ["seams-core"] }
 serde.workspace = true
@@ -62,7 +63,6 @@ libloading = { workspace = true, optional = true }
 libc.workspace = true
 
 [dev-dependencies]
-executor-api.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -11,7 +11,8 @@ use crate::cuda_ffi::{CuDevicePtr, DeviceBuf, LoraBakeDeltaArgs, StreamHandle};
 use crate::engine::CudaEngineInner;
 use crate::exec::adapter_cache::{WeightAdapters, fwht256_regular_in_place, reject_refit_dora};
 use crate::exec::dma_stage::{PinnedDmaRing, UploadSource};
-use crate::exec::executor::ExecError;
+use crate::ShortAt;
+use crate::exec::executor::{ExecError, map_strassen_err};
 use crate::exec::graph::WeightEncoding;
 
 const PART_ALIGN: usize = 256;
@@ -440,29 +441,11 @@ impl GpuMerge<'_> {
 
 fn map_merge_err(context: &str, requested: usize, err: crate::Error) -> ExecError {
     match err {
-        crate::Error::Cancelled => ExecError::Cancelled,
         crate::Error::Unsupported(msg) => ExecError::Unsupported {
             context: context.to_owned(),
             detail: msg,
         },
-        crate::Error::OutOfMemory(msg) => ExecError::OutOfMemory {
-            location: format!("{context}: {msg}"),
-            requested_bytes: requested as u64,
-            available_bytes: 0,
-        },
-        crate::Error::ForeignMemoryPressure {
-            requested_bytes,
-            available_driver_bytes,
-            ..
-        } => ExecError::OutOfMemory {
-            location: context.to_owned(),
-            requested_bytes: requested_bytes as u64,
-            available_bytes: available_driver_bytes as u64,
-        },
-        other => ExecError::Backend {
-            context: context.to_owned(),
-            detail: other.to_string(),
-        },
+        err => map_strassen_err(context, requested as u64, err).at(ShortAt::Lora),
     }
 }
 

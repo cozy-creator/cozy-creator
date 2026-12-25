@@ -1364,6 +1364,10 @@ pub trait RequestHost {
     fn is_handle_unaliased(&self, _handle_id: u64, _max_refs: usize) -> bool {
         false
     }
+    /// Whether no other handle has this one's tensor. A cache may still keep it, but can do without the card.
+    fn is_only_handle(&self, _handle_id: u64) -> bool {
+        false
+    }
     fn is_handle_cuda_resident(&self, _handle_id: u64) -> bool {
         false
     }
@@ -1376,6 +1380,22 @@ pub trait RequestHost {
     /// Whether the last step that [`Self::run_lm_graph`] refused for its weights' sake might fit by now.
     fn may_have_room_now(&self) -> bool {
         true
+    }
+    /// What one model and its conversation could have of the card at most, whatever holds it now.
+    /// `None`: this host has none.
+    fn model_ceiling_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there and
+    /// those of the model's draft `head`, but only the fewest experts, and with as few weights at a
+    /// time as it can run with.
+    fn step_bytes(&self, _graph: &OpGraph, _head: Option<&OpGraph>) -> AuthorResult<(u64, u64)> {
+        Ok((0, 0))
+    }
+    /// How many tokens a conversation can have here, by the model that reads it: worked out once.
+    #[allow(private_interfaces)]
+    fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, usize>> {
+        None
     }
     /// Returns `true` when `handle_id` has been spilled off-device to host RAM (on CUDA hosts,
     /// `!self.is_handle_cuda_resident(handle_id)`; on CPU hosts, `false` unless simulated).
@@ -3399,6 +3419,19 @@ impl<'r> Request<'r> {
             model,
             opts,
         )
+    }
+
+    /// How long the conversation in `s`, which `model` just answered, can get on this machine. Its
+    /// `limit` is what the model can read, or less where the card would run out first, which isn't
+    /// looked at before it's longer than 4,096 tokens. Counted is all the card could give it, since
+    /// what other models and conversations hold makes room. A longer one is refused
+    /// ([`AuthorError::ContextLengthExceeded`]), unless its newest messages alone take most of that.
+    /// Its `target` is the limit, and 131,072 at most, as a longer one takes too long to read again.
+    pub fn room(&mut self, s: &mut Session<'r>, model: &'static Lm) -> AuthorResult<Option<crate::author::llm::Room>> {
+        let wrap = |rec, lineage| self.wrap_tensor(rec, lineage);
+        let tokens = s.consumed();
+        let limit = crate::author::llm::room_of(&mut **self.host.borrow_mut(), s, model, tokens, &wrap)?;
+        Ok(limit.map(|limit| crate::author::llm::Room { limit, target: limit.min(crate::author::llm::LONGEST_CHAT) }))
     }
 
     /// Encode text + ordered multimodal media through `spec.model` bound to `role` under this
@@ -6112,6 +6145,8 @@ pub struct SessionRequestHost<'a> {
     speculative_vram_headroom_override: Option<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
     simulate_kv_host_spilled: bool,
+    #[cfg(test)]
+    card_bytes: Option<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
     speculative_repair_fault: Arc<Mutex<Option<&'static str>>>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -6195,6 +6230,8 @@ impl<'a> SessionRequestHost<'a> {
             speculative_vram_headroom_override: None,
             #[cfg(any(test, feature = "test-hooks"))]
             simulate_kv_host_spilled: false,
+            #[cfg(test)]
+            card_bytes: None,
             #[cfg(any(test, feature = "test-hooks"))]
             speculative_repair_fault: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -6670,6 +6707,13 @@ impl<'a> SessionRequestHost<'a> {
     #[doc(hidden)]
     pub fn with_simulated_kv_host_spill(mut self, spilled: bool) -> Self {
         self.simulate_kv_host_spilled = spilled;
+        self
+    }
+
+    /// A card of `bytes`, on a host without one.
+    #[cfg(test)]
+    pub(crate) fn with_card_bytes(mut self, bytes: u64) -> Self {
+        self.card_bytes = Some(bytes);
         self
     }
 
@@ -7443,6 +7487,11 @@ impl RequestHost for SessionRequestHost<'_> {
             .is_ok_and(|rc| rc <= max_refs)
     }
 
+    fn is_only_handle(&self, handle_id: u64) -> bool {
+        let Some(dev_id) = self.handles.get(&handle_id) else { return false };
+        self.handles.values().filter(|other| other.id() == dev_id.id()).count() == 1
+    }
+
     fn is_handle_cuda_resident(&self, handle_id: u64) -> bool {
         let Some(dev_id) = self.handles.get(&handle_id) else {
             return false;
@@ -7481,6 +7530,23 @@ impl RequestHost for SessionRequestHost<'_> {
         }
         let eff = hw.effective_cap_bytes();
         (eff > 0).then(|| eff.saturating_sub(pinned))
+    }
+
+    fn model_ceiling_bytes(&self) -> Option<u64> {
+        #[cfg(test)]
+        if self.card_bytes.is_some() {
+            return self.card_bytes;
+        }
+        self.session.backend().engine().model_ceiling_bytes()
+    }
+
+    fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>) -> AuthorResult<(u64, u64)> {
+        self.session.step_bytes(graph, head)
+    }
+
+    #[allow(private_interfaces)]
+    fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, usize>> {
+        Some(self.session.lm_rooms())
     }
 
     fn is_handle_host_spilled(&self, handle_id: u64) -> bool {
@@ -8226,16 +8292,14 @@ impl RequestHost for SessionRequestHost<'_> {
         let staged = prefixes.iter_mut().try_for_each(|(entry, state)| {
             entry.state = state.map(|&handle| -> AuthorResult<DeviceTensorId> {
                 let dev = self.lookup_device("llm_prefix_store", handle)?.clone();
-                self.session.retain_tensor(&dev)?;
+                self.session.retain_saved(&dev)?;
                 retained.push(dev.clone());
                 Ok(dev)
             })?;
             Ok(())
         });
         if staged.is_err() {
-            for dev in retained {
-                let _ = self.session.release_tensor(&dev);
-            }
+            self.session.release_saved(&retained);
             return staged;
         }
         for (entry, _) in prefixes {
