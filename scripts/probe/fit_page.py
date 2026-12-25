@@ -124,6 +124,9 @@ def talk(pw, p):
         check(f"{tag}: then it says why it can't", "couldn't sum up the older messages" in note and "longer than its model can read" in note, (k, text[:80], note))
         told = g.page.locator(".note", has_text="didn't render").count(); check(f"{tag}: and is told once", told == 1, told)
 
+        # The GPU ran out of memory in the middle of a short chat.
+        g.click("New conversation"); g.ask("NOMEMORY, please."); text, note = g.answer(); g.page.wait_for_timeout(400); note = g.last()[2]; g.shot("no-memory"); check(f"{tag}: an answer the GPU had no room for says so, and nothing of the conversation's length", text == "No room for more" and "The GPU ran out of memory here" in note and "as long as" not in note, (text, note))
+
         # A picture its model no longer sees.
         g.page.keyboard.press("Escape"); g.page.wait_for_timeout(800)
         g.page.evaluate("""async (bytes) => { const root = document.querySelector('.canvas-root'), at = root.getBoundingClientRect(), data = new DataTransfer()

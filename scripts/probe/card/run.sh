@@ -36,10 +36,12 @@ S
 }
 # It runs on the machine by itself, so that a broken line here doesn't stop it.
 phase() {
-    local left=$(((END - $(date +%s)) / 60)) most=$2 rc=""; [ "$left" -ge "${3:-2}" ] || { say "$1 left out: $left minutes left"; return 0; }
-    on "cd /opt/fit; rm -f rc; setsid bash -c 'bash card.sh $1 $((most < left ? most : left)) > /home/fit/out/${1//:/-}.txt 2>&1; echo \$? > rc' > /dev/null 2>&1 < /dev/null &"
-    while [ -z "$rc" ]; do sleep 5; rc=$(on "cat /opt/fit/rc 2>/dev/null" 2>/dev/null || true); done
-    home; tail -n 25 "$HOMEWARD/out/${1//:/-}.txt" | cut -c1-600; say "$1 ended with $rc"
+    local left=$(((END - $(date +%s)) / 60)) most=$2 rc="" last; [ "$left" -ge "${3:-2}" ] || { say "$1 left out: $left minutes left"; return 0; }
+    most=$((most < left ? most : left)); last=$(($(date +%s) + most * 60 + 60))
+    on "cd /opt/fit; rm -f rc; setsid bash -c 'bash card.sh $1 $most > /home/fit/out/${1//:/-}.txt 2>&1; echo \$? > rc' > /dev/null 2>&1 < /dev/null &"
+    while [ -z "$rc" ]; do sleep 5; rc=$(on "cat /opt/fit/rc 2>/dev/null" 2>/dev/null || true); [ "$(date +%s)" -lt "$last" ] || rc=${rc:-"nothing: it hangs"}; done
+    [ "${rc%%:*}" != nothing ] || on "pkill -f '[c]ard.sh $1'; pkill nvidia-smi; pkill -u fit" || true
+    home || say "its results didn't come home"; tail -n 25 "$HOMEWARD/out/${1//:/-}.txt" | cut -c1-600; say "$1 ended with $rc"
 }
 alive & A=$!; trap 'kill $A 2>/dev/null || true' EXIT
 # A phase, the most minutes it takes, and the fewest it's worth beginning with. What matters most comes first.

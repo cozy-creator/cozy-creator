@@ -39,6 +39,8 @@ sub("        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);\n      
             } else if summing {
                 let kept: Vec<String> = kept.iter().map(|fact| format!("- Remember: {fact}.")).collect();
                 (format!("The person is planning a week at sea and pastes me pages of an old ship's log, one at a time, to say in a few words what happens in each. They asked me to keep these in mind:\\n\\n{}\\n\\nNothing is decided about the route yet. The last page we spoke of was about the harbour.", kept.join("\\n")), if all.contains("SLOWLY") { 300 } else { 50 })
+            } else if asked.contains("NOMEMORY") {
+                ("No room for more".to_owned(), 10)
             } else if asked.contains("What did I ask you to remember") {
                 (if kept.is_empty() { "You haven't told me anything to remember.".to_owned() } else { format!("You asked me to remember this: {}.", kept.join("; ")) }, 10)
             } else if asked.contains("Answer in one") || asked.contains("Answer with") {
@@ -94,6 +96,7 @@ sub('''                    Err(_) => json!({ "text": outcome.response_json }),
                 };
 ''', '''                    Err(_) => json!({ "text": outcome.response_json }),
                 };
-                let doc = if read == 0 { doc } else { json!({ "text": said, "finish_reason": "stop", "context": { "tokens": read, "limit": LIMIT } }) };
+                let full = said.starts_with("No room for more");
+                let doc = if read == 0 { doc } else { json!({ "text": said, "finish_reason": if full { "capacity" } else { "stop" }, "capacity_resource": if full { json!("kv_cache") } else { serde_json::Value::Null }, "context": { "tokens": read, "limit": LIMIT } }) };
 ''')
 open(p, "w").write(s)

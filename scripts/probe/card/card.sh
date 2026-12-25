@@ -20,8 +20,8 @@ models)
     [ ! -x prepare ] || su - fit -c "export PATH=/opt/fit/$arm/bin:\$PATH; /opt/fit/prepare"
     # Its first answer installs a model.
     echo '{"messages": [{"role": "user", "text": "Say hello in one word."}], "thinking": false, "max_tokens": 16}' > "$O/hello.json"
-    while read -r _ function; do fit "time timeout ${minutes}m cozy run $function --on local --input ~/out/hello.json" & done < models.txt; wait
-    df -h / | tail -1; rc=0;;
+    asked=""; while read -r _ function; do fit "time timeout ${minutes}m cozy run $function --on local --input ~/out/hello.json" & asked="$asked $!"; done < models.txt
+    rc=0; for one in $asked; do wait "$one" || rc=$?; done; df -h / | tail -1;;
 outgrown)
     asks 13;;
 plain) # A chat that isn't summed up, on both builds: the same program asks.
