@@ -119,7 +119,7 @@ jobs:
           pnpm --dir web/app install --frozen-lockfile
           pnpm --dir web/app build
           cargo build --locked --profile rc-dev -p cozy --bin cozy --features dev-unpinned-kernels
-          mkdir -p "$RUNNER_TEMP/out"; cp target/rc-dev/cozy "$RUNNER_TEMP/out/cozy"; ls -la "$RUNNER_TEMP/out"
+          mkdir -p "$RUNNER_TEMP/out"; cp target/rc-dev/cozy "$RUNNER_TEMP/out/cozy"; cargo build --locked --profile rc-dev -p tensorfs-tools --bin tfs && cp target/rc-dev/tfs "$RUNNER_TEMP/out/tfs"; ls -la "$RUNNER_TEMP/out"
           rustup target add wasm32-wasip2 && cargo build --locked -p hero-shot-workflow --lib --release --target wasm32-wasip2 && cp target/wasm32-wasip2/release/hero_shot_workflow.wasm "$RUNNER_TEMP/out/" || echo "::warning::the example wasn't built"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: inputs[matrix.side] != ''
@@ -149,7 +149,7 @@ jobs:
             for side in mine rc; do mkdir -p "$RUNNER_TEMP/bin/cozy-$side"; gh release download rc-0.30.0 -R "$GITHUB_REPOSITORY" -p "$BUILD_RUN" -O "$RUNNER_TEMP/bin/cozy-$side/cozy"; done
           else gh run download "${BUILD_RUN:-$GITHUB_RUN_ID}" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/bin"; fi
           for more in $DAMAGED_RUNS; do gh run download "$more" -R "$GITHUB_REPOSITORY" -p "damaged-*" -p cozy-mine -D "$RUNNER_TEMP/bin/more-$more"; done
-          chmod +x "$RUNNER_TEMP"/bin/*/cozy; ls -la "$RUNNER_TEMP"/bin/*
+          chmod +x "$RUNNER_TEMP"/bin/*/cozy "$RUNNER_TEMP"/bin/*/tfs 2>/dev/null || true; ls -la "$RUNNER_TEMP"/bin/*
           python3 -m venv "$RUNNER_TEMP/venv"; "$RUNNER_TEMP/venv/bin/pip" -q install wasmtime playwright
         shell: bash
       - name: Probe
