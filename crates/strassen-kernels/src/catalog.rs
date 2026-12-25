@@ -1141,7 +1141,7 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
         lanes: &[QuantLane::Int8ConvRot],
         estimated_fatbin_mib: 38,
         estimated_per_sm_mib: 12,
-        notes: "Hopper WGMMA & B200 tcgen05 TMA int8.convrot GEMM with GDC launch overlap (not Sm103)",
+        notes: "Hopper WGMMA & B200 tcgen05 TMA int8.convrot GEMM, launch overlap on Hopper only (not Sm103)",
     },
     KernelDescriptor {
         id: "gemm_fp8_tma",
