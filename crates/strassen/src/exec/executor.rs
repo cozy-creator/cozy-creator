@@ -1214,7 +1214,7 @@ pub struct StepDownReceipt {
 /// How a graph's last run fitted, so that its next one doesn't fail the same way first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fit {
-    /// Which of the ladder's plans ran.
+    /// The largest of the ladder's plans that the GPU had memory for. If RAM ran short, a smaller one ran.
     pub rung: usize,
     /// How much less there was than it seemed. It counts until that much more is free.
     pub lacked_bytes: u64,
@@ -1403,7 +1403,9 @@ impl OomStepDownRunner {
         let surviving = surviving_bytes(graph, output_bindings);
         let kept = backend.kept_bytes(&in_use).saturating_add(surviving).saturating_add(self.keep_free);
         let room = backend.room().unwrap_or(u64::MAX);
-        let (mut rung, mut lacked_bytes) = self.start(ladder, room, kept);
+        let (first, lacked_bytes) = self.start(ladder, room, kept);
+        let mut rung = first;
+        let mut fit = Fit { rung, lacked_bytes, room_bytes: room };
         let mut attempts = Vec::new();
 
         loop {
@@ -1443,10 +1445,10 @@ impl OomStepDownRunner {
             let (location, requested_bytes, available_bytes, short) = match outcome {
                 Ok(output) => {
                     let step_downs = attempts.len();
-                    let room_bytes = backend.room().unwrap_or(u64::MAX);
-                    if step_downs > 0 {
-                        let seemed = room_bytes.min(room).saturating_sub(kept);
-                        lacked_bytes = seemed.saturating_sub(plan.peak_total_vram_bytes);
+                    fit.room_bytes = backend.room().unwrap_or(u64::MAX);
+                    if fit.rung > first {
+                        let seemed = fit.room_bytes.min(room).saturating_sub(kept);
+                        fit.lacked_bytes = seemed.saturating_sub(ladder.peak(fit.rung));
                     }
                     attempts.push(StepDownAttempt {
                         tier_index: rung,
@@ -1461,7 +1463,7 @@ impl OomStepDownRunner {
                             winning_mode: plan.residency_mode,
                             step_downs,
                             attempts,
-                            fit: Fit { rung, lacked_bytes, room_bytes },
+                            fit,
                         },
                     ));
                 }
@@ -1482,10 +1484,11 @@ impl OomStepDownRunner {
                 outcome: StepDownOutcome::OutOfMemory { reason: reason.clone() },
             });
             let shortfall = requested_bytes.saturating_sub(available_bytes).max(1);
+            let of_gpu = short.memory == Memory::Gpu;
             let next = match available_bytes {
-                // What lacked isn't known: each further try goes further down.
-                0 => ladder.last().min(rung + attempts.len()),
-                _ => ladder.largest_within(plan.peak_total_vram_bytes.saturating_sub(shortfall)),
+                1.. if of_gpu => ladder.largest_within(plan.peak_total_vram_bytes.saturating_sub(shortfall)),
+                // How much smaller a plan has to be isn't known: each further try goes further down.
+                _ => ladder.last().min(rung + attempts.len()),
             };
             let ends = self.first_plan_only || next <= rung;
             let short = backend.measured(short);
@@ -1505,6 +1508,9 @@ impl OomStepDownRunner {
                 "a step takes a smaller plan: {reason}"
             );
             rung = next;
+            if of_gpu {
+                fit.rung = next;
+            }
         }
     }
 }
@@ -1533,9 +1539,13 @@ fn attempt_releasing<B, T>(
 ) -> Result<T, ExecError> {
     loop {
         let outcome = attempt(backend);
-        let Err(err @ ExecError::OutOfMemory { requested_bytes, available_bytes, .. }) = &outcome else {
+        let Err(err @ ExecError::OutOfMemory { requested_bytes, available_bytes, short, .. }) = &outcome else {
             return outcome;
         };
+        // What leaves the GPU goes to RAM, or is read from there again.
+        if short.memory != Memory::Gpu {
+            return outcome;
+        }
         if release(backend, (*requested_bytes, *available_bytes)) == 0 {
             return outcome;
         }
@@ -4606,7 +4616,7 @@ mod tests {
     #[test]
     fn every_allocation_that_lacks_room_releases_idle_tensors() {
         // Each of a plan's two 64-byte allocations fails in turn, beside idle tensors of 64 bytes.
-        let run = |idle: &mut Vec<u64>, wanted: usize| {
+        let run = |idle: &mut Vec<u64>, wanted: usize, memory: Memory| {
             let all = idle.len();
             attempt_releasing(
                 idle,
@@ -4615,7 +4625,7 @@ mod tests {
                         location: format!("allocation {freed}"),
                         requested_bytes: 100,
                         available_bytes: 36,
-                        short: Shortage::of(Memory::Gpu, ShortAt::Step),
+                        short: Shortage::of(memory, ShortAt::Step),
                     }),
                     freed => Ok(freed),
                 },
@@ -4626,9 +4636,11 @@ mod tests {
             )
         };
         let mut idle = vec![64; 3];
-        assert_eq!(run(&mut idle, 2), Ok(2));
+        assert!(matches!(run(&mut idle, 2, Memory::Ram), Err(ExecError::OutOfMemory { .. })));
+        assert_eq!(idle.len(), 3, "none leaves the GPU for RAM that ran short");
+        assert_eq!(run(&mut idle, 2, Memory::Gpu), Ok(2));
         assert_eq!(idle.len(), 1, "no more leave than were needed");
-        assert!(matches!(run(&mut idle, 2), Err(ExecError::OutOfMemory { .. })));
+        assert!(matches!(run(&mut idle, 2, Memory::Gpu), Err(ExecError::OutOfMemory { .. })));
         assert!(idle.is_empty());
     }
 

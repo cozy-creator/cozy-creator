@@ -1466,7 +1466,7 @@ pub struct LiveExecBackend {
     pub inject_oom_once_at_node: Option<NodeId>,
     /// Plans that need more lack memory in the next so many tries, and nothing says how much.
     #[cfg(test)]
-    pub(crate) inject_oom_above: Option<(u64, u32)>,
+    pub(crate) inject_oom_above: Option<(u64, u32, Memory)>,
     /// Optional one-shot unplanned-allocation injection (negative control).
     pub inject_unplanned_alloc_at_node: Option<NodeId>,
     /// Compares a captured graph that followed its inputs with a new capture, node by node.
@@ -9036,7 +9036,7 @@ impl ExecBackend for LiveExecBackend {
         }
         self.check_cuda_required("prepare")?;
         #[cfg(test)]
-        if let Some((bytes, tries @ 1..)) = &mut self.inject_oom_above
+        if let Some((bytes, tries @ 1.., memory)) = &mut self.inject_oom_above
             && plan.peak_total_vram_bytes > *bytes
         {
             *tries -= 1;
@@ -9044,7 +9044,7 @@ impl ExecBackend for LiveExecBackend {
                 location: "prepare".to_owned(),
                 requested_bytes: 1,
                 available_bytes: 0,
-                short: Shortage::of(Memory::Gpu, ShortAt::Prepare),
+                short: Shortage::of(*memory, crate::ShortAt::Prepare),
             });
         }
         #[cfg(feature = "cuda")]
@@ -29826,10 +29826,16 @@ mod cr444_runtime_safety_tests {
         // Several tries in one step: what a smaller plan keeps isn't loaded again.
         run(whole + tensor, None, None);
         let loaded = be.stats().pinned_bytes_uploaded_total;
-        be.inject_oom_above = Some((ladder.peak(5), u32::MAX));
+        be.inject_oom_above = Some((ladder.peak(5), u32::MAX, Memory::Gpu));
         let (_, receipt) = OomStepDownRunner::new().run_bound(&g, &ladder, &mut be, &ins, &BTreeMap::new()).unwrap();
         assert_eq!((receipt.step_downs, receipt.fit.rung), (3, 6));
         assert_eq!(be.stats().pinned_bytes_uploaded_total, loaded);
+
+        // A smaller plan may also get by with less RAM, but the next step doesn't begin there.
+        be.inject_oom_above = Some((ladder.peak(3), u32::MAX, Memory::Ram));
+        let (_, receipt) = OomStepDownRunner::new().run_bound(&g, &ladder, &mut be, &ins, &BTreeMap::new()).unwrap();
+        assert_eq!((receipt.step_downs, receipt.winning_tier_index), (2, 3));
+        assert_eq!((receipt.fit.rung, receipt.fit.lacked_bytes), (0, 0));
     }
 
     /// `cr-491`: a step's in-place state left the GPU to make room for that same step, on the path

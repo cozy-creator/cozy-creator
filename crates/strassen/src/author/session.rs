@@ -2559,7 +2559,7 @@ mod tests {
         // Locked-parent OOM retry: the child's single plan fails twice, before and after its own idle storage has left,
         // while parent holds reclaimable arena. `execute_bound_with_parent` must drain `parent` and retry once.
         child.test_same_cuda_device_override = Some(true);
-        child.backend_mut().inject_oom_above = Some((0, 2));
+        child.backend_mut().inject_oom_above = Some((0, 2, crate::Memory::Gpu));
         let out_vals: Vec<f32> = {
             let mut parent_cap = parent.encoder_parent();
             let mut h = SessionRequestHost::new(&mut child)
@@ -2576,7 +2576,7 @@ mod tests {
         assert!(!parent.has_reclaimable_storage());
 
         // Negative control: once parent has no reclaimable storage, OOM fails without retrying.
-        child.backend_mut().inject_oom_above = Some((0, u32::MAX));
+        child.backend_mut().inject_oom_above = Some((0, u32::MAX, crate::Memory::Gpu));
         let second_res: AuthorResult<Vec<f32>> = {
             let mut parent_cap = parent.encoder_parent();
             let mut h = SessionRequestHost::new(&mut child)
