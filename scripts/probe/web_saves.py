@@ -4,7 +4,9 @@ from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright
 SHOTS = T / "damaged"; SHOTS.mkdir(parents=True, exist_ok=True); pw = sync_playwright().start(); chrome = pw.chromium.launch(channel="chrome", args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"])
 def ending(log):
-    b = log.read_bytes(); page = int.from_bytes(b[8:12], "big"); at = end = 32
+    try: b = log.read_bytes()
+    except OSError as e: return str(e)
+    page = int.from_bytes(b[8:12], "big"); at = end = 32
     while at + 24 + page <= len(b) and b[at + 8:at + 16] == b[16:24] and b[at:at + 4] != b"\0" * 4: at += 24 + page; end = at if b[at - 24 - page + 4:at - 20 - page] != b"\0" * 4 else end
     return end, len(b)
 def under(p, log, plain):
