@@ -361,9 +361,11 @@ impl Graph {
         (dropped, going)
     }
 
-    /// The cancel of these is saved.
-    pub(crate) fn stop(&mut self, going: &[usize]) {
-        going.iter().for_each(|&id| self.jobs[id].stopped = true);
+    /// The cancel of these jobs, by their keys, is saved. One whose walk ended meanwhile isn't here anymore.
+    pub(crate) fn stop(&mut self, going: &[String]) {
+        for key in going {
+            if let Some(&id) = self.by_key.get(key) { self.jobs[id].stopped = true; }
+        }
     }
 
     /// Asset `from` is called `to` now: its jobs, and what waits for it.
