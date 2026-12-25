@@ -238,7 +238,7 @@ pub(super) async fn prove(
         match pending.enrollment.finish(&anonymous, &code).await {
             Ok((key, bearer)) => {
                 api.codes.answered(pending);
-                return Ok(Json(finished(&api, &hub, purpose, key, bearer).await?));
+                return to_its_end(async move { finished(&api, &hub, purpose, key, bearer).await }).await;
             }
             Err(e) if wrong_code(&e) => {}
             Err(e) => return Err(stepped(&api, &id, pending, &code, e)),
@@ -269,7 +269,7 @@ pub(super) async fn step(
     match pending.enrollment.finish(&anonymous, &code).await {
         Ok((key, bearer)) => {
             api.codes.answered(&pending);
-            Ok(Json(finished(&api, &pending.hub, pending.purpose, key, bearer).await?))
+            to_its_end(async move { finished(&api, &pending.hub, pending.purpose, key, bearer).await }).await
         }
         Err(e) => Err(stepped(&api, &id, &pending, &code, e)),
     }
@@ -289,7 +289,7 @@ fn stepped(api: &Api, id: &str, pending: &Arc<Pending>, code: &str, error: ::api
 async fn finished(api: &Api, hub: &Origin, purpose: Purpose, key: DeviceKey, bearer: Bearer) -> Result<Proven, Refusal> {
     Ok(match purpose {
         Purpose::SignIn => {
-            keep(api, hub, &key, Some(&bearer))?;
+            keep(api, hub, &key, Some(&bearer)).await?;
             Proven::SignIn(enrolled(api, hub).await?)
         }
         Purpose::Export => Proven::Export(ExportedKey {
@@ -333,8 +333,11 @@ pub(super) async fn install(
     if key.hub.trim_end_matches('/') != hub.as_str().trim_end_matches('/') {
         return Err(refuse(Kind::Usage, "key_other_hub", format!("That key is for {}, not {hub}.", key.hub)));
     }
-    keep(&api, &hub, &key, None)?;
-    Ok(Json(enrolled(&api, &hub).await?))
+    to_its_end(async move {
+        keep(&api, &hub, &key, None).await?;
+        enrolled(&api, &hub).await
+    })
+    .await
 }
 
 /// `DELETE /v1/account`: this computer's key, erased here, and revoked at the Hub when this
@@ -344,11 +347,16 @@ pub(super) async fn sign_out(
     query: Result<Query<At>, QueryRejection>,
 ) -> Result<Json<SignedOut>, Refusal> {
     let hub = origin(&api, query?.0.hub.as_deref())?;
-    Ok(Json(erase(&api, &hub, false).await?))
+    to_its_end(async move { erase(&api, &hub, false).await }).await
+}
+
+/// Signing in or out, once begun, goes on to its end when its caller leaves.
+async fn to_its_end<T: Send + 'static>(work: impl Future<Output = Result<T, Refusal>> + Send + 'static) -> Result<Json<T>, Refusal> {
+    tokio::spawn(work).await.map_err(|e| Refusal(Error::internal("account_task", e.to_string())))?.map(Json)
 }
 
 /// Erases this computer's key, whatever the Hub answers. A key this computer enrolled is revoked at
-/// the Hub first: no other computer holds it. One installed from a file (`cozy login --key`) may
+/// the Hub too: no other computer holds it. One installed from a file (`cozy login --key`) may
 /// sign in elsewhere (CI jobs share one exported key; a copied key is another computer's), so it
 /// is revoked only when signing out everywhere.
 async fn erase(api: &Api, hub: &Origin, everywhere: bool) -> Result<SignedOut, Refusal> {
@@ -371,11 +379,24 @@ async fn erase(api: &Api, hub: &Origin, everywhere: bool) -> Result<SignedOut, R
     let bearer_path = hub.bearer(home);
     if !key_path.exists() {
         let _ = std::fs::remove_file(&bearer_path);
-        api.machines.account_signed_out(hub);
+        api.machines.account_signed_out(hub).await;
         return Ok(out);
     }
-    let (email, outcome) = match signed_in(api, hub) {
-        Ok(user) => {
+    let user = match signed_in(api, hub) {
+        Ok(user) => Some(user),
+        // Retired legacy Ed25519 or corrupted local key: erase local files cleanly without failing.
+        Err(e) if e.0.kind == Kind::Credential => None,
+        Err(e) => return Err(e),
+    };
+    // The file goes first, so no new connection is made with the key. The rentals still take it over the ones there are, to lock what's
+    // open on them, until the Hub revokes it.
+    let erased = std::fs::remove_file(&key_path);
+    let unlocked = match &erased {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => vec![],
+        _ => api.machines.account_signed_out(hub).await,
+    };
+    let (email, outcome) = match user {
+        Some(user) => {
             let key = key(&user);
             let email = Some(key.email.clone());
             let outcome = match everywhere || !key.installed {
@@ -387,18 +408,21 @@ async fn erase(api: &Api, hub: &Origin, everywhere: bool) -> Result<SignedOut, R
             };
             (email, outcome)
         }
-        // Retired legacy Ed25519 or corrupted local key: erase local files cleanly without failing.
-        Err(e) if e.0.kind == Kind::Credential => (None, RevokeOutcome::UnusableLocal),
-        Err(e) => return Err(e),
+        None => (None, RevokeOutcome::UnusableLocal),
     };
-    for path in [&key_path, &bearer_path] {
-        if let Err(e) = std::fs::remove_file(path)
+    for (path, erased) in [(&key_path, erased), (&bearer_path, std::fs::remove_file(&bearer_path))] {
+        if let Err(e) = erased
             && e.kind() != std::io::ErrorKind::NotFound
         {
             return Err(refuse(Kind::Internal, "key_unremovable", format!("Cozy couldn't delete this computer's key at {}: {e}.", path.display())));
         }
     }
-    api.machines.account_signed_out(hub);
+    out.notes.extend(unlocked.iter().map(|name| {
+        format!(
+            "Cozy couldn't lock your open project on {name}, so it stays open there until {name} ends. Any computer signed in to this \
+             account can end it."
+        )
+    }));
     match outcome {
         RevokeOutcome::Failed(e) => {
             let code = refusal(hub, e).0.into_code();
@@ -422,7 +446,7 @@ async fn erase(api: &Api, hub: &Origin, everywhere: bool) -> Result<SignedOut, R
 
 /// Keeps `key` as this computer's at `hub`, with the Bearer its enrollment minted (none for an
 /// installed key: its first call mints one).
-fn keep(api: &Api, hub: &Origin, key: &DeviceKey, bearer: Option<&Bearer>) -> Result<(), Refusal> {
+async fn keep(api: &Api, hub: &Origin, key: &DeviceKey, bearer: Option<&Bearer>) -> Result<(), Refusal> {
     let home = api.machines.hubs.home();
     let unwritable = |e: String| Refusal(Error::new(Kind::Internal, "key_unwritable", e));
     platform::durable::private_dir(&home.keys()).map_err(|e| unwritable(e.to_string()))?;
@@ -438,7 +462,7 @@ fn keep(api: &Api, hub: &Origin, key: &DeviceKey, bearer: Option<&Bearer>) -> Re
         platform::durable::replace(&hub.bearer(home), &bytes, 0o600)
             .map_err(|e| unwritable(e.to_string()))?;
     }
-    api.machines.account_signed_in(hub);
+    api.machines.account_signed_in(hub).await;
     Ok(())
 }
 
@@ -548,7 +572,7 @@ mod tests {
         // Saving a fresh ML-DSA-65 key with no bearer overwrites the legacy key, deletes the
         // stale bearer, and immediately clears cached `signed_out` without restarting Calcifer.
         let fresh = sample_mldsa65_device_key(&hub, "dk_mldsa65_fresh");
-        keep(&api, &hub, &fresh, None).unwrap();
+        keep(&api, &hub, &fresh, None).await.unwrap();
         assert!(!hub.bearer(home).exists(), "stale legacy bearer must be removed");
         assert!(DeviceKey::is_valid_on_disk(&hub.device_key(home)));
         assert_eq!(DeviceKey::load(&hub.device_key(home)).unwrap().id, "dk_mldsa65_fresh");
@@ -563,7 +587,7 @@ mod tests {
             expires: 9_999_999_999,
             device_key_id: "dk_mldsa65_fresh".into(),
         };
-        keep(&api, &hub, &fresh, Some(&new_bearer)).unwrap();
+        keep(&api, &hub, &fresh, Some(&new_bearer)).await.unwrap();
         let stored_bearer: Bearer =
             serde_json::from_slice(&std::fs::read(hub.bearer(home)).unwrap()).unwrap();
         assert_eq!(stored_bearer.token, "tok_mldsa65");
@@ -588,6 +612,80 @@ mod tests {
         assert!(!hub.bearer(home).exists());
         assert!(api.machines.hubs.listing().2.contains(&hub.to_string()));
 
+        api.machines.close();
+    }
+
+    /// Signing out locks the projects open on a rental another computer ordered over the connection it has, before the Hub revokes its key.
+    /// A rental that doesn't answer doesn't hold it up, and is named.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn signing_out_locks_open_projects_before_the_connection_ends() {
+        use crate::project::vault::{locking_tests, note_remote_scope_used, worker_scope_for_project};
+        use std::sync::atomic::Ordering;
+
+        let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+        let rental = crate::rentals::tests::Elsewhere::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (api, hub) = test_api(dir.path(), rental.hub.as_str());
+        let vault = locking_tests::open_test_vault(&api, dir.path(), "signed-out", "a passphrase");
+
+        for answers in [true, false] {
+            let key = rental.sign_in(api.machines.hubs.home());
+            rental.admit(&key);
+            api.machines.account_signed_in(&hub).await;
+            api.machines.list_hubs().await;
+            assert!(api.calcifer.link("ryuk").unwrap().unwrap().status().await.is_ok());
+            note_remote_scope_used(&worker_scope_for_project(&vault.root).unwrap(), rental.pin, "project:film");
+            rental.silent.store(!answers, Ordering::Release);
+            rental.calls.lock().unwrap().clear();
+
+            let out = erase(&api, &hub, false).await.unwrap();
+            assert_eq!(out.status, "signed out");
+            assert!(!hub.device_key(api.machines.hubs.home()).exists());
+            assert_eq!(out.notes.iter().any(|note| note.contains("ryuk")), !answers, "{:?}", out.notes);
+            let calls = rental.calls.lock().unwrap().clone();
+            let at = |what: &str| calls.iter().position(|(call, _)| call.starts_with(what)).unwrap_or_else(|| panic!("no {what} in {calls:?}"));
+            let lock = at("POST /v1/vault-scopes/");
+            assert!(lock < at("revoked"), "{calls:?}");
+            assert_eq!(calls[lock].1.as_ref(), Some(&key));
+            rental.silent.store(false, Ordering::Release);
+        }
+
+        // An unlock is under way, and its caller leaves while the rental is asked: signing out still revokes the key, and signing in follows the rentals again.
+        let sent = |what: &str, signer: Option<&String>| rental.calls.lock().unwrap().iter().any(|(call, by)| call == what && by.as_ref() == signer);
+        for signs_in in [false, true] {
+            let old = rental.sign_in(api.machines.hubs.home());
+            rental.admit(&old);
+            api.machines.account_signed_in(&hub).await;
+            assert!(api.calcifer.link("ryuk").unwrap().unwrap().status().await.is_ok());
+            rental.calls.lock().unwrap().clear();
+            let scoped = api.calcifer.link("ryuk").unwrap().unwrap().with_project_scope(worker_scope_for_project(&vault.root));
+            let opening = tokio::spawn(async move { scoped.runs(u64::MAX, 1).await.map(|_| ()) });
+            let unlock = || rental.calls.lock().unwrap().iter().find(|(call, _)| call.ends_with("/unlock")).map(|(call, _)| call.clone());
+            rental.soon("no unlock was sent", || unlock().is_some()).await;
+            let lock = unlock().unwrap().replace("/unlock", "/lock");
+            rental.silent.store(true, Ordering::Release);
+
+            let new = sample_mldsa65_device_key(&hub, "dk_new");
+            let body = json!({"hub": hub.as_str(), "key": String::from_utf8(new.document()).unwrap()}).to_string();
+            let (state, at) = (State(api.clone()), At { hub: Some(hub.to_string()) });
+            let caller = match signs_in {
+                true => tokio::spawn(async move { install(state, Ok(body.into())).await.map(|_| ()) }),
+                false => tokio::spawn(async move { sign_out(state, Ok(Query(at))).await.map(|_| ()) }),
+            };
+            rental.soon("it didn't begin", || DeviceKey::load(&hub.device_key(api.machines.hubs.home())).ok().is_none_or(|key| key.public_key() != old)).await;
+            rental.soon("what an unlock under way opened isn't locked", || sent(&lock, Some(&old))).await;
+            caller.abort();
+            assert!(caller.await.err().is_some_and(|e| e.is_cancelled()), "it was done before its caller left");
+            if signs_in {
+                rental.admit(&new.public_key());
+            }
+            rental.silent.store(false, Ordering::Release);
+            assert!(opening.await.unwrap().is_err());
+            match signs_in {
+                true => rental.soon("the rental isn't followed again", || sent("GET /v1/status", Some(&new.public_key()))).await,
+                false => rental.soon("the key wasn't revoked", || sent("revoked", None) && !hub.bearer(api.machines.hubs.home()).exists()).await,
+            }
+        }
         api.machines.close();
     }
 }

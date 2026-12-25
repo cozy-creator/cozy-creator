@@ -190,6 +190,11 @@ impl DeviceKey {
         b64(self.key.public_key())
     }
 
+    /// What signs this computer's calls to a rental another client of the account ordered: the Hub grants each of its live devices there.
+    pub fn signer(&self) -> MlDsa65Keypair {
+        self.key.clone()
+    }
+
     /// `claims` as a capability this key signs for its user (AuthKit's `devicekey.SignCapability`),
     /// with a fresh `jti`: what a workload may do for them, redeemed with the jwt-bearer grant.
     pub fn capability(&self, claims: &serde_json::Value) -> String {
