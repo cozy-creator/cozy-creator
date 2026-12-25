@@ -834,12 +834,12 @@ struct SpawnerCtx {
 }
 
 impl SpawnerCtx {
-    fn executor_environment_with_sidecars(&self) -> (BTreeMap<String, String>, Option<PathBuf>) {
+    fn executor_environment_with_sidecars(&self) -> io::Result<(BTreeMap<String, String>, Option<PathBuf>)> {
         let mut environment = self.config.environment.clone();
         let mut sidecar_dir = self.config.sidecar_dir.clone();
         let healer = self.sidecar_healer.lock().unwrap().clone();
         if let Some(healer) = healer {
-            match healer.ensure_ready() {
+            match healer.ensure_ready().map_err(io::Error::other)? {
                 Some(provisioned) => {
                     crate::machine::local_sidecars::apply_executor_env_refresh(
                         &mut environment,
@@ -852,7 +852,7 @@ impl SpawnerCtx {
                 }
             }
         }
-        (environment, sidecar_dir)
+        Ok((environment, sidecar_dir))
     }
 
     fn ephemeral_tmp(&self) -> io::Result<Option<PathBuf>> {
@@ -977,7 +977,7 @@ impl WorkerSpawner for PoolWorkerSpawner {
         seal.multi_gpu = multi_gpu;
         seal.tensorfs_home = Some(self.ctx.store.root().to_path_buf());
         seal.ephemeral_tmp = self.ctx.ephemeral_tmp()?;
-        let (environment, sidecar_dir) = self.ctx.executor_environment_with_sidecars();
+        let (environment, sidecar_dir) = self.ctx.executor_environment_with_sidecars()?;
         let config = ExecutorConfig {
             native: native.clone(),
             root: root.clone(),
@@ -3622,7 +3622,7 @@ impl Pool {
             seal.group = false;
             seal.tensorfs_home = Some(self.store.root().to_path_buf());
             seal.ephemeral_tmp = self.ephemeral_tmp()?;
-            let (environment, sidecar_dir) = self.executor_environment_with_sidecars();
+            let (environment, sidecar_dir) = self.executor_environment_with_sidecars()?;
             let native = if multi_call {
                 crate::native_executor::NativeExecutor::StrassenMultiCall(canonical_path.clone())
             } else {
@@ -5933,7 +5933,7 @@ impl Pool {
         seal.multi_gpu = self.devices.len() > 1 && degree > 0;
         seal.tensorfs_home = Some(self.store.root().to_path_buf());
         seal.ephemeral_tmp = self.spawner_ctx.ephemeral_tmp()?;
-        let (environment, sidecar_dir) = self.executor_environment_with_sidecars();
+        let (environment, sidecar_dir) = self.executor_environment_with_sidecars()?;
         let native = held.record.native_executor.clone().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -7102,7 +7102,7 @@ impl Pool {
         self.spawner_ctx.ephemeral_tmp()
     }
 
-    fn executor_environment_with_sidecars(&self) -> (BTreeMap<String, String>, Option<PathBuf>) {
+    fn executor_environment_with_sidecars(&self) -> io::Result<(BTreeMap<String, String>, Option<PathBuf>)> {
         self.spawner_ctx.executor_environment_with_sidecars()
     }
 

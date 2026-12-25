@@ -403,7 +403,8 @@ fn run_machine(
         dev,
         allow_unpinned_kernels,
     );
-    let sidecar_env = if !gpus.is_empty() && broken.is_none() {
+    let downloads: crate::machine::local_sidecars::Downloads = Arc::new(|_| {});
+    let sidecars = if !gpus.is_empty() && broken.is_none() {
         boot.at("sidecars");
         crate::machine::local_sidecars::ensure_on_boot(
             &paths,
@@ -414,10 +415,13 @@ fn run_machine(
             rental,
             allow_unpinned_kernels,
             !working && !sealed_boot,
+            &downloads,
         )
     } else {
-        None
+        Ok(None)
     };
+    let refused = sidecars.as_ref().err().inspect(|why| tracing::error!(target: crate::config::MACHINE, "{why}")).cloned();
+    let sidecar_env = sidecars.ok().flatten();
     boot.at("pool");
     {
         let devices: Vec<String> = gpus.iter().map(|g| g.device_index.to_string()).collect();
@@ -470,6 +474,8 @@ fn run_machine(
                     runtime.handle().clone(),
                     rental,
                     allow_unpinned_kernels,
+                    downloads,
+                    refused,
                 ) {
                     pool.set_sidecar_healer(Arc::new(healer));
                 }

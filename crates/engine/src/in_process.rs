@@ -269,6 +269,15 @@ impl Drop for AsyncBootGuard {
 impl InProcessHost {
     /// Boots a local engine instance in-process using the caller's current Tokio runtime.
     pub async fn boot_local(options: LocalBootOptions) -> io::Result<Arc<Self>> {
+        Self::boot_local_telling(options, Arc::new(|_| {})).await
+    }
+
+    /// The same. `downloads` is told, in words a person reads, what the machine downloads for its graphics card, at its start or
+    /// later, and how far that is; None once it's over.
+    pub async fn boot_local_telling(
+        options: LocalBootOptions,
+        downloads: Arc<dyn Fn(Option<String>) + Send + Sync>,
+    ) -> io::Result<Arc<Self>> {
         let runtime = tokio::runtime::Handle::current();
         let LocalBootOptions {
             home,
@@ -464,7 +473,7 @@ impl InProcessHost {
                 dev,
                 false,
             );
-            let sidecar_env = if !gpus.is_empty() && broken.is_none() {
+            let sidecars = if !gpus.is_empty() && broken.is_none() {
                 crate::machine::local_sidecars::ensure_on_boot(
                     &paths,
                     &grant.home,
@@ -475,10 +484,13 @@ impl InProcessHost {
                     false,
                     // This computer's machine starts because a run waits for it.
                     false,
+                    &downloads,
                 )
             } else {
-                None
+                Ok(None)
             };
+            let refused = sidecars.as_ref().err().inspect(|why| tracing::error!("{why}")).cloned();
+            let sidecar_env = sidecars.ok().flatten();
 
             {
                 let devices: Vec<String> =
@@ -528,6 +540,8 @@ impl InProcessHost {
                             runtime_for_sidecars.clone(),
                             false,
                             false,
+                            downloads,
+                            refused,
                         ) {
                             pool.set_sidecar_healer(Arc::new(healer));
                         }
