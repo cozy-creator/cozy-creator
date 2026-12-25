@@ -1447,7 +1447,7 @@ pub trait RequestHost {
     }
     /// What the expert slots were chosen for.
     #[allow(private_interfaces)]
-    fn expert_fit(&mut self, _step: GraphFingerprint) -> ExpertFitted {
+    fn expert_fit(&self, _step: GraphFingerprint) -> ExpertFitted {
         ExpertFitted { step: true, draft_head: true }
     }
     /// Chooses the expert slots anew if `steps`, each with whether it is the draft head's, and `more` bytes of state don't
@@ -7558,7 +7558,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     #[allow(private_interfaces)]
-    fn expert_fit(&mut self, step: GraphFingerprint) -> ExpertFitted {
+    fn expert_fit(&self, step: GraphFingerprint) -> ExpertFitted {
         self.session.expert_fitted(step)
     }
 
