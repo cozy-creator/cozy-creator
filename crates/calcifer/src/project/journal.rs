@@ -5,14 +5,6 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use crate::{api::Api, store::{self, Answer, StoreError}};
 use super::{Project, Projects, vault};
 
-/// The sole durable outside reference. Activity and display data belong to project.db.
-#[derive(Clone, Debug)]
-pub(crate) struct ProjectRef {
-    pub id: String,
-    pub path: PathBuf,
-    pub code: String,
-}
-
 /// A bounded operation on one verified mounted owner, under a read of its gate. Never retain across a worker wait.
 pub(crate) struct ProjectStore {
     project: Arc<Project>,
@@ -129,29 +121,6 @@ impl SealingStore<'_> {
 }
 
 impl Projects {
-    pub(crate) fn reference(&self, api: &Arc<Api>, named: &str) -> Result<ProjectRef, Error> {
-        let refs = api.calcifer.maintenance_store().known_projects().map_err(|_| Error::new(api::error::Kind::Unavailable, "project_index", "the project reference index is unavailable"))?;
-        if api::target::written_as_path(named.trim()) {
-            let root = vault::logical(&super::holding(std::path::Path::new(named.trim()))?);
-            if let Some(known) = refs.iter().find(|entry| vault::logical(&entry.path) == root) {
-                return Ok(ProjectRef { id: known.id.clone(), path: root, code: known.code.clone() });
-            }
-            let keybag = project_vault::Keybag::load(&root.join(project_vault::KEYBAG_FILE))
-                .map_err(|_| Error::new(api::error::Kind::NotFound, "project_reference_unavailable", "this project has no registered or public encrypted reference"))?;
-            let reference = ProjectRef { id: keybag.info().project_id, path: root, code: String::new() };
-            // Register only the public reference, never open a mounted view for bootstrap.
-            api.calcifer.maintenance_store().write(|tx| {
-                tx.execute("INSERT INTO projects(id,path,code) VALUES(?1,?2,'') ON CONFLICT(id) DO UPDATE SET path=excluded.path", params![reference.id, reference.path.to_string_lossy()])?;
-                Ok(())
-            }).map_err(|_| Error::new(api::error::Kind::Unavailable, "project_index", "the project reference could not be recorded"))?;
-            return Ok(reference);
-        }
-        let mut matches = refs.into_iter().filter(|entry| entry.id == named || entry.code == named || entry.path.file_name().is_some_and(|value| value.to_string_lossy().eq_ignore_ascii_case(named)));
-        let entry = matches.next().ok_or_else(|| Error::new(api::error::Kind::NotFound, "project_unknown", "this computer knows no such project reference"))?;
-        if matches.next().is_some() { return Err(Error::new(api::error::Kind::Conflict, "project_ambiguous", "use the project's opaque id, code or absolute path")); }
-        Ok(ProjectRef { id: entry.id, path: entry.path, code: entry.code })
-    }
-
     pub(super) fn transition_store<'a>(&self, api: &Arc<Api>, named: &str, transition: &'a vault::ProjectTransition) -> Result<SealingStore<'a>, Error> {
         // The held transition validates the view itself. Ordinary viewing (`open_now`)
         // refuses while this same owner converts the storage, so it cannot be used here.

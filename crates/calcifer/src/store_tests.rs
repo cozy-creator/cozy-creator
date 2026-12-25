@@ -9,7 +9,10 @@ fn store() -> Arc<Store> {
             returned: std::sync::Condvar::new(),
         },
         durable: Durable::for_path(std::path::PathBuf::new(), false),
-        path: std::path::PathBuf::from(":memory:"),
+        unlocked: Mutex::default(),
+        wal: platform::durable::wal::Wal::new("state.db"),
+        rewrote: Default::default(),
+        checkpoint: Default::default(),
     })
 }
 
@@ -434,4 +437,134 @@ fn receipt_started_at_is_monotonic_with_accepted_at() {
     assert_eq!(started(), Some(first + 3_000), "it went back and began again while nobody here heard");
     assert!(matches!(store.accept(id, "pod-skew", &state("needs_access", 0)).unwrap(), Acceptance::Fresh(_)));
     assert_eq!(started(), None);
+}
+
+/// Deleted projects' ids, codes and keys leave the index's files (cl-1031), also when that's cut short: it's owed until it's finished, and
+/// a start finishes only what's owed.
+#[test]
+fn a_deletion_cut_short_is_finished_at_the_next_start() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).join("state.db");
+    let log = |name: &str| dir.path().join(name).join("state.db-wal");
+    // What a kill now leaves of the index in `from`.
+    let killed = |from: &str, to: &str| {
+        std::fs::create_dir(dir.path().join(to)).unwrap();
+        std::fs::copy(at(from), at(to)).unwrap();
+        std::fs::copy(log(from), log(to)).unwrap();
+    };
+    let owed = |store: &Store| store.read(|conn| Ok(conn.query_row("SELECT done < made FROM erasures", [], |row| row.get::<_, bool>(0))?)).unwrap();
+
+    let store = Store::open(&at("live")).unwrap();
+    let film = Path::new("/projects/film");
+    let code = store.project_opened("the-projects-id", "", film, None, None).unwrap();
+    store.project_keyed("the-projects-id", film, &["LIGHTHOUSE".into()], &[], false, std::iter::empty()).unwrap();
+    // A deleted row's text can stay in its page until the database is written anew: here it does.
+    Connection::open(at("live")).unwrap().execute_batch("PRAGMA secure_delete = OFF;
+        INSERT INTO projects (id, path) VALUES ('an-older-projects-id', '/older'); DELETE FROM projects WHERE path = '/older'").unwrap();
+    let left = |name: &str| {
+        let files = [at(name), log(name)].map(|file| std::fs::read(file).unwrap_or_default());
+        ["the-projects-id", &code, "LIGHTHOUSE", "an-older-projects-id"].iter().filter(|text| files.iter().any(|file| file.windows(text.len()).any(|part| part == text.as_bytes()))).count()
+    };
+    assert_eq!((owed(&store), left("live")), (false, 4));
+
+    // Killed with nothing owed: its WAL stays, flushed.
+    killed("live", "whole");
+    let before = std::fs::metadata(log("whole")).unwrap().len();
+    let next = Store::open(&at("whole")).unwrap();
+    assert_eq!((std::fs::metadata(log("whole")).unwrap().len(), next.durable.sync_count()), (before, 1));
+    assert_eq!(next.known_projects().unwrap()[0].id, "the-projects-id");
+
+    // Killed with the rows gone and nothing after that done: the database isn't written anew, and another program reads what was there.
+    let reader = Connection::open(at("live")).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    reader.query_row("SELECT count(*) FROM projects", [], |row| row.get::<_, i64>(0)).unwrap();
+    let no_vacuum = |auth: AuthContext<'_>| if matches!(auth.action, AuthAction::Attach { .. }) { Authorization::Deny } else { Authorization::Allow };
+    store.writer.lock().unwrap().authorizer(Some(no_vacuum)).unwrap();
+    store.projects_gone(&["the-projects-id".into()]).unwrap();
+    assert_eq!((owed(&store), left("live")), (true, 4));
+    killed("live", "deleted");
+    // As one from before this was noted.
+    killed("live", "edited");
+    Connection::open(at("edited")).unwrap().execute_batch("DROP TABLE erasures").unwrap();
+    std::fs::write(log("edited"), b"").unwrap();
+    killed("edited", "older");
+    // Killed with only the WAL left.
+    store.writer.lock().unwrap().authorizer(None::<fn(AuthContext<'_>) -> Authorization>).unwrap();
+    store.projects_gone(&[]).unwrap();
+    assert_eq!((owed(&store), left("live")), (true, 4));
+    killed("live", "rewritten");
+    drop(reader);
+    store.projects_gone(&[]).unwrap();
+    assert_eq!((owed(&store), left("live")), (false, 0));
+
+    for name in ["deleted", "older", "rewritten"] {
+        let next = Store::open(&at(name)).unwrap();
+        assert_eq!((owed(&next), left(name), next.known_projects().unwrap().len()), (false, 0, 0), "{name}");
+    }
+}
+
+/// A deletion is finished as it returns, whatever else Calcifer writes: neither its writes nor its checkpoints are in the way.
+#[test]
+fn a_deletion_is_finished_beside_other_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state.db")).unwrap();
+    // One going on is waited for.
+    std::thread::scope(|scope| {
+        let checkpoint = store.checkpoint.lock().unwrap();
+        let deletion = scope.spawn(|| store.projects_gone(&[]).unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!deletion.is_finished());
+        drop(checkpoint);
+    });
+    let owed: Vec<bool> = std::thread::scope(|scope| {
+        let deletions = scope.spawn(|| (0..30).map(|_| {
+            store.projects_gone(&[]).unwrap();
+            store.read(|conn| Ok(conn.query_row("SELECT done < made FROM erasures", [], |row| row.get(0))?)).unwrap()
+        }).collect());
+        while !deletions.is_finished() {
+            // Four of these fill the WAL to a checkpoint.
+            store.write_ephemeral(|tx| Ok(tx.execute("INSERT OR REPLACE INTO answers (key, digest, status, content_type, body, at_ms) VALUES ('', '', 200, '', randomblob(1000000), 1)", [])?)).unwrap();
+            // A writer that never lets go for a moment would keep the other out.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        deletions.join().unwrap()
+    });
+    assert_eq!(owed, [false; 30]);
+}
+
+/// A deletion writes the index anew in no file but the index's own.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_deletion_makes_no_other_file() {
+    use rustix::fs::inotify::{CreateFlags, Reader, WatchFlags, add_watch, init};
+    const FIXTURE: &str = "COZY_INDEX_FIXTURE";
+    // Where SQLite puts its temporary files is one process's: of its own here.
+    let Some(dir) = std::env::var_os(FIXTURE).map(std::path::PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["temporary", "index"] { std::fs::create_dir(dir.path().join(name)).unwrap(); }
+        let ran = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "store::tests::a_deletion_makes_no_other_file", "--nocapture"])
+            .env(FIXTURE, dir.path()).env("SQLITE_TMPDIR", dir.path().join("temporary")).output().unwrap();
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        return;
+    };
+    let at = dir.join("index").join("state.db");
+    let store = Store::open(&at).unwrap();
+    store.write(|tx| Ok(tx.execute_batch("WITH RECURSIVE n (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM n WHERE n < 40)
+        INSERT INTO answers (key, digest, status, content_type, body, at_ms) SELECT n, '', 200, '', randomblob(200000), 1 FROM n")?)).unwrap();
+    store.project_opened("the-projects-id", "", Path::new("/projects/film"), None, None).unwrap();
+    let seen = init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+    for name in ["temporary", "index"] { add_watch(&seen, dir.join(name), WatchFlags::CREATE | WatchFlags::MODIFY).unwrap(); }
+    // What was made or written there but the index. SQLite's temporary file has no name, and is said by its inode's number.
+    let others = || {
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 4096];
+        let mut events = Reader::new(&seen, &mut buffer);
+        std::iter::from_fn(|| events.next().ok().map(|event| event.file_name().unwrap().to_string_lossy().into_owned()))
+            .filter(|name| !["state.db", "state.db-wal", "state.db-shm"].contains(&name.as_str())).collect::<std::collections::BTreeSet<_>>()
+    };
+    store.projects_gone(&["the-projects-id".into()]).unwrap();
+    assert_eq!(others(), Default::default());
+    // One that keeps its temporary data in files is seen here.
+    Connection::open(&at).unwrap().execute_batch("PRAGMA temp_store = FILE; VACUUM").unwrap();
+    assert!(!others().is_empty());
 }
