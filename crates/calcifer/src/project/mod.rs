@@ -139,6 +139,8 @@ pub(crate) struct Projects {
     open: Mutex<HashMap<String, Weak<Project>>>,
     /// Plaintext projects a request used, held until `LINGER` after the last, by id, with their project.db's file as it was then.
     lingering: Mutex<HashMap<String, Lingering>>,
+    /// The projects let go with work going, as their folders were gone (`left`), and from where to where each was moved.
+    left: Mutex<HashMap<String, Option<(PathBuf, PathBuf)>>>,
     /// What was last heard of each published package projects name, by `with`.
     heard: Mutex<HashMap<String, Heard>>,
     /// How many times that changed: what a read said of them is good until then.
@@ -214,6 +216,10 @@ pub(crate) struct Project {
     working: Mutex<HashMap<String, bool>>,
     /// Whether its files are being measured (`measure_soon`), and if so whether more landed meanwhile, measured once it ends.
     measuring: Mutex<Option<bool>>,
+    /// Its walk and its chats' calls as they go, stopped if its folder is opened elsewhere (`stop`).
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// Its folder, open: where that is now tells it, moved, from a copy (`copied_from`). None of an encrypted one's.
+    place: Option<std::fs::File>,
     /// Tells the walker something was asked.
     asked: Notify,
     /// Tells what's being sent that some of it was canceled.
@@ -408,6 +414,11 @@ impl Projects {
         self.open.lock().expect("projects lock").values().filter_map(Weak::upgrade).collect()
     }
 
+    /// Whether project `id` is open, maybe where it was before it moved, or was let go as it moved, with work going.
+    fn worked_on(&self, id: &str) -> bool {
+        self.left.lock().expect("left lock").contains_key(id) || self.open.lock().expect("projects lock").get(id).is_some_and(|open| open.strong_count() > 0)
+    }
+
     /// Project `id` as it's open now, if it is.
     fn open_now(&self, id: &str) -> Option<Arc<Project>> {
         let project = self.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade)?;
@@ -442,15 +453,18 @@ impl Projects {
         Ok(project)
     }
 
-    /// A project lingering in `dir` whose project.db isn't the file it was (its folder deleted and made again), let go: what opens there
-    /// now reads the new file, never the old one's connections and document a lingering project would keep shared.
-    fn let_go_replaced(&self, dir: &FsPath) {
+    /// A plain project open in `dir` whose project.db isn't the file it was (its folder deleted or moved, and another there now), let go:
+    /// what opens there now reads the new file, never the old one's connections and document an open project keeps shared.
+    fn let_go_replaced(&self, api: &Api, dir: &FsPath) -> Result<(), Error> {
         let now = db_file(dir);
-        let mut lingering = self.lingering.lock().expect("lingering lock");
-        let stale: Vec<String> = lingering.iter().filter(|(_, held)| held.project.folder.dir == dir && held.project.db_file != now).map(|(id, _)| id.clone()).collect();
-        let gone: Vec<Lingering> = stale.iter().filter_map(|id| lingering.remove(id)).collect();
-        drop(lingering);
-        drop(gone);
+        for open in self.now_open().into_iter().filter(|open| open.place.is_some() && open.folder.dir == dir && open.db_file != now) {
+            // Its work goes on where it was moved to, and what is here is a copy of it: the index says so to `copied_from`.
+            if let Some(at) = moved_to(api, &open).filter(|at| at != dir) {
+                reserve_code(api.calcifer.store(), &open.id, &unique_name(api, &open.id, &at, folder_name(&at))?, &at, Some(&open.code))?;
+            }
+            stop(api, &open)?;
+        }
+        Ok(())
     }
 
     /// Every currently open project (encrypted or plain) checkpoints and closes its SQLite
@@ -529,19 +543,15 @@ impl Projects {
         let mount_id = vault::mount_identity(&root);
         let physical = current_view(&root)?;
         let dir = physical.as_path();
-        self.let_go_replaced(dir);
+        self.let_go_replaced(api, dir)?;
         let (folder, Identified { id, name, code, key }) = tokio::task::block_in_place(|| Folder::open_with(dir, api.machines.hubs.home(), |folder| {
             folder.knows(&api.packages);
             let identified = identify_loaded(api, dir, folder)?;
             let id = &identified.id;
-            // Validate a move before inherited local work can be unbound or resumed. A
-            // rendering project keeps its original physical folder until its runs land.
+            // Open somewhere else: its folder was moved here, since a copy has an id of its own by now.
             let moved = self.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade)
                 .filter(|open| open.root != root || open.mount_id != mount_id || open.folder.dir != dir);
-            if let Some(open) = moved {
-                if *open.walking.lock().expect("walking lock") { return Err(moved_busy(&open)); }
-                self.open.lock().expect("projects lock").remove(id);
-            }
+            if let Some(open) = moved && let Err(error) = stop(api, &open) { warn!("{}: {}", open.root.display(), error.message); }
             Ok(identified)
         }))?;
         IDENTITIES.lock().expect("identities lock").insert(dir.to_owned(), (id.clone(), name));
@@ -557,6 +567,7 @@ impl Projects {
             None => {
                 let unseen=unseen::read(&folder,&id)?;
                 let draft_takes = draft_takes::read(&folder)?;
+                let place = (!vault::encrypted(&root)).then(|| std::fs::File::open(dir).ok()).flatten();
                 let watch = (!vault::encrypted(&root)).then(|| watch(&id, dir)).flatten();
                 let project = Arc::new(Project {
                     id: id.clone(),
@@ -573,6 +584,8 @@ impl Projects {
                     walking: Mutex::new(false),
                     working: Mutex::default(),
                     measuring: Mutex::new(None),
+                    tasks: Mutex::default(),
+                    place,
                     asked: Notify::new(),
                     canceled: Notify::new(),
                     cutting: Arc::default(),
@@ -627,6 +640,15 @@ impl Projects {
             if !told.contains(&said) { told.push(said); }
         }
         project.require_view()?;
+        // Moved while it worked: that goes on here, whoever opened it.
+        let left = self.left.lock().expect("left lock").remove(&project.id);
+        if let Some(moved) = left {
+            if let Some((from, _)) = moved.filter(|(from, _)| !same_folder(from, &project.root)) { crate::private_io::left_copy(&from, &project.root); }
+            let (api, id) = (api.clone(), project.id.clone());
+            tokio::spawn(async move {
+                if let Err(error) = api.projects.store(&api, &id).await { warn!(code = %error.code, "a moved project's work waits until it's used"); }
+            });
+        }
         Ok(project)
     }
 
@@ -727,7 +749,7 @@ pub(crate) fn gone(api: &Api, id: &str) -> Option<PathBuf> {
 /// starts. Everything of value is in the folder: opened again from it, a project registers again from its own project.db.
 fn let_go(api: &Api, ids: &[String]) -> Result<(), Error> {
     api.calcifer.store().projects_gone(ids).map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
-    for id in ids { api.calcifer.retire_project(id); }
+    for id in ids { left(api, id); }
     if let (Ok(Some(link)), Ok(runtime)) = (api.calcifer.link("local"), tokio::runtime::Handle::try_current()) {
         let ids = ids.to_vec();
         runtime.spawn(async move {
@@ -834,9 +856,6 @@ fn known(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
         }
     }
     let mut named: Vec<_> = indexed.into_iter().filter(|entry| entry.name.eq_ignore_ascii_case(text)).collect();
-    // Its folder went while it works: where it is now, it's refused too.
-    let is = |open: &Project| open.id == text || code::parse(text).as_ref() == Some(&open.code) || folder_name(&open.root).eq_ignore_ascii_case(text);
-    if named.is_empty() && let Some(open) = api.projects.now_open().into_iter().find(|open| is(open) && at_work(api, open)) { return Err(moved_busy(&open)); }
     match named.len() {
         // One whose folder went is known by its folder alone (cl-1031): opened from it again, it is back as it was.
         0 => Err(Error::new(Kind::NotFound, "project_unknown", format!("There's no project called {text} on this computer."))
@@ -1155,15 +1174,11 @@ enum Keep<'a> {
     Key { key: &'a str, fresh: bool },
 }
 
-/// The project another folder in the index still holds by `id`: the one in `dir` is a copy of it. A path that leads to `dir` itself (a
-/// symlink, a second mount, its name in another case) holds no other project.
+/// The project another folder in the index still holds by `id`: the one in `dir` is a copy of it.
 fn original(store: &crate::store::Store, id: &str, dir: &FsPath) -> Option<crate::state::KnownProject> {
-    use platform::durable::FileId;
-    let here = |path: &FsPath| path == dir || FileId::at(path).is_ok_and(|other| FileId::at(dir).is_ok_and(|here| here == other));
-    let holds = |path: &FsPath| if vault::encrypted(path) { vault::kept_in_keybag(path) } else { kept_identity(path) }.is_some_and(|(held, _)| held == id);
     match store.known_project(id).ok().flatten() {
-        Some(known) if here(&known.path) => return None,
-        Some(known) if holds(&known.path) => return Some(known),
+        Some(known) if same_folder(&known.path, dir) => return None,
+        Some(known) if holds(&known.path, id) => return Some(known),
         _ => {}
     }
     // A locked project is in the index by its folder alone (cl-1598): the keybag there says its id. Of two encrypted folders with one id,
@@ -1171,9 +1186,32 @@ fn original(store: &crate::store::Store, id: &str, dir: &FsPath) -> Option<crate
     if vault::encrypted(dir) { return None; }
     let mut locked = store.project_roots().ok()?;
     locked.retain(|(row, _)| row.starts_with(LOCKED));
-    if locked.iter().any(|(_, path)| here(path)) { return None; }
-    let (row, _) = locked.into_iter().find(|(_, path)| holds(path) && !vault::decrypted_since(dir, id, path))?;
+    if locked.iter().any(|(_, path)| same_folder(path, dir)) { return None; }
+    let (row, _) = locked.into_iter().find(|(_, path)| holds(path, id) && !vault::decrypted_since(dir, id, path))?;
     store.known_project(&row).ok().flatten()
+}
+
+/// `original`, or the project open or let go here by `id` where it is now, which the index may have let go or not have followed: its name and folder.
+/// None for that project itself, moved to `dir`: what lies where it was is the copy.
+fn copied_from(api: &Api, id: &str, dir: &FsPath) -> Option<(String, PathBuf)> {
+    let open = api.projects.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade);
+    let let_go = || api.projects.left.lock().expect("left lock").get(id).cloned().flatten().map(|(_, to)| to);
+    let now = open.as_ref().and_then(|open| moved_to(api, open)).or_else(|| let_go().filter(|at| holds(at, id)));
+    if now.as_ref().is_some_and(|at| same_folder(at, dir)) { return None; }
+    if let Some(known) = original(api.calcifer.store(), id, dir) { return Some((known.name, known.path)); }
+    let at = now.or_else(|| open.map(|open| open.root.clone()))?;
+    (!same_folder(&at, dir) && holds(&at, id)).then(|| (folder_name(&at), at))
+}
+
+/// Whether `at` leads to `dir` itself: a symlink, a second mount, its name in another case.
+fn same_folder(at: &FsPath, dir: &FsPath) -> bool {
+    use platform::durable::FileId;
+    at == dir || FileId::at(at).is_ok_and(|other| FileId::at(dir).is_ok_and(|here| here == other))
+}
+
+/// Whether project `id` is in `at`.
+fn holds(at: &FsPath, id: &str) -> bool {
+    if vault::encrypted(at) { vault::kept_in_keybag(at) } else { kept_identity(at) }.is_some_and(|(held, _)| held == id)
 }
 
 /// The turn to give a new copy in `dir` its own id, from before its identity is read until it's written: opened twice at once, it gets
@@ -1184,7 +1222,7 @@ static COPYING: std::sync::LazyLock<(Mutex<HashSet<String>>, std::sync::Condvar)
 
 fn copy_turn(api: &Api, dir: &FsPath, kept: Option<(String, String)>) -> Result<Option<CopyTurn>, Error> {
     let logical = vault::logical(dir);
-    let Some((id, _)) = kept.filter(|(id, _)| original(api.calcifer.store(), id, &logical).is_some()) else { return Ok(None) };
+    let Some((id, _)) = kept.filter(|(id, _)| copied_from(api, id, &logical).is_some()) else { return Ok(None) };
     // Its gate first, which writing the id waits for: what holds the project alone may open it, and would wait for this turn.
     let gate = vault::read_for_writer(&logical)?;
     let (taken, freed) = &*COPYING;
@@ -1240,24 +1278,21 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
         if kept.as_ref().is_none_or(|(id, _)| id != &keybag.info().project_id) {
             return Err(Error::new(Kind::Conflict, "vault_identity", "This locked project's id doesn't match its key file."));
         }
-        if original(store, &keybag.info().project_id, &logical).is_some() {
+        if copied_from(api, &keybag.info().project_id, &logical).is_some() {
             return Err(Error::new(Kind::Conflict, "vault_copy", "Another folder already holds this locked project. Open that one, or move its folder here instead."));
         }
     }
     let (id, copy_of) = match &kept {
-        Some((id, _)) => match original(store, id, &logical) {
+        Some((id, _)) => match copied_from(api, id, &logical) {
             None => (id.clone(), None),
             Some(original) => (fresh_id(), Some(original)),
         },
         None => return Err(Error::new(Kind::Validation, "project_identity", format!("{} has no project id, so Cozy can't open it as a project.", dir.join(db::DB).display()))),
     };
-    let elsewhere = api.projects.open.lock().expect("projects lock").get(&id).and_then(Weak::upgrade).filter(|open| open.root != logical);
-    if let Some(open) = elsewhere
-        && at_work(api, &open) { return Err(moved_busy(&open)); }
     // Its name is its folder's (cl-1097): the index lists it so, and a folder renamed, here or by hand, renames it.
     let name = unique_name(api, &id, dir, folder_name(&logical))?;
-    if let Some(original) = copy_of {
-        let said = format!("{} is a copy of {} ({}), so Cozy opened it as a separate project called {name}.", logical.display(), original.name, original.path.display());
+    if let Some((original, at)) = copy_of {
+        let said = format!("{} is a copy of {original} ({}), so Cozy opened it as a separate project called {name}.", logical.display(), at.display());
         tracing::info!("{said}");
         COPIES.lock().expect("copies lock").insert(logical.clone(), said);
     }
@@ -1283,21 +1318,51 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
     if kept_keys.last() != Some(&key) || review {
         keep(Keep::Key { key: &key, fresh: kept_keys.is_empty() || rekeyed })?;
     }
+    // A copy came with its original's marker, by which this computer's machine would take the original to be here still.
+    if kept.as_ref().is_some_and(|(held, _)| held != &id) && logical.join(::api::machine::LOCAL_PRIVATE_MARKER).exists() {
+        crate::private_io::descriptor_for_mounted(&logical, &id, 1)?;
+    }
     vault::register_plain_root(&logical, &id)?;
     Ok(Identified { id, name, code, key })
 }
 
-/// Whether anything of it goes on where it was opened: a render, a run, or a chat's calls between two answers.
+/// Whether anything of it goes on where it was opened, or did as it was let go (`left`): a render, a run, or a chat's calls between two
+/// answers. Never waits: what holds one of the locks is work too, and may be who asks.
 fn at_work(api: &Api, open: &Project) -> bool {
-    *open.walking.lock().expect("walking lock") || api.calcifer.has_runs(&open.id) || !open.working.lock().expect("working lock").is_empty()
+    api.projects.left.lock().expect("left lock").contains_key(&open.id) || open.walking.try_lock().map_or(true, |walking| *walking) || api.calcifer.has_runs(&open.id) || open.working.try_lock().map_or(true, |working| !working.is_empty())
 }
 
-/// A project moved by hand while it works isn't taken up in its new place: its runs land in the old one.
-fn moved_busy(open: &Project) -> Error {
-    let said = format!("{} was moved out of {} while it had runs going.", folder_name(&open.root), open.root.display());
-    Error::new(Kind::Conflict, "project_busy", said)
-        .remedy("Move it back and they finish, or restart Cozy to open it where it is now. What was running may have to be run again there.")
-        .next("cozy restart")
+/// Where the folder of a project at work is now, wherever it was moved: None if that can't be told.
+fn moved_to(api: &Api, open: &Project) -> Option<PathBuf> {
+    let at = open.place.as_ref().filter(|_| at_work(api, open)).and_then(platform::durable::path_now)?;
+    kept_identity(&at).is_some_and(|(id, _)| id == open.id).then_some(at)
+}
+
+/// Project `id` isn't where it was open any more: Calcifer stops following its runs (`retire_project`), and what opens it where it is now
+/// takes up what went on (`Projects::open`).
+pub(crate) fn left(api: &Api, id: &str) {
+    let open = api.projects.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade);
+    if api.calcifer.has_runs(id) || open.as_ref().is_some_and(|open| at_work(api, open)) {
+        let moved = open.and_then(|open| Some((open.root.clone(), moved_to(api, &open)?)));
+        let mut left = api.projects.left.lock().expect("left lock");
+        let known = left.entry(id.to_owned()).or_default();
+        if moved.is_some() { *known = moved; }
+    }
+    api.calcifer.folder_moved(id);
+    api.calcifer.retire_project(id);
+}
+
+/// `open` is somewhere else now. What goes on for it here stops where it stands, as when Calcifer stops: what drives and exports its runs,
+/// its walk and its chats' calls. Its machines go on with its runs. `project_busy`: its database is still in use where it was.
+fn stop(api: &Api, open: &Project) -> Result<(), Error> {
+    left(api, &open.id);
+    for task in open.tasks.lock().expect("tasks lock").drain(..) { task.abort(); }
+    api.projects.lingering.lock().expect("lingering lock").remove(&open.id);
+    crate::events::release_project_readers(&open.id);
+    crate::events::project_closed(&open.id);
+    open.folder.close_connections(false, Instant::now() + vault::LOCK_DRAIN)?;
+    api.projects.open.lock().expect("projects lock").remove(&open.id);
+    Ok(())
 }
 
 /// What the first open of a folder found to be a copy tells, once: its new identity, and the project it was a copy of.
@@ -1461,6 +1526,20 @@ fn owe_unsent(store: &journal::ProjectStore) -> Result<(), Error> {
     }
 }
 
+impl Project {
+    /// Whether its folder is where it's open: not deleted, nor moved, with a copy of it on its way there or not.
+    fn in_place(&self) -> bool { self.root.exists() && (self.place.is_none() || db_file(&self.folder.dir) == self.db_file) }
+
+    /// `task` goes on for the project until it ends or the project is stopped (`stop`).
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> tokio::task::JoinHandle<()> {
+        let task = tokio::spawn(task);
+        let mut tasks = self.tasks.lock().expect("tasks lock");
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(task.abort_handle());
+        task
+    }
+}
+
 /// Starts the project's walker, or tells the one going that something was asked. Its board begins once the last walk's end is told.
 fn walk_under(api: &Arc<Api>, project: &Arc<Project>, walking: &mut bool) {
     if std::mem::replace(walking, true) {
@@ -1469,7 +1548,7 @@ fn walk_under(api: &Arc<Api>, project: &Arc<Project>, walking: &mut bool) {
     let active = project.jobs.begin();
     let walk = Walk::new(api, project);
     let api = api.clone();
-    tokio::spawn(async move {
+    project.spawn(async move {
         let access = match vault::admit_work(&walk.project).await {
             Ok(access) => access,
             Err(error) => {
@@ -1510,8 +1589,8 @@ fn walk_under(api: &Arc<Api>, project: &Arc<Project>, walking: &mut bool) {
 /// Keeps the board as the project's runs go, with the warnings their logs give, each once, as its asset's.
 fn following(api: &Arc<Api>, project: &Arc<Project>, active: u64) -> tokio::task::JoinHandle<()> {
     let mut tail = api.calcifer.subscribe();
-    let project = project.clone();
-    tokio::spawn(async move {
+    let (of, project) = (project, project.clone());
+    of.spawn(async move {
         loop {
             let (id, event) = match tail.recv().await {
                 Ok(heard) => heard,
@@ -1961,7 +2040,7 @@ async fn open(State(api): State<Arc<Api>>, headers: HeaderMap, retry:Option<axum
     let unread = match dir.join(db::DB).is_file() {
         true => {
             let identified = tokio::task::block_in_place(|| identify(&api, &dir)).map_err(Refusal)?;
-            api.projects.open_now(&identified.id).is_none().then_some(identified)
+            (!api.projects.worked_on(&identified.id)).then_some(identified)
         },
         false => None,
     };
@@ -5394,6 +5473,7 @@ impl Walk {
             work.push(async move { Done::Arrived { name, result: self.arrived_owed(&run.id, coming).await } }.boxed());
         }
         loop {
+            self.in_place()?;
             self.deletions()?;
             self.joined(&mut first).await?;
             self.arrivals(&mut first)?;
@@ -6412,6 +6492,7 @@ impl Walk {
 
     /// Takes in what ended: what reads it can have its turn.
     fn done<'a>(&'a self, done: Done, work: &mut FuturesUnordered<BoxFuture<'a, Done>>, followed: &mut HashSet<String>, first: &mut Option<Error>) -> Result<(), Error> {
+        self.in_place()?;
         let ended = |id: usize, how: End, name: &str| {
             let mut walker = self.project.walker.lock().expect("walker lock");
             walker.graph.end(id, how);
@@ -6566,6 +6647,15 @@ impl Walk {
                 Ok(None)
             }
         }
+    }
+
+    /// Refused once the project's folder isn't where it's open, before anything fails for that: the walk stops, and what it owes goes on
+    /// where the folder opens next.
+    fn in_place(&self) -> Result<(), Error> {
+        if self.project.in_place() { return Ok(()); }
+        let root = &self.project.root;
+        left(&self.host.api(), &self.project.id);
+        Err(Error::new(Kind::Conflict, "project_moved", format!("{} isn't in {} any more. Its render goes on once you open it where it is now.", folder_name(root), root.parent().unwrap_or(root).display())))
     }
 
     /// Whether job `key`, whose machine went as it was sent, is placed again: a few times, then it fails as sent.
@@ -8166,23 +8256,28 @@ impl Walk {
         let access = vault::admit_work(&self.project).await?;
         rendering.lock().expect("rendering lock").insert(rendered.clone(), 0.0);
         crate::events::project_settled(&folder.dir);
+        // Gone with this walk, and the cut with it: the one that takes its place cuts the same film.
+        let walk = Arc::new(());
+        let walking = Arc::downgrade(&walk);
         let cutting_result = tokio::task::spawn_blocking(move || {
             // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
             let _access = access.here();
             let _held = cutting.lock().expect("cutting lock");
             let dir = project.folder.dir.clone();
             // Each twentieth, so a page shows it moving and reads the project a few times, however long the film.
-            let told = move |done: f64| {
+            let told = move |done: f64| -> bool {
                 let mut now = rendering.lock().expect("rendering lock");
                 if now.get(&rendered).is_none_or(|was| done - was >= 0.05) {
                     now.insert(rendered.clone(), done.min(1.0));
                     drop(now);
                     crate::events::project_settled(&dir);
                 }
+                walking.strong_count() > 0
             };
             tools::cut_around(&ffmpeg, &ffprobe, &project.folder, pieces, &canvas, &cutting_name, &cache, &told)
         })
         .await;
+        drop(walk);
         // Its cut ended: a transition waiting on it looks again.
         vault::work_ended(&self.project.root);
         self.project.rendering.lock().expect("rendering lock").remove(&asset.name);

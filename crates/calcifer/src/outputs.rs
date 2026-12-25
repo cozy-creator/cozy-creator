@@ -326,6 +326,7 @@ impl Calcifer {
         let mut pause = Pause::default();
         let mut wrong: HashMap<(String, u32, u64), u32> = HashMap::new();
         loop {
+            if self.waits_for_folder(id) { return; }
             let (run, items) = match self.next_exports(id) {
                 Ok(Some(next)) => next,
                 Ok(None) => {
@@ -693,7 +694,9 @@ impl Calcifer {
         let moved = Arc::new(AtomicU64::new(0));
         let key = (run.id.clone(), item.name.clone(), item.index);
         lock(&self.exports.moving).insert(key.clone(), (moved.clone(), item.length));
+        let there = || self.still_there(run.id.as_str()).map_err(|_| Failure::Again("its project's folder was moved".into()));
         let work = async {
+            there()?;
             blocking({
                 let (root, out_dir) = (root, out_dir.clone());
                 // A project's folder that has gone meanwhile (moved, deleted) stays gone.
@@ -737,7 +740,7 @@ impl Calcifer {
             let measured = self.measured(item, &staged).await;
             let _batch = batch(&gate).await.map_err(Failure::Again)?;
             // It waits on its project's turn and the store's commit: off the async workers, which answer the page.
-            tokio::task::block_in_place(|| self.land(run, item, &staged, &dest, measured.as_ref()))?;
+            tokio::task::block_in_place(|| there().and_then(|()| self.land(run, item, &staged, &dest, measured.as_ref())))?;
             remove(&suffixed(&dest, HELD));
             Ok(())
         };
