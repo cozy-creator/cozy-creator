@@ -3666,8 +3666,11 @@ mod model_need_tests {
             });
         });
         let runs = local_package(dir.path(), "_/minimax-h3");
+        let store = runs.publisher.store();
+        let base = crate::storage::local(store, "local/base").unwrap().unwrap();
+        crate::held_models::Pulled { model: "author/first".into(), release: "0.1.0".into(), lane: "bf16".into(), tree: base.tree }.record(store).unwrap();
         let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [
-            {"name": "make", "models": [{"path": "make.models.first", "class": "Model"}], "calls": [{"package": "acme/two", "function": "draw"}]},
+            {"name": "make", "models": [{"path": "make.models.first", "class": "Model", "components": ["transformer"]}], "calls": [{"package": "acme/two", "function": "draw"}]},
             {"name": "draw", "internal": true, "models": [{"path": "draw.models.second", "class": "Model", "default": "author/second@0.1.0"}]},
         ]});
         let (generation, native) = ("b".repeat(32), crate::native_executor::NativeExecutor::Strassen(dir.path().join("cozy-runtime")));
