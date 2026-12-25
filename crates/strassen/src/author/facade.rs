@@ -3297,9 +3297,9 @@ impl<'r> Request<'r> {
     /// How many tokens the conversation in `s`, which `model` just answered, can grow to on this
     /// machine: what the model can read, or less where the card would run out first. Counted is all
     /// the card could give it, since what other models and conversations hold makes room. A longer
-    /// one may still be read with the weights streamed, which is many times slower.
+    /// one that goes on from an answer is refused ([`AuthorError::ContextLengthExceeded`]).
     pub fn room(&mut self, s: &mut Session<'r>, model: &'static Lm) -> AuthorResult<Option<usize>> {
-        crate::author::llm::room_of(&mut **self.host.borrow_mut(), s, model)
+        crate::author::llm::room_of(&mut **self.host.borrow_mut(), s, model, s.consumed())
     }
 
     /// Encode text + ordered multimodal media through `spec.model` bound to `role` under this
@@ -6016,6 +6016,8 @@ pub struct SessionRequestHost<'a> {
     speculative_vram_headroom_override: Option<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
     simulate_kv_host_spilled: bool,
+    #[cfg(test)]
+    card_bytes: Option<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
     speculative_repair_fault: Arc<Mutex<Option<&'static str>>>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -6096,6 +6098,8 @@ impl<'a> SessionRequestHost<'a> {
             speculative_vram_headroom_override: None,
             #[cfg(any(test, feature = "test-hooks"))]
             simulate_kv_host_spilled: false,
+            #[cfg(test)]
+            card_bytes: None,
             #[cfg(any(test, feature = "test-hooks"))]
             speculative_repair_fault: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -6557,6 +6561,13 @@ impl<'a> SessionRequestHost<'a> {
     #[doc(hidden)]
     pub fn with_simulated_kv_host_spill(mut self, spilled: bool) -> Self {
         self.simulate_kv_host_spilled = spilled;
+        self
+    }
+
+    /// A card of `bytes`, on a host without one.
+    #[cfg(test)]
+    pub(crate) fn with_card_bytes(mut self, bytes: u64) -> Self {
+        self.card_bytes = Some(bytes);
         self
     }
 
@@ -7184,6 +7195,10 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn model_ceiling_bytes(&self) -> Option<u64> {
+        #[cfg(test)]
+        if self.card_bytes.is_some() {
+            return self.card_bytes;
+        }
         self.session.backend().engine().model_ceiling_bytes()
     }
 
