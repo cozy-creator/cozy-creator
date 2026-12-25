@@ -62,7 +62,14 @@ pub struct H3CondOptConfig {
 impl Default for H3CondOptConfig {
     fn default() -> Self {
         Self {
-            pcrg: Some(PcrgPruneConfig::default()),
+            pcrg: Some(PcrgPruneConfig {
+                anchor_every_frames: 8,
+                l2_rel_threshold: 0.08,
+                min_keep_ratio: 0.25,
+                max_keep_ratio: 0.40,
+                preserve_first_frame: true,
+                preserve_last_frame: false,
+            }),
             kv_cache_enabled: true,
             kv_storage_dtype: KvStorageDType::Fp8E4m3,
             kv_policy: KvResidencyPolicy::Auto,
@@ -90,8 +97,10 @@ impl H3CondOptConfig {
     /// Derive the default conditioning optimization policy for an [`InferenceProfile`]:
     /// - `Exact`: disabled (exact unpruned/uncached baseline control)
     /// - `Quality`: conservative PCRG (`l2_rel_threshold = 0.05`, `min_keep_ratio = 0.35`,
-    ///   `preserve_last_frame = true`) + FP8 `KvCache` with 1 mid-loop refresh at `sol_dense_steps`
-    /// - `Fast` / `Aggressive`: default PCRG (`0.08` / `0.25`) + FP8 `KvCache` with 0 refreshes
+    ///   `max_keep_ratio = 0.55`, `preserve_last_frame = true`) + FP8 `KvCache` with 1 mid-loop
+    ///   refresh at `sol_dense_steps`
+    /// - `Fast` / `Aggressive`: default PCRG (`0.08` / `min 0.25` / `max 0.40`, >=60% pruning) +
+    ///   FP8 `KvCache` with 0 refreshes
     pub fn for_profile(profile: InferenceProfile, sol_dense_steps: usize) -> Self {
         match profile {
             InferenceProfile::Exact => Self::disabled(),
@@ -100,6 +109,7 @@ impl H3CondOptConfig {
                     anchor_every_frames: 8,
                     l2_rel_threshold: 0.05,
                     min_keep_ratio: 0.35,
+                    max_keep_ratio: 0.55,
                     preserve_first_frame: true,
                     preserve_last_frame: true,
                 }),
@@ -1858,8 +1868,7 @@ mod tests {
             anchor_every_frames: 0,
             l2_rel_threshold: 0.08,
             min_keep_ratio: 0.0,
-            preserve_first_frame: true,
-            preserve_last_frame: false,
+            ..Default::default()
         };
 
         // Helper: 4 latent frames of [1, 24, 4, 4, 4] (= 4 patches/frame, 16 tokens total).

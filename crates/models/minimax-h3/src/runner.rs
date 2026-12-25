@@ -2040,9 +2040,12 @@ async fn denoise_h3_ref2va_with_kv_cache<'r>(
                     let v_u = outs.pop().expect("v_u");
                     let k_u = outs.pop().expect("k_u");
                     let next_cur = outs.pop().expect("h_out");
+                    // Drop the previous block's full-sequence activation (`cur`) BEFORE encoding
+                    // and writing `(k_u, v_u)` into `kv_cache`, immediately freeing ~1.5-2.7 GiB
+                    // of VRAM headroom for on-GPU FP8 quantization.
+                    cur = next_cur;
                     kv_cache.write_layer(blk_idx, &k_u, &v_u)?;
                     drop((k_u, v_u));
-                    cur = next_cur;
                 } else {
                     cur = req
                         .compute(
@@ -3820,6 +3823,23 @@ mod tests {
             cfg.hidden_size as usize,
         )
         .unwrap();
+        struct WorkDirGuard(std::path::PathBuf);
+        impl Drop for WorkDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let work_dir = WorkDirGuard(std::env::temp_dir().join(format!(
+            "minimax-h3-kv-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )));
+        std::fs::create_dir_all(&work_dir.0).unwrap();
+        let work_dir_path = work_dir.0.clone();
+
         let mut harness = LocalRunHarness::new();
 
         let run_case = |host: &mut HostAuthorSession,
@@ -3831,7 +3851,7 @@ mod tests {
                         opt: &H3CondOptConfig|
          -> H3DenoiseOutput {
             let nw = fold.then_some(norm_weights.as_slice());
-            let mut env = harness.env();
+            let mut env = harness.env().with_work_dir(&work_dir_path);
             let arg = (&cfg, plan_ref, &schedule, text_b, adaln_ref, &attn_policy, &outliers, nw, opt);
             host.run_request_with(&mut env, 1, &arg, |r, (c, p, s, tb, ad, ap, ol, nw_opt, co)| {
                 Box::pin(async move {
