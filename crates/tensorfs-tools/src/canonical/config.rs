@@ -2042,7 +2042,10 @@ pub(super) fn synth_lora_config(comp: &Component) -> Config {
     // An adapter of whole changes has no rank.
     if let Some(r) = rank {
         out.insert("r".into(), json!(r));
-        out.insert("lora_alpha".into(), json!(cfg_f64(&comp.config, &["lora_alpha"]).unwrap_or(r as f64)));
+        // Not made up: ranks differ, and a module without an α takes its own rank.
+        if let Some(alpha) = cfg_f64(&comp.config, &["lora_alpha"]) {
+            out.insert("lora_alpha".into(), json!(alpha));
+        }
     }
     out.insert("use_dora".into(), json!(use_dora));
     if !out.contains_key("target_modules") {

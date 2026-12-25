@@ -75,17 +75,30 @@ export function useCanRent(): boolean {
   return useSignedIn() && !data?.signed_out?.length
 }
 
-/** Whether `dev = true` is set in Cozy's config (`GET /v1/settings`), gating developer-only forms. */
-export function useDevMode(): boolean {
+function useSettings() {
   const { client } = useConnection()
-  const { data } = useQuery({
+  return useQuery({
     queryKey: ["settings"],
     queryFn: ({ signal }) => client.settings(signal),
     enabled: !client.transport.channel,
     staleTime: 60_000,
-    retry: false,
-  })
-  return Boolean(data?.dev)
+  }).data
+}
+
+/** Whether `dev = true` is set in Cozy's config (`GET /v1/settings`), gating developer-only forms. */
+export const useDevMode = () => Boolean(useSettings()?.dev)
+
+/** What rewrites a prompt that names no rewriter of its own: `off` for nothing. */
+export const useRewriterSetting = () => useSettings()?.prompt_enhancer || "qwen4"
+
+/** Whether a prompt is sent as written. `fixed`: it is, by Settings, which only they can change. */
+export function AsWritten({ checked, fixed, onChange }: { checked: boolean; fixed: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <label className="as-written" title={fixed ? "Rewriting is off in Settings" : undefined}>
+      <input type="checkbox" className="canvas-control" checked={checked} disabled={fixed} onChange={(event) => onChange(event.target.checked)} />
+      Send my prompt as I wrote it
+    </label>
+  )
 }
 
 /** The time, every `every` ms while `live`: what a countdown or a running clock reads. Read again before it's drawn as it goes live. */

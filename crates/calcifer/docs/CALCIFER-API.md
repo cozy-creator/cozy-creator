@@ -255,10 +255,10 @@ a spec.
 - `POST /v1/packages/install`: installs a `.wasm` package from a local `path`, inline `wasm_base64`, or a TensorHub release carrying a `.wasm` artifact into `~/.cozy/packages/<sha256>/` (verifying 64-hex SHA-256, `\0asm` magic, 32 MiB cap, `open_nofollow`, atomic writes), emits `tools.changed`, and returns `InstalledPackage`. Refuses legacy Python-only Hub releases loudly (`422 wasm_artifact_required`) and built-in overwrites (`409 builtin_package_cannot_overwrite`).
 - `DELETE /v1/packages/installed/{org}/{name}`: uninstalls a `.wasm` package, garbage-collects `<sha256>/` when unreferenced, and emits `tools.changed`. Loudly refuses built-in packages (`409 builtin_package_cannot_uninstall`).
 - `GET /v1/targets?target=&hub=&on=&tree=&at=`: what a run of `target` on that machine calls, resolved as `POST /v1/runs` resolves it; with `tree` and `at`, local code's `code`, `target` its function:
-  `{package, function?, release, release_from: asked|installed|latest|local, summary, interface, functions, contract?, request?, next?}`:
+  `{package, function?, release, release_from: asked|installed|latest|local, summary, interface, functions, contract?, request?, rewrites?, next?}`:
   `interface` is the package's `cozy.package/1` interface document. For a local `cozy.package/1` directory, it is read directly from `manifest.json` without executing package code (legacy Python `pyproject.toml`/`uv.lock` sources are refused with `legacy_python_local_code_retired`); `functions` `[{function, description}]` is what a
   person runs of it, with no internal function or recipe. A named function is checked as a run checks it, and `contract` is its contract as people
-  read it, `request` its schema. `next` names the functions to describe.
+  read it, `request` its schema; `rewrites` that its prompt is rewritten first, unless Settings or the run say otherwise. `next` names the functions to describe.
 - `PUT /v1/files/sha256:<hex>`: the one way a client's file reaches Calcifer, for a run, an import, a model or a machine update to name by its digest. Its
   bytes, which must hash to its name: `201`, or `200` when held, with
   `{digest, length, media_type}`. With `Content-Range: bytes a-b/len`, one part: `204` with `Cozy-Held: a-b,c-d` until it is whole and

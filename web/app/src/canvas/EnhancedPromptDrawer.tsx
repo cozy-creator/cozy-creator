@@ -1,6 +1,6 @@
-import { useQuery } from "@tanstack/react-query"
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
+import { AsWritten, useRewriterSetting } from "../panels/common"
 import { Icon } from "../ui/Icon"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
@@ -61,18 +61,12 @@ export function EnhancedPromptDrawer({
   const store = useCanvasStore()
   const { client } = useConnection()
   const panelId = useId()
-  const { data: settings } = useQuery({
-    queryKey: ["settings"],
-    queryFn: ({ signal }) => client.settings(signal),
-    enabled: !client.transport.channel,
-    staleTime: 60_000,
-  })
 
   // The box's own choice as a render reads it (`EnhancerMode::parse_lenient`), else Settings'.
   const own = String(store.valueOf(name, "rewriter") ?? "").trim()
   const ownLower = own.toLowerCase()
   const skips = /^(off|raw|none)$/.test(ownLower)
-  const setting = settings?.prompt_enhancer || "qwen4"
+  const setting = useRewriterSetting()
   const enhancerMode = skips
     ? "off"
     : /^(native|official)$/.test(ownLower)
@@ -207,16 +201,7 @@ export function EnhancedPromptDrawer({
             >
               {busy ? "Enhancing…" : "Refresh"}
             </button>
-            <label className="enhanced-drawer-skip" title={off && !skips ? "Rewriting is off in Settings" : undefined}>
-              <input
-                type="checkbox"
-                className="canvas-control"
-                checked={off}
-                disabled={off && !skips}
-                onChange={(event) => void store.setField(name, "rewriter", event.target.checked ? "off" : null)}
-              />
-              Send my prompt as I wrote it
-            </label>
+            <AsWritten checked={off} fixed={off && !skips} onChange={(checked) => void store.setField(name, "rewriter", checked ? "off" : null)} />
           </div>
           {note && <p className="enhanced-drawer-note muted">{note}</p>}
         </div>

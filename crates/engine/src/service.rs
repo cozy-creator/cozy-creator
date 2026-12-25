@@ -153,8 +153,6 @@ impl Service {
             encrypt_objects,
             register_global_ephemeral,
         )?;
-        // A project whose folder went while this machine wasn't running leaves nothing here (cl-1031).
-        engine.forget_gone_projects();
         // A completed request does not prove its retained CUDA context ended. A prior
         // machine's executor cannot be adopted (nothing can reach it), so it is ended now
         // and GPU admission stays fenced until its exit is observed.
@@ -200,6 +198,9 @@ impl Service {
             Err(error) if error.is_unsupported() => (),
             Err(error) => return Err(io::Error::other(error)),
         }
+        // A project whose folder went while this machine wasn't running leaves nothing here (cl-1031). Its records said which processes
+        // to end.
+        engine.forget_gone_projects();
         let service = Arc::new(Self {
             catalog: Catalog::new(generations)?.with_private(engine.memory_root().map(|root| root.join("generations"))),
             engine,
@@ -965,7 +966,11 @@ impl Service {
                             }
                         }
                     }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => to_remove.push(key),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        // Erased with its project: nothing is loaded for it any more.
+                        pool.scheduler().cancel_job(sent.job, "canceled");
+                        to_remove.push(key);
+                    }
                     Err(_) => {}
                 }
             }
@@ -1174,7 +1179,7 @@ impl Service {
                     } else if invocation.degree > 0 {
                         let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|sent| sent.job);
                         match sent {
-                            Some(job) if short_jobs.contains_key(&job) => WAITS_FOR_ROOM.to_owned(),
+                            Some(job) if self.engine.files_in_memory() && short_jobs.contains_key(&job) => WAITS_FOR_ROOM.to_owned(),
                             Some(job) if pool.scheduler().waits_for_ram(job) => "waiting for free RAM".to_owned(),
                             _ => sent.and_then(|job| pool.short_of_memory(job)).unwrap_or_else(|| "waiting for a free GPU".to_owned()),
                         }
@@ -1266,7 +1271,7 @@ impl Service {
             Err(bytes) => bytes,
             Ok(job) => {
                 if pool.scheduler().short_of_ram().waiting.contains_key(&job) {
-                    pool.scheduler().plan_failed(job, crate::output_capacity::NO_ROOM);
+                    pool.scheduler().plan_failed(job, api::output_capacity::NO_ROOM);
                 }
                 return Ok(());
             }
@@ -1275,7 +1280,7 @@ impl Service {
             if pool.hold_files(&self.engine, key.clone(), bytes).is_some() {
                 return Ok(()); // given back at once, which wakes the next pass
             }
-            let failed = self.engine.fail_unstarted(&record.id, "machine_memory_small", crate::output_capacity::NO_ROOM);
+            let failed = self.engine.fail_unstarted(&record.id, "machine_memory_small", api::output_capacity::NO_ROOM);
             if let Some(calls) = self.calls() { calls.ended(&record.id); }
             failed.map(drop)
         })

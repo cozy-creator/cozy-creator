@@ -32,6 +32,9 @@ pub(crate) use crate::format::{
 pub(crate) const COZY_ARCH_LOKR: &str = "cozy.lokr/1";
 pub(crate) const COZY_ARCH_HIDREAM_O1: &str = "cozy.hidream_o1.mm/1";
 pub(crate) const COZY_ARCH_HUNYUAN_IMAGE_3: &str = "cozy.hunyuan_image_3.mm/1";
+/// The identity of what this module and `import::lora` write, in the tables' digest (`import::tables_digest`): changed whenever that
+/// is, or an import made before is taken for the same.
+pub(crate) const RULE: &str = "cozy.canonical/1";
 /// A model nothing here knows, stored as its source has it.
 pub(crate) const COZY_ARCH_UNRECOGNIZED: &str = "cozy.unrecognized/1";
 
