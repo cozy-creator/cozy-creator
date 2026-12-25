@@ -230,6 +230,10 @@ pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, Enh
                 _ => {}
             }
         }
+        // Written for settings that no longer go out with it (#5939): the box asks for another.
+        if fields.contains_key("inferred_params") {
+            ep.basis = None;
+        }
         // A shown draft emptied by hand stays shown: the box shows it, and Original's words go.
         if !ep.is_empty() || ep.active {
             out.insert(model_key.clone(), ep);
@@ -2475,17 +2479,19 @@ mod tests {
     fn what_another_build_stored_in_a_rewrite_is_dropped_and_the_project_opens() {
         let held = enhanced_map(Some(&json!({
             "minimax-h3/generate": {
-                "prompt": "Enhanced summary", "active": true, "beats": ["Beat 1"], "inferred_params": {"duration_s": 15}, "of_a_newer_build": [1],
+                "prompt": "Enhanced summary", "active": true, "basis": "b1", "beats": ["Beat 1"], "of_a_newer_build": [1],
                 "chosen": {"duration_s": {"value": 15, "said": "15 second"}},
             },
             "minimax-h3/edit": {"beats": ["Only legacy beats"]},
             "qwen-image-2/image": {"prompt": "A lake", "chosen": "another shape"},
+            "flux.3-klein/image": {"prompt": "For 15 s", "basis": "b1", "inferred_params": {"aspect_ratio": "16:9"}},
         })))
         .unwrap();
         let kept = &held["minimax-h3/generate"];
-        assert_eq!(kept.to_value(), json!({"prompt": "Enhanced summary", "active": true, "chosen": {"duration_s": {"value": 15, "said": "15 second"}}}));
+        assert_eq!(kept.to_value(), json!({"prompt": "Enhanced summary", "active": true, "basis": "b1", "chosen": {"duration_s": {"value": 15, "said": "15 second"}}}));
         assert!(!held.contains_key("minimax-h3/edit"));
         assert!(held["qwen-image-2/image"].chosen.is_empty());
+        assert_eq!(held["flux.3-klein/image"].basis, None, "its words are for settings that don't go out");
     }
 
     #[test]

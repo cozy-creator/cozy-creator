@@ -397,10 +397,18 @@ fn with_settings(guide: &str, specs: &[InferableParamSpec]) -> String {
     )
 }
 
-/// Whether `text` holds the asked-for object or a part of it, however it's quoted.
+/// Whether `text` holds the asked-for object or a part of it, however it's quoted, or its keys on lines of their own.
 fn holds_envelope(text: &str) -> bool {
-    let after = |key: &str| text.match_indices(key).any(|(at, _)| text[at + key.len()..].trim_start().starts_with(':'));
-    text.contains("{\"") || text.contains("{'") || [r#""prompt""#, "'prompt'", r#""params""#, "'params'"].into_iter().any(after)
+    let quote = |c: char| matches!(c, '"' | '\'' | '`' | '“' | '”' | '„' | '‘' | '’');
+    let key = |key: &str| {
+        text.match_indices(key).any(|(at, _)| {
+            let (before, after) = (&text[..at], &text[at + key.len()..]);
+            let quoted = before.ends_with(quote) && after.starts_with(quote);
+            let before = before.trim_end_matches(quote).trim_end_matches([' ', '\t']);
+            after.trim_start_matches(quote).trim_start().starts_with(':') && (quoted || before.is_empty() || before.ends_with(['{', ',', '\n']))
+        })
+    };
+    text.contains("{\"") || text.contains("{'") || key("prompt") || key("params")
 }
 
 /// The prompt and the settings of a structured reply. Plain text without any such object is the prompt as it
@@ -1062,7 +1070,7 @@ mod tests {
             StagedInputs::new(),
             dir.path().to_path_buf(),
             json!({
-                "texts": ["A sweeping panoramic sunset over snow-dusted alpine ridges with a trail marker reading {x}."],
+                "texts": ["A sweeping panoramic sunset over snow-dusted alpine ridges with a trail marker reading {x}. A terminal prompt: green on black."],
                 "finish_reason": "stop"
             }),
         );
@@ -1070,7 +1078,7 @@ mod tests {
             serde_json::from_value(plain_ok.expect("plain fallback succeeds")).unwrap();
         assert_eq!(
             plain_out.prompt,
-            "A sweeping panoramic sunset over snow-dusted alpine ridges with a trail marker reading {x}."
+            "A sweeping panoramic sunset over snow-dusted alpine ridges with a trail marker reading {x}. A terminal prompt: green on black."
         );
         assert!(plain_out.params.is_empty());
 
@@ -1102,6 +1110,9 @@ mod tests {
             r#"Enhanced result: {"pro"#,
             "{'prompt': 'A wide sunset.', 'params': {'duration_s': 10}}",
             r#""prompt": "A wide sunset.", "params": {"duration_s": 10}"#,
+            r#"{prompt: "A wide sunset.", params: {duration_s: 10}}"#,
+            "{“prompt”: “A wide sunset.”, “params”: {}}",
+            "prompt: A wide sunset.\nparams: none",
             "{\"prompt\":\"summary:\nA wide sunset.\",\"params\":{}}",
             r#"A terminal shows the line {"prompt": "login"} in green letters, rain on the window."#,
         ] {
@@ -1144,7 +1155,7 @@ mod tests {
         let out_infer: EnhanceOutput =
             serde_json::from_value(ok_infer.expect("official infer succeeds")).unwrap();
         assert_eq!(out_infer.prompt, "A sweeping panoramic neon skyline.");
-        assert_eq!(out_infer.params.get("aspect_ratio"), Some(&json!("16:9")));
+        assert_eq!(out_infer.params["aspect_ratio"], Chosen { value: json!("16:9"), said: String::new() });
 
         // 2. When `inferable_params` omits `aspect_ratio` (user-locked), `params` stays empty.
         let req_locked = json!({

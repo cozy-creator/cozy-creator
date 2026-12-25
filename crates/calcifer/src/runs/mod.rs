@@ -3,6 +3,7 @@
 //! files sniffed, hashed and staged, video segments cut, and the machine's RunSpec built. Every
 //! client sends the same unbound request; none builds a spec.
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
