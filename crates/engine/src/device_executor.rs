@@ -995,9 +995,6 @@ impl DeviceExecutor {
             .stdin(Stdio::null())
             .stdout(File::create(config.root.join("stdout.log"))?)
             .stderr(File::create(config.root.join("stderr.log"))?);
-        // Any executor may hold an encrypted project's call (cl-984): none writes a core.
-        #[cfg(unix)]
-        platform::private_exec::limit_cores(&mut command).map_err(io::Error::from)?;
         // Prevent spawned executors from gaining privileges via setuid/setgid or file caps
         // (`PR_SET_NO_NEW_PRIVS` on Linux; `cl-1416` / RB-12).
         platform::private_exec::no_new_privs(&mut command).map_err(io::Error::from)?;
@@ -1013,7 +1010,6 @@ impl DeviceExecutor {
             Some(launcher) => launcher.spawn(command)?,
             None => command.spawn()?,
         };
-        crate::process::record_executor_pid(child.id());
         // Move the native executor child into its containment scope immediately after spawn.
         let child = match scope.as_deref().map(|scope| scope.adopt(child.id())) {
             Some(Err(error)) => {

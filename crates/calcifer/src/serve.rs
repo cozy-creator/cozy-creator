@@ -79,9 +79,6 @@ pub fn main_with_home(explicit_home: Option<PathBuf>) -> ExitCode {
     // What Calcifer inherited never reaches its worker or helper children.
     #[cfg(unix)]
     platform::process::cloexec_from(3);
-    // The controller holds keybags and project data: it writes no core, but stays dumpable (cl-984).
-    #[cfg(unix)]
-    let _ = platform::private_exec::limit_own_cores();
     // A panic says nothing on stderr; the health log names its place, never its message.
     std::panic::set_hook(Box::new(crate::health::panicked));
     // Before the runtime's workers start: Linux names the calling thread.
