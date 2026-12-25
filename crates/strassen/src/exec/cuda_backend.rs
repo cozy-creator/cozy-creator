@@ -29901,6 +29901,24 @@ mod cr444_runtime_safety_tests {
         assert_eq!(run(whole + lacked.lacked_bytes, Some(lacked)).0, blocks);
     }
 
+    /// Each step tried the whole model again: without rounding, tiny blocks take less than two slots to copy them in.
+    #[test]
+    fn a_plan_of_tiny_blocks_that_finds_no_room_is_tried_once() {
+        let (g, mut be, ladder, state) = twelve_blocks(64);
+        assert!(ladder.taken(0) < ladder.taken(1));
+        let ins = BTreeMap::from([(g.inputs[0], ExecInput::Device(state))]);
+        be.config_mut().oom_limit_bytes = Some(ladder.peak(0) - 1);
+        let mut last = None;
+        let ran = [(); 4].map(|()| {
+            let runner = OomStepDownRunner::new().after(last);
+            let (said, receipt) = runner.run_bound(&g, &ladder, &mut be, &ins, &BTreeMap::new()).unwrap();
+            last = Some(receipt.fit);
+            (receipt.step_downs, said.host_outputs)
+        });
+        assert_eq!(ran.each_ref().map(|(step_downs, _)| *step_downs), [1, 0, 0, 0]);
+        assert!(ran.iter().all(|(_, said)| *said == ran[0].1));
+    }
+
     /// `cr-491`: a step's in-place state left the GPU to make room for that same step, on the path
     /// that runs without graph capture, and the step's writes were lost.
     #[test]
