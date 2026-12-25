@@ -1818,10 +1818,13 @@ async fn decode_audio_stereo_on_request(
     ))
 }
 
+/// A video being written: its settings, its sound (left and right side) and its writer, which an OOM retry starts anew.
+type H3Mp4<'m> = (&'m Mp4StreamWriterConfig, Option<(&'m [f32], &'m [f32])>, &'m mut Option<Mp4StreamWriter>);
+
 struct H3VideoDecodeState<'r, 'm, S> {
     tile_ctx: H3VaeTileContext<'r>,
     user: &'m mut S,
-    mp4: Option<(&'m Mp4StreamWriterConfig, &'m mut Option<Mp4StreamWriter>)>,
+    mp4: Option<H3Mp4<'m>>,
 }
 
 /// Unified symmetric single-GPU & multi-GPU MiniMax-H3 tiled Video VAE decode on
@@ -1831,13 +1834,13 @@ struct H3VideoDecodeState<'r, 'm, S> {
 async fn decode_h3_video_tiled_on_request<'r, S>(
     req: &mut Request<'r>,
     meta: &H3VideoSessionMeta,
-    rank0: Option<(&[f32], [usize; 5], &Mp4StreamWriterConfig, &mut Option<Mp4StreamWriter>)>,
+    rank0: Option<(&[f32], [usize; 5], H3Mp4<'_>)>,
     state: &mut S,
     mut on_reset: impl FnMut(&mut S),
     mut on_frames: impl FnMut(&mut S, &mut Mp4StreamWriter, Rgb8FrameChunk) -> crate::Result<()>,
 ) -> AuthorResult<usize> {
     let (rank0_plan, rank0_oom, z_denorm_owned, rank0_shape, mp4) = match rank0 {
-        Some((z_host_f32, latent_shape, mp4_cfg, mp4_writer_slot)) => {
+        Some((z_host_f32, latent_shape, mp4)) => {
             let prep = (|| {
                 let z_denorm = denormalize_h3_video_latents_f32(&meta.video_dec_cfg, z_host_f32)
                     .map_err(|e| e.into_author_error("h3_vit_video_denorm"))?;
@@ -1851,7 +1854,7 @@ async fn decode_h3_video_tiled_on_request<'r, S>(
                     Some(oom),
                     Some(z_denorm),
                     Some(latent_shape),
-                    Some((mp4_cfg, mp4_writer_slot)),
+                    Some(mp4),
                 ),
                 Err(err) => {
                     if req.distributed().rank().is_distributed() {
@@ -1881,16 +1884,16 @@ async fn decode_h3_video_tiled_on_request<'r, S>(
         |st| {
             st.tile_ctx.clear();
             on_reset(st.user);
-            if let Some((mp4_cfg, writer_slot)) = st.mp4.as_mut() {
+            if let Some((mp4_cfg, sound, writer_slot)) = st.mp4.as_mut() {
                 drop(writer_slot.take());
-                **writer_slot = Some(Mp4StreamWriter::start((*mp4_cfg).clone()).map_err(|e| {
+                **writer_slot = Some(Mp4StreamWriter::start((*mp4_cfg).clone(), *sound).map_err(|e| {
                     invalid_op("Mp4StreamWriter::start", format!("retry failed: {e}"))
                 })?);
             }
             Ok(())
         },
         |st, chunk| {
-            if let Some((_, writer_slot)) = st.mp4.as_mut() {
+            if let Some((.., writer_slot)) = st.mp4.as_mut() {
                 let w = writer_slot
                     .as_mut()
                     .expect("mp4_writer initialized before streaming decode");
@@ -1937,7 +1940,7 @@ async fn stream_decode_and_mux_h3_mp4<'r, S>(
                 "ffmpeg is required on PATH for MiniMax-H3 BT.709 H.264+AAC MP4 muxing",
             ));
         }
-        Mp4StreamWriter::start(mp4_cfg.clone())
+        Mp4StreamWriter::start(mp4_cfg.clone(), audio)
             .map(Some)
             .map_err(|e| invalid_op("Mp4StreamWriter::start", e))
     })() {
@@ -1952,7 +1955,7 @@ async fn stream_decode_and_mux_h3_mp4<'r, S>(
     let _ = decode_h3_video_tiled_on_request(
         req,
         meta,
-        Some((z_host_f32, latent_shape, mp4_cfg, &mut mp4_writer)),
+        Some((z_host_f32, latent_shape, (mp4_cfg, audio, &mut mp4_writer))),
         state,
         on_reset,
         on_frames,
@@ -1960,7 +1963,7 @@ async fn stream_decode_and_mux_h3_mp4<'r, S>(
     .await?;
     finish_h3_mp4_writer(
         mp4_writer.take().expect("mp4_writer initialized"),
-        audio,
+        audio.is_some(),
         expected_frames,
         true,
     )
@@ -1984,17 +1987,14 @@ fn extract_h3_audio_window_at_frame(
 }
 
 fn finish_h3_mp4_writer(
-    mut writer: Mp4StreamWriter,
-    audio: Option<(&[f32], &[f32])>,
+    writer: Mp4StreamWriter,
+    expect_audio: bool,
     expected_frames: usize,
     verify: bool,
 ) -> AuthorResult<Mp4WriteSummary> {
-    if let Some((l, r)) = audio {
-        writer.push_audio_stereo_f32(l, r).map_err(|e| invalid_op("Mp4StreamWriter::push_audio_stereo_f32", e))?;
-    }
     let summary = writer.finish().map_err(|e| invalid_op("Mp4StreamWriter::finish", e))?;
     if verify {
-        verify_mp4_mux_summary(&summary, expected_frames, audio.is_some(), "check_mux")?;
+        verify_mp4_mux_summary(&summary, expected_frames, expect_audio, "check_mux")?;
     }
     Ok(summary)
 }
@@ -2007,9 +2007,10 @@ fn mux_rgb8_mp4_bytes(
     verify: bool,
 ) -> AuthorResult<Vec<u8>> {
     let out_path = cfg.output_path.clone();
-    let mut writer = Mp4StreamWriter::start(cfg).map_err(|e| invalid_op("Mp4StreamWriter::start", e))?;
+    let sound = audio.map(|(l, r)| (l.as_slice(), r.as_slice()));
+    let mut writer = Mp4StreamWriter::start(cfg, sound).map_err(|e| invalid_op("Mp4StreamWriter::start", e))?;
     writer.push_rgb8_chunk(frames_rgb, frame_count).map_err(|e| invalid_op("Mp4StreamWriter::push_rgb8_chunk", e))?;
-    let _ = finish_h3_mp4_writer(writer, audio.map(|(l, r)| (l.as_slice(), r.as_slice())), frame_count, verify)?;
+    let _ = finish_h3_mp4_writer(writer, audio.is_some(), frame_count, verify)?;
     fs::read(&out_path).map_err(|e| invalid_op("read_mp4", e))
 }
 
@@ -3916,13 +3917,10 @@ async fn prepare_h3_upscale_on_request<'r>(
             raw
         } else {
             let passthrough_path = work_dir.join("upscale-passthrough.mp4");
-            let mut mp4_cfg =
+            let mp4_cfg =
                 Mp4StreamWriterConfig::new(&passthrough_path, src.orig_width, src.orig_height)
                     .with_preset("ultrafast")
                     .with_fps_rational(src.fps.0, src.fps.1);
-            if src.audio_stereo.is_none() {
-                mp4_cfg.audio = None;
-            }
             mux_rgb8_mp4_bytes(mp4_cfg, &src.rgb_frames, src.orig_frames, src.audio_stereo.as_ref(), true)?
         };
         return Ok(LeaderPrep::ShortCircuit(MinimaxH3ExecOutput {
@@ -4156,13 +4154,10 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
 
     req.stage("decoding");
     let out_mp4_path = local.work_dir.join("minimax-h3-upscale.mp4");
-    let mut mp4_cfg = Mp4StreamWriterConfig::new(&out_mp4_path, kept_w, kept_h)
+    let mp4_cfg = Mp4StreamWriterConfig::new(&out_mp4_path, kept_w, kept_h)
         .with_metadata_tag("title", "cozy-runtime minimax-h3/upscale")
         .with_preset("ultrafast")
         .with_fps_rational(local.src.fps.0, local.src.fps.1);
-    if local.src.audio_stereo.is_none() {
-        mp4_cfg.audio = None;
-    }
     let target_frames = local.src.orig_frames.max(1);
     let mut delivered = 0usize;
     let summary = stream_decode_and_mux_h3_mp4(
@@ -4420,15 +4415,14 @@ mod tests {
         let mp4_path = tmp.path().join("retry_test.mp4");
         let mut mp4_cfg = Mp4StreamWriterConfig::new(&mp4_path, 64, 64).with_preset("ultrafast");
         mp4_cfg.fps = 24;
-        mp4_cfg.audio = Some(Mp4AudioConfig {
-            sample_rate: H3_AUDIO_SAMPLING_RATE,
-            channels: 2,
-            bitrate_kbps: 128,
-        });
-        let writer_slot = Some(Mp4StreamWriter::start(mp4_cfg.clone()).unwrap());
-
+        mp4_cfg.audio = Mp4AudioConfig { sample_rate: H3_AUDIO_SAMPLING_RATE, bitrate_kbps: 128 };
         let temporal = CausalTemporalDecodePlan::with_params(12, 17, 4, 3).unwrap();
         let total_frames = temporal.output_frames; // 39 frames across 2 temporal windows
+        let audio_len = ((total_frames as f64 / 24.0) * H3_AUDIO_SAMPLING_RATE as f64).round() as usize;
+        let left: Vec<f32> = (0..audio_len).map(|i| (i as f32 * 0.05).sin() * 0.25).collect();
+        let right: Vec<f32> = (0..audio_len).map(|i| (i as f32 * 0.07).cos() * 0.25).collect();
+        let writer_slot = Some(Mp4StreamWriter::start(mp4_cfg.clone(), Some((&left, &right))).unwrap());
+
         let latent_shape = [1usize, 3, 12, 4, 4];
         let z = vec![0.1_f32; latent_shape.iter().product()];
         let plan = TiledVaePlan {
@@ -4474,7 +4468,7 @@ mod tests {
                             s.1 += 1;
                             drop(s.3.take());
                             s.3 = Some(
-                                Mp4StreamWriter::start(mp4_cfg_run.clone())
+                                Mp4StreamWriter::start(mp4_cfg_run.clone(), Some((&left, &right)))
                                     .map_err(|e| invalid_op("Mp4StreamWriter::start", e))?,
                             );
                             Ok(())
@@ -4511,11 +4505,7 @@ mod tests {
         assert_eq!(frames_out, total_frames);
         assert_eq!(emitted_state, total_frames);
 
-        let mut writer = writer_slot.take().unwrap();
-        let audio_len = ((total_frames as f64 / 24.0) * H3_AUDIO_SAMPLING_RATE as f64).round() as usize;
-        let left: Vec<f32> = (0..audio_len).map(|i| (i as f32 * 0.05).sin() * 0.25).collect();
-        let right: Vec<f32> = (0..audio_len).map(|i| (i as f32 * 0.07).cos() * 0.25).collect();
-        writer.push_audio_stereo_f32(&left, &right).unwrap();
+        let writer = writer_slot.take().unwrap();
         let summary = writer.finish().unwrap();
         assert_eq!(
             summary.frames_written, total_frames,

@@ -20,7 +20,7 @@ use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use strassen_media::{Mp4AudioConfig, Mp4StreamWriter, Mp4StreamWriterConfig};
+use strassen_media::{Mp4StreamWriter, Mp4StreamWriterConfig};
 
 use crate::{
     harness::{
@@ -1047,9 +1047,17 @@ fn write_test_mp4(
     cfg.fps = fps;
     cfg.preset = "ultrafast".into();
     cfg.crf = 23;
-    cfg.audio = audio_mode.map(|_| Mp4AudioConfig::default());
 
-    let mut writer = Mp4StreamWriter::start(cfg)
+    let sound = audio_mode.map(|audible| {
+        let sample_rate = cfg.audio.sample_rate as usize;
+        let samples = (sample_rate * frame_count) / (fps as usize);
+        let tone = |hz: f32| -> Vec<f32> {
+            let at = |i: usize| (2.0 * std::f32::consts::PI * hz * i as f32 / sample_rate as f32).sin();
+            (0..samples).map(|i| if audible { 0.25 * at(i) } else { 0.0 }).collect()
+        };
+        (tone(440.0), tone(554.37))
+    });
+    let mut writer = Mp4StreamWriter::start(cfg, sound.as_ref().map(|(l, r)| (l.as_slice(), r.as_slice())))
         .map_err(|e| JourneyError::Assertion(format!("Mp4StreamWriter::start failed: {e}")))?;
 
     let frame_bytes = (width as usize) * (height as usize) * 3;
@@ -1077,23 +1085,6 @@ fn write_test_mp4(
     writer
         .push_rgb8_chunk(&chunk, frame_count)
         .map_err(|e| JourneyError::Assertion(format!("push_rgb8_chunk failed: {e}")))?;
-
-    if let Some(audible) = audio_mode {
-        let sample_rate = Mp4AudioConfig::default().sample_rate as usize;
-        let samples = (sample_rate * frame_count) / (fps as usize);
-        let mut left = vec![0.0_f32; samples];
-        let mut right = vec![0.0_f32; samples];
-        if audible {
-            for i in 0..samples {
-                let t = i as f32 / sample_rate as f32;
-                left[i] = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
-                right[i] = 0.25 * (2.0 * std::f32::consts::PI * 554.37 * t).sin();
-            }
-        }
-        writer
-            .push_audio_stereo_f32(&left, &right)
-            .map_err(|e| JourneyError::Assertion(format!("push_audio_stereo_f32 failed: {e}")))?;
-    }
 
     writer
         .finish()

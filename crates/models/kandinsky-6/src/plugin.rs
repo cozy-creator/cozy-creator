@@ -1563,13 +1563,12 @@ impl Kandinsky6Plugin {
                 let mut cfg = Mp4StreamWriterConfig::new(&mp4_path, out_width, out_height)
                     .with_preset("ultrafast");
                 cfg.fps = fps.round().max(1.0) as u32;
-                cfg.audio = preserved_audio.as_ref().map(|a| Mp4AudioConfig {
-                    sample_rate: a.sample_rate,
-                    channels: 2,
-                    bitrate_kbps: 192,
+                let sound = preserved_audio.as_ref().map(|a| {
+                    cfg.audio = Mp4AudioConfig { sample_rate: a.sample_rate, ..Default::default() };
+                    (a.left.as_slice(), a.right.as_slice())
                 });
                 mp4_writer = Some(
-                    Mp4StreamWriter::start(cfg)
+                    Mp4StreamWriter::start(cfg, sound)
                         .map_err(|e| ModelError::Execution(format!("MP4 mux start: {e}")))?,
                 );
             }
@@ -1603,13 +1602,8 @@ impl Kandinsky6Plugin {
 
         let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
         ctx.set_stage("muxing");
-        let mut writer_mp4 = mp4_writer.expect("non-zero frames initialized mp4_writer");
+        let writer_mp4 = mp4_writer.expect("non-zero frames initialized mp4_writer");
         let has_audio = preserved_audio.is_some();
-        if let Some(ref aud) = preserved_audio {
-            writer_mp4
-                .push_audio_stereo_f32(&aud.left, &aud.right)
-                .map_err(|e| ModelError::Execution(format!("MP4 mux audio push: {e}")))?;
-        }
         let _summary = writer_mp4
             .finish()
             .map_err(|e| ModelError::Execution(format!("MP4 mux finish: {e}")))?;

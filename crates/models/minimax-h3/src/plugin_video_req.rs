@@ -1808,7 +1808,8 @@ mod tests {
         // Three seconds at 30 fps: 90 frames, or 72 of H3's.
         let (take, latents) = (dir.path().join("take.mp4"), dir.path().join("context.safetensors"));
         let mut writer = Mp4StreamWriter::start(
-            Mp4StreamWriterConfig::new(&take, 64, 64).with_silent().with_fps(30),
+            Mp4StreamWriterConfig::new(&take, 64, 64).with_fps(30),
+            None,
         )
         .unwrap();
         writer.push_rgb8_chunk(&vec![90; 64 * 64 * 3 * 90], 90).unwrap();

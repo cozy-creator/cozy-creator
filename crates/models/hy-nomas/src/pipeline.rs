@@ -799,7 +799,7 @@ pub fn encode_rgb_frames_to_mp4(
     let mut cfg = Mp4StreamWriterConfig::new(output_path, width, height).with_preset("ultrafast");
     cfg.fps = (fps.round() as u32).max(1);
     let mut writer =
-        Mp4StreamWriter::start(cfg).map_err(|e| Error::Kernel(format!("MP4 mux start: {e}")))?;
+        Mp4StreamWriter::start(cfg, None).map_err(|e| Error::Kernel(format!("MP4 mux start: {e}")))?;
     writer
         .push_rgb8_chunk(rgb_frames, num_frames as usize)
         .map_err(|e| Error::Kernel(format!("MP4 mux frame push: {e}")))?;

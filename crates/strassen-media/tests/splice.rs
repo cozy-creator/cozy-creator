@@ -61,11 +61,11 @@ fn late_picture(clip: &Path, by: &str, name: &str, coded: &[&str]) -> PathBuf {
 /// What a model hands over: red, 24 fps, its own size, and `SOUND` at 32 kHz as it goes from `from_s`.
 fn part(dir: &Path, seconds: f64, from_s: f64) -> PathBuf {
     let out = dir.join("part.mp4");
-    let mut writer = Mp4StreamWriter::start(Mp4StreamWriterConfig::new(&out, 672, 384).for_splicing()).unwrap();
     let frames = (seconds * 24.0).round() as usize;
-    writer.push_rgb8_chunk(&RED.map(|c| c as u8).repeat(672 * 384 * frames), frames).unwrap();
     let heard: Vec<f32> = (0..frames * 32_000 / 24).map(|i| sound_at(from_s + i as f64 / 32_000.0) as f32).collect();
-    writer.push_audio_stereo_f32(&heard, &heard).unwrap();
+    let config = Mp4StreamWriterConfig::new(&out, 672, 384).for_splicing();
+    let mut writer = Mp4StreamWriter::start(config, Some((&heard, &heard))).unwrap();
+    writer.push_rgb8_chunk(&RED.map(|c| c as u8).repeat(672 * 384 * frames), frames).unwrap();
     writer.finish().unwrap();
     out
 }
