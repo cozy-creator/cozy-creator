@@ -87,9 +87,8 @@ crates/calcifer/src/rc.rs | Read::now | elapsed_cmp | FRESH | n | RC update read
 crates/calcifer/src/rc.rs | client | read_timeout | read_silence | a | per-call RC download read silence bound (resets on every byte)
 crates/calcifer/src/rentals.rs | Machines::boot | elapsed_cmp | dyn | n | boot progress log/event cadence while rental boots
 crates/calcifer/src/rentals.rs | Machines::end_once | elapsed_cmp | dyn | e | retry/backoff window while ending a rental
-crates/calcifer/src/runs/target.rs | Releases::fresh | elapsed_cmp | FRESH | n | release catalog cache freshness TTL
-crates/calcifer/src/runs/target.rs | Releases::fresh | tokio::timeout | CACHED_REFRESH_PREFERENCE | a | short Hub refresh preference falling back to cached release catalog
-crates/calcifer/src/runs/target.rs | Releases::kept | elapsed_cmp | RECENT | n | recent release lookup cache TTL
+crates/calcifer/src/runs/target.rs | Releases::fresh | tokio::timeout | left | a | what's left of the running Hub read's 1 s, then the kept release list
+crates/calcifer/src/runs/target.rs | Releases::held | elapsed_cmp | age | n | how old a kept release list is asked for again behind the run
 crates/calcifer/src/serve.rs | serve | instant_deadline | STOP_WITHIN | e | Calcifer graceful shutdown drain bound after stop signal
 crates/calcifer/src/serve.rs | shutdown_after_signal | elapsed_cmp | 5s | e | shutdown progress reporting/grace check after stop signal
 crates/calcifer/src/toolbox.rs | download_wasm_bounded | read_timeout | WASM_READ_SILENCE | a | per-call wasm download read silence bound (resets on every byte)
