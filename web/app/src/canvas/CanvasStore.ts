@@ -4664,6 +4664,16 @@ export class CanvasStore {
     return nextDrafts
   }
 
+  /** What's typed, on the box as it became while a write was on its way: what comes next is typed on that, or it's refused for good. */
+  private draftsOntoNow(id: NodeId) {
+    const rec = this.getById(id)
+    const asset = rec?.serverAsset
+    if (!rec || !asset) return
+    for (const [field, value] of Object.entries(this.typedOver(id, rec, asset) ?? {})) {
+      this.applyOverlayEvent(id, { type: "user_draft", field, value, baseRev: asset.etag ?? null })
+    }
+  }
+
   setDraft(name: string, field: string, value: unknown) {
     const rec = this.get(name)
     if (!rec) return
@@ -4841,6 +4851,7 @@ export class CanvasStore {
               failedFields: fields,
               fallbackSeq: nextProjectOrder(),
             })
+            this.draftsOntoNow(id)
             this.note(`Couldn't ${what}`, error)
           }
           this.keepWords(id)
