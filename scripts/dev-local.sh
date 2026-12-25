@@ -240,24 +240,33 @@ wanted() {
 # Puts GitHub's newest build of the RC at $staged, its commit in $taken: the installed cozy fetches it and checks its signature,
 # checksum and version. $staged stays empty when that build isn't wanted. False: the installed cozy can't fetch it.
 taken=
+# What the last fetch couldn't get: the build's commit and the address. It's asked for that alone until it answers, as a fetch is 266 MB.
 away="$CARGO_TARGET_DIR/build-away"
+still_away() {
+    local commit url
+    { read -r commit url < "$away"; } 2> /dev/null && [[ $commit == "$1" && -n $url ]] || return 1
+    ! curl -gfsIL --max-time 30 -o /dev/null "$url"
+}
 take_published() {
-    local built have at out code=0
+    local built have at out code=0 missing
     have=$("$installed" --version 2> /dev/null) || return 1
     built=$(published) || return 0
     at=${have##*+g}
     at=$(git rev-parse -q --verify "$at^{commit}") || at=${have##*+g}
     wanted "$built" || return 0
     [[ $("$installed" update --help 2> /dev/null) == *--to* ]] || return 1
+    if still_away "$built"; then exit 7; fi
+    # What a fetch cut short left. $staged lies beside the installed file, whose folder says where the GPU kernels go.
+    rm -f "$install_dir"/.cozy-????????????-*.part "$install_dir"/.cozy-update-*
     staged=$(mktemp -u "$install_dir/.cozy-dev.XXXXXX")
     out=$(low_prio "$installed" update --rc "$(git symbolic-ref --short HEAD | tr / -)" --to "$staged" 2>&1) || code=$?
-    # Said once for as long as it lasts: it's asked again every minute.
-    if ((code == 7)) && [[ $(cat "$away" 2> /dev/null) == "$built" ]]; then exit 7; fi
+    # 7: GitHub or the network is away (api::error::exit_code). Said once for as long as it lasts.
+    missing="$built $(sed -n "s/.*couldn't download \([^ ]*\):.*/\1/p" <<< "$out" | head -1)"
+    if ((code == 7)) && [[ $(cat "$away" 2> /dev/null) == "$missing" ]]; then exit 7; fi
     rm -f "$away"
     printf '%s\n' "$out"
-    # 7: GitHub or the network is away (api::error::exit_code).
     if ((code == 7)); then
-        printf '%s\n' "$built" > "$away"
+        printf '%s\n' "$missing" > "$away"
         say "GitHub's build of ${built:0:8} can't be fetched now; this stays $have"
         exit 7
     elif ((code)); then
@@ -347,9 +356,8 @@ fi
 flock -u 8
 exec 8>&-
 
-# Replace the CLI at once, and restart Calcifer once it serves nothing (cl-962): an upload, a publish, a
-# submission or a page's write in flight holds it up to 10 min, then it restarts anyway and says so. A model
-# running on the local worker does not hold it. Existing processes keep their inode.
+# Replace the CLI at once, and restart Calcifer once it serves nothing (cl-962): an upload, a publish, a submission, a page's
+# write or a render on this computer, whose engine runs in Calcifer, holds it for as long as it takes. Existing processes keep their inode.
 install_lock="${COZY_DEV_INSTALL_LOCK:-$HOME/.cozy/dev-local-install.lock}"
 exec 9>"$install_lock"
 flock 9
