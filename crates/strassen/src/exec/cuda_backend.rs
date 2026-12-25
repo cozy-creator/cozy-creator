@@ -13355,7 +13355,7 @@ impl LiveExecBackend {
                     Some(w) => Some(resolve_cuda_weight_ptr(state, w, weight_slot)?),
                     None => None,
                 };
-                // Reads a weight of another dtype than the rows', and one with a part for each stream.
+                // Takes a weight of another dtype than the rows', and one with a part for each stream.
                 let norm_by_streams = |x_ptr, out_ptr, x_dt: DType, w: &WeightRef| {
                     if rows == 0 {
                         return Ok(());
@@ -13367,12 +13367,18 @@ impl LiveExecBackend {
                     let ggml = |dt: DType| GgmlType::from_dtype(dt).ok_or_else(|| refused(format!("unsupported dtype {dt}")));
                     let (x_ty, w_ty) = (ggml(x_dt)?.as_raw(), ggml(weight_dtype(w)?)?.as_raw());
                     let tokens = i32::try_from(rows as usize / streams).map_err(|_| refused(format!("rows={rows} exceeds i32")))?;
-                    cuda.ops()
-                        .ggml_grouped_rms_norm_q8_1(
-                            x_ptr, x_ty, w_ptr, w_ty, eps.to_f32(), *zero_centered, tokens, *streams as i32, dim as i32, 0, None,
-                            Some(out_ptr), x_ty, stream,
-                        )
-                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                    let (streams, dim) = (*streams as i32, dim as i32);
+                    // ggml's own norm takes F32 weights as they are. It launches a grid of streams by tokens.
+                    let shape = if streams == 1 { [1, tokens, dim] } else { [tokens, streams, dim] };
+                    match w_ptr {
+                        Some(w) if w_ty == GgmlType::F32.as_raw() && !*zero_centered && shape[0] <= i32::from(u16::MAX) => {
+                            cuda.ops().ggml_rms_norm(x_ptr, x_ty, Some((w, streams)), out_ptr, shape, eps.to_f32(), stream)
+                        }
+                        _ => cuda.ops().ggml_grouped_rms_norm_q8_1(
+                            x_ptr, x_ty, w_ptr, w_ty, eps.to_f32(), *zero_centered, tokens, streams, dim, 0, None, Some(out_ptr), x_ty, stream,
+                        ),
+                    }
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
                 };
                 let in_f32 = state.f32_val_ptrs.get(&input_slices[0].0).copied().zip(state.f32_val_ptrs.get(&output_slices[0].0).copied());
                 if let Some(w) = weight
