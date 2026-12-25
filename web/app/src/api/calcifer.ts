@@ -3928,6 +3928,10 @@ auto?: boolean, placeholder?: string | null,
  */
 advanced?: boolean,
 /**
+ * Words that a person writes: two changes of them merge by character, where any other value is one of the two.
+ */
+prose?: boolean,
+/**
  * `Hidden()`: kept in API/CLI schema and validation, hidden from the Focus UI.
  */
 hidden?: boolean,

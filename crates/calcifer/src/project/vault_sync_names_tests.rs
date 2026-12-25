@@ -5,20 +5,20 @@ use crate::project::{Project, RunStatus, Walk, audit_tests::sample_run, chat_wor
 use serde_json::{Value, json};
 
 /// Whose box it is, by its id's first digit: that of the lowest id keeps the name.
-const A: char = '0';
-const B: char = '7';
+pub(super) const A: char = '0';
+pub(super) const B: char = '7';
 const C: char = 'f';
 
 fn id_of(whose: char, n: u8) -> String {
     format!("project-{whose}{}", &format!("{n:02x}").repeat(16)[1..])
 }
 
-fn put_box(dir: &FsPath, id: String, name: &str, prompt: &str) {
+pub(super) fn put_box(dir: &FsPath, id: String, name: &str, prompt: &str) {
     let fields = vec![("kind".to_owned(), json!("image")), ("prompt".to_owned(), json!(prompt))];
     edit(dir, |_, written| written.boxes.push(Boxed { id, name: name.to_owned(), fields, at: None }));
 }
 
-fn hero(whose: char) -> String {
+pub(super) fn hero(whose: char) -> String {
     id_of(whose, 1)
 }
 

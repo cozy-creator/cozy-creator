@@ -7,10 +7,11 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError, atomic::{AtomicUsize, Ordering}},
+    sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, atomic::{AtomicUsize, Ordering}},
     time::Instant,
 };
 
+use crate::packages_store::PackagesStore;
 use infer::MatcherType;
 use platform::{durable, paths::Home};
 use api::{
@@ -1327,6 +1328,8 @@ struct Shared {
     /// Immutable CAS file sizes under `files/`, cached by relative path (`files/<hex>.<ext>`) so
     /// `orphans()` doesn't stat every orphaned file over FUSE on every revision.
     file_sizes: Mutex<HashMap<String, u64>>,
+    /// The packages installed here, once the project is opened with them.
+    packages: OnceLock<Arc<PackagesStore>>,
 }
 
 /// Idle journal readers, and how many are reading now.
@@ -1626,6 +1629,7 @@ fn shared(dir: &Path) -> Arc<Shared> {
         book: Mutex::default(),
         films: Mutex::default(),
         file_sizes: Mutex::default(),
+        packages: OnceLock::new(),
     });
     shared.insert(key, Arc::downgrade(&held));
     held
@@ -1814,6 +1818,11 @@ impl Folder {
         let inspected = inspect(&folder)?;
         folder.unbind_elsewhere()?;
         Ok((folder, inspected))
+    }
+
+    /// What's written from now on asks these packages' tools which of their fields are prose.
+    pub(crate) fn knows(&self, packages: &Arc<PackagesStore>) {
+        drop(self.shared.packages.set(packages.clone()));
     }
 
     /// Its identity: the document's, as its rows keep it beside it (`db::identity`).
@@ -2138,6 +2147,7 @@ impl Folder {
             extra.key = Some(key);
         }
         extra.answer = said;
+        extra.packages = self.shared.packages.get().cloned();
         if !changed.contains(&true) && joined.is_empty() && extra.ops.is_empty() && extra.ops_gone.is_empty() && extra.asked.is_empty() && !extra.asked_cleared && extra.meta.is_empty() && extra.key.is_none() && extra.answer.is_none() {
             return Ok(answer);
         }

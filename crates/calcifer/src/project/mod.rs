@@ -531,6 +531,7 @@ impl Projects {
         let dir = physical.as_path();
         self.let_go_replaced(dir);
         let (folder, Identified { id, name, code, key }) = tokio::task::block_in_place(|| Folder::open_with(dir, api.machines.hubs.home(), |folder| {
+            folder.knows(&api.packages);
             let identified = identify_loaded(api, dir, folder)?;
             let id = &identified.id;
             // Validate a move before inherited local work can be unbound or resumed. A
@@ -6888,16 +6889,15 @@ impl Walk {
                 None => base_fields,
             };
             let (reserved, title) = (package.reserved(), package.title());
-            // Two-layer memoized prompt enhancement (cl-1454 Phase 1B):
-            // 1. If CRDT already holds a fresh enhanced prompt matching the current basis & mode,
-            //    reuse it immediately (0 ms).
-            // 2. Otherwise run memoized Layer 2 enhancement (joining any in-flight blur/idle
-            //    speculative call), persist to project CRDT state, and fall back cleanly to the
-            //    raw prompt with a brief note if unavailable.
+            // Two-layer memoized prompt enhancement (cl-1454 Phase 1B, cl-1629):
+            // Owner decision (2026-12-25): prompt enhancement is ON by default for all image/video
+            // nodes including `cozy/auto` (after routing resolves the concrete target tool),
+            // controlled by global Settings (`qwen4` / `official` falling back to `qwen4` / `off`)
+            // and per-node `rewriter: off` / `--no-enhance`.
             let take_no_enhance = next.take.as_ref().is_some_and(|t| t.no_enhance);
             let take_rewriter = next.take.as_ref().and_then(|t| t.rewriter.as_deref());
             let api = self.host.api();
-            let enhancer_mode = if take_no_enhance || is_auto || asset.kind == format::TEXT {
+            let enhancer_mode = if take_no_enhance || asset.kind == format::TEXT {
                 ::api::canonical_prompt::EnhancerMode::Off
             } else if let Some(raw) = take_rewriter.or(asset.rewriter.as_deref()) {
                 ::api::canonical_prompt::EnhancerMode::parse_lenient(raw)
@@ -6906,9 +6906,21 @@ impl Walk {
                 api.machines.prompt_enhancer()
             };
             let chosen_rewriter = (take_no_enhance || take_rewriter.is_some() || asset.rewriter.is_some()).then(|| enhancer_mode.to_string());
-            let model_key = asset
-                .active_model_key()
-                .unwrap_or_else(|| format::model_key(&effective_with, asset.made.get("models")));
+            let auto_models = auto_plan.as_ref().and_then(|p| p.models_override.as_ref());
+            let model_key = if is_auto {
+                format::model_key(&effective_with, auto_models.or_else(|| asset.made.get("models")))
+            } else {
+                asset
+                    .active_model_key()
+                    .unwrap_or_else(|| format::model_key(&effective_with, asset.made.get("models")))
+            };
+            let enhance_made = if let Some(models_val) = auto_models {
+                let mut m = asset.made.clone();
+                m.insert("models".to_owned(), models_val.clone());
+                Some(m)
+            } else {
+                None
+            };
             let mut active_enhanced: Option<format::EnhancedPrompt> = None;
             let mut enhance_note: Option<String> = None;
             if enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
@@ -6917,14 +6929,31 @@ impl Walk {
                 && !crate::enhance::is_non_enhanced_package(&package.name)
             {
                 let iface = package.interface();
+                let effective_mode = crate::enhance::effective_enhancer_mode(
+                    &enhancer_mode,
+                    &package.name,
+                    Some(&iface),
+                    &maker.function,
+                );
                 let eligible = ::api::builtins::find(&package.name).is_some()
                     || iface.prompt_guide.is_some()
                     || take_rewriter.is_some();
                 if eligible {
-                    if let Some(ep) = doc
-                        .enhanced_in_force(i, stand)
-                        .filter(|ep| ep.rewriter.as_deref() == Some(enhancer_mode.as_str()))
-                    {
+                    let cached_ep = if is_auto {
+                        asset
+                            .enhanced
+                            .get(&model_key)
+                            .filter(|ep| {
+                                ep.active
+                                    && !ep.is_empty()
+                                    && ep.basis.as_deref() == standing.basis.as_deref()
+                                    && ep.rewriter.as_deref() == Some(effective_mode.as_str())
+                            })
+                    } else {
+                        doc.enhanced_in_force(i, stand)
+                            .filter(|ep| ep.rewriter.as_deref() == Some(effective_mode.as_str()))
+                    };
+                    if let Some(ep) = cached_ep {
                         active_enhanced = Some(ep.clone());
                     } else {
                         let raw_call = binder::Call {
@@ -6952,7 +6981,7 @@ impl Walk {
                                 model_target: &model_key,
                                 callable: &callable,
                                 interface: Some(&iface),
-                                made: &asset.made,
+                                made: enhance_made.as_ref().unwrap_or(&asset.made),
                                 canonical: &canonical,
                                 mode: enhancer_mode,
                             };
