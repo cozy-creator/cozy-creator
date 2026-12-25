@@ -496,8 +496,8 @@ pub(super) async fn patch(
         let typed = asked.typed.iter().flat_map(|typed| typed.fields.keys().map(|path| path.split('.').next().unwrap_or(path)));
         let fields: BTreeSet<&str> = asked.fields.keys().map(String::as_str).chain(typed).collect();
         let came = |written: &Written| -> BTreeMap<String, Value> {
-            let held = written.get(&name);
-            fields.iter().map(|field| ((*field).to_owned(), held.and_then(|held| held.get(field)).cloned().unwrap_or(Value::Null))).collect()
+            let held = written.get(&name).map(Boxed::map).unwrap_or_default();
+            fields.iter().map(|field| ((*field).to_owned(), super::tools::on_the_wire(&held, field))).collect()
         };
         // Its answer is kept with it, in its transaction, at the heads it commits (cl-885).
         let mut patched = folder.act(|| {
@@ -653,6 +653,23 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
         }
         let was = written.get(&name).ok_or_else(|| own_lines(&name))?.etag();
         let mut fields = asked.fields.clone();
+        // A field saved whole merges with what's been written since the heads it was made on (cl-1684).
+        if !asked.made_on.is_empty() && let Some(document) = folder.document()? {
+            let held = written.get(&name).ok_or_else(|| own_lines(&name))?;
+            let prose = folder.prose(held.get("tool"));
+            let mut then: BTreeMap<&[String], Option<Value>> = BTreeMap::new();
+            for (field, heads) in &asked.made_on {
+                if !then.contains_key(heads.as_slice()) {
+                    then.insert(heads, document.fields_at(&held.id, heads)?);
+                }
+                let (Some(wanted), Some(Some(Value::Object(then)))) = (fields.get(field), then.get(heads.as_slice())) else { continue };
+                let (found, now) = (super::tools::on_the_wire(then, field), super::tools::on_the_wire(&held.map(), field));
+                if found != now {
+                    let merged = super::crdt::saved_over(&prose, field, &found, wanted, &now);
+                    fields.insert(field.clone(), merged);
+                }
+            }
+        }
         // Words typed on an older project merge with what's been written since, by character (cl-904): each in its field as it is now.
         if let Some(typed) = &asked.typed {
             let document = folder.document()?.ok_or_else(|| Error::new(Kind::Validation, "project_crdt", "This project's document is missing."))?;

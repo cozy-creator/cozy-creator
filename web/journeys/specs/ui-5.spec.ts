@@ -221,11 +221,11 @@ test("UI-5: Machines Drawer Telemetry Stability, Library Pages, Vault Lock/Unloc
   }
 })
 
-test("UI-5: Another writer's photo stays when a read of its box is answered late", async ({ page }, testInfo) => {
+test("UI-5: Another writer's photo stays when a read of its box is answered late, and when a save was made before it", async ({ page }, testInfo) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("ui-5", testInfo)
   const proj = createScratchProject("ui5_late")
-  type Late = { hold: boolean; waiting: Array<() => void> }
+  type Late = { hold: "read" | "save" | null; waiting: Array<() => void> }
   const late = <T,>(what: (late: Late) => T) => page.evaluate(`(${what})(window.lateReads)`) as Promise<T>
   /** The Character `hero` as the project has it, and `photos` in it by another writer, as `cozy get` and `cozy apply` do it. */
   const hero = () => JSON.parse(runCozy(["get", "hero", "--json"], proj.projectDir)).nodes.hero as { rev: string; character: { raws: string[] } }
@@ -233,41 +233,55 @@ test("UI-5: Another writer's photo stays when a read of its box is answered late
   const write = (photos: string[], rev = "") =>
     runCozy(["apply", "-f", "-"], proj.projectDir, `hero:\n  kind: image\n${rev && `  rev: "${rev}"\n`}  character:\n    raws: ${JSON.stringify(photos)}\n    looks: ${looks}\n`)
   try {
-    runCozy(["apply", "-f", "-"], proj.projectDir, ["n1", "n2", "n3", "hat"].map((name) => `${name}:\n  kind: image\n`).join(""))
+    runCozy(["apply", "-f", "-"], proj.projectDir, ["n1", "n2", "n3", "hat", "cap"].map((name) => `${name}:\n  kind: image\n`).join(""))
     write(["<n1>", "<n2>", "<n3>"])
-    // While `hold`, what Calcifer answered to a read of boxes waits here for the test to hand it on.
+    // What `hold` names waits here for the test to hand it on: what Calcifer answered to a read of boxes, or a save on its way to it.
     await page.addInitScript(() => {
-      const own = window.fetch, late: Late = { hold: false, waiting: [] }
+      const own = window.fetch, late: Late = { hold: null, waiting: [] }
       Object.assign(window, { lateReads: late })
+      const wait = () => new Promise<void>((go) => late.waiting.push(go))
       window.fetch = async (...asked) => {
+        if (late.hold === "save" && asked[1]?.method === "PATCH" && String(asked[0]).endsWith("/assets/hero")) await wait()
         const answer = await own(...asked)
-        if (!late.hold || !answer.url.endsWith("/read")) return answer
+        if (late.hold !== "read" || !answer.url.endsWith("/read")) return answer
         await answer.clone().text()
-        await new Promise<void>((go) => late.waiting.push(go))
+        await wait()
         return answer
       }
+    })
+    const handOn = () => late((reads) => {
+      reads.hold = null
+      for (const go of reads.waiting.splice(0)) go()
+      return new Promise<void>((done) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
     })
     await page.goto(`${proj.url}/nodes/hero`)
     const photo = (name: string) => page.locator('[data-focused-asset="hero"]').getByRole("button", { name: `Remove ${name} from references` })
     await expect(photo("n3")).toBeVisible({ timeout: 20_000 })
 
-    await late((reads) => { reads.hold = true })
+    await late((reads) => { reads.hold = "read" })
     await photo("n1").click()
     await expect.poll(() => late((reads) => reads.waiting.length)).toBe(1)
     const { rev, character } = hero()
     expect(character.raws).toEqual(["<n2>", "<n3>"])
     write(["<n2>", "<n3>", "<hat>"], rev)
     await expect(photo("hat")).toBeVisible()
-    await late((reads) => {
-      reads.hold = false
-      for (const go of reads.waiting.splice(0)) go()
-      return new Promise<void>((done) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
-    })
+    await handOn()
     await shots.snap(page, "late_read_landed")
     await photo("n2").click()
     await expect.poll(() => hero().character.raws).not.toContain("<n2>")
     expect(hero().character.raws).toEqual(["<n3>", "<hat>"])
     await expect(photo("hat")).toBeVisible()
+
+    await late((saves) => { saves.hold = "save" })
+    await photo("n3").click()
+    await expect.poll(() => late((saves) => saves.waiting.length)).toBe(1)
+    write(["<n3>", "<hat>", "<cap>"], hero().rev)
+    await handOn()
+    await expect.poll(() => hero().character.raws).not.toContain("<n3>")
+    expect(hero().character.raws).toEqual(["<hat>", "<cap>"])
+    await expect(photo("cap")).toBeVisible()
+    await expect(photo("n3")).toHaveCount(0)
+    await shots.snap(page, "save_merged")
 
     health.assertClean("UI-5 late read")
   } finally {

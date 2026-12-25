@@ -3374,13 +3374,7 @@ export class CanvasStore {
     const tools = own.length || theirs.length ? { ...had, ...was, functions: [...own, ...theirs] } : null
     this.patchUi(name, { hadTools: names.length ? undefined : was })
     const edit = this.step(names.length ? `Let ${key} work on this project` : `No longer let ${key} work on this project`, [key])
-    this.patch(
-      key,
-      { fields: { ...rec.asset?.fields, tools: tools as JsonValue } },
-      { fields: { tools: tools as JsonValue } },
-      "change that",
-      edit,
-    )
+    void this.write(key, { tools }, "change that", { edit })
   }
 
   /** Says `said` to chat `name` as it works on the project. A refusal is said. */
@@ -4774,6 +4768,7 @@ export class CanvasStore {
     const plain: Record<string, unknown> = {}
     const typed: Record<string, Splice[]> = {}
     const to: Record<string, string> = {}
+    const madeOn: Record<string, string[]> = {}
     let heads: string[] | undefined
     const goes = (field: string, value: unknown) => (asking ? this.goes(id, field, value) : this.sayable(id, value))
     for (const [field, whole] of Object.entries(fields)) {
@@ -4785,8 +4780,10 @@ export class CanvasStore {
           : null
       if (base && asking) base.sent = value
       if (!base || !changed) {
-        // What's typed goes with what the page heard since: a list as it was would take out a row that another window added.
+        // What's typed goes with what the page heard since: a list as it was would take out a row that another window added. What it didn't hear
+        // yet, Calcifer merges, by the heads this was made on (cl-1684).
         plain[field] = value
+        if (base) madeOn[field] = base.heads
         continue
       }
       heads = base.heads
@@ -4796,7 +4793,7 @@ export class CanvasStore {
         to[path] = words.to
       }
     }
-    return { fields: plain, ...(heads ? { typed: { heads, fields: typed, to } } : {}) } as AssetPatch
+    return { fields: plain, ...(Object.keys(madeOn).length ? { made_on: madeOn } : {}), ...(heads ? { typed: { heads, fields: typed, to } } : {}) } as AssetPatch
   }
 
   /** What `mention` says in box `id`, where Calcifer doesn't have it yet: another box, or a take, still being saved. */
@@ -5163,6 +5160,7 @@ export class CanvasStore {
     const id = rec.id
     const before = this.history.latest()?.edit
     const edit = opts.edit ?? this.writeStep(id, key, fields, opts.typed)
+    for (const field of Object.keys(fields)) this.begin(id, field)
     this.applyOverlayEvent(id, {
       type: "user_write",
       fields,
@@ -5284,7 +5282,13 @@ export class CanvasStore {
     return this.setFields(name, { [field]: value }, edit)
   }
 
-  patchInTurn(name: string, fields: Record<string, unknown>): Promise<AssetPatched> {
+  /** What `field` of box `name` says, and the heads it was read at. */
+  readAt(name: string, field: string): { value: unknown; heads: string[] } | null {
+    const rec = this.get(name)
+    return rec ? { value: rec.asset?.fields?.[field] ?? null, heads: this.headsOf(rec.serverName ?? rec.localName) } : null
+  }
+
+  patchInTurn(name: string, fields: Record<string, unknown>, madeOn?: Record<string, string[]>): Promise<AssetPatched> {
     const rec = this.get(name)
     if (!rec) return Promise.reject(new Error(`Unknown box ${name}`))
     const edit = this.step(`Set ${this.fieldLabels(fields)} on ${rec.localName}`, [rec.localName])
@@ -5292,7 +5296,7 @@ export class CanvasStore {
     let asked: AssetPatch | undefined
     return new Promise((done, refused) => {
       this.act(rec.id, {
-        send: (served, write) => this.client.patchAsset(this.projectId!, served, (asked ??= { fields: this.goAll(rec.id, this.goingOut(saying)) }), write),
+        send: (served, write) => this.client.patchAsset(this.projectId!, served, (asked ??= { fields: this.goAll(rec.id, this.goingOut(saying)), ...(madeOn ? { made_on: madeOn } : {}) }), write),
         edit,
         done: (answer) => {
           this.went(rec.id, saying.fields)

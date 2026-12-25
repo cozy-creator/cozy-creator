@@ -162,9 +162,9 @@ export function proseIn(fields: ToolField[]): (key: string) => boolean {
   return (key) => found.has(key)
 }
 
-/** Whether `is` can be `was` with a change in it. Another `id` or `ref` is another item. */
+/** Whether `is` can be `was` with a change in it. Another `id`, `ref` or `clip` is another item. */
 const alike = (was: unknown, is: unknown): boolean =>
-  isMap(was) && isMap(is) ? ["id", "ref"].every((key) => same(was[key], is[key])) : Array.isArray(was) === Array.isArray(is) && typeof was === typeof is
+  isMap(was) && isMap(is) ? ["id", "ref", "clip"].every((key) => same(was[key], is[key])) : Array.isArray(was) === Array.isArray(is) && typeof was === typeof is
 
 /** For each of `items`, the place in `held` of the one it was, else -1, as Calcifer pairs them (crdt.rs `same_items`): an equal one, else,
  *  between two such, one it can have been made from. */
@@ -213,29 +213,49 @@ export function wordsChanged(prose: (key: string) => boolean, key: string, from:
   return same(from, to) ? [] : null
 }
 
-/** `ours` and `theirs`, each made from `base` in the field `key`, as one: prose merged by character, and each item of a list with itself;
- *  elsewhere ours, unless ours is still `base`. */
+/** `sameItems`, where a plain value that differs is another item: of two that each replaced one, both stay. */
+const itemsOf = (held: unknown[], items: unknown[]) => sameItems(held, items).map((at, i) => (at >= 0 && typeof items[i] !== "object" && !same(held[at], items[i]) ? -1 : at))
+
+/** A Character with each photo and its pin as one item, and back in two lists, so that a merge keeps them together (character.rs `paired`). */
+const paired = (character: unknown) => {
+  if (!isMap(character) || !Array.isArray(character.raws)) return character
+  const { raws, rawPins, ...rest } = character
+  const pins = Array.isArray(rawPins) && rawPins.length === (raws as unknown[]).length ? rawPins : []
+  return { ...rest, raws: (raws as unknown[]).map((ref, i) => ({ ref, pin: pins[i] ?? null })) }
+}
+const unpaired = (character: unknown) => {
+  if (!isMap(character) || !Array.isArray(character.raws) || character.rawPins != null) return character
+  const photos = character.raws as unknown[]
+  return { ...character, raws: photos.map((photo) => (isMap(photo) ? photo.ref : photo)), rawPins: photos.map((photo) => (isMap(photo) ? (photo.pin ?? null) : null)) }
+}
+
+/** `ours` and `theirs`, each made from `base` in the field `key`, as one, as Calcifer saves it (crdt.rs `saved_over`): prose by its words (`merge`),
+ *  a list by its items, what either took out gone and what either added there; elsewhere ours, unless ours is still `base`. */
 export function mergeValue(prose: (key: string) => boolean, key: string, base: unknown, ours: unknown, theirs: unknown): unknown {
   if (same(ours, base)) return theirs
   if (same(theirs, base) || same(theirs, ours)) return ours
+  if (key === "character") return unpaired(mergeValue(prose, "", paired(base), paired(ours), paired(theirs)))
   if (prose(key) && typeof base === "string" && typeof ours === "string" && typeof theirs === "string") return merge(base, ours, theirs)
-  if (Array.isArray(base) && Array.isArray(ours) && Array.isArray(theirs)) {
-    // Where one side only changed what's in the items, each change goes to its item, wherever the other side has it now.
-    const [edited, moved] = ours.length === base.length ? [ours, theirs] : [theirs, ours]
-    if (edited.length !== base.length) return ours
-    const was = sameItems(base, moved)
-    const items = moved.map((held, i) => {
-      if (was[i] < 0) return held
-      const [mine, other] = edited === ours ? [ours[was[i]], held] : [held, theirs[was[i]]]
-      return mergeValue(prose, "", base[was[i]], mine, other)
+  const lists = [base, ours, theirs].map((value) => (value == null ? [] : value))
+  if (lists.every(Array.isArray) && (ours != null || theirs != null)) {
+    const [was, mine, held] = lists as unknown[][]
+    const made = itemsOf(mine, was)
+    const there = itemsOf(was, held)
+    const is = held.flatMap((item, i): [number, unknown][] => {
+      const from = there[i]
+      if (from < 0) return [[-1, item]]
+      return made[from] < 0 ? [] : [[made[from], mergeValue(prose, "", was[from], mine[made[from]], item)]]
     })
-    // What was typed in an item that's gone keeps it, after the one it was after.
-    if (edited === ours) {
-      base.forEach((held, i) => {
-        if (!was.includes(i) && !same(held, ours[i])) items.splice(i ? was.indexOf(i - 1) + 1 : 0, 0, ours[i])
-      })
-    }
-    return items
+    mine.forEach((item, at) => {
+      const from = made.indexOf(at)
+      // What was changed in an item that's gone keeps it.
+      if (from >= 0 && (there.includes(from) || same(item, was[from]))) return
+      if (is.some(([place, other]) => place < 0 && (same(other, item) || (isMap(item) && (item.id ?? item.ref) != null && alike(other, item))))) return
+      let after = is.length
+      while (after > 0 && !(is[after - 1][0] >= 0 && is[after - 1][0] < at)) after--
+      is.splice(after, 0, [at, item])
+    })
+    return ours == null && !is.length ? null : is.map(([, item]) => item)
   }
   if (isMap(base) && isMap(ours) && isMap(theirs)) {
     const keys = [...new Set([...Object.keys(ours), ...Object.keys(theirs)])]
