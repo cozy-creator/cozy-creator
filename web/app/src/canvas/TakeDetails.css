@@ -1,4 +1,4 @@
-/* Expandable Take Details inspector in Focus mode (cl-1411). */
+/* Post-generation prompt bar, expandable enhanced prompt, and Take Details inspector in Focus mode (cl-1411, cl-1629). */
 .focus-card > .image-controls.take-details {
   display: flex;
   flex-direction: column;
@@ -10,8 +10,102 @@
   background: transparent;
   box-shadow: none;
 }
-.focus-card > .image-controls.take-details[data-open="true"] {
+.focus-card > .image-controls.take-details[data-open="true"],
+.focus-card > .image-controls.take-details[data-expanded-open="true"] {
   z-index: 30;
+}
+
+.take-prompt-bar {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 11px 7px;
+  border: 1px solid var(--line);
+  border-radius: var(--round2);
+  background: color-mix(in srgb, var(--float) 88%, transparent);
+  backdrop-filter: blur(6px);
+  box-shadow: 0 2px 12px color-mix(in srgb, var(--shadow) 50%, transparent);
+  text-align: left;
+  transition: opacity 120ms ease;
+}
+.take-prompt-bar.is-pending {
+  opacity: 0.72;
+}
+
+.take-prompt-original {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.take-prompt-original-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.take-prompt-original-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.take-prompt-more {
+  padding: 1px 6px;
+  border: 0;
+  border-radius: var(--round);
+  background: transparent;
+  color: var(--mute);
+  font: 500 var(--tiny) / 1.25 var(--sans);
+  cursor: pointer;
+  transition: color 120ms ease, background 120ms ease;
+}
+.take-prompt-more:hover {
+  color: var(--ink);
+  background: var(--tint);
+}
+.take-prompt-more:focus-visible {
+  outline: 2px solid var(--ember);
+  outline-offset: 2px;
+}
+
+.take-prompt-original-text {
+  margin: 0;
+  color: var(--ink);
+  font: var(--small) / 1.4 var(--sans);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+.take-prompt-original-text:not(.is-expanded) {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.take-prompt-original-text.is-expanded {
+  max-height: 160px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.take-details-bar-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding-top: 2px;
+}
+.take-details-bar-controls > .take-details-info-toggle {
+  margin-inline-start: auto;
+}
+.take-details-pill-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
 }
 
 .take-details-toggle {
@@ -37,6 +131,14 @@
 .take-details-toggle:focus-visible {
   outline: 2px solid var(--ember);
   outline-offset: 2px;
+}
+.take-expanded-toggle {
+  padding-inline: 10px 8px;
+}
+.take-expanded-toggle .take-details-badge {
+  font-size: 11px;
+  padding: 0 6px;
+  line-height: 1.4;
 }
 .take-details-chevron {
   display: inline-flex;
@@ -74,6 +176,9 @@
   text-align: left;
   z-index: 12;
 }
+.take-expanded-panel .take-details-prompt.is-enhanced {
+  max-height: min(46vh, 360px);
+}
 
 .take-details-head {
   display: flex;
@@ -84,6 +189,7 @@
 .take-details-title {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   font: var(--w-heading) var(--small) / 1.25 var(--sans);
   color: var(--ink);
@@ -289,6 +395,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .take-prompt-bar,
+  .take-prompt-more,
   .take-details-toggle,
   .take-details-chevron,
   .take-details-pin,

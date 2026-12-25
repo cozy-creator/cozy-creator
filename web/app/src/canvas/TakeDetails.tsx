@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { useEffect, useId, useRef, useState } from "react"
+import { type RefObject, type SyntheticEvent, useId, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
@@ -8,13 +8,77 @@ import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { CopyPromptButton } from "./CopyPromptButton"
 import { useClosesInPlace } from "./RenderOnNew"
-import { canHaveTakeDetails, extractTakeDetails, sameNodeTakePlaceholder } from "./takeDetailsData"
+import {
+  canHaveTakeDetails,
+  extractTakeDetails,
+  sameNodeTakePlaceholder,
+  type TakeDetailsData,
+} from "./takeDetailsData"
 import "./TakeDetails.css"
+
+const LONG_ORIGINAL_PROMPT_CHARS = 160
+
+export type TakeDetailsPanelMode = "closed" | "details" | "expanded"
+
+export interface TakeDetailsUiState {
+  readonly scope: string
+  readonly mode: TakeDetailsPanelMode
+  readonly originalExpanded: boolean
+}
+
+export type TakeDetailsUiAction =
+  | { readonly type: "toggle_details"; readonly scope: string }
+  | { readonly type: "toggle_expanded"; readonly scope: string }
+  | { readonly type: "toggle_original"; readonly scope: string }
+  | { readonly type: "close"; readonly scope: string }
+
+/** Initial collapsed UI state scoped to `(name, versionNumber)`. */
+export function createTakeDetailsUiState(scope: string): TakeDetailsUiState {
+  return { scope, mode: "closed", originalExpanded: false }
+}
+
+/**
+ * Resolves UI state for the current `(name, versionNumber)` scope, synchronously resetting
+ * open/expanded states whenever the inspected take changes without needing an effect round-trip.
+ */
+export function resolveTakeDetailsUiState(
+  state: TakeDetailsUiState,
+  scope: string,
+): TakeDetailsUiState {
+  return state.scope === scope ? state : createTakeDetailsUiState(scope)
+}
+
+/** Pure state transition for Take Details / Expanded prompt / long Original prompt disclosures. */
+export function reduceTakeDetailsUiState(
+  state: TakeDetailsUiState,
+  action: TakeDetailsUiAction,
+): TakeDetailsUiState {
+  const current = resolveTakeDetailsUiState(state, action.scope)
+  switch (action.type) {
+    case "toggle_details":
+      return { ...current, mode: current.mode === "details" ? "closed" : "details" }
+    case "toggle_expanded":
+      return { ...current, mode: current.mode === "expanded" ? "closed" : "expanded" }
+    case "toggle_original":
+      return { ...current, originalExpanded: !current.originalExpanded }
+    case "close":
+      return current.mode === "closed" ? current : { ...current, mode: "closed" }
+  }
+}
+
+/** Whether an original prompt benefits from an inline "Show more / Show less" expansion toggle. */
+export function isLongOriginalPrompt(prompt: string): boolean {
+  return prompt.length > LONG_ORIGINAL_PROMPT_CHARS || prompt.split("\n").length > 2
+}
+
+const stopEvent = (event: SyntheticEvent) => {
+  event.stopPropagation()
+}
 
 /**
  * Shared cached React Query hook for reading a landed take's full persisted provenance
  * (`GET /v1/projects/{id}/nodes?names=<name>.<version>&full=true`).
- * Shared between Focus mode's left References rail and bottom-middle Take Details inspector
+ * Shared between Focus mode's left References rail and bottom-middle Take Details bar/inspector
  * so switching takes hits one cached request per `(projectId, name, version)`.
  */
 export function useNodeTake(
@@ -35,75 +99,205 @@ export function useNodeTake(
   })
 }
 
+export interface TakeDetailsViewProps {
+  versionNumber: number
+  details: TakeDetailsData | null
+  isLoading: boolean
+  isPlaceholderData: boolean
+  isError: boolean
+  isImported: boolean
+  uiState: TakeDetailsUiState
+  panelId: string
+  expandedPanelId: string
+  wrapRef?: RefObject<HTMLDivElement | null>
+  onToggleDetails: () => void
+  onToggleExpanded: () => void
+  onToggleOriginal: () => void
+  onClose: () => void
+  onPinAutoSetup?: () => void
+}
+
 /**
- * Compact, collapsed-by-default Take Details inspector for Focus mode (cl-1411).
- *
- * Replaces `ToolLine` when viewing a rendered or failed take (outside draft editing).
- * Shares the cached `useNodeTake` query keyed by `(projectId, name, version)`.
+ * Pure presentational view for Focus mode's post-generation prompt bar, collapsed-by-default
+ * Expanded prompt disclosure, and Take Details inspector (cl-1411, cl-1629).
  */
-export function TakeDetails({
-  name,
-  view,
+export function TakeDetailsView({
   versionNumber,
-}: {
-  name: string
-  view: NodeRecord
-  versionNumber: number | undefined
-}) {
-  const store = useCanvasStore()
-  const tools = useSignal(store.tools)
-  const [open, setOpen] = useState(false)
-  const wrapRef = useRef<HTMLDivElement>(null)
-  const panelId = useId()
+  details,
+  isLoading,
+  isPlaceholderData,
+  isError,
+  isImported,
+  uiState,
+  panelId,
+  expandedPanelId,
+  wrapRef,
+  onToggleDetails,
+  onToggleExpanded,
+  onToggleOriginal,
+  onClose,
+  onPinAutoSetup,
+}: TakeDetailsViewProps) {
+  const open = uiState.mode === "details"
+  const expandedOpen = uiState.mode === "expanded"
+  const originalExpanded = uiState.originalExpanded
 
-  const eligible = canHaveTakeDetails(view.asset, versionNumber)
-  const projectId = store.projectId
-  const servedName = store.servedName(name)
-
-  useEffect(() => {
-    setOpen(false)
-  }, [name, versionNumber])
-
-  useClosesInPlace(
-    open,
-    (element) => Boolean(wrapRef.current?.contains(element)),
-    () => setOpen(false),
+  const originalPrompt = details?.originalPrompt ?? null
+  const enhancedPrompt = details?.enhancedPrompt ?? null
+  const hasOriginalBar = Boolean(originalPrompt)
+  const isLongOriginal = Boolean(originalPrompt && isLongOriginalPrompt(originalPrompt))
+  const hasDetailsBody = Boolean(
+    details &&
+      (details.model || details.loras.length > 0 || details.seed !== null || details.negativePrompt),
   )
 
-  const { data: take, isLoading, isPlaceholderData, isError } = useNodeTake(projectId, servedName, versionNumber, eligible && open)
+  const expandedToggleButton = enhancedPrompt ? (
+    <button
+      type="button"
+      className="take-details-toggle take-expanded-toggle canvas-control"
+      aria-expanded={expandedOpen}
+      aria-controls={expandedPanelId}
+      data-expanded-prompt-toggle="true"
+      title={
+        expandedOpen
+          ? "Hide expanded prompt"
+          : "View the full enhanced prompt used for this take"
+      }
+      onClick={onToggleExpanded}
+    >
+      <span className="take-details-chevron" aria-hidden="true">
+        <Icon name="forward" />
+      </span>
+      <span>Expanded prompt</span>
+      {enhancedPrompt.rewriterLabel && (
+        <span className="take-details-badge">{enhancedPrompt.rewriterLabel}</span>
+      )}
+    </button>
+  ) : null
 
-  if (!eligible || versionNumber === undefined) return null
-
-  const details = take ? extractTakeDetails(take, tools) : null
-  const isImported = take?.origin === "imported"
-
-  const pinAutoSetup = () => {
-    if (!details?.routed) return
-    const patch = buildPinSetupPatch(details.routed, tools)
-    store.pinAutoSetup(name, patch)
-    setOpen(false)
-  }
+  const detailsToggleButton = (
+    <button
+      type="button"
+      className="take-details-toggle take-details-info-toggle canvas-control"
+      aria-expanded={open}
+      aria-controls={panelId}
+      title={open ? "Hide take details" : "Inspect model, LoRAs, prompts, and seed for this take"}
+      onClick={onToggleDetails}
+    >
+      <span className="take-details-chevron" aria-hidden="true">
+        <Icon name="forward" />
+      </span>
+      <span>Take details</span>
+    </button>
+  )
 
   return (
     <div
       ref={wrapRef}
-      className="image-controls take-details canvas-control"
+      className={`image-controls take-details canvas-control${hasOriginalBar ? " has-prompt-bar" : ""}`}
       data-take-details="true"
       data-open={open ? "true" : undefined}
+      data-expanded-open={expandedOpen ? "true" : undefined}
     >
-      <button
-        type="button"
-        className="take-details-toggle canvas-control"
-        aria-expanded={open}
-        aria-controls={panelId}
-        title={open ? "Hide take details" : "Inspect model, LoRAs, prompts, and seed for this take"}
-        onClick={() => setOpen((was) => !was)}
-      >
-        <span className="take-details-chevron" aria-hidden="true">
-          <Icon name="forward" />
-        </span>
-        <span>Take details</span>
-      </button>
+      {hasOriginalBar && originalPrompt ? (
+        <div
+          className={`take-prompt-bar canvas-control${isPlaceholderData ? " is-pending" : ""}`}
+          onPointerDown={stopEvent}
+          onClick={stopEvent}
+          onWheel={stopEvent}
+        >
+          <section className="take-prompt-original" data-detail-section="original-prompt">
+            <div className="take-prompt-original-head">
+              <span className="take-details-section-label">
+                {enhancedPrompt ? "Original prompt" : "Prompt"}
+              </span>
+              <div className="take-prompt-original-actions">
+                {isLongOriginal && (
+                  <button
+                    type="button"
+                    className="take-prompt-more canvas-control"
+                    aria-expanded={originalExpanded}
+                    onClick={onToggleOriginal}
+                  >
+                    {originalExpanded ? "Show less" : "Show more"}
+                  </button>
+                )}
+                <CopyPromptButton text={originalPrompt} label="original prompt" />
+              </div>
+            </div>
+            <p
+              className={`take-prompt-original-text${originalExpanded ? " is-expanded" : ""}`}
+              data-original-expanded={originalExpanded ? "true" : undefined}
+            >
+              {originalPrompt}
+            </p>
+          </section>
+
+          <div className="take-details-bar-controls">
+            {expandedToggleButton}
+            {detailsToggleButton}
+          </div>
+        </div>
+      ) : expandedToggleButton ? (
+        <div
+          className="take-details-pill-row canvas-control"
+          onPointerDown={stopEvent}
+          onClick={stopEvent}
+        >
+          {expandedToggleButton}
+          {detailsToggleButton}
+        </div>
+      ) : (
+        detailsToggleButton
+      )}
+
+      {expandedOpen && (
+        <div
+          id={expandedPanelId}
+          className="take-details-panel take-expanded-panel canvas-control"
+          role="region"
+          aria-label={`Take v${versionNumber} expanded prompt`}
+          data-detail-section="enhanced-prompt"
+          onPointerDown={stopEvent}
+          onClick={stopEvent}
+          onWheel={stopEvent}
+        >
+          <div className="take-details-head">
+            <div className="take-details-title">
+              <span>Expanded prompt</span>
+              {!isLoading && !isPlaceholderData && enhancedPrompt?.rewriterLabel && (
+                <span className="take-details-badge">{enhancedPrompt.rewriterLabel}</span>
+              )}
+            </div>
+            <div className="take-details-head-actions">
+              {!isLoading && !isPlaceholderData && enhancedPrompt && (
+                <CopyPromptButton text={enhancedPrompt.text} label="expanded prompt" />
+              )}
+              <button
+                type="button"
+                className="iconb take-details-close canvas-control"
+                aria-label="Close expanded prompt"
+                title="Close"
+                onClick={onClose}
+              >
+                <Icon name="close" />
+              </button>
+            </div>
+          </div>
+
+          {isLoading || isPlaceholderData ? (
+            <p className="take-details-empty" role="status">
+              Loading expanded prompt…
+            </p>
+          ) : enhancedPrompt ? (
+            <p className="take-details-prompt is-enhanced">{enhancedPrompt.text}</p>
+          ) : (
+            <p className="take-details-empty" role="status">
+              No expanded prompt recorded for this take.
+            </p>
+          )}
+        </div>
+      )}
 
       {open && (
         <div
@@ -111,8 +305,9 @@ export function TakeDetails({
           className="take-details-panel canvas-control"
           role="region"
           aria-label={`Take v${versionNumber} details`}
-          onPointerDown={(event) => event.stopPropagation()}
-          onClick={(event) => event.stopPropagation()}
+          onPointerDown={stopEvent}
+          onClick={stopEvent}
+          onWheel={stopEvent}
         >
           <div className="take-details-head">
             <div className="take-details-title">
@@ -120,12 +315,12 @@ export function TakeDetails({
               <span className="take-details-version">v{versionNumber}</span>
             </div>
             <div className="take-details-head-actions">
-              {details?.routed && (
+              {details?.routed && onPinAutoSetup && (
                 <button
                   type="button"
                   className="take-details-pin canvas-control"
                   title="Switch this node to the Auto-chosen model, checkpoint, and LoRAs"
-                  onClick={pinAutoSetup}
+                  onClick={onPinAutoSetup}
                 >
                   Pin setup
                 </button>
@@ -135,7 +330,7 @@ export function TakeDetails({
                 className="iconb take-details-close canvas-control"
                 aria-label="Close take details"
                 title="Close"
-                onClick={() => setOpen(false)}
+                onClick={onClose}
               >
                 <Icon name="close" />
               </button>
@@ -152,7 +347,13 @@ export function TakeDetails({
             </p>
           ) : !details ? (
             <p className="take-details-empty" role="status">
-              {isImported ? "Imported file — no generation details." : "No generation details recorded for this take."}
+              {isImported
+                ? "Imported file — no generation details."
+                : "No generation details recorded for this take."}
+            </p>
+          ) : !hasDetailsBody ? (
+            <p className="take-details-empty" role="status">
+              No additional model, LoRA, or seed details recorded for this take.
             </p>
           ) : (
             <>
@@ -169,7 +370,10 @@ export function TakeDetails({
                           <span className="take-details-badge is-auto">via Auto</span>
                         )}
                         {details.model.checkpoint && (
-                          <span className="take-details-checkpoint" title={details.model.checkpoint.ref}>
+                          <span
+                            className="take-details-checkpoint"
+                            title={details.model.checkpoint.ref}
+                          >
                             · {details.model.checkpoint.label}
                           </span>
                         )}
@@ -215,18 +419,11 @@ export function TakeDetails({
                 </dl>
               )}
 
-              {details.originalPrompt && (
-                <section className="take-details-prompt-section" data-detail-section="original-prompt">
-                  <div className="take-details-section-head">
-                    <span className="take-details-section-label">Prompt</span>
-                    <CopyPromptButton text={details.originalPrompt} label="prompt" />
-                  </div>
-                  <p className="take-details-prompt">{details.originalPrompt}</p>
-                </section>
-              )}
-
               {details.negativePrompt && (
-                <section className="take-details-prompt-section" data-detail-section="negative-prompt">
+                <section
+                  className="take-details-prompt-section"
+                  data-detail-section="negative-prompt"
+                >
                   <div className="take-details-section-head">
                     <span className="take-details-section-label">Negative prompt</span>
                     <CopyPromptButton text={details.negativePrompt} label="negative prompt" />
@@ -239,5 +436,92 @@ export function TakeDetails({
         </div>
       )}
     </div>
+  )
+}
+
+/**
+ * Post-generation Focus prompt bar & collapsed-by-default Take Details / Expanded prompt inspector
+ * (cl-1411, cl-1629).
+ *
+ * Replaces `ToolLine` when viewing a rendered or failed take (outside draft editing).
+ * Shares the cached `useNodeTake` query keyed by `(projectId, name, version)` with `Card.tsx`,
+ * causing zero extra HTTP requests.
+ */
+export function TakeDetails({
+  name,
+  view,
+  versionNumber,
+}: {
+  name: string
+  view: NodeRecord
+  versionNumber: number | undefined
+}) {
+  const store = useCanvasStore()
+  const tools = useSignal(store.tools)
+  const scope = `${name}:${versionNumber ?? ""}`
+  const [rawUiState, setRawUiState] = useState<TakeDetailsUiState>(() =>
+    createTakeDetailsUiState(scope),
+  )
+  const uiState = resolveTakeDetailsUiState(rawUiState, scope)
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const panelId = useId()
+  const expandedPanelId = useId()
+
+  const eligible = canHaveTakeDetails(view.asset, versionNumber)
+  const projectId = store.projectId
+  const servedName = store.servedName(name)
+
+  const closePanels = () =>
+    setRawUiState((prev) => reduceTakeDetailsUiState(prev, { type: "close", scope }))
+
+  useClosesInPlace(
+    uiState.mode !== "closed",
+    (element) => Boolean(wrapRef.current?.contains(element)),
+    closePanels,
+  )
+
+  const { data: take, isLoading, isPlaceholderData, isError } = useNodeTake(
+    projectId,
+    servedName,
+    versionNumber,
+    eligible,
+  )
+
+  if (!eligible || versionNumber === undefined) return null
+
+  const details = take ? extractTakeDetails(take, tools) : null
+  const isImported = take?.origin === "imported"
+
+  const pinAutoSetup = () => {
+    if (!details?.routed) return
+    const patch = buildPinSetupPatch(details.routed, tools)
+    store.pinAutoSetup(name, patch)
+    closePanels()
+  }
+
+  return (
+    <TakeDetailsView
+      versionNumber={versionNumber}
+      details={details}
+      isLoading={isLoading}
+      isPlaceholderData={isPlaceholderData}
+      isError={isError}
+      isImported={isImported}
+      uiState={uiState}
+      panelId={panelId}
+      expandedPanelId={expandedPanelId}
+      wrapRef={wrapRef}
+      onToggleDetails={() =>
+        setRawUiState((prev) => reduceTakeDetailsUiState(prev, { type: "toggle_details", scope }))
+      }
+      onToggleExpanded={() =>
+        setRawUiState((prev) => reduceTakeDetailsUiState(prev, { type: "toggle_expanded", scope }))
+      }
+      onToggleOriginal={() =>
+        setRawUiState((prev) => reduceTakeDetailsUiState(prev, { type: "toggle_original", scope }))
+      }
+      onClose={closePanels}
+      onPinAutoSetup={pinAutoSetup}
+    />
   )
 }

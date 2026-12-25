@@ -1,0 +1,446 @@
+import assert from "node:assert/strict"
+import { existsSync, readFileSync } from "node:fs"
+import { registerHooks } from "node:module"
+import { dirname, resolve } from "node:path"
+import { describe, it } from "node:test"
+import { fileURLToPath, pathToFileURL } from "node:url"
+
+import React from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import ts from "typescript"
+
+if (typeof globalThis.document === "undefined") {
+  globalThis.document = {
+    visibilityState: "visible",
+    addEventListener() {},
+    removeEventListener() {},
+  }
+}
+if (typeof globalThis.window === "undefined") {
+  globalThis.window = {
+    addEventListener() {},
+    removeEventListener() {},
+  }
+}
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+      const baseDir = dirname(fileURLToPath(context.parentURL))
+      for (const candidate of [
+        resolve(baseDir, `${specifier}.ts`),
+        resolve(baseDir, `${specifier}.tsx`),
+        resolve(baseDir, specifier, "index.ts"),
+      ]) {
+        if (existsSync(candidate)) {
+          return { url: pathToFileURL(candidate).href, shortCircuit: true }
+        }
+      }
+    }
+    return nextResolve(specifier, context)
+  },
+  load(url, context, nextLoad) {
+    if (url.endsWith(".css")) {
+      return { format: "module", source: "export default {};", shortCircuit: true }
+    }
+    if (url.endsWith(".json")) {
+      const source = `export default ${readFileSync(fileURLToPath(url), "utf8")};`
+      return { format: "module", source, shortCircuit: true }
+    }
+    if (url.endsWith(".ts") || url.endsWith(".tsx")) {
+      const raw = readFileSync(fileURLToPath(url), "utf8")
+      const { outputText } = ts.transpileModule(raw, {
+        compilerOptions: {
+          module: ts.ModuleKind.ESNext,
+          target: ts.ScriptTarget.ES2022,
+          jsx: ts.JsxEmit.ReactJSX,
+        },
+        fileName: fileURLToPath(url),
+      })
+      return { format: "module", source: outputText, shortCircuit: true }
+    }
+    return nextLoad(url, context)
+  },
+})
+
+const { extractEnhancedPrompt, extractTakeDetails } = await import("../src/canvas/takeDetailsData.ts")
+const {
+  TakeDetailsView,
+  createTakeDetailsUiState,
+  isLongOriginalPrompt,
+  reduceTakeDetailsUiState,
+  resolveTakeDetailsUiState,
+} = await import("../src/canvas/TakeDetails.tsx")
+
+const TOOLS = new Map([
+  [
+    "_/minimax-h3-image/generate",
+    {
+      id: "_/minimax-h3-image/generate",
+      package: "_/minimax-h3-image",
+      package_title: "MiniMax H3 Image",
+      function: "generate",
+      release: "0.2.0",
+      name: "image",
+      label: "Generate",
+      makes: "image",
+      fields: [{ field: "prompt", type: "prompt", label: "Prompt" }],
+    },
+  ],
+  [
+    "_/qwen-image-2/image",
+    {
+      id: "_/qwen-image-2/image",
+      package: "_/qwen-image-2",
+      package_title: "Qwen Image 2",
+      function: "image",
+      release: "0.4.0",
+      name: "image",
+      label: "Image",
+      makes: "image",
+      fields: [{ field: "prompt", type: "prompt", label: "Prompt" }],
+    },
+  ],
+])
+
+describe("takeDetailsData enhanced prompt provenance (cl-1629)", () => {
+  it("selects the matching model_key when multiple models exist in fields.enhanced", () => {
+    const take = {
+      number: 24,
+      state: "done",
+      origin: "generated",
+      tool: "_/qwen-image-2/image@0.4.0",
+      fields: {
+        prompt: "Replace the fighter in <edit:scene> with <Hero>",
+        enhanced: {
+          "minimax-h3-image/generate": {
+            prompt: "Picture 1 shows the arena; Subject 1 replaces the fighter.",
+            active: true,
+            rewriter: "official",
+            rewriter_label: "MiniMax-H3-Image PE",
+          },
+          "qwen-image-2/image": {
+            prompt: "Edit <image1> to replace the fighter with the person from <image2> and <image3>.",
+            active: true,
+            rewriter: "qwen4",
+            rewriter_label: "Qwen-4",
+          },
+        },
+      },
+    }
+
+    const details = extractTakeDetails(take, TOOLS)
+    assert.ok(details)
+    assert.equal(details.originalPrompt, "Replace the fighter in <edit:scene> with <Hero>")
+    assert.deepEqual(details.enhancedPrompt, {
+      text: "Edit <image1> to replace the fighter with the person from <image2> and <image3>.",
+      rewriterLabel: "Qwen-4",
+    })
+
+    // Switching the take tool to MiniMax selects MiniMax's entry instead.
+    const minimaxDetails = extractTakeDetails(
+      { ...take, tool: "_/minimax-h3-image/generate@0.2.0" },
+      TOOLS,
+    )
+    assert.deepEqual(minimaxDetails?.enhancedPrompt, {
+      text: "Picture 1 shows the arena; Subject 1 replaces the fighter.",
+      rewriterLabel: "MiniMax-H3-Image PE",
+    })
+  })
+
+  it("prefers matching checkpoint key and active entry for the same tool, including Auto-routed takes", () => {
+    const take = {
+      number: 12,
+      state: "done",
+      origin: "generated",
+      tool: "cozy/auto",
+      routed: {
+        tool: "_/minimax-h3-image/generate@0.2.0",
+        checkpoint: "_/minimax-h3-v2@1.0",
+        loras: [],
+      },
+      fields: {
+        prompt: "Sunset skyline",
+        enhanced: {
+          "minimax-h3-image/generate@_/minimax-h3-v1": {
+            prompt: "Old v1 enhanced prompt",
+            active: true,
+            rewriter: "qwen4",
+          },
+          "minimax-h3-image/generate@_/minimax-h3-v2": {
+            prompt: "Golden hour skyline with warm clouds and glass reflections.",
+            active: true,
+            rewriter: "qwen4",
+          },
+        },
+      },
+    }
+
+    const details = extractTakeDetails(take, TOOLS)
+    assert.deepEqual(details?.enhancedPrompt, {
+      text: "Golden hour skyline with warm clouds and glass reflections.",
+      rewriterLabel: "Qwen-4",
+    })
+  })
+
+  it("falls back to active entry or sole non-empty entry when tool key does not match, and refuses ambiguous inactive maps", () => {
+    const activeFallback = extractTakeDetails({
+      number: 1,
+      state: "done",
+      origin: "generated",
+      tool: "custom/unknown/run",
+      fields: {
+        prompt: "A fox",
+        enhanced: {
+          "other-a/gen": { prompt: "Inactive draft", active: false, rewriter: "qwen4" },
+          "other-b/gen": { prompt: "Active expanded fox prompt", active: true, rewriter: "official" },
+        },
+      },
+    })
+    assert.deepEqual(activeFallback?.enhancedPrompt, {
+      text: "Active expanded fox prompt",
+      rewriterLabel: "Official",
+    })
+
+    const soleFallback = extractTakeDetails({
+      number: 2,
+      state: "done",
+      origin: "generated",
+      tool: "custom/unknown/run",
+      fields: {
+        prompt: "A fox",
+        enhanced: {
+          "legacy/gen": { prompt: "Sole expanded fox prompt", rewriter: "acme/my-enhancer/enhance@1.0.0" },
+        },
+      },
+    })
+    assert.deepEqual(soleFallback?.enhancedPrompt, {
+      text: "Sole expanded fox prompt",
+      rewriterLabel: "acme/my-enhancer/enhance",
+    })
+
+    const ambiguous = extractTakeDetails({
+      number: 3,
+      state: "done",
+      origin: "generated",
+      tool: "custom/unknown/run",
+      fields: {
+        prompt: "A fox",
+        enhanced: {
+          "a/gen": { prompt: "One", active: false },
+          "b/gen": { prompt: "Two", active: false },
+        },
+      },
+    })
+    assert.equal(ambiguous?.enhancedPrompt, null)
+  })
+
+  it("omits enhancedPrompt when absent, malformed, empty, identical to originalPrompt, or opted out via rewriter=off", () => {
+    const baseTake = { number: 5, state: "done", origin: "generated", tool: "_/qwen-image-2/image" }
+
+    assert.equal(
+      extractEnhancedPrompt(baseTake, { prompt: "Hello", enhanced: null }, baseTake.tool, "Hello"),
+      null,
+    )
+    assert.equal(
+      extractEnhancedPrompt(baseTake, { prompt: "Hello", enhanced: ["bad"] }, baseTake.tool, "Hello"),
+      null,
+    )
+    assert.equal(
+      extractEnhancedPrompt(
+        baseTake,
+        { prompt: "Hello", enhanced: { "qwen-image-2/image": { prompt: "   ", active: true } } },
+        baseTake.tool,
+        "Hello",
+      ),
+      null,
+    )
+    assert.equal(
+      extractEnhancedPrompt(
+        baseTake,
+        {
+          prompt: "  Same prompt  ",
+          enhanced: { "qwen-image-2/image": { prompt: "Same prompt", active: true, rewriter: "qwen4" } },
+        },
+        baseTake.tool,
+        "Same prompt",
+      ),
+      null,
+    )
+    assert.equal(
+      extractEnhancedPrompt(
+        baseTake,
+        {
+          prompt: "Short",
+          rewriter: "off",
+          enhanced: {
+            "qwen-image-2/image": { prompt: "Stale expanded text", active: true, rewriter: "qwen4" },
+          },
+        },
+        baseTake.tool,
+        "Short",
+      ),
+      null,
+    )
+  })
+
+  it("treats enhancedPrompt as displayable provenance even when other take fields are absent", () => {
+    const details = extractTakeDetails({
+      number: 1,
+      state: "done",
+      origin: "generated",
+      fields: {
+        enhanced: {
+          "qwen-image-2/image": {
+            prompt: "Detailed expanded scene description",
+            active: true,
+            rewriter: "qwen4",
+          },
+        },
+      },
+    })
+    assert.ok(details)
+    assert.equal(details.originalPrompt, null)
+    assert.deepEqual(details.enhancedPrompt, {
+      text: "Detailed expanded scene description",
+      rewriterLabel: "Qwen-4",
+    })
+  })
+})
+
+describe("TakeDetailsView post-generation original + expandable enhanced prompt UI (cl-1629)", () => {
+  const sampleDetails = {
+    model: {
+      toolLabel: "Qwen Image 2",
+      toolId: "_/qwen-image-2/image",
+      routedViaAuto: true,
+      checkpoint: null,
+      extraModels: [],
+    },
+    loras: [{ ref: "acme/film-grain@1", label: "acme / film-grain", strength: 0.7 }],
+    originalPrompt: "A fox under Kyoto lanterns",
+    enhancedPrompt: {
+      text: "A solitary red fox pauses along a wet cobblestone Kyoto alley under warm amber paper lanterns.",
+      rewriterLabel: "Qwen-4",
+    },
+    negativePrompt: "blurry, watermark",
+    seed: "42",
+    routed: {
+      tool: "_/qwen-image-2/image",
+      checkpoint: null,
+      loras: [{ model: "acme/film-grain@1", strength: 0.7 }],
+    },
+  }
+
+  function renderView(uiState, details = sampleDetails) {
+    return renderToStaticMarkup(
+      React.createElement(TakeDetailsView, {
+        versionNumber: 7,
+        details,
+        isLoading: false,
+        isPlaceholderData: false,
+        isError: false,
+        isImported: false,
+        uiState,
+        panelId: "take-panel",
+        expandedPanelId: "expanded-panel",
+        onToggleDetails() {},
+        onToggleExpanded() {},
+        onToggleOriginal() {},
+        onClose() {},
+        onPinAutoSetup() {},
+      }),
+    )
+  }
+
+  it("shows Original prompt immediately with a collapsed-by-default Expanded prompt disclosure", () => {
+    const scope = "fox:7"
+    const collapsed = createTakeDetailsUiState(scope)
+    const html = renderView(collapsed)
+
+    assert.match(html, /data-take-details="true"/)
+    assert.match(html, /data-detail-section="original-prompt"/)
+    assert.match(html, /Original prompt/)
+    assert.match(html, /A fox under Kyoto lanterns/)
+    assert.match(html, /aria-label="Copy original prompt"/)
+    assert.match(html, /data-expanded-prompt-toggle="true"/)
+    assert.match(html, /Expanded prompt/)
+    assert.match(html, /Qwen-4/)
+    assert.match(html, /aria-expanded="false"[^>]*aria-controls="expanded-panel"/)
+    // Full enhanced prompt panel must stay hidden until expanded.
+    assert.doesNotMatch(html, /data-detail-section="enhanced-prompt"/)
+    assert.doesNotMatch(html, /solitary red fox pauses/)
+  })
+
+  it("expands on toggle to reveal full enhanced prompt + copy button, swaps cleanly with Take details, and collapses on take switch", () => {
+    const scopeA = "fox:7"
+    const expanded = reduceTakeDetailsUiState(createTakeDetailsUiState(scopeA), {
+      type: "toggle_expanded",
+      scope: scopeA,
+    })
+    assert.equal(expanded.mode, "expanded")
+
+    const expandedHtml = renderView(expanded)
+    assert.match(expandedHtml, /data-expanded-open="true"/)
+    assert.match(expandedHtml, /data-detail-section="enhanced-prompt"/)
+    assert.match(expandedHtml, /A solitary red fox pauses along a wet cobblestone Kyoto alley/)
+    assert.match(expandedHtml, /aria-label="Copy expanded prompt"/)
+    assert.match(expandedHtml, /Qwen-4/)
+    // Original prompt stays visible once (not duplicated).
+    assert.equal(expandedHtml.match(/data-detail-section="original-prompt"/g)?.length, 1)
+
+    // Opening Take details closes Expanded prompt and preserves Model / LoRA / Seed / Pin setup / Negative prompt without duplicating Original prompt.
+    const detailsOpen = reduceTakeDetailsUiState(expanded, {
+      type: "toggle_details",
+      scope: scopeA,
+    })
+    assert.equal(detailsOpen.mode, "details")
+    const detailsHtml = renderView(detailsOpen)
+    assert.match(detailsHtml, /data-open="true"/)
+    assert.doesNotMatch(detailsHtml, /data-detail-section="enhanced-prompt"/)
+    assert.match(detailsHtml, /Pin setup/)
+    assert.match(detailsHtml, /data-detail-row="model"/)
+    assert.match(detailsHtml, /data-detail-row="lora"/)
+    assert.match(detailsHtml, /data-detail-row="seed"/)
+    assert.match(detailsHtml, /data-detail-section="negative-prompt"/)
+    assert.equal(detailsHtml.match(/data-detail-section="original-prompt"/g)?.length, 1)
+
+    // Switching takes synchronously resets Expanded prompt and Take details back to collapsed.
+    const afterSwitch = resolveTakeDetailsUiState(expanded, "fox:8")
+    assert.deepEqual(afterSwitch, {
+      scope: "fox:8",
+      mode: "closed",
+      originalExpanded: false,
+    })
+    const switchedHtml = renderView(afterSwitch)
+    assert.doesNotMatch(switchedHtml, /data-detail-section="enhanced-prompt"/)
+  })
+
+  it("omits Expanded prompt toggle when enhancedPrompt is null and supports Show more on long original prompts", () => {
+    const longOriginal = "A".repeat(190)
+    assert.equal(isLongOriginalPrompt(longOriginal), true)
+    assert.equal(isLongOriginalPrompt("Short prompt"), false)
+
+    const scope = "fox:9"
+    const html = renderView(createTakeDetailsUiState(scope), {
+      ...sampleDetails,
+      originalPrompt: longOriginal,
+      enhancedPrompt: null,
+    })
+    assert.match(html, /data-detail-section="original-prompt"/)
+    assert.match(html, /Show more/)
+    assert.doesNotMatch(html, /data-expanded-prompt-toggle/)
+
+    const expandedOriginal = reduceTakeDetailsUiState(createTakeDetailsUiState(scope), {
+      type: "toggle_original",
+      scope,
+    })
+    const expandedOriginalHtml = renderView(expandedOriginal, {
+      ...sampleDetails,
+      originalPrompt: longOriginal,
+      enhancedPrompt: null,
+    })
+    assert.match(expandedOriginalHtml, /Show less/)
+    assert.match(expandedOriginalHtml, /data-original-expanded="true"/)
+  })
+})
