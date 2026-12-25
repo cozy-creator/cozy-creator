@@ -534,7 +534,7 @@ impl Log {
             }
             if !whole {
                 lost += u32::from(!same || end && !self.repeats(at, step));
-                behind = if end || torn { lost } else { behind };
+                behind = if end { lost } else { behind };
             }
         }
         Some((ends?, behind))
@@ -606,7 +606,7 @@ impl Log {
             }
             before = true;
             if times == ENDS {
-                (times, ours) = (0, ours || known);
+                (times, ours) = (0, true);
             }
         }
         ours
