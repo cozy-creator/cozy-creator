@@ -571,6 +571,23 @@ mod tests {
         assert_eq!(refused, Shortage { at: ShortAt::GpuFull, ..ram });
     }
 
+    /// Fails if a saved chat that nobody reads keeps a draft head off the card, or if what the request keeps leaves for one.
+    #[test]
+    fn a_saved_chat_makes_way_for_a_step_that_may_push_no_weights_out() {
+        let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
+        be.set_retain_pinned_within_budget(true);
+        let [saved, kept] = [1, 2].map(|fill| {
+            be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[fill; 64]).unwrap()
+        });
+        be.config.oom_limit_bytes = Some(100);
+        assert!(!be.weights_stay_once_idle_tensors_left(36), "nothing says what is kept");
+        be.running = BTreeSet::from([kept.id()]);
+        assert!(be.weights_stay_once_idle_tensors_left(36));
+        assert!(!be.weights_stay_once_idle_tensors_left(37));
+        assert!(be.tensor_store.is_in_host_ram_tier(&saved).unwrap());
+        assert!(!be.tensor_store.is_in_host_ram_tier(&kept).unwrap());
+    }
+
     #[test]
     fn only_the_weights_unread_longest_leave_and_only_as_many_as_lack_room() {
         // As large as two pages, so that the planner rounds nothing up.
