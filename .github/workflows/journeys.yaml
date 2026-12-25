@@ -9,11 +9,32 @@ on:
         description: "JSON list of {name, sha, extra}; extra: '', 'dump' (writes out what each operation gives) or 'rows' (also the program for the table)"
         type: string
         default: "[]"
+      commands:
+        description: "<run>/<artifact>: no build, but every command in cr521/commands once against that build, without a card"
+        type: string
+        default: ""
 permissions:
   contents: read
   actions: read
 jobs:
+  commands:
+    if: inputs.commands != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: cr521
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          WHAT: ${{ inputs.commands }}
+          ALL: "1"
+        run: |
+          set -euo pipefail
+          gh run download "${WHAT%%/*}" -R "$GITHUB_REPOSITORY" -n "${WHAT#*/}" -D "$RUNNER_TEMP/b"; chmod +x "$RUNNER_TEMP/b/cozy"
+          python3 -I cr521/commands.py "$RUNNER_TEMP/b/cozy" cr521/commands/*.jsonl
   build:
+    if: inputs.commands == ''
     strategy:
       fail-fast: false
       matrix:

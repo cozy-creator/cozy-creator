@@ -1,0 +1,6 @@
+{"from": "a field that doesn't exist", "bad": true, "args": ["run", "flux.3-klein/image", "--no-enhance", "prompt=A red fox.", "megapixels=1", "no_such_field=false"]}
+{"from": "a lane that doesn't exist", "bad": true, "args": ["run", "qwen4/ask", "--model", "model=openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1", "--lane", "q4_k"], "input": {"messages": [{"role": "user", "text": "Hello."}], "max_tokens": 8}}
+{"from": "a video of 1 second", "bad": true, "args": ["run", "minimax-h3/generate", "--lane", "int8", "--no-enhance", "duration_s=1", "quality=draft", "prompt=A snowy owl.", "aspect_ratio=16:9"]}
+{"from": "a field of a chat that doesn't exist", "bad": true, "args": ["run", "qwen4/ask"], "input": {"messages": [{"role": "user", "text": "Hello."}], "max_tokens": 8, "no_such_field": 1}}
+{"from": "a good picture", "args": ["run", "flux.3-klein/image", "--no-enhance", "prompt=A red fox.", "megapixels=1", "seed=1"]}
+{"from": "a good chat", "args": ["run", "qwen4/ask", "--model", "model=openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1", "--lane", "q4_k_m"], "input": {"messages": [{"role": "user", "text": "Hello."}], "max_tokens": 8, "temperature": 0, "thinking": false, "draft_policy": "off"}}
