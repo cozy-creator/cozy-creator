@@ -44,6 +44,12 @@ pub(super) struct GpuRecord {
     /// `None` = no real VRAM telemetry reported yet; `Some(0)` = truthful reported zero free bytes (`B4b`).
     pub(super) nvml_free: Option<u64>,
     pub(super) reclaimable: u64,
+    /// What other programs held at that reading. None: its worker reported since, or the driver doesn't say.
+    #[serde(default)]
+    pub(super) others: Option<u64>,
+    /// What it had available when the job on it was sent there.
+    #[serde(default)]
+    pub(super) had: u64,
     #[serde(default)]
     pub(super) worker_reported: bool,
     pub(super) pinned: u64,
@@ -72,6 +78,19 @@ impl GpuRecord {
     pub(super) fn is_live(&self) -> bool {
         self.registered && !matches!(self.state, GpuState::Out { .. })
     }
+}
+
+fn least_width(spec: &JobSpec) -> usize {
+    spec.allowed_widths.iter().copied().min().unwrap_or(1).max(1) as usize
+}
+
+/// What an idle GPU has free at least for a job to be sent there: with less, no worker has room for CUDA and its reserve.
+/// A job starts with this little only where waiting would bring no more (`Core::asks`), and its worker knows what it really needs.
+const LEAST_VRAM_BYTES: u64 = 512 << 20;
+
+/// The least `spec` can start with, as far as is known.
+fn least_vram(spec: &JobSpec) -> u64 {
+    spec.needs_vram_bytes.unwrap_or(LEAST_VRAM_BYTES.min(spec.per_rank_vram_bytes))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,6 +493,7 @@ impl Core {
                         warm_models: r.warm_models.iter().cloned().collect(),
                         worker_reported: r.worker_reported,
                         telemetry_reported: r.nvml_free.is_some(),
+                        others_told: false,
                         busy: matches!(r.state, GpuState::Busy { .. }),
                         host_ram_used_bytes: r.host_used,
                     },
@@ -497,7 +517,7 @@ impl Core {
                 let standalone_jid = self.standalone_job_on_gpu(&gpu);
                 if let Some(r) = self.gpus.get_mut(&gpu).filter(|r| worker_incarnation >= r.incarnation) {
                     if worker_incarnation > r.incarnation {
-                        r.worker_reported = false;
+                        (r.worker_reported, r.others) = (false, None);
                     }
                     (r.incarnation, r.registered, r.step_yield, r.nccl_version) =
                         (worker_incarnation, true, step_yield, nccl_version);
@@ -561,7 +581,7 @@ impl Core {
                     .get_mut(&gpu)
                     .filter(|r| r.incarnation == worker_incarnation)
                 {
-                    r.worker_reported = true;
+                    (r.worker_reported, r.others) = (true, None);
                     (r.nvml_free, r.reclaimable, r.pinned, r.nccl_comm, r.host_used) = (
                         Some(residency.nvml_free_bytes),
                         residency.varena_reclaimable_bytes,
@@ -578,14 +598,14 @@ impl Core {
                     self.pump(at, &mut cmds);
                 }
             }
-            Event::NvmlFreeUpdated { gpu, worker_incarnation, nvml_free_bytes, clear_reclaimable } => {
+            Event::NvmlFreeUpdated { gpu, worker_incarnation, nvml_free_bytes, others_bytes, clear_reclaimable } => {
                 if let Some(r) = self
                     .gpus
                     .get_mut(&gpu)
                     .filter(|r| r.incarnation == worker_incarnation)
                 {
                     if let Some(free) = nvml_free_bytes {
-                        r.nvml_free = Some(free);
+                        (r.nvml_free, r.others) = (Some(free), others_bytes);
                     }
                     if clear_reclaimable && matches!(r.state, GpuState::Healthy { .. }) {
                         r.reclaimable = 0;
@@ -1134,7 +1154,7 @@ impl Core {
         let dead_inc = r.incarnation;
         let respawn = exited_inc.map(|_| {
             r.incarnation = r.incarnation.saturating_add(1);
-            r.worker_reported = false;
+            (r.worker_reported, r.others) = (false, None);
             (r.registered, r.concurrent_llm, r.nvml_free, r.reclaimable, r.pinned, r.nccl_comm, r.host_used) =
                 (false, false, None, 0, 0, 0, 0);
             r.warm_models.clear();
@@ -1558,16 +1578,78 @@ impl Core {
         }
     }
 
-    /// Idle GPUs that a waiting job is kept off only by their last free-memory reading: the worker's incarnation, and the free
-    /// bytes that would let the smallest such job on. Another program's memory comes back without an event of ours.
-    pub(super) fn short_of_memory(&self) -> BTreeMap<PhysicalGpuId, (u64, u64)> {
-        let idle = self.gpus.iter().filter(|(_, r)| r.registered && matches!(r.state, GpuState::Healthy { .. }));
-        idle.filter_map(|(gpu, r)| {
-            let waiting = self.queued.values().map(|e| &e.spec).chain(self.paused.values().map(|p| &p.spec));
-            // A parked parent's memory can't be reclaimed for another job.
-            let own = if self.has_suspended_parent_on_gpu(gpu) { 0 } else { r.reclaimable };
-            let short = waiting.map(|spec| spec.per_rank_vram_bytes).filter(|&need| need <= r.total_vram && need > self.avail_vram_for_gpu(gpu));
-            Some((gpu.clone(), (r.incarnation, short.min()?.saturating_sub(own))))
+    /// What `gpu` has available, or had when the job on it was sent there.
+    fn has_when_idle(&self, gpu: &PhysicalGpuId) -> u64 {
+        match self.gpus.get(gpu) {
+            Some(r) if matches!(r.state, GpuState::Busy { .. }) => r.had,
+            _ => self.avail_vram_for_gpu(gpu),
+        }
+    }
+
+    /// What an idle GPU must have available for `spec`: all it asks while enough GPUs have that, or had before the job on them;
+    /// else as much as they have, down to the least it starts with, as waiting would bring no more.
+    fn asks(&self, spec: &JobSpec) -> u64 {
+        let least = least_vram(spec);
+        let all = spec.per_rank_vram_bytes.max(least);
+        let kept = self.kept_by_callers(spec);
+        self.most_of(spec, &kept, |gpu, r| match r {
+            _ if r.gpu_faulted || r.total_vram < all => 0,
+            _ if kept.is_empty() && self.has_suspended_parent_on_gpu(gpu) => all,
+            _ => self.has_when_idle(gpu).min(all),
+        }).max(least)
+    }
+
+    /// The GPUs that `spec`'s callers are parked on: those end only after it does.
+    fn kept_by_callers(&self, spec: &JobSpec) -> BTreeSet<PhysicalGpuId> {
+        self.parked_ancestors_of_caller(spec.caller_id).iter().filter_map(|id| Some(self.parent_suspended.get(id)?.gpu.clone())).collect()
+    }
+
+    /// The most that every GPU of some group `spec` can run on has, by what each `has`; 0: there is no such group. A gang takes no
+    /// GPU that is `kept`.
+    fn most_of(&self, spec: &JobSpec, kept: &BTreeSet<PhysicalGpuId>, has: impl Fn(&PhysicalGpuId, &GpuRecord) -> u64) -> u64 {
+        let width = least_width(spec);
+        let have: Vec<(&PhysicalGpuId, u64)> = self.gpus.iter().filter(|(gpu, _)| width == 1 || !kept.contains(*gpu)).map(|(gpu, r)| (gpu, has(gpu, r))).collect();
+        let group = |least: u64| self.has_gang_subset_in(width, &have.iter().filter(|(_, has)| *has >= least).map(|(gpu, _)| (*gpu).clone()).collect());
+        have.iter().map(|(_, has)| *has).filter(|has| group(*has)).max().unwrap_or(0)
+    }
+
+    /// The most `gpu` can have free for a job, were every other program gone; all of it while nobody can tell. On an idle one that
+    /// is `kept`, what is free: its parked parent keeps the rest until the job ends.
+    fn can_have(&self, gpu: &PhysicalGpuId, r: &GpuRecord, kept: &BTreeSet<PhysicalGpuId>) -> u64 {
+        if kept.contains(gpu) && !matches!(r.state, GpuState::Busy { .. }) { return self.parked_gpu_free_vram(gpu) }
+        let idle = matches!(r.state, GpuState::Healthy { .. } | GpuState::DrainingForGang { .. }) && !self.has_suspended_parent_on_gpu(gpu);
+        let all = if r.total_vram > 0 { r.total_vram } else { u64::MAX };
+        r.others.filter(|_| idle).map_or(all, |others| r.avail_vram().saturating_add(r.pinned).saturating_add(others).min(all))
+    }
+
+    /// Ends the jobs whose worker said they need more than their GPUs can have free, were every other program gone.
+    fn fail_jobs_no_gpu_can_hold(&mut self, at: Tick, cmds: &mut Vec<Command>) -> bool {
+        let waiting = self.queued.values().map(|e| &e.spec).chain(self.paused.values().map(|p| &p.spec));
+        let ended: Vec<(JobId, String)> = waiting.filter_map(|spec| {
+            let (needs, kept) = (spec.needs_vram_bytes?, self.kept_by_callers(spec));
+            let most = self.most_of(spec, &kept, |gpu, r| self.can_have(gpu, r, &kept));
+            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+            (needs > most && !self.job_already_waiting_comm_init(spec.id))
+                .then(|| (spec.id, format!("insufficient GPU memory: it needs {:.2} GiB free, and {:.2} GiB is the most it can get here", gib(needs), gib(most))))
+        }).collect();
+        for (id, reason) in &ended {
+            self.abort_waiting_job(at, *id, reason, cmds);
+        }
+        !ended.is_empty()
+    }
+
+    /// Waiting jobs that an idle GPU has too little memory for: the one with the most of those, what that is, and what the job asks.
+    /// Another program's memory comes back without an event of ours.
+    pub(super) fn short_of_memory(&self) -> BTreeMap<JobId, (PhysicalGpuId, u64, u64)> {
+        let idle: Vec<(&PhysicalGpuId, u64, u64)> = self.gpus.iter()
+            .filter(|(_, r)| r.registered && matches!(r.state, GpuState::Healthy { .. } | GpuState::DrainingForGang { .. }))
+            .map(|(gpu, r)| (gpu, r.total_vram, self.avail_vram_for_gpu(gpu)))
+            .collect();
+        let waiting = self.queued.iter().map(|(id, e)| (id, &e.spec)).chain(self.paused.iter().map(|(id, p)| (id, &p.spec)));
+        waiting.filter(|(id, _)| !self.job_already_waiting_comm_init(**id)).filter_map(|(id, spec)| {
+            let asks = self.asks(spec);
+            let (gpu, _, has) = idle.iter().filter(|(_, total, has)| *total >= asks && *has < asks).max_by_key(|(_, _, has)| *has)?;
+            Some((*id, ((*gpu).clone(), *has, asks)))
         })
         .collect()
     }
@@ -1659,35 +1741,30 @@ impl Core {
             .iter()
             .filter_map(|pid| self.parent_suspended.get(pid).map(|sp| sp.gpu.clone()))
             .collect();
+        let least = least_vram(spec);
+        let capable: BTreeSet<PhysicalGpuId> = self
+            .gpus
+            .iter()
+            .filter(|(gpu, r)| {
+                !r.gpu_faulted
+                    && r.total_vram >= spec.per_rank_vram_bytes
+                    && self.can_have(gpu, r, &parked_gpus) >= least
+            })
+            .map(|(gpu, _)| gpu.clone())
+            .collect();
         if !widths.contains(&1) {
-            let capable: BTreeSet<PhysicalGpuId> = self
-                .gpus
-                .iter()
-                .filter(|(gpu, r)| {
-                    !r.gpu_faulted
-                        && r.total_vram >= spec.per_rank_vram_bytes
-                        && !parked_gpus.contains(*gpu)
-                })
-                .map(|(gpu, _)| gpu.clone())
-                .collect();
+            let capable = &capable - &parked_gpus;
             if !widths.iter().any(|&w| self.has_gang_subset_in(w as usize, &capable)) {
                 return Some("child gang requires a parked parent worker".into());
             }
             return None;
         }
-        let any_gpu_capable = self.gpus.iter().any(|(gpu, r)| {
-            !r.gpu_faulted
-                && r.total_vram >= spec.per_rank_vram_bytes
-                && (!parked_gpus.contains(gpu)
-                    || self.parked_gpu_free_vram(gpu) >= spec.per_rank_vram_bytes)
-        });
-        if !any_gpu_capable {
+        if capable.is_empty() {
             let first_gpu = parked_gpus.iter().next();
             let free = first_gpu.map_or(0, |g| self.parked_gpu_free_vram(g));
             let label = first_gpu.map_or_else(|| "unknown".to_owned(), ToString::to_string);
             return Some(format!(
-                "insufficient free VRAM on parked parent GPU {label}: child requires {} B, only {} B free while parent holds live VRAM",
-                spec.per_rank_vram_bytes, free
+                "insufficient free VRAM on parked parent GPU {label}: child requires {least} B, only {free} B free while parent holds live VRAM"
             ));
         }
         None
@@ -1920,7 +1997,9 @@ impl Core {
                 }
             };
         for (rank, gpu) in gang_gpus.iter().enumerate() {
+            let had = self.has_when_idle(gpu);
             let r = self.gpus.get_mut(gpu).expect("valid gpu");
+            r.had = had;
             match mode {
                 DispatchMode::Exclusive => {
                     (r.state, r.remaining_ms, r.last_step_ms) = (
@@ -2294,6 +2373,7 @@ impl Core {
                     r.is_live()
                         && r.concurrent_llm
                         && !self.coresident_by_gpu.contains_key(g)
+                        && spec.needs_vram_bytes.is_none_or(|needs| r.avail_vram() >= needs)
                         && matches!(
                             &r.state,
                             GpuState::Busy { job_id, gang_gpus, yielding: false, .. }
@@ -2346,6 +2426,7 @@ impl Core {
             estimated_one_gpu_ms: run.spec.estimated_one_gpu_ms,
             cold_load_ms: run.spec.cold_load_ms,
             per_rank_vram_bytes: run.spec.per_rank_vram_bytes,
+            free_vram_bytes: run.spec.per_rank_vram_bytes,
             per_rank_host_ram_bytes: run.spec.per_rank_host_ram_bytes,
             shared_slab_key: slab_key_for(&run.spec),
             shared_slab_bytes: run.spec.shared_slab_bytes,
@@ -2448,7 +2529,7 @@ impl Core {
                     gpu: g.clone(),
                     ordinal: r.ordinal,
                     total_vram_bytes: r.total_vram,
-                    avail_vram_bytes: self.avail_vram_for_gpu(&g),
+                    avail_vram_bytes: self.has_when_idle(&g),
                     step_yield: r.step_yield,
                     warm_models: r.warm_models.clone(),
                     has_parked_parent: has_parked,
@@ -2488,6 +2569,7 @@ impl Core {
                 estimated_one_gpu_ms: remaining_one_gpu_ms,
                 cold_load_ms: p.spec.cold_load_ms,
                 per_rank_vram_bytes: p.spec.per_rank_vram_bytes,
+                free_vram_bytes: self.asks(&p.spec),
                 per_rank_host_ram_bytes: p.spec.per_rank_host_ram_bytes,
                 shared_slab_key: slab_key_for(&p.spec),
                 shared_slab_bytes: p.spec.shared_slab_bytes,
@@ -2521,6 +2603,7 @@ impl Core {
                 estimated_one_gpu_ms: e.spec.estimated_one_gpu_ms,
                 cold_load_ms: e.spec.cold_load_ms,
                 per_rank_vram_bytes: e.spec.per_rank_vram_bytes,
+                free_vram_bytes: self.asks(&e.spec),
                 per_rank_host_ram_bytes: e.spec.per_rank_host_ram_bytes,
                 shared_slab_key: slab_key_for(&e.spec),
                 shared_slab_bytes: e.spec.shared_slab_bytes,
@@ -2567,7 +2650,7 @@ impl Core {
     pub(super) fn pump(&mut self, at: Tick, cmds: &mut Vec<Command>) {
         loop {
             self.pump_parent_reacquires(cmds);
-            if self.fail_blocked_parked_children(at, cmds) {
+            if self.fail_jobs_no_gpu_can_hold(at, cmds) || self.fail_blocked_parked_children(at, cmds) {
                 continue;
             }
             let mut made_progress = false;
@@ -3340,7 +3423,7 @@ mod tests {
     #[test]
     fn cr445_review_driver_refresh_is_not_worker_residency() {
         let mut core = boot(1, PairwiseTopology::SingleGpu, 16, 64);
-        core.apply(Tick(10), Event::NvmlFreeUpdated { gpu: gpu(0), worker_incarnation: 1, nvml_free_bytes: Some(12 * GIB), clear_reclaimable: true });
+        core.apply(Tick(10), Event::NvmlFreeUpdated { gpu: gpu(0), worker_incarnation: 1, nvml_free_bytes: Some(12 * GIB), others_bytes: None, clear_reclaimable: true });
         let status = &core.gpu_status_overlays()[&gpu(0)];
         assert!(status.telemetry_reported && !status.worker_reported);
         core.apply(Tick(11), Event::ResidencyReport { gpu: gpu(0), worker_incarnation: 1, residency: GpuResidency::default() });
@@ -3476,12 +3559,50 @@ mod tests {
         let _ = s.apply(Tick(5), rep(0, 1760 * MIB, 4000 * MIB, 3 * GIB, Some("flux3-klein")));
         let mut j5 = job(5, JobPriority::Normal, "qwen-image-2.1", vec![1]);
         j5.per_rank_vram_bytes = 10_500 * MIB;
+        j5.needs_vram_bytes = Some(10_500 * MIB);
         assert!(s.short_of_memory().is_empty());
         assert!(s.apply(Tick(6), Event::SubmitJob(j5)).is_empty());
-        assert_eq!(s.short_of_memory(), BTreeMap::from([(gpu(0), (1, 6500 * MIB))]));
-        let d5 = s.apply(Tick(7), Event::NvmlFreeUpdated { gpu: gpu(0), worker_incarnation: 1, nvml_free_bytes: Some(7000 * MIB), clear_reclaimable: false });
+        assert_eq!(s.short_of_memory(), BTreeMap::from([(JobId(5), (gpu(0), 5760 * MIB, 10_500 * MIB))]));
+        let d5 = s.apply(Tick(7), Event::NvmlFreeUpdated { gpu: gpu(0), worker_incarnation: 1, nvml_free_bytes: Some(7000 * MIB), others_bytes: None, clear_reclaimable: false });
         assert_eq!(dispatched(&d5), vec![JobId(5)]);
         assert!(s.short_of_memory().is_empty());
+    }
+
+    /// A job takes less than it asks only where waiting would bring no more, and never less than the least it starts with.
+    #[test]
+    fn a_job_takes_less_memory_only_when_waiting_brings_no_more() {
+        let holds = |c: &mut Core, n: u32, free: u64| c.apply(Tick(2), Event::NvmlFreeUpdated { gpu: gpu(n), worker_incarnation: 1, nvml_free_bytes: Some(free), others_bytes: None, clear_reclaimable: false });
+        let asking = |id: u64| JobSpec { per_rank_vram_bytes: 4 * GIB, ..job(id, JobPriority::Normal, "m", vec![1]) };
+        let sent = |cmds: &[Command]| cmds.iter().find_map(|c| match c { Command::DispatchGangRank { gpu, .. } => Some(gpu.clone()), _ => None });
+
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 6, 64);
+        holds(&mut c, 0, LEAST_VRAM_BYTES - 1);
+        assert!(c.apply(Tick(3), Event::SubmitJob(asking(1))).is_empty(), "less than the least it starts with");
+        assert_eq!(c.short_of_memory(), BTreeMap::from([(JobId(1), (gpu(0), LEAST_VRAM_BYTES - 1, LEAST_VRAM_BYTES))]));
+        assert_eq!(sent(&holds(&mut c, 0, 2 * GIB)), Some(gpu(0)), "all the card has, and it never started");
+        // The GPU is busy, and has more once that ends.
+        holds(&mut c, 0, GIB);
+        assert!(c.apply(Tick(4), Event::SubmitJob(asking(2))).is_empty());
+        assert!(c.short_of_memory().is_empty());
+
+        let mut c = boot(2, PairwiseTopology::PcieOnly, 6, 64);
+        holds(&mut c, 0, 2 * GIB);
+        assert_eq!(sent(&c.apply(Tick(3), Event::SubmitJob(asking(1)))), Some(gpu(1)), "the other GPU has room");
+        holds(&mut c, 1, GIB);
+        assert!(c.apply(Tick(4), Event::SubmitJob(asking(2))).is_empty(), "the other GPU has room once it ends");
+        c.apply(Tick(5), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
+        c.apply(Tick(5), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
+
+        let mut c = boot(2, PairwiseTopology::PcieOnly, 6, 64);
+        holds(&mut c, 0, 2 * GIB);
+        holds(&mut c, 1, 3 * GIB);
+        assert_eq!(sent(&c.apply(Tick(3), Event::SubmitJob(asking(1)))), Some(gpu(1)), "the GPU with the most");
+
+        // One that needs all it asks waits for that.
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 6, 64);
+        holds(&mut c, 0, 3 * GIB);
+        assert!(c.apply(Tick(3), Event::SubmitJob(JobSpec { needs_vram_bytes: Some(4 * GIB), ..asking(1) })).is_empty());
+        assert_eq!(c.short_of_memory(), BTreeMap::from([(JobId(1), (gpu(0), 3 * GIB, 4 * GIB))]));
     }
 
     /// What a parked parent could give back isn't counted for another job: that one waits for free memory alone.
@@ -3497,9 +3618,10 @@ mod tests {
             c.apply(Tick(4), Event::ParentGpuReleased { job_id: JobId(1), grant_token: "t".into() });
             let mut other = job(2, JobPriority::Normal, "other", vec![1]);
             other.per_rank_vram_bytes = need;
+            other.needs_vram_bytes = Some(need);
             assert!(c.apply(Tick(5), Event::SubmitJob(other)).is_empty());
-            assert_eq!(c.short_of_memory(), BTreeMap::from([(gpu(0), (1, need))]));
-            let read = Event::NvmlFreeUpdated { gpu: gpu(0), worker_incarnation: 1, nvml_free_bytes: Some(need), clear_reclaimable: false };
+            assert_eq!(c.short_of_memory(), BTreeMap::from([(JobId(2), (gpu(0), 2 * GIB, need))]));
+            let read = Event::NvmlFreeUpdated { gpu: gpu(0), worker_incarnation: 1, nvml_free_bytes: Some(need), others_bytes: None, clear_reclaimable: false };
             assert_eq!(dispatched(&c.apply(Tick(6), read)), vec![JobId(2)]);
         }
     }
@@ -3590,7 +3712,8 @@ mod tests {
         let mut gc = job(2, JobPriority::Normal, "big-gc", vec![1]);
         gc.caller_id = Some(JobId(1));
         gc.per_rank_vram_bytes = 10 * GIB;
-        assert!(h1.apply(Tick(4), Event::SubmitJob(gc)).iter().any(|x| matches!(x, Command::FailJob { job_id: JobId(2), reason } if reason.contains("insufficient free VRAM"))));
+        gc.needs_vram_bytes = Some(10 * GIB);
+        assert!(h1.apply(Tick(4), Event::SubmitJob(gc)).iter().any(|x| matches!(x, Command::FailJob { job_id: JobId(2), reason } if reason.contains("insufficient GPU memory"))));
 
         // Hang 2: two parked parents holding 28/32 GiB host RAM break mutual deadlock cleanly.
         let mut h2 = boot(2, PairwiseTopology::PcieOnly, 24, 32);

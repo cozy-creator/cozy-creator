@@ -30,6 +30,7 @@ interface PendingInline {
   heads: Record<string, string[]>
   cursor: ProjectEventCursor | null
   began: number
+  beganOf: Record<string, number>
 }
 
 /** What's to read of a project, and when it last was. */
@@ -285,7 +286,7 @@ class Bridge {
       // One not found went after the stream said it changed: renamed or deleted, as the stream says next. Taken off now, a rename would
       // come as another box, and its Focus and what's typed in it would go.
       const left = gone
-      if (asked.length || left.length || said) this.queries.setQueryData<Project>(key, (state) => state && { ...withAssets(state, asked, left, said, heads, cursor), began })
+      if (asked.length || left.length || said) this.queries.setQueryData<Project>(key, (state) => state && { ...withAssets(state, asked, left, said, heads, cursor, Object.fromEntries(asked.map((asset) => [asset.name, began]))), began })
       if (cursor) this.stream.setCursor(id, cursor)
     } catch {
       // Whatever kept it from reading those, the next says why, of all of it.
@@ -381,6 +382,7 @@ class Bridge {
             batch.state ? { ...batch.state, ...(prev.entities !== undefined ? { entities: prev.entities } : {}) } : undefined,
             batch.heads,
             batch.cursor,
+            batch.beganOf,
           ),
           began: batch.began,
         },
@@ -538,12 +540,13 @@ class Bridge {
           if (state && (filteredRows.length || gone.length || event.state != null || inlineCursor)) {
             let batch = this.pendingInline.get(event.id)
             if (!batch) {
-              batch = { rows: new Map(), gone: new Set(), heads: {}, cursor: null, began }
+              batch = { rows: new Map(), gone: new Set(), heads: {}, cursor: null, began, beganOf: {} }
               this.pendingInline.set(event.id, batch)
             }
             for (const row of filteredRows) {
               batch.rows.set(row.name, row)
               batch.gone.delete(row.name)
+              batch.beganOf[row.name] = began
               if (at.length) batch.heads[row.name] = at
             }
             for (const name of gone) {

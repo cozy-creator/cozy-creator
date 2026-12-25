@@ -1676,6 +1676,15 @@ impl Engine {
         self.notify_activity();
         Ok(record.state == State::Starting)
     }
+    pub(crate) fn wait_for_vram(&self, id: &str, needs: u64) -> io::Result<()> {
+        if let Some(((), waiters)) = self.run_table.mutate(&self.run_key(id), |live| live.record.wait_for_vram(needs))? {
+            waiters.fire();
+        } else {
+            self.with_journal(|j| j.wait_for_vram(id, needs))?;
+        }
+        self.notify_activity();
+        Ok(())
+    }
     pub(crate) fn public_terminal(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
         self.read_journal(|j| j.public_terminal(id))
     }

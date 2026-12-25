@@ -52,9 +52,6 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[entrypoint_spec::<OrbitInput>(OutputKin
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/orbit",
     aliases: &[],
-    release: "0.6.0",
-    revision: 1,
-    updated_at: "2026-12-17T00:00:00Z",
     title: "Orbit",
     summary: "Orbit: a picture's subject seen from all the way round, one clockwise camera turn by MiniMax H3 and ORB360",
     runtime: RuntimeKind::Strassen,
