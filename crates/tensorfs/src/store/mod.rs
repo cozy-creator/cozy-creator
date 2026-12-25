@@ -1315,11 +1315,11 @@ impl Partial {
         let got = match hashed {
             Ok(got) => got,
             Err(error) => {
+                // Kept, it would fail like this at every resume.
                 drop(file);
-                if !self.keep {
-                    self.journal.take();
-                    let _ = fs::remove_file(&self.temp);
-                }
+                self.journal.take();
+                let _ = fs::remove_file(journal_path(&self.temp));
+                let _ = fs::remove_file(&self.temp);
                 return Err(fail("read", &self.temp)(error).refusal());
             }
         };

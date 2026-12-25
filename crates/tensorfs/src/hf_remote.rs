@@ -933,7 +933,12 @@ fn prefix(path: &Path, upto: u64, verify: bool, access: &Scope<'_>, landed: &mut
     let (mut buffer, mut read) = (vec![0u8; 1 << 20], 0);
     loop {
         access.check()?;
-        match file.read(&mut buffer).map_err(io)? {
+        let got = file.read(&mut buffer).map_err(|e| {
+            // Kept, it would fail like this at every resume.
+            let _ = std::fs::remove_file(path);
+            io(e)
+        });
+        match got? {
             0 => return Ok(hash),
             n => {
                 hash.update(&buffer[..n]);

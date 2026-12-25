@@ -1808,13 +1808,20 @@ fn merged(mut stretches: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     merged
 }
 
-/// Puts the bytes of `file`, at `path`, on the disk. One that the disk refused reads whole until it leaves memory, so nothing of
-/// it stays to be resumed.
+/// Puts the bytes of `file`, at `path`, on the disk.
 fn stored(file: &std::fs::File, path: &Path) -> Result<(), Failure> {
-    platform::durable::ordered(file).map_err(|e| {
-        remove(path);
-        Failure::Unstored(e.to_string())
-    })
+    platform::durable::ordered(file).map_err(|e| unstored(path, e))
+}
+
+/// The disk refused to write or to read `path`. It goes: refused writes read whole until they leave memory, and a place that
+/// can't be read fails each resume.
+fn unstored(path: &Path, error: std::io::Error) -> Failure {
+    // A lock took the project's view away while it was at it: nothing the disk did.
+    if !path.exists() {
+        return Failure::Again(error.to_string());
+    }
+    remove(path);
+    Failure::Unstored(error.to_string())
 }
 
 /// Whether `path` holds exactly `length` bytes with `digest`; they are on the disk if so, before any name is.
@@ -1832,10 +1839,12 @@ async fn check(path: &Path, length: u64, digest: &str) -> Result<(), Failure> {
             .open(&path)?;
         let (mut hasher, mut held, mut buffer) = (Sha256::new(), 0u64, vec![0; 1 << 20]);
         loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
+            let read = match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Ok(Err(unstored(&path, e))),
+            };
             hasher.update(&buffer[..read]);
             held += read as u64;
         }
