@@ -785,6 +785,8 @@ fn takes_an_older_build_left_have_numbers_of_their_own() {
         let (api, project, _) = stage(root.path()).await;
         applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
         let queued = asked(&api, &project, json!({"seeds": [101]})).await.unwrap().takes.remove(0);
+        // Its rewrite is on its way, so it waits.
+        assert!(first_run(&api, &project).await.0.contains("prompt-enhancer"));
         let going = asked(&api, &project, json!({"seeds": [102], "no_enhance": true})).await.unwrap().takes.remove(0);
         sent(&project, &going).await;
         project.folder.update_lock(|lock| lock.asset_mut("shot", "video").numbered = 0).unwrap();
@@ -805,8 +807,8 @@ fn takes_an_older_build_left_have_numbers_of_their_own() {
         let api = build_test_api(root.path());
         let project = api.projects.open(&api, &dir).unwrap();
         let next = asked(&api, &project, json!({"seeds": [103], "no_enhance": true})).await.unwrap().takes.remove(0);
-        let numbers = [sent(&project, &going).await, sent(&project, &next).await, sent_rewritten(&api, &project, &queued).await].map(|sent| sent.version.number);
-        assert_eq!(numbers, [1, 2, 3]);
+        let numbers = [sent(&project, &going).await, sent_rewritten(&api, &project, &queued).await, sent(&project, &next).await].map(|sent| sent.version.number);
+        assert_eq!(numbers, [1, 3, 2]);
         fails(&api, &project, &queued).await;
         let lock = project.folder.lock().unwrap();
         let listed: Vec<_> = lock.asset("shot").unwrap().versions.iter().map(|version| (version.number, version.seed, version.is_failed())).collect();
