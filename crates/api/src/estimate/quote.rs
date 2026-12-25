@@ -753,8 +753,8 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
             continue;
         }
         if let Some(room) = frame.files_memory_bytes.filter(|room| job.files_bytes > *room) {
-            let gb = |bytes: u64| format!("{:.1} GB", bytes as f64 / 1e9);
-            let said = format!("it has room for {} of an encrypted project's files, which it keeps only in memory, and this run needs up to {}", gb(room), gb(job.files_bytes));
+            let size = |bytes: u64| if bytes < 1_000_000_000 { format!("{:.0} MB", bytes as f64 / 1e6) } else { format!("{:.1} GB", bytes as f64 / 1e9) };
+            let said = format!("it has room for {} of an encrypted project's files, which it keeps only in memory, and this run needs up to {}", size(room), size(job.files_bytes));
             quote.refusal = refused(MEMORY_SMALL, said);
             asked.push((None, quote));
             continue;

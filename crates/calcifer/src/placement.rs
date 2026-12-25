@@ -1211,7 +1211,7 @@ pub(crate) mod tests {
         let quote = api::estimate::quote(&frame, 1_000, &[ask], &Default::default()).remove(0);
         let small = Offer { fits: quote.fits, refusal: quote.refusal, ..offer("keena") };
         assert_eq!(unable(&[offer("zodd"), small.clone()]).map(|held| held.needs()), Some("more memory"));
-        assert_eq!(unable_line(&small, "render"), "keena has room for 0.1 GB of an encrypted project's files, which it keeps only in memory, and this run needs up to 0.5 GB: render it on a machine with more memory.");
+        assert_eq!(unable_line(&small, "render"), "keena has room for 67 MB of an encrypted project's files, which it keeps only in memory, and this run needs up to 537 MB: render it on a machine with more memory.");
         assert_eq!(cant(&[small]).unwrap().code, "machine_memory_small");
     }
 
