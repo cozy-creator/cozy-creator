@@ -7496,14 +7496,13 @@ fn undrafted_warning(policy: DraftPolicy) -> serde_json::Value {
     })
 }
 
-fn auto_draft_vram_ok(host: &dyn RequestHost) -> bool {
-    host.speculative_vram_headroom_bytes().is_some_and(|free| free >= AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES)
+fn auto_draft_vram_ok(host: &dyn RequestHost, session: &Session<'_>) -> bool {
+    let Some(headroom) = host.speculative_vram_headroom_bytes() else {
+        return false;
+    };
+    headroom >= AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES
         && host.may_have_room_now(false)
-}
-
-/// Whether `Auto` drafts on after a step, which brought the state back if there was room.
-fn auto_drafts(host: &dyn RequestHost, session: &Session<'_>) -> bool {
-    auto_draft_vram_ok(host) && !session.state.values().any(|t| host.is_handle_host_spilled(t.handle_id()))
+        && !session.state.values().any(|t| host.is_handle_host_spilled(t.handle_id()))
 }
 
 enum DecodeModeState {
@@ -7910,7 +7909,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             Some(Draft { mode: DraftMode::ShiftedOwnKv, .. })
                         )
                         && self.opts.max_tokens > 2
-                        && auto_draft_vram_ok(host);
+                        && auto_draft_vram_ok(host, self.session);
                     tried_drafting = auto_eligible;
                     let initial_draft_k: usize = if has_filter {
                         0
@@ -8126,7 +8125,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 // The weights and the target's state are there by now.
                                 let evicted = host.is_cuda_host()
                                     && host.backend_residency_counters().1 > pinned_evicted_before;
-                                if is_auto_draft && (evicted || !auto_drafts(host, session)) {
+                                if is_auto_draft && (evicted || !auto_draft_vram_ok(host, session)) {
                                     undrafted = Some("too little GPU memory is free".to_owned());
                                     return Ok(());
                                 }
@@ -9084,7 +9083,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             {
                                 ctrl.record_round(k, tentative_accepted.len());
                                 *draft_k = ctrl.current_k();
-                                if *draft_k > 0 && !auto_drafts(host, self.session) {
+                                if *draft_k > 0 && !auto_draft_vram_ok(host, self.session) {
                                     *draft_k = 0;
                                     ctrl.disable();
                                 }
