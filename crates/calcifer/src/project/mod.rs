@@ -7214,6 +7214,7 @@ impl Walk {
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
             let chosen = std::mem::take(&mut bound.chosen);
+            let read = ::api::param_inference::chosen_words(&chosen);
             let settings = ::api::param_inference::settings_sent(&callable, &bound.payload, &explicit_fields, &chosen);
             let prompt = AskedPrompt {
                 typed: (active_enhanced.as_ref())
@@ -7351,6 +7352,9 @@ impl Walk {
                     message: format!("{name}: {note}"),
                     name: Some(name.clone()),
                 });
+            }
+            if !read.is_empty() {
+                self.say(Told::Said { message: format!("{name}: {read}"), name: Some(name.clone()) });
             }
             // What it can't use is struck through on its box, and said once here: a note, not a warning.
             unused.iter().for_each(|unused| self.say(Told::Said { message: unused.line(&name), name: Some(name.clone()) }));
