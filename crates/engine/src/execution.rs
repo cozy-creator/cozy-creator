@@ -3969,12 +3969,16 @@ impl Engine {
     }
 
     /// `outcome`, but a GPU worker that couldn't write a project's files as its folder was gone says so. It writes them there itself, and
-    /// tells only what the system told it. The folder is `gone` now, or it was, if the worker didn't find it (3: Windows).
+    /// tells only what the system or ffmpeg told it. The folder is `gone` now, or it was, if the run's result had no place there.
     fn of_a_folder(&self, key: &RunKey, gone: bool, outcome: Outcome) -> Outcome {
-        let not_found = |why: &str| why.ends_with("(os error 2)") || why.ends_with("(os error 3)");
+        let lost = |why: &crate::journal::Failure| {
+            // 3: Windows, for a folder.
+            let not_found = ["No such file or directory", "(os error 2)", "(os error 3)"].iter().any(|said| why.message.contains(said));
+            let unwritten = why.code == "output_write_failed";
+            if gone { unwritten || not_found } else { unwritten && not_found && self.project_id_of(key).is_some() }
+        };
         match outcome {
-            Outcome::Failed(why) if why.code == "output_write_failed"
-                && (gone || not_found(&why.message) && self.project_id_of(key).is_some()) => Outcome::Failed(crate::journal::Failure::folder_gone()),
+            Outcome::Failed(why) if lost(&why) => Outcome::Failed(crate::journal::Failure::folder_gone()),
             outcome => outcome,
         }
     }
@@ -5529,21 +5533,32 @@ pub(crate) mod tests {
         }
     }
 
-    /// A GPU worker couldn't write a run's files as the project's folder was away, and the folder is back as the run's end is written: the
-    /// run says so all the same. One whose disk was full says that.
+    /// A GPU worker couldn't write a picture or a video as the project's folder was away: the run says so, for a picture also if the folder
+    /// is back as its end is written. A full disk or too little memory stays the reason.
     #[test]
     fn a_render_whose_files_had_no_folder_says_so() {
-        let (_dir, engine, project, was, _) = a_project_to_move();
+        let (_dir, engine, project, was, now) = a_project_to_move();
         let storage = project_open(&project, &was, 1);
-        let says = |id: &str, why: &str| {
-            let run = goes_in(&engine, id, &storage);
-            let why = crate::journal::Failure::executor("failed", "runtime", "output_write_failed", why);
-            engine.finish(&run, Outcome::Failed(why)).unwrap();
-            engine.over(&engine.run_key(&run));
-            engine.get(&run).unwrap().failure.unwrap()
+        let ends = |id: &str, code: &str, why: &str| {
+            let ended = engine.finish(id, Outcome::Failed(crate::journal::Failure::executor("failed", "runtime", code, why)));
+            engine.over(&engine.run_key(id));
+            ended.is_ok()
         };
-        let (away, full) = (says("away", "No such file or directory (os error 2)"), says("full", "No space left on device (os error 28)"));
-        assert!(away.contains("project_folder_gone") && full.contains("os error 28"), "{away} {full}");
+        let [back, full, picture, video, short] = ["back", "full", "picture", "video", "short"].map(|id| goes_in(&engine, id, &storage));
+        assert!(ends(&back, "output_write_failed", "No such file or directory (os error 2)"));
+        assert!(ends(&full, "output_write_failed", "No space left on device (os error 28)"));
+        fs::rename(&was, &now).unwrap();
+        assert!(!ends(&picture, "output_write_failed", "No such file or directory (os error 2)"));
+        assert!(!ends(&video, "execution_failed", "media I/O error: out.mp4: No such file or directory"));
+        assert!(!ends(&short, "device_out_of_memory", "too little memory"));
+        fs::rename(&now, &was).unwrap();
+        is_found(&engine, &storage);
+        engine.reconcile().unwrap();
+        let says = |id: &str| engine.get(id).unwrap().failure.unwrap();
+        for id in [&back, &picture, &video] {
+            assert!(says(id).contains("project_folder_gone"), "{id}: {}", says(id));
+        }
+        assert!(says(&full).contains("os error 28") && says(&short).contains("too little memory"));
     }
 
     /// A machine stopped as a project rendered, and the project's folder is deleted before the next start: that ends the run's process,
