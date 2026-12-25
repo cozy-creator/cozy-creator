@@ -1700,10 +1700,15 @@ mod tests {
         use std::io::BufRead as _;
         let ty = crate::format::decode::ggml::Type::by_name("q3_k").unwrap();
         let ne = vec![256, 140_000_000];
-        let kv = [("general.type".into(), "string".into(), json!("model"))];
-        let mut head = super::gguf::header(3, &kv, &[("w.weight".into(), ne.clone(), ty)]).unwrap();
-        let length = head.len() as u64 + ty.bytes(ne.iter().product()).unwrap();
-        head.resize(1 << 20, 0);
+        let file = |kv: &[(&str, &str)], tensor: &str| {
+            let kv: Vec<_> = kv.iter().map(|(key, value)| (key.to_string(), "string".to_owned(), json!(value))).collect();
+            let mut head = super::gguf::header(3, &kv, &[(tensor.to_owned(), ne.clone(), ty)]).unwrap();
+            let length = head.len() as u64 + ty.bytes(ne.iter().product()).unwrap();
+            head.resize(1 << 20, 0);
+            (head, length)
+        };
+        let toy = file(&[("general.type", "model")], "w.weight");
+        let moe = file(&[("general.type", "model"), ("general.architecture", "qwen35moe")], "blk.0.ffn_up_exps.weight");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         tensorfs::fetch::declare_local([&origin]).unwrap();
@@ -1715,12 +1720,13 @@ mod tests {
                 let lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines().map_while(|line| line.ok());
                 let asked: Vec<String> = lines.take_while(|line| !line.is_empty()).map(|line| line.to_ascii_lowercase()).collect();
                 let whole = "range: bytes=0-1048575".to_owned();
+                let (head, length) = if asked.first().is_some_and(|line| line.contains("moe")) { &moe } else { &toy };
                 if asked.first().is_some_and(|line| line.contains("/resolve/")) {
                     served.lock().unwrap().push(asked.iter().find(|line| line.starts_with("range:")).cloned().unwrap_or_default());
                 }
                 let (status, body) = match asked.first() {
                     Some(line) if line.contains("/revision/main") => ("200 OK", json!({"sha": "a".repeat(40)}).to_string().into_bytes()),
-                    Some(line) if line.contains("/tree/") => ("200 OK", json!([{"type": "file", "path": "toy.gguf",
+                    Some(line) if line.contains("/tree/") => ("200 OK", json!([{"type": "file", "path": "model.gguf",
                         "lfs": {"oid": "b".repeat(64), "size": length}}]).to_string().into_bytes()),
                     Some(_) if asked.contains(&whole) => ("206 Partial Content", head.clone()),
                     _ => ("403 Forbidden", Vec::new()),
@@ -1732,10 +1738,10 @@ mod tests {
         });
         let access = Access { huggingface: origin, ..Access::default() };
         let (warned, at) = (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::Ordering::SeqCst);
-        let import = |named: Option<&str>, to_run: Option<&super::Archs>| {
+        let import = |repo: &str, named: Option<&str>, to_run: Option<&super::Archs>| {
             let tmp = tempfile::tempdir().unwrap();
             convert(&Request {
-                sources: &["hf://acme/toy/toy.gguf".into()], converter: None, source_variant: None, trained_on: None, to_run,
+                sources: &[format!("hf://acme/{repo}/model.gguf")], converter: None, source_variant: None, trained_on: None, to_run,
                 archs: &named.map(|arch| ("*".to_owned(), arch.to_owned())).into_iter().collect(), access: &access, tmp: tmp.path(),
                 progress: &|stage, _, _| if stage.contains("1 of its 1 tensors are in Q3_K") { warned.store(true, at) },
                 stop: Some(&|| warned.load(at)),
@@ -1744,16 +1750,19 @@ mod tests {
         let loads = |arch: &str| super::Archs::from([("model".to_owned(), vec![arch.to_owned()])]);
         // A package that doesn't say what it loads, one that says it of a model nobody recognized, and one that loads it.
         for (named, archs) in [(None, super::Archs::new()), (None, loads("cozy.qwen3.lm/1")), (Some("alice/chat/1"), loads("alice/chat/1"))] {
-            let refused = import(named, Some(&archs)).unwrap_err();
+            let refused = import("toy", named, Some(&archs)).unwrap_err();
             assert_eq!((refused.code, refused.detail.as_str()), (Code::ENCODING_CANT_RUN, "its model is stored as Q3_K, which this version of Cozy can't compute with."));
         }
-        let refused = import(Some("alice/chat/1"), Some(&loads("cozy.qwen3.lm/1"))).unwrap_err();
+        let refused = import("toy", Some("alice/chat/1"), Some(&loads("cozy.qwen3.lm/1"))).unwrap_err();
+        assert_eq!((refused.code, refused.detail.as_str()), (Code::ARCH_CANT_RUN, "its model is of a kind that this version of Cozy can't run here."));
+        // A mixture of experts isn't the model without.
+        let refused = import("moe", None, Some(&loads("cozy.qwen3_5.lm/1"))).unwrap_err();
         assert_eq!((refused.code, refused.detail.as_str()), (Code::ARCH_CANT_RUN, "its model is of a kind that this version of Cozy can't run here."));
         assert!(!warned.load(at));
-        let stopped = import(Some("alice/chat/1"), None);
+        let stopped = import("toy", Some("alice/chat/1"), None);
         assert!(warned.load(at), "{stopped:?}");
-        // Each of the five read the header, and no weights.
-        assert_eq!(*ranges.lock().unwrap(), ["range: bytes=0-1048575"; 5]);
+        // Each of the six read the header, and no weights.
+        assert_eq!(*ranges.lock().unwrap(), ["range: bytes=0-1048575"; 6]);
     }
 
     #[test]
