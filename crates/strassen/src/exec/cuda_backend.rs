@@ -90,7 +90,7 @@ use crate::engine::{Engine, ProcessGroup};
 use crate::cuda_ffi::{
     CozyInt8Prologue, CuDevicePtr, DeviceBuf, DeviceMemView, GgmlFattnVecLaunch, GgmlMmqLaunch,
     GgmlMmvqLaunch, GgmlRopeLaunch, GgmlSsmConvStateLaunch, GgmlTopkMoeLaunch, PinnedHostBuf,
-    SyncEvent,
+    QsaSparseAttnLaunch, StrassenQsaSparseAttnDesc, SyncEvent, qsa_sparse_attn_workspace_bytes,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::delta_net::DeltaNetCudaPlan;
@@ -11342,7 +11342,7 @@ impl LiveExecBackend {
                     has_kv_len,
                     scatter_into_prefix,
                     has_scatter_pos,
-                    has_mask_bias,
+                    select_block_size,
                     ..
                 },
             ) => {
@@ -11350,10 +11350,10 @@ impl LiveExecBackend {
                 let batch = q.shape[0];
                 let seq_q = q.shape[1];
                 let eb = q.dtype.byte_size();
-                let (prefix_cap, new_seq) = match (*has_prefix, *has_new_kv) {
-                    (true, true) => (input(3, 4)?.shape[1], input(1, 4)?.shape[1]),
-                    (true, false) => (input(1, 4)?.shape[1], 0),
-                    (false, true) => (0, input(1, 4)?.shape[1]),
+                let (prefix_cap, new_seq, base_ins) = match (*has_prefix, *has_new_kv) {
+                    (true, true) => (input(3, 4)?.shape[1], input(1, 4)?.shape[1], 7usize),
+                    (true, false) => (input(1, 4)?.shape[1], 0, 5usize),
+                    (false, true) => (0, input(1, 4)?.shape[1], 4usize),
                     (false, false) => {
                         return Err(refuse("kv_attention has no kv inputs".to_owned()));
                     }
@@ -11377,6 +11377,25 @@ impl LiveExecBackend {
                 };
                 let cat_bytes = cat_half.saturating_mul(2);
                 let is_f16 = q.dtype == DType::Fp16;
+                if *select_block_size > 0 {
+                    let sel_idx =
+                        base_ins + usize::from(*has_kv_len) + usize::from(*has_scatter_pos);
+                    let top_k_blocks = input(sel_idx, 2)?.shape[1].saturating_sub(2).max(1);
+                    if direct_decode {
+                        let kv_f32_b =
+                            ((seq_q * (*kv_heads) * (*head_dim) * 4).next_multiple_of(256) as u64)
+                                .saturating_mul(2);
+                        let split_k = qsa_sparse_split_k(seq_q, top_k_blocks, *kv_heads);
+                        let split_ws = qsa_sparse_attn_workspace_bytes(
+                            1,
+                            seq_q,
+                            *heads,
+                            *head_dim,
+                            split_k,
+                        ) as u64;
+                        return Ok(kv_f32_b.saturating_add(split_ws).max(256));
+                    }
+                }
                 let fattn_decode_ws = if batch == 1
                     && (seq_q == 1 || direct_decode)
                     && matches!(*head_dim, 64 | 128 | 256)
@@ -11504,12 +11523,17 @@ impl LiveExecBackend {
                         )
                         .unwrap_or(0)
                 };
-                let masked_bias_ws = if *has_mask_bias {
-                    let base = masked_sdpa_workspace_bytes_for(seq_q, max_sk, *head_dim, q.dtype)
-                        .map_err(refuse)?;
-                    let bq = seq_q.min(512).max(1);
-                    let mb_raw = ((bq * max_sk * 4) as u64).next_multiple_of(256);
-                    base.saturating_add(mb_raw)
+                let qsa_sparse_ws = if *select_block_size > 0 {
+                    let sel_idx =
+                        base_ins + usize::from(*has_kv_len) + usize::from(*has_scatter_pos);
+                    let top_k_blocks = input(sel_idx, 2)?.shape[1].saturating_sub(2).max(1);
+                    (1..=seq_q.min(8))
+                        .map(|v| {
+                            let sk = qsa_sparse_split_k(v, top_k_blocks, *kv_heads);
+                            qsa_sparse_attn_workspace_bytes(batch, v, *heads, *head_dim, sk) as u64
+                        })
+                        .max()
+                        .unwrap_or(0)
                 } else {
                     0
                 };
@@ -11518,7 +11542,7 @@ impl LiveExecBackend {
                         sdpa_ws
                             .next_multiple_of(256)
                             .max(fattn_decode_ws)
-                            .max(masked_bias_ws),
+                            .max(qsa_sparse_ws),
                     )
                     .max(256))
             }
@@ -11552,8 +11576,8 @@ impl LiveExecBackend {
                 }
             }
             (
-                "qsa_index_mask_workspace_bytes",
-                OpKind::QsaIndexMask {
+                "qsa_index_blocks_workspace_bytes",
+                OpKind::QsaIndexBlocks {
                     n_idx_heads,
                     idx_dim,
                     kpool,
@@ -19044,7 +19068,7 @@ impl LiveExecBackend {
                 has_kv_len,
                 scatter_into_prefix,
                 has_scatter_pos,
-                has_mask_bias,
+                select_block_size,
                 mask_dense_up_to,
             } => {
                 if sliding_window.is_some() {
@@ -19072,10 +19096,10 @@ impl LiveExecBackend {
                         });
                     }
                 };
-                let mask_bias_info = if *has_mask_bias {
-                    let mb_idx =
+                let select_info = if *select_block_size > 0 {
+                    let sel_idx =
                         base_ins + usize::from(*has_kv_len) + usize::from(*has_scatter_pos);
-                    Some((in_ptr(mb_idx)?, input_descs[mb_idx]))
+                    Some((in_ptr(sel_idx)?, input_descs[sel_idx]))
                 } else {
                     None
                 };
@@ -19083,8 +19107,8 @@ impl LiveExecBackend {
                 // Capture-safe single-token decode & short speculative-verify (`1..=8`) fast path:
                 // ZERO host scalar readbacks, ZERO full-KV copies, ZERO baked `prefix_len`!
                 // Scatters `(k_new, v_new)` directly into `(k_pre, v_pre)` at device-side `d_pos`,
-                // updates `kv_max` + causal (or external QSA) `mask_f16` on device from `d_kv_len`,
-                // and runs `ggml_fattn_vec`.
+                // then runs either `strassen_qsa_sparse_attention` (true block-skipping QSA sparse,
+                // continuous across the 2,051-token boundary) or `ggml_fattn_vec` (dense).
                 let prefix_cap = input_descs.get(3).and_then(|keys| keys.shape.get(1)).copied();
                 if attention::is_short_decode(&node.op, q_desc, prefix_cap.unwrap_or(0))
                     && let Some(kv_gt) = GgmlType::from_dtype(q_desc.dtype)
@@ -19114,8 +19138,106 @@ impl LiveExecBackend {
                     let q_code = dtype_to_cast_code(q_desc.dtype)?;
                     let row_kv_numel = (*kv_heads) * (*head_dim);
                     let kv_numel = seq_q * row_kv_numel;
-                    let q_numel = seq_q * (*heads) * (*head_dim);
                     let kv_f32_b = (kv_numel * 4).next_multiple_of(256);
+
+                    if let Some((sel_ptr, sel_desc)) = select_info {
+                        let top_k_blocks = sel_desc.shape[1].saturating_sub(2);
+                        let split_k = qsa_sparse_split_k(seq_q, top_k_blocks, *kv_heads);
+                        let split_ws_need = qsa_sparse_attn_workspace_bytes(
+                            1,
+                            seq_q,
+                            *heads,
+                            *head_dim,
+                            split_k,
+                        );
+                        let need_b = kv_f32_b * 2 + split_ws_need;
+                        if ws_len < need_b {
+                            return Err(ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: format!(
+                                    "CUDA capture-safe sparse KvAttention workspace {ws_len} < required {need_b}"
+                                ),
+                            });
+                        }
+                        let k_f32_ws = ws_base;
+                        let v_f32_ws = k_f32_ws + kv_f32_b as u64;
+                        let split_ws_ptr = v_f32_ws + kv_f32_b as u64;
+                        let split_ws_rem = ws_len - kv_f32_b * 2;
+                        let k_f32_ptr = k_f32_in.unwrap_or(k_f32_ws);
+                        let v_f32_ptr = v_f32_in.unwrap_or(v_f32_ws);
+
+                        // 1. Cast `(k_new, v_new)` -> F32 (skipped when already F32!) and scatter
+                        //    into BSHD `(k_pre, v_pre)` at device-side `d_pos`.
+                        if k_f32_in.is_none() {
+                            cuda.ops()
+                                .cast_dtype(k_new_ptr, k_f32_ws, kv_numel as i64, q_code, 0, stream)
+                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        }
+                        if v_f32_in.is_none() {
+                            cuda.ops()
+                                .cast_dtype(v_new_ptr, v_f32_ws, kv_numel as i64, q_code, 0, stream)
+                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        }
+                        cuda.ops()
+                            .ggml_kv_scatter(
+                                k_f32_ptr,
+                                v_f32_ptr,
+                                d_pos_ptr,
+                                k_pre_ptr,
+                                v_pre_ptr,
+                                kv_gt.as_raw(),
+                                1,
+                                seq_q as i32,
+                                1,
+                                row_kv_numel as i32,
+                                p_cap as i32,
+                                false,
+                                stream,
+                            )
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+
+                        // 2. Launch true block-skipping sparse FlashAttention directly over BSHD
+                        //    `(k_pre, v_pre)`, reading `q_f32_in` / writing `out_f32_dst` natively
+                        //    with zero extra casts and zero host scalar readbacks!
+                        let kv_dt_code = qsa_sparse_dtype_code(q_desc.dtype)?;
+                        let launch = QsaSparseAttnLaunch {
+                            q: q_f32_in.unwrap_or(q_ptr),
+                            k: k_pre_ptr,
+                            v: v_pre_ptr,
+                            block_indices: sel_ptr,
+                            out: out_f32_dst.unwrap_or(out_ptr),
+                            workspace: (split_k > 1).then_some(split_ws_ptr),
+                            workspace_bytes: if split_k > 1 { split_ws_rem } else { 0 },
+                            scale: eff_scale,
+                            q_dtype: if q_f32_in.is_some() {
+                                StrassenQsaSparseAttnDesc::DTYPE_F32
+                            } else {
+                                kv_dt_code
+                            },
+                            kv_dtype: kv_dt_code,
+                            out_dtype: if out_f32_dst.is_some() {
+                                StrassenQsaSparseAttnDesc::DTYPE_F32
+                            } else {
+                                kv_dt_code
+                            },
+                            batch: 1,
+                            seq_q: seq_q as i32,
+                            phys_seq_q: seq_q as i32,
+                            kv_cap: p_cap as i32,
+                            n_head_q: *heads as i32,
+                            n_head_kv: *kv_heads as i32,
+                            head_dim: *head_dim as i32,
+                            kpool: *select_block_size as i32,
+                            top_k_blocks: top_k_blocks as i32,
+                            split_k: split_k as i32,
+                        };
+                        cuda.ops()
+                            .qsa_sparse_attention(&launch, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        return Ok(());
+                    }
+
+                    let q_numel = seq_q * (*heads) * (*head_dim);
                     let q_f32_b = (q_numel * 4).next_multiple_of(256);
                     let mask_f16_b = (seq_q * p_cap * 2).next_multiple_of(256);
                     let meta_b = 512usize;
@@ -19172,17 +19294,28 @@ impl LiveExecBackend {
                         )
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
 
-                    // 2. Compute `kv_max` (& causal `mask_f16` when no external mask bias)
-                    //    purely on device from `d_kv_len`.
+                    // 2. Compute `kv_max` & causal `mask_f16` purely on device from `d_kv_len`.
                     let ncols = if seq_q == 1 { 1 } else { 2 };
                     let ntiles_x = seq_q.div_ceil(ncols);
-                    let (mask_f16_ptr, kv_max_ptr) = if let Some((mb_ptr, mb_desc)) = mask_bias_info
+                    let (m_ptr, km_ptr, skip_set_kv_max) = if let Some(meta_buf) =
+                        state.kv_meta_scratch.as_ref()
+                        && meta_buf.bytes() >= mask_f16_b + meta_b
                     {
+                        let m_ptr = meta_buf.ptr();
+                        let km_ptr = m_ptr + mask_f16_b as u64;
+                        let hit = state.cached_kv_max.lock().ok().is_some_and(|g| {
+                            *g == Some((d_kv_len_ptr, p_cap, seq_q, km_ptr, m_ptr))
+                        });
+                        (m_ptr, km_ptr, hit)
+                    } else {
+                        (arena_mask_f16_ptr, arena_kv_max_ptr, false)
+                    };
+                    if !skip_set_kv_max {
                         cuda.ops()
                             .ggml_set_kv_max(
                                 d_kv_len_ptr,
-                                arena_kv_max_ptr,
-                                None,
+                                km_ptr,
+                                Some(m_ptr),
                                 1,
                                 ntiles_x as i32,
                                 seq_q as i32,
@@ -19190,68 +19323,14 @@ impl LiveExecBackend {
                                 stream,
                             )
                             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        let eff_mask_ptr =
-                            if mb_desc.dtype == DType::Fp16 && mb_desc.shape[1] == p_cap {
-                                mb_ptr
-                            } else if mb_desc.shape[1] == p_cap {
-                                let mb_code = dtype_to_cast_code(mb_desc.dtype)?;
-                                cuda.ops()
-                                    .cast_dtype(
-                                        mb_ptr,
-                                        arena_mask_f16_ptr,
-                                        (seq_q * p_cap) as i64,
-                                        mb_code,
-                                        2,
-                                        stream,
-                                    )
-                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                                arena_mask_f16_ptr
-                            } else {
-                                return Err(ExecError::Backend {
-                                    context: node.name.clone(),
-                                    detail: format!(
-                                        "CUDA capture-safe KvAttention mask_bias stride {} != p_cap {p_cap}",
-                                        mb_desc.shape[1]
-                                    ),
-                                });
-                            };
-                        (eff_mask_ptr, arena_kv_max_ptr)
-                    } else {
-                        let (m_ptr, km_ptr, skip_set_kv_max) = if let Some(meta_buf) =
-                            state.kv_meta_scratch.as_ref()
-                            && meta_buf.bytes() >= mask_f16_b + meta_b
+                        if state.kv_meta_scratch.as_ref().is_some_and(|b| {
+                            b.ptr() == m_ptr && b.bytes() >= mask_f16_b + meta_b
+                        }) && let Ok(mut g) = state.cached_kv_max.lock()
                         {
-                            let m_ptr = meta_buf.ptr();
-                            let km_ptr = m_ptr + mask_f16_b as u64;
-                            let hit = state.cached_kv_max.lock().ok().is_some_and(|g| {
-                                *g == Some((d_kv_len_ptr, p_cap, seq_q, km_ptr, m_ptr))
-                            });
-                            (m_ptr, km_ptr, hit)
-                        } else {
-                            (arena_mask_f16_ptr, arena_kv_max_ptr, false)
-                        };
-                        if !skip_set_kv_max {
-                            cuda.ops()
-                                .ggml_set_kv_max(
-                                    d_kv_len_ptr,
-                                    km_ptr,
-                                    Some(m_ptr),
-                                    1,
-                                    ntiles_x as i32,
-                                    seq_q as i32,
-                                    p_cap as i32,
-                                    stream,
-                                )
-                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                            if state.kv_meta_scratch.as_ref().is_some_and(|b| {
-                                b.ptr() == m_ptr && b.bytes() >= mask_f16_b + meta_b
-                            }) && let Ok(mut g) = state.cached_kv_max.lock()
-                            {
-                                *g = Some((d_kv_len_ptr, p_cap, seq_q, km_ptr, m_ptr));
-                            }
+                            *g = Some((d_kv_len_ptr, p_cap, seq_q, km_ptr, m_ptr));
                         }
-                        (m_ptr, km_ptr)
-                    };
+                    }
+                    let (mask_f16_ptr, kv_max_ptr) = (m_ptr, km_ptr);
 
                     // 3. Cast `q` -> F32 (skipped when already F32!), launch `ggml_fattn_vec`
                     //    directly over `(k_pre, v_pre)`, and cast `dst_f32` -> `out_ptr` (skipped
@@ -19374,7 +19453,7 @@ impl LiveExecBackend {
                                 bytes: cuda.cublas_workspace().bytes(),
                             },
                         };
-                        (0usize, valid_sq, k_ptr, v_ptr, valid_sq, valid_sq, ws_v)
+                        (0usize, valid_sq, k_ptr, v_ptr, valid_sq, seq_q, ws_v)
                     }
                     (true, false) => {
                         let p_cap = input_descs[1].shape[1];
@@ -19422,7 +19501,7 @@ impl LiveExecBackend {
                                 bytes: ws.len as usize,
                             };
                             if prefix_len == 0 {
-                                (0usize, valid_sq, k_new, v_new, valid_sq, valid_sq, ws_v)
+                                (0usize, valid_sq, k_new, v_new, valid_sq, seq_q, ws_v)
                             } else {
                                 (
                                     prefix_len,
@@ -19439,7 +19518,7 @@ impl LiveExecBackend {
                                 ptr: ws_base,
                                 bytes: ws.len as usize,
                             };
-                            (0usize, valid_sq, k_new, v_new, valid_sq, valid_sq, ws_v)
+                            (0usize, valid_sq, k_new, v_new, valid_sq, seq_q, ws_v)
                         } else {
                             let total_sk = prefix_len + valid_sq;
                             let pad_128 = batch == 1
@@ -19523,7 +19602,7 @@ impl LiveExecBackend {
                 };
                 let _ = prefix_len;
                 let causal = *mask == AttentionMask::Causal && valid_sq > 1;
-                let need_explicit_mask_bias = mask_bias_info.is_some()
+                let need_sparse = select_info.is_some()
                     && !(*mask == AttentionMask::Causal && sk_final <= *mask_dense_up_to);
                 if valid_sq > 0 && sk_final > 0 {
                     // Fast single-token decode via vendored GGML `fattn-vec` (ZERO cuDNN plan
@@ -19531,7 +19610,7 @@ impl LiveExecBackend {
                     let mut ran_fattn = false;
                     if batch == 1
                         && valid_sq == 1
-                        && !need_explicit_mask_bias
+                        && !need_sparse
                         && kv_phys_cap.is_multiple_of(128)
                         && kv_phys_cap >= sk_final
                         && matches!(*head_dim, 64 | 128 | 256)
@@ -19643,31 +19722,49 @@ impl LiveExecBackend {
                             }
                         }
                     }
-                    if !ran_fattn && let Some((mb_ptr, mb_desc)) = mask_bias_info
-                        && need_explicit_mask_bias
+                    if !ran_fattn
+                        && let Some((sel_ptr, sel_desc)) = select_info
+                        && need_sparse
                     {
-                        launch_cuda_kv_attention_masked_prefill(
-                            cuda,
-                            &node.name,
-                            q_desc.dtype,
-                            q_ptr,
-                            k_ptr_final,
-                            v_ptr_final,
-                            out_ptr,
-                            mb_ptr,
-                            mb_desc,
+                        let top_k_blocks = sel_desc.shape[1].saturating_sub(2);
+                        let mut split_k = qsa_sparse_split_k(valid_sq, top_k_blocks, *kv_heads);
+                        let need_ws = qsa_sparse_attn_workspace_bytes(
                             batch,
-                            *heads,
-                            *kv_heads,
-                            *head_dim,
-                            seq_q,
-                            kv_phys_cap,
                             valid_sq,
-                            sk_final,
-                            eff_scale,
-                            &sdpa_ws_view,
-                            stream,
-                        )?;
+                            *heads,
+                            *head_dim,
+                            split_k,
+                        );
+                        if need_ws > sdpa_ws_view.bytes {
+                            split_k = 1;
+                        }
+                        let dt_code = qsa_sparse_dtype_code(q_desc.dtype)?;
+                        let launch = QsaSparseAttnLaunch {
+                            q: q_ptr,
+                            k: k_ptr_final,
+                            v: v_ptr_final,
+                            block_indices: sel_ptr,
+                            out: out_ptr,
+                            workspace: (split_k > 1).then_some(sdpa_ws_view.ptr),
+                            workspace_bytes: if split_k > 1 { sdpa_ws_view.bytes } else { 0 },
+                            scale: eff_scale,
+                            q_dtype: dt_code,
+                            kv_dtype: dt_code,
+                            out_dtype: dt_code,
+                            batch: batch as i32,
+                            seq_q: valid_sq as i32,
+                            phys_seq_q: seq_q as i32,
+                            kv_cap: kv_phys_cap as i32,
+                            n_head_q: *heads as i32,
+                            n_head_kv: *kv_heads as i32,
+                            head_dim: *head_dim as i32,
+                            kpool: *select_block_size as i32,
+                            top_k_blocks: top_k_blocks as i32,
+                            split_k: split_k as i32,
+                        };
+                        cuda.ops()
+                            .qsa_sparse_attention(&launch, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                     } else if !ran_fattn {
                         let qs = (*heads * *head_dim) as i64;
                         let kvs = (*kv_heads * *head_dim) as i64;
@@ -20196,7 +20293,7 @@ impl LiveExecBackend {
                         .map_err(|e| map_strassen_err(&node.name, 0, e))
                 }
             }
-            OpKind::QsaIndexMask {
+            OpKind::QsaIndexBlocks {
                 n_idx_heads,
                 idx_dim,
                 kpool,
@@ -20213,7 +20310,6 @@ impl LiveExecBackend {
                 has_scatter_pos,
             } => {
                 let iq_desc = input_descs[0];
-                let out_desc = output_descs[0];
                 let seq_q = if iq_desc.shape.len() == 4 {
                     iq_desc.shape[1]
                 } else {
@@ -20227,7 +20323,7 @@ impl LiveExecBackend {
                 let max_pools = (kv_cap / (*kpool)).max(1);
                 let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
                     context: node.name.clone(),
-                    detail: "CUDA QsaIndexMask requires prepared workspace".to_owned(),
+                    detail: "CUDA QsaIndexBlocks requires prepared workspace".to_owned(),
                 })?;
                 let ws_base = ptr_of(ws)?;
                 let mut cursor = 0u64;
@@ -20271,7 +20367,7 @@ impl LiveExecBackend {
                         {
                             return usize::try_from(cached).map_err(|_| ExecError::Backend {
                                 context: node.name.clone(),
-                                detail: format!("qsa_index_mask negative scalar {cached}"),
+                                detail: format!("qsa_index_blocks negative scalar {cached}"),
                             });
                         }
                         let mut raw = [0u8; 8];
@@ -20284,7 +20380,7 @@ impl LiveExecBackend {
                         }
                         usize::try_from(v).map_err(|_| ExecError::Backend {
                             context: node.name.clone(),
-                            detail: format!("qsa_index_mask negative scalar {v}"),
+                            detail: format!("qsa_index_blocks negative scalar {v}"),
                         })
                     };
                     let (prefix_len, valid_q_len) = if *has_cache {
@@ -20354,7 +20450,7 @@ impl LiveExecBackend {
                     ExecError::Backend {
                         context: node.name.clone(),
                         detail: format!(
-                            "CUDA QsaIndexMask unsupported k_norm encoding {}",
+                            "CUDA QsaIndexBlocks unsupported k_norm encoding {}",
                             k_norm_weight.encoding
                         ),
                     }
@@ -20444,24 +20540,15 @@ impl LiveExecBackend {
                     )
                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
 
-                let mask_out_ptr = ptr_of(&output_slices[0].1)?;
-                let mask_gt = GgmlType::from_dtype(out_desc.dtype).ok_or_else(|| {
-                    ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: format!(
-                            "CUDA QsaIndexMask unsupported mask output dtype {}",
-                            out_desc.dtype
-                        ),
-                    }
-                })?;
+                let blocks_out_ptr = ptr_of(&output_slices[0].1)?;
                 let iq_row_bytes = ((*n_idx_heads) * (*idx_dim) * 4) as u64;
-                let mask_row_bytes = (kv_cap * out_desc.dtype.byte_size()) as u64;
+                let blocks_row_bytes = ((*top_k_blocks + 2) * 4) as u64;
                 let mut q0 = 0usize;
                 while q0 < seq_q {
                     let tile = (seq_q - q0).min(tile_q_max);
                     let iq_t = iq_f32 + (q0 as u64) * iq_row_bytes;
                     let dpos_t = d_kv_pos_ptr + (q0 as u64) * 4;
-                    let mask_t = mask_out_ptr + (q0 as u64) * mask_row_bytes;
+                    let blocks_t = blocks_out_ptr + (q0 as u64) * blocks_row_bytes;
                     cuda.ops()
                         .ggml_lightning_indexer(
                             iq_t,
@@ -20488,18 +20575,16 @@ impl LiveExecBackend {
                         )
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                     cuda.ops()
-                        .ggml_qsa_build_mask_from_topk(
+                        .ggml_qsa_pack_topk_blocks(
                             topk_ids_ws,
                             scores_ws,
                             dpos_t,
-                            mask_t,
-                            mask_gt.as_raw(),
+                            blocks_t,
                             tile as i32,
                             active_n_pools as i32,
-                            top_k as i32,
+                            *top_k_blocks as i32,
                             top_k as i32,
                             *kpool as i32,
-                            kv_cap as i32,
                             stream,
                         )
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
@@ -21849,247 +21934,33 @@ fn launch_cuda_moe_packed_ggml(
 }
 
 #[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn launch_cuda_kv_attention_masked_prefill(
-    cuda: &CudaEngineInner,
-    node_name: &str,
-    q_dtype: DType,
-    q_ptr: CuDevicePtr,
-    k_ptr: CuDevicePtr,
-    v_ptr: CuDevicePtr,
-    out_ptr: CuDevicePtr,
-    mb_ptr: CuDevicePtr,
-    mb_desc: &TensorDesc,
-    batch: usize,
-    heads: usize,
-    kv_heads: usize,
-    hd: usize,
-    phys_sq: usize,
-    phys_sk: usize,
-    valid_sq: usize,
-    valid_sk: usize,
-    scale: f32,
-    ws_view: &ArenaSliceMemView,
-    stream: crate::cuda_ffi::StreamHandle,
-) -> Result<(), ExecError> {
-    let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
-        context: node_name.to_owned(),
-        detail: "CUDA masked KvAttention prefill requires conv_vae ops".to_owned(),
-    })?;
-    let eb = q_dtype.byte_size();
-    let bq = valid_sq.min(512).max(1);
-    let q_raw_b = (bq * hd * eb).next_multiple_of(256);
-    let k_raw_b = (valid_sk * hd * eb).next_multiple_of(256);
-    let v_raw_b = k_raw_b;
-    let q_f32_b = (bq * hd * 4).next_multiple_of(256);
-    let k_f32_b = (valid_sk * hd * 4).next_multiple_of(256);
-    let v_f32_b = k_f32_b;
-    let scores_b = (bq * valid_sk * 4).next_multiple_of(256);
-    let mask_f32_b = scores_b;
-    let mask_raw_b = scores_b;
-    let out_f32_b = q_f32_b;
-    let out_raw_b = q_raw_b;
-    let need = q_raw_b
-        + k_raw_b
-        + v_raw_b
-        + q_f32_b
-        + k_f32_b
-        + v_f32_b
-        + scores_b
-        + mask_f32_b
-        + mask_raw_b
-        + out_f32_b
-        + out_raw_b;
-    if ws_view.bytes < need {
-        return Err(ExecError::Backend {
-            context: node_name.to_owned(),
-            detail: format!(
-                "CUDA masked KvAttention workspace {} B < needed {need} B",
-                ws_view.bytes
-            ),
-        });
+fn qsa_sparse_split_k(seq_q: usize, top_k_blocks: usize, kv_heads: usize) -> usize {
+    if seq_q > 8 || top_k_blocks <= 1 {
+        return 1;
     }
-    let q_raw = ws_view.ptr;
-    let k_raw = q_raw + q_raw_b as u64;
-    let v_raw = k_raw + k_raw_b as u64;
-    let q_f32 = v_raw + v_raw_b as u64;
-    let k_f32 = q_f32 + q_f32_b as u64;
-    let v_f32 = k_f32 + k_f32_b as u64;
-    let scores_f32 = v_f32 + v_f32_b as u64;
-    let mask_f32 = scores_f32 + scores_b as u64;
-    let mask_raw = mask_f32 + mask_f32_b as u64;
-    let out_f32 = mask_raw + mask_raw_b as u64;
-    let out_raw = out_f32 + out_f32_b as u64;
-
-    let cast_code = match q_dtype {
-        DType::F32 => None,
-        DType::Bf16 => Some(1i32),
-        DType::Fp16 => Some(2i32),
-        dt => {
-            return Err(ExecError::Backend {
-                context: node_name.to_owned(),
-                detail: format!("CUDA masked KvAttention unsupported dtype {dt}"),
-            });
-        }
+    let target = if seq_q == 1 {
+        if kv_heads <= 2 { 16 } else { 8 }
+    } else if seq_q <= 4 {
+        if kv_heads <= 2 { 8 } else { 4 }
+    } else if kv_heads <= 2 {
+        4
+    } else {
+        2
     };
-    let mb_eb = mb_desc.dtype.byte_size();
-    let mb_stride = mb_desc.shape[1];
-    let mb_pitch = mb_stride * mb_eb;
-    let mb_cast = match mb_desc.dtype {
-        DType::F32 => None,
-        DType::Bf16 => Some(1i32),
-        DType::Fp16 => Some(2i32),
-        dt => {
-            return Err(ExecError::Backend {
-                context: node_name.to_owned(),
-                detail: format!("CUDA masked KvAttention unsupported mask_bias dtype {dt}"),
-            });
-        }
-    };
-    let heads_per_kv = heads / kv_heads.max(1);
-    let q_pitch = heads * hd * eb;
-    let kv_pitch = kv_heads * hd * eb;
-    let head_width = hd * eb;
+    target.min(top_k_blocks).clamp(1, 32)
+}
 
-    for bi in 0..batch {
-        let qb_base = q_ptr + (bi * phys_sq * q_pitch) as u64;
-        let kb_base = k_ptr + (bi * phys_sk * kv_pitch) as u64;
-        let vb_base = v_ptr + (bi * phys_sk * kv_pitch) as u64;
-        let ob_base = out_ptr + (bi * phys_sq * q_pitch) as u64;
-        // The query heads that share a K/V head go together: its copy serves them all, and so does a
-        // tile's mask.
-        for first in (0..heads).step_by(heads_per_kv.max(1)) {
-            let kvh = first / heads_per_kv.max(1);
-            let kv_dst_k = if cast_code.is_some() { k_raw } else { k_f32 };
-            let kv_dst_v = if cast_code.is_some() { v_raw } else { v_f32 };
-            cuda.memcpy_2d_dtod_async(
-                kv_dst_k,
-                head_width,
-                0,
-                kb_base,
-                kv_pitch,
-                kvh * head_width,
-                head_width,
-                valid_sk,
-            )
-            .map_err(|e| map_strassen_err(node_name, 0, e))?;
-            cuda.memcpy_2d_dtod_async(
-                kv_dst_v,
-                head_width,
-                0,
-                vb_base,
-                kv_pitch,
-                kvh * head_width,
-                head_width,
-                valid_sk,
-            )
-            .map_err(|e| map_strassen_err(node_name, 0, e))?;
-            if let Some(code) = cast_code {
-                cuda.ops()
-                    .cast_dtype(k_raw, k_f32, (valid_sk * hd) as i64, code, 0, stream)
-                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                cuda.ops()
-                    .cast_dtype(v_raw, v_f32, (valid_sk * hd) as i64, code, 0, stream)
-                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
-            }
-            for q0 in (0..valid_sq).step_by(bq) {
-                let tile_q = (valid_sq - q0).min(bq);
-                let qt_src = qb_base + (q0 * q_pitch) as u64;
-                let ot_dst = ob_base + (q0 * q_pitch) as u64;
-                // Copy `[tile_q, valid_sk]` slice of `mask_bias` on GPU and cast to F32 if needed.
-                let mb_tile_src = mb_ptr + (q0 * mb_pitch) as u64;
-                let mb_dst_raw = if mb_cast.is_some() { mask_raw } else { mask_f32 };
-                cuda.memcpy_2d_dtod_async(
-                    mb_dst_raw,
-                    valid_sk * mb_eb,
-                    0,
-                    mb_tile_src,
-                    mb_pitch,
-                    0,
-                    valid_sk * mb_eb,
-                    tile_q,
-                )
-                .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                if let Some(mc) = mb_cast {
-                    cuda.ops()
-                        .cast_dtype(mask_raw, mask_f32, (tile_q * valid_sk) as i64, mc, 0, stream)
-                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                }
-                for hi in first..(first + heads_per_kv.max(1)).min(heads) {
-                    let q_dst = if cast_code.is_some() { q_raw } else { q_f32 };
-                    cuda.memcpy_2d_dtod_async(
-                        q_dst,
-                        head_width,
-                        0,
-                        qt_src,
-                        q_pitch,
-                        hi * head_width,
-                        head_width,
-                        tile_q,
-                    )
-                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                    if let Some(code) = cast_code {
-                        cuda.ops()
-                            .cast_dtype(q_raw, q_f32, (tile_q * hd) as i64, code, 0, stream)
-                            .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                    }
-                    cuda.cublas()
-                        .linear_f32(
-                            q_f32,
-                            k_f32,
-                            scores_f32,
-                            tile_q,
-                            valid_sk,
-                            hd,
-                            cuda.cublas_workspace(),
-                            stream,
-                        )
-                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                    cuda.ops()
-                        .scale_f32_inplace(scores_f32, scale, (tile_q * valid_sk) as i64, stream)
-                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
-
-                    cuda.ops()
-                        .add_f32_inplace(scores_f32, mask_f32, (tile_q * valid_sk) as i64, stream)
-                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                    cv.scale_softmax_rows_f32(scores_f32, None, 1, 1, tile_q, valid_sk, stream)
-                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                    cuda.cublas()
-                        .matmul_nn_f32(
-                            scores_f32,
-                            v_f32,
-                            out_f32,
-                            tile_q,
-                            hd,
-                            valid_sk,
-                            cuda.cublas_workspace(),
-                            stream,
-                        )
-                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                    let o_src = if let Some(code) = cast_code {
-                        cuda.ops()
-                            .cast_dtype(out_f32, out_raw, (tile_q * hd) as i64, 0, code, stream)
-                            .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                        out_raw
-                    } else {
-                        out_f32
-                    };
-                    cuda.memcpy_2d_dtod_async(
-                        ot_dst,
-                        q_pitch,
-                        hi * head_width,
-                        o_src,
-                        head_width,
-                        0,
-                        head_width,
-                        tile_q,
-                    )
-                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                }
-            }
-        }
+#[cfg(feature = "cuda")]
+fn qsa_sparse_dtype_code(dt: DType) -> Result<i32, ExecError> {
+    match dt {
+        DType::F32 => Ok(StrassenQsaSparseAttnDesc::DTYPE_F32),
+        DType::Bf16 => Ok(StrassenQsaSparseAttnDesc::DTYPE_BF16),
+        DType::Fp16 => Ok(StrassenQsaSparseAttnDesc::DTYPE_F16),
+        other => Err(ExecError::Backend {
+            context: "qsa_sparse_attention".to_owned(),
+            detail: format!("unsupported QSA sparse attention dtype {other}"),
+        }),
     }
-    Ok(())
 }
 
 #[cfg(feature = "cuda")]
@@ -27846,7 +27717,7 @@ impl LiveExecBackend {
                 has_new_kv,
                 has_kv_len,
                 has_scatter_pos,
-                has_mask_bias,
+                select_block_size,
                 ..
             } => {
                 let q_desc = input_descs[0];
@@ -27864,13 +27735,13 @@ impl LiveExecBackend {
                         });
                     }
                 };
-                let mask_bias_cpu = if *has_mask_bias {
-                    let mb_idx =
+                let select_cpu = if *select_block_size > 0 {
+                    let sel_idx =
                         base_ins + usize::from(*has_kv_len) + usize::from(*has_scatter_pos);
                     Some((
-                        input_slices[mb_idx].1.offset as usize,
-                        input_descs[mb_idx].shape[1],
-                        input_descs[mb_idx].dtype,
+                        input_slices[sel_idx].1.offset as usize,
+                        input_descs[sel_idx].shape[1].saturating_sub(2),
+                        *select_block_size,
                     ))
                 } else {
                     None
@@ -27976,6 +27847,8 @@ impl LiveExecBackend {
                 let q_off = input_slices[0].1.offset as usize;
                 let out_off = output_slices[0].1.offset as usize;
                 let mut scores = vec![0.0_f32; total_sk];
+                let mut sparse_kis: Vec<usize> = Vec::new();
+                let mut sparse_scores: Vec<f32> = Vec::new();
                 let mut out_vec = vec![0.0_f32; *head_dim];
                 let causal_offset = total_sk as isize - valid_sq as isize;
                 for b in 0..batch {
@@ -27991,6 +27864,140 @@ impl LiveExecBackend {
                                         q_base + d,
                                         out_desc.dtype,
                                         0.0,
+                                    )?;
+                                }
+                                continue;
+                            }
+                            if let Some((sel_off, top_k_blocks, kpool)) = select_cpu {
+                                let row_stride = top_k_blocks + 2;
+                                let read_sel_i32 = |col: usize| -> i32 {
+                                    let bo = sel_off + (qi * row_stride + col) * 4;
+                                    i32::from_le_bytes(
+                                        self.cpu_arena[bo..bo + 4].try_into().unwrap(),
+                                    )
+                                };
+                                let raw_valid = read_sel_i32(top_k_blocks);
+                                let query_pos = read_sel_i32(top_k_blocks + 1);
+                                if query_pos < 0 {
+                                    for d in 0..*head_dim {
+                                        write_elem_f32(
+                                            &mut self.cpu_arena,
+                                            out_off,
+                                            q_base + d,
+                                            out_desc.dtype,
+                                            0.0,
+                                        )?;
+                                    }
+                                    continue;
+                                }
+                                let n_valid =
+                                    raw_valid.clamp(0, top_k_blocks as i32) as usize;
+                                let min_allowed_ki = match *sliding_window {
+                                    Some(w) => (query_pos as isize) + 1 - (w as isize),
+                                    None => 0,
+                                };
+                                sparse_kis.clear();
+                                for idx in 0..n_valid {
+                                    let p = read_sel_i32(idx);
+                                    if p >= 0 {
+                                        let base_k = (p as usize).saturating_mul(kpool);
+                                        for j in 0..kpool {
+                                            let ki = base_k + j;
+                                            if ki < total_sk && (ki as isize) >= min_allowed_ki {
+                                                sparse_kis.push(ki);
+                                            }
+                                        }
+                                    }
+                                }
+                                let upos1 = (query_pos as usize) + 1;
+                                let tail_start = (upos1 / kpool) * kpool;
+                                let tail_len = upos1 % kpool;
+                                for j in 0..tail_len {
+                                    let ki = tail_start + j;
+                                    if ki < total_sk && (ki as isize) >= min_allowed_ki {
+                                        sparse_kis.push(ki);
+                                    }
+                                }
+                                sparse_scores.clear();
+                                let mut max_score = f32::NEG_INFINITY;
+                                for &ki in &sparse_kis {
+                                    let (k_off, k_stride, k_dt, local_ki) = if ki < prefix_len {
+                                        let (o, s, dt) = k_pre_info.unwrap();
+                                        (o, s, dt, ki)
+                                    } else {
+                                        let (o, s, dt) = k_new_info.unwrap();
+                                        (o, s, dt, ki - prefix_len)
+                                    };
+                                    let k_base = ((b * k_stride + local_ki) * (*kv_heads) + kvh)
+                                        * (*head_dim);
+                                    let mut dot = 0.0_f32;
+                                    for d in 0..*head_dim {
+                                        let qv = read_elem_f32(
+                                            &self.cpu_arena,
+                                            q_off,
+                                            q_base + d,
+                                            q_desc.dtype,
+                                        )?;
+                                        let kv = read_elem_f32(
+                                            &self.cpu_arena,
+                                            k_off,
+                                            k_base + d,
+                                            k_dt,
+                                        )?;
+                                        dot += qv * kv;
+                                    }
+                                    let s = dot * eff_scale;
+                                    sparse_scores.push(s);
+                                    if s > max_score {
+                                        max_score = s;
+                                    }
+                                }
+                                let mut sum_exp = 0.0_f32;
+                                for s in &mut sparse_scores {
+                                    if s.is_finite() {
+                                        *s = (*s - max_score).exp();
+                                        sum_exp += *s;
+                                    } else {
+                                        *s = 0.0;
+                                    }
+                                }
+                                let inv_sum = if sum_exp > 0.0 {
+                                    1.0_f32 / sum_exp
+                                } else {
+                                    0.0
+                                };
+                                out_vec.fill(0.0);
+                                for (&ki, &prob_raw) in sparse_kis.iter().zip(&sparse_scores) {
+                                    let prob = prob_raw * inv_sum;
+                                    if prob == 0.0 {
+                                        continue;
+                                    }
+                                    let (v_off, v_stride, v_dt, local_ki) = if ki < prefix_len {
+                                        let (o, s, dt) = v_pre_info.unwrap();
+                                        (o, s, dt, ki)
+                                    } else {
+                                        let (o, s, dt) = v_new_info.unwrap();
+                                        (o, s, dt, ki - prefix_len)
+                                    };
+                                    let v_base = ((b * v_stride + local_ki) * (*kv_heads) + kvh)
+                                        * (*head_dim);
+                                    for (d, acc) in out_vec.iter_mut().enumerate() {
+                                        let vv = read_elem_f32(
+                                            &self.cpu_arena,
+                                            v_off,
+                                            v_base + d,
+                                            v_dt,
+                                        )?;
+                                        *acc += prob * vv;
+                                    }
+                                }
+                                for (d, &val) in out_vec.iter().enumerate() {
+                                    write_elem_f32(
+                                        &mut self.cpu_arena,
+                                        out_off,
+                                        q_base + d,
+                                        out_desc.dtype,
+                                        val,
                                     )?;
                                 }
                                 continue;
@@ -28034,20 +28041,7 @@ impl LiveExecBackend {
                                         read_elem_f32(&self.cpu_arena, k_off, k_base + d, k_dt)?;
                                     dot += qv * kv;
                                 }
-                                let mut s = dot * eff_scale;
-                                if let Some((mb_off, mb_stride, mb_dt)) = mask_bias_cpu {
-                                    let b_val = read_elem_f32(
-                                        &self.cpu_arena,
-                                        mb_off,
-                                        qi * mb_stride + ki,
-                                        mb_dt,
-                                    )?;
-                                    if !b_val.is_finite() {
-                                        *score_slot = f32::NEG_INFINITY;
-                                        continue;
-                                    }
-                                    s += b_val;
-                                }
+                                let s = dot * eff_scale;
                                 *score_slot = s;
                                 if s > max_score {
                                     max_score = s;
@@ -28304,7 +28298,7 @@ impl LiveExecBackend {
                 }
                 Ok(())
             }
-            OpKind::QsaIndexMask {
+            OpKind::QsaIndexBlocks {
                 n_idx_heads,
                 idx_dim,
                 kpool,
@@ -28321,7 +28315,6 @@ impl LiveExecBackend {
                 has_scatter_pos,
             } => {
                 let iq_desc = input_descs[0];
-                let out_desc = output_descs[0];
                 let seq_q = if iq_desc.shape.len() == 4 {
                     iq_desc.shape[1]
                 } else {
@@ -28345,11 +28338,11 @@ impl LiveExecBackend {
                         .and_then(|s| s.try_into().ok())
                         .ok_or_else(|| ExecError::Backend {
                             context: node.name.clone(),
-                            detail: "qsa_index_mask i64 scalar out of bounds".to_owned(),
+                            detail: "qsa_index_blocks i64 scalar out of bounds".to_owned(),
                         })?;
                     usize::try_from(i64::from_le_bytes(raw)).map_err(|_| ExecError::Backend {
                         context: node.name.clone(),
-                        detail: "qsa_index_mask negative scalar".to_owned(),
+                        detail: "qsa_index_blocks negative scalar".to_owned(),
                     })
                 };
 
@@ -28496,18 +28489,21 @@ impl LiveExecBackend {
                     }
                 }
 
-                // 3. Lightning indexer scores + descending top-k pool selection + tail mask.
+                // 3. Lightning indexer scores + descending top-k pool selection + ascending-sorted
+                //    compact `[seq_q, top_k_blocks + 2]` I32 output (`[ids..., -1..., n_valid, pos]`).
                 let inv_sd = 1.0_f32 / (*idx_dim as f32).sqrt();
                 let mut scores_row = vec![f32::NEG_INFINITY; max_pools];
                 let mut order: Vec<usize> = (0..max_pools).collect();
-                let mut mask_row = vec![f32::NEG_INFINITY; kv_cap];
+                let mut selected: Vec<i32> = Vec::with_capacity(*top_k_blocks);
                 let n_take = (*top_k_blocks).min(max_pools);
+                let row_cols = *top_k_blocks + 2;
                 for (t, &pos) in positions.iter().enumerate() {
-                    mask_row.fill(f32::NEG_INFINITY);
-                    if pos >= 0 {
+                    selected.clear();
+                    let out_pos = if pos >= 0 {
                         let vis = ((pos as usize) + 1) / (*kpool);
+                        let vis_limit = max_pools.min(vis);
                         scores_row.fill(f32::NEG_INFINITY);
-                        for p in 0..max_pools.min(vis) {
+                        for p in 0..vis_limit {
                             let kp = &pk[p * (*idx_dim)..(p + 1) * (*idx_dim)];
                             let mut acc = 0.0_f32;
                             for h in 0..*n_idx_heads {
@@ -28538,29 +28534,26 @@ impl LiveExecBackend {
                             }
                         });
                         for &p in order.iter().take(n_take) {
-                            if scores_row[p] > f32::NEG_INFINITY {
-                                for j in 0..*kpool {
-                                    if let Some(slot) = mask_row.get_mut(p * (*kpool) + j) {
-                                        *slot = 0.0;
-                                    }
-                                }
+                            if p < vis_limit && scores_row[p] > f32::NEG_INFINITY {
+                                selected.push(p as i32);
                             }
                         }
-                        for k in 0..(((pos as usize) + 1) % (*kpool)) {
-                            if let Some(slot) = mask_row.get_mut((pos as usize) - k) {
-                                *slot = 0.0;
-                            }
-                        }
+                        selected.sort_unstable();
+                        pos
+                    } else {
+                        -1
+                    };
+                    let row_byte_off = out_off + t * row_cols * 4;
+                    for col in 0..*top_k_blocks {
+                        let v = selected.get(col).copied().unwrap_or(-1i32);
+                        let b = row_byte_off + col * 4;
+                        self.cpu_arena[b..b + 4].copy_from_slice(&v.to_le_bytes());
                     }
-                    for (ki, &mv) in mask_row.iter().enumerate() {
-                        write_elem_f32(
-                            &mut self.cpu_arena,
-                            out_off,
-                            t * kv_cap + ki,
-                            out_desc.dtype,
-                            mv,
-                        )?;
-                    }
+                    let nv_off = row_byte_off + (*top_k_blocks) * 4;
+                    self.cpu_arena[nv_off..nv_off + 4]
+                        .copy_from_slice(&(selected.len() as i32).to_le_bytes());
+                    let pos_off = nv_off + 4;
+                    self.cpu_arena[pos_off..pos_off + 4].copy_from_slice(&out_pos.to_le_bytes());
                 }
                 Ok(())
             }
@@ -32002,7 +31995,7 @@ mod cr444_runtime_safety_tests {
                 ],
                 store.as_ref(),
                 |net, xs| {
-                    let (mask, _) = net.qsa_index_mask(
+                    let (blocks, _) = net.qsa_index_blocks(
                         "qsa",
                         xs[0],
                         xs[1],
@@ -32024,9 +32017,8 @@ mod cr444_runtime_safety_tests {
                         1e-6,
                         false,
                         true,
-                        DType::Fp16,
                     )?;
-                    Ok(mask)
+                    Ok(blocks)
                 },
             )
             .unwrap();
@@ -32070,13 +32062,21 @@ mod cr444_runtime_safety_tests {
                 .outputs
                 .remove(&g.outputs[0])
                 .unwrap();
-            let open = |row: usize| {
-                (0..cap)
-                    .filter(|c| want[(row * cap + c) * 2..][..2] == [0, 0])
-                    .count()
+            let row_cols = TOP + 2;
+            let want_i32: Vec<i32> = want
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let attended_tokens = |row: usize| -> usize {
+                let r = &want_i32[row * row_cols..(row + 1) * row_cols];
+                let n_valid = r[TOP] as usize;
+                let qpos = r[TOP + 1] as usize;
+                assert!(r[..n_valid].windows(2).all(|w| w[0] < w[1]));
+                assert!(r[n_valid..TOP].iter().all(|&v| v == -1));
+                n_valid * KPOOL + ((qpos + 1) % KPOOL)
             };
             assert_eq!(
-                [open(0), open(3)],
+                [attended_tokens(0), attended_tokens(3)],
                 [TOP * KPOOL, 101],
                 "{pools} pools: the reference"
             );
@@ -32096,11 +32096,11 @@ mod cr444_runtime_safety_tests {
                     .unwrap();
                 let got = &got.outputs[&g.outputs[0]];
                 let wrong = got
-                    .chunks_exact(2)
-                    .zip(want.chunks_exact(2))
+                    .chunks_exact(4)
+                    .zip(want.chunks_exact(4))
                     .position(|(a, b)| a != b);
                 assert_eq!(
-                    wrong.map(|i| (i / cap, i % cap)),
+                    wrong.map(|i| (i / row_cols, i % row_cols)),
                     None,
                     "{pools} pools, {run}: row and column"
                 );
@@ -32110,6 +32110,732 @@ mod cr444_runtime_safety_tests {
                 (stats.cuda_graph_captures, stats.cuda_graph_replays > 0, stats.cuda_graph_fallbacks),
                 (1, true, 0),
                 "{pools} pools: a graph was captured and replayed"
+            );
+        }
+    }
+
+    /// Numerical parity of true block-skipping `strassen_qsa_sparse_attention` across
+    /// `D in {64, 128, 256}`, `kv_dtype in {BF16, FP16}`, `q/out in {F32, BF16, FP16}`,
+    /// `GQA in {1, 4, 8, 16}`, `seq_k in {2050, 2051, 2052, 2053, 8192}`, `seq_q in {1, 4, 512}`,
+    /// padded `pos = -1`, AND continuous CUDA Graph replay across the `2,051` sparse boundary
+    /// with zero recaptures and bit-exact eager-vs-replay parity.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn qsa_sparse_attention_cuda_parity_and_graph_replay_across_2051_boundary() {
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] qsa_sparse_attention_cuda_parity: no CUDA GPU");
+            return;
+        };
+        let cuda = engine.cuda_inner().expect("CUDA inner");
+        cuda.bind_thread_context().expect("bind CUDA ctx");
+        let stream = cuda.compute_stream();
+
+        let det_f32 = |seed: usize, n: usize, scale: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let x = ((i.wrapping_mul(1_664_525).wrapping_add(seed * 1_013_904_223))
+                        >> 8) as i32;
+                    (((x % 257) - 128) as f32 / 128.0) * scale
+                })
+                .collect()
+        };
+        let encode_typed = |vals: &[f32], dt: DType| -> (Vec<u8>, Vec<f32>) {
+            match dt {
+                DType::F32 => (
+                    vals.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                    vals.to_vec(),
+                ),
+                DType::Bf16 => {
+                    let mut bytes = Vec::with_capacity(vals.len() * 2);
+                    let mut qv = Vec::with_capacity(vals.len());
+                    for &v in vals {
+                        let bits = f32_to_bf16_bits(v);
+                        bytes.extend_from_slice(&bits.to_le_bytes());
+                        qv.push(bf16_bits_to_f32(bits));
+                    }
+                    (bytes, qv)
+                }
+                DType::Fp16 => {
+                    let mut bytes = Vec::with_capacity(vals.len() * 2);
+                    let mut qv = Vec::with_capacity(vals.len());
+                    for &v in vals {
+                        let bits = f32_to_f16_bits(v);
+                        bytes.extend_from_slice(&bits.to_le_bytes());
+                        qv.push(f16_bits_to_f32(bits));
+                    }
+                    (bytes, qv)
+                }
+                _ => unreachable!(),
+            }
+        };
+        let decode_typed = |raw: &[u8], dt: DType| -> Vec<f32> {
+            match dt {
+                DType::F32 => raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
+                DType::Bf16 => raw
+                    .chunks_exact(2)
+                    .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect(),
+                DType::Fp16 => raw
+                    .chunks_exact(2)
+                    .map(|c| f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect(),
+                _ => unreachable!(),
+            }
+        };
+
+        // Strict-F32 oracle matching the exact selected blocks + tail semantics.
+        #[allow(clippy::too_many_arguments)]
+        let sparse_oracle = |q: &[f32],
+                             k: &[f32],
+                             v: &[f32],
+                             blocks: &[i32],
+                             seq_q: usize,
+                             kv_cap: usize,
+                             heads: usize,
+                             kv_heads: usize,
+                             hd: usize,
+                             kpool: usize,
+                             top_k_blocks: usize,
+                             scale: f32|
+         -> Vec<f32> {
+            let mut out = vec![0.0_f32; seq_q * heads * hd];
+            let gqa = heads / kv_heads;
+            let row_cols = top_k_blocks + 2;
+            for qi in 0..seq_q {
+                let row = &blocks[qi * row_cols..(qi + 1) * row_cols];
+                let n_valid = row[top_k_blocks].clamp(0, top_k_blocks as i32) as usize;
+                let qpos = row[top_k_blocks + 1];
+                if qpos < 0 {
+                    continue;
+                }
+                let mut kis = Vec::with_capacity(n_valid * kpool + kpool);
+                for &p in &row[..n_valid] {
+                    if p >= 0 {
+                        for j in 0..kpool {
+                            let tok = (p as usize) * kpool + j;
+                            if tok < kv_cap {
+                                kis.push(tok);
+                            }
+                        }
+                    }
+                }
+                let up1 = (qpos as usize) + 1;
+                let tail_start = (up1 / kpool) * kpool;
+                for j in 0..(up1 % kpool) {
+                    let tok = tail_start + j;
+                    if tok < kv_cap {
+                        kis.push(tok);
+                    }
+                }
+                for h in 0..heads {
+                    let kvh = h / gqa;
+                    let qb = (qi * heads + h) * hd;
+                    let mut sc = Vec::with_capacity(kis.len());
+                    let mut mx = f32::NEG_INFINITY;
+                    for &tok in &kis {
+                        let kb = (tok * kv_heads + kvh) * hd;
+                        let mut dot = 0.0_f32;
+                        for d in 0..hd {
+                            dot = q[qb + d].mul_add(k[kb + d], dot);
+                        }
+                        let s = dot * scale;
+                        sc.push(s);
+                        if s > mx {
+                            mx = s;
+                        }
+                    }
+                    let mut lsum = 0.0_f32;
+                    for s in &mut sc {
+                        *s = (*s - mx).exp();
+                        lsum += *s;
+                    }
+                    let inv_l = if lsum > 0.0 { 1.0 / lsum } else { 0.0 };
+                    for (&tok, &w_raw) in kis.iter().zip(&sc) {
+                        let w = w_raw * inv_l;
+                        let vb = (tok * kv_heads + kvh) * hd;
+                        for d in 0..hd {
+                            out[qb + d] += w * v[vb + d];
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        // Part A: Direct kernel parity across D in {64, 128, 256}, kv_dtype in {BF16, FP16},
+        // fused F32 Q/Out, GQA in {1, 4, 8, 16}, seq_k in {2050, 2051, 2052, 2053, 8192},
+        // seq_q in {1, 4, 512}, and padded pos = -1.
+        const KPOOL: usize = 4;
+        const TOP_K: usize = 512;
+        struct Case {
+            hd: usize,
+            heads: usize,
+            kv_heads: usize,
+            kv_dt: DType,
+            qo_dt: DType,
+            seq_q: usize,
+            seq_k: usize,
+            pad_row: Option<usize>,
+        }
+        let cases = [
+            Case { hd: 64, heads: 8, kv_heads: 8, kv_dt: DType::Bf16, qo_dt: DType::Bf16, seq_q: 1, seq_k: 2050, pad_row: None },
+            Case { hd: 128, heads: 8, kv_heads: 2, kv_dt: DType::Fp16, qo_dt: DType::Fp16, seq_q: 1, seq_k: 2051, pad_row: None },
+            Case { hd: 256, heads: 16, kv_heads: 2, kv_dt: DType::Bf16, qo_dt: DType::F32, seq_q: 1, seq_k: 2052, pad_row: None },
+            Case { hd: 256, heads: 16, kv_heads: 1, kv_dt: DType::Fp16, qo_dt: DType::F32, seq_q: 4, seq_k: 2053, pad_row: Some(2) },
+            Case { hd: 256, heads: 16, kv_heads: 2, kv_dt: DType::Bf16, qo_dt: DType::Bf16, seq_q: 4, seq_k: 8192, pad_row: Some(3) },
+            Case { hd: 256, heads: 16, kv_heads: 2, kv_dt: DType::Bf16, qo_dt: DType::Bf16, seq_q: 512, seq_k: 8192, pad_row: None },
+        ];
+        for (ci, c) in cases.iter().enumerate() {
+            let kv_cap = c.seq_k.next_multiple_of(128);
+            let scale = 1.0_f32 / (c.hd as f32).sqrt();
+            let (q_bytes, q_ref) = encode_typed(&det_f32(10 + ci, c.seq_q * c.heads * c.hd, 0.5), c.qo_dt);
+            let (k_bytes, k_ref) = encode_typed(&det_f32(20 + ci, kv_cap * c.kv_heads * c.hd, 0.5), c.kv_dt);
+            let (v_bytes, v_ref) = encode_typed(&det_f32(30 + ci, kv_cap * c.kv_heads * c.hd, 0.5), c.kv_dt);
+
+            let row_cols = TOP_K + 2;
+            let mut blocks = vec![-1i32; c.seq_q * row_cols];
+            for qi in 0..c.seq_q {
+                let row = &mut blocks[qi * row_cols..(qi + 1) * row_cols];
+                if c.pad_row == Some(qi) {
+                    row[TOP_K] = 0;
+                    row[TOP_K + 1] = -1;
+                    continue;
+                }
+                let qpos = c.seq_k - c.seq_q + qi;
+                let n_vis = (qpos + 1) / KPOOL;
+                let n_valid = n_vis.min(TOP_K);
+                if n_vis <= TOP_K {
+                    for p in 0..n_valid {
+                        row[p] = p as i32;
+                    }
+                } else {
+                    // Deterministic strided sparse subset spanning [0..n_vis), sorted ascending.
+                    let mut picked: Vec<i32> = (0..n_valid)
+                        .map(|i| ((i * 7 + qi * 3) % n_vis) as i32)
+                        .collect();
+                    picked.sort_unstable();
+                    picked.dedup();
+                    let mut fill = 0i32;
+                    while picked.len() < n_valid && (fill as usize) < n_vis {
+                        if picked.binary_search(&fill).is_err() {
+                            picked.push(fill);
+                            picked.sort_unstable();
+                        }
+                        fill += 1;
+                    }
+                    for (i, &p) in picked.iter().enumerate() {
+                        row[i] = p;
+                    }
+                }
+                row[TOP_K] = n_valid as i32;
+                row[TOP_K + 1] = qpos as i32;
+            }
+            let blocks_bytes: Vec<u8> = blocks.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let split_k = qsa_sparse_split_k(c.seq_q, TOP_K, c.kv_heads);
+            let ws_bytes = qsa_sparse_attn_workspace_bytes(1, c.seq_q, c.heads, c.hd, split_k);
+
+            let alloc_dev = |n: usize| {
+                DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), n, stream)
+                    .expect("alloc device buf")
+            };
+            let q_dev = alloc_dev(q_bytes.len());
+            let k_dev = alloc_dev(k_bytes.len());
+            let v_dev = alloc_dev(v_bytes.len());
+            let b_dev = alloc_dev(blocks_bytes.len());
+            let o_dev = alloc_dev(q_bytes.len());
+            let ws_dev = (ws_bytes > 0).then(|| alloc_dev(ws_bytes));
+            q_dev.upload_sync(&q_bytes, stream).unwrap();
+            k_dev.upload_sync(&k_bytes, stream).unwrap();
+            v_dev.upload_sync(&v_bytes, stream).unwrap();
+            b_dev.upload_sync(&blocks_bytes, stream).unwrap();
+
+            let launch = QsaSparseAttnLaunch {
+                q: q_dev.ptr(),
+                k: k_dev.ptr(),
+                v: v_dev.ptr(),
+                block_indices: b_dev.ptr(),
+                out: o_dev.ptr(),
+                workspace: ws_dev.as_ref().map(|b| b.ptr()),
+                workspace_bytes: ws_bytes,
+                scale,
+                q_dtype: qsa_sparse_dtype_code(c.qo_dt).unwrap(),
+                kv_dtype: qsa_sparse_dtype_code(c.kv_dt).unwrap(),
+                out_dtype: qsa_sparse_dtype_code(c.qo_dt).unwrap(),
+                batch: 1,
+                seq_q: c.seq_q as i32,
+                phys_seq_q: c.seq_q as i32,
+                kv_cap: kv_cap as i32,
+                n_head_q: c.heads as i32,
+                n_head_kv: c.kv_heads as i32,
+                head_dim: c.hd as i32,
+                kpool: KPOOL as i32,
+                top_k_blocks: TOP_K as i32,
+                split_k: split_k as i32,
+            };
+            cuda.ops().qsa_sparse_attention(&launch, stream).unwrap();
+            cuda.sync_compute_stream().unwrap();
+            let mut got_raw = vec![0u8; q_bytes.len()];
+            o_dev.download_sync(&mut got_raw, stream).unwrap();
+            let got = decode_typed(&got_raw, c.qo_dt);
+            let want = sparse_oracle(
+                &q_ref,
+                &k_ref,
+                &v_ref,
+                &blocks,
+                c.seq_q,
+                kv_cap,
+                c.heads,
+                c.kv_heads,
+                c.hd,
+                KPOOL,
+                TOP_K,
+                scale,
+            );
+            assert!(got.iter().all(|v| v.is_finite()), "case {ci}: NaN/Inf in output");
+            if let Some(pr) = c.pad_row {
+                let row_slice = &got[pr * c.heads * c.hd..(pr + 1) * c.heads * c.hd];
+                assert!(row_slice.iter().all(|&v| v == 0.0), "case {ci}: padded pos=-1 row must be 0");
+            }
+            // Compare against exact output-dtype quantization tolerances:
+            // - F32 output: strict `1e-4` (exact IEEE F32 accumulation).
+            // - FP16 output: strict `2e-3` (10-bit significand).
+            // - BF16 output: per-element BF16 ULP (`1.25 * half_ulp(|ref|)` floored at `2e-3`),
+            //   accounting for BF16's 7-bit significand (e.g. `half_ulp(1.0) = 2^-8 = 3.90625e-3`).
+            let bf16_half_ulp = |x: f32| -> f32 {
+                let ax = x.abs();
+                if ax == 0.0 || !ax.is_finite() {
+                    return 0.0;
+                }
+                let exp = ((ax.to_bits() >> 23) as i32) - 127;
+                f32::from_bits(((exp - 8 + 127).max(1) as u32) << 23)
+            };
+            let mut worst_err = 0.0_f32;
+            let mut worst_tol = 0.0_f32;
+            let mut worst_ref = 0.0_f32;
+            let mut exceeded = false;
+            for (&a, &b) in got.iter().zip(&want) {
+                let err = (a - b).abs();
+                let elem_tol = match c.qo_dt {
+                    DType::F32 => 1e-4_f32,
+                    DType::Fp16 => 2e-3_f32,
+                    DType::Bf16 => 2e-3_f32.max(1.25_f32 * bf16_half_ulp(b)),
+                    _ => unreachable!(),
+                };
+                if err > elem_tol && err > worst_err {
+                    worst_err = err;
+                    worst_tol = elem_tol;
+                    worst_ref = b;
+                    exceeded = true;
+                }
+            }
+            assert!(
+                !exceeded,
+                "case {ci} (D={}, H={}/{}, kv={}, qo={}, sq={}, sk={}, split_k={}): max_err={worst_err} > {worst_tol} (ref={worst_ref})",
+                c.hd, c.heads, c.kv_heads, c.kv_dt, c.qo_dt, c.seq_q, c.seq_k, split_k
+            );
+        }
+
+        // Part A.2: Edge-case & packer-to-attention invariants under Split-K (`split_k > 1`):
+        //   (1) `n_valid == 0` with `tail_len > 0` (`pos in {0, 1, 2}` under `kpool = 4`)
+        //   (2) `n_valid == 0 && tail_len == 0` (`pos = 3, kpool = 4`, empty block list -> exact 0.0, no NaNs)
+        //   (3) Non-power-of-2 `top_k_blocks in {3, 17, 600}` + `kpool in {1, 2, 8}` end-to-end
+        //       through `ggml_qsa_pack_topk_blocks` + `qsa_sparse_attention`
+        //   (4) Duplicate pool IDs supplied directly to `ggml_qsa_pack_topk_blocks` -> deduplicated
+        //       ascending unique IDs, `-1` tail padding, and exact sparse attention parity.
+        {
+            let alloc_dev = |n: usize| {
+                DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), n.max(16), stream)
+                    .expect("alloc device buf")
+            };
+            // (1) & (2): `n_valid == 0` under `split_k = 16` (`seq_q = 1, top_k = 512, kv_heads = 2`)
+            let (hd, heads, kv_heads, kv_cap) = (128usize, 8usize, 2usize, 128usize);
+            let scale = 1.0_f32 / (hd as f32).sqrt();
+            let (q_bytes, q_ref) = encode_typed(&det_f32(71, heads * hd, 0.5), DType::F32);
+            let (k_bytes, k_ref) = encode_typed(&det_f32(72, kv_cap * kv_heads * hd, 0.5), DType::Bf16);
+            let (v_bytes, v_ref) = encode_typed(&det_f32(73, kv_cap * kv_heads * hd, 0.5), DType::Bf16);
+            let split_k = qsa_sparse_split_k(1, TOP_K, kv_heads);
+            assert!(split_k > 1, "expected split_k > 1 for n_valid == 0 decode edge test");
+            let ws_bytes = qsa_sparse_attn_workspace_bytes(1, 1, heads, hd, split_k);
+            let q_dev = alloc_dev(q_bytes.len());
+            let k_dev = alloc_dev(k_bytes.len());
+            let v_dev = alloc_dev(v_bytes.len());
+            let o_dev = alloc_dev(q_bytes.len());
+            let ws_dev = alloc_dev(ws_bytes);
+            q_dev.upload_sync(&q_bytes, stream).unwrap();
+            k_dev.upload_sync(&k_bytes, stream).unwrap();
+            v_dev.upload_sync(&v_bytes, stream).unwrap();
+
+            for pos in [0i32, 1, 2, 3] {
+                let mut blocks = vec![-1i32; TOP_K + 2];
+                blocks[TOP_K] = 0; // n_valid == 0
+                blocks[TOP_K + 1] = pos; // pos=0..=2 -> tail_len=1..=3; pos=3 -> tail_len=0 (m_global=-inf)
+                let blocks_bytes: Vec<u8> = blocks.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let b_dev = alloc_dev(blocks_bytes.len());
+                b_dev.upload_sync(&blocks_bytes, stream).unwrap();
+                let launch = QsaSparseAttnLaunch {
+                    q: q_dev.ptr(),
+                    k: k_dev.ptr(),
+                    v: v_dev.ptr(),
+                    block_indices: b_dev.ptr(),
+                    out: o_dev.ptr(),
+                    workspace: Some(ws_dev.ptr()),
+                    workspace_bytes: ws_bytes,
+                    scale,
+                    q_dtype: StrassenQsaSparseAttnDesc::DTYPE_F32,
+                    kv_dtype: StrassenQsaSparseAttnDesc::DTYPE_BF16,
+                    out_dtype: StrassenQsaSparseAttnDesc::DTYPE_F32,
+                    batch: 1,
+                    seq_q: 1,
+                    phys_seq_q: 1,
+                    kv_cap: kv_cap as i32,
+                    n_head_q: heads as i32,
+                    n_head_kv: kv_heads as i32,
+                    head_dim: hd as i32,
+                    kpool: KPOOL as i32,
+                    top_k_blocks: TOP_K as i32,
+                    split_k: split_k as i32,
+                };
+                cuda.ops().qsa_sparse_attention(&launch, stream).unwrap();
+                cuda.sync_compute_stream().unwrap();
+                let mut got_raw = vec![0u8; q_bytes.len()];
+                o_dev.download_sync(&mut got_raw, stream).unwrap();
+                let got = decode_typed(&got_raw, DType::F32);
+                assert!(got.iter().all(|v| v.is_finite()), "n_valid=0 pos={pos}: NaN/Inf");
+                if pos == 3 {
+                    assert!(
+                        got.iter().all(|&v| v == 0.0),
+                        "n_valid=0 && tail_len=0 (pos=3) must yield exact 0.0"
+                    );
+                } else {
+                    let want = sparse_oracle(
+                        &q_ref, &k_ref, &v_ref, &blocks, 1, kv_cap, heads, kv_heads, hd, KPOOL, TOP_K, scale,
+                    );
+                    let max_err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                    assert!(max_err <= 2e-3, "n_valid=0 pos={pos}: max_err={max_err} > 2e-3");
+                }
+            }
+
+            // (3) & (4): Non-power-of-2 `top_k_blocks in {3, 17, 600}` + `kpool in {1, 2, 8}` +
+            //            duplicate pool IDs end-to-end through `ggml_qsa_pack_topk_blocks` +
+            //            `qsa_sparse_attention`.
+            for (ei, &(top_k, kpool, with_dups)) in [
+                (3usize, 1usize, false),
+                (17usize, 2usize, false),
+                (600usize, 8usize, false),
+                (17usize, 4usize, true),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let seq_q = 2usize;
+                let n_pools = (top_k + 64).max(32);
+                let kv_cap = (n_pools * kpool + kpool).next_multiple_of(128);
+                let hd = 64usize;
+                let (heads, kv_heads) = (8usize, 2usize);
+                let scale = 1.0_f32 / (hd as f32).sqrt();
+                let (q_b, q_r) = encode_typed(&det_f32(80 + ei, seq_q * heads * hd, 0.5), DType::F32);
+                let (k_b, k_r) = encode_typed(&det_f32(90 + ei, kv_cap * kv_heads * hd, 0.5), DType::Fp16);
+                let (v_b, v_r) = encode_typed(&det_f32(100 + ei, kv_cap * kv_heads * hd, 0.5), DType::Fp16);
+
+                let pos_host = vec![(n_pools * kpool - 1) as i32, (n_pools * kpool - kpool / 2 - 1).max(0) as i32];
+                let mut scores_host = vec![0.25_f32; seq_q * n_pools];
+                // Mark one pool -INFINITY to verify score filtering alongside deduplication.
+                scores_host[0] = f32::NEG_INFINITY;
+                let mut ids_host = vec![0i32; seq_q * top_k];
+                let mut expected_unique: Vec<Vec<i32>> = Vec::with_capacity(seq_q);
+                for qi in 0..seq_q {
+                    let vis_lim = (((pos_host[qi] as u32) + 1) / (kpool as u32)) as usize;
+                    let vis_lim = vis_lim.min(n_pools);
+                    let mut row_want = Vec::new();
+                    for j in 0..top_k {
+                        let p = if with_dups {
+                            // Deliberately repeat pool IDs (including pool 0 which has -inf score).
+                            match j % 5 {
+                                0 => 0,
+                                1 => 5,
+                                2 => 2,
+                                3 => 5,
+                                _ => 2,
+                            }
+                        } else {
+                            ((top_k - 1 - j) * 3 + qi) % n_pools
+                        };
+                        ids_host[qi * top_k + j] = p as i32;
+                        if p < vis_lim && scores_host[qi * n_pools + p] > f32::NEG_INFINITY {
+                            row_want.push(p as i32);
+                        }
+                    }
+                    row_want.sort_unstable();
+                    row_want.dedup();
+                    expected_unique.push(row_want);
+                }
+
+                let ids_bytes: Vec<u8> = ids_host.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let sc_bytes: Vec<u8> = scores_host.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let pos_bytes: Vec<u8> = pos_host.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let blocks_len_bytes = seq_q * (top_k + 2) * 4;
+
+                let ids_dev = alloc_dev(ids_bytes.len());
+                let sc_dev = alloc_dev(sc_bytes.len());
+                let pos_dev = alloc_dev(pos_bytes.len());
+                let blk_dev = alloc_dev(blocks_len_bytes);
+                let q_dev = alloc_dev(q_b.len());
+                let k_dev = alloc_dev(k_b.len());
+                let v_dev = alloc_dev(v_b.len());
+                let o_dev = alloc_dev(q_b.len());
+                ids_dev.upload_sync(&ids_bytes, stream).unwrap();
+                sc_dev.upload_sync(&sc_bytes, stream).unwrap();
+                pos_dev.upload_sync(&pos_bytes, stream).unwrap();
+                q_dev.upload_sync(&q_b, stream).unwrap();
+                k_dev.upload_sync(&k_b, stream).unwrap();
+                v_dev.upload_sync(&v_b, stream).unwrap();
+
+                cuda.ops()
+                    .ggml_qsa_pack_topk_blocks(
+                        ids_dev.ptr(),
+                        sc_dev.ptr(),
+                        pos_dev.ptr(),
+                        blk_dev.ptr(),
+                        seq_q as i32,
+                        n_pools as i32,
+                        top_k as i32,
+                        top_k as i32,
+                        kpool as i32,
+                        stream,
+                    )
+                    .unwrap();
+                cuda.sync_compute_stream().unwrap();
+                let mut blk_raw = vec![0u8; blocks_len_bytes];
+                blk_dev.download_sync(&mut blk_raw, stream).unwrap();
+                let packed: Vec<i32> = blk_raw
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let row_cols = top_k + 2;
+                for (qi, want_ids) in expected_unique.iter().enumerate() {
+                    let row = &packed[qi * row_cols..(qi + 1) * row_cols];
+                    assert_eq!(
+                        row[top_k] as usize,
+                        want_ids.len(),
+                        "packer case {ei} row {qi} (top_k={top_k}, kpool={kpool}, dups={with_dups}): n_valid mismatch"
+                    );
+                    assert_eq!(row[top_k + 1], pos_host[qi]);
+                    assert_eq!(&row[..want_ids.len()], want_ids.as_slice());
+                    assert!(
+                        row[want_ids.len()..top_k].iter().all(|&x| x == -1),
+                        "packer case {ei} row {qi}: tail slots must be -1"
+                    );
+                }
+
+                let split_k = qsa_sparse_split_k(seq_q, top_k, kv_heads);
+                let ws_bytes = qsa_sparse_attn_workspace_bytes(1, seq_q, heads, hd, split_k);
+                let ws_dev = (ws_bytes > 0).then(|| alloc_dev(ws_bytes));
+                let launch = QsaSparseAttnLaunch {
+                    q: q_dev.ptr(),
+                    k: k_dev.ptr(),
+                    v: v_dev.ptr(),
+                    block_indices: blk_dev.ptr(),
+                    out: o_dev.ptr(),
+                    workspace: ws_dev.as_ref().map(|b| b.ptr()),
+                    workspace_bytes: ws_bytes,
+                    scale,
+                    q_dtype: StrassenQsaSparseAttnDesc::DTYPE_F32,
+                    kv_dtype: StrassenQsaSparseAttnDesc::DTYPE_F16,
+                    out_dtype: StrassenQsaSparseAttnDesc::DTYPE_F32,
+                    batch: 1,
+                    seq_q: seq_q as i32,
+                    phys_seq_q: seq_q as i32,
+                    kv_cap: kv_cap as i32,
+                    n_head_q: heads as i32,
+                    n_head_kv: kv_heads as i32,
+                    head_dim: hd as i32,
+                    kpool: kpool as i32,
+                    top_k_blocks: top_k as i32,
+                    split_k: split_k as i32,
+                };
+                cuda.ops().qsa_sparse_attention(&launch, stream).unwrap();
+                cuda.sync_compute_stream().unwrap();
+                let mut got_raw = vec![0u8; q_b.len()];
+                o_dev.download_sync(&mut got_raw, stream).unwrap();
+                let got = decode_typed(&got_raw, DType::F32);
+                let want = sparse_oracle(
+                    &q_r, &k_r, &v_r, &packed, seq_q, kv_cap, heads, kv_heads, hd, kpool, top_k, scale,
+                );
+                let max_err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                assert!(
+                    max_err <= 5e-4,
+                    "packer+attn case {ei} (top_k={top_k}, kpool={kpool}, dups={with_dups}): max_err={max_err} > 5e-4"
+                );
+            }
+        }
+
+        // Part B: End-to-end Strassen graph (`QsaIndexBlocks` + `KvAttention`) captured ONCE
+        // before the `2,051`-token sparse boundary and replayed continuously across
+        // `2,050 -> 2,051 -> 2,052 -> 2,053 -> 2,061` for both `seq_q = 1` and `seq_q = 4`
+        // (with a padded `pos = -1` row): 1 capture, >=4 replays, 0 fallbacks, bit-exact vs eager!
+        let budget = HardwareBudget {
+            usable_vram_bytes: 4 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        for seq_q in [1usize, 4usize] {
+            let (kv_cap, hd, heads, kv_heads, idx_heads, idx_dim) = (4096usize, 256usize, 16usize, 2usize, 4usize, 128usize);
+            let max_pools = kv_cap / KPOOL;
+            let store = Arc::new(CheckpointWeightStore::new());
+            store
+                .insert_f32("model", "k_norm.weight", [idx_dim], &vec![1.0; idx_dim])
+                .unwrap();
+            let g = Net::record(
+                &[
+                    ("iq", TensorDesc::contiguous(vec![1, seq_q, idx_heads, idx_dim], DType::F32)),
+                    ("ik", TensorDesc::contiguous(vec![seq_q, idx_dim], DType::F32)),
+                    ("pos", TensorDesc::contiguous(vec![seq_q], DType::I32)),
+                    ("pref", TensorDesc::contiguous(vec![1], DType::I64)),
+                    ("vlen", TensorDesc::contiguous(vec![1], DType::I64)),
+                    ("kc", TensorDesc::contiguous(vec![kv_cap, idx_dim], DType::F32)),
+                    ("pk", TensorDesc::contiguous(vec![max_pools, idx_dim], DType::F32)),
+                    ("q", TensorDesc::new(vec![1, seq_q, heads, hd], DType::Bf16, Layout::Bshd)),
+                    ("k_new", TensorDesc::new(vec![1, seq_q, kv_heads, hd], DType::Bf16, Layout::Bshd)),
+                    ("v_new", TensorDesc::new(vec![1, seq_q, kv_heads, hd], DType::Bf16, Layout::Bshd)),
+                    ("k_pre", TensorDesc::new(vec![1, kv_cap, kv_heads, hd], DType::Bf16, Layout::Bshd)),
+                    ("v_pre", TensorDesc::new(vec![1, kv_cap, kv_heads, hd], DType::Bf16, Layout::Bshd)),
+                    ("kv_len", TensorDesc::contiguous(vec![1], DType::I32)),
+                ],
+                store.as_ref(),
+                |net, xs| {
+                    let (blocks, _) = net.qsa_index_blocks(
+                        "qsa_blocks",
+                        xs[0],
+                        xs[1],
+                        xs[2],
+                        Some(xs[3]),
+                        xs[4],
+                        Some(xs[5]),
+                        Some(xs[6]),
+                        Some(xs[2]),
+                        "k_norm.weight",
+                        idx_heads,
+                        idx_dim,
+                        KPOOL,
+                        TOP_K,
+                        0,
+                        false,
+                        10_000.0,
+                        [0; 4],
+                        1e-6,
+                        false,
+                        true,
+                    )?;
+                    net.kv_attention(
+                        "qsa_kv_attn",
+                        xs[7],
+                        Some(xs[8]),
+                        Some(xs[9]),
+                        Some(xs[10]),
+                        Some(xs[11]),
+                        Some(xs[3]),
+                        xs[4],
+                        Some(xs[12]),
+                        Some(xs[2]),
+                        true,
+                        heads,
+                        kv_heads,
+                        hd,
+                        AttentionMask::Causal,
+                        None,
+                        None,
+                        Some(blocks),
+                        KPOOL,
+                        (TOP_K + 1) * KPOOL - 1,
+                        None,
+                    )
+                },
+            )
+            .unwrap();
+
+            let mut gpu_graph = LiveExecBackend::with_config(
+                Arc::clone(&engine),
+                LiveBackendConfig {
+                    enable_cuda_graphs: true,
+                    ..LiveBackendConfig::default()
+                },
+            );
+            gpu_graph.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+            let mut gpu_eager = LiveExecBackend::with_config(
+                Arc::clone(&engine),
+                LiveBackendConfig {
+                    enable_cuda_graphs: false,
+                    ..LiveBackendConfig::default()
+                },
+            );
+            gpu_eager.bind_weight_source(store as Arc<dyn WeightByteSource>);
+            let plan = compile_plan_for(&g, &gpu_graph, &budget).unwrap().plans.remove(0);
+
+            let iq_b = encode_typed(&det_f32(101 + seq_q, seq_q * idx_heads * idx_dim, 0.5), DType::F32).0;
+            let ik_b = encode_typed(&det_f32(102 + seq_q, seq_q * idx_dim, 0.5), DType::F32).0;
+            let kc_b = encode_typed(&det_f32(103 + seq_q, kv_cap * idx_dim, 0.5), DType::F32).0;
+            let pk_b = encode_typed(&det_f32(104 + seq_q, max_pools * idx_dim, 0.5), DType::F32).0;
+            let q_b = encode_typed(&det_f32(105 + seq_q, seq_q * heads * hd, 0.5), DType::Bf16).0;
+            let kn_b = encode_typed(&det_f32(106 + seq_q, seq_q * kv_heads * hd, 0.5), DType::Bf16).0;
+            let vn_b = encode_typed(&det_f32(107 + seq_q, seq_q * kv_heads * hd, 0.5), DType::Bf16).0;
+            let kp_b = encode_typed(&det_f32(108 + seq_q, kv_cap * kv_heads * hd, 0.5), DType::Bf16).0;
+            let vp_b = encode_typed(&det_f32(109 + seq_q, kv_cap * kv_heads * hd, 0.5), DType::Bf16).0;
+
+            for start_pos in [2049i32, 2050, 2051, 2052, 2060] {
+                let mut pos_vec = Vec::with_capacity(seq_q);
+                for t in 0..seq_q {
+                    if seq_q == 4 && t == 3 {
+                        pos_vec.push(-1i32); // padded speculative verify slot
+                    } else {
+                        pos_vec.push(start_pos + t as i32);
+                    }
+                }
+                let valid_n = if seq_q == 4 { 3usize } else { seq_q };
+                let kv_len_val = start_pos + valid_n as i32;
+                let pos_b: Vec<u8> = pos_vec.iter().flat_map(|p| p.to_le_bytes()).collect();
+                let inputs: BTreeMap<_, _> = g
+                    .inputs
+                    .iter()
+                    .copied()
+                    .zip([
+                        iq_b.clone(),
+                        ik_b.clone(),
+                        pos_b,
+                        (start_pos as i64).to_le_bytes().to_vec(),
+                        (valid_n as i64).to_le_bytes().to_vec(),
+                        kc_b.clone(),
+                        pk_b.clone(),
+                        q_b.clone(),
+                        kn_b.clone(),
+                        vn_b.clone(),
+                        kp_b.clone(),
+                        vp_b.clone(),
+                        kv_len_val.to_le_bytes().to_vec(),
+                    ])
+                    .collect();
+                let got_g = gpu_graph
+                    .execute_plan_with_graph_capture(&g, &plan, &inputs)
+                    .unwrap();
+                let got_e = execute_plan(&g, &plan, &mut gpu_eager, &inputs).unwrap();
+                assert_eq!(
+                    got_g.outputs[&g.outputs[0]],
+                    got_e.outputs[&g.outputs[0]],
+                    "seq_q={seq_q}, start_pos={start_pos}: CUDA graph replay must be bit-exact vs eager"
+                );
+            }
+            let stats = gpu_graph.stats();
+            assert_eq!(
+                (stats.cuda_graph_captures, stats.cuda_graph_replays, stats.cuda_graph_fallbacks),
+                (1, 4, 0),
+                "seq_q={seq_q}: expected single capture + 4 continuous replays across 2,051 boundary"
             );
         }
     }
@@ -32403,7 +33129,7 @@ mod qwen4_primitives_tests {
     }
 
     #[test]
-    fn ple_gate_value_and_qsa_index_mask_cpu_match_reference() {
+    fn ple_gate_value_and_qsa_index_blocks_cpu_match_reference() {
         let store = Arc::new(CheckpointWeightStore::new());
         // 1. PleGateValue: [T=2, hc=2, d=4] key/query, [T=2, d=4] value.
         let (nt, hc, d) = (2usize, 2usize, 4usize);
@@ -32462,9 +33188,9 @@ mod qwen4_primitives_tests {
             }
         }
 
-        // 2. QsaIndexMask: kpool=2, top_k_blocks=1, kv_cap=8, seq_q=5 -> pools 0 (0..2) and 1 (2..4) complete,
-        //    tail at pos=4 is token 4. Construct pool 1 to score strictly higher than pool 0 for token 4!
-        let (seq_q, kv_cap, n_ih, idx_dim, kpool, top_k_blocks) = (5usize, 8usize, 1usize, 4usize, 2usize, 1usize);
+        // 2. QsaIndexBlocks + sparse KvAttention: kpool=2, top_k_blocks=1, kv_cap=8, seq_q=6 (row 5 padded pos=-1).
+        //    Pools 0 (0..2) and 1 (2..4) complete; pool 1 scores strictly higher than pool 0 for token 4!
+        let (seq_q, kv_cap, n_ih, idx_dim, kpool, top_k_blocks) = (6usize, 8usize, 1usize, 4usize, 2usize, 1usize);
         let max_pools = kv_cap / kpool;
         store
             .insert_f32("model", "indexer.k_norm.weight", [idx_dim], &[1.0; 4])
@@ -32481,7 +33207,7 @@ mod qwen4_primitives_tests {
             ],
             store.as_ref(),
             |net, xs| {
-                let (mask, _) = net.qsa_index_mask(
+                let (blocks, _) = net.qsa_index_blocks(
                     "qsa",
                     xs[0],
                     xs[1],
@@ -32490,7 +33216,7 @@ mod qwen4_primitives_tests {
                     xs[4],
                     Some(xs[5]),
                     Some(xs[6]),
-                    None,
+                    Some(xs[2]),
                     "indexer.k_norm.weight",
                     n_ih,
                     idx_dim,
@@ -32503,9 +33229,8 @@ mod qwen4_primitives_tests {
                     1e-6,
                     false,
                     false,
-                    DType::F32,
                 )?;
-                Ok(mask)
+                Ok(blocks)
             },
         )
         .unwrap();
@@ -32524,7 +33249,8 @@ mod qwen4_primitives_tests {
         ik_v[2 * idx_dim] = 1.0;
         ik_v[3 * idx_dim] = 1.0;
         ik_v[4 * idx_dim] = 0.5;
-        let pos_bytes: Vec<u8> = (0..seq_q as i32).flat_map(|p| p.to_le_bytes()).collect();
+        let pos_vals = [0i32, 1, 2, 3, 4, -1];
+        let pos_bytes: Vec<u8> = pos_vals.iter().flat_map(|p| p.to_le_bytes()).collect();
         let out_qsa = execute_plan(
             &g_qsa,
             &plan_qsa,
@@ -32534,29 +33260,101 @@ mod qwen4_primitives_tests {
                 (g_qsa.inputs[1], to_bytes(&ik_v)),
                 (g_qsa.inputs[2], pos_bytes),
                 (g_qsa.inputs[3], 0i64.to_le_bytes().to_vec()),
-                (g_qsa.inputs[4], (seq_q as i64).to_le_bytes().to_vec()),
+                (g_qsa.inputs[4], 5i64.to_le_bytes().to_vec()),
                 (g_qsa.inputs[5], vec![0u8; kv_cap * idx_dim * 4]),
                 (g_qsa.inputs[6], vec![0u8; max_pools * idx_dim * 4]),
             ]),
         )
         .unwrap();
-        let mask: Vec<f32> = out_qsa.outputs[&g_qsa.outputs[0]]
+        let blocks: Vec<i32> = out_qsa.outputs[&g_qsa.outputs[0]]
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let row_cols = top_k_blocks + 2;
+        // Token 0 (pos=0): vis=0 pools -> [id=-1, n_valid=0, pos=0] (tail cell 0 only).
+        assert_eq!(&blocks[0..row_cols], &[-1, 0, 0]);
+        // Token 1 (pos=1): vis=1 pool (pool 0) -> [id=0, n_valid=1, pos=1].
+        assert_eq!(&blocks[row_cols..2 * row_cols], &[0, 1, 1]);
+        // Token 4 (pos=4): top_k_blocks=1 selects ONLY pool 1 (cells 2, 3) + tail cell 4!
+        assert_eq!(&blocks[4 * row_cols..5 * row_cols], &[1, 1, 4]);
+        // Row 5 (pos=-1 padded): [id=-1, n_valid=0, pos=-1].
+        assert_eq!(&blocks[5 * row_cols..6 * row_cols], &[-1, 0, -1]);
+
+        // 3. End-to-end CPU sparse KvAttention consuming `blocks` directly: row 4 attends ONLY to
+        //    keys {2, 3, 4} (ignoring large decoy V in pruned pool 0 keys {0, 1}), and padded row 5 == 0.
+        let (heads, kv_heads, hd) = (2usize, 1usize, 4usize);
+        let g_attn = Net::record(
+            &[
+                ("q", TensorDesc::new(vec![1, seq_q, heads, hd], DType::F32, Layout::Bshd)),
+                ("k", TensorDesc::new(vec![1, seq_q, kv_heads, hd], DType::F32, Layout::Bshd)),
+                ("v", TensorDesc::new(vec![1, seq_q, kv_heads, hd], DType::F32, Layout::Bshd)),
+                ("vlen", TensorDesc::contiguous(vec![1], DType::I64)),
+                ("blocks", TensorDesc::contiguous(vec![seq_q, row_cols], DType::I32)),
+            ],
+            store.as_ref(),
+            |net, xs| {
+                net.kv_attention(
+                    "qsa_attn_cpu",
+                    xs[0],
+                    Some(xs[1]),
+                    Some(xs[2]),
+                    None,
+                    None,
+                    None,
+                    xs[3],
+                    None,
+                    None,
+                    false,
+                    heads,
+                    kv_heads,
+                    hd,
+                    AttentionMask::Causal,
+                    None,
+                    None,
+                    Some(xs[4]),
+                    kpool,
+                    0,
+                    None,
+                )
+            },
+        )
+        .unwrap();
+        let plan_attn = compile_plan_ladder(&g_attn, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .plans
+            .remove(0);
+        let q_a = vec![1.0_f32; seq_q * heads * hd];
+        let k_a = vec![1.0_f32; seq_q * kv_heads * hd];
+        // Put 1000.0 in pool 0 (tokens 0, 1) and 2.0 in pool 1 + tail (tokens 2, 3, 4).
+        let mut v_a = vec![2.0_f32; seq_q * kv_heads * hd];
+        for tok in 0..2 {
+            for c in 0..hd {
+                v_a[tok * hd + c] = 1000.0;
+            }
+        }
+        let out_attn = execute_plan(
+            &g_attn,
+            &plan_attn,
+            &mut be,
+            &BTreeMap::from([
+                (g_attn.inputs[0], to_bytes(&q_a)),
+                (g_attn.inputs[1], to_bytes(&k_a)),
+                (g_attn.inputs[2], to_bytes(&v_a)),
+                (g_attn.inputs[3], (seq_q as i64).to_le_bytes().to_vec()),
+                (g_attn.inputs[4], out_qsa.outputs[&g_qsa.outputs[0]].clone()),
+            ]),
+        )
+        .unwrap();
+        let y_a: Vec<f32> = out_attn.outputs[&g_attn.outputs[0]]
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        // Token 4 (pos=4): top_k_blocks=1 selects ONLY pool 1 (cells 2, 3) + tail cell 4!
-        // Pool 0 (cells 0, 1) must be -inf, future cells 5..8 must be -inf!
-        let row4 = &mask[4 * kv_cap..5 * kv_cap];
-        assert!(row4[0].is_infinite() && row4[0].is_sign_negative());
-        assert!(row4[1].is_infinite() && row4[1].is_sign_negative());
-        assert_eq!(row4[2], 0.0);
-        assert_eq!(row4[3], 0.0);
-        assert_eq!(row4[4], 0.0);
-        assert!(row4[5].is_infinite() && row4[5].is_sign_negative());
-        // Token 0 (pos=0): vis=0 pools, tail cell 0 only!
-        let row0 = &mask[0..kv_cap];
-        assert_eq!(row0[0], 0.0);
-        assert!(row0[1].is_infinite() && row0[1].is_sign_negative());
+        // Row 4 attended strictly to {2, 3, 4} -> output must be 2.0 (NOT contaminated by 1000.0!).
+        let y_row4 = &y_a[4 * heads * hd..5 * heads * hd];
+        assert!(y_row4.iter().all(|&v| (v - 2.0).abs() < 1e-5), "row4={y_row4:?}");
+        // Row 5 (pos=-1) must be exact 0.0!
+        let y_row5 = &y_a[5 * heads * hd..6 * heads * hd];
+        assert!(y_row5.iter().all(|&v| v == 0.0), "row5={y_row5:?}");
     }
 
     #[test]

@@ -180,6 +180,10 @@ The output lane identifies a representation. A named recipe identifies the calle
 
 Canvas offers `<FirstFrame:Opening>` and `<LastFrame:Closing>` for tools with those frame slots. For an Edit tool with a required single video source, choose `<Edit:Video1>` in the prompt. The source appears once in the references column. Saved hyphenated, underscored and plate spellings remain readable. A conflicting second source shows a warning, and Calcifer validates the final request.
 
+### Ordinary video authoring in Canvas
+
+Player is the entry view for a video. Timeline expands its existing frame controls into Source and Generate rows with a shared per-span prompt. The selected take is only an implicit source until the first authored edit. When a rendered take differs from the pinned source, Timeline defaults to playing that selected take with an explicit View source toggle (switching automatically when trimming or editing source settings) while keeping the source pin immutable. Dragging either edge scrubs the affected interval in frames and commits one history step on release. Clearing an edit exposes its source without shifting later ranges. A gap or a pending edit is labeled while previewing. Only Render interval requests generation. The editor does not auto-join drafts or convert a box to the legacy Edit tool.
+
 ### Character preparation
 
 The vision child uses constrained JSON for selecting source photos and locating the head. The package checks subject count, bounds and dimensions before cropping. Malformed replies report a failed analysis separately from an ambiguous photo.
@@ -483,7 +487,7 @@ Any non-canonical wire encoding (such as ComfyUI `high_first` / `cublas_128x4` N
 
 ### 5.3 Single-Writer Daemon, Crash-Safe Worker Leases & `HostMemoryBudget`
 
-- **Single-Writer Store (`StoreWriter` in `writer_daemon.rs`):** Only the node daemon (`Engine` / `Calcifer`) creates, downloads, converts, or garbage-collects files in the local TensorFS store. Every GPU worker opens checkpoints strictly read-only.
+- **Single-Writer Store (`StoreWriter` in `writer_daemon.rs`):** Only the node daemon (`Engine` / `Calcifer`) creates, downloads, converts, or garbage-collects files in the local TensorFS store. Every GPU worker opens checkpoints strictly read-only. A file that arrives in parts has one handle that all its writers share: its commit waits for the writes under way and takes the handle away before it hashes, so a late write lands nowhere.
 - **Durable Read-Only Worker Leases:** Before mapping a checkpoint, a worker obtains a `WorkerLeaseRecord` persisted durably to disk (`persist_lease`). Across daemon restarts, `StoreWriter` loads `prior_leases` via `load_durable_leases` and reconciles live worker heartbeats (`reconcile_lease`), guaranteeing background disk reclamation can never unlink or overwrite files still mapped by a running worker.
 - **Single Machine `HostMemoryBudget` (`engine/src/scheduler/host_budget.rs`):** Coordinates pinned CUDA host staging slabs, CPU weight caches, and concurrent download/decompression buffers across Engine and all worker processes under one node-wide host-RAM budget.
 - **A table read by rows (`cr-534`):** Qwen4 looks up 16 rows of 88 bytes a token in a 14 GB table that never goes to the card. It takes no RAM of ours: text keeps bringing new rows, so a cache of some of them saves little, and the whole table is the system's page cache's to hold. A step's rows are announced to the disk together, then read, so a token waits for the disk once and not 16 times. From 1,024 rows on, up to eight threads share them, and each reads, scales and rounds its rows itself (`cr-540`). During a call the engine reads the table into the page cache, after the weights and in the background, and only while the machine has RAM that nothing uses; the next call goes on where the last one ended (cr-519).
@@ -615,7 +619,7 @@ Batch-1 LLM decode is strictly HBM memory-bandwidth bound. `qwen-lm` eliminates 
         │     • `strassen_ggml_add_rms_norm_q8_1` (fused add+norm+Q8_1 quant)│
         │     • Stacked QKV `ggml-cuda` `mmvq` + in-place `rope`             │
         │     • `kv_scatter` -> `fattn-vec` (or `gdn` + `gdn_decay_gate`     │
-        │       + `qsa_index_mask` on Qwen4 hybrid layers)                   │
+        │       + `qsa_index_blocks` + `qsa_sparse_attention` on Qwen4 QSA)  │
         │     • Dense FFN `mmvq` OR `topk-moe` + `moe_weighted_sum`          │
         │     • `strassen_ple_gather_conv_f32` (Qwen4 PLE layers)            │
         │  3. Final RMSNorm+Q8_1 -> `lm_head` `mmvq`                         │
@@ -639,7 +643,7 @@ Batch-1 LLM decode is strictly HBM memory-bandwidth bound. `qwen-lm` eliminates 
 | **KV Cache Write & Attention** | `kv_scatter` + `fattn-vec` | `sk_exact` + `sk_ggml_cuda` | Zero-spill scatter into fixed-VA VMM `PersistentPool` + vectorized FlashAttention |
 | **Qwen4 Hybrid Recurrence** | `strassen_ggml_gdn` + `strassen_gdn_decay_gate` | `sk_ggml_cuda` + `sk_exact` | Gated DeltaNet linear recurrence + exact FP32 decay gate; a GGUF layer in a step of one to eight tokens stays in F32 from its projection to `ssm_out`, also when it leaves copies to go back to |
 | **Hyper-Connections** | `strassen_ggml_hc_pre_gated` + `strassen_ggml_hc_post_add` (`gated_stream_sum`, `gated_stream_add`) | `sk_ggml_cuda` | Parallel streams to one and back, each one kernel that rounds once (cr-515) |
-| **Qwen4 Sparse Attention** | `lightning-indexer` + `top-k` + `qsa_build_mask_from_topk` | `sk_ggml_cuda` + `sk_exact` | Scores every pool of 4 tokens, picks the 512 best of each row and opens them in the mask. The pick is ggml's radix selection, not a sort: it takes rows of any length, its scratch is planned, and of equal scores the first pools win, as on the reference |
+| **Qwen4 Sparse Attention** | `lightning-indexer` + `top-k` + `strassen_ggml_qsa_pack_topk_blocks` + `strassen_qsa_sparse_attention` | `sk_ggml_cuda` + `sk_ggml_bridge` + `sk_exact` | Scores every pool of 4 tokens, picks the 512 best via ggml's radix selection (ties broken by lowest pool ID), compacts and bitonic-sorts them ascending into `[seq_q, top_k_blocks + 2]` `I32`, then executes a true block-skipping GQA-grouped IEEE-754 FlashAttention kernel (`D ∈ {64,128,256}`, 0 B spill, Split-K decode + 0 B workspace prefill) with `O(1)` decode KV bandwidth at 32k–128k and continuous CUDA Graph replay across the 2,051-token boundary |
 | **Qwen4 MoE & PLE** | `topk-moe` + `moe_weighted_sum` + `strassen_ple_gather_conv_f32` | `sk_ggml_cuda` + `sk_exact` | Top-K expert routing, zero-spill weighted combine, per-layer embedding conv |
 | **Greedy Sampling** | Multi-SM `strassen_argmax_f32` | `sk_exact` | Two-stage 152k-vocab argmax in `15.4 µs` inside the graph; 4 B D2H per step |
 
