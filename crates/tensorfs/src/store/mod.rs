@@ -1252,6 +1252,12 @@ impl Partial {
         self.file.write().unwrap_or_else(PoisonError::into_inner).take()
     }
 
+    /// The shared file: read-locked, it stands for a write under way.
+    #[cfg(test)]
+    pub(crate) fn shared_file(&self) -> Arc<RwLock<Option<File>>> {
+        self.file.clone()
+    }
+
     fn prepare_commit(&mut self) -> crate::err::Result<(ObjectRef, PathBuf)> {
         let mut file = self.end().expect("a partial has its file until it commits");
         let hashed = (|| -> io::Result<ObjectRef> {
