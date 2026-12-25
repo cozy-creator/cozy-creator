@@ -161,6 +161,29 @@ struct AllocItem {
     last_use: usize,
 }
 
+/// The largest value kept for its views: a copy of so little costs its launch, not its bytes.
+const KEPT_FOR_VIEWS_BYTES: u64 = 64 << 10;
+
+/// How many bytes into its input the output of `node` already lies: a `Slice` in one piece, or an
+/// `Expand` that repeats nothing. (`Expand` to two axes is how modulation reaches its segments.)
+pub(crate) fn view_offset(graph: &OpGraph, node: &OpNode) -> Option<u64> {
+    let input = graph.value_desc(*node.inputs.first()?)?;
+    let output = graph.value_desc(*node.outputs.first()?)?;
+    match &node.op {
+        OpKind::Expand { target_shape } => (target_shape.len() != 2
+            && input.dtype == output.dtype
+            && input.numel().ok()? == output.numel().ok()?)
+        .then_some(0),
+        OpKind::Slice { axis, start, .. } => {
+            let row: usize = input.shape[*axis + 1..].iter().product();
+            let offset = (start * row * input.dtype.byte_size()) as u64;
+            (input.shape[..*axis].iter().all(|&n| n == 1) && offset.is_multiple_of(256))
+                .then_some(offset)
+        }
+        _ => None,
+    }
+}
+
 /// Allocate checked, aligned, non-overlapping static arena offsets for every value and per-op
 /// workspace slice in `graph` (`ggml_gallocr`-style liveness pass with D2 checked alignment).
 pub fn allocate_arena(graph: &OpGraph, choices: &[KernelChoice]) -> Result<ArenaLayout, PlanError> {
@@ -360,6 +383,25 @@ fn allocate_arena_from_byte_lens(
                         iv.1 = iv.1.max(end);
                     }
                 }
+            }
+        }
+        // A small value stays until the last reader of what is cut out of it, so that Pass D of
+        // `schedule_opt` can have that read where it lies. Backwards, for a view of a view.
+        for node in graph.nodes.iter().rev() {
+            if view_offset(graph, node).is_none() {
+                continue;
+            }
+            let root = resolve_alias_root(node.inputs[0], &alias_of);
+            if value_byte_lens
+                .get(&root)
+                .is_none_or(|&len| len > KEPT_FOR_VIEWS_BYTES)
+            {
+                continue;
+            }
+            if let Some(&(_, out_end)) = intervals.get(&node.outputs[0])
+                && let Some(root_iv) = intervals.get_mut(&root)
+            {
+                root_iv.1 = root_iv.1.max(out_end);
             }
         }
     }
