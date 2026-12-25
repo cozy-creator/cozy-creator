@@ -1,6 +1,6 @@
 //! Pure typed `#[entrypoint]` + `req.sample` + `TypedEntrypointPackage` implementation for
 //! **P-H3-Image** (`_/p-h3-image`: `generate` + `upscale`) on ONE unified host & weight store
-//! (ZERO `ModelPlugin`, ZERO `ModelSession`, ZERO raw request JSON, ZERO `PathBuf` smuggling!).
+//! (ZERO raw request JSON, ZERO `PathBuf` smuggling!).
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]

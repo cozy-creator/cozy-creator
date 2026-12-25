@@ -548,8 +548,7 @@ impl<T: Send + Sync + 'static> Default for HostChunkPoolInner<T> {
 
 /// Ref-counted host-RAM slab deduplicated by immutable TensorFS [`ChunkSha256`].
 ///
-/// Wraps `T` (e.g. `Arc<[u8]>` or `PackedHostRegion` containing `Arc<PinnedHostBuf>` /
-/// `Arc<Vec<u8>>`). Dropping the last `Arc<HostSlab<T>>` frees the underlying host allocation
+/// Wraps `T` (e.g. `Arc<[u8]>`). Dropping the last `Arc<HostSlab<T>>` frees the underlying host allocation
 /// and updates the pool's physical host-RAM accounting automatically.
 pub struct HostSlab<T: Send + Sync + 'static> {
     sha256: ChunkSha256,

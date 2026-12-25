@@ -2,7 +2,7 @@
 //! authored purely on `strassen::prelude::*` `#[entrypoint]` + `TypedEntrypointPackage` +
 //! `Ops<'g>` (`WanVSR` 834-tensor one-step distilled Wan2.2-TI2V-5B keyframe denoiser +
 //! `FlashVSR` 200-tensor 32M GQA streaming decoder + fused `window_attention_3d` &
-//! `interpolate_2d_bicubic`) with ZERO `ModelPlugin` / `ModelSession` boilerplate.
+//! `interpolate_2d_bicubic`).
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]

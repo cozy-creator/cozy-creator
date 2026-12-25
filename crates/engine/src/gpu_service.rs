@@ -48,7 +48,7 @@ use std::{
 use crate::storage::Store;
 
 mod load_ahead;
-mod prewarm;
+mod stage_next;
 mod residency;
 pub(crate) use load_ahead::Predicted;
 use residency::{ConstructionLaneKey, ResidentLevel};
@@ -1337,7 +1337,7 @@ pub(crate) struct Pool {
     ledger_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// Predicted requests whose weights it puts on a GPU while idle (`cl-1123`).
     ahead: load_ahead::Ahead,
-    prewarm: prewarm::Prewarm,
+    stage_next: stage_next::StageNext,
     /// Optional single-flight on-demand sidecar self-healer checked before spawning native workers.
     sidecar_healer: Arc<Mutex<Option<Arc<crate::machine::local_sidecars::SidecarHealer>>>>,
     /// Stamp-keyed cache of the active on-disk GPU kernel sidecar's real SHA-256 & ABI schema hash.
@@ -1881,7 +1881,7 @@ impl Pool {
                 #[cfg(target_os = "linux")]
                 ledger_threads: Mutex::default(),
                 ahead: Default::default(),
-                prewarm: Default::default(),
+                stage_next: Default::default(),
                 sidecar_healer,
                 active_sidecar_cache,
                 strassen_capabilities,
@@ -1999,15 +1999,6 @@ impl Pool {
             return Some(("deviceless", vec![]));
         }
         self.scheduler.release_host_ram().map(|(_, models)| ("gpu", models))
-    }
-
-    /// Current minimum driver free bytes, used for diagnostics and prewarm VRAM margin checks.
-    fn free(&self, lane: &std::ops::Range<usize>) -> Option<u64> {
-        lane.clone()
-            .map(|index| self.devices.get(index)?.memory.as_ref()?.free())
-            .collect::<Option<Vec<_>>>()?
-            .into_iter()
-            .min()
     }
 
     fn end_idle_deviceless(&self, which: impl Fn(&StandaloneWorker) -> bool) -> bool {
@@ -4417,8 +4408,7 @@ impl Pool {
         true
     }
 
-    /// Background page-cache staging & out-of-band `Command::Prewarm` coordination for the next
-    /// queued GPU root once the active GPU call has stepped (`stage_queued_next`).
+    /// Background page-cache staging for the next queued GPU root once the active GPU call has stepped (`stage_queued_next`).
     pub(crate) fn lookahead(
         self: &Arc<Self>,
         engine: &Arc<Engine>,
@@ -8493,7 +8483,6 @@ pub(crate) mod test_helpers {
                             sealed,
                             previews: 1,
                             releases: 1,
-                            prewarms: 1,
                             option_b_worker: config.multi_lane,
                             parallel_capabilities: config.parallel_capabilities.clone(),
                             worker_incarnation,
@@ -8515,7 +8504,7 @@ pub(crate) mod test_helpers {
                     resident_models: Some(Vec::new()),
                     ..Frame::default()
                 }),
-                "cancel" | "release" | "preview" | "prewarm" => None,
+                "cancel" | "release" | "preview" => None,
                 other => Some(Frame {
                     reply: other.to_owned(),
                     ok: false,

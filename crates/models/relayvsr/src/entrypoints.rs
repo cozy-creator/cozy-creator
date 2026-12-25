@@ -1,6 +1,5 @@
 //! Pure typed `#[entrypoint]` + `TypedEntrypointPackage` implementation of **RelayVSR**
-//! (`_/relayvsr`, alias `_/relay-vsr`): ZERO raw request JSON parsing, ZERO legacy
-//! `ModelPlugin` / `ModelSession`, unified `"wan"` + `"flash"` `CheckpointWeightStore` mounting,
+//! (`_/relayvsr`, alias `_/relay-vsr`): ZERO raw request JSON parsing, unified `"wan"` + `"flash"` `CheckpointWeightStore` mounting,
 //! overlapped streaming `Mp4StreamWriter` muxing with stereo AAC audio passthrough.
 
 #![forbid(unsafe_code)]
@@ -886,7 +885,7 @@ fn relayvsr_mount_plan(weights: &WeightSlots) -> ModelResult<EntrypointMountPlan
 }
 
 /// Declarative typed [`TypedEntrypointPackage`] registering RelayVSR's `#[entrypoint]` (`upscale`)
-/// with ZERO raw request JSON parsing and ZERO `ModelPlugin` / `ModelSession`.
+/// with ZERO raw request JSON parsing.
 pub fn package() -> TypedEntrypointPackage {
     TypedEntrypointPackage::new(&RELAYVSR_SPEC)
         .with_entrypoint(&UPSCALE_REGISTRATION, prepare_upscale)
