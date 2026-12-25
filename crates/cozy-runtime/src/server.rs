@@ -8343,11 +8343,14 @@ pub fn send_stage_frame<W: Write + ?Sized>(
     write_frame(writer, &frame)
 }
 
-/// Emit one `Event::Progress` (`Kind::Progress`) frame over IPC and flush immediately.
+/// Emit one `Event::Progress` (`Kind::Progress`) frame over IPC and flush immediately. `phase` is `Denoise` only for the steps of a
+/// loop that can pause: the machine's scheduler counts them against the run's own to tell how much is left.
+#[allow(clippy::too_many_arguments)]
 pub fn send_progress_frame<W: Write + ?Sized>(
     writer: &mut W,
     request_id: &str,
     stage: &str,
+    phase: Option<StagePhase>,
     position: u64,
     total: u64,
     step_ms: f64,
@@ -8364,7 +8367,7 @@ pub fn send_progress_frame<W: Write + ?Sized>(
         kind: Kind::Progress,
         request_id: request_id.to_owned(),
         stage: stage.to_owned(),
-        phase: Some(StagePhase::Denoise),
+        phase,
         position: Some(position),
         total: Some(total),
         stage_fraction: Some(stage_fraction),
@@ -16583,7 +16586,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
         // 3. Final step completion reports a tiny post-heartbeat delta (`0.1 ms`), which
         //    `send_progress_frame` restores to the full step wall-clock (`>= 20 ms`).
-        send_progress_frame(&mut wire, req_id, "denoising", 1, 4, 0.1, 1).unwrap();
+        send_progress_frame(&mut wire, req_id, "denoising", Some(StagePhase::Denoise), 1, 4, 0.1, 1).unwrap();
 
         let mut cursor = std::io::Cursor::new(wire);
         let f_stage: Frame =
