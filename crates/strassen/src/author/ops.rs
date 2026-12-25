@@ -1089,6 +1089,74 @@ impl<'g> Ops<'g> {
         )
     }
 
+    /// Scaled dot-product attention over live `(q, k_live, v_live)` optionally prepended with a
+    /// cached `(k_prefix, v_prefix)` pair from [`crate::author::KvCache`] (`cr-577`).
+    ///
+    /// - When `kv_prefix` is `Some((k_cached, v_cached))` with `k_cached.shape[1] > 0`, attends
+    ///   `q` over `concat([k_cached, k_live], axis=1)` and `concat([v_cached, v_live], axis=1)`
+    ///   while preserving exact valid sequence lengths, head counts, causal/Sol-sparse masks, and
+    ///   precision contracts in `p`.
+    /// - When `kv_prefix` is `None` (e.g. step-0 clean-condition pass or empty LLM cache) or has
+    ///   zero cached tokens, attends directly over `(k_live, v_live)` with zero extra concat ops.
+    pub fn sdpa_with_kv_prefix(
+        &self,
+        q: Value<'g>,
+        kv_prefix: Option<(Value<'g>, Value<'g>)>,
+        kv_live: (Value<'g>, Value<'g>),
+        p: &Attn<'g>,
+    ) -> AuthorResult<Value<'g>> {
+        let Some((k_pref, v_pref)) = kv_prefix else {
+            return self.attention(q, &[kv_live], p);
+        };
+        let kp_desc = self.net.desc(k_pref)?;
+        let vp_desc = self.net.desc(v_pref)?;
+        let kl_desc = self.net.desc(kv_live.0)?;
+        let vl_desc = self.net.desc(kv_live.1)?;
+        if kp_desc.shape.len() != 4 || vp_desc.shape != kp_desc.shape {
+            return Err(AuthorError::InvalidShape {
+                op: "sdpa_with_kv_prefix".into(),
+                detail: format!(
+                    "cached KV prefix expects matching 4D [B, S_prefix, H_kv, D], got k={:?}, v={:?}",
+                    kp_desc.shape, vp_desc.shape
+                ),
+            });
+        }
+        if kl_desc.shape.len() != 4 || vl_desc.shape != kl_desc.shape {
+            return Err(AuthorError::InvalidShape {
+                op: "sdpa_with_kv_prefix".into(),
+                detail: format!(
+                    "live KV expects matching 4D [B, S_live, H_kv, D], got k={:?}, v={:?}",
+                    kl_desc.shape, vl_desc.shape
+                ),
+            });
+        }
+        if kp_desc.shape[0] != kl_desc.shape[0]
+            || kp_desc.shape[2] != kl_desc.shape[2]
+            || kp_desc.shape[3] != kl_desc.shape[3]
+        {
+            return Err(AuthorError::InvalidShape {
+                op: "sdpa_with_kv_prefix".into(),
+                detail: format!(
+                    "cached KV prefix {:?} and live KV {:?} must match on [B, H_kv, D]",
+                    kp_desc.shape, kl_desc.shape
+                ),
+            });
+        }
+        if kp_desc.dtype != kl_desc.dtype || vp_desc.dtype != vl_desc.dtype {
+            return Err(AuthorError::InvalidOp {
+                op: "sdpa_with_kv_prefix".into(),
+                detail: format!(
+                    "cached KV prefix dtypes ({}, {}) must match live KV dtypes ({}, {})",
+                    kp_desc.dtype, vp_desc.dtype, kl_desc.dtype, vl_desc.dtype
+                ),
+            });
+        }
+        if kp_desc.shape[1] == 0 {
+            return self.attention(q, &[kv_live], p);
+        }
+        self.attention(q, &[(k_pref, v_pref), kv_live], p)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn kv_attention(
         &self,

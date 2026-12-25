@@ -493,6 +493,62 @@ impl DeviceTensorStore {
         }
     }
 
+    /// Reserve `bytes` of pinned host RAM for a Tier 1 `KvCache` slab against the single
+    /// authoritative `varena::PinnedHostBudget` (plus cross-process `RS-10` host ledger admission
+    /// when live admission is enabled, and optional host-RAM reclaim hook on contention).
+    pub(crate) fn reserve_kv_host_budget(
+        &self,
+        bytes: usize,
+    ) -> Option<(
+        varena::PinnedHostReservation,
+        Option<varena::ledger::host::HostPinReservation>,
+    )> {
+        let try_once = || {
+            if self.use_live_host_admission {
+                self.host_ram_budget
+                    .try_reserve_live_for_alloc(bytes)
+                    .map(|(res, pin)| (res, Some(pin)))
+            } else {
+                self.host_ram_budget
+                    .try_reserve(bytes)
+                    .map(|res| (res, None))
+            }
+        };
+        if let Some(got) = try_once() {
+            return Some(got);
+        }
+        if let Some(reclaim) = self.host_ram_reclaim.as_ref() {
+            loop {
+                let limit = self.host_ram_budget.limit_bytes();
+                if bytes > limit {
+                    break;
+                }
+                let deficit = self
+                    .host_ram_budget
+                    .used_bytes()
+                    .saturating_add(bytes)
+                    .saturating_sub(limit);
+                if deficit == 0 {
+                    return try_once();
+                }
+                let freed = reclaim(deficit);
+                if let Some(got) = try_once() {
+                    return Some(got);
+                }
+                if freed == 0 {
+                    break;
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(feature = "cuda")]
+    #[inline]
+    pub(crate) fn uses_live_host_admission(&self) -> bool {
+        self.use_live_host_admission
+    }
+
     pub(crate) fn snapshot_admission_allows(&self, bytes: usize) -> bool {
         !self.use_live_host_admission || varena::live_host_admission_allows(bytes)
     }

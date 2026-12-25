@@ -1687,6 +1687,13 @@ impl LiveExecBackend {
     }
 
     #[inline]
+    pub(crate) fn tensor_store_and_engine_mut(
+        &mut self,
+    ) -> (&mut DeviceTensorStore, &Arc<Engine>) {
+        (&mut self.tensor_store, &self.engine)
+    }
+
+    #[inline]
     pub fn tensor_generation(&self) -> u64 {
         self.tensor_store.generation()
     }

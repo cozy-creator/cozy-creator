@@ -206,6 +206,10 @@ pub use crate::author::facade::{
     StateBindings, Steps, Tensor, YieldCheck,
 };
 pub use crate::author::host_tensor::HostTensor;
+pub use crate::author::kv_cache::{
+    KvCache, KvCacheConfig, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvScaleGranularity,
+    KvStorageDType, KvTier,
+};
 pub use crate::author::llm::{
     Cache, CallFormFn, Chat, ChatDialectSpec, ChatRenderFn, DeltaNet, DetokenizeOpts, Draft,
     DraftFn, DraftMode, DraftPolicy, ForwardFn, GenerateOptions, Generated, Generating,
@@ -255,6 +259,9 @@ pub use crate::exec::graph::{
     TensorDesc,
 };
 pub use crate::tokenizer::Tokenizer;
+pub use crate::toolkit::diffusion::pcrg::{
+    PcrgPruneConfig, PcrgPruneResult, prune_static_video_tokens,
+};
 
 /// Author-facing result alias matching [`Ops`] and [`Request`] (`cr-434`).
 pub type Result<T> = AuthorResult<T>;
