@@ -1237,7 +1237,10 @@ mod tests {
         // legitimately target the same projection of the selected reference trunk.
         let mut view = composed_ck.component("transformer").unwrap().clone();
         view.name = "transformer_ref".into();
-        view.config.insert("num_attention_heads".into(), json!(1));
+        view.config = serde_json::from_value(
+            serde_json::to_value(minimax_h3::MinimaxH3Config::ref2va()).unwrap(),
+        )
+        .unwrap();
         view.tensors[0].key = "mode_blocks.image.0.ff.linear_in.base_layer.weight".into();
         let mut graph = graph;
         graph["format"] = json!("cozy.model.lora/1");

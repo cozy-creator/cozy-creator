@@ -3749,7 +3749,7 @@ mod tests {
             body: TBody::Encoded {
                 encoding: Encoding::w4a8_convrot(256),
                 parts: vec![
-                    mk_part("weight", CozyDtype::U8, &[4, 128], 0),
+                    mk_part("weight", CozyDtype::I8, &[4, 128], 0),
                     mk_part("group_scale", CozyDtype::F8_E4M3, &[4, 16], ALIGN),
                     mk_part("scale", CozyDtype::F32, &[4], 2 * ALIGN),
                 ],
