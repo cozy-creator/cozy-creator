@@ -914,6 +914,47 @@ async fn a_run_without_a_machine_is_placed_once_its_project_is_unlocked() {
     off(&api).await;
 }
 
+/// A project's choice of machines counts also when nothing has it open, and for what's made ahead. While it can't be read, nothing goes
+/// anywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_projects_choice_of_machines_counts() {
+    use crate::placement::{Work, candidates};
+    use api::calcifer::{MachineKind, MachineState, On};
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    for (name, state) in [("chosen", MachineState::Booting), ("idle", MachineState::Ready)] {
+        api.calcifer.maintenance_store().put_machine(&crate::store::MachineRow {
+            name: name.into(), kind: MachineKind::Rental, trust: crate::store::Trust::Own, hub: String::new(), rental_id: None, endpoint: None,
+            key: temp.path().join("pod.key"), state, served: true, reason: None, tier: None,
+        }).unwrap();
+    }
+    let vault = open_test_vault(&api, temp.path(), "chooses", "one");
+    clocks_off(&vault.root);
+    let choose = |machines: &[String]| api.projects.open(&api, &vault.root).unwrap().folder.set_machines(machines).unwrap();
+    let goes = |named: &str| {
+        assert!(api.projects.open_now(&vault.id).is_none(), "something has it open");
+        candidates(&api, &Work::for_project(Some(named))).map(|placed| placed.machines)
+    };
+    let id = vault.id.as_str();
+    assert!(goes(id).unwrap().contains(&On::Machine("idle".into())));
+
+    choose(&["chosen".into()]);
+    for named in [id, vault.root.to_str().unwrap()] {
+        assert_eq!(goes(named).unwrap(), [On::Machine("chosen".into())]);
+    }
+    let ahead = crate::enhance::Place { project: Some(id.into()), speculative: true, ..Default::default() };
+    let ahead = tokio::time::timeout(Duration::from_secs(20), crate::vlm::run_json_call(&api, ahead, "qwen4/ask", Default::default()));
+    assert_eq!(ahead.await.expect("sent somewhere").unwrap_err().code, "speculative_deferred");
+
+    rusqlite::Connection::open(vault.mount.view.join(db::DB)).unwrap().execute("UPDATE meta SET value = 'chosen' WHERE key = 'machines'", []).unwrap();
+    assert_eq!(goes(id).unwrap_err().code, "project_machines");
+    choose(&["chosen".into()]);
+    let mut ask = VaultAsk { action: "lock".into(), passphrase: None, recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+    tokio::task::block_in_place(|| operate(&api, &vault.root, &mut ask, &mut Progress::quiet())).unwrap();
+    assert_eq!(goes(id).unwrap_err().code, "project_locked");
+}
+
 /// What a storage change leaves in the open project at `root` if its original can't be removed: that, and its receipt. The original was
 /// unencrypted, or had other keys. No later look removes it either, as with a change that was to keep it.
 pub(in crate::project) fn change_left(root: &FsPath, source_key: Option<String>) -> PathBuf {

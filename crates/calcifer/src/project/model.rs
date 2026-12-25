@@ -293,7 +293,7 @@ impl Model {
         }
         state.busy = *project.walking.lock().expect("walking lock");
         state.key = project.key();
-        state.machines = project.folder.machines();
+        state.machines = project.folder.machines().unwrap_or_default();
         state.board = board_of(project);
         let walk = project.folder.walk_now().unwrap_or_default();
         state.queue = queue(project, &walk);
@@ -385,7 +385,7 @@ pub(crate) async fn told(api: &Arc<Api>, id: String, dir: &Path, settled: bool) 
     let heads = now.model.heads();
     let state = head.then(|| {
         let mut s = now.model.state(&project, false);
-        s.machines = super::chosen(api, &project.folder);
+        s.machines = super::chosen(api, &project.folder).unwrap_or_default();
         s.appearance = project.folder.appearance();
         s.unsent = project.unsent.lock().expect("unsent lock").clone();
         Box::new(s)
@@ -459,7 +459,7 @@ pub(crate) async fn replay_event(
     let heads = model.heads();
     let state = head.then(|| {
         let mut s = model.state(&project, false);
-        s.machines = super::chosen(api, &project.folder);
+        s.machines = super::chosen(api, &project.folder).unwrap_or_default();
         s.appearance = project.folder.appearance();
         s.unsent = project.unsent.lock().expect("unsent lock").clone();
         s.covered = Some(cursor.clone());

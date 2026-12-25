@@ -158,7 +158,7 @@ pub(crate) fn verify_maintenance_machine(machine: &str) -> Placed {
 ///    named or pinned for an encrypted project, it is skipped with one warning; if nothing remains,
 ///    falls back to the user's own machines (or refuses, naming a new rental, when none can run).
 /// 4. Fallback (`work.fallback`): never includes a peer it didn't name (`cl-1066`).
-pub(crate) fn candidates(api: &Api, work: &Work<'_>) -> Result<Candidates, Error> {
+pub(crate) fn candidates(api: &Arc<Api>, work: &Work<'_>) -> Result<Candidates, Error> {
     let encrypted = match work.project {
         Some(named) => {
             let root = crate::project::named(api, named)?;
@@ -210,7 +210,7 @@ pub(crate) fn candidates(api: &Api, work: &Work<'_>) -> Result<Candidates, Error
     } else if !work.named.is_empty() {
         normalize(work.named)
     } else if let Some(project) = work.project {
-        let pinned: Vec<On> = crate::project::pinned_machines(api, project).into_iter().map(On::Machine).collect();
+        let pinned: Vec<On> = crate::project::pinned_machines(api, project)?.into_iter().map(On::Machine).collect();
         // One that is ending still answers, so it would be quoted and picked, but it takes no new run (cl-1578).
         let mut live = normalize(&pinned);
         live.retain(|on| !matches!(on, On::Machine(name) if api.machines.gone(name).is_some()));
@@ -1311,7 +1311,7 @@ pub(crate) mod tests {
         assert_eq!(fallback.machine, On::Machine("alpha".into()));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn encrypted_project_never_placed_on_peers_across_all_paths() {
         let dir = tempfile::tempdir().unwrap();
         let home = platform::paths::Home::under(&dir.path().join("cozy"));
@@ -1382,15 +1382,13 @@ pub(crate) mod tests {
         let most = ["local", "peer-vault", "peer-compute"].map(|name| most_urgent(calcifer.store(), name));
         assert_eq!(most, [v1::Priority::Interactive, v1::Priority::Interactive, v1::Priority::Normal]);
 
-        // Create a real encrypted project directory (with KEYBAG_FILE) and an unencrypted one.
-        let enc_dir = dir.path().join("enc-proj");
-        std::fs::create_dir_all(&enc_dir).unwrap();
-        std::fs::write(enc_dir.join(project_vault::KEYBAG_FILE), b"{}").unwrap();
+        let _serial = crate::project::vault::locking_tests::VAULT_TEST_SERIAL.lock().await;
+        let vault = crate::project::vault::locking_tests::open_test_vault(&api, dir.path(), "enc-proj", "one");
+        let enc_dir = vault.root.clone();
         let enc_str = enc_dir.to_string_lossy().to_string();
-
         let plain_dir = dir.path().join("plain-proj");
         std::fs::create_dir_all(&plain_dir).unwrap();
-        std::fs::write(plain_dir.join("project.db"), b"").unwrap();
+        crate::project::made_new(&api, &plain_dir, "Plain", false).unwrap();
         let plain_str = plain_dir.to_string_lossy().to_string();
 
         // 1. Naming no machine, an encrypted project never gets a peer, and any other project does.

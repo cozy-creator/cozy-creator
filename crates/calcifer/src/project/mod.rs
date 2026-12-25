@@ -400,9 +400,9 @@ impl Projects {
     pub(crate) fn machine_renamed(&self, api: &Api, old: &str) {
         for project in self.now_open() {
             let folder = &project.folder;
-            let chose = folder.machines().iter().any(|name| name.eq_ignore_ascii_case(old));
+            let chose = folder.machines().is_ok_and(|machines| machines.iter().any(|name| name.eq_ignore_ascii_case(old)));
             if chose {
-                chosen(api, folder);
+                drop(chosen(api, folder));
             }
             let asked = renders_follow(api, folder).unwrap_or_else(|e| {
                 crate::private_io::warn_of(&folder.dir, &format!("its renders asked of {old} keep that name ({})", e.code), || e.message.clone());
@@ -2160,7 +2160,7 @@ fn opened(id: String, code: String, key: String, dir: &FsPath) -> Opened {
 
 /// A new project called `name` in `dir`, with a new id, holding the starter film or nothing: its `project.db`, made whole and then
 /// named. Its canonical folder.
-fn made_new(api: &Api, dir: &FsPath, name: &str, starter: bool) -> Result<PathBuf, Error> {
+pub(crate) fn made_new(api: &Api, dir: &FsPath, name: &str, starter: bool) -> Result<PathBuf, Error> {
     refuse_encrypted_parent(dir)?;
     let io = |e: platform::Error| Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't set up a project in {}: {e}.", dir.display()));
     let written = if starter { format::starter() } else { written::Written::default() };
@@ -2357,13 +2357,13 @@ async fn state(State(api): State<Arc<Api>>, Path(id): Path<String>, Query(asked)
             let queue = queue(&project, &folder.walk_now().map_err(Refusal)?);
             let busy = *project.walking.lock().expect("walking lock");
             let warning = format!("{}. The render that's going keeps the text it started with, and Cozy can't start a new one until the project reads again.", inner(&error.message));
-            return Ok(Json(ProjectState { covered: None, id, code: project.code.clone(), key: project.key(), path: folder.dir.clone(), assets: vec![], heads: vec![], queue, missing: vec![], orphans: vec![], busy, absent: 0, run_files: 0, cuts: vec![], warnings: vec![ProjectWarning::of_project(warning)], notes: vec![], next: vec![], board: board_of(&project), unsent: vec![], machines: chosen(&api, &project.folder), appearance: project.folder.appearance() }));
+            return Ok(Json(ProjectState { covered: None, id, code: project.code.clone(), key: project.key(), path: folder.dir.clone(), assets: vec![], heads: vec![], queue, missing: vec![], orphans: vec![], busy, absent: 0, run_files: 0, cuts: vec![], warnings: vec![ProjectWarning::of_project(warning)], notes: vec![], next: vec![], board: board_of(&project), unsent: vec![], machines: chosen(&api, &project.folder).unwrap_or_default(), appearance: project.folder.appearance() }));
         }
     };
     // What a reader now holds is what any change from here is told against.
     project.told.lock().expect("told lock").get_or_insert_with(|| model::Told::now(&project, model.clone()));
     let mut state = model.state(&project, asked.assets);
-    state.machines = chosen(&api, &project.folder);
+    state.machines = chosen(&api, &project.folder).unwrap_or_default();
     state.appearance = project.folder.appearance();
     state.covered = covered;
     state.unsent = project.unsent.lock().expect("unsent lock").clone();
@@ -8781,11 +8781,9 @@ fn chosen_models(chosen: &[v1::ModelChoice]) -> Map<String, Value> {
 }
 
 /// Where a job of Calcifer's queue may go (cl-1132): via `placement::candidates`.
-pub(crate) async fn queue_set(api: &Arc<Api>, row: &crate::store::RunRow) -> Vec<On> {
+pub(crate) fn queue_set(api: &Arc<Api>, row: &crate::store::RunRow) -> Result<Vec<On>, Error> {
     let project = row.project_root.is_some().then_some(row.owner.as_str());
-    crate::placement::candidates(api, &crate::placement::Work::for_project(project))
-        .map(|c| c.machines)
-        .unwrap_or_else(|_| vec![On::Machine("local".into())])
+    Ok(crate::placement::candidates(api, &crate::placement::Work::for_project(project))?.machines)
 }
 
 /// Why a job of Calcifer's queue went nowhere (`queued_on`): it waits for what can change, or no machine will ever take it.
@@ -8898,40 +8896,24 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package
     (chosen.map(|(chosen, _, fell_back)| (chosen, fell_back)), offers, said)
 }
 
-/// The machines the project `named` pins its runs to (cl-873), excluding ended ones.
+/// The machines the project `named` pins its runs to (cl-873), excluding ended ones. It's opened as for any request if nothing has it
+/// open, and one that can't be read is an error: no machines would mean any.
 /// Fallback and encrypted-project peer exclusion live solely in `placement::candidates`.
-pub(crate) fn pinned_machines(api: &Api, named: &str) -> Vec<String> {
-    if let Some(project) = api.projects.open_now(named) {
-        return chosen(api, &project.folder);
-    }
-    let dir = if api::target::written_as_path(named.trim()) {
-        self::named(api, named).ok()
-    } else {
-        known(api, named.trim()).ok().map(|entry| entry.path)
+pub(crate) fn pinned_machines(api: &Arc<Api>, named: &str) -> Result<Vec<String>, Error> {
+    // One moved while it's open is read as it's open: what lies where it was isn't it.
+    let open = api.projects.open.lock().expect("projects lock").get(named).and_then(Weak::upgrade);
+    let project = match open.filter(|open| !open.in_place()) {
+        Some(moved) => moved,
+        None => api.projects.get(api, named).map_err(|refused| refused.0)?,
     };
-    let Some(dir) = dir else {
-        return vec![];
-    };
-    // Match already-open projects by root path before touching disk (needed for mounted encrypted projects).
-    if let Some(project) = {
-        let open = api.projects.open.lock().expect("projects lock");
-        open.values()
-            .filter_map(Weak::upgrade)
-            .find(|p| p.root == dir || p.folder.dir == dir || p.code == named.trim())
-    } {
-        return chosen(api, &project.folder);
-    }
-    let Ok(folder) = Folder::open(&dir, &api.machines.home) else {
-        return vec![];
-    };
-    chosen(api, &folder)
+    chosen(api, &project.folder)
 }
 
 /// A project's machines (cl-873), each by its name now, without those that ended or are no machines here (cl-920): a rental chosen
 /// under its order's handle is chosen under its Hub's name for the host (cl-1106), as its runs follow it (cl-1089), and a machine that
 /// ends leaves every project's list, kept so at its next read.
-pub(crate) fn chosen(api: &Api, folder: &Folder) -> Vec<String> {
-    let kept = folder.machines();
+pub(crate) fn chosen(api: &Api, folder: &Folder) -> Result<Vec<String>, Error> {
+    let kept = folder.machines()?;
     let mut live: Vec<String> = vec![];
     for name in kept.iter().map(|name| api.calcifer.machine_name_now(name)) {
         if !api.machines.ended_here(&name) && !live.contains(&name) {
@@ -8943,7 +8925,7 @@ pub(crate) fn chosen(api: &Api, folder: &Folder) -> Vec<String> {
     {
         crate::private_io::warn_of(&folder.dir, &format!("its machines keep their old names ({})", e.code), || e.message.clone());
     }
-    live
+    Ok(live)
 }
 
 /// Its renders' machines, each by its name now (cl-1106): what was asked of a rental by its order's handle goes to its Hub's name for the

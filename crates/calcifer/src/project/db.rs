@@ -468,7 +468,12 @@ pub(crate) fn set_identity(conn: &mut Connection, at: &Path, id: &str, name: &st
 
 /// `meta`'s `key`, if it has one.
 pub(crate) fn meta(conn: &Connection, key: &str) -> Option<String> {
-    conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get::<_, String>(0)).optional().ok().flatten()
+    try_meta(conn, key).ok().flatten()
+}
+
+/// [`meta`], for what mustn't pass for absent when it can't be read.
+pub(crate) fn try_meta(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get::<_, String>(0)).optional()
 }
 
 /// Keeps `value` as `meta`'s `key`, in a transaction of its own: no part of the project changes, and `seq` doesn't move.

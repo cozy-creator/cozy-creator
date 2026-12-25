@@ -1150,10 +1150,14 @@ async fn prepare(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: For) -> R
 
 async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: For) -> Result<Prepared, Error> {
     // Resolved first on the first of its set; all placement flows through `placement::candidates`.
-    if let Some(named) = ask.project.as_deref() {
-        let store = api.projects.store(api, named).await?;
-        store.admit_new_work().map_err(|error| refused(error.into()))?;
-    }
+    let opened = match ask.project.as_deref() {
+        Some(named) => {
+            let store = api.projects.store(api, named).await?;
+            store.admit_new_work().map_err(|error| refused(error.into()))?;
+            Some(store)
+        }
+        None => None,
+    };
     api::calcifer::machine_set(&ask.on)?;
     // Validate `--rewriter` upfront for `For::Quote`, `For::Estimate`, and `For::Run` alike so
     // an invalid rewriter flag refuses before placement, quoting, or rental provisioning (`cl-1496`).
@@ -1163,6 +1167,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         api,
         &crate::placement::Work::named(ask.project.as_deref(), &ask.on),
     )?;
+    drop(opened);
     let set = candidates.machines;
     let (encrypted, placement_warnings) = (candidates.encrypted, candidates.warnings);
     let mut on = set.first().cloned().unwrap_or_else(|| default_on(api));

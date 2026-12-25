@@ -1988,9 +1988,16 @@ impl Folder {
 
     /// The machines its runs go to (cl-873), each by name; none: any machine. A local setting, as its route code is: not the
     /// project's document, so no history step or export carries it.
-    pub(crate) fn machines(&self) -> Vec<String> {
-        let kept = self.reading_db(|conn| db::meta(conn, MACHINES)).ok().flatten();
-        kept.and_then(|kept| serde_json::from_str(&kept).ok()).unwrap_or_default()
+    pub(crate) fn machines(&self) -> Result<Vec<String>, Error> {
+        let unread = |why: String| {
+            Error::new(Kind::Unavailable, "project_machines", format!("Cozy can't read which machines this project chose, so its runs go to none: {why}."))
+                .remedy("Choose its machines again, or name one for this run.")
+                .next("cozy machine use <machine>")
+        };
+        match self.reading_db(|conn| db::try_meta(conn, MACHINES))?.map_err(|e| unread(e.to_string()))? {
+            Some(kept) => serde_json::from_str(&kept).map_err(|e| unread(e.to_string())),
+            None => Ok(vec![]),
+        }
     }
 
     /// The machines its runs go to, in one transaction (or the act it's in).
