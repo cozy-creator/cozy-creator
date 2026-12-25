@@ -139,8 +139,8 @@ pub(crate) struct Projects {
     open: Mutex<HashMap<String, Weak<Project>>>,
     /// Plaintext projects a request used, held until `LINGER` after the last, by id, with their project.db's file as it was then.
     lingering: Mutex<HashMap<String, Lingering>>,
-    /// The projects let go with work going, as their folders were gone (`left`).
-    left: Mutex<HashSet<String>>,
+    /// The projects let go with work going, as their folders were gone (`left`), and from where to where each was moved.
+    left: Mutex<HashMap<String, Option<(PathBuf, PathBuf)>>>,
     /// What was last heard of each published package projects name, by `with`.
     heard: Mutex<HashMap<String, Heard>>,
     /// How many times that changed: what a read said of them is good until then.
@@ -416,7 +416,7 @@ impl Projects {
 
     /// Whether project `id` is open, maybe where it was before it moved, or was let go as it moved, with work going.
     fn worked_on(&self, id: &str) -> bool {
-        self.left.lock().expect("left lock").contains(id) || self.open.lock().expect("projects lock").get(id).is_some_and(|open| open.strong_count() > 0)
+        self.left.lock().expect("left lock").contains_key(id) || self.open.lock().expect("projects lock").get(id).is_some_and(|open| open.strong_count() > 0)
     }
 
     /// Project `id` as it's open now, if it is.
@@ -641,7 +641,9 @@ impl Projects {
         }
         project.require_view()?;
         // Moved while it worked: that goes on here, whoever opened it.
-        if self.left.lock().expect("left lock").remove(&project.id) {
+        let left = self.left.lock().expect("left lock").remove(&project.id);
+        if let Some(moved) = left {
+            if let Some((from, _)) = moved.filter(|(from, _)| !same_folder(from, &project.root)) { crate::private_io::left_copy(&from, &project.root); }
             let (api, id) = (api.clone(), project.id.clone());
             tokio::spawn(async move {
                 if let Err(error) = api.projects.store(&api, &id).await { warn!(code = %error.code, "a moved project's work waits until it's used"); }
@@ -1189,11 +1191,12 @@ fn original(store: &crate::store::Store, id: &str, dir: &FsPath) -> Option<crate
     store.known_project(&row).ok().flatten()
 }
 
-/// `original`, or the project open here by `id` where it is now, which the index may have let go or not have followed: its name and folder.
+/// `original`, or the project open or let go here by `id` where it is now, which the index may have let go or not have followed: its name and folder.
 /// None for that project itself, moved to `dir`: what lies where it was is the copy.
 fn copied_from(api: &Api, id: &str, dir: &FsPath) -> Option<(String, PathBuf)> {
     let open = api.projects.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade);
-    let now = open.as_ref().and_then(|open| moved_to(api, open));
+    let let_go = || api.projects.left.lock().expect("left lock").get(id).cloned().flatten().map(|(_, to)| to);
+    let now = open.as_ref().and_then(|open| moved_to(api, open)).or_else(|| let_go().filter(|at| holds(at, id)));
     if now.as_ref().is_some_and(|at| same_folder(at, dir)) { return None; }
     if let Some(known) = original(api.calcifer.store(), id, dir) { return Some((known.name, known.path)); }
     let at = now.or_else(|| open.map(|open| open.root.clone()))?;
@@ -1326,7 +1329,7 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
 /// Whether anything of it goes on where it was opened, or did as it was let go (`left`): a render, a run, or a chat's calls between two
 /// answers. Never waits: what holds one of the locks is work too, and may be who asks.
 fn at_work(api: &Api, open: &Project) -> bool {
-    api.projects.left.lock().expect("left lock").contains(&open.id) || open.walking.try_lock().map_or(true, |walking| *walking) || api.calcifer.has_runs(&open.id) || open.working.try_lock().map_or(true, |working| !working.is_empty())
+    api.projects.left.lock().expect("left lock").contains_key(&open.id) || open.walking.try_lock().map_or(true, |walking| *walking) || api.calcifer.has_runs(&open.id) || open.working.try_lock().map_or(true, |working| !working.is_empty())
 }
 
 /// Where the folder of a project at work is now, wherever it was moved: None if that can't be told.
@@ -1339,7 +1342,12 @@ fn moved_to(api: &Api, open: &Project) -> Option<PathBuf> {
 /// takes up what went on (`Projects::open`).
 pub(crate) fn left(api: &Api, id: &str) {
     let open = api.projects.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade);
-    if api.calcifer.has_runs(id) || open.is_some_and(|open| at_work(api, &open)) { api.projects.left.lock().expect("left lock").insert(id.to_owned()); }
+    if api.calcifer.has_runs(id) || open.as_ref().is_some_and(|open| at_work(api, open)) {
+        let moved = open.and_then(|open| Some((open.root.clone(), moved_to(api, &open)?)));
+        let mut left = api.projects.left.lock().expect("left lock");
+        let known = left.entry(id.to_owned()).or_default();
+        if moved.is_some() { *known = moved; }
+    }
     api.calcifer.folder_moved(id);
     api.calcifer.retire_project(id);
 }

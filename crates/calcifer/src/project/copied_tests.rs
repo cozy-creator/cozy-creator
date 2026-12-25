@@ -166,12 +166,15 @@ async fn a_copy_on_another_computer_opens_and_works() {
     let other = temp.path().join("two");
     copy(&root, &other.join("film"));
     std::fs::write(other.join("going"), going.as_str()).unwrap();
+    let marker = || std::fs::read(root.join(::api::machine::LOCAL_PRIVATE_MARKER)).unwrap();
+    let before = marker();
 
     let done = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "project::copied_tests::another_computer_fixture", "--nocapture"]).env(FIXTURE, &other).env("HOME", &other).output().unwrap();
     assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
 
     // The original goes on as it was.
+    assert_eq!(marker(), before);
     assert_eq!(stands(&api, &root, &going), (crate::store::State::Queued, None));
     let (_, link) = working(&api, &root).await.unwrap();
     assert!(holds(&link, "made before the copy").await && !holds(&link, "made on the other computer").await);
@@ -455,6 +458,53 @@ async fn a_copy_of_a_moved_project_has_its_own_id() {
         assert_eq!(api.projects.open(&api, &moved).unwrap().id, id);
         goes_on_in(&api, &moved, work).await;
         assert_eq!(api.projects.open(&api, &beside).unwrap().id, theirs.id);
+        off(&api).await;
+    }
+}
+
+/// A run ended, and its file is still to come as the project is moved and a copy put where it was: the file comes where the project is,
+/// whichever is opened first, also once nothing has the project open any more.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_still_to_come_follows_its_moved_project() {
+    use ::api::machine as v1;
+    for copy_first in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let project_id = format!("file-to-come-{copy_first}");
+        let root = project(&temp.path().join("film"), &project_id);
+        let api = computer(temp.path());
+        let said = "the finished picture";
+        put(&working(&api, &root).await.unwrap().1, said).await;
+        let id = asked(&api, &root).await;
+        let owner = RunOwner::of(&api.projects.open(&api, &root).unwrap(), &api.calcifer);
+        crate::lock(&api.calcifer.run_owners).insert(id.to_string(), Some(owner.clone()));
+        let store = owner.store().unwrap();
+        store.mark_sent(id.as_str(), "local").unwrap();
+        store.accept(id.as_str(), "local", &v1::RunState { id: id.to_string(), number: 1, state: "running".into(), ..Default::default() }).unwrap();
+        let product = v1::Product { output: "picture".into(), rev: 1, length: said.len() as u64, digest: ::api::ids::Digest::of(said.as_bytes()).to_string(), media_type: "text/plain".into(), ..Default::default() };
+        store.settle(id.as_str(), &v1::Outcome { status: "succeeded".into(), outputs: vec![product], ..Default::default() }, 1).unwrap();
+
+        let moved = root.with_file_name("elsewhere");
+        std::fs::rename(&root, &moved).unwrap();
+        copy(&moved, &root);
+        let files = |at: &FsPath| std::fs::read_dir(at.join("files")).map_or(0, |files| files.count());
+        let before = files(&root);
+        api.calcifer.export(&id);
+        until(|| !api.calcifer.exporting(&id)).await;
+        assert_eq!((files(&root), store.outputs_to_export(id.as_str()).unwrap().len()), (before, 1));
+        drop((store, owner));
+        until(|| api.projects.now_open().is_empty()).await;
+
+        if copy_first { assert_ne!(api.projects.open(&api, &root).unwrap().id, project_id); }
+        let now = api.projects.open(&api, &moved).unwrap();
+        assert_eq!(now.id, project_id);
+        let store = RunOwner::of(&now, &api.calcifer).store().unwrap();
+        until(|| store.outputs_to_export(id.as_str()).unwrap().is_empty()).await;
+        let path = store.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap().output[0].path.clone().unwrap();
+        assert!(path.starts_with(&moved) && std::fs::read_to_string(&path).unwrap() == said, "{}", path.display());
+        assert_ne!(api.projects.open(&api, &root).unwrap().id, project_id);
+        assert_eq!(files(&root), before);
+        drop(store);
         off(&api).await;
     }
 }

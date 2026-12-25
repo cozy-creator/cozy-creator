@@ -1210,7 +1210,8 @@ impl Calcifer {
     /// Refused once run `id`'s project isn't where it's open. Asked before its folder is: a copy on its way there takes nothing written into
     /// it, as `cp` ends at a file that's there already.
     fn still_there(&self, id: &str) -> Result<(), Stop> {
-        match lock(&self.run_owners).get(id).cloned().flatten().is_none_or(|owner| owner.in_place()) {
+        let owner = lock(&self.run_owners).get(id).cloned().flatten();
+        match owner.is_none_or(|owner| owner.in_place()) {
             true => Ok(()),
             false => Err(Stop::Waiting("its project's folder was moved".into())),
         }
@@ -1219,7 +1220,8 @@ impl Calcifer {
     /// Whether run `id` can't go on here as its project's folder isn't where it's open: the project is let go, nothing more is written of
     /// its runs, and they go on where it opens next.
     fn waits_for_folder(&self, id: &RunId) -> bool {
-        let Some(owner) = lock(&self.run_owners).get(id.as_str()).cloned().flatten().filter(|owner| !owner.in_place()) else { return false };
+        let owner = lock(&self.run_owners).get(id.as_str()).cloned().flatten();
+        let Some(owner) = owner.filter(|owner| !owner.in_place()) else { return false };
         let Some(api) = self.api.get().and_then(Weak::upgrade) else { return false };
         project::left(&api, owner.project_id());
         true

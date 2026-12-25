@@ -228,6 +228,15 @@ pub(crate) fn descriptor_for_mounted(
     Ok(scope)
 }
 
+/// A copy in `from`, where the plain project in `to` was open here, loses the marker it came with: by that this computer's machine would
+/// take the project to be there still. Opened, the copy gets its own.
+pub(crate) fn left_copy(from: &Path, to: &Path) {
+    let token = |view: &Path| read_marker(view).ok().map(|marker| marker.token);
+    if token(to).is_some_and(|own| token(from) == Some(own)) && let Err(error) = fs::remove_file(from.join(LOCAL_PRIVATE_MARKER)) {
+        tracing::warn!("{}: its copy of {}'s execution marker stays: {error}", from.display(), to.display());
+    }
+}
+
 /// A plain project's folder is at `to` now: its marker says so, its token and namespace kept.
 pub(crate) fn moved(from: &Path, to: &Path) -> Result<(), Error> {
     SCOPES.lock().unwrap().remove(from);
