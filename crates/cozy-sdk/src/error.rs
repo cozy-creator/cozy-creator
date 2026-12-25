@@ -6,7 +6,7 @@ use thiserror::Error;
 /// Unified error type returned across both native HTTP/2 and `wasm32-wasip2` targets.
 #[derive(Debug, Error)]
 pub enum CozyError {
-    /// Structured error returned across the `cozy:workflow@0.2.0` WIT boundary.
+    /// Structured error returned across the `cozy:package@0.3.0` WIT boundary.
     #[error("[{code}] {message}")]
     Host {
         code: String,
@@ -71,7 +71,7 @@ impl CozyError {
         }
     }
 
-    /// Construct a host error matching `cozy:workflow/host@0.2.0.error`.
+    /// Construct a host error matching `cozy:package/host@0.3.0.error`.
     pub fn host(code: impl Into<String>, message: impl Into<String>, retryable: bool) -> Self {
         Self::Host {
             code: code.into(),

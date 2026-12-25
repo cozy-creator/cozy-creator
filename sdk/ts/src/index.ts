@@ -4,7 +4,6 @@
 
 import {
   CozyClient,
-  WorkflowsClient,
   normalizeBaseUrl,
   readHolder,
   type AskJsonOptions,
@@ -16,10 +15,7 @@ import {
   type RewriteOptions,
   type RouteOptions,
   type RunOptions,
-  type WorkflowLaunchOptions,
-  type WorkflowOutputOptions,
-  type WorkflowQueryOptions,
-  type WorkflowWatchOptions,
+  type WasmRunOptions,
 } from "./client.ts";
 import {
   CozyAuthError,
@@ -69,6 +65,7 @@ import {
   type LineageGuide,
   type LineagePrompting,
   type LineageRecommended,
+  type LocalCodeRef,
   type OutputItem,
   type ParsedTarget,
   type PrefetchResult,
@@ -82,11 +79,6 @@ import {
   type RunReason,
   type RunRecord,
   type UploadedFile,
-  type WorkflowEvent,
-  type WorkflowList,
-  type WorkflowOutput,
-  type WorkflowState,
-  type WorkflowStatus,
 } from "./types.ts";
 
 let cachedDefaultClient: CozyClient | undefined;
@@ -125,8 +117,10 @@ export function models(client: CozyClient = defaultClient()): CozyModels {
   return createModels(client);
 }
 
-export function workflows(client: CozyClient = defaultClient()): WorkflowsClient {
-  return client.workflows;
+export function runWasm<TJson = JsonValue>(
+  options: WasmRunOptions,
+): Promise<RunResult<TJson>> {
+  return defaultClient().runWasm<TJson>(options);
 }
 
 export function joinAll<T>(
@@ -183,7 +177,6 @@ export {
   LocalFile,
   RunResult,
   ScopedArtifact,
-  WorkflowsClient,
   errorFromResponse,
   fromFile,
   missingRanges,
@@ -219,6 +212,7 @@ export type {
   LineageGuide,
   LineagePrompting,
   LineageRecommended,
+  LocalCodeRef,
   OutputItem,
   ParsedTarget,
   PrefetchOptions,
@@ -238,15 +232,7 @@ export type {
   SseFrame,
   UploadRangesOptions,
   UploadedFile,
-  WorkflowEvent,
-  WorkflowLaunchOptions,
-  WorkflowList,
-  WorkflowOutput,
-  WorkflowOutputOptions,
-  WorkflowQueryOptions,
-  WorkflowState,
-  WorkflowStatus,
-  WorkflowWatchOptions,
+  WasmRunOptions,
 };
 
 export * from "./models.gen.ts";

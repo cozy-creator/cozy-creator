@@ -1,5 +1,5 @@
 //! `wasm32-wasip2` Component Model bindings against `crates/cozy-wasm-host/wit/`
-//! (`cozy:workflow/workflow@0.2.0` + `cozy:media/ops@0.2.0`).
+//! (`cozy:package/guest@0.3.0` + `cozy:media/ops@0.2.0`).
 
 use std::future::Future;
 use std::pin::pin;
@@ -12,24 +12,23 @@ use crate::artifact::ScopedArtifact;
 use crate::ctx::CallOutput;
 use crate::error::CozyError;
 use crate::types::{
-    CallSpec, LlmRequest, LlmResponse, LogLevel, RewriteRequest, RewriteResponse,
-    normalize_target, validate_memo_key,
+    CallSpec, LlmRequest, LlmResponse, LogLevel, normalize_target, validate_memo_key,
 };
 
 #[allow(unreachable_pub)]
 pub mod wit {
     wit_bindgen::generate!({
         path: "../cozy-wasm-host/wit",
-        world: "cozy:workflow/workflow@0.2.0",
+        world: "cozy:%package/guest@0.3.0",
         pub_export_macro: true,
         generate_all,
         default_bindings_module: "cozy_sdk::wasm::wit",
     });
 }
 
-use wit::cozy::workflow::host as wit_host;
+use wit::cozy::package::host as wit_host;
 
-/// Owned WIT `cozy:workflow/host@0.2.0.artifact` resource handle wrapped by [`ScopedArtifact`].
+/// Owned WIT `cozy:package/host@0.3.0.artifact` resource handle wrapped by [`ScopedArtifact`].
 pub(crate) struct WasmArtifact {
     resource: wit_host::Artifact,
 }
@@ -60,7 +59,7 @@ fn from_wit_error(err: wit_host::Error) -> CozyError {
     }
 }
 
-/// Convert a [`CozyError`] into the `cozy:workflow/host@0.2.0.error` record for guest exports.
+/// Convert a [`CozyError`] into the `cozy:package/host@0.3.0.error` record for guest exports.
 pub fn to_wit_error(err: CozyError) -> wit_host::Error {
     wit_host::Error {
         code: err.code().to_owned(),
@@ -110,17 +109,17 @@ fn from_wit_call_output(out: wit_host::CallOutput) -> Result<CallOutput, CozyErr
     })
 }
 
-/// Zero-unsafe single-poll executor driving `async fn` workflows inside synchronous WIT `run()`.
+/// Zero-unsafe single-poll executor driving `async fn` packages inside synchronous WIT `invoke()`.
 ///
-/// On `wasm32`, every `CozyCtx` host import resolves synchronously, so guest workflow futures
-/// complete on the first poll without any runtime thread pool or `unsafe` waker code.
+/// On `wasm32`, every `CozyCtx` host import resolves synchronously, so guest futures complete on
+/// the first poll without any runtime thread pool or `unsafe` waker code.
 struct NoopWaker;
 
 impl Wake for NoopWaker {
     fn wake(self: Arc<Self>) {}
 }
 
-/// Drive a `wasm32` workflow future to completion synchronously without `unsafe` code.
+/// Drive a `wasm32` package future to completion synchronously without `unsafe` code.
 pub fn block_on_ready<F: Future>(fut: F) -> Result<F::Output, CozyError> {
     let waker = Waker::from(Arc::new(NoopWaker));
     let mut cx = Context::from_waker(&waker);
@@ -129,13 +128,13 @@ pub fn block_on_ready<F: Future>(fut: F) -> Result<F::Output, CozyError> {
         Poll::Ready(val) => Ok(val),
         Poll::Pending => Err(CozyError::host(
             "async_pending_in_wasm",
-            "wasm32 workflow yielded Pending; use CozyCtx::join_all for parallel fan-out",
+            "wasm32 package yielded Pending; use CozyCtx::join_all for parallel fan-out",
             false,
         )),
     }
 }
 
-/// Synchronous `cozy:workflow/host@0.2.0` backend used on `wasm32` targets.
+/// Synchronous `cozy:package/host@0.3.0` backend used on `wasm32` targets.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WasmBackend;
 
@@ -176,7 +175,7 @@ impl WasmBackend {
                     return Err(CozyError::validation(
                         "local_file_unsupported_in_wasm",
                         format!(
-                            "cannot open local file {} inside sandboxed wasm32 workflow; pass a workflow input or artifact handle",
+                            "cannot open local file {} inside sandboxed wasm32 package; pass a run input or artifact handle",
                             p.display()
                         ),
                     ));
@@ -204,21 +203,6 @@ impl WasmBackend {
         })
     }
 
-    pub(crate) fn rewrite(&self, req: RewriteRequest) -> Result<RewriteResponse, CozyError> {
-        let wit_req = wit_host::RewriteRequest {
-            prompt: req.prompt,
-            model: req.model,
-            dialect: req.dialect,
-            style: req.style,
-        };
-        let resp = wit_host::rewrite(&wit_req).map_err(from_wit_error)?;
-        Ok(RewriteResponse {
-            prompt: resp.prompt,
-            negative_prompt: resp.negative_prompt,
-            model: resp.model,
-        })
-    }
-
     pub(crate) fn memo_get(&self, key: &str) -> Result<Option<Vec<u8>>, CozyError> {
         validate_memo_key(key)?;
         wit_host::memo_get(key).map_err(from_wit_error)
@@ -229,12 +213,18 @@ impl WasmBackend {
         wit_host::memo_put(key, value).map_err(from_wit_error)
     }
 
-    pub(crate) fn params_json(&self) -> String {
-        wit_host::params_json()
-    }
-
     pub(crate) fn get_input(&self, name: &str) -> Option<ScopedArtifact> {
         wit_host::get_input(name).map(|resource| ScopedArtifact::new_wasm(WasmArtifact { resource }))
+    }
+
+    pub(crate) fn write_output(
+        &self,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<ScopedArtifact, CozyError> {
+        let resource = wit_host::write_output(name, mime, bytes).map_err(from_wit_error)?;
+        Ok(ScopedArtifact::new_wasm(WasmArtifact { resource }))
     }
 
     pub(crate) fn emit_output(&self, name: &str, art: &mut ScopedArtifact) -> Result<(), CozyError> {
@@ -254,6 +244,10 @@ impl WasmBackend {
         wit_host::log(to_wit_log_level(level), msg);
     }
 
+    pub(crate) fn report_preview(&self, mime: &str, bytes: &[u8]) -> Result<(), CozyError> {
+        wit_host::report_preview(mime, bytes).map_err(from_wit_error)
+    }
+
     pub(crate) fn discover(&self, query: &Value) -> Result<Value, CozyError> {
         let query_json = serde_json::to_string(query)?;
         let raw = wit_host::discover(&query_json).map_err(from_wit_error)?;
@@ -266,17 +260,41 @@ impl WasmBackend {
     }
 }
 
-/// Export an `async fn(&CozyCtx, Params) -> Result<Output, CozyError>` as a `cozy:workflow@0.2.0`
-/// Component Model entrypoint when compiling for `wasm32`.
+/// Export one or more `async fn(&CozyCtx, Params) -> Result<Output, CozyError>` handlers as a
+/// `cozy:package@0.3.0` Component Model package when compiling for `wasm32`.
+///
+/// Supports both single-entrypoint default `"run"` packages and multi-entrypoint dispatch:
+/// ```ignore
+/// // Single entrypoint (handles `"run"` or empty entrypoint):
+/// cozy_sdk::export_package!(run_hero_shot);
+///
+/// // Multi-entrypoint dispatch:
+/// cozy_sdk::export_package! {
+///     "generate" => handle_generate,
+///     "upscale" => handle_upscale,
+/// }
+/// ```
 #[macro_export]
-macro_rules! export_workflow {
+macro_rules! export_package {
     ($handler:path) => {
-        struct __CozyExportedWorkflow;
+        struct __CozyExportedPackage;
 
-        impl $crate::wasm::wit::Guest for __CozyExportedWorkflow {
-            fn run(params_json: ::std::string::String) -> ::std::result::Result<::std::string::String, $crate::wasm::wit::Error> {
+        impl $crate::wasm::wit::Guest for __CozyExportedPackage {
+            fn invoke(
+                entrypoint: ::std::string::String,
+                request_json: ::std::string::String,
+            ) -> ::std::result::Result<::std::string::String, $crate::wasm::wit::Error> {
+                let ep = entrypoint.trim();
+                if !ep.is_empty() && ep != "run" {
+                    return ::std::result::Result::Err($crate::wasm::to_wit_error(
+                        $crate::CozyError::validation(
+                            "unknown_entrypoint",
+                            format!("unknown package entrypoint {ep:?} (expected \"run\")"),
+                        ),
+                    ));
+                }
                 let ctx = $crate::CozyCtx::from_wasm_host();
-                let params = ::serde_json::from_str(&params_json)
+                let params = ::serde_json::from_str(&request_json)
                     .map_err(|e| $crate::wasm::to_wit_error($crate::CozyError::Json(e)))?;
                 let result = $crate::wasm::block_on_ready($handler(&ctx, params))
                     .map_err($crate::wasm::to_wit_error)?
@@ -286,6 +304,39 @@ macro_rules! export_workflow {
             }
         }
 
-        $crate::wasm::wit::export!(__CozyExportedWorkflow with_types_in $crate::wasm::wit);
+        $crate::wasm::wit::export!(__CozyExportedPackage with_types_in $crate::wasm::wit);
+    };
+    ($($name:literal => $handler:path),+ $(,)?) => {
+        struct __CozyExportedPackage;
+
+        impl $crate::wasm::wit::Guest for __CozyExportedPackage {
+            fn invoke(
+                entrypoint: ::std::string::String,
+                request_json: ::std::string::String,
+            ) -> ::std::result::Result<::std::string::String, $crate::wasm::wit::Error> {
+                let ctx = $crate::CozyCtx::from_wasm_host();
+                match entrypoint.trim() {
+                    $(
+                        $name => {
+                            let params = ::serde_json::from_str(&request_json)
+                                .map_err(|e| $crate::wasm::to_wit_error($crate::CozyError::Json(e)))?;
+                            let result = $crate::wasm::block_on_ready($handler(&ctx, params))
+                                .map_err($crate::wasm::to_wit_error)?
+                                .map_err($crate::wasm::to_wit_error)?;
+                            ::serde_json::to_string(&result)
+                                .map_err(|e| $crate::wasm::to_wit_error($crate::CozyError::Json(e)))
+                        }
+                    )+
+                    other => ::std::result::Result::Err($crate::wasm::to_wit_error(
+                        $crate::CozyError::validation(
+                            "unknown_entrypoint",
+                            format!("unknown package entrypoint {other:?}"),
+                        ),
+                    )),
+                }
+            }
+        }
+
+        $crate::wasm::wit::export!(__CozyExportedPackage with_types_in $crate::wasm::wit);
     };
 }

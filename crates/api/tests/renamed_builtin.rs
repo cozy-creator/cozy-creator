@@ -102,7 +102,7 @@ fn preserve_old_only_application_and_module_routing() {
         application(&json!({"package":"_/flux-3-klein"})),
         Some("flux_3_klein:app")
     );
-    let mut module = json!({"format":"cozy.package/1","package":"_/flux.3-klein","module":{"world":"cozy:plugin@0.2.0"}});
+    let mut module = json!({"format":"cozy.package/1","package":"_/flux.3-klein","module":{"world":"cozy:package@0.3.0"}});
     assert_eq!(application(&module), Some("wasm:app"));
     module["family"] = json!("flux3-klein");
     assert_eq!(application(&module), None);

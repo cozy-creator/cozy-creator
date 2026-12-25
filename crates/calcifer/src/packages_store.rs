@@ -51,7 +51,7 @@ const MAX_META_BYTES: usize = 4 * 1024 * 1024;
 /// Standard WebAssembly binary magic header (`\0asm`).
 const WASM_MAGIC: &[u8; 4] = b"\0asm";
 /// Default WIT contract version recorded when none is explicitly provided.
-pub(crate) const DEFAULT_WIT_VERSION: &str = "cozy:plugin@0.2.0";
+pub(crate) const DEFAULT_WIT_VERSION: &str = "cozy:package@0.3.0";
 
 const INDEX_FILE: &str = "installed.json";
 const MODULE_FILE: &str = "module.wasm";
@@ -210,19 +210,27 @@ impl InstalledWasm {
         let package = format!("local/{pkg_name}");
         let (interface_doc, interface) = match sibling_interface {
             Some(path) => {
-                let doc = PackagesStore::read_local_interface(path)?;
+                let mut doc = PackagesStore::read_local_interface(path)?;
+                default_weightless_wasm_accelerator(&mut doc);
                 let iface = validate_interface(&doc)?;
                 (doc, iface)
             }
-            None => {
-                let fn_name = requested_function
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("run");
-                let doc = synthesize_local_wasm_interface(&pkg_name, fn_name, &sha256, size_bytes);
-                let iface = validate_interface(&doc)?;
-                (doc, iface)
-            }
+            None => match describe_local_wasm(&bytes, &sha256, &pkg_name, size_bytes)? {
+                Some(doc) => {
+                    let iface = validate_interface(&doc)?;
+                    (doc, iface)
+                }
+                None => {
+                    let fn_name = requested_function
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("run");
+                    let doc =
+                        synthesize_local_wasm_interface(&pkg_name, fn_name, &sha256, size_bytes);
+                    let iface = validate_interface(&doc)?;
+                    (doc, iface)
+                }
+            },
         };
         Ok(Self {
             package,
@@ -237,6 +245,91 @@ impl InstalledWasm {
             signature: None,
         })
     }
+}
+
+fn default_weightless_wasm_accelerator(doc: &mut Value) {
+    if api::interface::uses_custom_gpu_kernels(doc) {
+        return;
+    }
+    for key in ["functions", "entrypoints"] {
+        if let Some(list) = doc.get_mut(key).and_then(Value::as_array_mut) {
+            for func in list {
+                let Some(obj) = func.as_object_mut() else {
+                    continue;
+                };
+                if obj.contains_key("accelerator") {
+                    continue;
+                }
+                let has_models = obj
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .is_some_and(|m| !m.is_empty());
+                if !has_models {
+                    obj.insert("accelerator".into(), Value::Bool(false));
+                }
+            }
+        }
+    }
+}
+
+fn describe_local_wasm(
+    bytes: &[u8],
+    sha256: &str,
+    pkg_name: &str,
+    size_bytes: u64,
+) -> Result<Option<Value>, Error> {
+    let compiled = match cozy_wasm_host::CompiledPackage::from_bytes(
+        bytes,
+        Some(sha256),
+        cozy_wasm_host::WasmSandboxConfig::default(),
+    ) {
+        Ok(pkg) => pkg,
+        // Minimal test stubs or builds without the `wasm` feature fall back to the synthesized
+        // open-params interface; real execution still strictly compiles and validates in Engine.
+        Err(_) => return Ok(None),
+    };
+    let Some(raw) = compiled.describe().map_err(|err| {
+        Error::validation(
+            "wasm_describe_failed",
+            format!("Local .wasm package describe() failed: {err}"),
+        )
+    })?
+    else {
+        return Ok(None);
+    };
+    let mut doc: Value = serde_json::from_str(&raw).map_err(|err| {
+        Error::validation(
+            "wasm_describe_invalid",
+            format!("Local .wasm package describe() returned invalid JSON: {err}"),
+        )
+    })?;
+    let Some(obj) = doc.as_object_mut() else {
+        return Err(Error::validation(
+            "wasm_describe_invalid",
+            "Local .wasm package describe() must return a JSON object.",
+        ));
+    };
+    if obj.get("format").is_none_or(Value::is_null) {
+        obj.insert("format".into(), Value::String("cozy.package/1".into()));
+    }
+    if obj.get("package").is_none_or(Value::is_null) {
+        obj.insert("package".into(), Value::String(format!("local/{pkg_name}")));
+    }
+    if obj.get("release").is_none_or(Value::is_null) {
+        obj.insert("release".into(), Value::String("0.0.0".into()));
+    }
+    let module_entry = obj
+        .entry("module")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(m) = module_entry.as_object_mut() {
+        m.insert("sha256".into(), Value::String(sha256.to_owned()));
+        m.insert("length".into(), Value::from(size_bytes));
+        if m.get("world").is_none_or(Value::is_null) {
+            m.insert("world".into(), Value::String(DEFAULT_WIT_VERSION.into()));
+        }
+    }
+    default_weightless_wasm_accelerator(&mut doc);
+    Ok(Some(doc))
 }
 
 fn synthesize_local_wasm_interface(pkg_name: &str, entrypoint: &str, sha256: &str, length: u64) -> Value {
@@ -254,6 +347,7 @@ fn synthesize_local_wasm_interface(pkg_name: &str, entrypoint: &str, sha256: &st
             "module": module,
             "export": entrypoint,
             "request": {
+                "open": true,
                 "fields": [
                     { "name": "prompt", "type": "str", "wire": "optional", "default": "" },
                     { "name": "input", "type": "str", "wire": "optional", "default": "" }
@@ -1334,7 +1428,7 @@ mod tests {
                 wasm_bytes: wasm.clone(),
                 expected_sha256: Some(expected_sha.clone()),
                 interface_doc: sample_interface(),
-                wit_version: Some("cozy:plugin@0.2.0".into()),
+                wit_version: Some("cozy:package@0.3.0".into()),
                 signature: Some(json!({ "alg": "ml-dsa-65", "sig": "deadbeef" })),
                 origin: Some("local".into()),
             })
@@ -1565,7 +1659,7 @@ mod tests {
                 wasm_bytes: sample_wasm(),
                 expected_sha256: None,
                 interface_doc: sample_interface(),
-                wit_version: Some("cozy:plugin@0.2.0".into()),
+                wit_version: Some("cozy:package@0.3.0".into()),
                 signature: None,
                 origin: Some("local".into()),
             })
@@ -1607,5 +1701,220 @@ mod tests {
         let with_iface =
             InstalledWasm::from_local_wasm_file(&local_wasm, Some(&sibling_iface), None).unwrap();
         assert_eq!(with_iface.interface.public(), vec!["apply"]);
+    }
+
+    #[cfg(feature = "wasm")]
+    #[tokio::test]
+    async fn bare_local_wasm_uses_describe_export_or_allows_open_json_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Bare `.wasm` component WITH `describe()` export exposing custom fields.
+        let describe_json = serde_json::json!({
+            "format": "cozy.package/1",
+            "package": "acme/hero-shot",
+            "release": "0.1.0",
+            "functions": [{
+                "name": "hero_shot",
+                "accelerator": false,
+                "request": {
+                    "fields": [
+                        { "name": "concept", "type": "str", "wire": "required" },
+                        { "name": "candidates", "type": "int", "wire": "optional", "default": 3 }
+                    ]
+                },
+                "result": { "fields": [{ "name": "text", "type": "str" }] },
+                "models": []
+            }]
+        })
+        .to_string();
+        let desc_len = describe_json.len();
+        let desc_escaped = describe_json.replace('\\', "\\\\").replace('"', "\\\"");
+        let described_wasm = wat::parse_str(&format!(
+            r#"
+(component
+  (import "cozy:package/host@0.3.0" (instance $host
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+  ))
+  (alias export $host "error" (type $herr))
+  (core module $m
+    (memory (export "memory") 2)
+    (data (i32.const 1024) "{desc_escaped}")
+    (data (i32.const 8192) "{{}}")
+    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 16384))
+    (func (export "describe") (result i32)
+      (i32.store (i32.const 64) (i32.const 1024))
+      (i32.store (i32.const 68) (i32.const {desc_len}))
+      (i32.const 64)
+    )
+    (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+      (i32.store8 (i32.const 128) (i32.const 0))
+      (i32.store (i32.const 132) (i32.const 8192))
+      (i32.store (i32.const 136) (i32.const 2))
+      (i32.const 128)
+    )
+  )
+  (core instance $mi (instantiate $m))
+  (alias core export $mi "memory" (core memory $mem))
+  (alias core export $mi "cabi_realloc" (core func $realloc))
+  (alias core export $mi "describe" (core func $c_desc))
+  (alias core export $mi "invoke" (core func $c_inv))
+  (func (export "describe") (result string)
+    (canon lift (core func $c_desc) (memory $mem) (realloc $realloc))
+  )
+  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
+    (canon lift (core func $c_inv) (memory $mem) (realloc $realloc))
+  )
+)
+"#
+        ))
+        .expect("valid described component");
+        let described_path = dir.path().join("hero-described.wasm");
+        fs::write(&described_path, &described_wasm).unwrap();
+        let described =
+            InstalledWasm::from_local_wasm_file(&described_path, None, None).unwrap();
+        assert_eq!(described.interface.public(), vec!["hero_shot"]);
+        let callable_desc = described
+            .interface
+            .callables
+            .iter()
+            .find(|c| c.name == "hero_shot")
+            .unwrap();
+        assert!(!callable_desc.request.open);
+
+        let terms_desc = crate::runs::bind::Terms {
+            input: Some(
+                serde_json::json!({ "concept": "studio watch", "candidates": 4 })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+            inputs: vec![],
+            input_text: None,
+            assets: vec![],
+            fidelities: vec![],
+            loras: vec![],
+            key: "k-desc".into(),
+            paths: Default::default(),
+            digests: None,
+            clips: crate::runs::clip::Clips {
+                dir: dir.path().join("clips"),
+                home: platform::paths::Home::under(dir.path()),
+            },
+            project: None,
+            artifacts: Default::default(),
+        };
+        let bound_desc = crate::runs::bind::bind(
+            "local/hero-described/hero_shot",
+            None,
+            "",
+            &described.interface,
+            callable_desc,
+            &terms_desc,
+        )
+        .await
+        .expect("described bare .wasm must bind its declared custom inputs");
+        assert_eq!(bound_desc.payload["concept"], "studio watch");
+        assert_eq!(bound_desc.payload["candidates"], 4);
+
+        // Undeclared fields on a self-describing `.wasm` still fail closed.
+        let mut bad_terms = terms_desc;
+        bad_terms.input = Some(
+            serde_json::json!({ "concept": "studio watch", "bogus": true })
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let err = crate::runs::bind::bind(
+            "local/hero-described/hero_shot",
+            None,
+            "",
+            &described.interface,
+            callable_desc,
+            &bad_terms,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "request_payload_invalid");
+
+        // 2. Bare `.wasm` component WITHOUT `describe()` export allows open custom JSON params.
+        let open_wasm = wat::parse_str(
+            r#"
+(component
+  (import "cozy:package/host@0.3.0" (instance $host
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+  ))
+  (alias export $host "error" (type $herr))
+  (core module $m
+    (memory (export "memory") 1)
+    (data (i32.const 1024) "{}")
+    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 2048))
+    (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+      (i32.store8 (i32.const 64) (i32.const 0))
+      (i32.store (i32.const 68) (i32.const 1024))
+      (i32.store (i32.const 72) (i32.const 2))
+      (i32.const 64)
+    )
+  )
+  (core instance $mi (instantiate $m))
+  (alias core export $mi "memory" (core memory $mem))
+  (alias core export $mi "cabi_realloc" (core func $realloc))
+  (alias core export $mi "invoke" (core func $c_inv))
+  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
+    (canon lift (core func $c_inv) (memory $mem) (realloc $realloc))
+  )
+)
+"#,
+        )
+        .expect("valid bare component without describe");
+        let open_path = dir.path().join("bare-open.wasm");
+        fs::write(&open_path, &open_wasm).unwrap();
+        let open_pkg = InstalledWasm::from_local_wasm_file(&open_path, None, None).unwrap();
+        assert_eq!(open_pkg.interface.public(), vec!["run"]);
+        let callable_open = open_pkg
+            .interface
+            .callables
+            .iter()
+            .find(|c| c.name == "run")
+            .unwrap();
+        assert!(callable_open.request.open);
+
+        let terms_open = crate::runs::bind::Terms {
+            input: Some(
+                serde_json::json!({ "concept": "ceramic mug", "candidates": 3, "nested": { "seed": 7 } })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+            inputs: vec!["style=editorial".into()],
+            input_text: None,
+            assets: vec![],
+            fidelities: vec![],
+            loras: vec![],
+            key: "k-open".into(),
+            paths: Default::default(),
+            digests: None,
+            clips: crate::runs::clip::Clips {
+                dir: dir.path().join("clips2"),
+                home: platform::paths::Home::under(dir.path()),
+            },
+            project: None,
+            artifacts: Default::default(),
+        };
+        let bound_open = crate::runs::bind::bind(
+            "local/bare-open/run",
+            None,
+            "",
+            &open_pkg.interface,
+            callable_open,
+            &terms_open,
+        )
+        .await
+        .expect("bare .wasm without describe() must accept arbitrary custom inputs");
+        assert_eq!(bound_open.payload["concept"], "ceramic mug");
+        assert_eq!(bound_open.payload["candidates"], 3);
+        assert_eq!(bound_open.payload["style"], "editorial");
+        assert_eq!(bound_open.payload["nested"]["seed"], 7);
     }
 }

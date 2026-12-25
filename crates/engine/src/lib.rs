@@ -67,7 +67,7 @@ mod triage;
 mod trees;
 mod uuid;
 mod vault_store;
-mod workflows;
+mod wasm_exec;
 
 /// Writes a program that is started right away, by a process of its own: a process another test starts meanwhile would hold a copy
 /// of our open file, and Linux starts nothing that is open for writing.

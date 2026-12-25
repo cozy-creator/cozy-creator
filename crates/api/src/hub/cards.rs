@@ -572,7 +572,7 @@ mod tests {
             "wasm": {
                 "url": "https://cdn.tensorhub.com/acme/demo/1.0.0/module.wasm",
                 "sha256": sha,
-                "wit_version": "cozy:plugin@0.2.0"
+                "wit_version": "cozy:package@0.3.0"
             }
         });
         let parsed: PackageRelease = serde_json::from_value(raw_top).unwrap();

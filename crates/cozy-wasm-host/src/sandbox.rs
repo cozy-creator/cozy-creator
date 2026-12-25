@@ -7,9 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "wasm")]
-use crate::{
-    WIT_MEDIA_CONTRACT_VERSION, WIT_PLUGIN_HOST_INTERFACE, WIT_WORKFLOW_HOST_INTERFACE,
-};
+use crate::{WIT_MEDIA_CONTRACT_VERSION, WIT_PACKAGE_HOST_INTERFACE};
 use crate::{WasmError, WasmSandboxConfig, validate_wasm_bytes};
 
 #[derive(Default)]
@@ -75,22 +73,19 @@ impl CancelSignal {
     }
 }
 
-/// Inspected Component Model imports and exports of a `.wasm` binary (`@0.2.0` worlds).
+/// Inspected Component Model imports and exports of a `.wasm` binary (`cozy:package@0.3.0`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComponentWorldInfo {
     pub imports: Vec<String>,
     pub exports: Vec<String>,
-    pub imports_plugin_host: bool,
-    pub imports_workflow_host: bool,
+    pub imports_package_host: bool,
     pub imports_cozy_media: bool,
     pub exports_invoke: bool,
     pub exports_describe: bool,
-    pub exports_run: bool,
     pub disallowed_imports: Vec<String>,
 }
 
-/// Per-invocation count and byte budget enforced on guest-emitted events across
-/// both the plugin (`cozy:plugin@0.2.0`) and workflow (`cozy:workflow@0.2.0`) worlds.
+/// Per-invocation count and byte budget enforced on guest-emitted events for `cozy:package@0.3.0`.
 pub struct EventBudget {
     max_preview_count: usize,
     max_total_preview_bytes: u64,
@@ -457,8 +452,8 @@ pub(crate) mod wasmtime_support {
 
     /// Inspect a `.wasm` component binary's WIT imports and exports without instantiating it.
     ///
-    /// Verifies `@0.2.0` Cozy interfaces (`cozy:plugin/host@0.2.0`, `cozy:workflow/host@0.2.0`,
-    /// `cozy:media/ops@0.2.0`) and flags any WASI, `@0.1.0`, or unknown imports as disallowed.
+    /// Verifies `cozy:package/host@0.3.0` and `cozy:media/ops@0.2.0` and flags any WASI,
+    /// legacy `@0.1.0`/`@0.2.0`, or unknown imports as disallowed.
     pub fn inspect_component_world(bytes: &[u8]) -> Result<ComponentWorldInfo, WasmError> {
         let _ = validate_wasm_bytes(bytes, None)?;
         let engine = build_sandbox_engine()?;
@@ -467,31 +462,25 @@ pub(crate) mod wasmtime_support {
         let ty = component.component_type();
         let imports: Vec<String> = ty.imports(&engine).map(|(name, _)| name.to_owned()).collect();
         let exports: Vec<String> = ty.exports(&engine).map(|(name, _)| name.to_owned()).collect();
-        let imports_plugin_host = imports.iter().any(|i| i == WIT_PLUGIN_HOST_INTERFACE);
-        let imports_workflow_host = imports.iter().any(|i| i == WIT_WORKFLOW_HOST_INTERFACE);
+        let imports_package_host = imports.iter().any(|i| i == WIT_PACKAGE_HOST_INTERFACE);
         let imports_cozy_media = imports.iter().any(|i| i == WIT_MEDIA_CONTRACT_VERSION);
         let exports_invoke = exports.iter().any(|e| e == "invoke");
         let exports_describe = exports.iter().any(|e| e == "describe");
-        let exports_run = exports.iter().any(|e| e == "run");
         let disallowed_imports = imports
             .iter()
             .filter(|name| {
                 let s = name.as_str();
-                s != WIT_PLUGIN_HOST_INTERFACE
-                    && s != WIT_WORKFLOW_HOST_INTERFACE
-                    && s != WIT_MEDIA_CONTRACT_VERSION
+                s != WIT_PACKAGE_HOST_INTERFACE && s != WIT_MEDIA_CONTRACT_VERSION
             })
             .cloned()
             .collect();
         Ok(ComponentWorldInfo {
             imports,
             exports,
-            imports_plugin_host,
-            imports_workflow_host,
+            imports_package_host,
             imports_cozy_media,
             exports_invoke,
             exports_describe,
-            exports_run,
             disallowed_imports,
         })
     }

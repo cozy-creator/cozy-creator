@@ -131,7 +131,7 @@ impl Builtins {
                 binary: binary.clone(),
                 multi_call: *multi_call,
             },
-            None => return self.describe_default(),
+            Some(NativeExecutor::InProcessWasm { .. }) | None => return self.describe_default(),
         };
         self.describe_runtime(&target, false)
     }

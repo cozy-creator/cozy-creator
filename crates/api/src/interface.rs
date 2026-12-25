@@ -845,6 +845,10 @@ pub struct Struct {
     pub tag_field: Option<String>,
     #[serde(default, deserialize_with = "or_default")]
     pub tag: Option<Value>,
+    /// When `true`, undeclared top-level request fields pass through unmodified (used by bare
+    /// ad-hoc local `.wasm` packages that supply neither a sibling manifest nor `describe()`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub open: bool,
 }
 
 /// One field of a struct: its name, type, wire presence, default and bounds.

@@ -25,11 +25,6 @@ pub mod hub;
 pub mod project;
 pub use crate::machine::{GpuReading, GpuUse, HeldAnswer, HeldObject, HeldRequest, RemoveModel, RemovedModel};
 pub use crate::node_status::{NODE_PROTOCOL_VERSION, NodePhase, NodeStatus, PeerTier, node_cap};
-pub use crate::workflow::{
-    MAX_WORKFLOW_WASM_BYTES, WASM_MAGIC, WorkflowEvent, WorkflowEventKind, WorkflowList,
-    WorkflowOutput, WorkflowRequest, WorkflowState, WorkflowStatus, decode_workflow_wasm,
-    validate_wasm_workflow_bytes, validate_workflow_id,
-};
 pub mod report;
 pub mod render_plan;
 pub mod node;

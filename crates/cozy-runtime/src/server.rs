@@ -21,9 +21,9 @@ pub use executor_api::{
     read_frame, write_frame,
 };
 use executor_api::{
-    Answer, CheckpointItem, Command, Event, Frame, Hello, Kind, Level, LoadFacts, Metrics, Outcome,
-    Output, PausedCheckpoint, RESULT_DOCUMENT, Residency, ResidencyTier, ResidentModel, ResultRef,
-    StagePhase, SubstepProgress, SEALED_ENV_NAMES,
+    Answer, CheckpointItem, Command, Event, Frame, Hello, Kind, Level, LoadFacts,
+    Metrics, Outcome, Output, PausedCheckpoint, RESULT_DOCUMENT, Residency, ResidencyTier,
+    ResidentModel, ResultRef, StagePhase, SubstepProgress, SEALED_ENV_NAMES,
 };
 use platform::ipc::{LocalListener, LocalStream};
 use platform::process::{Birth, Exact};
@@ -65,9 +65,10 @@ use crate::warm_cache::{
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::WarmRunner;
 use cozy_wasm_host::{
-    CallOutcome, CancelSignal, CompiledPlugin, EventSink, GrantedBytes, GrantedInput, HostError,
-    MAX_RESULT_JSON_BYTES, PluginHostBackend, PluginInvokeContext, WIT_PLUGIN_CONTRACT_VERSION,
-    WasmError, WasmHostEvent, WasmSandboxConfig,
+    ArtifactDescriptor, CallOutput, CallSpec, CancelSignal, CompiledPackage, EventSink,
+    GrantedBytes, GrantedInput, HostError, MAX_RESULT_JSON_BYTES, PackageHostBackend,
+    PackageInvokeContext, WIT_PACKAGE_CONTRACT_VERSION, WasmError, WasmHostEvent,
+    WasmSandboxConfig, validate_mime, validate_output_name,
 };
 use strassen::internal::kernels::{KernelRegistry, QuantLane, SmArch};
 use strassen::DenoiseGeometry;
@@ -78,7 +79,7 @@ use strassen::{Error, Result};
 /// Default consumer-GPU VRAM budget (6 GiB) when TensorD does not supply a cap.
 pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 
-/// Optional in-process hook handling `cozy:plugin/host@0.2.0.call` when running outside
+/// Optional in-process hook handling `cozy:package/host@0.3.0.call` when running outside
 /// Engine's `ChildCall` broker (for example in standalone socket mode or contract tests).
 pub type BuiltinHandler =
     Arc<dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync>;
@@ -117,7 +118,7 @@ pub struct ServerConfig {
     /// Sandbox resource limits (memory ceiling, fuel budget, epoch cancellation interval) for
     /// `.wasm` plugin invocations.
     pub wasm_sandbox: WasmSandboxConfig,
-    /// Optional host callback for `cozy:plugin/host@0.2.0.call` (overrides Engine `ChildCall`).
+    /// Optional host callback for `cozy:package/host@0.3.0.call` (overrides Engine `ChildCall`).
     pub builtin_handler: Option<BuiltinHandler>,
     /// When `true`, this process is an isolated custom-GPU-kernel `.wasm` child worker
     /// (`cozy __cozy_wasm_gpu_worker`, `#4591`) with its own dedicated CUDA/Metal context,
@@ -214,6 +215,21 @@ struct StartFields {
     wasm_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wasm_wit: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wasm_cache_hit: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    evicted_wasm_constructions: Vec<String>,
+}
+
+const MAX_CACHED_WASM_MODULES: usize = 64;
+const MAX_CACHED_WASM_CONSTRUCTIONS: usize = 64;
+
+#[derive(Clone)]
+struct CachedWasmPackage {
+    package: Arc<CompiledPackage>,
+    described_interface: Option<Value>,
+    described_uses_custom_gpu_kernels: bool,
+    last_used_seq: u64,
 }
 
 #[derive(Serialize)]
@@ -1701,8 +1717,11 @@ pub struct ExecutorSession {
     requested_attention_pins: BTreeMap<String, String>,
     plugin_host: Arc<crate::plugin_host::PluginHost>,
     active_llm_tasks: Arc<(Mutex<usize>, Condvar)>,
-    wasm_plugin: Option<Arc<CompiledPlugin>>,
-    wasm_constructions: BTreeSet<String>,
+    wasm_modules: HashMap<String, CachedWasmPackage>,
+    wasm_module_use_seq: u64,
+    active_wasm_sha256: Option<String>,
+    wasm_constructions: HashMap<String, String>,
+    wasm_construction_use_seq: HashMap<String, u64>,
     call_interfaces: Vec<executor_api::CallInterface>,
     request_seq: Arc<AtomicU64>,
     preview_deadlines: BTreeMap<String, Instant>,
@@ -1827,8 +1846,11 @@ impl ExecutorSession {
             requested_attention_pins: BTreeMap::new(),
             plugin_host: Arc::new(crate::plugin_host::PluginHost::default_builtin()),
             active_llm_tasks: Arc::new((Mutex::new(0), Condvar::new())),
-            wasm_plugin: None,
-            wasm_constructions: BTreeSet::new(),
+            wasm_modules: HashMap::new(),
+            wasm_module_use_seq: 0,
+            active_wasm_sha256: None,
+            wasm_constructions: HashMap::new(),
+            wasm_construction_use_seq: HashMap::new(),
             call_interfaces: Vec::new(),
             request_seq: Arc::new(AtomicU64::new(1)),
             preview_deadlines: BTreeMap::new(),
@@ -1879,11 +1901,172 @@ impl ExecutorSession {
         }
     }
 
+    fn wasm_package_for_construction(&mut self, construction: &str) -> Option<Arc<CompiledPackage>> {
+        let sha = self.wasm_constructions.get(construction)?.clone();
+        let pkg = self.wasm_modules.get_mut(&sha).map(|c| {
+            self.wasm_module_use_seq = self.wasm_module_use_seq.wrapping_add(1);
+            c.last_used_seq = self.wasm_module_use_seq;
+            Arc::clone(&c.package)
+        });
+        if pkg.is_some() {
+            self.wasm_construction_use_seq
+                .insert(construction.to_owned(), self.wasm_module_use_seq);
+        }
+        pkg
+    }
+
+    fn resolve_or_compile_wasm_module(
+        &mut self,
+        wasm_path: &Path,
+        expected_sha256: Option<&str>,
+    ) -> std::result::Result<(String, CachedWasmPackage, bool, Vec<String>), (String, String)> {
+        let normalized_expected = match expected_sha256 {
+            Some(raw) => {
+                let hex = raw
+                    .trim()
+                    .strip_prefix("sha256:")
+                    .unwrap_or(raw.trim())
+                    .to_ascii_lowercase();
+                if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err((
+                        "wasm_invalid_module".into(),
+                        format!("invalid expected SHA-256 digest: {raw:?}"),
+                    ));
+                }
+                Some(hex)
+            }
+            None => None,
+        };
+
+        if let Some(ref sha) = normalized_expected
+            && let Some(cached) = self.wasm_modules.get_mut(sha)
+        {
+            self.wasm_module_use_seq = self.wasm_module_use_seq.wrapping_add(1);
+            cached.last_used_seq = self.wasm_module_use_seq;
+            return Ok((sha.clone(), cached.clone(), true, Vec::new()));
+        }
+
+        let bytes = cozy_wasm_host::read_wasm_file_bounded(wasm_path)
+            .map_err(|err| (err.code().to_owned(), err.to_string()))?;
+        let actual_sha = hex_digest(&bytes);
+        if let Some(ref expected) = normalized_expected
+            && actual_sha != *expected
+        {
+            return Err((
+                "wasm_digest_mismatch".into(),
+                format!(
+                    "wasm module SHA-256 mismatch: expected {expected}, got {actual_sha}"
+                ),
+            ));
+        }
+        if let Some(cached) = self.wasm_modules.get_mut(&actual_sha) {
+            self.wasm_module_use_seq = self.wasm_module_use_seq.wrapping_add(1);
+            cached.last_used_seq = self.wasm_module_use_seq;
+            return Ok((actual_sha, cached.clone(), true, Vec::new()));
+        }
+
+        let package = CompiledPackage::from_bytes(
+            &bytes,
+            Some(&actual_sha),
+            self.config.wasm_sandbox.clone(),
+        )
+        .map_err(|err| (err.code().to_owned(), err.to_string()))?;
+
+        // Always inspect `package.describe()` even when `Start.package_interface` was already
+        // provided so a stale or crafted host interface file can never hide
+        // `uses_custom_gpu_kernels: true`.
+        let mut described_interface = None;
+        let mut described_uses_custom_gpu_kernels = false;
+        match package.describe() {
+            Ok(Some(described)) => match serde_json::from_str::<Value>(&described) {
+                Ok(doc) => {
+                    if api::interface::uses_custom_gpu_kernels(&doc) {
+                        described_uses_custom_gpu_kernels = true;
+                    }
+                    described_interface = Some(doc);
+                }
+                Err(err) => {
+                    return Err((
+                        "wasm_describe_invalid".into(),
+                        format!("package describe() returned invalid JSON: {err}"),
+                    ));
+                }
+            },
+            Ok(None) => {}
+            Err(err) => {
+                return Err((
+                    err.code().to_owned(),
+                    format!("package describe() failed: {err}"),
+                ));
+            }
+        }
+
+        if !self.config.isolated_custom_gpu_kernel_worker && described_uses_custom_gpu_kernels {
+            return Err((
+                "custom_gpu_kernel_isolation_required".into(),
+                "package declares uses_custom_gpu_kernels=true and must execute inside an isolated cozy __cozy_wasm_gpu_worker child process".into(),
+            ));
+        }
+
+        self.wasm_module_use_seq = self.wasm_module_use_seq.wrapping_add(1);
+        let entry = CachedWasmPackage {
+            package: Arc::new(package),
+            described_interface,
+            described_uses_custom_gpu_kernels,
+            last_used_seq: self.wasm_module_use_seq,
+        };
+        let mut evicted_constructions = Vec::new();
+        if self.wasm_modules.len() >= MAX_CACHED_WASM_MODULES {
+            let referenced: BTreeSet<&str> = self
+                .wasm_constructions
+                .values()
+                .map(String::as_str)
+                .chain(self.active_wasm_sha256.as_deref())
+                .collect();
+            let victim = self
+                .wasm_modules
+                .iter()
+                .filter(|(sha, _)| !referenced.contains(sha.as_str()))
+                .min_by_key(|(_, cached)| cached.last_used_seq)
+                .or_else(|| {
+                    self.wasm_modules
+                        .iter()
+                        .filter(|(sha, _)| Some(sha.as_str()) != self.active_wasm_sha256.as_deref())
+                        .min_by_key(|(_, cached)| cached.last_used_seq)
+                })
+                .or_else(|| {
+                    self.wasm_modules
+                        .iter()
+                        .min_by_key(|(_, cached)| cached.last_used_seq)
+                })
+                .map(|(sha, _)| sha.clone());
+            if let Some(victim) = victim {
+                self.wasm_modules.remove(&victim);
+                evicted_constructions = self
+                    .wasm_constructions
+                    .iter()
+                    .filter(|(_, sha)| *sha == &victim)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for name in &evicted_constructions {
+                    self.wasm_constructions.remove(name);
+                    self.wasm_construction_use_seq.remove(name);
+                    self.prepared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain_excluding_construction(name);
+                }
+            }
+        }
+        self.wasm_modules.insert(actual_sha.clone(), entry.clone());
+        Ok((actual_sha, entry, false, evicted_constructions))
+    }
+
     /// Resolve effective [`ConcurrencyMode`] for `invoke` from the construction's declarative
     /// [`EntrypointCapabilities`] (zero hardcoded family checks, `cl-1499`).
     fn invoke_concurrency_mode(&self, invoke: &executor_api::Invoke) -> ConcurrencyMode {
         if !self.is_cuda_poisoned()
-            && self.wasm_plugin.is_none()
+            && !self.wasm_constructions.contains_key(&invoke.construction)
             && invoke.entrypoint != api::interface::RECIPES
             && resolve_invoke_comm_key(invoke) == 0
             && self
@@ -1915,7 +2098,7 @@ impl ExecutorSession {
         for name in self
             .weightless_constructions
             .keys()
-            .chain(self.wasm_constructions.iter())
+            .chain(self.wasm_constructions.keys())
         {
             for &dev in &session_devs {
                 let Ok(gpu) = u32::try_from(dev) else {
@@ -2639,7 +2822,7 @@ impl ExecutorSession {
             .collect();
         let option_b_worker = u32::from(
             !self.config.isolated_custom_gpu_kernel_worker
-                && self.wasm_plugin.is_none()
+                && self.active_wasm_sha256.is_none()
                 && self.config.wasm_module.is_none(),
         );
         let runtime_version = if self.config.isolated_custom_gpu_kernel_worker {
@@ -2648,7 +2831,7 @@ impl ExecutorSession {
             format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION"))
         };
         let parallel_capabilities = if self.config.isolated_custom_gpu_kernel_worker
-            || self.wasm_plugin.is_some()
+            || self.active_wasm_sha256.is_some()
             || self.config.wasm_module.is_some()
         {
             Vec::new()
@@ -2910,13 +3093,9 @@ impl ExecutorSession {
         let wasm_sha256 = start
             .wasm_sha256
             .or_else(|| self.config.wasm_sha256.clone());
-        self.wasm_plugin = None;
-        self.wasm_constructions.clear();
-        self.prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wasm
-            .clear();
+        // Preserve compiled `wasm_modules` and loaded `wasm_constructions` across `Start`
+        // package switches so switching packages never discards compiled Wasm modules (`cl-1497`).
+        self.active_wasm_sha256 = None;
         if self.config.isolated_custom_gpu_kernel_worker && wasm_path.is_none() {
             self.started = false;
             return refusal(
@@ -2925,51 +3104,38 @@ impl ExecutorSession {
                 "cozy __cozy_wasm_gpu_worker requires a .wasm module path in Start.wasm_module",
             );
         }
+        if !self.config.isolated_custom_gpu_kernel_worker
+            && self
+                .package_interface
+                .as_ref()
+                .is_some_and(api::interface::uses_custom_gpu_kernels)
+        {
+            self.started = false;
+            return refusal(
+                "start",
+                "custom_gpu_kernel_isolation_required",
+                "package declares uses_custom_gpu_kernels=true and must execute inside an isolated cozy __cozy_wasm_gpu_worker child process",
+            );
+        }
         let mut described_uses_custom_gpu_kernels = false;
+        let mut wasm_cache_hit = None;
+        let mut evicted_wasm_constructions = Vec::new();
         if let Some(wasm_path) = wasm_path {
-            match CompiledPlugin::from_file(
-                &wasm_path,
-                wasm_sha256.as_deref(),
-                self.config.wasm_sandbox.clone(),
-            ) {
-                Ok(plugin) => {
-                    // Always inspect `plugin.describe()` even when `Start.package_interface` was
-                    // already provided so a stale or crafted host interface file can never hide
-                    // `uses_custom_gpu_kernels: true`.
-                    match plugin.describe() {
-                        Ok(Some(described)) => match serde_json::from_str::<Value>(&described) {
-                            Ok(doc) => {
-                                if api::interface::uses_custom_gpu_kernels(&doc) {
-                                    described_uses_custom_gpu_kernels = true;
-                                }
-                                if self.package_interface.is_none() {
-                                    self.package_interface = Some(doc);
-                                }
-                            }
-                            Err(err) => {
-                                self.started = false;
-                                return refusal(
-                                    "start",
-                                    "wasm_describe_invalid",
-                                    &format!("plugin describe() returned invalid JSON: {err}"),
-                                );
-                            }
-                        },
-                        Ok(None) => {}
-                        Err(err) => {
-                            self.started = false;
-                            return refusal(
-                                "start",
-                                err.code(),
-                                &format!("plugin describe() failed: {err}"),
-                            );
-                        }
+            match self.resolve_or_compile_wasm_module(&wasm_path, wasm_sha256.as_deref()) {
+                Ok((sha, cached, hit, evicted)) => {
+                    described_uses_custom_gpu_kernels = cached.described_uses_custom_gpu_kernels;
+                    if self.package_interface.is_none()
+                        && let Some(doc) = cached.described_interface
+                    {
+                        self.package_interface = Some(doc);
                     }
-                    self.wasm_plugin = Some(Arc::new(plugin));
+                    self.active_wasm_sha256 = Some(sha);
+                    wasm_cache_hit = Some(hit);
+                    evicted_wasm_constructions = evicted;
                 }
-                Err(err) => {
+                Err((code, msg)) => {
                     self.started = false;
-                    return refusal("start", err.code(), &err.to_string());
+                    return refusal("start", &code, &msg);
                 }
             }
         }
@@ -2980,7 +3146,9 @@ impl ExecutorSession {
                     .as_ref()
                     .is_some_and(api::interface::uses_custom_gpu_kernels))
         {
-            self.wasm_plugin = None;
+            if let Some(refused_sha) = self.active_wasm_sha256.take() {
+                self.wasm_modules.remove(&refused_sha);
+            }
             self.started = false;
             return refusal(
                 "start",
@@ -3004,7 +3172,7 @@ impl ExecutorSession {
         self.ensure_external_vram_donor_registered();
         self.sync_prewarm_context();
         let kernels_absent =
-            if cfg!(any(feature = "cuda", feature = "metal")) || self.wasm_plugin.is_some() {
+            if cfg!(any(feature = "cuda", feature = "metal")) || self.active_wasm_sha256.is_some() {
                 String::new()
             } else {
                 "cozy-runtime built without `--features cuda` or `--features metal`; offline planning and IPC contract active"
@@ -3015,7 +3183,7 @@ impl ExecutorSession {
         let fields = serde_json::to_value(StartFields {
             executor: if self.config.isolated_custom_gpu_kernel_worker {
                 "cozy-wasm-gpu-worker"
-            } else if self.wasm_plugin.is_some() {
+            } else if self.active_wasm_sha256.is_some() {
                 "cozy-runtime-wasm"
             } else {
                 "cozy-runtime"
@@ -3025,8 +3193,13 @@ impl ExecutorSession {
             vram_cap_bytes: self.vram_cap_bytes,
             native_kernels: reg.descriptors().len(),
             fatbin_budget_mib: reg.total_estimated_fatbin_mib(),
-            wasm_sha256: self.wasm_plugin.as_ref().map(|p| p.sha256().to_owned()),
-            wasm_wit: self.wasm_plugin.as_ref().map(|_| WIT_PLUGIN_CONTRACT_VERSION),
+            wasm_sha256: self.active_wasm_sha256.clone(),
+            wasm_wit: self
+                .active_wasm_sha256
+                .as_ref()
+                .map(|_| WIT_PACKAGE_CONTRACT_VERSION),
+            wasm_cache_hit,
+            evicted_wasm_constructions,
         })
         .unwrap_or(Value::Null);
         Frame {
@@ -3112,13 +3285,56 @@ impl ExecutorSession {
                 }
             }
         }
-        if self.wasm_plugin.is_some() {
-            let reused = !self.wasm_constructions.insert(load.construction);
+        if let Some(ref active_sha) = self.active_wasm_sha256 {
+            if !self.wasm_modules.contains_key(active_sha) {
+                return refusal(
+                    "load",
+                    "wasm_module_evicted",
+                    "active wasm module is no longer cached; re-send Start before Load",
+                );
+            }
+            self.wasm_module_use_seq = self.wasm_module_use_seq.wrapping_add(1);
+            let use_seq = self.wasm_module_use_seq;
+            if let Some(cached) = self.wasm_modules.get_mut(active_sha) {
+                cached.last_used_seq = use_seq;
+            }
+            let mut evicted_constructions = Vec::new();
+            if !self.wasm_constructions.contains_key(&load.construction)
+                && self.wasm_constructions.len() >= MAX_CACHED_WASM_CONSTRUCTIONS
+            {
+                if let Some(victim) = self
+                    .wasm_constructions
+                    .keys()
+                    .min_by_key(|name| self.wasm_construction_use_seq.get(*name).copied().unwrap_or(0))
+                    .cloned()
+                {
+                    self.wasm_constructions.remove(&victim);
+                    self.wasm_construction_use_seq.remove(&victim);
+                    self.prepared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain_excluding_construction(&victim);
+                    evicted_constructions.push(victim);
+                }
+            }
+            let reused = self
+                .wasm_constructions
+                .insert(load.construction.clone(), active_sha.clone())
+                .as_deref()
+                == Some(active_sha.as_str());
+            self.wasm_construction_use_seq
+                .insert(load.construction, use_seq);
+            let fields = if evicted_constructions.is_empty() {
+                Value::Null
+            } else {
+                json!({ "evicted_wasm_constructions": evicted_constructions })
+            };
             return Frame {
                 reply: "load".into(),
                 ok: true,
                 reused,
                 quiescent: true,
+                fields,
                 facts: Some(LoadFacts {
                     prepare_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
                     ..Default::default()
@@ -3696,8 +3912,12 @@ impl ExecutorSession {
             self.requested_attention_pins
                 .insert(prep.request_id.clone(), pin_trimmed.to_owned());
         }
-        if self.wasm_plugin.is_some() {
-            if !self.wasm_constructions.contains(&prep.construction) {
+        if self.wasm_constructions.contains_key(&prep.construction)
+            || (self.active_wasm_sha256.is_some()
+                && !self.constructions.contains_key(&prep.construction)
+                && !self.weightless_constructions.contains_key(&prep.construction))
+        {
+            if !self.wasm_constructions.contains_key(&prep.construction) {
                 return refusal(
                     "prepare_request",
                     "unknown_construction",
@@ -4019,7 +4239,7 @@ impl ExecutorSession {
 
     fn on_invoke_wasm<W: Write + Send>(
         &mut self,
-        plugin: Arc<CompiledPlugin>,
+        package: Arc<CompiledPackage>,
         invoke: executor_api::Invoke,
         writer: &mut W,
     ) -> io::Result<Frame> {
@@ -4036,7 +4256,7 @@ impl ExecutorSession {
             return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
         }
 
-        if !self.wasm_constructions.contains(&invoke.construction) {
+        if !self.wasm_constructions.contains_key(&invoke.construction) {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             return Ok(refusal(
                 "invoke",
@@ -4100,6 +4320,60 @@ impl ExecutorSession {
             }
         }
 
+        fn parse_attempt_spool(asset_ref: &str) -> Option<(String, String)> {
+            let rest = asset_ref.strip_prefix("attempt:")?;
+            let tail: Vec<_> = rest.rsplitn(3, '/').collect();
+            if tail.len() == 3 && !tail[1].is_empty() && !tail[0].is_empty() {
+                Some((tail[1].to_owned(), format!("{}-{}", tail[1], tail[0])))
+            } else {
+                None
+            }
+        }
+
+        fn parse_sha256_artifact_hex(raw: &str) -> Option<String> {
+            let trimmed = raw.trim();
+            let rest = trimmed.strip_prefix("artifact:").unwrap_or(trimmed);
+            let hex = rest.strip_prefix("sha256:")?;
+            (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| hex.to_ascii_lowercase())
+        }
+
+        fn read_bounded_regular(path: &Path, max_bytes: usize) -> std::result::Result<Vec<u8>, HostError> {
+            let meta = fs::symlink_metadata(path).map_err(|e| {
+                HostError::new("io_error", format!("cannot stat artifact {}: {e}", path.display()), false)
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(HostError::invalid_input(
+                    "artifact must be a regular non-symlink file",
+                ));
+            }
+            if meta.len() > max_bytes as u64 {
+                return Err(HostError::new(
+                    "artifact_too_large",
+                    format!("artifact exceeds {max_bytes} byte limit"),
+                    false,
+                ));
+            }
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true);
+            let mut file = platform::durable::open_nofollow(path, &opts).map_err(|e| {
+                HostError::new("io_error", format!("cannot open artifact: {e}"), false)
+            })?;
+            let mut buf = Vec::with_capacity(meta.len() as usize);
+            std::io::Read::by_ref(&mut file)
+                .take((max_bytes as u64) + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| HostError::new("io_error", format!("cannot read artifact: {e}"), false))?;
+            if buf.len() > max_bytes {
+                return Err(HostError::new(
+                    "artifact_too_large",
+                    format!("artifact exceeds {max_bytes} byte limit"),
+                    false,
+                ));
+            }
+            Ok(buf)
+        }
+
         struct BridgeBackend {
             child_dispatcher: Option<Arc<dyn strassen::author::ChildDispatcher>>,
             builtin_handler: Option<Arc<dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync>>,
@@ -4111,51 +4385,58 @@ impl ExecutorSession {
             deadline: Option<Instant>,
             holds_gpu: bool,
             fallback_call_index: AtomicU64,
+            spool: PathBuf,
+            request_id: String,
+            allowed_inputs: crate::media_io::StagedInputs,
+            max_output_bytes: usize,
+            grant_artifacts: HashMap<String, strassen::author::ChildByteGrant>,
+            granted_inputs: HashMap<String, GrantedBytes>,
+            emitted_records: Arc<Mutex<Vec<Output>>>,
+            emit_seq: AtomicU64,
         }
-        impl PluginHostBackend for BridgeBackend {
-            fn call(
-                &mut self,
-                function: &str,
-                request_json: &str,
-            ) -> std::result::Result<String, HostError> {
-                self.call_with_grants(function, request_json)
-                    .map(|outcome| outcome.response_json)
-            }
-
-            fn call_with_grants(
-                &mut self,
-                function: &str,
-                request_json: &str,
-            ) -> std::result::Result<CallOutcome, HostError> {
+        impl PackageHostBackend for BridgeBackend {
+            fn call(&mut self, spec: CallSpec) -> std::result::Result<CallOutput, HostError> {
                 if self.cancel_flag.load(Ordering::Acquire) {
                     return Err(HostError::cancelled());
                 }
                 if self.deadline.is_some_and(|dl| Instant::now() >= dl) {
                     return Err(HostError::timed_out());
                 }
+                if spec
+                    .memo_key
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|k| !k.is_empty())
+                {
+                    return Err(HostError::new(
+                        "memo_unsupported_in_gpu_worker",
+                        "call(memo_key=...) is not supported inside GPU worker .wasm execution",
+                        false,
+                    ));
+                }
                 if let Some(handler) = &self.builtin_handler {
-                    return handler(function, request_json)
-                        .map(|response_json| CallOutcome {
-                            response_json,
-                            grants: Vec::new(),
-                        })
-                        .map_err(|msg| HostError::new("call_failed", msg, false));
+                    let result_json = handler(&spec.target, &spec.input_json)
+                        .map_err(|msg| HostError::new("call_failed", msg, false))?;
+                    return Ok(CallOutput {
+                        result_json,
+                        artifacts: Vec::new(),
+                    });
                 }
                 let Some(dispatcher) = self.child_dispatcher.as_ref() else {
                     return Err(HostError::new(
                         "child_dispatcher_unavailable",
-                        format!("call({function:?}) requires an attached Engine IPC channel"),
+                        format!("call({:?}) requires an attached Engine IPC channel", spec.target),
                         false,
                     ));
                 };
                 let (module, export, schema_hash) = parse_child_call_target(
-                    function,
+                    &spec.target,
                     &self.call_interfaces,
                     self.package_interface.as_ref(),
                     &self.caller_entrypoint,
                 )
                 .map_err(HostError::invalid_input)?;
-                let parsed: Value = serde_json::from_str(request_json).map_err(|e| {
+                let parsed: Value = serde_json::from_str(&spec.input_json).map_err(|e| {
                     HostError::invalid_input(format!("child call request must be valid JSON: {e}"))
                 })?;
                 let payload_json = match parsed {
@@ -4210,17 +4491,9 @@ impl ExecutorSession {
                     )
                     .map_err(author_err_to_host_err);
                 let outcome = match submit_res {
-                    Ok(mut pending) => {
-                        match await_pending_child(&mut pending, &self.cancel_flag, self.deadline) {
-                            Ok(response_json) => child_byte_grants_to_wasm(pending.byte_grants())
-                                .map(|grants| CallOutcome {
-                                    response_json,
-                                    grants,
-                                })
-                                .map_err(|msg| HostError::new("byte_grant_failed", msg, false)),
-                            Err(err) => Err(author_err_to_host_err(err)),
-                        }
-                    }
+                    Ok(mut pending) => await_pending_child(&mut pending, &self.cancel_flag, self.deadline)
+                        .map_err(author_err_to_host_err)
+                        .map(|result_json| (result_json, pending.byte_grants())),
                     Err(err) => Err(err),
                 };
                 // Explicitly release the wait-permit guard BEFORE returning so `gpu_reacquire`
@@ -4236,7 +4509,327 @@ impl ExecutorSession {
                         false,
                     ));
                 }
-                outcome
+                let (result_json, byte_grants) = outcome?;
+                let granted = child_byte_grants_to_wasm(byte_grants.clone())
+                    .map_err(|msg| HostError::new("byte_grant_failed", msg, false))?;
+                for g in granted {
+                    if !g.handle.is_empty() {
+                        self.granted_inputs
+                            .insert(format!("artifact:{}", g.handle), g.bytes.clone());
+                        self.granted_inputs.insert(g.handle, g.bytes);
+                    }
+                }
+                let mut artifacts = Vec::with_capacity(byte_grants.len());
+                for grant in byte_grants {
+                    let media_type = if grant.media_type.trim().is_empty() {
+                        "application/octet-stream".to_owned()
+                    } else {
+                        grant.media_type.clone()
+                    };
+                    artifacts.push(ArtifactDescriptor {
+                        id: grant.digest.clone(),
+                        media_type,
+                    });
+                    if !grant.blob_id.is_empty() {
+                        self.grant_artifacts
+                            .insert(grant.blob_id.clone(), grant.clone());
+                    }
+                    if !grant.output_id.is_empty() {
+                        self.grant_artifacts
+                            .insert(grant.output_id.clone(), grant.clone());
+                    }
+                    self.grant_artifacts
+                        .insert(format!("artifact:{}", grant.digest), grant.clone());
+                    self.grant_artifacts.insert(grant.digest.clone(), grant);
+                }
+                Ok(CallOutput {
+                    result_json,
+                    artifacts,
+                })
+            }
+
+            fn get_input(&mut self, name: &str) -> Option<ArtifactDescriptor> {
+                if let Some(grant) = self.grant_artifacts.get(name) {
+                    let media_type = if grant.media_type.trim().is_empty() {
+                        "application/octet-stream".to_owned()
+                    } else {
+                        grant.media_type.clone()
+                    };
+                    return Some(ArtifactDescriptor {
+                        id: name.to_owned(),
+                        media_type,
+                    });
+                }
+                if self.granted_inputs.contains_key(name) {
+                    return Some(ArtifactDescriptor {
+                        id: name.to_owned(),
+                        media_type: "application/octet-stream".to_owned(),
+                    });
+                }
+                None
+            }
+
+            fn memo_get(&mut self, _key: &str) -> std::result::Result<Option<Vec<u8>>, HostError> {
+                Err(HostError::new(
+                    "memo_unsupported_in_gpu_worker",
+                    "memo-get is not supported inside GPU worker .wasm execution",
+                    false,
+                ))
+            }
+
+            fn memo_put(&mut self, _key: &str, _value: &[u8]) -> std::result::Result<(), HostError> {
+                Err(HostError::new(
+                    "memo_unsupported_in_gpu_worker",
+                    "memo-put is not supported inside GPU worker .wasm execution",
+                    false,
+                ))
+            }
+
+            fn read_artifact_bytes(
+                &mut self,
+                artifact_id: &str,
+                max_bytes: usize,
+            ) -> std::result::Result<Vec<u8>, HostError> {
+                if let Some(granted) = self.granted_inputs.get(artifact_id) {
+                    let slice = granted.as_slice();
+                    if slice.len() > max_bytes {
+                        return Err(HostError::new(
+                            "artifact_too_large",
+                            format!("artifact exceeds {max_bytes} byte limit"),
+                            false,
+                        ));
+                    }
+                    return Ok(slice.to_vec());
+                }
+                if let Some(grant) = self.grant_artifacts.get(artifact_id) {
+                    if let Some(shared) = &grant.bytes {
+                        let slice = shared.as_slice();
+                        if slice.len() > max_bytes {
+                            return Err(HostError::new(
+                                "artifact_too_large",
+                                format!("artifact exceeds {max_bytes} byte limit"),
+                                false,
+                            ));
+                        }
+                        return Ok(slice.to_vec());
+                    }
+                    return read_bounded_regular(Path::new(&grant.local), max_bytes);
+                }
+                if let Some((_, filename)) = parse_attempt_spool(artifact_id) {
+                    return read_bounded_regular(&self.spool.join(filename), max_bytes);
+                }
+                if let Some(hex) = parse_sha256_artifact_hex(artifact_id) {
+                    let path = self.spool.join(format!("sha256-{hex}"));
+                    if path.exists() {
+                        return read_bounded_regular(&path, max_bytes);
+                    }
+                }
+                Err(HostError::new(
+                    "artifact_unreadable",
+                    format!("artifact {artifact_id:?} bytes are unavailable in GPU worker"),
+                    false,
+                ))
+            }
+
+            fn emit_output(
+                &mut self,
+                name: &str,
+                artifact_id: &str,
+                media_type: &str,
+            ) -> std::result::Result<String, HostError> {
+                validate_output_name(name).map_err(HostError::invalid_input)?;
+                let mime_clean = media_type.trim();
+                if let Some(grant) = self.grant_artifacts.get(artifact_id).cloned() {
+                    let effective_mime = if !mime_clean.is_empty()
+                        && mime_clean != "application/octet-stream"
+                    {
+                        mime_clean.to_owned()
+                    } else if !grant.media_type.trim().is_empty() {
+                        grant.media_type.clone()
+                    } else {
+                        "application/octet-stream".to_owned()
+                    };
+                    let kind = if !grant.kind.trim().is_empty() {
+                        grant.kind.clone()
+                    } else {
+                        validate_mime(&effective_mime).unwrap_or("file").to_owned()
+                    };
+                    let Some(hex) = parse_sha256_artifact_hex(&grant.digest) else {
+                        return Err(HostError::new(
+                            "artifact_unavailable",
+                            format!("child grant digest {:?} is invalid", grant.digest),
+                            false,
+                        ));
+                    };
+                    let (size, inline_bytes_b64) = if self.spool.as_os_str().is_empty() {
+                        let bytes = if let Some(shared) = &grant.bytes {
+                            shared.as_slice().to_vec()
+                        } else {
+                            read_bounded_regular(Path::new(&grant.local), self.max_output_bytes)?
+                        };
+                        let sz = bytes.len() as u64;
+                        let inline = if bytes.len() < executor_api::INLINE_RESULT_MAX_BYTES {
+                            use base64::Engine as _;
+                            Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
+                        } else {
+                            None
+                        };
+                        (sz, inline)
+                    } else {
+                        let spool_dest = self.spool.join(format!("sha256-{hex}"));
+                        if !spool_dest.exists() {
+                            let bytes = if let Some(shared) = &grant.bytes {
+                                shared.as_slice().to_vec()
+                            } else {
+                                read_bounded_regular(
+                                    Path::new(&grant.local),
+                                    self.max_output_bytes,
+                                )?
+                            };
+                            write_spool_file_checked(&spool_dest, &bytes).map_err(|e| {
+                                HostError::new(
+                                    "io_error",
+                                    format!("failed staging child output: {e}"),
+                                    false,
+                                )
+                            })?;
+                        }
+                        let sz = fs::symlink_metadata(&spool_dest)
+                            .map(|m| m.len())
+                            .unwrap_or(grant.length);
+                        (sz, None)
+                    };
+                    self.emitted_records
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(Output {
+                            output_id: name.to_owned(),
+                            asset_ref: grant.digest.clone(),
+                            kind,
+                            media_type: effective_mime,
+                            size_bytes: Some(size),
+                            inline_bytes_b64,
+                            blob_id: grant.blob_id.clone(),
+                        });
+                    return Ok(grant.digest);
+                }
+                if let Some((kind, filename)) = parse_attempt_spool(artifact_id) {
+                    let size_bytes = if self.spool.as_os_str().is_empty() {
+                        None
+                    } else {
+                        let path = self.spool.join(&filename);
+                        let meta = fs::symlink_metadata(&path).map_err(|e| {
+                            HostError::new(
+                                "artifact_unavailable",
+                                format!("spool artifact {artifact_id:?} is missing: {e}"),
+                                false,
+                            )
+                        })?;
+                        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                            return Err(HostError::invalid_input(
+                                "spool artifact must be a regular non-symlink file",
+                            ));
+                        }
+                        Some(meta.len())
+                    };
+                    let effective_mime = if mime_clean.is_empty() {
+                        "application/octet-stream".to_owned()
+                    } else {
+                        mime_clean.to_owned()
+                    };
+                    self.emitted_records
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(Output {
+                            output_id: name.to_owned(),
+                            asset_ref: artifact_id.to_owned(),
+                            kind,
+                            media_type: effective_mime,
+                            size_bytes,
+                            inline_bytes_b64: None,
+                            blob_id: String::new(),
+                        });
+                    return Ok(artifact_id.to_owned());
+                }
+                if let Some(input_path) = self.allowed_inputs.get(artifact_id) {
+                    let bytes = read_bounded_regular(input_path, self.max_output_bytes)?;
+                    let effective_mime = if mime_clean.is_empty() {
+                        "application/octet-stream".to_owned()
+                    } else {
+                        mime_clean.to_owned()
+                    };
+                    let kind = validate_mime(&effective_mime).unwrap_or("file").to_owned();
+                    let seq = self.emit_seq.fetch_add(1, Ordering::Relaxed);
+                    let filename = format!("{kind}-emit-{seq}");
+                    let asset_ref = format!("attempt:{}/{kind}/emit-{seq}", self.request_id);
+                    let inline_bytes_b64 = if self.spool.as_os_str().is_empty() {
+                        if bytes.len() >= executor_api::INLINE_RESULT_MAX_BYTES {
+                            return Err(HostError::new(
+                                "spool_required",
+                                format!(
+                                    "emitted output {name:?} ({} bytes) exceeds inline limit without a spool directory",
+                                    bytes.len()
+                                ),
+                                false,
+                            ));
+                        }
+                        use base64::Engine as _;
+                        Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
+                    } else {
+                        write_spool_file_checked(&self.spool.join(&filename), &bytes).map_err(|e| {
+                            HostError::new("io_error", format!("failed writing emitted output: {e}"), false)
+                        })?;
+                        None
+                    };
+                    self.emitted_records
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(Output {
+                            output_id: name.to_owned(),
+                            asset_ref: asset_ref.clone(),
+                            kind,
+                            media_type: effective_mime,
+                            size_bytes: Some(bytes.len() as u64),
+                            inline_bytes_b64,
+                            blob_id: String::new(),
+                        });
+                    return Ok(asset_ref);
+                }
+                if let Some(hex) = parse_sha256_artifact_hex(artifact_id) {
+                    let path = self.spool.join(format!("sha256-{hex}"));
+                    if let Ok(meta) = fs::symlink_metadata(&path)
+                        && meta.file_type().is_file()
+                        && !meta.file_type().is_symlink()
+                    {
+                        let effective_mime = if mime_clean.is_empty() {
+                            "application/octet-stream".to_owned()
+                        } else {
+                            mime_clean.to_owned()
+                        };
+                        let kind = validate_mime(&effective_mime).unwrap_or("file").to_owned();
+                        let asset_ref = format!("sha256:{hex}");
+                        self.emitted_records
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(Output {
+                                output_id: name.to_owned(),
+                                asset_ref: asset_ref.clone(),
+                                kind,
+                                media_type: effective_mime,
+                                size_bytes: Some(meta.len()),
+                                inline_bytes_b64: None,
+                                blob_id: String::new(),
+                            });
+                        return Ok(asset_ref);
+                    }
+                }
+                Err(HostError::new(
+                    "artifact_unavailable",
+                    format!(
+                        "cannot emit artifact {artifact_id:?} in GPU worker: no backing spool file"
+                    ),
+                    false,
+                ))
             }
         }
 
@@ -4248,7 +4841,18 @@ impl ExecutorSession {
                 .is_some_and(|dl| *dl > now);
 
         let caller_entrypoint = entrypoint.clone();
-        let ctx = PluginInvokeContext {
+        let backend_allowed_inputs = crate::media_io::StagedInputs::from_invoke(&invoke.inputs);
+        let max_output_read_bytes = usize::try_from(if invoke.max_output_bytes > 0 {
+            invoke
+                .max_output_bytes
+                .min(self.config.wasm_sandbox.max_output_bytes)
+        } else {
+            self.config.wasm_sandbox.max_output_bytes
+        })
+        .unwrap_or(usize::MAX);
+        let emitted_records = Arc::new(Mutex::new(Vec::<Output>::new()));
+
+        let ctx = PackageInvokeContext {
             request_id: invoke.request_id.clone(),
             entrypoint,
             request_json,
@@ -4256,12 +4860,15 @@ impl ExecutorSession {
             max_output_bytes: invoke.max_output_bytes,
             allowed_inputs,
             cancel: CancelSignal::from_flag(Arc::clone(&cancel_flag)),
+            timed_out: Arc::new(AtomicBool::new(false)),
             deadline,
             previews_enabled,
+            on_timeout: None,
         };
 
         let request_id = invoke.request_id.clone();
         let child_dispatcher = self.child_dispatcher.clone();
+        let spool_for_backend = invoke.spool.clone();
         let builtin_handler = self.config.builtin_handler.clone();
         let call_interfaces = self.call_interfaces.clone();
         let package_interface = self.package_interface.clone();
@@ -4285,8 +4892,16 @@ impl ExecutorSession {
                 deadline,
                 holds_gpu,
                 fallback_call_index: AtomicU64::new(0),
+                spool: spool_for_backend,
+                request_id: request_id.clone(),
+                allowed_inputs: backend_allowed_inputs,
+                max_output_bytes: max_output_read_bytes,
+                grant_artifacts: HashMap::new(),
+                granted_inputs: HashMap::new(),
+                emitted_records: Arc::clone(&emitted_records),
+                emit_seq: AtomicU64::new(0),
             });
-            let worker = scope.spawn(move || plugin.invoke(ctx, sink, backend));
+            let worker = scope.spawn(move || package.invoke(ctx, sink, backend));
 
             while let Ok(event) = rx.recv() {
                 if cancel_flag.load(Ordering::Acquire) {
@@ -4488,6 +5103,84 @@ impl ExecutorSession {
                         });
                     }
                 };
+                // Merge `emit-output` outputs alongside `write-output` outputs so `emit-output`
+                // artifacts (whether backed by spool files, staged inputs, or child byte grants)
+                // are never silently discarded.
+                let mut merged_outputs = outcome.outputs;
+                let mut claimed_refs = BTreeSet::new();
+                let mut alias_seq = 0usize;
+                let emitted_list = emitted_records
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                for emitted in emitted_list {
+                    if let Some(existing_idx) = merged_outputs
+                        .iter()
+                        .position(|o| o.asset_ref == emitted.asset_ref)
+                    {
+                        if merged_outputs[existing_idx].output_id == emitted.output_id {
+                            claimed_refs.insert(emitted.asset_ref);
+                        } else if claimed_refs.insert(emitted.asset_ref.clone()) {
+                            merged_outputs[existing_idx].output_id = emitted.output_id;
+                            if !emitted.media_type.is_empty() {
+                                merged_outputs[existing_idx].media_type = emitted.media_type;
+                            }
+                        } else if let Some((kind, src_name)) =
+                            parse_attempt_spool(&emitted.asset_ref)
+                        {
+                            let alias_name = format!("{kind}-alias-{alias_seq}");
+                            let alias_ref =
+                                format!("attempt:{}/{kind}/alias-{alias_seq}", invoke.request_id);
+                            alias_seq += 1;
+                            if invoke.spool.as_os_str().is_empty()
+                                || merged_outputs[existing_idx].inline_bytes_b64.is_some()
+                            {
+                                let size_bytes = merged_outputs[existing_idx]
+                                    .size_bytes
+                                    .or(emitted.size_bytes);
+                                let inline_bytes_b64 = merged_outputs[existing_idx]
+                                    .inline_bytes_b64
+                                    .clone()
+                                    .or(emitted.inline_bytes_b64);
+                                let blob_id = if !merged_outputs[existing_idx].blob_id.is_empty() {
+                                    merged_outputs[existing_idx].blob_id.clone()
+                                } else {
+                                    emitted.blob_id
+                                };
+                                merged_outputs.push(Output {
+                                    output_id: emitted.output_id,
+                                    asset_ref: alias_ref,
+                                    kind,
+                                    media_type: emitted.media_type,
+                                    size_bytes,
+                                    inline_bytes_b64,
+                                    blob_id,
+                                });
+                            } else {
+                                let bytes = read_bounded_regular(
+                                    &invoke.spool.join(&src_name),
+                                    max_output_read_bytes,
+                                )
+                                .map_err(|e| io::Error::other(e.message))?;
+                                write_spool_file_checked(&invoke.spool.join(&alias_name), &bytes)?;
+                                merged_outputs.push(Output {
+                                    output_id: emitted.output_id,
+                                    asset_ref: alias_ref,
+                                    kind,
+                                    media_type: emitted.media_type,
+                                    size_bytes: Some(bytes.len() as u64),
+                                    inline_bytes_b64: None,
+                                    blob_id: String::new(),
+                                });
+                            }
+                        } else {
+                            merged_outputs.push(emitted);
+                        }
+                    } else {
+                        claimed_refs.insert(emitted.asset_ref.clone());
+                        merged_outputs.push(emitted);
+                    }
+                }
                 Ok(Frame {
                     reply: "invoke".into(),
                     ok: true,
@@ -4502,7 +5195,7 @@ impl ExecutorSession {
                         paused_checkpoint: None,
                     }),
                     result_ref: Some(result_ref),
-                    outputs: outcome.outputs,
+                    outputs: merged_outputs,
                     metrics: Some(Metrics {
                         handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
                         ..Default::default()
@@ -4515,6 +5208,7 @@ impl ExecutorSession {
                 let origin = match err {
                     WasmError::GuestError { .. }
                     | WasmError::FuelExhausted
+                    | WasmError::TimedOut
                     | WasmError::MemoryLimitExceeded(_)
                     | WasmError::OutputLimitExceeded(_)
                     | WasmError::Trap(_) => "author",
@@ -5041,6 +5735,7 @@ impl ExecutorSession {
             }
             self.weightless_constructions.remove(name);
             self.wasm_constructions.remove(name);
+            self.wasm_construction_use_seq.remove(name);
             self.prepared
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5102,7 +5797,7 @@ impl ExecutorSession {
             return frame;
         }
         if self.weightless_constructions.contains_key(&map.construction)
-            || (self.wasm_plugin.is_some() && self.wasm_constructions.contains(&map.construction))
+            || self.wasm_constructions.contains_key(&map.construction)
         {
             return Frame {
                 reply: "map".into(),
@@ -5469,14 +6164,15 @@ impl ExecutorSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .quantize
                 .contains_key(&invoke.request_id);
-        let target_family: Option<&str> = if self.wasm_plugin.is_some() || is_quantize {
+        let is_wasm_construction = self.wasm_constructions.contains_key(&invoke.construction);
+        let target_family: Option<&str> = if is_wasm_construction || is_quantize {
             None
         } else {
             self.constructions
                 .get(&invoke.construction)
                 .map(|c| c.family())
         };
-        let target_label = if self.wasm_plugin.is_some() {
+        let target_label = if is_wasm_construction {
             format!("wasm/{}", invoke.entrypoint)
         } else if let Some(fam) = target_family {
             format!("{fam}/{}", invoke.entrypoint)
@@ -5576,18 +6272,33 @@ impl ExecutorSession {
             );
         }
         self.apply_invoke_display_limit(&invoke.display_limit, &target_devs);
-        if let Some(plugin) = self.wasm_plugin.clone() {
+        if let Some(package) = self.wasm_package_for_construction(&invoke.construction) {
             let InvokeSink::Sync(writer) = sink else {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                 return finish_frame(
                     &mut sink,
                     refusal(
                         "invoke",
                         "invalid_request",
-                        "multiplexed invoke is unsupported for wasm plugins",
+                        "multiplexed invoke is unsupported for wasm packages",
                     ),
                 );
             };
-            return self.on_invoke_wasm(plugin, invoke, writer).map(Some);
+            return self.on_invoke_wasm(package, invoke, writer).map(Some);
+        }
+        if self.active_wasm_sha256.is_some()
+            && !self.constructions.contains_key(&invoke.construction)
+            && !self.weightless_constructions.contains_key(&invoke.construction)
+        {
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            return finish_frame(
+                &mut sink,
+                refusal(
+                    "invoke",
+                    "unknown_construction",
+                    &format!("construction {:?} is not loaded", invoke.construction),
+                ),
+            );
         }
         let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
         let (prepared_app, prepared_quantize) = {
@@ -6852,8 +7563,13 @@ impl ExecutorSession {
             return self.query_device_physical_total_mem(device_ordinal);
         }
         #[cfg(all(feature = "metal", not(feature = "cuda")))]
-        return self.query_device_physical_total_mem(0);
-        None
+        {
+            self.query_device_physical_total_mem(0)
+        }
+        #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
+        {
+            None
+        }
     }
 
 }
@@ -19074,5 +19790,244 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let err = emit_result_doc(Path::new(""), &[0xff, 0xfe, 0x00])
             .expect_err("non-utf8 inline_only must fail loudly");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn wasm_cache_eviction_prunes_constructions_and_bridge_wires_emit_and_rejects_memo() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Cache eviction at >64 distinct `.wasm` modules prunes matching `wasm_constructions`
+        //    and reports evicted construction names in `Start.fields.evicted_wasm_constructions`.
+        let mut sess = ExecutorSession::new(ServerConfig::default());
+        let build_unique_wasm = |tag: u32| {
+            let body = format!("{{\"tag\":{tag}}}");
+            let body_len = body.len();
+            let body_escaped = body.replace('"', "\\\"");
+            wat::parse_str(&format!(
+                r#"
+(component
+  (import "cozy:package/host@0.3.0" (instance $host
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+  ))
+  (alias export $host "error" (type $herr))
+  (core module $m
+    (memory (export "memory") 1)
+    (data (i32.const 1024) "{body_escaped}")
+    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 2048))
+    (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+      (i32.store8 (i32.const 64) (i32.const 0))
+      (i32.store (i32.const 68) (i32.const 1024))
+      (i32.store (i32.const 72) (i32.const {body_len}))
+      (i32.const 64)
+    )
+  )
+  (core instance $mi (instantiate $m))
+  (alias core export $mi "memory" (core memory $mem))
+  (alias core export $mi "cabi_realloc" (core func $realloc))
+  (alias core export $mi "invoke" (core func $c_inv))
+  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
+    (canon lift (core func $c_inv) (memory $mem) (realloc $realloc))
+  )
+)
+"#
+            ))
+            .expect("valid unique wasm component")
+        };
+
+        let mut total_evicted = Vec::new();
+        for i in 0..=(MAX_CACHED_WASM_MODULES as u32) {
+            let wasm_path = dir.path().join(format!("mod_{i}.wasm"));
+            fs::write(&wasm_path, build_unique_wasm(i)).unwrap();
+            let start = sess.on_start(executor_api::Start {
+                devices: "cpu".into(),
+                application: format!("wasm:app-{i}"),
+                wasm_module: Some(wasm_path),
+                ..executor_api::Start::default()
+            });
+            assert!(start.ok, "start {i} failed: {} {}", start.code, start.detail);
+            if let Some(arr) = start
+                .fields
+                .get("evicted_wasm_constructions")
+                .and_then(Value::as_array)
+            {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        total_evicted.push(s.to_owned());
+                    }
+                }
+            }
+            let load = sess.on_load(executor_api::Load {
+                construction: format!("c-wasm-{i}"),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cpu".into(),
+                models: vec![],
+                attention_pin: String::new(),
+                store_leases: vec![],
+            });
+            assert!(load.ok, "load {i} failed: {} {}", load.code, load.detail);
+        }
+        assert!(
+            total_evicted.contains(&"c-wasm-0".to_owned()),
+            "expected LRU construction c-wasm-0 to be pruned and reported on eviction; got {total_evicted:?}"
+        );
+        assert!(
+            !sess.wasm_constructions.contains_key("c-wasm-0"),
+            "evicted construction must not remain dangling in wasm_constructions"
+        );
+        assert!(sess.wasm_modules.len() <= MAX_CACHED_WASM_MODULES);
+        assert!(sess.wasm_constructions.len() <= MAX_CACHED_WASM_CONSTRUCTIONS);
+
+        // 2. BridgeBackend fails loudly on `memo-get` instead of silently returning None, AND
+        //    wires `emit-output` into `Frame.outputs` with the emitted name and media_type.
+        let bridge_wasm = wat::parse_str(
+            r#"
+(component
+  (import "cozy:package/host@0.3.0" (instance $host
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+    (export "artifact" (type $art (sub resource)))
+    (export "memo-get" (func (param "key" string) (result (result (option (list u8)) (error $err)))))
+    (export "write-output" (func (param "name" string) (param "mime" string) (param "bytes" (list u8)) (result (result (own $art) (error $err)))))
+    (export "emit-output" (func (param "name" string) (param "art" (borrow $art)) (result (result (error $err)))))
+  ))
+  (alias export $host "error" (type $herr))
+  (alias export $host "artifact" (type $hart))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 8192))
+    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local.set $ptr (global.get $bump))
+      (global.set $bump (i32.add (local.get $ptr) (i32.and (i32.add (local.get 3) (i32.const 7)) (i32.const -8))))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+
+  (alias export $host "memo-get" (func $f_mget))
+  (alias export $host "write-output" (func $f_write))
+  (alias export $host "emit-output" (func $f_emit))
+  (core func $c_mget (canon lower (func $f_mget) (memory $mem) (realloc $realloc)))
+  (core func $c_write (canon lower (func $f_write) (memory $mem) (realloc $realloc)))
+  (core func $c_emit (canon lower (func $f_emit) (memory $mem) (realloc $realloc)))
+  (core func $c_drop (canon resource.drop $hart))
+
+  (core instance $hc
+    (export "memo-get" (func $c_mget))
+    (export "write-output" (func $c_write))
+    (export "emit-output" (func $c_emit))
+    (export "art-drop" (func $c_drop))
+  )
+
+  (core module $core
+    (import "mem" "memory" (memory 2))
+    (import "h" "memo-get" (func $mget (param i32 i32 i32)))
+    (import "h" "write-output" (func $write (param i32 i32 i32 i32 i32 i32 i32)))
+    (import "h" "emit-output" (func $emit (param i32 i32 i32 i32)))
+    (import "h" "art-drop" (func $drop (param i32)))
+
+    (data (i32.const 100) "k1")
+    (data (i32.const 120) "raw")
+    (data (i32.const 140) "hero_video")
+    (data (i32.const 160) "video/mp4")
+    (data (i32.const 180) "MP4BYTES")
+    (data (i32.const 200) "{\"memo_rejected\":true}")
+    (data (i32.const 240) "unexpected_memo_ok")
+
+    (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+      (local $h i32)
+      ;; memo-get MUST return Err (discriminant byte == 1) in GPU worker
+      (call $mget (i32.const 100) (i32.const 2) (i32.const 2000))
+      (if (i32.eqz (i32.load8_u (i32.const 2000)))
+        (then
+          (i32.store8 (i32.const 4200) (i32.const 1))
+          (i32.store (i32.const 4204) (i32.const 240))
+          (i32.store (i32.const 4208) (i32.const 18))
+          (i32.store (i32.const 4212) (i32.const 240))
+          (i32.store (i32.const 4216) (i32.const 18))
+          (i32.store8 (i32.const 4220) (i32.const 0))
+          (return (i32.const 4200))
+        )
+      )
+      ;; write-output("raw", "video/mp4") then emit-output("hero_video", h)
+      (call $write (i32.const 120) (i32.const 3) (i32.const 160) (i32.const 9) (i32.const 180) (i32.const 8) (i32.const 2100))
+      (local.set $h (i32.load (i32.const 2104)))
+      (call $emit (i32.const 140) (i32.const 10) (local.get $h) (i32.const 2140))
+      (call $drop (local.get $h))
+
+      (i32.store8 (i32.const 4200) (i32.const 0))
+      (i32.store (i32.const 4204) (i32.const 200))
+      (i32.store (i32.const 4208) (i32.const 22))
+      (i32.const 4200)
+    )
+  )
+
+  (core instance $ci (instantiate $core (with "mem" (instance $mem_inst)) (with "h" (instance $hc))))
+  (alias core export $ci "invoke" (core func $c_invoke))
+  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
+    (canon lift (core func $c_invoke) (memory $mem) (realloc $realloc))
+  )
+)
+"#,
+        )
+        .expect("valid bridge parity component");
+        let bridge_path = dir.path().join("bridge.wasm");
+        fs::write(&bridge_path, &bridge_wasm).unwrap();
+        let spool = dir.path().join("spool-bridge");
+        fs::create_dir_all(&spool).unwrap();
+
+        let mut bridge_sess = ExecutorSession::new(ServerConfig::default());
+        assert!(
+            bridge_sess
+                .on_start(executor_api::Start {
+                    devices: "cpu".into(),
+                    application: "wasm:bridge".into(),
+                    wasm_module: Some(bridge_path),
+                    ..executor_api::Start::default()
+                })
+                .ok
+        );
+        assert!(
+            bridge_sess
+                .on_load(executor_api::Load {
+                    construction: "c-bridge".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: "cpu".into(),
+                    models: vec![],
+                    attention_pin: String::new(),
+                    store_leases: vec![],
+                })
+                .ok
+        );
+        let mut sink = Vec::new();
+        let mut bridge_inv = match sample_invoke_command("req-bridge", &spool) {
+            Command::Invoke(i) => *i,
+            _ => unreachable!(),
+        };
+        bridge_inv.construction = "c-bridge".into();
+        bridge_inv.entrypoint = "run".into();
+        let inv = bridge_sess
+            .on_invoke(bridge_inv, &mut sink)
+            .expect("invoke bridge");
+        assert_eq!(
+            inv.outcome.as_ref().map(|o| o.terminal.as_str()),
+            Some("succeeded"),
+            "bridge invoke failed: {:?}",
+            inv.outcome
+        );
+        assert!(
+            inv.outputs
+                .iter()
+                .any(|o| o.output_id == "hero_video" && o.media_type == "video/mp4"),
+            "expected emitted hero_video (video/mp4) in Frame.outputs, got {:?}",
+            inv.outputs
+        );
     }
 }
