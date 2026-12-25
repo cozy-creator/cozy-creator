@@ -29,7 +29,7 @@ use super::{
     crdt::Document,
     db::CardRow,
     folder::{self, Folder, Lock},
-    format::{self, ASSET_TYPE, ENHANCED, EnhancedPrompt, NODE_KIND, REWRITER, TEXT, canonical},
+    format::{self, ASSET_TYPE, VIDEO_TIMELINE, ENHANCED, EnhancedPrompt, NODE_KIND, REWRITER, TEXT, canonical},
     graph::{self, name_key},
     history,
     nodes::{self, Shown, View},
@@ -106,6 +106,7 @@ struct Wrote {
     rev: Option<String>,
     kind: Option<String>,
     asset_type: FieldPresence<String>,
+    video_timeline: Option<Value>,
     /// One project-owned document on a tool-less image. Treat it as a unit so
     /// a concurrent edit cannot silently combine different sets of takes.
     character: Option<Value>,
@@ -133,6 +134,7 @@ impl Wrote {
     fn says(&self) -> bool {
         self.kind.is_some()
             || self.asset_type.is_set()
+            || self.video_timeline.is_some()
             || self.character.is_some()
             || self.description.is_some()
             || self.text.is_some()
@@ -157,6 +159,7 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
         rev: None,
         kind: None,
         asset_type: FieldPresence::Absent,
+        video_timeline: None,
         character: None,
         description: None,
         text: None,
@@ -185,6 +188,10 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
             "kind" => match value.as_str().filter(|kind| node::KINDS.contains(kind)) {
                 Some(kind) => wrote.kind = Some(kind.to_owned()),
                 None => told.error(path, format!("kind is image, video, audio, text or edit, not {value}")),
+            },
+            VIDEO_TIMELINE => match super::video_timeline::parse(value) {
+                Ok(_) => wrote.video_timeline = Some(value.clone()),
+                Err(why) => told.error(path, why.into_message()),
             },
             ASSET_TYPE => match value {
                 Value::Null => wrote.asset_type = FieldPresence::Null,
@@ -538,6 +545,20 @@ const NODE_FIELDS: &[NodeFieldSpec] = &[
         },
     },
     NodeFieldSpec {
+        key: VIDEO_TIMELINE,
+        kind: NodeFieldKind::Scalar {
+            crdt_key: VIDEO_TIMELINE,
+            extract_wrote: |w| w.video_timeline.clone(),
+            extract_view: |v| json!(v.video_timeline),
+            validate_wrote: always_valid,
+            apply: |planning, merge, path, before, merged| {
+                merge.ask.fields.insert(VIDEO_TIMELINE.to_owned(), merged.clone());
+                planning.change(path, before, merged);
+                merge.changed.push(VIDEO_TIMELINE.to_owned());
+            },
+        },
+    },
+    NodeFieldSpec {
         key: ASSET_TYPE,
         kind: NodeFieldKind::Scalar {
             crdt_key: ASSET_TYPE,
@@ -728,6 +749,9 @@ impl Planning<'_> {
             return None;
         }
         let mut fields = Map::new();
+        if let Some(value) = wrote.video_timeline.as_ref().filter(|v| !v.is_null()) {
+            fields.insert(VIDEO_TIMELINE.to_owned(), value.clone());
+        }
         if let Some(value) = &wrote.character {
             fields.insert("character".to_owned(), value.clone());
         }
@@ -747,6 +771,7 @@ impl Planning<'_> {
         }
         let mut changed: Vec<String> = [
             (ASSET_TYPE, wrote.asset_type.is_present()),
+            (VIDEO_TIMELINE, wrote.video_timeline.as_ref().is_some_and(|v| !v.is_null())),
             ("description", wrote.description.is_some()),
             (TEXT, wrote.text.is_some()),
             (REWRITER, wrote.rewriter.is_present()),
@@ -819,6 +844,9 @@ impl Planning<'_> {
                 }
             },
         };
+        if wrote.video_timeline.as_ref().is_some_and(|v| !v.is_null()) && kind != "video" {
+            self.told.error(format!("{name}.{VIDEO_TIMELINE}"), "only video nodes have a generation timeline");
+        }
         let resolved_attach = self.resolve_attached_to(name, &kind, &wrote.attached_to).flatten();
         if wrote.collapsed == Some(true) && kind != TEXT {
             self.told.error(format!("{name}.collapsed"), "only a text node can be collapsed");
@@ -1064,6 +1092,7 @@ impl Planning<'_> {
         });
         let same_collapsed = wrote.collapsed.is_none_or(|flag| flag == now_collapsed);
         wrote.kind.as_ref().is_none_or(|kind| *kind == now.kind)
+            && wrote.video_timeline.as_ref().is_none_or(|mine| now.video_timeline.as_ref().unwrap_or(&Value::Null) == mine)
             && wrote.character.as_ref().is_none_or(|mine| now.fields.get("character") == Some(mine))
             && wrote.asset_type.as_option().is_none_or(|asset_type| asset_type == now.asset_type.as_ref())
             && words(&wrote.description, &now.description)
@@ -2084,6 +2113,9 @@ fn write(project: &Arc<Project>, folder: &Folder, name: &str, write: &Write, rea
             let description = ask.fields.get("description").and_then(Value::as_str);
             super::element(project, &project.id, name, None, description, copied(file(first)?), true, Default::default(), &Default::default()).map_err(|Refusal(why)| why)?;
             let mut extra = Map::new();
+            if let Some(timeline) = ask.fields.get(VIDEO_TIMELINE) {
+                extra.insert(VIDEO_TIMELINE.to_owned(), timeline.clone());
+            }
             if let Some(asset_type) = ask.fields.get(ASSET_TYPE) {
                 extra.insert(ASSET_TYPE.to_owned(), asset_type.clone());
             }
