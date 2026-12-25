@@ -129,7 +129,6 @@ pub struct CozytensorsConfigCtx<'a> {
     pub raw_config: &'a Json,
     pub sibling_mmproj_json: Option<&'a Json>,
     pub tokenizer: &'a Tokenizer,
-    pub uses_gguf_keys: bool,
 }
 
 /// Read-only context passed to [`LlmArchSpec::parse_gguf_config`] at checkpoint mount time.
@@ -208,6 +207,15 @@ pub trait LlmArchSpec: Send + Sync + 'static {
     /// Linked pure-math Strassen language model definition (`&'static Lm`).
     fn model(&self) -> &'static Lm;
 
+    /// Whether this architecture is qualified for in-process native diffusion text-encoder
+    /// dispatch inside `varena` (`cr-445`, `cl-1499`).
+    ///
+    /// Defaults to `false` (fail closed) until headless hidden-state extraction passes real-GPU
+    /// parity qualification.
+    fn supports_native_text_encoder(&self) -> bool {
+        false
+    }
+
     /// Optional default video sampling FPS for multimodal checkpoints of this architecture.
     fn default_video_sample_fps(&self) -> Option<f64> {
         None
@@ -216,6 +224,11 @@ pub trait LlmArchSpec: Send + Sync + 'static {
     /// Optional HF↔GGUF weight-alias mapper applied when mounting checkpoints into
     /// [`CheckpointWeightStore`] and canonicalizing LLM LoRAs.
     fn weight_key_map(&self) -> Option<LlmWeightKeyMap> {
+        None
+    }
+
+    /// Why a LoRA's delta can't be added to the weight `stem` as this checkpoint holds it, given its slot config.
+    fn refuses_lora(&self, _config_json: &Json, _stem: &str) -> Option<&'static str> {
         None
     }
 
@@ -506,6 +519,7 @@ mod tests {
         forward: dummy_forward,
         media: None,
         draft: None,
+        chat_dialect: None,
     };
 
     struct FakeArchSpec;

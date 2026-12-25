@@ -4,11 +4,12 @@ use std::process::ExitCode;
 
 use clap::Args;
 
+use cozy_eval::manifest::default_model_catalog;
 use cozy_eval::metrics::video::{DEFAULT_VIDEO_KEYFRAMES, VideoEvalConfig};
 use cozy_eval::metrics::vlm_judge::DEFAULT_VLM_MAX_SIDE;
 use cozy_eval::prompt_expander::{
     CalciferRewriteHttpClient, PromptExpanderConfig, PromptExpanderCorpus, PromptExpanderScorers,
-    apply_item_shard, parse_shard_spec, prompt_expander_model_catalog, render_prompt_expander_html,
+    apply_item_shard, parse_shard_spec, render_prompt_expander_html,
     render_prompt_expander_markdown, resolve_hub_prompt_expander_corpus,
     resolve_prompt_expander_models, run_prompt_expander_benchmark_with_scorers,
     save_prompt_expander_json,
@@ -25,7 +26,7 @@ pub(crate) struct PromptExpanderArgs {
     /// Path to a local `PromptExpanderCorpus` JSON file (for local development; prefer `--dataset <org/name[@rev]>` from TensorHub).
     #[arg(long = "corpus-file", visible_alias = "corpus", value_name = "PATH")]
     corpus_file: Option<PathBuf>,
-    /// Optional comma-separated category filter (e.g. `geneval,dpg_presence_absence,ocr_typography,aesthetic_sdxl_dialect,image_edit,reference_identity`).
+    /// Optional comma-separated category filter (e.g. `geneval,dpg_presence_absence,ocr_typography,image_edit,reference_identity`).
     #[arg(long)]
     categories: Option<String>,
     /// Optional comma-separated corpus item IDs to run.
@@ -206,7 +207,7 @@ impl PromptExpanderArgs {
             Ok((corpus, dir))
         } else {
             Err(EvalError::Config(
-                "a prompt-expander dataset is required: pass `--dataset <org/name[@rev]>` from TensorHub (e.g. `--dataset fidika/kontext-bench@1.0.0` or `--dataset fidika/dpg-bench@1.0.0`), or `--corpus-file <path.json>` for local development"
+                "a prompt-expander dataset is required: pass `--dataset <org/name[@rev]>` from TensorHub (e.g. `--dataset black-forest-labs/kontext-bench@1.0.0` or `--dataset tencentqqgylab/dpg-bench@1.0.0`), or `--corpus-file <path.json>` for local development"
                     .into(),
             ))
         }
@@ -219,7 +220,7 @@ impl PromptExpanderArgs {
         let vlm_backend = self.vlm.connect(judge, &self.vlm_model)?.filter(|_| judge);
         let (loaded_corpus, ds_dir) = self.load_corpus()?;
 
-        let catalog = prompt_expander_model_catalog();
+        let catalog = default_model_catalog();
         let selected_models = resolve_prompt_expander_models(&self.models, &catalog)?;
         let cat_filter = self.categories.as_deref().map(parse_csv_list);
         let item_filter = self.items.as_deref().map(parse_csv_list);

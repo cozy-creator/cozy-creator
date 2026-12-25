@@ -1,15 +1,12 @@
-//! Bounded source-scoped baked LoRA/DoRA weight cache and pre-Ready GPU-bake hook
-//! (`cr-430`, `cr-444` P0-1, `review-5400-exec` S1/S2).
+//! Adapters (LoRA, DoRA) merged into weights: what applies to a weight, the CPU merge, and the
+//! copies of merged weights kept in RAM.
 //!
-//! Architecture invariants:
-//! - Every weight source owns a process-global monotonic `source_id` via
-//!   [`next_source_instance_id`]. [`BakedWeightKey`] includes
-//!   `(source_id, base_revision, slot, key, lora_epoch, adapter_digest, encoding, conversion_policy)`
-//!   so two stores sharing one [`BakedWeightCache`] NEVER cross-hit another checkpoint.
-//! - In-flight bakes are checked against `(base_revision, lora_epoch)` via
-//!   [`BakedWeightCache::get_or_bake_checked`] before insertion so stale bakes are rejected.
-//! - GPU baking (`Engine::is_cuda()`) runs strictly BEFORE `Ready` and never silently falls back
-//!   to CPU baking on GPU OOM or silently drops DoRA magnitudes.
+//! A GPU engine merges a weight where it lands, right after its checkpoint bytes are uploaded
+//! (`gpu_merge`). It keeps a copy in RAM only for weights that are streamed every step. A CPU engine
+//! merges when it loads the weight. Neither falls back to the other.
+//!
+//! [`BakedWeightKey`] names the store, its revision and the adapter stack, so a copy is never used
+//! for another checkpoint or another set of adapters.
 
 #![forbid(unsafe_code)]
 
@@ -22,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{DType, WeightEncoding};
 use crate::adapter::{LoraDelta, LoraEpochDigest, LoraSet};
-use crate::engine::Engine;
 
 /// Default host-memory budget for [`BakedWeightCache`] (`2 GiB`).
 pub const DEFAULT_BAKED_WEIGHT_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024;
@@ -330,27 +326,6 @@ impl BakedWeightCache {
         }
     }
 
-    /// Attempt to expand `max_bytes` to cover `required_bytes` if this cache has a dynamic
-    /// host-RAM ceiling (`A9`) and live OS memory admission permits the increase.
-    pub fn try_grow_for_plan(&self, required_bytes: usize) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if required_bytes <= inner.stats.max_bytes {
-            return true;
-        }
-        let Some(ceiling) = inner.dynamic_host_ceiling else {
-            return false;
-        };
-        if required_bytes > ceiling {
-            return false;
-        }
-        let delta = required_bytes.saturating_sub(inner.stats.max_bytes);
-        if !varena::live_host_admission_allows(delta) {
-            return false;
-        }
-        inner.stats.max_bytes = required_bytes;
-        true
-    }
-
     #[inline]
     pub fn max_bytes(&self) -> usize {
         self.inner
@@ -360,39 +335,38 @@ impl BakedWeightCache {
             .max_bytes
     }
 
-    #[inline]
-    pub fn has_dynamic_host_ceiling(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .dynamic_host_ceiling
-            .is_some()
-    }
-
-    /// Unused capacity plus entries the LRU can actually evict. Plan hits
-    /// are borrowed during this check, so they are charged exactly once.
-    pub(crate) fn available_for_misses(&self) -> usize {
+    /// Bytes that can be kept for a plan that misses `missing`, counting entries nobody borrows as
+    /// free. Grows up to the host ceiling, but only if that makes all of `missing` fit.
+    #[cfg(any(feature = "cuda", test))]
+    pub(crate) fn room_for_plan(&self, missing: usize) -> usize {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.reap_retired();
         let free = inner
             .stats
             .max_bytes
             .saturating_sub(inner.stats.current_bytes);
-        inner
+        let room = inner
             .entries
             .values()
             .filter(|(bytes, _)| Arc::strong_count(bytes) == 1)
-            .fold(free, |room, (bytes, _)| room.saturating_add(bytes.len()))
+            .fold(free, |room, (bytes, _)| room.saturating_add(bytes.len()));
+        let grow = missing.saturating_sub(room);
+        let grown = inner.stats.max_bytes.saturating_add(grow);
+        if grow == 0
+            || inner.dynamic_host_ceiling.is_none_or(|c| grown > c)
+            || !varena::live_host_admission_allows(grow)
+        {
+            return room;
+        }
+        inner.stats.max_bytes = grown;
+        missing
     }
 
-    pub(crate) fn contains_all(&self, held: &[(BakedWeightKey, Arc<Vec<u8>>)]) -> bool {
+    /// Whether the machine has memory for `bytes` more right now.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn admits(&self, bytes: usize) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        held.iter().all(|(key, bytes)| {
-            inner
-                .entries
-                .get(key)
-                .is_some_and(|(v, _)| Arc::ptr_eq(bytes, v))
-        })
+        inner.dynamic_host_ceiling.is_none() || varena::live_host_admission_allows(bytes)
     }
 
     pub fn get(&self, key: &BakedWeightKey) -> Option<Arc<Vec<u8>>> {
@@ -426,13 +400,12 @@ impl BakedWeightCache {
         &self,
         key: BakedWeightKey,
         is_fresh: impl Fn() -> bool,
-        bake: impl FnOnce() -> Result<(Vec<u8>, bool), ExecError>,
+        bake: impl FnOnce() -> Result<Vec<u8>, ExecError>,
     ) -> Result<Arc<Vec<u8>>, ExecError> {
         if let Some(hit) = self.get(&key) {
             return Ok(hit);
         }
-        let (bytes, used_gpu) = bake()?;
-        let arc = Arc::new(bytes);
+        let arc = Arc::new(bake()?);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !is_fresh() {
             inner.stats.stale_rejections = inner.stats.stale_rejections.saturating_add(1);
@@ -444,11 +417,7 @@ impl BakedWeightCache {
             });
         }
         inner.stats.bakes = inner.stats.bakes.saturating_add(1);
-        if used_gpu {
-            inner.stats.gpu_bakes = inner.stats.gpu_bakes.saturating_add(1);
-        } else {
-            inner.stats.cpu_bakes = inner.stats.cpu_bakes.saturating_add(1);
-        }
+        inner.stats.cpu_bakes = inner.stats.cpu_bakes.saturating_add(1);
         // Another loader may have finished this exact bake while our lock
         // was released. Preserve its readers and avoid charging it twice.
         if let Some((published, _)) = inner.entries.get(&key) {
@@ -458,13 +427,11 @@ impl BakedWeightCache {
         Ok(arc)
     }
 
-    /// Return cached bytes on hit, or run `bake` outside the lock (`(bytes, used_gpu)`) on miss.
-    pub fn get_or_bake(
-        &self,
-        key: BakedWeightKey,
-        bake: impl FnOnce() -> Result<(Vec<u8>, bool), ExecError>,
-    ) -> Result<Arc<Vec<u8>>, ExecError> {
-        self.get_or_bake_checked(key, || true, bake)
+    #[cfg(feature = "cuda")]
+    pub(crate) fn count_gpu_merge(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.stats.bakes = inner.stats.bakes.saturating_add(1);
+        inner.stats.gpu_bakes = inner.stats.gpu_bakes.saturating_add(1);
     }
 
     /// Remove all entries belonging strictly to `source_id`, leaving other sources untouched.
@@ -474,30 +441,6 @@ impl BakedWeightCache {
             .entries
             .keys()
             .filter(|k| k.source_id == source_id)
-            .cloned()
-            .collect();
-        stale.into_iter().filter(|k| inner.remove_key(k)).count()
-    }
-
-    /// Remove stale entries for `source_id` whose `(base_revision, lora_epoch, adapter_digest)`
-    /// no longer match, without disturbing any other source sharing this cache.
-    pub fn retain_source_epoch(
-        &self,
-        source_id: u64,
-        base_revision: u64,
-        lora_epoch: u64,
-        adapter_digest: [u8; 32],
-    ) -> usize {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let stale: Vec<_> = inner
-            .entries
-            .keys()
-            .filter(|k| {
-                k.source_id == source_id
-                    && (k.base_revision != base_revision
-                        || k.lora_epoch != lora_epoch
-                        || k.adapter_digest != adapter_digest)
-            })
             .cloned()
             .collect();
         stale.into_iter().filter(|k| inner.remove_key(k)).count()
@@ -516,6 +459,182 @@ impl BakedWeightCache {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.reap_retired();
         inner.stats
+    }
+}
+
+/// The adapters that apply to one weight, and where its merged copy is kept in RAM.
+pub struct WeightAdapters {
+    name: String,
+    module: String,
+    encoding: WeightEncoding,
+    bytes: usize,
+    shape: (usize, usize),
+    /// In merge order. Each has at least one delta for `module`.
+    sets: Vec<Arc<LoraSet>>,
+    cache: Arc<BakedWeightCache>,
+    cache_key: BakedWeightKey,
+}
+
+impl WeightAdapters {
+    /// `None` if none of `sets` changes the weight.
+    pub(crate) fn new(
+        cache_key: BakedWeightKey,
+        module: &str,
+        bytes: usize,
+        sets: Vec<Arc<LoraSet>>,
+        cache: Arc<BakedWeightCache>,
+    ) -> Option<Self> {
+        let sets: Vec<_> = sets
+            .into_iter()
+            .filter(|set| !set.deltas_for(module).is_empty())
+            .collect();
+        let shape = {
+            let first = sets.first()?.deltas_for(module)[0];
+            (first.out_features, first.in_features)
+        };
+        Some(Self {
+            name: format!("{}:{}", cache_key.slot, cache_key.key),
+            module: module.to_owned(),
+            encoding: cache_key.encoding,
+            bytes,
+            shape,
+            sets,
+            cache,
+            cache_key,
+        })
+    }
+
+    /// The merged weight, if RAM has it.
+    pub(crate) fn ram_copy(&self) -> Option<Arc<Vec<u8>>> {
+        self.cache.get(&self.cache_key)
+    }
+
+    /// The merged weight for a CPU engine.
+    pub(crate) fn merged_on_cpu(
+        &self,
+        is_fresh: impl Fn() -> bool,
+        base: impl FnOnce() -> Result<Vec<u8>, ExecError>,
+    ) -> Result<Arc<Vec<u8>>, ExecError> {
+        self.cache
+            .get_or_bake_checked(self.cache_key.clone(), is_fresh, || {
+                let mut bytes = base()?;
+                if self.one_refit() {
+                    let deltas = &self.passes()[0];
+                    return bake_quantized_stack(self.encoding, deltas, &self.module, &bytes)
+                        .map_err(|e| self.explain(e));
+                }
+                let spec = DenseWeightSpec::new(self.encoding, self.shape.0, self.shape.1);
+                for set in &self.sets {
+                    bytes = bake_weight_bytes(set, &self.module, &bytes, spec)
+                        .map_err(|e| self.explain(e))?;
+                }
+                Ok(bytes)
+            })
+    }
+
+    /// `err` with the LoRAs being merged, the weight, and what to do about it.
+    pub(crate) fn explain(&self, err: ExecError) -> ExecError {
+        let mut names: Vec<&str> = Vec::new();
+        for delta in self.passes().into_iter().flatten() {
+            if !names.contains(&delta.adapter_name) {
+                names.push(delta.adapter_name);
+            }
+        }
+        let what = format!(
+            "merging LoRA {} into {}",
+            names.join(" and LoRA "),
+            self.name
+        );
+        const WITHOUT: &str = "Render without the LoRA, or with another version of it.";
+        match err {
+            ExecError::OutOfMemory {
+                location,
+                requested_bytes,
+                available_bytes,
+            } => ExecError::OutOfMemory {
+                location: format!(
+                    "{location}, {what} (render a smaller or shorter output, or without the LoRA)"
+                ),
+                requested_bytes,
+                available_bytes,
+            },
+            ExecError::Unsupported { detail, .. } => ExecError::Unsupported {
+                context: what,
+                detail: format!("{detail}. {WITHOUT}"),
+            },
+            ExecError::Backend { detail, .. } => ExecError::Backend {
+                context: what,
+                detail: format!("{detail}. {WITHOUT}"),
+            },
+            other => other,
+        }
+    }
+
+    /// FP8 and NVFP4 fit new scales, so all their adapters are added before one requantization.
+    fn one_refit(&self) -> bool {
+        matches!(self.encoding, WeightEncoding::Fp8 | WeightEncoding::NvFp4)
+    }
+
+    /// The deltas, grouped by how many times the weight is rewritten.
+    pub(crate) fn passes(&self) -> Vec<Vec<LoraDelta<'_>>> {
+        let sets = self.sets.iter().map(|set| set.deltas_for(&self.module));
+        if self.one_refit() {
+            vec![sets.flatten().collect()]
+        } else {
+            sets.collect()
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl WeightAdapters {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn encoding(&self) -> WeightEncoding {
+        self.encoding
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn shape(&self) -> (usize, usize) {
+        self.shape
+    }
+
+    pub(crate) fn shape_i32(&self) -> Result<(i32, i32), ExecError> {
+        match (i32::try_from(self.shape.0), i32::try_from(self.shape.1)) {
+            (Ok(rows), Ok(cols)) => Ok((rows, cols)),
+            _ => Err(ExecError::Backend {
+                context: self.name.clone(),
+                detail: format!("shape {:?} exceeds i32::MAX", self.shape),
+            }),
+        }
+    }
+
+    /// The largest total rank merged at once.
+    pub(crate) fn max_rank(&self) -> usize {
+        self.passes()
+            .iter()
+            .map(|deltas| deltas.iter().map(|d| d.rank).sum())
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn cache(&self) -> &Arc<BakedWeightCache> {
+        &self.cache
+    }
+
+    pub(crate) fn count_gpu_merge(&self) {
+        self.cache.count_gpu_merge();
+    }
+
+    /// Stores the merged weight and returns it, unless the cache has no room for it.
+    pub(crate) fn keep_in_ram(&self, merged: Vec<u8>) -> Option<Arc<Vec<u8>>> {
+        self.cache.insert(self.cache_key.clone(), Arc::new(merged));
+        self.ram_copy()
     }
 }
 
@@ -552,1690 +671,6 @@ impl DenseWeightSpec {
             | WeightEncoding::GgmlQ6K => None,
         }
     }
-}
-
-/// GPU-bake hook invoked BEFORE `Ready` (or inside a pre-allocated pre-Ready scratch workspace)
-/// when [`Engine::is_cuda`] is `true`.
-///
-/// Must NEVER silently fall back to CPU baking on GPU OOM or silently drop DoRA magnitudes;
-/// unsupported lanes must return `Err(ExecError::Unsupported { .. })`.
-pub trait DenseLoraGpuBakeHook: Send + Sync {
-    #[allow(clippy::too_many_arguments)]
-    fn try_bake_dense_bytes(
-        &self,
-        engine: &Engine,
-        loras: &LoraSet,
-        module_key: &str,
-        base_bytes: &[u8],
-        dtype: DType,
-        out_features: usize,
-        in_features: usize,
-    ) -> Result<Option<Vec<u8>>, ExecError>;
-
-    /// Native GPU `int8.convrot` (`H4^⊗4 / 16` regular Hadamard-256) LoRA baking over canonical
-    /// packed `[weight, scale]` bytes (`A9`).
-    #[allow(clippy::too_many_arguments)]
-    fn try_bake_int8_convrot_bytes(
-        &self,
-        engine: &Engine,
-        loras: &LoraSet,
-        module_key: &str,
-        base_packed_bytes: &[u8],
-        out_features: usize,
-        in_features: usize,
-    ) -> Result<Option<Vec<u8>>, ExecError> {
-        let _ = (
-            engine,
-            loras,
-            module_key,
-            base_packed_bytes,
-            out_features,
-            in_features,
-        );
-        Ok(None)
-    }
-
-    /// Native GPU `fp8.rowwise` (OCP E4M3FN weights + per-row F32 scales) LoRA baking over
-    /// canonical packed `[weight, scale]` bytes (`cr-434` Item 7).
-    #[allow(clippy::too_many_arguments)]
-    fn try_bake_fp8_rowwise_bytes(
-        &self,
-        engine: &Engine,
-        loras: &LoraSet,
-        module_key: &str,
-        base_packed_bytes: &[u8],
-        out_features: usize,
-        in_features: usize,
-    ) -> Result<Option<Vec<u8>>, ExecError> {
-        let _ = (
-            engine,
-            loras,
-            module_key,
-            base_packed_bytes,
-            out_features,
-            in_features,
-        );
-        Ok(None)
-    }
-
-    /// Native GPU `nvfp4` (group-16 E2M1 `low_first` nibbles + E4M3 block scales + global F32
-    /// `scale_2`) LoRA baking over canonical packed `[weight, scale, scale_2]` bytes (`cr-434` Item 7).
-    #[allow(clippy::too_many_arguments)]
-    fn try_bake_nvfp4_bytes(
-        &self,
-        engine: &Engine,
-        loras: &LoraSet,
-        module_key: &str,
-        base_packed_bytes: &[u8],
-        out_features: usize,
-        in_features: usize,
-    ) -> Result<Option<Vec<u8>>, ExecError> {
-        let _ = (
-            engine,
-            loras,
-            module_key,
-            base_packed_bytes,
-            out_features,
-            in_features,
-        );
-        Ok(None)
-    }
-}
-
-/// Pre-Ready reusable CUDA device scratch workspace for bounded streaming-window LoRA baking
-/// when a plan's total adapted weights exceed `BakedWeightCache::max_bytes()` (`A9`).
-///
-/// Allocated strictly BEFORE `Ready` so post-Ready `weight_h2d` performs ZERO device allocations.
-#[cfg(feature = "cuda")]
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct CudaBakeScratchReq {
-    pub(crate) up_bytes: usize,
-    pub(crate) down_bytes: usize,
-    pub(crate) f32_bytes: usize,
-    pub(crate) raw_bytes: usize,
-    pub(crate) dst_packed_bytes: usize,
-    pub(crate) amax_scratch_bytes: usize,
-    pub(crate) row_gain_bytes: usize,
-}
-
-#[cfg(feature = "cuda")]
-#[derive(Default)]
-pub(crate) struct PreallocatedCudaBakeScratch {
-    up_buf: Option<crate::cuda_ffi::DeviceBuf>,
-    down_buf: Option<crate::cuda_ffi::DeviceBuf>,
-    delta_buf: Option<crate::cuda_ffi::DeviceBuf>,
-    w_f32_buf: Option<crate::cuda_ffi::DeviceBuf>,
-    raw_buf: Option<crate::cuda_ffi::DeviceBuf>,
-    dst_packed_buf: Option<crate::cuda_ffi::DeviceBuf>,
-    amax_scratch_buf: Option<crate::cuda_ffi::DeviceBuf>,
-    row_gain_buf: Option<crate::cuda_ffi::DeviceBuf>,
-    pinned_up: Option<crate::cuda_ffi::PinnedHostBuf>,
-    pinned_down: Option<crate::cuda_ffi::PinnedHostBuf>,
-    pinned_src: Option<crate::cuda_ffi::PinnedHostBuf>,
-    pinned_dst: Option<crate::cuda_ffi::PinnedHostBuf>,
-}
-
-#[cfg(feature = "cuda")]
-impl PreallocatedCudaBakeScratch {
-    pub(crate) fn clear(&mut self) {
-        self.up_buf = None;
-        self.down_buf = None;
-        self.delta_buf = None;
-        self.w_f32_buf = None;
-        self.raw_buf = None;
-        self.dst_packed_buf = None;
-        self.amax_scratch_buf = None;
-        self.row_gain_buf = None;
-        self.pinned_up = None;
-        self.pinned_down = None;
-        self.pinned_src = None;
-        self.pinned_dst = None;
-    }
-
-    pub(crate) fn ensure_capacity(
-        &mut self,
-        engine: &Engine,
-        req: CudaBakeScratchReq,
-    ) -> Result<(), ExecError> {
-        use crate::cuda_ffi::{DeviceBuf, PinnedHostBuf};
-
-        let cuda = engine.cuda_inner().map_err(|e| ExecError::Backend {
-            context: "preallocate_cuda_lora_bake_scratch".to_owned(),
-            detail: e.to_string(),
-        })?;
-        let (driver, device, stream) = (cuda.driver_arc(), cuda.device(), cuda.compute_stream());
-        let ensure_buf =
-            |slot: &mut Option<DeviceBuf>, needed: usize, tag: &str| -> Result<(), ExecError> {
-                if needed == 0 {
-                    return Ok(());
-                }
-                if slot.as_ref().is_some_and(|b| b.bytes() >= needed) {
-                    return Ok(());
-                }
-                let alloc_len = needed.max(256);
-                let buf =
-                    DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc_len, stream)
-                        .map_err(|e| map_cuda_bake_err(tag, alloc_len, e))?;
-                *slot = Some(buf);
-                Ok(())
-            };
-        ensure_buf(&mut self.up_buf, req.up_bytes, "lora_bake_scratch_up")?;
-        ensure_buf(&mut self.down_buf, req.down_bytes, "lora_bake_scratch_down")?;
-        ensure_buf(
-            &mut self.delta_buf,
-            req.f32_bytes,
-            "lora_bake_scratch_delta",
-        )?;
-        ensure_buf(&mut self.w_f32_buf, req.f32_bytes, "lora_bake_scratch_wf32")?;
-        ensure_buf(&mut self.raw_buf, req.raw_bytes, "lora_bake_scratch_raw")?;
-        ensure_buf(
-            &mut self.dst_packed_buf,
-            req.dst_packed_bytes,
-            "lora_bake_scratch_dst",
-        )?;
-        ensure_buf(
-            &mut self.amax_scratch_buf,
-            req.amax_scratch_bytes,
-            "lora_bake_scratch_amax",
-        )?;
-        ensure_buf(
-            &mut self.row_gain_buf,
-            req.row_gain_bytes,
-            "lora_bake_scratch_row_gain",
-        )?;
-        // Budgeted page-locked staging buffers for async H2D + fast D2H during cold LoRA baking;
-        // gracefully omitted when `varena::PinnedHostBudget` or `MemAvailable` is tight.
-        let budget = varena::global_pinned_host_budget();
-        let ensure_pinned = |slot: &mut Option<PinnedHostBuf>, needed: usize| {
-            if needed == 0 || slot.as_ref().is_some_and(|b| b.len() >= needed) {
-                return;
-            }
-            *slot = None;
-            if let Ok(Some(buf)) =
-                PinnedHostBuf::try_alloc_zeroed_budgeted(Arc::clone(&driver), needed, budget)
-            {
-                *slot = Some(buf);
-            }
-        };
-        ensure_pinned(&mut self.pinned_up, req.up_bytes);
-        ensure_pinned(&mut self.pinned_down, req.down_bytes);
-        ensure_pinned(&mut self.pinned_src, req.raw_bytes);
-        ensure_pinned(&mut self.pinned_dst, req.dst_packed_bytes);
-        Ok(())
-    }
-}
-
-/// Default [`DenseLoraGpuBakeHook`] running cuBLASLt FP32 `B @ A` + F32 addition (for dense
-/// BF16/FP16/F32) and native `lora_bake_int8_convrot` (for `int8.convrot`) on CUDA when
-/// `engine.is_cuda()` is `true`. Refuses GPU DoRA with [`ExecError::Unsupported`] and propagates
-/// GPU OOM as [`ExecError::OutOfMemory`] rather than silently falling back to CPU baking.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct EngineDenseLoraGpuBaker;
-
-impl DenseLoraGpuBakeHook for EngineDenseLoraGpuBaker {
-    fn try_bake_dense_bytes(
-        &self,
-        engine: &Engine,
-        loras: &LoraSet,
-        module_key: &str,
-        base_bytes: &[u8],
-        dtype: DType,
-        out_features: usize,
-        in_features: usize,
-    ) -> Result<Option<Vec<u8>>, ExecError> {
-        if !engine.is_cuda() {
-            return Ok(None);
-        }
-        #[cfg(feature = "cuda")]
-        {
-            bake_dense_lora_cuda(
-                engine,
-                loras,
-                module_key,
-                base_bytes,
-                dtype,
-                out_features,
-                in_features,
-                None,
-            )
-            .map(Some)
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (
-                loras,
-                module_key,
-                base_bytes,
-                dtype,
-                out_features,
-                in_features,
-            );
-            Err(ExecError::Unsupported {
-                context: format!("gpu_lora_bake({module_key})"),
-                detail: "CUDA engine requested GPU LoRA bake in a build without `cuda` feature"
-                    .to_owned(),
-            })
-        }
-    }
-
-    fn try_bake_int8_convrot_bytes(
-        &self,
-        engine: &Engine,
-        loras: &LoraSet,
-        module_key: &str,
-        base_packed_bytes: &[u8],
-        out_features: usize,
-        in_features: usize,
-    ) -> Result<Option<Vec<u8>>, ExecError> {
-        if !engine.is_cuda() {
-            return Ok(None);
-        }
-        #[cfg(feature = "cuda")]
-        {
-            bake_int8_convrot_lora_cuda(
-                engine,
-                loras,
-                module_key,
-                base_packed_bytes,
-                out_features,
-                in_features,
-                None,
-            )
-            .map(Some)
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (
-                loras,
-                module_key,
-                base_packed_bytes,
-                out_features,
-                in_features,
-            );
-            Err(ExecError::Unsupported {
-                context: format!("gpu_int8_convrot_lora_bake({module_key})"),
-                detail: "CUDA engine requested GPU int8.convrot LoRA bake in a build without `cuda` feature"
-                    .to_owned(),
-            })
-        }
-    }
-
-    fn try_bake_fp8_rowwise_bytes(
-        &self,
-        engine: &Engine,
-        loras: &LoraSet,
-        module_key: &str,
-        base_packed_bytes: &[u8],
-        out_features: usize,
-        in_features: usize,
-    ) -> Result<Option<Vec<u8>>, ExecError> {
-        if !engine.is_cuda() {
-            return Ok(None);
-        }
-        #[cfg(feature = "cuda")]
-        {
-            bake_fp8_rowwise_lora_cuda(
-                engine,
-                &loras.deltas_for(module_key),
-                module_key,
-                base_packed_bytes,
-                out_features,
-                in_features,
-                None,
-            )
-            .map(Some)
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (
-                loras,
-                module_key,
-                base_packed_bytes,
-                out_features,
-                in_features,
-            );
-            Err(ExecError::Unsupported {
-                context: format!("gpu_fp8_rowwise_lora_bake({module_key})"),
-                detail: "CUDA engine requested GPU fp8.rowwise LoRA bake in a build without `cuda` feature"
-                    .to_owned(),
-            })
-        }
-    }
-
-    fn try_bake_nvfp4_bytes(
-        &self,
-        engine: &Engine,
-        loras: &LoraSet,
-        module_key: &str,
-        base_packed_bytes: &[u8],
-        out_features: usize,
-        in_features: usize,
-    ) -> Result<Option<Vec<u8>>, ExecError> {
-        if !engine.is_cuda() {
-            return Ok(None);
-        }
-        #[cfg(feature = "cuda")]
-        {
-            bake_nvfp4_lora_cuda(
-                engine,
-                &loras.deltas_for(module_key),
-                module_key,
-                base_packed_bytes,
-                out_features,
-                in_features,
-                None,
-            )
-            .map(Some)
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (
-                loras,
-                module_key,
-                base_packed_bytes,
-                out_features,
-                in_features,
-            );
-            Err(ExecError::Unsupported {
-                context: format!("gpu_nvfp4_lora_bake({module_key})"),
-                detail: "CUDA engine requested GPU nvfp4 LoRA bake in a build without `cuda` feature"
-                    .to_owned(),
-            })
-        }
-    }
-}
-
-#[cfg(feature = "cuda")]
-fn map_cuda_bake_err(context: &str, requested: usize, err: crate::Error) -> ExecError {
-    match err {
-        crate::Error::Cancelled => ExecError::Cancelled,
-        crate::Error::Unsupported(msg) => ExecError::Unsupported {
-            context: context.to_owned(),
-            detail: msg,
-        },
-        crate::Error::OutOfMemory(msg) => ExecError::OutOfMemory {
-            location: format!("{context}: {msg}"),
-            requested_bytes: requested as u64,
-            available_bytes: 0,
-        },
-        crate::Error::ForeignMemoryPressure {
-            requested_bytes,
-            available_driver_bytes,
-            ..
-        } => ExecError::OutOfMemory {
-            location: context.to_owned(),
-            requested_bytes: requested_bytes as u64,
-            available_bytes: available_driver_bytes as u64,
-        },
-        other => ExecError::Backend {
-            context: context.to_owned(),
-            detail: other.to_string(),
-        },
-    }
-}
-
-#[cfg(feature = "cuda")]
-fn pack_single_delta_factors(
-    d: &crate::adapter::LoraDelta<'_>,
-    scale: f32,
-    out_features: usize,
-    in_features: usize,
-    ctx_name: &str,
-) -> Result<(Vec<u8>, Vec<u8>, usize), ExecError> {
-    let ctx_err = |detail: String| ExecError::Backend {
-        context: ctx_name.to_owned(),
-        detail,
-    };
-    if d.out_features != out_features || d.in_features != in_features {
-        return Err(ctx_err(format!(
-            "LoRA adapter {:?} shape [{}, {}] != [{out_features}, {in_features}]",
-            d.adapter_name, d.out_features, d.in_features
-        )));
-    }
-    if !d.strength.is_finite() || !d.lora_scale.is_finite() || !scale.is_finite() {
-        return Err(ctx_err(format!(
-            "LoRA adapter {:?} has non-finite scale",
-            d.adapter_name
-        )));
-    }
-    let r = d.rank;
-    if r == 0 {
-        return Ok((Vec::new(), Vec::new(), 0));
-    }
-    let mut up_bytes = vec![0u8; out_features * r * 4];
-    for (i, &v) in d.up.iter().enumerate() {
-        up_bytes[i * 4..(i + 1) * 4].copy_from_slice(&(v * scale).to_le_bytes());
-    }
-    let mut down_bytes = vec![0u8; r * in_features * 4];
-    for (i, &v) in d.down.iter().enumerate() {
-        down_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-    }
-    Ok((up_bytes, down_bytes, r))
-}
-
-/// Exact low-rank Hadamard-256 Gram DoRA row-gain & rescaled-`up` calculation (`GEMINI-NEXT-9` §3.5).
-///
-/// Since `H256` is orthonormal (`H256 H256^T = I`), for rotated packed `W_rot = Q * old_scale`:
-///   `v_o = W_rot[o] + lora_scale * B_o @ (A H256)`
-///   `||v_o||_2^2 = ||W_rot[o]||_2^2 + 2 s <W_rot[o], B_o A_rot> + s^2 B_o (A_rot A_rot^T) B_o^T`
-///   `g_o = mag[o] / ||v_o||_2` (or `1.0` if `||v_o||_2 == 0`, preserving zero rows)
-///   `row_gain[o] = 1 - strength + strength * g_o`
-///   `up_eff[o, r] = strength * g_o * lora_scale * B[o, r]`
-#[cfg(feature = "cuda")]
-fn compute_int8_convrot_dora_row_gains(
-    packed: &[u8],
-    scale_off: usize,
-    d: &crate::adapter::LoraDelta<'_>,
-    mag: &[f32],
-    out_features: usize,
-    in_features: usize,
-    ctx_name: &str,
-) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, usize), ExecError> {
-    let ctx_err = |detail: String| ExecError::Backend {
-        context: ctx_name.to_owned(),
-        detail,
-    };
-    if d.out_features != out_features || d.in_features != in_features {
-        return Err(ctx_err(format!(
-            "DoRA adapter {:?} shape [{}, {}] != [{out_features}, {in_features}]",
-            d.adapter_name, d.out_features, d.in_features
-        )));
-    }
-    if mag.len() != out_features {
-        return Err(ctx_err(format!(
-            "DoRA magnitude len {} != out_features {out_features}",
-            mag.len()
-        )));
-    }
-    if !d.strength.is_finite() || !d.lora_scale.is_finite() {
-        return Err(ctx_err(format!(
-            "DoRA adapter {:?} has non-finite scale",
-            d.adapter_name
-        )));
-    }
-    let rank = d.rank;
-    // Rotate only the `rank` rows of `down` (`A`) into the Hadamard-256 basis.
-    let mut a_rot = d.down.to_vec();
-    for r in 0..rank {
-        fwht256_regular_in_place(&mut a_rot[r * in_features..(r + 1) * in_features]);
-    }
-    // Exact f64 Gram matrix G[r1, r2] = <A_rot[r1], A_rot[r2]>.
-    let mut gram = vec![0.0_f64; rank * rank];
-    for r1 in 0..rank {
-        let a1 = &a_rot[r1 * in_features..(r1 + 1) * in_features];
-        for r2 in r1..rank {
-            let a2 = &a_rot[r2 * in_features..(r2 + 1) * in_features];
-            let dot: f64 = a1
-                .iter()
-                .zip(a2.iter())
-                .map(|(&x, &y)| f64::from(x) * f64::from(y))
-                .sum();
-            gram[r1 * rank + r2] = dot;
-            gram[r2 * rank + r1] = dot;
-        }
-    }
-
-    let lora_scale = f64::from(d.lora_scale);
-    let alpha = f64::from(d.strength);
-    let mut row_gain_bytes = vec![0u8; out_features * 4];
-    let mut up_bytes = vec![0u8; out_features * rank * 4];
-    let mut wa = vec![0.0_f64; rank];
-    let mut bs = vec![0.0_f64; rank];
-
-    for o in 0..out_features {
-        let s_sl = &packed[scale_off + o * 4..scale_off + (o + 1) * 4];
-        let old_scale = f64::from(f32::from_le_bytes([s_sl[0], s_sl[1], s_sl[2], s_sl[3]]));
-        let q_row = &packed[o * in_features..(o + 1) * in_features];
-
-        let q_sq: i64 = q_row
-            .iter()
-            .map(|&qb| {
-                let v = i64::from(qb as i8);
-                v * v
-            })
-            .sum();
-        let w_norm_sq = old_scale * old_scale * (q_sq as f64);
-
-        for r in 0..rank {
-            let a_row = &a_rot[r * in_features..(r + 1) * in_features];
-            let dot_qa: f64 = q_row
-                .iter()
-                .zip(a_row.iter())
-                .map(|(&qb, &av)| f64::from(qb as i8) * f64::from(av))
-                .sum();
-            wa[r] = old_scale * dot_qa;
-            bs[r] = lora_scale * f64::from(d.up[o * rank + r]);
-        }
-
-        let mut cross = 0.0_f64;
-        let mut quad = 0.0_f64;
-        for r1 in 0..rank {
-            cross += bs[r1] * wa[r1];
-            let mut g_b = 0.0_f64;
-            for r2 in 0..rank {
-                g_b += gram[r1 * rank + r2] * bs[r2];
-            }
-            quad += bs[r1] * g_b;
-        }
-        let v_norm = (w_norm_sq + 2.0 * cross + quad).max(0.0).sqrt();
-        let g_o = if v_norm > 0.0 {
-            f64::from(mag[o]) / v_norm
-        } else {
-            1.0
-        };
-        let gain = (1.0 - alpha + alpha * g_o) as f32;
-        row_gain_bytes[o * 4..(o + 1) * 4].copy_from_slice(&gain.to_le_bytes());
-
-        let up_coeff = alpha * g_o * lora_scale;
-        for r in 0..rank {
-            let u = (up_coeff * f64::from(d.up[o * rank + r])) as f32;
-            let off = (o * rank + r) * 4;
-            up_bytes[off..off + 4].copy_from_slice(&u.to_le_bytes());
-        }
-    }
-
-    let mut down_bytes = vec![0u8; rank * in_features * 4];
-    for (i, &v) in d.down.iter().enumerate() {
-        down_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-    }
-    Ok((row_gain_bytes, up_bytes, down_bytes, rank))
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn bake_dense_lora_cuda(
-    engine: &Engine,
-    loras: &LoraSet,
-    module_key: &str,
-    base_bytes: &[u8],
-    dtype: DType,
-    out_features: usize,
-    in_features: usize,
-    scratch: Option<&PreallocatedCudaBakeScratch>,
-) -> Result<Vec<u8>, ExecError> {
-    use crate::cuda_ffi::DeviceBuf;
-
-    let deltas = loras.deltas_for(module_key);
-    if deltas.is_empty() {
-        return Ok(base_bytes.to_vec());
-    }
-    let has_dora = deltas.iter().any(|d| d.dora_magnitude.is_some());
-    let ctx_name = format!("gpu_lora_bake({module_key})");
-    let ctx_err = |detail: String| ExecError::Backend {
-        context: ctx_name.clone(),
-        detail,
-    };
-    let dtype_code = match dtype {
-        DType::F32 => 0,
-        DType::Bf16 => 1,
-        DType::Fp16 => 2,
-        other => {
-            return Err(ExecError::Unsupported {
-                context: ctx_name,
-                detail: format!("unsupported dense LoRA dtype {other}"),
-            });
-        }
-    };
-    let elem_count = out_features
-        .checked_mul(in_features)
-        .ok_or_else(|| ctx_err("weight size overflow".into()))?;
-    let expected_bytes = elem_count
-        .checked_mul(dtype.byte_size())
-        .ok_or_else(|| ctx_err("byte size overflow".into()))?;
-    if base_bytes.len() != expected_bytes {
-        return Err(ExecError::ByteLengthMismatch {
-            context: ctx_name,
-            expected: expected_bytes,
-            actual: base_bytes.len(),
-        });
-    }
-    if elem_count == 0 {
-        return Ok(base_bytes.to_vec());
-    }
-
-    let (stacked_up, stacked_down, total_rank) = if !has_dora {
-        pack_stacked_lora_factors(&deltas, out_features, in_features, &ctx_name)?
-    } else {
-        let max_r = deltas.iter().map(|d| d.rank).max().unwrap_or(0);
-        (Vec::new(), Vec::new(), max_r)
-    };
-    if !has_dora && total_rank == 0 {
-        return Ok(base_bytes.to_vec());
-    }
-
-    let cuda = engine.cuda_inner().map_err(|e| ctx_err(e.to_string()))?;
-    let (driver, device, stream) = (cuda.driver_arc(), cuda.device(), cuda.compute_stream());
-    let alloc = |bytes: usize| -> Result<DeviceBuf, ExecError> {
-        let len = bytes.max(256);
-        DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, len, stream)
-            .map_err(|e| map_cuda_bake_err(&ctx_name, len, e))
-    };
-    let f32_bytes = elem_count
-        .checked_mul(4)
-        .ok_or_else(|| ctx_err("f32 scratch overflow".into()))?;
-    let up_need = if !has_dora {
-        stacked_up.len()
-    } else {
-        out_features.saturating_mul(total_rank).saturating_mul(4)
-    };
-    let down_need = if !has_dora {
-        stacked_down.len()
-    } else {
-        total_rank.saturating_mul(in_features).saturating_mul(4)
-    };
-    let row_gain_need = if has_dora { out_features * 4 } else { 0 };
-
-    let owned_up;
-    let owned_down;
-    let owned_delta;
-    let owned_wf32;
-    let owned_raw;
-    let owned_row_gain;
-    let (up_buf, down_buf, delta_buf, w_f32_buf, raw_buf, row_gain_buf) = if let Some(sc) = scratch
-    {
-        fn check_sc<'a>(
-            opt: Option<&'a DeviceBuf>,
-            need: usize,
-            name: &str,
-            ctx_name: &str,
-        ) -> Result<&'a DeviceBuf, ExecError> {
-            opt.filter(|b| b.bytes() >= need).ok_or_else(|| ExecError::Backend {
-                context: ctx_name.to_owned(),
-                detail: format!(
-                    "pre-allocated CUDA bake scratch '{name}' missing or < {need} B"
-                ),
-            })
-        }
-        (
-            check_sc(sc.up_buf.as_ref(), up_need, "up", &ctx_name)?,
-            check_sc(sc.down_buf.as_ref(), down_need, "down", &ctx_name)?,
-            check_sc(sc.delta_buf.as_ref(), f32_bytes, "delta", &ctx_name)?,
-            check_sc(sc.w_f32_buf.as_ref(), f32_bytes, "w_f32", &ctx_name)?,
-            if dtype != DType::F32 {
-                Some(check_sc(
-                    sc.raw_buf.as_ref(),
-                    expected_bytes,
-                    "raw",
-                    &ctx_name,
-                )?)
-            } else {
-                None
-            },
-            if row_gain_need > 0 {
-                Some(check_sc(
-                    sc.row_gain_buf.as_ref(),
-                    row_gain_need,
-                    "row_gain",
-                    &ctx_name,
-                )?)
-            } else {
-                None
-            },
-        )
-    } else {
-        owned_up = alloc(up_need)?;
-        owned_down = alloc(down_need)?;
-        owned_delta = alloc(f32_bytes)?;
-        owned_wf32 = alloc(f32_bytes)?;
-        owned_raw = if dtype != DType::F32 {
-            Some(alloc(expected_bytes)?)
-        } else {
-            None
-        };
-        owned_row_gain = if row_gain_need > 0 {
-            Some(alloc(row_gain_need)?)
-        } else {
-            None
-        };
-        (
-            &owned_up,
-            &owned_down,
-            &owned_delta,
-            &owned_wf32,
-            owned_raw.as_ref(),
-            owned_row_gain.as_ref(),
-        )
-    };
-
-    let map_err = |e: crate::Error| map_cuda_bake_err(&ctx_name, 0, e);
-    if let Some(raw) = raw_buf {
-        raw.upload_sync(base_bytes, stream).map_err(map_err)?;
-        cuda.ops()
-            .cast_dtype(
-                raw.ptr(),
-                w_f32_buf.ptr(),
-                elem_count as i64,
-                dtype_code,
-                0,
-                stream,
-            )
-            .map_err(map_err)?;
-    } else {
-        w_f32_buf.upload_sync(base_bytes, stream).map_err(map_err)?;
-    }
-
-    if !has_dora {
-        up_buf.upload_sync(&stacked_up, stream).map_err(map_err)?;
-        down_buf
-            .upload_sync(&stacked_down, stream)
-            .map_err(map_err)?;
-        cuda.cublas()
-            .matmul_nn_f32(
-                up_buf.ptr(),
-                down_buf.ptr(),
-                delta_buf.ptr(),
-                out_features,
-                in_features,
-                total_rank,
-                cuda.cublas_workspace(),
-                stream,
-            )
-            .map_err(map_err)?;
-        cuda.ops()
-            .add_f32_inplace(w_f32_buf.ptr(), delta_buf.ptr(), elem_count as i64, stream)
-            .map_err(map_err)?;
-    } else {
-        let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Unsupported {
-            context: ctx_name.clone(),
-            detail: "CUDA GPU DoRA requires conv_vae sidecar ops (l2_normalize_f32 + spatial_gate_f32)".to_owned(),
-        })?;
-        let rg_buf = row_gain_buf.expect("row_gain_buf allocated when has_dora");
-        for d in &deltas {
-            if let Some(mag) = d.dora_magnitude {
-                if mag.len() != out_features {
-                    return Err(ctx_err(format!(
-                        "DoRA magnitude len {} != out_features {out_features}",
-                        mag.len()
-                    )));
-                }
-                let (up_b, down_b, r) = pack_single_delta_factors(
-                    d,
-                    d.lora_scale,
-                    out_features,
-                    in_features,
-                    &ctx_name,
-                )?;
-                if r > 0 {
-                    up_buf.upload_sync(&up_b, stream).map_err(map_err)?;
-                    down_buf.upload_sync(&down_b, stream).map_err(map_err)?;
-                    cuda.cublas()
-                        .matmul_nn_f32(
-                            up_buf.ptr(),
-                            down_buf.ptr(),
-                            delta_buf.ptr(),
-                            out_features,
-                            in_features,
-                            r,
-                            cuda.cublas_workspace(),
-                            stream,
-                        )
-                        .map_err(map_err)?;
-                    // delta_buf = v = W + lora_scale * (B @ A)
-                    cuda.ops()
-                        .add_f32_inplace(delta_buf.ptr(), w_f32_buf.ptr(), elem_count as i64, stream)
-                        .map_err(map_err)?;
-                } else {
-                    // Zero-rank DoRA: v = W -> copy W into delta_buf via 0 + W.
-                    let zeros_rg = vec![0u8; out_features * 4];
-                    rg_buf.upload_sync(&zeros_rg, stream).map_err(map_err)?;
-                    cv.mul_spatial_gate_nchw(
-                        crate::DType::F32,
-                        delta_buf.ptr(),
-                        rg_buf.ptr(),
-                        delta_buf.ptr(),
-                        out_features,
-                        in_features,
-                        1,
-                        stream,
-                    )
-                    .map_err(map_err)?;
-                    cuda.ops()
-                        .add_f32_inplace(delta_buf.ptr(), w_f32_buf.ptr(), elem_count as i64, stream)
-                        .map_err(map_err)?;
-                }
-                // delta_buf = v / ||v||_2 (0 for zero rows with eps = 1e-30)
-                cv.l2_normalize_rows_f32(
-                    delta_buf.ptr(),
-                    delta_buf.ptr(),
-                    out_features,
-                    in_features,
-                    1e-30_f32,
-                    stream,
-                )
-                .map_err(map_err)?;
-                // Scale W by (1 - strength) and delta_buf by (strength * mag[o]), then add!
-                let mut keep_bytes = vec![0u8; out_features * 4];
-                let keep_f = (1.0 - f64::from(d.strength)) as f32;
-                for o in 0..out_features {
-                    keep_bytes[o * 4..(o + 1) * 4].copy_from_slice(&keep_f.to_le_bytes());
-                }
-                rg_buf.upload_sync(&keep_bytes, stream).map_err(map_err)?;
-                cv.mul_spatial_gate_nchw(
-                    crate::DType::F32,
-                    w_f32_buf.ptr(),
-                    rg_buf.ptr(),
-                    w_f32_buf.ptr(),
-                    out_features,
-                    in_features,
-                    1,
-                    stream,
-                )
-                .map_err(map_err)?;
-                let mut mag_bytes = vec![0u8; out_features * 4];
-                for o in 0..out_features {
-                    let sm = (f64::from(d.strength) * f64::from(mag[o])) as f32;
-                    mag_bytes[o * 4..(o + 1) * 4].copy_from_slice(&sm.to_le_bytes());
-                }
-                rg_buf.upload_sync(&mag_bytes, stream).map_err(map_err)?;
-                cv.mul_spatial_gate_nchw(
-                    crate::DType::F32,
-                    delta_buf.ptr(),
-                    rg_buf.ptr(),
-                    delta_buf.ptr(),
-                    out_features,
-                    in_features,
-                    1,
-                    stream,
-                )
-                .map_err(map_err)?;
-                cuda.ops()
-                    .add_f32_inplace(w_f32_buf.ptr(), delta_buf.ptr(), elem_count as i64, stream)
-                    .map_err(map_err)?;
-            } else {
-                let (up_b, down_b, r) = pack_single_delta_factors(
-                    d,
-                    d.effective_scale,
-                    out_features,
-                    in_features,
-                    &ctx_name,
-                )?;
-                if r == 0 {
-                    continue;
-                }
-                up_buf.upload_sync(&up_b, stream).map_err(map_err)?;
-                down_buf.upload_sync(&down_b, stream).map_err(map_err)?;
-                cuda.cublas()
-                    .matmul_nn_f32(
-                        up_buf.ptr(),
-                        down_buf.ptr(),
-                        delta_buf.ptr(),
-                        out_features,
-                        in_features,
-                        r,
-                        cuda.cublas_workspace(),
-                        stream,
-                    )
-                    .map_err(map_err)?;
-                cuda.ops()
-                    .add_f32_inplace(w_f32_buf.ptr(), delta_buf.ptr(), elem_count as i64, stream)
-                    .map_err(map_err)?;
-            }
-        }
-    }
-
-    let mut out = vec![0u8; expected_bytes];
-    if let Some(raw) = raw_buf {
-        cuda.ops()
-            .cast_dtype(
-                w_f32_buf.ptr(),
-                raw.ptr(),
-                elem_count as i64,
-                0,
-                dtype_code,
-                stream,
-            )
-            .map_err(map_err)?;
-        raw.download_sync(&mut out, stream).map_err(map_err)?;
-    } else {
-        w_f32_buf.download_sync(&mut out, stream).map_err(map_err)?;
-    }
-    Ok(out)
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn bake_int8_convrot_lora_cuda(
-    engine: &Engine,
-    loras: &LoraSet,
-    module_key: &str,
-    base_packed_bytes: &[u8],
-    out_features: usize,
-    in_features: usize,
-    scratch: Option<&mut PreallocatedCudaBakeScratch>,
-) -> Result<Vec<u8>, ExecError> {
-    let mut out = base_packed_bytes.to_vec();
-    bake_int8_convrot_lora_cuda_in_place(
-        engine,
-        loras,
-        module_key,
-        &mut out,
-        out_features,
-        in_features,
-        scratch,
-    )?;
-    Ok(out)
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn bake_int8_convrot_lora_cuda_in_place(
-    engine: &Engine,
-    loras: &LoraSet,
-    module_key: &str,
-    packed_io: &mut [u8],
-    out_features: usize,
-    in_features: usize,
-    mut scratch: Option<&mut PreallocatedCudaBakeScratch>,
-) -> Result<(), ExecError> {
-    let base_packed_bytes: &[u8] = &*packed_io;
-    use crate::cuda_ffi::{DeviceBuf, LoraBakeDeltaArgs};
-    use crate::adapter::{QuantBakeGrid, QuantBakeRounding};
-
-    let ctx_name = format!("gpu_int8_convrot_lora_bake({module_key})");
-    let ctx_err = |detail: String| ExecError::Backend {
-        context: ctx_name.clone(),
-        detail,
-    };
-    if in_features == 0 || !in_features.is_multiple_of(INT8_CONVROT_BLOCK) {
-        return Err(ExecError::Unsupported {
-            context: ctx_name,
-            detail: format!(
-                "int8.convrot LoRA bake requires in_features ({in_features}) > 0 and divisible by {INT8_CONVROT_BLOCK}"
-            ),
-        });
-    }
-    let layout = WeightEncoding::Int8
-        .quant_layout(&[out_features, in_features])
-        .ok_or_else(|| {
-            ctx_err(format!(
-                "invalid int8.convrot shape [{out_features}, {in_features}]"
-            ))
-        })?;
-    let packed_bytes = usize::try_from(layout.bytes)
-        .map_err(|_| ctx_err("packed int8.convrot byte size overflows usize".into()))?;
-    if base_packed_bytes.len() != packed_bytes {
-        return Err(ExecError::ByteLengthMismatch {
-            context: ctx_name,
-            expected: packed_bytes,
-            actual: base_packed_bytes.len(),
-        });
-    }
-    let deltas = loras.deltas_for(module_key);
-    if deltas.is_empty() || out_features == 0 {
-        return Ok(());
-    }
-    let has_dora = deltas.iter().any(|d| d.dora_magnitude.is_some());
-    let rows_i32 =
-        i32::try_from(out_features).map_err(|_| ctx_err("out_features exceeds i32::MAX".into()))?;
-    let cols_i32 =
-        i32::try_from(in_features).map_err(|_| ctx_err("in_features exceeds i32::MAX".into()))?;
-
-    let cuda = engine.cuda_inner().map_err(|e| ctx_err(e.to_string()))?;
-    if !cuda.ops().has_lora_bake_int8_convrot() {
-        return Err(ExecError::Unsupported {
-            context: ctx_name,
-            detail: "loaded kernel sidecar does not export lora_bake_int8_hadamard (refusing silent CPU fallback)".to_owned(),
-        });
-    }
-    let (driver, device, stream) = (cuda.driver_arc(), cuda.device(), cuda.compute_stream());
-    let alloc = |bytes: usize| -> Result<DeviceBuf, ExecError> {
-        let len = bytes.max(256);
-        DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, len, stream)
-            .map_err(|e| map_cuda_bake_err(&ctx_name, len, e))
-    };
-
-    let (stacked_up, stacked_down, max_rank) = if !has_dora {
-        pack_stacked_lora_factors(&deltas, out_features, in_features, &ctx_name)?
-    } else {
-        let mr = deltas.iter().map(|d| d.rank).max().unwrap_or(0);
-        (Vec::new(), Vec::new(), mr)
-    };
-    if !has_dora && max_rank == 0 {
-        return Ok(());
-    }
-    let up_need = if !has_dora {
-        stacked_up.len()
-    } else {
-        out_features.saturating_mul(max_rank).saturating_mul(4)
-    };
-    let down_need = if !has_dora {
-        stacked_down.len()
-    } else {
-        max_rank.saturating_mul(in_features).saturating_mul(4)
-    };
-    let row_gain_need = if has_dora { out_features * 4 } else { 0 };
-
-    let owned_up;
-    let owned_down;
-    let owned_src;
-    let owned_dst;
-    let owned_row_gain;
-    let (up_buf, down_buf, src_buf, dst_buf, row_gain_buf, pinned_up, pinned_down, pinned_src, pinned_dst) =
-        if let Some(sc) = scratch.as_deref_mut() {
-            fn check_sc<'a>(
-                opt: Option<&'a DeviceBuf>,
-                need: usize,
-                name: &str,
-                ctx_name: &str,
-            ) -> Result<&'a DeviceBuf, ExecError> {
-                opt.filter(|b| b.bytes() >= need).ok_or_else(|| ExecError::Backend {
-                    context: ctx_name.to_owned(),
-                    detail: format!(
-                        "pre-allocated CUDA bake scratch '{name}' missing or < {need} B"
-                    ),
-                })
-            }
-            (
-                check_sc(sc.up_buf.as_ref(), up_need, "up", &ctx_name)?,
-                check_sc(sc.down_buf.as_ref(), down_need, "down", &ctx_name)?,
-                check_sc(sc.raw_buf.as_ref(), packed_bytes, "src_packed", &ctx_name)?,
-                check_sc(
-                    sc.dst_packed_buf.as_ref(),
-                    packed_bytes,
-                    "dst_packed",
-                    &ctx_name,
-                )?,
-                if row_gain_need > 0 {
-                    Some(check_sc(
-                        sc.row_gain_buf.as_ref(),
-                        row_gain_need,
-                        "row_gain",
-                        &ctx_name,
-                    )?)
-                } else {
-                    None
-                },
-                sc.pinned_up.as_mut().filter(|b| b.len() >= up_need),
-                sc.pinned_down.as_mut().filter(|b| b.len() >= down_need),
-                sc.pinned_src.as_mut().filter(|b| b.len() >= packed_bytes),
-                sc.pinned_dst.as_mut().filter(|b| b.len() >= packed_bytes),
-            )
-        } else {
-            owned_up = alloc(up_need)?;
-            owned_down = alloc(down_need)?;
-            owned_src = alloc(packed_bytes)?;
-            owned_dst = alloc(packed_bytes)?;
-            owned_row_gain = if row_gain_need > 0 {
-                Some(alloc(row_gain_need)?)
-            } else {
-                None
-            };
-            (
-                &owned_up,
-                &owned_down,
-                &owned_src,
-                &owned_dst,
-                owned_row_gain.as_ref(),
-                None,
-                None,
-                None,
-                None,
-            )
-        };
-
-    let map_err = |e: crate::Error| map_cuda_bake_err(&ctx_name, packed_bytes, e);
-    let w_off = layout.offset("weight").unwrap_or(0);
-    let s_off = layout
-        .offset("scale")
-        .ok_or_else(|| ctx_err("int8.convrot layout missing scale part".into()))?;
-    let s_off_u = s_off as usize;
-
-    if !has_dora {
-        let rank_i32 = i32::try_from(max_rank)
-            .map_err(|_| ctx_err("total_rank exceeds i32::MAX".into()))?;
-        if let (Some(pu), Some(pd), Some(ps), Some(pdst)) =
-            (pinned_up, pinned_down, pinned_src, pinned_dst)
-        {
-            fn copy_slice_fast(dst: &mut [u8], src: &[u8]) {
-                if dst.len() >= 8 * 1024 * 1024 {
-                    let threads = (dst.len() / (4 * 1024 * 1024)).clamp(2, 8);
-                    let stride = dst.len().div_ceil(threads).next_multiple_of(4096);
-                    std::thread::scope(|scope| {
-                        let (mut d_rem, mut s_rem) = (dst, src);
-                        while !d_rem.is_empty() {
-                            let take = d_rem.len().min(stride);
-                            let (dh, dt) = d_rem.split_at_mut(take);
-                            let (sh, st) = s_rem.split_at(take);
-                            scope.spawn(move || dh.copy_from_slice(sh));
-                            d_rem = dt;
-                            s_rem = st;
-                        }
-                    });
-                } else {
-                    dst.copy_from_slice(src);
-                }
-            }
-            pu.as_mut_slice()[..stacked_up.len()].copy_from_slice(&stacked_up);
-            pd.as_mut_slice()[..stacked_down.len()].copy_from_slice(&stacked_down);
-            copy_slice_fast(&mut ps.as_mut_slice()[..packed_bytes], packed_io);
-            up_buf
-                .upload_at_from_pinned_async(0, pu, 0, stacked_up.len(), stream)
-                .map_err(map_err)?;
-            down_buf
-                .upload_at_from_pinned_async(0, pd, 0, stacked_down.len(), stream)
-                .map_err(map_err)?;
-            src_buf
-                .upload_at_from_pinned_async(0, ps, 0, packed_bytes, stream)
-                .map_err(map_err)?;
-            let args = LoraBakeDeltaArgs {
-                up: Some(up_buf.ptr()),
-                down: Some(down_buf.ptr()),
-                rank: rank_i32,
-                alpha: 1.0,
-                rounding: QuantBakeRounding::Feedback,
-                grid: QuantBakeGrid::Refit,
-                ..Default::default()
-            };
-            cuda.ops()
-                .lora_bake_int8_convrot(
-                    src_buf.ptr() + w_off,
-                    src_buf.ptr() + s_off,
-                    dst_buf.ptr() + w_off,
-                    dst_buf.ptr() + s_off,
-                    rows_i32,
-                    cols_i32,
-                    &args,
-                    stream,
-                )
-                .map_err(map_err)?;
-            dst_buf
-                .download_at_to_pinned_sync(0, pdst, packed_bytes, stream)
-                .map_err(map_err)?;
-            copy_slice_fast(packed_io, &pdst.as_slice()[..packed_bytes]);
-        } else {
-            up_buf.upload_sync(&stacked_up, stream).map_err(map_err)?;
-            down_buf
-                .upload_sync(&stacked_down, stream)
-                .map_err(map_err)?;
-            src_buf.upload_sync(packed_io, stream).map_err(map_err)?;
-            let args = LoraBakeDeltaArgs {
-                up: Some(up_buf.ptr()),
-                down: Some(down_buf.ptr()),
-                rank: rank_i32,
-                alpha: 1.0,
-                rounding: QuantBakeRounding::Feedback,
-                grid: QuantBakeGrid::Refit,
-                ..Default::default()
-            };
-            cuda.ops()
-                .lora_bake_int8_convrot(
-                    src_buf.ptr() + w_off,
-                    src_buf.ptr() + s_off,
-                    dst_buf.ptr() + w_off,
-                    dst_buf.ptr() + s_off,
-                    rows_i32,
-                    cols_i32,
-                    &args,
-                    stream,
-                )
-                .map_err(map_err)?;
-            dst_buf.download_sync(packed_io, stream).map_err(map_err)?;
-        }
-    } else {
-        let rg_buf = row_gain_buf.expect("row_gain_buf allocated when has_dora");
-        for d in &deltas {
-            src_buf.upload_sync(packed_io, stream).map_err(map_err)?;
-            let args = if let Some(mag) = d.dora_magnitude {
-                let (rg_bytes, up_b, down_b, r) = compute_int8_convrot_dora_row_gains(
-                    packed_io,
-                    s_off_u,
-                    d,
-                    mag,
-                    out_features,
-                    in_features,
-                    &ctx_name,
-                )?;
-                let rank_i32 =
-                    i32::try_from(r).map_err(|_| ctx_err("rank exceeds i32::MAX".into()))?;
-                rg_buf.upload_sync(&rg_bytes, stream).map_err(map_err)?;
-                if r > 0 {
-                    up_buf.upload_sync(&up_b, stream).map_err(map_err)?;
-                    down_buf.upload_sync(&down_b, stream).map_err(map_err)?;
-                }
-                LoraBakeDeltaArgs {
-                    up: (r > 0).then(|| up_buf.ptr()),
-                    down: (r > 0).then(|| down_buf.ptr()),
-                    rank: rank_i32,
-                    alpha: 1.0,
-                    row_gain: Some(rg_buf.ptr()),
-                    rounding: QuantBakeRounding::Feedback,
-                    grid: QuantBakeGrid::Refit,
-                    ..Default::default()
-                }
-            } else {
-                let (up_b, down_b, r) = pack_single_delta_factors(
-                    d,
-                    d.effective_scale,
-                    out_features,
-                    in_features,
-                    &ctx_name,
-                )?;
-                if r == 0 {
-                    continue;
-                }
-                let rank_i32 =
-                    i32::try_from(r).map_err(|_| ctx_err("rank exceeds i32::MAX".into()))?;
-                up_buf.upload_sync(&up_b, stream).map_err(map_err)?;
-                down_buf.upload_sync(&down_b, stream).map_err(map_err)?;
-                LoraBakeDeltaArgs {
-                    up: Some(up_buf.ptr()),
-                    down: Some(down_buf.ptr()),
-                    rank: rank_i32,
-                    alpha: 1.0,
-                    rounding: QuantBakeRounding::Feedback,
-                    grid: QuantBakeGrid::Refit,
-                    ..Default::default()
-                }
-            };
-            cuda.ops()
-                .lora_bake_int8_convrot(
-                    src_buf.ptr() + w_off,
-                    src_buf.ptr() + s_off,
-                    dst_buf.ptr() + w_off,
-                    dst_buf.ptr() + s_off,
-                    rows_i32,
-                    cols_i32,
-                    &args,
-                    stream,
-                )
-                .map_err(map_err)?;
-            dst_buf.download_sync(packed_io, stream).map_err(map_err)?;
-        }
-    }
-
-    let w_len = out_features * in_features;
-    let s_len = out_features * 4;
-    if w_len < s_off_u {
-        packed_io[w_len..s_off_u].fill(0);
-    }
-    if s_off_u + s_len < packed_bytes {
-        packed_io[s_off_u + s_len..].fill(0);
-    }
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn bake_fp8_rowwise_lora_cuda(
-    engine: &Engine,
-    deltas: &[LoraDelta<'_>],
-    module_key: &str,
-    base_packed_bytes: &[u8],
-    out_features: usize,
-    in_features: usize,
-    scratch: Option<&PreallocatedCudaBakeScratch>,
-) -> Result<Vec<u8>, ExecError> {
-    use crate::cuda_ffi::{DeviceBuf, LoraBakeDeltaArgs};
-    use crate::adapter::{QuantBakeGrid, QuantBakeRounding};
-
-    let ctx_name = format!("gpu_fp8_rowwise_lora_bake({module_key})");
-    let ctx_err = |detail: String| ExecError::Backend {
-        context: ctx_name.clone(),
-        detail,
-    };
-    if out_features == 0 || in_features == 0 {
-        return Err(ExecError::Unsupported {
-            context: ctx_name,
-            detail: format!(
-                "fp8.rowwise LoRA bake requires non-zero shape [{out_features}, {in_features}]"
-            ),
-        });
-    }
-    let layout = WeightEncoding::Fp8
-        .quant_layout(&[out_features, in_features])
-        .ok_or_else(|| {
-            ctx_err(format!(
-                "invalid fp8.rowwise shape [{out_features}, {in_features}]"
-            ))
-        })?;
-    let packed_bytes = usize::try_from(layout.bytes)
-        .map_err(|_| ctx_err("packed fp8.rowwise byte size overflows usize".into()))?;
-    if base_packed_bytes.len() != packed_bytes {
-        return Err(ExecError::ByteLengthMismatch {
-            context: ctx_name,
-            expected: packed_bytes,
-            actual: base_packed_bytes.len(),
-        });
-    }
-    if deltas.is_empty() {
-        return Ok(base_packed_bytes.to_vec());
-    }
-    reject_refit_dora(deltas, &ctx_name)?;
-    let (up_bytes, down_bytes, total_rank) =
-        pack_stacked_lora_factors(deltas, out_features, in_features, &ctx_name)?;
-    if total_rank == 0 {
-        return Ok(base_packed_bytes.to_vec());
-    }
-    let rows_i32 =
-        i32::try_from(out_features).map_err(|_| ctx_err("out_features exceeds i32::MAX".into()))?;
-    let cols_i32 =
-        i32::try_from(in_features).map_err(|_| ctx_err("in_features exceeds i32::MAX".into()))?;
-    let rank_i32 =
-        i32::try_from(total_rank).map_err(|_| ctx_err("total_rank exceeds i32::MAX".into()))?;
-
-    let cuda = engine.cuda_inner().map_err(|e| ctx_err(e.to_string()))?;
-    if !cuda.ops().has_lora_bake_fp8_rowwise() {
-        return Err(ExecError::Unsupported {
-            context: ctx_name,
-            detail: "loaded kernel sidecar does not export lora_bake_fp8_rowwise (refusing silent CPU fallback)".to_owned(),
-        });
-    }
-    let (driver, device, stream) = (cuda.driver_arc(), cuda.device(), cuda.compute_stream());
-    let alloc = |bytes: usize| -> Result<DeviceBuf, ExecError> {
-        let len = bytes.max(256);
-        DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, len, stream)
-            .map_err(|e| map_cuda_bake_err(&ctx_name, len, e))
-    };
-
-    let owned_up;
-    let owned_down;
-    let owned_src;
-    let owned_dst;
-    let (up_buf, down_buf, src_buf, dst_buf) = if let Some(sc) = scratch {
-        fn check_sc<'a>(
-            opt: Option<&'a DeviceBuf>,
-            need: usize,
-            name: &str,
-            ctx_name: &str,
-        ) -> Result<&'a DeviceBuf, ExecError> {
-            opt.filter(|b| b.bytes() >= need).ok_or_else(|| ExecError::Backend {
-                context: ctx_name.to_owned(),
-                detail: format!(
-                    "pre-allocated CUDA bake scratch '{name}' missing or < {need} B"
-                ),
-            })
-        }
-        (
-            check_sc(sc.up_buf.as_ref(), up_bytes.len(), "up", &ctx_name)?,
-            check_sc(sc.down_buf.as_ref(), down_bytes.len(), "down", &ctx_name)?,
-            check_sc(sc.raw_buf.as_ref(), packed_bytes, "src_packed", &ctx_name)?,
-            check_sc(
-                sc.dst_packed_buf.as_ref(),
-                packed_bytes,
-                "dst_packed",
-                &ctx_name,
-            )?,
-        )
-    } else {
-        owned_up = alloc(up_bytes.len())?;
-        owned_down = alloc(down_bytes.len())?;
-        owned_src = alloc(packed_bytes)?;
-        owned_dst = alloc(packed_bytes)?;
-        (&owned_up, &owned_down, &owned_src, &owned_dst)
-    };
-
-    let map_err = |e: crate::Error| map_cuda_bake_err(&ctx_name, packed_bytes, e);
-    up_buf.upload_sync(&up_bytes, stream).map_err(map_err)?;
-    down_buf.upload_sync(&down_bytes, stream).map_err(map_err)?;
-    src_buf
-        .upload_sync(base_packed_bytes, stream)
-        .map_err(map_err)?;
-
-    let w_off = layout.offset("weight").unwrap_or(0);
-    let s_off = layout
-        .offset("scale")
-        .ok_or_else(|| ctx_err("fp8.rowwise layout missing scale part".into()))?;
-    let args = LoraBakeDeltaArgs {
-        up: Some(up_buf.ptr()),
-        down: Some(down_buf.ptr()),
-        rank: rank_i32,
-        alpha: 1.0,
-        rounding: QuantBakeRounding::Feedback,
-        grid: QuantBakeGrid::Refit,
-        ..Default::default()
-    };
-    cuda.ops()
-        .lora_bake_fp8_rowwise(
-            src_buf.ptr() + w_off,
-            src_buf.ptr() + s_off,
-            dst_buf.ptr() + w_off,
-            dst_buf.ptr() + s_off,
-            rows_i32,
-            cols_i32,
-            &args,
-            stream,
-        )
-        .map_err(map_err)?;
-
-    let mut out = vec![0u8; packed_bytes];
-    dst_buf.download_sync(&mut out, stream).map_err(map_err)?;
-    let w_len = out_features * in_features;
-    let s_off_u = s_off as usize;
-    let s_len = out_features * 4;
-    if w_len < s_off_u {
-        out[w_len..s_off_u].fill(0);
-    }
-    if s_off_u + s_len < packed_bytes {
-        out[s_off_u + s_len..].fill(0);
-    }
-    Ok(out)
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn bake_nvfp4_lora_cuda(
-    engine: &Engine,
-    deltas: &[LoraDelta<'_>],
-    module_key: &str,
-    base_packed_bytes: &[u8],
-    out_features: usize,
-    in_features: usize,
-    scratch: Option<&PreallocatedCudaBakeScratch>,
-) -> Result<Vec<u8>, ExecError> {
-    use crate::cuda_ffi::{DeviceBuf, LoraBakeDeltaArgs};
-    use crate::adapter::{QuantBakeGrid, QuantBakeRounding};
-
-    let ctx_name = format!("gpu_nvfp4_lora_bake({module_key})");
-    let ctx_err = |detail: String| ExecError::Backend {
-        context: ctx_name.clone(),
-        detail,
-    };
-    if out_features == 0 || in_features == 0 || !in_features.is_multiple_of(NVFP4_BLOCK) {
-        return Err(ExecError::Unsupported {
-            context: ctx_name,
-            detail: format!(
-                "nvfp4 LoRA bake requires out_features ({out_features}) > 0 and in_features ({in_features}) > 0 divisible by {NVFP4_BLOCK}"
-            ),
-        });
-    }
-    let layout = WeightEncoding::NvFp4
-        .quant_layout(&[out_features, in_features])
-        .ok_or_else(|| {
-            ctx_err(format!(
-                "invalid nvfp4 shape [{out_features}, {in_features}]"
-            ))
-        })?;
-    let packed_bytes = usize::try_from(layout.bytes)
-        .map_err(|_| ctx_err("packed nvfp4 byte size overflows usize".into()))?;
-    if base_packed_bytes.len() != packed_bytes {
-        return Err(ExecError::ByteLengthMismatch {
-            context: ctx_name,
-            expected: packed_bytes,
-            actual: base_packed_bytes.len(),
-        });
-    }
-    if deltas.is_empty() {
-        return Ok(base_packed_bytes.to_vec());
-    }
-    reject_refit_dora(deltas, &ctx_name)?;
-    let (up_bytes, down_bytes, total_rank) =
-        pack_stacked_lora_factors(deltas, out_features, in_features, &ctx_name)?;
-    if total_rank == 0 {
-        return Ok(base_packed_bytes.to_vec());
-    }
-    let rows_i32 =
-        i32::try_from(out_features).map_err(|_| ctx_err("out_features exceeds i32::MAX".into()))?;
-    let cols_i32 =
-        i32::try_from(in_features).map_err(|_| ctx_err("in_features exceeds i32::MAX".into()))?;
-    let rank_i32 =
-        i32::try_from(total_rank).map_err(|_| ctx_err("total_rank exceeds i32::MAX".into()))?;
-
-    let cuda = engine.cuda_inner().map_err(|e| ctx_err(e.to_string()))?;
-    if !cuda.ops().has_lora_bake_nvfp4() {
-        return Err(ExecError::Unsupported {
-            context: ctx_name,
-            detail: "loaded kernel sidecar does not export lora_bake_nvfp4 (refusing silent CPU fallback)".to_owned(),
-        });
-    }
-    let (driver, device, stream) = (cuda.driver_arc(), cuda.device(), cuda.compute_stream());
-    let alloc = |bytes: usize| -> Result<DeviceBuf, ExecError> {
-        let len = bytes.max(256);
-        DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, len, stream)
-            .map_err(|e| map_cuda_bake_err(&ctx_name, len, e))
-    };
-
-    let owned_up;
-    let owned_down;
-    let owned_src;
-    let owned_dst;
-    let owned_amax;
-    let (up_buf, down_buf, src_buf, dst_buf, amax_buf) = if let Some(sc) = scratch {
-        fn check_sc<'a>(
-            opt: Option<&'a DeviceBuf>,
-            need: usize,
-            name: &str,
-            ctx_name: &str,
-        ) -> Result<&'a DeviceBuf, ExecError> {
-            opt.filter(|b| b.bytes() >= need).ok_or_else(|| ExecError::Backend {
-                context: ctx_name.to_owned(),
-                detail: format!(
-                    "pre-allocated CUDA bake scratch '{name}' missing or < {need} B"
-                ),
-            })
-        }
-        (
-            check_sc(sc.up_buf.as_ref(), up_bytes.len(), "up", &ctx_name)?,
-            check_sc(sc.down_buf.as_ref(), down_bytes.len(), "down", &ctx_name)?,
-            check_sc(sc.raw_buf.as_ref(), packed_bytes, "src_packed", &ctx_name)?,
-            check_sc(
-                sc.dst_packed_buf.as_ref(),
-                packed_bytes,
-                "dst_packed",
-                &ctx_name,
-            )?,
-            check_sc(sc.amax_scratch_buf.as_ref(), 4, "amax_scratch", &ctx_name)?,
-        )
-    } else {
-        owned_up = alloc(up_bytes.len())?;
-        owned_down = alloc(down_bytes.len())?;
-        owned_src = alloc(packed_bytes)?;
-        owned_dst = alloc(packed_bytes)?;
-        owned_amax = alloc(256)?;
-        (&owned_up, &owned_down, &owned_src, &owned_dst, &owned_amax)
-    };
-
-    let map_err = |e: crate::Error| map_cuda_bake_err(&ctx_name, packed_bytes, e);
-    up_buf.upload_sync(&up_bytes, stream).map_err(map_err)?;
-    down_buf.upload_sync(&down_bytes, stream).map_err(map_err)?;
-    src_buf
-        .upload_sync(base_packed_bytes, stream)
-        .map_err(map_err)?;
-
-    let w_off = layout.offset("weight").unwrap_or(0);
-    let s_off = layout
-        .offset("scale")
-        .ok_or_else(|| ctx_err("nvfp4 layout missing scale part".into()))?;
-    let s2_off = layout
-        .offset("scale_2")
-        .ok_or_else(|| ctx_err("nvfp4 layout missing scale_2 part".into()))?;
-    let args = LoraBakeDeltaArgs {
-        up: Some(up_buf.ptr()),
-        down: Some(down_buf.ptr()),
-        rank: rank_i32,
-        alpha: 1.0,
-        rounding: QuantBakeRounding::Feedback,
-        grid: QuantBakeGrid::Refit,
-        ..Default::default()
-    };
-    cuda.ops()
-        .lora_bake_nvfp4(
-            src_buf.ptr() + w_off,
-            src_buf.ptr() + s_off,
-            src_buf.ptr() + s2_off,
-            dst_buf.ptr() + w_off,
-            dst_buf.ptr() + s_off,
-            dst_buf.ptr() + s2_off,
-            Some(amax_buf.ptr()),
-            rows_i32,
-            cols_i32,
-            &args,
-            stream,
-        )
-        .map_err(map_err)?;
-
-    let mut out = vec![0u8; packed_bytes];
-    dst_buf.download_sync(&mut out, stream).map_err(map_err)?;
-    let w_len = out_features * (in_features / 2);
-    let s_off_u = s_off as usize;
-    let s_len = out_features * (in_features / NVFP4_BLOCK);
-    let s2_off_u = s2_off as usize;
-    if w_len < s_off_u {
-        out[w_len..s_off_u].fill(0);
-    }
-    if s_off_u + s_len < s2_off_u {
-        out[s_off_u + s_len..s2_off_u].fill(0);
-    }
-    if s2_off_u + 4 < packed_bytes {
-        out[s2_off_u + 4..].fill(0);
-    }
-    Ok(out)
-}
-
-#[cfg(feature = "cuda")]
-fn pack_stacked_lora_factors(
-    deltas: &[crate::adapter::LoraDelta<'_>],
-    out_features: usize,
-    in_features: usize,
-    ctx_name: &str,
-) -> Result<(Vec<u8>, Vec<u8>, usize), ExecError> {
-    let ctx_err = |detail: String| ExecError::Backend {
-        context: ctx_name.to_owned(),
-        detail,
-    };
-    let mut total_rank = 0usize;
-    for d in deltas {
-        if d.out_features != out_features || d.in_features != in_features {
-            return Err(ctx_err(format!(
-                "LoRA adapter {:?} shape [{}, {}] != [{out_features}, {in_features}]",
-                d.adapter_name, d.out_features, d.in_features
-            )));
-        }
-        if !d.strength.is_finite() || !d.lora_scale.is_finite() || !d.effective_scale.is_finite() {
-            return Err(ctx_err(format!(
-                "LoRA adapter {:?} has non-finite scale",
-                d.adapter_name
-            )));
-        }
-        total_rank = total_rank
-            .checked_add(d.rank)
-            .ok_or_else(|| ctx_err("stacked rank overflow".into()))?;
-    }
-    if total_rank == 0 {
-        return Ok((Vec::new(), Vec::new(), 0));
-    }
-    let mut up_bytes = vec![0u8; out_features * total_rank * 4];
-    let mut down_bytes = vec![0u8; total_rank * in_features * 4];
-    let mut r_cursor = 0usize;
-    for d in deltas {
-        let (r, s) = (d.rank, d.effective_scale);
-        for o in 0..out_features {
-            for (ri, &v) in d.up[o * r..(o + 1) * r].iter().enumerate() {
-                let off = (o * total_rank + r_cursor + ri) * 4;
-                up_bytes[off..off + 4].copy_from_slice(&(v * s).to_le_bytes());
-            }
-        }
-        for ri in 0..r {
-            for (ci, &v) in d.down[ri * in_features..(ri + 1) * in_features]
-                .iter()
-                .enumerate()
-            {
-                let off = ((r_cursor + ri) * in_features + ci) * 4;
-                down_bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        r_cursor += r;
-    }
-    Ok((up_bytes, down_bytes, total_rank))
 }
 
 /// Block size of canonical `int8.convrot` orthonormal regular Hadamard rotation (`H4^⊗4 / 16`).
@@ -2761,7 +1196,7 @@ pub fn decode_int8_convrot_packed(
     Ok(out)
 }
 
-fn bake_int8_convrot_cpu(
+pub fn bake_int8_convrot_weight_bytes(
     loras: &LoraSet,
     module_key: &str,
     base_packed_bytes: &[u8],
@@ -2894,55 +1329,7 @@ fn bake_int8_convrot_cpu(
     Ok(out)
 }
 
-/// Native `int8.convrot` LoRA baking over canonical packed `[weight, scale]` bytes (`A9`):
-/// - On a CUDA [`Engine`], invokes `lora_bake_int8_convrot` via `gpu_hook` (never silently
-///   falling back to CPU on GPU OOM or missing sidecar kernel!).
-/// - On CPU engines (`engine` is `None` or `!engine.is_cuda()`), runs the exact regular
-///   Hadamard-256 (`H4^⊗4 / 16`) reference baker with 32-column error feedback.
-pub fn bake_int8_convrot_weight_bytes(
-    loras: &LoraSet,
-    module_key: &str,
-    base_packed_bytes: &[u8],
-    out_features: usize,
-    in_features: usize,
-    engine: Option<&Engine>,
-    gpu_hook: Option<&dyn DenseLoraGpuBakeHook>,
-) -> Result<(Vec<u8>, bool), ExecError> {
-    if let Some(eng) = engine
-        && eng.is_cuda()
-    {
-        let hook = gpu_hook.ok_or_else(|| ExecError::Unsupported {
-            context: format!("int8_convrot_lora_bake({module_key})"),
-            detail: "CUDA engine requires a DenseLoraGpuBakeHook (refusing silent CPU merge)"
-                .to_owned(),
-        })?;
-        let baked = hook
-            .try_bake_int8_convrot_bytes(
-                eng,
-                loras,
-                module_key,
-                base_packed_bytes,
-                out_features,
-                in_features,
-            )?
-            .ok_or_else(|| ExecError::Unsupported {
-                context: format!("int8_convrot_lora_bake({module_key})"),
-                detail: "GPU LoRA baker declined int8.convrot lane (refusing silent CPU fallback)"
-                    .to_owned(),
-            })?;
-        return Ok((baked, true));
-    }
-    let baked = bake_int8_convrot_cpu(
-        loras,
-        module_key,
-        base_packed_bytes,
-        out_features,
-        in_features,
-    )?;
-    Ok((baked, false))
-}
-
-fn reject_refit_dora(deltas: &[LoraDelta<'_>], context: &str) -> Result<(), ExecError> {
+pub(crate) fn reject_refit_dora(deltas: &[LoraDelta<'_>], context: &str) -> Result<(), ExecError> {
     if deltas.iter().any(|d| d.dora_magnitude.is_some()) {
         return Err(ExecError::Unsupported {
             context: context.into(),
@@ -2960,39 +1347,27 @@ pub(crate) fn bake_quantized_stack(
     deltas: &[LoraDelta<'_>],
     module_key: &str,
     base: &[u8],
-    engine: Option<&Engine>,
-    #[cfg(feature = "cuda")] scratch: Option<&PreallocatedCudaBakeScratch>,
-) -> Result<(Vec<u8>, bool), ExecError> {
+) -> Result<Vec<u8>, ExecError> {
     let Some(first) = deltas.first() else {
-        return Ok((base.to_vec(), false));
+        return Ok(base.to_vec());
     };
-    let (n, k) = (first.out_features, first.in_features);
-    let unsupported = || ExecError::Unsupported {
-        context: format!("lora_bake({module_key})"),
-        detail: format!("no stacked scale refit for {encoding} on this backend"),
-    };
-    if let Some(eng) = engine.filter(|e| e.is_cuda()) {
-        #[cfg(feature = "cuda")]
-        {
-            let bake = match encoding {
-                WeightEncoding::Fp8 => bake_fp8_rowwise_lora_cuda,
-                WeightEncoding::NvFp4 => bake_nvfp4_lora_cuda,
-                _ => return Err(unsupported()),
-            };
-            return bake(eng, deltas, module_key, base, n, k, scratch).map(|b| (b, true));
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = eng;
-            return Err(unsupported());
-        }
-    }
     let bake = match encoding {
         WeightEncoding::Fp8 => bake_fp8_rowwise_cpu,
         WeightEncoding::NvFp4 => bake_nvfp4_cpu,
-        _ => return Err(unsupported()),
+        _ => {
+            return Err(ExecError::Unsupported {
+                context: format!("lora_bake({module_key})"),
+                detail: format!("no stacked scale refit for {encoding}"),
+            });
+        }
     };
-    bake(deltas, module_key, base, n, k).map(|b| (b, false))
+    bake(
+        deltas,
+        module_key,
+        base,
+        first.out_features,
+        first.in_features,
+    )
 }
 
 fn bake_fp8_rowwise_cpu(
@@ -3092,52 +1467,21 @@ fn bake_fp8_rowwise_cpu(
     Ok(out)
 }
 
-/// Native `fp8.rowwise` LoRA baking over canonical packed `[weight, scale]` bytes (`cr-434` Item 7):
-/// - On a CUDA [`Engine`], invokes `lora_bake_fp8_rowwise` via `gpu_hook` (never silently
-///   falling back to CPU on GPU OOM or missing sidecar kernel!).
-/// - On CPU engines (`engine` is `None` or `!engine.is_cuda()`), runs the exact E4M3FN reference
-///   baker with 32-column error feedback matching `lora_bake.cu`.
+/// Merges `loras` into canonical packed `fp8.rowwise` bytes on the CPU.
 pub fn bake_fp8_rowwise_weight_bytes(
     loras: &LoraSet,
     module_key: &str,
     base_packed_bytes: &[u8],
     out_features: usize,
     in_features: usize,
-    engine: Option<&Engine>,
-    gpu_hook: Option<&dyn DenseLoraGpuBakeHook>,
-) -> Result<(Vec<u8>, bool), ExecError> {
-    if let Some(eng) = engine
-        && eng.is_cuda()
-    {
-        let hook = gpu_hook.ok_or_else(|| ExecError::Unsupported {
-            context: format!("fp8_rowwise_lora_bake({module_key})"),
-            detail: "CUDA engine requires a DenseLoraGpuBakeHook (refusing silent CPU merge)"
-                .to_owned(),
-        })?;
-        let baked = hook
-            .try_bake_fp8_rowwise_bytes(
-                eng,
-                loras,
-                module_key,
-                base_packed_bytes,
-                out_features,
-                in_features,
-            )?
-            .ok_or_else(|| ExecError::Unsupported {
-                context: format!("fp8_rowwise_lora_bake({module_key})"),
-                detail: "GPU LoRA baker declined fp8.rowwise lane (refusing silent CPU fallback)"
-                    .to_owned(),
-            })?;
-        return Ok((baked, true));
-    }
-    let baked = bake_fp8_rowwise_cpu(
+) -> Result<Vec<u8>, ExecError> {
+    bake_fp8_rowwise_cpu(
         &loras.deltas_for(module_key),
         module_key,
         base_packed_bytes,
         out_features,
         in_features,
-    )?;
-    Ok((baked, false))
+    )
 }
 
 fn bake_nvfp4_cpu(
@@ -3263,96 +1607,38 @@ fn bake_nvfp4_cpu(
     Ok(out)
 }
 
-/// Native `nvfp4` LoRA baking over canonical packed `[weight, scale, scale_2]` bytes (`cr-434` Item 7):
-/// - On a CUDA [`Engine`], invokes `lora_bake_nvfp4` via `gpu_hook` (never silently falling back
-///   to CPU on GPU OOM or missing sidecar kernel!).
-/// - On CPU engines (`engine` is `None` or `!engine.is_cuda()`), runs the exact group-16 E2M1
-///   reference baker with 16-element error feedback matching `lora_bake.cu`.
+/// Merges `loras` into canonical packed `nvfp4` bytes on the CPU.
 pub fn bake_nvfp4_weight_bytes(
     loras: &LoraSet,
     module_key: &str,
     base_packed_bytes: &[u8],
     out_features: usize,
     in_features: usize,
-    engine: Option<&Engine>,
-    gpu_hook: Option<&dyn DenseLoraGpuBakeHook>,
-) -> Result<(Vec<u8>, bool), ExecError> {
-    if let Some(eng) = engine
-        && eng.is_cuda()
-    {
-        let hook = gpu_hook.ok_or_else(|| ExecError::Unsupported {
-            context: format!("nvfp4_lora_bake({module_key})"),
-            detail: "CUDA engine requires a DenseLoraGpuBakeHook (refusing silent CPU merge)"
-                .to_owned(),
-        })?;
-        let baked = hook
-            .try_bake_nvfp4_bytes(
-                eng,
-                loras,
-                module_key,
-                base_packed_bytes,
-                out_features,
-                in_features,
-            )?
-            .ok_or_else(|| ExecError::Unsupported {
-                context: format!("nvfp4_lora_bake({module_key})"),
-                detail: "GPU LoRA baker declined nvfp4 lane (refusing silent CPU fallback)"
-                    .to_owned(),
-            })?;
-        return Ok((baked, true));
-    }
-    let baked = bake_nvfp4_cpu(
+) -> Result<Vec<u8>, ExecError> {
+    bake_nvfp4_cpu(
         &loras.deltas_for(module_key),
         module_key,
         base_packed_bytes,
         out_features,
         in_features,
-    )?;
-    Ok((baked, false))
+    )
 }
 
-/// Pre-Ready adapter baking over dense (`Bf16`/`F16`/`F32`), native `int8.convrot`
-/// (`WeightEncoding::Int8`, `in_features % 256 == 0`), `fp8.rowwise` (`WeightEncoding::Fp8`),
-/// and `nvfp4` (`WeightEncoding::NvFp4`, `in_features % 16 == 0`) weights (`A9`, `cr-434` Item 7).
+/// Merges `loras` into dense, `int8.convrot`, `fp8.rowwise` or `nvfp4` weight bytes on the CPU.
 pub fn bake_weight_bytes(
     loras: &LoraSet,
     module_key: &str,
-    base_bytes: &[u8],
+    base: &[u8],
     spec: DenseWeightSpec,
-    engine: Option<&Engine>,
-    gpu_hook: Option<&dyn DenseLoraGpuBakeHook>,
-) -> Result<(Vec<u8>, bool), ExecError> {
+) -> Result<Vec<u8>, ExecError> {
+    let (n, k) = (spec.out_features, spec.in_features);
     match spec.encoding {
         WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32 => {
-            bake_dense_weight_bytes(loras, module_key, base_bytes, spec, engine, gpu_hook)
+            bake_dense_weight_bytes(loras, module_key, base, spec)
         }
-        WeightEncoding::Int8 => bake_int8_convrot_weight_bytes(
-            loras,
-            module_key,
-            base_bytes,
-            spec.out_features,
-            spec.in_features,
-            engine,
-            gpu_hook,
-        ),
-        WeightEncoding::Fp8 => bake_fp8_rowwise_weight_bytes(
-            loras,
-            module_key,
-            base_bytes,
-            spec.out_features,
-            spec.in_features,
-            engine,
-            gpu_hook,
-        ),
-        WeightEncoding::NvFp4 => bake_nvfp4_weight_bytes(
-            loras,
-            module_key,
-            base_bytes,
-            spec.out_features,
-            spec.in_features,
-            engine,
-            gpu_hook,
-        ),
+        WeightEncoding::Int8 => bake_int8_convrot_weight_bytes(loras, module_key, base, n, k),
+        WeightEncoding::Fp8 => bake_fp8_rowwise_weight_bytes(loras, module_key, base, n, k),
+        WeightEncoding::NvFp4 => bake_nvfp4_weight_bytes(loras, module_key, base, n, k),
         other => Err(ExecError::Unsupported {
             context: format!("lora_bake({module_key})"),
             detail: format!("LoRA baking on quantized {other} weight is unsupported"),
@@ -3360,96 +1646,13 @@ pub fn bake_weight_bytes(
     }
 }
 
-/// Crate-internal adapter bake supporting pre-allocated CUDA scratch reuse (`A9`) so
-/// bounded streaming-window bakes perform ZERO device allocations after `Ready`.
-#[cfg(feature = "cuda")]
-pub(crate) fn bake_weight_bytes_with_cuda_scratch(
-    loras: &LoraSet,
-    module_key: &str,
-    mut base_bytes: Vec<u8>,
-    spec: DenseWeightSpec,
-    engine: Option<&Engine>,
-    scratch: Option<&mut PreallocatedCudaBakeScratch>,
-) -> Result<(Vec<u8>, bool), ExecError> {
-    if let Some(eng) = engine
-        && eng.is_cuda()
-    {
-        return match spec.encoding {
-            WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32 => {
-                let dtype = spec.dense_dtype().expect("dense encoding");
-                bake_dense_lora_cuda(
-                    eng,
-                    loras,
-                    module_key,
-                    &base_bytes,
-                    dtype,
-                    spec.out_features,
-                    spec.in_features,
-                    scratch.as_deref(),
-                )
-                .map(|b| (b, true))
-            }
-            WeightEncoding::Int8 => {
-                bake_int8_convrot_lora_cuda_in_place(
-                    eng,
-                    loras,
-                    module_key,
-                    &mut base_bytes,
-                    spec.out_features,
-                    spec.in_features,
-                    scratch,
-                )?;
-                Ok((base_bytes, true))
-            }
-            WeightEncoding::Fp8 => bake_fp8_rowwise_lora_cuda(
-                eng,
-                &loras.deltas_for(module_key),
-                module_key,
-                &base_bytes,
-                spec.out_features,
-                spec.in_features,
-                scratch.as_deref(),
-            )
-            .map(|b| (b, true)),
-            WeightEncoding::NvFp4 => bake_nvfp4_lora_cuda(
-                eng,
-                &loras.deltas_for(module_key),
-                module_key,
-                &base_bytes,
-                spec.out_features,
-                spec.in_features,
-                scratch.as_deref(),
-            )
-            .map(|b| (b, true)),
-            other => Err(ExecError::Unsupported {
-                context: format!("lora_bake({module_key})"),
-                detail: format!("LoRA baking on quantized {other} weight is unsupported"),
-            }),
-        };
-    }
-    bake_weight_bytes(
-        loras,
-        module_key,
-        &base_bytes,
-        spec,
-        engine,
-        Some(&EngineDenseLoraGpuBaker),
-    )
-}
-
-/// Pre-Ready adapter baking over dense `base_bytes`:
-/// - On a CUDA [`Engine`], uses `gpu_hook` exclusively and refuses unsupported lanes (GPU DoRA,
-///   quantized weights) or GPU OOM loudly rather than silently mixing GPU and CPU baking.
-/// - On CPU engines (`engine` is `None` or `!engine.is_cuda()`), uses the exact `f64` [`LoraSet`]
-///   baker (including DoRA per-row norm + zero-norm preservation).
+/// Merges `loras` into dense bytes on the CPU, in `f64`, DoRA included.
 pub fn bake_dense_weight_bytes(
     loras: &LoraSet,
     module_key: &str,
     base_bytes: &[u8],
     spec: DenseWeightSpec,
-    engine: Option<&Engine>,
-    gpu_hook: Option<&dyn DenseLoraGpuBakeHook>,
-) -> Result<(Vec<u8>, bool), ExecError> {
+) -> Result<Vec<u8>, ExecError> {
     let Some(dtype) = spec.dense_dtype() else {
         return Err(ExecError::Unsupported {
             context: format!("lora_bake({module_key})"),
@@ -3459,31 +1662,6 @@ pub fn bake_dense_weight_bytes(
             ),
         });
     };
-    if let Some(eng) = engine
-        && eng.is_cuda()
-    {
-        let hook = gpu_hook.ok_or_else(|| ExecError::Unsupported {
-            context: format!("lora_bake({module_key})"),
-            detail: "CUDA engine requires a DenseLoraGpuBakeHook (refusing silent CPU merge)"
-                .to_owned(),
-        })?;
-        let baked = hook
-            .try_bake_dense_bytes(
-                eng,
-                loras,
-                module_key,
-                base_bytes,
-                dtype,
-                spec.out_features,
-                spec.in_features,
-            )?
-            .ok_or_else(|| ExecError::Unsupported {
-                context: format!("lora_bake({module_key})"),
-                detail: "GPU LoRA baker declined unsupported adapter lane (refusing silent CPU fallback)"
-                    .to_owned(),
-            })?;
-        return Ok((baked, true));
-    }
     let map_err = |e: crate::Error| ExecError::Backend {
         context: format!("lora_bake({module_key})"),
         detail: e.to_string(),
@@ -3527,7 +1705,7 @@ pub fn bake_dense_weight_bytes(
             });
         }
     };
-    Ok((baked, false))
+    Ok(baked)
 }
 
 #[cfg(test)]
@@ -3615,12 +1793,14 @@ mod tests {
         let spec = DenseWeightSpec::new(WeightEncoding::F32, 2, 2);
 
         let first_a = cache
-            .get_or_bake(key_a.clone(), || {
-                bake_dense_weight_bytes(&loras, "blk.0.proj", &base_a, spec, None, None)
-            })
+            .get_or_bake_checked(
+                key_a.clone(),
+                || true,
+                || bake_dense_weight_bytes(&loras, "blk.0.proj", &base_a, spec),
+            )
             .unwrap();
         let second_a = cache
-            .get_or_bake(key_a.clone(), || panic!("must hit cache"))
+            .get_or_bake_checked(key_a.clone(), || true, || panic!("must hit cache"))
             .unwrap();
         assert_eq!(first_a, second_a);
         let vals_a = decode_f32(&first_a);
@@ -3628,9 +1808,11 @@ mod tests {
         assert_eq!(&vals_a[2..4], &[0.0, 0.0]);
 
         let first_b = cache
-            .get_or_bake(key_b.clone(), || {
-                bake_dense_weight_bytes(&loras, "blk.0.proj", &base_b, spec, None, None)
-            })
+            .get_or_bake_checked(
+                key_b.clone(),
+                || true,
+                || bake_dense_weight_bytes(&loras, "blk.0.proj", &base_b, spec),
+            )
             .unwrap();
         assert_ne!(first_a, first_b, "distinct sources must never collide");
 
@@ -3656,7 +1838,7 @@ mod tests {
             || fresh.load(Ordering::Acquire),
             || {
                 fresh.store(false, Ordering::Release);
-                Ok((f32_bytes(&[1.0, 2.0, 3.0, 4.0]), false))
+                Ok(f32_bytes(&[1.0, 2.0, 3.0, 4.0]))
             },
         );
         assert!(err.is_err());
@@ -3665,7 +1847,7 @@ mod tests {
 
         // Quantized weights are refused loudly with ExecError::Unsupported on dense-only helper.
         let q_spec = DenseWeightSpec::new(WeightEncoding::Int8, 2, 2);
-        let q_err = bake_dense_weight_bytes(&loras, "blk.0.proj", &[0u8; 4], q_spec, None, None);
+        let q_err = bake_dense_weight_bytes(&loras, "blk.0.proj", &[0u8; 4], q_spec);
         assert!(matches!(q_err, Err(ExecError::Unsupported { .. })));
     }
 
@@ -3718,16 +1900,13 @@ mod tests {
             vec![delta],
         ));
 
-        let (baked_packed, used_gpu) = bake_weight_bytes(
+        let baked_packed = bake_weight_bytes(
             &loras,
             "blk.0.proj",
             &base_packed,
             DenseWeightSpec::new(WeightEncoding::Int8, out_f, in_f),
-            None,
-            None,
         )
         .expect("native int8.convrot LoRA bake must succeed");
-        assert!(!used_gpu);
         assert_eq!(baked_packed.len(), base_packed.len());
         assert_ne!(baked_packed, base_packed);
 
@@ -3764,8 +1943,7 @@ mod tests {
         );
 
         // Non-256-aligned Int8 columns must still refuse loudly with Unsupported.
-        let bad_err =
-            bake_int8_convrot_weight_bytes(&loras, "blk.0.proj", &[0u8; 256], 2, 128, None, None);
+        let bad_err = bake_int8_convrot_weight_bytes(&loras, "blk.0.proj", &[0u8; 256], 2, 128);
         assert!(matches!(bad_err, Err(ExecError::Unsupported { .. })));
     }
 
@@ -3816,16 +1994,13 @@ mod tests {
         // 1. FP8 rowwise LoRA bake parity vs analytical `dequant(W_fp8) + eff_scale * (up @ down)`.
         let fp8_base = encode_fp8_rowwise_packed(&base_f32, out_f, in_f).unwrap();
         let fp8_base_deq = decode_fp8_rowwise_packed(&fp8_base, out_f, in_f).unwrap();
-        let (fp8_baked, used_gpu) = bake_weight_bytes(
+        let fp8_baked = bake_weight_bytes(
             &loras,
             "blk.0.proj",
             &fp8_base,
             DenseWeightSpec::new(WeightEncoding::Fp8, out_f, in_f),
-            None,
-            None,
         )
         .expect("fp8.rowwise LoRA bake must succeed");
-        assert!(!used_gpu);
         assert_eq!(fp8_baked.len(), fp8_base.len());
         assert_ne!(fp8_baked, fp8_base);
         let fp8_baked_deq = decode_fp8_rowwise_packed(&fp8_baked, out_f, in_f).unwrap();
@@ -3852,16 +2027,13 @@ mod tests {
         // 2. NVFP4 LoRA bake parity vs analytical `dequant(W_nvfp4) + eff_scale * (up @ down)`.
         let fp4_base = encode_nvfp4_packed(&base_f32, out_f, in_f).unwrap();
         let fp4_base_deq = decode_nvfp4_packed(&fp4_base, out_f, in_f).unwrap();
-        let (fp4_baked, used_gpu_fp4) = bake_weight_bytes(
+        let fp4_baked = bake_weight_bytes(
             &loras,
             "blk.0.proj",
             &fp4_base,
             DenseWeightSpec::new(WeightEncoding::NvFp4, out_f, in_f),
-            None,
-            None,
         )
         .expect("nvfp4 LoRA bake must succeed");
-        assert!(!used_gpu_fp4);
         assert_eq!(fp4_baked.len(), fp4_base.len());
         assert_ne!(fp4_baked, fp4_base);
         let fp4_baked_deq = decode_nvfp4_packed(&fp4_baked, out_f, in_f).unwrap();
@@ -3886,7 +2058,7 @@ mod tests {
         );
 
         // Non-16-aligned NVFP4 columns must refuse loudly with Unsupported.
-        let bad_fp4 = bake_nvfp4_weight_bytes(&loras, "blk.0.proj", &[0u8; 256], 4, 12, None, None);
+        let bad_fp4 = bake_nvfp4_weight_bytes(&loras, "blk.0.proj", &[0u8; 256], 4, 12);
         assert!(matches!(bad_fp4, Err(ExecError::Unsupported { .. })));
     }
 }

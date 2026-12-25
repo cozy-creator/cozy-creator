@@ -476,8 +476,8 @@ fn legacy_database(dir: &std::path::Path, written: Written) {
     db::set_identity(&mut db::open(&path).unwrap(), &path, "project-vocab", "vocab", None).unwrap();
 }
 
-/// xs-282: Diffusers' words leave saved boxes, each box running as it did. Kandinsky-6's declared `guidance_scale` (its own,
-/// an explicit null, or the one `defaults` gave it through the makes map) becomes `guidance`; aliases Calcifer never read go,
+/// xs-282: Diffusers' words leave saved boxes, each box running as it did. MiniMax H3's declared `strength` (its own,
+/// an explicit null, or the one `defaults` gave it through the makes map) becomes `denoise`; aliases Calcifer never read go,
 /// said. One undoable entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn diffusers_words_leave_boxes_running_as_they_did() {
@@ -485,39 +485,39 @@ async fn diffusers_words_leave_boxes_running_as_they_did() {
     let api = build_test_api(tmp.path());
     let dir = tmp.path().join("vocab_boxes");
     std::fs::create_dir(&dir).unwrap();
-    let k6 = "kandinsky-6/generate";
+    let h3_up = "minimax-h3/upscale";
     let mut saved = Written {
-        head: vec![("defaults".into(), json!({"video": {"guidance_scale": 5.0}, "image": {"num_inference_steps": 12}}))],
+        head: vec![("defaults".into(), json!({"video": {"strength": 0.75}, "image": {"num_inference_steps": 12}}))],
         boxes: vec![
             vocab_box("lighthouse", vec![
-                ("tool", json!("sdxl/generate")),
+                ("tool", json!("flux.3-klein/generate")),
                 ("prompt", json!("A lighthouse at dusk")),
                 ("num_inference_steps", json!(30)),
                 ("guidance_scale", json!(6.5)),
             ]),
-            vocab_box("both", vec![("tool", json!("sdxl/generate")), ("steps", json!(20)), ("num_inference_steps", json!(40))]),
-            vocab_box("inpaint", vec![("tool", json!("krea-2/generate")), ("mask_image", json!(VOCAB_FILE))]),
+            vocab_box("both", vec![("tool", json!("flux.3-klein/generate")), ("steps", json!(20)), ("num_inference_steps", json!(40))]),
+            vocab_box("firstframe", vec![("tool", json!("minimax-h3/generate")), ("init_image", json!(VOCAB_FILE))]),
             vocab_box("cello", vec![
-                ("tool", json!(k6)),
+                ("tool", json!(h3_up)),
+                ("video", json!(VOCAB_FILE)),
                 ("prompt", json!("A cello in a sunlit hall")),
-                ("guidance_scale", json!(4.0)),
-                ("guidance", json!(9.0)),
-                ("init_image", json!(VOCAB_FILE)),
+                ("strength", json!(0.8)),
+                ("denoise", json!(0.9)),
             ]),
-            vocab_box("inherits", vec![("tool", json!(k6)), ("prompt", json!("A harp"))]),
-            vocab_box("cleared", vec![("tool", json!(k6)), ("prompt", json!("A violin")), ("guidance_scale", Value::Null)]),
-            vocab_box("own_guidance", vec![("tool", json!(k6)), ("prompt", json!("A drum")), ("guidance", json!(7.0))]),
-            vocab_box("canvas", vec![("tool", json!("sdxl/image")), ("num_inference_steps", json!(12))]),
+            vocab_box("inherits", vec![("tool", json!(h3_up)), ("video", json!(VOCAB_FILE)), ("prompt", json!("A harp"))]),
+            vocab_box("cleared", vec![("tool", json!(h3_up)), ("video", json!(VOCAB_FILE)), ("prompt", json!("A violin")), ("strength", Value::Null)]),
+            vocab_box("own_denoise", vec![("tool", json!(h3_up)), ("video", json!(VOCAB_FILE)), ("prompt", json!("A drum")), ("denoise", json!(0.85))]),
+            vocab_box("canvas", vec![("tool", json!("flux.3-klein/image")), ("num_inference_steps", json!(12))]),
             vocab_box("custom", vec![("tool", json!("acme/thing/run")), ("guidance_scale", json!(2.0))]),
-            vocab_box("clean", vec![("tool", json!("sdxl/generate")), ("steps", json!(25))]),
+            vocab_box("clean", vec![("tool", json!("flux.3-klein/generate")), ("steps", json!(25))]),
         ],
     };
     saved.in_stored_order();
     legacy_database(&dir, saved.clone());
     let folder = Folder::open(&dir, &api.machines.home).unwrap();
     folder.update_lock(|lock| {
-        lock.makes.insert(k6.into(), "video".into());
-        lock.makes.insert("sdxl/generate".into(), "image".into());
+        lock.makes.insert(h3_up.into(), "video".into());
+        lock.makes.insert("flux.3-klein/generate".into(), "image".into());
     }).unwrap();
     drop(folder);
 
@@ -528,39 +528,41 @@ async fn diffusers_words_leave_boxes_running_as_they_did() {
         ("lighthouse", "never read its `num_inference_steps` (30)"),
         ("lighthouse", "never read its `guidance_scale` (6.5)"),
         ("both", "never read its `num_inference_steps` (40)"),
-        ("cello", "its `guidance` (9.0) was never read"),
-        ("inherits", "its `guidance_scale` from `defaults` (5.0)"),
+        ("cello", "its `denoise` (0.9) was never read"),
+        ("inherits", "its `strength` from `defaults` (0.75)"),
     ] {
         assert!(opened.warnings.iter().any(|w| w.message.contains(name) && w.message.contains(said)), "{name}: {said}: {:?}", opened.warnings);
     }
 
     let migrated = project.folder.written().unwrap();
     let field = |name: &str, key: &str| migrated.get(name).unwrap().get(key).cloned();
-    for (name, key) in [("lighthouse", "num_inference_steps"), ("lighthouse", "guidance_scale"), ("lighthouse", "steps"), ("both", "num_inference_steps"),
-        ("inpaint", "mask_image"), ("inpaint", "mask"), ("cello", "guidance_scale"), ("cello", "init_image"), ("cello", "first_frame"), ("cleared", "guidance_scale")]
+    for (name, key) in [
+        ("lighthouse", "num_inference_steps"), ("lighthouse", "guidance_scale"), ("lighthouse", "steps"), ("both", "num_inference_steps"),
+        ("firstframe", "init_image"), ("firstframe", "first_frame"), ("cello", "strength"), ("cleared", "strength"),
+    ]
     {
         assert!(field(name, key).is_none(), "{name} holds `{key}`");
     }
     assert_eq!(field("both", "steps"), Some(json!(20)));
-    assert_eq!(field("cello", "guidance"), Some(json!(4.0)));
-    assert_eq!(field("inherits", "guidance"), Some(json!(5.0)));
-    assert_eq!(field("cleared", "guidance"), Some(Value::Null));
-    // The old binder never read this box's guidance. Its inherited guidance_scale ran.
-    assert_eq!(field("own_guidance", "guidance"), Some(json!(5.0)));
+    assert_eq!(field("cello", "denoise"), Some(json!(0.8)));
+    assert_eq!(field("inherits", "denoise"), Some(json!(0.75)));
+    assert_eq!(field("cleared", "denoise"), Some(Value::Null));
+    // The old binder never read this box's denoise. Its inherited strength ran.
+    assert_eq!(field("own_denoise", "denoise"), Some(json!(0.75)));
     let as_saved = |written: &Written, name: &str| format::canonical(&Value::Object(written.get(name).unwrap().map()));
     for name in ["canvas", "custom", "clean"] {
         assert_eq!(as_saved(&migrated, name), as_saved(&saved, name), "{name}");
     }
 
-    // The bound requests run with what ran before: `defaults` still give `guidance_scale`, which Kandinsky-6 no longer reads.
+    // The bound requests run with what ran before: `defaults` still give `strength`, which minimax-h3/upscale no longer reads.
     let doc = Doc::load(&project.folder).unwrap();
     let lock = project.folder.lock().unwrap();
-    let guidance = |name: &str| bind_box(&doc, &lock, name, "kandinsky-6", "generate").unwrap().payload.get("guidance").cloned();
+    let denoise = |name: &str| bind_box(&doc, &lock, name, "minimax-h3", "upscale").unwrap().payload.get("denoise").cloned();
     assert_eq!(
-        (guidance("cello"), guidance("inherits"), guidance("cleared"), guidance("own_guidance")),
-        (Some(json!(4.0)), Some(json!(5.0)), None, Some(json!(5.0)))
+        (denoise("cello"), denoise("inherits"), denoise("cleared"), denoise("own_denoise")),
+        (Some(json!(0.8)), Some(json!(0.75)), None, Some(json!(0.75)))
     );
-    assert!(bind_box(&doc, &lock, "lighthouse", "sdxl", "generate").unwrap().payload.get("steps").is_none());
+    assert!(bind_box(&doc, &lock, "lighthouse", "flux.3-klein", "generate").unwrap().payload.get("steps").is_none());
     assert!(project.folder.integrity().unwrap().is_empty());
     let ops = project.folder.ops().unwrap();
     assert_eq!(ops.len(), 1);
@@ -582,7 +584,7 @@ async fn diffusers_words_leave_boxes_running_as_they_did() {
 
     let Json(redone) = history::redo(State(api.clone()), Path(id), HeaderMap::new(), Ok(Bytes::new())).await.unwrap();
     assert!(!redone.already);
-    assert_eq!(project.folder.written().unwrap().get("cleared").unwrap().get("guidance"), Some(&Value::Null));
+    assert_eq!(project.folder.written().unwrap().get("cleared").unwrap().get("denoise"), Some(&Value::Null));
 
     drop(project);
     api.calcifer.close();
@@ -597,15 +599,16 @@ async fn takes_and_queued_renders_keep_what_ran() {
     let api = build_test_api(tmp.path());
     let dir = tmp.path().join("vocab_takes");
     std::fs::create_dir(&dir).unwrap();
-    let draft = |guidance: f64| Written {
+    let draft = |strength: f64| Written {
         head: vec![],
         boxes: vec![vocab_box("cello", vec![
-            ("tool", json!("kandinsky-6/generate")),
+            ("tool", json!("minimax-h3/upscale")),
+            ("video", json!(VOCAB_FILE)),
             ("prompt", json!("A cello in a sunlit hall")),
-            ("guidance_scale", json!(guidance)),
+            ("strength", json!(strength)),
         ])],
     };
-    let mut newer = draft(7.0);
+    let mut newer = draft(0.85);
     newer.in_stored_order();
     legacy_database(&dir, newer);
     let folder = Folder::open(&dir, &api.machines.home).unwrap();
@@ -616,9 +619,9 @@ async fn takes_and_queued_renders_keep_what_ran() {
     let old_key = key_of(&folder);
     let fields = |value: Value| Some(value.as_object().unwrap().clone());
     let files = || std::collections::BTreeMap::from([("video".to_owned(), VOCAB_FILE.to_owned())]);
-    let (asked_digest, asked_json) = draft(4.0).snapshot();
+    let (asked_digest, asked_json) = draft(0.75).snapshot();
     let frozen_key = |snapshot: &Written| Doc::asked(&folder, snapshot).unwrap().stand(&folder.lock().unwrap())[0].inputs.clone().unwrap();
-    let queued_key = frozen_key(&draft(4.0));
+    let queued_key = frozen_key(&draft(0.75));
     folder.act(|| {
         folder.keep_snapshot(&asked_digest, &asked_json)?;
         folder.update_walk(|walk| walk.walk.asks.push(Ask { id: "ask-1".into(), digest: asked_digest.clone(), ..Default::default() }))
@@ -630,7 +633,7 @@ async fn takes_and_queued_renders_keep_what_ran() {
             number: 1,
             inputs: old_key.clone(),
             files: files(),
-            fields: fields(json!({"prompt": "A cello in a sunlit hall", "guidance_scale": 7.0})),
+            fields: fields(json!({"prompt": "A cello in a sunlit hall", "strength": 0.85})),
             ..Default::default()
         });
         held.discarded.push(Version {
@@ -638,13 +641,13 @@ async fn takes_and_queued_renders_keep_what_ran() {
             number: 2,
             inputs: "0123456789abcdef".into(),
             files: files(),
-            tool: Some("_/kandinsky-6/generate@0.4.0".into()),
-            fields: fields(json!({"prompt": "A cello", "guidance_scale": 4.0, "guidance": 9.0})),
+            tool: Some("_/minimax-h3/upscale@0.17.0".into()),
+            fields: fields(json!({"prompt": "A cello", "strength": 0.75, "denoise": 0.9})),
             ..Default::default()
         });
         held.discarded.push(Version {
             id: "take-4".into(), number: 4, inputs: queued_key.clone(), files: files(),
-            fields: fields(json!({"guidance_scale": 4.0})), ..Default::default()
+            fields: fields(json!({"strength": 0.75})), ..Default::default()
         });
         held.numbered = 4;
         held.tried = Some(Tried { inputs: old_key.clone(), seed: 5 });
@@ -656,7 +659,7 @@ async fn takes_and_queued_renders_keep_what_ran() {
             id: "take-3".into(),
             number: 3,
             inputs: old_key.clone(),
-            fields: fields(json!({"prompt": "A cello in a sunlit hall", "guidance_scale": 7.0, "init_image": VOCAB_FILE})),
+            fields: fields(json!({"prompt": "A cello in a sunlit hall", "strength": 0.85})),
             ..Default::default()
         };
         lock.pending.insert("take-3".into(), Pending {
@@ -666,12 +669,10 @@ async fn takes_and_queued_renders_keep_what_ran() {
             asset: "cello".into(),
             version,
             run: 0,
-            approve: false,
+            take: None,
             words: None,
             target: Default::default(),
-            waited: false,
-            verify_plan: false,
-            take: None,
+            stopped: false,
         });
     }).unwrap();
 
@@ -683,7 +684,7 @@ async fn takes_and_queued_renders_keep_what_ran() {
     assert_eq!(folder.walk_now().unwrap().walk.asks[0].digest, asked_digest);
     assert_eq!(key_of(&folder), old_key);
     let unready = Doc::load(&folder).unwrap();
-    let refusal = bind_box(&unready, &folder.lock().unwrap(), "cello", "kandinsky-6", "generate").err().unwrap();
+    let refusal = bind_box(&unready, &folder.lock().unwrap(), "cello", "minimax-h3", "upscale").err().unwrap();
     assert_eq!(refusal.code, "request_migration_pending");
     folder.edit(|written| written.set("cello", &serde_json::Map::from_iter([("description".into(), json!("test"))])).map(drop)).unwrap();
     folder.update_walk(|walk| walk.walk.asks[1].digest.clone_from(&asked_digest)).unwrap();
@@ -694,17 +695,15 @@ async fn takes_and_queued_renders_keep_what_ran() {
     let lock = folder.lock().unwrap();
     let held = lock.asset("cello").unwrap();
     let listed = held.versions[0].fields.as_ref().unwrap();
-    assert_eq!((held.versions[0].inputs.as_str(), listed.get("guidance"), listed.get("guidance_scale")), (new_key.as_str(), Some(&json!(7.0)), None));
+    assert_eq!((held.versions[0].inputs.as_str(), listed.get("denoise"), listed.get("strength")), (new_key.as_str(), Some(&json!(0.85)), None));
     // Set aside, made from another key: its fields are what ran, its key stays.
     let aside = &held.discarded[0];
-    assert_eq!((aside.inputs.as_str(), aside.fields.as_ref().unwrap().get("guidance")), ("0123456789abcdef", Some(&json!(4.0))));
-    assert!(aside.warnings.iter().any(|w| w.contains("`guidance` (9.0) was not read")), "{:?}", aside.warnings);
+    assert_eq!((aside.inputs.as_str(), aside.fields.as_ref().unwrap().get("denoise")), ("0123456789abcdef", Some(&json!(0.75))));
+    assert!(aside.warnings.iter().any(|w| w.contains("`denoise` (0.9) was not read")), "{:?}", aside.warnings);
     assert_eq!(held.tried.as_ref().unwrap().inputs, new_key);
     assert_eq!(held.failed.as_ref().unwrap().inputs.as_ref(), Some(&new_key));
     let pending = &lock.pending["take-3"].version;
-    assert_eq!((pending.inputs.as_str(), pending.fields.as_ref().unwrap().get("guidance")), (new_key.as_str(), Some(&json!(7.0))));
-    assert!(pending.fields.as_ref().unwrap().get("init_image").is_none());
-    assert!(pending.warnings.iter().any(|w| w.contains("`init_image`")), "{:?}", pending.warnings);
+    assert_eq!((pending.inputs.as_str(), pending.fields.as_ref().unwrap().get("denoise")), (new_key.as_str(), Some(&json!(0.85))));
 
     // The queued render goes by its own migrated snapshot; the newer draft migrated apart.
     let walk = folder.walk_now().unwrap();
@@ -717,9 +716,9 @@ async fn takes_and_queued_renders_keep_what_ran() {
     assert_eq!(held.discarded[1].inputs, frozen_key(&frozen));
     assert_eq!(frozen.snapshot().0, ask.digest);
     let cello = frozen.get("cello").unwrap();
-    assert_eq!((cello.get("guidance"), cello.get("guidance_scale")), (Some(&json!(4.0)), None));
+    assert_eq!((cello.get("denoise"), cello.get("strength")), (Some(&json!(0.75)), None));
     assert_eq!(cello.get("prompt"), Some(&json!("A cello in a sunlit hall")));
-    assert_eq!(folder.written().unwrap().get("cello").unwrap().get("guidance"), Some(&json!(7.0)));
+    assert_eq!(folder.written().unwrap().get("cello").unwrap().get("denoise"), Some(&json!(0.85)));
 
     let seq = folder.seq();
     assert!(migrate::on_open(&folder).unwrap().is_empty());
@@ -737,12 +736,12 @@ async fn fresh_and_untouched_projects_open_without_writing_or_reinterpreting_new
         std::fs::create_dir(&dir).unwrap();
         let mut saved = Written {
             head: vec![],
-            boxes: vec![vocab_box("violin", vec![("tool", json!("kandinsky-6/generate")), ("prompt", json!("A violin"))])],
+            boxes: vec![vocab_box("violin", vec![("tool", json!("minimax-h3/upscale")), ("video", json!(VOCAB_FILE)), ("prompt", json!("A violin"))])],
         };
         if legacy {
             legacy_database(&dir, saved);
         } else {
-            saved.boxes[0].fields.push(("guidance".to_owned(), json!(8.0)));
+            saved.boxes[0].fields.push(("denoise".to_owned(), json!(0.8)));
             new_database(&dir, "project-fresh", "fresh", saved).unwrap();
         }
         let folder = Folder::open(&dir, &api.machines.home).unwrap();
@@ -750,43 +749,43 @@ async fn fresh_and_untouched_projects_open_without_writing_or_reinterpreting_new
         assert!(migrate::on_open(&folder).unwrap().is_empty());
         assert_eq!(folder.seq(), seq);
         if legacy {
-            folder.edit(|written| written.set("violin", &serde_json::Map::from_iter([("guidance".into(), json!(8.0))])).map(drop)).unwrap();
+            folder.edit(|written| written.set("violin", &serde_json::Map::from_iter([("denoise".into(), json!(0.8))])).map(drop)).unwrap();
         }
         let seq = folder.seq();
         assert!(migrate::on_open(&folder).unwrap().is_empty());
         assert_eq!(folder.seq(), seq);
-        assert_eq!(folder.written().unwrap().get("violin").unwrap().get("guidance"), Some(&json!(8.0)));
+        assert_eq!(folder.written().unwrap().get("violin").unwrap().get("denoise"), Some(&json!(0.8)));
     }
     api.calcifer.close();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shared_defaults_never_replace_new_takes_or_reactivate_ignored_guidance() {
+async fn shared_defaults_never_replace_new_takes_or_reactivate_ignored_denoise() {
     let tmp = tempfile::tempdir().unwrap();
     let api = build_test_api(tmp.path());
-    let k6 = "kandinsky-6/generate";
+    let h3_up = "minimax-h3/upscale";
     // A project saved before the first package lookup has no makes map yet.
     let first = tmp.path().join("never-run");
     std::fs::create_dir(&first).unwrap();
-    legacy_database(&first, Written { head: vec![("defaults".into(), json!({"video":{"guidance_scale":6.0}}))],
-        boxes: vec![vocab_box("new", vec![("tool", json!(k6)), ("prompt", json!("A flute")), ("guidance", json!(6.0))])] });
+    legacy_database(&first, Written { head: vec![("defaults".into(), json!({"video":{"strength":0.75}}))],
+        boxes: vec![vocab_box("new", vec![("tool", json!(h3_up)), ("video", json!(VOCAB_FILE)), ("prompt", json!("A flute")), ("denoise", json!(0.75))])] });
     let unseen = Folder::open(&first, &api.machines.home).unwrap();
     migrate::on_open(&unseen).unwrap();
     assert!(unseen.written().unwrap().current_vocab());
-    assert_eq!(unseen.written().unwrap().get("new").unwrap().get("guidance"), Some(&json!(6.0)));
+    assert_eq!(unseen.written().unwrap().get("new").unwrap().get("denoise"), Some(&json!(0.75)));
     for (n, defaults, expected) in [
-        (1, json!({"guidance_scale": 5.0, "guidance": 9.0, "width": 512, "metadata": "keep"}), Some(json!(5.0))),
-        (2, json!({"guidance": 9.0}), None),
+        (1, json!({"strength": 0.72, "denoise": 0.9, "width": 512, "metadata": "keep"}), Some(json!(0.72))),
+        (2, json!({"denoise": 0.9}), None),
         (3, json!({}), None),
-        (4, json!({"guidance_scale": 6.0}), Some(json!(6.0))),
+        (4, json!({"strength": 0.75}), Some(json!(0.75))),
     ] {
         let dir = tmp.path().join(n.to_string());
         std::fs::create_dir(&dir).unwrap();
         let mut saved = Written {
             head: vec![("defaults".into(), json!({"video": defaults}))],
             boxes: vec![
-                vocab_box("piano", vec![("tool", json!(k6)), ("prompt", json!("A piano")), ("guidance", json!(7.0)), ("seed", json!(17))]),
-                vocab_box("violin", vec![("tool", json!(k6)), ("prompt", json!("A violin"))]),
+                vocab_box("piano", vec![("tool", json!(h3_up)), ("video", json!(VOCAB_FILE)), ("prompt", json!("A piano")), ("denoise", json!(0.85))]),
+                vocab_box("violin", vec![("tool", json!(h3_up)), ("video", json!(VOCAB_FILE)), ("prompt", json!("A violin"))]),
                 vocab_box("other", vec![("tool", json!("acme/thing/run"))]),
             ],
         };
@@ -794,7 +793,7 @@ async fn shared_defaults_never_replace_new_takes_or_reactivate_ignored_guidance(
         legacy_database(&dir, saved.clone());
         let folder = Folder::open(&dir, &api.machines.home).unwrap();
         folder.update_lock(|lock| {
-            for tool in [k6, "acme/thing/run"] {
+            for tool in [h3_up, "acme/thing/run"] {
                 lock.makes.insert(tool.into(), "video".into());
             }
         }).unwrap();
@@ -803,7 +802,7 @@ async fn shared_defaults_never_replace_new_takes_or_reactivate_ignored_guidance(
             let i = doc.find("piano").unwrap();
             let inputs = doc.stand(&folder.lock().unwrap())[i].inputs.clone().unwrap();
             let version = Version {
-                id: format!("take-{number}"), number, inputs: inputs.clone(), tool: Some(k6.into()),
+                id: format!("take-{number}"), number, inputs: inputs.clone(), tool: Some(h3_up.into()),
                 files: std::collections::BTreeMap::from([("video".into(), VOCAB_FILE.into())]),
                 // Legacy versions captured every inherited field, even one the binder ignored.
                 fields: Some(if number == 1 { doc.assets[i].inputs.clone() } else { doc.authoring_fields(i) }), ..Default::default()
@@ -812,27 +811,27 @@ async fn shared_defaults_never_replace_new_takes_or_reactivate_ignored_guidance(
             inputs
         };
         let old = capture(&folder, 1);
-        // A different historic take named an ignored 4. A real 4 after the upgrade must render afresh.
+        // A different historic take named an ignored 0.8. A real 0.8 after the upgrade must render afresh.
         let mut historical = saved.clone();
-        historical.boxes[0].set("guidance", if n == 4 { Value::Null } else { json!(4.0) });
+        historical.boxes[0].set("denoise", if n == 4 { Value::Null } else { json!(0.8) });
         let past = Doc::asked(&folder, &historical).unwrap();
         let past_key = past.stand(&folder.lock().unwrap())[0].inputs.clone().unwrap();
         folder.update_lock(|lock| lock.asset_mut("piano", "video").discarded.push(Version {
-            id: "past".into(), number: 3, inputs: past_key.clone(), tool: Some(k6.into()),
+            id: "past".into(), number: 3, inputs: past_key.clone(), tool: Some(h3_up.into()),
             fields: Some(past.assets[0].inputs.clone()), ..Default::default()
         })).unwrap();
         migrate::on_open(&folder).unwrap();
         let doc = Doc::load(&folder).unwrap();
         let lock = folder.lock().unwrap();
         for name in ["piano", "violin"] {
-            assert_eq!(bind_box(&doc, &lock, name, "kandinsky-6", "generate").unwrap().payload.get("guidance"), expected.as_ref());
+            assert_eq!(bind_box(&doc, &lock, name, "minimax-h3", "upscale").unwrap().payload.get("denoise"), expected.as_ref());
         }
         assert_eq!(doc.inputs_of(doc.find("other").unwrap()), *defaults.as_object().unwrap());
         let first = &lock.asset("piano").unwrap().versions[0];
-        assert_eq!(first.fields.as_ref().unwrap().get("guidance"), expected.as_ref());
+        assert_eq!(first.fields.as_ref().unwrap().get("denoise"), expected.as_ref());
         assert_ne!(first.inputs, old);
         assert_eq!(first.inputs, doc.stand(&lock)[doc.find("piano").unwrap()].inputs.clone().unwrap());
-        folder.edit(|written| written.set("piano", &serde_json::Map::from_iter([("guidance".into(), json!(4.0))])).map(drop)).unwrap();
+        folder.edit(|written| written.set("piano", &serde_json::Map::from_iter([("denoise".into(), json!(0.8))])).map(drop)).unwrap();
         let new = capture(&folder, 2);
         assert_eq!(lock.asset("piano").unwrap().discarded[0].inputs, past_key);
         assert_ne!(new, past_key);
@@ -850,11 +849,11 @@ async fn shared_defaults_never_replace_new_takes_or_reactivate_ignored_guidance(
         let last = &lock.asset("piano").unwrap().versions[1];
         assert_eq!(last.inputs, new);
         let fields = last.fields.as_ref().unwrap();
-        assert_eq!(fields.get("guidance"), Some(&json!(4.0)));
-        assert!(!fields.contains_key("guidance_scale"));
+        assert_eq!(fields.get("denoise"), Some(&json!(0.8)));
+        assert!(!fields.contains_key("strength"));
         assert_eq!(fields.get("width"), defaults.get("width"));
         assert_eq!(fields.get("metadata"), defaults.get("metadata"));
-        assert_eq!(folder.written().unwrap().get("piano").unwrap().get("guidance"), Some(&json!(4.0)));
+        assert_eq!(folder.written().unwrap().get("piano").unwrap().get("denoise"), Some(&json!(0.8)));
         assert!(folder.integrity().unwrap().is_empty());
     }
     api.calcifer.close();
@@ -862,7 +861,7 @@ async fn shared_defaults_never_replace_new_takes_or_reactivate_ignored_guidance(
 
 /// xs-282 step 2: re-noising an existing picture or latent is `denoise`; `strength` is a LoRA's weight. A project already on
 /// step 1 renames each declared `strength` (its own, or the one `defaults` gave it), drops one an upscale never read, and leaves
-/// LoRA weights, face identity's own `strength` and its step-1 `guidance` as they are.
+/// LoRA weights and step-1 `guidance` as they are.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn renoise_strength_becomes_denoise_running_as_it_did() {
     let tmp = tempfile::tempdir().unwrap();
@@ -871,39 +870,40 @@ async fn renoise_strength_becomes_denoise_running_as_it_did() {
     std::fs::create_dir(&dir).unwrap();
     let lora = json!([{"ref": "acme/grain", "strength": 0.8}]);
     let mut saved = Written {
-        head: vec![("defaults".into(), json!({"image": {"strength": 0.6}})), ("request_vocab".into(), json!(1))],
+        head: vec![("defaults".into(), json!({"video": {"strength": 0.75}})), ("request_vocab".into(), json!(1))],
         boxes: vec![
-            vocab_box("remake", vec![("tool", json!("sdxl/generate")), ("prompt", json!("A barn")), ("strength", json!(0.5))]),
-            vocab_box("both", vec![("tool", json!("sdxl/image")), ("prompt", json!("A mill")), ("strength", json!(0.4)), ("denoise", json!(0.8))]),
-            vocab_box("inherits", vec![("tool", json!("anima/generate")), ("prompt", json!("A fox"))]),
-            vocab_box("upscale", vec![("tool", json!("flux-2/upscale")), ("image", json!(VOCAB_FILE)), ("strength", json!(0.3))]),
-            vocab_box("faces", vec![("tool", json!("face-identity/swap_face")), ("strength", json!(0.9)), ("lora", lora.clone())]),
-            vocab_box("cello", vec![("tool", json!("kandinsky-6/generate")), ("prompt", json!("A cello")), ("guidance", json!(7.0))]),
+            vocab_box("remake", vec![("tool", json!("minimax-h3/regenerate_shot")), ("video", json!(VOCAB_FILE)), ("prompt", json!("A barn")), ("seed", json!(7)), ("strength", json!(0.72))]),
+            vocab_box("both", vec![("tool", json!("minimax-h3/upscale")), ("video", json!(VOCAB_FILE)), ("prompt", json!("A mill")), ("strength", json!(0.78)), ("denoise", json!(0.88))]),
+            vocab_box("inherits", vec![("tool", json!("minimax-h3/upscale")), ("video", json!(VOCAB_FILE)), ("prompt", json!("A fox"))]),
+            vocab_box("upscale", vec![("tool", json!("flux.3-klein/upscale")), ("image", json!(VOCAB_FILE)), ("strength", json!(0.3))]),
+            vocab_box("custom", vec![("tool", json!("acme/custom/run")), ("strength", json!(0.9)), ("lora", lora.clone())]),
+            vocab_box("cello", vec![("tool", json!("flux.3-klein/generate")), ("prompt", json!("A cello")), ("guidance", json!(4.0))]),
         ],
     };
     saved.in_stored_order();
     legacy_database(&dir, saved.clone());
     let folder = Folder::open(&dir, &api.machines.home).unwrap();
     folder.update_lock(|lock| {
-        for tool in ["sdxl/generate", "sdxl/image", "anima/generate", "flux-2/upscale", "face-identity/swap_face"] {
-            lock.makes.insert(tool.into(), "image".into());
+        for tool in ["minimax-h3/regenerate_shot", "minimax-h3/upscale"] {
+            lock.makes.insert(tool.into(), "video".into());
         }
+        lock.makes.insert("flux.3-klein/upscale".into(), "image".into());
     }).unwrap();
     // Before the step, a renamed field's box waits for it; a step-1 box binds as it did.
     let (doc, lock) = (Doc::load(&folder).unwrap(), folder.lock().unwrap());
-    assert_eq!(bind_box(&doc, &lock, "remake", "sdxl", "generate").unwrap_err().code, "request_migration_pending");
-    assert_eq!(bind_box(&doc, &lock, "cello", "kandinsky-6", "generate").unwrap().payload.get("guidance"), Some(&json!(7.0)));
+    assert_eq!(bind_box(&doc, &lock, "remake", "minimax-h3", "regenerate_shot").unwrap_err().code, "request_migration_pending");
+    assert_eq!(bind_box(&doc, &lock, "cello", "flux.3-klein", "generate").unwrap().payload.get("guidance"), Some(&json!(4.0)));
     let old_key = doc.stand(&lock)[doc.find("remake").unwrap()].inputs.clone().unwrap();
-    folder.update_lock(|lock| lock.asset_mut("remake", "image").list(Version {
+    folder.update_lock(|lock| lock.asset_mut("remake", "video").list(Version {
         id: "barn-1".into(), number: 1, inputs: old_key.clone(),
-        files: std::collections::BTreeMap::from([("image".into(), VOCAB_FILE.into())]),
-        fields: Some(json!({"prompt": "A barn", "strength": 0.5}).as_object().unwrap().clone()), ..Default::default()
+        files: std::collections::BTreeMap::from([("video".into(), VOCAB_FILE.into())]),
+        fields: Some(json!({"prompt": "A barn", "strength": 0.72}).as_object().unwrap().clone()), ..Default::default()
     })).unwrap();
 
     let said = migrate::on_open(&folder).unwrap();
     for (name, words) in [
-        ("both", "its `denoise` (0.8) was never read"),
-        ("inherits", "its `strength` from `defaults` (0.6)"),
+        ("both", "its `denoise` (0.88) was never read"),
+        ("inherits", "its `strength` from `defaults` (0.75)"),
         ("upscale", "never read its `strength` (0.3)"),
     ] {
         assert!(said.iter().any(|w| w.contains(name) && w.contains(words)), "{name}: {words}: {said:?}");
@@ -913,27 +913,27 @@ async fn renoise_strength_becomes_denoise_running_as_it_did() {
     let field = |name: &str, key: &str| migrated.get(name).unwrap().get(key).cloned();
     assert_eq!(
         (field("remake", "denoise"), field("both", "denoise"), field("inherits", "denoise")),
-        (Some(json!(0.5)), Some(json!(0.4)), Some(json!(0.6)))
+        (Some(json!(0.72)), Some(json!(0.78)), Some(json!(0.75)))
     );
     for name in ["remake", "both", "inherits", "upscale"] {
         assert!(field(name, "strength").is_none(), "{name} holds `strength`");
     }
     assert!(field("upscale", "denoise").is_none());
-    assert_eq!((field("faces", "strength"), field("faces", "lora")), (Some(json!(0.9)), Some(lora)));
-    assert_eq!(field("cello", "guidance"), Some(json!(7.0)));
+    assert_eq!((field("custom", "strength"), field("custom", "lora")), (Some(json!(0.9)), Some(lora)));
+    assert_eq!(field("cello", "guidance"), Some(json!(4.0)));
 
     let (doc, lock) = (Doc::load(&folder).unwrap(), folder.lock().unwrap());
     let denoise = |name: &str, pkg: &str, function: &str| bind_box(&doc, &lock, name, pkg, function).unwrap().payload.get("denoise").cloned();
     assert_eq!(
-        (denoise("remake", "sdxl", "generate"), denoise("both", "sdxl", "image"), denoise("inherits", "anima", "generate")),
-        (Some(json!(0.5)), Some(json!(0.4)), Some(json!(0.6)))
+        (denoise("remake", "minimax-h3", "regenerate_shot"), denoise("both", "minimax-h3", "upscale"), denoise("inherits", "minimax-h3", "upscale")),
+        (Some(json!(0.72)), Some(json!(0.78)), Some(json!(0.75)))
     );
-    assert_eq!(bind_box(&doc, &lock, "cello", "kandinsky-6", "generate").unwrap().payload.get("guidance"), Some(&json!(7.0)));
+    assert_eq!(bind_box(&doc, &lock, "cello", "flux.3-klein", "generate").unwrap().payload.get("guidance"), Some(&json!(4.0)));
     let take = &lock.asset("remake").unwrap().versions[0];
     assert_eq!(take.inputs, doc.stand(&lock)[doc.find("remake").unwrap()].inputs.clone().unwrap());
     assert_ne!(take.inputs, old_key);
     let fields = take.fields.as_ref().unwrap();
-    assert_eq!((fields.get("denoise"), fields.get("strength")), (Some(&json!(0.5)), None));
+    assert_eq!((fields.get("denoise"), fields.get("strength")), (Some(&json!(0.72)), None));
     assert_eq!(folder.ops().unwrap().len(), 1);
     let seq = folder.seq();
     assert!(migrate::on_open(&folder).unwrap().is_empty());

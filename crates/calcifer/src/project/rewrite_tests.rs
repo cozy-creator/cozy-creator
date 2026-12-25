@@ -4,8 +4,8 @@ use std::{sync::Arc, time::Duration};
 use axum::{body::Bytes, extract::{Path, Query, State}};
 use serde_json::{Map, Value, json};
 
-use super::{Project, apply, assets, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, stage}, vlm_routes};
-use crate::api::Api;
+use super::{Project, apply, assets, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, stage}, vlm_routes};
+use crate::{api::Api, store::RunJournal as _};
 
 const TOOL: &str = "minimax-h3/generate";
 const WORDS: &str = "Medium shot, eye level. <Performer> turns to the camera on a rainy platform, then walks out of frame.\n\nRain on the roof. No music.";
@@ -77,6 +77,203 @@ fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
             }
             api.down().await.unwrap();
         }
+    });
+}
+
+/// Renders `shot`, joining what is going already (`cozy render`), with `more` said of it.
+async fn asked(api: &Arc<Api>, project: &Project, more: Value) -> Result<api::calcifer::project::Asked, api::error::Error> {
+    let mut ask = json!({"names": ["shot"], "on": ["rental"], "join": true});
+    ask.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    super::render(api, &project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0)
+}
+
+/// Waits until everything asked was sent to a machine: only its runs are owed.
+async fn all_sent(project: &Project) {
+    let sent = async {
+        loop {
+            let walk = project.folder.walk_now().unwrap();
+            if walk.walk.asks.iter().all(|ask| ask.takes.is_empty()) && !walk.pending.is_empty() && walk.pending.values().all(|pending| pending.run > 0) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), sent).await.expect("the takes were never sent");
+}
+
+/// Version `number` of the picture `name`, its file filled with `fill`.
+fn landed(project: &Project, name: &str, number: u32, fill: &str) {
+    let (sha, path) = (format!("sha256:{}", fill.repeat(64)), format!("files/{}.png", fill.repeat(64)));
+    std::fs::write(project.folder.dir.join(&path), fill).unwrap();
+    project.folder.update_lock(|lock| {
+        lock.files.insert(sha.clone(), folder::File { sha256: sha.clone(), path, here: true, ..Default::default() });
+        let files = folder::Files::from([("image".into(), sha)]);
+        lock.asset_mut(name, "image").versions.push(folder::Version { number, id: format!("{name}-{number}"), files, ..Default::default() });
+    }).unwrap();
+}
+
+/// Asked again while it renders, before and after it's sent, a render that joins is answered by the take that is what it asks for. Another seed,
+/// an edited prompt and a newer version of what it reads are another take, as is one asked after a cancel. A rewriter nobody knows is refused,
+/// not left to Settings.
+#[test]
+fn a_render_asked_again_joins_only_its_own_take() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let new = |answer: &api::calcifer::project::Asked, others: &[&str]| answer.added == 1 && answer.takes.len() == 1 && !others.contains(&answer.takes[0].as_str());
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        let first = asked(&api, &project, json!({})).await.unwrap();
+        assert_eq!((first.added, first.takes.len()), (1, 1));
+        all_sent(&project).await;
+        let again = asked(&api, &project, json!({})).await.unwrap();
+        assert_eq!((again.added, &again.takes), (0, &first.takes));
+        assert_eq!(again.said.last().unwrap().message, "shot is rendering: joined");
+        let anywhere = asked(&api, &project, json!({"on": ["any"]})).await.unwrap();
+        assert_eq!((anywhere.added, &anywhere.takes), (0, &first.takes));
+        assert!(new(&asked(&api, &project, json!({"seeds": [7]})).await.unwrap(), &[&first.takes[0]]));
+        let both = asked(&api, &project, json!({"n": 2})).await.unwrap();
+        assert_eq!((both.added, both.takes.len(), &both.takes[0]), (1, 2, &first.takes[0]));
+
+        // Another box's words are nothing to it. What it reads is.
+        let body = Bytes::from(json!({"fields": {"text": "Closed"}}).to_string());
+        let _ = assets::patch(State(api.clone()), Path((project.id.clone(), "Slogan".to_owned())), Ok(body)).await.unwrap();
+        assert_eq!(asked(&api, &project, json!({"n": 2})).await.unwrap().added, 0);
+        landed(&project, "Performer", 2, "b");
+        let newer = asked(&api, &project, json!({})).await.unwrap();
+        assert!(new(&newer, &[&both.takes[0], &both.takes[1]]));
+
+        applied(&api, &project, json!({"rev": node(&api, &project).await["rev"], TOOL: {"prompt": "Another prompt."}})).await;
+        let edited = asked(&api, &project, json!({})).await.unwrap();
+        assert!(new(&edited, &[&both.takes[0], &both.takes[1], &newer.takes[0]]));
+        all_sent(&project).await;
+        super::stop_jobs(&api, &project, &|name, _| name == "shot", &|_| "canceled".into()).unwrap();
+        assert!(new(&asked(&api, &project, json!({})).await.unwrap(), &[&edited.takes[0]]));
+
+        let refused = asked(&api, &project, json!({"rewriter": "qwen/qwen3.5-9b"})).await.unwrap_err();
+        assert!(refused.message.starts_with("rewriter is off, qwen4, native or null, not \"qwen/qwen3.5-9b\""), "{}", refused.message);
+        assert!(asked(&api, &project, json!({"rewriter": "official"})).await.is_ok());
+        api.down().await.unwrap();
+    });
+}
+
+/// A take goes on as its box is renamed, or a rename of it undone, and lands in it by the name it has then.
+#[test]
+fn a_take_goes_on_as_its_box_is_renamed() {
+    deep(async {
+        for undone in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = format!("http://{}/v1/projects/{}", listen.local_addr().unwrap(), project.id);
+            let routes = super::routes(&api).with_state(api.clone());
+            let server = tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+            let post = async |path: &str, body: Value| {
+                let said = reqwest::Client::new().post(format!("{at}/{path}")).json(&body).send().await.unwrap();
+                assert!(said.status().is_success(), "{path}: {}", said.text().await.unwrap());
+            };
+            let rename = json!({"from": "shot", "to": "lead"});
+            applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+            let (was, is) = if undone { ("lead", "shot") } else { ("shot", "lead") };
+            if undone {
+                post("rename", rename.clone()).await;
+            }
+            let take = asked(&api, &project, json!({"names": [was]})).await.unwrap().takes.remove(0);
+            all_sent(&project).await;
+            match undone {
+                true => post("history/undo", json!({})).await,
+                false => post("rename", rename).await,
+            }
+            // The walk has had its turn since, once it sent another.
+            asked(&api, &project, json!({"names": [is], "seeds": [7]})).await.unwrap();
+            all_sent(&project).await;
+            let pending = project.folder.walk_now().unwrap().pending[&take].clone();
+            let run = api.projects.store(&api, &project.id).await.unwrap().run_by_number(pending.run).unwrap().unwrap();
+            assert_eq!((pending.asset.as_str(), run.cancel_requested), (is, false), "undone: {undone}");
+            super::Walk::new(&api, &project).land(&take, &super::Run { result: Some(json!({})), output: vec![landing(root.path(), &take)], ..super::audit_tests::sample_run(super::RunStatus::Completed, None) }).unwrap();
+            assert_eq!(project.folder.lock().unwrap().asset(is).unwrap().versions[0].id, take);
+            server.abort();
+            api.down().await.unwrap();
+        }
+    });
+}
+
+/// What the run of `take` made: a picture.
+fn landing(root: &std::path::Path, take: &str) -> api::calcifer::OutputItem {
+    let path = root.join(take);
+    std::fs::write(&path, take).unwrap();
+    let output = json!({"id": "42/image", "name": "image", "index": 0, "rev": 1, "length": take.len(), "media_type": "image/png", "status": "completed"});
+    api::calcifer::OutputItem { path: Some(path), ..serde_json::from_value(output).unwrap() }
+}
+
+/// The rewrite a render saves in its box doesn't make the same render another one.
+#[test]
+fn a_render_asked_again_joins_after_its_rewrite_is_saved() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}})).await;
+        let first = asked(&api, &project, json!({})).await.unwrap();
+        let _ = first_run(&api, &project).await;
+        rewritten(&project);
+        let again = asked(&api, &project, json!({})).await.unwrap();
+        assert_eq!((first.added, again.added, &again.takes), (1, 0, &first.takes));
+        api.down().await.unwrap();
+    });
+}
+
+/// A shot asked together with the picture it reads is to read the new picture: the same shot going alone isn't that. The same two asked again are.
+#[test]
+fn a_render_with_what_it_reads_joins_only_one_asked_so() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let picture = Bytes::from(json!({"nodes": {"Frame": {"flux.3-klein/image": {"prompt": "A platform."}, "rewriter": "off"}}}).to_string());
+        let picture = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(picture)).await.unwrap().0;
+        assert!(picture.errors.is_empty(), "{picture:?}");
+        landed(&project, "Frame", 1, "c");
+        applied(&api, &project, json!({TOOL: {"prompt": "<Frame> comes alive."}, "rewriter": "off"})).await;
+        let alone = asked(&api, &project, json!({})).await.unwrap();
+        all_sent(&project).await;
+        let both = asked(&api, &project, json!({"names": ["Frame", "shot"]})).await.unwrap();
+        assert_eq!((both.added, both.takes.contains(&alone.takes[0])), (2, false));
+        let again = asked(&api, &project, json!({"names": ["Frame", "shot"]})).await.unwrap();
+        assert_eq!((again.added, again.takes.iter().all(|take| both.takes.contains(take))), (0, true));
+        // Another picture now, so the shot going reads another than the one asked for.
+        let _ = assets::patch(State(api.clone()), Path((project.id.clone(), "Frame".to_owned())), Ok(Bytes::from(json!({"fields": {"flux.3-klein/image": {"prompt": "An empty platform."}}}).to_string()))).await.unwrap();
+        let edited = asked(&api, &project, json!({"names": ["Frame", "shot"]})).await.unwrap();
+        assert_eq!((edited.added, edited.takes.iter().any(|take| both.takes.contains(take))), (2, false));
+        api.down().await.unwrap();
+    });
+}
+
+/// A shot asked with a picture that is rendering already joins that picture and waits for it. A picture told to stop isn't joined.
+#[test]
+fn a_render_waits_for_the_take_it_joined_of_what_it_reads() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let picture = Bytes::from(json!({"nodes": {"Frame": {"flux.3-klein/image": {"prompt": "A platform."}, "rewriter": "off"}}}).to_string());
+        let picture = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(picture)).await.unwrap().0;
+        assert!(picture.errors.is_empty(), "{picture:?}");
+        landed(&project, "Frame", 1, "c");
+        applied(&api, &project, json!({TOOL: {"prompt": "<Frame> comes alive."}, "rewriter": "off"})).await;
+        let frame = asked(&api, &project, json!({"names": ["Frame"]})).await.unwrap();
+        all_sent(&project).await;
+        let both = asked(&api, &project, json!({"names": ["Frame", "shot"]})).await.unwrap();
+        assert_eq!((both.added, both.takes.contains(&frame.takes[0])), (1, true));
+        let shot = both.board.jobs.iter().find(|job| job.asset == "shot").unwrap();
+        assert_eq!((shot.state, &shot.needs), (api::calcifer::project::JobState::Waiting, &vec!["Frame".to_owned()]));
+        let again = asked(&api, &project, json!({"names": ["Frame", "shot"]})).await.unwrap();
+        assert_eq!((again.added, again.takes.len()), (0, 2));
+
+        let run = project.folder.walk_now().unwrap().pending[&frame.takes[0]].run;
+        let store = api.calcifer.project_store(&project.id).unwrap();
+        let row = store.run_by_number(run).unwrap().unwrap();
+        assert!(store.mark_sent(row.id.as_str(), row.machine.as_deref().unwrap()).unwrap());
+        store.request_cancel(row.id.as_str()).unwrap();
+        assert!(store.run_by_number(run).unwrap().unwrap().cancel_requested);
+        assert!(!asked(&api, &project, json!({"names": ["Frame"]})).await.unwrap().takes.contains(&frame.takes[0]));
+        api.down().await.unwrap();
     });
 }
 
@@ -187,4 +384,128 @@ async fn a_project_with_a_rewrite_edited_by_hand_opens() {
     rewritten(&project);
     assert_eq!(node(&api, &project).await["enhanced"][TOOL]["prompt"], json!(REWRITTEN));
     api.down().await.unwrap();
+}
+
+/// Two pictures are going, and a shot is asked with the older one: it reads that one, whichever lands first.
+#[test]
+fn a_shot_reads_the_picture_it_joined() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let picture = Bytes::from(json!({"nodes": {"Frame": {"flux.3-klein/image": {"prompt": "A platform."}, "rewriter": "off"}}}).to_string());
+        let picture = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(picture)).await.unwrap().0;
+        assert!(picture.errors.is_empty(), "{picture:?}");
+        landed(&project, "Frame", 1, "c");
+        applied(&api, &project, json!({TOOL: {"prompt": "<Frame> comes alive."}, "rewriter": "off"})).await;
+        let mut pictures = vec![];
+        for seed in [1, 2] {
+            pictures.extend(asked(&api, &project, json!({"names": ["Frame"], "seeds": [seed]})).await.unwrap().takes);
+            all_sent(&project).await;
+        }
+        let both = asked(&api, &project, json!({"names": ["Frame", "shot"], "seeds": [1]})).await.unwrap();
+        assert_eq!((both.added, both.takes.contains(&pictures[0])), (1, true));
+
+        let pending = project.folder.walk_now().unwrap().pending;
+        let walk = super::Walk::new(&api, &project);
+        for take in [&pictures[1], &pictures[0]] {
+            walk.land(take, &super::Run { result: Some(json!({})), output: vec![landing(root.path(), take)], ..super::audit_tests::sample_run(super::RunStatus::Completed, None) }).unwrap();
+        }
+        let walk = project.folder.walk_now().unwrap().walk;
+        let shot = walk.asks.iter().find(|ask| ask.takes.iter().any(|take| take.asset == "shot")).unwrap();
+        let doc = Doc::asked(&project.folder, &project.folder.asked(shot).unwrap()).unwrap();
+        let read = doc.stand(&project.folder.lock().unwrap())[doc.find("Frame").unwrap()].version();
+        assert_eq!(read, Some(pending[&pictures[0]].version.number));
+        api.down().await.unwrap();
+    });
+}
+
+/// A shot is asked with a frame another render owes, then the frame is moved: the shot reads the frame it was asked with, though the
+/// moved one is made last. FFmpeg is a script that writes the time it is asked for.
+#[cfg(unix)]
+#[test]
+fn a_shot_reads_the_frame_it_joined() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let tools = platform::tools::ffmpeg_dir(&api.machines.hubs.home().tools());
+        std::fs::create_dir_all(&tools).unwrap();
+        for name in ["ffmpeg", "ffprobe"] {
+            use std::os::unix::fs::PermissionsExt as _;
+            let script = r#"#!/bin/sh
+case "$*" in
+*-encoders*) echo ' V libx264 x'; echo 'ffmpeg version 9.0.2' >&2 ;;
+*) for o; do [ "$p" = -ss ] && at=$o; p=$o; done; printf 'the frame at %s' "$at" > "$o" ;;
+esac
+"#;
+            std::fs::write(tools.join(name), script).unwrap();
+            std::fs::set_permissions(tools.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let nodes = json!({"nodes": {"Clip": {TOOL: {"prompt": "A train leaves."}, "rewriter": "off"}}});
+        apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap();
+        let frame = json!({"name": "Frame", "exact": true, "tool": "cozy/frame", "fields": {"video": "<Clip>", "at": 1.0}});
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(frame.to_string()))).await.unwrap();
+        applied(&api, &project, json!({TOOL: {"prompt": "<Frame> comes alive."}, "rewriter": "off"})).await;
+        asked(&api, &project, json!({"names": ["Clip", "Frame"]})).await.unwrap();
+        let sent = async {
+            while !project.folder.walk_now().unwrap().pending.values().any(|clip| clip.run > 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), sent).await.expect("the clip was never sent");
+        let shot = asked(&api, &project, json!({"names": ["Clip", "Frame", "shot"]})).await.unwrap();
+        assert_eq!(shot.added, 1);
+        let moved = Bytes::from(json!({"fields": {"at": 2.0}}).to_string());
+        assets::patch(State(api.clone()), Path((project.id.clone(), "Frame".to_owned())), Ok(moved)).await.unwrap();
+        asked(&api, &project, json!({"names": ["Clip", "Frame"]})).await.unwrap();
+
+        let walk = super::Walk::new(&api, &project);
+        let (take, clip) = project.folder.walk_now().unwrap().pending.into_iter().next().unwrap();
+        let (sha, path) = (format!("sha256:{}", "f".repeat(64)), format!("files/{}.mp4", "f".repeat(64)));
+        std::fs::write(project.folder.dir.join(&path), "a clip").unwrap();
+        project.folder.update_lock(|lock| {
+            lock.files.insert(sha.clone(), folder::File { sha256: sha.clone(), path, here: true, ..Default::default() });
+            let files = folder::Files::from([("video".into(), sha.clone())]);
+            lock.asset_mut("Clip", "video").versions.push(folder::Version { number: 1, id: take.clone(), files, ..Default::default() });
+        }).unwrap();
+        walk.select_read(&clip.ask, clip.job_of(&take), "Clip", 1, &sha).unwrap();
+        let asks = project.folder.walk_now().unwrap().walk.asks;
+        let frames: Vec<_> = asks.iter().filter(|ask| ask.takes.iter().any(|take| take.asset == "Frame")).collect();
+        assert_eq!(frames.len(), 2);
+        for ask in frames {
+            let (doc, lock) = (Doc::asked(&project.folder, &project.folder.asked(ask).unwrap()).unwrap(), project.folder.lock().unwrap());
+            walk.tool(ask, &doc, &doc.stand(&lock), &lock, doc.find("Frame").unwrap()).await.unwrap();
+        }
+
+        let shot = project.folder.walk_now().unwrap().walk.asks.into_iter().find(|ask| ask.takes.iter().any(|take| take.asset == "shot")).unwrap();
+        let (doc, lock) = (Doc::asked(&project.folder, &project.folder.asked(&shot).unwrap()).unwrap(), project.folder.lock().unwrap());
+        let read = &doc.stand(&lock)[doc.find("Frame").unwrap()];
+        let file = lock.files.get(folder::main_of(read.files.as_ref().unwrap()).unwrap()).unwrap();
+        assert!(std::fs::read_to_string(project.folder.dir.join(&file.path)).unwrap().starts_with("the frame at 0.9"));
+        api.down().await.unwrap();
+    });
+}
+
+/// The picture a shot reads has nothing yet, and is described anew: the shot going was asked with the old description.
+#[test]
+fn a_shot_of_a_picture_described_anew_is_another() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let picture = Bytes::from(json!({"nodes": {"Frame": {"flux.3-klein/image": {"prompt": "A platform."}, "rewriter": "off", "description": "a red train"}}}).to_string());
+        let picture = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(picture)).await.unwrap().0;
+        assert!(picture.errors.is_empty(), "{picture:?}");
+        applied(&api, &project, json!({TOOL: {"prompt": "<Frame> comes alive."}, "rewriter": "off"})).await;
+        let both = json!({"names": ["Frame", "shot"]});
+        let first = asked(&api, &project, both.clone()).await.unwrap();
+        assert_eq!((first.added, asked(&api, &project, both.clone()).await.unwrap().added), (2, 0));
+        project.folder.edit(|written| {
+            let at = written.find("Frame").unwrap();
+            written.boxes[at].set("description", json!("a blue boat"));
+            Ok(())
+        }).unwrap();
+        let again = asked(&api, &project, both).await.unwrap();
+        let shot = again.board.jobs.iter().filter(|job| job.asset == "shot").count();
+        assert_eq!((again.added, shot), (1, 2), "{again:?}");
+        api.down().await.unwrap();
+    });
 }

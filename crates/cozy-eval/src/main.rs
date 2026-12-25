@@ -252,7 +252,7 @@ mod tests {
         let suite_path = datasets.join("suite.json");
         fs::write(&suite_path, serde_json::to_string_pretty(&suite).unwrap()).unwrap();
 
-        let item_dir = results.join("sdxl").join(item.track.as_str());
+        let item_dir = results.join("flux.3-klein").join(item.track.as_str());
         fs::create_dir_all(&item_dir).unwrap();
         let png_path = item_dir.join(format!("{}.png", item.id));
         let meta_path = item_dir.join(format!("{}.meta.json", item.id));
@@ -274,7 +274,7 @@ mod tests {
                 "--out-dir",
                 out.to_str().unwrap(),
                 "--models",
-                "sdxl",
+                "flux.3-klein",
                 "--no-sheets",
             ])
             .unwrap();

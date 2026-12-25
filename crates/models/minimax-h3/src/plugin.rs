@@ -90,7 +90,7 @@ async fn dispatch_h3_prepared_request(
     }
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn generate(req: &mut Request<'_>, input: GenerateInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "generate", || {
         prepare_generate_request(&input, (None, None))
@@ -98,14 +98,14 @@ async fn generate(req: &mut Request<'_>, input: GenerateInput) -> AuthorResult<V
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn edit(req: &mut Request<'_>, input: EditInput) -> AuthorResult<Video> {
     let prepared =
         resolve_h3_prepared(req, "edit", || prepare_edit_request(&input, (None, None)))?;
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn retake(req: &mut Request<'_>, input: RetakeInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "retake", || {
         prepare_retake_request(&input, (None, None))
@@ -113,13 +113,13 @@ async fn retake(req: &mut Request<'_>, input: RetakeInput) -> AuthorResult<Video
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "upscale", || prepare_upscale_request(&input))?;
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn fl2va_segment(req: &mut Request<'_>, input: Fl2vaSegmentInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "fl2va_segment", || {
         prepare_fl2va_segment_request(&input, (None, None))
@@ -127,7 +127,7 @@ async fn fl2va_segment(req: &mut Request<'_>, input: Fl2vaSegmentInput) -> Autho
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn ref2va_segment(req: &mut Request<'_>, input: Ref2vaSegmentInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "ref2va_segment", || {
         prepare_ref2va_segment_request(&input, (None, None))
@@ -135,7 +135,7 @@ async fn ref2va_segment(req: &mut Request<'_>, input: Ref2vaSegmentInput) -> Aut
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn regenerate_shot(
     req: &mut Request<'_>,
     input: RegenerateShotInput,
@@ -146,7 +146,7 @@ async fn regenerate_shot(
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/orbit")]
+#[entrypoint(package = "_/orbit", ranks = [1, 2, 4, 7, 8])]
 async fn orbit(req: &mut Request<'_>, input: OrbitInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "orbit", || {
         prepare_orbit_request(&input, (None, None))
@@ -370,7 +370,6 @@ fn h3_video_mount_plan(
         primary_quant_slot: Some(("transformer".into(), Some(trunk_name))),
         text_encode_template: Some(
             TextEncodeRequest::new("", 0)
-                .with_qwen3vl_mode("preformatted")
                 .with_layer_indices(vec![49])
                 .with_max_layer(50)
                 .with_hf_hidden_state_index(false)
@@ -413,7 +412,7 @@ pub fn video_package() -> TypedEntrypointPackage {
         .with_entrypoint(&ORBIT_REGISTRATION, |i, ctx| {
             finalize_h3_hints(prepare_orbit_request(i, dims(ctx))?, ctx)
         })
-        .with_workload(ModelWorkload::H3Turbo)
+        .with_workload(ModelWorkload::VideoDit)
         .with_wire_policy(BoundaryWirePolicy {
             allow_dimensions: true,
             allow_turbo_steps_override: false,
@@ -775,5 +774,70 @@ mod tests {
             Err(ModelError::Schema(SchemaError::UnresolvedStagedMedia { ref field, ref id, .. }))
                 if field == "image" && id == "/etc/passwd"
         ));
+    }
+
+    #[test]
+    fn h3_image_and_ph3_mount_plans_route_te_through_host_adapter_without_spurious_vae_role() {
+        let weights = WeightSlots::new();
+        let hints = EntrypointPrepareHints::typed("generate");
+
+        let img_plan = crate::image_package()
+            .build_mount_plan(&weights, &hints)
+            .unwrap()
+            .expect("minimax-h3-image mount plan");
+        assert!(
+            img_plan
+                .slots
+                .iter()
+                .all(|s| !matches!(s.kind, SlotMountKind::NativeTextEncoder { .. })),
+            "minimax-h3-image must route 32B Qwen3-VL through host NativeTeAdapter, not SlotMountKind::NativeTextEncoder"
+        );
+        let img_tpl = img_plan
+            .text_encode_template
+            .as_ref()
+            .expect("minimax-h3-image must set text_encode_template");
+        assert_eq!(img_tpl.layer_indices, vec![49]);
+        assert_eq!(img_tpl.max_layer, Some(50));
+        assert!(img_tpl.concat_layers);
+        assert!(!img_tpl.add_special_tokens && img_tpl.parse_special);
+        assert!(
+            !img_plan.declared_roles.iter().any(|r| r == "vae")
+                && img_plan.slots.iter().all(|s| s.slot_name != "vae"),
+            "minimax-h3-image mount plan must not declare spurious `vae` role: {:?}",
+            img_plan.declared_roles
+        );
+        assert!(img_plan.declared_roles.iter().any(|r| r == "text_encoder"));
+        assert!(img_plan.declared_roles.iter().any(|r| r == VAE_DECODER_SLOT));
+        assert!(img_plan.declared_roles.iter().any(|r| r == VAE_ENCODER_SLOT));
+
+        let ph3_plan = crate::p_h3_image_package()
+            .build_mount_plan(&weights, &hints)
+            .unwrap()
+            .expect("p-h3-image mount plan");
+        assert!(
+            ph3_plan
+                .slots
+                .iter()
+                .all(|s| !matches!(s.kind, SlotMountKind::NativeTextEncoder { .. })),
+            "p-h3-image must route Qwen3-VL through host NativeTeAdapter, not SlotMountKind::NativeTextEncoder"
+        );
+        let ph3_tpl = ph3_plan
+            .text_encode_template
+            .as_ref()
+            .expect("p-h3-image must set text_encode_template");
+        assert_eq!(ph3_tpl.layer_indices, vec![12, 18, 24, 30]);
+        assert!(ph3_tpl.include_final_norm);
+        assert!(ph3_tpl.concat_layers);
+        assert!(!ph3_tpl.add_special_tokens && ph3_tpl.parse_special);
+        assert!(
+            !ph3_plan.declared_roles.iter().any(|r| r == "vae")
+                && ph3_plan.slots.iter().all(|s| s.slot_name != "vae"),
+            "p-h3-image mount plan must not declare spurious `vae` role: {:?}",
+            ph3_plan.declared_roles
+        );
+        assert!(ph3_plan.declared_roles.iter().any(|r| r == "text_encoder"));
+        assert!(ph3_plan.declared_roles.iter().any(|r| r == "text_connector"));
+        assert!(ph3_plan.declared_roles.iter().any(|r| r == VAE_DECODER_SLOT));
+        assert!(ph3_plan.declared_roles.iter().any(|r| r == VAE_ENCODER_SLOT));
     }
 }

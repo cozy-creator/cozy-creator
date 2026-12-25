@@ -731,6 +731,7 @@ mod tests {
                 digest: digest_ref.clone(),
                 length: ppm.len() as u64,
                 order: 0,
+                ..executor_api::InputFile::default()
             },
         );
         let staged = StagedInputs::from_invoke(&invoke_inputs);

@@ -150,7 +150,8 @@ impl Store {
             candidates.extend(self.closure(object)?);
         }
         // Read every keeper before changing metadata: an unreadable retention source fails
-        // closed. Cached refs count here too, even though ordinary pressure GC may evict them.
+        // closed, but for a record of use, which then keeps only what it's named after. Cached
+        // refs count here too, even though ordinary pressure GC may evict them.
         let mut keep: BTreeSet<String> = self.holders_except(Some(&model.name), true)?.into_keys().collect();
         keep.extend(self.leased_digests());
         let mut other_models = BTreeSet::new();

@@ -70,6 +70,14 @@ pub trait MediaOps {
         height: u32,
         filter: &str,
     ) -> Result<u32, String>;
+    fn crop_image(
+        &mut self,
+        handle: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<u32, String>;
     fn encode_image(&self, handle: u32, format: &str) -> Result<Vec<u8>, String>;
     fn drop_image(&mut self, handle: u32);
 
@@ -97,6 +105,15 @@ impl<'a, M: MediaOps> ImageHandle<'a, M> {
 
     pub fn meta(&self) -> Result<ImageInfo, String> {
         self.media.image_meta(self.raw)
+    }
+
+    /// Crop this image in place, dropping the previous handle and returning an owned handle
+    /// to the cropped sub-image.
+    pub fn crop(mut self, x: u32, y: u32, width: u32, height: u32) -> Result<Self, String> {
+        let next = self.media.crop_image(self.raw, x, y, width, height)?;
+        self.media.drop_image(self.raw);
+        self.raw = next;
+        Ok(self)
     }
 
     pub fn encode(&self, format: &str) -> Result<Vec<u8>, String> {
@@ -245,6 +262,11 @@ impl FunctionBuilder {
         self
     }
 
+    pub fn result_field(mut self, field: FieldBuilder) -> Self {
+        self.result_fields.push(field.build());
+        self
+    }
+
     pub fn calls(mut self, package: impl Into<String>, function: impl Into<String>) -> Self {
         self.calls.push(json!({
             "package": package.into(),
@@ -265,7 +287,7 @@ impl FunctionBuilder {
             obj.insert("tool".into(), json!({ "label": label }));
         }
         if let Some(summary) = self.summary {
-            obj.insert("summary".into(), Value::String(summary));
+            obj.insert("description".into(), Value::String(summary));
         }
         obj.insert("accelerator".into(), Value::Bool(self.accelerator));
         obj.insert("request".into(), json!({ "fields": self.fields }));
@@ -292,19 +314,23 @@ pub struct FieldBuilder {
 
 impl FieldBuilder {
     pub fn string(name: impl Into<String>) -> Self {
-        Self::new(name, Value::String("string".into()))
+        Self::new(name, Value::String("str".into()))
     }
 
     pub fn integer(name: impl Into<String>) -> Self {
-        Self::new(name, Value::String("integer".into()))
+        Self::new(name, Value::String("int".into()))
     }
 
     pub fn number(name: impl Into<String>) -> Self {
-        Self::new(name, Value::String("number".into()))
+        Self::new(name, Value::String("float".into()))
     }
 
     pub fn boolean(name: impl Into<String>) -> Self {
-        Self::new(name, Value::String("boolean".into()))
+        Self::new(name, Value::String("bool".into()))
+    }
+
+    pub fn null(name: impl Into<String>) -> Self {
+        Self::new(name, Value::String("null".into()))
     }
 
     pub fn asset(name: impl Into<String>, kind: impl Into<String>) -> Self {
@@ -344,14 +370,15 @@ impl FieldBuilder {
         let mut obj = Map::new();
         obj.insert("name".into(), Value::String(self.name));
         obj.insert("type".into(), self.ty);
-        if self.required {
-            obj.insert("required".into(), Value::Bool(true));
-        }
+        obj.insert(
+            "wire".into(),
+            Value::String(if self.required { "required" } else { "optional" }.into()),
+        );
         if let Some(default) = self.default {
             obj.insert("default".into(), default);
         }
         if let Some(desc) = self.description {
-            obj.insert("description".into(), Value::String(desc));
+            obj.insert("extra".into(), json!({ "doc": desc }));
         }
         Value::Object(obj)
     }

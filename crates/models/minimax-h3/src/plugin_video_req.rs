@@ -19,13 +19,13 @@ use cozy_model_catalog::models::minimax_h3::{
 };
 use cozy_model_catalog::models::orbit::OrbitInput;
 use cozy_plugin_spec::{AspectRatio, MediaKind, PromptReference, StagedMedia};
-use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload};
-use strassen::{DenoiseGeometry, Error, Result, SmArch};
+use strassen::adapter::{AttentionBackend, InferenceProfile, SparseAttentionSchedule};
+use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::fit::{FrameGrid, SizeRule, resample_frame_count_at_fps};
 use strassen_media::mux::Mp4Reader;
 use strassen_model::{
     EntrypointPrepareHints, ModelError, Result as ModelResult, parse_positive_canvas_pair,
-    parse_quality_profile, resolve_attention_policy_with_override, validate_time_range,
+    parse_quality_profile, validate_time_range,
 };
 use tensorfs::sha256::hex_digest;
 
@@ -44,6 +44,54 @@ use crate::{
     H3_MIN_DURATION_S, H3_MIN_FRAMES, MinimaxH3Variant, align_num_frames,
     audio_latent_num_frames, frames_for_duration, resolve_canvas_size, video_latent_num_frames,
 };
+
+/// MiniMax-H3 blocks that always run dense (never sparse Sol).
+pub const H3_DENSE_LAYERS: &[usize] = &[0, 1];
+
+/// Canonical MiniMax-H3 Turbo Sol sparse schedule (`4+4` Fast / `2+6` Aggressive).
+pub const fn h3_turbo_sparse_schedule(profile: InferenceProfile) -> SparseAttentionSchedule {
+    let dense_first_steps = match profile {
+        InferenceProfile::Aggressive => 2,
+        _ => 4,
+    };
+    SparseAttentionSchedule {
+        dense_first_steps,
+        dense_last_steps: 0,
+        tau_x100: 100,
+        dense_layers: H3_DENSE_LAYERS,
+        outlier_layers: &[],
+    }
+}
+
+/// Canonical MiniMax-H3 Regular Sol sparse schedule (`10+20` Fast / `6+24` Aggressive).
+pub const fn h3_regular_sparse_schedule(profile: InferenceProfile) -> SparseAttentionSchedule {
+    let dense_first_steps = match profile {
+        InferenceProfile::Aggressive => 6,
+        _ => 10,
+    };
+    SparseAttentionSchedule {
+        dense_first_steps,
+        dense_last_steps: 0,
+        tau_x100: 100,
+        dense_layers: H3_DENSE_LAYERS,
+        outlier_layers: &[],
+    }
+}
+
+/// Canonical MiniMax-H3 Regenerate-2K Sol sparse schedule (`1+rest` Fast / `0+all tau=1.75` Aggressive).
+pub const fn h3_regenerate_sparse_schedule(profile: InferenceProfile) -> SparseAttentionSchedule {
+    let (dense_first_steps, tau_x100) = match profile {
+        InferenceProfile::Aggressive => (0, 175),
+        _ => (1, 100),
+    };
+    SparseAttentionSchedule {
+        dense_first_steps,
+        dense_last_steps: 0,
+        tau_x100,
+        dense_layers: H3_DENSE_LAYERS,
+        outlier_layers: &[],
+    }
+}
 
 pub const H3_DEFAULT_DURATION_S: u32 = 5;
 pub const H3_DEFAULT_FULL_STEPS: usize = 30;
@@ -1159,15 +1207,6 @@ impl MinimaxH3Request {
         })
     }
 
-    pub fn resolve_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
-        let workload = if self.turbo {
-            ModelWorkload::H3Turbo
-        } else {
-            ModelWorkload::H3Regular
-        };
-        resolve_attention_policy_with_override(workload, self.profile, arch, self.attention_backend)
-    }
-
     pub fn execution_mode(&self) -> H3ExecutionMode {
         H3ExecutionMode::resolve(
             !self.references.is_empty(),
@@ -1417,15 +1456,6 @@ pub fn prepare_regenerate_shot_request(
 }
 
 impl MinimaxH3UpscaleRequest {
-    pub fn resolve_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
-        resolve_attention_policy_with_override(
-            ModelWorkload::H3Regenerate,
-            self.profile,
-            arch,
-            self.attention_backend,
-        )
-    }
-
     pub fn populate_hints_features(&self, hints: &mut EntrypointPrepareHints) {
         let (comp_h, comp_w, kept_h) = self.resolution.canonical_16_9();
         hints.set_feature("entrypoint", "upscale");

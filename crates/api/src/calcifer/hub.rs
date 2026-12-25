@@ -860,7 +860,7 @@ pub struct ModelUpload {
     pub add: std::collections::BTreeMap<String, String>,
 }
 
-/// A Hub checkpoint recorded as a checkpoint of another model when the caller may read its whole closure: nothing uploaded.
+/// A Hub checkpoint recorded as a checkpoint of another model when the caller may read its whole closure: no weight uploaded.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct RecordedCheckpoint {

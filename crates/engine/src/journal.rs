@@ -802,18 +802,17 @@ fn restore(record: &mut Execution, row: &Value) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether a completed execution is an internal/ephemeral run (VLM `_/qwen4/ask`, `_/qwen4/caption`,
-/// `_/qwen3/ask`, `_/qwen3/caption`, prompt rewrites, router, or checkpoint-only `quantize`) whose
-/// outputs must never block `cozy machine end` (`cl-1374`).
+/// Whether a completed execution is an internal/ephemeral run whose outputs must never block
+/// `cozy machine end` (`cl-1374`, `cl-1499`).
+///
+/// Resolved declaratively from [`api::builtins::entrypoint_capabilities`] (`ephemeral_outputs`),
+/// falling back to `entrypoint == "quantize"` for non-builtin packages.
 pub(crate) fn is_ephemeral_execution(exec: &Execution) -> bool {
-    let pkg = exec
-        .invocation
-        .package
-        .strip_prefix("_/")
-        .unwrap_or(exec.invocation.package.as_str());
-    (matches!(pkg, "qwen4" | "qwen3")
-        && matches!(exec.invocation.entrypoint.as_str(), "ask" | "caption"))
-        || exec.invocation.entrypoint == "quantize"
+    api::builtins::entrypoint_capabilities(&exec.invocation.package, &exec.invocation.entrypoint)
+        .map_or_else(
+            || exec.invocation.entrypoint == "quantize",
+            |caps| caps.ephemeral_outputs,
+        )
 }
 fn private_scope(conn: &Connection, id: &str) -> io::Result<Option<api::machine::LocalPrivateStorage>> {
     let invocation: String = conn.query_row("SELECT invocation FROM executions WHERE id=?1", [id], |row| row.get(0)).map_err(db_error)?;
@@ -1844,6 +1843,15 @@ impl Journal {
         }
         let record = crate::project_objects::held(&self.connection, actor, computation)?;
         record.map(|body| private_journal::read_scoped(&format!("memo:{actor}:{computation}"), &body)).transpose()
+    }
+    /// Run `f` without blocking on per-commit WAL fsyncs (`Journal` already uses
+    /// `PRAGMA synchronous = NORMAL`/`OFF` via `Durable`, and `project_objects::together`
+    /// coalesces project payload writes on the background writer thread, `cl-1495`).
+    pub(crate) fn with_normal_sync<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        crate::project_objects::together(|| f(self)).0
     }
     /// Every held memo naming `sha256` goes with it (its file is no longer this machine's).
     pub(crate) fn drop_held_memos(&mut self, sha256: &str) -> io::Result<usize> {

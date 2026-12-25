@@ -23,6 +23,12 @@ pub use staged_inputs::{
 /// The result document's spool name.
 pub const RESULT_DOCUMENT: &str = "result.canonical";
 
+/// Payloads strictly below this threshold (`4 MiB`) travel inline in memory on RPC frames
+/// (`ResultRef.inline_json`, `Output.inline_bytes_b64`, `InputFile.inline_bytes_b64`) without
+/// creating per-run disk spools (`cl-1495`). Larger media (`>= 4 MiB`) lives in Engine's
+/// anonymous `memfd`/shm `BlobStore`.
+pub const INLINE_RESULT_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 /// Not a size rule: the most one length prefix may make a reader allocate, on the executor seam
 /// (matching Engine's `seam::MAX_FRAME` and Runtime's `seam.MAX_FRAME`).
 pub const MAX_FRAME: usize = 256 * 1024 * 1024;
@@ -748,6 +754,10 @@ pub struct ResidentModel {
     /// still advertising its Host-RAM residency tier.
     #[serde(skip_serializing_if = "is_false")]
     pub needs_load: bool,
+    /// Letting go of it gives the computer RAM back (cr-514): it is parked there, keeps the weights a LoRA was worked
+    /// into there, or its GPU has no memory of its own.
+    #[serde(skip_serializing_if = "is_false")]
+    pub holds_ram: bool,
 }
 
 /// Evict all in-memory transient caches associated with an encrypted/private project
@@ -828,11 +838,17 @@ pub struct Construction {
     pub components: Vec<String>,
 }
 
-/// One callable an attempt may call: its own package's, or another App's of its environment.
+/// One callable an attempt may call: its own package's, a built-in's, or another installed package's.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CallInterface {
     pub module: String,
     pub export: String,
+    /// Canonical `org/name` package identifier owning this callable (`cl-1497`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub package: String,
+    /// Canonical 16-hex wire-schema compatibility hash (`cl-1497`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schema_hash: String,
     #[serde(default, rename = "self")]
     pub self_call: bool,
     /// A Runtime built-in surface (`operations`): the Runtime binds it from its own code.
@@ -851,8 +867,9 @@ pub struct InputMetadata {
     pub order: u64,
 }
 
-/// One verified input file in the attempt's own spool.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// One verified input file in the attempt's own spool, inline frame payload, or Engine `BlobStore`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct InputFile {
     pub local: PathBuf,
     pub media_type: String,
@@ -860,6 +877,12 @@ pub struct InputFile {
     pub length: u64,
     #[serde(default)]
     pub order: u64,
+    /// Optional inline base64 payload for small `< 4 MiB` inputs (`cl-1495`), avoiding disk staging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_bytes_b64: Option<String>,
+    /// Optional engine `BlobStore` digest (`sha256:<hex>`) when backed by zero-copy shared memory (`cl-1495`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob_id: String,
 }
 
 // --------------------------------------------------------------------------- the executor's frames
@@ -1049,19 +1072,47 @@ pub struct TextFrame {
     pub byte_offset: u64,
 }
 
-/// The result document the invoke wrote to its spool (`RESULT_DOCUMENT`): its digest and length.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The result document the invoke produced (`RESULT_DOCUMENT` or inline `< 4 MiB` JSON):
+/// its digest, length, and optional inline UTF-8 canonical JSON payload (`cl-1495`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ResultRef {
     pub digest: String,
     pub length: u64,
+    /// Inline canonical JSON payload when `length < INLINE_RESULT_MAX_BYTES` (`cl-1495`),
+    /// eliminating `result.canonical` disk reads/writes on the fast path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_json: Option<String>,
+}
+
+impl ResultRef {
+    /// Construct a `ResultRef` from canonical UTF-8 JSON bytes and their `sha256:<hex>` digest,
+    /// inlining the JSON payload directly when `< INLINE_RESULT_MAX_BYTES` (`cl-1495`).
+    pub fn from_canonical_bytes(digest: String, bytes: &[u8]) -> Self {
+        let inline_json = if bytes.len() < INLINE_RESULT_MAX_BYTES {
+            std::str::from_utf8(bytes).ok().map(str::to_owned)
+        } else {
+            None
+        };
+        Self {
+            digest,
+            length: bytes.len() as u64,
+            inline_json,
+        }
+    }
 }
 
 /// Compact step-boundary checkpoint emitted when `Outcome.terminal == "paused"` (`cr-497`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PausedCheckpoint {
     pub path: PathBuf,
     pub next_step: u32,
     pub total_steps: u32,
+    /// Optional engine `BlobStore` digest (`sha256:<hex>`) for zero-copy `memfd`-backed
+    /// step checkpoints (`cl-1495` + `cr-497`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob_id: String,
 }
 
 /// An invocation's typed outcome: its terminal, origin, code and message.
@@ -1082,8 +1133,10 @@ pub struct Outcome {
     pub paused_checkpoint: Option<PausedCheckpoint>,
 }
 
-/// One file of the invoke's result, by field path (`output_id`): its spool handle, kind and size.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// One file of the invoke's result, by field path (`output_id`): its spool handle (or inline
+/// bytes / `BlobStore` digest for zero-spool fast paths, `cl-1495`), kind, and size.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Output {
     pub output_id: String,
     pub asset_ref: String,
@@ -1092,6 +1145,12 @@ pub struct Output {
     pub media_type: String,
     #[serde(default)]
     pub size_bytes: Option<u64>,
+    /// Optional inline base64 bytes for small `< 4 MiB` output artifacts (`cl-1495`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_bytes_b64: Option<String>,
+    /// Optional engine `BlobStore` digest (`sha256:<hex>`) when backed by zero-copy shared memory.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob_id: String,
 }
 
 /// An invoke reply's `metrics`: its timings, memory peaks and end RSS.
@@ -1345,13 +1404,13 @@ impl Frame {
 
 /// One request an executor makes of Engine during a call, tagged by `kind`, sent as
 /// `{"event": "request", "seq": N, **request}` and answered under its `seq`.
+///
+/// Child calls (`ChildCall`) use single-hop multiplexed completion push directly on the existing
+/// worker socket under the original `seq` (eliminating `ChildEvents` and `ChildPoll`, `cl-1495`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Request {
-    /// The socket Engine nudges when one of this attempt's calls moves (an fd follows the answer).
-    ChildEvents(ChildEvents),
     ChildCall(ChildCall),
-    ChildPoll(ChildPoll),
     ChildCancel(ChildCancel),
     ChildForget(ChildForget),
     /// A parent releasing its GPU lane/grant while parked awaiting a child (`cr-444` Spec #5).
@@ -1373,10 +1432,6 @@ pub enum Request {
     StageMemoStore(StageMemoStore),
 }
 
-/// Ask for the child-call nudge socket; it has no fields.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ChildEvents {}
-
 /// A file the caller saved in this attempt and passes to its child: its spool handle, and the
 /// digest `payload` names it by, which its bytes must have.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1388,14 +1443,15 @@ pub struct SavedFile {
 }
 
 /// Start a child call: its callee, its request and the files passed to it, once per `call_index`.
+/// Engine pushes progress (`state = "progress"`) and final completion (`state = "succeeded"`,
+/// failed, or canceled) directly under this request's `seq` (`cl-1495`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChildCall {
     pub call_index: u64,
     pub module: String,
     pub export: String,
-    /// Explicitly distinguishes generated typed Strassen calls (`true`, requiring a nonempty
-    /// matching `schema_hash`) from legacy untyped clients (`false`, allowed only for legacy/Wasm
-    /// callers).
+    /// Explicit marker for typed child calls carrying a nonempty matching `schema_hash`
+    /// (`cl-1497`: enforced uniformly for both native Strassen and `.wasm` callers).
     #[serde(default, skip_serializing_if = "is_false")]
     pub typed: bool,
     /// 16-hex-char wire-schema compatibility hash checked at Engine admission before execution.
@@ -1407,12 +1463,6 @@ pub struct ChildCall {
     pub progress_label: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved: Vec<SavedFile>,
-}
-
-/// Ask a child call's state (its answer's `CallState`), by index.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ChildPoll {
-    pub call_index: u64,
 }
 
 /// Cancel a child call, by index; its answer is `pending`.
@@ -1538,9 +1588,7 @@ impl Request {
         }
         let kind = fields.get("kind").and_then(Value::as_str).unwrap_or_default().to_owned();
         Ok(match kind.as_str() {
-            "child_events" => Request::ChildEvents(one(fields)?),
             "child_call" => Request::ChildCall(one(fields)?),
-            "child_poll" => Request::ChildPoll(one(fields)?),
             "child_cancel" => Request::ChildCancel(one(fields)?),
             "child_forget" => Request::ChildForget(one(fields)?),
             "gpu_release" => Request::GpuRelease(one(fields)?),
@@ -1655,9 +1703,10 @@ impl Answer {
     }
 }
 
-/// A child's result byte, granted into the caller's spool: what the caller checks against the
-/// result's own record before it hands out a handle.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// A child's result byte, granted zero-copy via Engine's `BlobStore` (`blob_id`) or inline
+/// (`inline_bytes_b64` for `< 4 MiB`), with optional legacy `local` path (`cl-1495`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ByteGrant {
     pub output_id: String,
     pub kind: String,
@@ -1667,6 +1716,16 @@ pub struct ByteGrant {
     pub content_bytes: u64,
     #[serde(default)]
     pub media_type: String,
+    /// Zero-copy `BlobStore` digest (`sha256:<hex>`) for `memfd`/shm-backed child media (`cl-1495`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob_id: String,
+    /// Inline base64 bytes for small `< 4 MiB` child media (`cl-1495`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_bytes_b64: Option<String>,
+    /// True when a read-only `SharedSlabRo` (`memfd`/shm) FD for this grant immediately follows
+    /// the enclosing `Answer` frame on the IPC stream via `platform::shm::send_slab_fd` (`cl-1495`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub slab_fd: bool,
 }
 
 /// A managed call's newest progress: its sequence and the child's progress frame.
@@ -1818,6 +1877,7 @@ mod tests {
             result_ref: Some(ResultRef {
                 digest: "sha256:abcd".into(),
                 length: 128,
+                inline_json: Some(r#"{"ok":true}"#.into()),
             }),
             quiescent: true,
             ..Frame::default()
@@ -2057,6 +2117,7 @@ mod tests {
                     path: PathBuf::from("/tmp/spool/step_checkpoint.bin"),
                     next_step: 3,
                     total_steps: 20,
+                    blob_id: String::new(),
                 }),
                 ..Outcome::default()
             }),
@@ -2224,25 +2285,27 @@ mod tests {
         .expect("decode empty snapshot");
         assert_eq!(empty.resident_models, Some(vec![]));
 
-        // Full multi-GPU snapshot round-trips every tier and `needs_load`.
+        // Full multi-GPU snapshot round-trips every tier and flag.
         let entries = vec![
             ResidentModel {
                 construction: "gpu-h3".into(),
                 gpu: 0,
                 tier: ResidencyTier::Gpu,
-                needs_load: false,
+                holds_ram: true,
+                ..Default::default()
             },
             ResidentModel {
                 construction: "gpu-qwen".into(),
                 gpu: 1,
                 tier: ResidencyTier::Ram,
                 needs_load: true,
+                ..Default::default()
             },
             ResidentModel {
                 construction: "gpu-flux".into(),
                 gpu: 0,
                 tier: ResidencyTier::Cold,
-                needs_load: false,
+                ..Default::default()
             },
         ];
         let frame = Frame {

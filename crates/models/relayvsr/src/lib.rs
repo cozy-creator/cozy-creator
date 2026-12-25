@@ -1,46 +1,46 @@
-//! RelayVSR video super-resolution crate on `strassen::v1` (`xs-238` FINAL Tier 2 crate).
-//!
-//! Pure-Rust, zero-unsafe port of `relayvsr` (`WanVSR` 834-tensor one-step distilled
-//! Wan2.2-TI2V-5B keyframe denoiser + `FlashVSR` 200-tensor 32M GQA streaming decoder +
-//! exact 2D shifted-inward `window_attention` & half-open truncated GQA `local_attention` +
-//! streaming `1080p`/`1440p`/`2160p` video super-resolution pipeline).
+//! RelayVSR (`_/relayvsr`, alias `_/relay-vsr`) streaming 4× video super-resolution package
+//! authored purely on `strassen::prelude::*` `#[entrypoint]` + `TypedEntrypointPackage` +
+//! `Ops<'g>` (`WanVSR` 834-tensor one-step distilled Wan2.2-TI2V-5B keyframe denoiser +
+//! `FlashVSR` 200-tensor 32M GQA streaming decoder + fused `window_attention_3d` &
+//! `interpolate_2d_bicubic`).
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
+#![deny(unused_variables)]
+#![deny(clippy::rest_pat_in_fully_bound_structs)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
-pub mod attention;
 pub mod config;
+pub mod entrypoints;
 pub mod flash_vsr;
 pub mod pipeline;
-pub mod plugin;
 pub mod wan_vsr;
 
 #[cfg(test)]
 mod tests;
 
-pub use plugin::{
-    RelayVsrPlugin, RelayVsrSession, build_relayvsr_graph_key, resolve_relayvsr_flash_component,
-};
-
-pub use attention::{SpatialWindow, local_attention, window_attention};
 pub use config::{
     ARCHITECTURE_NAME, DEFAULT_MODEL_ID, FLASH_COMPONENT_NAME, FLASH_ENCODER_SCALE,
     FLASH_VSR_EXPECTED_TENSOR_COUNT, FRAME_STRIDE, FlashVariant, FlashVsrConfig, RelayVsrConfig,
-    RelayVsrModel, WAN_COMPONENT_NAME, WAN_FIXED_TIMESTEP, WAN_LQ_UNSHUFFLE_FACTOR,
+    SpatialWindow, WAN_COMPONENT_NAME, WAN_FIXED_TIMESTEP, WAN_LQ_UNSHUFFLE_FACTOR,
     WAN_VSR_EXPECTED_TENSOR_COUNT, WanVsrConfig, looks_like_flash_vsr_component,
     looks_like_wan_vsr_component,
 };
+pub use entrypoints::{
+    RelayVsrResolvedRequest, UPSCALE, UPSCALE_REGISTRATION, mount_relayvsr_checkpoints, package,
+    populate_synthetic_relayvsr_weights, resolve_relayvsr_flash_component,
+};
 pub use flash_vsr::{
-    FlashAttention, FlashBlock, FlashCondition, FlashConditionCache, FlashConditionEncoder,
-    FlashConditionKey, FlashDecodeCache, FlashDecodeKey, FlashHistory, FlashLrEncoder, FlashShared,
-    FlashSwiGlu, FlashVsr, build_flash_rope_table,
+    FlashCondition, FlashHistory, build_flash_rope, flash_condition_forward, flash_decode_forward,
 };
 pub use pipeline::{
     AspectRatio, DEFAULT_WINDOW_SIZE, DeterministicNoiseRng, MAX_WINDOW_SIZE, MIN_WINDOW_SIZE,
-    RelayVsrPipeline, Resolution, RgbFrame, UpscaleOptions, UpscaleResult, bilinear_upsample_2d,
-    finish_frame_to_rgb8, frame_rgb8_to_padded_tensor, output_sizes,
+    Resolution, RgbFrame, UpscaleOptions, UpscaleResult, finish_frame_to_rgb8,
+    frame_rgb8_to_padded_host_tensor, output_sizes, upscale_rgb_frames,
+    upscale_rgb_frames_streaming,
 };
 pub use wan_vsr::{
-    KvRingCache, WanAttention, WanBlock, WanConditionEmbedder, WanKeyframeCache, WanLqProj,
-    WanShared, WanVsr, build_wan_rope_table,
+    WanKvRing, WanKvRingStorageMode, WanStaticPromptState, build_wan_rope,
+    select_wan_kv_ring_storage_mode, wan_keyframe_forward, wan_keyframe_gpu_ring_bytes,
+    wan_keyframe_kv_slot_bytes, wan_precompute_static_prompt,
 };

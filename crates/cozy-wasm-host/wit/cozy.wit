@@ -117,6 +117,8 @@ package cozy:media@0.2.0 {
         image-meta: func(img: borrow<image>) -> result<image-info, string>;
         /// Resize a decoded `image` using `"lanczos3"` (default) or `"bilinear"`, returning a new `image`.
         resize-image: func(img: borrow<image>, width: u32, height: u32, filter: string) -> result<image, string>;
+        /// Crop a rectangular sub-region `(x, y, width, height)` of a decoded `image`, returning a new `image`.
+        crop-image: func(img: borrow<image>, x: u32, y: u32, width: u32, height: u32) -> result<image, string>;
         /// Encode a decoded `image` into `"png"`, `"webp"`, or `"ppm"` bytes.
         encode-image: func(img: borrow<image>, format: string) -> result<list<u8>, string>;
 
@@ -165,6 +167,7 @@ package cozy:workflow@0.2.0 {
         record call-spec {
             target: string,
             input-json: string,
+            /// Keeps the result: the same target and input with this key again are answered from it.
             memo-key: option<string>,
         }
 

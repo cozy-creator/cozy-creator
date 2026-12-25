@@ -77,7 +77,7 @@ impl GpuRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DispatchMode {
     Exclusive,
-    SharedLlmCoresident,
+    MultiplexedCoresident,
 }
 
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
@@ -1934,7 +1934,7 @@ impl Core {
                         init_step_ms,
                     );
                 }
-                DispatchMode::SharedLlmCoresident => {
+                DispatchMode::MultiplexedCoresident => {
                     self.coresident_by_gpu.insert(gpu.clone(), spec.id);
                 }
             }
@@ -1956,7 +1956,7 @@ impl Core {
         }
         let coresident_on = match mode {
             DispatchMode::Exclusive => None,
-            DispatchMode::SharedLlmCoresident => gang_gpus.first().cloned(),
+            DispatchMode::MultiplexedCoresident => gang_gpus.first().cloned(),
         };
         let standalone_on_gpu = (gang_gpus.len() == 1)
             .then(|| gang_gpus[0].clone())
@@ -2271,12 +2271,12 @@ impl Core {
         }
     }
 
-    fn try_coreside_shared_llm_all(&mut self, at: Tick, cmds: &mut Vec<Command>) -> bool {
+    fn try_coreside_multiplexed_all(&mut self, at: Tick, cmds: &mut Vec<Command>) -> bool {
         let candidates: Vec<JobId> = self
             .queued
             .values()
             .filter(|e| {
-                e.spec.shared_llm_model
+                e.spec.is_multiplexed()
                     && !e.spec.model_key.is_empty()
                     && !self.job_already_waiting_comm_init(e.spec.id)
                     && self.effective_widths(&e.spec).contains(&1)
@@ -2299,7 +2299,7 @@ impl Core {
                             GpuState::Busy { job_id, gang_gpus, yielding: false, .. }
                                 if gang_gpus.len() == 1
                                     && self.running.get(job_id).is_some_and(|run| {
-                                        run.spec.shared_llm_model
+                                        run.spec.is_multiplexed()
                                             && run.spec.model_key == spec.model_key
                                             && run.canceling.is_none()
                                     })
@@ -2317,7 +2317,7 @@ impl Core {
                     vec![gpu],
                     None,
                     None,
-                    DispatchMode::SharedLlmCoresident,
+                    DispatchMode::MultiplexedCoresident,
                     cmds,
                 );
                 any = true;
@@ -2675,7 +2675,7 @@ impl Core {
                 }
             }
 
-            if self.try_coreside_shared_llm_all(at, cmds) {
+            if self.try_coreside_multiplexed_all(at, cmds) {
                 made_progress = true;
             }
 
@@ -3533,7 +3533,7 @@ mod tests {
         let mut c = boot(1, PairwiseTopology::SingleGpu, 48, 64);
         let _ = c.apply(Tick(2), Event::WorkerLlmConcurrency { gpu: gpu(0), worker_incarnation: 1, enabled: true });
         let mut p = job(1, JobPriority::Interactive, "qwen", vec![1]);
-        p.shared_llm_model = true;
+        p.concurrency = api::ConcurrencyMode::Multiplexed;
         c.apply(Tick(3), Event::SubmitJob(p.clone()));
         let mut p2 = p;
         p2.id = JobId(2);
@@ -3553,12 +3553,12 @@ mod tests {
     }
 
     #[test]
-    fn shared_llm_model_coresides_concurrent_chats_promotes_on_cancel_and_admits_third() {
+    fn multiplexed_job_coresides_concurrent_chats_promotes_on_cancel_and_admits_third() {
         let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 64);
         let _ = c.apply(Tick(2), Event::WorkerLlmConcurrency { gpu: gpu(0), worker_incarnation: 1, enabled: true });
         let llm_job = |id: u64| {
             let mut s = job(id, JobPriority::Interactive, "qwen35-9b", vec![1]);
-            s.shared_llm_model = true;
+            s.concurrency = api::ConcurrencyMode::Multiplexed;
             s
         };
         assert_eq!(dispatched(&c.apply(Tick(10), Event::SubmitJob(llm_job(1)))), vec![JobId(1)]);

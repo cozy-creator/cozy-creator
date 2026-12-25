@@ -522,10 +522,12 @@ pub(crate) async fn attach(
     let tree_doc = Tree::of(&lane, src.id().clone(), &repo_files)?;
     let tree_ref = handle.publish_tree(&tree_doc)?;
     let commit = client.publish_tree(&target, &tree_ref).await?;
+    // The one that was published: a header with paths of the computer that made it goes without them.
+    let header = writer.store().tree(&commit)?.header()?.1.clone();
 
     let doc = json!({
         "commit": object(&commit),
-        "header": object(src.id()),
+        "header": object(&header),
         "lane": lane,
         "table_id": table_id,
         "entry": entry,
@@ -535,10 +537,10 @@ pub(crate) async fn attach(
         "index_object": object(&index_obj),
     });
     let human = format!(
-        "attached table {table_id:?} -> {}@sha256:{} ({lane})\n  header=sha256:{} (unchanged) file={table_repo_path} ({} tensors, {}, sha256:{})",
+        "attached table {table_id:?} -> {}@sha256:{} ({lane})\n  header=sha256:{} file={table_repo_path} ({} tensors, {}, sha256:{})",
         target.model_id,
         commit.sha256,
-        src.id().sha256,
+        header.sha256,
         summary.tensor_count,
         format_bytes_human(table_obj.length),
         table_obj.sha256,

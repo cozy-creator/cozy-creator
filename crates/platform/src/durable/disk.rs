@@ -226,15 +226,17 @@ pub fn cached_runs(file: &File) -> Vec<(u64, u64)> {
 }
 
 /// Asks the kernel to read `[off, off+len)` of `file` into the page cache in the background
-/// (`POSIX_FADV_WILLNEED`): reclaimable cache, nothing read into this process. Nothing where the
-/// OS has no such advice.
+/// (`POSIX_FADV_WILLNEED`, macOS: `F_RDADVISE`): reclaimable cache, nothing read into this process.
+/// Nothing where the OS has no such advice.
 pub fn will_need(file: &File, off: u64, len: u64) {
     #[cfg(target_os = "linux")]
     {
         // Advice: it reads nothing into this process.
         let _ = rustix::fs::fadvise(file, off, std::num::NonZeroU64::new(len), rustix::fs::Advice::WillNeed);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    let _ = rustix::fs::fcntl_rdadvise(file, off, len);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (file, off, len);
     }

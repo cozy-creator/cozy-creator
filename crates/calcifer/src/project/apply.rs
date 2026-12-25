@@ -10,7 +10,6 @@ use std::{
 };
 
 use api::{
-    canonical_prompt::EnhancerMode,
     calcifer::{
         node::{self, Applied, Apply, Changed, Conflict, Outcome, Said},
         project::{AssetPatch, Card, NewAsset, Splice},
@@ -205,10 +204,6 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
                 other => told.error(path, format!("collapsed is true or false, not {other}")),
             },
             REWRITER => match format::rewriter_choice(Some(value)) {
-                // A render would leave a word it doesn't know to Settings, and rewrite the prompt.
-                Ok(Some(word)) if EnhancerMode::parse_lenient(&word).is_none() => {
-                    told.error(path, format!("rewriter is off, qwen4, native or null, not {value}: off sends the prompt as you wrote it"));
-                }
                 Ok(choice) => wrote.rewriter = FieldPresence::from_option(choice),
                 Err(why) => told.error(path, why.into_message()),
             },
@@ -1572,6 +1567,7 @@ impl Planning<'_> {
         history::last_by(self.folder, name, field).map_or_else(|| "the project".to_owned(), |by| match by.via.as_str() {
             "page" => "the page".to_owned(),
             "cli" => "the CLI".to_owned(),
+            "chat" => format!("the chat {}", by.client.unwrap_or_default()),
             _ => "the API".to_owned(),
         })
     }
@@ -1790,15 +1786,46 @@ fn bases(document: &Document, wrote: &[Wrote], told: &mut Told) -> HashMap<Strin
 /// `POST /v1/projects/{id}/apply`: `nodes` merged into the project as one edit, or with `dry_run` what it would do.
 pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, body: Result<Bytes, BytesRejection>) -> Result<Json<Applied>, Refusal> {
     let asked: Apply = parse(&body?)?;
-    if !asked.dry_run && !asked.preview_media.is_empty() {
-        return Err(Refusal(Error::new(Kind::Validation, "preview_only", "Preview file kinds are valid only in a dry run.")));
-    }
     let project = api.projects.get(&api, &id)?;
+    let worked = worked(&api, &project, &asked).await.map_err(Refusal)?;
+    if !worked.writes {
+        return Ok(Json(worked.answer));
+    }
+    project.folder.act(|| {
+        worked.write(&project)?;
+        // Kept with it, in its transaction: what it did; what it reads as after, and what's next, are kept with the rest of its answer (cl-885).
+        super::keyed::answering(axum::http::StatusCode::OK, &Applied { applied: true, ..worked.answer.clone() });
+        Ok(())
+    }).map_err(Refusal)?;
+    worked.done(&api, &project).await.map(Json).map_err(Refusal)
+}
+
+/// An apply worked out against the project as it was read, with what its writes read first: nothing of it written yet.
+pub(super) struct Worked {
+    /// What it would do, or why it can't.
+    pub(super) answer: Applied,
+    /// It can be written: nothing refuses it, and it isn't a dry run.
+    pub(super) writes: bool,
+    planned: Vec<Planned>,
+    /// What each of `planned` that writes read first, in their order.
+    readied: Vec<Ready>,
+    checks: references::Checks,
+    pins: Vec<(String, String)>,
+    /// What each file take is, and the file kept.
+    fields: HashMap<String, &'static str>,
+    kept: HashMap<String, folder::Kept>,
+}
+
+/// `asked` of `project`, worked out.
+pub(super) async fn worked(api: &Arc<Api>, project: &Arc<Project>, asked: &Apply) -> Result<Worked, Error> {
+    if !asked.dry_run && !asked.preview_media.is_empty() {
+        return Err(Error::new(Kind::Validation, "preview_only", "Preview file kinds are valid only in a dry run."));
+    }
     let folder = &project.folder;
-    let document = folder.document().map_err(Refusal)?.ok_or_else(|| Refusal(Error::new(Kind::Validation, "project_crdt", "This project's document could not be found.")))?;
-    let written = folder.written().map_err(Refusal)?;
-    let lock = folder.lock().map_err(Refusal)?;
-    let canvas_rows = folder.canvas().map_err(Refusal)?;
+    let document = folder.document()?.ok_or_else(|| Error::new(Kind::Validation, "project_crdt", "This project's document could not be found."))?;
+    let written = folder.written()?;
+    let lock = folder.lock()?;
+    let canvas_rows = folder.canvas()?;
     let mut told = Told::default();
     let wrote: Vec<Wrote> = asked.nodes.iter().filter_map(|(name, value)| wrote(name, value, &mut told)).collect();
     let bases = bases(&document, &wrote, &mut told);
@@ -1808,7 +1835,7 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
         named.extend(wrote.iter().filter_map(|wrote| boxes.get(&wrote.name)?.get("tool")?.as_str().map(str::to_owned)));
     }
     named.retain(|tool| !tool.trim().is_empty());
-    let tools = nodes::tools(&api, named, &folder.dir).await;
+    let tools = nodes::tools(api, named, &folder.dir).await;
     // What each file take is, from its bytes; kept for the project once the apply will write.
     let sources: BTreeSet<String> = wrote.iter().flat_map(|wrote| wrote.files.iter().cloned()).collect();
     let mut kept: HashMap<String, folder::Kept> = HashMap::new();
@@ -1883,7 +1910,7 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
     let Planning { mut told, changes, conflicts, kept: stood, .. } = planning;
     let checks = references::Checks::new(&planned, &tools, &mut told);
     let pins = checks.validate(&planned, &written, &lock, folder, &fields, &mut told);
-    let mut answer = Applied {
+    let answer = Applied {
         applied: false,
         nodes: planned.iter().map(|planned| Outcome { name: planned.name.clone(), did: planned.did.to_owned(), changed: planned.changed.clone() }).collect(),
         changes,
@@ -1896,75 +1923,95 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
         next: vec![],
     };
     let refused = !answer.errors.is_empty() || (!answer.conflicts.is_empty() && !asked.force_conflicts);
-    let writes: Vec<&Planned> = planned.iter().filter(|planned| planned.write.is_some()).collect();
+    let mut readied = vec![];
     if refused || asked.dry_run {
-        return Ok(Json(answer));
+        return Ok(Worked { answer, writes: false, planned, readied, checks, pins, fields, kept });
     }
     // What each write reads first, outside the transaction, as the page's own routes read it.
-    let mut readied = vec![];
-    for planned in &writes {
+    for planned in planned.iter().filter(|planned| planned.write.is_some()) {
         let ready = match planned.write.as_ref().expect("a write") {
             // A file's node is an import's element: nothing to read first.
             Write::New { element: true, .. } => Ready::Element,
             Write::New { ask, .. } => {
                 let mut ask = ask.clone();
-                Ready::New(Box::new((assets::ready_new(&api, folder, &mut ask).await.map_err(Refusal)?, ask)))
+                Ready::New(Box::new((assets::ready_new(api, folder, &mut ask).await?, ask)))
             }
-            Write::Edit { ask, .. } if !ask.fields.is_empty() || ask.tool.is_some() => Ready::Edit(Some(assets::ready_patch(&api, folder, &planned.name, ask).await.map_err(Refusal)?)),
+            Write::Edit { ask, .. } if !ask.fields.is_empty() || ask.tool.is_some() => Ready::Edit(Some(assets::ready_patch(api, folder, &planned.name, ask).await?)),
             Write::Edit { .. } => Ready::Edit(None),
         };
         readied.push(ready);
     }
     for source in &sources {
         if !kept.contains_key(source) {
-            let file = super::keep_file(folder, source).await?;
+            let file = super::keep_file(folder, source).await.map_err(|Refusal(why)| why)?;
             if fields.get(source).copied() != Some(file.field) {
-                return Err(Refusal(Error::new(Kind::Conflict, "apply_raced", "An imported file changed type while applying updates. Try again.")));
+                return Err(Error::new(Kind::Conflict, RACED, "An imported file changed type while applying updates. Try again."));
             }
             kept.insert(source.clone(), file);
         }
     }
-    let approving = writes.iter().any(|planned| matches!(&planned.write, Some(Write::Edit { approved: Some(_), .. })));
-    let made: Vec<String> = writes.iter().filter(|planned| planned.did == "created").map(|planned| planned.name.clone()).collect();
-    folder.act(|| {
+    Ok(Worked { answer, writes: true, planned, readied, checks, pins, fields, kept })
+}
+
+/// What it was worked out on changed before it was written: worked out again, it goes.
+pub(super) const RACED: &str = "apply_raced";
+
+impl Worked {
+    /// The box an apply of one node was worked out on. None: there was none, or it's refused.
+    pub(super) fn on(&self) -> Option<&Boxed> {
+        self.planned.first()?.on.as_ref()
+    }
+
+    fn wrote(&self) -> impl Iterator<Item = &Planned> {
+        self.planned.iter().filter(|planned| planned.write.is_some())
+    }
+
+    /// Written, in its caller's act: all of it, or none.
+    pub(super) fn write(&self, project: &Arc<Project>) -> Result<(), Error> {
+        let Self { planned, readied, checks, pins, fields, kept, .. } = self;
+        let folder = &project.folder;
         // Worked out on the boxes as they were read: one changed since is applied again, never over.
-        for planned in &planned {
+        for planned in planned {
             let now = folder.reading_boxes(|written| written.get(&planned.name).cloned())?;
             if now.as_ref().map(|held| (&held.id, &held.fields)) != planned.on.as_ref().map(|held| (&held.id, &held.fields)) {
-                return Err(Error::new(Kind::Conflict, "apply_raced", format!("{} was modified while applying updates. Try again.", planned.name)).next("cozy apply again"));
+                return Err(Error::new(Kind::Conflict, RACED, format!("{} was modified while applying updates. Try again.", planned.name)).next("cozy apply again"));
             }
         }
         if !checks.empty() {
             let mut now = Told::default();
-            let current = checks.validate(&planned, &folder.written()?, &folder.lock()?, folder, &fields, &mut now);
-            if pins != current || !now.errors.is_empty() {
-                return Err(Error::new(Kind::Conflict, "apply_raced", "A referenced take or node changed while this applied.")
+            let current = checks.validate(planned, &folder.written()?, &folder.lock()?, folder, fields, &mut now);
+            if *pins != current || !now.errors.is_empty() {
+                return Err(Error::new(Kind::Conflict, RACED, "A referenced take or node changed while this applied.")
                     .remedy("Review the current takes and retry the edit.")
                     .next("cozy get --all --takes"));
             }
         }
-        for (planned, ready) in writes.iter().zip(&readied) {
-            write(&project, folder, &planned.name, planned.write.as_ref().expect("a write"), ready, &kept)?;
+        for (planned, ready) in self.wrote().zip(readied) {
+            write(project, folder, &planned.name, planned.write.as_ref().expect("a write"), ready, kept)?;
         }
-        folder.keep_shapes(kept.values())?;
-        // Kept with it, in its transaction: what it did; what it reads as after, and what's next, are kept with the rest of its answer (cl-885).
-        super::keyed::answering(axum::http::StatusCode::OK, &Applied { applied: true, ..answer.clone() });
-        Ok(())
-    }).map_err(Refusal)?;
-    answer.applied = true;
-    for reading in project.walker.lock().expect("walker lock").readings.values_mut() {
-        made.iter().for_each(|name| reading.moved(name));
+        folder.keep_shapes(kept.values())
     }
-    if !kept.is_empty() {
-        super::measure_soon(&api, &project);
+
+    /// What follows its write, once that has committed.
+    pub(super) async fn done(self, api: &Arc<Api>, project: &Arc<Project>) -> Result<Applied, Error> {
+        for reading in project.walker.lock().expect("walker lock").readings.values_mut() {
+            self.wrote().filter(|planned| planned.did == "created").for_each(|planned| reading.moved(&planned.name));
+        }
+        if !self.kept.is_empty() {
+            super::measure_soon(api, project);
+        }
+        let approving = self.wrote().any(|planned| matches!(&planned.write, Some(Write::Edit { approved: Some(_), .. })));
+        let Self { mut answer, planned, .. } = self;
+        answer.applied = true;
+        if approving {
+            answer.warnings.extend(super::settle(api, project).await.into_iter().map(|said| Said::new("", said)));
+        }
+        super::chat_work::go_on(api, project);
+        let names: Vec<String> = answer.nodes.iter().map(|node| node.name.clone()).collect();
+        answer.merged = Some(nodes::nodes_of(api, project, &names, Shown::Some).await?);
+        answer.next = next(&project.folder, &planned)?;
+        Ok(answer)
     }
-    if approving {
-        answer.warnings.extend(super::settle(&api, &project).await.into_iter().map(|said| Said::new("", said)));
-    }
-    let names: Vec<String> = asked.nodes.keys().cloned().collect();
-    answer.merged = Some(nodes::nodes_of(&api, &project, &names, Shown::Some).await.map_err(Refusal)?);
-    answer.next = next(folder, &planned).map_err(Refusal)?;
-    Ok(Json(answer))
 }
 
 /// What a write read first.

@@ -6,15 +6,16 @@ use axum::{Json, body::Bytes, extract::{Path, Query, State}, response::IntoRespo
 use serde_json::{Map, Value, json};
 
 use super::{
-    Ask, Doc, Error, Kind, Project, Read, Run, RunStatus, Runs, Walk, assets, audit_tests::sample_run, chat, folder::{self, Pending, Version},
+    Ask, Doc, Error, Kind, Project, Read, Run, RunStatus, Runs, Terms, Walk, assets, audit_tests::sample_run, chat, folder::{self, Pending, Version},
     made_new, migrate_tests::build_test_api, planned, state, takes_now,
 };
-use crate::{api::{Api, follow_tests::accept_run}, store::RunJournal as _};
+use super::vault::locking_tests::{VAULT_TEST_SERIAL, open_test_vault};
+use crate::{api::{Api, follow_tests::{accept_run, lose, say}}, store::RunJournal as _};
 
 const TOOL: &str = "qwen3/write";
 
 /// A project with a chat box, its composer holding `fields`' prompt.
-async fn chat_in(root: &std::path::Path, fields: Value) -> (Arc<Api>, Arc<Project>) {
+pub(super) async fn chat_in(root: &std::path::Path, fields: Value) -> (Arc<Api>, Arc<Project>) {
     let api = build_test_api(root);
     let dir = root.join("project");
     std::fs::create_dir(&dir).unwrap();
@@ -24,16 +25,16 @@ async fn chat_in(root: &std::path::Path, fields: Value) -> (Arc<Api>, Arc<Projec
     (api, project)
 }
 
-async fn make(api: &Arc<Api>, project: &Project, value: Value) {
+pub(super) async fn make(api: &Arc<Api>, project: &Project, value: Value) {
     let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(value.to_string()))).await.unwrap();
 }
 
-fn id_of(n: u8) -> String {
+pub(super) fn id_of(n: u8) -> String {
     format!("project-{}", format!("{n:02x}").repeat(16))
 }
 
 /// The turn answered as version `id`, not landed yet.
-fn turn(id: u8, number: u32, after: Option<u8>, question: &str) -> Version {
+pub(super) fn turn(id: u8, number: u32, after: Option<u8>, question: &str) -> Version {
     Version {
         id: id_of(id),
         number,
@@ -46,17 +47,17 @@ fn turn(id: u8, number: u32, after: Option<u8>, question: &str) -> Version {
 }
 
 /// `version`, sent under its id as run 42.
-fn sent(project: &Project, version: Version, approve: bool) -> String {
+pub(super) fn sent(project: &Project, version: Version, approve: bool) -> String {
     let key = version.id.clone();
     let pending = Pending {
-        kind: "text".into(), job: String::new(), ask: String::new(), asset: "chat".into(), version, run: 42, approve,
-        words: Some("text".into()), target: folder::Target::default(), waited: true, verify_plan: false, take: None,
+        kind: "text".into(), job: String::new(), ask: String::new(), asset: "chat".into(), version, run: 42,
+        take: Some(Box::new(folder::Take { approve, ..Default::default() })), words: Some("text".into()), target: folder::Target::default(), stopped: false,
     };
     project.folder.update_walk(|walk| drop(walk.pending.insert(key.clone(), pending.clone()))).unwrap();
     key
 }
 
-fn ended(status: RunStatus, words: Option<&str>) -> Run {
+pub(super) fn ended(status: RunStatus, words: Option<&str>) -> Run {
     let mut run = sample_run(status, None);
     run.result = words.map(|words| json!({"text": words}));
     run
@@ -68,7 +69,7 @@ fn land(walk: &Walk, project: &Project, version: Version, words: &str) {
 }
 
 /// The box's versions: number, id and whether it failed.
-fn listed(project: &Project, name: &str) -> Vec<(u32, String, bool)> {
+pub(super) fn listed(project: &Project, name: &str) -> Vec<(u32, String, bool)> {
     let lock = project.folder.lock().unwrap();
     lock.asset(name).unwrap().versions.iter().map(|version| (version.number, version.id.clone(), version.is_failed())).collect()
 }
@@ -91,7 +92,7 @@ fn asks(question: Option<&str>, after: Option<&str>) -> Runs {
 
 /// `asked`, planned and kept as `begin` keeps it, for no walk to send.
 async fn queued(api: &Arc<Api>, project: &Project, asked: Runs) -> Ask {
-    let plan = planned(api, &project.id, asked, false).await.map_err(|refusal| refusal.0).unwrap();
+    let plan = planned(api, &project.id, asked, &Terms::default()).await.map_err(|refusal| refusal.0).unwrap();
     project.folder.keep_snapshot(&plan.ask.digest, &plan.snapshot).unwrap();
     project.folder.update_walk(|walk| walk.walk.asks.push(plan.ask.clone())).unwrap();
     plan.ask
@@ -132,7 +133,7 @@ async fn a_chat_deleted_as_it_answers_comes_back_with_undo() {
     let http = reqwest::Client::new();
     assert!(http.delete(format!("{at}/assets/chat")).send().await.unwrap().status().is_success());
     // As `land` records it, the delete having committed since `land` first looked.
-    let recorded = walk.record(None, "chat", "text", turn(2, 2, Some(1), "Late"), "version", false, |_, _| {}).unwrap();
+    let recorded = walk.record(None, "chat", "text", turn(2, 2, Some(1), "Late"), "version", false, |_, _, _| {}).unwrap();
     assert_eq!(recorded, None);
     assert!(project.folder.lock().unwrap().asset("chat").is_none());
     let undone = http.post(format!("{at}/history/undo")).send().await.unwrap();
@@ -165,7 +166,7 @@ async fn a_question_keeps_its_words_and_the_answer_it_goes_on_from() {
     land(&walk, &project, turn(1, 1, None, "Hi"), "Hello.");
     make(&api, &project, json!({"name": "other", "exact": true, "kind": "text", "tool": TOOL, "fields": {}})).await;
     make(&api, &project, json!({"name": "note", "exact": true, "kind": "text", "fields": {"text": "Words."}})).await;
-    let refused = async |asked: Runs| planned(&api, &project.id, asked, false).await.err().expect("refused").0.code.clone();
+    let refused = async |asked: Runs| planned(&api, &project.id, asked, &Terms::default()).await.err().expect("refused").0.code.clone();
     assert_eq!(refused(asks(Some("  \n"), None)).await, "chat_empty");
     assert_eq!(refused(Runs { names: vec!["chat".into(), "other".into()], ..asks(Some("Both?"), None) }).await, "chat_one");
     assert_eq!(refused(Runs { names: vec!["note".into()], ..asks(Some("Hm?"), None) }).await, "chat_unknown");
@@ -239,6 +240,118 @@ async fn a_stopped_answer_is_no_finished_one() {
     assert_eq!(project.folder.lock().unwrap().asset("chat").unwrap().made_of("inputs-Hi", None).map(|version| version.number), Some(4));
 }
 
+/// An answer whose machine died partway keeps the words it got to beside why it ended, and its chat goes on from them. It never stands
+/// for a finished one. A failure that said nothing is no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_failed_partway_keeps_its_words() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    let walk = Walk::new(&api, &project);
+    let fail = |version: Version, words| walk.land(&sent(&project, version, true), &ended(RunStatus::Failed, words)).unwrap_err();
+    fail(turn(1, 1, None, "Hi"), Some("Hel"));
+    fail(turn(2, 2, None, "Hi"), None);
+    let lock = project.folder.lock().unwrap();
+    let doc = Doc::load(&project.folder).unwrap();
+    assert_eq!(doc.stand(&lock)[doc.find("chat").unwrap()].version(), None);
+    let held = lock.asset("chat").unwrap();
+    let shown = |number| super::main_file(&project.folder, &lock, held.version(number).unwrap()).and_then(|main| main.text);
+    assert_eq!((shown(1).as_deref(), shown(2)), (Some("Hel"), None));
+    assert!([1, 2].iter().all(|number| held.version(*number).unwrap().is_failed()) && !held.version(2).unwrap().answers());
+    assert_eq!(said(&project, "chat", &id_of(1)), ["Hi", "Hel"]);
+}
+
+/// Words are told whatever has the project's database: another program, or an edit here. The next after it lets go writes them all down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn words_never_wait_for_the_database() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    let store = api.projects.store(&api, &project.id).await.unwrap();
+    let id = accept_run(&api.calcifer, &store, Some(project.id.clone()), Default::default(), &project.root, 8, "k-held");
+    let say = |text| api.calcifer.push_words_for_test(&id, 1, text);
+    let kept = || store.words(id.as_str()).unwrap().1.into_values().collect::<String>();
+    say("The fox");
+    let other = rusqlite::Connection::open(project.folder.db()).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (mut events, began) = (api.calcifer.subscribe(), std::time::Instant::now());
+    say("The fox is quick");
+    assert!(began.elapsed() < std::time::Duration::from_secs(5), "it waited {:?}", began.elapsed());
+    assert!(matches!(events.try_recv().unwrap().1, api::calcifer::Event::OutputTextDelta { delta, .. } if delta == " is quick"));
+    assert_eq!(kept(), "The fox");
+    other.execute_batch("ROLLBACK").unwrap();
+    say("The fox is quick.");
+    assert_eq!(kept(), "The fox is quick.");
+}
+
+/// A run that ends with no outcome of its machine's keeps every word its Calcifer heard, those not written down yet too: canceled as its
+/// machine is gone or never answers, back in the queue, or in its second attempt, past where the first stopped; or lost with its last. The same in an
+/// encrypted project, where no file is left of what it thought.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_keeps_its_words_without_its_machine() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let first = [(true, "Hm, a fox."), (false, "The fox is quick"), (false, ".")];
+    let more = [&first[..], &[(false, " It jumps over the lazy dog"), (false, " and rests")][..]].concat();
+    for encrypted in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        let vault = encrypted.then(|| open_test_vault(&api, root.path(), "words", "a passphrase"));
+        let dir = vault.as_ref().map_or_else(|| root.path().join("project"), |vault| vault.root.clone());
+        if !encrypted {
+            std::fs::create_dir(&dir).unwrap();
+            made_new(&api, &dir, "Words", false).unwrap();
+        }
+        let project = api.projects.open(&api, &dir).unwrap();
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let calcifer = &api.calcifer;
+        for (n, how) in ["gone", "silent", "queued", "again", "lost"].into_iter().enumerate() {
+            let id = accept_run(calcifer, &store, Some(project.id.clone()), Default::default(), &project.root, 6 + n as u8, how);
+            say(calcifer, &id, &first, None).await;
+            assert_eq!(store.words(id.as_str()).unwrap().1[&("text".to_owned(), 0, false)], "The fox is quick");
+            let cancel = || drop(store.request_cancel(id.as_str()).unwrap());
+            match how {
+                "gone" => cancel(),
+                "silent" => { cancel(); store.cancel_unanswered(id.as_str(), "pod-test", "internal", "no", &|id| calcifer.unkept(id)).unwrap(); }
+                "queued" => { store.requeue_machine("pod-test", "it was lost", &|id| calcifer.unkept(id)).unwrap(); cancel(); }
+                "again" => { lose(calcifer, &id); say(calcifer, &id, &more, None).await; cancel(); }
+                _ => { lose(calcifer, &id); lose(calcifer, &id); }
+            }
+            calcifer.machine_ended("pod-test", "gone").unwrap();
+            let run = calcifer.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap();
+            let status = if how == "lost" { RunStatus::Failed } else { RunStatus::Canceled };
+            let text = if how == "again" { "The fox is quick. It jumps over the lazy dog and rests" } else { "The fox is quick." };
+            assert_eq!((run.status, run.result), (status, Some(json!({"text": text}))), "{how}, encrypted: {encrypted}");
+            assert!(store.words(id.as_str()).unwrap().1.is_empty());
+        }
+        let sealed = std::fs::read_dir(project.folder.dir.join(".vault-journal")).into_iter().flatten();
+        let sealed: Vec<Value> = sealed.map(|file| serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap()).collect();
+        assert_eq!(!sealed.is_empty(), encrypted);
+        assert!(sealed.iter().all(|record| !record["context"].as_str().unwrap().contains("words")), "{sealed:?}");
+    }
+}
+
+/// A run cut with the Calcifer that heard it keeps what was read of it, but for the last 256 bytes or an eighth, and a long one was
+/// written down in few pieces (cl-1500). Completed, it keeps its result alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_cut_with_its_calcifer_keeps_its_words() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    let store = api.projects.store(&api, &project.id).await.unwrap();
+    for (n, (words, most, succeeds)) in [(20, 20, false), (3000, 120, false), (20, 20, true)].into_iter().enumerate() {
+        let id = accept_run(&api.calcifer, &store, Some(project.id.clone()), Default::default(), &project.root, 7 + n as u8, &format!("k-cut-{n}"));
+        say(&api.calcifer, &id, &vec![(false, "a word "); words], None).await;
+        api.calcifer.clear_live_for_test(&id);
+        let rows = || store.journal_read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM run_words", [], |row| row.get::<_, u32>(0))?)).unwrap();
+        let (said, kept) = ("a word ".repeat(words), store.words(id.as_str()).unwrap().1.into_values().collect::<String>());
+        assert!(said.starts_with(&kept) && said.len() - kept.len() <= (kept.len() / 8).min(256), "{} of {}", kept.len(), said.len());
+        assert!(rows() <= most, "{} pieces", rows());
+        let (status, ended, text) = if succeeds { ("succeeded", RunStatus::Completed, "another word") } else { ("failed", RunStatus::Failed, kept.as_str()) };
+        let result = succeeds.then(|| v1::Json::parse(r#"{"text":"another word"}"#).unwrap());
+        store.settle(id.as_str(), &v1::Outcome { status: status.into(), result, ..Default::default() }, 9).unwrap();
+        let run = api.calcifer.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap();
+        assert_eq!((run.status, run.result), (ended, Some(json!({"text": text}))));
+        assert_eq!(rows(), 0);
+    }
+}
+
 /// A Responses request's words are only words: `<title>` stays that in a project with a box called title.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plain_words_name_no_box() {
@@ -267,7 +380,7 @@ async fn plain_words_name_no_box() {
 }
 
 /// Runs `test` on Calcifer's own stack size, which submitting a run and a walk need in a debug build (`serve::runtime`, cl-1069).
-fn deep(test: impl Future<Output = ()> + Send + 'static) {
+pub(super) fn deep(test: impl Future<Output = ()> + Send + 'static) {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(32 << 20).enable_all().build().unwrap();
     runtime.block_on(async { tokio::spawn(test).await.unwrap() });
 }
@@ -437,7 +550,7 @@ async fn a_box_goes_on_with_what_its_answers_calls_returned() {
         asked
     };
     for wrong in [&["call_2"][..], &["call_1", "call_1"]] {
-        assert_eq!(planned(&api, &project.id, going_on(wrong), false).await.map(drop).unwrap_err().0.code, "chat_returned");
+        assert_eq!(planned(&api, &project.id, going_on(wrong), &Terms::default()).await.map(drop).unwrap_err().0.code, "chat_returned");
     }
     let ask = queued(&api, &project, going_on(&["call_1"])).await;
     let next = ask.takes[0].chat.clone().unwrap();
@@ -467,28 +580,43 @@ async fn a_question_noted_as_sent_without_a_run_is_owed_again() {
     let root = tempfile::tempdir().unwrap();
     let (api, project) = chat_in(root.path(), json!({})).await;
     let store = api.projects.store(&api, &project.id).await.unwrap();
+    let noted = |number: u8, question: &str, ask: &str, take: &folder::Take, stopped: bool| {
+        let key = sent(&project, Version { id: take.key.clone(), ..turn(number, u32::from(number), None, question) }, false);
+        project.folder.update_walk(|walk| {
+            let pending = walk.pending.get_mut(&key).unwrap();
+            (pending.run, pending.ask, pending.take, pending.stopped) = (0, ask.to_owned(), Some(Box::new(take.clone())), stopped);
+            walk.walk.numbered.insert("chat".into(), pending.version.number);
+            let mine = walk.walk.asks.iter_mut().find(|mine| mine.id == ask).unwrap();
+            mine.sent.insert("chat".into());
+            mine.takes.clear();
+        }).unwrap();
+        key
+    };
     let mut keys = vec![];
     for (number, question) in [(1, "Recorded?"), (2, "Not recorded?")] {
         let ask = queued(&api, &project, asks(Some(question), None)).await;
         let take = ask.takes[0].clone();
-        let key = sent(&project, Version { id: take.key.clone(), ..turn(number, u32::from(number), None, question) }, false);
-        project.folder.update_walk(|walk| {
-            let pending = walk.pending.get_mut(&key).unwrap();
-            (pending.run, pending.ask, pending.take) = (0, ask.id.clone(), Some(take.clone()));
-            walk.walk.numbered.insert("chat".into(), pending.version.number);
-            let mine = walk.walk.asks.iter_mut().find(|mine| mine.id == ask.id).unwrap();
-            mine.sent.insert("chat".into());
-            mine.takes.clear();
-        }).unwrap();
-        keys.push((key, take));
+        keys.push((noted(number, question, &ask.id, &take, false), take, ask.id));
     }
-    accept_run(&api.calcifer, &store, Some(project.id.clone()), v1::RunSpec::default(), &project.root, 5, &keys[0].0);
+    let run = accept_run(&api.calcifer, &store, Some(project.id.clone()), v1::RunSpec::default(), &project.root, 5, &keys[0].0);
+    let number = store.run(run.as_str()).unwrap().unwrap().number;
     super::owe_unsent(&store).unwrap();
     let walk = project.folder.walk_now().unwrap();
     assert_eq!(walk.pending.keys().collect::<Vec<_>>(), [&keys[0].0]);
     let owed: Vec<_> = walk.walk.asks.iter().map(|ask| (ask.takes.clone(), ask.sent.len())).collect();
     assert_eq!(owed, [(vec![], 1), (vec![keys[1].1.clone()], 0)]);
     assert_eq!(walk.walk.numbered["chat"], 1);
+
+    // The recorded one has its number again (cl-1513), so a cancel reaches it.
+    assert_eq!(walk.pending[&keys[0].0].run, number);
+    assert_eq!(super::stop_jobs(&api, &project, &|name, _| name == "chat", &|_| "canceled".into()).unwrap().1, [number]);
+    assert!(store.run(run.as_str()).unwrap().unwrap().cancel_requested);
+
+    // One a person stopped isn't asked again.
+    noted(2, "Not recorded?", &keys[1].2, &keys[1].1, true);
+    super::owe_unsent(&store).unwrap();
+    let walk = project.folder.walk_now().unwrap();
+    assert!(walk.pending.len() == 1 && walk.walk.asks.iter().all(|ask| ask.takes.is_empty()));
 }
 
 /// Retry asks a failed follow-up's own question after the answer it was asked after, whatever the composer holds now.

@@ -7,7 +7,7 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::PathBuf,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, Weak},
 };
 
 use crate::{project_objects::Records, storage::Store};
@@ -35,6 +35,11 @@ impl Verified {
         *held = Some(records.clone());
         Ok(records)
     }
+}
+
+/// Whether the folder a scope was verified in is there, and still the one verified.
+fn holds(descriptor: &LocalPrivateStorage, token_hash: &[u8; 32]) -> bool {
+    marker(descriptor).is_ok_and(|marker| digest(&marker.token) == *token_hash)
 }
 
 static VERIFIED: LazyLock<Mutex<HashMap<String, Arc<Verified>>>> = LazyLock::new(Mutex::default);
@@ -213,7 +218,7 @@ pub(crate) fn register(
         if old.descriptor == *descriptor && old.token_hash == token_hash {
             return Ok(false);
         }
-        if marker(&old.descriptor).is_ok_and(|marker| digest(&marker.token) == old.token_hash) {
+        if holds(&old.descriptor, &old.token_hash) {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 "close the previous private execution scope before replacing it",
@@ -317,14 +322,34 @@ pub(crate) fn retain(
     retained
 }
 
+/// Which scope a project was open in as it was looked at, not kept open by this, and whether its folder held it then.
+pub(crate) struct Looked {
+    scope: Option<Weak<Verified>>,
+    pub(crate) held: bool,
+}
+
+/// Whether `project_id` is open here, in a folder that still holds it. The folder may never answer: never asked with a lock held.
+pub(crate) fn look(project_id: &str) -> Looked {
+    let open = VERIFIED.lock().unwrap().get(project_id).map(|scope| (Arc::downgrade(scope), scope.descriptor.clone(), scope.token_hash));
+    let held = open.as_ref().is_some_and(|(_, descriptor, token_hash)| holds(descriptor, token_hash));
+    Looked { scope: open.map(|(scope, ..)| scope), held }
+}
+
 /// Root first refuses active jobs and reaps only this scope's idle executors. Then the
 /// cache can be dropped so no retained upload/store handle silently keeps FUSE busy.
-/// A project whose folder is gone: its verified scope and store handle go (cl-1031).
-pub(crate) fn forget(project_id: &str) {
-    let gone = VERIFIED.lock().unwrap().remove(project_id);
+/// A project whose folder is gone: its verified scope and store handle go (cl-1031). Not if a folder held it as it was `looked` at, or
+/// it was opened since: answered false.
+pub(crate) fn forget(project_id: &str, looked: &Looked) -> bool {
+    let mut all = VERIFIED.lock().unwrap();
+    if looked.held || all.get(project_id).map(Arc::as_ptr) != looked.scope.as_ref().map(Weak::as_ptr) {
+        return false;
+    }
+    let gone = all.remove(project_id);
+    drop(all);
     if let Some(scope) = gone {
         forget_births(&scope.descriptor.view_root);
     }
+    true
 }
 
 pub(crate) fn close(descriptor: &LocalPrivateStorage, actor: &str) -> io::Result<()> {

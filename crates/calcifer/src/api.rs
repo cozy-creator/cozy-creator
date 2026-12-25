@@ -844,7 +844,6 @@ pub(crate) async fn cancel(
     if row.state == RunState::Settled {
         return Ok((StatusCode::OK, Json(api.calcifer.record(&row)?)));
     }
-    if api.calcifer.row_owner(&row)?.as_ref().is_some_and(|owner|owner.project_id()!=row.owner) { return Err(refuse(Kind::Conflict,"copied_run_inert","This run was copied from another project's history, so canceling it here can't stop the original.")); }
     let run = api.calcifer.cancel(&row.id)?;
     let run =
         run.ok_or_else(|| refuse(Kind::NotFound, "run_not_found", format!("There's no run {key}.")))?;
@@ -1378,7 +1377,22 @@ pub(crate) mod follow_tests {
         said: &[(bool, &str)],
         result: Option<serde_json::Value>,
     ) {
-        let store = calcifer.maintenance_store();
+        let lost = result.is_none();
+        say(calcifer, id, said, result).await;
+        if lost {
+            lose(calcifer, id);
+        }
+    }
+
+    /// Run `id`'s machine is lost, and `pod-test` takes it again.
+    pub(crate) fn lose(calcifer: &Calcifer, id: &RunId) {
+        let store = calcifer.run_store(id.as_str()).unwrap();
+        store.requeue_machine("pod-test", "it was lost", &|id| calcifer.unkept(id)).unwrap();
+        take(&store, id);
+    }
+
+    /// Run `id`'s machine says `said`, and ends it with `result`.
+    pub(crate) async fn say(calcifer: &Calcifer, id: &RunId, said: &[(bool, &str)], result: Option<serde_json::Value>) {
         let mut events = vec![v1::Event::State(v1::RunState {
             id: id.to_string(),
             state: "running".into(),
@@ -1406,7 +1420,7 @@ pub(crate) mod follow_tests {
                 event,
             })
         }));
-        let row = store.run(id.as_str()).unwrap().unwrap();
+        let row = calcifer.run_store(id.as_str()).unwrap().run(id.as_str()).unwrap().unwrap();
         let link = Link::from_machine(Arc::new(FakeMachine::new("pod-test")));
         let followed = calcifer
             .follow(
@@ -1422,29 +1436,17 @@ pub(crate) mod follow_tests {
         if let Err(stop) = followed {
             panic!("{stop:?}");
         }
-        if result.is_none() {
-            store.requeue_machine("pod-test", "it was lost", &Default::default()).unwrap();
-            take(store, id);
-        }
     }
 
-    /// A canceled run keeps what it had said when its machine is gone, or never answers how it ended.
+    /// Nothing encrypts Calcifer's own database: no run's words go into it.
     #[tokio::test]
-    async fn a_canceled_run_keeps_its_words_without_its_machine() {
-        for lost in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
-            let calcifer = Calcifer::open(dir.path()).unwrap();
-            let id = accept_test_run(&calcifer, dir.path(), 6, "k-stopped");
-            attempt(&calcifer, &id, &[(true, "Hm."), (false, "The fox"), (false, " is")], None).await;
-            let store = calcifer.maintenance_store();
-            store.request_cancel(id.as_str()).unwrap();
-            match lost {
-                true => drop(calcifer.machine_ended("pod-test", "gone").unwrap()),
-                false => drop(store.cancel_unanswered(id.as_str(), "pod-test", "internal", "no", &calcifer.unfinished()).unwrap()),
-            }
-            let run = calcifer.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap();
-            assert_eq!((run.status, run.result), (Status::Canceled, Some(serde_json::json!({"text": "The fox is"}))));
-        }
+    async fn no_words_go_into_calcifers_own_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        let id = accept_test_run(&calcifer, dir.path(), 6, "k-own");
+        attempt(&calcifer, &id, &[(true, "Hm."), (false, "The fox is quick")], None).await;
+        assert!(!calcifer.live(&id).is_empty());
+        assert!(calcifer.maintenance_store().words(id.as_str()).unwrap().1.is_empty());
     }
 
     fn make_follow(

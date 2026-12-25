@@ -35,7 +35,7 @@ pub use crate::kernels::abi::{
     StrassenGgmlSsmConvStateDesc, StrassenGgmlTopkMoeDesc, StrassenLoraBakeDelta,
 };
 use crate::kernels::abi::{
-    StrassenConvVaeBundle, StrassenCudnnBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle,
+    StrassenConvVaeBundle, StrassenCudnnBundle, StrassenElementwiseBundle,
 };
 use libloading::Library;
 
@@ -206,6 +206,8 @@ const CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED: CuResult = 713;
 const CUDA_ERROR_NOT_SUPPORTED: CuResult = 801;
 /// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
 const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
+/// `CU_DEVICE_ATTRIBUTE_INTEGRATED`: the GPU has no memory of its own.
+const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR`.
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR`.
@@ -658,6 +660,16 @@ impl CudaDriver {
             )
         })?;
         Ok(count)
+    }
+
+    /// Whether `device` shares the computer's RAM instead of having memory of its own.
+    pub fn device_shares_host_ram(&self, device: CuDevice) -> Result<bool> {
+        let mut integrated: c_int = 0;
+        // SAFETY: Out-pointer is valid and driver is initialized.
+        check_cu("cuDeviceGetAttribute(INTEGRATED)", unsafe {
+            (self.cu_device_get_attribute)(&mut integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, device)
+        })?;
+        Ok(integrated != 0)
     }
 
     /// Query total device memory in bytes (`cuDeviceTotalMem_v2`) without creating or retaining a
@@ -1870,29 +1882,41 @@ impl DeviceBuf {
         len: usize,
         stream: StreamHandle,
     ) -> Result<()> {
+        self.download_at_to_pinned_async(byte_offset, dst, len, stream)?;
+        // SAFETY: `stream` was checked by the call above.
+        unsafe { self.driver.stream_synchronize(stream.raw()) }
+    }
+
+    /// Download `len` bytes from `self[byte_offset..]` into `dst` on `stream` without waiting.
+    /// The caller must wait for `stream` to pass this point before reading or dropping `dst`.
+    pub fn download_at_to_pinned_async(
+        &self,
+        byte_offset: usize,
+        dst: &mut PinnedHostBuf,
+        len: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
         if byte_offset.checked_add(len).is_none_or(|e| e > self.bytes)
             || len > dst.len()
             || stream.raw().is_null()
         {
             return Err(Error::Kernel(
-                "DeviceBuf::download_at_to_pinned_sync invalid bounds or stream".into(),
+                "DeviceBuf::download_at_to_pinned_async invalid bounds or stream".into(),
             ));
         }
         if len == 0 {
             return Ok(());
         }
         // SAFETY: Bounds and non-null stream verified above; `dst` is page-locked host memory
-        // (`CU_MEMHOSTALLOC_PORTABLE`) and `stream_synchronize` completes before returning.
+        // (`CU_MEMHOSTALLOC_PORTABLE`) that the caller keeps until `stream` completes.
         unsafe {
             self.driver.memcpy_dtoh_async(
                 dst.as_mut_slice().as_mut_ptr().cast(),
                 self.ptr + byte_offset as u64,
                 len,
                 stream.raw(),
-            )?;
-            self.driver.stream_synchronize(stream.raw())?;
+            )
         }
-        Ok(())
     }
 
     /// Asynchronously zero-fill the buffer on `stream`.
@@ -2112,6 +2136,21 @@ pub struct PinnedHostBuf {
     budget_reservation: Option<varena::PinnedHostReservation>,
 }
 
+/// A number in page-locked memory that kernels raise and the host reads.
+pub(crate) struct PinnedCounter(PinnedHostBuf);
+
+impl PinnedCounter {
+    pub(crate) fn new(driver: Arc<CudaDriver>) -> Result<Self> {
+        PinnedHostBuf::alloc_zeroed(driver, 4).map(Self)
+    }
+
+    /// What it was when the stream was last waited for, or later.
+    pub(crate) fn get(&self) -> u32 {
+        // SAFETY: four live bytes, aligned as every page-locked allocation is, and never written by the host again.
+        unsafe { std::sync::atomic::AtomicU32::from_ptr(self.0.ptr.cast()) }.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 // SAFETY: Page-locked host memory allocated with `CU_MEMHOSTALLOC_PORTABLE` is safely accessible
 // from any host thread and any CUDA stream. `owner_context` is an opaque driver handle only used
 // via balanced `cuCtxPushCurrent_v2`/`cuCtxPopCurrent_v2` fallback if `Drop` runs off-thread.
@@ -2249,6 +2288,213 @@ impl Drop for PinnedHostBuf {
         // Release the budget reservation strictly AFTER `cuMemFreeHost` succeeds so kernel pinned
         // RAM is actually returned before another loader can claim the credited bytes. If
         // `cuMemFreeHost` failed, keep the leaked bytes charged in `varena::PinnedHostBudget`.
+        if freed_ok {
+            self.budget_reservation = None;
+        } else if let Some(res) = self.budget_reservation.take() {
+            std::mem::forget(res);
+        }
+    }
+}
+
+/// Crate-internal RAII owner for an uninitialized `cuMemHostAlloc` allocation whose bytes are
+/// immediately overwritten, avoiding hundreds of MiB of wasted `write_bytes(0)` zeroing (`RS-9`).
+///
+/// Never exposes `&[u8]`/`&mut [u8]`; converted into a fully initialized [`PinnedHostBuf`] ONLY
+/// after every byte in `[0..bytes)` has been written (via [`Self::try_init_proven`]).
+pub(crate) struct RawUninitPinnedHostBuf {
+    driver: Arc<CudaDriver>,
+    ptr: *mut u8,
+    bytes: usize,
+    owner_device: Option<CuDevice>,
+    owner_context: CuContext,
+    budget_reservation: Option<varena::PinnedHostReservation>,
+}
+
+// SAFETY: Page-locked host memory allocated with `CU_MEMHOSTALLOC_PORTABLE` is safely accessible
+// from any host thread; `owner_context` is only used for balanced ctx push/pop on `Drop`.
+unsafe impl Send for RawUninitPinnedHostBuf {}
+
+/// Linear proof that `len` disjoint bytes of an [`UninitByteSlice`] have been fully initialized.
+///
+/// Can only be produced by [`UninitByteSlice::zero`], [`UninitByteSlice::copy_from`],
+/// or [`Self::combine`], guaranteeing soundness of
+/// [`RawUninitPinnedHostBuf::try_init_proven`] with zero `unsafe` in callers (`RS-9`).
+#[must_use]
+pub(crate) struct InitProof {
+    len: usize,
+}
+
+impl InitProof {
+    #[inline]
+    pub(crate) fn empty() -> Self {
+        Self { len: 0 }
+    }
+
+    #[inline]
+    pub(crate) fn combine(self, other: Self) -> Self {
+        Self {
+            len: self.len + other.len,
+        }
+    }
+}
+
+/// Linear, non-overlapping mutable view over uninitialized bytes inside a [`RawUninitPinnedHostBuf`].
+pub(crate) struct UninitByteSlice<'a>(&'a mut [std::mem::MaybeUninit<u8>]);
+
+impl<'a> UninitByteSlice<'a> {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn split_at(self, mid: usize) -> (Self, Self) {
+        let (left, right) = self.0.split_at_mut(mid);
+        (Self(left), Self(right))
+    }
+
+    /// Zero-initialize every byte of `self` and return proof of initialization.
+    #[inline]
+    pub(crate) fn zero(self) -> InitProof {
+        let len = self.0.len();
+        if len > 0 {
+            // SAFETY: `self.0` is uniquely owned and `MaybeUninit<u8>` has size 1, align 1.
+            unsafe {
+                std::ptr::write_bytes(self.0.as_mut_ptr().cast::<u8>(), 0, len);
+            }
+        }
+        InitProof { len }
+    }
+
+    /// Copy `src` (which MUST equal `self.len()`) into `self` and return proof of initialization.
+    #[inline]
+    pub(crate) fn copy_from(self, src: &[u8]) -> InitProof {
+        assert_eq!(
+            self.0.len(),
+            src.len(),
+            "UninitByteSlice::copy_from length mismatch"
+        );
+        let len = src.len();
+        if len > 0 {
+            // SAFETY: `src` and `self.0` are valid non-overlapping slices of length `len`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), self.0.as_mut_ptr().cast::<u8>(), len);
+            }
+        }
+        InitProof { len }
+    }
+}
+
+impl RawUninitPinnedHostBuf {
+    /// Atomically reserve `bytes` from `budget` AND the cross-process host ledger (`RS-10`) and
+    /// allocate portable page-locked host memory WITHOUT zero-initializing the payload (`RS-9`).
+    pub(crate) fn try_alloc_budgeted(
+        driver: Arc<CudaDriver>,
+        bytes: usize,
+        budget: &Arc<varena::PinnedHostBudget>,
+    ) -> Result<Option<Self>> {
+        let Some((reservation, _host_pin)) = budget.try_reserve_live_for_alloc(bytes) else {
+            return Ok(None);
+        };
+        let owner_device = driver.current_device();
+        let owner_context = driver.current_context().unwrap_or(std::ptr::null_mut());
+        let ptr = match driver.mem_host_alloc(bytes, CU_MEMHOSTALLOC_PORTABLE) {
+            Ok(raw) => raw.cast::<u8>(),
+            Err(err) => {
+                tracing::debug!(
+                    bytes,
+                    error = %err,
+                    "cuMemHostAlloc declined for uninit pinned buf; falling back"
+                );
+                return Ok(None);
+            }
+        };
+        Ok(Some(Self {
+            driver,
+            ptr,
+            bytes,
+            owner_device,
+            owner_context,
+            budget_reservation: Some(reservation),
+        }))
+    }
+
+    /// Initialize every byte of `self` via disjoint linear [`UninitByteSlice`] operations and
+    /// convert into a [`PinnedHostBuf`] once `InitProof` proves all `self.bytes` bytes were written.
+    pub(crate) fn try_init_proven<T, E>(
+        self,
+        fill: impl FnOnce(UninitByteSlice<'_>) -> std::result::Result<(T, InitProof), E>,
+    ) -> std::result::Result<(PinnedHostBuf, T), E> {
+        let slice = if self.bytes == 0 {
+            &mut []
+        } else {
+            // SAFETY: `self.ptr` owns `self.bytes` writable bytes allocated by `cuMemHostAlloc`.
+            unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.ptr.cast::<std::mem::MaybeUninit<u8>>(),
+                    self.bytes,
+                )
+            }
+        };
+        let (val, proof) = fill(UninitByteSlice(slice))?;
+        assert_eq!(
+            proof.len, self.bytes,
+            "InitProof must cover all {} bytes of RawUninitPinnedHostBuf (got {})",
+            self.bytes, proof.len
+        );
+        // SAFETY: `InitProof` linearly proves every disjoint byte in `[0..self.bytes)` was written.
+        let pinned = unsafe { self.assume_initialized() };
+        Ok((pinned, val))
+    }
+
+    /// Convert into an initialized [`PinnedHostBuf`] after the caller has written every byte in
+    /// `[0..self.bytes)` (via DMA, `pread`, or `MaybeUninit` writes + gap zeroing).
+    unsafe fn assume_initialized(mut self) -> PinnedHostBuf {
+        let ptr = self.ptr;
+        self.ptr = std::ptr::null_mut();
+        let bytes = self.bytes;
+        let driver = Arc::clone(&self.driver);
+        let owner_device = self.owner_device;
+        let owner_context = self.owner_context;
+        let budget_reservation = self.budget_reservation.take();
+        PinnedHostBuf {
+            driver,
+            ptr,
+            bytes,
+            owner_device,
+            owner_context,
+            budget_reservation,
+        }
+    }
+}
+
+impl Drop for RawUninitPinnedHostBuf {
+    fn drop(&mut self) {
+        let mut freed_ok = true;
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and is owned by `self`.
+            if let Err(err) = unsafe {
+                self.driver.mem_free_host_ensuring_ctx(
+                    self.ptr.cast(),
+                    self.owner_device,
+                    self.owner_context,
+                )
+            } {
+                freed_ok = false;
+                tracing::error!(
+                    bytes = self.bytes,
+                    device = ?self.owner_device,
+                    error = %err,
+                    "cuMemFreeHost failed in RawUninitPinnedHostBuf::drop; retaining budget charge"
+                );
+            }
+            self.ptr = std::ptr::null_mut();
+        }
         if freed_ok {
             self.budget_reservation = None;
         } else if let Some(res) = self.budget_reservation.take() {
@@ -2703,6 +2949,13 @@ impl CudaBlockGraphRuntime {
         let driver = CudaDriver::load()?;
         let device = driver.device_get(device_ordinal)?;
         driver.device_total_mem(device)
+    }
+
+    /// Whether the GPU `device_ordinal` shares the computer's RAM instead of having memory of its own.
+    pub fn shares_host_ram(device_ordinal: c_int) -> Result<bool> {
+        let driver = CudaDriver::load()?;
+        let device = driver.device_get(device_ordinal)?;
+        driver.device_shares_host_ram(device)
     }
 
     /// Query compute capability as `major * 10 + minor` (e.g. `89` for RTX 4090).
@@ -5136,6 +5389,11 @@ fn check_cudnn_launch(op: &'static str, outcome: CudnnLaunchResult) -> Result<()
     }
 }
 
+/// Scratch of [`StrassenKernelOps::ggml_top_k_f32`]: for each row 128 bytes and up to 64 histograms of 1 KiB.
+pub(crate) fn ggml_top_k_scratch_bytes(ncols: usize, nrows: usize) -> usize {
+    (nrows * 128).next_multiple_of(256) + nrows * ncols.div_ceil(1024).min(64) * 1024
+}
+
 pub(crate) fn classify_cudnn_plan_ws_status(op: &'static str, rc: CuResult, ws_bytes: usize) -> Result<Option<u64>> { Ok(classify_cudnn_try_outcome(op, CudnnLaunchResult::Status(rc))?.then_some(ws_bytes as u64)) }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_cudnn_sdpa_plan_desc(is_f16: bool, batch: i32, h_q: i32, h_kv: i32, seq_q: i32, seq_k: i32, head_dim: i32, strides: [i64; 8], causal: bool, bias: Option<CudnnSdpaBiasKey>) -> Result<StrassenCudnnSdpaDesc> {
@@ -5221,17 +5479,6 @@ impl StrassenKernelOps {
             .expect("StrassenKernelOps::load validated elementwise bundle")
     }
 
-    #[inline]
-    fn ltx(&self) -> Result<&StrassenLtxOpsBundle> {
-        Ok(self.sidecar.require_ltx_ops()?)
-    }
-
-    /// Verify that the loaded sidecar exports all LTX-2.5 dual-stream BF16 elementwise/RoPE/gating kernels.
-    pub fn require_ltx_ops(&self) -> Result<()> {
-        let _ = self.sidecar.require_ltx_ops()?;
-        Ok(())
-    }
-
     /// Whether the loaded sidecar exports `quantize_int8_hadamard` + `gemm_int8_mma`.
     pub fn has_int8_convrot(&self) -> bool {
         self.sidecar.has_int8_convrot()
@@ -5286,24 +5533,6 @@ impl StrassenKernelOps {
             Some(avail_fn) => unsafe { avail_fn() != 0 },
             None => false,
         }
-    }
-
-    /// Whether the loaded sidecar exports `lora_bake_fp8_rowwise`.
-    #[inline]
-    pub fn has_lora_bake_fp8_rowwise(&self) -> bool {
-        self.sidecar.has_lora_bake_fp8_rowwise()
-    }
-
-    /// Whether the loaded sidecar exports `lora_bake_int8_hadamard`.
-    #[inline]
-    pub fn has_lora_bake_int8_convrot(&self) -> bool {
-        self.sidecar.has_lora_bake_int8_convrot()
-    }
-
-    /// Whether the loaded sidecar exports `lora_bake_nvfp4`.
-    #[inline]
-    pub fn has_lora_bake_nvfp4(&self) -> bool {
-        self.sidecar.has_lora_bake_nvfp4()
     }
 
     /// Whether the loaded sidecar exports `lokr_expand_chunk`.
@@ -7377,36 +7606,6 @@ impl StrassenKernelOps {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn affine_modulate_bf16(
-        &self,
-        x: CuDevicePtr,
-        shift: Option<CuDevicePtr>,
-        scale: Option<CuDevicePtr>,
-        out: CuDevicePtr,
-        rows: i64,
-        dim: i32,
-        rows_per_frame: i64,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let ltx = self.ltx()?;
-        let shift_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
-        let scale_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
-        // SAFETY: Caller supplies valid BF16 device buffers for `x`, optional `shift`/`scale`, and `out`.
-        check_cu("modulate_bf16", unsafe {
-            (ltx.affine_modulate_bf16)(
-                x as *const c_void,
-                shift_ptr,
-                scale_ptr,
-                out as *mut c_void,
-                rows,
-                dim,
-                rows_per_frame,
-                stream.raw(),
-            )
-        })
-    }
-
     pub fn gelu_tanh_bf16(
         &self,
         x: CuDevicePtr,
@@ -7414,10 +7613,9 @@ impl StrassenKernelOps {
         count: i64,
         stream: StreamHandle,
     ) -> Result<()> {
-        let ltx = self.ltx()?;
         // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
         check_cu("gelu_tanh_bf16", unsafe {
-            (ltx.gelu_tanh_bf16)(x as *const c_void, out as *mut c_void, count, stream.raw())
+            (self.ew().gelu_tanh_bf16)(x as *const c_void, out as *mut c_void, count, stream.raw())
         })
     }
 
@@ -7743,11 +7941,12 @@ impl StrassenKernelOps {
                 )
             });
         }
-        self.rms_norm_bf16(x, weight, out, rows, cols, eps, stream)?;
         if shift.is_some() || scale.is_some() {
-            self.affine_modulate_bf16(out, shift, scale, out, rows, cols, rows_per_mod, stream)?;
+            return Err(Error::Unsupported(
+                "loaded sidecar library is missing adaln_rms_norm_bf16; rebuild sidecar".into(),
+            ));
         }
-        Ok(())
+        self.rms_norm_bf16(x, weight, out, rows, cols, eps, stream)
     }
 
     /// Single-pass fused LayerNorm (+ optional weight/bias) + AdaLN modulation:
@@ -9053,6 +9252,29 @@ impl StrassenKernelOps {
         })
     }
 
+    /// Gives the experts in `ids` (rows of `top_k`, `ids_stride` apart) slots in `table`, and writes the slots in their
+    /// place. If there are too few, adds one to `without_slot`, and the ids are no use. That buffer must outlive the
+    /// launch, and every replay if it is captured.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_expert_assign(&self, ids: CuDevicePtr, table: CuDevicePtr, without_slot: &PinnedCounter, tokens: i32, top_k: i32, ids_stride: i32, experts: i32, stream: StreamHandle) -> Result<()> {
+        let func = self.ew().moe_expert_assign.ok_or_else(|| Error::Kernel("sidecar missing strassen_moe_expert_assign".into()))?;
+        // SAFETY: Caller supplies live device buffers of `tokens * ids_stride` ids and one slot table for `experts`; the
+        // counter is page-locked and the host only reads it, atomically.
+        check_cu("strassen_moe_expert_assign", unsafe { func(ids as _, table as _, without_slot.0.ptr.cast(), tokens, top_k, ids_stride, experts, stream.raw()) })
+    }
+
+    /// Copies the experts `table` lacks from `host`, where every expert lies `slot_bytes` after the one before it, into
+    /// their slots. `host` must outlive the launch, and every replay if it is captured.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_expert_fill(&self, host: &PinnedHostBuf, slots: CuDevicePtr, table: CuDevicePtr, slot_bytes: u64, experts: i32, blocks: i32, stream: StreamHandle) -> Result<()> {
+        let func = self.ew().moe_expert_fill.ok_or_else(|| Error::Kernel("sidecar missing strassen_moe_expert_fill".into()))?;
+        if (host.len() as u64) < slot_bytes * experts as u64 {
+            return Err(Error::Kernel("moe_expert_fill: the experts' RAM is too small".into()));
+        }
+        // SAFETY: `host` is page-locked and long enough; the caller supplies the live slots and table that go with it.
+        check_cu("strassen_moe_expert_fill", unsafe { func(host.as_ptr().cast(), slots as _, table as _, slot_bytes as i64, experts, blocks, stream.raw()) })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn ple_gate_value_f32(&self, key: CuDevicePtr, query: CuDevicePtr, value: CuDevicePtr, gated_out: CuDevicePtr, n_tokens: i32, hc: i32, d: i32, stream: StreamHandle) -> Result<()> {
         let func = self.ew().ple_gate_value_f32.ok_or_else(|| Error::Kernel("sidecar missing strassen_ple_gate_value_f32".into()))?;
@@ -9475,6 +9697,88 @@ impl StrassenKernelOps {
             )
         })?;
         crate::telemetry::inc_attn_sol_int8();
+        Ok(())
+    }
+
+    /// Returns `true` if the loaded per-SM sidecar exports `window_attention_3d`
+    /// (`comfy-kitchen` `ops/na3d.cu` fused 3D windowed / local GQA attention).
+    #[inline]
+    pub fn has_window_attention_na3d(&self) -> bool {
+        self.sidecar.attn_sol().window_attention_na3d.is_some()
+    }
+
+    /// Execute fused 3D windowed / local grouped-query attention over stacked key planes
+    /// (`comfy-kitchen` `ops/na3d.cu` via `window_attention_3d`).
+    ///
+    /// Layout:
+    /// - `q`, `out`: contiguous `(batch, tq, h_size, w_size, num_heads, head_dim)`
+    /// - `k`, `v`: contiguous `(batch, tk, h_size, w_size, kv_heads, head_dim)`
+    /// - `dtype_code`: `1 = FP16`, `2 = BF16`
+    /// - `clamp`: `true` = shifted-inward (`WanVSR`), `false` = half-open truncated (`FlashVSR`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_attention_na3d(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        tq: i32,
+        tk: i32,
+        h_size: i32,
+        w_size: i32,
+        num_heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        kh: &[i32],
+        kw: &[i32],
+        temporal_window: i32,
+        clamp: bool,
+        scale: f32,
+        dtype_code: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.attn_sol().window_attention_na3d else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing window_attention_3d; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        if kh.is_empty() || kh.len() != kw.len() || kh.len() > 8 {
+            return Err(Error::Config(format!(
+                "window_attention_3d invalid window table lengths: kh={}, kw={} (expected 1..=8 and equal)",
+                kh.len(),
+                kw.len()
+            )));
+        }
+        // SAFETY: Caller supplies valid contiguous FP16/BF16 Q/K/V/O device buffers matching
+        // `(batch, tq/tk, h_size, w_size, num_heads/kv_heads, head_dim)`; `kh` and `kw` are
+        // host slices copied synchronously into kernel-arg structs before launch returns.
+        check_cu("window_attention_3d", unsafe {
+            func(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                batch,
+                tq,
+                tk,
+                h_size,
+                w_size,
+                num_heads,
+                kv_heads,
+                head_dim,
+                kh.as_ptr(),
+                kw.as_ptr(),
+                kh.len() as c_int,
+                temporal_window,
+                c_int::from(clamp),
+                scale,
+                dtype_code,
+                stream.raw(),
+            )
+        })?;
+        crate::telemetry::inc_attn_na3d();
         Ok(())
     }
 
@@ -10669,6 +10973,10 @@ impl StrassenConvVaeOps {
         self.cv().bilinear_interpolate_nchw_bf16.is_some()
     }
 
+    pub fn has_bicubic_interpolate_bf16(&self) -> bool {
+        self.cv().bicubic_interpolate_nchw_bf16.is_some()
+    }
+
     pub fn has_mul_spatial_gate_bf16(&self) -> bool {
         self.cv().mul_spatial_gate_nchw_bf16.is_some()
     }
@@ -11492,6 +11800,63 @@ impl StrassenConvVaeOps {
             other => {
                 return Err(Error::Unsupported(format!(
                     "CUDA bilinear_interpolate_nchw requires BF16, FP16, or F32 (got {other})"
+                )));
+            }
+        };
+        // SAFETY: Caller supplies valid NCHW src/dst device buffers matching `dtype`.
+        check_cu(name, unsafe {
+            f(
+                src as *const c_void,
+                dst as *mut c_void,
+                batch as c_int,
+                channels as c_int,
+                in_h as c_int,
+                in_w as c_int,
+                out_h as c_int,
+                out_w as c_int,
+                c_int::from(align_corners),
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bicubic_interpolate_nchw(
+        &self,
+        dtype: crate::DType,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        batch: usize,
+        channels: usize,
+        in_h: usize,
+        in_w: usize,
+        out_h: usize,
+        out_w: usize,
+        align_corners: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let (name, f) = match dtype {
+            crate::DType::Bf16 => (
+                "interpolate_bicubic_bf16",
+                self.cv()
+                    .bicubic_interpolate_nchw_bf16
+                    .ok_or_else(|| Self::missing_sym("interpolate_bicubic_bf16"))?,
+            ),
+            crate::DType::Fp16 => (
+                "interpolate_bicubic_f16",
+                self.cv()
+                    .bicubic_interpolate_nchw_f16
+                    .ok_or_else(|| Self::missing_sym("interpolate_bicubic_f16"))?,
+            ),
+            crate::DType::F32 => (
+                "interpolate_bicubic_f32",
+                self.cv()
+                    .bicubic_interpolate_nchw_f32
+                    .ok_or_else(|| Self::missing_sym("interpolate_bicubic_f32"))?,
+            ),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA bicubic_interpolate_nchw requires BF16, FP16, or F32 (got {other})"
                 )));
             }
         };
@@ -12887,6 +13252,20 @@ impl StrassenKernelOps {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn ggml_hc_pre_gated(&self, x: CuDevicePtr, gate: CuDevicePtr, dst: CuDevicePtr, dtype: i32, n_embd: i32, hc: i32, n_tokens: i32, scale: f32, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid F32/BF16 device buffers `[n_tokens, hc, n_embd]` (x, gate) and `[n_tokens, n_embd]` (dst).
+        check_cu("strassen_ggml_hc_pre_gated", unsafe { (g.hc_pre_gated)(x as _, gate as _, dst as _, dtype, n_embd, hc, n_tokens, scale, stream.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_hc_post_add(&self, block_out: CuDevicePtr, residual: CuDevicePtr, raw_inject: CuDevicePtr, dst: CuDevicePtr, dtype: i32, n_embd: i32, hc: i32, n_tokens: i32, gate_scale_out: f32, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid F32/BF16 device buffers `[n_tokens, n_embd]`, `[n_tokens, hc, n_embd]`, `[n_tokens, hc]`; `dst` may be `residual`.
+        check_cu("strassen_ggml_hc_post_add", unsafe { (g.hc_post_add)(block_out as _, residual as _, raw_inject as _, dst as _, dtype, n_embd, hc, n_tokens, gate_scale_out, stream.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn ggml_qsa_scatter_and_pool_norm(&self, k_raw: CuDevicePtr, d_pos: CuDevicePtr, k_norm_w: Option<CuDevicePtr>, k_norm_dtype: i32, eps: f32, add_one: bool, key_cache: CuDevicePtr, new_pool_scratch: CuDevicePtr, new_pool_ids_out: CuDevicePtr, new_pool_pos4_out: CuDevicePtr, m: i32, idx_dim: i32, kpool: i32, kv_capacity: i32, stream: StreamHandle) -> Result<()> {
         let g = self.require_ggml()?;
         // SAFETY: Caller supplies valid F32/I32 device buffers matching `[m, idx_dim]`, `[kv_capacity, idx_dim]`, `[4, m]`.
@@ -13047,25 +13426,30 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Launch per-row bitonic FP32 argsort (`argsort`).
-    pub fn ggml_argsort_f32(
+    /// The columns of the `k` largest values of each row, in no order. Of equal values the first ones win.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_top_k_f32(
         &self,
         x: CuDevicePtr,
-        dst: CuDevicePtr,
-        ncols: i32,
-        nrows: i32,
-        descending: bool,
+        ids: CuDevicePtr,
+        ncols: usize,
+        nrows: usize,
+        k: usize,
+        scratch: CuDevicePtr,
         stream: StreamHandle,
     ) -> Result<()> {
         let g = self.require_ggml()?;
-        // SAFETY: Caller supplies valid `[nrows, ncols]` FP32 `x` and I32 `dst` device buffers.
-        check_cu("strassen_ggml_argsort_f32", unsafe {
-            (g.argsort_f32)(
+        // SAFETY: Caller supplies valid `[nrows, ncols]` FP32 `x`, `[nrows, k]` I32 `ids` and
+        // `ggml_top_k_scratch_bytes(ncols, nrows)` of 256-aligned scratch.
+        check_cu("strassen_ggml_top_k_f32", unsafe {
+            (g.top_k_f32)(
                 x as *const f32,
-                dst as *mut i32,
-                ncols,
-                nrows,
-                i32::from(descending),
+                ids as *mut i32,
+                ncols as i32,
+                nrows as i32,
+                k as i32,
+                scratch as *mut c_void,
+                ggml_top_k_scratch_bytes(ncols, nrows),
                 stream.raw(),
             )
         })

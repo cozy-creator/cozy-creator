@@ -184,7 +184,7 @@ impl Projects {
         })?;
         if fresh {
             tokio::spawn(crate::hub::jobs::resume_project(api.clone(),store.project_id().into()));
-            if store.resume_allowed().map_err(|_|Error::new(api::error::Kind::Conflict,"project_journal","the project journal is unavailable"))? { super::take_up(api,&store)?; }
+            super::take_up(api,&store)?;
         }
         Ok(store)
     }
@@ -316,7 +316,6 @@ impl ProjectStore {
     }
     pub(crate) fn admit_new_work(&self)->store::Result<()> {self.project.require_view().map_err(project_error)}
     pub(crate) fn owner_id(&self)->Option<&str> {Some(&self.project.id)}
-    pub(crate) fn resume_allowed(&self)->store::Result<bool> { self.read(|conn|Ok(!conn.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE owner<>?1)",[self.project_id()],|row|row.get::<_,bool>(0))?)) }
     pub(crate) fn project_id(&self) -> &str { &self.project.id }
     pub(super) fn project(&self) -> &Arc<Project> { &self.project }
     pub(crate) fn owner(&self) -> RunOwner { RunOwner { project: self.project.clone(), controller: self.controller.clone() } }
@@ -371,6 +370,12 @@ impl ProjectStore {
     pub(crate) fn write_ephemeral<T>(&self, write: impl FnOnce(&Transaction<'_>) -> store::Result<T>) -> store::Result<T> {
         self.validate()?;
         self.project.folder.journal_write_ephemeral(write)
+    }
+
+    /// [`Self::write_ephemeral`] now or not at all (`Folder::journal_write_now`).
+    pub(crate) fn write_now<T>(&self, write: impl FnOnce(&Transaction<'_>) -> store::Result<T>) -> store::Result<T> {
+        self.validate()?;
+        self.project.folder.journal_write_now(write)
     }
 
     /// `write` of what the project's held rows keep too (`Folder::journal_write_held`).
@@ -428,6 +433,12 @@ pub(crate) const PLACEMENTS: &str = "CREATE TABLE IF NOT EXISTS run_placements (
 /// Why a run's attempt before its current one stopped (cl-1173), its record's `retry`: kept beside `runs`, so a project.db or store an
 /// older Calcifer wrote opens as it was, and one never retried has no row.
 pub(crate) const RETRIES: &str = "CREATE TABLE IF NOT EXISTS run_retries (run TEXT PRIMARY KEY, why TEXT NOT NULL) STRICT, WITHOUT ROWID;";
+/// What a run has said while it goes, thinking too, all but the last of it (`Live::unkept`), for the next Calcifer should this one die
+/// (cl-1500): gone once it ends.
+pub(crate) const WORDS: &str = "CREATE TABLE IF NOT EXISTS run_words (
+    run TEXT NOT NULL, output TEXT NOT NULL, idx INTEGER NOT NULL, thinking INTEGER NOT NULL, at INTEGER NOT NULL, attempt INTEGER NOT NULL, text TEXT NOT NULL,
+    PRIMARY KEY (run, output, idx, thinking, at)
+) STRICT, WITHOUT ROWID;";
 /// Auto-routing provenance (`AutoRouteProvenance`) when a run was routed via `model: "auto"` or `cozy/auto`.
 pub(crate) const ROUTES: &str = "CREATE TABLE IF NOT EXISTS run_routes (run TEXT PRIMARY KEY, routed TEXT NOT NULL) STRICT, WITHOUT ROWID;";
 

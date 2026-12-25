@@ -514,6 +514,11 @@ mod tests {
         assert!(short_text.contains("CO-42"));
         assert!(short_text.contains("cozy run show CO-42 --full"));
 
+        // One cut partway shows the words it kept; its reason goes to stderr, after.
+        let (cut, mut shown) = (Run { result: Some(serde_json::json!({ "text": "The fox is" })), ..failed }, Vec::new());
+        write_snapshot(&test_ctx(false, false), &cut, &log_lines, &mut shown).unwrap();
+        assert!(String::from_utf8(shown).unwrap().contains("The fox is"));
+
         let mut full_bytes = Vec::new();
         assert_eq!(
             write_snapshot(&test_ctx(false, true), &completed, &log_lines, &mut full_bytes).unwrap(),

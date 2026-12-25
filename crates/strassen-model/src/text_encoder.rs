@@ -1,5 +1,5 @@
-//! Text-encoder service trait exposed on [`crate::RunCtx::text_encoder`] so `cr-401` wires
-//! native Strassen text encoders through `RunCtx` instead of `*_app.rs`.
+//! Text-encoder service trait exposed on [`crate::InvocationEnv::text_encoder`] so `cr-401` wires
+//! native Strassen text encoders through `InvocationEnv` instead of `*_app.rs`.
 
 #![forbid(unsafe_code)]
 
@@ -121,10 +121,10 @@ pub struct TextEncodeRequest {
     /// Whether special control tokens embedded in `prompt` (e.g. `<|im_start|>`) are parsed.
     #[serde(default)]
     pub parse_special: bool,
-    /// Optional Qwen3-VL prompt presentation mode (`"t2va"`, `"fl2va"`, `"ref2va"`,
-    /// `"minimax_h3_image"`, `"qwen_image_2"`).
+    /// Optional literal leading prompt prefix whose tokenized length is dropped from the encoded
+    /// sequence when `drop_idx == 0` (e.g. model-owned system prompt prefix).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qwen3vl_mode: Option<String>,
+    pub drop_prefix: Option<String>,
     /// Number of leading prefix tokens to drop from the encoded sequence (`0` by default; `34` for Krea 2).
     #[serde(default)]
     pub drop_idx: usize,
@@ -169,7 +169,7 @@ impl TextEncodeRequest {
             concat_layers: true,
             add_special_tokens: true,
             parse_special: false,
-            qwen3vl_mode: None,
+            drop_prefix: None,
             drop_idx: 0,
             return_image_pad_mask: false,
             dtype: None,
@@ -232,8 +232,8 @@ impl TextEncodeRequest {
         self
     }
 
-    pub fn with_qwen3vl_mode(mut self, mode: impl Into<String>) -> Self {
-        self.qwen3vl_mode = Some(mode.into());
+    pub fn with_drop_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.drop_prefix = Some(prefix.into());
         self
     }
 
@@ -367,7 +367,7 @@ impl TextEncodeOutput {
     }
 }
 
-/// Abstract text-encoder provider injected into [`crate::RunCtx`].
+/// Abstract text-encoder provider injected into [`crate::InvocationEnv`].
 pub trait TextEncoderService: Send + Sync {
     /// Encode `req` into hidden states (+ optional mask / pooled vector).
     fn encode(&self, req: &TextEncodeRequest) -> Result<TextEncodeOutput>;
@@ -447,7 +447,7 @@ pub struct NullTextEncoder;
 impl TextEncoderService for NullTextEncoder {
     fn encode(&self, _req: &TextEncodeRequest) -> Result<TextEncodeOutput> {
         Err(ModelError::TextEncoder(
-            "no text encoder is wired into RunCtx".into(),
+            "no text encoder is wired into InvocationEnv".into(),
         ))
     }
 }

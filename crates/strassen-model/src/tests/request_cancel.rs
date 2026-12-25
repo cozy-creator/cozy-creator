@@ -46,8 +46,8 @@ fn exercise_cancellation(mut harness: LocalRunHarness) {
         reads: AtomicUsize::new(0),
     });
     let mut run_once = |harness: &mut LocalRunHarness| -> Result<()> {
-        let ctx = harness.ctx()?;
-        let mut backend = LiveExecBackend::new(Arc::clone(ctx.engine()));
+        let env = harness.env();
+        let mut backend = LiveExecBackend::new(Arc::clone(env.engine()));
         backend.bind_weight_source(Arc::clone(&source) as Arc<dyn WeightByteSource>);
         let mut weights = MemoryWeightResolver::new();
         weights.insert_f32("model", "proj.weight", [1, 1]).unwrap();
@@ -67,10 +67,10 @@ fn exercise_cancellation(mut harness: LocalRunHarness) {
         };
         let plan = compile_plan_for(&graph, &backend, &budget).unwrap();
         let inputs = std::collections::BTreeMap::from([(graph.inputs[0], 3f32.to_le_bytes().to_vec())]);
-        let result = strassen::exec::with_request_cancellation(Arc::clone(ctx.cancellation()), || {
+        let result = strassen::exec::with_request_cancellation(Arc::clone(env.cancellation()), || {
             OomStepDownRunner::run(&graph, &plan, &mut backend, &inputs)
         });
-        if ctx.is_cancelled() {
+        if env.is_cancelled() {
             assert_eq!(
                 source.reads.load(Ordering::Relaxed),
                 1,
@@ -90,7 +90,7 @@ fn exercise_cancellation(mut harness: LocalRunHarness) {
     run_once(&mut harness).unwrap();
     assert_eq!(source.reads.load(Ordering::Relaxed), 3);
 
-    // Also verify HostAuthorSession::run_entrypoint respects ctx cancellation cleanly.
+    // Also verify HostAuthorSession::run_entrypoint respects env cancellation cleanly.
     #[derive(ModelInputs)]
     struct CancelProbe {
         steps: u32,
@@ -106,10 +106,10 @@ fn exercise_cancellation(mut harness: LocalRunHarness) {
     let store = Arc::new(CheckpointWeightStore::new());
     let mut host = HostAuthorSession::open_cpu(Arc::clone(&harness.engine), store).unwrap();
     harness.cancel.store(true, Ordering::Release);
-    let mut ctx = harness.ctx().unwrap();
+    let mut env = harness.env();
     let hints = EntrypointPrepareHints::new("probe", json!({ "steps": 2 }));
     let res = host.run_entrypoint(
-        &mut ctx,
+        &mut env,
         &reg,
         "_/cancel-probe",
         "probe",
@@ -118,13 +118,13 @@ fn exercise_cancellation(mut harness: LocalRunHarness) {
         Default::default(),
     );
     assert!(matches!(res, Err(ModelError::Cancelled)));
-    drop(ctx);
+    drop(env);
 
     harness.cancel.store(false, Ordering::Release);
-    let mut ctx2 = harness.ctx().unwrap();
-    let (out, _peak) = host
+    let mut env2 = harness.env();
+    let outcome = host
         .run_entrypoint(
-            &mut ctx2,
+            &mut env2,
             &reg,
             "_/cancel-probe",
             "probe",
@@ -133,5 +133,5 @@ fn exercise_cancellation(mut harness: LocalRunHarness) {
             Default::default(),
         )
         .unwrap();
-    assert_eq!(out, json!(2));
+    assert_eq!(outcome.value, json!(2));
 }

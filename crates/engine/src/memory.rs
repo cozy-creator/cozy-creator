@@ -386,16 +386,47 @@ impl Drop for Reacting {
     }
 }
 
+/// What a look at the host found, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub(crate) struct Look {
+    /// Before the tightest limit on this machine, page cache counted in; -1 when unreadable.
+    pub available: i64,
+    /// What the running calls must keep free.
+    pub need: i64,
+    /// Outside this machine, on a shared computer, and what its other programs keep of it; -1 where neither counts.
+    pub outside: i64,
+    pub reserve: i64,
+}
+
+impl Look {
+    /// What is left past both. Negative: the host is short of that much.
+    pub(crate) fn room(&self) -> i64 {
+        let room = if self.available < 0 { i64::MAX } else { self.available.saturating_sub(self.need) };
+        // A person's computer keeps its reserve for its own programs with no call running too: an idle executor's
+        // pinned pages are what gives it back.
+        if self.outside < 0 { room } else { room.min(self.outside - self.reserve) }
+    }
+}
+
+/// What is known of the shortage under way.
+#[derive(Default)]
+struct Shortage {
+    /// The look that found it last; empty once something was let go, until the next one.
+    look: Look,
+    /// It was logged as one nobody can relieve.
+    told: bool,
+}
+
 /// The host rule (#1851) on the platform's watcher: each pressure event, or a nudge (Engine's
 /// own events, where the kernel gives none), is a look. What the calls running on these GPUs
 /// must keep free, each process's measured anonymous peak less its anonymous bytes now plus
 /// the growth seen past it ([`Growth`]), against the live budget, page cache counted as room.
-/// Short, the events thread hears it ([`Woke::HostShort`]): the pool ends one idle process, and
-/// the next event looks again. Another is ended only once the last end measurably raised the
-/// budget: when ending cannot help (a growing call alone exceeds the host), the call meets its
-/// own limit and the idle processes stay. A look that is not short starts over. No timer.
+/// Each look that finds it short, the events thread hears it ([`Woke::HostShort`]): the pool lets one idle holder of RAM
+/// go, a process without a GPU first. Only a look begun after that counts for the next one. That and each run's end is a
+/// look too. No timer.
 pub(crate) struct Host {
     short: Arc<Signal>,
+    shortage: Arc<Mutex<Shortage>>,
     nudge: Nudge,
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -405,6 +436,44 @@ impl Host {
     /// Watches until [`Host::stop`] or drop; None (a memory-log note says why) where the platform
     /// gives no pressure events.
     pub(crate) fn watch(mode: HostMode, gpus: Vec<Arc<Gpu>>, running: Running, log: &MemoryLog) -> Option<Arc<Host>> {
+        let notes = log.clone();
+        let mut keep = Keep::default();
+        // The processes and peaks the last note named: a note when they change.
+        let mut noted: Vec<(u32, Option<u64>)> = vec![];
+        // The contained machine's limit the last note named.
+        let mut limit: Option<u64> = None;
+        Self::watch_with(mode, log, move || {
+            // A contained machine's limit follows the computer's other programs first: the
+            // budget read below is then the kernel's.
+            let reserve = varena::ledger::host::budget().reserve.max(0) as u64;
+            match platform::contain::follow(varena::ledger::host::machine) {
+                Some(Ok(budget)) if limit != Some(budget.max) => {
+                    notes.note(serde_json::json!({"event": "host_limit", "budget": budget}));
+                    limit = Some(budget.max);
+                }
+                Some(Err(error)) if limit.is_some() => {
+                    notes.note(serde_json::json!({"event": "host_limit_unwritten", "why": error.to_string()}));
+                    limit = None;
+                }
+                _ => (),
+            }
+            let calls = host_calls(&running, &gpus);
+            let named: Vec<(u32, Option<u64>)> = calls.iter().map(|call| (call.pid, call.peak)).collect();
+            if named != noted {
+                notes.note(serde_json::json!({"event": "host_calls", "calls": calls}));
+                noted = named;
+            }
+            Look {
+                available: host_memory::read().room(),
+                need: i64::try_from(keep.look(calls)).unwrap_or(i64::MAX),
+                outside: if mode == HostMode::Shared { host_memory::available_outside() } else { -1 },
+                reserve: i64::try_from(reserve).unwrap_or(i64::MAX),
+            }
+        })
+    }
+
+    /// [`Host::watch`], with `look` for what each look reads.
+    pub(crate) fn watch_with(mode: HostMode, log: &MemoryLog, mut read: impl FnMut() -> Look + Send + 'static) -> Option<Arc<Host>> {
         let armed = host_pressure::Pressure::arm(mode).and_then(|pressure| Ok((pressure, Arc::new(Signal::new()?))));
         let (mut pressure, short) = armed
             .inspect_err(|error| log.note(serde_json::json!({"event": "host_unwatched", "mode": format!("{mode:?}"), "why": error.to_string()})))
@@ -412,53 +481,21 @@ impl Host {
         let nudge = pressure.nudge();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
-        let (signal, notes) = (short.clone(), log.clone());
+        let shortage = Arc::new(Mutex::new(Shortage::default()));
+        let (signal, known) = (short.clone(), shortage.clone());
         let watching = std::thread::Builder::new().name("host-pressure".into()).spawn(move || {
-            let mut keep = Keep::default();
-            // The room when short was last signalled: the next signal needs more than it.
-            let mut signalled: Option<i64> = None;
-            // The processes and peaks the last note named: a note when they change.
-            let mut noted: Vec<(u32, Option<u64>)> = vec![];
-            // The contained machine's limit the last note named.
-            let mut limit: Option<u64> = None;
             while !stopped.load(Ordering::Acquire) && pressure.wait().is_ok() {
                 if stopped.load(Ordering::Acquire) {
                     break;
                 }
-                // A contained machine's limit follows the computer's other programs first: the
-                // budget read below is then the kernel's.
-                let reserve = varena::ledger::host::budget().reserve.max(0) as u64;
-                match platform::contain::follow(varena::ledger::host::machine) {
-                    Some(Ok(budget)) if limit != Some(budget.max) => {
-                        notes.note(serde_json::json!({"event": "host_limit", "budget": budget}));
-                        limit = Some(budget.max);
-                    }
-                    Some(Err(error)) if limit.is_some() => {
-                        notes.note(serde_json::json!({"event": "host_limit_unwritten", "why": error.to_string()}));
-                        limit = None;
-                    }
-                    _ => (),
-                }
-                let calls = host_calls(&running, &gpus);
-                let named: Vec<(u32, Option<u64>)> = calls.iter().map(|call| (call.pid, call.peak)).collect();
-                if named != noted {
-                    notes.note(serde_json::json!({"event": "host_calls", "calls": calls}));
-                    noted = named;
-                }
-                let need = i64::try_from(keep.look(calls)).unwrap_or(i64::MAX);
-                let available = host_memory::read().available;
-                let mut room = if available < 0 { i64::MAX } else { available.saturating_sub(need) };
-                // A person's computer keeps its reserve for its own programs with no call running
-                // too: an idle executor's pinned pages are what gives it back.
-                let outside = host_memory::available_outside();
-                if mode == HostMode::Shared && outside >= 0 {
-                    room = room.min(outside - i64::try_from(reserve).unwrap_or(i64::MAX));
-                }
-                if room >= 0 {
-                    signalled = None;
-                } else if signalled.is_none_or(|was| room > was) {
+                // Held while it reads: a look begun before something went is over before [`Host::went`] forgets it.
+                let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+                let look = read();
+                if look.room() >= 0 {
+                    *known = Shortage::default();
+                } else {
+                    known.look = look;
                     signal.set();
-                    signalled = Some(room);
                 }
             }
         });
@@ -469,7 +506,7 @@ impl Host {
                 return None;
             }
         };
-        Some(Arc::new(Host { short, nudge, stop, thread: Mutex::new(Some(thread)) }))
+        Some(Arc::new(Host { short, shortage, nudge, stop, thread: Mutex::new(Some(thread)) }))
     }
 
     /// Signals the `host-pressure` watcher thread to exit and joins it.
@@ -492,6 +529,31 @@ impl Host {
     pub(crate) fn short(&self) -> bool {
         self.short.clear()
     }
+
+    /// What the last look was short of, if it was.
+    pub(crate) fn found(&self) -> Option<Look> {
+        let look = self
+            .shortage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .look;
+        (look.room() < 0).then_some(look)
+    }
+
+    /// Something was let go: looks again.
+    pub(crate) fn went(&self) {
+        self.shortage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .look = Look::default();
+        self.nudge();
+    }
+
+    /// Whether nobody was told yet that nothing can relieve this shortage; now they are.
+    pub(crate) fn tell(&self) -> bool {
+        !std::mem::replace(&mut self.shortage.lock().unwrap_or_else(PoisonError::into_inner).told, true)
+    }
+
     #[cfg(test)]
     pub(crate) fn is_joined(&self) -> bool {
         self.thread.lock().unwrap_or_else(PoisonError::into_inner).is_none()
@@ -575,5 +637,48 @@ impl MemoryLog {
         if let Err(error) = written {
             tracing::warn!("memory: {event} ({}: {error})", path.display());
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// cr-514: one holder goes per look until the shortage is over, though the first gives next to nothing back and the
+    /// shortage grows meanwhile.
+    #[test]
+    fn a_shortage_takes_one_holder_per_look_until_it_is_over() {
+        const GIB: i64 = 1 << 30;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let computer = Arc::new(Mutex::new(Look {
+            available: 20 * GIB,
+            outside: 13 * GIB,
+            reserve: 14 * GIB,
+            ..Default::default()
+        }));
+        let seen = Arc::clone(&computer);
+        let host = Host::watch_with(
+            HostMode::Shared,
+            &MemoryLog::at(dir.path().to_owned()),
+            move || *seen.lock().unwrap(),
+        )
+        .expect("watch");
+        // What the computer has more after each, the last first.
+        let holders = Arc::new(Mutex::new(vec![8 * GIB, 3 * GIB, -GIB, 1 << 20]));
+        let (watched, idle) = (Arc::clone(&host), Arc::clone(&holders));
+        let events = react(vec![Source::Host(Arc::clone(&host))], move |_| {
+            if watched.found().is_some() {
+                computer.lock().unwrap().outside += idle.lock().unwrap().pop().expect("a holder");
+                watched.went();
+            }
+        })
+        .expect("react");
+        for _ in 0..50 {
+            host.nudge();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(events);
+        host.stop();
+        assert_eq!(*holders.lock().unwrap(), [8 * GIB]);
     }
 }
