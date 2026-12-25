@@ -2336,7 +2336,7 @@ impl Loads {
         let mut archs: tensorfs_tools::import::Archs = serde_json::from_value(slot["archs"].clone()).unwrap_or_default();
         if let ([part], Some(any)) = (chosen, archs.get("*").cloned()) {
             archs.remove("*");
-            archs.insert(part.clone(), any);
+            archs.entry(part.clone()).or_insert(any);
         }
         archs.retain(|component, _| component == "*" || chosen.is_empty() || chosen.contains(component));
         Self { archs, default: slot["default"].as_str().unwrap_or_default().to_owned() }
@@ -4031,6 +4031,14 @@ fn select_unpinned_installation<'a>(
 mod tests {
     use super::*;
     use crate::native_executor::NativeExecutor;
+
+    #[test]
+    fn a_part_the_person_names_goes_by_its_own_list() {
+        let slot = json!({"archs": {"*": ["acme.a/1"], "vae": ["acme.b/1"]}});
+        let loads = |part: &str| Loads::of(&slot, &[part.to_owned()]).archs;
+        assert_eq!(loads("vae"), BTreeMap::from([("vae".to_owned(), vec!["acme.b/1".to_owned()])]));
+        assert_eq!(loads("model"), BTreeMap::from([("model".to_owned(), vec!["acme.a/1".to_owned()])]));
+    }
 
     #[test]
     fn cr445_review_failed_requests_leave_no_empty_slots() {
