@@ -879,6 +879,38 @@ async fn a_plain_project_is_known_by_its_own_id() {
     assert_eq!(known(&root), [(id, code)]);
 }
 
+/// Encrypted no more, a project keeps its id and code: also while something else reads its `project.db`, and while its code can't be read
+/// its row stays as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_keeps_its_id_and_code() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let base = platform::durable::canonical(home.path()).unwrap();
+    let api = locking_tests::make_api(&base);
+    let (store, root, id) = (api.calcifer.store(), base.join("film"), KEYS[0].keybag.info().project_id);
+    fs::create_dir(&root).unwrap();
+    KEYS[0].keybag.save(&root.join(KEYBAG_FILE)).unwrap();
+    let code = super::super::code::generate();
+    store.project_opened(&id, "film", &root, None, Some(&code)).unwrap();
+    store.project_locked(&id, &root).unwrap();
+    native_project(&root, &id);
+    fs::remove_file(root.join(KEYBAG_FILE)).unwrap();
+    let conn = rusqlite::Connection::open(root.join(db::DB)).unwrap();
+    let known = || super::super::indexed(&api).unwrap().into_iter().map(|entry| (entry.id, entry.code)).collect::<Vec<_>>();
+
+    conn.execute("UPDATE meta SET value = CAST(x'ff' AS TEXT) WHERE key = 'code'", []).unwrap();
+    let row = known();
+    assert!(row.len() == 1 && row[0].0.starts_with(super::super::LOCKED) && row[0].1.is_empty(), "{row:?}");
+
+    conn.execute("UPDATE meta SET value = ?1 WHERE key = 'code'", [&code]).unwrap();
+    // Nothing can switch it to its log meanwhile, as an open for writing does.
+    conn.execute_batch("BEGIN; SELECT * FROM meta;").unwrap();
+    assert_eq!(known(), [(id.clone(), code.clone())]);
+    drop(conn);
+    for name in [&id, &code] { assert_eq!(super::super::known(&api, name).unwrap().path, root); }
+    assert_eq!(tokio::task::block_in_place(|| api.projects.open(&api, &root)).unwrap().code, code);
+}
+
 /// An encrypted project has only its folder in the index, however far a change of it went: closed, or open but not read yet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_index_has_only_the_folder_of_an_encrypted_project() {
