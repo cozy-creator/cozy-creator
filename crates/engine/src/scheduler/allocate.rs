@@ -220,7 +220,7 @@ pub fn pauses(gpus: &[GpuSlot], jobs: &[RunnableJob], ctx: &AllocationContext) -
     let mut found = BTreeSet::new();
     for (holder, held, ..) in running.iter().filter(|(_, _, leaves, can)| *leaves || *can) {
         for &level in levels.range((Bound::Excluded(holder.priority), Bound::Unbounded)) {
-            let mut host = HostAccounting::new(gpus, ctx);
+            let mut host = HostAccounting::new(gpus, jobs, ctx);
             for (other, on, leaves, can) in running.iter().filter(|(other, ..)| other.id != holder.id) {
                 if *leaves || !*can {
                     host.commit_pinned(other, on, &gpu_by_id);
@@ -1910,13 +1910,15 @@ mod tests {
     fn a_job_is_only_paused_with_room_for_its_state() {
         let gpus = vec![slot(0, false, &[])];
         let paused_for = |high_gib: u64, state_bytes: u64| {
-            let mut regular = running(1, Priority::Regular, vec![gpu(0)], vec![1], 15, 1_500);
+            let mut regular = running(1, Priority::Normal, vec![gpu(0)], vec![1], 15, 1_500);
             regular.paused_state_bytes = state_bytes;
-            let mut high = queued(2, Priority::High, vec![1], 50);
+            let mut high = queued(2, Priority::Interactive, vec![1], 50);
             high.per_rank_host_ram_bytes = high_gib * GIB;
             let mut tight = ctx(1);
             tight.host_budget_limit_bytes = 64 * GIB;
-            let plan = plan_allocation(&gpus, &[regular, high], &tight, Tick(100));
+            let jobs = [regular, high];
+            let plan = plan_allocation(&gpus, &jobs, &tight, Tick(100));
+            assert_eq!(pauses(&gpus, &jobs, &tight).len(), plan.yields.len(), "what the waiting job is told");
             (plan.yields.len(), plan.short_of_ram.contains(&JobId(2)))
         };
         assert_eq!(paused_for(63, GIB), (1, false));
@@ -1925,7 +1927,7 @@ mod tests {
         // What two running jobs would take paused never costs one of them its GPU.
         let two: Vec<RunnableJob> = [(1, 63 * GIB), (2, GIB / 2)]
             .map(|(id, ram)| {
-                let mut job = running(id, Priority::Regular, vec![gpu(id as u32 - 1)], vec![1], 15, 1_500);
+                let mut job = running(id, Priority::Normal, vec![gpu(id as u32 - 1)], vec![1], 15, 1_500);
                 (job.per_rank_host_ram_bytes, job.paused_state_bytes) = (ram, GIB);
                 job
             })
@@ -1935,7 +1937,7 @@ mod tests {
         assert!(plan_allocation(&[slot(0, false, &[]), slot(1, false, &[])], &two, &tight, Tick(100)).yields.is_empty());
 
         // Its own state never keeps a paused job from going on.
-        let mut paused = queued(1, Priority::Regular, vec![1], 10);
+        let mut paused = queued(1, Priority::Normal, vec![1], 10);
         paused.state = JobRunState::Paused { next_step: 3, total_steps: 20, paused_at: Tick(50) };
         (paused.per_rank_host_ram_bytes, paused.paused_state_bytes) = (64 * GIB, GIB);
         let mut tight = ctx(1);
