@@ -637,36 +637,19 @@ fn plan_edit_frame_op(
         ));
     }
 
-    let ov_x0 = frame_x0.max(0.0);
-    let ov_y0 = frame_y0.max(0.0);
-    let ov_x1 = (frame_x0 + frame_w_px).min(src_wf);
-    let ov_y1 = (frame_y0 + frame_h_px).min(src_hf);
-
-    let crop_x = ov_x0.round().clamp(0.0, f64::from(src_w - 1)) as u32;
-    let crop_y = ov_y0.round().clamp(0.0, f64::from(src_h - 1)) as u32;
-    let crop_x1 = ov_x1.round().clamp(f64::from(crop_x + 1), src_wf) as u32;
-    let crop_y1 = ov_y1.round().clamp(f64::from(crop_y + 1), src_hf) as u32;
-    let crop_w = crop_x1 - crop_x;
-    let crop_h = crop_y1 - crop_y;
-
-    let sx = f64::from(target_w) / frame_w_px;
-    let sy = f64::from(target_h) / frame_h_px;
-    let s = sx.min(sy);
-    let origin_x = (f64::from(target_w) - frame_w_px * s) * 0.5;
-    let origin_y = (f64::from(target_h) - frame_h_px * s) * 0.5;
-
-    let dst_w = (f64::from(crop_w) * s)
-        .round()
-        .clamp(1.0, f64::from(target_w)) as u32;
-    let dst_h = (f64::from(crop_h) * s)
-        .round()
-        .clamp(1.0, f64::from(target_h)) as u32;
-    let dst_x = (origin_x + (f64::from(crop_x) - frame_x0) * s)
-        .round()
-        .clamp(0.0, f64::from(target_w - dst_w)) as u32;
-    let dst_y = (origin_y + (f64::from(crop_y) - frame_y0) * s)
-        .round()
-        .clamp(0.0, f64::from(target_h - dst_h)) as u32;
+    let (fw, fh) = frame.framed_dimensions(src_w, src_h);
+    let (sx, sy) = (f64::from(target_w) / frame_w_px, f64::from(target_h) / frame_h_px);
+    let x_open = [frame.x < -FRAME_EPS, frame.x + frame.w > 1.0 + FRAME_EPS];
+    let y_open = [frame.y < -FRAME_EPS, frame.y + frame.h > 1.0 + FRAME_EPS];
+    // A canvas on the model's grid has seldom exactly the frame's shape. A canvas of another shape on purpose has its own margins.
+    let (s, x_open, y_open) = if aspect_ratio_mismatches(fw, fh, target_w, target_h) {
+        (sx.min(sy), [true; 2], [true; 2])
+    } else {
+        let filled = [(sx, x_open), (sy, y_open)].iter().filter(|(_, open)| *open == [false; 2]).map(|(s, _)| *s).fold(0.0, f64::max);
+        (sx.min(sy).max(filled), x_open, y_open)
+    };
+    let (crop_x, crop_w, dst_x, dst_w) = place_on_canvas((frame_x0, frame_w_px), src_w, target_w, s, x_open);
+    let (crop_y, crop_h, dst_y, dst_h) = place_on_canvas((frame_y0, frame_h_px), src_h, target_h, s, y_open);
 
     Ok((
         FrameOp::Outpaint {
@@ -681,6 +664,31 @@ fn plan_edit_frame_op(
         },
         out_bytes,
     ))
+}
+
+/// Where the source goes on one axis of the canvas, at scale `s`: `(crop_start, crop_len, dst_start, dst_len)`. What the canvas has more or
+/// less than the frame goes to the sides that are `open`, painted by the model anyway; on the others the source reaches the canvas's edge.
+fn place_on_canvas((frame_start, frame_len): (f64, f64), src: u32, target: u32, s: f64, open: [bool; 2]) -> (u32, u32, u32, u32) {
+    let (srcf, targetf) = (f64::from(src), f64::from(target));
+    let extra = targetf - frame_len * s;
+    let lead = match open { [true, false] => extra, [false, true] => 0.0, _ => extra * 0.5 };
+    let start = frame_start.max(0.0).max(frame_start - lead / s);
+    let end = (frame_start + frame_len).min(srcf).min(frame_start + (targetf - lead) / s);
+    let crop_start = start.round().clamp(0.0, srcf - 1.0);
+    let crop_len = end.round().clamp(crop_start + 1.0, srcf) - crop_start;
+    let len = (crop_len * s).round().clamp(1.0, targetf);
+    let at = (lead + (crop_start - frame_start) * s).round().clamp(0.0, targetf - len);
+    let (dst_start, dst_end) = (if open[0] { at } else { 0.0 }, if open[1] { at + len } else { targetf });
+    (crop_start as u32, crop_len as u32, dst_start as u32, (dst_end - dst_start) as u32)
+}
+
+/// The patches of `patch_px` that lie wholly inside the source's place on the canvas (`overlap_rect`), as `(col, row, cols, rows)`: what a
+/// lock on the latents may hold. None: the source fills no patch.
+pub fn overlap_patches((x, y, w, h): (u32, u32, u32, u32), patch_px: u32) -> Option<(u32, u32, u32, u32)> {
+    let p = patch_px.max(1);
+    let (col, row) = (x.div_ceil(p), y.div_ceil(p));
+    let (cols, rows) = (((x + w) / p).checked_sub(col)?, ((y + h) / p).checked_sub(row)?);
+    (cols > 0 && rows > 0).then_some((col, row, cols, rows))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1412,6 +1420,68 @@ mod tests {
 
         let expected = crop_interleaved_slice(&src, 64, 64, 3, 16, 16, 32, 32);
         assert_eq!(prepared.rgb, expected);
+    }
+
+    /// cr-584: Klein kept 11 rows of stretched edge at the top of a picture that was only extended to its sides.
+    #[test]
+    fn the_source_reaches_each_side_that_is_not_extended_and_the_lock_holds_nothing_else() {
+        let sources = [(896, 1184), (1001, 1600), (1184, 896), (1920, 1080), (640, 640), (333, 1000)];
+        let frames = [
+            [-0.4, 0.0, 1.8, 1.0], [0.0, -0.3, 1.0, 1.6], [-0.5, 0.0, 1.5, 1.0], [0.0, 0.0, 1.5, 1.0], [0.0, -0.25, 1.0, 1.25],
+            [-0.0954, 0.0, 1.5155, 0.9354], [0.2, -0.3, 0.6, 1.3], [-0.2, -0.2, 1.4, 1.4], [-0.01, 0.0, 1.02, 1.0],
+        ];
+        let mut unlike = 0;
+        for (w, h) in sources {
+            let src = vec![9; (w * h * 3) as usize];
+            for [x, y, fw, fh] in frames {
+                let frame = EditFrame::rect(x, y, fw, fh);
+                for (grid, megapixels) in [(16u32, 1.0), (32, 0.25), (32, 1.0), (32, 4.0)] {
+                    let shape = frame.output_aspect_ratio(w, h);
+                    let side = |pixels: f64| ((pixels / f64::from(grid)).round() as u32).max(1) * grid;
+                    let (tw, th) = (side((megapixels * 1048576.0 * shape).sqrt()), side((megapixels * 1048576.0 / shape).sqrt()));
+                    let (fpw, fph) = frame.framed_dimensions(w, h);
+                    if aspect_ratio_mismatches(fpw, fph, tw, th) {
+                        continue;
+                    }
+                    let case = format!("{w}x{h}, frame {x} {y} {fw} {fh}, canvas {tw}x{th}");
+                    unlike += usize::from((shape - f64::from(tw) / f64::from(th)).abs() > 1e-3);
+                    let (FrameOp::Outpaint { crop_x, crop_y, crop_w, crop_h, dst_x, dst_y, dst_w, dst_h }, _) =
+                        plan_edit_frame_op(src.len(), w, h, 3, &frame, tw, th).unwrap()
+                    else {
+                        panic!("{case}: not an outpaint")
+                    };
+                    assert!(crop_x + crop_w <= w && crop_y + crop_h <= h && dst_x + dst_w <= tw && dst_y + dst_h <= th, "{case}");
+                    let reached = [x < 0.0 || dst_x == 0, y < 0.0 || dst_y == 0, x + fw > 1.0 || dst_x + dst_w == tw, y + fh > 1.0 || dst_y + dst_h == th];
+                    assert_eq!(reached, [true; 4], "{case}: a side that isn't extended has padding");
+                    let (sx, sy) = (f64::from(dst_w) / f64::from(crop_w), f64::from(dst_h) / f64::from(crop_h));
+                    let off = |s: f64, len: u32| (s - sx.min(sy)) * f64::from(len);
+                    assert!(off(sx, crop_w) <= 2.0 + sx && off(sy, crop_h) <= 2.0 + sy, "{case}: stretched {sx} {sy}");
+                    let locked = overlap_patches((dst_x, dst_y, dst_w, dst_h), grid).unwrap();
+                    let weights = build_latent_keep_weights_f32(th / grid, tw / grid, locked, 1);
+                    for (at, _) in weights.iter().enumerate().filter(|(_, weight)| **weight > 0.0) {
+                        let (px, py) = (at as u32 % (tw / grid) * grid, at as u32 / (tw / grid) * grid);
+                        let inside = px >= dst_x && py >= dst_y && px + grid <= dst_x + dst_w && py + grid <= dst_y + dst_h;
+                        assert!(inside, "{case}: the patch at {px} {py} is locked and has padding");
+                    }
+                }
+            }
+        }
+        assert!(unlike > 50, "{unlike} canvases without exactly the frame's shape");
+
+        let seen = prepare_edit_frame(&vec![9; 896 * 1184 * 3], 896, 1184, &EditFrame::rect(-0.4, 0.0, 1.8, 1.0), 2368, 1760).unwrap();
+        assert_eq!(seen.overlap_rect, (518, 0, 1332, 1760));
+        assert_eq!(overlap_patches(seen.overlap_rect, 16), Some((33, 0, 82, 110)));
+        let mask = seen.mask_gray.unwrap();
+        assert!([0, 1759].iter().all(|row| mask[row * 2368 + 1184] == 0), "the first and the last row are the source's");
+        assert_eq!(overlap_patches((5, 5, 20, 20), 16), None);
+    }
+
+    /// A canvas of another shape on purpose: what it has more is painted on both sides, as before.
+    #[test]
+    fn a_canvas_of_another_shape_has_its_own_margins() {
+        let src = make_rgb_gradient(64, 64);
+        let prepared = prepare_edit_frame(&src, 64, 64, &EditFrame::rect(-0.5, 0.0, 2.0, 1.0), 128, 128).unwrap();
+        assert_eq!(prepared.overlap_rect, (32, 32, 64, 64));
     }
 
     #[test]
