@@ -1353,9 +1353,6 @@ pub const fn entrypoint_spec<T: ModelInputs>(output: OutputKind) -> EntrypointSp
 pub struct ModelSpec {
     pub id: &'static str,
     pub aliases: &'static [&'static str],
-    pub release: &'static str,
-    pub revision: u64,
-    pub updated_at: &'static str,
     pub title: &'static str,
     pub summary: &'static str,
     pub runtime: RuntimeKind,
@@ -1493,7 +1490,8 @@ impl ModelSpec {
     }
 
     /// Emit a canonical `cozy.package/1` manifest JSON document (zero legacy
-    /// `cozy.package.interface/1` keys or `invocable` blocks).
+    /// `cozy.package.interface/1` keys or `invocable` blocks), without a `release`: a built-in has
+    /// Cozy's, which `api::builtins` adds.
     pub fn to_package_manifest_json(&self) -> Value {
         let mut root = Map::new();
         root.insert("format".into(), Value::String(PACKAGE_FORMAT.to_owned()));
@@ -1501,7 +1499,6 @@ impl ModelSpec {
             "package".into(),
             Value::String(self.canonical_package_name()),
         );
-        root.insert("release".into(), Value::String(self.release.to_owned()));
         root.insert("cozy".into(), Value::String(DEFAULT_COZY_REQ.to_owned()));
         root.insert(
             "family".into(),

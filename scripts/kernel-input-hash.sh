@@ -13,6 +13,7 @@
 #   crates/strassen-kernels/TOOLCHAIN-PINS.toml
 #   crates/strassen-kernels/scripts/build_metallib.sh
 #   crates/strassen-kernels/scripts/bundle_cuda_runtime.sh
+#   crates/strassen-kernels/scripts/check_linux_floor.sh
 #
 # Usage:
 #   scripts/kernel-input-hash.sh [--verbose]
@@ -25,7 +26,7 @@ for arg in "$@"; do
     case "$arg" in
         --verbose|-v) verbose=1 ;;
         -h|--help)
-            sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -76,6 +77,7 @@ required_files=(
     "crates/strassen-kernels/TOOLCHAIN-PINS.toml"
     "crates/strassen-kernels/scripts/build_metallib.sh"
     "crates/strassen-kernels/scripts/bundle_cuda_runtime.sh"
+    "crates/strassen-kernels/scripts/check_linux_floor.sh"
 )
 
 for d in "${required_dirs[@]}"; do

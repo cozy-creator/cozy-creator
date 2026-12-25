@@ -6,7 +6,7 @@
 //! `COZY_VERSION`: the version every part of cozy says (cl-976), the workspace's, stamped with a
 //! monotonic SemVer RC prerelease (`0.29.0-rc.<N>+g1a2b3c4d`) when `CARGO_PKG_VERSION` ends with
 //! `-dev` and `COZY_RC_NUMBER` (or an exact `v<x.y.z>-rc.<N>` git tag) is present, else the open
-//! RC's dev version with its commit (`0.29.0-dev+g1a2b3c4d`).
+//! RC's dev version with its commit (`0.29.0-dev+g1a2b3c4d`). `COZY_RELEASE`: the same without the commit.
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -243,4 +243,5 @@ fn main() {
         false => version,
     };
     println!("cargo:rustc-env=COZY_VERSION={version}");
+    println!("cargo:rustc-env=COZY_RELEASE={}", version.split('+').next().unwrap_or(&version));
 }

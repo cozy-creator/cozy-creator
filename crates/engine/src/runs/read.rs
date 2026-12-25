@@ -1084,7 +1084,7 @@ impl Runs {
             // Only the installation's own App: a callee's executors in its environment are the
             // callee's.
             let level = held
-                .get(&(installed.generation.clone(), record.application))
+                .get(&(installed.generation.clone(), record.application.clone()))
                 .map_or(base, |held| base.max(*held));
             let interface: Value = match serde_json::from_slice(&installed.interface) {
                 Ok(interface) => interface,
@@ -1103,13 +1103,17 @@ impl Runs {
                 .collect::<Vec<_>>();
             entrypoints.sort();
             let functions = crate::estimate::functions(&self.service, &installed, &entrypoints);
+            let release = match record.builtin() {
+                true => api::RELEASE.to_owned(),
+                false => installed.release,
+            };
             environments.push(v1::Environment {
                 functions,
                 manifest: installed.manifest,
                 level: level.name().into(),
                 installation: installed.alias,
                 package: installed.package,
-                release: installed.release,
+                release,
                 entrypoints,
                 runtime: (record.dependencies.into_iter())
                     .find(|d| d.name == "cozy-runtime")

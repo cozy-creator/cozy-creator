@@ -683,12 +683,12 @@ fn held_tree(store: &crate::storage::Store, choice: &stored::ModelChoice) -> Res
 
 /// `header` with its repo `files` as a new commit of `destination` in lane `lane`, uploaded from
 /// `store` to the run's TensorFS endpoint under the requester's newest capability at its Hub, else the
-/// one the request carried.
+/// one the request carried. `stop` ends it at any point, its commit too.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn upload(
     options: &api::machine::TensorFSOptions, hub: Option<&hub::Source>, destination: &str, lane: &str,
     header: &ObjectRef, files: &std::collections::BTreeMap<String, ObjectRef>, store: &tensorfs::store::Store,
-    control: &tensorfs::fetch::UploadControl<'_>,
+    control: &tensorfs::fetch::UploadControl<'_>, stop: &Stop,
 ) -> Result<tensorfs::fetch::Uploaded, Refused> {
     use tensorfs::fetch::{bearer, upload_checkpoint, Client, Endpoint, SourcePolicy};
     let failed = |error: String| refused("upload_failed", error);
@@ -719,7 +719,9 @@ pub(crate) fn upload(
         endpoint = endpoint.anonymous();
     }
     let runtime = tensorfs::fetch::runtime().map_err(|error| failed(error.to_string()))?;
-    runtime.block_on(upload_checkpoint(&endpoint, destination, &tree, store, control)).map_err(|error| failed(error.to_string()))
+    runtime.block_on(stop.unless(upload_checkpoint(&endpoint, destination, &tree, store, control)))
+        .ok_or_else(|| failed("stopped".into()))?
+        .map_err(|error| failed(error.to_string()))
 }
 
 /// Target package/application of a child call resolved uniformly across same-package,
@@ -795,9 +797,7 @@ fn canonical_child_package(raw: &str) -> String {
 }
 
 /// Choose the child `Source` for an in-process `.wasm` `child_package_call`: prefer an active
-/// local installation, otherwise use `Source::Release` defaulting empty/unpinned releases of
-/// built-in packages to their embedded release string (avoiding cold-start `release_absent`
-/// when Hub returns `200 {"releases": []}`).
+/// local installation, otherwise use `Source::Release`. A built-in is this Cozy's own, whatever release is asked.
 fn child_package_call_source(
     matching_install: Option<Installation>,
     package: &str,
@@ -806,17 +806,13 @@ fn child_package_call_source(
     match matching_install {
         Some(inst) => Source::Installation(inst.alias),
         None => {
-            let requested_release = release.map(str::trim).filter(|rel| !rel.is_empty());
-            let (effective_package, effective_release) = match requested_release {
-                Some(rel) => (package.to_owned(), rel.to_owned()),
-                None => match api::builtins::find(package) {
-                    Some(builtin) => (builtin.package.to_owned(), builtin.release.to_owned()),
-                    None => (package.to_owned(), String::new()),
-                },
+            let (package, release) = match api::builtins::find(package) {
+                Some(builtin) => (builtin.package, api::RELEASE),
+                None => (package, release.map_or("", str::trim)),
             };
             Source::Release {
-                package: effective_package,
-                release: effective_release,
+                package: package.to_owned(),
+                release: release.to_owned(),
                 digest: String::new(),
                 card: String::new(),
             }
@@ -878,7 +874,8 @@ impl Runs {
     /// (`published::predicted`), each at once, in its package's order. Another package's function (`<distribution>/<function>`,
     /// cl-1123) resolves as its child run will: in the App of `callees`, its environment's, that holds it, with the choices addressed
     /// to its slots and its own default lane (`child_spec`). A called function that doesn't resolve is left out, said; its own is the
-    /// run's refusal. `own`: its own function's plan, when its preparation made one (cl-1281: one with slots that calls others).
+    /// run's refusal, and so is a stop. `own`: its own function's plan, when its preparation made one (cl-1281: one with slots that
+    /// calls others).
     #[allow(clippy::too_many_arguments)]
     fn needs(
         &self, id: &str, installation: &Installation, hub: Option<hub::Source>, asker: &Asker,
@@ -911,7 +908,7 @@ impl Runs {
         for (function, read) in functions.into_iter().zip(each) {
             match read {
                 Ok(plan) => plans.extend(plan.map(|plan| (function.split_once('/').map(|(distribution, _)| distribution), plan))),
-                Err(error) if function == entrypoint => return Err(error),
+                Err(error) if function == entrypoint || error.code == crate::published::CANCELED => return Err(error),
                 Err(error) => match crate::private_io::current().is_none() {
                     true => tracing::warn!("run {id}: {function}'s weights aren't fetched ahead: {}", error.message),
                     false => tracing::warn!("private run {id}: model prefetch is unavailable"),
@@ -1163,7 +1160,13 @@ impl Runs {
         if open { 0 } else { root.width }
     }
 
-    /// Prepare accepted run `run` on a thread of its own, which ends the run unless it binds.
+    /// The machine stops: what still prepares ends, and every wait on a Hub. Those runs prepare again at the next start.
+    pub(crate) fn stop_preparing(&self) {
+        self.service.engine.stop_preparations();
+        self.publisher.machine().end();
+    }
+
+    /// Prepare accepted run `run` on a thread of its own, which ends the run unless it binds or the machine stops.
     pub(crate) fn prepare_later(self: &Arc<Self>, actor: &str, run: &str, mut spec: Spec) -> io::Result<()> {
         let vault_scope = crate::sealed_vault::current_scope()
             .or_else(|| self.service.engine.vault_scope_for_run(run));
@@ -1176,6 +1179,7 @@ impl Runs {
         let thread = std::thread::Builder::new().name(format!("prepare-{run}"));
         thread.spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(spec.local_private.clone(), || {
             let stoppable = this.service.engine.stoppable(&run);
+            let removes = spec.remove;
             // A panic (a thread the container's task cap refused) ends the run FAILED: no
             // preparation outlives the thread that would end it.
             let prepared = std::panic::AssertUnwindSafe(|| this.prepare(&actor, &run, spec, &stoppable));
@@ -1186,6 +1190,8 @@ impl Runs {
             });
             let ended = match outcome {
                 Ok(None) => Ok(()),
+                // What the machine's stop may have cut short counts for nothing. A removal reads no Hub, and removes nothing a second time.
+                _ if stoppable.interrupted() && !removes => Ok(()),
                 Ok(Some(result)) => this.service.engine.end_preparation(&run, Outcome::Completed(result)).map(drop),
                 Err(Refused { code, message, .. }) => {
                     let origin = if code.starts_with("invalid")
@@ -1440,7 +1446,7 @@ impl Runs {
                     retrying: &|line| observe(&format!("{stage}: {line}"), 0, 0),
                     commit: &|| stoppable.commit(),
                 };
-                let uploaded = upload(options, hub.as_ref(), destination, &spec.lane, &header, &files, upload_store, &control)
+                let uploaded = upload(options, hub.as_ref(), destination, &spec.lane, &header, &files, upload_store, &control, &stoppable.stop)
                     .map_err(|error| match stoppable.stop.is_cancelled() {
                         true => refused(crate::published::CANCELED, "the upload was canceled before its commit; admitted objects remain available"),
                         false => error,
@@ -1576,7 +1582,7 @@ impl Runs {
                 None => crate::published::ModelSource::Named(&choice.source),
             };
             let import = crate::activity::Import::new(&choice.source, &self.service.engine.caller_id(id));
-            let made = publisher.make_source(source, &choice.profiles, &choice.trained_on, &spec.providers, stop, &|stage, done, total| {
+            let made = publisher.make_source(source, &choice.profiles, &choice.trained_on, &spec.providers, &stoppable.stop, &|stage, done, total| {
                 import.moved(stage, done, total);
                 observe(stage, done, total)
             })?;
@@ -1632,7 +1638,7 @@ impl Runs {
             let source = hub_access()?;
             // The Hub's grant of the run's reads, waited for as it shows: each attempt it doesn't answer (cl-1189).
             if let Some(capability) = &source.capability {
-                capability.granted(stop, &|said| observe(&said, 0, 0));
+                capability.granted(&stoppable.stop, &|said| observe(&said, 0, 0));
             }
             let downloaded = publisher.download(&self.service, source, named, &hardware, structure, self.order(id, spec, 0), stop, &room, &|done, total| {
                 // Every byte is here (a total this small is still only the header's): what is left is the disk's,
@@ -1747,14 +1753,10 @@ impl Runs {
     fn writes_video(&self, stop: &Stop) -> Result<(), Refused> {
         let Some(path) = self.service.pool().and_then(|pool| pool.process_path()) else { return Ok(()) };
         let runtime = tensorfs::fetch::runtime().map_err(|error| refused("preparation_failed", error.to_string()))?;
-        let starts = runtime.block_on(async {
-            tokio::select! {
-                () = stop.cancelled() => true,
-                starts = api::tools::starts_ffmpeg(path.clone()) => starts,
-            }
-        });
-        if starts {
-            return Ok(());
+        match runtime.block_on(stop.unless(api::tools::starts_ffmpeg(path.clone()))) {
+            Some(true) => return Ok(()),
+            Some(false) => (),
+            None => return Err(refused(crate::published::CANCELED, "The run was canceled while it was getting ready.")),
         }
         let anywhere = [path, api::tools::path()].concat();
         Err(refused("ffmpeg_missing", match platform::tools::working_ffmpeg(&anywhere) {
@@ -2450,7 +2452,8 @@ impl Runs {
         self.service.rewarm(&gpu)
     }
 
-    /// One kept member, with its plan as it was bound while the store still holds its weights.
+    /// One kept member, with its plan as it was bound while the store still holds its weights. That plan only loads ahead: a run
+    /// makes its own build's (`resolution_key`), and finds these weights loaded when both construct the same.
     fn restore_member(&self, gpu: &Pool, actor: &str, record: &str) -> Option<Arc<Member>> {
         let kept: KeptMember = serde_json::from_str(record).ok()?;
         let installed = self.service.engine.installation(actor, &kept.installation).ok()??;
@@ -2626,7 +2629,7 @@ impl Runs {
             Source::Installation(alias) => &installed.alias == alias,
             Source::Release { package, release, .. } => {
                 &installed.package == package
-                    && (release.is_empty() || &installed.release == release)
+                    && (release.is_empty() || &installed.release == release || api::builtins::is_builtin(package))
                     && (package.starts_with("local/") || installed.hub.is_empty() || installed.hub == origin)
             }
             Source::Models => false,
@@ -3032,6 +3035,7 @@ impl Runs {
                 list.into_iter().find(|inst| {
                     inst.package == package
                         && release.is_none_or(|rel| rel.is_empty() || inst.release == rel)
+                        && !self.is_builtin(inst)
                 })
             });
         let source = child_package_call_source(matching_install, package, release);
@@ -3356,14 +3360,9 @@ impl Runs {
                 )
             })?;
             public_root(entry)?;
-            let effective_release = if compiled_caller.is_some() {
-                builtin.release.to_owned()
-            } else {
-                pinned_release.unwrap_or_else(|| builtin.release.to_owned())
-            };
             let src = Source::Release {
                 package: builtin.package.to_owned(),
-                release: effective_release,
+                release: api::RELEASE.to_owned(),
                 digest: pinned_digest.unwrap_or_default(),
                 card: String::new(),
             };
@@ -3475,6 +3474,12 @@ impl Runs {
         Ok(spec)
     }
 
+    /// Whether `installed` is a built-in's. It may be from before an update: preparing the built-in's release finds it, or
+    /// brings it up to date.
+    fn is_builtin(&self, installed: &Installation) -> bool {
+        self.service.catalog.record(&installed.generation).is_ok_and(|held| held.builtin())
+    }
+
     /// Resolve an actor-owned installed package matching `requested_pkg` and optional
     /// `pinned_release`, verifying the target `entrypoint` exists and is public (`!internal`).
     fn resolve_actor_installed_callee(
@@ -3504,6 +3509,9 @@ impl Runs {
                 if inst.release != rel {
                     continue;
                 }
+            }
+            if self.is_builtin(&inst) {
+                continue;
             }
             let Ok(iface) = serde_json::from_slice::<Value>(&inst.interface) else {
                 continue;
@@ -3829,7 +3837,7 @@ impl Runs {
             retrying: &|line| observe(&format!("{stage}: {line}"), 0, 0),
             commit: &|| !cancelled(),
         };
-        let uploaded = upload(&options, hub.as_ref(), &destination, lane, &header, &files, &store, &control)
+        let uploaded = upload(&options, hub.as_ref(), &destination, lane, &header, &files, &store, &control, &Stop::default())
             .map_err(|error| match cancelled() {
                 true => refused(crate::published::CANCELED, "the upload was canceled before its commit; admitted objects remain available"),
                 false => error,
@@ -4023,6 +4031,156 @@ mod model_need_tests {
                 adapted.adapters.iter().flat_map(|lora| &lora.components).map(String::as_str).collect(),
             ))
         }).collect()
+    }
+
+    /// The machine stops while its Hub is asked for a LoRA's strength: no later run gets the 1 that stands in for an unread one.
+    #[test]
+    fn a_strength_the_stop_left_unread_is_read_again() {
+        use std::io::{Read as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = hub::Source { origin: format!("http://{}", hub.local_addr().unwrap()), ca_der: None, capability: None };
+        let (ask, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || for (nth, socket) in hub.incoming().enumerate() {
+            let (mut socket, ask) = (socket.unwrap(), ask.clone());
+            std::thread::spawn(move || {
+                let mut head = [0; 4096];
+                while let Ok(1..) = socket.read(&mut head) {
+                    let _ = ask.send(());
+                    if nth > 0 {
+                        let card = r#"{"model": {"org": "author", "name": "look", "strength": 0.5}}"#;
+                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{card}", card.len()).unwrap();
+                    }
+                }
+            });
+        });
+        let spec = |runs: &Arc<Runs>| {
+            let store = runs.publisher.store();
+            let look = crate::storage::local(store, "local/look").unwrap().unwrap();
+            crate::held_models::Pulled { model: "author/look".into(), release: "0.1.0".into(), lane: "bf16".into(), tree: look.tree.clone() }.record(store).unwrap();
+            let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+            models.extend(["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"].map(|slot| local_choice(slot, "base", &[])));
+            models[2].adapters = vec![stored::DownloadAdapterRef { manifest: look.header.id(), ..Default::default() }];
+            Spec { hub: Some(source.clone()), ..asked_of("generate", json!({}), &models, (true, "")) }
+        };
+        let strengths = |runs: &Arc<Runs>| -> Vec<f64> {
+            let plans = runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+            let plans = plans.iter().map(|plan| serde_json::from_slice::<Plan>(&plan.document).unwrap());
+            plans.flat_map(|plan| plan.slots).filter_map(|slot| slot.adapted).flat_map(|adapted| adapted.adapters).map(|lora| lora.strength).collect()
+        };
+
+        let first = local_package(dir.path(), "_/minimax-h3");
+        let (runs, asks) = (first.clone(), spec(&first));
+        let preparing = std::thread::spawn(move || prepare(&runs, asks).map_err(|refused| refused.code));
+        asked.recv_timeout(std::time::Duration::from_secs(30)).expect("its strength is asked");
+        first.stop_preparing();
+        assert_eq!(preparing.join().unwrap(), Err(crate::published::CANCELED));
+        assert!(strengths(&first).is_empty());
+        drop(first);
+
+        let next = local_package(dir.path(), "_/minimax-h3");
+        let _ = prepare(&next, spec(&next)); // its plan is made; this Hub has nothing more for it
+        let read = strengths(&next);
+        assert!(!read.is_empty() && read.iter().all(|strength| *strength == 0.5), "{read:?}");
+    }
+
+    /// Once a preparation is stopped, its reads may have been cut, so no plan is made of them.
+    #[test]
+    fn a_stopped_preparation_comes_to_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+        models.extend(["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"].map(|slot| local_choice(slot, "base", &[])));
+        let run = read::lease_tests::accept_claimed(&runs, "actor", "canceled", 0, "", 0).id;
+        let stoppable = runs.service.engine.stoppable(&run);
+        stoppable.stop.cancel();
+        let answer = runs.prepare("actor", &run, asked_of("generate", json!({}), &models, (true, "")), &stoppable);
+        assert_eq!(answer.map(drop).map_err(|refused| refused.code), Err(crate::published::CANCELED));
+        assert!(runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap().is_empty());
+        assert!(prepared(&runs, "generate", json!({}), &models).is_ok());
+
+        // Nor does a video run take an ffmpeg it stopped waiting for as one that works.
+        assert_eq!(runs.writes_video(&stoppable.stop).map_err(|refused| refused.code), Err(crate::published::CANCELED));
+        assert_eq!(runs.writes_video(&Stop::default()).map_err(|refused| refused.code), Err("ffmpeg_missing"));
+    }
+
+    /// In a process of its own: a process declares its local origins once.
+    #[test]
+    fn what_a_stop_cuts_short_is_not_written_down() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runs::model_need_tests::cut_short", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[ignore = "run by what_a_stop_cuts_short_is_not_written_down"]
+    #[test]
+    fn cut_short() {
+        use std::{io::Read as _, time::{Duration, Instant}};
+        let dir = tempfile::tempdir().unwrap();
+        // Its Hub never answers.
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", hub.local_addr().unwrap());
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        let (ask, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || for socket in hub.incoming() {
+            let (mut socket, ask) = (socket.unwrap(), ask.clone());
+            std::thread::spawn(move || {
+                while let Ok(1..) = socket.read(&mut [0; 4096]) {
+                    let _ = ask.send(());
+                }
+            });
+        });
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let store = runs.publisher.store();
+        let base = crate::storage::local(store, "local/base").unwrap().unwrap();
+        crate::held_models::Pulled { model: "author/first".into(), release: "0.1.0".into(), lane: "bf16".into(), tree: base.tree }.record(store).unwrap();
+        let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [
+            {"name": "make", "models": [{"path": "make.models.first", "class": "Model", "components": ["transformer"]}], "calls": [{"package": "acme/two", "function": "draw"}]},
+            {"name": "draw", "internal": true, "models": [{"path": "draw.models.second", "class": "Model", "default": "author/second@0.1.0"}]},
+        ]});
+        let (generation, native) = ("b".repeat(32), crate::native_executor::NativeExecutor::Strassen(dir.path().join("cozy-runtime")));
+        crate::published::publish_native_generation(&dir.path().join("gens"), &generation, "acme/two", "0.1.0", &card, "", &native).unwrap();
+        let engine = runs.service.engine.clone();
+        let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
+        engine.bind_installation(Installation {
+            actor: "actor".into(), alias: "two".into(), generation, package: "acme/two".into(), release: "0.1.0".into(), interface, ..Default::default()
+        }).unwrap();
+        let submit = |id: &str, source, function: &str, remove| {
+            let hub = Some(hub::Source::new(&origin, None, None).unwrap());
+            let spec = Spec { source, hub, remove, ..asked_of(function, json!({}), &[local_choice("first", "base", &[])], (true, "")) };
+            runs.submit("actor", id, spec).map_err(|refused| refused.message).unwrap().id
+        };
+        let two = || Source::Installation("two".into());
+        // The run once its preparation's thread is done.
+        let prepared = |run: &str| {
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                let record = engine.get(run).unwrap();
+                if record.state.terminal() || (record.progress.is_some() && !engine.is_preparing(run)) {
+                    return engine.get(run).unwrap().state;
+                }
+                assert!(Instant::now() < until, "run {run} still prepares");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // `make`'s own model is here, and the Hub is asked for that of the function it calls.
+        let cut = ["warm", "cozy:prepare:guess"].map(|id| {
+            let run = submit(id, two(), "make", false);
+            asked.recv_timeout(Duration::from_secs(30)).expect("the Hub is asked");
+            run
+        });
+        runs.stop_preparing();
+        for run in cut {
+            assert_eq!(prepared(&run), crate::journal::State::Queued);
+        }
+        assert_eq!(engine.function_reads().unwrap(), [], "what a guess read is only part of what its function reads");
+        // One whose work was done as the machine stopped is done again at the next start; a removal, which would find nothing, isn't.
+        assert_eq!(prepared(&submit("install", Source::Models, "", false)), crate::journal::State::Queued);
+        assert_eq!(prepared(&submit("remove", two(), "", true)), crate::journal::State::Completed);
     }
 
     /// A peer's run that uploads what it makes reads none of the owner's weights, though it names them by a hash made since.
@@ -4993,7 +5151,7 @@ mod model_need_tests {
                 "calls": [
                     { "package": "acme/child-filter", "function": "apply" },
                     { "package": "acme/remote-pkg", "function": "render", "release": "0.3.0", "digest": format!("sha256:{}", "b".repeat(64)), "schema_hash": "aabbccddeeff0011" },
-                    { "package": "_/flux.3-klein", "function": "generate" }
+                    { "package": "_/flux.3-klein", "function": "image", "release": "0.13.2" }
                 ]
             },
             {
@@ -5160,6 +5318,19 @@ mod model_need_tests {
             "pinned calls[].schema_hash must propagate into Spec.expected_schema_hash (P1-2)"
         );
 
+        // A built-in is the machine's own: neither the number pinned nor what an earlier Cozy installed matters (cl-1546).
+        let gen_klein = "4".repeat(32);
+        let native = crate::native_executor::NativeExecutor::Strassen(std::env::current_exe().unwrap());
+        let earlier = api::builtins::find("_/flux.3-klein").unwrap().interface_value();
+        crate::published::publish_native_generation(&gens_dir, &gen_klein, "_/flux.3-klein", "0.13.2", &earlier, "", &native).unwrap();
+        service.engine.bind_installation(Installation {
+            actor: "alice".into(), alias: "inst-klein".into(), generation: gen_klein, package: "_/flux.3-klein".into(),
+            release: "0.13.2".into(), interface: serde_json::to_vec(&earlier).unwrap(), ..Default::default()
+        }).unwrap();
+        let klein = ChildTarget { package: "_/flux.3-klein".into(), ..Default::default() };
+        let spec = runs.child_spec("alice", &root_a.id, &klein, "image", json!({}), vec![], "d-klein", &[]).expect("Cozy's own has it");
+        assert!(matches!(spec.source, Source::Release { ref package, .. } if package == "_/flux.3-klein"));
+
         // Verify post-fetch `verify_resolved_schema_hash` enforces exact pinned hash match (`P1-2`).
         let fetched_fn = &child_iface["functions"][0];
         let real_hash = api::interface::function_schema_hash("acme/child-filter", fetched_fn).unwrap();
@@ -5283,10 +5454,7 @@ mod model_need_tests {
             .expect("depth > MAX_CHILD_DEPTH must be rejected loudly");
         assert_eq!(depth_err.code, "child_depth_exceeded");
 
-        // 6. Unpinned built-in child calls default `Source::Release.release` to the built-in's
-        //    embedded release string (both `child_spec` and `child_package_call_source`), avoiding
-        //    cold-start `release_absent` when Hub returns `200 {"releases": []}`.
-        let expected_klein_rel = api::builtins::find("_/flux.3-klein").unwrap().release;
+        // 6. A built-in child is this Cozy's own release (both `child_spec` and `child_package_call_source`), so the Hub isn't asked.
         let klein_spec = runs
             .child_spec(
                 "alice",
@@ -5302,7 +5470,7 @@ mod model_need_tests {
         match klein_spec.source {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, expected_klein_rel);
+                assert_eq!(release, api::RELEASE);
             }
             _ => panic!("expected Source::Release for unpinned _/flux.3-klein child"),
         }
@@ -5310,23 +5478,23 @@ mod model_need_tests {
         match child_package_call_source(None, "_/flux.3-klein", None) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, expected_klein_rel);
+                assert_eq!(release, api::RELEASE);
             }
             _ => panic!("expected Source::Release for unpinned built-in child_package_call"),
         }
         match child_package_call_source(None, "flux.3-klein", Some("  ")) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, expected_klein_rel);
+                assert_eq!(release, api::RELEASE);
             }
             _ => panic!("expected blank release on built-in alias to default to embedded release"),
         }
         match child_package_call_source(None, "_/flux.3-klein", Some("9.9.9")) {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/flux.3-klein");
-                assert_eq!(release, "9.9.9");
+                assert_eq!(release, api::RELEASE);
             }
-            _ => panic!("explicit pinned release must be preserved"),
+            _ => panic!("a built-in is this Cozy's own, whatever release is asked"),
         }
         match child_package_call_source(None, "acme/custom-pkg", None) {
             Source::Release { package, release, .. } => {
@@ -5347,13 +5515,12 @@ mod model_need_tests {
             _ => panic!("local installation must win over Source::Release"),
         }
 
-        // 7. Native weightless built-in `_/prompt-enhancer/enhance` -> `_/qwen3.5/ask` defaults
-        //    `Source::Release.release` to the built-in's embedded release string (`cl-1496`,
+        // 7. Native weightless built-in `_/prompt-enhancer/enhance` calls this Cozy's own `_/qwen3.5/ask` (`cl-1496`,
         //    `cl-1479`) and refuses undeclared built-ins.
         let pe = api::builtins::find("_/prompt-enhancer").expect("prompt-enhancer builtin");
         let pe_iface = pe.interface_value();
         let gen_pe = "4".repeat(32);
-        write_wasm_gen(&gen_pe, "_/prompt-enhancer", pe.release, &pe_iface);
+        write_wasm_gen(&gen_pe, "_/prompt-enhancer", api::RELEASE, &pe_iface);
         service
             .engine
             .bind_installation(Installation {
@@ -5361,7 +5528,7 @@ mod model_need_tests {
                 alias: "inst-pe".into(),
                 generation: gen_pe.clone(),
                 package: "_/prompt-enhancer".into(),
-                release: pe.release.into(),
+                release: api::RELEASE.into(),
                 interface: serde_json::to_vec(&pe_iface).unwrap(),
                 ..Default::default()
             })
@@ -5418,11 +5585,10 @@ mod model_need_tests {
                 &[],
             )
             .expect("unpinned _/prompt-enhancer/enhance -> _/qwen3.5/ask must resolve cleanly");
-        let expected_q35_rel = api::builtins::find("_/qwen3.5").unwrap().release;
         match q35_spec.source {
             Source::Release { package, release, .. } => {
                 assert_eq!(package, "_/qwen3.5");
-                assert_eq!(release, expected_q35_rel);
+                assert_eq!(release, api::RELEASE);
             }
             _ => panic!("expected Source::Release for _/qwen3.5 child"),
         }

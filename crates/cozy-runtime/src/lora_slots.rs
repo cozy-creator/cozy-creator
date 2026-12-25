@@ -144,7 +144,7 @@ fn canonical_companion_lora_key(slot_name: &str) -> Option<&'static str> {
     }
 }
 
-/// Extract active LoRA slots `(slot_name, checkpoint, strength)` for a migrated `ModelPlugin`
+/// Extract active LoRA slots `(slot_name, checkpoint, strength)` for one package run,
 /// combining:
 /// 1. A Cozy composed `--lora` adapter view (`transformer/model_adapters.json`) on `primary_checkpoint`.
 /// 2. Model-controlled companion LoRA slots (`turbo_lora`, `edit_lora`, `canny`/`depth`/`lineart`/

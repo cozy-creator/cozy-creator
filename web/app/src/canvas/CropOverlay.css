@@ -9,10 +9,6 @@
   outline: none;
 }
 
-.crop-overlay[data-saving] {
-  pointer-events: none;
-}
-
 /* 4-region non-overlapping dark scrim over cropped-out parts of Box 1 so kept pixels stay crystal clear. */
 .crop-scrim {
   position: absolute;
@@ -566,21 +562,6 @@
   border-color: var(--ember2);
 }
 
-.crop-spinner {
-  width: 13px;
-  height: 13px;
-  border-radius: 50%;
-  border: 2px solid color-mix(in srgb, var(--on-ember) 35%, transparent);
-  border-top-color: var(--on-ember);
-  animation: crop-spin 700ms linear infinite;
-}
-
-@keyframes crop-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 /* Focus header Crop action button matching New take height & feel. */
 .focus-actions .focus-crop {
   display: inline-flex;
@@ -617,8 +598,5 @@
   .crop-preset,
   .crop-btn {
     transition: none;
-  }
-  .crop-spinner {
-    animation: none;
   }
 }

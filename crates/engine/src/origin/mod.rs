@@ -217,6 +217,7 @@ pub(crate) struct Machine {
     volume: Option<VolumeOrigin>,
     fetchers: Mutex<Vec<(Key, Arc<Fetcher>)>>,
     near: Mutex<Near>,
+    ended: Stop,
 }
 
 /// What the datacenter volume holds of what was asked (cl-1282): objects by sha256 (`Machine::near`) and headers by id
@@ -250,7 +251,16 @@ impl Machine {
     pub(crate) fn new(store: Arc<Store>, volume: Option<&Path>) -> io::Result<Arc<Machine>> {
         let runtime = tensorfs::fetch::runtime().map_err(io::Error::other)?;
         let volume = volume.and_then(|path| VolumeOrigin::mounted(path, VOLUME_TTL));
-        Ok(Arc::new(Machine { store, runtime, volume, fetchers: Mutex::default(), near: Mutex::default() }))
+        Ok(Arc::new(Machine { store, runtime, volume, fetchers: Mutex::default(), near: Mutex::default(), ended: Stop::default() }))
+    }
+
+    /// The machine stops: every wait on a Hub or a download ends now, and any begun later at once.
+    pub(crate) fn end(&self) {
+        self.ended.cancel();
+    }
+
+    pub(crate) fn ended(&self) -> &Stop {
+        &self.ended
     }
 
     pub(crate) fn store(&self) -> &Arc<Store> {
@@ -409,14 +419,15 @@ impl Machine {
         self.block(stop, async move { origin.listing().await })
     }
 
-    /// Runs `work` on the fetch runtime and waits for it, or for `stop`.
+    /// Runs `work` on the fetch runtime and waits for it, for `stop`, or for the machine's (`end`).
     pub(crate) fn block<T: Send + 'static>(&self, stop: &Stop, work: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
         let (sent, answer) = std::sync::mpsc::channel();
-        let stop = stop.clone();
+        let (stop, ended) = (stop.clone(), self.ended.clone());
         self.runtime.spawn(async move {
             let answered = tokio::select! {
                 answered = work => answered,
                 () = stop.cancelled() => refuse(Code::TRANSFER_FAILED, "stopped"),
+                () = ended.cancelled() => refuse(Code::TRANSFER_FAILED, "the machine is stopping"),
             };
             let _ = sent.send(answered);
         });

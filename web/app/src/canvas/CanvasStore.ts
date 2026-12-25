@@ -1,6 +1,7 @@
 import type { Board, CanvasNode } from "./board/Board"
+import type { CropRect } from "./cropMath"
 import { clampCardBox, type Viewport } from "./board/Camera"
-import { ApiError, type Client, type Write } from "../api/client"
+import { ApiError, type Client, type CropAssetResponse, type Write } from "../api/client"
 import { type Action, keepLastWord, type LastWord, lastWordsOf, lost, type OutboxPort } from "../api/outbox"
 import { nextProjectOrder } from "../api/projectOrder"
 import { newerRun } from "../api/queries"
@@ -88,6 +89,7 @@ import {
   reshapes,
   selectedOf,
   sentShape,
+  type Cut,
   type Shown,
   shownOf,
   takeScope,
@@ -2017,6 +2019,7 @@ export class CanvasStore {
       entityLinked,
       began: this.began,
       wholeBegan: this.wholeBegan,
+      beganOf: state.beganOf,
     }
   }
 
@@ -2287,7 +2290,8 @@ export class CanvasStore {
     const nextQueued = snapshot.queued.has(asset.name)
     const nextNoRoom = snapshot.noRoom.get(asset.name)
     const nextNoGpu = snapshot.noGpu.get(asset.name)
-    const nextSlid = renderRes.slid !== undefined ? renderRes.slid : cur.ui.slid
+    // A take this page showed before Calcifer had it (a crop) is there already.
+    const nextSlid = renderRes.slid !== undefined && !prev.asset?.prefixes?.some((held) => held.number === renderRes.slid) ? renderRes.slid : cur.ui.slid
     let nextTakeSlots = cur.ui.takeSlots
     if (cur.ui.takeSlots) {
       const landedIds = new Set<string>(
@@ -2342,7 +2346,7 @@ export class CanvasStore {
             hereWords: nextHereWords,
             continuing: nextContinuing,
             continuingFps: nextContinuingFps,
-            ...(renderRes.slid !== undefined ? { slid: renderRes.slid } : {}),
+            slid: nextSlid,
             takeSlots: nextTakeSlots,
           }
         : cur.ui
@@ -2907,6 +2911,31 @@ export class CanvasStore {
     )
   }
 
+  /** What's inside `rect` of picture `number` (none: the one it shows), as the box's next take: on the screen at once, `size` large, and saved behind it. */
+  cropTake(name: string, number: number | undefined, rect: CropRect, size: { width: number; height: number }, saved?: () => void) {
+    const rec = this.get(name)
+    const asset = rec?.asset
+    if (!rec || !asset) return
+    const from = asset.prefixes?.find((held) => held.number === number)?.main ?? shownOf(rec)
+    if (!from) return
+    const versions = asset.prefixes?.length ? asset.prefixes : [{ number: 1, prefix: "", main: from }]
+    const key = rec.localName
+    const { viewed } = rec.ui
+    const next = Math.max(asset.last_number, 1) + 1
+    const cut: Cut = { of: number ?? shownOf(rec)?.number ?? 1, path: from.path, rect }
+    const main = { ...from, ...size, display_aspect: undefined, run: undefined, absent: true, cut }
+    const edit = this.step(`Cropped ${key}`, [key])
+    this.over<CropAssetResponse>(
+      key,
+      { prefixes: [...versions, { number: next, prefix: "", main }], versions: versions.length + 1, last_number: next, version: next, approved: next, pinned: true },
+      (served, write) => this.client.cropAsset(this.projectId!, served, { ...(number === undefined ? {} : { version: number }), ...rect }, write),
+      "crop",
+      edit,
+      { adds: next, done: saved, refused: () => this.view(key, viewed) },
+    )
+    this.pickTake(key, next)
+  }
+
   beginImageEdit(name: string, number?: number) {
     const rec = this.get(name)
     if (!rec?.asset?.tool) return
@@ -3424,7 +3453,7 @@ export class CanvasStore {
 
   // ─── Optimistic Row Patches (`over`) ──────────────────────────────────────
 
-  private overlayPatch(id: NodeId, row: Partial<Asset>): { patchId: number; ack(seq: MutationSeq, etag?: string): void; drop(): void } {
+  private overlayPatch(id: NodeId, row: Partial<Asset>, adds?: number): { patchId: number; ack(seq: MutationSeq, etag?: string): void; drop(): void } {
     const patchId = ++this.nextPatchId
     const rec = this.getById(id)
     if (rec) {
@@ -3432,6 +3461,7 @@ export class CanvasStore {
         type: "user_overlay_patch",
         patchId,
         row,
+        adds,
         baseRev: rec.serverAsset?.etag ?? null,
       })
     }
@@ -3454,12 +3484,12 @@ export class CanvasStore {
     send: (served: string, write: Write, show: (row: Partial<Asset>) => void) => Promise<T | null>,
     what: string,
     edit: string | undefined,
-    then?: { done?(answer: T): void; refused?(): void; gone?(): void },
+    then?: { adds?: number; done?(answer: T): void; refused?(): void; gone?(): void },
   ) {
     const rec = this.get(name)
     if (!rec?.asset) return
     const id = rec.id
-    let shown = row ? this.overlayPatch(id, row) : undefined
+    let shown = row ? this.overlayPatch(id, row, then?.adds) : undefined
     const show = (later: Partial<Asset>) => {
       if (!shown && this.getById(id)) shown = this.overlayPatch(id, later)
     }

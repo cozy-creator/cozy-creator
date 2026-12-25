@@ -159,9 +159,6 @@ const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/p-h3-image",
     aliases: &["_/ph3-image"],
-    release: "0.6.1",
-    revision: 1,
-    updated_at: "2026-12-17T00:00:00Z",
     title: "P-H3-Image",
     summary: "P-H3-Image, Pruna AI's image model: text to image, or an edit of up to 8 pictures, at 8 MP in 8 steps",
     runtime: RuntimeKind::Strassen,

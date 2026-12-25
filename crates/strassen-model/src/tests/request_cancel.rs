@@ -1,5 +1,5 @@
 //! Cancellation during pinned weight reads via pure `#[entrypoint]` + `HostAuthorSession`
-//! dispatch (`Owner decision 2026-12-22`: zero `ModelPlugin` / `ModelSession`).
+//! dispatch.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

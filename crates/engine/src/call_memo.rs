@@ -1,9 +1,9 @@
 //! The machine memo of memoized callables (`memoize=True`). A run of one, top-level or a
 //! child call, is answered from the success this machine holds for its signer under the same
 //! computation, and starts nothing; a success is held (`Objects::hold_memo`). A computation is
-//! the callable's operation identity (`operation`), the environment it runs in (its lock and
-//! Runtime/TensorFS build), its request as given (files by content), its attention pin and lane
-//! and the models it runs with. Its condition (`memo_requires`, its optional `Seed` fields as its
+//! the callable's operation identity (`operation`), the environment it runs in, the commit of Cozy
+//! that runs it (a built-in's code, a `.wasm` package's runtime), its request as given (files by
+//! content), its attention pin and lane and the models it runs with. Its condition (`memo_requires`, its optional `Seed` fields as its
 //! Runtime describes them) names the parameters a request must give for it to be memoizable at all.
 use crate::{stored::ModelChoice, catalog::Generation, gpu_service::Plan, journal::InputFile};
 use serde_json::{json, Value};
@@ -64,7 +64,7 @@ pub(crate) fn of(
     }
     let mut files: Vec<_> = files.iter().map(|f| json!([f.input_id, f.digest, f.media_type])).collect();
     files.sort_by_key(|file| file.to_string());
-    let mut computation = json!({"operation": operation, "environment": generation.environment,
+    let mut computation = json!({"operation": operation, "environment": generation.environment, "cozy": api::VERSION,
         "request": checkpoints(request), "files": files, "attention": attention, "models": models});
     // A lane asked is part of what ran, whatever the Hub would pick.
     if !lane.is_empty() {

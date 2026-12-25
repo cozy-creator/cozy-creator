@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Keep the local Cozy on this checkout's RC branch (cl-1029): follow the branch's head, build, install the CLI, restart Calcifer
+# Keep the local Cozy on this checkout's RC branch (cl-1029): follow the branch's head, install its newest build, restart Calcifer
 # once it is idle, and say when local's engine (which Calcifer moves to the installed cozy once this computer is at rest) runs
-# it too. Local edits to the checkout build the same way. Requires watchexec, pnpm, jq, curl, and the pinned Rust toolchain.
+# it too. The builds are GitHub's (rc-dev.yaml); only a checkout with edits of its own under crates/ is compiled here (cl-1593).
+# Requires watchexec, pnpm, jq, curl, and the pinned Rust toolchain.
 # When Calcifer serves the page from the checkout's Vite (`dev = true` and `[calcifer] development_web`), an edit under web/ is on
 # screen at once, builds nothing and restarts nothing.
-# Run with --once for one build, --follow for the follower alone. The default follows and watches until stopped.
+# Run with --once to compile and install this checkout, --update to do what it calls for now, --follow for the follower alone. The
+# default follows and watches until stopped.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -82,6 +84,19 @@ vite() {
     ' "$cfg"
 }
 
+sources=(crates Cargo.toml Cargo.lock rust-toolchain.toml)
+vite || sources+=(web)
+# What this checkout is compiled from that its RC doesn't have, by file: edits, committed or not. None: GitHub's builds serve it.
+edits() {
+    local branch
+    branch=$(git symbolic-ref --short -q HEAD) && [[ $branch == rc/* ]] && git rev-parse -q --verify "origin/$branch" > /dev/null \
+        || { printf '%s\n' "a checkout that isn't on an RC's branch"; return; }
+    git diff --name-only "$(git merge-base HEAD "origin/$branch")" -- "${sources[@]}" || return
+    git ls-files --others --exclude-standard -- "${sources[@]}"
+}
+# The commit of GitHub's newest finished build of this RC: follow_once fetches the tag that rc-dev.yaml moves to it.
+published() { git rev-parse -q --verify "refs/cozy/rc-$(git symbolic-ref --short -q HEAD | sed 's#^rc/##')^{commit}"; }
+
 # One look at the branch's head (git can't tell us it moved: one fetch a minute): true when the checkout fast-forwarded to it.
 # Only on an rc/* branch, never past a local commit; uncommitted edits come along. Merges in quick succession land as one: it
 # waits for the branch to hold still for COZY_DEV_FOLLOW_SETTLE_S, then takes the newest head. A release renames the RC
@@ -96,14 +111,15 @@ put_back() {
     rm -f "$carried"
 }
 follow_once() {
-    local branch head next newest was carried overlap=()
+    local branch head heads next newest was carried overlap=()
     carried=$(git rev-parse --path-format=absolute --git-path cozy-dev-local-carried.patch)
     [[ ! -e $carried ]] \
         || { skip "uncommitted edits from a follow cut short are in $carried: git apply -3 it, then delete it"; return 1; }
     branch=$(git symbolic-ref --short -q HEAD) || { skip "not on a branch"; return 1; }
     [[ $branch == rc/* ]] || { skip "on $branch, not an rc/* branch"; return 1; }
-    if ! git fetch -q origin "$branch" 2> /dev/null; then
-        newest=$(git ls-remote --heads origin 'rc/*' | sed -n 's#.*refs/heads/\(rc/[0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' | sort -V | tail -1)
+    if ! git fetch -q origin "$branch" "+refs/tags/rc-${branch#rc/}*:refs/cozy/rc-${branch#rc/}*" 2> /dev/null; then
+        heads=$(git ls-remote --heads origin 'rc/*' 2> /dev/null) || { skip "origin can't be reached; cozy stays as it is"; return 1; }
+        newest=$(sed -n 's#.*refs/heads/\(rc/[0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' <<< "$heads" | sort -V | tail -1)
         [[ -n $newest && $newest != "$branch" ]] && git fetch -q origin "$newest" && git merge-base --is-ancestor HEAD "origin/$newest" \
             || { skip "origin has no $branch, and no newer RC holds this commit"; return 1; }
         git branch -m "$branch" "$newest" && git branch -q -u "origin/$newest" || return 1
@@ -153,64 +169,7 @@ follow_once() {
     say "follow: $moved${overlap[*]:+, carrying uncommitted edits in ${overlap[*]}}"
 }
 
-if [[ ${1:-} == --follow ]]; then
-    while :; do
-        if follow_once; then "$root/scripts/dev-local.sh" --once || say "follow: the build failed; the next move or edit tries again"; fi
-        sleep "${COZY_DEV_FOLLOW_EVERY_S:-60}"
-    done
-fi
-
-if [[ ${1:-} != --once ]]; then
-    "$root/scripts/dev-local.sh" --follow &
-    page=()
-    vite || page=(--watch web)
-    exec watchexec --debounce 500ms --on-busy-update queue --shell none \
-        --watch crates "${page[@]}" --watch scripts/dev-local.sh \
-        --watch scripts/prepare-securefs.sh --watch scripts/restart-calcifer-when-idle.sh \
-        --watch Cargo.toml --watch Cargo.lock --watch rust-toolchain.toml \
-        --ignore '**/target/**' --ignore '**/node_modules/**' --ignore '**/dist/**' \
-        --ignore '**/__pycache__/**' --ignore '**/*.pyc' \
-        -- "$root/scripts/dev-local.sh" --once
-fi
-
-exec 8>"$CARGO_TARGET_DIR/build.lock"
-flock 8
-started=$SECONDS
-printf '\n%s building local Cozy from %s\n' "$(date -Is)" "$root"
-
-# Embed the same checksum-pinned filesystem provider as published releases. The
-# preparation script reuses the verified archive on subsequent incremental builds.
-host_target=$(rustc -vV | sed -n 's/^host: //p')
-export COZY_SECUREFS_ARCHIVE
-COZY_SECUREFS_ARCHIVE=$(bash scripts/prepare-securefs.sh \
-    --target "$host_target" --out-dir "$CARGO_TARGET_DIR/vault-helper")
-export COZY_SECUREFS_REQUIRED=1
-
-# Run background RC builds at lowest CPU/I/O priority so they never starve interactive Calcifer,
-# encrypted FUSE vault SQLite writes, or Vite responsiveness (gracefully falling back when ionice
-# is absent or unavailable).
-low_prio() {
-    if command -v ionice >/dev/null 2>&1 && ionice -c 3 true 2>/dev/null; then
-        ionice -c 3 nice -n 19 "$@"
-    else
-        nice -n 19 "$@"
-    fi
-}
-
-# Hash names and contents so deletion, rename and checkout also rebuild the page.
-page_stamp="$CARGO_TARGET_DIR/page-built"
-page_inputs=$(git ls-files -z --cached --others --exclude-standard -- web | sort -zu | \
-    while IFS= read -r -d '' file; do
-        if [[ -f $file ]]; then sha256sum -- "$file"; fi
-    done | sha256sum | cut -d ' ' -f 1)
-if [[ ! -f web/app/dist/index.html || ! -f $page_stamp ]] || { [[ $page_inputs != "$(cat "$page_stamp")" ]] && ! vite; }; then
-    low_prio web/build.sh
-    printf '%s\n' "$page_inputs" > "$page_stamp"
-fi
-
-low_prio cargo build --locked --jobs "${COZY_DEV_JOBS:-4}" --package cozy
-binary="$CARGO_TARGET_DIR/cozy"
-low_prio strip --strip-all -o "$binary" "$CARGO_TARGET_DIR/debug/cozy"
+# The installed cozy: the one its home records.
 installed="$HOME/.local/bin/cozy"
 if [[ -f "$HOME/.cozy/installed" ]]; then
     recorded=$(tr -d '\r\n' < "$HOME/.cozy/installed")
@@ -223,21 +182,182 @@ elif [[ ! -f "$installed" && -f "$HOME/.cozy/bin/cozy" ]]; then
     installed="$HOME/.cozy/bin/cozy"
 fi
 install_dir=$(dirname "$installed")
-mkdir -p "$install_dir"
-"$binary" --version
 
-# Keep a stable install candidate while other checks use the build directory.
-staged=$(mktemp "$install_dir/.cozy-dev.XXXXXX")
+# Says once that cozy is behind the checkout, whose newest commits GitHub hasn't built: it still builds them, or that failed.
+waited=
+waiting() {
+    local built line=
+    built=$(published) || built=
+    if [[ -z $built ]] || ! { git merge-base --is-ancestor HEAD "$built" || git diff --quiet "$built" HEAD -- "${sources[@]}" web; }; then
+        line="follow: GitHub has no finished build of $(git rev-parse --short HEAD) yet; this stays $("$installed" --version 2> /dev/null || echo "the cozy that is installed")"
+    fi
+    [[ -z $line || $line == "$waited" ]] || say "$line"
+    waited=$line
+}
+
+if [[ ${1:-} == --follow ]]; then
+    while :; do
+        follow_once || true
+        # Edits are watchexec's to compile.
+        if mine=$(edits) && [[ -z $mine ]]; then
+            "$root/scripts/dev-local.sh" --update || true
+            waiting || true
+        fi
+        sleep "${COZY_DEV_FOLLOW_EVERY_S:-60}"
+    done
+fi
+
+if [[ ${1:-} != --once && ${1:-} != --update ]]; then
+    "$root/scripts/dev-local.sh" --follow &
+    page=()
+    vite || page=(--watch web)
+    exec watchexec --debounce 500ms --on-busy-update queue --shell none \
+        --watch crates "${page[@]}" --watch scripts/dev-local.sh \
+        --watch scripts/prepare-securefs.sh --watch scripts/restart-calcifer-when-idle.sh \
+        --watch Cargo.toml --watch Cargo.lock --watch rust-toolchain.toml \
+        --ignore '**/target/**' --ignore '**/node_modules/**' --ignore '**/dist/**' \
+        --ignore '**/__pycache__/**' --ignore '**/*.pyc' \
+        -- "$root/scripts/dev-local.sh" --update
+fi
+
+mkdir -p "$install_dir"
+staged=
 trap 'rm -f "$staged"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-install -m 755 "$binary" "$staged"
+
+# The second name of the build last taken from GitHub: while it's the installed file's too, GitHub's build is what's installed. Its version
+# doesn't say so: a build compiled here can say the same one, and may hold edits dropped since.
+github="$install_dir/.cozy-github"
+# Whether GitHub's build of commit $1 is to replace the installed cozy, which is from commit $at: it wasn't refused before, and it isn't
+# from before that commit (the next build holds it too). One of the same code replaces a build compiled here.
+refused="$CARGO_TARGET_DIR/refused-build"
+wanted() {
+    [[ ! -s $refused || $1 != "$(cat "$refused")"* ]] || return 1
+    git merge-base --is-ancestor "$1" "$at" 2> /dev/null || return 0
+    [[ ! $installed -ef $github ]] && git diff --quiet "$1" "$at" -- "${sources[@]}" web
+}
+# Puts GitHub's newest build of the RC at $staged, its commit in $taken: the installed cozy fetches it and checks its signature,
+# checksum and version. $staged stays empty when that build isn't wanted. False: the installed cozy can't fetch it.
+taken=
+# What the last fetch couldn't get: the build's commit and the address. It's asked for that alone until it answers, as a fetch is 266 MB.
+away="$CARGO_TARGET_DIR/build-away"
+still_away() {
+    local commit url
+    { read -r commit url < "$away"; } 2> /dev/null && [[ $commit == "$1" && -n $url ]] || return 1
+    ! curl -gfsIL --max-time 30 -o /dev/null "$url"
+}
+take_published() {
+    local built have at out code=0 missing
+    have=$("$installed" --version 2> /dev/null) || return 1
+    built=$(published) || return 0
+    at=${have##*+g}
+    at=$(git rev-parse -q --verify "$at^{commit}") || at=${have##*+g}
+    wanted "$built" || return 0
+    [[ $("$installed" update --help 2> /dev/null) == *--to* ]] || return 1
+    if still_away "$built"; then exit 7; fi
+    # What a fetch cut short left. $staged lies beside the installed file, whose folder says where the GPU kernels go.
+    rm -f "$install_dir"/.cozy-????????????-*.part "$install_dir"/.cozy-update-*
+    staged=$(mktemp -u "$install_dir/.cozy-dev.XXXXXX")
+    out=$(low_prio "$installed" update --rc "$(git symbolic-ref --short HEAD | tr / -)" --to "$staged" 2>&1) || code=$?
+    # 7: GitHub or the network is away (api::error::exit_code). Said once for as long as it lasts.
+    missing="$built $(sed -n "s/.*couldn't download \([^ ]*\):.*/\1/p" <<< "$out" | head -1)"
+    if ((code == 7)) && [[ $(cat "$away" 2> /dev/null) == "$missing" ]]; then exit 7; fi
+    rm -f "$away"
+    printf '%s\n' "$out"
+    if ((code == 7)); then
+        printf '%s\n' "$missing" > "$away"
+        say "GitHub's build of ${built:0:8} can't be fetched now; this stays $have"
+        exit 7
+    elif ((code)); then
+        printf '%s\n' "${built:0:8}" > "$refused"
+        say "GitHub's build of ${built:0:8} was refused (see above); this stays $have until the next one, or until $refused is removed"
+        exit "$code"
+    fi
+    # Nothing there: the installed file is that build itself, put there by hand.
+    [[ -e $staged ]] || { staged=; ln -f "$installed" "$github"; return 0; }
+    taken=$("$staged" --version)
+    taken=$(git rev-parse -q --verify "${taken##*+g}^{commit}" || printf '%s\n' "${taken##*+g}")
+    wanted "$taken" || { rm -f "$staged"; staged=; }
+}
+
+# At the lowest CPU/I/O priority, so it never starves interactive Calcifer, encrypted FUSE vault SQLite writes, or Vite
+# (gracefully falling back when ionice is absent or unavailable).
+low_prio() {
+    if command -v ionice >/dev/null 2>&1 && ionice -c 3 true 2>/dev/null; then
+        ionice -c 3 nice -n 19 "$@"
+    else
+        nice -n 19 "$@"
+    fi
+}
+
+compile() {
+    # Embed the same checksum-pinned filesystem provider as published releases. The
+    # preparation script reuses the verified archive on subsequent incremental builds.
+    local host_target page_stamp page_inputs
+    host_target=$(rustc -vV | sed -n 's/^host: //p')
+    COZY_SECUREFS_ARCHIVE=$(bash scripts/prepare-securefs.sh \
+        --target "$host_target" --out-dir "$CARGO_TARGET_DIR/vault-helper")
+    export COZY_SECUREFS_ARCHIVE COZY_SECUREFS_REQUIRED=1
+
+    # Hash names and contents so deletion, rename and checkout also rebuild the page.
+    page_stamp="$CARGO_TARGET_DIR/page-built"
+    page_inputs=$(git ls-files -z --cached --others --exclude-standard -- web | sort -zu | \
+        while IFS= read -r -d '' file; do
+            if [[ -f $file ]]; then sha256sum -- "$file"; fi
+        done | sha256sum | cut -d ' ' -f 1)
+    if [[ ! -f web/app/dist/index.html || ! -f $page_stamp ]] || { [[ $page_inputs != "$(cat "$page_stamp")" ]] && ! vite; }; then
+        low_prio web/build.sh
+        printf '%s\n' "$page_inputs" > "$page_stamp"
+    fi
+
+    low_prio cargo build --locked --jobs "${COZY_DEV_JOBS:-4}" --package cozy
+    # Written once, beside the installed one: the program is 266 MB, and each build is one.
+    staged=$(mktemp "$install_dir/.cozy-dev.XXXXXX")
+    low_prio strip --strip-all -o "$staged" "$CARGO_TARGET_DIR/debug/cozy"
+    chmod 755 "$staged"
+    "$staged" --version
+}
+
+exec 8>"$CARGO_TARGET_DIR/build.lock"
+flock 8
+started=$SECONDS
+mine=$(edits)
+# Calcifer runs another file than the installed one: a swap was cut short (this service stopped while Calcifer was busy).
+file_dev_inode() {
+    stat -L -c '%d:%i' "$1" 2>/dev/null || stat -L -f '%d:%i' "$1" 2>/dev/null
+}
+behind() {
+    local pid running
+    [[ $(systemctl --user show cozy-calcifer.service -p ActiveState --value) == active ]] || return 1
+    pid=$(systemctl --user show cozy-calcifer.service -p MainPID --value)
+    running=$(file_dev_inode "/proc/$pid/exe") && [[ $running != "$(file_dev_inode "$installed")" ]]
+}
+if [[ $1 == --update && -z $mine ]]; then
+    if take_published; then
+        [[ -n $staged ]] || behind || exit 0
+    else
+        # From before --to, or it doesn't run: a build made here takes its place. One that fails is tried again once the checkout moved.
+        failed="$CARGO_TARGET_DIR/failed-to-replace"
+        head=$(git rev-parse HEAD)
+        [[ $(cat "$failed" 2> /dev/null) != "$head" ]] || exit 1
+        flock -u 8
+        exec 8>&-
+        say "the installed cozy can't fetch GitHub's builds: compiling one that can"
+        if "$root/scripts/dev-local.sh" --once; then exit 0; fi
+        printf '%s\n' "$head" > "$failed"
+        say "that failed (see above): it's tried again once the checkout moves"
+        exit 1
+    fi
+else
+    say "building local Cozy from $root${mine:+ with its edits in $(head -3 <<< "$mine" | paste -sd ' ')}"
+    compile
+fi
 flock -u 8
 exec 8>&-
 
-# Replace the CLI at once, and restart Calcifer once it serves nothing (cl-962): an upload, a publish, a
-# submission or a page's write in flight holds it up to 10 min, then it restarts anyway and says so. A model
-# running on the local worker does not hold it. Existing processes keep their inode.
+# Replace the CLI at once, and restart Calcifer once it serves nothing (cl-962): an upload, a publish, a submission, a page's
+# write or a render on this computer, whose engine runs in Calcifer, holds it for as long as it takes. Existing processes keep their inode.
 install_lock="${COZY_DEV_INSTALL_LOCK:-$HOME/.cozy/dev-local-install.lock}"
 exec 9>"$install_lock"
 flock 9
@@ -258,10 +378,6 @@ calcifer_holder_path() {
         fi
     done
     printf '%s\n' "${candidates[0]}"
-}
-
-file_dev_inode() {
-    stat -L -c '%d:%i' "$1" 2>/dev/null || stat -L -f '%d:%i' "$1" 2>/dev/null
 }
 
 ready() {
@@ -442,7 +558,8 @@ versions() {
     say "local Cozy $what at $commit: CLI $cli · Calcifer $holder_version · $said"
 }
 
-if cmp --silent "$staged" "$installed"; then
+if [[ -n $staged ]] && cmp --silent "$staged" "$installed"; then
+    [[ -z $taken ]] || ln -f "$installed" "$github"
     if ! ready; then
         restart
         ready
@@ -464,14 +581,23 @@ steady() {
         [[ $(systemctl --user show cozy-calcifer.service -p NRestarts --value) == "$restarts" ]] || return 1
     done
 }
-cp --reflink=auto -p "$installed" "$install_dir/.cozy-previous"
-mv -f "$staged" "$installed"
-restart
-if ! { ready && steady; }; then
+if [[ -n $staged ]]; then
+    rm -f "$install_dir/.cozy-previous"
+    ln "$installed" "$install_dir/.cozy-previous"
+    if [[ -n $taken ]]; then ln -f "$staged" "$github"; else rm -f "$github"; fi
+    mv -f "$staged" "$installed"
+else
+    # Another swap may have done it while this one waited for its turn.
+    behind || exit 0
+    say "Calcifer still runs the build before the installed one: restarting it once it serves nothing"
+    [[ ! $installed -ef $github ]] || taken=$("$installed" --version | sed 's/.*+g//')
+fi
+if ! { restart && ready && steady; }; then
     say "the new build didn't stay up (journalctl --user -u cozy-calcifer): back to the one before it"
+    [[ -z $taken ]] || printf '%s\n' "${taken:0:8}" > "$refused"
     # Renamed into place, as the new one was: anything running the installed binary keeps its inode (a copy over it is refused).
     staged=$(mktemp "$install_dir/.cozy-dev.XXXXXX")
-    cp --reflink=auto -p "$install_dir/.cozy-previous" "$staged"
+    ln -f "$install_dir/.cozy-previous" "$staged"
     mv -f "$staged" "$installed"
     systemctl --user reset-failed cozy-calcifer.service 2> /dev/null || true
     systemctl --user restart cozy-calcifer.service

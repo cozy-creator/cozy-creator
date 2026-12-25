@@ -236,75 +236,18 @@ struct Catalog<'a> {
 
 impl Catalog<'_> {
     fn package(&self, tool: &str) -> Option<(Package, Card)> {
-        let Published {
-            package,
-            function,
-            release,
-            owned,
-        } = Published::parse(tool).ok()?;
-        if release.is_none()
-            && let Some(builtin) = api::builtins::find(&package)
-        {
-            let cached = (!self.offline)
-                .then(|| cards::newest_kept_card(self.home, &self.hub, builtin.package))
-                .flatten();
-            let (card, source) =
-                cards::pick_newest_builtin_card(Card::from_builtin(builtin), cached);
-            if owned.is_none()
-                || function
-                    .as_deref()
-                    .is_none_or(|f| card.interface.callables.iter().any(|c| c.name == f))
-            {
-                let builtin_card = match source {
-                    cards::BuiltinCardSource::Embedded => Some(builtin),
-                    cards::BuiltinCardSource::CachedHub => None,
-                };
-                return Some((
-                    Package::of_card(
-                        builtin.package.into(),
-                        function,
-                        &card,
-                        None,
-                        false,
-                        builtin_card,
-                    ),
-                    card,
-                ));
+        let Published { package, function, release, .. } = Published::parse(tool).ok()?;
+        let (package, card) = match api::builtins::find(&package) {
+            Some(builtin) => (builtin.package.to_owned(), Card::from_builtin(builtin)),
+            None if self.offline => return None,
+            None => {
+                let kept = cards::kept_releases(self.home, &self.hub, &package);
+                let version = release.as_deref().or_else(|| api::release::newest(kept.iter().map(String::as_str)))?;
+                let card = cards::kept(self.home, &self.hub, &package, version)?;
+                (package, card)
             }
-        }
-        if !self.offline {
-            let kept = cards::kept_releases(self.home, &self.hub, &package);
-            let version = release
-                .as_deref()
-                .or_else(|| api::release::newest(kept.iter().map(String::as_str)));
-            if let Some(card) =
-                version.and_then(|version| cards::kept(self.home, &self.hub, &package, version))
-            {
-                return Some((
-                    Package::of_card(package, function, &card, release.as_deref(), false, None),
-                    card,
-                ));
-            }
-        }
-        let builtin = api::builtins::find(&package)?;
-        if release
-            .as_deref()
-            .is_some_and(|r| r.trim_start_matches('v') != builtin.release.trim_start_matches('v'))
-        {
-            return None;
-        }
-        let card = Card::from_builtin(builtin);
-        Some((
-            Package::of_card(
-                builtin.package.into(),
-                function,
-                &card,
-                release.as_deref(),
-                false,
-                Some(builtin),
-            ),
-            card,
-        ))
+        };
+        Some((Package::of_card(package, function, &card, false), card))
     }
 }
 
@@ -597,17 +540,12 @@ fn preview(
         )
     };
     let renderer = package.maker()?.ok_or_else(missing)?;
-    let executor = api::builtins::find(&package.name).map(|b| b.runtime.as_str().to_owned());
+    let builtin = api::builtins::find(&package.name);
     out.package = Some(wire::Package {
         name: package.name.clone(),
         release: package.release.clone(),
-        source: if package.builtin_card.is_some() {
-            "bundled"
-        } else {
-            "cached"
-        }
-        .into(),
-        executor,
+        source: if builtin.is_some() { "bundled" } else { "cached" }.into(),
+        executor: builtin.map(|b| b.runtime.as_str().to_owned()),
         executor_compatible: None,
     });
     if let Some(why) = asking.doc.bare_self_error(i, &package.reserved()) {
@@ -755,15 +693,7 @@ fn models(
             .map(|key| format!("Ignored model setting {key}.")),
     );
     out.warnings.extend(choices.replaced.iter().cloned());
-    let mut chosen = choices.into_choices();
-    if let Some(builtin) = renderer.builtin_override {
-        crate::runs::apply_builtin_default_overrides(
-            builtin,
-            &renderer.function,
-            &renderer.slots,
-            &mut chosen,
-        );
-    }
+    let chosen = choices.into_choices();
     choices::wire(&chosen)?;
     let mut seen = BTreeSet::new();
     for slot in renderer.slots.iter().chain(renderer.call_slots()) {

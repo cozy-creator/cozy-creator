@@ -56,6 +56,8 @@ export interface OverlayPatch {
   readonly id: number
   readonly row: Readonly<Partial<Asset>>
   readonly seq: MutationSeq
+  /** The take it adds (a crop): the patch stays until the box's row holds that take or was itself read after the answer, not until any later event. */
+  readonly adds?: number
 }
 
 /** Optimistic take tile created immediately on Render click until Calcifer lists it. */

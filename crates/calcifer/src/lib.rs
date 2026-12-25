@@ -2637,7 +2637,20 @@ impl Calcifer {
                     if !machines.local_runs() {
                         self.waiting(id, "waiting for this computer's machine to start".into());
                     }
-                    machines.local_up().await
+                    let mut downloads = machines.local.downloads.subscribe();
+                    downloads.mark_changed();
+                    let up = machines.local_up();
+                    tokio::pin!(up);
+                    loop {
+                        tokio::select! {
+                            up = &mut up => break up,
+                            Ok(()) = downloads.changed() => {
+                                if let Some(words) = downloads.borrow_and_update().clone() {
+                                    self.waiting(id, format!("this computer's machine is {words}"));
+                                }
+                            }
+                        }
+                    }
                 }
             {
                 if run.state != State::Queued {

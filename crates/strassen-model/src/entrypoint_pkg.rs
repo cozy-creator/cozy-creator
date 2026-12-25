@@ -1,10 +1,9 @@
-//! Declarative `#[entrypoint]` package contract (`EntrypointPackage`) replacing legacy
-//! `ModelPlugin` / `ModelSession` (`Owner decision 2026-12-22`, `GEMINI-NEXT-9` §3.1,
-//! `GEMINI-NEXT-10` §4).
+//! Declarative `#[entrypoint]` package contract, `EntrypointPackage` (`Owner decision 2026-12-22`,
+//! `GEMINI-NEXT-9` §3.1, `GEMINI-NEXT-10` §4).
 //!
 //! Model crates export pure `#[entrypoint]` functions + one static/constructed [`EntrypointPackage`]
 //! carrying catalog [`ModelSpec`], declarative slot mount instructions, and a pure preparation
-//! hook — ZERO `ModelPlugin`, ZERO `ModelSession`, ZERO store/OOM/scheduler boilerplate.
+//! hook — ZERO store/OOM/scheduler boilerplate.
 
 #![forbid(unsafe_code)]
 

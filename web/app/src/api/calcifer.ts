@@ -1541,7 +1541,7 @@ status?: MachineStatus | null,
  */
 unreachable?: string | null, unreachable_since_ms?: number | null,
 /**
- * A booting rental's phase, as its Hub says it.
+ * A booting rental's phase, as its Hub says it; what `local` downloads for its graphics card, while it does.
  */
 boot?: string | null,
 /**

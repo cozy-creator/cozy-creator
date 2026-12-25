@@ -2,7 +2,7 @@ import { useState } from "react"
 import { sortChoiceOptions } from "../../canvas/fieldOptions"
 import type { RequestField } from "../../types"
 import { type Dropped, DropZone, FileRow } from "../FileDrop"
-import { acceptOf, hintOf, isFile, widgetOf } from "./fields"
+import { acceptOf, hintOf, isFile, widgetOf, wordsOf } from "./fields"
 
 /** A form's value that doesn't read: it stops the button, and says why beside the field. */
 export const UNREADABLE = Symbol("unreadable")
@@ -50,6 +50,22 @@ function JsonField({ value, hint, onChange }: { value: unknown; hint: string; on
       />
       {bad && <small className="warn">{bad}</small>}
     </>
+  )
+}
+
+/** Words, unless it began as more than that: Run again brings a prompt with its references, which its words alone would lose. */
+function TextField({ value, hint, onChange }: { value: unknown; hint: string; onChange: (value: unknown) => void }) {
+  const [more] = useState(() => wordsOf(value) === null)
+  if (more) return <JsonField value={value} hint={hint} onChange={onChange} />
+  return (
+    <textarea
+      className="field area"
+      spellCheck={false}
+      rows={2}
+      placeholder={hint}
+      value={wordsOf(value) ?? ""}
+      onChange={(event) => onChange(event.target.value === "" ? undefined : event.target.value)}
+    />
   )
 }
 
@@ -103,16 +119,7 @@ function Control({ field, value, files, onChange }: { field: RequestField; value
   const hint = hintOf(field)
   switch (widget.kind) {
     case "text":
-      return (
-        <textarea
-          className="field area"
-          spellCheck={false}
-          rows={2}
-          placeholder={hint}
-          value={typeof value === "string" ? value : ""}
-          onChange={(event) => onChange(event.target.value === "" ? undefined : event.target.value)}
-        />
-      )
+      return <TextField value={value} hint={hint} onChange={onChange} />
     case "number": {
       const { ge, gt, le, lt, multiple_of: step } = field.constraints ?? {}
       return (

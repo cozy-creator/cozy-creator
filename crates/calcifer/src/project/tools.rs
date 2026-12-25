@@ -1590,6 +1590,7 @@ mod tests {
 
     /// A phone's clip slows down in the dark. The Canvas counts at the rate measured here, a model at the file's average.
     #[test]
+    #[ignore = "requires ffmpeg and ffprobe on PATH"]
     fn a_changing_frame_rate_is_counted_as_models_count_it() {
         let dir = tempfile::tempdir().unwrap();
         let (ffmpeg, ffprobe) = (Path::new("ffmpeg"), Path::new("ffprobe"));

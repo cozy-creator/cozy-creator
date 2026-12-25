@@ -6,8 +6,7 @@
 //!   `serde_json`, and `thiserror` — **ZERO `cozy-runtime`, `strassen-components`, or
 //!   model-crate dependency!**
 //! - Exposes declarative [`EntrypointPackage`], [`HostAuthorSession`], [`InvocationEnv`],
-//!   [`ExecOutcome`], [`TextEncoderService`], and [`WeightSlots`]. Legacy `ModelPlugin`,
-//!   `ModelSession`, and `RunCtx` are hard-cut deleted.
+//!   [`ExecOutcome`], [`TextEncoderService`], and [`WeightSlots`].
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -218,9 +217,6 @@ mod tests {
     const DUMMY_SPEC: ModelSpec = ModelSpec {
         id: "_/dummy-standalone",
         aliases: &["dummy-standalone"],
-        release: "0.30.0",
-        revision: 1,
-        updated_at: "2026-12-22",
         title: "Dummy Standalone Entrypoint Package",
         summary: "Proves #[entrypoint] + EntrypointPackage executes with ZERO cozy-runtime dependency",
         runtime: RuntimeKind::Strassen,
