@@ -1025,10 +1025,42 @@ mod tests {
         let (a_off, a_len) = push_f32(&vec![0.25f32; r * d]);
         let (b_off, b_len) = push_f32(&vec![0.5f32; d * r]);
         let (alpha_off, alpha_len) = push_f32(&[16.0f32]);
+        let slab = tensorfs::format::SLAB_ALIGN as usize;
+        if !chunk.len().is_multiple_of(slab) {
+            chunk.resize(chunk.len() + (slab - (chunk.len() % slab)), 0);
+        }
         let obj = store.put_bytes(&chunk).unwrap();
 
         let make_ck = |comp: Component| -> Arc<Checkpoint> {
-            let hdr = Header::new(vec![obj.clone()], None, vec![comp], Metadata::new()).unwrap();
+            use tensorfs::format::{
+                COZY_ARCH_LORA, COZY_ARCH_MINIMAX_H3_DIT, ComponentV2, GROUP_PINNED_SHARED,
+                GroupKind, GroupMeta,
+            };
+            let arch = if comp.class.library.contains("lora") {
+                COZY_ARCH_LORA
+            } else {
+                COZY_ARCH_MINIMAX_H3_DIT
+            };
+            let tensor_groups = vec![GROUP_PINNED_SHARED; comp.tensors.len()];
+            let groups = BTreeMap::from([(
+                GROUP_PINNED_SHARED,
+                GroupMeta {
+                    kind: GroupKind::PinnedShared,
+                    aligned_bytes: obj.length,
+                },
+            )]);
+            let hdr = Header::new_v2(
+                vec![obj.clone()],
+                None,
+                vec![ComponentV2 {
+                    component: comp,
+                    arch: arch.into(),
+                    groups,
+                    tensor_groups,
+                }],
+                Metadata::new(),
+            )
+            .unwrap();
             let r = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
             Arc::new(store.checkpoint_by_digest(&r.sha256).unwrap())
         };
