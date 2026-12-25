@@ -20,7 +20,7 @@ use strassen_media::edit_preserve::SourceImage;
 use strassen_media::image::{composite_rgba8_over_white, f32_chw_to_rgba_u8};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8, resize_cover_crop_rgba8};
 
-use crate::ctx::RunCtx;
+use crate::ctx::InvocationEnv;
 use crate::error::{ModelError, Result};
 use crate::geometry::{active_primary_edit_frame, prepare_conditioned_edit_frame_rgba_with_fill};
 use crate::prepare::{ImageDitResolvedLayout, ResolvedImageRef};
@@ -286,7 +286,7 @@ pub fn validate_dit_pin(
 
 /// Validate request-level policies and resolve `(use_int8_attn, exact_attn_layers)` for a DiT step.
 pub fn resolve_dit_attention_policy(
-    ctx: &RunCtx<'_>,
+    env: &InvocationEnv<'_>,
     model_name: &str,
     dominant_lane: QuantLane,
     head_dim: usize,
@@ -294,8 +294,8 @@ pub fn resolve_dit_attention_policy(
 ) -> Result<(bool, Vec<usize>)> {
     let table = AttentionPolicy::from_table_for_lane(
         ModelWorkload::ImageDit,
-        ctx.profile(),
-        ctx.engine().arch(),
+        env.profile(),
+        env.engine().arch(),
         dominant_lane,
     );
     let (allowed_prefs, allowed_lanes): (&'static [QuantPreference], &'static [QuantLane]) =
@@ -322,15 +322,15 @@ pub fn resolve_dit_attention_policy(
         allowed_quant_preferences: allowed_prefs,
         allowed_layer_override_lanes: allowed_lanes,
     };
-    ctx.validate_author_policy(model_name, &supported)?;
-    let use_int8 = match ctx.attention_backend() {
+    env.validate_author_policy(model_name, &supported)?;
+    let use_int8 = match env.attention_backend() {
         Some(AttentionBackend::Int8Mma) => int8_ok,
         Some(AttentionBackend::FlashAttention) => false,
         _ => {
             int8_ok && table.backend == AttentionBackend::Int8Mma && target_len >= table.min_seq_len
         }
     };
-    let exact_layers = if matches!(ctx.attention_backend(), Some(AttentionBackend::Int8Mma)) {
+    let exact_layers = if matches!(env.attention_backend(), Some(AttentionBackend::Int8Mma)) {
         Vec::new()
     } else {
         table.outlier_layers
@@ -396,14 +396,14 @@ pub fn reference_conditioned_seed(seed: u64, domain: &str, ref_digests: &[String
     z ^ (z >> 31)
 }
 
-/// Validate `ctx.attention_backend()`, `ctx.quant_policy()`, and `ctx.profile()` against
+/// Validate `env.attention_backend()`, `env.quant_policy()`, and `env.profile()` against
 /// `supported`, loudly refusing any explicit policy the `strassen::author` path cannot honor (`#5355`).
 pub fn validate_author_request_policy(
-    ctx: &RunCtx<'_>,
+    env: &InvocationEnv<'_>,
     model_name: &str,
     supported: &SupportedPolicies,
 ) -> Result<()> {
-    if let Some(backend) = ctx
+    if let Some(backend) = env
         .attention_backend()
         .filter(|&b| b != AttentionBackend::Auto)
         && !supported.allowed_attention_backends.contains(&backend)
@@ -414,7 +414,7 @@ pub fn validate_author_request_policy(
             format!("{backend:?} cannot be selected"),
         ));
     }
-    let profile = ctx.profile();
+    let profile = env.profile();
     if supported.strict_lossless_profiles_only
         && !matches!(profile, InferenceProfile::Exact | InferenceProfile::Quality)
     {
@@ -425,7 +425,7 @@ pub fn validate_author_request_policy(
         ));
     }
     if !supported.allows_lossy_profile_attention {
-        let arch = ctx.engine().arch();
+        let arch = env.engine().arch();
         let attn = AttentionPolicy::from_table_for_lane(
             supported.workload,
             profile,
@@ -443,7 +443,7 @@ pub fn validate_author_request_policy(
             ));
         }
     }
-    validate_quant_policy(ctx.quant_policy(), model_name, supported)
+    validate_quant_policy(env.quant_policy(), model_name, supported)
 }
 
 // ---- 2. Aspect Snapping & Planar Conversions ----
@@ -671,9 +671,9 @@ pub fn planar_bf16_neg1_pos1_to_rgba8(
     Ok(rgba)
 }
 
-// ---- 3. RunCtx Host Convenience ----
+// ---- 3. InvocationEnv Host Convenience ----
 
-impl RunCtx<'_> {
+impl InvocationEnv<'_> {
     /// Host-side validation of requested attention, profile, and quantization policies (`#5355`).
     pub fn validate_author_policy(
         &self,
@@ -1157,20 +1157,20 @@ mod tests {
         let mut h = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm89));
         for profile in [InferenceProfile::Exact, InferenceProfile::Quality] {
             h.profile = profile;
-            let ctx = h.ctx().unwrap();
-            validate_author_request_policy(&ctx, "test-dit", &supported).unwrap();
-            let ctx = ctx.with_policies(
+            let env = h.env();
+            validate_author_request_policy(&env, "test-dit", &supported).unwrap();
+            let env = env.with_policies(
                 profile,
                 Some(AttentionBackend::Auto),
                 QuantPolicy::force_bf16(),
             );
-            validate_author_request_policy(&ctx, "test-dit", &supported).unwrap();
+            validate_author_request_policy(&env, "test-dit", &supported).unwrap();
         }
         for backend in [AttentionBackend::Int8Mma, AttentionBackend::Cudnn] {
             h.profile = InferenceProfile::Quality;
             h.attention_backend = Some(backend);
             assert!(refused(
-                validate_author_request_policy(&h.ctx().unwrap(), "test-dit", &supported),
+                validate_author_request_policy(&h.env(), "test-dit", &supported),
                 "attention_backend"
             ));
         }
@@ -1180,32 +1180,31 @@ mod tests {
             QuantPolicy::force_fp8(),
             QuantPolicy::auto().with_layer_override("blocks.0.attn.qkv", QuantLane::Int8ConvRot),
         ] {
-            let ctx = h
-                .ctx()
-                .unwrap()
+            let env = h
+                .env()
                 .with_policies(InferenceProfile::Quality, None, quant);
             assert!(refused(
-                validate_author_request_policy(&ctx, "test-dit", &supported),
+                validate_author_request_policy(&env, "test-dit", &supported),
                 "quant_policy"
             ));
         }
         for profile in [InferenceProfile::Fast, InferenceProfile::Aggressive] {
             h.profile = profile;
             assert!(refused(
-                validate_author_request_policy(&h.ctx().unwrap(), "test-dit", &supported),
+                validate_author_request_policy(&h.env(), "test-dit", &supported),
                 "profile"
             ));
         }
         let mut dc = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm90));
         dc.profile = InferenceProfile::Fast;
-        let dc_ctx = dc.ctx().unwrap();
-        validate_author_request_policy(&dc_ctx, "test-dit", &supported).unwrap();
+        let dc_env = dc.env();
+        validate_author_request_policy(&dc_env, "test-dit", &supported).unwrap();
         let strict = SupportedPolicies {
             strict_lossless_profiles_only: true,
             ..supported
         };
         assert!(refused(
-            validate_author_request_policy(&dc_ctx, "test-dit", &strict),
+            validate_author_request_policy(&dc_env, "test-dit", &strict),
             "profile"
         ));
     }

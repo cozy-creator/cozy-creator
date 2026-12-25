@@ -34,6 +34,7 @@ cuda = [
     "qwen-image-2/cuda",
     "qwen-lm/cuda",
     "relayvsr/cuda",
+    "seedvr2/cuda",
     "upscale-dat2/cuda",
 ]
 # Real Apple Silicon Metal / MPS GPU execution.
@@ -62,6 +63,7 @@ minimax-h3 = { path = "../models/minimax-h3" }
 qwen-image-2 = { path = "../models/qwen-image-2" }
 qwen-lm = { path = "../models/qwen-lm" }
 relayvsr = { path = "../models/relayvsr" }
+seedvr2 = { path = "../models/seedvr2" }
 upscale-dat2 = { path = "../models/upscale-dat2" }
 serde.workspace = true
 serde_json.workspace = true

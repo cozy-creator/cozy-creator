@@ -166,6 +166,10 @@ const FLUX3_KLEIN_SPEC: ModelSpec = ModelSpec {
     prompting: PromptingSpec {
         dialect: "natural",
         edit_first: true,
+        capabilities: &["t2i", "edit"],
+        styles: &["realistic"],
+        supports_negative: true,
+        recommended: None,
         native_rewriter: Some(NativeRewriterSpec {
             label: "FLUX.3 Klein Upsampler",
             description: "FLUX.3 Klein native Qwen3.5-9B prompt upsampler",
@@ -176,9 +180,7 @@ const FLUX3_KLEIN_SPEC: ModelSpec = ModelSpec {
             thinking: Some(false),
             ..NativeRewriterSpec::DEFAULT
         }),
-        supports_negative: true,
     },
-    prompting_profiles: &[],
     prompt_guide: None,
     recipes: &[],
     retired_fields: FLUX3_KLEIN_RETIRED,
@@ -781,8 +783,8 @@ fn emits_canonical_cozy_package_1_manifest_json() {
     assert_eq!(profile["dialect"], "natural");
     assert_eq!(profile["supports_negative_prompt"], true);
     assert!(profile["rules"].as_str().is_some_and(|s| !s.is_empty()));
-    assert_eq!(profile["rewriter"]["max_tokens"], 768);
-    assert_eq!(profile["rewriter"]["thinking"], false);
+    assert_eq!(profile["native_rewriter"]["max_tokens"], 768);
+    assert_eq!(profile["native_rewriter"]["thinking"], false);
 }
 
 #[test]

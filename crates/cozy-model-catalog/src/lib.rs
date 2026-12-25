@@ -96,11 +96,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_all_27_unique_builtin_models() {
-        assert_eq!(CATALOG.len(), 27);
-        assert_eq!(ALL_SPECS.len(), 27);
-        assert_eq!(strassen_specs().count(), 23);
-        assert_eq!(llm_specs().count(), 4);
+    fn catalog_contains_all_13_unique_builtin_models() {
+        assert_eq!(CATALOG.len(), 13);
+        assert_eq!(ALL_SPECS.len(), 13);
+        assert_eq!(strassen_specs().count(), 10);
+        assert_eq!(llm_specs().count(), 3);
 
         let mut ids = HashSet::new();
         let mut apps = HashSet::new();
@@ -215,10 +215,12 @@ mod tests {
 
     #[test]
     fn find_spec_resolves_canonical_short_versioned_and_aliases() {
-        assert_eq!(find_spec("flux-2").map(|s| s.id), Some("_/flux-2"));
-        assert_eq!(find_spec("_/flux-2@0.13.2").map(|s| s.id), Some("_/flux-2"));
         assert_eq!(
             find_spec("flux-3-klein").map(|s| s.id),
+            Some("_/flux.3-klein")
+        );
+        assert_eq!(
+            find_spec("_/flux.3-klein@0.13.2").map(|s| s.id),
             Some("_/flux.3-klein")
         );
         assert_eq!(
@@ -239,16 +241,16 @@ mod tests {
 
     #[test]
     fn typed_model_inputs_roundtrip_and_strict_validation() {
-        let flux2_img = models::flux_2::ImageInput::from_wire_value(json!({
+        let klein_img = models::flux_3_klein::ImageInput::from_wire_value(json!({
             "prompt": "A serene alpine lake at sunrise",
             "megapixels": 4
         }))
-        .expect("flux-2 image input parses");
-        assert!(flux2_img.turbo);
-        assert_eq!(flux2_img.megapixels, 4);
-        assert_eq!(flux2_img.prompt.text, "A serene alpine lake at sunrise");
+        .expect("flux.3-klein image input parses");
+        assert!(klein_img.turbo);
+        assert_eq!(klein_img.megapixels, 4);
+        assert_eq!(klein_img.prompt.text, "A serene alpine lake at sunrise");
 
-        let retired_instr = models::flux_2::ImageInput::from_wire_value(json!({
+        let retired_instr = models::flux_3_klein::ImageInput::from_wire_value(json!({
             "instructions": "A serene alpine lake at sunrise"
         }))
         .unwrap_err();
@@ -257,7 +259,7 @@ mod tests {
             "expected RetiredField for instructions, got {retired_instr:?}"
         );
 
-        let bad_mp = models::flux_2::ImageInput::from_wire_value(json!({
+        let bad_mp = models::flux_3_klein::ImageInput::from_wire_value(json!({
             "megapixels": 99
         }))
         .unwrap_err();
@@ -333,45 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn face_identity_requires_references_and_refine_embedder_slot() {
-        let spec = &models::face_identity::SPEC;
-        let extract_ep = spec.entrypoint("extract_faces").expect("extract_faces entrypoint");
-        let extract_refs = extract_ep.fields.iter().find(|f| f.name == "references").expect("extract references");
-        assert!(extract_refs.required, "extract_faces.references must be required");
-        let refine_ep = spec.entrypoint("refine_faces").expect("refine_faces entrypoint");
-        let refine_refs = refine_ep.fields.iter().find(|f| f.name == "references").expect("refine references");
-        assert!(refine_refs.required, "refine_faces.references must be required");
-
-        let embedder_slot = refine_ep
-            .slots
-            .expect("refine_faces slots")
-            .iter()
-            .find(|s| s.name == "face_embedder")
-            .expect("face_embedder slot");
-        assert!(embedder_slot.required);
-        assert_eq!(embedder_slot.default_ref, Some("fal/auraface@0.1.1"));
-        assert_eq!(embedder_slot.needs, None);
-
-        let doc = spec.to_package_manifest_json();
-        let refine_fn = doc["functions"]
-            .as_array()
-            .expect("functions array")
-            .iter()
-            .find(|f| f["name"] == "refine_faces")
-            .expect("refine_faces function");
-        let embedder_json = refine_fn["models"]
-            .as_array()
-            .expect("refine_faces models")
-            .iter()
-            .find(|m| m["slot"] == "face_embedder")
-            .expect("face_embedder model JSON");
-        assert_eq!(embedder_json.get("on_demand"), None);
-        assert_eq!(embedder_json["default"], json!("fal/auraface@0.1.1"));
-        assert_eq!(embedder_json.get("needs"), None);
-    }
-
-    #[test]
-    fn minimax_h3_image_pe_and_ideogram_4_6_magic_prompt_match_upstream_specs() {
+    fn minimax_h3_image_pe_and_qwen_image_2_enhancer_match_upstream_specs() {
         use cozy_plugin_spec::{NativeSystemPrompt, NativeUserFormat};
 
         // Live RTX 4090 qualification (`kyouko`, 2026-12-23): temperature 0.6 + max_tokens 6144
@@ -405,16 +369,9 @@ mod tests {
             (0.4, 2048, Some(2048), Some(false))
         );
 
-        let ideo = models::ideogram_4_6::SPEC.prompting.native_rewriter.expect("ideogram native_rewriter");
-        assert_eq!((ideo.top_k, ideo.temperature, ideo.top_p), (Some(20), 0.7, Some(0.8)));
-        assert_eq!(ideo.stop, &["<|im_end|>", "<|endoftext|>"]);
-        // Single-call 0.28 parity: no extra stage-1 brief LLM call.
-        assert!(ideo.t2i_brief_system.is_none());
-        assert!(matches!(ideo.system_t2i, NativeSystemPrompt::Static(s) if s.contains("compositional_deconstruction")));
-        let doc = models::ideogram_4_6::SPEC.to_package_manifest_json();
-        let nr = &doc["prompting"]["image"]["default"]["native_rewriter"];
+        let doc = models::minimax_h3_image::SPEC.to_package_manifest_json();
+        let nr = &doc["prompting"]["default"]["default"]["native_rewriter"];
         assert_eq!(nr["top_k"], json!(20));
-        assert!(nr.get("t2i_brief_system").is_none());
     }
 
     /// Owner decision (2026-12-20): `prompt` is the single canonical field across all prompt-bearing
@@ -519,28 +476,15 @@ mod tests {
         }
 
         let prompt_models = [
-            &models::anima::SPEC,
-            &models::fibo_2::SPEC,
-            &models::flux_2::SPEC,
             &models::flux_3_klein::SPEC,
-            &models::hidream_o1::SPEC,
-            &models::hunyuan_image_3::SPEC,
-            &models::hy_nomas::SPEC,
-            &models::ideogram_4_6::SPEC,
-            &models::kandinsky_6::SPEC,
-            &models::krea_2::SPEC,
-            &models::ltx_2_5::SPEC,
             &models::minimax_h3::SPEC,
             &models::minimax_h3_image::SPEC,
-            &models::moss_image::SPEC,
             &models::orbit::SPEC,
             &models::p_h3_image::SPEC,
             &models::qwen3::SPEC,
             &models::qwen3_5::SPEC,
-            &models::qwen3_6::SPEC,
             &models::qwen4::SPEC,
             &models::qwen_image_2::SPEC,
-            &models::sdxl::SPEC,
         ];
         for spec in prompt_models {
             let err = spec
@@ -596,55 +540,13 @@ mod tests {
         }
         for key in DIFFUSERS {
             assert!(
-                matches!(models::sdxl::GenerateInput::from_wire_value(json!({ (key): 1 })), Err(SchemaError::UnknownField { .. })),
-                "sdxl/generate must refuse `{key}`"
+                matches!(models::flux_3_klein::GenerateInput::from_wire_value(json!({ (key): 1 })), Err(SchemaError::UnknownField { .. })),
+                "flux.3-klein/generate must refuse `{key}`"
             );
         }
-        // LTX-2.5's schedule is fixed: it refuses `num_inference_steps` loudly rather than ignoring it.
-        assert!(matches!(
-            models::ltx_2_5::SPEC.check_retired_field(Some("generate"), "num_inference_steps"),
-            Err(SchemaError::RetiredField { .. })
-        ));
     }
 
-    #[test]
-    fn ltx_2_5_native_rewriter_uses_on_demand_generative_gemma4_expander_not_encode_only_text_encoder() {
-        let nr = models::ltx_2_5::SPEC
-            .prompting
-            .native_rewriter
-            .expect("ltx-2.5 native_rewriter");
-        assert_eq!(nr.t2i_slots, &["expander"]);
-        assert_eq!(nr.i2i_slots, &["expander"]);
-        assert!(!nr.t2i_slots.contains(&"text_encoder"));
-        assert!(!nr.i2i_slots.contains(&"text_encoder"));
-
-        let gen_ep = models::ltx_2_5::SPEC
-            .entrypoints
-            .iter()
-            .find(|ep| ep.name == "generate")
-            .expect("ltx-2.5 generate entrypoint");
-        let slots = gen_ep.slots.expect("ltx-2.5 generate slots");
-        let expander = slots
-            .iter()
-            .find(|s| s.name == "expander")
-            .expect("ltx-2.5 expander slot");
-        assert!(!expander.required);
-        assert_eq!(expander.default_ref, Some("google/gemma-4-e2b-it@0.2.0"));
-        assert_eq!(expander.needs, Some("false"));
-        assert_eq!(expander.components, &["model"]);
-
-        let te = slots
-            .iter()
-            .find(|s| s.name == "text_encoder")
-            .expect("ltx-2.5 text_encoder slot");
-        assert!(te.required);
-        assert_eq!(
-            te.default_ref,
-            Some("igorls/gemma-4-12b-it-heretic-v1-ltx-2.5@0.1.0")
-        );
-    }
-
-    /// One request vocabulary (xs-282): no field is named by a Diffusers word; Kandinsky-6 takes `guidance` like the rest.
+    /// One request vocabulary (xs-282): no field is named by a Diffusers word.
     #[test]
     fn no_field_is_named_by_a_diffusers_word() {
         const DIFFUSERS: [&str; 5] = ["num_inference_steps", "guidance_scale", "init_image", "mask_image", "inpaint_mask"];
@@ -655,8 +557,6 @@ mod tests {
                 }
             }
         }
-        let k6 = models::kandinsky_6::GenerateInput::from_wire_value(json!({"guidance": 4.0})).expect("kandinsky-6 takes `guidance`");
-        assert_eq!(k6.guidance, Some(4.0));
     }
 
     #[test]
@@ -701,13 +601,8 @@ mod tests {
             }
         }
         let renamed = [
-            (&models::anima::SPEC, "generate"),
-            (&models::anima::SPEC, "image"),
             (&models::minimax_h3::SPEC, "regenerate_shot"),
             (&models::minimax_h3::SPEC, "upscale"),
-            (&models::moss_image::SPEC, "image_to_image"),
-            (&models::sdxl::SPEC, "generate"),
-            (&models::sdxl::SPEC, "image"),
         ];
         for (spec, function) in renamed {
             let fields = spec.entrypoint(function).expect("entrypoint").fields;
@@ -737,7 +632,7 @@ mod tests {
                 }
             }
         }
-        assert!(total_recipes >= 60, "expected full catalog recipe coverage, got {total_recipes}");
+        assert!(total_recipes >= 20, "expected active catalog recipe coverage, got {total_recipes}");
 
         // Shared GGML exclude lists stay consistent.
         assert_eq!(shared::GGML_DEFAULT_EXCLUDES.len(), 10);
@@ -778,7 +673,7 @@ mod tests {
                 "family slug mapping must round-trip for {tfs_name:?}"
             );
         }
-        assert_eq!(checked_tfs_families, 15);
+        assert_eq!(checked_tfs_families, 3);
     }
 
     #[test]
@@ -831,8 +726,8 @@ mod tests {
         }
         // Regression guard: ensure flagship specs with custom or inline quantize specs were checked.
         assert!(
-            quantize_count >= 20,
-            "expected at least 20 built-in quantize entrypoints, found {quantize_count}"
+            quantize_count >= 8,
+            "expected at least 8 built-in quantize entrypoints, found {quantize_count}"
         );
         for flagship in ["_/qwen-image-2", "_/p-h3-image", "_/minimax-h3-image", "_/qwen4", "_/flux.3-klein"] {
             let spec = find_spec(flagship).expect("flagship spec");

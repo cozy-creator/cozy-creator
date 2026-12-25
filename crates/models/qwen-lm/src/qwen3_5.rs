@@ -33,7 +33,7 @@ use crate::common::{
     hf_text_obj, opt_f32, opt_usize, parse_hf_json_root, parse_max_position_embeddings,
     parse_mrope_sections, parse_mtp_draft_flag, parse_partial_rotary_dim, parse_rope_theta,
     parse_tie_word_embeddings, post_attn_norm_key, req_usize, resolve_lm_head_key, rms_norm_qwen,
-    rope_is_interleaved, swiglu,
+    rope_is_interleaved, says_gguf_values, swiglu,
 };
 
 /// Optional NextN / MTP draft-head weight-table and reduced-vocabulary (`d2t`) overrides.
@@ -128,7 +128,8 @@ pub struct Qwen35Config {
 
 impl Qwen35Config {
     /// Parse a standard HuggingFace Qwen3.5 `config.json` (nested `text_config` or flat root)
-    /// into a validated [`Qwen35Config`] with `zero_centered_rmsnorm = true`.
+    /// into a validated [`Qwen35Config`]. Its `cozy_gguf_canonical` says which form the weights' values have (absent:
+    /// Hugging Face's).
     pub fn from_hf_config_json(bytes: &[u8]) -> AuthorResult<Self> {
         const OP: &str = "qwen3_5::Qwen35Config::from_hf_config_json";
         let root = parse_hf_json_root(bytes, OP)?;
@@ -148,6 +149,7 @@ impl Qwen35Config {
             })
             .unwrap_or_default();
         let delta_net_k_heads = opt_usize(text_obj, "linear_num_key_heads").unwrap_or(heads);
+        let gguf_values = says_gguf_values(root_obj);
 
         let cfg = Self {
             vocab_size: req_usize(text_obj, "vocab_size", OP)?,
@@ -163,8 +165,8 @@ impl Qwen35Config {
             rope_theta: parse_rope_theta(text_obj, root_obj, 10_000_000.0),
             intermediate_size: req_usize(text_obj, "intermediate_size", OP)?,
             rms_norm_eps: opt_f32(text_obj, "rms_norm_eps").unwrap_or(1e-6),
-            zero_centered_rmsnorm: true,
-            gdn_repeat_interleave: true,
+            zero_centered_rmsnorm: !gguf_values,
+            gdn_repeat_interleave: !gguf_values,
             conv_kernel: opt_usize(text_obj, "linear_conv_kernel_dim").unwrap_or(4),
             delta_net_k_heads,
             delta_net_v_heads: opt_usize(text_obj, "linear_num_value_heads")
@@ -905,11 +907,13 @@ pub const MODEL: Lm = Lm {
     media: Some(MediaModel {
         layout: crate::qwen3_vl::vl_layout,
         encode: crate::qwen3_vl::vision_tower,
+        positions: Some(crate::qwen3_vl::build_tower_positions_4d),
     }),
     draft: Some(Draft {
         run: draft_forward,
         mode: DraftMode::ShiftedOwnKv,
     }),
+    chat_dialect: Some(crate::chat_dialect::QWEN_CHAT_DIALECT),
 };
 
 #[cfg(test)]

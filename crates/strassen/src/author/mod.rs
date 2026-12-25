@@ -5,12 +5,10 @@
 //! - [`net`]: Scoped PyTorch-familiar [`Net`] & [`Value`] recorder over [`crate::exec::GraphBuilder`]
 //!   with named weight derivation, eager shape validation, explicit D17 composites, state
 //!   versioning, and multi-slot composition (`net.slot("control")?`).
-//! - [`pipeline`]: Reusable platform execution loops ([`run_tiled_2d`], [`run_diffusion_loop`])
-//!   and the single-machine-first [`Request`] / [`ComputeHost`] (`compute` + async `spawn`) seam.
+//! - [`pipeline`]: Single-machine-first [`Request`] / [`ComputeHost`] (`compute` + async `spawn`) seam.
 //! - [`child`]: Typed [`Operation`], downward [`CancelToken`], nonblocking [`ChildDispatcher`],
 //!   [`Child`], [`Children`], and [`PermitReleaseGuard`].
-//! - [`tiling`]: Pure 2D/3D overlapping tile grid geometry, linear feather seam masks, and
-//!   OOM-step-down tile halving.
+//! - [`tile`]: Declarative ND [`TilePlan`] policies, windows, and accumulation.
 //!
 //! Strictly `#![forbid(unsafe_code)]`, zero `cozy-runtime` / `varena` / `cuda_ffi` exposure.
 
@@ -39,7 +37,6 @@ pub mod sampler;
 pub mod session;
 pub mod text;
 pub mod tile;
-pub mod tiling;
 mod tool_calls;
 pub mod weights;
 
@@ -62,13 +59,14 @@ pub use host_tensor::{
     validate_graph_inputs, validate_graph_inputs_map,
 };
 pub use llm::{
-    Cache, Chat, DeltaNet, DetokenizeOpts, Draft, DraftFn, DraftMode, DraftPolicy, ForwardFn,
-    GenerateOptions, Generated, Generating, GeneratingFuture, Grammar, Kv, KvRows, KvView,
-    LlmRuntimeStats, Lm, LmOut, Media, MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout,
-    MediaLayoutFn, MediaModel, MediaPiece, MediaPositions, MediaRows, MediaSpan, MediaTransform,
-    Part, PatchGrid, Patches, Penalties, Pos, Reasoning, Sampling, Session, SlotFacts, SourceRange,
-    StopReason, Stream, TextDelta, Tokens, Toks, Turn, Usage, UserPart,
-    configured_max_context_len,
+    Cache, CallFormFn, Chat, ChatDialectSpec, ChatRenderFn, DeltaNet, DetokenizeOpts, Draft,
+    DraftFn, DraftMode, DraftPolicy, ForwardFn, GenerateOptions, Generated, Generating,
+    GeneratingFuture, Grammar, HostTableCtx, HostTableGatherFn, HostTableSpec, InPlaceCursor, Kv,
+    KvRows, KvView, LlmRuntimeStats, Lm, LmOut, Media, MediaAttention, MediaFn, MediaInfo,
+    MediaKind, MediaLayout, MediaLayoutFn, MediaModel, MediaPiece, MediaPositions,
+    MediaPositionsFn, MediaRows, MediaSpan, MediaTransform, Part, PatchGrid, Patches, Penalties,
+    Pos, PromptBuilder, Reasoning, Sampling, Session, SlotFacts, SourceRange, StopReason, Stream,
+    TextDelta, ThinkingCutoffFn, Tokens, Toks, Turn, Usage, UserPart, configured_max_context_len,
 };
 pub use media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, AudioSpec, Bounded,
@@ -97,9 +95,8 @@ pub use facade::{
 };
 pub use pipeline::compile_plan_for;
 pub use pipeline::{
-    CfgMode, ComputeHost, ComputeOutcome, DenoiseIntegrator, DenoiseSchedule, DiffusionOutcome,
-    DiffusionRunConfig, LocalComputeHost, OperationId, RequestSpec, StepInput, Tiled2dConfig,
-    Tiled2dOutcome, decode_f32_slice, encode_f32_slice, run_diffusion_loop, run_tiled_2d,
+    ComputeHost, ComputeOutcome, LocalComputeHost, OperationId, RequestSpec, decode_f32_slice,
+    encode_f32_slice,
 };
 pub use registry::{
     DispatchToken, EntrypointDecodeFn, EntrypointInvokeFn, EntrypointInvokeTypedFn,
@@ -116,17 +113,12 @@ pub use sampler::{
 pub use session::{
     AuthorSession, CompiledForward, ExecReceipt, TargetInfo, WeightInvalidationSummary,
 };
-pub use tool_calls::{Function, ToolChoice, Tools};
+pub use tool_calls::{CallForm, Function, ToolChoice, Tools};
 pub use text::{
     Encoded, EncodedHostOutput, ImageSpan, LayerPack, Overflow, SpecialTokens, Tap, Taps, Template,
     TextEncode, TextEncoderRole, TextMeta, TokenKind,
 };
 pub use tile::{Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window, plan_tile_axis};
-pub use tiling::{
-    TileGrid2d, TileGrid3d, TileRect2d, TileRect3d, accumulate_tile_nchw_f32,
-    extract_tile_nchw_f32, feather_ramp_1d, feather_weights_2d, feather_weights_3d,
-    normalize_accumulated_nchw_f32, tile_spans_1d,
-};
 pub use weights::{
     AdapterOverlay, CheckpointMount, CheckpointWeightStore, EncodedWeightMeta, EncodedWeightPart,
     ProbeWeightResolver, SafetensorsMountOptions, WeightKeyFilterFn, WeightKeyMapFn,
@@ -136,18 +128,13 @@ pub use weights::{
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
     use crate::exec::check::verify_schedule;
-    use crate::exec::cuda_backend::{LiveBackendConfig, LiveExecBackend};
+    use crate::exec::cuda_backend::LiveExecBackend;
     use crate::exec::executor::ExecBackend;
-    use crate::exec::graph::{AttentionMask, AttentionParams, DType, TensorDesc, WeightEncoding};
-    use crate::exec::planner::{
-        HardwareBudget, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES, compile_plan_ladder,
-    };
+    use crate::exec::graph::{DType, TensorDesc, WeightEncoding};
+    use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
     use crate::kernels::SmArch;
-    use crate::author::callbacks::{NoopCallbacks, RunCallbacks};
     use crate::engine::Engine;
 
     const MIB: u64 = 1024 * 1024;
@@ -171,51 +158,6 @@ mod tests {
     ) {
         resolver.insert_f32(slot, key, shape).unwrap();
         backend.insert_weight_f32(slot, key, values);
-    }
-
-    fn eager_conv2d_nchw(
-        x: &[f32],
-        w: &[f32],
-        bias: Option<&[f32]>,
-        c_in: usize,
-        h_in: usize,
-        w_in: usize,
-        c_out: usize,
-        kh: usize,
-        kw: usize,
-        pad_h: usize,
-        pad_w: usize,
-    ) -> Vec<f32> {
-        let h_out = h_in + 2 * pad_h - kh + 1;
-        let w_out = w_in + 2 * pad_w - kw + 1;
-        let mut out = vec![0.0_f32; c_out * h_out * w_out];
-        for oc in 0..c_out {
-            let bv = bias.map_or(0.0, |b| b[oc]);
-            for oh in 0..h_out {
-                for ow in 0..w_out {
-                    let mut acc = bv;
-                    for ic in 0..c_in {
-                        for ky in 0..kh {
-                            let iy = (oh + ky) as isize - pad_h as isize;
-                            if iy < 0 || iy >= h_in as isize {
-                                continue;
-                            }
-                            for kx in 0..kw {
-                                let ix = (ow + kx) as isize - pad_w as isize;
-                                if ix < 0 || ix >= w_in as isize {
-                                    continue;
-                                }
-                                let xv = x[(ic * h_in + iy as usize) * w_in + ix as usize];
-                                let wv = w[((oc * c_in + ic) * kh + ky) * kw + kx];
-                                acc += xv * wv;
-                            }
-                        }
-                    }
-                    out[(oc * h_out + oh) * w_out + ow] = acc;
-                }
-            }
-        }
-        out
     }
 
     fn eager_silu(x: &[f32]) -> Vec<f32> {
@@ -245,614 +187,6 @@ mod tests {
             }
         }
         out
-    }
-
-    struct ProgressCounter {
-        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        calls: Vec<(usize, usize)>,
-    }
-
-    impl ProgressCounter {
-        fn new() -> Self {
-            Self {
-                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                calls: Vec::new(),
-            }
-        }
-    }
-
-    impl RunCallbacks for ProgressCounter {
-        fn on_progress(&mut self, step: usize, total_steps: usize, _sigma: f64) {
-            self.calls.push((step, total_steps));
-        }
-
-        fn cancel_token(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-            std::sync::Arc::clone(&self.cancel)
-        }
-    }
-
-    // ========================================================================
-    // PROOF TEST 1: `MiniUpscaler` in < 40 lines of pure model math!
-    // ========================================================================
-
-    /// Complete multi-layer residual Conv2d upscaler model written in < 20 lines of pure math.
-    fn mini_upscaler_forward<'p>(net: &Net<'p>, x: Value<'p>) -> AuthorResult<Value<'p>> {
-        let h0 = net.conv2d("conv_in", x, 4, [1, 1], [1, 1], [0, 0])?;
-        let res = net.block(0, "res_blocks", |b| {
-            let h1 = b.conv2d("conv1", h0, 4, [1, 1], [1, 1], [0, 0])?;
-            let h1 = b.silu(h1)?;
-            let h2 = b.conv2d("conv2", h1, 4, [1, 1], [1, 1], [0, 0])?;
-            b.add(h0, h2)
-        })?;
-        net.conv2d("conv_out", res, 3, [1, 1], [1, 1], [0, 0])
-    }
-
-    #[test]
-    fn test_1_mini_upscaler_tiled_2d_exact_parity_zero_allocs_and_oom_tile_halving() {
-        let mut resolver = MemoryWeightResolver::new();
-        let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
-
-        let w_in = deterministic_weights(1, 4 * 3, 0.02);
-        let b_in = deterministic_weights(2, 4, 0.01);
-        let w_c1 = deterministic_weights(3, 4 * 4, 0.02);
-        let b_c1 = deterministic_weights(4, 4, 0.01);
-        let w_c2 = deterministic_weights(5, 4 * 4, 0.02);
-        let b_c2 = deterministic_weights(6, 4, 0.01);
-        let w_out = deterministic_weights(7, 3 * 4, 0.02);
-        let b_out = deterministic_weights(8, 3, 0.01);
-
-        register_f32_weight(
-            &mut resolver,
-            &mut backend,
-            "model",
-            "conv_in.weight",
-            &[4, 3, 1, 1],
-            &w_in,
-        );
-        register_f32_weight(
-            &mut resolver,
-            &mut backend,
-            "model",
-            "conv_in.bias",
-            &[4],
-            &b_in,
-        );
-        register_f32_weight(
-            &mut resolver,
-            &mut backend,
-            "model",
-            "res_blocks.0.conv1.weight",
-            &[4, 4, 1, 1],
-            &w_c1,
-        );
-        register_f32_weight(
-            &mut resolver,
-            &mut backend,
-            "model",
-            "res_blocks.0.conv1.bias",
-            &[4],
-            &b_c1,
-        );
-        register_f32_weight(
-            &mut resolver,
-            &mut backend,
-            "model",
-            "res_blocks.0.conv2.weight",
-            &[4, 4, 1, 1],
-            &w_c2,
-        );
-        register_f32_weight(
-            &mut resolver,
-            &mut backend,
-            "model",
-            "res_blocks.0.conv2.bias",
-            &[4],
-            &b_c2,
-        );
-        register_f32_weight(
-            &mut resolver,
-            &mut backend,
-            "model",
-            "conv_out.weight",
-            &[3, 4, 1, 1],
-            &w_out,
-        );
-        register_f32_weight(
-            &mut resolver,
-            &mut backend,
-            "model",
-            "conv_out.bias",
-            &[3],
-            &b_out,
-        );
-
-        let (c_in, h, w) = (3usize, 10usize, 10usize);
-        let image: Vec<f32> = (0..(c_in * h * w))
-            .map(|i| ((i as f32) * 0.07).sin() * 0.5)
-            .collect();
-
-        // Direct full-image eager reference (pixel-local 1x1 convs guarantee exact parity across
-        // overlapping feather-blended tiles!).
-        let e_h0 = eager_conv2d_nchw(&image, &w_in, Some(&b_in), 3, h, w, 4, 1, 1, 0, 0);
-        let e_h1 = eager_silu(&eager_conv2d_nchw(
-            &e_h0,
-            &w_c1,
-            Some(&b_c1),
-            4,
-            h,
-            w,
-            4,
-            1,
-            1,
-            0,
-            0,
-        ));
-        let e_h2 = eager_conv2d_nchw(&e_h1, &w_c2, Some(&b_c2), 4, h, w, 4, 1, 1, 0, 0);
-        let e_res = eager_add(&e_h0, &e_h2);
-        let eager_out = eager_conv2d_nchw(&e_res, &w_out, Some(&b_out), 4, h, w, 3, 1, 1, 0, 0);
-
-        let budget = HardwareBudget {
-            usable_vram_bytes: 256 * MIB,
-            vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
-            steps: 1,
-            block_compute_ms_hint: 5.0,
-        };
-        let cfg = Tiled2dConfig::new(6, 6, 2, 2, budget).with_min_tile_size(3);
-        let mut cb = ProgressCounter::new();
-
-        let outcome = run_tiled_2d(
-            &image,
-            c_in,
-            h,
-            w,
-            3,
-            &cfg,
-            &resolver,
-            &mut backend,
-            &mut cb,
-            mini_upscaler_forward,
-        )
-        .expect("MiniUpscaler tiled 2D run must succeed");
-
-        assert_eq!(outcome.out_height, h);
-        assert_eq!(outcome.out_width, w);
-        assert_eq!(
-            outcome.tiles_processed, 4,
-            "10x10 with 6x6 overlap-2 produces 2x2=4 tiles"
-        );
-        assert_eq!(outcome.total_allocations_during_run, 0);
-        assert_eq!(cb.calls.len(), 4);
-        assert_eq!(cb.calls.last().copied(), Some((4, 4)));
-
-        let max_err = outcome
-            .output
-            .iter()
-            .zip(eager_out.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(
-            max_err < 1e-5,
-            "tiled MiniUpscaler must match direct eager execution (max_err={max_err})"
-        );
-
-        // Verify OOM-triggered tile halving when a large tile's arena exceeds the tight VRAM cap:
-        // 128x128x24 F32 input+output = 3 MiB -> 4 MiB VMM arena + 2 MiB pinned weight = 6 MiB > 4 MiB;
-        // halving to 64x64 drops arena to 768 KiB -> 2 MiB VMM arena + 2 MiB pinned = 4 MiB <= 4 MiB!
-        let mut big_resolver = MemoryWeightResolver::new();
-        let mut big_backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
-        let (big_c, big_h, big_w) = (24usize, 128usize, 128usize);
-        let w_big = deterministic_weights(9, big_c * big_c, 0.005);
-        register_f32_weight(
-            &mut big_resolver,
-            &mut big_backend,
-            "model",
-            "conv.weight",
-            &[big_c, big_c, 1, 1],
-            &w_big,
-        );
-        let big_img = vec![0.1_f32; big_c * big_h * big_w];
-        let tight_budget = HardwareBudget {
-            usable_vram_bytes: 4 * MIB,
-            vram_cap_bytes: Some(4 * MIB),
-            pcie_h2d_gbps: 25.0,
-            steps: 1,
-            block_compute_ms_hint: 5.0,
-        };
-        let tight_cfg = Tiled2dConfig::new(128, 128, 4, 4, tight_budget).with_min_tile_size(16);
-        let mut noop = NoopCallbacks::new();
-        let halved = run_tiled_2d(
-            &big_img,
-            big_c,
-            big_h,
-            big_w,
-            big_c,
-            &tight_cfg,
-            &big_resolver,
-            &mut big_backend,
-            &mut noop,
-            |net, x| net.conv2d("conv", x, big_c, [1, 1], [1, 1], [0, 0]),
-        )
-        .expect("OOM tile halving must shrink 128x128 -> <=64x64 and succeed");
-        assert!(
-            halved.tile_halvings >= 1,
-            "expected at least 1 OOM tile halving, got {}",
-            halved.tile_halvings
-        );
-        assert!(halved.final_tile_height <= 64);
-        assert_eq!(halved.total_allocations_during_run, 0);
-    }
-
-    // ========================================================================
-    // PROOF TEST 2: `MiniDit` (< 60 lines of model code) + PartialResidentPin
-    // + Warm 0 B pinned movement + OOM step-down!
-    // ========================================================================
-
-    /// Complete multi-block DiT model (RMSNorm + QKV/O Attention + QK-Norm+RoPE + SwiGLU MLP)
-    /// written in ~45 lines of pure math!
-    fn mini_dit_forward<'p>(
-        net: &Net<'p>,
-        x: Value<'p>,
-        cos: Value<'p>,
-        sin: Value<'p>,
-        num_blocks: usize,
-        heads: usize,
-        head_dim: usize,
-    ) -> AuthorResult<Value<'p>> {
-        let shape = net.shape(x)?;
-        let (b, seq, dim) = (shape[0], shape[1], shape[2]);
-        let mlp_dim = dim * 2;
-        let mut h = x;
-
-        for idx in 0..num_blocks {
-            h = net.block(idx, "blocks", |blk| {
-                let norm1 = blk.rms_norm_weighted("norm1", h, 1e-6)?;
-                let q = blk.reshape(blk.linear("to_q", norm1, dim)?, [b, seq, heads, head_dim])?;
-                let k = blk.reshape(blk.linear("to_k", norm1, dim)?, [b, seq, heads, head_dim])?;
-                let v = blk.reshape(blk.linear("to_v", norm1, dim)?, [b, seq, heads, head_dim])?;
-                let (q, k) = blk.qk_norm_rope(q, k, cos, sin, 1e-6)?;
-                let attn = blk.attention(
-                    q,
-                    k,
-                    v,
-                    AttentionParams {
-                        heads,
-                        kv_heads: heads,
-                        head_dim,
-                        mask: AttentionMask::Dense,
-                        scale: None,
-                    },
-                )?;
-                let attn_flat = blk.reshape(attn, [b, seq, dim])?;
-                let attn_out = blk.linear("to_out", attn_flat, dim)?;
-                let h_mid = blk.add(h, attn_out)?;
-
-                let norm2 = blk.rms_norm_weighted("norm2", h_mid, 1e-6)?;
-                let gate = blk.linear("mlp_gate", norm2, mlp_dim)?;
-                let up = blk.linear("mlp_up", norm2, mlp_dim)?;
-                let act = blk.silu_mul(gate, up)?;
-                let mlp_out = blk.linear("mlp_down", act, dim)?;
-                blk.add(h_mid, mlp_out)
-            })?;
-        }
-
-        net.linear("final_proj", h, dim)
-    }
-
-    fn populate_mini_dit_weights(
-        num_blocks: usize,
-        dim: usize,
-        head_dim: usize,
-    ) -> (MemoryWeightResolver, LiveExecBackend) {
-        let mlp_dim = dim * 2;
-        let mut resolver = MemoryWeightResolver::new();
-        let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
-
-        for idx in 0..num_blocks {
-            let p = format!("blocks.{idx}");
-            let s = idx + 1;
-            register_f32_weight(
-                &mut resolver,
-                &mut backend,
-                "model",
-                &format!("{p}.norm1.weight"),
-                &[dim],
-                &vec![1.0_f32; dim],
-            );
-            register_f32_weight(
-                &mut resolver,
-                &mut backend,
-                "model",
-                &format!("{p}.to_q.weight"),
-                &[dim, dim],
-                &deterministic_weights(s * 11, dim * dim, 0.01),
-            );
-            register_f32_weight(
-                &mut resolver,
-                &mut backend,
-                "model",
-                &format!("{p}.to_k.weight"),
-                &[dim, dim],
-                &deterministic_weights(s * 13, dim * dim, 0.01),
-            );
-            register_f32_weight(
-                &mut resolver,
-                &mut backend,
-                "model",
-                &format!("{p}.to_v.weight"),
-                &[dim, dim],
-                &deterministic_weights(s * 17, dim * dim, 0.01),
-            );
-            register_f32_weight(
-                &mut resolver,
-                &mut backend,
-                "model",
-                &format!("{p}.norm_q.weight"),
-                &[head_dim],
-                &vec![1.0_f32; head_dim],
-            );
-            register_f32_weight(
-                &mut resolver,
-                &mut backend,
-                "model",
-                &format!("{p}.norm_k.weight"),
-                &[head_dim],
-                &vec![1.0_f32; head_dim],
-            );
-            register_f32_weight(
-                &mut resolver,
-                &mut backend,
-                "model",
-                &format!("{p}.to_out.weight"),
-                &[dim, dim],
-                &deterministic_weights(s * 19, dim * dim, 0.01),
-            );
-            register_f32_weight(
-                &mut resolver,
-                &mut backend,
-                "model",
-                &format!("{p}.norm2.weight"),
-                &[dim],
-                &vec![1.0_f32; dim],
-            );
-            register_f32_weight(
-                &mut resolver,
-                &mut backend,
-                "model",
-                &format!("{p}.mlp_gate.weight"),
-                &[mlp_dim, dim],
-                &deterministic_weights(s * 23, mlp_dim * dim, 0.01),
-            );
-            register_f32_weight(
-                &mut resolver,
-                &mut backend,
-                "model",
-                &format!("{p}.mlp_up.weight"),
-                &[mlp_dim, dim],
-                &deterministic_weights(s * 29, mlp_dim * dim, 0.01),
-            );
-            register_f32_weight(
-                &mut resolver,
-                &mut backend,
-                "model",
-                &format!("{p}.mlp_down.weight"),
-                &[dim, mlp_dim],
-                &deterministic_weights(s * 31, dim * mlp_dim, 0.01),
-            );
-        }
-        register_f32_weight(
-            &mut resolver,
-            &mut backend,
-            "model",
-            "final_proj.weight",
-            &[dim, dim],
-            &deterministic_weights(99, dim * dim, 0.01),
-        );
-        (resolver, backend)
-    }
-
-    fn rope_tables_bytes(seq: usize, head_dim: usize) -> (Vec<u8>, Vec<u8>) {
-        let half = head_dim / 2;
-        let mut cos = Vec::with_capacity(seq * half);
-        let mut sin = Vec::with_capacity(seq * half);
-        for s in 0..seq {
-            for i in 0..half {
-                let freq = 1.0_f64 / 10_000.0_f64.powf((2 * i) as f64 / (head_dim as f64));
-                let angle = (s as f64) * freq;
-                cos.push(angle.cos() as f32);
-                sin.push(angle.sin() as f32);
-            }
-        }
-        (
-            encode_f32_slice(&cos, DType::F32).unwrap(),
-            encode_f32_slice(&sin, DType::F32).unwrap(),
-        )
-    }
-
-    #[test]
-    fn test_2_mini_dit_partial_resident_pin_warm_zero_movement_and_oom_stepdown() {
-        let (batch, seq, heads, head_dim) = (1usize, 4usize, 2usize, 4usize);
-        let dim = heads * head_dim;
-        let (cos_bytes, sin_bytes) = rope_tables_bytes(seq, head_dim);
-        let extra_descs = [
-            (
-                "cos",
-                TensorDesc::contiguous(vec![seq, head_dim / 2], DType::F32),
-            ),
-            (
-                "sin",
-                TensorDesc::contiguous(vec![seq, head_dim / 2], DType::F32),
-            ),
-        ];
-
-        // Part A: 5-block MiniDit under 12 MiB cap:
-        //   arena (2 MiB) + pinned final_proj (2 MiB) + 5 blocks (10 MiB) = 14 MiB (> 12 MiB)
-        //   => planner selects PartialResidentPin { pinned_prefix_blocks: 2, tail_ring_slots: 2 }
-        //      (2 + 2 + 2*2 + 2*2 = 12 MiB): 2 prefix blocks permanently pinned, tail streamed in
-        //      a 2-slot async ring!
-        let (resolver_5, mut backend_5) = populate_mini_dit_weights(5, dim, head_dim);
-        let budget_partial = HardwareBudget {
-            usable_vram_bytes: 6 * VMM_PAGE_GRANULARITY_BYTES, // 12 MiB
-            vram_cap_bytes: Some(6 * VMM_PAGE_GRANULARITY_BYTES),
-            pcie_h2d_gbps: 25.0,
-            steps: 4,
-            block_compute_ms_hint: 5.0,
-        };
-        let cfg_5 = DiffusionRunConfig::new([batch, seq, dim], DType::F32, 42, 4, budget_partial);
-
-        // Cold 4-step run: step 0 uploads pinned prefix blocks once; steps 1..3 reuse them with 0 B!
-        let mut cb1 = ProgressCounter::new();
-        let run1 = run_diffusion_loop(
-            &extra_descs,
-            &cfg_5,
-            &resolver_5,
-            &mut backend_5,
-            &mut cb1,
-            |net, ins| mini_dit_forward(net, ins[0], ins[1], ins[2], 5, heads, head_dim),
-            |_step, extra_ids| {
-                let mut m = BTreeMap::new();
-                m.insert(extra_ids[0], cos_bytes.clone());
-                m.insert(extra_ids[1], sin_bytes.clone());
-                Ok(m)
-            },
-        )
-        .expect("cold 4-step PartialResidentPin MiniDit run");
-
-        assert_eq!(run1.steps_completed, 4);
-        assert_eq!(run1.total_allocations_during_run, 0);
-        assert_eq!(cb1.calls.len(), 4);
-        for &mode in &run1.residency_modes {
-            assert_eq!(
-                mode,
-                ResidencyMode::PartialResidentPin {
-                    pinned_prefix_blocks: 2,
-                    tail_ring_slots: 2,
-                }
-            );
-        }
-        assert!(
-            backend_5.stats().pinned_bytes_uploaded_total > 0,
-            "cold run must upload pinned prefix blocks once"
-        );
-        assert_eq!(
-            backend_5.stats().pinned_bytes_uploaded_last_run,
-            0,
-            "step 4 must move 0 B for pinned prefix blocks"
-        );
-        let pinned_after_cold = backend_5.stats().pinned_bytes_uploaded_total;
-
-        // Second WARM 4-step run on the exact same backend: 0 B moved for pinned prefix blocks!
-        let mut cb2 = NoopCallbacks::new();
-        let run2 = run_diffusion_loop(
-            &extra_descs,
-            &cfg_5,
-            &resolver_5,
-            &mut backend_5,
-            &mut cb2,
-            |net, ins| mini_dit_forward(net, ins[0], ins[1], ins[2], 5, heads, head_dim),
-            |_step, extra_ids| {
-                let mut m = BTreeMap::new();
-                m.insert(extra_ids[0], cos_bytes.clone());
-                m.insert(extra_ids[1], sin_bytes.clone());
-                Ok(m)
-            },
-        )
-        .expect("warm 4-step PartialResidentPin MiniDit run");
-
-        assert_eq!(
-            run2.latent_bytes, run1.latent_bytes,
-            "warm run must be bit-identical"
-        );
-        assert_eq!(run2.total_allocations_during_run, 0);
-        assert_eq!(
-            backend_5.stats().pinned_bytes_uploaded_total,
-            pinned_after_cold,
-            "warm second request must move 0 B for pinned prefix blocks!"
-        );
-        assert_eq!(backend_5.stats().pinned_bytes_uploaded_last_run, 0);
-        assert!(backend_5.stats().warm_prepare_hits >= 7);
-
-        // Part B: 4-block MiniDit OOM-catch step-down test!
-        // FullResident = arena(2 MiB) + pinned(2 MiB) + 4*2 MiB = 12 MiB.
-        // Tier 1 PartialResidentPin { pinned_prefix_blocks: 1, tail_ring_slots: 2 } = 10 MiB.
-        // Inject `oom_limit_bytes = 10 MiB` so optimistic FullResident hits OOM, drains cleanly,
-        // steps down to PartialResidentPin, and matches unthrottled FullResident bit-for-bit!
-        let (resolver_4, mut backend_full) = populate_mini_dit_weights(4, dim, head_dim);
-        let budget_open = HardwareBudget {
-            usable_vram_bytes: 64 * MIB,
-            vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
-            steps: 4,
-            block_compute_ms_hint: 5.0,
-        };
-        let cfg_4 = DiffusionRunConfig::new([batch, seq, dim], DType::F32, 7, 4, budget_open);
-
-        let mut cb_full = NoopCallbacks::new();
-        let out_full = run_diffusion_loop(
-            &extra_descs,
-            &cfg_4,
-            &resolver_4,
-            &mut backend_full,
-            &mut cb_full,
-            |net, ins| mini_dit_forward(net, ins[0], ins[1], ins[2], 4, heads, head_dim),
-            |_step, extra_ids| {
-                let mut m = BTreeMap::new();
-                m.insert(extra_ids[0], cos_bytes.clone());
-                m.insert(extra_ids[1], sin_bytes.clone());
-                Ok(m)
-            },
-        )
-        .expect("4-block FullResident run");
-        assert!(
-            out_full
-                .residency_modes
-                .iter()
-                .all(|&m| m == ResidencyMode::FullResident)
-        );
-
-        let (_, mut backend_oom) = populate_mini_dit_weights(4, dim, head_dim);
-        *backend_oom.config_mut() = LiveBackendConfig {
-            enable_cuda_graphs: false,
-            oom_limit_bytes: Some(5 * VMM_PAGE_GRANULARITY_BYTES), // 10 MiB
-        };
-        let mut cb_oom = NoopCallbacks::new();
-        let out_oom = run_diffusion_loop(
-            &extra_descs,
-            &cfg_4,
-            &resolver_4,
-            &mut backend_oom,
-            &mut cb_oom,
-            |net, ins| mini_dit_forward(net, ins[0], ins[1], ins[2], 4, heads, head_dim),
-            |_step, extra_ids| {
-                let mut m = BTreeMap::new();
-                m.insert(extra_ids[0], cos_bytes.clone());
-                m.insert(extra_ids[1], sin_bytes.clone());
-                Ok(m)
-            },
-        )
-        .expect("4-block OOM step-down run");
-
-        assert!(
-            out_oom.step_downs_total >= 4,
-            "each step should step down from FullResident"
-        );
-        assert!(backend_oom.stats().drain_count >= 1);
-        assert_eq!(out_oom.total_allocations_during_run, 0);
-        assert!(
-            out_oom.residency_modes.iter().all(|m| matches!(
-                m,
-                ResidencyMode::PartialResidentPin {
-                    pinned_prefix_blocks: 1,
-                    tail_ring_slots: 2,
-                }
-            )),
-            "expected PartialResidentPin step-down, got {:?}",
-            out_oom.residency_modes
-        );
-        assert_eq!(
-            out_oom.latent_bytes, out_full.latent_bytes,
-            "OOM step-down must produce bit-identical denoised latent vs FullResident"
-        );
     }
 
     // ========================================================================
