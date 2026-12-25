@@ -2613,13 +2613,15 @@ mod tests {
         names
     }
 
-    /// Killed before each change it makes to the disk, on a computer with none, with an earlier one, with one or a part of one beside the
-    /// kernels, on a rental also on another disk: the next start has a whole package, and nothing else is left.
+    /// Killed before each write, copy, rename, link, new folder, removal and sync of its own: on a computer with none, with an earlier
+    /// one, with one or a part of one beside the kernels, on a rental also on another disk. The next start has a whole package, and
+    /// nothing else is left.
     #[cfg(target_os = "linux")]
     #[ignore = "needs strace"]
     #[test]
     fn a_package_is_whole_wherever_its_install_is_killed() {
-        let changes = ["openat", "write", "copy_file_range", "rename", "renameat2", "linkat", "symlinkat", "mkdir", "unlink", "unlinkat", "rmdir", "fsync"];
+        // strace counts each thread's calls, so with `openat` it would only kill the program while that starts.
+        let changes = ["write", "copy_file_range", "rename", "renameat2", "linkat", "symlinkat", "mkdir", "unlink", "unlinkat", "rmdir", "fsync"];
         for (before, change) in ["none", "earlier", "flat", "part", "rental"].into_iter().flat_map(|before| changes.map(|change| (before, change))) {
             for nth in 1.. {
                 let (tmp, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir_in("/dev/shm").unwrap());
