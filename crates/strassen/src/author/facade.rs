@@ -1346,6 +1346,10 @@ pub trait RequestHost {
     fn sync_compute(&mut self) -> AuthorResult<()> {
         Ok(())
     }
+    /// Whether a tensor lies on the GPU, where kernels can read it.
+    fn is_on_card(&self, _handle_id: u64) -> bool {
+        false
+    }
     fn is_cuda_host(&self) -> bool {
         false
     }
@@ -3712,6 +3716,7 @@ impl<'r> Request<'r> {
                 },
             )?
         };
+        let graph = large_outputs_leave(graph);
         let resolved_dynamic = collect_ordered_dynamic_inputs(
             op_name,
             &graph,
@@ -4386,6 +4391,16 @@ impl<'r> Request<'r> {
         let mut in_handles = Vec::with_capacity(old_handles.len() + input_handles.len());
         in_handles.extend_from_slice(&old_handles);
         in_handles.extend_from_slice(&input_handles);
+        let graph = {
+            let h = self.host.borrow();
+            let steady = graph.inputs[state_count..].iter().zip(&bound_inputs);
+            let on_card = steady.filter_map(|(&val, bound)| match bound {
+                BoundInput::Tensor(t) if h.is_on_card(t.handle_id) => Some(val),
+                _ => None,
+            });
+            let on_card = on_card.collect();
+            large_inputs_stay(graph, on_card)
+        };
 
         // Fast path: direct unaliased in-place `write_slice` state update with minimal undo region.
         if !has_extra_output {
@@ -5762,6 +5777,46 @@ fn lineage_for_dynamic_input(item: &ResolvedDynamicInput) -> [u8; 32] {
     }
 }
 
+/// From so many bytes on it's worth the few milliseconds of launching a pass's kernels one by one, or of capturing a
+/// step's graph anew for the next request, that its working memory doesn't hold a second copy of them.
+const WORTH_HOLDING_ONCE: u64 = 512 << 20;
+
+fn held_once(graph: &OpGraph, vals: BTreeSet<ValId>) -> Option<BTreeSet<ValId>> {
+    let bytes = vals.iter().filter_map(|&val| graph.value_desc(val)?.byte_len().ok());
+    (bytes.sum::<u64>() >= WORTH_HOLDING_ONCE).then_some(vals)
+}
+
+/// What a pass makes for later ones and is done with before it ends, such as each block's keys and values.
+fn large_outputs_leave(graph: OpGraph) -> OpGraph {
+    // No merged step makes an output of these.
+    let own_step = |op: &OpKind| {
+        matches!(op, OpKind::QkNormRope { .. } | OpKind::Reshape { .. } | OpKind::Slice { .. } | OpKind::Permute { .. })
+    };
+    let read: BTreeSet<ValId> = graph.nodes.iter().flat_map(|node| node.inputs.iter().copied()).collect();
+    let made: BTreeSet<ValId> = graph
+        .nodes
+        .iter()
+        .filter(|node| own_step(&node.op))
+        .flat_map(|node| node.outputs.iter().copied())
+        .filter(|val| read.contains(val) && graph.outputs.contains(val))
+        .collect();
+    match held_once(&graph, made) {
+        Some(leaving) => graph.with_leaving(leaving),
+        None => graph,
+    }
+}
+
+/// What every step reads and none changes is read where it lies, not from a copy in the working memory. Small ones may be
+/// what a kernel looks up in the arena before it launches.
+fn large_inputs_stay(graph: OpGraph, on_card: BTreeSet<ValId>) -> OpGraph {
+    let large = |val: &ValId| graph.value_desc(*val).is_some_and(|desc| desc.byte_len().is_ok_and(|n| n >= 1 << 20));
+    let read_only = on_card.into_iter().filter(|val| large(val) && !graph.outputs.contains(val)).collect();
+    match held_once(&graph, read_only) {
+        Some(stay) => graph.with_in_place(stay),
+        None => graph,
+    }
+}
+
 fn materialize_bound_handles_raw<'r>(
     host: &SharedHost<'r>,
     items: &[BoundInput<'r>],
@@ -7055,7 +7110,11 @@ impl RequestHost for SessionRequestHost<'_> {
         let mut input_map: BTreeMap<ValId, ExecInput<'_>> = BTreeMap::new();
         for (&val_id, &hid) in graph.inputs.iter().zip(input_handles) {
             let dev_id = self.lookup_device("run_graph_handles", hid)?.clone();
-            input_map.insert(val_id, ExecInput::Device(dev_id));
+            let input = match graph.in_place.contains(&val_id) {
+                true => ExecInput::DeviceDirect(dev_id),
+                false => ExecInput::Device(dev_id),
+            };
+            input_map.insert(val_id, input);
         }
         let mut output_bindings = BTreeMap::new();
         for out_val in graph.unique_outputs() {
@@ -7106,6 +7165,10 @@ impl RequestHost for SessionRequestHost<'_> {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.session.backend().engine().sync_compute()?;
         Ok(())
+    }
+
+    fn is_on_card(&self, handle_id: u64) -> bool {
+        self.lookup_device("is_on_card", handle_id).is_ok_and(|dev| self.session.tensor_store().is_cuda_device(dev))
     }
 
     fn is_cuda_host(&self) -> bool {

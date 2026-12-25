@@ -256,12 +256,14 @@ fn allocate_arena_from_byte_lens(
             intervals.entry(out).or_insert((idx, idx));
         }
     }
-    // Graph outputs remain live past the final node so callers can read them after TerminalJoin.
+    // Graph outputs remain live past the final node so callers can read them after TerminalJoin, but those that leave.
     let graph_inputs: std::collections::BTreeSet<ValId> = graph.inputs.iter().copied().collect();
     let graph_outputs: std::collections::BTreeSet<ValId> = graph.outputs.iter().copied().collect();
     for &out in &graph.outputs {
         let entry = intervals.entry(out).or_insert((0, num_nodes));
-        entry.1 = num_nodes;
+        if !graph.leaving.contains(&out) {
+            entry.1 = num_nodes;
+        }
     }
 
     // Zero-byte arena aliasing for read-only `Reshape` views and last-use in-place `QkNormRope`
@@ -961,6 +963,7 @@ pub fn op_is_physically_row_stripeable(op: &OpKind) -> bool {
 /// Otherwise returns `Ok(None)` so the planner refuses rather than dividing an untiled estimate.
 pub fn physically_stripeable_rows(graph: &OpGraph) -> Result<Option<usize>, PlanError> {
     if !graph.is_stripeable
+        || !graph.leaving.is_empty()
         || !graph.states.is_empty()
         || graph.nodes.is_empty()
         || graph.inputs.is_empty()

@@ -395,3 +395,116 @@ pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightMani
         is_quantizable_block_linear,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use strassen::exec::graph::{OpGraph, OpKind};
+    use strassen::exec::{ExecTarget, allocate_arena, plan_residency_ladder, resolve_workspaces, select_kernels_for_graph, verify_schedule};
+    use strassen::HardwareBudget;
+
+    use super::*;
+    use crate::build_joint_layout;
+
+    struct Int8Blocks;
+
+    impl WeightResolver for Int8Blocks {
+        fn resolve(&self, _slot: &str, key: &str) -> AuthorResult<WeightMeta> {
+            let int8 = is_quantizable_block_linear(key);
+            Ok(WeightMeta::new(2, if int8 { WeightEncoding::Int8 } else { WeightEncoding::Bf16 }))
+        }
+
+        fn contains(&self, _slot: &str, key: &str) -> bool {
+            !key.ends_with(".bias")
+        }
+    }
+
+    /// What the smallest plan for `graph` takes beside `kept` bytes.
+    fn need(graph: &OpGraph, kept: u64) -> u64 {
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 42,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let mut choices = select_kernels_for_graph(graph, ExecTarget::Sm120).unwrap();
+        // The rows of a linear layer quantized to INT8.
+        let quantized = |node: &strassen::exec::graph::OpNode| match &node.op {
+            OpKind::Linear { .. } => graph.value_desc(node.inputs[0]).unwrap().numel().unwrap() as u64,
+            _ => 0,
+        };
+        resolve_workspaces(graph, &mut choices, |node, _| Ok(quantized(node))).unwrap();
+        let ladder = plan_residency_ladder(graph, &allocate_arena(graph, &choices).unwrap(), &budget).unwrap();
+        for plan in &ladder.plans {
+            verify_schedule(graph, plan).unwrap();
+        }
+        ladder.plans.iter().map(|plan| plan.peak_total_vram_bytes).min().unwrap() + kept
+    }
+
+    /// The pass over a prompt with references, one step, and the bytes of the references' keys and values.
+    fn graphs(megapixels: u32, references: usize) -> (OpGraph, OpGraph, u64) {
+        let cfg = QwenImage2Config::base_21();
+        let side = (f64::from(megapixels << 20).sqrt() / 16.0).round() as u32;
+        let grids: Vec<(u32, u32)> = (0..references).map(|i| if i == 0 { (side, side) } else { (64, 64) }).collect();
+        let text = 100 + references;
+        let pads: Vec<bool> = (0..text).map(|i| i < references).collect();
+        let joint =
+            build_joint_layout(text, (side, side), &grids, Some(&pads), false, cfg.axes_dims_rope).unwrap();
+        let (prefix, target) = (joint.prefix_len, joint.target_len);
+        let refs = grids.iter().map(|&(h, w)| (h * w) as usize).sum::<usize>();
+        assert_eq!(prefix, text - references + refs);
+        let bf16 = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::Bf16);
+        let f32 = |shape: &[usize]| TensorDesc::contiguous(shape.to_vec(), DType::F32);
+        let (hd, t_c) = (cfg.attention_head_dim as usize, cfg.timestep_embed_dim as usize);
+        let (heads, in_c) = (cfg.num_attention_heads as usize, cfg.packed_in_channels() as usize);
+        let inputs = [
+            ("p", bf16(&[1, text, cfg.context_in_dim as usize])),
+            ("r", bf16(&[1, refs, in_c])),
+            ("t0", bf16(&[1, t_c])),
+            ("cp", f32(&[prefix, hd / 2])),
+            ("sp", f32(&[prefix, hd / 2])),
+        ];
+        let pass = Ops::record_multi(&inputs, &Int8Blocks, |ops, i| {
+            let (runs, segments) = (&joint.prefix_runs, &joint.token_metadata.prefix_segments);
+            forward_prefix(ops, i[0], Some(i[1]), i[2], i[3], i[4], runs, segments, &cfg)
+        })
+        .unwrap();
+        let mut inputs = vec![
+            ("x".to_owned(), f32(&[1, target, in_c])),
+            ("t".to_owned(), bf16(&[1, t_c])),
+            ("ct".to_owned(), f32(&[target, hd / 2])),
+            ("st".to_owned(), f32(&[target, hd / 2])),
+        ];
+        inputs.extend((0..2 * cfg.num_layers).map(|i| (format!("kv{i}"), bf16(&[1, prefix, heads, hd]))));
+        let inputs: Vec<(&str, TensorDesc)> = inputs.iter().map(|(name, desc)| (name.as_str(), desc.clone())).collect();
+        let step = Ops::record(&inputs, &Int8Blocks, |ops, i| {
+            forward_step(ops, i[0], i[1], i[2], i[3], &i[4..], &cfg, None, &DenseAttention::default())
+        })
+        .unwrap();
+        (pass, step, (2 * cfg.num_layers * prefix * heads * hd * 2) as u64)
+    }
+
+    #[test]
+    fn a_references_keys_and_values_are_held_once() {
+        let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        println!("GiB a card must have free: the pass over the references, and a step");
+        for references in 1..=4 {
+            for megapixels in [1, 2, 4, 16] {
+                let (pass, step, kv) = graphs(megapixels, references);
+                let twice = (need(&pass, kv), need(&step, kv));
+                let made: BTreeSet<_> = pass.outputs.iter().copied().collect();
+                let read: BTreeSet<_> = step.inputs[4..].iter().copied().collect();
+                let once = (need(&pass.with_leaving(made), kv), need(&step.with_in_place(read), kv));
+                println!(
+                    "{references} references at {megapixels} MP: held twice {:.2} and {:.2}, once {:.2} and {:.2}; keys and values {:.2}",
+                    gib(twice.0), gib(twice.1), gib(once.0), gib(once.1), gib(kv),
+                );
+                // But for a block's own.
+                assert!(twice.0 - once.0 > kv / 10 * 9, "{references} at {megapixels} MP");
+                assert!(twice.1 - once.1 > kv / 10 * 9, "{references} at {megapixels} MP");
+            }
+        }
+    }
+}
