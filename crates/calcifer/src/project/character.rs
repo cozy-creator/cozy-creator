@@ -202,16 +202,27 @@ pub(super) fn discard(written: &mut Written, name: &str, take_id: &str) -> Resul
     Ok(was_approved)
 }
 
-/// A tool change would turn a Character into an unrelated generator while leaving pinned files
-/// and possibly an in-flight take. A Character must stay a tool-less image box.
-pub(super) fn guard(held: &super::written::Boxed, patch: &mut Map<String, Value>) -> Result<(), Error> {
-    if held.get("character").is_none() && patch.get("character").is_none_or(Value::is_null) {
+/// Structural invariant for a Character box: whenever the resulting box carries a non-null
+/// `character` payload, it must remain a tool-less `image` box. Shared by client write guards
+/// and history replay (`Written::restore_fields`).
+pub(super) fn check_shape(held: &super::written::Boxed, patch: &Map<String, Value>) -> Result<(), Error> {
+    if patch.get("character").or_else(|| held.get("character")).is_none_or(Value::is_null) {
         return Ok(());
     }
     if patch.get("tool").or_else(|| held.get("tool")).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
         || patch.get(format::NODE_KIND).or_else(|| held.get(format::NODE_KIND)).and_then(Value::as_str) != Some("image") {
         return Err(invalid("A Character is an image box without a tool."));
     }
+    Ok(())
+}
+
+/// A tool change would turn a Character into an unrelated generator while leaving pinned files
+/// and possibly an in-flight take. A Character must stay a tool-less image box.
+pub(super) fn guard(held: &super::written::Boxed, patch: &mut Map<String, Value>) -> Result<(), Error> {
+    if held.get("character").is_none() && patch.get("character").is_none_or(Value::is_null) {
+        return Ok(());
+    }
+    check_shape(held, patch)?;
     if let Some(value) = patch.get_mut("character") {
         preserve_takes(held.get("character"), value)?;
     }

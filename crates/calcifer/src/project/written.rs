@@ -351,9 +351,10 @@ impl Written {
     /// Replay a previously committed history field diff verbatim on `name` (Undo / Redo).
     /// Values in `Change::Fields` were already normalized and validated when originally written;
     /// applying them directly preserves server-side transitions (such as atomic Character take
-    /// discard/restore) without weakening `character::guard` on client PATCH writes.
+    /// discard/restore) while still enforcing the structural tool-less image invariant for Characters.
     pub(crate) fn restore_fields(&mut self, name: &str, fields: &Map<String, Value>) -> Result<(), Error> {
         let held = self.get_mut(name)?;
+        super::character::check_shape(held, fields)?;
         for (field, value) in fields {
             held.set(field, value.clone());
         }

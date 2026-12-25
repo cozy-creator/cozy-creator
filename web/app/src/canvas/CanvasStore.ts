@@ -748,7 +748,16 @@ export class CanvasStore {
     this.viewport = null
     if (this.inPlace) {
       const id = this.byLocalName.get(this.inPlace.name)
-      if (id) this.patchUiById(id, { here: undefined, hereWords: undefined })
+      if (id) {
+        this.patchUiById(id, {
+          here: undefined,
+          hereWords: undefined,
+          characterLook: undefined,
+          characterDraft: undefined,
+          characterPreview: undefined,
+          characterSheet: undefined,
+        })
+      }
     }
     this.inPlace = null
     this.restZoom = null
@@ -3769,8 +3778,12 @@ export class CanvasStore {
     const key = rec.localName
     if (asset.fields?.character) {
       const source = file.from && this.get(file.from)
-      const media = source && file.number && versionIn(source.asset, file.number)?.main
-      if (media && media.sha256 === file.sha256) addPhotos(this, rec.id, [`${file.from}.${file.number}`])
+      const version = source
+        ? file.number
+          ? versionIn(source.asset, file.number)
+          : source.asset?.prefixes?.find((held) => !held.failure && held.main?.sha256 === file.sha256)
+        : undefined
+      if (version?.main && version.main.sha256 === file.sha256) addPhotos(this, rec.id, [`${file.from}.${version.number}`])
       else this.note("Choose a saved photo.")
       return true
     }
