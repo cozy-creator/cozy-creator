@@ -251,6 +251,7 @@ unsafe extern "C" fn open_file(
             if log {
                 methods.xWrite = Some(write);
                 methods.xSync = Some(flush);
+                methods.xSectorSize = Some(ends);
                 methods.xClose = Some(close);
                 database = ffi::sqlite3_database_file_object(name);
                 (*ours(database)).log = file;
@@ -264,8 +265,8 @@ unsafe extern "C" fn open_file(
                 methods.xRead = Some(begins);
                 methods.xWrite = Some(copy);
                 // A write cut short breaks its whole block, not only the bytes that it writes. Told so, SQLite writes the last page of
-                // a flushed commit once more if it ends within a block. The next commit begins in the block that this copy ends in,
-                // which holds nothing that is only there.
+                // a flushed commit once more, or as often as `ends` has it. The next commit begins in the block that the last of these
+                // ends in, which holds nothing that is only there.
                 let mut only_those = 0;
                 let (what, with) = (ffi::SQLITE_FCNTL_POWERSAFE_OVERWRITE, &raw mut only_those);
                 (*own).xFileControl.expect("a file answers")(file, what, with.cast());
@@ -514,6 +515,16 @@ pub fn flushed_by(database: &Connection, durable: &Durable) -> rusqlite::Result<
     })
 }
 
+/// From now on `database` ends its saves as builds from before cl-1623 did, twice.
+#[cfg(all(test, unix))]
+pub(super) fn as_before(database: &Connection) {
+    // SAFETY: this module opened the file, whose log is open.
+    unsafe {
+        let log = ours((*ours(file(database).unwrap())).log);
+        (*log).methods.xSectorSize = (*(*log).own).xSectorSize;
+    }
+}
+
 /// Gives back the lock on writing, if this connection has it and SQLite doesn't know.
 unsafe fn release(file: *mut ffi::sqlite3_file) -> c_int {
     // SAFETY: SQLite's own method, which is there (`open_file`), for a lock of this connection.
@@ -687,6 +698,30 @@ unsafe extern "C" fn write(
         let bytes = slice::from_raw_parts(from.cast::<u8>(), amount as usize);
         shared.wrote(bytes, at as u64, (*log).room as u64);
         written
+    }
+}
+
+/// SQLite asks as it ends a commit that is to be flushed, and writes the last page again until the log reaches a multiple of this: here it is
+/// there `torn::ENDS` times. An earlier build wrote it once or twice, so by that a log shows that nothing in it was reported as saved before
+/// a flush of all before it took it to the disk (`log`).
+unsafe extern "C" fn ends(file: *mut ffi::sqlite3_file) -> c_int {
+    // SAFETY: SQLite's own call, on its own methods.
+    unsafe {
+        let log = ours(file);
+        let page = (*log).shared.as_ref().expect("a log").page() + 24;
+        // The commit's last write may have been its last page's header.
+        let end = 32
+            + ((*log).next as u64)
+                .saturating_sub(32)
+                .next_multiple_of(page);
+        let till = end + (torn::ENDS as u64 - 1) * page;
+        // The most that SQLite takes is 65536.
+        let parts = till.div_ceil(65536);
+        let each = till / parts;
+        if (parts - 1) * each < end && end + (torn::ENDS as u64 - 2) * page < parts * each {
+            return each as c_int;
+        }
+        (*(*log).own).xSectorSize.expect("a file has sectors")(file)
     }
 }
 

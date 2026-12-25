@@ -3,12 +3,14 @@
 //! before that block takes its place, in one step, once the database and its log are kept beside them as they were.
 //!
 //! That is done only where it is shown that nothing else is wrong: the disk has every byte of the encrypted log, every save before the
-//! first torn block is whole by its checksums, and the database has no part of a lost one. Whole saves can be behind it, as several go to
-//! the disk together, but not in a log of an earlier build, which may have reported those as saved (cl-1631). In every other case nothing is
-//! changed, and the error says what is wrong with which file. Three cases are left out, and open as a mix that no save left (`Log::cut`):
-//! - Two blocks in a row go bad after they were flushed and copied, and hide which pages the save in them had.
+//! first torn block is whole by its checksums, and the database has no part of a lost one. In every other case nothing is changed, and the
+//! error says what is wrong with which file. Several saves go to the disk together, so whole ones can be behind that block. That none of
+//! them was reported as saved, nor copied into the database, holds only for a log whose saves all end three times (`Log::is_ours`): a build
+//! from before cl-1631 took the flush after a failed one for all. In a log that it had a part in, nothing may be behind the last save but
+//! that one's own pages. Three cases are left out, and open as a mix that no save left (`Log::cut`):
 //! - A block that goes bad after it was flushed, in a log whose last checkpoint didn't finish, can hide that the database has only the
 //!   later of two lost saves. So can two in a row, in a log that an earlier build wrote, if fewer than two whole saves are left in it.
+//! - The same with several blocks, in any log.
 //! - A build from before cl-1631 took the flush after a failed one for all, and a checkpoint copied the save from memory: a middle that was
 //!   never written then looks as a power loss leaves it, if the pages around it are torn as well.
 use super::{FileAt as _, Mode as _, log::Log as Open, replace, sealed::Alone, space, sync_file};
@@ -27,6 +29,8 @@ const BLOCK: usize = 4096;
 /// it, the log's salts, and the checksum of all up to there.
 const HEADER: usize = 32;
 const PAGE_HEADER: usize = 24;
+/// How often a log has the last page of a save (`sealed`).
+pub(super) const ENDS: usize = 3;
 
 /// Where an encrypted project has its files as they are on the disk, below the folder that it is.
 pub const BACKING: &str = "project.vault.data";
@@ -41,6 +45,7 @@ pub struct Kept {
 }
 
 const KEPT: &str = ".damaged-";
+const HAS: &str = "the database already has a part of what was being saved";
 
 /// What is kept beside `database`, until the person deletes it: nothing here reads it again, or goes by it.
 pub fn kept(database: &Path) -> Vec<Kept> {
@@ -88,8 +93,16 @@ pub(super) fn mend(database: &Alone, path: &Path) -> rusqlite::Result<()> {
     let Some((ends, saves)) = log.cut(database, path, &at)? else {
         return Ok(());
     };
+    keep_both(database, path, &was, saves)?;
+    put(&at, &log.up_to(ends))
+        .map_err(|why| error(ffi::SQLITE_IOERR, format!("{}: {why}", at.display())))
+}
+
+/// Puts the database and its log beside them as they were, before `saves` are left out of the log.
+fn keep_both(database: &Alone, path: &Path, log: &[u8], saves: u32) -> rusqlite::Result<()> {
+    let at = beside(path, "-wal");
     let size = database.size()?;
-    let needs = size + 2 * was.len() as u64;
+    let needs = size + 2 * log.len() as u64;
     let free = space(folder(path))
         .map_err(|error| failed(path, error))?
         .free;
@@ -104,14 +117,15 @@ pub(super) fn mend(database: &Alone, path: &Path) -> rusqlite::Result<()> {
         return Err(error(ffi::SQLITE_FULL, why));
     }
     // By when the log was last written: stopped before the log is replaced, the next try writes the same files again.
-    let about = fs::metadata(&at).map_err(|error| failed(&at, error))?;
-    let when = about
-        .modified()
-        .ok()
-        .and_then(|at| at.duration_since(UNIX_EPOCH).ok());
-    let when = when.unwrap_or_default().as_millis();
+    let when = fs::metadata(&at)
+        .and_then(|about| about.modified())
+        .map_err(|error| failed(&at, error))?;
+    let when = when
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
     let copy = beside(path, &format!("{KEPT}{when}-{saves}"));
-    let copies = [(copy.clone(), None), (beside(&copy, "-wal"), Some(&was))];
+    let copies = [(copy.clone(), None), (beside(&copy, "-wal"), Some(log))];
     for (to, bytes) in &copies {
         let written = keep(to, |file| match bytes {
             Some(bytes) => file.write_all(bytes),
@@ -125,17 +139,23 @@ pub(super) fn mend(database: &Alone, path: &Path) -> rusqlite::Result<()> {
             return Err(failed(to, error));
         }
     }
-    // The encrypted folder passes on no flush of a folder, but one of a file, and that takes the file's new name along.
-    let mode = super::mode(&about).unwrap_or(0o600);
-    replace(&at, &log.bytes[..ends], mode)
-        .and_then(|()| sync_file(&at))
-        .map_err(|why| error(ffi::SQLITE_IOERR, format!("{}: {why}", at.display())))?;
     tracing::warn!(
-        "the last save in {} was torn: at most {saves} saves are missing. The database and its log are kept as they were: {}",
+        "a part of {} was lost: at most {saves} saves are missing. The database and its log are kept as they were: {}",
         at.display(),
         copy.display()
     );
     Ok(())
+}
+
+/// Replaces the log at `at`. The encrypted folder passes on no flush of a folder, but one of a file, and that takes the file's new name along.
+fn put(at: &Path, log: &[u8]) -> io::Result<()> {
+    let mode = super::mode(&fs::metadata(at)?).unwrap_or(0o600);
+    replace(at, log, mode)
+        .and_then(|()| sync_file(at))
+        .map_err(|why| match why {
+            crate::Error::Io { source, .. } => source,
+            why => io::Error::other(why),
+        })
 }
 
 /// Whether an earlier process left a log beside the database at `path`: this one has none open there.
@@ -149,7 +169,7 @@ pub(super) fn is_left(path: &Path) -> bool {
 
 /// Writes the log that an earlier process left to a new file, which takes its place once it is on the disk: after a flush that failed, a
 /// part of it may be in memory alone (cl-1631). Returns where its last save ends. None if it has none.
-pub(super) fn anew(_: &Alone, path: &Path) -> io::Result<Option<u64>> {
+pub(super) fn anew(database: &Alone, path: &Path) -> io::Result<Option<u64>> {
     let at = beside(path, "-wal");
     let file = File::open(&at)?;
     let mut bytes = vec![0; file.metadata()?.len() as usize];
@@ -166,25 +186,19 @@ pub(super) fn anew(_: &Alone, path: &Path) -> io::Result<Option<u64>> {
     let Some((ends, behind)) = log.ends() else {
         return Ok(None);
     };
-    if behind > 0 {
-        let at = at.display();
-        tracing::warn!(
-            "{at}: what is before its last {behind} saves never got to the disk, so they are left out"
-        );
+    // SQLite reads it up to there, and says nothing of whole saves behind that. None of them was reported as saved, unless an earlier build
+    // wrote them.
+    if behind > 0 && !log.is_ours() {
+        keep_both(database, path, &log.bytes, behind).map_err(io::Error::other)?;
     }
     let index = beside(path, "-shm");
     match fs::remove_file(&index) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
-    let mode = super::mode(&fs::metadata(&at)?).unwrap_or(0o600);
-    replace(&at, &log.bytes[..ends], mode)
-        .and_then(|()| sync_file(&at))
-        .map_err(|why| match why {
-            crate::Error::Io { source, .. } => source,
-            why => io::Error::other(why),
-        })?;
-    Ok(Some(ends as u64))
+    let log = log.up_to(ends);
+    put(&at, &log)?;
+    Ok(Some(log.len() as u64))
 }
 
 /// Writes the file `to`, and flushes it.
@@ -373,27 +387,33 @@ impl Log {
             return Ok(None);
         }
         let torn = self.torn[0];
+        let mut lost = pages.split_off(saved);
+        // Whether the database may have, for this page, the one that is lost at `at`.
+        let has = |number: u32, at: usize| {
+            let there = there(number).unwrap_or_default();
+            let newest = pages.iter().rfind(|(other, _)| *other == number);
+            let kept = newest.is_some_and(|(_, at)| self.bytes[*at..at + page] == there[..]);
+            let mut readable = (at..(at + page).min(self.bytes.len())).zip(&there);
+            !kept
+                && !there.is_empty()
+                && readable.all(|(at, byte)| self.is_torn(&(at..at + 1)) || self.bytes[at] == *byte)
+        };
+        if self.is_ours(step) {
+            return match self.lost(ends, step, &has) {
+                Some(saves) => Ok(Some((ends, saves))),
+                None => refused(torn, HAS),
+            };
+        }
 
         // What follows is lost. Of a page whose header is torn, a save may have ended with it, and nothing says which page of the database
         // it is. If the last checkpoint finished, and the database has it and none of the others, then all that is lost up to there is this
         // page alone, so whether it comes from the log or the database, one of the saves left it so. With two such pages the later one may
         // be there without the first.
-        let (mut most, mut lost) = (0, pages.split_off(saved));
+        let mut most = 0;
         // Whether all pages so far are of one save, so that the first end is its own.
         let (mut one, mut hidden) = (true, false);
-        // Why there may be a gap with whole saves behind it, and how many pages were never written before the last that was: each may have
-        // ended one.
-        let (mut gap, mut never, mut between) = (None, 0, 0);
-        // A log has its own mark in each page. Without its header it's that of the first page that can be read, which may be the log's before.
-        let mut marks = (HEADER..self.bytes.len().saturating_sub(PAGE_HEADER)).step_by(step);
-        let marked = |at: &usize| !self.is_torn(&(*at..at + PAGE_HEADER)) && self.word(*at) != 0;
-        let mark = match begins {
-            true => Some(16..24),
-            false => marks.find(marked).map(|at| at + 8..at + 16),
-        };
         let own = |at: usize| {
-            let mark = mark.as_ref().map(|mark| &self.bytes[mark.clone()]);
-            self.word(at) != 0 && mark == Some(&self.bytes[at + 8..at + 16])
+            self.word(at) != 0 && (!begins || self.bytes[at + 8..at + 16] == self.bytes[16..24])
         };
         // Whether nothing of this log is there from `at` on, and nothing that can't be read.
         let empty = |at: usize| {
@@ -406,7 +426,6 @@ impl Log {
         };
         // Whether the page before was never written, and whether it was surely a save's last one for the second time.
         let (mut absent, mut copied) = (false, false);
-        let (mut unknown, mut ended) = (0, 0);
         for at in (at..self.bytes.len()).step_by(step) {
             let (header, next) = (at..at + PAGE_HEADER, at + step);
             if header.end > self.bytes.len() {
@@ -436,10 +455,6 @@ impl Log {
             let again = twice != Some(false) && (alone || once && end && same);
             once = end && !again && !next.is_multiple_of(BLOCK);
             absent = !torn_here && !own(at);
-            match absent {
-                true => never += 1,
-                false => between = never,
-            }
             let after_copy = std::mem::replace(&mut copied, again && !(torn_here && torn_before));
             if again {
                 most += u32::from(twice.is_none() || alone && most == 0);
@@ -454,10 +469,9 @@ impl Log {
                 // room by whole blocks.
                 let unended = once && after_copy && empty(next);
                 if hidden && !unended {
-                    gap = Some("more than one of its pages can't be identified");
+                    return refused(torn, "more than one of its pages can't be identified");
                 }
                 (most, one, hidden) = (most + 1, false, true);
-                unknown += 1;
                 continue;
             }
             if absent {
@@ -466,7 +480,7 @@ impl Log {
             }
             if end {
                 if !one {
-                    gap = Some("more than the last save may be damaged");
+                    return refused(torn, "more than the last save may be damaged");
                 }
                 (most, one) = (most + 1, false);
             }
@@ -474,50 +488,23 @@ impl Log {
             if at != first.start || !begins {
                 lost.push((self.word(at), header.end));
             }
-            if end {
-                ended = lost.len();
-            }
-        }
-        // A log begins anew only once the database has all of the one before. So if that is what follows the torn block, nothing of the new
-        // one had got to the disk.
-        if !begins {
-            let mut seen = BTreeSet::new();
-            let mut newest = lost[..ended].iter().rev();
-            if newest.all(|(number, at)| {
-                let there = there(*number);
-                !seen.insert(*number) || self.bytes.get(*at..at + page) == there.as_deref()
-            }) {
-                return Ok(Some((0, unknown)));
-            }
         }
 
-        // Whether the database may have, for this page, the one that is lost at `at`.
-        let has = |number: u32, at: usize| {
-            let there = there(number).unwrap_or_default();
-            let newest = pages.iter().rfind(|(other, _)| *other == number);
-            let kept = newest.is_some_and(|(_, at)| self.bytes[*at..at + page] == there[..]);
-            let mut readable = (at..(at + page).min(self.bytes.len())).zip(&there);
-            !kept
-                && !there.is_empty()
-                && readable.all(|(at, byte)| self.is_torn(&(at..at + 1)) || self.bytes[at] == *byte)
-        };
-        if lost.into_iter().any(|(number, at)| has(number, at)) {
-            return refused(
-                torn,
-                "the database already has a part of what was being saved",
-            );
+        // One that can't be read may be what an earlier build copied from memory as the power went.
+        let unread =
+            |number: u32| u64::from(number) * page as u64 <= size && there(number).is_none();
+        if lost
+            .into_iter()
+            .any(|(number, at)| has(number, at) || unread(number))
+        {
+            return refused(torn, HAS);
         }
-        match gap {
-            // Several saves went to the disk together. The database has none of them, nor was one reported as saved: both come only after a
-            // flush of all. An earlier build, whose saves end once, took the flush after one that failed for that (cl-1631).
-            Some(why) if twice != Some(true) => refused(torn, why),
-            Some(_) => Ok(Some((ends, most + between))),
-            None => Ok(Some((ends, most))),
-        }
+        Ok(Some((ends, most)))
     }
 
-    /// Where the last save ends that SQLite would find, if one is there, and how many end behind it.
-    fn ends(&self) -> Option<(usize, usize)> {
+    /// Where the last save ends that SQLite would find, if one is there, and how many may be lost if whole ones are behind it: each page in
+    /// between that never got to the disk may have ended one.
+    fn ends(&self) -> Option<(usize, u32)> {
         let log = &self.bytes;
         if log.len() < HEADER || sum(log, [0, 0], &log[..24]) != self.words(24) {
             return None;
@@ -526,21 +513,159 @@ impl Log {
         if !page.is_power_of_two() || !(512..=65536).contains(&page) {
             return None;
         }
-        let (mut last, mut whole, mut ends, mut behind) = (self.words(24), true, None, 0);
-        for at in (HEADER..log.len()).step_by(PAGE_HEADER + page) {
-            let Some(own) = log.get(at..at + PAGE_HEADER + page) else {
-                break;
-            };
+        let step = PAGE_HEADER + page;
+        let (mut last, mut whole, mut ends) = (self.words(24), true, None);
+        let (mut lost, mut behind) = (0, 0);
+        for at in self.pages(step) {
+            let own = &log[at..at + step];
             let same = own[8..16] == log[16..24];
             last = sum(log, sum(log, last, &own[..8]), &own[PAGE_HEADER..]);
             whole &= same && last == self.words(at + 16);
-            match same && self.word(at + 4) != 0 {
-                true if whole => ends = Some(at + own.len()),
-                true => behind += 1,
-                false => {}
+            let end = same && self.word(at + 4) != 0;
+            if whole && end {
+                ends = Some(at + step);
+            }
+            if !whole {
+                lost += u32::from(!same || end && !self.repeats(at, step));
+                behind = if end { lost } else { behind };
             }
         }
         Some((ends?, behind))
+    }
+
+    /// Where each page begins that the log has room for, if they take `step`.
+    fn pages(&self, step: usize) -> std::iter::StepBy<Range<usize>> {
+        (HEADER..(self.bytes.len() + 1).saturating_sub(step)).step_by(step)
+    }
+
+    /// Whether the page at `at` is the one before it once more.
+    fn repeats(&self, at: usize, step: usize) -> bool {
+        at >= HEADER + step
+            && self.words(at) == self.words(at - step)
+            && self.bytes[at + PAGE_HEADER..at + step] == self.bytes[at + PAGE_HEADER - step..at]
+    }
+
+    /// The mark that each page of this log has. If the header is torn, it's that of the newest log there: one that begins anew counts the
+    /// first word up.
+    fn mark(&self, step: usize) -> Option<[u32; 2]> {
+        if !self.is_torn(&(0..HEADER)) {
+            return Some(self.words(16));
+        }
+        self.pages(step)
+            .filter(|at| !self.is_torn(&(*at..at + PAGE_HEADER)) && self.word(*at) != 0)
+            .map(|at| self.words(at + 8))
+            .reduce(
+                |one, other| match other[0].wrapping_sub(one[0]) as i32 > 0 {
+                    true => other,
+                    false => one,
+                },
+            )
+    }
+
+    /// Whether only builds since cl-1631 wrote to this log, which report no save, and copy none into the database, before a flush of all
+    /// took it to the disk: every save there that can be read ends `ENDS` times, and one does.
+    fn is_ours(&self, step: usize) -> bool {
+        let mark = self.mark(step);
+        // Whether the page before is there, how often it was if a save ends with it, and whether its first time was.
+        let (mut before, mut times, mut known, mut ours) = (true, 0, true, false);
+        for at in self.pages(step) {
+            let there = !self.is_torn(&(at..at + step))
+                && self.word(at) != 0
+                && Some(self.words(at + 8)) == mark;
+            if !there {
+                before = false;
+                continue;
+            }
+            if before && times > 0 && self.repeats(at, step) {
+                times += 1;
+            } else if before && times > 0 && known {
+                return false;
+            } else {
+                (times, known) = (usize::from(self.word(at + 4) != 0), before);
+            }
+            before = true;
+            if times == ENDS {
+                (times, ours) = (0, ours || known);
+            }
+        }
+        ours
+    }
+
+    /// How many saves may be missing behind the last whole one, which ends at `ends`, in a log that `is_ours`. None if the database has a part
+    /// of them all the same (`has`), so a block went bad after it was flushed.
+    fn lost(&self, ends: usize, step: usize, has: &impl Fn(u32, usize) -> bool) -> Option<u32> {
+        let (mark, begin) = (self.mark(step), ends.max(HEADER));
+        let begins = !self.is_torn(&(0..HEADER));
+        // Where the last of them may end, and the pages in the last row of those that are there.
+        let (mut till, mut row, mut on) = (begin, vec![], false);
+        for at in (begin..(self.bytes.len() + 1).saturating_sub(PAGE_HEADER)).step_by(step) {
+            let torn = self.is_torn(&(at..at + PAGE_HEADER)) || at + step > self.bytes.len();
+            let there = !torn && self.word(at) != 0 && Some(self.words(at + 8)) == mark;
+            let has = there && has(self.word(at), at + PAGE_HEADER);
+            if has && begins {
+                return None;
+            }
+            if torn || there && !has {
+                till = at + step;
+            }
+            if there && !on {
+                row.clear();
+            }
+            if there {
+                row.push((self.word(at), has, self.word(at + 4) != 0));
+            }
+            on = there;
+        }
+        // Without its header the log may have had nothing yet but what was on its way, and what is there be the log before, all of which the
+        // database has: it begins anew only then. A row to its end has the newest of each page.
+        let last = row.iter().rposition(|(_, _, end)| *end);
+        let (mut some, mut all, mut seen) = (false, true, BTreeSet::new());
+        for (number, has, _) in row[..last.map_or(0, |last| last + 1)].iter().rev() {
+            if seen.insert(number) {
+                (some, all) = (some || *has, all && *has);
+            }
+        }
+        if some && !all {
+            return None;
+        }
+        let missing = if ends > 0 {
+            self.missing(ends, step)
+        } else {
+            0
+        };
+        let pages = ((till - begin) / step).saturating_sub(missing);
+        Some(pages.div_ceil(ENDS) as u32)
+    }
+
+    /// The log up to `ends`, where a save ends. In one that `is_ours`, that save too ends as often as any other then.
+    fn up_to(mut self, ends: usize) -> Vec<u8> {
+        let page = if ends > HEADER { self.word(8) } else { 0 } as usize;
+        let step = PAGE_HEADER + page;
+        let missing = match page > 0 && self.is_ours(step) {
+            true => self.missing(ends, step),
+            false => 0,
+        };
+        self.bytes.truncate(ends);
+        for _ in 0..missing {
+            let last = self.bytes[self.bytes.len() - step..].to_vec();
+            let log = &self.bytes;
+            let before = self.words(log.len() - page - 8);
+            let sums = sum(log, sum(log, before, &last[..8]), &last[PAGE_HEADER..]);
+            self.bytes.extend(&last[..16]);
+            self.bytes
+                .extend(sums.iter().flat_map(|word| word.to_be_bytes()));
+            self.bytes.extend(&last[PAGE_HEADER..]);
+        }
+        self.bytes
+    }
+
+    /// How often the last page of the save that ends at `ends` isn't there, of `ENDS` times.
+    fn missing(&self, ends: usize, step: usize) -> usize {
+        let mut before = (HEADER..=ends - step).rev().step_by(step);
+        let times = 1 + before
+            .position(|at| !self.repeats(at, step))
+            .unwrap_or_default();
+        (ENDS - times % ENDS) % ENDS
     }
 
     /// Whether the page at `at` begins as the one before it, as far as its first block goes and both can be read.
