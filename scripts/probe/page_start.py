@@ -48,21 +48,15 @@ def form(g, p, new, told):
         n = runs(); say(p.cozy("run", "show", n, "--json").out[:1200]); asks(f"?again={n}"); g.shot("again-with-a-picture"); held = row("prompt").input_value(); told("Run again of a prompt with a picture keeps the picture in the form", "Like this" in held and "references" in held and "boat" in held, held)
     except Exception as e: g.shot("yaml-broke"); told("a prompt with a picture runs", False, f"{e}\n{g.page.locator('body').inner_text()[-1500:]}")
     asks("?target=journeys/takes/needs"); g.shot("needs-a-picture"); said = hints(); told("a prompt that needs a picture says its shape", any('{"text":""}, as JSON' in x for x in said), said)
-    g.page.goto(f"{g.url}/new"); g.page.locator("ul.rows.choose .nm").first.wait_for(); names = g.page.locator("ul.rows.choose .nm").all_inner_texts(); seen, wrong, kinds = 0, [], {}
+    names = g.page.evaluate("async () => (await (await fetch('/v1/tools')).json()).tools.map((t) => t.id)"); seen, wrong, kinds = 0, [], {}
     for name in names:
-        g.page.goto(f"{g.url}/new?target={name}"); at = g.page.locator(".runform, ul.rows.choose, .failure").first
-        try: at.wait_for(timeout=20000)
-        except Exception: say("  no form:", name); continue
-        g.page.wait_for_timeout(300); fns = [""] if g.page.locator(".runform").count() else ["/" + x for x in g.page.locator("ul.rows.choose .nm").all_inner_texts()]
-        for f in fns:
-            if f:
-                g.page.goto(f"{g.url}/new?target={name}{f}")
-                try: g.page.locator(".runform .formrow").first.wait_for(timeout=15000)
-                except Exception: say("  no form:", name + f, g.page.locator("body").inner_text()[-300:].replace("\n", " | ")); continue
-            seen += 1; said = hints(); bad = [x for x in said if OBJECT in x]
-            if bad: wrong.append((name + f, bad))
-            if row("prompt").count(): k = row("prompt").get_attribute("placeholder"); kinds[k] = kinds.get(k, 0) + 1
-    say(f"  {len(names)} packages, {seen} forms; what a field named prompt says in them: {kinds}"); told("no form of any package names a default as [object Object]", seen > 10 and not wrong, wrong[:12])
+        g.page.goto(f"{g.url}/new?target={name}")
+        try: g.page.locator(".runform .formrow").first.wait_for(timeout=15000)
+        except Exception: say("  no form:", name, g.page.locator(".drawer-body").inner_text()[-300:].replace("\n", " | ")); continue
+        seen += 1; said = hints(); bad = [x for x in said if OBJECT in x]
+        if bad: wrong.append((name, bad))
+        if row("prompt").count(): k = row("prompt").get_attribute("placeholder"); kinds[k] = kinds.get(k, 0) + 1
+    say(f"  {len(names)} tools, {seen} forms; what a field named prompt says in them: {kinds}"); told("no form of any package names a default as [object Object]", seen > 10 and not wrong, wrong[:12])
     if names: g.page.goto(f"{g.url}/new?target=qwen-image-2/image"); g.page.locator(".runform .formrow").first.wait_for(); g.shot("built-in")
 
 def signed_out(g, p, home):
