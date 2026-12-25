@@ -1,0 +1,161 @@
+//! One text that computers change apart, each through a Calcifer of its own, and then sync (cl-1660).
+use super::*;
+use crate::project::edits::edits;
+use serde_json::{Value, json};
+
+/// A computer: the project open in a Calcifer of its own, its folder, and where it answers.
+type Computer = (Arc<crate::project::Project>, PathBuf, String);
+
+async fn save(of: &Computer, name: &str, body: Value) -> Value {
+    let said = reqwest::Client::new().patch(format!("{}/assets/{name}", of.2)).json(&body).send().await.unwrap();
+    let (status, said) = (said.status(), said.text().await.unwrap());
+    assert!(status.is_success(), "{said}");
+    serde_json::from_str(&said).unwrap()
+}
+
+fn words(of: &Computer, name: &str) -> String {
+    let held = names::opened(&of.1);
+    held.written.get(name).unwrap().get("description").and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+
+/// Each saves once: both changes are in the text, in their places, and what neither changed is there once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_saves_of_a_text_merge() {
+    let long = (0..3000).map(|n| format!("word{n}")).collect::<Vec<_>>().join(" ");
+    let around = |text: &str| format!("at dusk, {text}, in rain");
+    let cases = [
+        ("both_ends", "a fox on a pier".into(), "a red fox on a pier".into(), "at dusk, a fox on a pier, in rain".into(), vec!["at dusk, a red fox on a pier, in rain".into()]),
+        ("around", "a fox".into(), "at dusk, a fox, in rain".into(), "wide shot: a fox".into(), vec!["at dusk, wide shot: a fox, in rain".into(), "wide shot: at dusk, a fox, in rain".into()]),
+        ("around_by_both", "一二".into(), "三一二四".into(), "五一二六".into(), ["三五一二四六", "三五一二六四", "五三一二四六", "五三一二六四"].map(String::from).to_vec()),
+        ("replaced", "a red fox on a long pier".into(), "a blue fox on a short pier".into(), "a red fox sits on a long pier".into(), vec!["a blue fox sits on a short pier".into()]),
+        ("long", long.clone(), around(&long), long.replace("word1500 ", ""), vec![around(&long.replace("word1500 ", ""))]),
+    ];
+    let f = Fixture::new().await;
+    for (name, from, ..) in &cases {
+        add_box(&f.a, name, "");
+        edit(&f.a, |_, written| written.boxes.iter_mut().find(|held| held.name == *name).unwrap().set("description", json!(from)));
+    }
+    f.replicas().await;
+    let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+    for (name, _, on_a, on_b, _) in &cases {
+        for (of, words) in [(&a, on_a), (&b, on_b)] {
+            save(of, name, json!({"fields": {"description": words}})).await;
+        }
+    }
+    for of in [&a, &b, &a] {
+        f.sync_open(&of.1, &of.0).await.unwrap();
+    }
+    let said = |text: String| text.chars().take(200).collect::<String>();
+    let wrong: Vec<_> = cases.iter().flat_map(|(name, .., wanted)| [&a, &b].map(|of| (name, words(of, name), wanted)))
+        .filter(|(_, is, wanted)| !wanted.contains(is)).map(|(name, is, _)| (name, said(is))).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % sides.max(1)
+    }
+}
+
+/// The words of a text: each is a letter that no other word has.
+fn letters(text: &str) -> Vec<char> {
+    text.chars().filter(|letter| letter.is_alphabetic()).collect()
+}
+
+/// What all saves of a run were: each text as it was saved, all words written, and those taken out.
+#[derive(Default)]
+struct Saves { texts: Vec<Vec<char>>, made: Vec<char>, out: BTreeSet<char> }
+
+impl Saves {
+    /// `text` after up to three changes: words put in, some at both ends, and words taken out.
+    fn next(&mut self, dice: &mut Dice, text: &str) -> String {
+        let mut words: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+        let mut new = || {
+            let letter = char::from_u32(0x100 + self.made.len() as u32).unwrap();
+            self.made.push(letter);
+            format!("{letter}{}", [",", "", "", ""][self.made.len() % 4])
+        };
+        if dice.roll(3) == 0 {
+            words.insert(0, new());
+            words.push(new());
+        }
+        for _ in 0..1 + dice.roll(3) {
+            if dice.roll(3) == 0 && !words.is_empty() {
+                self.out.extend(letters(&words.remove(dice.roll(words.len()))));
+            } else {
+                words.insert(dice.roll(words.len() + 1), new());
+            }
+        }
+        let text = words.join(" ");
+        self.texts.push(letters(&text));
+        text
+    }
+}
+
+/// Three computers write in one text, whole as a chat or the CLI does, or as the page does, on the words it read last: at the end it's the
+/// same on all, each word is there once unless it was taken out, and in the order of each save.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_word_is_there_once_and_in_its_place() {
+    let mut wrong = vec![];
+    for seed in 1..=RUNS {
+        let mut dice = Dice(seed.wrapping_mul(0xD134_2543_DE82_EF95) | 1);
+        let f = Fixture::new().await;
+        let mut saves = Saves::default();
+        let first = saves.next(&mut dice, "");
+        edit(&f.a, |_, written| {
+            written.stamp_vocab();
+            written.boxes[0].set("description", json!(first));
+        });
+        f.replicas().await;
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+        let computers = [calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await, calcifer(&f, "cc", &c).await];
+        let read = |of: &Computer| (words(of, "one"), of.0.folder.reading_document(|_, heads| heads).unwrap());
+        let mut pages = [0, 1, 2].map(|at| read(&computers[at]));
+        let mut trail = vec![];
+        for _ in 0..30 {
+            let at = dice.roll(3);
+            let of = &computers[at];
+            match dice.roll(10) {
+                0..=2 => {
+                    let to = saves.next(&mut dice, &words(of, "one"));
+                    trail.push(format!("{at} saves {to}"));
+                    save(of, "one", json!({"fields": {"description": to}})).await;
+                }
+                3..=5 => {
+                    let (shown, heads) = &pages[at];
+                    let to = saves.next(&mut dice, shown);
+                    trail.push(format!("{at} types {to}"));
+                    let said = save(of, "one", json!({"fields": {}, "typed": {"heads": heads, "fields": {"description": edits(shown, &to)}, "to": {"description": to}}})).await;
+                    pages[at] = (said["fields"]["description"].as_str().unwrap_or_default().to_owned(), serde_json::from_value(said["heads"].clone()).unwrap());
+                }
+                6 => pages[at] = read(of),
+                _ => drop(f.sync_open(&of.1, &of.0).await.unwrap()),
+            }
+            trail.push(format!("  {at} {}", words(of, "one")));
+        }
+        for of in computers.iter().chain(&computers).chain(&computers) {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+        let texts = [0, 1, 2].map(|at| words(&computers[at], "one"));
+        let is = letters(&texts[0]);
+        let mut there = is.clone();
+        there.sort_unstable();
+        let wanted: Vec<char> = saves.made.into_iter().filter(|word| !saves.out.contains(word)).collect();
+        let moved = saves.texts.iter().any(|saved| {
+            let places: Vec<_> = saved.iter().filter_map(|word| is.iter().position(|is| is == word)).collect();
+            !places.is_sorted()
+        });
+        if there != wanted || moved || texts.iter().any(|text| *text != texts[0]) {
+            wrong.push(format!("run {seed}: moved {moved}, wanted {wanted:?}\n{texts:#?}\n{}", trail.join("\n")));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {RUNS} runs\n{}", wrong.len(), wrong[0]);
+}
+
+const RUNS: u64 = 8;

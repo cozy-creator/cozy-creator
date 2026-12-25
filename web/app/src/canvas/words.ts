@@ -1,29 +1,96 @@
 import type { Splice, ToolField } from "../api/calcifer"
 
-/** What turns `from` into `to`, in Unicode code points, as Calcifer's Automerge text counts: one splice where they differ. */
-export function spliceOf(from: string, to: string): Splice {
-  const [a, b] = [Array.from(from), Array.from(to)]
-  let prefix = 0
-  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++
-  let suffix = 0
-  while (suffix < a.length - prefix && suffix < b.length - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++
-  return { at: prefix, delete: a.length - prefix - suffix, insert: b.slice(prefix, b.length - suffix).join("") }
+/** With more words than this put in or taken out, one text is not a change of the other. */
+const ANOTHER = 2000
+
+/** Where each word of a text is. In a script written without spaces each letter is one. */
+const WORDS = /(?:(?![\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u2e80-\ua4cf\uf900-\ufaff\u{20000}-\u{10ffff}])[\p{Alphabetic}\p{N}])+|[\p{Alphabetic}\p{N}]/gu
+
+/** The words `was` and `is` have in common, by their places in each: as many as there are (Myers), or none if one isn't a change of the other. */
+function shared(was: string[], is: string[]): [number, number][] {
+  // How far into `was` so many changes get, by how many of them take a word out; the others put one in.
+  const rows: number[][] = []
+  // Where a row's entry starts from: the entry of the row before that got further, and a change.
+  const start = (before: number[], out: number): [number, number] => {
+    const [taken, put] = [out ? before[out - 1] + 1 : 0, before[out] ?? 0]
+    return put >= taken ? [put, out] : [taken, out - 1]
+  }
+  while (rows.length <= ANOTHER) {
+    const changes = rows.length
+    const row: number[] = []
+    rows.push(row)
+    for (let out = 0; out <= changes; out++) {
+      const moved = changes - 2 * out
+      let [at] = start(rows[changes - 1] ?? [], out)
+      while (at < was.length && at + moved < is.length && was[at] === is[at + moved]) at++
+      row.push(at)
+      if (at < was.length || at + moved < is.length) continue
+      const found: [number, number][] = []
+      for (let changes = rows.length - 1; changes >= 0; changes--) {
+        const [first, less] = start(rows[changes - 1] ?? [], out)
+        for (let at = rows[changes][out] - 1; at >= first; at--) found.push([at, at + changes - 2 * out])
+        out = less
+      }
+      return found.reverse()
+    }
+  }
+  return []
 }
 
-const apply = (points: string[], splice: Splice): string[] => [...points.slice(0, splice.at), ...Array.from(splice.insert), ...points.slice(splice.at + splice.delete)]
+/** What turns `from` into `to`, in Unicode code points, whole words staying whole words where they're the same: the last first, so each one's
+ *  place is as `from` has it. As Calcifer works it out (`edits.rs`); its `edits.json` holds for both. */
+export function edits(from: string, to: string): Splice[] {
+  const [was, is] = [from, to].map((text) => Array.from(text.matchAll(WORDS), ({ 0: word, index }) => ({ word, at: index, end: index + word.length })))
+  const kept = shared(was.map(({ word }) => word), is.map(({ word }) => word))
+  // Words kept between two longer changes go with them: two rewrites of a text read better one after the other than mixed.
+  const gone: { at: number; end: number }[] = []
+  let next = 0
+  for (const [word] of [...kept, [was.length]]) {
+    if (next < word) gone.push({ at: next, end: word })
+    next = word + 1
+    for (let [one, other] = gone.slice(-2); other && other.at - one.end < Math.min(one.end - one.at, other.end - other.at); [one, other] = gone.slice(-2)) gone.splice(-2, 2, { at: one.at, end: other.end })
+  }
+  const found: Splice[] = []
+  let [at, counted, here, there] = [0, 0, 0, 0]
+  const stay = kept.filter(([word]) => !gone.some((gone) => gone.at <= word && word < gone.end)).map(([old, now]) => [was[old], is[now]])
+  for (const [old, now] of [...stay, [from, to].map(({ length }) => ({ at: length, end: length }))]) {
+    const [a, b] = [from.slice(here, old.at), to.slice(there, now.at)]
+    if (a !== b) {
+      at += Array.from(from.slice(counted, here)).length
+      counted = here
+      const { at: first, ...change } = differing(a, b)
+      found.push({ at: at + first, ...change })
+    }
+    ;[here, there] = [old.end, now.end]
+  }
+  return found.reverse()
+}
 
-/** `ours` and `theirs`, each made from `base`, as one: both deletions and both insertions, as Automerge merges text. */
+/** The one replacement that turns `from` into `to`, in code points. It cuts a word only where that's all the change is: `fox` to `foxes`. */
+function differing(from: string, to: string): Splice {
+  const [a, b] = [Array.from(from), Array.from(to)]
+  const trimmed = (cut: (letter: string) => boolean): Splice => {
+    let start = 0
+    while (start < a.length && start < b.length && a[start] === b[start] && cut(a[start])) start++
+    let end = 0
+    while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end] && cut(a[a.length - 1 - end])) end++
+    return { at: start, delete: a.length - start - end, insert: b.slice(start, b.length - end).join("") }
+  }
+  const small = trimmed(() => true)
+  return small.delete && small.insert && (from.match(WORDS)?.length ?? 0) > 1 ? trimmed((letter) => !letter.match(WORDS)) : small
+}
+
+/** `ours` and `theirs`, each made from `base`, as one: what either took out is gone and what each put in is there, as Automerge merges text. */
 export function merge(base: string, ours: string, theirs: string): string {
   if (ours === base) return theirs
   if (theirs === base || theirs === ours) return ours
   const points = Array.from(base)
-  const [mine, other] = [spliceOf(base, ours), spliceOf(base, theirs)]
-  if (mine.at + mine.delete <= other.at) return apply(apply(points, other), mine).join("")
-  if (other.at + other.delete <= mine.at) return apply(apply(points, mine), other).join("")
-  const start = Math.min(mine.at, other.at)
-  const end = Math.max(mine.at + mine.delete, other.at + other.delete)
-  const inserts = mine.at <= other.at ? mine.insert + other.insert : other.insert + mine.insert
-  return [...points.slice(0, start), ...Array.from(inserts), ...points.slice(end)].join("")
+  const before = Array.from({ length: points.length + 1 }, () => "")
+  for (const { at, delete: cut, insert } of [...edits(base, theirs), ...edits(base, ours)]) {
+    points.fill("", at, at + cut)
+    before[at] = insert + before[at]
+  }
+  return before.map((put, at) => put + (points[at] ?? "")).join("")
 }
 
 const isMap = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)

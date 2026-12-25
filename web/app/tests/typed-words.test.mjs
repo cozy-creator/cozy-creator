@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { after, before, it } from "node:test"
 import { fileURLToPath } from "node:url"
 
@@ -13,11 +14,11 @@ for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTM
 Object.defineProperty(globalThis, "localStorage", { value: storage(), configurable: true })
 Object.defineProperty(globalThis, "sessionStorage", { value: storage(), configurable: true })
 
-let vite, CanvasStore, ApiError, merge, nextProjectOrder
+let vite, CanvasStore, ApiError, edits, merge, nextProjectOrder
 before(async () => {
   vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
   ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
-  ;({ merge } = await vite.ssrLoadModule("/src/canvas/words.ts"))
+  ;({ edits, merge } = await vite.ssrLoadModule("/src/canvas/words.ts"))
   ;({ nextProjectOrder } = await vite.ssrLoadModule("/src/api/projectOrder.ts"))
   ;({ ApiError } = await vite.ssrLoadModule("/src/api/client.ts"))
 })
@@ -49,7 +50,7 @@ const serving = () => {
       throw new ApiError(400, { kind: "validation", code: "refused", message: "This box can't use it yet." })
     }
     const base = was[body.typed?.heads[0]]
-    const put = (then, [{ at, delete: cut, insert }], is) => merge(then, then.slice(0, at) + insert + then.slice(at + cut), is)
+    const put = (then, splices, is) => merge(then, splices.reduce((text, { at, delete: cut, insert }) => text.slice(0, at) + insert + text.slice(at + cut), then), is)
     for (const [path, splices] of Object.entries(body.typed?.fields ?? {})) {
       const [field, index] = path.split(".")
       if (field === "prompt") { next.prompt = put(base.prompt, splices, next.prompt); continue }
@@ -116,6 +117,30 @@ const page = (calcifer) => {
   const typeRow = (at, prompt) => type("shots", store.valueOf("hero", "shots").map((row, i) => (i === at ? { ...row, prompt } : row)))
   calcifer.pages.push(own)
   return { store, own, notes, news, hear, go, take, answer, settle, type, typeRow, rows, prompt: () => store.valueOf("hero", "prompt"), choose: () => void store.setField("hero", "choice", `c${++chosen}`) }
+}
+
+it("has the edits of a change, and two changes together, as Calcifer has them", () => {
+  const cases = JSON.parse(readFileSync(new URL("../../../crates/calcifer/src/project/edits.json", import.meta.url), "utf8"))
+  for (const { from, to, edits: right } of cases.edits) assert.deepEqual(edits(from, to), right, `${from} -> ${to}`)
+  for (const { from, one, other, merged } of cases.merged) assert.deepEqual([merge(from, one, other), merge(from, other, one)], [merged, merged])
+})
+
+for (const first of ["the news", "the save"]) {
+  it(`puts words typed at both ends around what another window wrote between, ${first} first`, async () => {
+    const calcifer = serving(), a = page(calcifer), b = page(calcifer), both = "at dusk, a red fox on a pier, in rain"
+    a.type("prompt", "a fox on a pier")
+    await a.settle()
+    for (const one of [a, b]) one.hear()
+    b.type("prompt", "a red fox on a pier")
+    await b.settle()
+    a.store.setDraft("hero", "prompt", "at dusk, a fox on a pier, in rain")
+    if (first === "the news") a.hear()
+    const shown = a.prompt()
+    void a.store.save("hero")
+    await a.settle()
+    while (a.news.length) a.hear()
+    assert.deepEqual([shown, calcifer.now.prompt, a.prompt()], [first === "the news" ? both : "at dusk, a fox on a pier, in rain", both, both])
+  })
 }
 
 const standing = ({ now }) => [now.prompt, now.rows.map(([, prompt]) => prompt)]

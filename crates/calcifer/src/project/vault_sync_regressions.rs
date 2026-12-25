@@ -1905,3 +1905,6 @@ mod names;
 
 #[path = "vault_sync_values_tests.rs"]
 mod values;
+
+#[path = "vault_sync_words_tests.rs"]
+mod words;

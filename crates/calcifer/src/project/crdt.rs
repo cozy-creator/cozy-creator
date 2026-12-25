@@ -18,6 +18,7 @@ use sha2::{Digest as _, Sha256};
 use crate::packages_store::PackagesStore;
 use super::{
     db::{CardRow, OpRow, Stored},
+    edits::edits,
     folder::{self, Asset, File, Lock, TOMBSTONE, Version},
     format::{self, SELECTED_VERSION, SELECTED_VERSION_ID},
     graph::{mention, mention_moved, mentions_in, name_key, strip_role},
@@ -726,8 +727,9 @@ impl Document {
         let text = scratch.put_object(ROOT, "words", ObjType::Text).map_err(invalid)?;
         scratch.splice_text(&text, 0, 0, &base).map_err(invalid)?;
         let mut theirs = scratch.fork();
-        let (at, delete, insert) = splice_between(&base, &current);
-        theirs.splice_text(&text, at, delete as isize, insert).map_err(invalid)?;
+        for splice in edits(&base, &current) {
+            splice_in(&mut theirs, &text, &splice)?;
+        }
         for splice in splices {
             splice_in(&mut scratch, &text, splice)?;
         }
@@ -1504,7 +1506,7 @@ pub(super) fn is_prose(field: &ToolField) -> bool {
     field.prose || field.ty == FieldType::Prompt || OWN_PROSE.contains(&field.field.as_str())
 }
 
-/// A box's field, or what's in it: prose, at any depth, is Automerge text, each change to it the one splice that makes it, and every other
+/// A box's field, or what's in it: prose, at any depth, is Automerge text, each change to it the edits that make it (`edits.rs`), and every other
 /// value is put whole; the maps and lists holding them stay the same objects, so what's typed in one row merges with what's typed in another.
 /// What a tool marks stays the kind it is, whoever writes: a splice in a text that another computer replaces is lost, and nothing says so.
 fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Value>, after: &Value, insert: bool, prose: &Prose) -> Result<(), Error> {
@@ -1530,8 +1532,7 @@ fn put_node(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<&Va
             if held == *words {
                 return Ok(());
             }
-            let (at, delete, insert) = splice_between(&held, words);
-            doc.splice_text(&text, at, delete as isize, insert).map_err(invalid)
+            edits(&held, words).iter().try_for_each(|splice| splice_in(doc, &text, splice))
         }
         Value::Object(wanted) => {
             let (object, reused) = match found {
@@ -1620,16 +1621,6 @@ fn alike(was: &Value, is: &Value) -> bool {
         (Value::Object(was), Value::Object(is)) => ["id", "ref"].iter().all(|key| was.get(*key) == is.get(*key)),
         _ => std::mem::discriminant(was) == std::mem::discriminant(is),
     }
-}
-
-/// What turns `from` into `to`, in code points: where they first differ, how much of `from` goes, and what comes in its place.
-fn splice_between<'a>(from: &str, to: &'a str) -> (usize, usize, &'a str) {
-    let prefix = from.chars().zip(to.chars()).take_while(|(a, b)| a == b).count();
-    let (from_rest, to_rest) = (from.chars().count() - prefix, to.chars().count() - prefix);
-    let suffix = from.chars().rev().zip(to.chars().rev()).take(from_rest.min(to_rest)).take_while(|(a, b)| a == b).count();
-    let start = to.char_indices().nth(prefix).map_or(to.len(), |(at, _)| at);
-    let end = to.char_indices().nth(prefix + to_rest - suffix).map_or(to.len(), |(at, _)| at);
-    (prefix, from_rest - suffix, &to[start..end])
 }
 
 /// Splits a dotted box-field path into traversal steps.
@@ -2810,8 +2801,7 @@ mod tests {
                 _ => doc.put_object(&fields, "aspect_ratio", ObjType::Text).unwrap(),
             };
             let held = doc.text(&text).unwrap();
-            let (at, delete, insert) = splice_between(&held, words);
-            doc.splice_text(&text, at, delete as isize, insert).unwrap();
+            edits(&held, words).iter().for_each(|splice| splice_in(doc, &text, splice).unwrap());
             doc.commit();
         };
         let reads = |doc: &Document| written_of(&doc.projection).boxes[0].get("aspect_ratio").cloned().unwrap();
