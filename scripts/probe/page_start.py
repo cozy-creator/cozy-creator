@@ -6,6 +6,7 @@ wat2 = wasmtime.wat2wasm((HERE / "echo.wat").read_text()); t = T / "takes"; t.mk
 fn = lambda name, prompt: f'''[[functions]]
 name = "{name}"
 accelerator = false
+tool = {{ label = "{name}" }}
 [functions.request]
 fields = [
   {{ name = "prompt", type = {{ prompt = {prompt} }}, default = {{ text = "" }}, wire = "optional" }},
@@ -71,8 +72,11 @@ def signed_out(g, p, home):
     g.click(link); g.page.wait_for_url(re.compile("/account")); g.page.wait_for_timeout(800); g.shot("account"); check(f"{where}: the button opens the account's page", "/account" in g.page.url, g.page.url); g.back()
     applied(p, 'chat:\n  kind: text\n  journeys/asks/chat:\n    prompt: ""\n    tools: {functions: [render]}\n', home); g.renders_here(True); g.focus("chat"); chat = f.locator(".chat"); g.click(chat.get_by_role("textbox", name="Message")); g.page.keyboard.type("Render shot_1", delay=5); g.page.keyboard.press("Enter")
     asks = chat.get_by_role("group", name="It asks you"); asks.wait_for(timeout=90000); g.renders_here(False); g.focus("chat"); asks.wait_for(); g.page.wait_for_timeout(800); g.shot("chat"); check(f"{where}: a chat that asks to render offers to sign in", asks.get_by_role("link", name="Sign in").count() == 1 and asks.get_by_label("New rental").count() == 0, asks.inner_text())
-    code, said = typed(home, "login", "scratch@example.test", words="123456"); check(f"{where}: then the account signs in, in a terminal", code == 0, said)
-    pick = asks.get_by_label("New rental"); pick.wait_for(timeout=30000); g.shot("chat-signed-in"); check("signed in meanwhile: the open chat has the cards for rent, with no reload", asks.get_by_role("link", name="Sign in").count() == 0); rents(g, "signed in meanwhile", asks, "chat"); check("nothing is ordered", not ordered(), ordered())
+    g.click(asks.get_by_role("link", name="Sign in")); g.page.wait_for_url(re.compile("/account")); drawer = g.page.locator(".drawer").last; mail = drawer.locator("input").first; mail.wait_for(); g.click(mail); g.page.keyboard.type("scratch@example.test"); g.shot("account-email"); g.page.keyboard.press("Enter")
+    word = drawer.locator("input[autocomplete=one-time-code]").first; word.wait_for(timeout=20000); word.focus(); g.page.keyboard.type("123456", delay=20); g.page.wait_for_timeout(1500); g.shot("account-code")
+    if drawer.get_by_text("Credit").count() == 0: g.page.keyboard.press("Enter")
+    drawer.get_by_text("Credit").first.wait_for(timeout=20000); g.shot("account-signed-in"); g.click(g.page.locator("a.iconb[aria-label=Close]").first); g.focus("chat")
+    pick = asks.get_by_label("New rental"); pick.wait_for(timeout=30000); g.shot("chat-signed-in"); check("signed in on the account's page: the chat has the cards for rent, with no reload", asks.get_by_role("link", name="Sign in").count() == 0); rents(g, "signed in", asks, "chat"); check("nothing is ordered", not ordered(), ordered())
     g.back() if g.page.locator("a.iconb[aria-label=Close]").count() else g.page.goto(g.url); g.ready()
 
 def held(g, step, *args):
