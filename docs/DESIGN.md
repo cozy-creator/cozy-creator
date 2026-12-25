@@ -901,3 +901,7 @@ A Character mention resolves one approved Look. The take ID, face and body sheet
 ### Face-only Character references
 
 `<Face:Mara>` and `<Face:Mara.Winter>` select only the approved face sheet. The project omits the body sheet and the Look description from the request. H3 Edit keeps the source performer's hair, body, clothing, expression and performance unless the editor specifies a change. This applies only to that performer. In generation without a source the tag supplies facial identity only. A normal Character mention still supplies both sheets. Mixing scopes or Looks for one person in a shot is refused. The editor still selects the operation and adapter.
+
+### Optional shot planning
+
+The [shot-planner example](../examples/shot-planner/README.md) parses and locks `<Edit:VideoNode>` and `<Character>` / `<Face:Character>` mentions in code, asks Qwen4 to extract structured source cues/exceptions/global edits and inspect per-shot sampled stills, and emits a validated `video_timeline` v1 draft with self-contained per-shot H3 prompts (omitting untouched `keep_source` intervals so zero H3 calls run on them, and holding ambiguous `review` spans as empty-prompt drafts). An opt-in `--apply <VideoNode>` writes the draft via `cozy apply` without starting any render. Per-shot suggestions, including provisional pass-throughs, always require review. The example does not add a runtime package, alter a standard H3 call, or automatically render or repair any frames.

@@ -1,0 +1,20 @@
+[package]
+name = "shot-planner"
+description = "Plan per-shot Character replacements onto a Cozy video_timeline draft before rendering"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+strassen-media.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
