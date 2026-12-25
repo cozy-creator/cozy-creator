@@ -6,7 +6,8 @@
 //! 3. `cozy new` encrypted creates project + `cozy1...` recovery secret file outside project, its vault's configuration on the disk.
 //! 4. `cozy status --json` and `cozy vault status --json` confirm unlocked encrypted vault.
 //! 5. Applies a plaintext canary text node into the encrypted project.
-//! 6. `cozy lock` unmounts view, enforces `project_locked` on reads, and leaves zero canary plaintext on disk.
+//! 6. `cozy lock` unmounts view, enforces `project_locked` on reads, and leaves zero canary plaintext on disk. Open or locked, this computer's
+//!    index has only its folder.
 //! 7. Wrong passphrase fails with `vault_unlock_failed`.
 //! 8. Unlock via passphrase restores readable access.
 //! 9. Lock + unlock via `cozy1...` recovery secret restores readable access.
@@ -34,6 +35,29 @@ fields = [{ name = "input", type = "str", wire = "required" }]
 [functions.result]
 fields = [{ name = "input", type = "str" }]
 "#;
+
+/// The index of projects on this computer has the folder of the encrypted one `named` so, and nothing else of it. Looked at in a home of
+/// the journey's own only.
+fn only_its_folder_in_the_index(runner: &CozyRunner, project: &std::path::Path, named: &[&str], when: &str) -> Result<(), JourneyError> {
+    let Some(home) = &runner.env().isolated_root else {
+        return Ok(());
+    };
+    let index = home.join(".cozy/calcifer");
+    let folder = project.to_string_lossy();
+    if scan_dir_for_plaintext(&index, folder.as_bytes())?.is_empty() {
+        return Err(JourneyError::Assertion(format!("the index doesn't know the {when} project's folder")));
+    }
+    for name in named {
+        let found: Vec<_> = scan_dir_for_plaintext(&index, name.as_bytes())?
+            .into_iter()
+            .filter(|file| file.file_name().is_some_and(|file| file.to_string_lossy().starts_with("state.db")))
+            .collect();
+        if !found.is_empty() {
+            return Err(JourneyError::Assertion(format!("the index names the {when} project: {found:?}")));
+        }
+    }
+    Ok(())
+}
 
 /// Without securefs's configuration nothing opens a project, and securefs never flushes it (cl-1531). The kernel says whether it has
 /// given a file its place on the disk yet; None where nothing can ask it.
@@ -136,6 +160,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         .filter(|s| !s.is_empty())
         .ok_or_else(|| JourneyError::Assertion(format!("missing project code in {created}")))?
         .to_owned();
+    let id = created.get("id").and_then(Value::as_str).ok_or_else(|| JourneyError::Assertion(format!("missing project id in {created}")))?;
     let recovery_secret = std::fs::read_to_string(&recovery_out)?;
     let recovery_trimmed = recovery_secret.trim();
     if !recovery_trimmed.starts_with("cozy1") {
@@ -174,6 +199,8 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &canary_yaml,
     )?;
 
+    only_its_folder_in_the_index(runner, &scratch.path, &[id, &code], "open")?;
+
     // 6. Lock the project, confirm `project_locked` refusal, unmounted view, and ZERO plaintext on disk.
     runner.run_json("lock project", &["lock", "--json"], &scratch.path)?;
     let vault_locked = runner.run_json(
@@ -209,6 +236,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
             "plaintext canary leaked on disk inside locked encrypted project: {leaked_files:?}"
         )));
     }
+    only_its_folder_in_the_index(runner, &scratch.path, &[id, &code], "locked")?;
 
     // 7. Wrong passphrase must fail with `vault_unlock_failed`.
     let bad_unlock = runner.run_expect_fail(

@@ -186,9 +186,11 @@ pub(super) fn new_generation(view_dir: &FsPath, old: &Keybag, passphrase: Secret
     recorded(view_dir, Some(old), old.new_generation(passphrase))
 }
 
-/// As [`new_generation`], for a project that isn't encrypted and may have been before.
-pub(super) fn first_generation(view_dir: &FsPath, project_id: &str, generation: u64, passphrase: SecretString) -> Result<(CreatedKeybag, Vec<String>), Error> {
-    recorded(view_dir, None, Keybag::create_generation(project_id, generation, passphrase))
+/// As [`new_generation`], for a project that isn't encrypted and may have been before. It keeps its `code`, opened after that or not.
+pub(super) fn first_generation(view_dir: &FsPath, project_id: &str, code: &str, generation: u64, passphrase: SecretString) -> Result<(CreatedKeybag, Vec<String>), Error> {
+    let created = Keybag::create_generation(project_id, generation, passphrase)
+        .and_then(|mut created| created.keybag.set_code(code).map(|()| created));
+    recorded(view_dir, None, created)
 }
 
 fn recorded(view_dir: &FsPath, old: Option<&Keybag>, created: project_vault::Result<CreatedKeybag>) -> Result<(CreatedKeybag, Vec<String>), Error> {
