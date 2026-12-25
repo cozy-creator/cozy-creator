@@ -181,6 +181,26 @@ impl JournalFlush {
     }
 }
 
+/// A run by both its names. Any text says it by the machine's own; its caller's (`sent_as`) is for its caller, never for a log.
+#[derive(Clone, Default)]
+pub(crate) struct RunName {
+    number: String,
+    sent_as: String,
+}
+
+impl RunName {
+    /// The id it was submitted under, else the machine's.
+    pub(crate) fn sent_as(&self) -> &str {
+        &self.sent_as
+    }
+}
+
+impl std::fmt::Display for RunName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.number)
+    }
+}
+
 pub(crate) struct Engine {
     pub root: PathBuf,
     /// True on remote/rental machines (`!lifecycle.is_local()`): encrypted-at-rest per-scope
@@ -3043,13 +3063,13 @@ impl Engine {
         }
     }
 
-    /// Run `id` as its caller names it (the id it was submitted under), else as this machine does.
-    pub(crate) fn caller_id(&self, id: &str) -> String {
-        self.get(id)
-            .ok()
+    /// Run `id` by both its names.
+    pub(crate) fn run_name(&self, id: &str) -> RunName {
+        let sent_as = (self.get(id).ok())
             .and_then(|record| record.submission.map(|s| s.request_id))
             .filter(|request| !request.is_empty())
-            .unwrap_or_else(|| id.to_string())
+            .unwrap_or_else(|| id.to_string());
+        RunName { number: id.to_owned(), sent_as }
     }
 
     /// Why queued run `id` waits, for people (another run's install, its models' download); `None`

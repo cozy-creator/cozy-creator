@@ -454,8 +454,7 @@ pub struct Run {
     /// Calcifer's jobs (cl-1028) or one another client sent, which its id names.
     #[serde(default)]
     pub name: String,
-    /// One another client of this account sent, as the machine it runs on numbers it: read there,
-    /// never held here.
+    /// Its number on its machine, whose log names it so; none until the machine has taken it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_number: Option<u64>,
     pub kind: Kind,

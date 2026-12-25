@@ -256,7 +256,7 @@ impl Runs {
             });
             if reads {
                 let root = if record.invocation.root.is_empty() { &record.id } else { &record.invocation.root };
-                runs.push(engine.caller_id(root));
+                runs.push(engine.run_name(root).sent_as().to_owned());
             }
         }
         runs.sort();

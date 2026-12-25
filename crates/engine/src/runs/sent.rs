@@ -372,7 +372,7 @@ fn resume_one(runs: &Arc<Runs>, run: &str, actor: &str, kept: &[u8]) -> std::io:
         .map_err(|e| refused("preparation_interrupted", format!("its kept spec is unreadable: {}", executor_api::misread(&e))));
     if spec.as_ref().is_ok_and(|kept| kept.access) {
         engine.park(run)?;
-        tracing::info!(run = %engine.caller_id(run), number = %run, "kept across the restart, needs_access: its sender sends its access again");
+        tracing::info!(run = %run, "kept across the restart, needs_access: its sender sends its access again");
         return Ok(());
     }
     let private = engine.private_storage(run)?;
@@ -478,23 +478,22 @@ impl Runs {
             });
             match spec {
                 Ok(spec) => {
-                    if let (Some(key), Some(asked)) = (&predicted, asked) {
-                        if !crate::ahead::adopts(key, &request.id, &spec.digest) {
-                            crate::ahead::differs(key, &request.id, identity_value(asked));
-                        }
-                    }
+                    let said = predicted.zip(asked).map(|(key, asked)| crate::ahead::adopts(self, actor, &key, &spec.digest, identity_value(asked)));
                     // Renewed from before it prepares: its first reads wait for the token.
                     let capability = spec.hub.as_ref().and_then(|hub| hub.capability.as_ref());
                     serving.extend(capability.map(|capability| capability.serves(&request.id, &self.service.engine)));
-                    sent.push((answers.len(), (request.id.clone(), spec)));
+                    sent.push(((answers.len(), said), (request.id.clone(), spec)));
                     answers.push((request.id, None));
                 }
                 Err(error) => answers.push((request.id, Some(Err(error)))),
             }
         }
-        let (at, sent): (Vec<usize>, Vec<_>) = sent.into_iter().unzip();
+        let (at, sent): (Vec<_>, Vec<_>) = sent.into_iter().unzip();
         let admitted = self.admit(&signer, sent).map_err(crate::objects::Refused::from)?;
-        for (at, admitted) in at.into_iter().zip(admitted) {
+        for ((at, said), admitted) in at.into_iter().zip(admitted) {
+            if let (Some(said), Ok((run, _))) = (said, &admitted) {
+                tracing::info!("run {} {said}", run.id);
+            }
             answers[at].1 = Some(admitted.map(|(_, new)| new).map_err(Error::from));
         }
         drop(serving);

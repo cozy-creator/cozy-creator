@@ -1153,11 +1153,15 @@ impl Service {
                         0 => holders.len() >= self.parallelism,
                         _ => holders.len() > self.parallelism,
                     };
+                    // As the log says it: the runs holding the CPU by their numbers here.
+                    let mut numbered = None;
                     let why = if held {
                         "waiting for this machine to finish updating".to_owned()
                     } else if invocation.degree > 0 && gpu_fenced {
                         "waiting for an earlier process to let go of the GPUs".to_owned()
                     } else if cpu_full {
+                        let runs: Vec<&str> = holders.iter().map(|(_, holder)| holder.id.as_str()).collect();
+                        numbered = Some(format!("waiting for this machine's CPU, held by {}", runs.join(", ")));
                         self.cpu_wait(&scope, &record, &holders)
                     } else if invocation.degree > 0 {
                         let sent = self.submitted_gpu_jobs.lock().unwrap().get(&key).map(|sent| sent.job);
@@ -1175,7 +1179,7 @@ impl Service {
                         && holders.iter().any(|(hscope, holder)| {
                             hscope != &scope || holder.invocation.local_private.is_some()
                         });
-                    self.waits_for(&key, &record, &why, private, &mut waiting);
+                    self.waits_for(&key, &record, numbered.as_deref().unwrap_or(&why), private, &mut waiting);
                     if let Err(error) = self.engine.in_line(&record.id, place, why) {
                         crate::private_io::failed(&self.engine, &record.id, "its place was not shown", &error);
                     }
@@ -1284,7 +1288,7 @@ impl Service {
             .iter()
             .map(|(scope, holder)| {
                 let caller = if scope == record_scope {
-                    crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.engine.caller_id(&holder.id))
+                    crate::sealed_vault::within_scope_opt(scope.as_deref(), || self.engine.run_name(&holder.id).sent_as().to_owned())
                 } else {
                     format!("{}:{}", scope.as_deref().unwrap_or(""), holder.id)
                 };
@@ -1320,13 +1324,13 @@ impl Service {
             let moved = gist(said) != gist(why);
             why.clone_into(said);
             drop(waits);
-            if moved && !why.is_empty() { tracing::info!(run = %self.engine.caller_id(&record.id), "queue: {why}"); }
+            if moved && !why.is_empty() { tracing::info!(run = %record.id, "queue: {why}"); }
         }
     }
     /// Run `record` went: if it waited, this machine's log says how long, and for what last.
     fn went(&self, key: &RunKey, record: &Execution) {
         let Some((since, why)) = self.waits.lock().unwrap().remove(key).filter(|(_, why)| !why.is_empty()) else { return };
-        tracing::info!(run = %self.engine.caller_id(&record.id), "queue: goes after {:.1} s {why}", since.elapsed().as_secs_f64());
+        tracing::info!(run = %record.id, "queue: goes after {:.1} s {why}", since.elapsed().as_secs_f64());
     }
     /// The plan `record` runs: its journaled preparation's, else a weightless call's.
     fn plan(&self, pool: &Pool, record: &Execution) -> io::Result<Plan> {
