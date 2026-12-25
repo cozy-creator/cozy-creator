@@ -5793,4 +5793,40 @@ mod tests {
             "unowned Birth::own() orphan must settle cleanly on same-process Engine reboot"
         );
     }
+
+    /// cl-1596: a machine that stops while a killed worker still exits ends its run at the next start, as it ended.
+    #[cfg(unix)]
+    #[test]
+    fn how_a_run_ended_outlives_a_stop_before_its_worker_has_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Engine::open(&dir.path().join("exec"), crate::storage::open(&dir.path().join("store")).unwrap()).unwrap();
+        let mut worker = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+        let birth = Birth::of(worker.id()).unwrap();
+        let engine = open();
+        let accepting = crate::journal::Accepting { id: "faulted", digest: "sha256:faulted", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        let run = engine.accept_runs("u", vec![accepting], false).unwrap().remove(0).unwrap().0.id;
+        engine
+            .with_journal(|j| {
+                assert!(j.claim(&run, 0)?);
+                j.register_process(&run, birth.clone())?;
+                j.running(&run, None).map(drop)
+            })
+            .unwrap();
+        let broke = crate::journal::Failure::abandoned("the attention kernel broke the GPU");
+        engine.defer_completion(&run, Outcome::Failed(broke), vec![birth.clone()]).unwrap();
+        engine.write_last();
+        assert_eq!(engine.get(&run).unwrap().state, State::Running);
+        drop(engine);
+
+        // As `Service::open` does.
+        let engine = open();
+        engine.reconcile().unwrap();
+        assert_eq!(engine.get(&run).unwrap().state, State::Running);
+        engine.end_orphan(birth).unwrap();
+        worker.wait().unwrap();
+        engine.reconcile_if_needed().unwrap();
+        let ended = engine.get(&run).unwrap();
+        assert_eq!(ended.state, State::Failed);
+        assert!(ended.failure.unwrap().contains("the attention kernel broke the GPU"));
+    }
 }
