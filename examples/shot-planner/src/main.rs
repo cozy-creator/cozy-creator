@@ -923,7 +923,7 @@ mod tests {
     fn project_node_parser_selects_approved_take_and_builds_valid_apply_payload() {
         let nodes_json = json!({
             "nodes": {
-                "Video1": {
+                "Video_1": {
                     "kind": "video",
                     "approved": 1,
                     "rev": "a1b2c3d4",
@@ -947,13 +947,13 @@ mod tests {
             },
             "rev": "a1b2c3d4"
         });
-        let resolved = project::parse_video_node_json(&nodes_json, "video_1", None).unwrap();
-        assert_eq!(resolved.canonical_name, "Video1");
+        let resolved = project::parse_video_node_json(&nodes_json, "video-1", None).unwrap();
+        assert_eq!(resolved.canonical_name, "Video_1");
         assert_eq!(resolved.take_number, 1);
         assert_eq!(resolved.take_id.as_deref(), Some("ver-approved"));
         assert_eq!(resolved.sha256, SAMPLE_SHA);
 
-        let v2 = project::parse_video_node_json(&nodes_json, "Video1", Some(2)).unwrap();
+        let v2 = project::parse_video_node_json(&nodes_json, "Video_1", Some(2)).unwrap();
         assert_eq!(v2.take_number, 2);
         assert_eq!(v2.take_id.as_deref(), Some("ver-newer"));
 
@@ -971,9 +971,9 @@ mod tests {
             generate: vec![],
         };
         let payload = project::build_apply_payload(&resolved.canonical_name, &resolved.rev, &tl).unwrap();
-        assert_eq!(payload["Video1"]["rev"], "a1b2c3d4");
-        assert_eq!(payload["Video1"]["video_timeline"]["version"], 1);
-        assert_eq!(payload["Video1"]["video_timeline"]["source"]["take_id"], "ver-approved");
+        assert_eq!(payload["Video_1"]["rev"], "a1b2c3d4");
+        assert_eq!(payload["Video_1"]["video_timeline"]["version"], 1);
+        assert_eq!(payload["Video_1"]["video_timeline"]["source"]["take_id"], "ver-approved");
     }
 
     #[test]
