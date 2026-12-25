@@ -726,10 +726,10 @@ pub(super) fn synth_h3_vae_encoder_config(comp: &Component) -> Config {
         .or_insert_with(|| json!([1, 2, 2, 1, 1, 1]));
     out.entry("norm_num_groups").or_insert_with(|| json!(32));
     out.entry("norm_eps").or_insert_with(|| json!(1e-6));
-    out.entry("clip_length").or_insert_with(|| json!(4));
+    out.entry("clip_length").or_insert_with(|| json!(17));
     out.entry("token_drop").or_insert_with(|| json!(3));
     out.entry("tile_size").or_insert_with(|| json!(256));
-    out.entry("min_overlap").or_insert_with(|| json!(32));
+    out.entry("min_overlap").or_insert_with(|| json!(64));
     out.entry("tile_batch_size").or_insert_with(|| json!(4));
     out
 }
