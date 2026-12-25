@@ -176,3 +176,72 @@ pub fn forward<'g>(o: &Ops<'g>, t: &Toks<'g>, p: &Pos<'g>, kv: &mut Kv<'g>) -> R
         hidden: None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen3_hf_config_json_parses_06b_schema() {
+        let qwen3_06b_cfg = serde_json::json!({
+            "architectures": ["Qwen3ForCausalLM"],
+            "attention_bias": false,
+            "head_dim": 128,
+            "hidden_size": 1024,
+            "intermediate_size": 3072,
+            "num_attention_heads": 16,
+            "num_hidden_layers": 28,
+            "num_key_value_heads": 8,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1_000_000.0,
+            "tie_word_embeddings": true,
+            "vocab_size": 151936
+        });
+        let parsed =
+            Qwen3Config::from_hf_config_json(&serde_json::to_vec(&qwen3_06b_cfg).unwrap()).unwrap();
+        assert_eq!(parsed.layers, 28);
+        assert_eq!(parsed.hidden_size, 1024);
+        assert_eq!(parsed.heads, 16);
+        assert_eq!(parsed.kv_heads, 8);
+        assert_eq!(parsed.head_dim, 128);
+        assert_eq!(parsed.intermediate_size, 3072);
+        assert_eq!(parsed.vocab_size, 151936);
+        assert!(parsed.tie_word_embeddings);
+        assert!(!parsed.qkv_bias);
+    }
+
+    #[test]
+    fn raw_qwen3_tokenizer_does_not_append_spurious_eos() {
+        let qwen3_tok_json = r#"{
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 0, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 1, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 2, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 3, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+                {"id": 4, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false}
+            ],
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+            "post_processor": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true},
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "<|endoftext|>": 0, "<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4,
+                    "u": 5, "s": 6, "e": 7, "r": 8, "a": 9, "i": 10, "t": 11, "n": 12,
+                    "d": 13, "f": 14, "o": 15, "x": 16, "Ċ": 17, "Ġ": 18
+                },
+                "merges": []
+            }
+        }"#;
+        let tok = strassen::tokenizer::Tokenizer::from_json_str(qwen3_tok_json).unwrap();
+        assert!(!tok.special_tokens().add_bos_default);
+        assert!(!tok.special_tokens().add_eos_default);
+        assert!(tok.special_tokens().eos.is_some());
+
+        let formatted = "<|im_start|>user\nred fox<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        let ids = tok.encode_with_special_parsing(formatted, true);
+        // Must end with `\n\n` (17, 17), never a spurious trailing `<|endoftext|>` (0) or `<|im_end|>` (2).
+        assert_eq!(ids[ids.len() - 2..], [17, 17]);
+    }
+}

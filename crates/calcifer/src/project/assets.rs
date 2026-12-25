@@ -892,6 +892,7 @@ pub(super) async fn discard(State(api): State<Arc<Api>>, Path((id, name, number)
     let discarded_failed = held.version(number).is_some_and(folder::Version::is_failed);
     let discarded_run = held.version(number).and_then(|version| version.run);
     let discarded_id = held.version(number).map(|version| version.id.as_str()).filter(|id| !id.is_empty());
+    let is_character = doc.assets[i].character().is_some();
     let selected_id = doc.assets[i].selected_version_id.as_deref().filter(|selected| {
         held.versions.iter().any(|version| version.id == *selected && doc.assets[i].pin.as_ref().is_none_or(|pin| version.main() == Some(pin)))
     });
@@ -903,8 +904,15 @@ pub(super) async fn discard(State(api): State<Arc<Api>>, Path((id, name, number)
             |selected| selected == number,
         ));
     let read_by = doc.read_by(i, number);
+    let was_approved = std::cell::Cell::new(approved);
     folder
         .act(|| {
+            if is_character && let Some(take_id) = discarded_id {
+                let cleared_look = folder.edit(|written| super::character::discard(written, &name, take_id))?;
+                if cleared_look {
+                    was_approved.set(true);
+                }
+            }
             if approved {
                 folder.edit(|written| written.unapproved(&name))?;
             }
@@ -917,11 +925,11 @@ pub(super) async fn discard(State(api): State<Arc<Api>>, Path((id, name, number)
             })?;
             history::take(folder, &name, number, noun, Took::Listed, Took::Discarded);
             // Its answer is kept with it, in its transaction (cl-885), as `moving` says it.
-            super::keyed::answering(StatusCode::OK, &VersionMoved { read_by: read_by.clone(), ..moving(folder, &name, number, noun, approved)? });
+            super::keyed::answering(StatusCode::OK, &VersionMoved { read_by: read_by.clone(), ..moving(folder, &name, number, noun, was_approved.get())? });
             Ok(())
         })
         .map_err(Refusal)?;
-    moved(&api, &project, name, number, noun, approved).await.map(|Json(answer)| Json(VersionMoved { read_by, ..answer }))
+    moved(&api, &project, name, number, noun, was_approved.get()).await.map(|Json(answer)| Json(VersionMoved { read_by, ..answer }))
 }
 
 /// `POST /v1/projects/{id}/assets/{name}/versions`: a picture joins it as its next version, so versions of one thing live on one box. The file it held before that

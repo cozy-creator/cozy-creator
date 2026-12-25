@@ -1,5 +1,5 @@
 import type { Asset, ErrorBody, VersionPrefix } from "../api/calcifer"
-import { madeHere, takingOf, viewedFailedVersion, watched, type Taking } from "./shown"
+import { madeHere, takeScope, takingOf, viewedFailedVersion, watched, type Taking } from "./shown"
 import { isRenderAsked, type NodeRecord } from "./state"
 
 export function canDraftNewTake(asset: Pick<Asset, "tool" | "timeline"> | undefined): boolean {
@@ -45,22 +45,25 @@ export function projectNodeTakes<D extends TakeDraftLike = TakeDraftLike>(
   if (!asset) {
     return { pending: [], making: [], waiting: false, items: [], highestNumber: 0, hasTakes: false }
   }
-  const versions = asset.prefixes ?? []
-  const pending = takingOf(view)
-  const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
-  const waiting = !pending.length && !making.length && Boolean(view.ui.queued || isRenderAsked(view))
-  const items = orderTakes({ waiting, pending, making, versions, lastNumber: asset.last_number, drafts })
+  const { versions, look } = takeScope(view)
+  const allPending = takingOf(view)
+  const pending = look ? allPending.filter((take) => (take.characterLook ?? "default") === look.id) : allPending
+  const making = (asset.making ?? []).filter((run) => !allPending.some((take) => take.run === run))
+  const waiting = !allPending.length && !making.length && Boolean(view.ui.queued || isRenderAsked(view))
+  const items = orderTakes({ waiting, pending, making, versions, lastNumber: asset.last_number, drafts: look ? [] : drafts })
   const highestNumber = Math.max(asset.last_number, ...items.map((item) => item.number))
   const hasTakes = Boolean(
     view.ui.here &&
       !(asset.kind === "text" && !asset.tool) &&
-      (versions.length ||
-        view.ui.joining ||
-        pending.length ||
-        making.length ||
-        waiting ||
-        draftCount > 0 ||
-        canDraftNewTake(asset)),
+      (look
+        ? items.length > 0
+        : versions.length ||
+          view.ui.joining ||
+          pending.length ||
+          making.length ||
+          waiting ||
+          draftCount > 0 ||
+          canDraftNewTake(asset)),
   )
   return { pending, making, waiting, items, highestNumber, hasTakes }
 }

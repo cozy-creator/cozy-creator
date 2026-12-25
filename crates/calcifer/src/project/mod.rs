@@ -2451,10 +2451,9 @@ fn whereabouts(file: &folder::File) -> (bool, Option<String>) {
 /// The most of a box of words' version a read of it says: the rest is in its file.
 const WORDS_MAX: usize = 64 * 1024;
 
-/// The file people mean by `files`, as a version lists it.
-fn main_file(folder: &Folder, lock: &Lock, version: &Version) -> Option<MainFile> {
+/// One file of a version, with what is measured of it so far.
+fn file_of(folder: &Folder, lock: &Lock, sha256: &str, output: String, metadata: Map<String, Value>) -> Option<MainFile> {
     use std::io::Read as _;
-    let sha256 = version.main()?;
     let file = lock.files.get(sha256)?;
     let text = (file.field() == format::TEXT && file.here)
         .then(|| {
@@ -2465,14 +2464,12 @@ fn main_file(folder: &Folder, lock: &Lock, version: &Version) -> Option<MainFile
             Some(String::from_utf8_lossy(&words).into_owned())
         })
         .flatten();
-    let output = version.main_output()?.clone();
-    let metadata = version.metadata.get(&output).cloned().unwrap_or_default();
     let (absent, machine) = whereabouts(file);
     let measured = |number: u64| (number > 0).then_some(number);
     Some(MainFile {
         output,
         path: file.path.clone(),
-        sha256: sha256.clone(),
+        sha256: sha256.to_owned(),
         field: file.field().to_owned(),
         text,
         width: measured(file.width),
@@ -2486,6 +2483,58 @@ fn main_file(folder: &Folder, lock: &Lock, version: &Version) -> Option<MainFile
         frames: measured(file.frames),
         metadata,
     })
+}
+
+/// The file people mean by `files`, as a version lists it.
+fn main_file(folder: &Folder, lock: &Lock, version: &Version) -> Option<MainFile> {
+    let sha256 = version.main()?;
+    let output = version.main_output()?.clone();
+    let metadata = version.metadata.get(&output).cloned().unwrap_or_default();
+    file_of(folder, lock, sha256, output, metadata)
+}
+
+/// Which Look a Character version belongs to (recorded on `version.fields` for both succeeded and failed takes,
+/// with fallback to the owning Look's `takes` list for older versions).
+fn character_look_of(asset: &format::Asset, version: &Version) -> Option<String> {
+    let character = asset.character()?;
+    if let Some(look) = version.fields.as_ref().and_then(|fields| fields.get("character_look")?.as_str()) {
+        return Some(look.to_owned());
+    }
+    if version.id.is_empty() {
+        return None;
+    }
+    character["looks"]
+        .as_array()?
+        .iter()
+        .find(|look| look["takes"].as_array().is_some_and(|takes| takes.iter().any(|t| t["id"] == version.id)))
+        .and_then(|look| look["id"].as_str())
+        .map(str::to_owned)
+}
+
+/// The face sheet of a succeeded Character version, resolving inherited faces from `version.fields` or Look records.
+fn character_face(folder: &Folder, lock: &Lock, asset: &format::Asset, version: &Version) -> Option<MainFile> {
+    let character = asset.character()?;
+    if version.is_failed() {
+        return None;
+    }
+    let sha256 = version
+        .files
+        .get("face")
+        .map(String::as_str)
+        .or_else(|| version.fields.as_ref().and_then(|fields| fields.get("face")?.as_str()))
+        .or_else(|| {
+            if version.id.is_empty() {
+                return None;
+            }
+            character["looks"]
+                .as_array()?
+                .iter()
+                .flat_map(|look| look["takes"].as_array().into_iter().flatten())
+                .find(|take| take["id"] == version.id)
+                .and_then(|take| take["face"].as_str())
+        })?;
+    let metadata = version.metadata.get("face").cloned().unwrap_or_default();
+    file_of(folder, lock, sha256, "face".to_owned(), metadata)
 }
 
 /// The most metadata a file keeps, as its Runtime bounds it.
@@ -2542,6 +2591,13 @@ fn making_now(walk: &folder::WalkFile) -> HashMap<String, Vec<u64>> {
 /// that the walk hasn't taken in yet, and what was sent. Sent, with its run once that has a number.
 fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<TakeNow>> {
     let sent: HashMap<&str, &Pending> = walk.pending.iter().map(|(key, pending)| (pending.job_of(key), pending)).collect();
+    let look_by_key: HashMap<&str, &str> = walk
+        .walk
+        .asks
+        .iter()
+        .flat_map(|ask| &ask.takes)
+        .filter_map(|take| Some((take.key.as_str(), take.character_look.as_deref()?)))
+        .collect();
     let queued = questions(project, walk);
     let mut takes: HashMap<String, Vec<TakeNow>> = HashMap::new();
     let mut listed = HashSet::new();
@@ -2555,6 +2611,9 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
                 None => queued.get(id).cloned(),
             };
             let (asked, after) = turn.map_or((None, None), |(asked, after)| (Some(asked), after));
+            let character_look = pending
+                .and_then(|pending| pending.take.as_ref()?.character_look.clone())
+                .or_else(|| look_by_key.get(id).map(|look| (*look).to_owned()));
             takes.entry(name_key(asset)).or_default().push(TakeNow {
                 id: id.to_owned(),
                 number: number.filter(|number| *number > 0),
@@ -2562,6 +2621,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
                 run: pending.map(|pending| pending.run).filter(|run| *run > 0),
                 asked: asked.map(chat::shown),
                 after,
+                character_look,
             });
         }
     };
@@ -2651,6 +2711,8 @@ fn row(reading: &Reading, i: usize) -> Row {
                     execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
                     run: version.run,
                     main: main_file(folder, lock, version),
+                    character_look: character_look_of(asset, version),
+                    face: character_face(folder, lock, asset, version),
                     aspect_ratio: version.fields.as_ref().and_then(|fields| fields.get("aspect_ratio")?.as_str()).map(str::to_owned),
                     from: cut_from(lock, version),
                     without: version.without.iter().map(folder::Without::said).collect(),

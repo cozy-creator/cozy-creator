@@ -60,6 +60,7 @@ export interface OverlayPatch {
 export interface OptimisticTake {
   readonly id: string
   readonly ackSeq: MutationSeq | null
+  readonly characterLook?: string
 }
 
 /** In-flight/draft write payload carried inside `writing` (and preserved across concurrent `creating`/`renaming`). */
@@ -189,6 +190,10 @@ export interface NodeUiState {
   readonly noGpu?: NoGpu
   readonly warnings?: string[]
   readonly viewed?: number
+  readonly characterLook?: string
+  readonly characterDraft?: boolean
+  readonly characterPreview?: string
+  readonly characterSheet?: "body" | "face"
   readonly seek?: { readonly at: number; readonly ask: number }
   readonly preview?: { readonly url: string; readonly sha256?: string }
   readonly draftName?: string

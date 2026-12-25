@@ -69,7 +69,7 @@ import {
   splitRolePrefix,
   stripRolePrefix,
 } from "./ranges"
-import { addPhotos } from "./character/edit"
+import { addPhotos, editLook, update as updateCharacter } from "./character/edit"
 import { characterOf, resolveLook } from "./character/model"
 import { asName, freeName, nameKey } from "./names"
 import {
@@ -91,6 +91,7 @@ import {
   sentShape,
   type Shown,
   shownOf,
+  takeScope,
   toolName,
   newTakeId,
   type Taking,
@@ -98,6 +99,7 @@ import {
   underOf,
   valueIn,
   valuesOf,
+  viewedFailedVersion,
   watched,
   widthFor,
 } from "./shown"
@@ -738,7 +740,16 @@ export class CanvasStore {
     this.viewport = null
     if (this.inPlace) {
       const id = this.byLocalName.get(this.inPlace.name)
-      if (id) this.patchUiById(id, { here: undefined, hereWords: undefined })
+      if (id) {
+        this.patchUiById(id, {
+          here: undefined,
+          hereWords: undefined,
+          characterLook: undefined,
+          characterDraft: undefined,
+          characterPreview: undefined,
+          characterSheet: undefined,
+        })
+      }
     }
     this.inPlace = null
     this.restZoom = null
@@ -2243,7 +2254,8 @@ export class CanvasStore {
     let nextViewed = renderRes.viewedChange ? renderRes.viewedChange.value : cur.ui.viewed
     if (
       nextViewed !== undefined &&
-      (nextViewed === asset.version || !asset.prefixes?.some((held) => held.number === nextViewed))
+      ((!asset.fields?.character && nextViewed === asset.version) ||
+        !asset.prefixes?.some((held) => held.number === nextViewed))
     ) {
       nextViewed = undefined
     }
@@ -2862,6 +2874,10 @@ export class CanvasStore {
         ...(clearDraftMode ? { hereWords: undefined, continuing: undefined, continuingFps: undefined } : {}),
       },
     }))
+    if (asset.fields?.character) {
+      this.patchUi(rec.localName, { viewed: number, characterDraft: false, characterPreview: undefined })
+      return
+    }
     this.view(rec.localName, number === asset.version ? undefined : number)
   }
 
@@ -3006,7 +3022,12 @@ export class CanvasStore {
       ...cur,
       render: watchTakeOverlay(cur.render, take, runNumber),
       run: runNumber !== undefined && this.runs.has(runNumber) ? this.runs.get(runNumber) : cur.run,
-      ui: { ...cur.ui, hereWords: words || undefined, viewed: undefined },
+      ui: {
+        ...cur.ui,
+        hereWords: words || undefined,
+        viewed: undefined,
+        ...(asset.fields?.character ? { characterDraft: false } : {}),
+      },
     }))
   }
 
@@ -3190,7 +3211,7 @@ export class CanvasStore {
 
     this.updateRecord(id, (cur) => ({
       ...cur,
-      render: addOptimisticTake(cur.render, take),
+      render: addOptimisticTake(cur.render, take, also.characterLook),
       ui:
         submittingSlotNumber !== undefined
           ? { ...cur.ui, takeSlots: { ...cur.ui.takeSlots, [take]: submittingSlotNumber } }
@@ -3199,18 +3220,19 @@ export class CanvasStore {
 
     const aimed = this.aims.get(id) === take
     if (aimed) this.aims.delete(id)
-    if (aimed || wasEditingDraft) {
+    if (aimed || wasEditingDraft || Boolean(also.characterLook)) {
       this.watchTake(key, take, false, true)
     }
     this.clearAssetLevelFailures(id)
     this.updateRecord(id, (cur) => ({
       ...cur,
-      render: startRenderOverlay(cur.render, { takeId: take }),
+      render: startRenderOverlay(cur.render, { takeId: take, characterLook: also.characterLook }),
       ui: {
         ...cur.ui,
         waiting: undefined,
         scrub: undefined,
         ...(wasEditingDraft ? { hereWords: undefined, continuing: undefined, continuingFps: undefined } : {}),
+        ...(also.characterLook ? { characterDraft: false, characterPreview: take, viewed: undefined } : {}),
       },
     }))
 
@@ -3317,14 +3339,20 @@ export class CanvasStore {
       const failed = turnsOf(rec).filter((turn) => turn.failure && turn.asked).at(-1)
       return failed ? this.askAgain(name, failed) : undefined
     }
+    const also: Also = rec.asset.fields?.character
+      ? {
+          characterLook: viewedFailedVersion(rec)?.character_look ?? takeScope(rec).look?.id ?? "default",
+          take: newTakeId(),
+        }
+      : {}
     if (!this.ports.machines().length) {
-      this.patchUiById(rec.id, { waiting: {} })
+      this.patchUiById(rec.id, { waiting: also })
       this.note(`No machine is up to render ${name} on: rent one, and it renders there`, undefined, {
         action: { label: "Rent", run: () => this.ports.rent() },
       })
       return
     }
-    this.run(rec.localName)
+    this.run(rec.localName, also)
   }
 
   join(name: string) {
@@ -3460,7 +3488,14 @@ export class CanvasStore {
     const key = rec.localName
     const targetVersion = asset.prefixes.find((held) => held.number === number)
     const succeededCount = asset.prefixes.filter((held) => !held.failure).length
-    if (!asset.tool && asset.kind !== "text" && !targetVersion?.failure && succeededCount === 1 && !asset.making?.length) {
+    if (
+      !asset.tool &&
+      !asset.fields?.character &&
+      asset.kind !== "text" &&
+      !targetVersion?.failure &&
+      succeededCount === 1 &&
+      !asset.making?.length
+    ) {
       const open = this.inPlace?.name === key
       this.remove([key])
       if (open) this.ports.leaveHere()
@@ -3469,7 +3504,16 @@ export class CanvasStore {
     const edit = this.step(`Discarded ${asset.noun} ${number} of ${key}`, [key])
     let note = 0
     this.dropTake(key, number, edit, () => dismiss(note))
-    const stands = asset.approved === number ? ` It was the approved one, so ${name} now shows its newest.` : ""
+    const charApproved = Boolean(
+      asset.fields?.character &&
+        targetVersion?.id &&
+        characterOf(valueIn(rec, "character"))?.looks.some((look) => look.approved === targetVersion.id),
+    )
+    const stands = charApproved
+      ? " It was the approved take for this Look; approve another take to use it downstream."
+      : asset.approved === number
+        ? ` It was the approved one, so ${name} now shows its newest.`
+        : ""
     const readers = (this.state?.assets ?? [])
       .filter((other) => other.name !== key && other.reads?.some((read) => read.name === key && read.version === number))
       .map((other) => other.name)
@@ -3482,20 +3526,45 @@ export class CanvasStore {
   private dropTake(key: string, number: number, edit: string, refused?: () => void) {
     const rec = this.get(key)
     const asset = rec?.asset
+    const targetVersion = asset?.prefixes?.find((held) => held.number === number)
     const left = asset?.prefixes?.filter((held) => held.number !== number)
     if (!rec || !asset || !left) return
     const approved = asset.approved === number
     const nextStanding = [...left].reverse().find((held) => !held.failure)?.number
+    let nextFields: Asset["fields"] | undefined
+    if (asset.fields?.character && targetVersion?.id) {
+      const currentChar = characterOf(valueIn(rec, "character"))
+      if (currentChar?.looks.some((look) => look.takes.some((take) => take.id === targetVersion.id))) {
+        nextFields = {
+          ...asset.fields,
+          character: {
+            ...currentChar,
+            looks: currentChar.looks.map((look) => {
+              if (!look.takes.some((take) => take.id === targetVersion.id)) return look
+              const takes = look.takes.filter((take) => take.id !== targetVersion.id)
+              if (look.approved === targetVersion.id) {
+                const { approved: _a, description: _d, ...rest } = look
+                return { ...rest, takes }
+              }
+              return { ...look, takes }
+            }),
+          } as unknown as NonNullable<Asset["fields"]>[string],
+        }
+      }
+    }
     const gone: Partial<Asset> = {
       prefixes: left,
       versions: left.length,
       version: asset.version === number ? nextStanding : asset.version,
       ...(approved ? { approved: undefined, pinned: false } : {}),
+      ...(nextFields ? { fields: nextFields } : {}),
     }
     const wasViewed = rec.ui.viewed === number
+    const wasPreview = Boolean(targetVersion?.id && rec.ui.characterPreview === targetVersion.id)
     const backToDraft = wasViewed && !nextStanding && !asset.sha256 && Boolean(asset.tool) && !asset.timeline
     this.patchUiById(rec.id, {
       viewed: wasViewed ? undefined : rec.ui.viewed,
+      ...(wasPreview ? { characterPreview: undefined } : {}),
       ...(backToDraft ? { hereWords: true } : {}),
     })
     if (backToDraft && canDraftNewTake(asset)) {
@@ -3695,8 +3764,12 @@ export class CanvasStore {
     const key = rec.localName
     if (asset.fields?.character) {
       const source = file.from && this.get(file.from)
-      const media = source && file.number && versionIn(source.asset, file.number)?.main
-      if (media && media.sha256 === file.sha256) addPhotos(this, rec.id, [`${file.from}.${file.number}`])
+      const version = source
+        ? file.number
+          ? versionIn(source.asset, file.number)
+          : source.asset?.prefixes?.find((held) => !held.failure && held.main?.sha256 === file.sha256)
+        : undefined
+      if (version?.main && version.main.sha256 === file.sha256) addPhotos(this, rec.id, [`${file.from}.${version.number}`])
       else this.note("Choose a saved photo.")
       return true
     }
@@ -3864,7 +3937,17 @@ export class CanvasStore {
 
   toggleApproved(name: string, number: number) {
     this.looked(name)
-    const asset = this.get(name)?.asset
+    const rec = this.get(name)
+    const asset = rec?.asset
+    if (rec && asset?.fields?.character) {
+      const { versions, look } = takeScope(rec)
+      const id = versions.find(v => v.number === number)?.id
+      if (id && look && look.approved !== id) {
+        void updateCharacter(this, rec.id, editLook(look.id, current =>
+          current.takes.some(t => t.id === id) ? { ...current, approved: id, description: undefined } : current))
+      }
+      return
+    }
     if (asset?.prefixes?.find((held) => held.number === number)?.failure) return
     if (asset?.pinned && asset.approved === number) {
       this.unpin(name)
@@ -3995,6 +4078,7 @@ export class CanvasStore {
         runNumber: run,
       }),
       ...(optimistic && cur.run?.number === run ? { run: optimistic } : {}),
+      ...(take.id && cur.ui.characterPreview === take.id ? { ui: { ...cur.ui, characterPreview: undefined } } : {}),
     }))
 
     const making = take.id ? {} : { making: asset.making?.filter((num) => num !== take.run) }
@@ -4051,6 +4135,9 @@ export class CanvasStore {
         (rec.run && !settled(rec.run)),
     )
     const asked = this.chatOf(name) ? turnsOf(rec).filter((turn) => turn.live).at(-1) : undefined
+    const canceledLook = rec.asset?.fields?.character
+      ? (takingOf(rec)[0]?.characterLook ?? takeScope(rec).look?.id ?? "default")
+      : undefined
     const priorRun = rec.run && !settled(rec.run) && !rec.run.cancel_requested ? rec.run : undefined
     const optimisticRun = priorRun ? { ...priorRun, cancel_requested: true } : undefined
     if (optimisticRun) this.runs.set(optimisticRun.number, optimisticRun)
@@ -4084,7 +4171,15 @@ export class CanvasStore {
         }
         this.readAfter([id])
         const currentName = this.getById(id)?.localName ?? name
-        this.note(`Canceled ${name}'s render`, undefined, { action: { label: "Undo", run: () => (asked ? this.askAgain(currentName, asked) : this.run(currentName)) } })
+        this.note(`Canceled ${name}'s render`, undefined, {
+          action: {
+            label: "Undo",
+            run: () =>
+              asked
+                ? this.askAgain(currentName, asked)
+                : this.run(currentName, canceledLook ? { characterLook: canceledLook, take: newTakeId() } : undefined),
+          },
+        })
       },
       refused: (error) => {
         const current = this.getById(id)

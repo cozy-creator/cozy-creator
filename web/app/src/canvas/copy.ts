@@ -3,7 +3,7 @@ import type { Asset } from "../api/calcifer"
 import type { CanvasStore, CarriedFile } from "./CanvasStore"
 import { fieldsOf } from "./controls"
 import type { Box } from "./graph"
-import { shownOf, valuesOf } from "./shown"
+import { isDraftMode, shownOf, valuesOf } from "./shown"
 import { lineOf } from "./text"
 
 /** Draft values for a copied node. */
@@ -26,10 +26,16 @@ export function copyOf(store: CanvasStore, name: string, whole = false): CopiedB
   const at = store.poseOf(name)
   if (!view || !asset || !at) return null
   const shown = shownOf(view)
-  if (!whole && shown && !shown.absent && view.ui.here && !view.ui.hereWords) {
+  if (!whole && shown && !shown.absent && view.ui.here && !isDraftMode(view)) {
     const held = store.valueOf(name, "description")
     const description = typeof held === "string" ? held : undefined
-    const called = shown.number === undefined || !asset.prefixes?.length || !asset.tool ? asset.name : `${asset.name}_${shown.number}`
+    const isChar = Boolean(asset.fields?.character)
+    const called =
+      shown.number === undefined || !asset.prefixes?.length || (!asset.tool && !isChar)
+        ? asset.name
+        : isChar && shown.output === "face"
+          ? `${asset.name}_${shown.number}_face`
+          : `${asset.name}_${shown.number}`
     return { at, file: { sha256: shown.sha256, field: shown.field, name: called, description, from: asset.name } }
   }
   const made = { kind: asset.kind, tool: asset.tool, fields: valuesOf(view) as Asset["fields"], timeline: asset.timeline, name: asset.name }

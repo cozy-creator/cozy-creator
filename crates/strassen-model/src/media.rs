@@ -1,12 +1,15 @@
 //! Staged media resolution, video request validation helpers, and stable prompt/reference ordering.
 use cozy_plugin_spec::{MediaKind, PromptInput, StagedMedia};
-use std::path::Path;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use strassen::SmArch;
 use strassen::adapter::{
     AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload, SparseAttentionSchedule,
 };
+use strassen::prelude::{AuthorError, AuthorResult, EncodedVideoOutput, RationalFps, Request, Video};
 
-use crate::{ModelError, Result};
+use crate::{ModelError, Result, WORK_DIR_RESOURCE_KEY};
 
 pub fn staged_image_path(media: &StagedMedia) -> Result<&Path> {
     let resolved = media.resolved().ok_or_else(|| {
@@ -381,11 +384,111 @@ impl MultimodalRefLimits {
     }
 }
 
+/// Decode all RGB8 frames and optional stereo audio from a resolved video [`StagedMedia`].
+///
+/// When `audio_sample_rate` is `None`, selects an AAC-compatible rate matching the source stream
+/// (or `48_000` Hz fallback).
+pub fn decode_staged_video_rgb8(
+    media: &StagedMedia,
+    audio_sample_rate: Option<u32>,
+) -> AuthorResult<strassen_media::video::DecodedRgb8Video> {
+    let path = media
+        .resolved()
+        .and_then(|r| r.path())
+        .ok_or_else(|| AuthorError::InvalidOp {
+            op: "strassen_model::decode_staged_video_rgb8".into(),
+            detail: format!("staged video `{}` has no resolved file path", media.id()),
+        })?;
+    strassen_media::video::decode_video_file_rgb8_with_audio(path, audio_sample_rate).map_err(
+        |e| {
+            AuthorError::Strassen(strassen::Error::Config(format!(
+                "failed to decode staged video {}: {e}",
+                path.display()
+            )))
+        },
+    )
+}
+
+/// Resolve `WORK_DIR_RESOURCE_KEY` or create an RAII [`tempfile::TempDir`] guard for scratch
+/// mux/splice files.
+pub fn resolve_work_dir(req: &Request<'_>) -> AuthorResult<(PathBuf, Option<tempfile::TempDir>)> {
+    if let Some(dir) = req.host_resource::<PathBuf>(WORK_DIR_RESOURCE_KEY) {
+        let path = (*dir).clone();
+        std::fs::create_dir_all(&path).map_err(|e| AuthorError::InvalidOp {
+            op: "resolve_work_dir".into(),
+            detail: e.to_string(),
+        })?;
+        Ok((path, None))
+    } else {
+        let tmp = tempfile::tempdir().map_err(|e| AuthorError::InvalidOp {
+            op: "resolve_work_dir".into(),
+            detail: e.to_string(),
+        })?;
+        let path = tmp.path().to_path_buf();
+        Ok((path, Some(tmp)))
+    }
+}
+
+/// Build standard [`EncodedVideoOutput`] (`RationalFps`, `video_meta`, `output_meta`) and emit
+/// via `req`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_mp4_video(
+    req: &mut Request<'_>,
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    fps: f64,
+    fps_rational: Option<(u32, u32)>,
+    has_audio: bool,
+    seed: u64,
+    extra_output_meta: BTreeMap<String, Value>,
+) -> AuthorResult<Video> {
+    let rat_fps = match fps_rational {
+        Some((num, den)) if num > 0 && den > 0 => RationalFps::new(num, den),
+        _ => {
+            let rounded = if fps.is_finite() && fps > 0.0 {
+                fps.round().clamp(1.0, 240.0) as u32
+            } else {
+                24
+            };
+            RationalFps::new(rounded, 1)
+        }
+    };
+    let video_meta = BTreeMap::from([
+        ("has_audio".into(), json!(has_audio)),
+        ("num_frames".into(), json!(frame_count)),
+        ("fps".into(), json!(fps)),
+        ("seed".into(), json!(seed)),
+    ]);
+    let mut output_meta = BTreeMap::from([
+        ("width".into(), json!(width)),
+        ("height".into(), json!(height)),
+        ("num_frames".into(), json!(frame_count)),
+        ("frame_count".into(), json!(frame_count)),
+        ("fps".into(), json!(fps)),
+        ("seed".into(), json!(seed)),
+    ]);
+    output_meta.extend(extra_output_meta);
+    req.emit_encoded_video(EncodedVideoOutput {
+        bytes,
+        media_type: "video/mp4".into(),
+        width,
+        height,
+        fps: rat_fps,
+        frame_count,
+        has_audio,
+        video_meta,
+        output_meta,
+        model_override: None,
+        sidecars: Vec::new(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cozy_plugin_spec::StagedInputs;
-    use serde_json::json;
 
     #[test]
     fn order_edit_reference_promotes_sole_edit_and_rejects_multiple() {
