@@ -1681,7 +1681,8 @@ impl Engine {
         if let Some(((), waiters)) = self.run_table.mutate(&self.run_key(id), |live| live.record.wait_for_vram(needs))? {
             waiters.fire();
         } else {
-            self.with_journal(|j| j.wait_for_vram(id, needs))?;
+            let record = self.with_journal(|j| j.wait_for_vram(id, needs))?;
+            self.ended(&record);
         }
         self.notify_activity();
         Ok(())

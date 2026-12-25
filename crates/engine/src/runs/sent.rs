@@ -594,7 +594,7 @@ mod tests {
             assert!(engine.with_journal(|journal| journal.claim(&run.id, 1)).unwrap());
             run.id
         };
-        let ends: [(&str, &dyn Fn() -> String); 8] = [
+        let ends: [(&str, &dyn Fn() -> String); 9] = [
             ("finished", &|| engine.finish(&running("finished"), failed()).unwrap().id),
             ("left by its executor", &|| { let run = running("left"); engine.reconcile().unwrap(); engine.cancel(&run, "actor").unwrap().id }),
             ("not prepared", &|| engine.end_preparation(&accept(&runs, "unprepared", "", Some(&one)), failed()).unwrap().id),
@@ -603,6 +603,12 @@ mod tests {
                 let run = running("again");
                 engine.with_journal(|journal| journal.cancel_observed(&run, "actor", None)).unwrap();
                 assert!(!engine.redeliver(&run).unwrap());
+                run
+            }),
+            ("stopped as a worker has no memory for it", &|| {
+                let run = running("too large");
+                engine.with_journal(|journal| journal.cancel_observed(&run, "actor", None)).unwrap();
+                engine.wait_for_vram(&run, 1).unwrap();
                 run
             }),
             ("answered from a memo", &|| {
