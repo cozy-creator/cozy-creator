@@ -2,13 +2,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use face_detailer::{DetectedFace, FaceDetector, YuNet, YuNetConfig};
-use face_swap::{ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use strassen::SmArch;
 use strassen::engine::Engine;
 use strassen_media::{RgbImage, decode_image_file_rgb, write_image_rgb};
+
+use crate::metrics::face_models::{
+    ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet, DetectedFace, FaceDetector, FaceEmbedder, YuNet,
+    YuNetConfig,
+};
 
 use crate::manifest::{
     BenchmarkSuite, ChangeKind, DpgQuestion, EvalItem, EvalLane, EvalTrack, ModelModality,
@@ -127,7 +130,7 @@ impl ScriptedDetector {
 }
 
 impl FaceDetector for ScriptedDetector {
-    fn detect(&self, _image: &RgbImage) -> face_detailer::Result<Vec<DetectedFace>> {
+    fn detect(&self, _image: &RgbImage) -> crate::Result<Vec<DetectedFace>> {
         let idx = self.cursor.fetch_add(1, Ordering::Relaxed);
         let slot = idx.min(self.responses.len().saturating_sub(1));
         Ok(self.responses[slot].clone())
@@ -474,18 +477,6 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     assert!(!birefnet.supports_edit);
     assert!(!birefnet.supports_seed);
 
-    let upscale = catalog
-        .iter()
-        .find(|m| m.name == "upscale-models")
-        .expect("upscale-models in catalog");
-    assert!(upscale.primary);
-    assert_eq!(upscale.target, "upscale-models/upscale_image");
-    assert_eq!(upscale.prompt_style, PromptStyle::None);
-    assert_eq!(upscale.reference_style, ReferenceStyle::ImageInput);
-    assert!(upscale.requires_reference);
-    assert!(!upscale.supports_edit);
-    assert!(!upscale.supports_seed);
-
     for (vsr_name, vsr_target) in [
         ("relayvsr", "relayvsr/upscale"),
         ("seedvr2", "seedvr2/upscale"),
@@ -564,7 +555,7 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     assert!(verify_file_sha256(&manifest_path, "deadbeef").is_err());
 
     // Model selector resolution: generative `all` / `all-image` / `all-video` exclude promptless
-    // utility tools (`birefnet`, `upscale-models`, `relayvsr`, `seedvr2`), while explicit
+    // utility tools (`birefnet`, `relayvsr`, `seedvr2`), while explicit
     // selection by name/alias and `all-utility` work.
     fn names_of(specs: &[ModelSpec]) -> Vec<&str> {
         specs.iter().map(|m| m.name.as_str()).collect()
@@ -601,12 +592,12 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
 
     let utilities = resolve_models("all-utility", &catalog).unwrap();
     assert_eq!(names_of(&utilities), expected_utilities);
-    for name in ["birefnet", "upscale-models", "relayvsr", "seedvr2"] {
+    for name in ["birefnet", "relayvsr", "seedvr2"] {
         assert!(utilities.iter().any(|m| m.name == name), "{name}");
     }
     let all_models = resolve_models("all", &catalog).unwrap();
     assert_eq!(names_of(&all_models), expected_all);
-    for util in ["birefnet", "upscale-models", "relayvsr", "seedvr2"] {
+    for util in ["birefnet", "relayvsr", "seedvr2"] {
         assert!(
             !all_models.iter().any(|m| m.name == util),
             "promptless utility `{util}` must be excluded from generative `all`"
@@ -614,12 +605,10 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     }
     let all_images = resolve_models("all-image", &catalog).unwrap();
     assert_eq!(names_of(&all_images), expected_images);
-    for util in ["birefnet", "upscale-models"] {
-        assert!(
-            !all_images.iter().any(|m| m.name == util),
-            "promptless image utility `{util}` must be excluded from `all-image`"
-        );
-    }
+    assert!(
+        !all_images.iter().any(|m| m.name == "birefnet"),
+        "promptless image utility `birefnet` must be excluded from `all-image`"
+    );
     let all_videos = resolve_models("all-video", &catalog).unwrap();
     assert_eq!(names_of(&all_videos), expected_videos);
     for util in ["relayvsr", "seedvr2"] {
@@ -632,7 +621,7 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     assert_eq!(names_of(&all_texts), expected_texts);
     assert_eq!(resolve_models("all-variants", &catalog).unwrap().len(), catalog.len());
     let aliased = resolve_models(
-        "qwen-image-2,flux-3-klein,birefnet,upscale-dat2,relay-vsr,seedvr2-7b,qwen-4",
+        "qwen-image-2,flux-3-klein,birefnet,relay-vsr,seedvr2-7b,qwen-4",
         &catalog,
     )
     .unwrap();
@@ -642,7 +631,6 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
             "qwen-image-2",
             "flux.3-klein",
             "birefnet",
-            "upscale-models",
             "relayvsr",
             "seedvr2",
             "qwen4",
@@ -704,7 +692,7 @@ fn runner_enforces_isolated_project_builds_payloads_and_dry_runs() {
     assert!(qwen_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
     assert_eq!(qwen_edit["references"][0]["role"], json!("edit"));
 
-    // Promptless ImageInput models (`birefnet`, `upscale-models`) emit `image` without `prompt`/`seed`,
+    // Promptless ImageInput models (`birefnet`) emit `image` without `prompt`/`seed`,
     // skip T2I and instruction-based ImageEdit items, and accept reference-bearing items when selected.
     let birefnet = catalog.iter().find(|m| m.name == "birefnet").unwrap();
     assert!(!birefnet.supports_edit);
@@ -999,12 +987,12 @@ fn native_face_id_pipeline_detect_align_embed_cosine_end_to_end() {
     struct BadEmbedder {
         call: AtomicUsize,
     }
-    impl face_detailer::FaceEmbedder for BadEmbedder {
+    impl FaceEmbedder for BadEmbedder {
         fn embed(
             &self,
             _crop: &RgbImage,
             _face: &DetectedFace,
-        ) -> face_detailer::Result<Vec<f32>> {
+        ) -> crate::Result<Vec<f32>> {
             let n = self.call.fetch_add(1, Ordering::Relaxed);
             if n < 2 {
                 Ok(vec![1.0, 0.0, 0.0])
@@ -2674,7 +2662,7 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
         }
     }
 
-    // Spot-check active schemas: minimax-h3, orbit, birefnet, upscale-models, flux.3-klein, qwen4
+    // Spot-check active schemas: minimax-h3, orbit, birefnet, flux.3-klein, qwen4
     let minimax_h3 = catalog.iter().find(|m| m.name == "minimax-h3").unwrap();
     assert_eq!(minimax_h3.prompt_style, PromptStyle::Field);
     assert_eq!(minimax_h3.prompt_field, "prompt");
@@ -2695,14 +2683,12 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
     assert!(p_orbit["prompt"].as_str().unwrap().contains("<ref1>"));
     assert!(p_orbit["references"].is_array());
 
-    for promptless_name in ["birefnet", "upscale-models"] {
-        let spec = catalog.iter().find(|m| m.name == promptless_name).unwrap();
-        assert_eq!(spec.prompt_style, PromptStyle::None);
-        let p = build_request_payload(spec, ref_img_item, tmp.path(), 42, None).unwrap();
-        assert!(p["image"].is_string());
-        assert!(p.get("prompt").is_none());
-        assert!(p.get("seed").is_none());
-    }
+    let spec = catalog.iter().find(|m| m.name == "birefnet").unwrap();
+    assert_eq!(spec.prompt_style, PromptStyle::None);
+    let p = build_request_payload(spec, ref_img_item, tmp.path(), 42, None).unwrap();
+    assert!(p["image"].is_string());
+    assert!(p.get("prompt").is_none());
+    assert!(p.get("seed").is_none());
 
     let qwen4 = catalog.iter().find(|m| m.name == "qwen4").unwrap();
     assert_eq!(qwen4.modality, ModelModality::Text);
@@ -6748,8 +6734,8 @@ fn correctness_p0_p1_fixes_gedit_vbench_ocr_retry_ssim_video_and_audio() {
 // A deterministic embedding isolates coverage from feature extraction. Two
 // reference people and one detected output can have at most one matched pair.
 struct ConstantFaceEmbedding;
-impl face_detailer::FaceEmbedder for ConstantFaceEmbedding {
-    fn embed(&self, _: &RgbImage, _: &DetectedFace) -> face_detailer::Result<Vec<f32>> {
+impl FaceEmbedder for ConstantFaceEmbedding {
+    fn embed(&self, _: &RgbImage, _: &DetectedFace) -> crate::Result<Vec<f32>> {
         Ok(vec![1.0, 0.0])
     }
 }
@@ -6797,9 +6783,9 @@ fn required_identity_multi_ref_penalizes_incomplete_group_per_view() {
 fn video_identity_detector_failure_is_not_a_confirmed_miss() {
     struct FailSecondFrame;
     impl FaceDetector for FailSecondFrame {
-        fn detect(&self, image: &RgbImage) -> face_detailer::Result<Vec<DetectedFace>> {
+        fn detect(&self, image: &RgbImage) -> crate::Result<Vec<DetectedFace>> {
             if image.data[0] == 42 {
-                return Err(face_detailer::FaceDetailerError::Config("detector offline".into()));
+                return Err(EvalError::Config("detector offline".into()));
             }
             Ok(vec![make_face(60.0, 64.0, 44.0, 52.0, 0.98)])
         }
@@ -6819,8 +6805,8 @@ fn video_identity_detector_failure_is_not_a_confirmed_miss() {
 fn video_identity_target_denominator_includes_late_misses_and_embeddings() {
     // Solid colors survive canonical face alignment. Blue represents an orthogonal identity.
     struct ColorEmbedding;
-    impl face_detailer::FaceEmbedder for ColorEmbedding {
-        fn embed(&self, crop: &RgbImage, _: &DetectedFace) -> face_detailer::Result<Vec<f32>> {
+    impl FaceEmbedder for ColorEmbedding {
+        fn embed(&self, crop: &RgbImage, _: &DetectedFace) -> crate::Result<Vec<f32>> {
             let middle = (crop.width * (crop.height / 2) + crop.width / 2) * 3;
             Ok(vec![crop.data[middle] as f32, crop.data[middle + 2] as f32])
         }

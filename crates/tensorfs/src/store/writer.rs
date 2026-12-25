@@ -839,7 +839,7 @@ mod tests {
         w1.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
         {
             let partial = w1.handle().partial(&obj).unwrap();
-            let mut stretch = partial.writer().unwrap();
+            let mut stretch = partial.writer();
             stretch.write_at(0, &payload[..split]).unwrap();
             drop(stretch);
             assert_eq!(partial.held(), vec![(0, split as u64)]);
@@ -864,7 +864,7 @@ mod tests {
             vec![(0, split as u64)],
             "reopened partial must preserve previously downloaded byte range"
         );
-        let mut stretch = resumed.writer().unwrap();
+        let mut stretch = resumed.writer();
         stretch.write_at(split as u64, &payload[split..]).unwrap();
         drop(stretch);
         resumed.commit().unwrap();
@@ -884,7 +884,7 @@ mod tests {
         let valid_obj = ObjectRef::of(&valid_payload);
         {
             let p = w1.handle().partial(&valid_obj).unwrap();
-            p.writer().unwrap().write_at(0, &valid_payload[..16 << 10]).unwrap();
+            p.writer().write_at(0, &valid_payload[..16 << 10]).unwrap();
         }
         let tmp = w1.root().join("tmp");
         let valid_data = tmp.join(format!("partial-{}", valid_obj.sha256));
@@ -968,7 +968,7 @@ mod tests {
 
         {
             let p = h1.partial(&partial_obj).unwrap();
-            p.writer().unwrap().write_at(0, &partial_payload[..32 << 10]).unwrap();
+            p.writer().write_at(0, &partial_payload[..32 << 10]).unwrap();
         }
         let partial_data = w1.root().join("tmp").join(format!("partial-{}", partial_obj.sha256));
         let partial_journal = super::super::journal_path(&partial_data);

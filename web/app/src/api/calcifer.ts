@@ -2734,7 +2734,11 @@ export type ProjectViewport = { x: number, y: number, zoom: number, };
 /**
  * What reading a project said: of the asset or entity `name`, or of the project as a whole.
  */
-export type ProjectWarning = { name?: string | null, message: string, };
+export type ProjectWarning = { name?: string | null, message: string,
+/**
+ * What dismisses it (`DELETE /v1/projects/{id}/warnings/{warning}`), of one that stays until its person has seen it.
+ */
+id?: string | null, };
 
 /**
  * `GET /v1/projects`: the projects this computer's Calcifer has opened, last used first.
@@ -3498,6 +3502,10 @@ question?: string | null,
  */
 character_look?: string | null,
 /**
+ * Render the selected edit by stable span ID, keeping the source outside the interval.
+ */
+video_span?: string | null,
+/**
  * What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
  */
 returned?: Array<Returned>,
@@ -3732,7 +3740,11 @@ asked?: Question | null,
 /**
  * A chat's: the id of the answer it goes on from. None: it opens a conversation.
  */
-after?: string | null, };
+after?: string | null,
+/**
+ * A Character's: the destination Look id (`"default"` or a named Look's id).
+ */
+character_look?: string | null, };
 
 /**
  * Bytes make_room took of one class (F, O, S, N, D, W, P).
@@ -4342,6 +4354,14 @@ run?: number | null,
  * Its main file.
  */
 main?: MainFile | null,
+/**
+ * A Character's: the Look id this version belongs to (`"default"` or a named Look's id), for both succeeded and failed takes.
+ */
+character_look?: string | null,
+/**
+ * A Character's: the face sheet for this version (including when inherited from an earlier Look/version).
+ */
+face?: MainFile | null,
 /**
  * The shape its render asked for, `16:9`, whatever size its model made: what its box says of it. None: Auto, or no render's.
  */

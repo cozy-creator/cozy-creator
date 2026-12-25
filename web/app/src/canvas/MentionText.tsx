@@ -4,6 +4,7 @@ import type { ToolField, Unused } from "../api/calcifer"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import type { CanvasStore } from "./CanvasStore"
+import { characterOf, resolveLook } from "./character/model"
 import { LET_GO, type LetGo } from "./carry"
 import { ClipRange } from "./ClipRange"
 import { useCanvasStore, useElement } from "./context"
@@ -52,7 +53,7 @@ function chipSaid(store: CanvasStore, name: string, asset: string): string {
   if (!range) return chipWords(name, toolFields)
   const file = store.fileOf(name, asset)
   const fps = file?.fps ?? FPS
-  return `${chipWords(range.base, toolFields)} ${timecode(range.from, fps)}–${timecode(range.to ?? framesIn(file?.duration_ms, fps), fps)}`
+  return `${chipWords(range.base, toolFields)} ${timecode(range.from, fps)}–${timecode(range.to ?? framesIn(file, fps), fps)}`
 }
 
 /** Why its tool can't use `name` in this text, as Calcifer found it (cl-944), or null. */
@@ -523,8 +524,24 @@ function targetWarning(store: CanvasStore, asset: string, text: string): string 
     return file ? file.sha256 + raw.slice(rawBaseOf(raw).length) : nameKey(raw)
   }
   let edit: string | undefined
+  const selections = new Map<string, string>()
   for (const mention of mentionsIn(text)) {
     const role = mentionRoleOf(mention)
+    const face = role.kind === "slot" && role.key === "face" && !slotFieldFor(fields, "face")
+    if (face || role.kind === "reference") {
+      const said = store.mentionOf(mention, asset)
+      const character = said && characterOf(store.valueOf(said.name, "character"))
+      if (face && !character) return "Use Face with a Character that has a prepared Look."
+      if (said && character) {
+        const look = said.look ? resolveLook(character, said.look) : character.looks[0]
+        if (!look?.approved || said.number !== undefined || rangeOf(mention) || angleOf(mention)) return "Choose a prepared Look by name."
+        const selected = (face ? "face:" : "full:") + look.id
+        const previous = selections.get(said.name)
+        if (previous && previous !== selected) return "Choose one Look and use either Face or full references for " + said.name + "."
+        selections.set(said.name, selected)
+        continue
+      }
+    }
     if (role.kind === "edit") {
       if (edit && keyOf(edit) !== keyOf(mention)) return "Use one Edit target."
       edit = mention
@@ -1329,6 +1346,7 @@ export function MentionText({
               return !existingEditKey || roleKey(name) === existingEditKey
             }
             const slot = slotFieldFor(toolFields, role.key)
+            if (role.key === "face" && !slot) return usable(field, "image")
             if (!slot) return false
             if (!kind || kind === "text") return false
             if (slot.accept && slot.accept !== "file" && kind !== slot.accept) return false
@@ -1732,7 +1750,7 @@ function MentionThumb({ name, asset, unused, pictures, onRange }: { name: string
   if (angleOf(name)) return null
   if (shown.field === "video") {
     const fps = shown.fps ?? FPS
-    const frames = framesIn(shown.duration_ms, fps)
+    const frames = framesIn(shown, fps)
     const range = rangeOf(name)
     return (
       <span className="mention-clip" title={name}>

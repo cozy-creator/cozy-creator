@@ -21,7 +21,7 @@ use strassen::prelude::*;
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, PddOutputHeads};
 use crate::ref2va::{ClipRows, Ref2VaPackedPlan};
 pub use crate::video_io::canonical_f32_bits;
-use crate::video_io::{UlyssesRowShardPlan, ulysses_broadcast_f32_slices};
+use crate::video_io::UlyssesRowShardPlan;
 use crate::{
     H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, H3DualSchedule, MinimaxH3Config, MinimaxH3Error,
     MinimaxH3Modulation, Result, build_h3_rope_tables, timestep_sinusoidal_f32,
@@ -1775,14 +1775,30 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
         if is_sp && phase_idx + 1 < total_phases {
             let v_len = total_v_rows * v_dim;
             let a_len = total_a_rows * a_dim;
-            let rank0_pair = [cur_target_video.as_slice(), cur_target_audio.as_slice()];
-            let mut synced = ulysses_broadcast_f32_slices(
-                req,
-                (rank_cfg.rank == 0).then_some(rank0_pair.as_slice()),
-                &[v_len, a_len],
-            )?;
-            cur_target_audio = synced.pop().expect("audio slice");
-            cur_target_video = synced.pop().expect("video slice");
+            let rank0_tensors = req
+                .distributed()
+                .is_leader()
+                .then(|| -> AuthorResult<Vec<HostTensor>> {
+                    Ok(vec![
+                        HostTensor::from_f32(&cur_target_video, vec![v_len])?,
+                        HostTensor::from_f32(&cur_target_audio, vec![a_len])?,
+                    ])
+                })
+                .transpose()?;
+            let synced = req.distributed().broadcast_tensors(rank0_tensors)?;
+            if req.distributed().is_follower() {
+                if synced.len() != 2 || synced[0].shape() != [v_len] || synced[1].shape() != [a_len] {
+                    return Err(AuthorError::InvalidShape {
+                        op: "denoise_h3_ref2va_phase_sync".into(),
+                        detail: format!(
+                            "unexpected synced target shapes {:?} (expected [{v_len}], [{a_len}])",
+                            synced.iter().map(|t| t.shape()).collect::<Vec<_>>()
+                        ),
+                    });
+                }
+                cur_target_video = synced[0].to_f32()?;
+                cur_target_audio = synced[1].to_f32()?;
+            }
         }
     }
 

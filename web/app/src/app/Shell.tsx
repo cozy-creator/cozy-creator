@@ -14,7 +14,7 @@ import { warningsOf } from "../canvas/graph"
 import { noHash } from "../canvas/text"
 import { MachineTabs } from "../panels/machines/MachineTabs"
 import { RunsLink } from "../panels/runs/RunsLink"
-import type { KnownProject, Opened } from "../api/calcifer"
+import type { KnownProject, Opened, ProjectWarning } from "../api/calcifer"
 import type { Project } from "../types"
 import { ProjectCreate } from "../panels/ProjectCreate"
 import { asked, giveUp, newFolder } from "./making"
@@ -83,7 +83,8 @@ function tabsOf(order: KnownProject[], id: string | null, count: number): KnownP
 }
 
 /** Project-level warnings in the top bar: focusable button that opens a readable panel on click, keyboard, or touch (B5). */
-function ProjectWarnings({ warnings }: { warnings: string[] }) {
+function ProjectWarnings({ project, warnings }: { project: string | null; warnings: ProjectWarning[] }) {
+  const { client } = useConnection()
   const [open, setOpen] = useState(false)
   const wrap = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
@@ -110,7 +111,7 @@ function ProjectWarnings({ warnings }: { warnings: string[] }) {
     }
   }, [open])
   if (!warnings.length) return null
-  const summary = noHash(warnings.join("\n"))
+  const summary = noHash(warnings.map((warning) => warning.message).join("\n"))
   const label = `${warnings.length} project ${warnings.length === 1 ? "warning" : "warnings"}`
   return (
     <div className="project-warnings" ref={wrap}>
@@ -129,8 +130,15 @@ function ProjectWarnings({ warnings }: { warnings: string[] }) {
       {open && (
         <div className="project-warnings-panel" role="dialog" aria-label="Project warnings">
           <ul>
-            {warnings.map((warning) => (
-              <li key={warning}>{noHash(warning)}</li>
+            {warnings.map(({ message, id }) => (
+              <li key={message}>
+                {noHash(message)}
+                {project && id && (
+                  <button type="button" className="tb" onClick={() => void client.dismissWarning(project, id).catch((error) => say("Couldn't dismiss the warning", error))}>
+                    Dismiss
+                  </button>
+                )}
+              </li>
             ))}
           </ul>
         </div>
@@ -255,7 +263,7 @@ function ProjectTabs({ id, folder, readable, children }: { id: string | null; fo
         </nav>
       )}
       <span className="ptabs-said" ref={beside}>
-        <ProjectWarnings warnings={saidOfFile} />
+        <ProjectWarnings project={id} warnings={saidOfFile} />
         {children}
       </span>
       <div className="ptabs-ghost" aria-hidden>

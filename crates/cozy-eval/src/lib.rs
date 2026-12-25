@@ -80,12 +80,6 @@ pub enum EvalError {
     /// Pure-Rust media codec/resize error from `strassen-media`.
     #[error("media error: {0}")]
     Media(#[from] strassen_media::MediaError),
-    /// Face detector / matcher error from `face-detailer`.
-    #[error("face-detailer error: {0}")]
-    FaceDetailer(#[from] face_detailer::FaceDetailerError),
-    /// Face alignment / ArcFace embedder error from `face-swap`.
-    #[error("face-swap error: {0}")]
-    FaceSwap(#[from] face_swap::FaceSwapError),
 }
 
 /// Convenience result alias for `cozy-eval`.

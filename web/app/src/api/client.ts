@@ -674,14 +674,14 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "pickup" | "takes" | "agreed" | "question" | "returned"> = {},
+    also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "agreed" | "question" | "returned"> = {},
     once?: AbortSignal,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, { once })
   }
 
   /** What a render of `names` on `new[:sku]` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
-  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
+  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_span" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
     return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
   }
 
@@ -703,6 +703,11 @@ export class Client {
   /** How the page looks with this project open; null: as everywhere (cl-1097). */
   setProjectAppearance(id: string, appearance: Appearance | null): Promise<{ appearance: Appearance | null }> {
     return this.write("PUT", `${project(id)}/appearance`, { appearance })
+  }
+
+  /** A warning its person has seen, by its `id`. No file goes with it. */
+  dismissWarning(id: string, warning: string): Promise<unknown> {
+    return this.write("DELETE", `${project(id)}/warnings/${encodeURIComponent(warning)}`, {})
   }
 
   /** The project called `name`: its folder renamed where it is (cl-1097). */

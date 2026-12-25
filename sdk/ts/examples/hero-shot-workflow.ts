@@ -7,7 +7,7 @@
  * 3. Parallel candidate fan-out with `joinAll` + typed `models().flux_3_klein.image(...)`
  * 4. Structured-JSON VLM judging (`askJson<JudgeVerdict>`)
  * 5. Automatic RAII cleanup via `ScopedArtifact` + `await using` (host owns final cleanup)
- * 6. Final 4K upscale (`upscale-models/upscale_image`)
+ * 6. Final 4K upscale (`seedvr2/upscale_image`)
  */
 
 import {
@@ -46,7 +46,7 @@ export async function generateHeroShot(options: {
   await client.prefetch([
     MODEL_TARGETS.flux_3_klein.image,
     MODEL_TARGETS.qwen4.ask,
-    MODEL_TARGETS.upscale_models.upscale_image,
+    MODEL_TARGETS.seedvr2.upscale_image,
   ]);
 
   const prompt = await client.memo(`hero-shot:rewrite:${options.concept.slice(0, 64)}`, async () => {
@@ -97,7 +97,7 @@ export async function generateHeroShot(options: {
     throw new Error("Hero shot workflow produced no candidate images.");
   }
 
-  await using finalRun = await client.models.upscale_models.upscale_image(
+  await using finalRun = await client.models.seedvr2.upscale_image(
     { image: winningRef, resolution: "2160p" },
     { project: options.project },
   );

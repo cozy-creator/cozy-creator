@@ -17,7 +17,11 @@ mod decrypt_tests;
 #[path = "vault_locking_tests.rs"]
 pub(super) mod locking_tests;
 
-pub(super) const BACKING: &str = "project.vault.data";
+#[cfg(test)]
+#[path = "vault_start_tests.rs"]
+pub(crate) mod start_tests;
+
+pub(super) use platform::durable::torn::BACKING;
 const RUNTIME_DIR: &str = ".vault-runtime";
 const RUNTIME_MARKER: &[u8] = b"cozy-project-mount-runtime/1\n";
 const TRANSITION_RECEIPT: &str = ".vault-transition.json";
@@ -976,26 +980,34 @@ pub(crate) fn plain_project_id(root: &FsPath) -> Option<String> {
     super::kept_identity(root).map(|(id, _)| id)
 }
 
-/// Rehydrate only the existing location index's native-ID-validated retained roots.
-/// A moved, missing or stale copy never prevents ordinary controller startup.
-pub(crate) fn restore_plain_roots(store: &crate::store::Store) {
-    let Ok(projects) = store.known_projects() else { return };
-    for project in projects {
-        if recover_conversion(&project.path).is_err() || encrypted(&project.path)
-            || !project.path.join(api::machine::LOCAL_PRIVATE_MARKER).exists() { continue; }
-        let _ = register_plain_root(&project.path, &project.id);
-    }
+/// The index's folders, for [`known_root`].
+pub(crate) fn index_roots(roots: Vec<(String, PathBuf)>) { INDEXED.lock().expect("indexed roots").extend(roots); }
+
+/// Where project `id` is: where it was opened or unlocked last, else its folder in the index as Calcifer started, looked at only now
+/// (cl-1549). Asked with a store's connection held: it waits for no other one, nor for an operation on the project, and one whose storage
+/// change isn't finished isn't known until it is.
+fn known_root(id: &str) -> Option<PathBuf> {
+    if let Some(root) = KEY_ROOTS.lock().expect("vault project roots").get(id) { return Some(root.clone()); }
+    let indexed = INDEXED.lock().expect("indexed roots").get(id).cloned()?;
+    let root = real(&indexed);
+    if exists(&receipt_path(&root)).unwrap_or(true) { return None; }
+    let root = plain_root(&root, id).ok()??;
+    Some(KEY_ROOTS.lock().expect("vault project roots").entry(id.to_owned()).or_insert(root).clone())
+}
+
+/// `root` as the plain project `id` in it keeps its private journal there: none when it's another project's, or keeps none.
+fn plain_root(root: &FsPath, id: &str) -> Result<Option<PathBuf>, Error> {
+    if !root.join(api::machine::LOCAL_PRIVATE_MARKER).exists() || plain_project_id(root).as_deref() != Some(id) { return Ok(None); }
+    Ok(crate::private_io::retained_scope(root, id)?.map(|scope| scope.storage.view_root))
 }
 
 /// Identity is already committed before a retained plaintext namespace can be granted.
 pub(crate) fn register_plain_root(root: &FsPath, id: &str) -> Result<(), Error> {
     if encrypted(root) { return Ok(()); }
-    KEY_ROOTS.lock().expect("vault project roots").retain(|_, known| known != root);
-    if !root.join(api::machine::LOCAL_PRIVATE_MARKER).exists() { return Ok(()); }
-    if plain_project_id(root).as_deref() != Some(id) { return Ok(()); }
-    if let Some(scope) = crate::private_io::retained_scope(root, id)? {
-        KEY_ROOTS.lock().expect("vault project roots").insert(id.to_owned(), scope.storage.view_root);
-    }
+    let its = plain_root(root, id);
+    let mut roots = KEY_ROOTS.lock().expect("vault project roots");
+    roots.retain(|_, known| known != root);
+    if let Some(root) = its? { roots.insert(id.to_owned(), root); }
     Ok(())
 }
 
@@ -1448,6 +1460,13 @@ fn try_transition(root: &FsPath) -> Option<ProjectTransition> {
     Some(ProjectTransition { root: root.to_owned(), until: Instant::now() + LOCK_DRAIN, closes: false, access: Some(guard), _thread: PhantomData })
 }
 
+/// Once the reads of `root` held now have ended. Only from a blocking thread that holds none.
+fn reads_ended(root: &FsPath) {
+    let root = guarded(root);
+    let lock = gates().entry(root).or_default().lock.clone();
+    drop(off_the_workers(|| block_on(None, lock.write_owned())));
+}
+
 /// [`ProjectInspection`], waited for in order. Only from a blocking thread.
 fn inspection(root: &FsPath) -> Result<ProjectInspection, Error> {
     Ok(ProjectInspection { root: root.to_owned(), _read: read_gate_blocking(root)? })
@@ -1730,7 +1749,8 @@ fn status(root: &FsPath) -> VaultStatus {
             .unwrap_or_else(|| vec!["close applications using the project, then lock again".into()]),
         _ => vec![],
     };
-    VaultStatus { encrypted: encrypted(root), state: state.into(), path: root.to_owned(), view, expires_at_ms: expires, idle_timeout_s: idle, next, holding: holding.into(), kept: kept_copies(root) }
+    let kept = kept_copies(root).into_iter().chain(view.iter().flat_map(|view| damaged_logs(view))).collect();
+    VaultStatus { encrypted: encrypted(root), state: state.into(), path: root.to_owned(), view, expires_at_ms: expires, idle_timeout_s: idle, next, holding: holding.into(), kept }
 }
 
 fn milliseconds(seconds: u64) -> i64 { i64::try_from(seconds).unwrap_or(i64::MAX).saturating_mul(1000) }
@@ -2097,8 +2117,7 @@ fn valid_record_paths(record: &MountRecord) -> bool {
 }
 
 /// Adopts live detached vault supervisors from `<runtime_dir>/vault-mounts/*.json` at startup
-/// (before Calcifer publishes readiness), reaps dead records/sockets, and performs `cl-984`
-/// index scrubbing for any encrypted project in `state.db` that was NOT adopted.
+/// (before Calcifer publishes readiness) and reaps dead records/sockets.
 pub(crate) fn adopt_live(api: &Arc<Api>) {
     let dirs = [api.machines.hubs.home().vault_mounts()];
     let mut adopted_roots = BTreeSet::new();
@@ -2352,23 +2371,35 @@ pub(crate) fn adopt_live(api: &Arc<Api>) {
         }
     }
     }
-    // Startup `cl-984` index scrub: any encrypted project in `state.db` that is NOT currently
-    // adopted (e.g. its detached supervisor timed out while Calcifer was down, or the machine
-    // rebooted) must have its id/code/keys scrubbed back to an opaque `locked-*` row.
-    if let Ok(known) = api.calcifer.store().known_projects() {
-        for project in known {
-            if project.id.starts_with("locked-") || adopted_roots.contains(&project.path) {
-                continue;
-            }
-            if project.path.join(KEYBAG_FILE).is_file() {
-                let _ = api.calcifer.store().project_locked(&project.id, &project.path);
-                let _ = retire_orphaned_views(&project.path);
-            }
-        }
-    }
     if !adopted_roots.is_empty() {
         stir();
     }
+}
+
+/// A project of the index that's encrypted and wasn't adopted at the start (its detached supervisor timed out while Calcifer was down, or
+/// the machine rebooted) keeps only its folder there, as a lock leaves it (cl-984). A storage change cut off is finished or undone first:
+/// only then is it known whether the project is encrypted. False when something else has the project: with `wait`, once that has ended.
+pub(super) fn scrub_index(api: &Api, project: &crate::state::KnownProject, wait: bool) -> bool {
+    let root = &*project.path;
+    let changing = || exists(&receipt_path(root)).unwrap_or(false);
+    let locked = || locked_now(root) && !project.id.starts_with(super::LOCKED);
+    if held(root).is_some() || !changing() && !locked() { return true; }
+    let Some(operation) = (if wait { Some(operating(root)) } else { operating_now(root) }) else { return false };
+    // A stop lets go of open views without locking them: those are the next Calcifer's.
+    if SHUTTING_DOWN.load(Ordering::Acquire) || held(root).is_some() { return true; }
+    if changing() {
+        let Some(_access) = try_transition(root) else {
+            drop(operation);
+            if wait { reads_ended(root); }
+            return false;
+        };
+        let _ = recover_under_guards(&real(root));
+    }
+    if locked() {
+        if let Err(e) = api.calcifer.store().project_locked(&project.id, root) { tracing::warn!("{}: {e}", root.display()); }
+        let _ = retire_orphaned_views(root);
+    }
+    true
 }
 
 /// Detaches this Calcifer process from every live vault supervisor during shutdown/restart without
@@ -2462,8 +2493,7 @@ fn forget_with(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, sn
         // A vault may have no retained Project/Folder reader at all. Still checkpoint it before
         // a read-only source mount: immutable SQLite must never ignore committed WAL frames.
         let source = if encrypted(root) { work_view(root)? } else { root.to_owned() };
-        let conn = rusqlite::Connection::open_with_flags(source.join("project.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(|e| error("vault_database", format!("open project before storage transition: {e}")))?;
+        let conn = super::db::connect(&source.join(super::db::DB), false)?;
         let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
             .map_err(|e| error("vault_database", format!("checkpoint project before storage transition: {e}")))?;
         // Every reader of Calcifer's has closed: one outside it holds the WAL, and can't be waited for.
@@ -2636,7 +2666,10 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
     // and what local ran in its view is owed a clean-up for when it answers.
     let unanswered = settle_unanswered(api, root, Some(transition))?;
     // Existing accepted work may drain while the key is retained, but no new viewing stream can read it.
-    forget(api, root, transition)?;
+    forget(api, root, transition).or_else(|error| match stays_shut(api, root, &error) {
+        true => forget_with(api, root, transition, false),
+        false => Err(error),
+    })?;
     let sealed = match unanswered {
         true => crate::private_io::let_go(root),
         false => tokio::runtime::Handle::current().block_on(crate::private_io::close_private_project(api, root))?,
@@ -2646,6 +2679,14 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
         return Err(unanswered_seal());
     }
     crate::runs::files::release_private(root)?;
+    // The engine closed its records, if a run had needed them. If none has since a power loss, a block of their log may be unreadable,
+    // and what copies the project next needs every file: opening them puts that right (cl-1535).
+    if matches!(sealed, crate::private_io::Sealed::Closed) && encrypted(root) && let Ok(view) = work_view(root) {
+        let records = records(&view);
+        if records.with_extension("sqlite3-wal").exists() && let Err(why) = super::db::connect(&records, false) {
+            tracing::warn!("{}: a project's records couldn't be opened as it closed: {}", root.display(), why.message);
+        }
+    }
     if let Some(id) = project_id(root).or_else(|| plain_project_id(root)) { api.calcifer.retire_project(&id); }
     if let Some(held_session) = held(root) {
         let mut session = held_session.lock().expect("vault session");
@@ -3228,8 +3269,11 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
         let busy = match held(root).filter(|_| !revoked).map(|_| transition(api, root, Closing::Stays, Instant::now() + LOCK_DRAIN)) {
             Some(Ok(transition)) => {
                 let id = project_id(root).ok_or_else(|| error("vault_identity", "the project has no verified identity"))?;
-                let store = api.projects.transition_store(api, &id, &transition)?;
-                progress.admit_receipt(&store)?;
+                match api.projects.transition_store(api, &id, &transition) {
+                    Ok(store) => progress.admit_receipt(&store)?,
+                    Err(error) if stays_shut(api, root, &error) => {}
+                    Err(error) => return Err(error),
+                }
                 None
             }
             Some(Err(busy)) => Some(busy),
@@ -4270,6 +4314,34 @@ pub(super) fn copies_left_by_deleting(root: &FsPath) -> Vec<String> {
     }))).collect()
 }
 
+/// The engine's records of a project's runs, in its area.
+fn records(view: &FsPath) -> PathBuf { view.join(api::machine::project_area::DIR).join("objects.sqlite3") }
+
+/// Whether `error` is that nothing can open this project, as its database can't be read or put right (cl-1535). Then
+/// nothing has it to save first, and it locks as it is.
+fn stays_shut(api: &Arc<Api>, root: &FsPath, error: &Error) -> bool {
+    matches!(error.code.as_str(), "project_db" | "project_unknown" | "vault_database") && !api.projects.now_open().iter().any(|project| project.root == root)
+}
+
+/// What to tell the person of each log in the open project at `view` whose last save was torn (`platform::durable::torn`), for as long as
+/// what was kept of it is there.
+pub(super) fn damaged_logs(view: &FsPath) -> Vec<String> {
+    let of = |database: PathBuf, what: &str| platform::durable::torn::kept(&database).into_iter().map(|kept| {
+        let missing = match kept.saves {
+            // Its last save was whole all the same.
+            Some(0) => "Nothing is missing".to_owned(),
+            Some(1) => "At most one save is missing".to_owned(),
+            Some(saves) => format!("At most {saves} saves are missing"),
+            None => "How many saves are missing isn't known".to_owned(),
+        };
+        format!(
+            "A power loss or a full disk damaged the end of {what}. {missing}. The database and its log as they were are in {} and {}. Cozy doesn't delete them: check the project, then delete both.",
+            kept.database.display(), kept.log.display(),
+        )
+    }).collect::<Vec<_>>();
+    [of(view.join(super::db::DB), "what this project saved last"), of(records(view), "this project's records of its runs")].concat()
+}
+
 /// A killed conversion's target view can outlive its provider as a dead mount inside the
 /// stage: detach it first, or removing the stage fails on it.
 fn remove_stage(staged: &FsPath) -> Result<(), Error> {
@@ -4794,6 +4866,7 @@ const MAX_JOURNAL_BYTES: u64 = 32 << 20;
 /// The marker a 0.26 RC left beside an encrypted project while Calcifer's store still had to be compacted for it (cl-1003: none is now).
 const JOURNAL_CLEANUP_FILE: &str = "project.vault.journal-pending";
 static KEY_ROOTS: LazyLock<Mutex<BTreeMap<String, PathBuf>>> = LazyLock::new(Mutex::default);
+static INDEXED: LazyLock<Mutex<BTreeMap<String, PathBuf>>> = LazyLock::new(Mutex::default);
 static TRUSTED_KEYS: LazyLock<Mutex<BTreeMap<PathBuf, Keybag>>> = LazyLock::new(Mutex::default);
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -4816,7 +4889,7 @@ fn payload(value: &[u8]) -> Result<Option<ProtectedPayload>, Error> {
     Ok(Some(record))
 }
 
-fn current_root(record: &ProtectedPayload) -> PathBuf { KEY_ROOTS.lock().expect("vault project roots").get(&record.project_id).cloned().unwrap_or_else(|| record.root.clone()) }
+fn current_root(record: &ProtectedPayload) -> PathBuf { known_root(&record.project_id).unwrap_or_else(|| record.root.clone()) }
 
 /// Global SQL stores only public pointer metadata. Private bytes live under the SAME project filesystem cipher.
 pub(crate) fn seal_payload(path: &FsPath, context: &str, value: &[u8]) -> Result<Vec<u8>, Error> {
@@ -4860,16 +4933,17 @@ pub(crate) fn open_payload(context: &str, value: &[u8]) -> Result<Option<Vec<u8>
     use base64::Engine as _;
     let Some(reference) = payload(value)? else { return Ok(Some(value.to_vec())) };
     if reference.context != context { return Err(error("vault_journal", "private journal context mismatch")); }
-    let root = current_root(&reference);
-    let view = if let Some(session) = held(&root) {
+    let known = known_root(&reference.project_id);
+    let root = known.as_ref().unwrap_or(&reference.root);
+    let view = if let Some(session) = held(root) {
         let mut session = session.lock().expect("vault session");
         if session.keybag.project_id() != reference.project_id { return Err(error("vault_journal", "private journal project mismatch")); }
         session.mount.reconcile().map_err(provider)?;
-        if !session.mount.is_mounted().map_err(provider)? { return Err(locked(&root)); }
+        if !session.mount.is_mounted().map_err(provider)? { return Err(locked(root)); }
         session.mount.view().to_owned()
     } else {
-        if encrypted(&root) || KEY_ROOTS.lock().expect("vault project roots").get(&reference.project_id) != Some(&root) { return Ok(None); }
-        crate::private_io::retained_view(&root, &reference.project_id)?
+        if encrypted(root) || known.is_none() { return Ok(None); }
+        crate::private_io::retained_view(root, &reference.project_id)?
     };
     let at = view.join(JOURNAL_DIR).join(&reference.object);
     if fs::symlink_metadata(&at).map_err(io)?.file_type().is_symlink() { return Err(error("vault_journal", "private journal objects cannot be symlinks")); }

@@ -50,8 +50,8 @@ export interface BufferedImageProps {
   /** The shown take's own file, project-relative: what's drawn, never a copy of it. */
   originalPath?: string
   neighborPaths?: Record<string, string>
-  onSize(aspect: number): void
-  onShown(): void
+  onSize(aspect: number, pixels: { width: number; height: number }): void
+  onShown?(): void
 }
 
 const keyOf = (sha: string, path?: string) => JSON.stringify([sha, path ?? null])
@@ -116,8 +116,8 @@ export function BufferedImage({ sha256, neighbors, originalPath, neighborPaths, 
     setFailed(false)
     setShown(true)
     const { naturalWidth: width, naturalHeight: height } = picture.image
-    if (width && height) callbacks.current.onSize(width / height)
-    callbacks.current.onShown()
+    if (width && height) callbacks.current.onSize(width / height, { width, height })
+    callbacks.current.onShown?.()
   }
 
   /** `picture` asked for, at once, from its project's store, as every file is (`asking`): its thumbnail fetched into this page's memory, so

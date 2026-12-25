@@ -5688,6 +5688,9 @@ impl ExecutorSession {
     }
 
     fn on_release(&mut self, constructions: &[String]) {
+        if !constructions.is_empty() {
+            self.worker_state.clear_all_nccl_workspaces();
+        }
         let session_devs: Vec<i32> = if self.devices.trim().is_empty() {
             Vec::new()
         } else {
@@ -5844,7 +5847,7 @@ impl ExecutorSession {
                 // AND targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`) immediately
                 // while keeping pre-packed host-RAM weight regions alive within the safe host-RAM
                 // budget — leaving sibling `Level::Gpu` constructions' resident VRAM pages
-                // untouched. Non-VMM runners (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`) drop to
+                // untouched. Non-VMM runners (`BiRefNet`, `FaceIdentity`) drop to
                 // `Cold` so non-VMM GPU weights never leak across `Map(Level::Ram)`. Run
                 // device-wide `reclaim_idle` only when no sibling construction (in this lane or
                 // any sibling daemon lane) remains at `Level::Gpu` or active on this GPU.
@@ -7706,18 +7709,42 @@ fn run_prepared_plugin_invoke(
         comm_key: u64,
         comm_generation: u64,
         pg: Arc<strassen::engine::ProcessGroup>,
+        invoke_lease: Option<strassen::engine::ProcessGroupInvokeGuard>,
+        device: i32,
+        vram_cap_bytes: Option<u64>,
         succeeded: bool,
+        keep_workspaces: bool,
     }
     impl Drop for NcclInvokeGuard {
         fn drop(&mut self) {
+            #[cfg(feature = "cuda")]
+            const NCCL_KEEP_WORKSPACES_MIN_FREE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+            drop(self.invoke_lease.take());
             if !self.succeeded {
                 let _ = self.worker_state.abort_nccl_comm_by_id(
                     self.comm_key,
                     self.comm_generation,
                     "invoke_error_or_cancel",
                 );
+                self.pg.clear_workspaces();
+                return;
             }
-            self.pg.clear_workspaces();
+            if !self.keep_workspaces {
+                self.pg.clear_workspaces();
+                return;
+            }
+            #[cfg(feature = "cuda")]
+            let keep_warm = self.vram_cap_bytes.is_none()
+                && varena::device_free_bytes(self.device)
+                    .is_some_and(|free| free >= NCCL_KEEP_WORKSPACES_MIN_FREE_BYTES);
+            #[cfg(not(feature = "cuda"))]
+            let keep_warm = {
+                let _ = (self.device, self.vram_cap_bytes);
+                false
+            };
+            if !keep_warm {
+                self.pg.clear_workspaces();
+            }
         }
     }
     let mut nccl_guard = active_pg.as_ref().map(|pg| NcclInvokeGuard {
@@ -7725,7 +7752,11 @@ fn run_prepared_plugin_invoke(
         comm_key: active_comm_key,
         comm_generation: active_comm_gen,
         pg: Arc::clone(pg),
+        invoke_lease: Some(pg.enter_invoke()),
+        device: device_ordinal,
+        vram_cap_bytes,
         succeeded: false,
+        keep_workspaces: false,
     });
     let mut run_ctx = RunCtx::new(&invoke.request_id, Arc::clone(&cancel_flag), writer, policies)
         .with_target_devices(&target_devs)
@@ -7784,6 +7815,10 @@ fn run_prepared_plugin_invoke(
         }) => {
             if let Some(ref mut g) = nccl_guard {
                 g.succeeded = true;
+                // On `Paused` (`Resize(W -> 0)` preemption), keep the NCCL communicator intact
+                // but release cached Ulysses workspaces so maximum VRAM is freed for `High`
+                // interactive jobs.
+                g.keep_workspaces = false;
             }
             drop(nccl_guard);
             let peak = if mode == ConcurrencyMode::Multiplexed {
@@ -7807,6 +7842,7 @@ fn run_prepared_plugin_invoke(
         Ok(AppOutputs::FollowerCompleted { peak_vram_bytes }) => {
             if let Some(ref mut g) = nccl_guard {
                 g.succeeded = true;
+                g.keep_workspaces = true;
             }
             drop(nccl_guard);
             attach_frame_adjustments(
@@ -7837,6 +7873,7 @@ fn run_prepared_plugin_invoke(
         Ok(app_out) => {
             if let Some(ref mut g) = nccl_guard {
                 g.succeeded = true;
+                g.keep_workspaces = true;
             }
             drop(nccl_guard);
             let peak_vram = if mode == ConcurrencyMode::Multiplexed {
@@ -16922,12 +16959,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             assert!(spec.is_some(), "`{fam}` is not in the catalog");
             caps
         };
-        for fam in ["bi-ref-net", "upscale-dat2"] {
-            assert!(
-                !caps_of(fam).supports_host_ram_demotion,
-                "non-VMM utility family `{fam}` must evict to Cold instead of stranding HostRam"
-            );
-        }
+        assert!(!caps_of("bi-ref-net").supports_host_ram_demotion, "a utility family must evict to Cold instead of stranding HostRam");
         for fam in ["flux3-klein", "qwen-image-2", "minimax-h3", "llm"] {
             assert!(caps_of(fam).supports_host_ram_demotion, "{fam}");
         }

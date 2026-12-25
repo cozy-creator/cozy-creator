@@ -264,6 +264,9 @@ pub struct TakeNow {
     /// A chat's: the id of the answer it goes on from. None: it opens a conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// A Character's: the destination Look id (`"default"` or a named Look's id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_look: Option<String>,
 }
 
 /// A chat's question: its words as its box said them, and the files it mentions, by hash, in order.
@@ -539,17 +542,20 @@ pub struct Warning {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub message: String,
+    /// What dismisses it (`DELETE /v1/projects/{id}/warnings/{warning}`), of one that stays until its person has seen it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 impl Warning {
     /// A warning about the asset or entity `name`.
     pub fn of(name: &str, message: String) -> Self {
-        Self { name: Some(name.to_owned()), message }
+        Self { name: Some(name.to_owned()), message, id: None }
     }
 
     /// A warning about the project as a whole.
     pub fn of_project(message: String) -> Self {
-        Self { name: None, message }
+        Self { name: None, message, id: None }
     }
 }
 
@@ -811,6 +817,12 @@ pub struct VersionPrefix {
     /// Its main file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main: Option<MainFile>,
+    /// A Character's: the Look id this version belongs to (`"default"` or a named Look's id), for both succeeded and failed takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_look: Option<String>,
+    /// A Character's: the face sheet for this version (including when inherited from an earlier Look/version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<MainFile>,
     /// The shape its render asked for, `16:9`, whatever size its model made: what its box says of it. None: Auto, or no render's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
@@ -1358,6 +1370,9 @@ pub struct Runs {
     /// Prepare one Character Look in the project walker using this stable Look id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
+    /// Render the selected edit by stable span ID, keeping the source outside the interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_span: Option<String>,
     /// What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returned: Vec<Returned>,

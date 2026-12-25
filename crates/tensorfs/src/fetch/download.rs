@@ -1147,7 +1147,7 @@ impl<'s> Part<'s> {
         if stealable {
             lock(&shared.flights).push(Arc::clone(&flight));
         }
-        Ok(Part { shared, flight, hedged, reached: from, written: from, writer: Some(admission.writer()?), buffer: Vec::new() })
+        Ok(Part { shared, flight, hedged, reached: from, written: from, writer: Some(admission.writer()), buffer: Vec::new() })
     }
 
     fn end(&self) -> u64 {
@@ -1201,6 +1201,29 @@ impl<'s> Part<'s> {
 impl Drop for Part<'_> {
     fn drop(&mut self) {
         lock(&self.shared.flights).retain(|flight| !Arc::ptr_eq(flight, &self.flight));
+    }
+}
+
+/// An object's download is one fetch's while it holds this.
+type Claim = Arc<dyn Send + Sync>;
+
+/// The partial a fetch writes, and its claim. Cut, both go to a thread that may block, as the partial's drop waits for the
+/// writes under way; the object's next fetch waits for the claim.
+struct Arriving(Option<(Partial, Claim)>);
+
+impl std::ops::Deref for Arriving {
+    type Target = Partial;
+
+    fn deref(&self) -> &Partial {
+        &self.0.as_ref().expect("a fetch has its partial until it commits").0
+    }
+}
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        if let (Some(ended), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+            runtime.spawn_blocking(move || drop(ended));
+        }
     }
 }
 
@@ -2154,19 +2177,19 @@ impl Shared {
             return Ok(Tier::Local);
         }
         let (store, object) = (Arc::clone(&self.store), task.object.clone());
-        let _claim = tokio::task::spawn_blocking(move || store.claim_blocking(&object))
+        let claim = tokio::task::spawn_blocking(move || Claim::from(store.claim_blocking(&object)))
             .await
             .map_err(|error| Refusal { code: Code::IO_FAILED, detail: error.to_string() })?;
         // It may have landed while another held the claim.
         if self.store.reuse(&task.object).map_err(crate::store::Error::refusal)? {
             return Ok(Tier::Local);
         }
-        let admission = self.admit(task).await?;
-        self.through_tiers(task, admission, permit).await
+        let admission = self.admit(task, &claim).await?;
+        self.through_tiers(task, &claim, admission, permit).await
     }
 
     /// The object's door, with what an earlier fetch left: those bytes count as here already.
-    async fn admit(&self, task: &Task) -> Result<Partial> {
+    async fn admit(&self, task: &Task, claim: &Claim) -> Result<Arriving> {
         let (store, object) = (Arc::clone(&self.store), task.object.clone());
         let admission = tokio::task::spawn_blocking(move || store.partial(&object).map_err(crate::store::Error::refusal))
             .await
@@ -2177,18 +2200,22 @@ impl Shared {
         }
         task.kept.store(held, Ordering::Release);
         task.received.store(held, Ordering::Release);
-        Ok(admission)
+        Ok(Arriving(Some((admission, Arc::clone(claim)))))
     }
 
     /// Hashes and admits what was written: only the object's digest lets it in.
-    async fn commit(admission: Partial) -> Result<()> {
-        tokio::task::spawn_blocking(move || admission.commit())
-            .await
-            .map_err(|error| Refusal { code: Code::IO_FAILED, detail: error.to_string() })?
+    async fn commit(mut admission: Arriving) -> Result<()> {
+        let (partial, claim) = admission.0.take().expect("it commits once");
+        tokio::task::spawn_blocking(move || {
+            let _claim = claim;
+            partial.commit()
+        })
+        .await
+        .map_err(|error| Refusal { code: Code::IO_FAILED, detail: error.to_string() })?
     }
 
     /// The object from the volume, else the origin.
-    async fn through_tiers(self: &Arc<Self>, task: &Arc<Task>, mut admission: Partial, permit: Slot) -> Result<Tier> {
+    async fn through_tiers(self: &Arc<Self>, task: &Arc<Task>, claim: &Claim, mut admission: Arriving, permit: Slot) -> Result<Tier> {
         let mut replace = false;
         if let Some(volume) = self.volume.clone().filter(VolumeOrigin::answering) {
             let _reading = self.volume_reads.acquire().await;
@@ -2206,7 +2233,7 @@ impl Shared {
                             // Bytes kept from an earlier fetch are as suspect as the copy: only a whole
                             // read of the volume blames it.
                             replace = task.kept() == 0;
-                            admission = self.admit(task).await?;
+                            admission = self.admit(task, claim).await?;
                         }
                         Err(refusal) => return Err(refusal),
                     },
@@ -2215,7 +2242,7 @@ impl Shared {
                 }
             }
         }
-        self.origin_copy(task, admission, permit).await?;
+        self.origin_copy(task, claim, admission, permit).await?;
         if task.write_back.load(Ordering::Acquire) {
             self.write_back(task.object.clone(), replace);
         }
@@ -2224,7 +2251,7 @@ impl Shared {
 
     /// The origin's copy. Wrong bytes are asked for once more, from nothing: different wrong bytes
     /// may be the link's, the same twice are the origin's.
-    async fn origin_copy(&self, task: &Arc<Task>, mut admission: Partial, permit: Slot) -> Result<()> {
+    async fn origin_copy(&self, task: &Arc<Task>, claim: &Claim, mut admission: Arriving, permit: Slot) -> Result<()> {
         let (mut permit, mut wrong) = (Some(permit), None::<String>);
         loop {
             task.enter(Phase::Origin);
@@ -2257,7 +2284,7 @@ impl Shared {
                 Err(refusal) if refusal.code == Code::OBJECT_ID_MISMATCH && wrong.as_ref() != Some(&refusal.detail) => {
                     tracing::info!(object = %task.object.sha256, %refusal, "refused, asked again");
                     wrong = Some(refusal.detail.clone());
-                    admission = self.admit(task).await?;
+                    admission = self.admit(task, claim).await?;
                 }
                 Err(refusal) => return Err(refusal),
             }
@@ -2740,6 +2767,31 @@ mod tests {
             let mut pacer = Pacer { tokens: f64::NAN, at: Some(Instant::now()) };
             assert!(share.earned(&mut pacer).await);
         });
+    }
+
+    #[test]
+    fn a_cut_fetch_waits_for_its_write_off_the_async_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_w, store) = crate::store::test_store(dir.path());
+        let object = ObjectRef::of(b"cut");
+        let arriving = Arriving(Some((store.partial(&object).unwrap(), store.claim_blocking(&object).into())));
+        arriving.writer().write_at(0, b"cu").unwrap();
+
+        let (file, (begun, begins), (end, ends)) = (arriving.shared_file(), std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let write = std::thread::spawn(move || {
+            let _under_way = file.read().unwrap();
+            begun.send(()).unwrap();
+            ends.recv_timeout(Duration::from_secs(10)).is_ok()
+        });
+        begins.recv().unwrap();
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+            drop(arriving);
+            assert!(store.claim(&object).is_none(), "the next fetch waits for the write");
+            let _ = end.send(());
+        });
+        assert!(write.join().unwrap(), "the async thread waited for the write");
+        let _next = store.claim_blocking(&object);
+        assert_eq!(store.partial(&object).unwrap().held(), [(0, 2)]);
     }
 
     fn srdf_priority(band: u64, seq: u64, rank: u32) -> u64 {

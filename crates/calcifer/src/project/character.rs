@@ -142,16 +142,87 @@ pub(super) fn attach(written: &mut Written, name: &str, id: &str, version: &fold
     Ok(())
 }
 
-/// A tool change would turn a Character into an unrelated generator while leaving pinned files
-/// and possibly an in-flight take. A Character must stay a tool-less image box.
-pub(super) fn guard(held: &super::written::Boxed, patch: &mut Map<String, Value>) -> Result<(), Error> {
-    if held.get("character").is_none() && patch.get("character").is_none_or(Value::is_null) {
+/// Remove a discarded take from its owning Look in the same transaction as `lock.discard`.
+/// Refuses if any other Look depends on this take as its source, naming the dependent Look(s).
+/// Returns whether the discarded take was its owning Look's approved selection.
+pub(super) fn discard(written: &mut Written, name: &str, take_id: &str) -> Result<bool, Error> {
+    if take_id.is_empty() {
+        return Ok(false);
+    }
+    let held = written.get_mut(name)?;
+    let Some(mut c) = held.get("character").cloned() else {
+        return Ok(false);
+    };
+    let Some(looks) = c.get_mut("looks").and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+    let Some(owner_index) = looks
+        .iter()
+        .position(|look| look["takes"].as_array().is_some_and(|takes| takes.iter().any(|t| t["id"] == take_id)))
+    else {
+        return Ok(false);
+    };
+    let owner_id = looks[owner_index]["id"].as_str().unwrap_or_default().to_owned();
+    let owner_approved = looks[owner_index]["approved"].as_str().map(str::to_owned);
+    let dependents: Vec<String> = looks
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| *idx != owner_index)
+        .filter(|(_, other)| {
+            other["fromTakeId"].as_str() == Some(take_id)
+                || (other["sourceLookId"].as_str() == Some(owner_id.as_str())
+                    && other["fromTakeId"].as_str().is_none()
+                    && owner_approved.as_deref() == Some(take_id))
+        })
+        .map(|(_, other)| {
+            other["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| other["id"].as_str())
+                .unwrap_or("another Look")
+                .to_owned()
+        })
+        .collect();
+    if !dependents.is_empty() {
+        let names: Vec<&str> = dependents.iter().map(String::as_str).collect();
+        let list = super::history::listing(&names);
+        let verb = if dependents.len() == 1 { "depends" } else { "depend" };
+        return Err(invalid(&format!("Cannot discard this take because Look {list} {verb} on it.")));
+    }
+    let owner = &mut looks[owner_index];
+    if let Some(takes) = owner.get_mut("takes").and_then(Value::as_array_mut) {
+        takes.retain(|t| t["id"] != take_id);
+    }
+    let was_approved = owner_approved.as_deref() == Some(take_id);
+    if was_approved && let Some(map) = owner.as_object_mut() {
+        map.remove("approved");
+        map.remove("description");
+    }
+    held.set("character", c);
+    Ok(was_approved)
+}
+
+/// Structural invariant for a Character box: whenever the resulting box carries a non-null
+/// `character` payload, it must remain a tool-less `image` box. Shared by client write guards
+/// and history replay (`Written::restore_fields`).
+pub(super) fn check_shape(held: &super::written::Boxed, patch: &Map<String, Value>) -> Result<(), Error> {
+    if patch.get("character").or_else(|| held.get("character")).is_none_or(Value::is_null) {
         return Ok(());
     }
     if patch.get("tool").or_else(|| held.get("tool")).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
         || patch.get(format::NODE_KIND).or_else(|| held.get(format::NODE_KIND)).and_then(Value::as_str) != Some("image") {
         return Err(invalid("A Character is an image box without a tool."));
     }
+    Ok(())
+}
+
+/// A tool change would turn a Character into an unrelated generator while leaving pinned files
+/// and possibly an in-flight take. A Character must stay a tool-less image box.
+pub(super) fn guard(held: &super::written::Boxed, patch: &mut Map<String, Value>) -> Result<(), Error> {
+    if held.get("character").is_none() && patch.get("character").is_none_or(Value::is_null) {
+        return Ok(());
+    }
+    check_shape(held, patch)?;
     if let Some(value) = patch.get_mut("character") {
         preserve_takes(held.get("character"), value)?;
     }

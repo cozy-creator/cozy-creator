@@ -1,0 +1,126 @@
+import assert from "node:assert/strict"
+import { existsSync, readFileSync } from "node:fs"
+import { registerHooks } from "node:module"
+import { dirname, resolve } from "node:path"
+import { describe, it } from "node:test"
+import { fileURLToPath, pathToFileURL } from "node:url"
+
+import ts from "typescript"
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+      const baseDir = dirname(fileURLToPath(context.parentURL))
+      for (const candidate of [
+        resolve(baseDir, `${specifier}.ts`),
+        resolve(baseDir, `${specifier}.tsx`),
+        resolve(baseDir, specifier, "index.ts"),
+      ]) {
+        if (existsSync(candidate)) {
+          return { url: pathToFileURL(candidate).href, shortCircuit: true }
+        }
+      }
+    }
+    return nextResolve(specifier, context)
+  },
+  load(url, context, nextLoad) {
+    if (url.endsWith(".json")) {
+      const source = `export default ${readFileSync(fileURLToPath(url), "utf8")};`
+      return { format: "module", source, shortCircuit: true }
+    }
+    if (url.endsWith(".ts") || url.endsWith(".tsx")) {
+      const raw = readFileSync(fileURLToPath(url), "utf8")
+      const { outputText } = ts.transpileModule(raw, {
+        compilerOptions: {
+          module: ts.ModuleKind.ESNext,
+          target: ts.ScriptTarget.ES2022,
+          jsx: ts.JsxEmit.ReactJSX,
+        },
+        fileName: fileURLToPath(url),
+      })
+      return { format: "module", source: outputText, shortCircuit: true }
+    }
+    return nextLoad(url, context)
+  },
+})
+
+const { digestOf, initialPlan, rateOf, sourceFrames, spanAt, splitAt, validPlan } = await import(
+  "../src/canvas/timeline/videoPlan.ts"
+)
+
+const SHA1 = "a".repeat(64)
+
+function makeTake(overrides = {}) {
+  return {
+    name: "Clip.1",
+    takeId: "take-1",
+    number: 1,
+    file: {
+      output: "video",
+      path: "/v1/files/clip.mp4",
+      sha256: SHA1,
+      field: "video",
+      fps: 24,
+      duration_ms: 5083,
+      frames: 122,
+      ...overrides,
+    },
+  }
+}
+
+describe("videoPlan: sourceFrames, initialPlan, validPlan, and splitAt", () => {
+  it("prefers exact container frame count over rounded duration_ms", () => {
+    assert.equal(sourceFrames(makeTake({ frames: 122, duration_ms: 5083, fps: 24 })), 122)
+    assert.equal(sourceFrames(makeTake({ frames: undefined, duration_ms: 5083, fps: 24 })), 122)
+    assert.equal(sourceFrames(undefined, 5), 120)
+  })
+
+  it("preserves exact NTSC fractional rates and canonical sha256 digests", () => {
+    const plan = initialPlan(makeTake({ fps: 30000 / 1001, frames: 150 }), 5)
+    assert.deepEqual(plan.fps, { num: 30000, den: 1001 })
+    assert.equal(plan.frames, 150)
+    assert.equal(plan.source?.out, 150)
+    assert.equal(plan.source?.sha256, `sha256:${SHA1}`)
+    assert.equal(digestOf(makeTake().file), `sha256:${SHA1}`)
+    assert.ok(Math.abs(rateOf(plan) - 30000 / 1001) < 1e-9)
+    assert.equal(validPlan(plan), true)
+  })
+
+  it("rejects overlapping generation spans and invalid source bounds", () => {
+    const base = initialPlan(makeTake({ frames: 240 }), 10)
+    assert.equal(
+      validPlan({
+        ...base,
+        generate: [
+          { id: "a", start: 0, end: 120, cut: true, prompt: "first" },
+          { id: "b", start: 100, end: 240, cut: true, prompt: "overlap" },
+        ],
+      }),
+      false,
+    )
+    assert.equal(
+      validPlan({
+        ...base,
+        source: { ...base.source, at: 20, in: 0, out: 240 },
+      }),
+      false,
+    )
+  })
+
+  it("splits gaps up to the next span and toggles cut mode when splitting at a span start", () => {
+    const base = initialPlan(makeTake({ frames: 240 }), 10)
+    const first = splitAt(base, 120, true)
+    assert.equal(first.plan.generate.length, 1)
+    assert.deepEqual([first.plan.generate[0].start, first.plan.generate[0].end], [120, 240])
+
+    const earlier = splitAt(first.plan, 24, true)
+    assert.equal(earlier.plan.generate.length, 2)
+    assert.deepEqual([earlier.plan.generate[0].start, earlier.plan.generate[0].end], [24, 120])
+
+    const toggled = splitAt(earlier.plan, 24, false)
+    assert.equal(toggled.plan.generate.length, 2)
+    assert.equal(toggled.plan.generate[0].cut, false)
+    assert.equal(spanAt(toggled.plan, 24)?.id, toggled.selected)
+    assert.equal(spanAt(toggled.plan, 10), undefined)
+  })
+})

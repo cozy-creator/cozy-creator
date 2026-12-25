@@ -368,7 +368,6 @@ mod tests {
 
         for (pkg_id, ops) in [
             ("_/birefnet", &["remove_background"][..]),
-            ("_/upscale-models", &["upscale_image"][..]),
             ("_/qwen-image-2", &["generate", "generate_turbo", "image", "upscale"][..]),
             ("_/qwen3.5", &["ask", "caption", "write"][..]),
             ("_/qwen3", &["ask", "caption", "write"][..]),
@@ -476,10 +475,6 @@ mod tests {
         assert_eq!(
             reg_a.find("flux-3-klein").map(|e| e.package.as_str()),
             Some("_/flux.3-klein")
-        );
-        assert_eq!(
-            reg_a.find("upscale-dat2").map(|e| e.package.as_str()),
-            Some("_/upscale-models")
         );
         assert_eq!(
             reg_a.find("relay-vsr").map(|e| e.package.as_str()),

@@ -1,23 +1,14 @@
 // Declarative canvas keyboard shortcut dispatch table and clipboard copy/paste handlers (#4650 §3.1).
 import { type RefObject, useEffect, useRef } from "react"
 import type { Client } from "../../api/client"
+import { isFormControl, isTextInput } from "../../ui/press"
 import type { Board } from "../board/Board"
 import { type CanvasStore, placingOf } from "../CanvasStore"
+import { importRaws } from "../character/edit"
 import { copyBoxes, ownCopy } from "../copy"
 import { isFocusedRenameShortcut } from "../focusedRename"
 import type { Placer } from "../place"
-import { shownOf, viewedFailedVersion } from "../shown"
-
-const typing = (target: EventTarget | null) =>
-  target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
-
-/** A field with words in it, which keeps its own undo. */
-const words = (target: EventTarget | null) =>
-  target instanceof HTMLElement &&
-  (target.isContentEditable ||
-    target.tagName === "TEXTAREA" ||
-    (target instanceof HTMLInputElement &&
-      ["text", "search", "url", "email", "number", "password", "tel"].includes(target.type)))
+import { isDraftMode, shownOf, takeScope, viewedFailedVersion } from "../shown"
 
 export interface UseCanvasShortcutsOptions {
   active: boolean
@@ -219,14 +210,21 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
       if (
         !view ||
         !asset ||
-        view.ui.hereWords ||
+        isDraftMode(view) ||
         store.chatOf(name) ||
         event.target instanceof HTMLSelectElement ||
         !["ArrowLeft", "ArrowRight", "Enter"].includes(event.key)
       ) {
         return false
       }
-      // Enter on a focused control presses it (Rename, Render, a menu's item): it never steps or edits a take (cl-1053).
+      // Arrow keys on Look tabs switch Looks; Enter on a focused control presses it (cl-1053).
+      if (
+        (event.key === "ArrowLeft" || event.key === "ArrowRight") &&
+        event.target instanceof Element &&
+        event.target.closest("[role=tab]")
+      ) {
+        return false
+      }
       if (
         event.key === "Enter" &&
         event.target instanceof Element &&
@@ -234,14 +232,14 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
       ) {
         return false
       }
-      const row = asset.kind === "image" ? [...(asset.prefixes ?? [])] : [...(asset.prefixes ?? [])].reverse()
+      const row = asset.kind === "image" ? takeScope(view).versions : [...(asset.prefixes ?? [])].reverse()
       const currentNumber = shownOf(view)?.number ?? viewedFailedVersion(view)?.number
       const at = row.findIndex((version) => version.number === currentNumber)
       if (at < 0) return false
       event.preventDefault()
       if (event.key === "Enter") {
         if (row[at].failure) return true
-        if (asset.kind === "image") store.beginImageEdit(name)
+        if (asset.kind === "image" && !asset.fields?.character) store.beginImageEdit(name)
         else store.toggleApproved(name, row[at].number)
         return true
       }
@@ -264,8 +262,8 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
         command: event.metaKey || event.ctrlKey,
         letter: event.key.toLowerCase(),
         here: cur.store.inPlace?.name,
-        typingTarget: typing(event.target),
-        wordsTarget: words(event.target),
+        typingTarget: isFormControl(event.target),
+        wordsTarget: isTextInput(event.target),
         transitioning: Boolean(cur.store.focusEntering.get() || cur.isHoming()),
         store: cur.store,
         flow: cur.flow,
@@ -286,7 +284,7 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
     // A text copies and pastes its own, and so does any selection of words on the page.
     // A paste into review must never add a version to the underlying focused image (guarded by `comparing`).
     const onCopy = (event: ClipboardEvent) => {
-      if (typing(event.target) || !event.clipboardData || !document.getSelection()?.isCollapsed) return
+      if (isFormControl(event.target) || !event.clipboardData || !document.getSelection()?.isCollapsed) return
       const { store, client, chosen } = latest.current
       const here = store.inPlace?.name
       if (copyBoxes(store, client, here ? [here] : chosen(), event.clipboardData)) event.preventDefault()
@@ -294,19 +292,24 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
 
     const onPaste = (event: ClipboardEvent) => {
       const data = event.clipboardData
-      if (typing(event.target) || !data) return
+      if (isFormControl(event.target) || !data) return
       const { store, flow, placer, pointer, visibleCentre, selectOnly } = latest.current
       const own = ownCopy(store, data)
+      if (own?.length === 0) return event.preventDefault()
       const files = [...data.files].filter((file) => file.type.startsWith("image/"))
       if (!own && !files.length) return
       event.preventDefault()
       const here = store.inPlace?.name
-      // On a picture with no tool, a picture is its next version.
+      const hereView = here ? store.get(here) : undefined
+      const hereChar = Boolean(hereView?.asset?.fields?.character)
+      // On a picture with no tool, a picture is its next version; on a Character, a pasted image adds a raw photo.
       const joins = here && store.joins(here) && !store.get(here)?.ui.hereWords ? here : null
       // At the pointer when it's on the canvas, else beside what was copied, as in Figma.
       const point = pointer.current ? flow.screenToWorld(pointer.current) : null
       const one = own?.length === 1 ? own[0] : null
-      if (joins && one && "file" in one && one.file.from !== joins) store.takePicture(joins, one.file)
+      if (here && hereChar && one && "file" in one && one.file.from !== here) store.takePicture(here, one.file)
+      else if (hereView && hereChar && !own && files.length) importRaws(store, hereView, files)
+      else if (joins && one && "file" in one && one.file.from !== joins) store.takePicture(joins, one.file)
       else if (own) selectOnly(placer.paste(own, point))
       else if (joins) placer.join(files, joins)
       else placer.pasteFiles(files, point ?? visibleCentre())

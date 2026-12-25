@@ -2237,10 +2237,13 @@ impl Runs {
             memo,
             answer,
         );
-        if bound.is_err() {
+        if let Err(error) = bound {
             self.end(&self.service.engine.run_key(id));
+            // The machine stops: its next start prepares the run again (`Engine::interrupted`).
+            if !crate::journal::unwritten(&error) {
+                return Err(error.into());
+            }
         }
-        bound?;
         Ok(None)
     }
 

@@ -175,7 +175,7 @@ struct Binder<'a> {
     inline_overflow: Option<String>,
     /// A bad Character selection is never silently omitted from a shot.
     character_error: Option<String>,
-    selected_looks: HashMap<usize, String>,
+    selected_looks: HashMap<usize, (String, bool)>,
 }
 
 impl<'a> Binder<'a> {
@@ -1073,7 +1073,7 @@ impl<'a> Binder<'a> {
                 }
                 Some(MentionRole::Slot(prefix)) => {
                     let key = graph::slot_field_key(prefix);
-                    if (self.declared_slot(&key).is_some() || raw.ends_with(':'))
+                    if (key == "face" || self.declared_slot(&key).is_some() || raw.ends_with(':'))
                         && !self.malformed_slots.iter().any(|held| held == raw)
                     {
                         self.malformed_slots.push(raw.to_owned());
@@ -1096,7 +1096,7 @@ impl<'a> Binder<'a> {
         if self.tag(inner) {
             return PromptAction::Keep;
         }
-        let Some(mention) = self.mention_of(inner) else {
+        let Some(mut mention) = self.mention_of(inner) else {
             return PromptAction::Keep;
         };
         if let Some(j) = self.box_of(&mention)
@@ -1111,9 +1111,12 @@ impl<'a> Binder<'a> {
                 }
             };
         }
+        if mention.role.is_face() && self.declared_slot("face").is_none() {
+            self.character_error.get_or_insert_with(|| format!("<{inner}> needs a Character with an approved Look."));
+            return PromptAction::Strip;
+        }
         // Count the edit before assigning this mention to the required video input.
         // Existing slot handling checks ranges, explicit field conflicts and duplicates.
-        let mut mention = mention;
         if mention.is_edit() && self.video_plate().is_some() && self.kind_of(&mention).as_deref() == Some("video") {
             self.record_edit_target(&mention, inner);
             mention.role = MentionRole::Slot("plate");
@@ -1511,7 +1514,7 @@ impl<'a> Binder<'a> {
         let mut rendered_text = if state.characters.is_empty() {
             render_tokenized_prompt(segments, &label_by_key)
         } else {
-            state.character_text(segments, original_tokens, label_by_key, six_section, spec.renders_description())
+            state.character_text(segments, original_tokens, label_by_key, six_section, spec.renders_description(), self.video_plate().is_some())
         };
         if spec.renders_description() && !state.references.is_empty() {
             // Collapse extra spaces left by empty `{description}` substitutions (matching SDXL),
@@ -2671,6 +2674,86 @@ mod tests {
         assert!(prompt.lines().any(|l| l.starts_with("<Subject 2>") && l.contains("<Picture 4>") && l.contains("<Picture 5>")));
         assert!(run("<Alice> meets <Alice.Winter>", None, BTreeSet::new()).is_err());
         assert!(run("<Bob>", None, BTreeSet::from([hash('d')])).is_err());
+        let face = run("<Face:Bob>", None, BTreeSet::from([hash('d')])).unwrap();
+        assert_eq!(face.payload["prompt"]["references"].as_array().unwrap().len(), 1);
+        assert!(!face.payload["prompt"]["text"].as_str().unwrap().contains("source video"));
+        assert!(run("<Face:Bob>", None, BTreeSet::from([hash('c')])).is_err());
+        for prompt in ["<Face:Alice> <Alice>", "<Alice> <Face:Alice.Winter>", "<Face:Plate>", "<Face:Missing>"] {
+            assert!(run(prompt, None, BTreeSet::new()).is_err(), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn character_face_scope_uses_only_the_approved_face_in_a_mixed_edit() {
+        let temp = tempfile::tempdir().unwrap();
+        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut lock = Lock::default();
+        for (c, ext) in [('a',"png"),('b',"png"),('c',"png"),('d',"mp4")] {
+            lock.files.insert(hash(c), folder::File {
+                sha256:hash(c),path:format!("files/{c}.{ext}"),here:true,..Default::default()
+            });
+        }
+        let person = |name: &str, face, body, description: &str| Boxed {
+            name:name.into(),id:format!("{name}-id"),at:None,
+            fields:vec![("node_kind".into(),json!("image")),("character".into(),json!({
+                "raws":["<Private>"], "rawPins":[{"sha256":hash('f')}], "looks":[
+                    {"id":"default","name":"Default","approved":"first","takes":[
+                        {"id":"first","face":hash(face),"body":hash(body),"description":description}
+                    ]},
+                    {"id":"winter","name":"Winter","approved":"second","description":"neon tutu","takes":[
+                        {"id":"second","face":hash(face),"description":"silver cape"}
+                    ]}
+                ]
+            }))],
+        };
+        let text = "<Edit:Video1> Cast <Face:Mara.Winter> beside <Jay>. <Face:Mara.Winter> waves.";
+        let written = Written { head:vec![],boxes:vec![
+            person("Mara",'a','e',"violet suit"), person("Jay",'b','c',"blue shirt"),
+            Boxed {id:"v".into(),name:"Video1".into(),at:None,fields:vec![("node_kind".into(),json!("video")),("approved".into(),json!("d".repeat(64)))]},
+            Boxed {id:"s".into(),name:"Swap".into(),at:None,fields:vec![
+                ("node_kind".into(),json!("video")),("tool".into(),json!("minimax-h3/edit")),
+                ("prompt".into(),json!(text)),("edit".into(),json!("character_swap")),
+            ]},
+        ]};
+        let folder = Folder::at(temp.path());
+        let doc = Doc::of(&folder,&written,&lock).unwrap();
+        let stand = doc.stand(&lock);
+        let shot = doc.find("Swap").unwrap();
+        let read = stand[shot].reads.iter().find(|r| r.asset==doc.find("Mara").unwrap()).unwrap();
+        assert_eq!(read.files, Files::from([("image".into(),hash('a'))]));
+        let fields = doc.inputs_of(shot);
+        let iface = api::builtins::find("minimax-h3").unwrap().interface();
+        let callable = iface.callables.iter().find(|c| c.name=="edit").unwrap();
+        let mut call = Call {name:"Swap",tool:"minimax-h3/edit",package:"_/minimax-h3",title:"H3",
+            callable,fields:&fields,reserved:&[],doc:&doc,own:Some(shot),lock:&lock,stand:&stand,
+            gone:&BTreeSet::new(),pickup:None,inline:&[],enhanced:None};
+        let canonical = crate::enhance::compile_project_prompt(&call).unwrap().unwrap();
+        let media = canonical.media.iter().map(|m| m.asset.clone()).collect::<Vec<_>>();
+        assert_eq!(media, ['d','a','b','c'].map(hash));
+        assert!(!serde_json::to_string(&canonical).unwrap().contains("tutu"));
+        let rewrite = EnhancedPrompt {prompt:Some("subject_definitions:\n<Subject 1> from <Picture 1> wears a stolen dress.\n<Subject 2> from <Picture 2> and <Picture 3>.\nsummary:\nWaving in daylight.\nretention_analysis:\n<Subject 1>: fully_preserved - stolen satin suit.\n<Subject 2>: keep green glasses.".into()),..Default::default()};
+        for enhanced in [None,Some(&rewrite)] {
+            call.enhanced = enhanced;
+            let result = bind(&call).unwrap();
+            assert_eq!(result.payload["plate"],json!(hash('d')));
+            assert_eq!(result.payload["edit"],"character_swap");
+            let wire = &result.payload["prompt"];
+            let refs = wire["references"].as_array().unwrap();
+            assert_eq!(refs.iter().map(|r| r["file"].clone()).collect::<Vec<_>>(), ['a','b','c'].map(|c| json!(hash(c))));
+            assert_eq!(refs[0]["metadata"]["scope"],"face");
+            assert_eq!(refs[0]["description"],"");
+            let prompt = wire["text"].as_str().unwrap();
+            let line = |n| prompt.lines().find(|s| s.starts_with(&format!("<Subject {n}> is"))).unwrap();
+            assert!(line(1).contains("<Picture 1> for facial identity only") && line(1).contains("hair, body, clothing, expression and performance"));
+            assert!(line(2).contains("<Picture 2>") && line(2).contains("<Picture 3>") && line(2).contains("blue shirt"));
+            assert!(!line(2).contains("original hair"));
+            if enhanced.is_some() {
+                assert!(prompt.contains("Waving in daylight.") && prompt.contains("keep green glasses."), "{prompt}");
+            }
+            for omitted in ["tutu","silver cape","stolen dress","stolen satin","violet suit",&hash('f'),&hash('e')] {
+                assert!(!wire.to_string().contains(omitted));
+            }
+        }
     }
 
     #[test]

@@ -91,8 +91,8 @@ pub use ops::{
 };
 pub use pending::{Pending, PendingCompleter, PendingFuture};
 pub use facade::{
-    AttentionPolicyRequest, Distributed, MemoryPhase, MemorySnapshot, PREPARED_STATE_RESOURCE_KEY,
-    Request, Reusable, SampleOutcome, YieldCheck,
+    AttentionPolicyRequest, Distributed, DistributedPlan, DistributedRun, LeaderPrep, MemoryPhase,
+    MemorySnapshot, PREPARED_STATE_RESOURCE_KEY, Request, Reusable, SampleOutcome, YieldCheck,
 };
 pub use pipeline::compile_plan_for;
 pub use pipeline::{
@@ -119,7 +119,7 @@ pub use text::{
     Encoded, EncodedHostOutput, ImageSpan, LayerPack, Overflow, SpecialTokens, Tap, Taps, Template,
     TextEncode, TextEncoderRole, TextMeta, TokenKind,
 };
-pub use tile::{Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window, plan_tile_axis};
+pub use tile::{Blend, Region, Tile, TilePlan, TilePolicy, Window};
 pub use weights::{
     AdapterOverlay, CheckpointMount, CheckpointWeightStore, EncodedWeightMeta, EncodedWeightPart,
     ProbeWeightResolver, SafetensorsMountOptions, WeightKeyFilterFn, WeightKeyMapFn,

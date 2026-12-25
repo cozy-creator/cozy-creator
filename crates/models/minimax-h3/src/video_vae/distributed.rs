@@ -9,7 +9,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use strassen::prelude::*;
 use strassen_media::tiling::{
-    Rgb8FrameChunk, TileGridPlan, blend_f32, slice_axis_f32,
+    Rgb8FrameChunk, TileGridPlan, blend_f32, slice_axis_f32, with_bounded_media_pool,
 };
 use strassen_model::{BinaryPacketReader, BinaryPacketWriter, ModelError, Result as ModelResult};
 
@@ -464,6 +464,7 @@ impl H3SliceStitchPipeline {
     pub(crate) fn spawn(
         plan: TemporalDecodePlan,
         slice: H3TemporalWindowSlice,
+        world_size: usize,
         grid: &TileGridPlan,
     ) -> Self {
         let (num_rows, num_cols) = (grid.num_rows(), grid.num_cols());
@@ -474,7 +475,7 @@ impl H3SliceStitchPipeline {
         let worker = std::thread::spawn(move || {
             let mut assembler = H3WindowSliceAssembler::new(plan, slice);
             while let Ok(out_h) = rx_in.recv() {
-                let res = (|| -> Result<SliceWorkerOut> {
+                let res = with_bounded_media_pool(world_size, || -> Result<SliceWorkerOut> {
                     let t_st = Instant::now();
                     let (clip, clip_sh) =
                         stitch_host_tiles(&out_h, num_rows, num_cols, &y_overlaps, &x_overlaps)?;
@@ -486,20 +487,20 @@ impl H3SliceStitchPipeline {
                         stitch_ms,
                         rgb8_ms: t_rgb.elapsed().as_secs_f64() * 1000.0,
                     })
-                })();
+                });
                 let failed = res.is_err();
                 if tx_out.send(res).is_err() || failed {
                     return;
                 }
             }
-            let fin_res = (|| -> Result<SliceWorkerOut> {
+            let fin_res = with_bounded_media_pool(world_size, || -> Result<SliceWorkerOut> {
                 let t_rgb = Instant::now();
                 let finish = assembler.finish()?;
                 Ok(SliceWorkerOut::Finished {
                     finish,
                     rgb8_ms: t_rgb.elapsed().as_secs_f64() * 1000.0,
                 })
-            })();
+            });
             let _ = tx_out.send(fin_res);
         });
 
@@ -669,74 +670,55 @@ impl H3FollowerSlicePayload {
     }
 }
 
-fn gather_chunk_from_peer(
+fn send_f32_p2p(
     req: &mut Request<'_>,
-    world_size: usize,
-    peer: usize,
-    local_bytes: &[u8],
-    chunk_bytes: usize,
-) -> AuthorResult<Option<Vec<u8>>> {
-    req.check_cancelled()?;
-    let mut counts = vec![0usize; world_size];
-    counts[peer] = chunk_bytes;
-    req.distributed().gather_bytes_ragged(local_bytes, &counts)
-}
-
-fn send_f32_chunks(
-    req: &mut Request<'_>,
-    world_size: usize,
-    rank: usize,
     vals: &[f32],
     scratch: &mut Vec<u8>,
 ) -> AuthorResult<()> {
+    if vals.is_empty() {
+        return Ok(());
+    }
     let elems_per_chunk = (H3_VAE_GATHER_CHUNK_BYTES / 4).max(1);
     let mut sent = 0usize;
     while sent < vals.len() {
         let take = (vals.len() - sent).min(elems_per_chunk);
         scratch.clear();
-        scratch.reserve(take * 4);
-        for &v in &vals[sent..sent + take] {
-            scratch.extend_from_slice(&v.to_le_bytes());
+        scratch.resize(take * 4, 0);
+        for (dst, &v) in scratch.chunks_exact_mut(4).zip(&vals[sent..sent + take]) {
+            dst.copy_from_slice(&v.to_le_bytes());
         }
-        let _ = gather_chunk_from_peer(req, world_size, rank, scratch, scratch.len())?;
+        req.distributed().send_bytes(0, scratch)?;
         sent += take;
     }
     Ok(())
 }
 
-fn recv_f32_chunks(
+fn recv_f32_p2p(
     req: &mut Request<'_>,
-    world_size: usize,
     peer: usize,
     total_elems: usize,
     label: &str,
 ) -> AuthorResult<Vec<f32>> {
+    if total_elems == 0 {
+        return Ok(Vec::new());
+    }
     let elems_per_chunk = (H3_VAE_GATHER_CHUNK_BYTES / 4).max(1);
     let mut out = Vec::with_capacity(total_elems);
     let mut recvd = 0usize;
     while recvd < total_elems {
         let take = (total_elems - recvd).min(elems_per_chunk);
         let chunk_bytes = take * 4;
-        let raw = gather_chunk_from_peer(req, world_size, peer, &[], chunk_bytes)?.ok_or_else(
-            || {
-                h3_invalid_op(
-                    "h3_vae_gather",
-                    format!("rank 0 missing {label} gather payload from peer {peer}"),
-                )
-            },
-        )?;
+        let raw = req.distributed().recv_bytes(peer, chunk_bytes)?;
         if raw.len() != chunk_bytes {
             return Err(h3_invalid_op(
-                "h3_vae_gather",
+                "h3_vae_p2p_gather",
                 format!(
                     "rank 0 received {} {label} bytes from peer {peer}, expected {chunk_bytes}",
                     raw.len()
                 ),
             ));
         }
-        for b in raw.as_chunks::<4>().0 {
-            out.push(f32::from_le_bytes(*b));
-        }
+        out.extend(raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
         recvd += take;
     }
     Ok(out)
@@ -776,7 +758,7 @@ pub(crate) fn send_h3_video_follower_slice(
         .map_err(|e| e.into_author_error("send_h3_video_follower_slice"))?;
 
     let mut scratch = Vec::new();
-    send_f32_chunks(req, rank_cfg.world_size, rank_cfg.rank, &payload.head_f32, &mut scratch)?;
+    send_f32_p2p(req, &payload.head_f32, &mut scratch)?;
     let frame_bytes = pix_h.saturating_mul(pix_w).saturating_mul(3).max(1);
     let frames_per_chunk = (H3_VAE_GATHER_CHUNK_BYTES / frame_bytes).max(1);
     let mut sent_frames = 0usize;
@@ -784,16 +766,10 @@ pub(crate) fn send_h3_video_follower_slice(
         let take_frames = (layout.rgb8_frames - sent_frames).min(frames_per_chunk);
         let lo = sent_frames * frame_bytes;
         let hi = lo + take_frames * frame_bytes;
-        let _ = gather_chunk_from_peer(
-            req,
-            rank_cfg.world_size,
-            rank_cfg.rank,
-            &payload.rgb8[lo..hi],
-            hi - lo,
-        )?;
+        req.distributed().send_bytes(0, &payload.rgb8[lo..hi])?;
         sent_frames += take_frames;
     }
-    send_f32_chunks(req, rank_cfg.world_size, rank_cfg.rank, &payload.tail_f32, &mut scratch)
+    send_f32_p2p(req, &payload.tail_f32, &mut scratch)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -842,9 +818,8 @@ pub(crate) fn gather_and_emit_h3_video_follower_slices(
 
         if layout.head_f32_frames > 0 {
             let t_g = Instant::now();
-            let head_f32 = recv_f32_chunks(
+            let head_f32 = recv_f32_p2p(
                 req,
-                rank_cfg.world_size,
                 peer,
                 layout.head_f32_bytes / 4,
                 "head_f32",
@@ -858,9 +833,10 @@ pub(crate) fn gather_and_emit_h3_video_follower_slices(
                 )
             })?;
             let head_sh = [1, out_channels, layout.head_f32_frames, pix_h, pix_w];
-            if let Some(ch) =
+            if let Some(ch) = with_bounded_media_pool(win_plan.world_size, || {
                 blend_seam_head_to_rgb8(plan, prev, &head_f32, &head_sh, emitted_frames)
-                    .map_err(|e| e.into_author_error("blend_h3_seam_head"))?
+            })
+            .map_err(|e| e.into_author_error("blend_h3_seam_head"))?
             {
                 emitted_frames += ch.num_frames;
                 on_frames(ch).map_err(|e| e.into_author_error("h3_vit_video_gather"))?;
@@ -873,13 +849,7 @@ pub(crate) fn gather_and_emit_h3_video_follower_slices(
             let take_frames = (layout.rgb8_frames - recvd_frames).min(frames_per_chunk);
             let chunk_bytes = take_frames * frame_bytes;
             let t_g = Instant::now();
-            let raw = gather_chunk_from_peer(req, rank_cfg.world_size, peer, &[], chunk_bytes)?
-                .ok_or_else(|| {
-                    h3_invalid_op(
-                        "gather_h3_video_slices",
-                        format!("rank 0 missing RGB8 gather payload from peer {peer}"),
-                    )
-                })?;
+            let raw = req.distributed().recv_bytes(peer, chunk_bytes)?;
             gather_ms += t_g.elapsed().as_secs_f64() * 1000.0;
             if raw.len() != chunk_bytes {
                 return Err(h3_invalid_op(
@@ -903,9 +873,8 @@ pub(crate) fn gather_and_emit_h3_video_follower_slices(
 
         if layout.tail_f32_frames > 0 {
             let t_g = Instant::now();
-            let tail_f32 = recv_f32_chunks(
+            let tail_f32 = recv_f32_p2p(
                 req,
-                rank_cfg.world_size,
                 peer,
                 layout.tail_f32_bytes / 4,
                 "tail_f32",
@@ -920,8 +889,10 @@ pub(crate) fn gather_and_emit_h3_video_follower_slices(
 
     if let Some(ov) = prev_overlap.take() {
         let rem = plan.output_frames.saturating_sub(emitted_frames);
-        if let Some(ch) = emit_ncthw_f32_to_rgb8_chunk(ov, rem)
-            .map_err(|e| e.into_author_error("emit_h3_temporal_tail"))?
+        if let Some(ch) = with_bounded_media_pool(win_plan.world_size, || {
+            emit_ncthw_f32_to_rgb8_chunk(ov, rem)
+        })
+        .map_err(|e| e.into_author_error("emit_h3_temporal_tail"))?
         {
             emitted_frames += ch.num_frames;
             on_frames(ch).map_err(|e| e.into_author_error("h3_vit_video_gather"))?;

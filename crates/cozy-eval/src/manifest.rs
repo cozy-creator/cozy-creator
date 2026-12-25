@@ -4,7 +4,7 @@
 //! - [`default_model_catalog`]: projected directly from active servable built-in packages in
 //!   `api::builtins` (`b.servable().is_ok()`), keeping `cozy-eval` in lockstep with workspace
 //!   model crates (`minimax-h3`, `orbit`, `minimax-h3-image`, `p-h3-image`, `qwen-image-2`,
-//!   `flux.3-klein`, `birefnet`, `upscale-models`/`upscale-dat2`, `qwen3`, `qwen3.5`, `qwen4`).
+//!   `flux.3-klein`, `birefnet`, `qwen3`, `qwen3.5`, `qwen4`).
 //! - [`resolve_hub_dataset`]: pulls, verifies, and materializes TensorHub benchmark datasets
 //!   (`--dataset <org/name[@rev]>`) into the local dataset CAS.
 
@@ -122,7 +122,7 @@ pub enum PromptStyle {
     /// Standard top-level string/prompt field named by `ModelSpec::prompt_field` (`"prompt"`).
     #[default]
     Field,
-    /// Model accepts no text prompt field (e.g. `birefnet/remove_background`, `upscale-models/upscale_image`).
+    /// Model accepts no text prompt field (e.g. `birefnet/remove_background`).
     None,
 }
 
@@ -137,7 +137,7 @@ pub enum ReferenceStyle {
     Pictures,
     /// Video I2V `first_frame: "<path>"` (and inline `references` when `<ref1>` is referenced in a `Prompt` field).
     FirstFrame,
-    /// Single-image input `image: "<path>"` with no denoise/prompt (e.g. `birefnet`, `upscale-models`).
+    /// Single-image input `image: "<path>"` with no denoise/prompt (e.g. `birefnet`).
     ImageInput,
     /// Multi-image list `images: ["<path>", ...]` (e.g. VLM/LLM `qwen3/ask`, `qwen3.5/ask`, `qwen4/ask`).
     ImagesList,
@@ -1335,7 +1335,7 @@ pub fn resolve_hub_dataset(
 }
 
 /// Normalize a model name or built-in package alias (e.g. `"flux-3-klein"` -> `"flux.3-klein"`,
-/// `"flux-3-klein-base"` -> `"flux.3-klein-base"`, `"upscale-dat2"` -> `"upscale-models"`,
+/// `"flux-3-klein-base"` -> `"flux.3-klein-base"`,
 /// `"qwen-4"` -> `"qwen4"`) using `api::builtins::find`.
 pub fn canonical_model_name(raw: &str) -> String {
     let norm = raw.trim().to_ascii_lowercase();
@@ -1397,7 +1397,7 @@ fn select_builtin_entrypoints<'a>(
 ///
 /// Includes every active workspace Strassen and native LLM package (`minimax-h3`, `orbit`,
 /// `minimax-h3-image`, `p-h3-image`, `qwen-image-2`, `flux.3-klein`, `birefnet`,
-/// `upscale-models`/`upscale-dat2`, `qwen3`, `qwen3.5`, `qwen4`) plus non-primary entrypoint
+/// `qwen3`, `qwen3.5`, `qwen4`) plus non-primary entrypoint
 /// variants (`qwen-image-2-turbo`, `flux.3-klein-base`).
 pub fn default_model_catalog() -> Vec<ModelSpec> {
     let mut primary_specs = Vec::new();
@@ -1472,10 +1472,10 @@ pub fn primary_text_model_names() -> Vec<String> {
 
 /// Resolve a comma-separated model selector (`"all"`, `"all-image"`, `"all-video"`, `"all-text"`,
 /// `"all-utility"`, `"all-variants"`, or `"m1,m2,..."` including `api::builtins` aliases such as
-/// `flux-3-klein`, `upscale-dat2`, `relay-vsr`, `seedvr2-7b`, `qwen-4`) against a model catalog.
+/// `flux-3-klein`, `relay-vsr`, `seedvr2-7b`, `qwen-4`) against a model catalog.
 ///
 /// Generative bulk selectors (`"all"`, `"all-image"`, `"all-video"`) exclude promptless utility
-/// tools (`PromptStyle::None`, e.g. `birefnet`, `upscale-models`, `relayvsr`, `seedvr2`); select
+/// tools (`PromptStyle::None`, e.g. `birefnet`, `relayvsr`, `seedvr2`); select
 /// those explicitly by name/alias or via `"all-utility"`.
 pub fn resolve_models(selector: &str, catalog: &[ModelSpec]) -> Result<Vec<ModelSpec>> {
     let trimmed = selector.trim();

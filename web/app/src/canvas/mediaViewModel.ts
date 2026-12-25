@@ -1,27 +1,11 @@
 import type { MainFile, Tool } from "../api/calcifer"
 import type { IconName } from "../ui/Icon"
 import { fieldsOf } from "./controls"
-import { faceOf, hexOf, makes, makingRun, shownOf, valuesOf, watched, type Shown } from "./shown"
+import { faceOf, hexOf, makes, makingRun, orbitOf, shownOf, valuesOf, watched, type Orbit, type Shown } from "./shown"
 import { clearWatchOverlay, glimpseOf, isOnItsWay, placingOf, type GlimpseFrame, type NodeRecord } from "./state"
 import { lineOf } from "./text"
 
-/** What a file's `orbit` metadata says: how far one pass turns, which way, and whether its last frame meets its first. */
-export interface OrbitMeta {
-  readonly degrees: number
-  readonly direction: "cw" | "ccw"
-  readonly loops: boolean
-}
-
-const DEFAULT_ORBIT: OrbitMeta = { degrees: 360, direction: "cw", loops: true }
-
-/** Pure parser mirroring `Orbit.tsx`'s `orbitOf` without pulling in React/DOM modules. */
-export function readOrbitMeta(shown: { metadata?: Record<string, unknown> } | null | undefined): OrbitMeta | null {
-  const said = shown?.metadata?.orbit
-  if (!said || typeof said !== "object") return null
-  const held = said as Record<string, unknown>
-  const degrees = typeof held.degrees === "number" && held.degrees > 0 ? held.degrees : DEFAULT_ORBIT.degrees
-  return { degrees, direction: held.direction === "ccw" ? "ccw" : "cw", loops: held.loops !== false }
-}
+export { orbitOf as readOrbitMeta, type Orbit as OrbitMeta }
 
 /** What a click plays: a file here over Range, or from the machine that has it or is still making it. */
 export type Source = { readonly path: string } | { readonly run: number; readonly output: string }
@@ -100,7 +84,7 @@ export type MediaPrimaryState =
       readonly imageBuffer?: BufferedImageData
     }
   | { readonly kind: "local_preview"; readonly url: string }
-  | { readonly kind: "orbit_video"; readonly path: string; readonly shown: Shown; readonly orbit: OrbitMeta }
+  | { readonly kind: "orbit_video"; readonly path: string; readonly shown: Shown; readonly orbit: Orbit }
   | ({ readonly kind: "active_player" } & ActivePlayerParams)
   | {
       readonly kind: "buffered_image"
@@ -215,7 +199,7 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
       : undefined
 
   // A video whose file says `orbit` turns, not plays: open, a drag turns it from the file here.
-  const orbit = field === "video" ? readOrbitMeta(shown) : null
+  const orbit = field === "video" ? orbitOf(shown) : null
   const orbitVideo =
     open && orbit && here && source && "path" in source && projectId
       ? { path: formatFileUrl(projectId, source.path), shown: here, orbit }

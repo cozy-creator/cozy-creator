@@ -4,27 +4,11 @@ import type { Playback } from "../api/transport"
 import { useConnection } from "../app/Connection"
 import { useFocusLayer } from "./FocusFrame"
 import { useFullScreen } from "./FullScreen"
-import type { Shown } from "./shown"
+import { FPS, framesIn } from "./ranges"
+import { orbitOf, type Orbit, type Shown } from "./shown"
 import { FullScreenButton } from "./timeline/Player"
 
-/** What a file's `orbit` metadata says (design/file-metadata.md): how far one pass turns, which way, and whether its last frame meets its first. */
-export interface Orbit {
-  degrees: number
-  direction: "cw" | "ccw"
-  loops: boolean
-}
-
-/** What turning orbit viewing on gives any video: one whole turn, clockwise, looping. */
-const ORBIT: Orbit = { degrees: 360, direction: "cw", loops: true }
-
-/** A video's `orbit`, read as found: what's missing or malformed takes the whole turn's. None: it plays. */
-export function orbitOf(shown: { metadata?: Record<string, unknown> } | null | undefined): Orbit | null {
-  const said = shown?.metadata?.orbit
-  if (!said || typeof said !== "object") return null
-  const held = said as Record<string, unknown>
-  const degrees = typeof held.degrees === "number" && held.degrees > 0 ? held.degrees : ORBIT.degrees
-  return { degrees, direction: held.direction === "ccw" ? "ccw" : "cw", loops: held.loops !== false }
-}
+export { orbitOf, type Orbit }
 
 /** The frame an angle shows: `floor(angle / degrees × frames) mod frames`, held at its ends when it doesn't loop. */
 export function frameAt(angle: number, orbit: Orbit, frames: number): number {
@@ -86,8 +70,13 @@ export function OrbitView({ path, shown, orbit, name }: { path: string; shown: S
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const drag = useRef<{ x: number; from: number; last: number; t: number; v: number } | null>(null)
   const frameId = useRef(0)
-  const fps = shown.fps ?? 24
-  const frames = Math.max(1, shown.frames ?? (Math.round(((shown.duration_ms ?? 0) / 1000 || length) * fps) || 1))
+  const fps = shown.fps ?? FPS
+  const frames =
+    shown.frames || shown.duration_ms
+      ? framesIn(shown, fps)
+      : length > 0
+        ? framesIn(length * 1000, fps)
+        : 1
   const sign = orbit.direction === "ccw" ? -1 : 1
   const shownAngle = within(angle, orbit)
   const shownDeg = orbit.loops ? Math.round(shownAngle) % 360 : Math.round(shownAngle)

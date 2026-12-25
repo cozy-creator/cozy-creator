@@ -908,7 +908,7 @@ fn build_2d_tile_plan(
             tiles.push(Tile::new(src, dst, Window::Ramp));
         }
     }
-    TilePlan::new(name, tiles, Accum::F32)
+    TilePlan::new(name, tiles)
 }
 
 fn apply_channel_affine_2op<'g>(
@@ -938,7 +938,7 @@ fn apply_channel_affine_2op<'g>(
 /// into packed DiT tokens `[1, (H/scale)*(W/scale), z_dim]` BF16.
 ///
 /// Runs full-frame on device first (`0 B` readback, fast 2-op channel affine) and automatically
-/// falls back to device-resident feathered 2D [`Request::tile_map`] (`Accum::F32`) under tight
+/// falls back to device-resident feathered 2D [`Request::tile_map`] under tight
 /// VRAM caps.
 pub async fn qwen_image_vae_encode_packed_on_request<'r>(
     req: &mut Request<'r>,
@@ -996,7 +996,7 @@ pub async fn qwen_image_vae_encode_packed_on_request<'r>(
         Err(err) => return Err(err),
     }
 
-    // Tight-VRAM device-resident tiled fallback via `req.tile_map` (`Accum::F32`), halving on OOM.
+    // Tight-VRAM device-resident tiled fallback via `req.tile_map`, halving on OOM.
     let min_tile = (scale * 16).min(h).min(w).max(scale);
     let mut tile_px = (512usize / scale * scale).max(min_tile);
     loop {
@@ -1040,7 +1040,7 @@ pub async fn qwen_image_vae_encode_packed_on_request<'r>(
 /// `vae_slot` on [`Request<'r>`] into NCHW `[1, out_channels, out_h, out_w]` pixels (`HostTensor`).
 ///
 /// Denormalizes on device in 2 ops (`z * std + mean`), decodes full-frame on device first, and
-/// automatically falls back to device-resident feathered 2D [`Request::tile_map`] (`Accum::F32`)
+/// automatically falls back to device-resident feathered 2D [`Request::tile_map`]
 /// under tight VRAM caps.
 pub async fn qwen_image_vae_decode_packed_on_request<'r>(
     req: &mut Request<'r>,
@@ -1089,7 +1089,7 @@ pub async fn qwen_image_vae_decode_packed_on_request<'r>(
         Err(err) => return Err(err),
     }
 
-    // Tight-VRAM device-resident tiled fallback via `req.tile_map` (`Accum::F32`), halving on OOM.
+    // Tight-VRAM device-resident tiled fallback via `req.tile_map`, halving on OOM.
     let min_tile_lat = 16usize.min(h_lat).min(w_lat).max(4);
     let mut tile_lat = (512usize / scale).max(min_tile_lat);
     loop {

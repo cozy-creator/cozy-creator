@@ -227,17 +227,18 @@ pub trait WeightResolver {
         true
     }
 
-    /// Read selected rows `[row_indices.len(), cols]` from a weight table into F32 on host without
-    /// staging the full table into VRAM or RAM (used by host-resident PLE tables).
-    fn load_weight_rows_f32(
+    /// Rows of `cols` values from a table that stays in the file: `[rows.len(), cols]` as `dtype`, times `scale`.
+    fn load_weight_rows(
         &self,
         slot: &str,
         key: &str,
-        _row_indices: &[usize],
+        _rows: &[usize],
         _cols: usize,
-    ) -> AuthorResult<Vec<f32>> {
+        _scale: f32,
+        _dtype: DType,
+    ) -> AuthorResult<Vec<u8>> {
         Err(AuthorError::Unsupported {
-            op: "WeightResolver::load_weight_rows_f32".into(),
+            op: "WeightResolver::load_weight_rows".into(),
             detail: format!("host row gather not implemented for '{slot}:{key}'"),
         })
     }
@@ -5083,7 +5084,8 @@ impl<'p> Net<'p> {
         mask: crate::exec::graph::AttentionMask,
         scale: Option<CanonicalF32>,
         sliding_window: Option<u32>,
-        mask_bias: Option<Value<'p>>,
+        select_blocks: Option<Value<'p>>,
+        select_block_size: usize,
         mask_dense_up_to: usize,
         precision_override: Option<PrecisionReq>,
     ) -> AuthorResult<Value<'p>> {
@@ -5172,20 +5174,40 @@ impl<'p> Net<'p> {
         if let Some(sp) = scatter_pos {
             inputs.push(sp.id);
         }
-        let has_mask_bias = mask_bias.is_some();
-        if let Some(mb) = mask_bias {
-            let mb_d = self.desc(mb)?;
-            if mb_d.shape.len() != 2 || mb_d.shape[0] != q_desc.shape[1] {
+        let eff_select_block_size = if let Some(sel) = select_blocks {
+            if select_block_size == 0 {
+                return Err(AuthorError::InvalidOp {
+                    op: op_name,
+                    detail: "kv_attention with select_blocks requires select_block_size > 0"
+                        .into(),
+                });
+            }
+            let sel_d = self.desc(sel)?;
+            if sel_d.shape.len() != 2
+                || sel_d.shape[0] != q_desc.shape[1]
+                || sel_d.shape[1] < 3
+                || sel_d.dtype != DType::I32
+            {
                 return Err(AuthorError::InvalidShape {
                     op: op_name,
                     detail: format!(
-                        "kv_attention mask_bias {:?} must be [{}, stride]",
-                        mb_d.shape, q_desc.shape[1]
+                        "kv_attention select_blocks {:?} {} must be [{}, top_k_blocks + 2] I32",
+                        sel_d.shape, sel_d.dtype, q_desc.shape[1]
                     ),
                 });
             }
-            inputs.push(mb.id);
-        }
+            inputs.push(sel.id);
+            select_block_size
+        } else {
+            if select_block_size != 0 {
+                return Err(AuthorError::InvalidOp {
+                    op: op_name,
+                    detail: "kv_attention select_block_size > 0 requires select_blocks tensor"
+                        .into(),
+                });
+            }
+            0
+        };
 
         let base_prec = precision_override
             .or(self.precision)
@@ -5205,7 +5227,7 @@ impl<'p> Net<'p> {
                 has_kv_len,
                 scatter_into_prefix,
                 has_scatter_pos,
-                has_mask_bias,
+                select_block_size: eff_select_block_size,
                 mask_dense_up_to,
             },
             inputs,
@@ -5455,9 +5477,10 @@ impl<'p> Net<'p> {
         if half { self.cast(out, dtype) } else { Ok(out) }
     }
 
-    /// Qwen4Exp QSA sparse lightning-indexer cache update + top-k additive mask builder.
+    /// Qwen4Exp QSA sparse lightning-indexer cache update + compact `[seq_q, top_k_blocks + 2]`
+    /// `I32` block-index builder (sorted ascending pool IDs + `[n_valid, query_pos]`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn qsa_index_mask(
+    pub(crate) fn qsa_index_blocks(
         &self,
         name: &str,
         idx_q: Value<'p>,
@@ -5480,7 +5503,6 @@ impl<'p> Net<'p> {
         eps: f32,
         zero_centered_k_norm: bool,
         in_place_cache: bool,
-        mask_dtype: DType,
     ) -> AuthorResult<(Value<'p>, Option<(Value<'p>, Value<'p>)>)> {
         let iq_d = self.desc(idx_q)?;
         let ik_d = self.desc(idx_k_raw)?;
@@ -5490,7 +5512,7 @@ impl<'p> Net<'p> {
                 return Err(AuthorError::InvalidShape {
                     op: op_name,
                     detail: format!(
-                        "qsa_index_mask idx_q {:?} disagrees with ({n_idx_heads}, {idx_dim})",
+                        "qsa_index_blocks idx_q {:?} disagrees with ({n_idx_heads}, {idx_dim})",
                         iq_d.shape
                     ),
                 });
@@ -5501,7 +5523,7 @@ impl<'p> Net<'p> {
                 return Err(AuthorError::InvalidShape {
                     op: op_name,
                     detail: format!(
-                        "qsa_index_mask idx_q {:?} disagrees with ({n_idx_heads}, {idx_dim})",
+                        "qsa_index_blocks idx_q {:?} disagrees with ({n_idx_heads}, {idx_dim})",
                         iq_d.shape
                     ),
                 });
@@ -5510,14 +5532,17 @@ impl<'p> Net<'p> {
         } else {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("qsa_index_mask idx_q must be 3D or 4D, got {:?}", iq_d.shape),
+                detail: format!(
+                    "qsa_index_blocks idx_q must be 3D or 4D, got {:?}",
+                    iq_d.shape
+                ),
             });
         };
         if ik_d.shape != [seq_q, idx_dim] || ik_d.dtype != iq_d.dtype {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
                 detail: format!(
-                    "qsa_index_mask idx_k_raw {:?} {} incompatible with idx_q",
+                    "qsa_index_blocks idx_k_raw {:?} {} incompatible with idx_q",
                     ik_d.shape, ik_d.dtype
                 ),
             });
@@ -5526,10 +5551,11 @@ impl<'p> Net<'p> {
         let has_cache = key_cache.is_some() && pooled_keys.is_some();
         let has_scatter_pos = scatter_pos.is_some();
         let mut inputs = vec![idx_q.id, idx_k_raw.id, pos_ids.id];
+        let blocks_desc = TensorDesc::contiguous(vec![seq_q, top_k_blocks + 2], DType::I32);
         let (out_descs, returns_cache_outs) = if has_cache {
             let pl = prefix_len.ok_or_else(|| AuthorError::InvalidOp {
                 op: op_name.clone(),
-                detail: "stateful qsa_index_mask requires prefix_len".into(),
+                detail: "stateful qsa_index_blocks requires prefix_len".into(),
             })?;
             let kc = key_cache.expect("checked");
             let pk = pooled_keys.expect("checked");
@@ -5542,13 +5568,12 @@ impl<'p> Net<'p> {
             if let Some(sp) = scatter_pos {
                 inputs.push(sp.id);
             }
-            let mask_desc = TensorDesc::contiguous(vec![seq_q, kc_d.shape[0]], mask_dtype);
             if in_place_cache {
-                (vec![(format!("{op_name}.mask"), mask_desc)], false)
+                (vec![(format!("{op_name}.blocks"), blocks_desc)], false)
             } else {
                 (
                     vec![
-                        (format!("{op_name}.mask"), mask_desc),
+                        (format!("{op_name}.blocks"), blocks_desc),
                         (format!("{op_name}.key_cache"), kc_d),
                         (format!("{op_name}.pooled_keys"), pk_d),
                     ],
@@ -5557,13 +5582,12 @@ impl<'p> Net<'p> {
             }
         } else {
             inputs.push(valid_q_len.id);
-            let mask_desc = TensorDesc::contiguous(vec![seq_q, seq_q], mask_dtype);
-            (vec![(format!("{op_name}.mask"), mask_desc)], false)
+            (vec![(format!("{op_name}.blocks"), blocks_desc)], false)
         };
         let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
         let outs = self.sink.push_op(
             op_name,
-            OpKind::QsaIndexMask {
+            OpKind::QsaIndexBlocks {
                 n_idx_heads,
                 idx_dim,
                 kpool,

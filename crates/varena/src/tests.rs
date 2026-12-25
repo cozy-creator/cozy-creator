@@ -4040,6 +4040,58 @@ fn persistent_mixed_handoff_never_grows_while_holding_idle_mappings() {
 }
 
 #[test]
+fn an_allocation_grows_at_its_address_and_gives_all_of_it_back() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    let ptr = mgr.alloc_persistent_to_grow(3 * MIB, 32 * MIB, 1).unwrap();
+    assert_eq!(backend.allocated_bytes(), 4 * MIB); // Addresses alone take no memory.
+
+    let maps = mgr.persistent_stats().maps;
+    assert!(mgr.grow_persistent(ptr, 4 * MIB, 1).unwrap());
+    assert_eq!(mgr.persistent_stats().maps, maps); // There was room.
+    assert!(mgr.grow_persistent(ptr, 9 * MIB, 1).unwrap());
+    assert_eq!((backend.allocated_bytes(), mgr.tracked_resident_bytes()), (10 * MIB, 10 * MIB));
+    assert!(backend.is_mapped(ptr + 4 * MIB as u64));
+    assert_eq!(mgr.persistent_stats().live_bytes, 9 * MIB);
+    assert_eq!(backend.total_unmap_calls(), 0);
+    assert!(!mgr.grow_persistent(ptr, 33 * MIB, 1).unwrap()); // Past the reserved addresses.
+
+    // What can't be had changes nothing, and a stream that records a graph maps nothing.
+    mgr.set_vram_cap(Some(12 * MIB));
+    assert!(mgr.grow_persistent(ptr, 20 * MIB, 1).unwrap_err().is_oom());
+    let capture = mgr.enter_capture(1).unwrap();
+    assert!(matches!(mgr.grow_persistent(ptr, 12 * MIB, 1), Err(Error::CaptureMap { .. })));
+    drop(capture);
+    backend.set_fail_map_on_call(Some(1));
+    assert!(mgr.grow_persistent(ptr, 12 * MIB, 1).is_err());
+    assert_eq!((backend.allocated_bytes(), mgr.tracked_resident_bytes()), (10 * MIB, 10 * MIB));
+
+    // A smaller allocation shares its pages, so it has room up to its size class only.
+    let small = mgr.alloc_persistent_to_grow(300 * 1024, 32 * MIB, 1).unwrap();
+    assert!(mgr.grow_persistent(small, 512 * 1024, 1).unwrap());
+    assert!(!mgr.grow_persistent(small, 513 * 1024, 1).unwrap());
+    mgr.free_persistent(small, 1).unwrap();
+
+    mgr.free_persistent(ptr, 1).unwrap();
+    assert_eq!(mgr.trim_fast().unwrap(), 12 * MIB);
+    assert_eq!((backend.allocated_bytes(), mgr.tracked_resident_bytes()), (0, 0));
+    assert!(!backend.is_mapped(ptr) && !backend.is_mapped(ptr + 4 * MIB as u64));
+    assert_eq!(mgr.persistent_stats().quarantined_count, 0);
+}
+
+#[test]
+fn a_retired_range_serves_a_growing_allocation_only_with_addresses_to_grow() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend, 0);
+    let short = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+    mgr.free_persistent(short, 1).unwrap();
+    let long = mgr.alloc_persistent_to_grow(4 * MIB, 32 * MIB, 1).unwrap();
+    assert!(mgr.grow_persistent(long, 6 * MIB, 1).unwrap());
+    mgr.free_persistent(long, 1).unwrap();
+    assert_eq!(mgr.alloc_persistent_to_grow(6 * MIB, 32 * MIB, 1).unwrap(), long);
+}
+
+#[test]
 fn persistent_rejects_recursive_claim_of_an_already_mapped_slot() {
     let backend = Arc::new(MockBackend::new(0, 4 * MIB, 0));
     let mgr = GpuMemoryManager::with_backend_and_reserve(backend, 0);

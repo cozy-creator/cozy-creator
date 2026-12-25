@@ -482,30 +482,30 @@ fn cli_list_models_and_video_dry_run_smoke() {
         "expected 1 compatible T2V job for minimax-h3 (skipping VSR):\n{dry_out}"
     );
 
-    // Alias resolution (`upscale-dat2` -> `upscale-models/upscale_image`) on image suite skips T2I
+    // Explicit utility selection (`birefnet`) on image suite skips T2I
     let image_manifest = dir.path().join("image_suite_alias.json");
     sample_image_suite().save_to_path(&image_manifest).unwrap();
-    let upscale_dry = Command::new(bin)
+    let utility_dry = Command::new(bin)
         .current_dir(dir.path())
         .args([
             "run",
             "--manifest",
             image_manifest.to_str().unwrap(),
             "--models",
-            "upscale-dat2",
+            "birefnet",
             "--dry-run",
         ])
         .output()
-        .expect("run cozy-eval upscale-dat2 dry-run");
+        .expect("run cozy-eval birefnet dry-run");
     assert!(
-        upscale_dry.status.success(),
-        "upscale-dat2 dry-run failed: {}",
-        String::from_utf8_lossy(&upscale_dry.stderr)
+        utility_dry.status.success(),
+        "birefnet dry-run failed: {}",
+        String::from_utf8_lossy(&utility_dry.stderr)
     );
-    let upscale_out = String::from_utf8_lossy(&upscale_dry.stdout);
+    let utility_out = String::from_utf8_lossy(&utility_dry.stdout);
     assert!(
-        upscale_out.contains("upscale-models/upscale_image"),
-        "expected `upscale-models/upscale_image` in dry-run output:\n{upscale_out}"
+        utility_out.contains("birefnet/remove_background"),
+        "expected `birefnet/remove_background` in dry-run output:\n{utility_out}"
     );
 
     // 3. `score` rejects path-traversal model label

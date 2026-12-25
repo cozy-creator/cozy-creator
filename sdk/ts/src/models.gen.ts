@@ -94,7 +94,6 @@ export type ModelTarget =
   | "relayvsr/upscale"
   | "seedvr2/upscale"
   | "seedvr2/upscale_image"
-  | "upscale-models/upscale_image"
 ;
 
 /** Canonical target constants grouped by model and entrypoint. */
@@ -170,9 +169,6 @@ export const MODEL_TARGETS = {
   seedvr2: {
     upscale: "seedvr2/upscale",
     upscale_image: "seedvr2/upscale_image",
-  },
-  upscale_models: {
-    upscale_image: "upscale-models/upscale_image",
   },
 } as const;
 
@@ -661,17 +657,6 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     output: "image",
     internal: false,
     aliases: ["seedvr2-7b", "seed-vr2"],
-  },
-  "upscale-models/upscale_image": {
-    target: "upscale-models/upscale_image",
-    package: "upscale-models",
-    function: "upscale_image",
-    title: "Upscale Models",
-    summary: "A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["upscale-dat2"],
   },
 } as const;
 
@@ -1269,12 +1254,6 @@ export interface Seedvr2UpscaleImageRequest {
   latent_noise_scale?: number;
 }
 
-/** Request payload for `upscale-models/upscale_image`: A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it. */
-export interface UpscaleModelsUpscaleImageRequest {
-  image: ModelMediaInput;
-  resolution?: "1080p" | "1440p" | "2160p";
-}
-
 /** Mapping from canonical `ModelTarget` to its typed request interface. */
 export interface ModelRequestMap {
   "birefnet/remove_background": BirefnetRemoveBackgroundRequest;
@@ -1321,7 +1300,6 @@ export interface ModelRequestMap {
   "relayvsr/upscale": RelayvsrUpscaleRequest;
   "seedvr2/upscale": Seedvr2UpscaleRequest;
   "seedvr2/upscale_image": Seedvr2UpscaleImageRequest;
-  "upscale-models/upscale_image": UpscaleModelsUpscaleImageRequest;
 }
 
 /** Typed request payload for a canonical `ModelTarget`. */
@@ -1435,9 +1413,6 @@ export interface CozyModels {
     readonly upscale: <TJson = JsonValue>(input: Seedvr2UpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale_image: <TJson = JsonValue>(input: Seedvr2UpscaleImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
-  readonly upscale_models: {
-    readonly upscale_image: <TJson = JsonValue>(input: UpscaleModelsUpscaleImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
 }
 
 /** Bind typed model endpoint helpers to a `CozyClient` instance. */
@@ -1514,9 +1489,6 @@ export function createModels(client: CozyClient): CozyModels {
     seedvr2: {
       upscale: <TJson = JsonValue>(input: Seedvr2UpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/upscale", { ...options, input: toRawInput(input) }),
       upscale_image: <TJson = JsonValue>(input: Seedvr2UpscaleImageRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/upscale_image", { ...options, input: toRawInput(input) }),
-    },
-    upscale_models: {
-      upscale_image: <TJson = JsonValue>(input: UpscaleModelsUpscaleImageRequest, options?: ModelCallOptions) => client.run<TJson>("upscale-models/upscale_image", { ...options, input: toRawInput(input) }),
     },
   };
 }
