@@ -108,9 +108,10 @@ pub use crate::geometry::{
     preserve_outpaint_rgba8,
 };
 pub use crate::media::{
-    MultimodalRefLimits, parse_positive_canvas_pair, parse_quality_profile, parse_sha256_bytes,
-    resolve_attention_policy_with_override, resolve_sparse_attention_policy_with_override,
-    staged_media_digest, validate_time_range,
+    MultimodalRefLimits, decode_staged_video_rgb8, emit_mp4_video, parse_positive_canvas_pair,
+    parse_quality_profile, parse_sha256_bytes, resolve_attention_policy_with_override,
+    resolve_sparse_attention_policy_with_override, resolve_work_dir, staged_media_digest,
+    validate_time_range,
 };
 pub use crate::prepare::{
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitRequestInput, ImageDitResolvedLayout,

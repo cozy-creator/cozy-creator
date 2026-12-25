@@ -3,9 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs;
-use std::path::PathBuf;
-
 use strassen::adapter::SafetensorsArchive;
 use strassen::exec::ulysses::UlyssesRankConfig;
 use strassen::prelude::*;
@@ -13,7 +10,7 @@ use strassen_media::mux::{Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummar
 use strassen_media::tiling::{
     slice_axis_f32, stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
 };
-use strassen_model::{ModelError, Result as ModelResult, WORK_DIR_RESOURCE_KEY};
+use strassen_model::{ModelError, Result as ModelResult};
 
 #[inline]
 fn video_invalid_op(op: &str, err: impl std::fmt::Display) -> AuthorError {
@@ -251,28 +248,6 @@ pub fn load_safetensors_5d_latents_f32(
 // ============================================================================
 // Streaming Video Decode, MP4 OOM Recovery & Batched Host Tile Stitching
 // ============================================================================
-
-/// Resolve a request-scoped working directory for temporary MP4 muxing/splicing, reading the
-/// host-bound `WORK_DIR_RESOURCE_KEY` when present and falling back to a RAII [`tempfile::TempDir`].
-pub fn resolve_work_dir_on_request(
-    req: &Request<'_>,
-) -> AuthorResult<(PathBuf, Option<tempfile::TempDir>)> {
-    if let Some(dir) = req.host_resource::<PathBuf>(WORK_DIR_RESOURCE_KEY) {
-        let path = (*dir).clone();
-        fs::create_dir_all(&path).map_err(|e| AuthorError::InvalidOp {
-            op: "resolve_work_dir".into(),
-            detail: e.to_string(),
-        })?;
-        Ok((path, None))
-    } else {
-        let tmp = tempfile::tempdir().map_err(|e| AuthorError::InvalidOp {
-            op: "resolve_work_dir".into(),
-            detail: e.to_string(),
-        })?;
-        let path = tmp.path().to_path_buf();
-        Ok((path, Some(tmp)))
-    }
-}
 
 /// Verify an [`Mp4WriteSummary`] wrote the exact expected frame count and audio track presence.
 pub fn verify_mp4_mux_summary(

@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::prelude::*;
 use strassen::{Error, Result};
+use strassen_media::aspect::{CanvasOrientation, ResolutionTier, fit_video_canvas};
+use strassen_media::image::RgbImage;
 
 use crate::config::{FRAME_STRIDE, RelayVsrConfig, WAN_LQ_UNSHUFFLE_FACTOR};
 use crate::flash_vsr::{
@@ -28,63 +30,11 @@ pub const MAX_WINDOW_SIZE: usize = 64;
 /// Default streaming window size (`16`, i.e. a keyframe every `15` frames).
 pub const DEFAULT_WINDOW_SIZE: usize = 16;
 
-/// Target output resolution preset matching `relayvsr::Resolution`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Resolution {
-    /// `1920 × 1080` (`1080p`).
-    #[serde(rename = "1080p")]
-    Hd1080p,
-    /// `2560 × 1440` (`1440p`).
-    #[serde(rename = "1440p")]
-    Qhd1440p,
-    /// `3840 × 2160` (`2160p`).
-    #[serde(rename = "2160p")]
-    Uhd2160p,
-}
-
-impl Resolution {
-    #[inline]
-    pub const fn to_tier(self) -> strassen_media::ResolutionTier {
-        match self {
-            Self::Hd1080p => strassen_media::ResolutionTier::R1080p,
-            Self::Qhd1440p => strassen_media::ResolutionTier::R1440p,
-            Self::Uhd2160p => strassen_media::ResolutionTier::R2160p,
-        }
-    }
-
-    #[inline]
-    pub const fn edge(self) -> usize {
-        self.canvas_size().1
-    }
-
-    #[inline]
-    pub const fn canvas_size(self) -> (usize, usize) {
-        self.to_tier().canvas()
-    }
-
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Hd1080p => "1080p",
-            Self::Qhd1440p => "1440p",
-            Self::Uhd2160p => "2160p",
-        }
-    }
-}
-
-/// Optional letterbox/pillarbox aspect ratio canvas (`None` preserves source aspect ratio).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum AspectRatio {
-    #[serde(rename = "16:9")]
-    Ratio16x9,
-    Custom(u32, u32),
-}
-
 /// Options controlling streaming RelayVSR upscaling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpscaleOptions {
-    pub resolution: Resolution,
-    pub aspect_ratio: Option<AspectRatio>,
+    pub resolution: ResolutionTier,
+    pub aspect_ratio: Option<(u32, u32)>,
     pub window_size: usize,
     pub seed: u64,
 }
@@ -92,7 +42,7 @@ pub struct UpscaleOptions {
 impl Default for UpscaleOptions {
     fn default() -> Self {
         Self {
-            resolution: Resolution::Hd1080p,
+            resolution: ResolutionTier::R1080p,
             aspect_ratio: None,
             window_size: DEFAULT_WINDOW_SIZE,
             seed: 42,
@@ -112,30 +62,10 @@ impl UpscaleOptions {
     }
 }
 
-/// Packed 8-bit RGB video frame (`height * width * 3` bytes, row-major HWC).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RgbFrame {
-    pub width: usize,
-    pub height: usize,
-    pub rgb: Vec<u8>,
-}
-
-impl RgbFrame {
-    pub fn new(width: usize, height: usize, rgb: Vec<u8>) -> Result<Self> {
-        let img = strassen_media::RgbImage::new(width, height, rgb)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        Ok(Self {
-            width: img.width,
-            height: img.height,
-            rgb: img.data,
-        })
-    }
-}
-
 /// Result of end-to-end [`upscale_rgb_frames`].
 #[derive(Debug, Clone)]
 pub struct UpscaleResult {
-    pub frames: Vec<RgbFrame>,
+    pub frames: Vec<RgbImage>,
     pub warnings: Vec<String>,
     pub keyframes_generated: usize,
 }
@@ -191,71 +121,6 @@ impl DeterministicNoiseRng {
     }
 }
 
-/// Compute `(fitted, canvas)` output dimensions `(width, height)` for a source frame fitted into
-/// `resolution` (preserving aspect ratio when `aspect_ratio` is `None`, or letterboxing/pillarboxing
-/// onto the requested target ratio canvas without stretching).
-pub fn output_sizes(
-    width: usize,
-    height: usize,
-    resolution: Resolution,
-    aspect_ratio: Option<AspectRatio>,
-) -> Result<((usize, usize), (usize, usize))> {
-    if width == 0 || height == 0 {
-        return Err(Error::Config(format!(
-            "output_sizes requires positive dimensions, got ({width}, {height})"
-        )));
-    }
-    let base_canvas = resolution.canvas_size();
-    match aspect_ratio {
-        None => {
-            let (box_w, box_h) = if width >= height {
-                base_canvas
-            } else {
-                (base_canvas.1, base_canvas.0)
-            };
-            let scale = (box_w as f64 / width as f64).min(box_h as f64 / height as f64);
-            let fit_w = (2 * ((width as f64 * scale / 2.0).round() as usize)).max(2);
-            let fit_h = (2 * ((height as f64 * scale / 2.0).round() as usize)).max(2);
-            let fitted = (fit_w, fit_h);
-            Ok((fitted, fitted))
-        }
-        Some(AspectRatio::Ratio16x9) => {
-            let scale =
-                (base_canvas.0 as f64 / width as f64).min(base_canvas.1 as f64 / height as f64);
-            let fit_w = (2 * ((width as f64 * scale / 2.0).round() as usize))
-                .max(2)
-                .min(base_canvas.0);
-            let fit_h = (2 * ((height as f64 * scale / 2.0).round() as usize))
-                .max(2)
-                .min(base_canvas.1);
-            Ok(((fit_w, fit_h), base_canvas))
-        }
-        Some(AspectRatio::Custom(aw, ah)) => {
-            if aw == 0 || ah == 0 {
-                return Err(Error::Config(format!(
-                    "output_sizes requires positive aspect ratio parts, got {aw}:{ah}"
-                )));
-            }
-            let (box_w, box_h) = if aw >= ah {
-                base_canvas
-            } else {
-                (base_canvas.1, base_canvas.0)
-            };
-            let c_scale = (box_w as f64 / f64::from(aw)).min(box_h as f64 / f64::from(ah));
-            let cw = (2 * ((f64::from(aw) * c_scale / 2.0).round() as usize)).max(2);
-            let ch = (2 * ((f64::from(ah) * c_scale / 2.0).round() as usize)).max(2);
-            let scale = (cw as f64 / width as f64).min(ch as f64 / height as f64);
-            let fit_w = (2 * ((width as f64 * scale / 2.0).round() as usize))
-                .max(2)
-                .min(cw);
-            let fit_h = (2 * ((height as f64 * scale / 2.0).round() as usize))
-                .max(2)
-                .min(ch);
-            Ok(((fit_w, fit_h), (cw, ch)))
-        }
-    }
-}
-
 fn rgb8_to_f32_lut() -> &'static [f32; 256] {
     static LUT: OnceLock<[f32; 256]> = OnceLock::new();
     LUT.get_or_init(|| std::array::from_fn(|v| (v as f32) / 127.5 - 1.0))
@@ -283,10 +148,10 @@ fn bf16_to_rgb8_lut() -> &'static [u8; 65536] {
     })
 }
 
-/// Edge-replicate pad an [`RgbFrame`] to multiples of [`FRAME_STRIDE`] (`8`) and normalize into a
+/// Edge-replicate pad an [`RgbImage`] to multiples of [`FRAME_STRIDE`] (`8`) and normalize into a
 /// NCHW `[1, 3, h_pad, w_pad]` [`HostTensor`] in `[-1.0, 1.0]` (`x / 127.5 - 1.0`).
 pub fn frame_rgb8_to_padded_host_tensor(
-    frame: &RgbFrame,
+    frame: &RgbImage,
     dtype: DType,
 ) -> AuthorResult<HostTensor> {
     let w = frame.width;
@@ -298,10 +163,10 @@ pub fn frame_rgb8_to_padded_host_tensor(
         });
     }
     let expected_rgb = w * h * 3;
-    if frame.rgb.len() != expected_rgb {
+    if frame.data.len() != expected_rgb {
         return Err(AuthorError::InvalidShape {
             op: "frame_rgb8_to_padded_host_tensor".into(),
-            detail: format!("rgb length {} != {expected_rgb}", frame.rgb.len()),
+            detail: format!("rgb length {} != {expected_rgb}", frame.data.len()),
         });
     }
     let pad_w = (FRAME_STRIDE - (w % FRAME_STRIDE)) % FRAME_STRIDE;
@@ -321,7 +186,7 @@ pub fn frame_rgb8_to_padded_host_tensor(
             let (g_plane, b_plane) = gb_planes.split_at_mut(plane_bytes);
             let src_row_bytes = w * 3;
             for y in 0..h {
-                let src_row = &frame.rgb[y * src_row_bytes..(y + 1) * src_row_bytes];
+                let src_row = &frame.data[y * src_row_bytes..(y + 1) * src_row_bytes];
                 let dst_off = y * row_bytes;
                 let r_row = &mut r_plane[dst_off..dst_off + row_bytes];
                 let g_row = &mut g_plane[dst_off..dst_off + row_bytes];
@@ -378,7 +243,7 @@ pub fn frame_rgb8_to_padded_host_tensor(
             let (g_plane, b_plane) = gb_planes.split_at_mut(plane);
             let src_row_bytes = w * 3;
             for y in 0..h {
-                let src_row = &frame.rgb[y * src_row_bytes..(y + 1) * src_row_bytes];
+                let src_row = &frame.data[y * src_row_bytes..(y + 1) * src_row_bytes];
                 let dst_off = y * out_w;
                 let r_row = &mut r_plane[dst_off..dst_off + out_w];
                 let g_row = &mut g_plane[dst_off..dst_off + out_w];
@@ -416,14 +281,14 @@ pub fn frame_rgb8_to_padded_host_tensor(
 
 /// Convert a finished GPU output tensor (either `[1, fit_h, fit_w, 3]` HWC when `fitted.0 >= crop_w`
 /// or `[1, 3, crop_h, crop_w]` NCHW when `fitted.0 < crop_w` requiring host Rayon area downscaling)
-/// into a centered black `canvas` [`RgbFrame`].
+/// into a centered black `canvas` [`RgbImage`].
 pub async fn finish_frame_to_rgb8<'r>(
     req: &mut Request<'r>,
     tensor: &Tensor<'r>,
     output_mode: FlashDecodeOutputMode,
     fitted: (usize, usize),
     canvas: (usize, usize),
-) -> AuthorResult<RgbFrame> {
+) -> AuthorResult<RgbImage> {
     let host = req.readback(tensor).await?;
     let (fit_w, fit_h) = fitted;
 
@@ -446,7 +311,8 @@ pub async fn finish_frame_to_rgb8<'r>(
                             *d = lut[u16::from_le_bytes(*pair) as usize];
                         }
                     });
-                RgbFrame::new(canvas.0, canvas.1, rgb).map_err(AuthorError::Strassen)
+                RgbImage::new(canvas.0, canvas.1, rgb)
+                    .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))
             } else {
                 let vals = host.to_f32()?;
                 let mut rgb = vec![0u8; canvas.0 * canvas.1 * 3];
@@ -463,7 +329,8 @@ pub async fn finish_frame_to_rgb8<'r>(
                             *d = ((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
                         }
                     });
-                RgbFrame::new(canvas.0, canvas.1, rgb).map_err(AuthorError::Strassen)
+                RgbImage::new(canvas.0, canvas.1, rgb)
+                    .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))
             }
         }
         FlashDecodeOutputMode::CropOnlyNchw { crop_h, crop_w } => {
@@ -515,7 +382,8 @@ pub async fn finish_frame_to_rgb8<'r>(
                             ((b_plane[s] + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
                     }
                 });
-            RgbFrame::new(canvas.0, canvas.1, rgb).map_err(AuthorError::Strassen)
+            RgbImage::new(canvas.0, canvas.1, rgb)
+                .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))
         }
         other => Err(AuthorError::InvalidOp {
             op: "finish_frame_to_rgb8".into(),
@@ -563,17 +431,17 @@ async fn make_keyframe_condition<'r>(
 }
 
 /// Streaming end-to-end RelayVSR video super-resolution (`WanVSR` -> `FlashVSR`), invoking
-/// `on_frame` inline for each finished `canvas`-sized [`RgbFrame`] as soon as it is decoded.
+/// `on_frame` inline for each finished `canvas`-sized [`RgbImage`] as soon as it is decoded.
 pub async fn upscale_rgb_frames_streaming<F>(
     req: &mut Request<'_>,
     cfg: &RelayVsrConfig,
-    frames: &[RgbFrame],
+    frames: &[RgbImage],
     options: &UpscaleOptions,
     dtype: DType,
     mut on_frame: F,
 ) -> AuthorResult<(usize, Vec<String>)>
 where
-    F: FnMut(RgbFrame) -> AuthorResult<()>,
+    F: FnMut(RgbImage) -> AuthorResult<()>,
 {
     cfg.validate().map_err(AuthorError::Strassen)?;
     options.validate().map_err(AuthorError::Strassen)?;
@@ -584,22 +452,27 @@ where
     let src_h = frames[0].height;
     let expected_rgb = src_w * src_h * 3;
     for (idx, f) in frames.iter().enumerate() {
-        if f.width != src_w || f.height != src_h || f.rgb.len() != expected_rgb {
+        if f.width != src_w || f.height != src_h || f.data.len() != expected_rgb {
             return Err(AuthorError::InvalidShape {
                 op: "upscale_rgb_frames_streaming".into(),
                 detail: format!(
                     "frame {idx} size ({}, {}) / len {} mismatches first frame ({src_w}, {src_h})",
                     f.width,
                     f.height,
-                    f.rgb.len()
+                    f.data.len()
                 ),
             });
         }
     }
 
-    let (fitted, canvas) =
-        output_sizes(src_w, src_h, options.resolution, options.aspect_ratio)
-            .map_err(AuthorError::Strassen)?;
+    let (fitted, canvas) = fit_video_canvas(
+        src_w,
+        src_h,
+        options.resolution,
+        options.aspect_ratio,
+        CanvasOrientation::AutoRotate,
+    )
+    .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))?;
     if fitted.0 <= src_w && fitted.1 <= src_h && canvas == fitted {
         for f in frames {
             req.check_cancelled()?;
@@ -812,7 +685,7 @@ where
 pub async fn upscale_rgb_frames(
     req: &mut Request<'_>,
     cfg: &RelayVsrConfig,
-    frames: &[RgbFrame],
+    frames: &[RgbImage],
     options: &UpscaleOptions,
     dtype: DType,
 ) -> AuthorResult<UpscaleResult> {

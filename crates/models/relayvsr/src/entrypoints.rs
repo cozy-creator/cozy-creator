@@ -6,9 +6,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use cozy_model_catalog::models::relayvsr::{
     SPEC as RELAYVSR_SPEC, UpscaleInput, UpscaleInputFields,
@@ -19,16 +17,19 @@ use strassen::DenoiseGeometry;
 use strassen::adapter::ModelWorkload;
 use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
-use strassen_media::mux::{
-    DecodedAudioStereoF32, Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig,
+use strassen_media::aspect::{
+    CanvasOrientation, ResolutionTier, fit_video_canvas, parse_reduced_aspect_ratio,
 };
+use strassen_media::async_mux::ThreadedMp4Muxer;
+use strassen_media::mux::Mp4Reader;
 use strassen_model::entrypoint_pkg::{
     EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount, SlotMountKind,
     TypedEntrypointPackage, WarmSessionKeySpec,
 };
 use strassen_model::{
-    BoundaryWirePolicy, ModelError, Result as ModelResult, TypedPrepareCtx, WORK_DIR_RESOURCE_KEY,
-    WeightSlots, align_checkpoint_tensors_on_store, resolve_prepared_or,
+    BoundaryWirePolicy, ModelError, Result as ModelResult, TypedPrepareCtx, WeightSlots,
+    align_checkpoint_tensors_on_store, decode_staged_video_rgb8, emit_mp4_video,
+    resolve_prepared_or, resolve_work_dir,
 };
 use tensorfs::format::Dtype as CozyDtype;
 use tensorfs::store::Checkpoint;
@@ -38,9 +39,12 @@ use crate::config::{
     WanVsrConfig, looks_like_flash_vsr_component, looks_like_wan_vsr_component,
 };
 use crate::pipeline::{
-    AspectRatio, MAX_WINDOW_SIZE, MIN_WINDOW_SIZE, Resolution, RgbFrame, UpscaleOptions,
-    output_sizes, upscale_rgb_frames_streaming,
+    MAX_WINDOW_SIZE, MIN_WINDOW_SIZE, UpscaleOptions, upscale_rgb_frames_streaming,
 };
+
+fn media_author_err(err: impl std::fmt::Display) -> AuthorError {
+    AuthorError::Strassen(strassen::Error::Runtime(err.to_string()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ProbedSource {
@@ -55,8 +59,8 @@ struct ProbedSource {
 #[derive(Debug, Clone)]
 pub struct RelayVsrResolvedRequest {
     pub video: StagedMedia,
-    pub resolution: Resolution,
-    pub aspect_ratio: Option<AspectRatio>,
+    pub resolution: ResolutionTier,
+    pub aspect_ratio: Option<(u32, u32)>,
     pub window_size: usize,
     pub seed: u64,
     probed: Option<ProbedSource>,
@@ -87,99 +91,26 @@ impl RelayVsrResolvedRequest {
                 eff_win,
             );
         }
-        let (cw, ch) = self.resolution.canvas_size();
+        let (cw, ch) = self.resolution.canvas();
         DenoiseGeometry::video(cw as u32, ch as u32, eff_win)
     }
 }
 
-fn parse_resolution(raw: &str) -> ModelResult<Resolution> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "1080p" => Ok(Resolution::Hd1080p),
-        "1440p" => Ok(Resolution::Qhd1440p),
-        "2160p" => Ok(Resolution::Uhd2160p),
-        other => Err(ModelError::InvalidInput(format!(
-            "unsupported relayvsr `resolution` {other:?} (expected `1080p`, `1440p`, or `2160p`)"
-        ))),
-    }
-}
-
-fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a.max(1)
-}
-
-fn parse_aspect_ratio(raw: &str) -> ModelResult<Option<AspectRatio>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("preserve") {
-        return Ok(None);
-    }
-    if trimmed == "16:9" {
-        return Ok(Some(AspectRatio::Ratio16x9));
-    }
-    let (aw, ah) = strassen_media::aspect::parse_aspect_pair(trimmed).map_err(|e| {
-        ModelError::InvalidInput(format!("invalid relayvsr `aspect_ratio` {raw:?}: {e}"))
-    })?;
-    let ratio = aw / ah;
-    if !ratio.is_finite() || !(0.25..=4.0).contains(&ratio) {
-        return Err(ModelError::InvalidInput(format!(
-            "unsupported relayvsr `aspect_ratio` {raw:?} (ratio {ratio:.3} must be in 1:4..=4:1)"
-        )));
-    }
-    let (norm_w, norm_h) = if aw <= 10_000.0 && ah <= 10_000.0 {
-        (aw, ah)
-    } else {
-        (ratio, 1.0)
-    };
-    let w_scaled = (norm_w * 1000.0).round() as u64;
-    let h_scaled = (norm_h * 1000.0).round() as u64;
-    let g = gcd_u64(w_scaled.max(1), h_scaled.max(1));
-    let w_u32 = u32::try_from((w_scaled / g).max(1)).map_err(|_| {
-        ModelError::InvalidInput(format!("relayvsr `aspect_ratio` {raw:?} width overflows u32"))
-    })?;
-    let h_u32 = u32::try_from((h_scaled / g).max(1)).map_err(|_| {
-        ModelError::InvalidInput(format!("relayvsr `aspect_ratio` {raw:?} height overflows u32"))
-    })?;
-    if w_u32 == 16 && h_u32 == 9 {
-        Ok(Some(AspectRatio::Ratio16x9))
-    } else {
-        Ok(Some(AspectRatio::Custom(w_u32, h_u32)))
-    }
-}
-
-fn select_aac_sample_rate(src_sr: Option<u32>) -> u32 {
-    const AAC_RATES: [u32; 9] = [
-        8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000,
-    ];
-    match src_sr {
-        Some(sr) if AAC_RATES.contains(&sr) => sr,
-        _ => 48_000,
-    }
-}
-
-fn apply_mux_fps(
-    cfg: Mp4StreamWriterConfig,
-    fps: f64,
-    fps_rational: Option<(u32, u32)>,
-) -> (Mp4StreamWriterConfig, f64) {
-    if let Some((num, den)) = fps_rational
-        && num > 0
-        && den > 0
-    {
-        (cfg.with_fps_rational(num, den), f64::from(num) / f64::from(den))
-    } else {
-        let video_fps = fps.round().max(1.0) as u32;
-        (cfg.with_fps(video_fps), f64::from(video_fps))
-    }
-}
-
 fn resolve_input_to_request(input: &UpscaleInput) -> ModelResult<RelayVsrResolvedRequest> {
-    let resolution = parse_resolution(&input.resolution)?;
+    let resolution = if input.resolution.trim().is_empty() {
+        ResolutionTier::R1080p
+    } else {
+        ResolutionTier::parse(&input.resolution).ok_or_else(|| {
+            ModelError::InvalidInput(format!(
+                "unsupported relayvsr `resolution` {:?} (expected `1080p`, `1440p`, or `2160p`)",
+                input.resolution
+            ))
+        })?
+    };
     let aspect_ratio = match &input.aspect_ratio {
-        Some(ar) => parse_aspect_ratio(ar.as_str())?,
+        Some(ar) => parse_reduced_aspect_ratio(ar.as_str(), 0.25, 4.0).map_err(|e| {
+            ModelError::InvalidInput(format!("invalid relayvsr `aspect_ratio`: {e}"))
+        })?,
         None => None,
     };
     let window_size = usize::try_from(input.window_size)
@@ -203,12 +134,18 @@ fn resolve_input_to_request(input: &UpscaleInput) -> ModelResult<RelayVsrResolve
                 let fps = p.fps();
                 (fps.is_finite() && fps > 0.0).then(|| (dur * fps).round().max(1.0) as u64)
             });
-            let is_bypass = output_sizes(p.width as usize, p.height as usize, resolution, aspect_ratio)
-                .is_ok_and(|(fitted, canvas)| {
-                    fitted.0 <= p.width as usize
-                        && fitted.1 <= p.height as usize
-                        && canvas == fitted
-                });
+            let is_bypass = fit_video_canvas(
+                p.width as usize,
+                p.height as usize,
+                resolution,
+                aspect_ratio,
+                CanvasOrientation::AutoRotate,
+            )
+            .is_ok_and(|(fitted, canvas)| {
+                fitted.0 <= p.width as usize
+                    && fitted.1 <= p.height as usize
+                    && canvas == fitted
+            });
             ProbedSource {
                 width: p.width,
                 height: p.height,
@@ -224,126 +161,6 @@ fn resolve_input_to_request(input: &UpscaleInput) -> ModelResult<RelayVsrResolve
         seed: input.seed,
         probed,
     })
-}
-
-fn decode_staged_video(
-    media: &StagedMedia,
-) -> AuthorResult<(
-    Vec<RgbFrame>,
-    f64,
-    Option<(u32, u32)>,
-    Option<DecodedAudioStereoF32>,
-)> {
-    let path = media
-        .resolved()
-        .and_then(|r| r.path())
-        .ok_or_else(|| AuthorError::InvalidOp {
-            op: "relayvsr::decode_staged_video".into(),
-            detail: format!("staged video `{}` has no resolved file path", media.id()),
-        })?;
-    let (probe, decoded) = Mp4Reader::probe_and_read_video_frames_rgb8(path, 0, None).map_err(|e| {
-        AuthorError::Strassen(strassen::Error::Config(format!(
-            "failed to decode relayvsr input {}: {e}",
-            path.display()
-        )))
-    })?;
-    let w = decoded.width as usize;
-    let h = decoded.height as usize;
-    let frame_bytes = w
-        .checked_mul(h)
-        .and_then(|px| px.checked_mul(3))
-        .ok_or_else(|| AuthorError::InvalidShape {
-            op: "relayvsr::decode_staged_video".into(),
-            detail: format!("decoded frame byte overflow for {}", path.display()),
-        })?;
-    let mut frames = Vec::with_capacity(decoded.frame_count);
-    if frame_bytes > 0 {
-        for slice in decoded.data.chunks_exact(frame_bytes) {
-            frames.push(RgbFrame::new(w, h, slice.to_vec()).map_err(AuthorError::Strassen)?);
-        }
-    }
-    let fps_rational =
-        (probe.fps_num > 0 && probe.fps_den > 0).then_some((probe.fps_num, probe.fps_den));
-    let fps = if probe.fps().is_finite() && probe.fps() > 0.0 {
-        probe.fps()
-    } else {
-        24.0
-    };
-    let audio = if probe.has_audio {
-        let sr = select_aac_sample_rate(probe.audio_sample_rate);
-        let decoded_audio = Mp4Reader::read_audio_stereo_f32(path, sr, None, None).map_err(|e| {
-            AuthorError::Strassen(strassen::Error::Config(format!(
-                "failed to decode relayvsr input audio {}: {e}",
-                path.display()
-            )))
-        })?;
-        (!decoded_audio.left.is_empty()).then_some(decoded_audio)
-    } else {
-        None
-    };
-    Ok((frames, fps, fps_rational, audio))
-}
-
-fn mux_frames_mp4(
-    mp4_path: &Path,
-    frames: &[RgbFrame],
-    fps: f64,
-    fps_rational: Option<(u32, u32)>,
-    audio: Option<&DecodedAudioStereoF32>,
-) -> AuthorResult<(Vec<u8>, u32, u32, bool)> {
-    let first = frames.first().ok_or_else(|| AuthorError::InvalidOp {
-        op: "relayvsr::mux_frames_mp4".into(),
-        detail: "cannot mux zero video frames".into(),
-    })?;
-    let (w, h) = (first.width as u32, first.height as u32);
-    let (mut cfg, exact_fps) = apply_mux_fps(
-        Mp4StreamWriterConfig::new(mp4_path, w, h).with_preset("ultrafast"),
-        fps,
-        fps_rational,
-    );
-    let max_audio_samples = |sample_rate: u32| -> usize {
-        ((frames.len() as f64 / exact_fps) * f64::from(sample_rate))
-            .round()
-            .max(0.0) as usize
-    };
-    let active_audio = audio.filter(|a| {
-        !a.left.is_empty()
-            && a.left.len() == a.right.len()
-            && max_audio_samples(a.sample_rate) > 0
-    });
-    cfg = match active_audio {
-        Some(a) => cfg.with_audio(Some(Mp4AudioConfig {
-            sample_rate: a.sample_rate,
-            channels: 2,
-            bitrate_kbps: 192,
-        })),
-        None => cfg.with_silent(),
-    };
-    let mut writer = Mp4StreamWriter::start(cfg)
-        .map_err(|e| AuthorError::Strassen(strassen::Error::Runtime(format!("MP4 mux start: {e}"))))?;
-    for frame in frames {
-        writer
-            .push_rgb8_chunk(&frame.rgb, 1)
-            .map_err(|e| AuthorError::Strassen(strassen::Error::Runtime(format!("MP4 mux push: {e}"))))?;
-    }
-    if let Some(a) = active_audio {
-        let clamped_len = a.left.len().min(max_audio_samples(a.sample_rate));
-        writer
-            .push_audio_stereo_f32(&a.left[..clamped_len], &a.right[..clamped_len])
-            .map_err(|e| {
-                AuthorError::Strassen(strassen::Error::Runtime(format!("MP4 mux audio push: {e}")))
-            })?;
-    }
-    let _ = writer
-        .finish()
-        .map_err(|e| AuthorError::Strassen(strassen::Error::Runtime(format!("MP4 mux finish: {e}"))))?;
-    let bytes = fs::read(mp4_path).map_err(|e| {
-        AuthorError::Strassen(strassen::Error::Runtime(format!(
-            "read muxed MP4 {}: {e}",
-            mp4_path.display()
-        )))
-    })?;
-    Ok((bytes, w, h, active_audio.is_some()))
 }
 
 // ============================================================================
@@ -375,8 +192,8 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
     cfg.validate().map_err(AuthorError::Strassen)?;
 
     req.stage("decoding");
-    let (frames, fps, fps_rational, src_audio) = decode_staged_video(&plan.video)?;
-    if frames.is_empty() {
+    let decoded = decode_staged_video_rgb8(&plan.video, None)?;
+    if decoded.frames.is_empty() {
         return Err(AuthorError::InvalidOp {
             op: "relayvsr::upscale".into(),
             detail: "input video contains zero decodable frames".into(),
@@ -384,202 +201,73 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
     }
     req.check_cancelled()?;
 
-    let src_w = frames[0].width;
-    let src_h = frames[0].height;
+    let src_w = decoded.frames[0].width;
+    let src_h = decoded.frames[0].height;
     let options = plan.options();
-    let (fitted, canvas) = output_sizes(src_w, src_h, options.resolution, options.aspect_ratio)
-        .map_err(AuthorError::Strassen)?;
+    let (fitted, canvas) = fit_video_canvas(
+        src_w,
+        src_h,
+        options.resolution,
+        options.aspect_ratio,
+        CanvasOrientation::AutoRotate,
+    )
+    .map_err(media_author_err)?;
     let is_bypass = fitted.0 <= src_w && fitted.1 <= src_h && canvas == fitted;
-
-    let tmp_dir_guard;
-    let work_dir: PathBuf = match req.host_resource::<PathBuf>(WORK_DIR_RESOURCE_KEY) {
-        Some(dir) => (*dir).clone(),
-        None => {
-            let td = tempfile::tempdir().map_err(|e| {
-                AuthorError::Strassen(strassen::Error::Runtime(format!(
-                    "create relayvsr temp work dir: {e}"
-                )))
-            })?;
-            let p = td.path().to_path_buf();
-            tmp_dir_guard = Some(td);
-            let _ = &tmp_dir_guard;
-            p
-        }
+    let (out_w, out_h) = if is_bypass {
+        (src_w as u32, src_h as u32)
+    } else {
+        (canvas.0 as u32, canvas.1 as u32)
     };
+
+    let (work_dir, _tmp_dir) = resolve_work_dir(req)?;
     let mp4_path = work_dir.join("relayvsr_out.mp4");
-    let n_frames = frames.len();
+    let n_frames = decoded.frames.len();
     let taps_enabled = req.tap_enabled();
     let mut first_frame_tap: Option<(usize, usize, Vec<u8>)> = None;
     let mut last_frame_tap: Option<(usize, usize, Vec<u8>)> = None;
 
+    let mut muxer = ThreadedMp4Muxer::start(
+        &mp4_path,
+        out_w,
+        out_h,
+        decoded.fps,
+        decoded.fps_rational,
+        n_frames,
+        decoded.audio.as_ref(),
+        4,
+    )
+    .map_err(media_author_err)?;
+    let has_audio = muxer.has_audio();
+    let exact_fps = muxer.exact_fps();
+
     req.stage("upscaling");
-    let (mp4_bytes, out_w, out_h, has_audio, keyframes_generated, warnings) = if is_bypass {
-        let mut finished = Vec::with_capacity(n_frames);
-        let (kf, warns) = upscale_rgb_frames_streaming(
-            req,
-            &cfg,
-            &frames,
-            &options,
-            DType::Bf16,
-            |frame| {
-                finished.push(frame);
-                Ok(())
-            },
-        )
-        .await?;
-        if taps_enabled {
-            if let Some(first) = finished.first() {
-                first_frame_tap = Some((first.width, first.height, first.rgb.clone()));
-            }
-            if let Some(last) = finished.last() {
-                last_frame_tap = Some((last.width, last.height, last.rgb.clone()));
-            }
-        }
-        req.stage("muxing");
-        let (bytes, w, h, has_aud) =
-            mux_frames_mp4(&mp4_path, &finished, fps, fps_rational, src_audio.as_ref())?;
-        req.progress(1, 1, "");
-        (bytes, w, h, has_aud, kf, warns)
-    } else {
-        let target_w = canvas.0 as u32;
-        let target_h = canvas.1 as u32;
-        let (mut mux_cfg, exact_fps) = apply_mux_fps(
-            Mp4StreamWriterConfig::new(&mp4_path, target_w, target_h).with_preset("ultrafast"),
-            fps,
-            fps_rational,
-        );
-        let max_audio_samples = |sample_rate: u32| -> usize {
-            ((n_frames as f64 / exact_fps) * f64::from(sample_rate))
-                .round()
-                .max(0.0) as usize
-        };
-        let active_audio = src_audio.as_ref().filter(|a| {
-            !a.left.is_empty()
-                && a.left.len() == a.right.len()
-                && max_audio_samples(a.sample_rate) > 0
-        });
-        let audio_clamped_len =
-            active_audio.map(|a| a.left.len().min(max_audio_samples(a.sample_rate)));
-        mux_cfg = match active_audio {
-            Some(a) => mux_cfg.with_audio(Some(Mp4AudioConfig {
-                sample_rate: a.sample_rate,
-                channels: 2,
-                bitrate_kbps: 192,
-            })),
-            None => mux_cfg.with_silent(),
-        };
-
-        let (tx, rx) = mpsc::sync_channel::<Option<RgbFrame>>(4);
-        let mp4_path_worker = mp4_path.clone();
-        let worker_audio = active_audio.cloned();
-        let mux_handle = std::thread::spawn(move || -> AuthorResult<Vec<u8>> {
-            let mut mp4_writer = Mp4StreamWriter::start(mux_cfg).map_err(|e| {
-                AuthorError::Strassen(strassen::Error::Runtime(format!("MP4 mux start: {e}")))
-            })?;
-            let mut commit = false;
-            while let Ok(msg) = rx.recv() {
-                match msg {
-                    Some(frame) => {
-                        mp4_writer.push_rgb8_chunk(&frame.rgb, 1).map_err(|e| {
-                            AuthorError::Strassen(strassen::Error::Runtime(format!(
-                                "MP4 mux push: {e}"
-                            )))
-                        })?;
-                    }
-                    None => {
-                        commit = true;
-                        break;
-                    }
+    let mut frame_idx = 0usize;
+    let (keyframes_generated, warnings) = upscale_rgb_frames_streaming(
+        req,
+        &cfg,
+        &decoded.frames,
+        &options,
+        DType::Bf16,
+        |frame| {
+            if taps_enabled {
+                if frame_idx == 0 {
+                    first_frame_tap = Some((frame.width, frame.height, frame.data.clone()));
+                }
+                if frame_idx + 1 == n_frames {
+                    last_frame_tap = Some((frame.width, frame.height, frame.data.clone()));
                 }
             }
-            if !commit {
-                drop(mp4_writer);
-                return Ok(Vec::new());
-            }
-            if let (Some(a), Some(clamped_len)) = (worker_audio.as_ref(), audio_clamped_len) {
-                mp4_writer
-                    .push_audio_stereo_f32(&a.left[..clamped_len], &a.right[..clamped_len])
-                    .map_err(|e| {
-                        AuthorError::Strassen(strassen::Error::Runtime(format!(
-                            "MP4 mux audio push: {e}"
-                        )))
-                    })?;
-            }
-            let _ = mp4_writer.finish().map_err(|e| {
-                AuthorError::Strassen(strassen::Error::Runtime(format!("MP4 mux finish: {e}")))
-            })?;
-            fs::read(&mp4_path_worker).map_err(|e| {
-                AuthorError::Strassen(strassen::Error::Runtime(format!(
-                    "read muxed MP4 {}: {e}",
-                    mp4_path_worker.display()
-                )))
-            })
-        });
+            muxer.push_rgb8_frame(frame.data).map_err(media_author_err)?;
+            frame_idx += 1;
+            Ok(())
+        },
+    )
+    .await?;
 
-        let mut frame_idx = 0usize;
-        let mut send_failed = false;
-        let up_res = upscale_rgb_frames_streaming(
-            req,
-            &cfg,
-            &frames,
-            &options,
-            DType::Bf16,
-            |frame| {
-                if taps_enabled {
-                    if frame_idx == 0 {
-                        first_frame_tap = Some((frame.width, frame.height, frame.rgb.clone()));
-                    }
-                    if frame_idx + 1 == n_frames {
-                        last_frame_tap = Some((frame.width, frame.height, frame.rgb.clone()));
-                    }
-                }
-                if tx.send(Some(frame)).is_err() {
-                    send_failed = true;
-                    return Err(AuthorError::Strassen(strassen::Error::Runtime(
-                        "MP4 mux worker terminated early".into(),
-                    )));
-                }
-                frame_idx += 1;
-                Ok(())
-            },
-        )
-        .await;
-
-        let (keyframes_generated, warnings) = match up_res {
-            Ok(res) => res,
-            Err(up_err) => {
-                drop(tx);
-                let mux_res = mux_handle.join();
-                if send_failed
-                    && let Ok(Err(mux_err)) = mux_res
-                {
-                    return Err(mux_err);
-                }
-                return Err(up_err);
-            }
-        };
-
-        if let Err(err) = req.check_cancelled() {
-            drop(tx);
-            let _ = mux_handle.join();
-            return Err(err);
-        }
-        req.stage("muxing");
-        let _ = tx.send(None);
-        drop(tx);
-        let bytes = mux_handle.join().map_err(|_| {
-            AuthorError::Strassen(strassen::Error::Runtime("MP4 mux worker panicked".into()))
-        })??;
-        req.progress(1, 1, "");
-        (
-            bytes,
-            target_w,
-            target_h,
-            active_audio.is_some(),
-            keyframes_generated,
-            warnings,
-        )
-    };
+    req.check_cancelled()?;
+    req.stage("muxing");
+    let mp4_bytes = muxer.finish_bytes().map_err(media_author_err)?;
+    req.progress(1, 1, "");
 
     if taps_enabled {
         if let Some((fw, fh, rgb)) = first_frame_tap {
@@ -597,43 +285,22 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
         }
     }
 
-    let rat_fps = match fps_rational {
-        Some((num, den)) if num > 0 && den > 0 => RationalFps::new(num, den),
-        _ => RationalFps::new(fps.round().max(1.0) as u32, 1),
-    };
-    let total_frames = n_frames as u32;
-
-    let video_meta = BTreeMap::from([
-        ("has_audio".into(), json!(has_audio)),
-        ("num_frames".into(), json!(total_frames)),
-        ("fps".into(), json!(fps)),
-        ("seed".into(), json!(plan.seed)),
-    ]);
-    let output_meta = BTreeMap::from([
-        ("resolution".into(), json!(plan.resolution.as_str())),
-        ("keyframes_generated".into(), json!(keyframes_generated)),
-        ("warnings".into(), json!(warnings)),
-        ("width".into(), json!(out_w)),
-        ("height".into(), json!(out_h)),
-        ("num_frames".into(), json!(total_frames)),
-        ("frame_count".into(), json!(total_frames)),
-        ("fps".into(), json!(fps)),
-        ("seed".into(), json!(plan.seed)),
-    ]);
-
-    req.emit_encoded_video(EncodedVideoOutput {
-        bytes: mp4_bytes,
-        media_type: "video/mp4".into(),
-        width: out_w,
-        height: out_h,
-        fps: rat_fps,
-        frame_count: total_frames,
+    emit_mp4_video(
+        req,
+        mp4_bytes,
+        out_w,
+        out_h,
+        n_frames as u32,
+        exact_fps,
+        decoded.fps_rational,
         has_audio,
-        video_meta,
-        output_meta,
-        model_override: None,
-        sidecars: Vec::new(),
-    })
+        plan.seed,
+        BTreeMap::from([
+            ("resolution".into(), json!(plan.resolution.as_str())),
+            ("keyframes_generated".into(), json!(keyframes_generated)),
+            ("warnings".into(), json!(warnings)),
+        ]),
+    )
 }
 
 // ============================================================================
@@ -768,23 +435,20 @@ fn prepare_upscale(
     hints.set_feature("resolution", resolved.resolution.as_str());
     hints.set_feature("window_size", resolved.window_size);
     hints.set_feature("seed", resolved.seed);
-    if let Some(ar) = resolved.aspect_ratio {
-        let label = match ar {
-            AspectRatio::Ratio16x9 => "16:9".to_owned(),
-            AspectRatio::Custom(w, h) => format!("{w}:{h}"),
-        };
-        hints.set_feature("aspect_ratio", label);
+    if let Some((w, h)) = resolved.aspect_ratio {
+        hints.set_feature("aspect_ratio", format!("{w}:{h}"));
     }
     hints.set_feature("block_count", ctx.meta.block_count);
     if let Some(ref mode) = ctx.meta.residency_mode {
         hints.set_feature("residency_mode", mode.clone());
     }
     if let Some(p) = resolved.probed {
-        if let Ok((_, canvas)) = output_sizes(
+        if let Ok((_, canvas)) = fit_video_canvas(
             p.width as usize,
             p.height as usize,
             resolved.resolution,
             resolved.aspect_ratio,
+            CanvasOrientation::AutoRotate,
         ) {
             hints.output_meta.width = if p.is_bypass { p.width } else { canvas.0 as u32 };
             hints.output_meta.height = if p.is_bypass { p.height } else { canvas.1 as u32 };

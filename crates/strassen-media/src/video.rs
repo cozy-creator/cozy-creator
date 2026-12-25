@@ -3,12 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+use crate::image::RgbImage;
+use crate::mux::DecodedAudioStereoF32;
+use crate::{MediaError, Result};
 #[cfg(feature = "ffmpeg")]
 use crate::fit::{FrameFit, fit_resampled_rgb8_frames, resample_frame_count_at_fps};
-#[cfg(feature = "ffmpeg")]
-use crate::Result;
-#[cfg(feature = "ffmpeg")]
-use crate::MediaError;
 #[cfg(feature = "ffmpeg")]
 use crate::mux::{Mp4Reader, try_decode_wav_stereo_f32};
 #[cfg(feature = "ffmpeg")]
@@ -109,6 +108,115 @@ pub struct DecodedResampledVideo {
     pub audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
 }
 
+/// Full-resolution decoded video stored as one contiguous packed RGB8 buffer (`[T, H, W, 3]`)
+/// with rational FPS metadata and optional stereo audio (zero per-frame copy overhead).
+#[derive(Debug, Clone)]
+pub struct DecodedPackedRgb8Video {
+    pub data: Vec<u8>,
+    pub frame_count: usize,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub fps_rational: Option<(u32, u32)>,
+    pub audio: Option<DecodedAudioStereoF32>,
+}
+
+impl DecodedPackedRgb8Video {
+    /// Split the contiguous packed RGB8 buffer into per-frame [`RgbImage`]s.
+    pub fn into_frames(self) -> Result<DecodedRgb8Video> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let frame_bytes = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| MediaError::Geometry("decoded video frame byte overflow".into()))?;
+        let mut frames = Vec::with_capacity(self.frame_count);
+        if frame_bytes > 0 {
+            for slice in self.data.chunks_exact(frame_bytes) {
+                frames.push(RgbImage::new(w, h, slice.to_vec())?);
+            }
+        }
+        Ok(DecodedRgb8Video {
+            frames,
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            fps_rational: self.fps_rational,
+            audio: self.audio,
+        })
+    }
+}
+
+/// Full-resolution decoded RGB8 video frames with rational FPS metadata and optional stereo audio.
+#[derive(Debug, Clone)]
+pub struct DecodedRgb8Video {
+    pub frames: Vec<RgbImage>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub fps_rational: Option<(u32, u32)>,
+    pub audio: Option<DecodedAudioStereoF32>,
+}
+
+/// Select an AAC-compatible sample rate matching `src_sr` when valid, or fall back to `48_000` Hz.
+pub fn select_aac_sample_rate(src_sr: Option<u32>) -> u32 {
+    const AAC_RATES: [u32; 9] = [
+        8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000,
+    ];
+    match src_sr {
+        Some(sr) if AAC_RATES.contains(&sr) => sr,
+        _ => 48_000,
+    }
+}
+
+/// Decode all frames into a single contiguous packed RGB8 buffer + optional stereo F32 audio
+/// (`audio_sample_rate = None` auto-selects an AAC-compatible rate via [`select_aac_sample_rate`]).
+#[cfg(feature = "ffmpeg")]
+pub fn decode_video_file_packed_rgb8_with_audio(
+    path: &Path,
+    audio_sample_rate: Option<u32>,
+) -> Result<DecodedPackedRgb8Video> {
+    let (probe, decoded) = Mp4Reader::probe_and_read_video_frames_rgb8(path, 0, None).map_err(
+        |e| MediaError::Codec(format!("failed to decode video {}: {e}", path.display())),
+    )?;
+    let fps_rational =
+        (probe.fps_num > 0 && probe.fps_den > 0).then_some((probe.fps_num, probe.fps_den));
+    let fps = if probe.fps().is_finite() && probe.fps() > 0.0 {
+        probe.fps()
+    } else {
+        24.0
+    };
+    let audio = if probe.has_audio {
+        let sr =
+            audio_sample_rate.unwrap_or_else(|| select_aac_sample_rate(probe.audio_sample_rate));
+        let decoded_audio = Mp4Reader::read_audio_stereo_f32(path, sr, None, None).map_err(|e| {
+            MediaError::Codec(format!("failed to decode audio {}: {e}", path.display()))
+        })?;
+        (!decoded_audio.left.is_empty()).then_some(decoded_audio)
+    } else {
+        None
+    };
+    Ok(DecodedPackedRgb8Video {
+        data: decoded.data,
+        frame_count: decoded.frame_count,
+        width: decoded.width,
+        height: decoded.height,
+        fps,
+        fps_rational,
+        audio,
+    })
+}
+
+/// Decode all RGB8 frames + optional stereo F32 audio (`audio_sample_rate = None` auto-selects
+/// an AAC-compatible rate via [`select_aac_sample_rate`]).
+#[cfg(feature = "ffmpeg")]
+pub fn decode_video_file_rgb8_with_audio(
+    path: &Path,
+    audio_sample_rate: Option<u32>,
+) -> Result<DecodedRgb8Video> {
+    decode_video_file_packed_rgb8_with_audio(path, audio_sample_rate)?.into_frames()
+}
+
 /// Decode a staged audio or media file into stereo `f32` PCM at `sample_rate`, taking the zero-spawn
 /// WAV fast-path before falling back to [`Mp4Reader::read_audio_stereo_f32`].
 #[cfg(feature = "ffmpeg")]
@@ -198,6 +306,11 @@ mod tests {
         let frame: Vec<u8> = (0u8..48).collect(); // 4x4 RGB
         let cropped = center_crop_rgb8_frames(&frame, 1, 4, 4, 2, 2);
         assert_eq!(cropped.len(), 2 * 2 * 3);
+
+        assert_eq!(select_aac_sample_rate(Some(44_100)), 44_100);
+        assert_eq!(select_aac_sample_rate(Some(32_000)), 32_000);
+        assert_eq!(select_aac_sample_rate(Some(96_000)), 48_000);
+        assert_eq!(select_aac_sample_rate(None), 48_000);
     }
 
     #[test]
