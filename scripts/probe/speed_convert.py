@@ -1,5 +1,5 @@
 """cl-1637: a checkpoint of 1.2 GB written, one made int8, and a project of 1 GB encrypted and decrypted, both builds in turn on one runner."""
-import statistics as st
+import os, statistics as st
 os.environ["SIDES"] = "rc mine"
 import runpy
 from refuse import *
