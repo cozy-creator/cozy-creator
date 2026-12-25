@@ -61,6 +61,11 @@ back(); tear(block); names, err, o = opened("the last save torn"); check("it ope
 kept = sorted((p.view() or p.dir).glob("project.db.damaged-*")); check("the database and its log are kept", len(kept) == 2, kept); d = T / "look"; d.mkdir()
 for k in kept: shutil.copy(k, d / ("look.db-wal" if k.name.endswith("-wal") else "look.db"))
 c = sqlite3.connect(d / "look.db"); check("and open in SQLite", c.execute("PRAGMA integrity_check").fetchall() == [("ok",)]); c.close(); c, said = note(p, "after"); check("a new edit is saved", c == 0, said); l = p.lock(); check("it locks", l.code == 0, l); names, _, _ = opened("unlocked again"); check("with the new edit", names and "after" in names, names)
+# As a power cut leaves a log that was growing: it ends in the torn block, in its first page or later.
+for rest in (3156, 60):
+    back(); os.truncate(f, 16 + block * C + 28 + rest); last = 16 + block * C + 28 + rest
+    with open(f, "r+b") as o: o.seek(last - 40); o.write(bytes(40)); o.flush(); os.fsync(o.fileno())
+    drop(); names, err, o = opened(f"the log ends in the torn block, after {rest} bytes"); check(f"after {rest} bytes: it opens with all but the last edit at most", names and set(saved[:-1]) <= set(names), err); c, said = note(p, "after"); check(f"after {rest} bytes: a new edit is saved", c == 0, said); l = p.lock(); check("it locks", l.code == 0, l); names, _, _ = opened("unlocked again"); check("with the new edit", names and "after" in names, names)
 extents = sh(f"sudo filefrag -v -b4096 {f}")
 def on_disk(at):
     for l in extents.splitlines():
