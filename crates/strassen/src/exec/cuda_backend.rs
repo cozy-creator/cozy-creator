@@ -31969,6 +31969,79 @@ mod cr444_runtime_safety_tests {
         }
     }
 
+    /// On the card, a norm with a weight for each stream is off by one rounding at most, at any length, and in BF16 less
+    /// than the three operations it stands for.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_norm_with_a_weight_for_each_stream_rounds_once_on_the_card() {
+        use crate::author::{decode_f32_slice, encode_f32_slice};
+
+        const STREAMS: usize = 4;
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] a_norm_with_a_weight_for_each_stream_rounds_once_on_the_card: no CUDA GPU");
+            return;
+        };
+        let budget = HardwareBudget {
+            usable_vram_bytes: 4 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        // The last is longer than a grid of 65,535.
+        for (tokens, dim) in [(1, 2_048), (8, 2_048), (512, 2_048), (4_096, 2_048), (70_000, 64)] {
+            let mut seed = 1_u32;
+            let mut next = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / 8_388_608.0 - 1.0
+            };
+            // As in a language model: a few values are far larger than the rest.
+            let x: Vec<f32> = (0..tokens * STREAMS * dim)
+                .map(|i| bf16_bits_to_f32(f32_to_bf16_bits(next() * if i % 509 == 0 { 300.0 } else { 1.0 })))
+                .collect();
+            let weight: Vec<f32> = (0..STREAMS * dim).map(|_| bf16_bits_to_f32(f32_to_bf16_bits(1.0 + 0.9 * next()))).collect();
+            let exact: Vec<f64> = x
+                .chunks_exact(dim)
+                .enumerate()
+                .flat_map(|(row, x)| {
+                    let mean = x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / dim as f64;
+                    let scale = 1.0 / (mean + f64::from(1e-6_f32)).sqrt();
+                    let weight = &weight[row % STREAMS * dim..][..dim];
+                    x.iter().zip(weight).map(move |(&x, &w)| f64::from(x) * scale * f64::from(w)).collect::<Vec<_>>()
+                })
+                .collect();
+            let store = Arc::new(CheckpointWeightStore::new());
+            store.insert_f32("model", "norm.weight", [STREAMS * dim], &weight).unwrap();
+            for (dtype, most) in [(DType::Bf16, 1.01 / 256.0), (DType::F32, 1e-6)] {
+                let furthest = |one: bool| {
+                    let shape = [tokens, STREAMS, dim];
+                    let graph = Net::record(&[("x", TensorDesc::contiguous(shape, dtype))], store.as_ref(), |net, x| {
+                        if one {
+                            return net.rms_norm_with_weight("norm", "norm.weight", &[STREAMS * dim], x[0], 1e-6, false);
+                        }
+                        let weight = net.weight_tensor("norm.weight", &[STREAMS * dim], dtype)?;
+                        let weight = net.expand(net.reshape(weight, [1, STREAMS, dim])?, &shape)?;
+                        net.mul(net.rms_norm("norm", x[0], 1e-6)?, weight)
+                    })
+                    .unwrap();
+                    let mut gpu = LiveExecBackend::new(Arc::clone(&engine));
+                    gpu.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+                    let plan = compile_plan_for(&graph, &gpu, &budget).unwrap().plans.remove(0);
+                    let inputs = BTreeMap::from([(graph.inputs[0], encode_f32_slice(&x, dtype).unwrap())]);
+                    let got = execute_plan(&graph, &plan, &mut gpu, &inputs).unwrap();
+                    let got = decode_f32_slice(&got.outputs[&graph.outputs[0]], dtype).unwrap();
+                    assert_eq!(got.len(), exact.len());
+                    let off = got.iter().zip(&exact).map(|(&got, &exact)| (f64::from(got) - exact).abs() / exact.abs().max(1e-30));
+                    off.fold(0.0, f64::max)
+                };
+                let (one, three) = (furthest(true), furthest(false));
+                eprintln!("{tokens} tokens of {STREAMS} x {dim}, {dtype}: off by at most {one:.2e}, as three operations {three:.2e}");
+                assert!(one <= most && (dtype == DType::F32 || one <= three));
+            }
+        }
+    }
+
     /// Numerical parity of true block-skipping `strassen_qsa_sparse_attention` across
     /// `D in {64, 128, 256}`, `kv_dtype in {BF16, FP16}`, `q/out in {F32, BF16, FP16}`,
     /// `GQA in {1, 4, 8, 16}`, `seq_k in {2050, 2051, 2052, 2053, 8192}`, `seq_q in {1, 4, 512}`,
