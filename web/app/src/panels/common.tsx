@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { AnimatePresence, m } from "framer-motion"
 import { type ReactNode, useCallback, useLayoutEffect, useRef, useState } from "react"
 import { ApiError } from "../api/client"
-import { statusQuery } from "../api/queries"
+import { machinesQuery, statusQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { ACCORDION_TRANSITION } from "../ui/motion"
 import { percentOf } from "./format"
@@ -66,6 +66,13 @@ export function Bar({ fraction }: { fraction?: number | null }) {
 export function useSignedIn(): boolean {
   const { client, status } = useConnection()
   return useQuery(statusQuery(client, status)).data.signed_in
+}
+
+/** Signed in at every Hub the machines list read: renting is open. */
+export function useCanRent(): boolean {
+  const { client } = useConnection()
+  const { data } = useQuery(machinesQuery(client))
+  return useSignedIn() && !data?.signed_out?.length
 }
 
 /** Whether `dev = true` is set in Cozy's config (`GET /v1/settings`), gating developer-only forms. */

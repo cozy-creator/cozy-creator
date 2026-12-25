@@ -89,6 +89,8 @@ export type MediaPrimaryState =
   | {
       readonly kind: "buffered_image"
       readonly drawn: Shown | null
+      /** The dropped file `drawn` is a cut of: its own bytes, until the project's file is drawn. */
+      readonly own?: string
       readonly near: Shown
       readonly neighbors: string[]
       readonly neighborPaths: Record<string, string>
@@ -172,13 +174,13 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
 
   // Drawn: only the take shown once its file is here; never another in its place (cl-942).
   const nearImage = isImage ? (shown ?? shownOf({ ...view, render: clearWatchOverlay(view.render) })) : null
-  const drawnImage = isImage && shown && !shown.absent ? shown : null
+  const drawnImage = isImage && shown && (!shown.absent || shown.cut) ? shown : null
   // A dropped picture shows its own bytes for as long as it shows that file.
-  const ownPreviewUrl =
-    preview && (!preview.sha256 || !nearImage || hexOf(nearImage.sha256) === preview.sha256) ? preview.url : undefined
+  const ownUrl = preview && (!preview.sha256 || !nearImage || hexOf(nearImage.sha256) === preview.sha256) ? preview.url : undefined
+  const ownPreviewUrl = shown?.cut ? undefined : ownUrl
   const field = shown?.field ?? placing?.media ?? asset?.kind
   const here = shown && !shown.absent ? shown : null
-  const isAbsentStored = Boolean(shown?.absent && arriving === undefined)
+  const isAbsentStored = Boolean(shown?.absent && !shown.cut && arriving === undefined)
 
   const source = sourceOf(view, shown)
   const making = asset?.standing === "making"
@@ -278,7 +280,7 @@ export function deriveMediaState(input: MediaStateInput): MediaViewModel {
     if (playerParams) {
       primary = { kind: "active_player", ...playerParams }
     } else if (imageBuffer && !isAbsentStored) {
-      primary = { kind: "buffered_image", drawn: drawnImage, ...imageBuffer }
+      primary = { kind: "buffered_image", drawn: drawnImage, own: shown?.cut && ownUrl, ...imageBuffer }
     } else if (here && field !== "video" && field !== "image" && field !== "text") {
       primary = { kind: "frame_picture", shown: here, open: isFocused }
     } else if (field === "text" && asset?.tool && (isWriting ? !isFocused : Boolean(here))) {

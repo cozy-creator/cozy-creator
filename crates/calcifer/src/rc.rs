@@ -44,7 +44,7 @@ pub(crate) fn on_rc(version: &str) -> bool {
 /// The open RC: the minor after this cozy's release (`0.25.0` → `0.26.0`), or a dev version's own (`0.26.0-dev` → `0.26.0`,
 /// cl-976); RCs are minor bumps.
 pub(crate) fn open() -> String {
-    let release = crate::update::this_release();
+    let release = ::api::RELEASE;
     let mut parts = release.split(['.', '-']);
     let major = parts.next().unwrap_or("0");
     let minor: u64 = parts.next().and_then(|minor| minor.parse().ok()).unwrap_or(0);

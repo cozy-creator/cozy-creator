@@ -1,6 +1,6 @@
 //! Qwen-Image 2.1 (`QwenImage21Transformer2DModel`) 4 MP DiT authored purely on
 //! `strassen::prelude::*` `#[entrypoint]` + `req.sample` + `Ops<'g>`, `qwen_lm::qwen3_vl`,
-//! and unified `strassen_components::vae::qwen_image_net` with ZERO `ModelPlugin` / `ModelSession`.
+//! and unified `strassen_components::vae::qwen_image_net`.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]

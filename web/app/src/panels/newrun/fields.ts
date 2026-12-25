@@ -20,7 +20,12 @@ export function widgetOf(type: RequestFieldType): Widget {
   }
   if ("literal" in type) return { kind: "choice", options: type.literal }
   if ("asset" in type) return { kind: "file", asset: type.asset, many: false }
-  if ("input" in type) return type.input === "tree" ? { kind: "tree" } : { kind: "text" }
+  if ("input" in type) {
+    if (type.input === "seed") return { kind: "number", integer: true }
+    return type.input === "tree" ? { kind: "tree" } : { kind: "text" }
+  }
+  // Words are a whole prompt, unless it has to come with references.
+  if ("prompt" in type) return "min" in type.prompt && type.prompt.min ? { kind: "json" } : { kind: "text" }
   if ("list" in type) {
     const item = widgetOf(type.list)
     return item.kind === "file" ? { ...item, many: true } : { kind: "json" }
@@ -35,10 +40,22 @@ export function widgetOf(type: RequestFieldType): Widget {
 export const acceptOf = (field: RequestField, asset: string) =>
   field.asset_bound?.media_types?.join(",") || (asset === "image" || asset === "video" || asset === "audio" ? `${asset}/*` : undefined)
 
+/** The words a text field holds. Null: it holds more, as a prompt does that came with references. */
+export function wordsOf(value: unknown): string | null {
+  if (typeof value === "string") return value
+  if (typeof value !== "object" || value === null) return ""
+  const { text = "", references, ...more } = value as { text?: unknown; references?: unknown[] }
+  return typeof text === "string" && !references?.length && !Object.keys(more).length ? text : null
+}
+
 /** Whatever a field holds, in words: `required`, or its default. */
 export function hintOf(field: RequestField): string {
   if (field.wire === "omissible") return "the model chooses"
-  if (field.default !== undefined && field.default !== null) return String(field.default)
+  const usual = field.default
+  if (usual !== undefined && usual !== null) {
+    if (typeof usual !== "object") return String(usual)
+    return widgetOf(field.type).kind === "text" ? (wordsOf(usual) ?? "") : JSON.stringify(usual)
+  }
   return field.wire === undefined || field.wire === "required" ? "required" : ""
 }
 

@@ -367,7 +367,7 @@ impl Paths {
                 })?;
                 Ok(dir.join(name))
             }
-            StrassenFileKind::Library => {
+            StrassenFileKind::Library | StrassenFileKind::License => {
                 let dir = self.strassen_lib_dir().ok_or_else(|| {
                     io::Error::other("cannot determine destination directory for Strassen libraries")
                 })?;
@@ -1987,6 +1987,7 @@ impl Updates {
                     continue;
                 }
                 match item.kind {
+                    StrassenFileKind::License => {}
                     StrassenFileKind::Executable => {
                         #[cfg(unix)]
                         {

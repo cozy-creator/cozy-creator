@@ -703,7 +703,7 @@ fn image_format_from_media_type(media_type: &str) -> ImageFormat {
 ///
 /// Composes [`ExecHostCore`] together with an invocation [`ArtifactStore`], text-encoder role
 /// bridges, and a `varena::HookPriority::WarmCache` reclaim hook so models run end-to-end through
-/// [`Request<'r>`] with **zero** `ModelPlugin`/`ModelSession` boilerplate.
+/// [`Request<'r>`].
 ///
 /// Field drop order is load-bearing: `_reclaim_guard` MUST drop BEFORE `core` so the
 /// `varena` WarmCache hook unregisters before `AuthorSession` tears down, and `engine` stays
@@ -883,8 +883,7 @@ impl HostAuthorSession {
         Some((self.last_vram_telemetry, pinned_up))
     }
 
-    /// Whether this session currently holds any resident GPU weights, arena allocations, or
-    /// mapped VMM weight pages.
+    /// Whether this session currently holds any resident GPU weights or arena allocations.
     pub fn has_mapped_gpu_weights(&self) -> bool {
         self.core.has_mapped_gpu_weights()
     }
@@ -902,8 +901,8 @@ impl HostAuthorSession {
     }
 
     /// Demote all resident GPU weights & ephemeral buffers to host RAM (releasing pinned
-    /// `DeviceBuf`s, CUDA arena, captured graphs, VMM pages, and flushing pending
-    /// `PersistentPool` fences).
+    /// `DeviceBuf`s, CUDA arena and captured graphs, and flushing pending `PersistentPool`
+    /// fences).
     pub fn demote_to_host(&mut self) {
         self.core.demote();
     }
@@ -1939,7 +1938,7 @@ impl HostAuthorSession {
                     if let Some(reliever) = vram_reliever {
                         reliever.release_ephemera(&eng_ephem);
                     } else {
-                        eng_ephem.release_ephemeral_buffers();
+                        eng_ephem.trim_vram();
                     }
                 });
             }
@@ -1949,7 +1948,7 @@ impl HostAuthorSession {
                     if let Some(reliever) = vram_reliever {
                         reliever.relieve_for_decode(&eng_relieve, min_free, force_aggressive);
                     } else {
-                        eng_relieve.release_ephemeral_buffers();
+                        eng_relieve.trim_vram();
                     }
                 });
             }

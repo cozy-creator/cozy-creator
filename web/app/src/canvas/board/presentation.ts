@@ -11,6 +11,7 @@ import {
   type NodeRecord,
 } from "../CanvasStore"
 import { compactAutoWords, shapeFallback } from "../cardViewModel"
+import type { CropRect } from "../cropMath"
 import type { Box } from "../graph"
 import { fieldsOf } from "../controls"
 import { lookupTool } from "../autoRoute"
@@ -55,6 +56,7 @@ export interface ScenePicture {
   kind: string
   alpha?: boolean
   shape?: number
+  cut?: CropRect
   /** A landed image glimpse is read directly from the run's output endpoint. */
   glimpse?: GlimpseFrame
 }
@@ -125,10 +127,10 @@ function pictureOf(view: NodeRecord): ScenePicture | undefined {
   }
   const shown = shownOf(view)
   const own = view.ui.preview && (!view.ui.preview.sha256 || !shown || hexOf(shown.sha256) === view.ui.preview.sha256)
-  if (own && view.ui.preview) return { url: view.ui.preview.url, kind: placingOf(view)?.media ?? shown?.field ?? view.asset?.kind ?? "image" }
+  if (own && view.ui.preview) return { url: view.ui.preview.url, kind: placingOf(view)?.media ?? shown?.field ?? view.asset?.kind ?? "image", cut: shown?.cut?.rect }
   // A file kept on another computer has no thumbnail here: it says where it is instead (as the RC's canvas did; asking 404s).
-  if (shown && !shown.absent && ["image", "video", "audio"].includes(shown.field)) {
-    return { sha256: shown.sha256, path: shown.path, kind: shown.field, alpha: shown.alpha ?? undefined, shape: shown.display_aspect ?? undefined }
+  if (shown && (!shown.absent || shown.cut) && ["image", "video", "audio"].includes(shown.field)) {
+    return { sha256: shown.sha256, path: shown.path, kind: shown.field, alpha: shown.alpha ?? undefined, shape: shown.display_aspect ?? undefined, cut: shown.cut?.rect }
   }
   const glimpse = glimpseOf(view)
   // Once a single-image output lands locally (`item.url` truthy), `arriving` flips false before
@@ -230,7 +232,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const continued = pickup && store.mentionOf(pickup.take.replace(/^<|>$/g, ""), name)
   const from = continued && continued.name !== name ? `from ${continued.name}` : ""
   let note = ""
-  if (shown?.absent && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
+  if (shown?.absent && !shown.cut && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
   else if (placing && !output) note = ({ waiting: "Waiting", reading: "Reading the file", sending: "Uploading the file", adding: "Adding the file" })[placing.stage]
   else if (!output && asset?.fields?.character) {
     const count = characterOf(valueIn(view, "character"))?.rawPins.length

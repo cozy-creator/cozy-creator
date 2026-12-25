@@ -706,6 +706,17 @@ pub fn has_versioned_so_major(dirs: &[&Path], soname: &str) -> bool {
     false
 }
 
+/// The part Cozy's earlier packages of NVIDIA's libraries lack (cr-538): cuDNN opens it at the first attention, and without it the
+/// run fails. Asked only of a cuDNN in Cozy's own folders, and only beside it: that's the one the kernels open, whatever the system has.
+pub fn missing_cudnn_part(lib_dirs: &[&Path], target: &str) -> Option<&'static str> {
+    let (cudnn, part) = match target {
+        "x86_64-pc-windows-msvc" => ("cudnn64_9.dll", "cudnn_engines_tensor_ir64_9.dll"),
+        _ => ("libcudnn.so.9", "libcudnn_engines_tensor_ir.so.9"),
+    };
+    let dir = lib_dirs.iter().find(|dir| dir.join(cudnn).is_file())?;
+    (!dir.join(part).is_file()).then_some(part)
+}
+
 /// Checks whether all required native sidecars for `(target, backend)` are installed.
 ///
 /// The Strassen runtime is embedded inside `cozy` (`cozy __cozy_runtime`, `cl-1359`), so only
@@ -763,6 +774,7 @@ pub fn check_completeness_with(
         // the kernel sidecars track (`missing_sm_arches` key `"apple"`).
         _ => {}
     }
+    missing_runtime.extend(missing_cudnn_part(&lib_dirs, target).map(str::to_owned));
 
     for sm in kernel_pin_targets_for_backend(target, backend) {
         let local_name = strassen_kernels::pins::kernel_pin(target, &sm)
@@ -958,6 +970,7 @@ mod tests {
                 "libcublas.so.13",
                 "libcublasLt.so.13",
                 "libcudnn.so.9",
+                "libcudnn_engines_tensor_ir.so.9",
                 "libstrassen_kernels_sm89.so",
             ] {
                 fs::write(dir.path().join(file), b"ok").unwrap();

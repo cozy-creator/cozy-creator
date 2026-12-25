@@ -301,6 +301,8 @@ pub enum StrassenFileKind {
     /// Native shared library (`libvarena.so`/`libvarena.dylib`/`varena.dll`, or the NVIDIA
     /// CUDA/cuDNN runtime libraries of a verified `cuda-runtime` kernel pin).
     Library,
+    /// NVIDIA's licence of the libraries it lies beside (`LICENSE-<component>.txt`).
+    License,
 }
 
 /// Exact filename of the universal Apple Silicon Metal shader library bundled in macOS
@@ -382,6 +384,11 @@ pub fn classify_strassen_file(name: &str, allow_cuda_runtime_libs: bool) -> Resu
         "cozy-runtime" | "cozy-runtime.exe" => Ok(StrassenFileKind::Executable),
         "libvarena.so" | "libvarena.dylib" | "varena.dll" => Ok(StrassenFileKind::Library),
         _ if allow_cuda_runtime_libs && is_cuda_runtime_shared_lib(name) => Ok(StrassenFileKind::Library),
+        "LICENSE-cudart.txt" | "LICENSE-cublas.txt" | "LICENSE-nvrtc.txt" | "LICENSE-cudnn.txt"
+            if allow_cuda_runtime_libs =>
+        {
+            Ok(StrassenFileKind::License)
+        }
         _ => Err(refused(
             "strassen_file_refused",
             format!("`{name}` is not an allowed Strassen runtime binary or library"),
@@ -411,6 +418,7 @@ fn is_cuda_runtime_shared_lib(name: &str) -> bool {
             "cudnn_cnn64_",
             "cudnn_engines_precompiled64_",
             "cudnn_engines_runtime_compiled64_",
+            "cudnn_engines_tensor_ir64_",
             "cudnn_heuristic64_",
             "nvrtc-builtins64_",
         ]
@@ -430,6 +438,7 @@ fn is_cuda_runtime_shared_lib(name: &str) -> bool {
         "libcudnn_cnn",
         "libcudnn_engines_precompiled",
         "libcudnn_engines_runtime_compiled",
+        "libcudnn_engines_tensor_ir",
         "libcudnn_heuristic",
     ];
     for prefix in LINUX_CUDA_PREFIXES {
@@ -1139,6 +1148,7 @@ mod tests {
             "cudnn64_9.dll",
             "cudnn_graph64_9.dll",
             "cudnn_engines_runtime_compiled64_9.dll",
+            "cudnn_engines_tensor_ir64_9.dll",
             "nvrtc64_130_0.dll",
             "nvrtc64_120_0.dll",
             "nvrtc-builtins64_132.dll",
@@ -1238,7 +1248,7 @@ mod tests {
         for so in [
             "libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.13.2.51",
             "libnvrtc-builtins.so", "libnvrtc-builtins.so.13.2", "libnvrtc-builtins.so.13.2.51",
-            "libcudnn_graph.so.9", "libcudnn_engines_runtime_compiled.so.9",
+            "libcudnn_graph.so.9", "libcudnn_engines_runtime_compiled.so.9", "libcudnn_engines_tensor_ir.so.9.29.0",
         ] {
             assert_eq!(classify_strassen_file(so, false).unwrap_err().code, "strassen_file_refused");
             assert_eq!(classify_strassen_file(so, true).unwrap(), StrassenFileKind::Library);
@@ -1255,6 +1265,7 @@ mod tests {
             "strassen-runtime-x86_64-unknown-linux-gnu/libcudnn_engines_runtime_compiled.so.9",
             "strassen-runtime-x86_64-unknown-linux-gnu/libnvrtc.so.13",
             "strassen-runtime-x86_64-unknown-linux-gnu/libnvrtc-builtins.so.13.2",
+            "strassen-runtime-x86_64-unknown-linux-gnu/LICENSE-cudnn.txt",
         ];
         {
             let enc = flate2::write::GzEncoder::new(fs::File::create(&tar_path).unwrap(), flate2::Compression::default());

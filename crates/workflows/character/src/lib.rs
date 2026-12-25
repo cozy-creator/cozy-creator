@@ -106,7 +106,8 @@ async fn draw(
 #[entrypoint(package = "_/character")]
 async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
     let photos = photos::select(req, input.images.len()).await?;
-    let originals = [photos.wide.clone(), photos.head.staged_ref()];
+    let head = photos.neutral.as_ref().unwrap_or(&photos.head);
+    let originals = [photos.wide.clone(), head.staged_ref()];
     req.stage("Generating front and back");
     let body = draw(req, &originals, TURNAROUND, input.seed, 4.0, false).await?;
     let (face, neutral) = expressions::sheet(req, &photos, input.seed).await?;
@@ -144,7 +145,7 @@ async fn look(req: &mut Request<'_>, input: LookInput) -> Result<Image> {
     let body = req.staged_image("source-0")?;
     let face = req.staged_image("source-1")?;
     let text = format!(
-        "Edit the front and back of the same character in <image1>. {change} Keep the identity from <image2>. Preserve everything else, both poses, framing and studio background. No text or extra figures."
+        "Edit the front and back of the same character in <image1>. {change} Keep the identity from <image2>. Keep a calm, neutral resting facial expression with relaxed cheeks and closed lips unless the requested Look explicitly asks for a different expression. Preserve everything else, both poses, framing and studio background. No text or extra figures."
     );
     draw(
         req,
@@ -181,6 +182,6 @@ async fn crop(req: &mut Request<'_>, input: CropInput) -> Result<Image> {
     .await
 }
 
-const TURNAROUND: &str = "Studio catalog photograph. Two head-to-toe views of exactly one adult in a single seamless picture, facing the lens at left and directly away at right. The person at left stands square to camera, head upright and level, eyes straight at lens, relaxed cheeks, closed lips at rest. Both hands open, arms a little clear of the sides, feet shoulder width, both soles on the same ground. Both bodies the same height. The head detail in <image2> shows this person's identity. Copy their actual facial proportions, skin texture, hairline, color and age. Take their clothing and build from <image1>. Pose them afresh, remove props and scenery, create a light gray photo studio with soft even light. Full shoes and top of head visible. No extra figures, details, lettering or borders.";
+const TURNAROUND: &str = "Studio catalog photograph. Two head-to-toe views of exactly one adult in a single seamless picture, facing the lens at left and directly away at right. The person at left stands square to camera, head upright and level, eyes straight at lens, with a calm neutral resting facial expression, relaxed cheeks, and closed lips at rest even if a source photo smiles. The view at right shows the same person from behind, facing directly away from camera so the back of their head, shoulders, clothing, and heels are visible. Both hands open, arms a little clear of the sides, feet shoulder width, both soles on the same ground. Both bodies the same height. The head detail in <image2> shows this person's identity. Copy their actual facial proportions, skin texture, hairline, color and age. Take their clothing and build from <image1>. Pose them afresh, remove props and scenery, create a light gray photo studio with soft even light. Full shoes and top of head visible. No extra figures, details, lettering or borders.";
 
 const DESCRIBE: &str = "The front and back views in the first image and the portrait in the second show the same person. Use the first image for clothing and the portrait for face details. In under 65 words describe distinguishing facial features, hair, build and clothing for use in other scenes. Omit uncertain details, background, expression, poses, props and page layout. Plain prose only.";

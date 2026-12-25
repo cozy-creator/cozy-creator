@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.27)
+cmake_minimum_required(VERSION 3.26)
 
 # POST_BUILD sidecar verifier invoked by CMakeLists.txt (`cr-403`):
 #   1. Enforces zero Python/PyTorch/nanobind includes across `csrc/` and zero raw

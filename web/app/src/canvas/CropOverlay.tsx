@@ -1,8 +1,5 @@
 import { type PointerEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import type { CropAssetRequest } from "../api/client"
-import { useConnection } from "../app/Connection"
-import { say } from "../ui/notes"
 import { useCanvasStore } from "./context"
 import {
   anchoredMoveViewport,
@@ -109,7 +106,6 @@ export function CropOverlay({
   onClearFrame,
   onClose,
 }: CropOverlayProps) {
-  const { client } = useConnection()
   const store = useCanvasStore()
   const layer = useFocusLayer()
 
@@ -123,7 +119,6 @@ export function CropOverlay({
     if (initialRect && !isIdentityCrop(initialRect)) return isOutpaintRect(initialRect) ? "outpaint" : "crop"
     return defaultOutpaint ? "outpaint" : "crop"
   })
-  const [saving, setSaving] = useState(false)
   const [dragMode, setDragMode] = useState<DragMode | null>(null)
   const [lockedViewport, setLockedViewport] = useState<DualBoxViewport | null>(null)
   const [snapGuides, setSnapGuides] = useState<{ centerX: boolean; centerY: boolean } | null>(null)
@@ -132,13 +127,9 @@ export function CropOverlay({
   const dragRef = useRef<ActiveDrag | null>(null)
   const rectRef = useRef(rect)
   rectRef.current = rect
-  const savingRef = useRef(saving)
-  savingRef.current = saving
   const targetAspect = aspectRatioForPreset(preset, srcW, srcH)
   const targetAspectRef = useRef(targetAspect)
   targetAspectRef.current = targetAspect
-  const abortRef = useRef<AbortController | null>(null)
-  const mountedRef = useRef(true)
 
   const stagePad = canOutpaint ? OUTPAINT_STAGE_PAD : 0
   const settledViewport = computeDualBoxViewport(rect, stagePad)
@@ -147,16 +138,12 @@ export function CropOverlay({
   activeViewportRef.current = activeViewport
 
   useEffect(() => {
-    mountedRef.current = true
     return () => {
-      mountedRef.current = false
       const active = dragRef.current
       if (active?.rafId !== null && active?.rafId !== undefined) {
         cancelAnimationFrame(active.rafId)
       }
       dragRef.current = null
-      abortRef.current?.abort()
-      abortRef.current = null
     }
   }, [])
 
@@ -191,16 +178,9 @@ export function CropOverlay({
   const unchanged = isIdentityCrop(rect)
   const outpainting = canOutpaint && isOutpaintRect(rect)
   const { pxW, pxH } = framePixels(rect, srcW, srcH)
-  const canSubmit = !saving && (!unchanged || hasSavedFrame) && (outpainting || !canInstantCrop || Boolean(store.projectId) || hasSavedFrame)
+  const canSubmit = (!unchanged || hasSavedFrame) && (outpainting || !canInstantCrop || Boolean(store.projectId) || hasSavedFrame)
 
-  const cancelCrop = useCallback(() => {
-    abortRef.current?.abort()
-    abortRef.current = null
-    onClose()
-  }, [onClose])
-
-  const applyCrop = useCallback(async () => {
-    if (savingRef.current) return
+  const applyCrop = useCallback(() => {
     const currentRect = rectRef.current
     if (isIdentityCrop(currentRect)) {
       if (hasSavedFrame && onClearFrame) {
@@ -227,44 +207,12 @@ export function CropOverlay({
       return
     }
 
-    const projectId = store.projectId
-    if (!projectId) return
-
+    if (!store.projectId) return
     const clamped = clampCropRect(currentRect, mins)
-    const body: CropAssetRequest = {
-      ...(version !== undefined ? { version } : {}),
-      x: clamped.x,
-      y: clamped.y,
-      w: clamped.w,
-      h: clamped.h,
-    }
-
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
-    savingRef.current = true
-    setSaving(true)
-
-    try {
-      const nodeId = store.idOf(name)
-      const servedName = store.servedName(name)
-      const res = await client.cropAsset(projectId, servedName, body, controller.signal)
-      if (!mountedRef.current || controller.signal.aborted) return
-      const currentName = (nodeId && store.nameOfId(nodeId)) || name
-      store.pickTake(currentName, res.version)
-      store.ports.readAgain([store.servedName(currentName)])
-      if (hasSavedFrame) onClearFrame?.()
-      onClose()
-    } catch (caught) {
-      if (!mountedRef.current || controller.signal.aborted) return
-      if (caught instanceof DOMException && caught.name === "AbortError") return
-      say("Couldn't crop this image", caught)
-    } finally {
-      if (abortRef.current === controller) abortRef.current = null
-      savingRef.current = false
-      if (mountedRef.current) setSaving(false)
-    }
-  }, [canInstantCrop, canOutpaint, client, hasSavedFrame, name, onApplyFrame, onClearFrame, onClose, srcH, srcW, store, version])
+    const { pxW, pxH } = framePixels(clamped, srcW, srcH)
+    store.cropTake(name, version, clamped, { width: pxW, height: pxH }, hasSavedFrame ? onClearFrame : undefined)
+    onClose()
+  }, [canInstantCrop, canOutpaint, hasSavedFrame, name, onApplyFrame, onClearFrame, onClose, srcH, srcW, store, version])
 
   // Escape exits crop mode without leaving Focus; Enter applies the crop or outpaint frame.
   useEffect(() => {
@@ -275,7 +223,7 @@ export function CropOverlay({
       if (event.key === "Escape") {
         event.preventDefault()
         event.stopPropagation()
-        cancelCrop()
+        onClose()
         return
       }
       if (event.key === "Enter") {
@@ -283,14 +231,14 @@ export function CropOverlay({
         if (target?.closest(".crop-toolbar button:not(.crop-apply)")) return
         event.preventDefault()
         event.stopPropagation()
-        if (!savingRef.current && (!isIdentityCrop(rectRef.current) || hasSavedFrame)) {
-          void applyCrop()
+        if (!isIdentityCrop(rectRef.current) || hasSavedFrame) {
+          applyCrop()
         }
       }
     }
     window.addEventListener("keydown", onKeyDown, true)
     return () => window.removeEventListener("keydown", onKeyDown, true)
-  }, [applyCrop, cancelCrop, hasSavedFrame])
+  }, [applyCrop, onClose, hasSavedFrame])
 
   const computeDragResult = useCallback(
     (
@@ -371,7 +319,7 @@ export function CropOverlay({
   )
 
   const startDrag = (event: PointerEvent<HTMLElement>, mode: DragMode) => {
-    if (event.button !== 0 || savingRef.current) return
+    if (event.button !== 0) return
     event.preventDefault()
     event.stopPropagation()
     const host = overlayRef.current
@@ -444,7 +392,6 @@ export function CropOverlay({
   }
 
   const selectPreset = (nextPreset: CropAspectPreset) => {
-    if (saving) return
     setPreset(nextPreset)
     const ratio = aspectRatioForPreset(nextPreset, srcW, srcH)
     if (ratio !== null) {
@@ -456,7 +403,7 @@ export function CropOverlay({
   }
 
   const selectFramingMode = (nextMode: "crop" | "outpaint") => {
-    if (saving || !canOutpaint) return
+    if (!canOutpaint) return
     setFramingMode(nextMode)
     setRect((prev) => {
       if (nextMode === "crop") {
@@ -487,7 +434,7 @@ export function CropOverlay({
   const activeScaleFactor = resolvedExpandBase.w > 0 ? rect.w / resolvedExpandBase.w : 1
 
   const applyExpandScale = (factor: number) => {
-    if (saving || !canOutpaint) return
+    if (!canOutpaint) return
     setFramingMode("outpaint")
     if (outpainting && marginInfo.centered && Math.abs(activeScaleFactor - factor) < 0.02) {
       setRect(
@@ -501,13 +448,12 @@ export function CropOverlay({
   }
 
   const centerSource = () => {
-    if (saving || !canOutpaint) return
+    if (!canOutpaint) return
     const mins = minCropFraction(srcW, srcH)
     setRect((prev) => clampEditFrame({ ...prev, x: 0.5 - prev.w / 2, y: 0.5 - prev.h / 2 }, mins))
   }
 
   const resetCrop = () => {
-    if (saving) return
     setPreset("free")
     setFramingMode(defaultOutpaint ? "outpaint" : "crop")
     setRect({ ...IDENTITY_CROP })
@@ -524,11 +470,7 @@ export function CropOverlay({
 
   const pct = (value: number) => `${value * 100}%`
 
-  const applyLabel = saving
-    ? "Applying…"
-    : unchanged && hasSavedFrame
-      ? "Clear"
-      : "Apply"
+  const applyLabel = unchanged && hasSavedFrame ? "Clear" : "Apply"
 
   const applyTitle = !canSubmit
     ? "Adjust the frame first"
@@ -549,7 +491,6 @@ export function CropOverlay({
       role="region"
       aria-label={canOutpaint ? "Image crop and outpaint frame selection" : "Image crop selection"}
       data-dragging={dragMode || undefined}
-      data-saving={saving || undefined}
       data-outpainting={outpainting || undefined}
       onPointerDown={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}
@@ -689,7 +630,6 @@ export function CropOverlay({
                   : `Crop to ${item.label}`
                 : undefined
             }
-            disabled={saving}
             onClick={() => selectPreset(item.id)}
           >
             {item.label}
@@ -707,7 +647,6 @@ export function CropOverlay({
               data-crop-mode-toggle="crop"
               aria-pressed={framingMode === "crop"}
               title="Crop inside original image"
-              disabled={saving}
               onClick={() => selectFramingMode("crop")}
             >
               Crop
@@ -718,7 +657,6 @@ export function CropOverlay({
               data-crop-mode-toggle="outpaint"
               aria-pressed={framingMode === "outpaint"}
               title="Expand canvas symmetrically around original image"
-              disabled={saving}
               onClick={() => selectFramingMode("outpaint")}
             >
               Expand
@@ -736,7 +674,6 @@ export function CropOverlay({
                     data-crop-expand={String(factor)}
                     aria-pressed={active}
                     title={`Expand canvas ${factor}× symmetrically around original image`}
-                    disabled={saving}
                     onClick={() => applyExpandScale(factor)}
                   >
                     {factor}×
@@ -749,7 +686,6 @@ export function CropOverlay({
                   className="crop-preset crop-center-btn"
                   data-crop-center="true"
                   title="Center original image inside output canvas"
-                  disabled={saving}
                   onClick={centerSource}
                 >
                   Center
@@ -773,7 +709,6 @@ export function CropOverlay({
           <button
             type="button"
             className="crop-btn crop-reset"
-            disabled={saving}
             onClick={resetCrop}
           >
             Reset
@@ -783,7 +718,7 @@ export function CropOverlay({
           type="button"
           className="crop-btn crop-cancel"
           title="Cancel (Esc)"
-          onClick={cancelCrop}
+          onClick={onClose}
         >
           Cancel
         </button>
@@ -792,9 +727,8 @@ export function CropOverlay({
           className="crop-btn crop-apply"
           disabled={!canSubmit}
           title={applyTitle}
-          onClick={() => void applyCrop()}
+          onClick={() => applyCrop()}
         >
-          {saving && <span className="crop-spinner" aria-hidden="true" />}
           {applyLabel}
         </button>
       </div>

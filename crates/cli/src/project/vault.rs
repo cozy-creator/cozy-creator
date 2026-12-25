@@ -409,14 +409,14 @@ async fn change(ctx: &Context, path: &str, request: VaultAsk, recovery_out: Opti
 /// What a changed passphrase, recovery secret or key leaves to do: the synced copies the old one still opens, and what a leak calls for.
 fn keys_changed(action: &str, stale_copies: &[String]) -> Vec<String> {
     let old = match action {
-        "passphrase" | "rotate" => "passphrase",
+        "passphrase" | "rotate" | "encrypt" => "passphrase",
         "recovery" => "recovery secret",
         _ => return vec![],
     };
     let mut lines: Vec<String> = stale_copies.iter()
         .map(|machine| format!("The old {old} still opens the copy on {machine} until you sync it: cozy vault sync {machine}"))
         .collect();
-    if action != "rotate" {
+    if !matches!(action, "rotate" | "encrypt") {
         lines.push(format!("If the old {old} leaked, also run cozy vault rotate. Someone may already have used it to get the project's key, which this change keeps."));
     }
     lines
@@ -1106,7 +1106,7 @@ mod tests {
     fn a_changed_passphrase_names_the_copies_the_old_one_opens() {
         let lines = super::keys_changed("passphrase", &["nas".into()]);
         assert!(lines[0].contains("cozy vault sync nas") && lines[1].contains("cozy vault rotate"), "{lines:?}");
-        assert_eq!(super::keys_changed("rotate", &["nas".into()]).len(), 1);
+        for action in ["rotate", "encrypt"] { assert_eq!(super::keys_changed(action, &["nas".into()]).len(), 1); }
         assert!(super::keys_changed("unlock", &[]).is_empty());
     }
 

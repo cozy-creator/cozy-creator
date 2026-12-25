@@ -1337,7 +1337,7 @@ mod catalog_tests {
             "schema": crate::guides::PACKAGE_GUIDES_SCHEMA,
             "guides": [{
                 "package": "_/flux.3-klein",
-                "release": klein_builtin.release,
+                "release": crate::RELEASE,
                 "family": "flux3-klein",
                 "summary": klein_builtin.summary,
                 "prompting": klein_manifest["prompting"],

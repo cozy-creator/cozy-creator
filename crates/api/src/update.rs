@@ -1120,7 +1120,7 @@ fn activate_binary_and_kernels(
     Ok(staged.items.into_iter().map(|i| i.local_name).collect())
 }
 
-fn file_sha256_hex(path: &Path) -> io::Result<String> {
+pub fn file_sha256_hex(path: &Path) -> io::Result<String> {
     use io::Read as _;
     use sha2::{Digest as _, Sha256};
     let mut file = File::open(path)?;

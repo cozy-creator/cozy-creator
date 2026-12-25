@@ -1,7 +1,7 @@
 //! One answer per `Idempotency-Key` for every project write (cl-812). A write sent again under its key, the same ask, is answered what
 //! it was the first time, across a restart too, and one still going is waited for; nothing is done twice. The same key for another ask
 //! is a conflict. A project's write keeps its key in `project.db`, in the transaction of its effect (cl-803), with its answer as its route
-//! says it there (`answering`), and its whole answer on that row just after; `POST /v1/projects` can keep only a non-secret response
+//! says it there (`answering`), and its whole answer on that row just after, when that's another; `POST /v1/projects` can keep only a non-secret response
 //! inside the created project, never globally. A keyed write goes on to its answer, kept, whether or not its asker stays to hear it (cl-885).
 use std::{
     cell::RefCell,
@@ -166,8 +166,10 @@ async fn keyed(api: Arc<Api>, key: String, request: Request, next: Next) -> Resp
                 Ok(None) => {
                     let request = Request::from_parts(parts, Body::from(bytes));
                     let claim = Claim { key: Some((key.clone(), digest.clone())), ..Claim::default() };
+                    // Where the canvas stands is said anew at each move: no answer of it is kept, so none waits on the disk.
+                    let view = is_project_part(request.uri().path(), "view");
                     let response = CLAIM.scope(RefCell::new(claim), next.run(request)).await;
-                    keep_here(folder, &key, digest, response).await
+                    if view { response } else { keep_here(folder, &key, digest, response).await }
                 }
             }
         }
@@ -245,6 +247,7 @@ async fn keep_here(folder: &super::Folder, key: &str, digest: String, response: 
         };
     }
     let committed = recorded.is_some();
+    let said = recorded.and_then(|kept| kept.answer);
     if !response.status().is_success() && !committed {
         return response;
     }
@@ -255,6 +258,8 @@ async fn keep_here(folder: &super::Folder, key: &str, digest: String, response: 
     };
     let content_type = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
     match bytes.len() <= MOST {
+        // Its act kept these words with its effect (`answering`).
+        true if said.is_some_and(|(status, kind, body)| status == parts.status.as_u16() && kind == content_type && body == bytes) => {}
         true => {
             if let Err(e) = folder.keep_answer(key, &digest, parts.status.as_u16(), &content_type, &bytes) {
                 warn!("keeping what Idempotency-Key {key} answered: {}", e.message);
@@ -285,13 +290,18 @@ async fn keep_created(api: &Arc<Api>, key: &str, digest: String, response: Respo
 }
 
 fn is_render_actions_path(path: &str) -> bool {
+    is_project_part(path, "render-actions")
+}
+
+/// Whether `path` is `part` of a project itself, not of a box or a take of it, which can have any name.
+fn is_project_part(path: &str, part: &str) -> bool {
     let Some(rest) = path.strip_prefix("/v1/projects/") else {
         return false;
     };
     let Some((id, tail)) = rest.split_once('/') else {
         return false;
     };
-    !id.is_empty() && tail == "render-actions"
+    !id.is_empty() && tail == part
 }
 
 fn request_digest(method: &Method, path_and_query: &str, bytes: &[u8], receipt: bool) -> String {
@@ -335,6 +345,8 @@ mod tests {
         assert!(!is_render_actions_path("/v1/projects/proj-1/assets/render-actions"));
         assert!(!is_render_actions_path("/v1/projects/proj-1/render-actions/cut1"));
         assert!(!is_render_actions_path("/v1/render-actions"));
+        assert!(is_project_part("/v1/projects/proj-1/view", "view"));
+        assert!(!is_project_part("/v1/projects/proj-1/assets/view", "view"));
     }
 
     #[test]
@@ -373,6 +385,22 @@ mod tests {
         assert_eq!(d1, d2);
         assert_eq!(d1, d3);
         assert_ne!(d1, d4);
+    }
+
+    /// An answer its act kept with its effect isn't written, and waited for, again; another one is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_its_act_kept_is_written_once() {
+        let dir = tempfile::tempdir().unwrap();
+        super::super::db::create(&dir.path().join(super::super::db::DB), &Default::default(), &[], &[]).unwrap();
+        let folder = super::super::Folder::at(dir.path());
+        folder.keep_answer("key", "asked", 200, "application/json", b"{}").unwrap();
+        let kept = folder.durable().sync_count();
+        let answers = |body: &'static str| ([(header::CONTENT_TYPE, "application/json")], body).into_response();
+        keep_here(&folder, "key", "asked".into(), answers("{}")).await;
+        assert_eq!(folder.durable().sync_count(), kept);
+        keep_here(&folder, "key", "asked".into(), answers("[]")).await;
+        assert!(folder.durable().sync_count() > kept);
+        assert_eq!(folder.keyed("key").unwrap().unwrap().answer.unwrap().2, b"[]");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
