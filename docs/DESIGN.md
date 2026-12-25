@@ -800,7 +800,7 @@ Three bottlenecks were resolved in `cr-469`: (1) `cozy-model-catalog` `minimax-h
 
 - **Live Workstation (`~/.cozy` default home — never set `COZY_HOME`):**
   - Keep the main checkout directly on the active `rc/*` branch with `dev = true` at the top of `~/.cozy/config.toml` and `development_web = "127.0.0.1:5173"` under `[calcifer]`.
-  - Run [`scripts/dev-local.sh`](../scripts/dev-local.sh) (or `cozy-dev-local.service` + `cozy-dev-web.service`) so Calcifer compiles cleanly, restarts only when idle via `scripts/restart-calcifer-when-idle.sh`, and serves live Vite HMR over Calcifer's own origin (`cozy open`).
+  - Run [`scripts/dev-local.sh`](../scripts/dev-local.sh) (or `cozy-dev-local.service` + `cozy-dev-web.service`) so Calcifer runs GitHub's newest build of the RC (or the checkout, compiled here, while it has edits under `crates/`), restarts only when idle via `scripts/restart-calcifer-when-idle.sh`, and serves live Vite HMR over Calcifer's own origin (`cozy open`).
   - Do all feature work in isolated git worktrees (`~/worktrees/cozy-creator/<issue>-<slug>`).
 - **Character references (cl-1479).** A Character pins each source photo by project digest. Calcifer owns the render, retry and attachment of its generated body and expression sheets. Closing a tab never discards a paid result. A prompt resolves the selected Look to those two sheets and its description. Original photographs are inputs to preparation only.
 - **Character Focus (cl-1479).** The first completed take of a Look is selected automatically. Only a second take reveals the history rail. A click previews another take locally. Use these sheets explicitly switches the Look, while caption edits belong to the Look and leave generated takes immutable.

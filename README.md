@@ -190,7 +190,7 @@ cargo build --release -p cozy --features dev-unpinned-kernels
 
 ### Local & Remote Dev Loops
 
-- **Local Linux watch loop:** `scripts/dev-local.sh` (requires `watchexec`, `pnpm`, `jq`, `curl`) builds incrementally, installs into `~/.local/bin/cozy`, and restarts `cozy-calcifer.service` once idle (`--once` for a single build).
+- **Local Linux watch loop:** `scripts/dev-local.sh` (requires `watchexec`, `pnpm`, `jq`, `curl`) follows the RC, installs GitHub's newest build of it into `~/.local/bin/cozy`, and restarts `cozy-calcifer.service` once idle. With edits of your own under `crates/` it compiles the checkout instead (`--once` compiles it now).
 - **Browser HMR:** Put `dev = true` at the top of `~/.cozy/config.toml` and `development_web = "127.0.0.1:5173"` under `[calcifer]`, restart Calcifer, run `pnpm --dir web/app dev`, and open via `cozy open`. Calcifer proxies Vite + HMR on its own origin; Vite serves no `/v1`.
 - **Remote GPU hot-swap:** `cozy machine update <pod> --source .` (requires `dev = true` in `~/.cozy/config.toml`) or `scripts/dev-remote.sh <pod> [--with-engine] [--watch] [--ssh]` builds and atomically swaps binaries on a warm rented GPU pod.
 

@@ -31,6 +31,9 @@ pub(crate) struct Args {
         conflicts_with_all = ["version", "sidecars"]
     )]
     rc: Option<String>,
+    /// With `--rc`: leave a build other than the installed one at PATH, a new file, checked but not installed.
+    #[arg(long, value_name = "PATH", requires = "rc")]
+    to: Option<PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -60,7 +63,7 @@ enum Step {
 pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     if let Some(rc_tag) = args.rc {
         let explicit = (!rc_tag.trim().is_empty()).then_some(rc_tag);
-        update_rc(ctx, explicit.as_deref()).await?;
+        update_rc(ctx, explicit.as_deref(), args.to.as_deref()).await?;
         return Ok(ExitCode::SUCCESS);
     }
     if args.sidecars {
@@ -189,7 +192,8 @@ async fn update(ctx: &Context, wanted: Option<&str>) -> Result<Option<PathBuf>, 
 /// `cozy update --rc [TAG]`: dev-only rolling RC prerelease updater. Downloads the newest asset
 /// from `rc-<ver>`'s `SHA256SUMS` (with `SHA256SUMS.old` fallback), verifies SHA-256 and
 /// `--version`, atomically replaces the home's single installed `cozy` binary, and restarts Calcifer.
-async fn update_rc(ctx: &Context, wanted_tag: Option<&str>) -> Result<Option<PathBuf>, Error> {
+/// `to`: the build is left there instead, for `scripts/dev-local.sh`, which swaps it in itself.
+async fn update_rc(ctx: &Context, wanted_tag: Option<&str>, to: Option<&Path>) -> Result<Option<PathBuf>, Error> {
     if !ctx.config.dev {
         return Err(Error::new(
             Kind::Usage,
@@ -199,6 +203,9 @@ async fn update_rc(ctx: &Context, wanted_tag: Option<&str>) -> Result<Option<Pat
         .remedy("put `dev = true` at the top of ~/.cozy/config.toml"));
     }
     let _ = crate::completion::install(&ctx.user_home);
+    if let Some(path) = to.filter(|path| path.exists()) {
+        return Err(Error::new(Kind::Conflict, "update_target_exists", format!("{} exists already", path.display())));
+    }
     let binary = crate::calcifer_client::installed(&ctx.home)?;
     let explicit_tag = wanted_tag.is_some();
     let rc_version = match wanted_tag {
@@ -215,7 +222,7 @@ async fn update_rc(ctx: &Context, wanted_tag: Option<&str>) -> Result<Option<Pat
     let release = api::update::rc_release(&dir, &rc_version).await?;
     let version = release.version.clone();
     let current = installed_version(&binary);
-    if !is_current_exe(&binary) {
+    if to.is_none() && !is_current_exe(&binary) {
         crate::output::say(ctx, &format!("updating installed cozy at {}", binary.display()));
     }
     if binary.exists() {
@@ -260,12 +267,21 @@ async fn update_rc(ctx: &Context, wanted_tag: Option<&str>) -> Result<Option<Pat
         &dir,
         download_url.as_deref(),
         &release,
-        &binary,
+        to.unwrap_or(&binary),
         &mut moved,
     )
     .await;
     bar.finish_and_clear();
     let installed = installed?;
+    if to.is_some() {
+        let api::update::Installed { to: version, binary, sha256, signer, .. } = installed;
+        if ctx.json {
+            crate::output::json(&serde_json::json!({"version": version, "path": binary, "sha256": sha256, "signer": signer}));
+        } else {
+            println!("cozy {version} (sha256 {sha256}, signed by {signer}) is at {}", binary.display());
+        }
+        return Ok(None);
+    }
     finish_install(ctx, current, installed, Some(channel)).await
 }
 
@@ -854,6 +870,7 @@ mod tests {
                 version: None,
                 sidecars: false,
                 rc: Some(String::new()),
+                to: None,
             },
         )
         .await
