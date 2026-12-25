@@ -4514,17 +4514,23 @@ mod model_need_tests {
             publish(None);
             let (_, why) = ask(&named).unwrap_err();
             assert!(why.starts_with("This copy of acme/chat is from before its conversion on the Hub, and the new one couldn't be fetched: "), "{why}");
+            assert!(!store.holds(&weights));
             publish(Some(&now_tree));
             ask(&named).unwrap();
             let plans = runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
-            let files = plans.iter().flat_map(|plan| serde_json::from_slice::<Plan>(&plan.document).unwrap().slots).map(|slot| slot.binding.snapshot.to_string());
+            let mut plans: Vec<Plan> = plans.iter().map(|plan| serde_json::from_slice(&plan.document).unwrap()).collect();
+            let files = plans.iter().flat_map(|plan| &plan.slots).map(|slot| slot.binding.snapshot.to_string());
             assert_eq!(files.collect::<Vec<_>>(), [now.id()], "the answer kept from before isn't used");
+            // What a warm model comes back with at a start.
+            let pool = runs.service.pool().unwrap();
+            assert!(pool.holds(&plans[0]));
+            plans[0].slots[0].binding.snapshot = before.id();
+            assert!(!pool.holds(&plans[0]));
 
             assert_eq!(ask(&by_hash), Err(("model_outdated", outdated.into())), "its hash names that one file");
             crate::storage::set_local(store, "mine", &before, &BTreeMap::new(), "bf16").unwrap();
             let mine = "local/mine was imported by an earlier version of Cozy. Import it again, then run this again: cozy model install <its source> local/mine";
             assert_eq!(ask(&local_choice("model", "mine", &[])), Err(("model_outdated", mine.into())));
-            assert!(!store.holds(&weights));
         }
     }
 

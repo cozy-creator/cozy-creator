@@ -2577,7 +2577,7 @@ fn make_source(
 }
 
 /// Whether a checkpoint is one that no run loads any more, in `cozytensors/1`. A LoRA in it still goes onto a model.
-fn old(read: &Header) -> bool {
+pub(crate) fn old(read: &Header) -> bool {
     !read.is_v2() && !tensorfs_tools::family::Facts::of(read).is_some_and(|facts| facts.lora)
 }
 
