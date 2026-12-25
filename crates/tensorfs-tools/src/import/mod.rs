@@ -1752,7 +1752,8 @@ mod tests {
         assert!(!warned.load(at));
         let stopped = import(Some("alice/chat/1"), None);
         assert!(warned.load(at), "{stopped:?}");
-        assert_eq!(*ranges.lock().unwrap(), ["range: bytes=0-1048575"; 2]);
+        // Each of the five read the header, and no weights.
+        assert_eq!(*ranges.lock().unwrap(), ["range: bytes=0-1048575"; 5]);
     }
 
     #[test]
