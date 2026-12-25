@@ -7,7 +7,7 @@ use cozy_plugin_spec::{
 use serde_json::Value;
 
 use crate::shared::{
-    GGML_DEFAULT_EXCLUDES, LLM_MESSAGES_TYPE_JSON, LLM_PROMPTS_TYPE_JSON,
+    LLM_MESSAGES_TYPE_JSON, LLM_PROMPTS_TYPE_JSON,
     LLM_WRITE_MESSAGES_TYPE_JSON, OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON, OPT_JSON_MAP_TYPE_JSON,
     Q4K_Q80_WEIGHTS_OUTPUTS, RETIRED_INSTRUCTIONS, TEXT_RESULT_JSON, TEXTS_RESULT_JSON,
     quantize_entrypoint,
@@ -193,10 +193,10 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
 ];
 
 const INCLUDE: &[&str] = &[
-    "model.model.language_model.layers.*.linear_attn.in_proj_[qz]*.weight",
-    "model.model.language_model.layers.*.linear_attn.out_proj.weight",
-    "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight",
-    "model.model.language_model.layers.*.mlp.*_proj.weight",
+    "model.blk.*.attn_[qkvog]*.weight",
+    "model.blk.*.ssm_out.weight",
+    "model.blk.*.ffn_[gud]*.weight",
+    "model.layers.*.mlp.experts.*_proj.weight",
 ];
 
 const fn qwen35_recipe(
@@ -218,7 +218,7 @@ const fn qwen35_recipe(
             encoding: "ggml.q8_0",
             components: &["model"],
             include: INCLUDE,
-            exclude: GGML_DEFAULT_EXCLUDES,
+            exclude: &[],
             encodings,
             output_precision: Some("preserve"),
             hook: None,
@@ -228,7 +228,7 @@ const fn qwen35_recipe(
 
 const RECIPES: &[RecipeSpec] = &[
     qwen35_recipe("q8_0", "Q8_0", "sha256:3a9434f0ef680e7c4b3ff5774d885292137bc1b9ad7aaf126e22227147ff05d9", &[]),
-    qwen35_recipe("q4_k", "Q4_K", "sha256:a5716e2d88870c425238cd2b42245976924049757f7f0106b7d9a9128a8c4700", &[("model.model.language_model.layers.*.mlp.*", "ggml.q4_k")]),
+    qwen35_recipe("q4_k", "Q4_K", "sha256:a5716e2d88870c425238cd2b42245976924049757f7f0106b7d9a9128a8c4700", &[("model.blk.*.ffn_*", "ggml.q4_k"), ("model.layers.*.mlp.*", "ggml.q4_k")]),
 ];
 
 /// Canonical specification for `_/qwen3.5`.

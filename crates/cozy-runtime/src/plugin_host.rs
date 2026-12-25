@@ -937,7 +937,7 @@ fn resolve_llm_within(
                 comp_name,
             )),
             Err(llm_err) => {
-                if strassen_model::native_llm::inspect_cozytensors_llm_arch(ckpt, None).is_ok() {
+                if strassen_model::native_llm::names_language_model(ckpt, None) {
                     LlmResolveOutcome::ValidationError(llm_err)
                 } else {
                     LlmResolveOutcome::NotLlm
@@ -958,8 +958,7 @@ fn resolve_llm_within(
             }
             Err(llm_err) => {
                 if first_llm_err.is_none()
-                    && strassen_model::native_llm::inspect_cozytensors_llm_arch(ckpt, Some(name))
-                        .is_ok()
+                    && strassen_model::native_llm::names_language_model(ckpt, Some(name))
                 {
                     first_llm_err = Some(llm_err);
                 }

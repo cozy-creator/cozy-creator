@@ -2400,8 +2400,6 @@ pub(crate) struct Made {
     pub format: String,
     /// The words its provider says a LoRA's prompt uses (Civitai's trainedWords, a Hugging Face card's instance_prompt).
     pub trigger: Vec<String>,
-    /// What its import warned of; none for one already made.
-    pub warnings: Vec<String>,
 }
 
 /// The providers as `providers`' tokens open them, until `stop`.
@@ -2471,7 +2469,7 @@ fn make_source(
     let identity = serde_json_canonicalizer::to_vec(&identity)
         .map_err(|e| io_failure(io::Error::other(e)))?;
     let name = format!("source-{}", &sha256::hex_digest(&identity)[..40]);
-    let made = |header: ObjectRef, warnings: Vec<String>| {
+    let made = |header: ObjectRef| {
         let read = store.read(&header).ok().and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).ok());
         let format = (read.as_ref()).and_then(|h| tensorfs_tools::import::SourceFormat::read(&h.metadata)).map(|f| f.to_string()).unwrap_or_default();
         let family = read.and_then(|h| tensorfs_tools::family::summary(&h.metadata));
@@ -2482,21 +2480,16 @@ fn make_source(
             resolved: pinned.to_owned(),
             profiles: choice.profiles.clone(),
             trigger: listed.trigger.clone(),
-            warnings,
         }
     };
     let held = crate::storage::local(store, &format!("local/{name}")).map_err(io_failure)?;
     if let Some(local) = held.filter(|local| store.holds(&local.header)) {
         crate::storage::transport(store, "import", tensorfs::fetch::shown(source), &format!("header={} reused", local.header.id()));
-        return Ok(made(local.header, vec![]));
+        return Ok(made(local.header));
     }
-    // What the import downloaded, for its transport line, and what it warned of.
+    // What the import downloaded, for its transport line.
     let downloaded = std::sync::atomic::AtomicU64::new(0);
-    let warned = Mutex::new(Vec::new());
     let counted = |stage: &str, done: u64, total: u64| {
-        if let Some(warning) = stage.strip_prefix("warning: ") {
-            return warned.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(warning.to_owned());
-        }
         if stage == "downloading" {
             downloaded.fetch_max(total, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2530,8 +2523,7 @@ fn make_source(
     );
     crate::storage::transport(store, "import", tensorfs::fetch::shown(source), &detail);
     crate::storage::set_local(store, &name, &header, &files, "").map_err(io_failure)?;
-    let warnings = warned.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-    Ok(made(header, warnings))
+    Ok(made(header))
 }
 
 /// Why nothing new is made from `model`, whose `header` is `cozytensors/1`, and what to do about it: its owner imports it again; a
@@ -2548,7 +2540,8 @@ pub(crate) fn outdated(store: &Store, header: &ObjectRef, model: &str) -> String
     match name {
         "" => format!("The checkpoint {} was made by an earlier version of Cozy. Make it again, then run this again.", header.id()),
         // Made for the run that named its source, which imports it again by itself.
-        made if made.starts_with("source-") => format!("{} was imported by an earlier version of Cozy. Run this again with its source.", source.as_deref().unwrap_or(model)),
+        made if made.starts_with("source-") => format!("{} is in the format of an earlier version of Cozy. Run this again with its source. If that is a \
+            .cozytensors file, use what the file was made from.", source.as_deref().unwrap_or(model)),
         _ => format!("{model} was imported by an earlier version of Cozy. Import it again, then run this again: cozy {noun} install {} {model}",
             source.as_deref().unwrap_or("<its source>")),
     }

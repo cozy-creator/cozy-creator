@@ -259,6 +259,25 @@ impl ExecLayout {
         Ok(layout)
     }
 
+    /// The zeroed bytes a `cozytensors/2` header reserves after `tensor`'s blocks (0 for all but `ggml.*`), once it is
+    /// checked as [`Self::validate_canonical_v2`] does. A tensor in an encoding of none of these layouts is held as its
+    /// source has it (spec §12.4) and reserves nothing.
+    pub fn reserved_tail_v2(tensor: &Tensor) -> Result<u64> {
+        if matches!(&tensor.body, Body::Encoded { encoding, .. } if !Self::computes(&encoding.scheme)) {
+            return Ok(0);
+        }
+        Ok(match Self::validate_canonical_v2(tensor)? {
+            Self::Ggml(_) => Self::ggml_placement(tensor)?.zeroed_tail_bytes,
+            _ => 0,
+        })
+    }
+
+    /// Whether `scheme` is one of these layouts, so kernels compute with it.
+    pub fn computes(scheme: &str) -> bool {
+        matches!(scheme, "int8.convrot" | "fp8.rowwise" | "fp8.tensorwise" | "nvfp4" | "svdq.nvfp4" | "w4a8.convrot")
+            || GgmlQuant::from_scheme(scheme).is_some()
+    }
+
     /// Validate that `tensor` conforms strictly to one of the closed canonical execution layouts.
     ///
     /// Loudly refuses:
@@ -328,7 +347,8 @@ impl ExecLayout {
                     return Ok(Self::Ggml(quant));
                 }
                 Err(Error::Decode(format!(
-                    "tensor {tensor_key:?}: unsupported or non-canonical execution scheme {other:?}"
+                    "tensor {tensor_key:?} is stored as {other}, which this version of Cozy can't run. Take the model in \
+                     another precision; of GGUF files, Q8_0, Q6_K, Q5_K and Q4_K run"
                 )))
             }
         }

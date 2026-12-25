@@ -1485,6 +1485,10 @@ mod pdd_compose_tests {
             "local/mine was imported by an earlier version of Cozy. Import it again, then run this again: cozy model install hf://org/base@0123 local/mine"
         );
         assert_eq!(
+            says("local/source-0123"),
+            "hf://org/base@0123 is in the format of an earlier version of Cozy. Run this again with its source. If that is a .cozytensors file, use what the file was made from."
+        );
+        assert_eq!(
             says("org/base"),
             "This copy of org/base is from before its conversion on the Hub. Choose org/base again, by its name. If you read this again then, it's still being converted, and this works once that's done."
         );

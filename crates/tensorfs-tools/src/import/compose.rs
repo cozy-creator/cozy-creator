@@ -5,8 +5,8 @@
 //! - [`compose`] (`cozy model upload <source> --base`, a converted source): a base header whose
 //!   components are replaced, or added, by other headers' components. Every entry it keeps is the
 //!   base's verbatim (class, config, assets, tensors, the same chunk objects); a replaced component
-//!   takes the supplier's tensors under the base's class, config and assets. If those would say another
-//!   form of its values ([`Component::gguf_values`]), its config says the right one.
+//!   takes the supplier's tensors under the base's class, config and assets. What its config says of the
+//!   tensors themselves ([`refit`], [`Component::gguf_values`]) is the supplier's.
 //! - [`inherit`] (`cozy model upload <org/name@…> --base`, a Hub checkpoint): a checkpoint made
 //!   complete from its base: whole components it lacks, and the files of components both have.
 //!   Its own data always wins.
@@ -16,9 +16,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::canonical::config::synthesize_config_for_arch;
 use crate::canonical::detect::files_arch;
 use crate::format::{
-    components, current, invalid, Body, Component, ComponentV2, Header, Metadata, ObjectRef, Result, Value, GGUF_VALUES,
+    components, current, invalid, Body, Component, ComponentV2, Config, Header, Metadata, ObjectRef, Result, Value, GGUF_VALUES,
 };
 use crate::family::{self, Record};
 
@@ -78,6 +79,25 @@ fn assemble(sources: &[&Header], taken: Vec<Taken<'_>>) -> Result<(Vec<ObjectRef
     Ok((chunks, components))
 }
 
+/// `own`'s config for the tensors of `from`: each field `arch` reads off tensors (FLUX.3 Klein's `flow_map`) is as those
+/// have it, the others are as `own` states them.
+fn refit(arch: &str, own: &Component, from: &Component) -> Config {
+    let read = |c: &Component| {
+        let tensors = Component { name: c.name.clone(), tensors: c.tensors.clone(), ..Component::default() };
+        synthesize_config_for_arch(arch, &tensors, &Config::new()).ok()
+    };
+    let mut config = own.config.clone();
+    if let (Some(was), Some(is)) = (read(own), read(from)) {
+        for field in was.keys().chain(is.keys()).filter(|field| was.get(*field) != is.get(*field)) {
+            match is.get(field) {
+                Some(value) => config.insert(field.clone(), value.clone()),
+                None => config.remove(field),
+            };
+        }
+    }
+    config
+}
+
 /// `base` with `supplies`, carrying `metadata`.
 pub(crate) fn compose(base: &Header, supplies: &[Supply<'_>], mut metadata: Metadata) -> Result<Header> {
     // Sources: the base, then each distinct supplying header.
@@ -111,7 +131,11 @@ pub(crate) fn compose(base: &Header, supplies: &[Supply<'_>], mut metadata: Meta
                 ));
             }
         }
-        taken.push(Taken { declared: own.clone(), source, from });
+        let mut declared = own.clone();
+        if let Some(arch) = sources[source].component_arch(&from.name).filter(|_| source != 0) {
+            declared.config = refit(arch, own, from);
+        }
+        taken.push(Taken { declared, source, from });
     }
     taken.extend(supplied.into_iter().map(|(name, (source, from))| Taken {
         declared: Component { name: name.to_owned(), ..from.clone() },
@@ -342,6 +366,41 @@ mod v2_preserve_tests {
             tensor_groups: vec![GROUP_PINNED_SHARED],
         };
         Header::new_v2(vec![chunk], None, vec![comp], Metadata::new()).unwrap()
+    }
+
+    /// FLUX.3 Klein's loader reads `flow_map` before it looks for the tensors of it: a distilled transformer on the undistilled
+    /// base would run without them, and the other way round it would ask for tensors that aren't there.
+    #[test]
+    fn a_composed_transformers_config_says_what_its_own_tensors_are() {
+        const KLEIN: &str = "cozy.flux_3_klein.dit/1";
+        let model = |distilled: bool, tag: u8| {
+            let mut header = make_v2_header("transformer", KLEIN, "x_embedders.image.weight", tag);
+            if distilled {
+                let mut held = components(&header).unwrap();
+                let mut more = held[0].component.tensors[0].clone();
+                more.key = "target_timestep_embedder.linear_1.weight".into();
+                let Body::Data(at) = &mut more.body else { unreachable!() };
+                at.offset = SLAB_ALIGN;
+                held[0].component.tensors.push(more);
+                held[0].tensor_groups.push(GROUP_PINNED_SHARED);
+                held[0].groups.get_mut(&GROUP_PINNED_SHARED).unwrap().aligned_bytes = 2 * SLAB_ALIGN;
+                let chunk = ObjectRef::of(&vec![tag; 2 * SLAB_ALIGN as usize]);
+                header = Header::new_v2(vec![chunk], None, held, Metadata::new()).unwrap();
+            }
+            let mut held = components(&header).unwrap();
+            held[0].component.config = synthesize_config_for_arch(KLEIN, &held[0].component, &Config::new()).unwrap();
+            assert_eq!(held[0].component.config["flow_map"], distilled);
+            // A field no tensor says stays the base's.
+            held[0].component.config.insert("rope_theta".into(), 1234.into());
+            Header::new_v2(header.chunks.clone(), None, held, Metadata::new()).unwrap()
+        };
+        for distilled in [true, false] {
+            let (base, fine_tune) = (model(!distilled, 1), model(distilled, 2));
+            let supply = Supply { name: "transformer".into(), header: &fine_tune, component: "transformer".into() };
+            let composed = compose(&base, &[supply], Metadata::new()).unwrap();
+            let config = &composed.component("transformer").unwrap().config;
+            assert_eq!((&config["flow_map"], &config["rope_theta"]), (&distilled.into(), &1234.into()));
+        }
     }
 
     #[test]

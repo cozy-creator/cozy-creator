@@ -95,10 +95,7 @@ pub fn repack_checkpoint_with_progress(
                     zeroed_tail_bytes: 0,
                 }),
                 Body::Encoded { parts: enc_parts, .. } => {
-                    let ggml_tail = match crate::ExecLayout::validate_canonical_v2(tensor)? {
-                        crate::ExecLayout::Ggml(_) => crate::ExecLayout::ggml_placement(tensor)?.zeroed_tail_bytes,
-                        _ => 0,
-                    };
+                    let ggml_tail = crate::ExecLayout::reserved_tail_v2(tensor)?;
                     for p in enc_parts {
                         parts.push(SourcePart {
                             component: comp.name.as_str(),

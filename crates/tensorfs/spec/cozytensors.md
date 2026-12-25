@@ -941,12 +941,13 @@ All ETL normalization happens strictly when a checkpoint is imported or migrated
 
 A `cozytensors/2` checkpoint MUST require zero load-time math, casting, or layout transcoding:
 
-1. **Canonical `ExecLayout` ONLY:** Every tensor MUST pass canonical execution-layout validation (`Plain` with a known
+1. **Canonical `ExecLayout`:** Every tensor a kernel computes with MUST pass canonical execution-layout validation (`Plain` with a known
    dtype, `int8.convrot`, `fp8.tensorwise`, `fp8.rowwise`, `nvfp4` with `block_size=16, global_scale="multiply",
    nibble_order="low_first", scale_layout="row_major"`, `svdq.nvfp4` with canonical NVFP4 params, `w4a8.convrot`, or
-   canonical `ggml.{q8_0,q5_0,q5_1,q4_k,q5_k,q6_k}`). Third-party wire carriers (`high_first`, `cublas_128x4`,
-   `divide`, `comfy.*`, `bnb.*`, `gptq.*`, `awq.*`, `ct.*`, `fp8.blockwise`, `mxfp8`, `mxfp4`) MUST be transcoded at
-   import/migration time and are strictly refused in `cozytensors/2` headers.
+   canonical `ggml.{q8_0,q5_0,q5_1,q4_k,q5_k,q6_k}`). Other forms of these (`high_first`, `cublas_128x4`, `divide`,
+   `comfy.asym_w4a8_int8`) MUST be transcoded at import/migration time, and one of these schemes with other parameters
+   is refused in a `cozytensors/2` header. A scheme that is none of these (`ggml.q3_k`, `bnb.*`, `gptq.*`) MAY be held as
+   its source has it, with no row tail; whatever computes with the tensor MUST refuse it.
 2. **Pre-widened `F32` floating-point scales:** For `int8.convrot`, `fp8.rowwise`, `fp8.tensorwise`, and
    `w4a8.convrot`, the `scale` part MUST have dtype `F32` (never `BF16` or `F16`). Microscaling block scales
    (`nvfp4` / `svdq.nvfp4` `scale`) remain `F8_E4M3` with `F32` `scale_2`.

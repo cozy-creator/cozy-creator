@@ -239,6 +239,11 @@ fn language(declared: &[&str], config: &Config, keys: &BTreeSet<String>) -> Opti
     let text = keys.iter().any(|k| k.starts_with("blk.0."));
     let vision = keys.iter().any(|k| k.starts_with("v."));
     let any = |s: &str| keys.iter().any(|k| k.contains(s));
+    // A classifier has a language model's blocks and another head.
+    let speaks = |class: &str| ["ForCausalLM", "ForConditionalGeneration"].iter().any(|head| class.ends_with(head));
+    if declared.iter().any(|said| said.contains("For") && !speaks(said)) {
+        return None;
+    }
     if let Some(said) = declared.first() {
         let said = said.to_ascii_lowercase().replace('_', "");
         if said.starts_with("qwen4") {

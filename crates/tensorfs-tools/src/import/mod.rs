@@ -292,7 +292,7 @@ pub struct Request<'a> {
     pub source_variant: Option<&'a str>,
     /// The component a LoRA was trained on, as its uploader says (`--trained-on`).
     pub trained_on: Option<&'a str>,
-    /// What components are, by name (`*`: every one with weights), in place of what they are detected as.
+    /// What components are, by name (`*`: the only one with weights), in place of what they are detected as.
     pub archs: &'a BTreeMap<String, String>,
     pub access: &'a Access,
     /// The store's tmp directory.
@@ -1552,6 +1552,61 @@ mod tests {
         assert_eq!(crate::export::gguf(&checkpoint, &out).unwrap(), ["model.gguf", "vision/vision.gguf"]);
         assert_eq!(std::fs::read(out.join("model.gguf")).unwrap(), files[0].2);
         assert_eq!(std::fs::read(out.join("vision/vision.gguf")).unwrap(), files[1].2);
+    }
+
+    /// Paul, 09-28: stored as it is, never refused. That nothing runs it is said before anything is downloaded.
+    #[test]
+    fn a_gguf_that_nothing_runs_is_stored_as_it_is_and_says_so_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = store(&dir.path().join("store"));
+        let kv = [("general.type".into(), "string".into(), serde_json::json!("model"))];
+        let tensors = ["q3_k", "iq4_xs", "q8_0"]
+            .map(|name| (format!("{name}.weight"), vec![256, 2], crate::format::decode::ggml::Type::by_name(name).unwrap()));
+        let mut file = super::gguf::header(3, &kv, &tensors).unwrap();
+        for (i, (_, ne, ty)) in tensors.iter().enumerate() {
+            file.resize(file.len() + ty.bytes(ne.iter().product()).unwrap() as usize, i as u8 + 1);
+            file.resize(file.len().next_multiple_of(32), 0);
+        }
+        let path = dir.path().join("model.gguf");
+        std::fs::write(&path, &file).unwrap();
+        let said = std::sync::Mutex::new(Vec::new());
+        let (id, _) = super::into_store(&store, &Request {
+            sources: &[path.display().to_string()], converter: None, source_variant: None, trained_on: None, archs: &Default::default(),
+            access: &Access::default(), tmp: &dir.path().join("staging"),
+            progress: &|stage, _, _| said.lock().unwrap().push(stage.to_owned()), stop: None,
+        }, None).unwrap();
+        let said = said.into_inner().unwrap();
+        let at = |what: &str| said.iter().position(|s| s.starts_with(what)).unwrap_or_else(|| panic!("{what}: {said:?}"));
+        let warned = at("warning: Cozy can't run");
+        assert_eq!(said[warned], "warning: Cozy can't run \"model\" yet: 2 of its 3 tensors are in IQ4_XS, Q3_K. It's stored as it \
+            is. To run it, take the file in Q8_0, Q6_K, Q5_K or Q4_K");
+        assert!(warned < at("converting"));
+
+        let checkpoint = store.checkpoint(&id).unwrap();
+        let refused = crate::ExecLayout::validate_header(checkpoint.header()).unwrap_err().to_string();
+        assert!(refused.contains("is stored as ggml.q3_k, which this version of Cozy can't run"), "{refused}");
+        let out = dir.path().join("out");
+        crate::export::gguf(&checkpoint, &out).unwrap();
+        assert!(std::fs::read(out.join("model.gguf")).unwrap() == file);
+    }
+
+    #[test]
+    fn an_architecture_for_several_components_says_which() {
+        let dir = tempfile::tempdir().unwrap();
+        for component in ["transformer", "vae"] {
+            weights(&dir.path().join(component).join("model.safetensors"), &["proj.weight"], 1);
+        }
+        let import = |archs: &[(&str, &str)]| {
+            let mut sink = Collected::default();
+            convert(&Request {
+                sources: &[dir.path().display().to_string()], converter: None, source_variant: None, trained_on: None,
+                archs: &archs.iter().map(|(c, a)| ((*c).to_owned(), (*a).to_owned())).collect(),
+                access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None,
+            }, &mut sink).map(|_| sink.layout.unwrap().components.iter().map(|c| c.arch.clone()).collect::<Vec<_>>())
+        };
+        let refused = import(&[("*", "alice/dit/1")]).unwrap_err().to_string();
+        assert!(refused.contains("(transformer, vae): say which one it is, as in --arch transformer=alice/dit/1"), "{refused}");
+        assert_eq!(import(&[("*", "alice/dit/1"), ("vae", "alice/vae/1")]).unwrap(), ["alice/dit/1", "alice/vae/1"]);
     }
 
     fn store(dir: &std::path::Path) -> (crate::store::StoreWriter, crate::store::Store) {

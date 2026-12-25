@@ -184,12 +184,8 @@ fn validate_cozytensors_component_encodings(comp: &CozyComponent, headless: bool
                 _ => {}
             },
             Body::Encoded { encoding, .. } => {
-                let layout = ExecLayout::validate_canonical(t).map_err(|e| {
-                    Error::Unsupported(format!(
-                        "cozytensors tensor '{}' failed ExecLayout validation: {e}",
-                        t.key
-                    ))
-                })?;
+                let layout = ExecLayout::validate_canonical(t)
+                    .map_err(|e| Error::Unsupported(format!("component {:?}: {e}", comp.name)))?;
                 match layout {
                     ExecLayout::Int8ConvRot
                     | ExecLayout::Fp8Rowwise
@@ -373,11 +369,25 @@ fn identify(
     }
 }
 
+/// Whether `component` is a language model, or one its import didn't recognize: this loader then says why it can't run.
+pub fn names_language_model(ckpt: &Checkpoint, component: Option<&str>) -> bool {
+    with_global_llm_arch_registry(|registry| {
+        let Some(comp) = select_llm_component(ckpt, component).ok().filter(|comp| !comp.tensors.is_empty()) else { return false };
+        match identify(registry, ckpt, comp) {
+            Ok(known) => known.map_or_else(|arch| arch == UNRECOGNIZED, |_| true),
+            Err(_) => false,
+        }
+    })
+}
+
+/// A model nothing knew when it was imported.
+const UNRECOGNIZED: &str = "cozy.unrecognized/1";
+
 /// What a person reads when their model's `component` is `arch`, which nothing here loads.
 pub fn no_llm_loader(registry: &LlmArchRegistry, component: &str, arch: &str) -> String {
     let loads = registry.iter().map(|spec| spec.arch()).collect::<Vec<_>>().join(", ");
     match arch {
-        "cozy.unrecognized/1" => format!(
+        UNRECOGNIZED => format!(
             "its {component} wasn't recognized when it was imported, so nothing here can run it. If it is one of these \
              language models, import it again and say which, with --arch {component}=<one of them>: {loads}"
         ),

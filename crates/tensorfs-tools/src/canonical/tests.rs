@@ -1190,6 +1190,7 @@ fn a_model_is_never_taken_for_one_it_resembles() {
         ("Llama without a config", "", "", block("model.", &llama), None),
         ("Gemma 4 without a config", "", "", block("model.", &gemma), None),
         ("a declared model with Qwen3's names", "ToyForCausalLM", "toy", block("model.", &qwen3), None),
+        ("a Qwen3 classifier", "Qwen3ForSequenceClassification", "qwen3", block("model.", &qwen3), None),
         ("Gemma 4", "Gemma4ForConditionalGeneration", "gemma4", block("model.language_model.", &gemma), Some("cozy.gemma4.lm/1")),
         ("Qwen2.5-VL", "Qwen2_5_VLForConditionalGeneration", "qwen2_5_vl", block("model.", &llama), Some("cozy.qwen2_5_vl.lm/1")),
         ("HiDream-O1", "Qwen3VLForConditionalGeneration", "qwen3_vl", hidream, Some(COZY_ARCH_HIDREAM_O1)),

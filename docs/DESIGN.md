@@ -494,7 +494,7 @@ pub enum ExecLayout {
 }
 ```
 
-Any non-canonical wire encoding (such as ComfyUI `high_first` / `cublas_128x4` NVFP4, reciprocal `divide` scales, unknown `Dtype::Other`, or third-party `comfy.*` / `bnb.*` schemes) is **refused loudly** at ingest and read boundaries rather than silently producing corrupted outputs.
+Any non-canonical wire encoding (such as ComfyUI `high_first` / `cublas_128x4` NVFP4, reciprocal `divide` scales, unknown `Dtype::Other`, or third-party `comfy.*` / `bnb.*` schemes) is **refused loudly** where it would be computed with, rather than silently producing corrupted outputs. An import keeps an encoding no kernel computes with (a GGUF in Q3_K or IQ4_XS) as its source has it, and says before the download that Cozy can't run it.
 
 #### One format is written: `cozytensors/2` (`tfs-325`)
 
@@ -502,6 +502,8 @@ Any non-canonical wire encoding (such as ComfyUI `high_first` / `cublas_128x4` N
 - **One place decides what a component is:** [`tensorfs-tools/src/canonical`](../crates/tensorfs-tools/src/canonical/) needs only names, shapes and the declared config, and gives the component's architecture, tensor names, config and load groups. Imports and `tfs migrate-v2` both ask it, so a model comes out the same either way.
 - **What isn't recognized is stored as it is:** its architecture is `cozy.unrecognized/1`, its names and config stay its own, and the import warns how to name it (`--arch <component>=<namespace>/<major>`, on `cozy model install`, `cozy lora install`, `cozy model upload` and `tfs import`). It is never taken for a model it resembles. `--source-format as-is` only leaves out the converter tables: names and architecture follow the same rule, and `--arch <component>=cozy.unrecognized/1` keeps every name as its source has it.
 - **At load time the architecture decides.** A language model's loader is the one whose `LlmArchSpec::arch` the component carries, whatever its config says. A model none of them loads is refused with the component's name and what to do.
+- **A composition's config follows its tensors:** a component put onto a base takes the base's config, but for the fields its architecture reads off the tensors (FLUX.3 Klein's `flow_map`), which are its own.
+- **Quantization recipes name tensors as they are stored**, so a language model's are `blk.0.attn_q.weight` whatever its source calls them. Only imports map names (`canonical/keys.rs`). A recipe that names no tensor of a component it is for is refused.
 - **Old imports:** a machine-made import is named by its source, its options, the converter tables and the format, so importing again after a format change makes a new one. A new LoRA or component doesn't go onto a `cozytensors/1` base; the refusal (`model_outdated`) says to import the base again, or that the Hub is still converting it.
 
 ### 5.3 Single-Writer Daemon, Crash-Safe Worker Leases & `HostMemoryBudget`

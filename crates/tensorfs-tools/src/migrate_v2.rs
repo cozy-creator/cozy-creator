@@ -810,7 +810,8 @@ fn migrate_component(
     mut writer: Option<&mut Writer>,
     opts: &MigrateOptions,
 ) -> Result<PlannedComponent> {
-    let planned = plan::plan(comp, arch, opts.dequantize_legacy)?;
+    let foreign = if opts.dequantize_legacy { plan::Foreign::Decode } else { plan::Foreign::Refuse };
+    let planned = plan::plan(comp, arch, foreign)?;
     if let Some(w) = writer.as_deref_mut() {
         let mut cw = w.component(&comp.name, comp.class.clone(), config, comp.config_file.as_deref())?;
         cw.set_arch(arch)?;

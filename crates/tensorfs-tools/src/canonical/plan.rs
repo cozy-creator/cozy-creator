@@ -80,12 +80,20 @@ pub(crate) trait Bytes {
     fn open(&self, tensor: usize, part: usize) -> Result<Box<dyn Read + '_>>;
 }
 
+/// What becomes of a tensor in an encoding no kernel computes with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Foreign {
+    /// Stored as its source has it. One that only names a kernel's encoding is decoded.
+    Keep,
+    Decode,
+    Refuse,
+}
+
 /// `comp` as `arch`: one not [`ours`] keeps its names and tensors as its source has them.
-/// An encoding with no kernel is decoded with `decode`, and else refused.
-pub(crate) fn plan(comp: &Component, arch: &str, decode: bool) -> Result<Plan> {
+pub(crate) fn plan(comp: &Component, arch: &str, foreign: Foreign) -> Result<Plan> {
     if !ours(arch) {
         let tensors = (comp.tensors.iter().enumerate())
-            .map(|(i, t)| stored(comp, arch, i, t.key.clone(), t.shape.clone(), layout::default_group_for_key(&t.key), decode))
+            .map(|(i, t)| stored(comp, arch, i, t.key.clone(), t.shape.clone(), layout::default_group_for_key(&t.key), foreign))
             .collect::<Result<_>>()?;
         return Ok(Plan { tensors, dropped: Vec::new() });
     }
@@ -144,7 +152,7 @@ pub(crate) fn plan(comp: &Component, arch: &str, decode: bool) -> Result<Plan> {
             } else if arch == COZY_ARCH_LORA && key.ends_with(".lora_magnitude_vector") && shape.len() == 2 && shape[1] == 1 {
                 shape.pop();
             }
-            let out = stored(comp, arch, i, key.clone(), shape, group(key), decode)?;
+            let out = stored(comp, arch, i, key.clone(), shape, group(key), foreign)?;
             let log = format!("{key}_log");
             let decay = (key.ends_with(".ssm_a") || key == "ssm_a")
                 && matches!(t.dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16)
@@ -172,7 +180,7 @@ pub(crate) fn plan(comp: &Component, arch: &str, decode: bool) -> Result<Plan> {
 }
 
 /// Tensor `i` of `comp` by itself, as `key` in `shape`.
-fn stored(comp: &Component, arch: &str, i: usize, key: String, shape: Vec<u64>, group: (u32, GroupKind), decode: bool) -> Result<Out> {
+fn stored(comp: &Component, arch: &str, i: usize, key: String, shape: Vec<u64>, group: (u32, GroupKind), foreign: Foreign) -> Result<Out> {
     let t = &comp.tensors[i];
     let mut dtype = t.dtype.clone();
     let make = match &t.body {
@@ -198,7 +206,10 @@ fn stored(comp: &Component, arch: &str, i: usize, key: String, shape: Vec<u64>, 
         }
         Body::Encoded { encoding, parts } => match canonical(t, encoding, parts) {
             Some((encoding, parts)) => Make::Parts(i, encoding, parts),
-            None if decode => Make::Decode(i),
+            None if foreign == Foreign::Keep && !ExecLayout::computes(&encoding.scheme) => {
+                Make::Parts(i, encoding.clone(), converted(t, parts, &|_| As::Stored))
+            }
+            None if foreign != Foreign::Refuse => Make::Decode(i),
             None => {
                 return Err(bad(format!(
                     "{}/{}: non-canonical encoding {encoding} cannot be represented directly in cozytensors/2 (pass \
@@ -211,21 +222,24 @@ fn stored(comp: &Component, arch: &str, i: usize, key: String, shape: Vec<u64>, 
     Ok(Out { key, dtype, shape, group, make })
 }
 
+/// The parts of `t`, each converted as `read` says.
+fn converted(t: &Tensor, parts: &[format::Part], read: &dyn Fn(&format::Part) -> As) -> Vec<Part> {
+    (parts.iter())
+        .map(|p| {
+            let read = read(p);
+            let shape = match read {
+                As::RowMajor => row_major(&t.shape),
+                _ => p.shape.clone(),
+            };
+            let dtype = if read == As::F32 { Dtype::F32 } else { p.dtype.clone() };
+            Part { role: p.role.clone(), dtype, shape, read }
+        })
+        .collect()
+}
+
 /// An encoded tensor in the layout its kernel reads, when one does.
 fn canonical(t: &Tensor, encoding: &Encoding, parts: &[format::Part]) -> Option<(Encoding, Vec<Part>)> {
-    let each = |read: &dyn Fn(&format::Part) -> As| -> Vec<Part> {
-        (parts.iter())
-            .map(|p| {
-                let read = read(p);
-                let shape = match read {
-                    As::RowMajor => row_major(&t.shape),
-                    _ => p.shape.clone(),
-                };
-                let dtype = if read == As::F32 { Dtype::F32 } else { p.dtype.clone() };
-                Part { role: p.role.clone(), dtype, shape, read }
-            })
-            .collect()
-    };
+    let each = |read: &dyn Fn(&format::Part) -> As| converted(t, parts, read);
     if ExecLayout::validate_canonical_v2(t).is_ok() {
         return Some((encoding.clone(), each(&|_| As::Stored)));
     }

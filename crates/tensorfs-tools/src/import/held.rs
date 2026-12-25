@@ -6,11 +6,12 @@ use std::fs::File;
 use std::io::{self, Read};
 
 use super::{engine, gguf, Folder};
-use crate::canonical::plan::{self, As, Make};
+use crate::canonical::plan::{self, As, Foreign, Make};
 use crate::canonical::{self, config, detect, COZY_ARCH_UNRECOGNIZED};
 use crate::format::{Body, Component, Dtype, Encoding, Location, Metadata, ObjectRef, Part, Tensor};
 use crate::store::{Error, Result};
 use crate::writer::Data;
+use crate::ExecLayout;
 
 /// A tensor an import planned, its bytes in the source's files.
 pub(crate) enum Input<'a> {
@@ -42,6 +43,16 @@ pub(crate) fn hold<'a>(
     }
     let comps: Vec<Component> =
         folders.iter().map(|f| component(f, inputs.get(f.name.as_str()).map_or(&[], Vec::as_slice))).collect();
+    if let Some(arch) = archs.get("*") {
+        let meant: Vec<&str> =
+            comps.iter().filter(|c| !c.tensors.is_empty() && !archs.contains_key(&c.name)).map(|c| c.name.as_str()).collect();
+        if let [first, _, ..] = meant[..] {
+            return Err(canonical::bad(format!(
+                "--arch {arch}: the source has several components with weights ({}): say which one it is, as in --arch {first}={arch}",
+                meant.join(", ")
+            )));
+        }
+    }
     let mut held = Vec::with_capacity(comps.len());
     for (folder, comp) in folders.iter_mut().zip(&comps) {
         let stated = canonical::stated(comp, &|name| folder.assets.get(name).cloned());
@@ -53,7 +64,7 @@ pub(crate) fn hold<'a>(
         }
         folder.arch = arch.to_owned();
         held.push(Held {
-            plan: plan::plan(comp, arch, true)?,
+            plan: plan::plan(comp, arch, Foreign::Keep)?,
             unrecognized: named.is_none() && detected.is_none(),
             inputs: inputs.remove(comp.name.as_str()).unwrap_or_default(),
             comp: comp.clone(),
@@ -127,17 +138,39 @@ impl Held<'_> {
     /// What storing it changes that its owner would want to know, a line each.
     pub(crate) fn notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
-        let decoded: Vec<&Tensor> = (self.plan.tensors.iter())
-            .filter_map(|out| if let Make::Decode(i) = out.make { Some(&self.comp.tensors[i]) } else { None })
-            .collect();
-        if !decoded.is_empty() {
-            let schemes: BTreeSet<&str> = (decoded.iter())
-                .filter_map(|t| if let Body::Encoded { encoding, .. } = &t.body { Some(encoding.scheme.as_str()) } else { None })
-                .collect();
-            let schemes = schemes.into_iter().collect::<Vec<_>>().join(", ");
+        let (mut kept, mut decoded) = (Vec::new(), Vec::new());
+        for out in &self.plan.tensors {
+            match &out.make {
+                Make::Parts(_, encoding, _) if !ExecLayout::computes(&encoding.scheme) => kept.push(encoding.scheme.as_str()),
+                Make::Decode(i) => {
+                    if let Body::Encoded { encoding, .. } = &self.comp.tensors[*i].body {
+                        decoded.push(encoding.scheme.as_str());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (name, all) = (&self.comp.name, self.plan.tensors.len());
+        // As a GGUF's own name says them: `ggml.q3_k` is Q3_K.
+        let named = |schemes: &[&str]| {
+            let named: BTreeSet<String> =
+                schemes.iter().map(|s| s.strip_prefix("ggml.").map_or_else(|| (*s).to_owned(), str::to_uppercase)).collect();
+            named.into_iter().collect::<Vec<_>>().join(", ")
+        };
+        if !kept.is_empty() {
+            let instead = match kept.iter().any(|s| s.starts_with("ggml.")) {
+                true => "take the file in Q8_0, Q6_K, Q5_K or Q4_K",
+                false => "take the model in another precision",
+            };
             notes.push(format!(
-                "warning: {}: nothing here computes with {schemes}, so its {} tensors in it are stored decoded and take more room",
-                self.comp.name, decoded.len()
+                "warning: Cozy can't run {name:?} yet: {} of its {all} tensors are in {}. It's stored as it is. To run it, {instead}",
+                kept.len(), named(&kept)
+            ));
+        }
+        if !decoded.is_empty() {
+            notes.push(format!(
+                "warning: nothing reads {name:?}'s form of {}, so {} of its {all} tensors are stored decoded and take more room",
+                named(&decoded), decoded.len()
             ));
         }
         if let Some(first) = self.plan.dropped.first() {
