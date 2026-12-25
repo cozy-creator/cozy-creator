@@ -901,8 +901,8 @@ fn qsa_mask<'g>(
     } else {
         let max_pools = (cursor.kv_cap / spec.kpool).max(1);
         let rows = |n| TensorDesc::contiguous(vec![n, spec.idx_dim], DType::F32);
-        let kc_in = kv.declare_in_place_rows(layer, "qsa_keys", rows(cursor.kv_cap))?;
-        let pk_in = kv.declare_in_place_rows(layer, "qsa_pools", rows(max_pools))?;
+        let kc_in = kv.declare_in_place_rows(layer, "qsa_keys", 1, rows(cursor.kv_cap))?;
+        let pk_in = kv.declare_in_place_rows(layer, "qsa_pools", spec.kpool, rows(max_pools))?;
         let pl = cursor.prefix_len.ok_or_else(|| AuthorError::InvalidOp {
             op: "qwen4::qsa_mask".into(),
             detail: "stateful recording has no prefix_len scalar".into(),

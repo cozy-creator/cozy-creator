@@ -115,7 +115,13 @@ use crate::exec::ggml_types::{
 pub(crate) mod attention;
 #[cfg(feature = "cuda")]
 mod experts;
+#[cfg(feature = "cuda")]
+mod follow;
 mod residency;
+#[cfg(feature = "cuda")]
+use follow::{DirectInputs, Trace};
+#[cfg(feature = "cuda")]
+use residency::Places;
 #[cfg(any(feature = "cuda", test))]
 use residency::{CapturedComputeGraph, CapturedGraphCache, DEFAULT_MAX_CAPTURED_PLANS};
 use residency::{PinnedWeightCache, WeightKey};
@@ -658,6 +664,9 @@ pub struct LiveBackendStats {
     pub cuda_graph_captures: u64,
     /// Number of warm CUDA Graph replays executed.
     pub cuda_graph_replays: u64,
+    /// How often a captured graph went on with inputs that moved or got more rows.
+    #[serde(default)]
+    pub cuda_graph_follows: u64,
     /// Number of recoverable CUDA Graph capture declines that fell back cleanly to eager launch.
     pub cuda_graph_fallbacks: u64,
     /// Cumulative number of pinned weights evicted because the next plan does not name them.
@@ -763,6 +772,7 @@ mod graph_lease_tests {
 
     use super::{
         CapturedComputeGraph, CapturedGraphCache, DEFAULT_MAX_CAPTURED_PLANS, graph_slot_key,
+        residency::Places,
     };
     use crate::exec::graph::GraphFingerprint;
     use crate::engine::GraphSlotTable;
@@ -797,6 +807,9 @@ mod graph_lease_tests {
             plan_layout_digest: layout_a,
             arena_va: 0x1000,
             pinned_vas: BTreeMap::new(),
+            places: Places::new(),
+            #[cfg(feature = "cuda")]
+            sites: None,
             lease,
             last_touch: 0,
         });
@@ -1001,11 +1014,10 @@ struct WarmGraphFastEntry {
     prepared_exec_generation: u64,
     pinned_epoch: u64,
     arena_va: CuDevicePtr,
-    direct_va_hash: u64,
     slot_idx: usize,
     check_receipt: crate::exec::check::CheckReceipt,
     host_input_slices: Vec<(ValId, ArenaSlice)>,
-    direct_input_vals: Vec<(ValId, u64)>,
+    direct_input_vals: Vec<ValId>,
     single_host_output: Option<ArenaSlice>,
 }
 
@@ -1141,7 +1153,9 @@ struct CudaExecState {
     import_staging: Option<PinnedHostBuf>,
     import_staging_cursor: usize,
     /// Per-run direct CUDA VAs for `ExecInput::DeviceDirect` inputs (unaliased persistent KV).
-    direct_device_input_ptrs: BTreeMap<ValId, CuDevicePtr>,
+    direct_device_input_ptrs: DirectInputs,
+    /// While a graph is captured: which of its nodes read those.
+    trace: Option<Trace>,
     /// Dedicated non-arena scratch buffer for quantized INT8/FP8/GGML-Q8_1 activations,
     /// allocated in `prepare()` under `FullResident` so `CachedQuantAct`, `CachedGgmlQ81`, and
     /// fused prologues never suffer arena output overlap misses.
@@ -1273,7 +1287,8 @@ impl CudaExecState {
             readback_staging: None,
             import_staging: None,
             import_staging_cursor: 0,
-            direct_device_input_ptrs: BTreeMap::new(),
+            direct_device_input_ptrs: DirectInputs::default(),
+            trace: None,
             quant_act_scratch: None,
             cached_quant_act: None,
             kv_meta_scratch: None,
@@ -1417,6 +1432,10 @@ pub struct LiveExecBackend {
     pub inject_oom_once_at_node: Option<NodeId>,
     /// Optional one-shot unplanned-allocation injection (negative control).
     pub inject_unplanned_alloc_at_node: Option<NodeId>,
+    /// Compares a captured graph that followed its inputs with a new capture, node by node.
+    pub check_followed_graphs: bool,
+    /// Optional one-shot: the next graph to follow leaves one node as it was (negative control).
+    pub inject_node_left_as_it_was: bool,
     /// Handle IDs of active `ExecInput::DeviceDirect` inputs for the current graph step so
     /// `enforce_persistent_host_ram_tier` never evicts an in-place mutated state buffer mid-step.
     active_direct_input_ids: BTreeSet<u64>,
@@ -1484,6 +1503,8 @@ impl LiveExecBackend {
             cost_tracker: RunCostTracker::default(),
             inject_oom_once_at_node: None,
             inject_unplanned_alloc_at_node: None,
+            check_followed_graphs: false,
+            inject_node_left_as_it_was: false,
             active_direct_input_ids: BTreeSet::new(),
             retain_pinned_within_budget: false,
             engine,
@@ -1800,10 +1821,25 @@ impl LiveExecBackend {
         self.tensor_store.evict_to_host_ram_cpu(handle)
     }
 
-    /// GPU memory for live state, which in host memory would cross the bus at every step: when the
-    /// GPU is full, idle tensors leave first, then the working memory the next step makes again.
+    /// GPU memory for live state, with addresses for `reserve` bytes.
     #[cfg(feature = "cuda")]
-    fn alloc_state(&mut self, len: usize) -> crate::Result<DeviceBuf> {
+    fn alloc_state(&mut self, len: usize, reserve: usize) -> crate::Result<DeviceBuf> {
+        self.with_room_for_state(len, &BTreeSet::new(), |_, cuda| {
+            let stream = cuda.compute_stream().as_u64();
+            DeviceBuf::alloc_to_grow(cuda.driver_arc(), cuda.device(), len, reserve, stream)
+        })
+    }
+
+    /// Live state in host memory would cross the bus at every step. So when the GPU has no `len`
+    /// bytes for what `make` does, idle tensors but `in_use` leave first, then the working memory and
+    /// the graphs that the next step makes again.
+    #[cfg(feature = "cuda")]
+    fn with_room_for_state<T>(
+        &mut self,
+        len: usize,
+        in_use: &BTreeSet<u64>,
+        mut make: impl FnMut(&mut Self, &CudaEngineInner) -> crate::Result<T>,
+    ) -> crate::Result<T> {
         let engine = Arc::clone(&self.engine);
         let mut full = 0;
         loop {
@@ -1811,13 +1847,13 @@ impl LiveExecBackend {
             cuda.bind_thread_context()?;
             let tried = {
                 let _exec_guard = cuda.lock_exec_stream();
-                DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), len, cuda.compute_stream())
+                make(self, cuda)
             };
             full += 1;
             match tried {
                 Err(Error::OutOfMemory(_) | Error::ForeignMemoryPressure { .. }) if full == 1 => {
                     let none = BTreeSet::new();
-                    if let Err(error) = self.move_idle_tensors(len as u64, &none, &none, &mut 0) {
+                    if let Err(error) = self.move_idle_tensors(len as u64, &none, in_use, &mut 0) {
                         tracing::warn!("idle tensors stay on the GPU: {error}");
                     }
                 }
@@ -2786,12 +2822,30 @@ impl LiveExecBackend {
                         });
                     }
                 }
-                ExecInput::Device(handle) | ExecInput::DeviceDirect(handle) => {
+                ExecInput::Device(handle) => {
                     self.validate_device_input(desc, slice.len, handle)?;
+                }
+                ExecInput::DeviceDirect(handle) => {
+                    let desc = graph.bound_desc(inp_val, handle.desc()).unwrap_or(desc);
+                    self.validate_device_input(desc, handle.byte_len(), handle)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Kernels that take a whole number at launch find it here.
+    #[cfg(feature = "cuda")]
+    fn remember_scalar(&self, graph: &OpGraph, val: ValId, bytes: &[u8]) {
+        if let Ok(raw) = <[u8; 8]>::try_from(bytes)
+            && graph
+                .value_desc(val)
+                .is_some_and(|d| d.dtype == DType::I64 && d.shape.is_empty())
+            && let Some(state) = self.cuda_state.as_ref()
+            && let Ok(mut guard) = state.cached_i64_scalars.lock()
+        {
+            guard.insert(val, i64::from_le_bytes(raw));
+        }
     }
 
     /// Zero-allocation warm CUDA Graph single-token decode fast path: replays the exact last
@@ -2819,7 +2873,7 @@ impl LiveExecBackend {
             }
             super::cancel::check()?;
 
-            let (slot_idx, out_slice) = {
+            let (slot_idx, out_slice, moved) = {
                 let Some(s) = self.cuda_state.as_ref() else {
                     return Ok(None);
                 };
@@ -2847,26 +2901,24 @@ impl LiveExecBackend {
                         return Ok(None);
                     }
                 }
-                let mut d_hash: u64 = 0xcbf29ce484222325;
-                for (handle, &(val_id, expected_len)) in
-                    direct_handles.iter().zip(entry.direct_input_vals.iter())
-                {
-                    let Ok(ptr) = self
-                        .tensor_store
-                        .cuda_device_ptr_len_only(handle, expected_len)
-                    else {
-                        return Ok(None);
-                    };
-                    d_hash ^= val_id.0 as u64;
-                    d_hash = d_hash.wrapping_mul(0x100000001b3);
-                    d_hash ^= ptr;
-                    d_hash = d_hash.wrapping_mul(0x100000001b3);
-                }
-                if d_hash != entry.direct_va_hash {
+                let place = |(handle, &val): (&&DeviceTensorId, &ValId)| {
+                    let bytes = handle.byte_len();
+                    let ptr = self.tensor_store.cuda_device_ptr_len_only(handle, bytes).ok()?;
+                    Some((val, (ptr, bytes)))
+                };
+                let places = direct_handles.iter().zip(&entry.direct_input_vals).map(place);
+                let Some(places) = places.collect::<Option<Places>>() else {
                     return Ok(None);
-                }
-                (entry.slot_idx, out_slice)
+                };
+                let moved = s.captured_plans.places(fingerprint) != Some(&places);
+                let moved = moved.then_some(places);
+                (entry.slot_idx, out_slice, moved)
             };
+            if let Some(places) = moved
+                && !self.follow_back(fingerprint, places)?
+            {
+                return Ok(None);
+            }
             // A chat that is answering is not idle: another's memory leaves before its.
             for handle in direct_handles {
                 self.tensor_store.touch_handle(handle);
@@ -2963,7 +3015,7 @@ impl LiveExecBackend {
         slot_idx: usize,
         check_receipt: crate::exec::check::CheckReceipt,
     ) -> WarmGraphFastEntry {
-        let mut d_hash: u64 = 0xcbf29ce484222325;
+        let places = state.direct_device_input_ptrs.places();
         let mut host_input_slices = Vec::new();
         let mut direct_input_vals = Vec::new();
         let mut others = false;
@@ -2977,13 +3029,8 @@ impl LiveExecBackend {
                     host_input_slices.push((v, slice));
                 }
                 Some(ExecInput::DeviceDirect(_)) => {
-                    if let Some(&p) = state.direct_device_input_ptrs.get(&v) {
-                        d_hash ^= v.0 as u64;
-                        d_hash = d_hash.wrapping_mul(0x100000001b3);
-                        d_hash ^= p;
-                        d_hash = d_hash.wrapping_mul(0x100000001b3);
-                    }
-                    direct_input_vals.push((v, slice.len));
+                    others |= !places.contains_key(&v);
+                    direct_input_vals.push(v);
                 }
                 Some(ExecInput::Device(_)) | None => others = true,
             }
@@ -3001,7 +3048,6 @@ impl LiveExecBackend {
             prepared_exec_generation: exec_gen,
             pinned_epoch: state.pinned_epoch,
             arena_va,
-            direct_va_hash: d_hash,
             slot_idx,
             check_receipt,
             host_input_slices,
@@ -3021,27 +3067,23 @@ impl LiveExecBackend {
         capture_enabled: bool,
     ) -> Result<BoundExecOutput, ExecError> {
         // Zero-overhead warm CUDA Graph replay fast path: when the exact graph fingerprint,
-        // prepared generation, pinned-weight epoch, arena VA, and direct-VA buffer pointers match
-        // the last verified captured graph, skip redundant `verify_schedule` + `prepare` + SHA-256
+        // prepared generation, pinned-weight epoch and arena VA match the last verified captured
+        // graph, and it can work where the direct inputs are, skip redundant `verify_schedule` + `prepare` + SHA-256
         // layout hashing + 300-entry pinned VA map reconstruction (supporting both LLM host I/O
         // and device-bound diffusion loops with stream-ordered DtoD I/O!).
-        let mut fast_direct_va_hash: u64 = 0xcbf29ce484222325;
+        let mut fast_places = Places::new();
         let mut fast_inputs_ok = capture_enabled && !self.cost_tracker.is_enabled();
         if fast_inputs_ok {
             for &inp_val in &graph.inputs {
                 match inputs.get(&inp_val) {
                     Some(ExecInput::Host(_) | ExecInput::Device(_)) => {}
                     Some(ExecInput::DeviceDirect(handle)) => {
-                        if let Some(desc) = graph.value_desc(inp_val)
-                            && let Some(slice) = plan.arena.value_slices.get(&inp_val)
+                        let bytes = handle.byte_len();
+                        if let Some(desc) = graph.bound_desc(inp_val, handle.desc())
                             && let Ok(ptr) =
-                                self.tensor_store
-                                    .cuda_device_ptr(handle, desc, slice.len as usize)
+                                self.tensor_store.cuda_device_ptr(handle, desc, bytes as usize)
                         {
-                            fast_direct_va_hash ^= inp_val.0 as u64;
-                            fast_direct_va_hash = fast_direct_va_hash.wrapping_mul(0x100000001b3);
-                            fast_direct_va_hash ^= ptr;
-                            fast_direct_va_hash = fast_direct_va_hash.wrapping_mul(0x100000001b3);
+                            fast_places.insert(inp_val, (ptr, bytes));
                         } else {
                             fast_inputs_ok = false;
                             break;
@@ -3062,20 +3104,30 @@ impl LiveExecBackend {
                     && entry.prepared_exec_generation == s.prepared_exec_generation
                     && entry.pinned_epoch == s.pinned_epoch
                     && entry.arena_va == arena_va
-                    && entry.direct_va_hash == fast_direct_va_hash
                     && s.captured_plans
                         .is_fingerprint_live(plan.graph_fingerprint, |lease| {
                             self.engine.is_graph_slot_live(lease)
                         })
                 {
-                    Some((entry.slot_idx, entry.check_receipt.clone()))
+                    let moved = s.captured_plans.places(plan.graph_fingerprint) != Some(&fast_places);
+                    Some((entry.slot_idx, entry.check_receipt.clone(), moved))
                 } else {
                     None
                 }
             });
-            if let Some((slot_idx, check_receipt)) = fast_hit {
+            if let Some((slot_idx, check_receipt, moved)) = fast_hit {
                 super::cancel::check()?;
                 self.validate_bound_inputs(graph, plan, inputs)?;
+                if moved && !self.follow_inputs(graph, plan, inputs, output_bindings)? {
+                    return self.execute_cuda_graphed_with_bindings(
+                        graph,
+                        plan,
+                        inputs,
+                        output_bindings,
+                        build_ordered,
+                        capture_enabled,
+                    );
+                }
                 self.stats.prepare_count = self.stats.prepare_count.saturating_add(1);
                 self.stats.pinned_bytes_uploaded_last_run = 0;
                 self.stats.streamed_bytes_h2d_last_run = 0;
@@ -3087,17 +3139,7 @@ impl LiveExecBackend {
                     let slice = &plan.arena.value_slices[&inp_val];
                     match &inputs[&inp_val] {
                         ExecInput::Host(bytes) => {
-                            if bytes.len() == 8
-                                && graph
-                                    .value_desc(inp_val)
-                                    .is_some_and(|d| d.dtype == DType::I64 && d.shape.is_empty())
-                                && let Some(state) = self.cuda_state.as_ref()
-                                && let Ok(mut guard) = state.cached_i64_scalars.lock()
-                            {
-                                let mut raw = [0u8; 8];
-                                raw.copy_from_slice(bytes);
-                                guard.insert(inp_val, i64::from_le_bytes(raw));
-                            }
+                            self.remember_scalar(graph, inp_val, bytes);
                             self.write_input(slice, bytes)?;
                         }
                         ExecInput::Device(handle) => {
@@ -3152,17 +3194,7 @@ impl LiveExecBackend {
             let slice = &plan.arena.value_slices[&inp_val];
             match &inputs[&inp_val] {
                 ExecInput::Host(bytes) => {
-                    if bytes.len() == 8
-                        && graph
-                            .value_desc(inp_val)
-                            .is_some_and(|d| d.dtype == DType::I64 && d.shape.is_empty())
-                        && let Some(state) = self.cuda_state.as_ref()
-                        && let Ok(mut guard) = state.cached_i64_scalars.lock()
-                    {
-                        let mut raw = [0u8; 8];
-                        raw.copy_from_slice(bytes);
-                        guard.insert(inp_val, i64::from_le_bytes(raw));
-                    }
+                    self.remember_scalar(graph, inp_val, bytes);
                     self.write_input(slice, bytes)?;
                 }
                 ExecInput::Device(handle) => {
@@ -3176,7 +3208,7 @@ impl LiveExecBackend {
                 }
                 ExecInput::DeviceDirect(handle) => {
                     let desc = graph
-                        .value_desc(inp_val)
+                        .bound_desc(inp_val, handle.desc())
                         .ok_or_else(|| ExecError::Backend {
                             context: format!("input {inp_val}"),
                             detail: "missing value descriptor".to_owned(),
@@ -3213,8 +3245,13 @@ impl LiveExecBackend {
                 .as_ref()
                 .map(|s| collect_required_pinned_vas(graph, plan, s))
                 .unwrap_or_default();
+            let places = self
+                .cuda_state
+                .as_ref()
+                .map(|s| s.direct_device_input_ptrs.places())
+                .unwrap_or_default();
 
-            let replay_slot = self.cuda_state.as_mut().and_then(|s| {
+            let mut replay_slot = self.cuda_state.as_mut().and_then(|s| {
                 let engine = &self.engine;
                 s.captured_plans.replayable_slot(
                     plan.graph_fingerprint,
@@ -3224,13 +3261,16 @@ impl LiveExecBackend {
                     |lease| engine.is_graph_slot_live(lease),
                 )
             });
+            if replay_slot.is_some() && !self.follow_places(graph, plan)? {
+                replay_slot = None;
+            }
             if replay_slot.is_none()
-                && let Some(stale_lease) = self
+                && let Some(stale) = self
                     .cuda_state
                     .as_mut()
                     .and_then(|s| s.captured_plans.take_entry(plan.graph_fingerprint))
             {
-                self.engine.destroy_graph_slots(&[stale_lease]);
+                self.engine.destroy_graph_slots(&[stale.lease]);
                 if let Some(state) = self.cuda_state.as_ref() {
                     self.stats.captured_graph_count = state.captured_plans.len() as u64;
                 }
@@ -3249,9 +3289,6 @@ impl LiveExecBackend {
                         .map_err(|e| map_strassen_err("cuda_graph_replay_sync", 0, e))?;
                 }
                 if let Some(state) = self.cuda_state.as_mut() {
-                    if state.warm_graph_fast_paths.len() >= DEFAULT_MAX_CAPTURED_PLANS {
-                        state.warm_graph_fast_paths.clear();
-                    }
                     let entry = Self::build_warm_graph_fast_entry(
                         graph,
                         plan,
@@ -3322,7 +3359,9 @@ impl LiveExecBackend {
 
                 match begin_res {
                     Ok((slot_lease, cap_guard)) => {
+                        self.start_trace();
                         let body_res = self.run_schedule_compute_only(graph, plan);
+                        let trace = self.take_trace();
                         match body_res {
                             Ok(()) => {
                                 let end_res = {
@@ -3336,7 +3375,7 @@ impl LiveExecBackend {
                                     )
                                 };
                                 match end_res {
-                                    Ok(()) => {
+                                    Ok(source) => {
                                         let cuda = self.engine.cuda_inner().map_err(|e| {
                                             map_strassen_err("cuda_graph_sync", 0, e)
                                         })?;
@@ -3351,6 +3390,8 @@ impl LiveExecBackend {
                                                     plan_layout_digest,
                                                     arena_va,
                                                     pinned_vas: required_pinned_vas,
+                                                    places,
+                                                    sites: trace.map(|t| t.into_sites(source)),
                                                     lease: slot_lease,
                                                     last_touch: 0,
                                                 },
@@ -3358,11 +3399,9 @@ impl LiveExecBackend {
                                             if !evicted.is_empty() {
                                                 self.engine.destroy_graph_slots(&evicted);
                                             }
-                                            if state.warm_graph_fast_paths.len()
-                                                >= DEFAULT_MAX_CAPTURED_PLANS
-                                            {
-                                                state.warm_graph_fast_paths.clear();
-                                            }
+                                            state.warm_graph_fast_paths.retain(|&of, _| {
+                                                state.captured_plans.is_fingerprint_live(of, |_| true)
+                                            });
                                             let entry = Self::build_warm_graph_fast_entry(
                                                 graph,
                                                 plan,
@@ -3496,17 +3535,7 @@ impl LiveExecBackend {
             let slice = &plan.arena.value_slices[&inp_val];
             match &inputs[&inp_val] {
                 ExecInput::Host(bytes) => {
-                    if bytes.len() == 8
-                        && graph
-                            .value_desc(inp_val)
-                            .is_some_and(|d| d.dtype == DType::I64 && d.shape.is_empty())
-                        && let Some(state) = self.cuda_state.as_ref()
-                        && let Ok(mut guard) = state.cached_i64_scalars.lock()
-                    {
-                        let mut raw = [0u8; 8];
-                        raw.copy_from_slice(bytes);
-                        guard.insert(inp_val, i64::from_le_bytes(raw));
-                    }
+                    self.remember_scalar(graph, inp_val, bytes);
                     self.write_input(slice, bytes)?;
                 }
                 ExecInput::Device(handle) => {
@@ -3520,7 +3549,7 @@ impl LiveExecBackend {
                 }
                 ExecInput::DeviceDirect(handle) => {
                     let desc = graph
-                        .value_desc(inp_val)
+                        .bound_desc(inp_val, handle.desc())
                         .ok_or_else(|| ExecError::Backend {
                             context: format!("input {inp_val}"),
                             detail: "missing value descriptor".to_owned(),
@@ -3800,7 +3829,7 @@ impl LiveExecBackend {
             .map_err(|e| map_strassen_err("cuda_graphlet_end", 0, e))?
             .end_and_launch_capture_segment(slot_lease.slot_idx, cap_guard);
         match end_res {
-            Ok(()) => {
+            Ok(_) => {
                 let evicted = self
                     .cuda_state
                     .as_mut()
@@ -4063,8 +4092,7 @@ impl LiveExecBackend {
                 .map_or(0u64, |b| b.bytes() as u64);
             let has_parallel_events =
                 state.parallel_fork_event.is_some() && state.parallel_join_event.is_some();
-            let direct_inputs: BTreeSet<ValId> =
-                state.direct_device_input_ptrs.keys().copied().collect();
+            let direct_inputs = state.direct_device_input_ptrs.vals();
             let can_fuse_mmq_swiglu = |enc: WeightEncoding, m: usize, n: usize, k: usize| -> bool {
                 let Ok(cuda) = self.engine.cuda_inner() else {
                     return false;
@@ -4117,11 +4145,20 @@ impl LiveExecBackend {
                     .clone_from(&decode_opt.f32_val_strides);
             }
         }
+        self.trace_range();
+        let live = match self.cuda_state.as_ref() {
+            Some(state) => graph.live_descs(|val| state.direct_device_input_ptrs.desc(val)),
+            None => BTreeMap::new(),
+        };
+        let live_desc = |val: ValId| live.get(&val).or_else(|| graph.value_desc(val));
         let mut fused_prologues = 0usize;
         let run_res: Result<(), ExecError> = (|| {
             for (rel_idx, op) in plan.schedule[start_op..end_op].iter().enumerate() {
                 let op_idx = start_op + rel_idx;
                 if opt.skip_ops.contains(&op_idx) || decode_opt.skip_ops.contains(&op_idx) {
+                    continue;
+                }
+                if !self.trace_next(Some(op_idx)) {
                     continue;
                 }
                 if let ScheduleOp::ComputeNode {
@@ -4140,7 +4177,7 @@ impl LiveExecBackend {
                     })?;
                     let mut input_descs = Vec::with_capacity(node.inputs.len());
                     for &val_id in &node.inputs {
-                        input_descs.push(graph.value_desc(val_id).ok_or_else(|| {
+                        input_descs.push(live_desc(val_id).ok_or_else(|| {
                             ExecError::Backend {
                                 context: format!("node {node_id} input {val_id}"),
                                 detail: "value desc missing".to_owned(),
@@ -4149,7 +4186,7 @@ impl LiveExecBackend {
                     }
                     let mut output_descs = Vec::with_capacity(node.outputs.len());
                     for &val_id in &node.outputs {
-                        output_descs.push(graph.value_desc(val_id).ok_or_else(|| {
+                        output_descs.push(live_desc(val_id).ok_or_else(|| {
                             ExecError::Backend {
                                 context: format!("node {node_id} output {val_id}"),
                                 detail: "value desc missing".to_owned(),
@@ -4736,6 +4773,7 @@ impl LiveExecBackend {
             }
             Ok(())
         })();
+        self.trace_next(None);
         if fused_prologues > 0 {
             tracing::debug!(
                 fused_prologues,
@@ -8674,14 +8712,6 @@ fn collect_required_pinned_vas(
             }
         }
     }
-    for (&val_id, &ptr) in &state.direct_device_input_ptrs {
-        if graph.inputs.contains(&val_id) {
-            vas.insert(
-                ("__direct_input__".to_owned(), val_id.index().to_string()),
-                ptr,
-            );
-        }
-    }
     vas
 }
 
@@ -9665,6 +9695,16 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn release_idle_tensors(&mut self, peak: u64, shortfall: u64, in_use: &BTreeSet<u64>) -> u64 {
+        // On a card without a limit of its own, what the driver took for graphs lowers it.
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_mut().filter(|state| state.captured_plans.len() > 0) {
+            retire_graphs(&self.engine, state, true);
+            self.stats.captured_graph_count = 0;
+            if let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal()) {
+                pool.refresh_device_ceiling();
+            }
+            return 1;
+        }
         if self.memory_limit().is_some_and(|limit| peak > limit) {
             return 0;
         }
@@ -9855,8 +9895,8 @@ impl ExecBackend for LiveExecBackend {
                 .read_host_ram_tier(handle, expected_desc)?
                 .is_none()
         {
-            let (_off, len) = slice_bounds(slice, "bind_direct_device_input")?;
             self.tensor_store.touch_handle(handle);
+            let len = handle.byte_len() as usize;
             let ptr = self
                 .tensor_store
                 .cuda_device_ptr(handle, expected_desc, len)?;
@@ -9864,7 +9904,7 @@ impl ExecBackend for LiveExecBackend {
                 context: "bind_direct_device_input".to_owned(),
                 detail: "CUDA state not initialized".to_owned(),
             })?;
-            state.direct_device_input_ptrs.insert(val_id, ptr);
+            state.direct_device_input_ptrs.insert(val_id, ptr, expected_desc.clone());
             self.sync_tensor_store_stats();
             return Ok(());
         }
@@ -10041,7 +10081,7 @@ impl ExecBackend for LiveExecBackend {
             } else {
                 bytes.len().max(256)
             };
-            let allocated = self.alloc_state(alloc_len);
+            let allocated = self.alloc_state(alloc_len, alloc_len);
             let _exec_guard = cuda.lock_exec_stream();
             match allocated {
                 Ok(buf) => {
@@ -10165,6 +10205,65 @@ impl LiveExecBackend {
     /// Allocate a zero-initialized resident device tensor directly on GPU (`cuMemsetD8Async`)
     /// without allocating host zeros or counting H2D PCIe traffic (`cr-445`).
     pub fn alloc_zeroed_tensor(&mut self, desc: TensorDesc) -> Result<DeviceTensorId, ExecError> {
+        self.alloc_zeroed_tensor_to_grow(desc, 0)
+    }
+
+    /// `handle`'s tensor as one with more rows along `axis`, which are zeros, where it lies. `None`
+    /// if it isn't on the GPU, somebody else holds it too, or there is no room for more behind it.
+    /// `handle` is gone otherwise.
+    pub fn grow_tensor(
+        &mut self,
+        handle: &DeviceTensorId,
+        desc: &TensorDesc,
+        axis: usize,
+    ) -> Result<Option<DeviceTensorId>, ExecError> {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda()
+            && handle.desc().is_start_of(desc, axis)
+            && let Ok(len) = desc.byte_len()
+        {
+            let had = handle.byte_len();
+            let added = len - had;
+            let resident = self.tensor_store.resident_tensor_bytes();
+            if self.memory_limit().is_some_and(|limit| resident.saturating_add(added) > limit) {
+                return Ok(None);
+            }
+            let grown = self.with_room_for_state(
+                added as usize,
+                &BTreeSet::from([handle.id()]),
+                |be, cuda| {
+                    let Some(buf) = be.tensor_store.sole_cuda_device(handle) else {
+                        return Ok(false);
+                    };
+                    if !buf.grow(len as usize)? {
+                        return Ok(false);
+                    }
+                    let (driver, stream) = (cuda.driver_arc(), cuda.compute_stream());
+                    driver.memset_d8_on_stream(buf.ptr() + had, 0, added as usize, stream)?;
+                    Ok(true)
+                },
+            );
+            match grown {
+                Ok(true) => {
+                    let grown = self.tensor_store.reshape_cuda_device(handle, desc.clone())?;
+                    self.sync_tensor_store_stats();
+                    return Ok(Some(grown));
+                }
+                Ok(false) | Err(Error::OutOfMemory(_) | Error::ForeignMemoryPressure { .. }) => {}
+                Err(e) => return Err(map_strassen_err("grow_tensor", added, e)),
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = (handle, desc, axis);
+        Ok(None)
+    }
+
+    /// [`Self::alloc_zeroed_tensor`] that [`Self::grow_tensor`] can make `reserve` bytes long.
+    pub fn alloc_zeroed_tensor_to_grow(
+        &mut self,
+        desc: TensorDesc,
+        #[allow(unused_variables)] reserve: u64,
+    ) -> Result<DeviceTensorId, ExecError> {
         self.check_cuda_required("alloc_zeroed_tensor")?;
         let declared = desc
             .byte_len()
@@ -10206,7 +10305,7 @@ impl LiveExecBackend {
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("alloc_zeroed_tensor", declared, e))?;
             let alloc_len = if byte_len == 0 { 0 } else { byte_len.max(256) };
-            let allocated = self.alloc_state(alloc_len);
+            let allocated = self.alloc_state(alloc_len, reserve as usize);
             let _exec_guard = cuda.lock_exec_stream();
             match allocated {
                 Ok(buf) => {
