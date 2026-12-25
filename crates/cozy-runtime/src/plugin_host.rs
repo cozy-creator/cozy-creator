@@ -3059,7 +3059,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registry_serves_flux_3_klein_and_reports_unmigrated_models_cleanly() {
+    fn builtin_registry_serves_every_builtin_and_refuses_an_unknown_model_by_name() {
         let host = PluginHost::default_builtin();
         assert!(host.registry().contains("birefnet"));
         assert!(host.registry().contains("_/birefnet"));
@@ -3168,8 +3168,7 @@ mod tests {
             }
         }
 
-        // Unmigrated legacy family refuses loudly with `model_unmigrated`.
-        assert!(host.registry().is_known_unmigrated("sdxl"));
+        // A model without a crate is refused before a run, by its name.
         let meta = HostPrepareMeta {
             application: "sdxl:app",
             variant_name: "sdxl",
@@ -3181,11 +3180,8 @@ mod tests {
         let err = host
             .prepare_request("sdxl", "generate", &json!({"prompt": "hi"}), &meta)
             .err()
-            .expect("unmigrated sdxl must fail cleanly");
-        assert!(
-            err.contains("model_unmigrated"),
-            "expected model_unmigrated refusal, got: {err}"
-        );
+            .expect("sdxl has no crate");
+        assert_eq!(err, "no #[entrypoint] package registered for `sdxl`");
     }
 
     #[test]

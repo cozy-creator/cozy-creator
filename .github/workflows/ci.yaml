@@ -17,7 +17,8 @@ on:
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.merge_group.head_ref || github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # A push to an RC or master lets the running tests end; the newest push waits behind them.
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:
   contents: read

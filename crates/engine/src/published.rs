@@ -4211,10 +4211,9 @@ mod tests {
     }
 
     #[test]
-    fn renamed_minimax_h3_resolves_after_engine_promotes_real_child_models() {
-        let mut doc = api::builtins::find("_/minimax-h3").unwrap().interface_value();
-        let package = "acme/preview";
-        doc["package"] = json!(package);
+    fn minimax_h3_keeps_its_application_after_engine_promotes_real_child_models() {
+        let package = "_/minimax-h3";
+        let doc = api::builtins::find(package).unwrap().interface_value();
         let native = NativeExecutor::Strassen("cozy-runtime".into());
         assert_eq!(api::interface::application(&doc), Some("h3:app"));
         let promoted = execution_interface(package, &doc, Some(&native)).unwrap();

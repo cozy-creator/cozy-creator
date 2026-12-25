@@ -1459,7 +1459,7 @@ mod tests {
         assert_eq!(gen_models[2]["on_demand"], true);
 
         // 2. Real `_/minimax-h3/upscale@0.17.0` + `generate` shape: CPU parents calling
-        //    `regenerate_shot` (same package) + `_/seedvr2/upscale` (external package ignored!).
+        //    `regenerate_shot` (same package) + `acme/upscaler/upscale` (not built in: ignored!).
         let h3_interface = serde_json::json!({
             "format": "cozy.package.interface/1",
             "application": "h3:app",
@@ -1470,7 +1470,7 @@ mod tests {
                     "models": [],
                     "calls": [
                         {
-                            "package": "_/seedvr2",
+                            "package": "acme/upscaler",
                             "function": "upscale",
                             "models": [{ "path": "upscale.models.model", "class": "SeedVR2", "default": "numz/seedvr2@0.1.0" }]
                         },
@@ -1537,7 +1537,7 @@ mod tests {
         let up = api::interface::entrypoint(&held.record.interface, "upscale").unwrap();
         assert!(!api::interface::cpu(up));
         let up_models = api::interface::models(up);
-        assert_eq!(up_models.len(), 3, "upscale must promote all 3 regenerate_shot slots and ignore cross-package seedvr2");
+        assert_eq!(up_models.len(), 3, "upscale must promote all 3 regenerate_shot slots and ignore a package that isn't built in");
         assert_eq!(up_models[0]["path"], "upscale.models.base_model");
         assert_eq!(up_models[1]["path"], "upscale.models.regenerate_lora");
         assert_eq!(up_models[2]["path"], "upscale.models.latent_upscaler");
