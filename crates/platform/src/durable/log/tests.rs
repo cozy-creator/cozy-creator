@@ -600,11 +600,11 @@ fn a_left_log_waits_for_no_other_program() {
 fn a_step_that_wrote_nothing_waits_for_the_repair() {
     let project = Project::new();
     put(&project.writer, 6).unwrap();
-    let commit = project.durable.committed();
+    let commit = || project.durable.committed_at(project.writer.total_changes());
     project.refuses(&[ALL; 6]);
     for _ in 0..3 {
         let left = disk().as_ref().unwrap().log.refuses.len();
-        assert!(project.durable.wait(commit).is_err());
+        assert!(project.durable.wait(commit()).is_err());
         assert!(
             disk().as_ref().unwrap().log.refuses.len() < left,
             "the disk was asked"
@@ -613,9 +613,9 @@ fn a_step_that_wrote_nothing_waits_for_the_repair() {
     }
     project.refuses(&[]);
     let flushes = project.durable.sync_count();
-    project.durable.wait(commit).unwrap();
+    project.durable.wait(commit()).unwrap();
     assert_eq!(project.cut(), 6);
-    project.durable.wait(commit).unwrap();
+    project.durable.wait(commit()).unwrap();
     assert_eq!(project.durable.sync_count(), flushes + 1);
 }
 
@@ -678,33 +678,8 @@ fn a_checkpoint_flushes_what_another_saved() {
     assert_eq!(project.cut(), 6);
 }
 
-/// cr-571: a step that wrote nothing has the number of the save before it. If the flush of that one failed, it doesn't pass by it: it fails as
-/// long as the disk refuses, and then waits for the repair.
-#[test]
-fn a_step_that_wrote_nothing_waits_for_the_repair() {
-    let project = Project::new();
-    let step = || {
-        let durable = &project.durable;
-        durable.wait(durable.committed_at(project.writer.total_changes()))
-    };
-    step().unwrap();
-    put(&project.writer, 6).unwrap();
-    project.refuses(&[ALL; 6]);
-    for _ in 0..3 {
-        let left = disk().as_ref().unwrap().log.refuses.len();
-        assert!(step().is_err());
-        assert!(disk().as_ref().unwrap().log.refuses.len() < left, "the disk was asked");
-        assert_eq!(project.cut(), 5);
-    }
-    project.refuses(&[]);
-    let flushes = project.durable.sync_count();
-    step().unwrap();
-    assert_eq!(project.cut(), 6);
-    step().unwrap();
-    assert_eq!(project.durable.sync_count(), flushes + 1);
-}
-
-/// cr-571: the same for a log that no `Log` watches, as that of the engine's runs.
+/// cr-571: a step that wrote nothing asks the disk again after a flush that failed, also for a log that no `Log` watches, as that of the
+/// engine's runs.
 #[test]
 fn a_step_that_wrote_nothing_asks_a_plain_log_again() {
     let dir = tempfile::tempdir().unwrap();
