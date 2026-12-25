@@ -41,6 +41,16 @@ pub(super) fn check() -> Result<(), ExecError> {
     }
 }
 
+/// `run` for another thread, where it stops with this thread's invocation.
+#[cfg(feature = "cuda")]
+pub(super) fn carried<T>(run: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let flag = ACTIVE.with_borrow(Clone::clone);
+    move || match flag {
+        Some(flag) => with_request_cancellation(flag, run),
+        None => run(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

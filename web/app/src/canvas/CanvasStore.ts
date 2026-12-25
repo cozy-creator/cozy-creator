@@ -70,6 +70,7 @@ import {
   stripRolePrefix,
 } from "./ranges"
 import { orbitOf } from "./Orbit"
+import { addPhotos } from "./character/edit"
 import { characterOf, resolveLook } from "./character/model"
 import { asName, freeName, nameKey } from "./names"
 import {
@@ -3751,6 +3752,13 @@ export class CanvasStore {
     const asset = rec?.asset
     if (!rec || !asset || asset.timeline || madeHere(asset.tool)) return false
     const key = rec.localName
+    if (asset.fields?.character) {
+      const source = file.from && this.get(file.from)
+      const media = source && file.number && versionIn(source.asset, file.number)?.main
+      if (media && media.sha256 === file.sha256) addPhotos(this, rec.id, [`${file.from}.${file.number}`])
+      else this.note("Choose a saved photo.")
+      return true
+    }
     if (!asset.tool && asset.kind !== file.field) {
       this.note(`${key} is ${an(asset.kind)} ${asset.kind} box, so it can't take ${an(file.field)} ${file.field}`)
       return true
@@ -4796,6 +4804,7 @@ export class CanvasStore {
     const editMode = role.kind === "edit"
     const plate = slots.find(isEditPlate)
     const slotMode = role.kind === "slot" ? slotFieldFor(slots, role.key) : editMode ? plate : undefined
+    const faceMode = role.kind === "slot" && role.key === "face" && !slotMode
     const plainOrbit =
       role.kind === "slot" &&
       !slotMode &&
@@ -4804,7 +4813,7 @@ export class CanvasStore {
         const file = this.fileOf(role.raw, besides)
         return Boolean(file?.field === "video" && orbitOf(file))
       })()
-    if (role.kind === "slot" && !slotMode && !plainOrbit) return []
+    if (role.kind === "slot" && !slotMode && !faceMode && !plainOrbit) return []
     const query = role.kind === "reference" || plainOrbit ? typed : rest
     const prefix = slotMode ? `${slotMentionPrefix(slotMode)}:` : editMode ? "Edit:" : ""
     const isTextAsset = (name: string) => this.kindOf(name, besides) === "text"
@@ -4837,9 +4846,13 @@ export class CanvasStore {
       const character = base && characterOf(this.valueOf(base, "character"))
       if (character) {
         return character.looks.filter((look) => look.approved && nameKey(look.name).startsWith(nameKey(selector[2])))
-          .map((look) => base + "." + look.name)
+          .map((look) => (faceMode ? "Face:" : "") + base + "." + look.name)
       }
     }
+    const facesOf = (names: string[]) => names
+      .filter((name) => characterOf(this.valueOf(name, "character"))?.looks[0]?.approved)
+      .map((name) => "Face:" + name)
+    if (faceMode) return facesOf(this.boxesLike(nameKey(query), besides))
     const version = /^(.+)\.(\d*)$/.exec(query)
     if (version) {
       const of = isSelf(version[1]) ? besides : this.nameOf(version[1])
@@ -4883,6 +4896,10 @@ export class CanvasStore {
     const allBoxes = lowered ? this.boxesLike("", besides) : boxes
     const prefixMatched: string[] = []
     const secondary: string[] = []
+    if (!slotFieldFor(slots, "face")) {
+      if (lowered && "face:".startsWith(lowered)) prefixMatched.push(...facesOf(allBoxes))
+      else prefixMatched.push(...facesOf(boxes))
+    }
     const editPrefixMatch = Boolean(lowered && "edit:".startsWith(lowered))
     const editCandidates = plate ? [] : editPrefixMatch
       ? [
@@ -4958,6 +4975,15 @@ export class CanvasStore {
     const said = this.mentionOf(mention, asset)
     const rec = said && this.get(said.name)
     if (!rec) return null
+    const role = mentionRoleOf(mention)
+    if (role.kind === "slot" && role.key === "face") {
+      const character = characterOf(valueIn(rec, "character"))
+      if (character) {
+        const look = said.look ? resolveLook(character, said.look) : character.looks[0]
+        const take = look?.takes.find((t) => t.id === look.approved)
+        return take ? { output: "face", field: "image", path: "", sha256: take.face } : null
+      }
+    }
     if (said.number === undefined) return selectedOf(rec)
     const main = versionIn(rec.asset, said.number)?.main
     return main ? { ...main, number: said.number } : null
@@ -5008,7 +5034,7 @@ export class CanvasStore {
 
   private targetFor(name: string): DropTarget | null {
     const rec = this.get(name)
-    if (rec?.asset?.kind === "image" && rec.asset.tool) {
+    if (rec?.asset?.kind === "image" && (rec.asset.tool || rec.asset.fields?.character)) {
       this.setHot(name)
       return { over: () => {}, drop: (names) => this.takeInto(name, names) }
     }
@@ -5043,7 +5069,7 @@ export class CanvasStore {
     const rest: string[] = []
     for (const name of merging) {
       const rec = this.get(name)
-      const file = rec?.asset && rec.asset.kind === kind && !rec.asset.timeline ? shownOf(rec) : undefined
+      const file = rec?.asset && rec.asset.kind === kind && !rec.asset.timeline && !rec.asset.fields?.character ? shownOf(rec) : undefined
       if (file && this.joinVersion(target, { ...file, path: file.path || "" }, file.sha256, name, edit)) merged.push(name)
       else rest.push(name)
     }
@@ -5057,6 +5083,7 @@ export class CanvasStore {
     const asset = rec?.asset
     const given = [...new Set(names)].filter((name) => name !== target)
     if (!rec || !asset || !given.length) return
+    if (asset.fields?.character) return addPhotos(this, rec.id, given)
     const tags = given.map((name) => `<${name}>`)
     const asText = (held: unknown) => [typeof held === "string" ? held.trimEnd() : "", ...tags].filter(Boolean).join(" ")
     const fields = fieldsOf(asset, this.tools.get())

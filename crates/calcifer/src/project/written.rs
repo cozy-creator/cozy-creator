@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     folder::prefix_of,
-    format::{ASSET_TYPE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed, read_as},
+    format::{ASSET_TYPE, VIDEO_TIMELINE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed, read_as},
     graph::{mention, mention_moved, name_key},
 };
 
@@ -18,7 +18,7 @@ use super::{
 pub(super) const TOOL: &str = "tool";
 const SECTION: &str = "assets";
 /// What a box holds whatever its tool: the platform's words.
-const BOX: [&str; 13] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
+const BOX: [&str; 14] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
 
 /// A project's boxes and what else it says, in order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -369,6 +369,13 @@ pub(crate) enum Start {
 pub(super) fn rename_field_mentions(key: &str, value: &mut Value, renamed: &dyn Fn(&str) -> Option<String>) {
     match key {
         ENHANCED => {}
+        VIDEO_TIMELINE => {
+            for span in value.get_mut("generate").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(prompt) = span.get_mut("prompt") {
+                    mentions_renamed(prompt, renamed);
+                }
+            }
+        }
         "character" if value.get("looks").is_some_and(Value::is_array) => {
             if let Some(raws) = value.get_mut("raws") {
                 mentions_renamed(raws, renamed);

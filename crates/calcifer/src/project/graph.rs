@@ -33,6 +33,11 @@ pub(crate) enum MentionRole<'a> {
 }
 
 impl MentionRole<'_> {
+    /// Character scope uses the existing prefix grammar and keeps its original spelling.
+    pub(crate) fn is_face(&self) -> bool {
+        matches!(self, Self::Slot(raw) if raw.eq_ignore_ascii_case("face"))
+    }
+
     pub(crate) fn is_reference(&self) -> bool {
         matches!(self, Self::Reference)
     }
