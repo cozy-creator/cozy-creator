@@ -35,7 +35,8 @@ def begun(by, tag, plain, edits=6):
 MINE = lambda tag: Home(f"home-new-{tag}", BUILDS["mine"])
 def with_mine(p, h): p.h = h; return p
 # 1. A gap that an earlier build left.
-for by in ("rc",):
+PART = os.environ.get("PART", "")
+for by in () if PART else ("rc",):
     for plain in (True, False):
         tag = f"gap-{by}-{'plain' if plain else 'encrypted'}"
         for turn in range(6):
@@ -63,7 +64,7 @@ for by in ("rc", "mine"):
     with open(f, "r+b") as raw: raw.seek(16 + 2000); x = raw.read(64); raw.seek(16 + 2000); raw.write(bytes(255 - b for b in x))
     there, w = opened(h, p, tag, tag); check(f"{tag}: it opens with all that was saved", there is not None and all(n in there for n in saved), (saved, there)); cut(h, p); disk.end()
 # 3. A log that the new build wrote, never closed, read by the others and by SQLite alone.
-for by in ("rc",):
+for by in () if PART else ("rc",):
     for plain in (True, False):
         tag = f"new-log-{by}-{'plain' if plain else 'encrypted'}"; disk, h, p, saved, page = begun(by, tag, plain, 3); page.close(); plain or p.lock(); h.kill(signal.SIGTERM); time.sleep(1); new = MINE(tag); new.start(); with_mine(p, new); plain or p.unlock()
         for n in range(8): c, said = edit(p, f"n{n}"); c or saved.append(f"n{n}"); c and say("  refused:", said)
