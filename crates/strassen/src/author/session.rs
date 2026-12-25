@@ -2232,7 +2232,7 @@ mod tests {
             estimated_transfer_stall_ms: 0.0,
             peak_total_vram_bytes,
             quant_act_scratch_bytes: 0,
-            pinned_prefix_blocks: 0,
+            streamed_blocks: Vec::new(),
             ring_slots: 0,
             ulysses_plan: None,
             schedule: Vec::new(),

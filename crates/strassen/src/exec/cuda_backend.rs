@@ -9,7 +9,7 @@
 //! - Pre-allocates the planned [`crate::exec::ArenaLayout`] and staging/ring slot buffers once at
 //!   `prepare()` (`Preparing -> Ready`), tracking exact device allocations so
 //!   `allocations_since_ready() == 0` from `Ready` through `TerminalJoin`.
-//! - Keeps `LoopPrefix` / pinned prefix weights resident across denoising steps and warm requests
+//! - Keeps resident blocks' weights on the card across denoising steps and warm requests
 //!   with **0 B** warm movement (`stats().pinned_bytes_uploaded_last_run == 0`).
 //! - Maps `varena` / CUDA out-of-memory failures cleanly to [`ExecError::OutOfMemory`] so
 //!   [`crate::exec::OomStepDownRunner`] frees what lacked, or steps down one residency tier, and
@@ -645,7 +645,7 @@ pub struct LiveBackendStats {
     /// Number of `prepare()` calls completed.
     pub prepare_count: u64,
     /// Number of `prepare()` calls where 100% of required pinned weights were already resident
-    /// (`0 B` moved for pinned prefix blocks).
+    /// (`0 B` moved for resident blocks).
     pub warm_prepare_hits: u64,
     /// Cumulative bytes uploaded into pinned resident storage across the backend's lifetime.
     pub pinned_bytes_uploaded_total: u64,
@@ -8858,7 +8858,7 @@ fn collect_required_pinned_vas(
             vas.insert(key, buf.ptr());
         }
     }
-    for block in graph.blocks.iter().take(plan.pinned_prefix_blocks) {
+    for block in plan.resident_blocks(graph) {
         for w in &block.weights {
             let key = w.scoped_cache_key();
             if let Some(buf) = state.pinned.get(&key) {
@@ -9077,7 +9077,7 @@ impl ExecBackend for LiveExecBackend {
         self.cost_tracker
             .begin_plan(plan.graph_fingerprint, graph.blocks.len());
 
-        // Collect all required pinned weights (non-block pinned + pinned prefix blocks 0..K),
+        // Collect all required pinned weights (non-block pinned + resident blocks),
         // keyed by `scoped_cache_key()` so `ops.slot_with` adapter subsets remain distinct (`A11`).
         let mut required_pinned: BTreeMap<WeightKey, WeightRef> = BTreeMap::new();
         for w in plan.resident_weights(graph) {

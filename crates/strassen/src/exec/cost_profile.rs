@@ -714,13 +714,13 @@ mod tests {
             .plans
             .remove(0);
         let want = PartialResidentPin {
-            pinned_prefix_blocks: 1,
-            tail_ring_slots: 2,
+            resident_blocks: 1,
+            ring_slots: 2,
         };
         assert_eq!(fp_p.residency_mode, want);
         assert!(
             fp_p.estimated_transfer_stall_ms < 1e-6
-                && (sp_p.estimated_transfer_stall_ms - 108.0).abs() < 1e-3
+                && (sp_p.estimated_transfer_stall_ms - 104.0).abs() < 1e-3
         );
 
         let shared = Arc::new(Mutex::new(st));
