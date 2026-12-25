@@ -7,9 +7,9 @@
 //! `adapter_config.json`: the source's own (its file, or diffusers' `lora_adapter_metadata`) with
 //! `alpha_pattern`, `rank_pattern` and `use_rslora` folded into per-module `.alpha`, or kohya's
 //! training metadata mapped. A kohya `.alpha` is the α its loaders apply: it is stored as an F32
-//! scalar whatever its source dtype, a module without one in a file that has them takes α = r (as
-//! kohya does), and the config's `lora_alpha` is their commonest value, so a reader of PEFT's
-//! config alone scales as one of the factors does.
+//! scalar whatever its source dtype. In a file that has them and no config of its own, a module
+//! without one takes α = r (as kohya does), and the config's `lora_alpha` is their commonest value,
+//! so a reader of PEFT's config alone scales as one of the factors does.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -99,7 +99,7 @@ mod saved_tests {
 /// PEFT's `adapter_config.json` for LoRA `modules` (module, rank): `source`'s fields where it
 /// states them (its patterns as they are: a caller that folds them into `.alpha` empties them),
 /// else `r` the commonest rank, `target_modules` the modules, `lora_alpha` `r` when every rank is
-/// `r` (omitted otherwise: each module states its own `.alpha`), `base_model_name_or_path`
+/// `r` (omitted otherwise: each module states its own `.alpha`, or takes its rank), `base_model_name_or_path`
 /// `base_model`, else the source's, else kohya's `ss_sd_model_name`, `modules_to_save` the whole
 /// modules it `carries` beside the source's, and each `reference_*` field of its metadata
 /// ([`REFERENCE`]) as JSON: `True`/`False` (Python's) and `true`/`false` a boolean, a JSON number
