@@ -594,9 +594,21 @@ mod tests {
             assert!(engine.with_journal(|journal| journal.claim(&run.id, 1)).unwrap());
             run.id
         };
-        let ends: [(&str, &dyn Fn() -> String); 9] = [
+        let ends: [(&str, &dyn Fn() -> String); 10] = [
             ("finished", &|| engine.finish(&running("finished"), failed()).unwrap().id),
             ("left by its executor", &|| { let run = running("left"); engine.reconcile().unwrap(); engine.cancel(&run, "actor").unwrap().id }),
+            ("ended once its process has", &|| {
+                let run = running("outlived");
+                let mut process = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+                let birth = platform::process::Birth::of(process.id()).unwrap();
+                engine.with_journal(|journal| journal.register_process(&run, birth.clone())).unwrap();
+                engine.defer_completion(&run, failed(), vec![birth]).unwrap();
+                engine.reconcile().unwrap();
+                assert!(!engine.get(&run).unwrap().state.terminal() && !writes());
+                process.kill().and_then(|()| process.wait()).unwrap();
+                engine.reconcile().unwrap();
+                run
+            }),
             ("not prepared", &|| engine.end_preparation(&accept(&runs, "unprepared", "", Some(&one)), failed()).unwrap().id),
             ("not started", &|| engine.fail_unstarted(&accept(&runs, "unstarted", "", Some(&one)), "gpu_lost", "it's gone").unwrap().id),
             ("stopped before it's sent again", &|| {
