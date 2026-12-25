@@ -1159,12 +1159,21 @@ enum Keep<'a> {
 /// symlink, a second mount, its name in another case) holds no other project.
 fn original(store: &crate::store::Store, id: &str, dir: &FsPath) -> Option<crate::state::KnownProject> {
     use platform::durable::FileId;
-    let known = store.known_project(id).ok().flatten().filter(|known| known.path != dir)?;
-    if FileId::at(&known.path).is_ok_and(|other| FileId::at(dir).is_ok_and(|here| here == other)) { return None; }
-    let holds = if vault::encrypted(&known.path) {
-        project_vault::Keybag::load(&known.path.join(project_vault::KEYBAG_FILE)).is_ok_and(|keybag| keybag.info().project_id == id)
-    } else { kept_identity(&known.path).is_some_and(|(held, _)| held == id) };
-    holds.then_some(known)
+    let here = |path: &FsPath| path == dir || FileId::at(path).is_ok_and(|other| FileId::at(dir).is_ok_and(|here| here == other));
+    let holds = |path: &FsPath| if vault::encrypted(path) { vault::kept_in_keybag(path) } else { kept_identity(path) }.is_some_and(|(held, _)| held == id);
+    match store.known_project(id).ok().flatten() {
+        Some(known) if here(&known.path) => return None,
+        Some(known) if holds(&known.path) => return Some(known),
+        _ => {}
+    }
+    // A locked project is in the index by its folder alone (cl-1598): the keybag there says its id. Of two encrypted folders with one id,
+    // each opens while the other is locked, and one that's decrypted keeps it, there (`plain_again`) and wherever it's moved.
+    if vault::encrypted(dir) { return None; }
+    let mut locked = store.project_roots().ok()?;
+    locked.retain(|(row, _)| row.starts_with(LOCKED));
+    if locked.iter().any(|(_, path)| here(path)) { return None; }
+    let (row, _) = locked.into_iter().find(|(_, path)| holds(path) && !vault::decrypted_since(dir, id, path))?;
+    store.known_project(&row).ok().flatten()
 }
 
 /// The turn to give a new copy in `dir` its own id, from before its identity is read until it's written: opened twice at once, it gets

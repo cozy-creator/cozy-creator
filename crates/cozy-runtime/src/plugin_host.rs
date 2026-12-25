@@ -3171,7 +3171,19 @@ mod tests {
             GroupMeta, Location, Metadata, ObjectRef, Tensor,
         };
 
-        let biref_cfg = birefnet::BiRefNetConfig::tiny_test();
+        let biref_cfg = birefnet::BiRefNetConfig {
+            embed_dim: 16,
+            depths: [2, 2, 2, 2],
+            num_heads: [2, 4, 4, 8],
+            window_size: 2,
+            mlp_ratio: 2.0,
+            dec_inter_channels: 8,
+            aspp_mid_channels: 8,
+            ipt_inter_channels: 8,
+            gdt_channels: 4,
+            input_size: 32,
+            ..birefnet::BiRefNetConfig::default()
+        };
         let make_header = |specs: &[(String, Vec<usize>, strassen::DType)]| {
             let mut cursor = 0u64;
             let align = tensorfs::format::ALIGN;
@@ -3234,7 +3246,27 @@ mod tests {
             .unwrap()
         };
 
-        let specs = biref_cfg.weight_specs().unwrap();
+        let in_desc = strassen::prelude::TensorDesc::new(
+            vec![1, biref_cfg.in_channels, biref_cfg.input_size, biref_cfg.input_size],
+            strassen::DType::Bf16,
+            strassen::prelude::Layout::Nchw,
+        );
+        let graph = strassen::prelude::Ops::record(
+            &[("image", in_desc)],
+            &strassen::author::ProbeWeightResolver,
+            |ops, ins| birefnet::birefnet_logits_forward(ops, ins[0], &biref_cfg, false),
+        )
+        .unwrap();
+        let specs: Vec<(String, Vec<usize>, strassen::DType)> =
+            strassen::author::derive_manifest_from_graph(&graph, |_| false)
+                .unwrap()
+                .weights
+                .into_iter()
+                .map(|w| {
+                    let dt = birefnet::BiRefNetConfig::dense_weight_dtype(&w.key);
+                    (w.key, w.shape.as_slice().to_vec(), dt)
+                })
+                .collect();
         let valid_header = make_header(&specs);
         let resolved = resolve_checkpoint(&valid_header).expect("resolve valid BiRefNet header");
         assert_eq!(resolved.family(), "bi-ref-net");

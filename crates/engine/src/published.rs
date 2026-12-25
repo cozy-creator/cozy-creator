@@ -948,7 +948,10 @@ impl Publisher {
             let name = key.to_string();
             let held = service.engine.read_journal(|j| j.named(&name)).map_err(io_failure)?;
             let held = held.and_then(|(answer, read)| Some((serde_json::from_str::<Answer>(&answer).ok()?, read)));
-            let dated = held.as_ref().is_some_and(|(answer, _)| answer.dated(&self.store, hardware));
+            // With none of its file here the Hub is asked for it anyway, and one from before its conversion is no answer any more.
+            let here = held.as_ref().and_then(|(answer, _)| storage::structure(&self.store, &answer.header.id()).ok());
+            let old = here.as_ref().is_some_and(|(_, read)| old(read));
+            let dated = here.is_none() || old || held.as_ref().is_some_and(|(answer, _)| answer.dated(&self.store, hardware));
             match held {
                 Some((answer, read)) if !dated => {
                     if stale(read) {
@@ -961,6 +964,9 @@ impl Publisher {
                         let kept = serde_json::to_string(&answer).map_err(|e| io_failure(io::Error::other(e)))?;
                         service.engine.with_journal(|j| j.bind_named(&name, &kept)).map_err(io_failure)?;
                         answer
+                    }
+                    (Err((code, why)), Some(_)) if old => {
+                        return Err((code, format!("This copy of {} is from before its conversion on the Hub, and the new one couldn't be fetched: {why}", named.model)));
                     }
                     (Err(failure), Some((answer, _))) => stays(&named, answer, hardware, failure),
                     (Err(failure), None) => return Err(failure),
@@ -1116,7 +1122,10 @@ impl Publisher {
         // Asked for room, it has the header.
         let room = |absent| {
             let read = named.header().ok().and_then(|header| storage::structure(&self.store, &header.id()).ok());
-            let runs = read.map_or(Ok(()), |(_, read)| self.runnable(Some(source), (&named.model, &named.release, &named.lane), &read));
+            let runs = read.map_or(Ok(()), |(header, read)| match old(&read) {
+                true => Err(("model_outdated", outdated(&read, &header.id(), &named.model))),
+                false => self.runnable(Some(source), (&named.model, &named.release, &named.lane), &read),
+            });
             if let Err((_, why)) = runs {
                 warn(&why);
             }
@@ -1231,37 +1240,6 @@ impl Publisher {
     /// (`refresh`). A plan is this commit's work, so another commit makes its own, from the answers and files held.
     fn resolution_key(installation: &Installation, request: &Request, gpus: &str, catalog: u64) -> io::Result<String> {
         let alias = &installation.alias;
-        let choices: Vec<_> = request
-            .choices
-            .iter()
-            .map(|c| {
-                json!([
-                    c.parameter,
-                    c.model,
-                    c.release,
-                    c.lane,
-                    c.manifest
-                        .as_ref()
-                        .map(|m| (sha256::hex(&m.digest), m.length)),
-                    c.source,
-                    c.profiles,
-                    // Adapter order and strength are part of what the slot runs.
-                    c.adapters
-                        .iter()
-                        .map(|a| [
-                            &a.model,
-                            &a.release,
-                            &a.lane,
-                            &a.manifest,
-                            &a.component,
-                            &a.source_component,
-                            &a.strength,
-                            &a.source
-                        ])
-                        .collect::<Vec<_>>()
-                ])
-            })
-            .collect();
         let origin = request.origin();
         let package = request.installed.as_ref().map(|i| i.package.as_str()).unwrap_or(&request.package);
         let capability = request.source.as_ref().is_some_and(|source| source.capability.is_some());
@@ -1269,7 +1247,7 @@ impl Publisher {
             .ok()
             .map(|iface| unneeded_slots(&iface, &request.entrypoint, &request.input).into_iter().collect())
             .unwrap_or_default();
-        let mut key = json!({"cozy":api::VERSION,"installation":alias,"package":package,"hub":origin,"owner":request.owner,"capability":capability,"catalog":catalog,"entrypoint":request.entrypoint,"choices":choices,"row":gpus,"gpus":request.gpus,"lane":request.lane});
+        let mut key = json!({"cozy":api::VERSION,"installation":alias,"package":package,"hub":origin,"owner":request.owner,"capability":capability,"catalog":catalog,"entrypoint":request.entrypoint,"choices":request.choices,"row":gpus,"gpus":request.gpus,"lane":request.lane});
         if !skipped.is_empty() {
             key["skipped"] = json!(skipped);
         }
@@ -2141,8 +2119,11 @@ impl Publisher {
                     tracing::info!("run {}: {}: its structure landed in {} ms", job.caller, grant.slot, began.elapsed().as_millis());
                 }
             }
-            let (_, read) = storage::structure(&self.store, &grant.manifest)
+            let (header, read) = storage::structure(&self.store, &grant.manifest)
                 .map_err(|e| ("checkpoint_absent", format!("{}: {e}", grant.manifest)))?;
+            if old(&read) && !holds_lora(slot) {
+                return Err(("model_outdated", outdated(&read, &header.id(), &grant.model)));
+            }
             // A model made from its source is called by that, as its person wrote it.
             let (source, named) = match imported.get(&grant.manifest) {
                 Some(source) => (None, (tensorfs::fetch::shown(source), "", "")),
@@ -2303,11 +2284,14 @@ fn forward(source: &hub::Source, named: Named, stop: &Stop) -> (Named, Option<St
     }
 }
 
+fn holds_lora(slot: &Value) -> bool {
+    api::choices::holds_lora(api::interface::slot_param(slot).unwrap_or_default(), slot["class"].as_str().unwrap_or_default())
+}
+
 /// A call's main model, the one a run's `--lane` names (owner, 10-22), of the slots it binds. Its LoRAs and auxiliary models
 /// take their own choice's lane, else the Hub's pick.
 fn main_models(slots: &[Value]) -> Vec<&Value> {
-    let lora = |slot: &Value| api::choices::holds_lora(api::interface::slot_param(slot).unwrap_or_default(), slot["class"].as_str().unwrap_or_default());
-    let built = slots.iter().filter(|slot| crate::gpu_service::constructed(slot) && !lora(slot));
+    let built = slots.iter().filter(|slot| crate::gpu_service::constructed(slot) && !holds_lora(slot));
     api::choices::main_slots(built.map(|slot| (slot, slot["primary"] == true, slot["on_demand"] != true)))
 }
 
@@ -2603,24 +2587,28 @@ fn make_source(
     Ok(made(header))
 }
 
-/// Why nothing new is made from `model`, whose `header` is `cozytensors/1`, and what to do about it: its owner imports it again; a
-/// Hub model is converted there.
-pub(crate) fn outdated(store: &Store, header: &ObjectRef, model: &str) -> String {
+/// Whether a checkpoint is one that no run loads any more, in `cozytensors/1`. A LoRA in it still goes onto a model.
+pub(crate) fn old(read: &Header) -> bool {
+    !read.is_v2() && !tensorfs_tools::family::Facts::of(read).is_some_and(|facts| facts.lora)
+}
+
+/// Why nothing runs or is made from `model`, whose header `read` (its `id`) is `cozytensors/1`, and what to do about it: its owner
+/// imports it again; a Hub model is converted there.
+pub(crate) fn outdated(read: &Header, id: &str, model: &str) -> String {
     let Some(name) = model.strip_prefix("local/").or(Some(model).filter(|m| m.is_empty())) else {
         // A project can hold a checkpoint from before its model was converted.
         return format!("This copy of {model} is from before its conversion on the Hub. Choose {model} again, by its name. If you \
             read this again then, it's still being converted, and this works once that's done.");
     };
-    let read = store.read(header).ok().and_then(|bytes| tensorfs::format::Header::from_cbor(&bytes).ok());
-    let noun = if read.as_ref().and_then(tensorfs_tools::family::Facts::of).is_some_and(|facts| facts.lora) { "lora" } else { "model" };
-    let source = (read.as_ref()).and_then(|h| h.metadata.get("source")?.as_str().map(str::to_owned));
+    let noun = if tensorfs_tools::family::Facts::of(read).is_some_and(|facts| facts.lora) { "lora" } else { "model" };
+    let source = read.metadata.get("source").and_then(|source| source.as_str());
     match name {
-        "" => format!("The checkpoint {} was made by an earlier version of Cozy. Make it again, then run this again.", header.id()),
+        "" => format!("The checkpoint {} was made by an earlier version of Cozy. Make it again, then run this again.", id),
         // Made for the run that named its source, which imports it again by itself.
         made if made.starts_with("source-") => format!("{} is in the format of an earlier version of Cozy. Run this again with its source. If that is a \
-            .cozytensors file, use what the file was made from.", source.as_deref().unwrap_or(model)),
+            .cozytensors file, use what the file was made from.", source.unwrap_or(model)),
         _ => format!("{model} was imported by an earlier version of Cozy. Import it again, then run this again: cozy {noun} install {} {model}",
-            source.as_deref().unwrap_or("<its source>")),
+            source.unwrap_or("<its source>")),
     }
 }
 
@@ -3501,10 +3489,7 @@ fn apply_adapters(
     // waited behind its LoRA'd base's pull (cl-1077). One the base lacks is `prepare_root`'s to refuse, by name.
     let base = object(&grant.manifest)?;
     // The view is composed by reference and kept in memory, never written; Load sends its bytes.
-    let composed = crate::adapter::compose(store, &base, &selections).map_err(|e| match e.get_ref() {
-        Some(old) if old.is::<crate::adapter::OldBase>() => ("model_outdated", outdated(store, &base, &grant.model)),
-        _ => ("model_adapter_refused", e.to_string()),
-    })?;
+    let composed = crate::adapter::compose(store, &base, &selections).map_err(|e| ("model_adapter_refused", e.to_string()))?;
     // The run's record names the base model and what each LoRA adapts (`Plan::models`).
     let adapters = (names.iter().zip(&selections).zip(&composed.adapted).zip(&composed.layers))
         .map(|(((name, selection), components), layers)| crate::gpu_service::Applied {
@@ -5002,7 +4987,7 @@ mod tests {
         assert_ne!(row_single, row_multi);
         assert!(row_multi.ends_with(":mg=1"));
         assert!(!row_single.ends_with(":mg=1"));
-        let req = Request {
+        let mut req = Request {
             run: String::new(),
             source: None,
             package: "_/demo".into(),
@@ -5023,6 +5008,20 @@ mod tests {
         let key_single = Publisher::resolution_key(&valid_inst, &req, &row_single, 1).unwrap();
         let key_multi = Publisher::resolution_key(&valid_inst, &req, &row_multi, 1).unwrap();
         assert_ne!(key_single, key_multi);
+
+        // Whatever else a choice says is another plan's, too.
+        let mut key = |change: fn(&mut stored::ModelChoice)| {
+            let mut choice = stored::ModelChoice { model: "acme/demo".into(), adapters: vec![Default::default()], ..Default::default() };
+            change(&mut choice);
+            req.choices = vec![choice];
+            Publisher::resolution_key(&valid_inst, &req, &row_single, 1).unwrap()
+        };
+        let changes: [fn(&mut stored::ModelChoice); 5] = [
+            |_| {}, |c| c.components = vec!["vae".into()], |c| c.archs = [("*".into(), "acme/demo/1".into())].into(),
+            |c| c.trained_on = "transformer".into(), |c| c.adapters[0].profiles = vec!["bf16".into()],
+        ];
+        assert_eq!(changes.map(&mut key).into_iter().collect::<BTreeSet<_>>().len(), changes.len());
+        assert_eq!(key(|_| {}), key(|_| {}));
 
         pool_2gpu.stop().expect("stop 2gpu pool");
         pool_1gpu.stop().expect("stop 1gpu pool");

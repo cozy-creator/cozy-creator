@@ -1,13 +1,18 @@
-//! SeedVR2 7B configuration, validation, checkpoint component detection, and exact
-//! 1128-tensor (`NaDiT`) / 250-tensor (`VideoAutoencoderKLWrapper`) / 2-tensor (`Conditioning`)
-//! weight specifications.
+//! SeedVR2 7B configuration, validation, and `cozytensors/2` config deserialization.
 
 use serde::{Deserialize, Serialize};
-use strassen::prelude::DType;
 use strassen::{Error, Result};
 use tensorfs::format::{
     COZY_ARCH_SEEDVR2_DIT, COZY_ARCH_SEEDVR2_VAE, Component, Header, V2_REQUIRED_ERROR,
 };
+
+macro_rules! ensure_cfg {
+    ($cond:expr, $($arg:tt)+) => {
+        if !($cond) {
+            return Err(Error::Config(format!($($arg)+)));
+        }
+    };
+}
 
 /// Canonical architecture identifier (`model` component config `architecture`).
 pub const ARCHITECTURE_NAME: &str = "SeedVR2-7B";
@@ -20,11 +25,6 @@ pub const DIT_COMPONENT_NAME: &str = "dit";
 pub const VAE_COMPONENT_NAME: &str = "vae";
 pub const CONDITIONING_COMPONENT_NAME: &str = "conditioning";
 
-/// Exact tensor counts in `bytedance-seed/seedvr2-7b@0.1.1`.
-pub const SEEDVR2_DIT_EXPECTED_TENSOR_COUNT: usize = 1128; // 12 shared + 36 * 31 block tensors
-pub const SEEDVR2_VAE_EXPECTED_TENSOR_COUNT: usize = 250;
-pub const SEEDVR2_CONDITIONING_EXPECTED_TENSOR_COUNT: usize = 2;
-
 /// Fixed one-step distilled diffusion schedule endpoint (`t = 1000.0`, `sigma = 1.0`).
 pub const SEEDVR2_FIXED_TIMESTEP: f64 = 1000.0;
 
@@ -35,51 +35,28 @@ pub const SEEDVR2_DIT_MAX_PIECE_TOKENS: usize = 131_072;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SeedVr2DitConfig {
-    /// Concatenated input channels (`16` noise + `16` latent_blur + `1` ones mask = `33`).
     pub vid_in_channels: usize,
-    /// Output velocity / latent channels (`16`).
     pub vid_out_channels: usize,
-    /// Video hidden width (`3072`).
     pub vid_dim: usize,
-    /// Conditioning text embedding input width (`5120`).
     pub txt_in_dim: usize,
-    /// Text hidden width (`3072`).
     pub txt_dim: usize,
-    /// Sinusoidal timestep embedding dimension (`256`).
     pub sinusoidal_dim: usize,
-    /// AdaSingle embedding output width (`6 * vid_dim = 18432`).
     pub emb_dim: usize,
-    /// Attention heads (`24`).
     pub heads: usize,
-    /// Per-head dimension (`128`).
     pub head_dim: usize,
-    /// MLP expansion factor (`4`, giving `12288`).
     pub expand_ratio: usize,
-    /// RMSNorm epsilon (`1e-5`).
     pub norm_eps: f32,
-    /// 3D patch size `[t, h, w]` (`[1, 2, 2]`).
     pub patch_size: [usize; 3],
-    /// Transformer block count (`36`).
     pub num_layers: usize,
-    /// 720p window grid `[nt, nh, nw]` (`[4, 3, 3]`).
     pub window: [usize; 3],
-    /// Positive conditioning token length (`58`).
     pub text_tokens: usize,
-    /// 3D pixel RoPE frequency count per axis (`(head_dim / 2) / 3 / 2 = 10` -> 60 rotated dims).
     pub rope_freq_count: usize,
-    /// 3D pixel RoPE `max_freq` (`256.0`, so frequencies span `[1, 128] * pi`).
     pub rope_max_freq: f32,
 }
 
 impl Default for SeedVr2DitConfig {
-    fn default() -> Self {
-        Self::canonical()
-    }
-}
-
-impl SeedVr2DitConfig {
     /// Canonical SeedVR2 7B `NaDiT` (`configs_7b/main.yaml`, 1128 tensors).
-    pub fn canonical() -> Self {
+    fn default() -> Self {
         Self {
             vid_in_channels: 33,
             vid_out_channels: 16,
@@ -100,78 +77,54 @@ impl SeedVr2DitConfig {
             rope_max_freq: 256.0,
         }
     }
+}
 
-    /// Compact valid `NaDiT` config (`heads=2, head_dim=64, 2 layers`) for deterministic CPU and
-    /// `sm_89`/`sm_120` CUDA parity & plan-bind tests.
-    pub fn tiny_test() -> Self {
-        Self {
-            vid_in_channels: 9, // 4 noise + 4 cond + 1 mask
-            vid_out_channels: 4,
-            vid_dim: 128,
-            txt_in_dim: 64,
-            txt_dim: 128,
-            sinusoidal_dim: 32,
-            emb_dim: 6 * 128,
-            heads: 2,
-            head_dim: 64,
-            expand_ratio: 2,
-            norm_eps: 1e-5,
-            patch_size: [1, 2, 2],
-            num_layers: 2,
-            window: [2, 2, 2],
-            text_tokens: 6,
-            rope_freq_count: 5, // (64/2)/3 = 10 -> 5 pairs per axis -> 30 rotated dims
-            rope_max_freq: 256.0,
-        }
-    }
-
+impl SeedVr2DitConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.vid_dim == 0 || self.txt_dim == 0 || self.heads == 0 || self.head_dim == 0 {
-            return Err(Error::Config("SeedVr2DitConfig requires positive dims/heads".into()));
-        }
-        if self.vid_dim != self.heads * self.head_dim || self.txt_dim != self.vid_dim {
-            return Err(Error::Config(format!(
-                "SeedVr2DitConfig vid_dim={} txt_dim={} must equal heads*head_dim={}",
-                self.vid_dim,
-                self.txt_dim,
-                self.heads * self.head_dim
-            )));
-        }
-        if self.emb_dim != 6 * self.vid_dim {
-            return Err(Error::Config(format!(
-                "SeedVr2DitConfig emb_dim={} must equal 6*vid_dim={}",
-                self.emb_dim,
-                6 * self.vid_dim
-            )));
-        }
-        if self.vid_in_channels != self.vid_out_channels * 2 + 1 {
-            return Err(Error::Config(format!(
-                "SeedVr2DitConfig vid_in_channels={} must equal 2*vid_out_channels+1={}",
-                self.vid_in_channels,
-                self.vid_out_channels * 2 + 1
-            )));
-        }
-        if self.patch_size != [1, 2, 2] {
-            return Err(Error::Config(format!(
-                "SeedVr2DitConfig requires patch_size [1, 2, 2], got {:?}",
-                self.patch_size
-            )));
-        }
-        if self.num_layers == 0 || self.expand_ratio == 0 || self.text_tokens == 0 {
-            return Err(Error::Config(
-                "SeedVr2DitConfig requires positive num_layers, expand_ratio, text_tokens".into(),
-            ));
-        }
-        if !self.norm_eps.is_finite() || self.norm_eps <= 0.0 {
-            return Err(Error::Config("SeedVr2DitConfig norm_eps must be finite and positive".into()));
-        }
-        if self.rope_freq_count * 6 > self.head_dim {
-            return Err(Error::Config(format!(
-                "SeedVr2DitConfig 6*rope_freq_count={} exceeds head_dim={}",
-                self.rope_freq_count * 6,
-                self.head_dim
-            )));
-        }
+        ensure_cfg!(
+            self.vid_dim > 0
+                && self.txt_dim > 0
+                && self.heads > 0
+                && self.head_dim > 0
+                && self.num_layers > 0
+                && self.expand_ratio > 0
+                && self.text_tokens > 0,
+            "SeedVr2DitConfig requires positive dims, heads, layers, expand_ratio, and text_tokens"
+        );
+        ensure_cfg!(
+            self.vid_dim == self.heads * self.head_dim && self.txt_dim == self.vid_dim,
+            "SeedVr2DitConfig vid_dim={} txt_dim={} must equal heads*head_dim={}",
+            self.vid_dim,
+            self.txt_dim,
+            self.heads * self.head_dim
+        );
+        ensure_cfg!(
+            self.emb_dim == 6 * self.vid_dim,
+            "SeedVr2DitConfig emb_dim={} must equal 6*vid_dim={}",
+            self.emb_dim,
+            6 * self.vid_dim
+        );
+        ensure_cfg!(
+            self.vid_in_channels == self.vid_out_channels * 2 + 1,
+            "SeedVr2DitConfig vid_in_channels={} must equal 2*vid_out_channels+1={}",
+            self.vid_in_channels,
+            self.vid_out_channels * 2 + 1
+        );
+        ensure_cfg!(
+            self.patch_size == [1, 2, 2],
+            "SeedVr2DitConfig requires patch_size [1, 2, 2], got {:?}",
+            self.patch_size
+        );
+        ensure_cfg!(
+            self.norm_eps.is_finite() && self.norm_eps > 0.0,
+            "SeedVr2DitConfig norm_eps must be finite and positive"
+        );
+        ensure_cfg!(
+            self.rope_freq_count * 6 <= self.head_dim,
+            "SeedVr2DitConfig 6*rope_freq_count={} exceeds head_dim={}",
+            self.rope_freq_count * 6,
+            self.head_dim
+        );
         Ok(())
     }
 
@@ -187,73 +140,14 @@ impl SeedVr2DitConfig {
         self.vid_dim * self.expand_ratio
     }
 
-    /// Exact tensor specification list (`1128` tensors for [`Self::canonical`], matching
-    /// `bytedance-seed/seedvr2-7b@0.1.1` `dit` component verbatim).
-    pub fn weight_specs(&self, dtype: DType) -> Result<Vec<(String, Vec<usize>, DType)>> {
-        self.validate()?;
-        let d = self.vid_dim;
-        let mlp_h = self.mlp_hidden_dim();
-        let mut specs = Vec::with_capacity(12 + self.num_layers * 31);
-        let mut push = |key: String, shape: Vec<usize>| specs.push((key, shape, dtype));
-
-        // 10 input/time shared tensors + 2 output tensors = 12 shared tensors.
-        push("vid_in.proj.weight".into(), vec![d, self.patch_in_dim()]);
-        push("vid_in.proj.bias".into(), vec![d]);
-        push("txt_in.weight".into(), vec![d, self.txt_in_dim]);
-        push("txt_in.bias".into(), vec![d]);
-        push("emb_in.proj_in.weight".into(), vec![d, self.sinusoidal_dim]);
-        push("emb_in.proj_in.bias".into(), vec![d]);
-        push("emb_in.proj_hid.weight".into(), vec![d, d]);
-        push("emb_in.proj_hid.bias".into(), vec![d]);
-        push("emb_in.proj_out.weight".into(), vec![self.emb_dim, d]);
-        push("emb_in.proj_out.bias".into(), vec![self.emb_dim]);
-
-        // 31 tensors per NaMMSRTransformerBlock.
-        for i in 0..self.num_layers {
-            let p = format!("blocks.{i}");
-            push(format!("{p}.attn.proj_qkv.vid.weight"), vec![3 * d, d]);
-            push(format!("{p}.attn.proj_qkv.txt.weight"), vec![3 * d, d]);
-            push(format!("{p}.attn.proj_out.vid.weight"), vec![d, d]);
-            push(format!("{p}.attn.proj_out.vid.bias"), vec![d]);
-            push(format!("{p}.attn.proj_out.txt.weight"), vec![d, d]);
-            push(format!("{p}.attn.proj_out.txt.bias"), vec![d]);
-            push(format!("{p}.attn.norm_q.vid.weight"), vec![self.head_dim]);
-            push(format!("{p}.attn.norm_q.txt.weight"), vec![self.head_dim]);
-            push(format!("{p}.attn.norm_k.vid.weight"), vec![self.head_dim]);
-            push(format!("{p}.attn.norm_k.txt.weight"), vec![self.head_dim]);
-            push(format!("{p}.attn.rope.rope.freqs"), vec![self.rope_freq_count]);
-            push(format!("{p}.mlp.vid.proj_in.weight"), vec![mlp_h, d]);
-            push(format!("{p}.mlp.vid.proj_in.bias"), vec![mlp_h]);
-            push(format!("{p}.mlp.vid.proj_out.weight"), vec![d, mlp_h]);
-            push(format!("{p}.mlp.vid.proj_out.bias"), vec![d]);
-            push(format!("{p}.mlp.txt.proj_in.weight"), vec![mlp_h, d]);
-            push(format!("{p}.mlp.txt.proj_in.bias"), vec![mlp_h]);
-            push(format!("{p}.mlp.txt.proj_out.weight"), vec![d, mlp_h]);
-            push(format!("{p}.mlp.txt.proj_out.bias"), vec![d]);
-            for branch in ["vid", "txt"] {
-                for layer in ["attn", "mlp"] {
-                    for part in ["shift", "scale", "gate"] {
-                        push(format!("{p}.ada.{branch}.{layer}_{part}"), vec![d]);
-                    }
-                }
-            }
-        }
-
-        push("vid_out.proj.weight".into(), vec![self.patch_out_dim(), d]);
-        push("vid_out.proj.bias".into(), vec![self.patch_out_dim()]);
-
-        Ok(specs)
-    }
-
     /// Deserialize and validate [`SeedVr2DitConfig`] from a `cozytensors/2` component's canonical
     /// `config` map (`arch == cozy.seedvr2.dit/1`).
     pub fn from_config(dit: &Component) -> Result<Self> {
-        if dit.config.is_empty() {
-            return Err(Error::Config(format!(
-                "SeedVR2 dit component '{}' has empty config; {V2_REQUIRED_ERROR}",
-                dit.name
-            )));
-        }
+        ensure_cfg!(
+            !dit.config.is_empty(),
+            "SeedVR2 dit component '{}' has empty config; {V2_REQUIRED_ERROR}",
+            dit.name
+        );
         let cfg: Self = serde_json::from_value(serde_json::Value::Object(dit.config.clone()))
             .map_err(|e| {
                 Error::Config(format!(
@@ -308,14 +202,8 @@ pub struct SeedVr2VaeConfig {
 }
 
 impl Default for SeedVr2VaeConfig {
-    fn default() -> Self {
-        Self::canonical()
-    }
-}
-
-impl SeedVr2VaeConfig {
     /// Canonical SeedVR2 7B 3D Causal VAE (`s8_c16_t4_inflation_sd3.yaml`, 250 tensors).
-    pub fn canonical() -> Self {
+    fn default() -> Self {
         Self {
             in_channels: 3,
             out_channels: 3,
@@ -332,44 +220,29 @@ impl SeedVr2VaeConfig {
             scaling_factor: 0.9152,
         }
     }
+}
 
-    /// Compact valid 3D Causal VAE config for fast CPU & CUDA parity tests.
-    pub fn tiny_test() -> Self {
-        Self {
-            in_channels: 3,
-            out_channels: 3,
-            latent_channels: 4,
-            block_out_channels: [8, 16, 16, 16],
-            layers_per_block: 1,
-            norm_num_groups: 4,
-            norm_eps: 1e-6,
-            temporal_scale_num: 2,
-            spatial_downsample_factor: 8,
-            temporal_downsample_factor: 4,
-            slicing_sample_min_size: 4,
-            slicing_latent_min_size: 1,
-            scaling_factor: 0.9152,
-        }
-    }
-
+impl SeedVr2VaeConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.in_channels != 3 || self.out_channels != 3 {
-            return Err(Error::Config("SeedVr2VaeConfig requires 3 RGB channels".into()));
-        }
-        if self.latent_channels == 0 || self.layers_per_block == 0 || self.norm_num_groups == 0 {
-            return Err(Error::Config("SeedVr2VaeConfig requires positive channels/layers/groups".into()));
-        }
+        ensure_cfg!(
+            self.in_channels == 3 && self.out_channels == 3,
+            "SeedVr2VaeConfig requires 3 RGB channels"
+        );
+        ensure_cfg!(
+            self.latent_channels > 0 && self.layers_per_block > 0 && self.norm_num_groups > 0,
+            "SeedVr2VaeConfig requires positive channels/layers/groups"
+        );
         for &c in &self.block_out_channels {
-            if c == 0 || !c.is_multiple_of(self.norm_num_groups) {
-                return Err(Error::Config(format!(
-                    "SeedVr2VaeConfig block channel {c} not divisible by norm_num_groups {}",
-                    self.norm_num_groups
-                )));
-            }
+            ensure_cfg!(
+                c > 0 && c.is_multiple_of(self.norm_num_groups),
+                "SeedVr2VaeConfig block channel {c} not divisible by norm_num_groups {}",
+                self.norm_num_groups
+            );
         }
-        if !self.scaling_factor.is_finite() || self.scaling_factor <= 0.0 {
-            return Err(Error::Config("SeedVr2VaeConfig scaling_factor must be positive".into()));
-        }
+        ensure_cfg!(
+            self.scaling_factor.is_finite() && self.scaling_factor > 0.0,
+            "SeedVr2VaeConfig scaling_factor must be positive"
+        );
         Ok(())
     }
 
@@ -383,152 +256,14 @@ impl SeedVr2VaeConfig {
         block_idx < self.temporal_scale_num
     }
 
-    /// Exact tensor specification list (`250` tensors for [`Self::canonical`], matching
-    /// `bytedance-seed/seedvr2-7b@0.1.1` `vae` component verbatim).
-    pub fn weight_specs(&self, dtype: DType) -> Result<Vec<(String, Vec<usize>, DType)>> {
-        self.validate()?;
-        let mut specs = Vec::with_capacity(250);
-        fn push_t(specs: &mut Vec<(String, Vec<usize>, DType)>, dtype: DType, key: String, shape: Vec<usize>) {
-            specs.push((key, shape, dtype));
-        }
-        fn push_resnet(
-            specs: &mut Vec<(String, Vec<usize>, DType)>,
-            dtype: DType,
-            prefix: String,
-            in_c: usize,
-            out_c: usize,
-        ) {
-            push_t(specs, dtype, format!("{prefix}.norm1.weight"), vec![in_c]);
-            push_t(specs, dtype, format!("{prefix}.norm1.bias"), vec![in_c]);
-            push_t(specs, dtype, format!("{prefix}.conv1.weight"), vec![out_c, in_c, 3, 3, 3]);
-            push_t(specs, dtype, format!("{prefix}.conv1.bias"), vec![out_c]);
-            push_t(specs, dtype, format!("{prefix}.norm2.weight"), vec![out_c]);
-            push_t(specs, dtype, format!("{prefix}.norm2.bias"), vec![out_c]);
-            push_t(specs, dtype, format!("{prefix}.conv2.weight"), vec![out_c, out_c, 3, 3, 3]);
-            push_t(specs, dtype, format!("{prefix}.conv2.bias"), vec![out_c]);
-            if in_c != out_c {
-                push_t(specs, dtype, format!("{prefix}.conv_shortcut.weight"), vec![out_c, in_c, 1, 1, 1]);
-                push_t(specs, dtype, format!("{prefix}.conv_shortcut.bias"), vec![out_c]);
-            }
-        }
-        fn push_mid(specs: &mut Vec<(String, Vec<usize>, DType)>, dtype: DType, prefix: &str, c: usize) {
-            push_t(specs, dtype, format!("{prefix}.mid_block.attentions.0.group_norm.weight"), vec![c]);
-            push_t(specs, dtype, format!("{prefix}.mid_block.attentions.0.group_norm.bias"), vec![c]);
-            for proj in ["to_q", "to_k", "to_v", "to_out.0"] {
-                push_t(specs, dtype, format!("{prefix}.mid_block.attentions.0.{proj}.weight"), vec![c, c]);
-                push_t(specs, dtype, format!("{prefix}.mid_block.attentions.0.{proj}.bias"), vec![c]);
-            }
-            push_resnet(specs, dtype, format!("{prefix}.mid_block.resnets.0"), c, c);
-            push_resnet(specs, dtype, format!("{prefix}.mid_block.resnets.1"), c, c);
-        }
-
-        // Encoder.
-        let c0 = self.block_out_channels[0];
-        push_t(&mut specs, dtype, "encoder.conv_in.weight".into(), vec![c0, self.in_channels, 3, 3, 3]);
-        push_t(&mut specs, dtype, "encoder.conv_in.bias".into(), vec![c0]);
-        let mut cur_c = c0;
-        for (bi, &out_c) in self.block_out_channels.iter().enumerate() {
-            for li in 0..self.layers_per_block {
-                let in_c = if li == 0 { cur_c } else { out_c };
-                push_resnet(&mut specs, dtype, format!("encoder.down_blocks.{bi}.resnets.{li}"), in_c, out_c);
-            }
-            cur_c = out_c;
-            if bi < 3 {
-                let kt = if self.down_block_is_temporal(bi) { 3 } else { 1 };
-                push_t(
-                    &mut specs,
-                    dtype,
-                    format!("encoder.down_blocks.{bi}.downsamplers.0.conv.weight"),
-                    vec![out_c, out_c, kt, 3, 3],
-                );
-                push_t(
-                    &mut specs,
-                    dtype,
-                    format!("encoder.down_blocks.{bi}.downsamplers.0.conv.bias"),
-                    vec![out_c],
-                );
-            }
-        }
-        push_mid(&mut specs, dtype, "encoder", cur_c);
-        push_t(&mut specs, dtype, "encoder.conv_norm_out.weight".into(), vec![cur_c]);
-        push_t(&mut specs, dtype, "encoder.conv_norm_out.bias".into(), vec![cur_c]);
-        push_t(
-            &mut specs,
-            dtype,
-            "encoder.conv_out.weight".into(),
-            vec![2 * self.latent_channels, cur_c, 3, 3, 3],
-        );
-        push_t(&mut specs, dtype, "encoder.conv_out.bias".into(), vec![2 * self.latent_channels]);
-
-        // Decoder.
-        let mut rev_channels = self.block_out_channels;
-        rev_channels.reverse();
-        let d0 = rev_channels[0];
-        push_t(
-            &mut specs,
-            dtype,
-            "decoder.conv_in.weight".into(),
-            vec![d0, self.latent_channels, 3, 3, 3],
-        );
-        push_t(&mut specs, dtype, "decoder.conv_in.bias".into(), vec![d0]);
-        let mut prev_c = d0;
-        for (bi, &out_c) in rev_channels.iter().enumerate() {
-            for li in 0..=self.layers_per_block {
-                let in_c = if li == 0 { prev_c } else { out_c };
-                push_resnet(&mut specs, dtype, format!("decoder.up_blocks.{bi}.resnets.{li}"), in_c, out_c);
-            }
-            prev_c = out_c;
-            if bi < 3 {
-                let factor = if self.up_block_is_temporal(bi) { 8 } else { 4 };
-                push_t(
-                    &mut specs,
-                    dtype,
-                    format!("decoder.up_blocks.{bi}.upsamplers.0.conv.weight"),
-                    vec![out_c, out_c, 3, 3, 3],
-                );
-                push_t(
-                    &mut specs,
-                    dtype,
-                    format!("decoder.up_blocks.{bi}.upsamplers.0.conv.bias"),
-                    vec![out_c],
-                );
-                push_t(
-                    &mut specs,
-                    dtype,
-                    format!("decoder.up_blocks.{bi}.upsamplers.0.upscale_conv.weight"),
-                    vec![out_c * factor, out_c, 1, 1, 1],
-                );
-                push_t(
-                    &mut specs,
-                    dtype,
-                    format!("decoder.up_blocks.{bi}.upsamplers.0.upscale_conv.bias"),
-                    vec![out_c * factor],
-                );
-            }
-        }
-        push_mid(&mut specs, dtype, "decoder", d0);
-        push_t(&mut specs, dtype, "decoder.conv_norm_out.weight".into(), vec![prev_c]);
-        push_t(&mut specs, dtype, "decoder.conv_norm_out.bias".into(), vec![prev_c]);
-        push_t(
-            &mut specs,
-            dtype,
-            "decoder.conv_out.weight".into(),
-            vec![self.out_channels, prev_c, 3, 3, 3],
-        );
-        push_t(&mut specs, dtype, "decoder.conv_out.bias".into(), vec![self.out_channels]);
-
-        Ok(specs)
-    }
-
     /// Deserialize and validate [`SeedVr2VaeConfig`] from a `cozytensors/2` component's canonical
     /// `config` map (`arch == cozy.seedvr2.vae/1`).
     pub fn from_config(vae: &Component) -> Result<Self> {
-        if vae.config.is_empty() {
-            return Err(Error::Config(format!(
-                "SeedVR2 vae component '{}' has empty config; {V2_REQUIRED_ERROR}",
-                vae.name
-            )));
-        }
+        ensure_cfg!(
+            !vae.config.is_empty(),
+            "SeedVR2 vae component '{}' has empty config; {V2_REQUIRED_ERROR}",
+            vae.name
+        );
         let cfg: Self = serde_json::from_value(serde_json::Value::Object(vae.config.clone()))
             .map_err(|e| {
                 Error::Config(format!(
@@ -571,29 +306,15 @@ pub struct SeedVr2Config {
 }
 
 impl SeedVr2Config {
-    pub fn canonical() -> Self {
-        Self {
-            dit: SeedVr2DitConfig::canonical(),
-            vae: SeedVr2VaeConfig::canonical(),
-        }
-    }
-
-    pub fn tiny_test() -> Self {
-        Self {
-            dit: SeedVr2DitConfig::tiny_test(),
-            vae: SeedVr2VaeConfig::tiny_test(),
-        }
-    }
-
     pub fn validate(&self) -> Result<()> {
         self.dit.validate()?;
         self.vae.validate()?;
-        if self.dit.vid_out_channels != self.vae.latent_channels {
-            return Err(Error::Config(format!(
-                "SeedVr2Config dit.vid_out_channels {} != vae.latent_channels {}",
-                self.dit.vid_out_channels, self.vae.latent_channels
-            )));
-        }
+        ensure_cfg!(
+            self.dit.vid_out_channels == self.vae.latent_channels,
+            "SeedVr2Config dit.vid_out_channels {} != vae.latent_channels {}",
+            self.dit.vid_out_channels,
+            self.vae.latent_channels
+        );
         Ok(())
     }
 }

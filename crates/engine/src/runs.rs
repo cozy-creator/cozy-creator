@@ -660,7 +660,7 @@ fn current(store: &tensorfs::store::Store, header: &ObjectRef, model: &str) -> R
         .map_err(|e| refused("model_resolution_failed", format!("{}: {e}", header.id())))?;
     match read.is_v2() {
         true => Ok(()),
-        false => Err(refused("model_outdated", crate::published::outdated(store, header, model))),
+        false => Err(refused("model_outdated", crate::published::outdated(&read, &header.id(), model))),
     }
 }
 
@@ -3961,7 +3961,7 @@ fn need_wanted_objects(
 mod model_need_tests {
     use super::*;
     use std::collections::BTreeMap;
-    use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
+    use tensorfs::format::{Body, ClassRef, Component, ComponentV2, Config, Dtype, GroupKind, GroupMeta, Header, Location, Tensor};
 
     /// `package`, or H3 under that name, installed over `local/` checkpoints of one or two small tensors each: no Hub, no GPU.
     fn local_package(dir: &std::path::Path, package: &str) -> Arc<Runs> {
@@ -3969,20 +3969,24 @@ mod model_need_tests {
         let (runs, pool) = read::lease_tests::test_runs_and_pool(dir);
         runs.service.configure_pool(pool).unwrap();
         let store = runs.publisher.store();
-        let chunk = store.put_bytes(&[0u8; 8 * 4096]).unwrap();
+        let chunk = store.put_bytes(&[0u8; 2 * 4096]).unwrap();
+        // Each part's tensors are in a chunk of its own.
         let hold = |name: &str, parts: &[(&str, &[(&str, u64, u64)])]| {
-            let mut offset = 0;
-            let components = parts.iter().map(|(part, tensors)| Component {
-                name: (*part).into(),
-                class: ClassRef::new("test", "1", "Weights"),
-                tensors: tensors.iter().map(|(key, rows, columns)| {
-                    offset += 4096;
-                    let at = Location { chunk: 0, offset: offset - 4096, length: rows * columns * 4 };
-                    Tensor { key: (*key).into(), dtype: Dtype::F32, shape: vec![*rows, *columns], body: Body::Data(at) }
-                }).collect(),
-                ..Default::default()
+            let components = (0..).zip(parts).map(|(chunk, (part, tensors))| ComponentV2 {
+                component: Component {
+                    name: (*part).into(),
+                    class: ClassRef::new("test", "1", "Weights"),
+                    tensors: (0..).zip(*tensors).map(|(n, (key, rows, columns))| {
+                        let at = Location { chunk, offset: n * 4096, length: rows * columns * 4 };
+                        Tensor { key: (*key).into(), dtype: Dtype::F32, shape: vec![*rows, *columns], body: Body::Data(at) }
+                    }).collect(),
+                    ..Default::default()
+                },
+                arch: "cozy.unrecognized/1".into(),
+                groups: [(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 2 * 4096 })].into(),
+                tensor_groups: vec![0; tensors.len()],
             }).collect();
-            let header = Header::new(vec![chunk.clone()], None, components, Default::default()).unwrap();
+            let header = Header::new_v2(vec![chunk.clone(); parts.len()], None, components, Default::default()).unwrap();
             let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
             crate::storage::set_local(store, name, &header, &BTreeMap::new(), "bf16").unwrap();
         };
@@ -4061,6 +4065,24 @@ mod model_need_tests {
                 adapted.adapters.iter().flat_map(|lora| &lora.components).map(String::as_str).collect(),
             ))
         }).collect()
+    }
+
+    /// The same checkpoint with another of its parts chosen is another plan and another memo, however short ago the last run was.
+    #[test]
+    fn a_run_with_another_part_chosen_takes_no_kept_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/qwen4");
+        let held = crate::storage::local(runs.publisher.store(), "local/other").unwrap().unwrap().header;
+        let ask = |parts: &[&str]| {
+            let manifest = Some(stored::Ref { digest: crate::products::unhex(&held.sha256).unwrap(), length: held.length });
+            let components = parts.iter().map(|part| part.to_string()).collect();
+            prepared(&runs, "ask", json!({"prompt": "Hello"}), &[stored::ModelChoice { manifest, components, ..local_choice("model", "", &[]) }]).unwrap().0
+        };
+        let plans = [ask(&[]), ask(&["text_encoder"]), ask(&["ref2va_turbo"])];
+        assert_eq!(plans[0].slots[0].binding.components.len(), 3);
+        assert_eq!([1, 2].map(|n: usize| plans[n].slots[0].binding.components.concat()), ["text_encoder", "ref2va_turbo"]);
+        let memos: BTreeSet<String> = plans.iter().map(|plan| call_memo::models(Some(plan), &[]).to_string()).collect();
+        assert_eq!(memos.len(), plans.len());
     }
 
     /// The machine stops while its Hub is asked for a LoRA's strength: no later run gets the 1 that stands in for an unread one.
@@ -4224,7 +4246,8 @@ mod model_need_tests {
         let again = |name: &str, note: &str| {
             let mine = crate::storage::local(store, name).unwrap().unwrap();
             let read = Header::from_cbor(&store.read(&mine.header).unwrap()).unwrap();
-            let made = Header::new(read.chunks.clone(), None, read.components().to_vec(), [("made".to_owned(), note.into())].into()).unwrap();
+            let parts = read.components().iter().map(|part| read.component_v2(&part.name).unwrap()).collect();
+            let made = Header::new_v2(read.chunks.clone(), None, parts, [("made".to_owned(), note.into())].into()).unwrap();
             store.put_bytes(&made.to_cbor().unwrap()).unwrap()
         };
         let trunks = ["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"];
@@ -4423,12 +4446,16 @@ mod model_need_tests {
         let [(header, weights), _] = [("q3_k", 256, 110), ("q8_0", 32, 34)].map(|(lane, block, size): (&str, u64, u64)| {
             let weights = hub.put_bytes(lane.repeat(4096).as_bytes()).unwrap();
             let blocks = Part { role: "blocks".into(), dtype: Dtype::U8, shape: vec![2, 512 / block, size], chunk: 0, offset: 0, length: 2 * 512 / block * size };
+            let whole = || [(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: weights.length })].into();
             let encoding = Encoding { scheme: format!("ggml.{lane}"), params: [("block_size".to_owned(), Param::Int(block.into()))].into() };
             let tensor = Tensor { key: "layers.0.mlp.up_proj.weight".into(), dtype: Dtype::BF16, shape: vec![2, 512], body: Body::Encoded { encoding, parts: vec![blocks] } };
             // The part the run uses is one that runs: it's the other one that doesn't.
-            let used = Tensor { key: "embed.weight".into(), dtype: Dtype::BF16, shape: vec![2, 512], body: Body::Data(Location { chunk: 0, offset: 4096, length: 2048 }) };
-            let parts = [("drafter", tensor), ("text_encoder", used)].map(|(name, tensor)| Component { name: name.into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() });
-            let header = Header::new(vec![weights.clone()], None, parts.into(), Default::default()).unwrap();
+            let used = Tensor { key: "embed.weight".into(), dtype: Dtype::BF16, shape: vec![2, 512], body: Body::Data(Location { chunk: 1, offset: 0, length: 2048 }) };
+            let parts = [("drafter", tensor), ("text_encoder", used)].map(|(name, tensor)| ComponentV2 {
+                component: Component { name: name.into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() },
+                arch: "test.weights/1".into(), groups: whole(), tensor_groups: vec![0],
+            });
+            let header = Header::new_v2(vec![weights.clone(); 2], None, parts.into(), Default::default()).unwrap();
             let header = hub.put_bytes(&header.to_cbor().unwrap()).unwrap();
             let tree = hub.put_tree(&Tree::of(lane, header.clone(), &Default::default()).unwrap()).unwrap();
             model.set_lane("1.0", lane, tree.clone());
@@ -4459,7 +4486,7 @@ mod model_need_tests {
     /// A chat says which language models it runs: another is refused when its header is here, before its weights. One that nobody recognized may be one.
     #[test]
     fn a_language_model_of_another_kind_is_refused_before_its_weights_come() {
-        use tensorfs::format::{ComponentV2, GroupKind, GroupMeta, Model, Tree};
+        use tensorfs::format::{Model, Tree};
         let (dir, at) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let [runs, names_a_part] = ["_/qwen4", "_/qwen3"].map(|package| local_package(&dir.path().join(package), package));
         let mut writer = tensorfs::store::StoreWriter::open_exclusive(at.path()).unwrap();
@@ -4511,6 +4538,96 @@ mod model_need_tests {
         assert_eq!(ask("7.0", &["model"]).unwrap_err().code, "model_arch_unsupported");
         assert_eq!(ask_of(&names_a_part, "5.0", &[]).unwrap_err().code, "model_arch_unsupported");
         ask_of(&names_a_part, "2.0", &[]).unwrap();
+    }
+
+    /// A model's file from before its conversion is no answer any more: the Hub is asked for the one it has now. Where there is none, a
+    /// run is refused before any weights come, and says of which model.
+    #[test]
+    fn a_file_from_before_its_models_conversion_is_replaced_or_refused() {
+        use tensorfs::format::{Model, Tree};
+        let at = tempfile::tempdir().unwrap();
+        let mut writer = tensorfs::store::StoreWriter::open_exclusive(at.path()).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let hub = writer.store().clone();
+        let weights = hub.put_bytes(&[7; 4096]).unwrap();
+        let tensor = Tensor { key: "w.weight".into(), dtype: Dtype::BF16, shape: vec![32, 64], body: Body::Data(Location { chunk: 0, offset: 0, length: 4096 }) };
+        let part = Component { name: "model".into(), class: ClassRef::new("test", "1", "Weights"), tensors: vec![tensor], ..Default::default() };
+        let before = Header::new(vec![weights.clone()], None, vec![part.clone()], Default::default()).unwrap();
+        let groups = [(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 4096 })].into();
+        let part = ComponentV2 { component: part, arch: "cozy.qwen4.lm/1".into(), groups, tensor_groups: vec![0] };
+        let now = Header::new_v2(vec![weights.clone()], None, vec![part], Default::default()).unwrap();
+        let [(before_tree, before), (now_tree, now)] = [before, now].map(|header| {
+            let header = hub.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            (hub.put_tree(&Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap(), header)
+        });
+        let publish = |tree: Option<&ObjectRef>| {
+            let model = tree.map(|tree| {
+                let mut model = Model::new("acme/chat");
+                model.set_lane("1.0", "bf16", tree.clone());
+                model.add_checkpoint(tree.clone());
+                model
+            });
+            hub.update_ref("acme/chat", |_| model).unwrap();
+        };
+        let named = stored::ModelChoice { model: "acme/chat".into(), release: "1.0".into(), ..local_choice("model", "", &[]) };
+        let digest = crate::products::unhex(&before_tree.sha256).unwrap();
+        let by_hash = stored::ModelChoice { release: String::new(), manifest: Some(stored::Ref { digest, length: before_tree.length }), ..named.clone() };
+        let outdated = "This copy of acme/chat is from before its conversion on the Hub. Choose acme/chat again, by its name. If you read this again then, it's still being converted, and this works once that's done.";
+
+        // A chat, and what rewrites a prompt before a picture is made.
+        for (function, input) in [("write", json!({"messages": [{"role": "user", "content": "Hello"}]})), ("ask", json!({"prompt": "Hello"}))] {
+            let dir = tempfile::tempdir().unwrap();
+            let runs = local_package(dir.path(), "_/qwen4");
+            let store = runs.publisher.store();
+            let ask = |choice: &stored::ModelChoice| {
+                let source = hub::Source { origin: at.path().to_str().unwrap().into(), ca_der: None, capability: None };
+                let spec = Spec { hub: Some(source), ..asked_of(function, input.clone(), std::slice::from_ref(choice), (true, "")) };
+                prepare(&runs, spec).map(drop).map_err(|refused| (refused.code, refused.message))
+            };
+            publish(Some(&before_tree));
+            assert_eq!(ask(&named), Err(("model_outdated", outdated.into())), "still on the Hub");
+            publish(None);
+            let (_, why) = ask(&named).unwrap_err();
+            assert!(why.starts_with("This copy of acme/chat is from before its conversion on the Hub, and the new one couldn't be fetched: "), "{why}");
+            assert!(!store.holds(&weights));
+            publish(Some(&now_tree));
+            ask(&named).unwrap();
+            let plans = runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+            let mut plans: Vec<Plan> = plans.iter().map(|plan| serde_json::from_slice(&plan.document).unwrap()).collect();
+            let files = plans.iter().flat_map(|plan| &plan.slots).map(|slot| slot.binding.snapshot.to_string());
+            assert_eq!(files.collect::<Vec<_>>(), [now.id()], "the answer kept from before isn't used");
+            // What a warm model comes back with at a start.
+            let pool = runs.service.pool().unwrap();
+            assert!(pool.holds(&plans[0]));
+            plans[0].slots[0].binding.snapshot = before.id();
+            assert!(!pool.holds(&plans[0]));
+
+            assert_eq!(ask(&by_hash), Err(("model_outdated", outdated.into())), "its hash names that one file");
+            crate::storage::set_local(store, "mine", &before, &BTreeMap::new(), "bf16").unwrap();
+            let mine = "local/mine was imported by an earlier version of Cozy. Import it again, then run this again: cozy model install <its source> local/mine";
+            assert_eq!(ask(&local_choice("model", "mine", &[])), Err(("model_outdated", mine.into())));
+        }
+    }
+
+    /// A LoRA from before the conversion still goes into a LoRA's slot and onto a model.
+    #[test]
+    fn a_lora_from_before_its_conversion_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let store = runs.publisher.store();
+        for (name, before) in [("other", "other_before"), ("look", "look_before")] {
+            let held = crate::storage::local(store, &format!("local/{name}")).unwrap().unwrap();
+            let read = Header::from_cbor(&store.read(&held.header).unwrap()).unwrap();
+            let header = Header::new(read.chunks.clone(), None, read.components().to_vec(), Default::default()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            crate::storage::set_local(store, before, &header, &BTreeMap::new(), "bf16").unwrap();
+        }
+        let mut models = with_encoder(local_choice("text_encoder", "other", &[]));
+        models[1] = local_choice("turbo_lora", "other_before", &[]);
+        models[2] = local_choice(&models[2].parameter, "base", &["look_before"]);
+        prepared(&runs, "generate", json!({}), &models).unwrap();
+        let encoder = prepared(&runs, "generate", json!({}), &with_encoder(local_choice("text_encoder", "other_before", &[]))).map(drop);
+        assert_eq!(encoder.unwrap_err().code, "model_outdated");
     }
 
     /// In a process of its own: a process declares its local origins once.
