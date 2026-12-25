@@ -246,6 +246,8 @@ impl Log {
     pub(super) fn wrote(&self, bytes: &[u8], at: u64, room: u64) {
         let mut state = held(&self.state);
         let end = at + bytes.len() as u64;
+        #[cfg(all(test, unix))]
+        tests::touched(&self.path, at..end);
         if at == 0 && end >= HEADER {
             let page = u32::from_be_bytes(bytes[8..12].try_into().expect("four bytes"));
             state.begin(page.into(), bytes[16..24].try_into().expect("eight bytes"));
@@ -289,7 +291,9 @@ impl Log {
             Ok(()) => {
                 let sure = state.page_at(end.min(state.during.start));
                 state.sure = state.sure.max(sure);
-                state.high = state.during.end;
+                if !state.behind {
+                    state.high = state.during.end;
+                }
             }
             Err(why) => {
                 (state.doubt, state.behind) = (true, true);

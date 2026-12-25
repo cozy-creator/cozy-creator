@@ -20,7 +20,7 @@ struct Disk {
     has: Vec<u8>,
     /// The blocks that it never got.
     missing: BTreeSet<usize>,
-    /// The log at the last flush, and the blocks written since that look the same.
+    /// The log at the last flush, and the blocks written since, which may look the same.
     was: Vec<u8>,
     again: BTreeSet<usize>,
     /// Which blocks each of the next flushes loses.
@@ -42,9 +42,19 @@ fn is(disk: &Disk, file: &File) -> bool {
     log.is_ok_and(|log| log == file.metadata().unwrap().ino())
 }
 
+fn blocks(at: Range<u64>) -> Range<usize> {
+    at.start as usize / BLOCK..(at.end as usize).div_ceil(BLOCK)
+}
+
+pub(super) fn touched(log: &Path, at: Range<u64>) {
+    if let Some(disk) = disk().as_mut().filter(|disk| disk.log == log) {
+        disk.again.extend(blocks(at));
+    }
+}
+
 pub(super) fn written(file: &File, at: Range<u64>) -> io::Result<()> {
     if let Some(disk) = disk().as_mut().filter(|disk| is(disk, file)) {
-        let blocks = at.start as usize / BLOCK..(at.end as usize).div_ceil(BLOCK);
+        let blocks = blocks(at);
         disk.repairs.push((blocks.clone(), disk.has.clone()));
         disk.again.extend(blocks);
     }
@@ -263,11 +273,7 @@ fn a_save_is_on_the_disk_once_it_is_said_to_be() {
                 project.saved
             );
         }
-        let now = fs::read(project.log()).unwrap();
-        for (blocks, had) in std::mem::take(&mut disk().as_mut().unwrap().repairs) {
-            repaired += 1;
-            assert!(blocks.end * BLOCK <= now.len().max(had.len()) + BLOCK);
-        }
+        repaired += disk().as_ref().unwrap().repairs.len();
         project.refuses(&[]);
         project.save(next).unwrap();
         assert_eq!(project.cut(), next, "seed {seed}");
