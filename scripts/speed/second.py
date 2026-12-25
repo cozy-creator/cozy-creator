@@ -23,6 +23,15 @@ with sync_playwright() as pw:
         say("--", f.__name__)
         try: f()
         except Exception as e: check(f.__name__ + " ran", False, type(e).__name__, str(e)[:500]); g.shot(f"{tag}-broke-{f.__name__}"); esc()
+    WATCH = """() => { window.__steps = { keys: [], seen: [] }; const s = window.__steps; let last = ''; const key = (e) => s.keys.push(performance.now()); addEventListener('keydown', key, true); const look = () => { if (window.__steps !== s) return removeEventListener('keydown', key, true)
+      const v = document.querySelector('.focus-viewport video'), b = document.querySelector('.buffered-image'), now = b ? `${b.dataset.displayedSha} ${b.dataset.displayedResolution}` : `${v?.getAttribute('src')} ${v?.dataset.drawn !== undefined ? 'player' : document.querySelector('.first-frame canvas') ? 'first frame' : 'empty'}`; if (now !== last) s.seen.push([performance.now(), last = now]); requestAnimationFrame(look) }; look() }"""
+    def steps(what, keys, apart):
+        """What stands in the frame after each key, and when it came."""
+        g.js(WATCH); g.wait(100)
+        for k in keys: g.p.keyboard.press(k); g.p.wait_for_timeout(apart)
+        g.wait(3000); w = g.js("() => { const s = window.__steps; window.__steps = null; return s }"); ids = {}
+        out = [f"key {i+1}: " + (", ".join(f"{ids.setdefault(x.rsplit(' ', 1)[0] if 'first' not in x else x[:-12], len(ids))} {x.split(' ', 1)[1]} {t - k:.0f} ms" for t, x in w["seen"][1:] if k <= t < (w["keys"][i+1] if i + 1 < len(w["keys"]) else 1e12)) or "nothing new") for i, k in enumerate(w["keys"])]
+        print(f"STEPS {tag} {what}: " + " | ".join(out), flush=True)
     def videos():
         dbl("shots"); g.until(f"{V}?.readyState >= 2", 15000); g.wait(5000); g.shot(f"{tag}-video-open")
         def go(name, key, after=3500):
@@ -30,6 +39,7 @@ with sync_playwright() as pw:
         for i in range(3): go(f"video: a take back {i+1}", "ArrowLeft")
         for i in range(3): go(f"video: a take forth {i+1}", "ArrowRight")
         for i in range(2): go(f"video: back to one just seen {i+1}", "ArrowLeft", 1500)
+        steps("videos, at rest", ["ArrowRight", "ArrowRight", "ArrowLeft", "ArrowLeft"], 2500); steps("videos, quickly", ["ArrowRight"] * 3, 200); steps("videos, quickly back", ["ArrowLeft"] * 3, 200)
         # What's shown before the player has drawn is the same picture as after.
         def look(): im = Image.open(io.BytesIO(g.p.screenshot(clip=dict(x=300, y=250, width=700, height=450)))).convert("RGB"); return np.asarray(im, np.int16)
         g.wait(3000); g.js("() => { window.__shown = []; const look = () => { const v = document.querySelector('.focus-viewport video'), c = document.querySelector('.first-frame canvas'); window.__shown.push([Math.round(performance.now()), Boolean(v?.dataset.drawn !== undefined), Boolean(c), c && getComputedStyle(c).visibility]); if (window.__shown.length < 200) requestAnimationFrame(look) }; look() }")
@@ -41,6 +51,7 @@ with sync_playwright() as pw:
         def quick():
             for _ in range(5): g.p.keyboard.press("ArrowRight"); g.p.wait_for_timeout(150)
         for i in range(2): g.do(f"{tag}: 5 takes at 4K, 150 ms apart {i+1}", quick, "true", after=3500, kind="keydown", roi=roi, quiet=True); check("the one stepped to is shown whole", g.js(f"() => {RES}") == "original")
+        steps("4K pictures, 150 ms apart", ["ArrowRight"] * 5, 150); steps("4K pictures back, 150 ms apart", ["ArrowLeft"] * 5, 150); steps("4K pictures, a key held", ["ArrowRight"] * 8, 40); steps("4K pictures, at rest", ["ArrowLeft"] * 3, 2000); rail(12); g.wait(4000)
         g.do(f"{tag}: a far take clicked", lambda: rail(0), "true", after=3000, kind="click", roi=roi, quiet=True); g.shot(f"{tag}-far"); check("and the far one", g.js(f"() => {RES}") == "original")
         for i in range(3): g.do(f"{tag}: one step {i+1}", lambda: g.p.keyboard.press("ArrowDown"), "true", after=2500, kind="keydown", roi=roi, quiet=True)
         esc(); g.do(f"{tag}: the same card opened again", lambda: dbl("hero"), f"{RES} === 'original'", after=2000, kind="dblclick", roi=roi, quiet=True); esc()
@@ -61,7 +72,7 @@ with sync_playwright() as pw:
         g.shot(f"{tag}-seen-again")
         g.p.set_viewport_size(dict(width=1300, height=800)); g.wait(1200); g.shot(f"{tag}-smaller"); g.p.set_viewport_size(dict(width=1600, height=1000)); g.wait(1200)
     def lora():
-        me = f"draft_{tag}"; dbl(me); g.wait(2500); g.p.locator("button[aria-label^='Models and LoRAs']").first.click(timeout=8000); g.wait(2500); g.p.locator(".model-picker-tabs button", has_text="LoRAs").first.click(timeout=8000); g.wait(6000); n = len(g.reqs)
+        me = f"draft_{tag}"; dbl(me); g.wait(2500); g.p.locator("button[aria-label^='Models and LoRAs']").first.click(timeout=8000); g.wait(2500); g.p.locator(".model-picker button", has_text="Full model").first.click(timeout=8000); g.wait(1500); g.p.locator(".model-picker-tabs button", has_text="LoRAs").first.click(timeout=8000); g.wait(6000); n = len(g.reqs)
         for i in range(2): g.do(f"{tag}: a LoRA added {i+1}", lambda: g.p.locator(".model-picker-lora-option").first.click(timeout=8000), f"document.querySelectorAll('.model-picker-adapters li').length > {i}", kind="click", after=2500, quiet=True)
         asked = [r["u"].split("?")[0][-70:] for r in g.reqs[n:] if "/models/" in r["u"]]; print("    details asked", len(asked), "for", len(set(asked)))
         words = g.js("() => window.__i().textOf ? null : document.querySelector('.focus-viewport [contenteditable]')?.innerText"); get = lambda: json.dumps(json.loads(h.cozy("get", me, "--json", cwd=small).stdout or "{}")); one = get(); check("the LoRAs are on the card at Calcifer", one.count('"ref"') >= 2, one.count('"ref"')); print("    prompt grew by", len(words or "") - len(f"a studio portrait for {tag}"))
