@@ -681,7 +681,7 @@ impl ModelRequest for MinimaxH3ImageQuantizeRequest {
     const TARGET: &'static str = "minimax-h3-image/quantize";
 }
 
-/// Request payload for `orbit/orbit`: The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions.
+/// Request payload for `orbit/orbit`: Turn the camera clockwise around the frozen subject of one reference image. H3 and ORB360 create a full 360° loop that ends where it began.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct OrbitOrbitRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
