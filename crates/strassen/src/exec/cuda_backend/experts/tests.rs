@@ -40,7 +40,7 @@ fn backend(engine: &Arc<Engine>, store: &Arc<CheckpointWeightStore>, capture: bo
 }
 
 fn run(be: &mut LiveExecBackend, g: &OpGraph, x: &[f32]) -> Result<Vec<f32>, ExecError> {
-    let plan = compile_plan_for(g, be, &budget()).unwrap().plans.remove(0);
+    let plan = compile_plan_for(g, be, &budget()).unwrap().primary().unwrap().clone();
     let x = x.iter().flat_map(|v| v.to_le_bytes()).collect();
     let out = be.execute_plan_with_graph_capture(g, &plan, &BTreeMap::from([(g.inputs[0], x)]))?;
     let bytes = &out.outputs[&g.outputs[0]];
@@ -99,7 +99,7 @@ fn a_router_of_either_type_picks_for_few_tokens_what_it_picks_for_many() {
         let mut be = backend(&engine, &store, true);
         let mut run = |tokens: usize, x: &[u16]| -> Vec<f32> {
             let g = graph_of(&store, tokens, WIDE, DType::Bf16);
-            let plan = compile_plan_for(&g, &be, &budget()).unwrap().plans.remove(0);
+            let plan = compile_plan_for(&g, &be, &budget()).unwrap().primary().unwrap().clone();
             let x = x[..tokens * WIDE].iter().flat_map(|v| v.to_le_bytes()).collect();
             let out = be.execute_plan_with_graph_capture(&g, &plan, &BTreeMap::from([(g.inputs[0], x)])).unwrap();
             let bytes = &out.outputs[&g.outputs[0]];
