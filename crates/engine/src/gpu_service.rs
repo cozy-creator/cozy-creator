@@ -6738,12 +6738,6 @@ impl Pool {
             });
     }
 
-    fn nudge_host(&self) {
-        if let Some(host) = &self.host {
-            host.nudge();
-        }
-    }
-
     fn display_pace_refs(&self, gpus: &[&Device]) -> Option<executor_api::DisplayPace> {
         let pace = self.config.display_pace?;
         let shown = gpus.iter().find(|gpu| {

@@ -16,11 +16,9 @@ Model loading spans storage, host memory budgets and executor GPU memory:
 | --- | --- | --- |
 | Stored weight bytes and metadata | Use TensorFS `StoreWriter` to acquire/retain manifests, headers, assets and tensor objects; register durable read-only worker leases; bind available data to the selected model components | Open verified `.cozytensors` checkpoints read-only, inspect canonical `ExecLayout` headers, and construct native Rust Strassen / `qwen-lm` model sessions |
 | Shared host memory & staging | Coordinate node-wide `HostMemoryBudget` across downloads, decompression, and worker pinned host staging | Read verified checkpoint chunks through TensorFS and manage pinned host staging within `PinnedHostBudget` |
-| GPU-resident tensor storage | Schedule with `Engine::NodeScheduler` and GPU permits; offload whole idle executors; retain measurements and observe exact process exit | Allocate all GPU memory through `varena::GpuMemoryManager` (zero raw `cudaMalloc`), stream/dedup weight slabs via `ChunkSlabPool`, manage CUDA graphs, and trim via 4-rung `reclaim()` |
+| GPU-resident tensor storage | Schedule with `Engine::NodeScheduler` and GPU permits; offload whole idle executors; observe exact process exit | Allocate all GPU memory through `varena::GpuMemoryManager` (zero raw `cudaMalloc`), stream/dedup weight slabs via `ChunkSlabPool`, manage CUDA graphs, and trim via 4-rung `reclaim()` |
 
-Separate executors never share raw GPU weight allocations across processes. Final Invoke figures update per-GPU
-measurement books; they guide placement and host growth, not a second admission queue. A model source carries access to selected weight
-bytes, metadata and assets, not just a repository name.
+Separate executors never share raw GPU weight allocations across processes. A model source carries access to selected weight bytes, metadata and assets, not just a repository name.
 
 TensorFS `Store::ensure_owned` retains the store claim through live handles and read leases,
 coordinates GC pins and excludes outside collectors. Cooperating ordinary processes can
@@ -45,7 +43,7 @@ Calcifer ──HTTPS (Cozy-Cap)──> api::http ─> runs::Runs
                           gpu_service::Pool ─> device_executor::DeviceExecutor
                             (retained native `cozy __cozy_runtime` executors per plan:
                              deviceless, one GPU or a multi-GPU Option B gang)
-                            memory::Gpu: observed figures + host-pressure events
+                            memory::Gpu: the driver's readings; memory::Host: host-pressure events
                             answers model-source, read-grant and deposit requests
                           calls::Calls: child calls and each attempt's weights grant
 ```
@@ -106,7 +104,7 @@ code is still not sandboxed.
 | `private_journal.rs` | Context-bound opaque references; payloads as rows of the project's own `objects.sqlite3`, written once and on disk before a durable commit of the journal names them; an earlier build's files move in (`adopt_files`); no plaintext fallback or storage-key handling | private payload codec | xs-160 |
 | `private_io.rs` | Actor-bound verified local encrypted-view registry; current/historical read resolution and private input/object store selection | `LocalPrivateStorage` | xs-160 |
 | `gpu_service.rs` | Executor pool (degree 0, 1 or n): published package/model mapping, executor retention, request callbacks; GPU groups (a degree-K plan on the first K GPUs, one memory decision per GPU), one call slot per GPU and one-GPU replicas and multi-slot plans | `Pool`, `GpuConfig`, `Plan`, `PlanSlot`, `PlanSource`, `ModelGrant` | B2 (admission, grants), E (spawn/fencing), D1 (published mapping), I (groups, slots) |
-| `memory.rs` | Per-GPU measurement books and persisted maxima, inventory/driver observations, every rank's host-growth accounting | `Gpu`, `Figures`, `Peaks`, `Host` | xs-098 |
+| `memory.rs` | Inventory/driver observations, the running calls and what the host keeps free for their growth, the memory log | `Gpu`, `Running`, `Host`, `MemoryLog` | xs-098 |
 | `deposits.rs` | Sealed host layouts executors deposit, granted to the next executor of the same weights | `Deposits` | xs-046 B4 |
 | `device_executor.rs` | Control seam to the Runtime device executor (its wire types are `executor_api`), per-request output encoding | `DeviceExecutor`, `ExecutorConfig`, `Services` | E |
 | `launch_identity.rs` | Native executor command setup, the executor environment seal, the one credential-name rule | `Seal`, `native_command`, `credential_name` | E |
