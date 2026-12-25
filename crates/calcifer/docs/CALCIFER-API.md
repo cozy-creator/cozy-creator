@@ -447,7 +447,7 @@ A machine is this computer's (`local`, started when used), a rental, or another 
     has not answered for an hour.
 - `POST /v1/machines/{name}/keepalive`: `Keepalive`. It restarts a rental's 15-minute idle clock once the
   machine acknowledges.
-- `POST /v1/machines/{name}/update` (`MachineUpdate`), with an `Idempotency-Key`: updates the machine's Engine (the unified `cozy` binary embedding `cozy-runtime` and TensorFS), Strassen kernel sidecars (`strassen`), or machine settings (`gpu_memory_limit`, `mode`) in one update, a job of the machine's (cl-1028), and one restart. Any other run for that machine waits here for its end, saying `getting <name> ready`, and goes to what it became.
+- `POST /v1/machines/{name}/update` (`MachineUpdate`), with an `Idempotency-Key`: updates the machine's Engine (the unified `cozy` binary embedding `cozy-runtime` and TensorFS), Strassen kernel sidecars (`strassen`), or machine settings (`gpu_memory_limit`, `mode`) in one update, a job of the machine's (cl-1028), and one restart. Any other run for that machine waits here for its end, saying `getting <name> ready`, and goes to what it became. It goes on when its caller leaves. If a later one for the same machine is recorded first, it ends with `update_superseded`.
   - `engine` is `{"version": "0.30.0"}`, `{"file": {sha256, name, version?}}` (a dev `cozy` binary sent first via `PUT /v1/files`), or a remote source build on a development rental. `strassen` is a staged dev sidecar file or `.tar.gz`/`.zip` bundle (`PUT /v1/files`).
   - With nothing named, `engine` moves to the Hub's target: always when the target is pinned, else only
     forward.
