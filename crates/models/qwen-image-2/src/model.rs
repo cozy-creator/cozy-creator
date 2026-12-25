@@ -417,7 +417,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use strassen::exec::graph::{OpGraph, OpKind};
-    use strassen::exec::{ExecTarget, allocate_arena, plan_residency_ladder, resolve_workspaces, select_kernels_for_graph, verify_schedule};
+    use strassen::exec::{CompiledPlan, ExecTarget, allocate_arena, plan_residency_ladder, resolve_workspaces, select_kernels_for_graph, verify_schedule};
     use strassen::HardwareBudget;
 
     use super::*;
@@ -437,10 +437,10 @@ mod tests {
         }
     }
 
-    /// The least of the card's memory that a run of `graph` takes beside `kept` bytes, and how much of it are weights.
-    fn need(graph: &OpGraph, kept: u64) -> (u64, u64) {
+    /// The plans for `graph` on a card with `room` bytes, the largest first.
+    fn plans(graph: &OpGraph, room: u64) -> Vec<CompiledPlan> {
         let budget = HardwareBudget {
-            usable_vram_bytes: 1 << 42,
+            usable_vram_bytes: room,
             vram_cap_bytes: None,
             pcie_h2d_gbps: 25.0,
             steps: 1,
@@ -460,9 +460,15 @@ mod tests {
         for plan in &ladder.plans {
             verify_schedule(graph, plan).unwrap();
         }
+        ladder.plans
+    }
+
+    /// The least of the card's memory that a run of `graph` takes beside `kept` bytes, and how much of it are weights.
+    fn need(graph: &OpGraph, kept: u64) -> (u64, u64) {
+        let least = plans(graph, 1 << 42).iter().map(|plan| plan.peak_total_vram_bytes).min().unwrap();
         let bytes = |weights: &[strassen::exec::graph::WeightRef]| weights.iter().map(|w| w.bytes).sum::<u64>();
         let block = graph.blocks.iter().map(|block| bytes(&block.weights)).max().unwrap();
-        (ladder.plans.iter().map(|plan| plan.peak_total_vram_bytes).min().unwrap() + kept, bytes(&graph.pinned_weights) + block)
+        (least + kept, bytes(&graph.pinned_weights) + block)
     }
 
     /// The pass over a prompt with references, one step, and the bytes of the references' keys and values.
@@ -538,6 +544,50 @@ mod tests {
                 // What is refused can't run, and little is let in that can't.
                 let need = pass.max(step);
                 assert!(least <= need && least > need / 100 * 95);
+            }
+        }
+    }
+
+    #[test]
+    fn plans_leave_room_for_the_keys_and_values_beside_them() {
+        const MIB: u64 = 1 << 20;
+        let pages = |bytes: u64| bytes.next_multiple_of(2 * MIB);
+        // What a plan takes, with each resident weight in pages of its own.
+        let taken = |graph: &OpGraph, plan: &CompiledPlan| {
+            let pinned = &graph.blocks[..plan.pinned_prefix_blocks];
+            let weights = pinned.iter().flat_map(|block| &block.weights).chain(&graph.pinned_weights);
+            let counted = pinned.iter().map(|block| pages(block.staged_weight_bytes().unwrap())).sum::<u64>();
+            plan.peak_total_vram_bytes + weights.map(|w| pages(w.bytes)).sum::<u64>()
+                - counted
+                - pages(graph.pinned_weight_bytes)
+        };
+        let same = |some: &[CompiledPlan], others: &[CompiledPlan]| {
+            let rungs = |plans: &[CompiledPlan]| -> Vec<_> {
+                plans.iter().map(|plan| (plan.residency_mode, plan.peak_total_vram_bytes)).collect()
+            };
+            rungs(some) == rungs(others)
+        };
+        // What plans get of a limit of 8 and of 6 GiB, and of a whole card of 24 GB.
+        for (megapixels, room, roomy) in [(1, 7776 * MIB, false), (1, 5728 * MIB, false), (4, 22488 * MIB, true)] {
+            let (pass, step, ..) = graphs(WeightEncoding::Int8, megapixels, 1);
+            let made = pass.outputs.iter().copied().collect();
+            let read: BTreeSet<_> = step.inputs[4..].iter().copied().collect();
+            let kv = read.iter().map(|&val| pages(step.value_desc(val).unwrap().byte_len().unwrap())).sum::<u64>();
+            for graph in [pass.with_leaving(made), step.with_in_place(read)] {
+                let aware = graph.clone().with_room_beside();
+                let (before, after) = (plans(&graph, room), plans(&aware, room));
+                let [old, new] = [&before, &after].map(|plans| taken(&graph, &plans[0]) + kv);
+                println!(
+                    "{megapixels} MP, {} MiB, {} of them beside: {:?} takes {}, {:?} takes {}",
+                    room / MIB, kv / MIB, before[0].residency_mode, old / MIB, after[0].residency_mode, new / MIB,
+                );
+                assert_eq!(aware.beside, kv);
+                assert!(new <= room);
+                assert_eq!((old <= room, same(&before, &after)), (roomy, roomy));
+                // The smallest plan stays, also where they leave no room for it.
+                let [least, last] = [&before, &after].map(|plans| plans.last().unwrap().peak_total_vram_bytes);
+                assert_eq!(least, last);
+                assert!(same(&plans(&aware, least + kv / 2), &plans(&graph, least + kv / 2)));
             }
         }
     }

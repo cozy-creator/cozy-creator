@@ -4464,7 +4464,7 @@ impl<'r> Request<'r> {
         in_handles.extend_from_slice(&old_handles);
         in_handles.extend_from_slice(&input_handles);
         let stay = self.large_inputs_on_card(&graph, state_count, &input_handles[..bound_inputs.len()]);
-        let graph = if stay.is_empty() { graph } else { graph.with_in_place(stay) };
+        let graph = if stay.is_empty() { graph } else { graph.with_in_place(stay).with_room_beside() };
 
         // Fast path: direct unaliased in-place `write_slice` state update with minimal undo region.
         if !has_extra_output {
@@ -5176,7 +5176,7 @@ impl<'r> Request<'r> {
                     let case = &mut recorded_cases[case_idx];
                     let stay = self.large_inputs_on_card(&case.graph, first_cond, &cond_handles);
                     if stay != case.graph.in_place {
-                        case.graph = case.graph.clone().with_in_place(stay);
+                        case.graph = case.graph.clone().with_in_place(stay).with_room_beside();
                     }
                     let case = &recorded_cases[case_idx];
                     let base_dynamic = first_cond + cond_handles.len();
@@ -5879,7 +5879,7 @@ fn large_outputs_leave(graph: OpGraph) -> OpGraph {
         .filter(|val| read.contains(val) && graph.outputs.contains(val))
         .collect();
     match held_once(&graph, made) {
-        Some(leaving) => graph.with_leaving(leaving),
+        Some(leaving) => graph.with_leaving(leaving).with_room_beside(),
         None => graph,
     }
 }
@@ -8771,6 +8771,7 @@ mod step_sync_tests {
         fn run_graph_handles(&mut self, graph: &OpGraph, inputs: &[u64]) -> AuthorResult<Vec<HandleRecord>> {
             self.in_place.push(graph.in_place.len());
             self.leaving.push(graph.leaving.len());
+            assert_eq!(graph.beside, graph.clone().with_room_beside().beside, "plans leave room for both");
             // The CPU reads copies only.
             self.inner.run_graph_handles(&graph.clone().with_in_place(BTreeSet::new()), inputs)
         }

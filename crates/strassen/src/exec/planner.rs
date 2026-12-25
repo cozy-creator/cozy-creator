@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::exec::check::{CheckError, CheckReceipt, verify_schedule};
 use crate::exec::graph::{
     BlockId, ElementwiseOp, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId,
-    TensorDesc, ValId, WeightRef,
+    TensorDesc, ValId, WeightRef, staged_weights_bytes,
 };
 use crate::exec::graphlets::{ScheduleSegment, partition_schedule_slice_into_segments};
 use crate::exec::kernels::{
@@ -1559,6 +1559,29 @@ pub fn plan_residency_ladder_with_policy(
             pinned_bytes: pinned_non_block_vmm,
         });
     }
+    // What lies beside a plan stays. A plan that needs its room would load weights until none is left, and fail. So these
+    // plans also have to fit with every resident weight in pages of its own, as it's loaded. If there's room for no plan
+    // then, the run says what it lacks.
+    let apart = |weights: &[WeightRef]| -> Result<u64, PlanError> {
+        weights.iter().try_fold(0, |sum, w| {
+            let bytes = staged_weights_bytes(std::slice::from_ref(w)).unwrap_or(u64::MAX);
+            checked_add_u64(sum, round_vmm_window(bytes)?, "resident weights' pages")
+        })
+    };
+    let mut cap = cap;
+    let mut pinned_vmm_bytes = block_vmm_bytes.clone();
+    if graph.beside > 0 {
+        let fixed = checked_add_u64(graph.beside, apart(&graph.pinned_weights)?, "beside + pinned pages")?;
+        let room = checked_add_u64(cap, pinned_non_block_vmm, "cap + pinned")?.checked_sub(fixed);
+        if let Some(room) = room.filter(|&room| min_floor_bytes <= room) {
+            cap = room;
+            pinned_vmm_bytes = graph.blocks.iter().map(|b| apart(&b.weights)).collect::<Result<_, _>>()?;
+        }
+    }
+    let cap_with = |pinned_prefix: usize| {
+        let blocks = pinned_vmm_bytes.iter().zip(&block_vmm_bytes).take(pinned_prefix);
+        cap.saturating_sub(blocks.map(|(apart, together)| apart.saturating_sub(*together)).sum())
+    };
 
     let num_blocks = graph.blocks.len();
     let base_fixed_unstriped = checked_add_u64(
@@ -1588,6 +1611,7 @@ pub fn plan_residency_ladder_with_policy(
         if candidates_evaluated >= policy.max_candidates {
             return Ok(None);
         }
+        let cap = cap_with(pinned_prefix);
         let mode_key = match mode {
             ResidencyMode::FullResident => (0, 0, 0),
             ResidencyMode::PartialResidentPin {
@@ -1702,7 +1726,7 @@ pub fn plan_residency_ladder_with_policy(
             .checked_sub(base_fixed_unstriped)
             .and_then(|b| b.checked_sub(untiled_quant_scratch_vmm))
     {
-        let k = find_max_pinned_prefix(&block_vmm_bytes, scratch_block_budget, 2)?;
+        let k = find_max_pinned_prefix(&pinned_vmm_bytes, scratch_block_budget, 2)?;
         (k >= 1 && num_blocks - k >= 2).then_some(k)
     } else {
         None
@@ -1741,6 +1765,7 @@ pub fn plan_residency_ladder_with_policy(
             num_blocks,
             0,
         )?;
+        let cap = cap_with(num_blocks);
         let full_would_drop_scratch = untiled_quant_scratch_vmm > 0
             && full_base_peak <= cap
             && checked_add_u64(
@@ -1773,7 +1798,7 @@ pub fn plan_residency_ladder_with_policy(
         if !skip_scratchless_partial {
             let max_k = match partial_max_k_with_scratch {
                 Some(k) => k,
-                None => find_max_pinned_prefix(&block_vmm_bytes, block_budget, 2)?,
+                None => find_max_pinned_prefix(&pinned_vmm_bytes, block_budget, 2)?,
             };
             if let Some(full_peak) = full_resident_peak {
                 // FullResident already fits; emit BOTH a high-pinning (~80%) AND a mid-pinning (~50%)
@@ -1809,7 +1834,7 @@ pub fn plan_residency_ladder_with_policy(
                         // For nonmonotonic sequences where `num_blocks / 2` lands before a giant block,
                         // search ALL prefix lengths strictly cheaper than FullResident.
                         let strict_block_budget = (full_peak - base_fixed_unstriped).saturating_sub(1);
-                        let alt_k = find_max_pinned_prefix(&block_vmm_bytes, strict_block_budget, 2)?;
+                        let alt_k = find_max_pinned_prefix(&pinned_vmm_bytes, strict_block_budget, 2)?;
                         if alt_k >= 1 && num_blocks - alt_k >= 2 {
                             let _ = try_push_tier(
                                 ResidencyMode::PartialResidentPin {
