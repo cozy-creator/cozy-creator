@@ -811,6 +811,30 @@ fn an_app_has_its_chat_summed_up_when_it_asks() {
             assert_eq!(sends("responses", wrong).await["error"]["code"], code);
         }
 
+        // Nothing came after the summary, so there's nothing to sum up: it's kept with the response it goes on from, and not at all when it's
+        // sent whole.
+        let trigger = json!({"type": "compaction_trigger"});
+        let once = sends("responses", json!({"input": [question("My boat is called FACT-marigold."), trigger]})).await;
+        let summaries = chat.model.summaries();
+        let again = sends("responses", json!({"input": [trigger], "previous_response_id": once["id"]})).await;
+        let whole = sends("responses", json!({"input": [once["output"][0], trigger]})).await;
+        assert_eq!(chat.model.summaries(), summaries);
+        for (response, named) in [(&again, true), (&whole, false)] {
+            assert_eq!((&response["status"], &response["output"][0]["encrypted_content"]), (&json!("completed"), &once["output"][0]["encrypted_content"]), "{response}");
+            let recalled = sends("responses", json!({"input": [response["output"][0], question("RECALL")]})).await;
+            assert_eq!(recalled["output"][0]["content"][0]["text"], "FACT-marigold", "{recalled}");
+            let recalled = sends("responses", json!({"input": "RECALL", "previous_response_id": response["id"]})).await;
+            match named {
+                true => assert_eq!(recalled["output"][0]["content"][0]["text"], "FACT-marigold", "{recalled}"),
+                false => assert_eq!(recalled["error"]["code"], "previous_response_not_found", "{recalled}"),
+            }
+        }
+        // Whatever is kept of a response belongs to a run.
+        let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
+        let rows = |which: &str| store.journal_read(|conn| Ok(conn.query_row(&format!("SELECT count(*) FROM responses WHERE run {which} (SELECT id FROM runs)"), [], |row| row.get::<_, u32>(0))?)).unwrap();
+        assert_eq!((rows("IN") > 0, rows("NOT IN")), (true, 0));
+        drop(store);
+
         // A summary that fails takes nothing from the answer.
         chat.model.sums(Sums::Empty);
         let unsummed = sends("responses", json!({"input": with(history(3), question("And?")), "context_management": managed})).await;
