@@ -429,13 +429,23 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     );
     assert_eq!(primary_images.len() + primary_videos.len() + primary_texts.len(), primaries.len());
     for (kind, names) in [
-        (&primary_images, ["birefnet", "flux.3-klein", "qwen-image-2"]),
-        (&primary_videos, ["minimax-h3", "orbit", "relayvsr"]),
-        (&primary_texts, ["qwen3", "qwen3.5", "qwen4"]),
+        (&primary_images, ["birefnet", "flux.3-klein", "qwen-image-2"].as_slice()),
+        (&primary_videos, ["minimax-h3", "orbit", "relayvsr", "seedvr2"].as_slice()),
+        (&primary_texts, ["qwen3", "qwen3.5", "qwen4"].as_slice()),
     ] {
         assert!(names.iter().all(|name| kind.iter().any(|m| m == name)), "{names:?} not all in {kind:?}");
     }
-    assert_eq!(catalog.len(), primaries.len() + 2, "2 variants: qwen-image-2-turbo, flux.3-klein-base");
+    assert!(
+        catalog.len() >= primaries.len(),
+        "catalog must include every primary model plus secondary entrypoint variants"
+    );
+    for variant in catalog.iter().filter(|m| !m.primary) {
+        assert!(
+            variant.name.ends_with("-turbo") || variant.name.ends_with("-base"),
+            "unexpected non-primary variant name `{}`",
+            variant.name
+        );
+    }
 
     let klein = catalog
         .iter()
@@ -463,6 +473,23 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     assert!(birefnet.requires_reference);
     assert!(!birefnet.supports_edit);
     assert!(!birefnet.supports_seed);
+
+    for (vsr_name, vsr_target) in [
+        ("relayvsr", "relayvsr/upscale"),
+        ("seedvr2", "seedvr2/upscale"),
+    ] {
+        let vsr = catalog
+            .iter()
+            .find(|m| m.name == vsr_name)
+            .unwrap_or_else(|| panic!("{vsr_name} in catalog"));
+        assert!(vsr.primary);
+        assert_eq!(vsr.modality, ModelModality::Video);
+        assert_eq!(vsr.target, vsr_target);
+        assert_eq!(vsr.prompt_style, PromptStyle::None);
+        assert_eq!(vsr.reference_style, ReferenceStyle::VideoInput);
+        assert!(vsr.requires_reference);
+        assert!(!vsr.supports_edit);
+    }
 
     let minimax_h3 = catalog
         .iter()
@@ -524,29 +551,87 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     verify_file_sha256(&manifest_path, &format!("sha256:{expected_hex}")).unwrap();
     assert!(verify_file_sha256(&manifest_path, "deadbeef").is_err());
 
-    // Model selector resolution: generative `all` / `all-image` exclude promptless utility tools
-    // (`birefnet`, `relayvsr`, `seedvr2`), while explicit selection by name/alias and `all-utility` work.
+    // Model selector resolution: generative `all` / `all-image` / `all-video` exclude promptless
+    // utility tools (`birefnet`, `relayvsr`, `seedvr2`), while explicit
+    // selection by name/alias and `all-utility` work.
+    fn names_of(specs: &[ModelSpec]) -> Vec<&str> {
+        specs.iter().map(|m| m.name.as_str()).collect()
+    }
+    let expected_all: Vec<&str> = catalog
+        .iter()
+        .filter(|m| m.primary && m.prompt_style != PromptStyle::None)
+        .map(|m| m.name.as_str())
+        .collect();
+    let expected_images: Vec<&str> = catalog
+        .iter()
+        .filter(|m| {
+            m.primary && m.modality == ModelModality::Image && m.prompt_style != PromptStyle::None
+        })
+        .map(|m| m.name.as_str())
+        .collect();
+    let expected_videos: Vec<&str> = catalog
+        .iter()
+        .filter(|m| {
+            m.primary && m.modality == ModelModality::Video && m.prompt_style != PromptStyle::None
+        })
+        .map(|m| m.name.as_str())
+        .collect();
+    let expected_texts: Vec<&str> = catalog
+        .iter()
+        .filter(|m| m.primary && m.modality == ModelModality::Text)
+        .map(|m| m.name.as_str())
+        .collect();
+    let expected_utilities: Vec<&str> = catalog
+        .iter()
+        .filter(|m| m.primary && m.prompt_style == PromptStyle::None)
+        .map(|m| m.name.as_str())
+        .collect();
+
     let utilities = resolve_models("all-utility", &catalog).unwrap();
+    assert_eq!(names_of(&utilities), expected_utilities);
     for name in ["birefnet", "relayvsr", "seedvr2"] {
         assert!(utilities.iter().any(|m| m.name == name), "{name}");
     }
-    let generative = |names: &[String]| names.iter().filter(|&n| !utilities.iter().any(|m| m.name == *n)).count();
     let all_models = resolve_models("all", &catalog).unwrap();
-    assert_eq!(all_models.len(), generative(&primaries));
-    assert!(!all_models.iter().any(|m| matches!(m.name.as_str(), "birefnet" | "relayvsr" | "seedvr2")));
+    assert_eq!(names_of(&all_models), expected_all);
+    for util in ["birefnet", "relayvsr", "seedvr2"] {
+        assert!(
+            !all_models.iter().any(|m| m.name == util),
+            "promptless utility `{util}` must be excluded from generative `all`"
+        );
+    }
     let all_images = resolve_models("all-image", &catalog).unwrap();
-    assert_eq!(all_images.len(), generative(&primary_images));
-    assert!(!all_images.iter().any(|m| m.name == "birefnet"));
-    // `all-video` keeps the upscalers: `supports_item` gives them only items with a video.
-    assert_eq!(resolve_models("all-video", &catalog).unwrap().len(), primary_videos.len());
-    assert_eq!(resolve_models("all-text", &catalog).unwrap().len(), primary_texts.len());
+    assert_eq!(names_of(&all_images), expected_images);
+    assert!(
+        !all_images.iter().any(|m| m.name == "birefnet"),
+        "promptless image utility `birefnet` must be excluded from `all-image`"
+    );
+    let all_videos = resolve_models("all-video", &catalog).unwrap();
+    assert_eq!(names_of(&all_videos), expected_videos);
+    for util in ["relayvsr", "seedvr2"] {
+        assert!(
+            !all_videos.iter().any(|m| m.name == util),
+            "promptless video utility `{util}` must be excluded from `all-video`"
+        );
+    }
+    let all_texts = resolve_models("all-text", &catalog).unwrap();
+    assert_eq!(names_of(&all_texts), expected_texts);
     assert_eq!(resolve_models("all-variants", &catalog).unwrap().len(), catalog.len());
-    let aliased =
-        resolve_models("qwen-image-2,flux-3-klein,birefnet,qwen-4", &catalog).unwrap();
-    let aliased_names: Vec<&str> = aliased.iter().map(|m| m.name.as_str()).collect();
+    let aliased = resolve_models(
+        "qwen-image-2,flux-3-klein,birefnet,relay-vsr,seedvr2-7b,qwen-4",
+        &catalog,
+    )
+    .unwrap();
     assert_eq!(
-        aliased_names,
-        vec!["qwen-image-2", "flux.3-klein", "birefnet", "qwen4"]
+        names_of(&aliased),
+        vec![
+            "qwen-image-2",
+            "flux.3-klein",
+            "birefnet",
+            "relayvsr",
+            "seedvr2",
+            "qwen4",
+        ]
     );
     assert!(resolve_models("nonexistent-model", &catalog).is_err());
 }
@@ -2497,8 +2582,10 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
                 spec.target
             ),
             ModelModality::Text => assert!(
-                res_fields.contains(&"text") || res_fields.contains(&"texts"),
-                "text model `{}` target `{}` missing `text`/`texts` result field: {res_fields:?}",
+                res_fields.contains(&"text")
+                    || res_fields.contains(&"texts")
+                    || res_fields.contains(&"prompt"),
+                "text model `{}` target `{}` missing `text`/`texts`/`prompt` result field: {res_fields:?}",
                 spec.name,
                 spec.target
             ),

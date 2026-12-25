@@ -812,7 +812,11 @@ impl Calls {
         with_files(&mut input, files, &call.module, &call.export)?;
         // Every call is a serving call: its request, and the models it passes by value to the
         // callee's slots (null leaves a slot to the choice its parent carries for it).
-        let (request_input, choices) = serving_call(&input, entrypoint)?;
+        let (mut request_input, choices) = serving_call(&input, entrypoint)?;
+        if call.typed {
+            normalize_typed_media(&callee.package, entrypoint, &mut request_input, &parent.inputs)
+                .map_err(|why| ("child_call_refused", why))?;
+        }
         let mut calls = parent.calls.lock().unwrap();
         let inputs = child_inputs(&request_input, parent, &calls.received);
         let request = format!("{}/{}", parent.request, call.call_index);
@@ -1745,6 +1749,41 @@ fn canonical_callable_package(raw: &str) -> String {
         .unwrap_or(norm)
 }
 
+/// Public cross-package targets of a compiled entrypoint. An installation
+/// cannot add authority by editing its manifest. Start sees the union, while
+/// admission and prefetch check the actual calling entrypoint.
+pub(crate) fn declared_children(
+    parent: &api::builtins::BuiltinPackage,
+    caller: Option<&str>,
+) -> std::collections::BTreeSet<(&'static str, &'static str)> {
+    public_targets(parent.package, &parent.cached_descriptor().interface, caller)
+}
+
+fn public_targets(
+    package: &str,
+    interface: &Value,
+    caller: Option<&str>,
+) -> std::collections::BTreeSet<(&'static str, &'static str)> {
+    let mut allowed = std::collections::BTreeSet::new();
+    for entry in api::interface::entrypoints(interface) {
+        if caller.is_some() && api::interface::name(entry) != caller {
+            continue;
+        }
+        for call in entry["calls"].as_array().into_iter().flatten() {
+            let Some(child) = call["package"].as_str().and_then(api::builtins::find) else { continue };
+            if child.package == package || child.servable().is_err() {
+                continue;
+            }
+            if let Some(op) = child.spec.entrypoints.iter()
+                .find(|e| Some(e.name) == call["function"].as_str() && !e.internal)
+            {
+                allowed.insert((child.package, op.name));
+            }
+        }
+    }
+    allowed
+}
+
 fn invocables(
     generation: &crate::catalog::Generation,
     application: &str,
@@ -1772,6 +1811,9 @@ fn invocables(
         is_builtin: bool,
     }
 
+    let compiled = api::builtins::find(&generation.package)
+        .filter(|b| b.package == own_pkg && b.application == application)
+        .map(|b| declared_children(b, active_entrypoint));
     let mut sources: Vec<SourcePkg> = Vec::new();
     // 1. Own package (including internal entrypoints). Leave `release: None` so same-package
     //    self-helper calls never fail when local dev installations omit or vary `release` (`P2-2`).
@@ -1812,7 +1854,7 @@ fn invocables(
     }
 
     // 2. Actor-installed packages (`.wasm` and native packages installed for the same actor).
-    for inst in installed {
+    for inst in installed.iter().filter(|_| compiled.is_none()) {
         let Ok(iface) = serde_json::from_slice::<Value>(&inst.interface) else {
             continue;
         };
@@ -1886,7 +1928,9 @@ fn invocables(
                 continue;
             };
             // Another package's internal callable is its own business.
-            if !src.is_own && api::interface::internal(entry) {
+            if !src.is_own && (api::interface::internal(entry)
+                || compiled.as_ref().is_some_and(|allowed| !allowed.contains(&(src.package.as_str(), name))))
+            {
                 continue;
             }
             let (module, export) = match api::interface::callable(entry) {
@@ -1971,7 +2015,9 @@ fn invocables(
                     continue;
                 };
                 let pkg = canonical_callable_package(raw_pkg);
-                if pkg.is_empty() || func.is_empty() {
+                if pkg.is_empty() || func.is_empty()
+                    || (pkg != own_pkg && compiled.as_ref().is_some_and(|allowed| !allowed.contains(&(pkg.as_str(), func))))
+                {
                     continue;
                 }
                 let release = call
@@ -2127,6 +2173,90 @@ fn model_choices(
         choices.push(choice);
     }
     crate::runs::choices(choices).map_err(|error| refuse(error.into_message()))
+}
+
+/// ModelInputs serializes StagedMedia as {id, kind?} and PromptReference as
+/// {name, media, ...}. Lower these only in declared media fields, before
+/// deriving input paths. An ID is a reference, never permission to read it:
+/// child_inputs and the normal staged-input validator still require a grant.
+fn normalize_typed_media(
+    package: &str, entrypoint: &str, input: &mut Value, grants: &[InputFile],
+) -> Result<(), String> {
+    use api::interface::{Struct, Type};
+
+    fn handle(media: &Value, grants: &[InputFile]) -> Result<(String, Option<String>), String> {
+        let id = media["id"].as_str().filter(|s| !s.is_empty())
+            .ok_or("expected a staged media ID")?;
+        if !media.as_object().is_some_and(|m| m.keys().all(|k| k == "id" || k == "kind")) {
+            return Err("unexpected key on a staged media ID".into());
+        }
+        let kind = match media.get("kind") {
+            None => None,
+            Some(Value::String(k)) if matches!(k.as_str(), "image" | "video" | "audio") => Some(k.clone()),
+            _ => return Err("invalid staged media kind".into()),
+        };
+        let digest = if id.starts_with("sha256:") {
+            id.to_owned()
+        } else {
+            grants.iter().find(|g| g.input_id == id).map(|g| g.digest.clone())
+                .ok_or("no parent grant for the staged media ID")?
+        };
+        Ok((digest, kind))
+    }
+
+    fn fields(schema: &Struct, value: &mut Value, grants: &[InputFile]) -> Result<(), String> {
+        for field in &schema.fields {
+            if let Some(v) = value.get_mut(&field.name) {
+                lower(field.ty.plain(), v, grants)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn lower(ty: &Type, v: &mut Value, grants: &[InputFile]) -> Result<(), String> {
+        match ty {
+            Type::Asset(expected) | Type::Media { kind: expected, .. } if v.get("id").is_some() => {
+                let (digest, kind) = handle(v, grants)?;
+                if expected != "file" && kind.as_ref().is_some_and(|k| k != expected) {
+                    return Err("staged media kind conflicts with the child's request".into());
+                }
+                *v = Value::String(digest);
+            }
+            Type::Prompt(_) => {
+                for item in v.get_mut("references").and_then(Value::as_array_mut).into_iter().flatten() {
+                    let Some(reference) = item.as_object_mut() else { continue };
+                    let Some(media) = reference.get("media").filter(|m| m.is_object()) else { continue };
+                    let (digest, kind) = handle(media, grants)?;
+                    if ["key", "file", "image", "asset", "ref", "id", "kind", "type"].iter().any(|k| reference.contains_key(*k)) {
+                        return Err("ambiguous typed prompt reference".into());
+                    }
+                    let name = reference.remove("name").ok_or("missing typed prompt reference name")?;
+                    reference.remove("media");
+                    reference.insert("key".into(), name);
+                    reference.insert("file".into(), Value::String(digest));
+                    if let Some(kind) = kind {
+                        reference.insert("type".into(), Value::String(kind));
+                    }
+                }
+            }
+            Type::List(item) => {
+                for v in v.as_array_mut().into_iter().flatten() {
+                    lower(item.plain(), v, grants)?;
+                }
+            }
+            Type::Struct(schema) | Type::Pickup(schema) => fields(schema, v, grants)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    if let Some(package) = api::builtins::find(package) {
+        let interface = package.interface();
+        if let Some(op) = interface.callables.iter().find(|op| op.name == entrypoint) {
+            fields(&op.request, input, grants)?;
+        }
+    }
+    Ok(())
 }
 
 /// The child's file inputs: every string of its request naming a file the parent holds (its
@@ -2430,6 +2560,24 @@ fn child_traceback(engine: &Engine, child: &str) -> String {
 mod wasm_invocable_tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn compiled_child_declarations_do_not_leak_between_entrypoints() {
+        let interface = json!({"functions": [
+            {"name": "render", "calls": [{"package": "qwen-image-2", "function": "image"}]},
+            {"name": "inspect", "calls": [{"package": "qwen4", "function": "ask"}]},
+            {"name": "crop"},
+        ]});
+        let image = ("_/qwen-image-2", "image");
+        let ask = ("_/qwen4", "ask");
+        let union = public_targets("_/parent", &interface, None);
+        assert!(union.contains(&image) && union.contains(&ask));
+        let render = public_targets("_/parent", &interface, Some("render"));
+        assert!(render.contains(&image));
+        assert!(!render.contains(&ask));
+        assert!(!render.contains(&("_/qwen-image-2", "upscale")));
+        assert!(public_targets("_/parent", &interface, Some("crop")).is_empty());
+    }
 
     #[test]
     fn invocables_unifies_wasm_and_builtin_callables_with_canonical_schema_hashes() {

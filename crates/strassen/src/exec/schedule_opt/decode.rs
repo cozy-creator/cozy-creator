@@ -740,34 +740,22 @@ fn decode_scratch<'a>(
                         kernel_id,
                         "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
                     ) {
-                        if rows <= GGML_MMVQ_MAX_BATCH_SIZE {
-                            let q8_need = ((rows as u64)
-                                .saturating_mul(GgmlType::q8_1_row_bytes(*in_features) as u64))
-                            .next_multiple_of(256);
-                            max_quant = max_quant.max(q8_need);
-                            let f32_need = ((rows as u64)
-                                .saturating_mul(*out_features as u64)
-                                .saturating_mul(4))
-                            .next_multiple_of(256);
-                            max_fused = max_fused.max(f32_need);
-                        } else {
+                        let q8_row = GgmlType::q8_1_row_bytes(*in_features) as u64;
+                        let q8_need = (rows as u64).saturating_mul(q8_row).next_multiple_of(256);
+                        max_quant = max_quant.max(q8_need);
+                        if rows > GGML_MMVQ_MAX_BATCH_SIZE {
                             let padded_m = rows.next_multiple_of(128).max(rows + 32);
-                            let q8_est = ((padded_m as u64)
-                                .saturating_mul(GgmlType::q8_1_row_bytes(*in_features) as u64))
-                            .next_multiple_of(256);
+                            let q8_est =
+                                (padded_m as u64).saturating_mul(q8_row).next_multiple_of(256);
                             if q8_est <= 64 * 1024 * 1024 {
                                 max_quant = max_quant.max(q8_est);
                             }
                         }
-                        let q8_need = ((rows as u64)
-                            .saturating_mul(GgmlType::q8_1_row_bytes(*in_features) as u64))
-                        .next_multiple_of(256);
-                        max_quant = max_quant.max(q8_need);
-                        let f32_need = ((rows as u64)
-                            .saturating_mul(*out_features as u64)
-                            .saturating_mul(4))
-                        .next_multiple_of(256);
-                        max_fused = max_fused.max(f32_need);
+                        // Only the linears of a one-token step are merged to write there.
+                        if rows == 1 {
+                            let f32_need = (*out_features as u64 * 4).next_multiple_of(256);
+                            max_fused = max_fused.max(f32_need);
+                        }
                     }
                     if rows == 1
                         && bias.is_none()

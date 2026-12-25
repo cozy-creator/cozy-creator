@@ -425,20 +425,9 @@ fn cli_list_models_and_video_dry_run_smoke() {
         String::from_utf8_lossy(&list.stderr)
     );
     let list_out = String::from_utf8_lossy(&list.stdout);
-    for expected in [
-        "qwen-image-2",
-        "flux.3-klein",
-        "minimax-h3-image",
-        "p-h3-image",
-        "birefnet",
-        "minimax-h3",
-        "orbit",
-        "qwen3",
-        "qwen3.5",
-        "qwen4",
-    ] {
+    for expected in cozy_eval::manifest::primary_model_names() {
         assert!(
-            list_out.contains(expected),
+            list_out.contains(&expected),
             "expected `{expected}` in `list-models` output:\n{list_out}"
         );
     }

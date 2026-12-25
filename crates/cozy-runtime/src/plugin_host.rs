@@ -2729,6 +2729,16 @@ fn convert_entrypoint_output(
     if is_follower && emitted_images.is_empty() && emitted_videos.is_empty() {
         return Ok(AppOutputs::FollowerCompleted { peak_vram_bytes });
     }
+    if !meta.named_image_outputs.is_empty() {
+        if meta.named_image_outputs.len() != emitted_images.len() || !raw_output.is_object() {
+            return Err(Error::Config("image outputs do not match the declared record".into()));
+        }
+        return Ok(AppOutputs::NamedImages {
+            images: meta.named_image_outputs.into_iter().zip(emitted_images).collect(),
+            document: raw_output,
+            peak_vram_bytes,
+        });
+    }
     if !emitted_images.is_empty() {
         if meta.single_image_result && emitted_images.len() == 1 {
             let img = emitted_images.into_iter().next().unwrap();
