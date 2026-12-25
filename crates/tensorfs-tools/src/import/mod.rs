@@ -1587,7 +1587,7 @@ mod tests {
         assert_eq!(config(&toy, "transformer"), json!({"width":2, "text_config":{"depth":3}, "vision_config":{"_name_or_path":"author/eye"}}));
         assert_eq!(config(&toy, "tokenizer"), json!({"unk_token":"/", "pattern":"\\p{L}+"}));
         let adapter = &lora.components()[0].config;
-        assert_eq!((adapter.get("base_model_name_or_path"), &adapter["lora_alpha"]), (None, &json!(2)));
+        assert_eq!((adapter.get("base_model_name_or_path"), &adapter["lora_alpha"]), (None, &json!(2.0)));
     }
 
     /// A header an earlier version wrote, with the path of a file in `source` and `composed`, is published without it, and so is one the

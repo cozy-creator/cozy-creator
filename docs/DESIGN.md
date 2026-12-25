@@ -496,6 +496,14 @@ pub enum ExecLayout {
 
 Any non-canonical wire encoding (such as ComfyUI `high_first` / `cublas_128x4` NVFP4, reciprocal `divide` scales, unknown `Dtype::Other`, or third-party `comfy.*` / `bnb.*` schemes) is **refused loudly** at ingest and read boundaries rather than silently producing corrupted outputs.
 
+#### One format is written: `cozytensors/2` (`tfs-325`)
+
+- **Everything that makes a checkpoint writes `cozytensors/2`:** imports, quantization, repacking, cuts and compositions. `cozytensors/1` is only read, until the last Hub models are converted.
+- **One place decides what a component is:** [`tensorfs-tools/src/canonical`](../crates/tensorfs-tools/src/canonical/) needs only names, shapes and the declared config, and gives the component's architecture, tensor names, config and load groups. Imports and `tfs migrate-v2` both ask it, so a model comes out the same either way.
+- **What isn't recognized is stored as it is:** its architecture is `cozy.unrecognized/1`, its names and config stay its own, and the import warns how to name it (`--arch <component>=<namespace>/<major>`, on `cozy model install`, `cozy lora install`, `cozy model upload` and `tfs import`). It is never taken for a model it resembles.
+- **At load time the architecture decides.** A language model's loader is the one whose `LlmArchSpec::arch` the component carries, whatever its config says. A model none of them loads is refused with the component's name and what to do.
+- **Old imports:** a machine-made import is named by its source, its options, the converter tables and the format, so importing again after a format change makes a new one. A new LoRA or component doesn't go onto a `cozytensors/1` base; the refusal (`model_outdated`) says to import the base again, or that the Hub is still converting it.
+
 ### 5.3 Single-Writer Daemon, Crash-Safe Worker Leases & `HostMemoryBudget`
 
 - **Single-Writer Store (`StoreWriter` in `writer_daemon.rs`):** Only the node daemon (`Engine` / `Calcifer`) creates, downloads, converts, or garbage-collects files in the local TensorFS store. Every GPU worker opens checkpoints strictly read-only. A file that arrives in parts has one handle that all its writers share: its commit waits for the writes under way and takes the handle away before it hashes, so a late write lands nowhere.
@@ -598,7 +606,7 @@ Long background video renders never block interactive studio actions (`cozy rout
 
 Model authors use [Strassen](../crates/strassen/src/) for typed operations, graph construction, prefill and decode. [Strassen Components](../crates/strassen-components/) supplies reusable network blocks. [Strassen Model](../crates/strassen-model/src/) hosts model packages, mounts weights and manages sessions. It has no dependency on any particular model crate.
 
-To add an LLM family, implement [`LlmArchSpec`](../crates/strassen-model/src/llm_arch.rs) in the model crate, register its architecture tags and parsers, and build each catalog package with `llm_package`. Register the packages and architectures during [runtime setup](../crates/cozy-runtime/src/plugin_host.rs). The host selects the architecture when it mounts the checkpoint. The typed session carries the model, configuration and prompt formatter into execution. No registry lookup runs in the token loop.
+To add an LLM family, implement [`LlmArchSpec`](../crates/strassen-model/src/llm_arch.rs) in the model crate, register its architecture (`arch`, which a `cozytensors/2` component carries), tags and parsers, and build each catalog package with `llm_package`. Register the packages and architectures during [runtime setup](../crates/cozy-runtime/src/plugin_host.rs). The host selects the architecture when it mounts the checkpoint. The typed session carries the model, configuration and prompt formatter into execution. No registry lookup runs in the token loop.
 
 **What a model keeps between steps (`cr-503`)** is declared where the forward uses it, through `Kv`, by the target and by its draft head alike. There are two kinds. One has a row for each token (K/V, the sparse-attention keys and pools, `kv.rows`): taking tokens back moves its end, and what is left past the end is written again before it is read. The other is what the last token left (Gated DeltaNet, `kv.history`, `kv.recurrent`): taking tokens back needs a copy of it. Saving a prompt, forking, taking back a rejected draft, making room and measuring are written once over those two, so a model with state of its own, and a draft head if it has one, gets all of them by declaring it:
 

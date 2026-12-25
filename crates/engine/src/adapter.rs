@@ -1404,17 +1404,14 @@ mod pdd_compose_tests {
         .unwrap();
         let adapter_ref = store.put_bytes(&adapter_hdr.to_cbor().unwrap()).unwrap();
 
-        let composed = compose(
-            &store,
-            &base_ref,
-            &[Selection {
-                checkpoint: adapter_ref,
-                component: String::new(),
-                source_component: String::new(),
-                strength: 1.0,
-                runs: vec!["transformer".into()],
-            }],
-        )
+        let selected = [Selection {
+            checkpoint: adapter_ref,
+            component: String::new(),
+            source_component: String::new(),
+            strength: 1.0,
+            runs: vec!["transformer".into()],
+        }];
+        let composed = compose(&store, &base_ref, &selected)
         .expect("composing cozytensors/2 LoRA onto cozytensors/2 base must succeed");
 
         let hdr = composed.checkpoint.header();
@@ -1464,6 +1461,30 @@ mod pdd_compose_tests {
         assert_eq!(composed.checkpoint.read("transformer", "img_in.base_layer.weight").unwrap(), img_in_bytes);
         assert_eq!(composed.checkpoint.read("transformer", "img_in.lora_A.adapter_0.weight").unwrap(), img_a_bytes);
         assert_eq!(composed.checkpoint.read("transformer", "blocks.0.to_q.lora_B.adapter_0.weight").unwrap(), q_b_bytes);
+
+        // Onto a cozytensors/1 base it doesn't go, and whoever asked reads what to do about the base.
+        let tensor = |key: &str, chunk| Tensor {
+            key: key.into(),
+            dtype: Dtype::BF16,
+            shape: vec![4, 4],
+            body: Body::Data(Location { chunk, offset: 0, length: 32 }),
+        };
+        let chunk = store.put_bytes(&[0; 4096]).unwrap();
+        let old = Component {
+            name: "transformer".into(),
+            tensors: vec![tensor("img_in.weight", 0), tensor("blocks.0.to_q.weight", 1)],
+            ..Component::default()
+        };
+        let old = Header::new(vec![chunk.clone(), chunk], None, vec![old], Metadata::from([("source".into(), "hf://org/base@0123".into())])).unwrap();
+        let old = store.put_bytes(&old.to_cbor().unwrap()).unwrap();
+        let refused = compose(&store, &old, &selected).err().unwrap();
+        assert!(refused.get_ref().is_some_and(|why| why.is::<OldBase>()), "{refused}");
+        let says = |model| crate::published::outdated(&store, &old, model);
+        assert_eq!(
+            says("local/mine"),
+            "local/mine was imported by an earlier version of Cozy. Import it again, then run this again: cozy model install hf://org/base@0123 local/mine"
+        );
+        assert_eq!(says("org/base"), "org/base is still being converted on the Hub, and this works once that's done.");
     }
 
     #[test]
